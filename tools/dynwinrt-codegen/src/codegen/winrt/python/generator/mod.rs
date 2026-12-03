@@ -219,7 +219,9 @@ def _dynwinrt_delegate_create(callback, iid, build_owner, *, needs_signature=Fal
     if isinstance(raw, DynWinRTValue):
         if raw.is_released():
             raise RuntimeError('WinRT delegate value has been released')
-        return DynWinRTValue.null_value() if raw.is_null() else raw.cast(iid)
+        if raw.is_null():
+            return DynWinRTValue.null_value()
+        return raw.cast(iid)
     _dynwinrt_check_delegate_callable(callback, needs_signature=needs_signature, require_sync=require_sync)
     owner = build_owner(callback)
     try:
