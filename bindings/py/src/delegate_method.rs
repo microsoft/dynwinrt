@@ -5,9 +5,10 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use windows::core::{GUID, IInspectable, IUnknown, Interface};
 
-use crate::errors::map_windows_error;
+use crate::errors::map_dynwinrt_error;
 use crate::runtime::{
-    DynWinRTMethodSig, DynWinRTValue, WinGUID, native_arguments, tracked_native_value,
+    DetachedValue, DynWinRTMethodSig, DynWinRTValue, WinGUID, detach_native, native_arguments,
+    pin_com_receiver, tracked_detached_value,
 };
 
 type DelegateCall =
@@ -53,22 +54,26 @@ impl DynWinRTDelegateMethod {
         value: &Bound<'_, DynWinRTValue>,
         args: Vec<Py<DynWinRTValue>>,
     ) -> PyResult<Vec<Py<DynWinRTValue>>> {
-        // Keep native pins, not a Python value borrow, across reentrant Invoke.
+        // Keep native pins, not a Python value borrow, across reentrant Invoke
+        // and release the Python GIL across both QueryInterface and Invoke.
         let py = value.py();
-        let delegate = {
-            let value = value.try_borrow()?;
-            value.query(&self.iid, "delegate Invoke()")?
-        };
-        let dynwinrt::WinRTValue::Object(object) = &delegate else {
-            return Err(PyTypeError::new_err(
-                "delegate invocation requires a managed WinRT delegate value",
-            ));
-        };
+        let receiver = pin_com_receiver(value, "delegate Invoke()")?;
         let args = native_arguments(py, "delegate Invoke()", args)?;
-        (self.call.0)(object, &args)
-            .map_err(map_windows_error)?
+        let args_slice = args.as_slice();
+        let iid = self.iid;
+        let call = &self.call;
+        let results = detach_native(py, &receiver, move |receiver| {
+            let object = receiver.query_iunknown(&iid)?;
+            let outputs = (call.0)(&object, args_slice).map_err(dynwinrt::Error::WindowsError)?;
+            outputs
+                .into_iter()
+                .map(DetachedValue::resolve)
+                .collect::<dynwinrt::Result<Vec<_>>>()
+        })
+        .map_err(map_dynwinrt_error)?;
+        results
             .into_iter()
-            .map(|result| tracked_native_value(py, result))
+            .map(|result| tracked_detached_value(py, result))
             .collect()
     }
 }

@@ -29,10 +29,13 @@ use pyo3::types::{
 };
 use pyo3::{ffi, intern};
 use windows::Foundation::{DateTime, Point, PropertyType, Rect, Size, TimeSpan};
-use windows::core::{GUID, HRESULT, IUnknown};
+use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 use crate::errors::{InputSlot, map_dynwinrt_error, map_windows_error};
-use crate::runtime::{DynWinRTValue, WinGUID};
+use crate::runtime::{
+    DetachedValue, DynWinRTValue, WinGUID, detach_native, native_value_is_agile_core,
+    tracked_detached_value,
+};
 
 const E_NOTIMPL: HRESULT = HRESULT(0x80004001_u32 as i32);
 
@@ -548,13 +551,50 @@ impl Reader<'_> {
         slot: InputSlot,
     ) -> PyResult<Py<PyAny>> {
         let py = raw.py();
-        let result = {
+        let pinned = {
             let native = live(raw, "unbox_object()", slot)?;
-            dynwinrt::unbox_property_value(&native.0).map_err(map_dynwinrt_error)?
+            if native.0.is_null_object() {
+                return Ok(py.None());
+            }
+            if !matches!(&native.0, WinRTValue::Object(_) | WinRTValue::Async(_)) {
+                return Ok(raw.clone().into_any().unbind());
+            }
+            native.0.clone()
         };
+        let result = detach_native(py, &pinned, dynwinrt::unbox_property_value)
+            .map_err(map_dynwinrt_error)?;
         match result {
             PropertyValueUnboxResult::Null => Ok(py.None()),
             PropertyValueUnboxResult::NotPropertyValue => Ok(raw.clone().into_any().unbind()),
+            PropertyValueUnboxResult::Unsupported(property_type) => {
+                Err(unsupported_property_type(py, property_type))
+            }
+            PropertyValueUnboxResult::Value(data) => self.read(py, data, depth),
+        }
+    }
+
+    fn unbox_object(&self, py: Python<'_>, object: IUnknown, depth: usize) -> PyResult<Py<PyAny>> {
+        let value = WinRTValue::Object(object);
+        let (result, agile) = detach_native(py, &value, |value| {
+            let result = dynwinrt::unbox_property_value(value)?;
+            let agile = match &result {
+                PropertyValueUnboxResult::NotPropertyValue => {
+                    Some(native_value_is_agile_core(value)?)
+                }
+                _ => None,
+            };
+            Ok::<_, dynwinrt::Error>((result, agile))
+        })
+        .map_err(map_dynwinrt_error)?;
+        match result {
+            PropertyValueUnboxResult::Null => Ok(py.None()),
+            PropertyValueUnboxResult::NotPropertyValue => {
+                let detached = DetachedValue::with_known_agility(
+                    value,
+                    agile.expect("NotPropertyValue resolves agility"),
+                );
+                Ok(tracked_detached_value(py, detached)?.into_any())
+            }
             PropertyValueUnboxResult::Unsupported(property_type) => {
                 Err(unsupported_property_type(py, property_type))
             }
@@ -678,20 +718,10 @@ impl Reader<'_> {
                 self.array(
                     py,
                     Element::Inspectable,
-                    values
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, element)| match element {
-                            None => Ok(py.None()),
-                            Some(object) => {
-                                let element = crate::runtime::tracked_native_value(
-                                    py,
-                                    WinRTValue::Object(object),
-                                )?
-                                .into_bound(py);
-                                self.unbox(&element, depth + 1, InputSlot::Element(index))
-                            }
-                        }),
+                    values.into_iter().map(|element| match element {
+                        None => Ok(py.None()),
+                        Some(object) => self.unbox_object(py, object, depth + 1),
+                    }),
                 )
             }
             Data::DateTimeArray(values) => self.array(
@@ -803,7 +833,7 @@ pub fn to_winrt_object(
     };
     match boxed {
         Boxed::Existing(object) => Ok(object.into_any().unbind()),
-        Boxed::New(value) => Ok(crate::runtime::tracked_native_value(py, value)?.into_any()),
+        Boxed::New(value) => Ok(tracked_detached_value(py, value)?.into_any()),
     }
 }
 
@@ -844,8 +874,8 @@ fn parse_property_type(value: &Bound<'_, PyAny>) -> PyResult<Target> {
 enum Boxed<'py> {
     /// An existing WinRT object, returned as the same Python object.
     Existing(Bound<'py, DynWinRTValue>),
-    /// WinRT null or a new box.
-    New(WinRTValue),
+    /// WinRT null or a new box (with agility already probed while detached).
+    New(DetachedValue),
 }
 
 /// How the default rules read a Python value that is not `None`, a native
@@ -870,10 +900,13 @@ struct Boxer<'a> {
 }
 
 impl Boxer<'_> {
-    fn new_box<'py>(&self, data: &Data) -> PyResult<Boxed<'py>> {
-        dynwinrt::box_property_value(data)
-            .map(Boxed::New)
-            .map_err(map_dynwinrt_error)
+    fn new_box<'py>(&self, py: Python<'py>, data: &Data) -> PyResult<Boxed<'py>> {
+        detach_native(py, data, |data| {
+            let boxed = dynwinrt::box_property_value(data)?;
+            DetachedValue::resolve(boxed)
+        })
+        .map(Boxed::New)
+        .map_err(map_dynwinrt_error)
     }
 
     /// Box `value` by the default rules, in this order: None, native values
@@ -886,21 +919,22 @@ impl Boxer<'_> {
         depth: usize,
         slot: InputSlot,
     ) -> PyResult<Boxed<'py>> {
+        let py = value.py();
         // Exact built-in scalars cannot match an earlier rule.
         if value.is_exact_instance_of::<PyInt>() {
-            return self.new_box(&plain_int(value)?);
+            return self.new_box(py, &plain_int(value)?);
         }
         if value.is_exact_instance_of::<PyString>() {
-            return self.new_box(&Data::String(value.extract()?));
+            return self.new_box(py, &Data::String(value.extract()?));
         }
         if value.is_exact_instance_of::<PyFloat>() {
-            return self.new_box(&Data::Double(value.extract()?));
+            return self.new_box(py, &Data::Double(value.extract()?));
         }
         if let Ok(boolean) = value.cast::<PyBool>() {
-            return self.new_box(&Data::Boolean(boolean.is_true()));
+            return self.new_box(py, &Data::Boolean(boolean.is_true()));
         }
         if value.is_none() {
-            return Ok(Boxed::New(WinRTValue::Null));
+            return Ok(Boxed::New(DetachedValue::scalar(WinRTValue::Null)));
         }
         if let Some(raw) = native_input(value)? {
             let kind = {
@@ -917,13 +951,13 @@ impl Boxer<'_> {
             };
         }
         match self.classify(value)? {
-            Some(Kind::Scalar(element)) => self.new_box(&self.scalar(value, element, None)?),
-            Some(Kind::Int) => self.new_box(&plain_int(value)?),
-            Some(Kind::Bytes) => self.new_box(&Data::UInt8Array(bytes_like(value)?)),
+            Some(Kind::Scalar(element)) => self.new_box(py, &self.scalar(value, element, None)?),
+            Some(Kind::Int) => self.new_box(py, &plain_int(value)?),
+            Some(Kind::Bytes) => self.new_box(py, &Data::UInt8Array(bytes_like(value)?)),
             Some(Kind::TypedArray(element)) => {
-                self.new_box(&self.array(&items(value)?, element, depth)?)
+                self.new_box(py, &self.array(&items(value)?, element, depth)?)
             }
-            Some(Kind::Sequence) => self.new_box(&self.infer_array(&items(value)?, depth)?),
+            Some(Kind::Sequence) => self.new_box(py, &self.infer_array(&items(value)?, depth)?),
             Some(Kind::Enum) => Err(PyTypeError::new_err(format!(
                 "to_winrt_object() does not box the enum member {} without property_type: a WinRT \
                  enum boxes as IReference<T>, which is not supported yet. To box its integer \
@@ -1122,7 +1156,7 @@ impl Boxer<'_> {
                 }
             }
         };
-        self.new_box(&data)
+        self.new_box(value.py(), &data)
     }
 
     /// Convert one Python value to exactly `element`. `label` names the
@@ -1422,14 +1456,24 @@ impl Boxer<'_> {
         depth: usize,
         index: usize,
     ) -> PyResult<Option<IUnknown>> {
+        let py = item.py();
         Ok(
             match self.box_value(item, depth, InputSlot::Element(index))? {
                 Boxed::Existing(object) => {
-                    live(&object, "to_winrt_object()", InputSlot::Element(index))?
-                        .0
-                        .as_object()
+                    let pinned = {
+                        live(&object, "to_winrt_object()", InputSlot::Element(index))?
+                            .0
+                            .clone()
+                    };
+                    match &pinned {
+                        WinRTValue::Object(obj) => (!obj.as_raw().is_null()).then(|| obj.clone()),
+                        WinRTValue::Async(info) => {
+                            detach_native(py, info, |info| info.info.cast::<IUnknown>().ok())
+                        }
+                        _ => None,
+                    }
                 }
-                Boxed::New(value) => value.as_object(),
+                Boxed::New(value) => value.into_value().as_object(),
             },
         )
     }

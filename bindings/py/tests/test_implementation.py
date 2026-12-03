@@ -956,7 +956,7 @@ def test_reentrant_lifetime_operations(operation):
         view.release()
 
 
-@pytest.mark.parametrize("invocation", ["invoke", "invoke_detached"])
+@pytest.mark.parametrize("invocation", ["invoke", "invoke_detached", "invoke_all"])
 @pytest.mark.parametrize("void_result", [False, True], ids=["hstring-output", "void-output"])
 def test_reentrant_dispose_can_release_the_calling_receiver(invocation, void_result):
     plan, typ = _closable() if void_result else _stringable()
@@ -979,7 +979,13 @@ def test_reentrant_dispose_can_release_the_calling_receiver(invocation, void_res
     invoke = getattr(typ.method(6), invocation)
     try:
         result = invoke(receiver, [])
-        if void_result:
+        if invocation == "invoke_all":
+            if void_result:
+                assert result == []
+            else:
+                assert len(result) == 1
+                assert result[0].to_string() == "completed after receiver release"
+        elif void_result:
             assert result.to_int() == 0
         else:
             assert result.to_string() == "completed after receiver release"
@@ -994,6 +1000,28 @@ def test_reentrant_dispose_can_release_the_calling_receiver(invocation, void_res
         owner.dispose()
         receiver.release()
         retained.release()
+
+
+def test_reentrant_receiver_release_on_fast_getter_and_call_0():
+    plan, typ = _stringable()
+    for caller in (
+        lambda view: typ.method(6).get_string(view),
+        lambda view: view.call_0(6, DynWinRTType.hstring()).to_string(),
+    ):
+        def callback(*_args):
+            owner.dispose()
+            receiver.release()
+            return [DynWinRTValue.from_hstring("reentrant-ok")]
+
+        owner = DynWinRTImplementation.create([plan], callback)
+        receiver = _view(owner, typ)
+        try:
+            assert caller(receiver) == "reentrant-ok"
+            assert receiver.is_released()
+            assert owner.is_closed
+        finally:
+            owner.dispose()
+            receiver.release()
 
 
 def test_disposal_breaks_handler_cycle_and_allows_finalizer_reentrancy():
