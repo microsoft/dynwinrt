@@ -19,9 +19,9 @@ mod dynwinrt {
 
     #[pymodule_init]
     pub(super) fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        super::async_runtime::init_async_runtime();
         m.py().run(
             c"
+import asyncio as _asyncio
 from collections.abc import (
     Coroutine as _Coroutine,
     Iterable as _Iterable,
@@ -50,6 +50,7 @@ _WINRT_EPOCH = _datetime(1601, 1, 1, tzinfo=_timezone.utc)
 
 class WinRTAsync(_Awaitable[_T], _Protocol[_T]):
     def wait(self) -> _T: ...
+    def wait_terminal(self, timeout: float | None = None) -> bool: ...
     def cancel(self) -> None: ...
     def release(self) -> None: ...
 
@@ -284,6 +285,12 @@ class ProjectedLifetimeScope:
             _active_projected_lifetime_scope.reset(self._token)
             self._token = None
             self._active = False
+
+        try:
+            _dynwinrt_drain_pending_cancelled()
+        except Exception:
+            self._retry_pending = True
+            raise
 
         for native in (
             [native for native, _ in self._registry.values()]
@@ -722,28 +729,51 @@ class _WinRTMutableMappingMixin(_WinRTMappingMixin, _MutableMapping):
         _dynwinrt_preflight_non_null_collection(self, (value for _, value in entries))
         return super().update(entries)
 
-def _dynwinrt_poll_nonagile_async(loop, future, native):
-    if future.done():
-        return
-    try:
-        if native._async_is_started():
-            loop.call_later(0.025, _dynwinrt_poll_nonagile_async, loop, future, native)
-        else:
-            future.set_result(native)
-    except Exception as error:
-        future.set_exception(error)
+def _dynwinrt_settle_terminal_future(future, status):
+    if not future.done():
+        future.set_result(status)
 
-async def _dynwinrt_convert_future(future, converter):
+def _dynwinrt_replay_result(result_box):
+    kind, payload = result_box
+    if kind == 'ok':
+        return payload
+    if kind == 'cancelled':
+        raise _asyncio.CancelledError()
+    raise payload
+
+async def _dynwinrt_await_operation(driver, terminal_future, result_box, converter):
+    if result_box:
+        return _dynwinrt_replay_result(result_box)
     try:
-        completed = _dynwinrt_track_projected(await future, 'WinRTAsync completion')
-        return converter(completed._get_async_results())
-    except BaseException:
-        if not future.done():
-            future.cancel()
+        status = await _asyncio.shield(terminal_future)
+    except _asyncio.CancelledError:
+        driver._begin_cancel()
+        try:
+            if not terminal_future.done():
+                await _asyncio.shield(terminal_future)
+        finally:
+            if terminal_future.done():
+                driver._finish_terminal_cleanup()
+        if not result_box:
+            result_box[:] = ['cancelled', None]
         raise
-
-async def _dynwinrt_drive_future(future):
-    return await future
+    except BaseException:
+        driver._begin_cancel()
+        raise
+    else:
+        driver._finish_terminal_cleanup()
+        if result_box:
+            return _dynwinrt_replay_result(result_box)
+        try:
+            value = converter(driver._get_results(status))
+        except _asyncio.CancelledError:
+            result_box[:] = ['cancelled', None]
+            raise
+        except BaseException as exc:
+            result_box[:] = ['err', exc]
+            raise
+        result_box[:] = ['ok', value]
+        return value
 
 async def _dynwinrt_empty_coroutine():
     return None
@@ -794,6 +824,7 @@ def _dynwinrt_dispatch_progress(dispatch_state, value):
         m.add_class::<super::runtime::DynWinRTStruct>()?;
         m.add_class::<super::runtime::DynWinRtDelegate>()?;
         m.add_class::<super::runtime::DynWinRtElementFactory>()?;
+        m.add_class::<super::async_runtime::DynWinRTAsyncDriver>()?;
         m.add_class::<super::async_runtime::DynWinRTAsync>()?;
         m.add_class::<super::async_runtime::DynWinRTAsyncWithProgress>()?;
         super::implementation::init(m)?;
@@ -827,6 +858,10 @@ _Coroutine.register(_DynWinRTAsyncWithProgress)
             super::runtime::_dynwinrt_close_callback_gate,
             m
         )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::async_runtime::_dynwinrt_drain_pending_cancelled,
+            m
+        )?)?;
         m.py()
             .import("atexit")?
             .call_method1("register", (m.getattr("_dynwinrt_close_callback_gate")?,))?;
@@ -848,6 +883,8 @@ _Coroutine.register(_DynWinRTAsyncWithProgress)
         m.add_function(wrap_pyfunction!(super::runtime::get_computer_name, m)?)?;
         #[cfg(feature = "test-hooks")]
         {
+            m.add_class::<super::winui_test_hooks::TestSlowCancelResource>()?;
+            m.add_class::<super::winui_test_hooks::TestSlowCancelOpProbe>()?;
             m.add_function(wrap_pyfunction!(
                 super::winui_test_hooks::_test_winui_owned_references,
                 m

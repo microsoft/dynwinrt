@@ -3,8 +3,9 @@
 
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use windows::core::Interface;
 use windows_core::{GUID, HRESULT, IUnknown};
@@ -12,7 +13,7 @@ use windows_future::{AsyncActionCompletedHandler, AsyncStatus};
 
 use crate::metadata_table::IASYNC_ACTION;
 use crate::result::{Error, Result};
-use crate::value::WinRTValue;
+use crate::value::{AsyncInfo, WinRTValue};
 
 // ---------------------------------------------------------------------------
 // DynCompletedHandler — a minimal COM object for WinRT completion callbacks
@@ -35,7 +36,7 @@ struct DynCompletedHandler {
     vtable: *const DynCompletedHandlerVtbl,
     ref_count: windows_core::imp::RefCount,
     handler_iid: GUID,
-    callback: Arc<dyn Fn() + Send + Sync>,
+    callback: Arc<dyn Fn(AsyncStatus) + Send + Sync>,
 }
 
 impl DynCompletedHandler {
@@ -48,7 +49,7 @@ impl DynCompletedHandler {
         invoke: Self::invoke,
     };
 
-    fn create(callback: Arc<dyn Fn() + Send + Sync>, handler_iid: GUID) -> IUnknown {
+    fn create(callback: Arc<dyn Fn(AsyncStatus) + Send + Sync>, handler_iid: GUID) -> IUnknown {
         let handler = Box::new(Self {
             vtable: &Self::VTBL,
             ref_count: windows_core::imp::RefCount::new(1),
@@ -64,7 +65,7 @@ impl DynCompletedHandler {
         ppv: *mut *mut std::ffi::c_void,
     ) -> HRESULT {
         if iid.is_null() || ppv.is_null() {
-            return HRESULT(-2147467261); // E_INVALIDARG
+            return HRESULT(-2147467261); // E_POINTER
         }
         let iid = unsafe { &*iid };
         let handler = unsafe { &*(this as *const Self) };
@@ -103,11 +104,305 @@ impl DynCompletedHandler {
     unsafe extern "system" fn invoke(
         this: *mut std::ffi::c_void,
         _sender: *mut std::ffi::c_void,
-        _status: AsyncStatus,
+        status: AsyncStatus,
     ) -> HRESULT {
         let handler = unsafe { &*(this as *const Self) };
-        (handler.callback)();
+        (handler.callback)(status);
         HRESULT(0) // S_OK
+    }
+}
+
+/// QI from IAsyncInfo to the concrete async interface.
+fn query_concrete(async_info: &AsyncInfo) -> Result<IUnknown> {
+    let iid = async_info.iid();
+    let mut ptr = std::ptr::null_mut();
+    unsafe { async_info.info.query(&iid, &mut ptr) }
+        .ok()
+        .map_err(Error::WindowsError)?;
+    Ok(unsafe { IUnknown::from_raw(ptr) })
+}
+
+/// Vtable indices for SetCompleted and GetResults.
+fn vtable_indices(async_info: &AsyncInfo) -> (usize, usize) {
+    use crate::metadata_table::TypeKind;
+    match async_info.async_type.kind() {
+        TypeKind::IAsyncAction | TypeKind::IAsyncOperation(_) => (6, 8),
+        TypeKind::IAsyncActionWithProgress(_) | TypeKind::IAsyncOperationWithProgress(_) => (8, 10),
+        _ => panic!("not an async type"),
+    }
+}
+
+fn register_completed_handler(
+    async_info: &AsyncInfo,
+    callback: impl Fn(AsyncStatus) + Send + Sync + 'static,
+) -> Result<()> {
+    if async_info.iid() == IASYNC_ACTION {
+        let action: windows_future::IAsyncAction =
+            async_info.info.cast().map_err(Error::WindowsError)?;
+        let handler = AsyncActionCompletedHandler::new(move |_, status| {
+            callback(status);
+            Ok(())
+        });
+        action.SetCompleted(&handler).map_err(Error::WindowsError)?;
+    } else {
+        let handler = DynCompletedHandler::create(Arc::new(callback), async_info.handler_iid());
+        let concrete = query_concrete(async_info)?;
+        let (set_completed_index, _) = vtable_indices(async_info);
+        let hr = crate::call::call_winrt_method_1(
+            set_completed_index,
+            concrete.as_raw(),
+            handler.as_raw(),
+        );
+        hr.ok().map_err(Error::WindowsError)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// AsyncCompletion — pure-Rust single-shot completion observer
+// ---------------------------------------------------------------------------
+
+struct CompletionInner {
+    terminal: Option<AsyncStatus>,
+    wakers: Vec<Waker>,
+    callbacks: Vec<Box<dyn FnOnce(AsyncStatus) + Send>>,
+}
+
+/// Pure-Rust terminal completion state for one WinRT async operation.
+///
+/// Holds no COM references or language-runtime objects, so it can safely
+/// outlive COM apartment teardown and be inspected or waited on from any thread.
+pub struct CompletionState {
+    inner: Mutex<CompletionInner>,
+    condvar: Condvar,
+}
+
+impl CompletionState {
+    fn pending() -> Self {
+        Self {
+            inner: Mutex::new(CompletionInner {
+                terminal: None,
+                wakers: Vec::new(),
+                callbacks: Vec::new(),
+            }),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn completed(status: AsyncStatus) -> Self {
+        Self {
+            inner: Mutex::new(CompletionInner {
+                terminal: Some(status),
+                wakers: Vec::new(),
+                callbacks: Vec::new(),
+            }),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn complete(&self, status: AsyncStatus) {
+        let (wakers, callbacks) = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inner.terminal.is_some() {
+                return;
+            }
+            inner.terminal = Some(status);
+            self.condvar.notify_all();
+            (
+                std::mem::take(&mut inner.wakers),
+                std::mem::take(&mut inner.callbacks),
+            )
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+        for callback in callbacks {
+            callback(status);
+        }
+    }
+
+    pub fn is_completed(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .terminal
+            .is_some()
+    }
+
+    pub fn status(&self) -> Option<AsyncStatus> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .terminal
+    }
+
+    fn register_waker(&self, waker: &Waker) -> Option<AsyncStatus> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(status) = inner.terminal {
+            return Some(status);
+        }
+        if !inner
+            .wakers
+            .iter()
+            .any(|existing| existing.will_wake(waker))
+        {
+            inner.wakers.push(waker.clone());
+        }
+        None
+    }
+
+    pub fn on_complete(&self, callback: impl FnOnce(AsyncStatus) + Send + 'static) {
+        let immediate = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(status) = inner.terminal {
+                Some(status)
+            } else {
+                inner.callbacks.push(Box::new(callback));
+                return;
+            }
+        };
+        if let Some(status) = immediate {
+            callback(status);
+        }
+    }
+
+    pub fn wait_terminal(&self) -> AsyncStatus {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(status) = inner.terminal {
+                return status;
+            }
+            inner = self
+                .condvar
+                .wait(inner)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    pub fn wait_terminal_timeout(&self, timeout: Duration) -> Option<AsyncStatus> {
+        let deadline = Instant::now() + timeout;
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(status) = inner.terminal {
+                return Some(status);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (guard, wait_result) = self
+                .condvar
+                .wait_timeout(inner, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner = guard;
+            if let Some(status) = inner.terminal {
+                return Some(status);
+            }
+            if wait_result.timed_out() {
+                return None;
+            }
+        }
+    }
+}
+
+/// Shared single-shot completion observer for a WinRT async operation.
+///
+/// WinRT `put_Completed` (`SetCompleted`) is write-once; attaching an
+/// `AsyncCompletion` claims that slot once and fans out terminal status
+/// notifications to any combination of Rust futures, callbacks, and
+/// blocking waiters without retaining COM pointers.
+#[derive(Clone)]
+pub struct AsyncCompletion {
+    state: Arc<CompletionState>,
+}
+
+impl AsyncCompletion {
+    /// Attach to `async_info` by checking its status and registering a single
+    /// `SetCompleted` handler if the operation is still `Started`.
+    pub fn attach(async_info: &AsyncInfo) -> Result<Self> {
+        let status = async_info.status()?;
+        if status != AsyncStatus::Started {
+            return Ok(Self {
+                state: Arc::new(CompletionState::completed(status)),
+            });
+        }
+
+        let state = Arc::new(CompletionState::pending());
+        let callback_state = state.clone();
+        match register_completed_handler(async_info, move |status| {
+            callback_state.complete(status);
+        }) {
+            Ok(()) => Ok(Self { state }),
+            Err(error) => {
+                if let Ok(after_status) = async_info.status()
+                    && after_status != AsyncStatus::Started
+                {
+                    state.complete(after_status);
+                    return Ok(Self { state });
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Construct an already-completed observer for a known terminal status.
+    pub fn from_terminal_status(status: AsyncStatus) -> Self {
+        Self {
+            state: Arc::new(CompletionState::completed(status)),
+        }
+    }
+
+    pub fn state(&self) -> &Arc<CompletionState> {
+        &self.state
+    }
+
+    pub fn is_completed(&self) -> bool {
+        self.state.is_completed()
+    }
+
+    pub fn status(&self) -> Option<AsyncStatus> {
+        self.state.status()
+    }
+
+    pub fn on_complete(&self, callback: impl FnOnce(AsyncStatus) + Send + 'static) {
+        self.state.on_complete(callback);
+    }
+
+    pub fn wait_terminal(&self) -> AsyncStatus {
+        self.state.wait_terminal()
+    }
+
+    pub fn wait_terminal_timeout(&self, timeout: Duration) -> Option<AsyncStatus> {
+        self.state.wait_terminal_timeout(timeout)
+    }
+
+    /// Request `IAsyncInfo::Cancel()` and wait until the operation reaches a
+    /// terminal state (or `timeout` elapses).
+    pub fn cancel_and_wait_terminal(
+        &self,
+        async_info: &AsyncInfo,
+        timeout: Option<Duration>,
+    ) -> Result<Option<AsyncStatus>> {
+        async_info.cancel()?;
+        Ok(match timeout {
+            Some(duration) => self.wait_terminal_timeout(duration),
+            None => Some(self.wait_terminal()),
+        })
     }
 }
 
@@ -115,11 +410,9 @@ impl DynCompletedHandler {
 // WinRTAsyncFuture — event-driven Future for dynamic WinRT async operations
 // ---------------------------------------------------------------------------
 
-use crate::value::AsyncInfo;
-
 pub struct WinRTAsyncFuture {
     async_info: AsyncInfo,
-    waker: Option<Arc<Mutex<Waker>>>,
+    completion: Option<AsyncCompletion>,
     cancel_on_drop: bool,
     defer_get_results: bool,
 }
@@ -132,7 +425,7 @@ impl WinRTAsyncFuture {
         match value {
             WinRTValue::Async(a) => Self {
                 async_info: a,
-                waker: None,
+                completion: None,
                 cancel_on_drop: false,
                 defer_get_results: false,
             },
@@ -143,7 +436,17 @@ impl WinRTAsyncFuture {
     fn from_async_info(info: AsyncInfo) -> Self {
         Self {
             async_info: info,
-            waker: None,
+            completion: None,
+            cancel_on_drop: false,
+            defer_get_results: false,
+        }
+    }
+
+    /// Build a future reusing an existing single-shot `AsyncCompletion`.
+    pub fn from_completion(info: AsyncInfo, completion: AsyncCompletion) -> Self {
+        Self {
+            async_info: info,
+            completion: Some(completion),
             cancel_on_drop: false,
             defer_get_results: false,
         }
@@ -161,32 +464,14 @@ impl WinRTAsyncFuture {
         self
     }
 
-    /// QI from IAsyncInfo to the concrete async interface.
-    fn query_concrete(&self) -> Result<IUnknown> {
-        let iid = self.async_info.iid();
-        let mut ptr = std::ptr::null_mut();
-        unsafe { self.async_info.info.query(&iid, &mut ptr) }
-            .ok()
-            .map_err(Error::WindowsError)?;
-        Ok(unsafe { IUnknown::from_raw(ptr) })
-    }
-
-    /// Vtable indices for SetCompleted and GetResults.
-    fn vtable_indices(&self) -> (usize, usize) {
-        use crate::metadata_table::TypeKind;
-        match self.async_info.async_type.kind() {
-            TypeKind::IAsyncAction | TypeKind::IAsyncOperation(_) => (6, 8),
-            TypeKind::IAsyncActionWithProgress(_) | TypeKind::IAsyncOperationWithProgress(_) => {
-                (8, 10)
-            }
-            _ => panic!("not an async type"),
-        }
-    }
-
     /// Call GetResults on the concrete async interface and return the WinRTValue.
     fn get_results(&self) -> Result<WinRTValue> {
-        let concrete = self.query_concrete()?;
-        let (_, get_results_index) = self.vtable_indices();
+        if self.async_info.status()? == AsyncStatus::Canceled {
+            return Err(Error::Canceled);
+        }
+
+        let concrete = query_concrete(&self.async_info)?;
+        let (_, get_results_index) = vtable_indices(&self.async_info);
 
         if let Some(rt) = self.async_info.result_type() {
             let mut out = rt.default_winrt_value();
@@ -217,42 +502,6 @@ impl WinRTAsyncFuture {
             self.get_results()
         }
     }
-
-    /// Register SetCompleted using the typed windows-future API (IAsyncAction)
-    /// or via dynamic vtable call (generic types).
-    fn register_completed(&self, shared_waker: Arc<Mutex<Waker>>) -> Result<()> {
-        if self.async_info.iid() == IASYNC_ACTION {
-            // IAsyncAction — use windows-future's typed handler directly
-            let action: windows_future::IAsyncAction =
-                self.async_info.info.cast().map_err(Error::WindowsError)?;
-            let handler = AsyncActionCompletedHandler::new(move |_, _| {
-                if let Ok(waker) = shared_waker.lock() {
-                    waker.wake_by_ref();
-                }
-                Ok(())
-            });
-            action.SetCompleted(&handler).map_err(Error::WindowsError)?;
-        } else {
-            // Generic types — use DynCompletedHandler via vtable
-            let handler = DynCompletedHandler::create(
-                Arc::new(move || {
-                    if let Ok(waker) = shared_waker.lock() {
-                        waker.wake_by_ref();
-                    }
-                }),
-                self.async_info.handler_iid(),
-            );
-            let concrete = self.query_concrete()?;
-            let (set_completed_index, _) = self.vtable_indices();
-            let hr = crate::call::call_winrt_method_1(
-                set_completed_index,
-                concrete.as_raw(),
-                handler.as_raw(),
-            );
-            hr.ok().map_err(Error::WindowsError)?;
-        }
-        Ok(())
-    }
 }
 
 pub type AsyncCompletedCallback = Box<dyn Fn() + Send + Sync>;
@@ -265,10 +514,13 @@ pub fn set_async_completed_handler(
         WinRTValue::Async(info) => info.clone(),
         other => return Err(Error::ExpectedAsync(other.get_type_kind())),
     };
-    let future = WinRTAsyncFuture::from_async_info(async_info);
-    let handler = DynCompletedHandler::create(Arc::from(callback), future.async_info.handler_iid());
-    let concrete = future.query_concrete()?;
-    let (set_completed_index, _) = future.vtable_indices();
+    let callback: Arc<dyn Fn() + Send + Sync> = Arc::from(callback);
+    let handler = DynCompletedHandler::create(
+        Arc::new(move |_status| callback()),
+        async_info.handler_iid(),
+    );
+    let concrete = query_concrete(&async_info)?;
+    let (set_completed_index, _) = vtable_indices(&async_info);
     let hr =
         crate::call::call_winrt_method_1(set_completed_index, concrete.as_raw(), handler.as_raw());
     hr.ok().map_err(Error::WindowsError)
@@ -278,56 +530,26 @@ impl Future for WinRTAsyncFuture {
     type Output = Result<WinRTValue>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // Fast path: already completed before first poll
-        match self.async_info.info.Status() {
-            Ok(AsyncStatus::Canceled) => {
-                self.cancel_on_drop = false;
-                return Poll::Ready(Err(Error::Canceled));
+        if self.completion.is_none() {
+            match AsyncCompletion::attach(&self.async_info) {
+                Ok(completion) => self.completion = Some(completion),
+                Err(error) => return Poll::Ready(Err(error)),
             }
-            Ok(status) if status != AsyncStatus::Started => {
+        }
+
+        let completion = self.completion.as_ref().expect("completion attached");
+        match completion.state.register_waker(cx.waker()) {
+            Some(AsyncStatus::Canceled) => {
+                self.cancel_on_drop = false;
+                Poll::Ready(Err(Error::Canceled))
+            }
+            Some(_) => {
                 let result = self.completed_value();
                 self.cancel_on_drop = false;
-                return Poll::Ready(result);
+                Poll::Ready(result)
             }
-            Err(e) => {
-                return Poll::Ready(Err(Error::WindowsError(e)));
-            }
-            _ => {}
+            None => Poll::Pending,
         }
-
-        if let Some(shared_waker) = &self.waker {
-            // Subsequent poll — update the waker in case executor changed
-            if let Ok(mut guard) = shared_waker.lock() {
-                guard.clone_from(cx.waker());
-            }
-            // Re-check status (race: completion may have fired between status check and here)
-            match self.async_info.info.Status() {
-                Ok(AsyncStatus::Canceled) => {
-                    self.cancel_on_drop = false;
-                    return Poll::Ready(Err(Error::Canceled));
-                }
-                Ok(status) if status != AsyncStatus::Started => {
-                    let result = self.completed_value();
-                    self.cancel_on_drop = false;
-                    return Poll::Ready(result);
-                }
-
-                Err(e) => {
-                    return Poll::Ready(Err(Error::WindowsError(e)));
-                }
-                _ => {}
-            }
-        } else {
-            // First poll — register SetCompleted
-            let shared_waker = Arc::new(Mutex::new(cx.waker().clone()));
-            self.waker = Some(shared_waker.clone());
-
-            if let Err(e) = self.register_completed(shared_waker) {
-                return Poll::Ready(Err(e));
-            }
-        }
-
-        Poll::Pending
     }
 }
 
@@ -1113,9 +1335,22 @@ mod tests {
             WinRtThreadingPolicy::OwnerThread,
         )
         .map_err(Error::WindowsError)?;
+        let action_status_type = status_type.clone();
         let action_owner = WinRtImplementation::new(
             action_plan,
             Arc::new(move |iface, slot, _| {
+                if iface == 1 && slot == 7 {
+                    let status = if action_fail_cb.load(Ordering::SeqCst) {
+                        AsyncStatus::Error
+                    } else {
+                        AsyncStatus::Completed
+                    };
+                    return Ok(vec![
+                        action_status_type
+                            .enum_value(i64::from(status.0))
+                            .expect("valid AsyncStatus enum value"),
+                    ]);
+                }
                 if iface == 0 && slot == 8 {
                     action_calls_cb.fetch_add(1, Ordering::SeqCst);
                     if action_fail_cb.load(Ordering::SeqCst) {
@@ -1216,9 +1451,17 @@ mod tests {
             WinRtThreadingPolicy::OwnerThread,
         )
         .map_err(Error::WindowsError)?;
+        let awp_status_type = status_type.clone();
         let awp_owner = WinRtImplementation::new(
             awp_plan,
             Arc::new(move |iface, slot, _| {
+                if iface == 1 && slot == 7 {
+                    return Ok(vec![
+                        awp_status_type
+                            .enum_value(i64::from(AsyncStatus::Completed.0))
+                            .expect("valid AsyncStatus enum value"),
+                    ]);
+                }
                 if iface == 0 && slot == 10 {
                     awp_calls_cb.fetch_add(1, Ordering::SeqCst);
                 }

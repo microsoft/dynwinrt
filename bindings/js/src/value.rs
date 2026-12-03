@@ -60,6 +60,7 @@ native_class! {
     winrt: dynwinrt::WinRTValue,
     storage: Option<js_storage::CallStorage>,
     com: com_value::ComValueState,
+    async_progress_active: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
   }
 }
 // Unbound WinRT bookkeeping is thread-safe. Once COM ownership is established,
@@ -289,7 +290,7 @@ impl DynWinRTValue {
       dynwinrt::WinRTValue::Async(_) => self.winrt.clone(),
       _ => return Err(napi::Error::from_reason("toPromise: not an async value")),
     };
-    async_promise::to_promise(env, operation)
+    async_promise::to_promise(env, operation, self.async_progress_active.clone())
   }
 
   /// Cancel the underlying WinRT async operation (calls `IAsyncInfo::Cancel`).
@@ -302,6 +303,9 @@ impl DynWinRTValue {
       dynwinrt::WinRTValue::Async(a) => a,
       _ => return Err(napi::Error::from_reason("cancel: not an async value")),
     };
+    if let Some(active) = &self.async_progress_active {
+      active.store(false, std::sync::atomic::Ordering::Release);
+    }
     async_info
       .cancel()
       .map_err(|e| napi::Error::from_reason(format!("Cancel failed: {}", e.message())))
@@ -322,6 +326,20 @@ impl DynWinRTValue {
       .progress_type()
       .ok_or_else(|| napi::Error::from_reason("onProgress: not a WithProgress async type"))?;
     ensure_progress_type_supported(&progress_type)?;
+
+    let progress_active = self.async_progress_active.clone();
+    if progress_active
+      .as_ref()
+      .is_some_and(|active| !active.load(std::sync::atomic::Ordering::Acquire))
+    {
+      return Ok(());
+    }
+    if !async_info
+      .is_started()
+      .map_err(|e| napi::Error::from_reason(format!("onProgress: {}", e.message())))?
+    {
+      return Ok(());
+    }
 
     let handler_iid = async_info
       .progress_handler_iid()
@@ -345,6 +363,12 @@ impl DynWinRTValue {
     )?;
     let progress_cb: dynwinrt::ProgressResultCallback =
       Box::new(move |val: dynwinrt::WinRTValue| {
+        if progress_active
+          .as_ref()
+          .is_some_and(|active| !active.load(std::sync::atomic::Ordering::Acquire))
+        {
+          return windows::core::HRESULT(0);
+        }
         let status = tsfn.call(DynWinRTValue::new(val));
         if status == napi::Status::Ok {
           windows::core::HRESULT(0)
@@ -364,9 +388,15 @@ impl DynWinRTValue {
           ))
         })?;
 
-    async_info
-      .set_progress_handler(&handler)
-      .map_err(|e| napi::Error::from_reason(format!("SetProgress failed: {}", e.message())))?;
+    if let Err(error) = async_info.set_progress_handler(&handler) {
+      let still_started = async_info.is_started().unwrap_or(true);
+      if still_started {
+        return Err(napi::Error::from_reason(format!(
+          "SetProgress failed: {}",
+          error.message()
+        )));
+      }
+    }
 
     Ok(())
   }

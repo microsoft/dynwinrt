@@ -19,6 +19,8 @@ pub use com_raw::{
   DynComRawStructLayout, DynComRawUnionLayout,
 };
 mod async_promise;
+#[cfg(feature = "test-hooks")]
+mod async_test_hooks;
 mod com_borrowed;
 mod com_completion;
 #[cfg(feature = "test-hooks")]

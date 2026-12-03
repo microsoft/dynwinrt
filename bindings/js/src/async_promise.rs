@@ -795,16 +795,24 @@ fn create_async_promise<'env>(
 pub fn to_promise<'env>(
   env: Env,
   operation: dynwinrt::WinRTValue,
+  progress_active: Option<Arc<AtomicBool>>,
 ) -> napi::Result<PromiseRaw<'env, DynWinRTValue>> {
   let (promise, state) = create_async_promise(env, operation.clone())?;
   let completion_state = state.clone();
+  let callback_progress_active = progress_active.clone();
   let registration = dynwinrt::set_async_completed_handler(
     &operation,
     Box::new(move || {
+      if let Some(active) = &callback_progress_active {
+        active.store(false, Ordering::Release);
+      }
       completion_state.complete(Completion::Ready);
     }),
   );
   if let Err(error) = registration {
+    if let Some(active) = &progress_active {
+      active.store(false, Ordering::Release);
+    }
     state.complete(Completion::Failed(async_error_message(error)));
   }
 
