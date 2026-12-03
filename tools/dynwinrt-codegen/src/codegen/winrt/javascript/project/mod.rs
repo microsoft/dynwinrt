@@ -310,6 +310,42 @@ fn interface_iid_rhs(
 // Top-level projection functions
 // ======================================================================
 
+pub(super) const UNSUPPORTED_DELEGATE_SIG: &str = "(...args: never[]) => never";
+
+pub(super) fn is_supported_delegate_sig(sig: &str) -> bool {
+    sig != UNSUPPORTED_DELEGATE_SIG
+}
+
+pub(super) fn supported_delegate_name(
+    context: &JavaScriptProjectionContext,
+    typ: &TypeMeta,
+    delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
+) -> Option<String> {
+    let name = match typ {
+        TypeMeta::Delegate { name, .. } if delegate_names.contains(name) => name.clone(),
+        TypeMeta::Interface { name, .. } if delegate_names.contains(name) => name.clone(),
+        TypeMeta::Parameterized {
+            namespace,
+            name,
+            piid,
+            args,
+        } => {
+            let projected = context.projected_parameterized_name(namespace, name, piid, args);
+            if delegate_names.contains(&projected) {
+                projected
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    delegate_sigs
+        .get(&name)
+        .is_some_and(|sig| is_supported_delegate_sig(sig))
+        .then_some(name)
+}
+
 /// Build TypeScript callback signatures and referenced type names, both keyed by delegate name.
 pub fn build_delegate_signatures(
     context: &JavaScriptProjectionContext,
@@ -326,7 +362,7 @@ pub fn build_delegate_signatures(
             known_types,
             delegate_type_names,
         )
-        .unwrap_or_else(|_| "(...args: never[]) => never".into());
+        .unwrap_or_else(|_| UNSUPPORTED_DELEGATE_SIG.into());
         let mut ref_types: Vec<String> = collect_iface_type_imports(i)
             .into_iter()
             .map(|reference| reference.name)
@@ -371,6 +407,7 @@ pub fn project_class(
     // for delegate imports; but also include global delegate_type_names for type filtering
     let mut delegate_names: HashSet<String> = HashSet::new();
     let mut runtime_delegate_names: HashSet<String> = HashSet::new();
+    let mut output_delegate_names: HashSet<String> = HashSet::new();
     let all_ifaces: Vec<&InterfaceMeta> = class.all_interfaces().collect();
     for iface in &all_ifaces {
         collect_known_delegate_names_from_methods(
@@ -383,8 +420,31 @@ pub fn project_class(
             context,
             &iface.methods,
             delegate_type_names,
+            delegate_sigs,
             &mut runtime_delegate_names,
         );
+        collect_output_delegate_names_from_methods(
+            context,
+            &iface.methods,
+            delegate_type_names,
+            delegate_sigs,
+            &mut output_delegate_names,
+        );
+        for arg in &iface.generic_args {
+            collect_known_delegate_names_from_type(
+                context,
+                arg,
+                delegate_type_names,
+                &mut delegate_names,
+            );
+            collect_output_delegate_names_from_type(
+                context,
+                arg,
+                delegate_type_names,
+                delegate_sigs,
+                &mut output_delegate_names,
+            );
+        }
     }
     // All known delegate type names (used to filter type imports — delegates typed as Interface
     // in parameter metadata must not be imported as regular type imports)
@@ -421,7 +481,7 @@ pub fn project_class(
         }
     }
 
-    // Only direct inputs need a delegate creation helper.
+    // Input delegates need their creation helper; output delegates need FromValue.
     let mut sorted_delegates: Vec<_> = runtime_delegate_names.iter().collect();
     sorted_delegates.sort();
     for dname in &sorted_delegates {
@@ -432,16 +492,36 @@ pub fn project_class(
             dts_only: false,
             is_runtime_package: false,
         });
-        // DTS-only: import the delegate type alias (for typed param signatures)
+        // DTS-only: import the delegate callback and callable type aliases
         if delegate_sigs.contains_key(*dname) {
+            let callable = context.delegate_helper_name(dname, "delegate-callable", "Callable");
             imports.push(ProjectedImport {
-                symbols: vec![dname.to_string()],
+                symbols: vec![dname.to_string(), callable],
                 from: format!("./{}.js", dname),
                 runtime_only: false,
                 dts_only: true,
                 is_runtime_package: false,
             });
         }
+    }
+    let mut sorted_output_delegates: Vec<_> = output_delegate_names.iter().collect();
+    sorted_output_delegates.sort();
+    for dname in &sorted_output_delegates {
+        imports.push(ProjectedImport {
+            symbols: vec![context.delegate_helper_name(dname, "delegate-wrap", "FromValue")],
+            from: format!("./{}.js", dname),
+            runtime_only: true,
+            dts_only: false,
+            is_runtime_package: false,
+        });
+        let callable = context.delegate_helper_name(dname, "delegate-callable", "Callable");
+        imports.push(ProjectedImport {
+            symbols: vec![callable],
+            from: format!("./{}.js", dname),
+            runtime_only: false,
+            dts_only: true,
+            is_runtime_package: false,
+        });
     }
 
     // Type imports
@@ -981,6 +1061,8 @@ pub fn project_class(
             context,
             default_iface,
             known_types,
+            &delegate_names,
+            delegate_sigs,
             &mut members,
             &mut imports,
             "this._obj",
@@ -1133,6 +1215,8 @@ pub fn project_class(
             context,
             req_iface,
             known_types,
+            &delegate_names,
+            delegate_sigs,
             &mut ri_members,
             &mut imports,
             &cast_obj,
@@ -1163,6 +1247,8 @@ pub fn project_class(
                 context,
                 req_iface,
                 known_types,
+                &delegate_names,
+                delegate_sigs,
                 &mut ri_own_members,
                 &mut imports,
                 "this._obj",
@@ -1304,6 +1390,7 @@ pub fn project_interface(
 
     let mut delegate_names: HashSet<String> = HashSet::new();
     let mut runtime_delegate_names: HashSet<String> = HashSet::new();
+    let mut output_delegate_names: HashSet<String> = HashSet::new();
     collect_known_delegate_names_from_methods(
         context,
         &iface.methods,
@@ -1314,8 +1401,31 @@ pub fn project_interface(
         context,
         &iface.methods,
         delegate_type_names,
+        delegate_sigs,
         &mut runtime_delegate_names,
     );
+    collect_output_delegate_names_from_methods(
+        context,
+        &iface.methods,
+        delegate_type_names,
+        delegate_sigs,
+        &mut output_delegate_names,
+    );
+    for arg in &iface.generic_args {
+        collect_known_delegate_names_from_type(
+            context,
+            arg,
+            delegate_type_names,
+            &mut delegate_names,
+        );
+        collect_output_delegate_names_from_type(
+            context,
+            arg,
+            delegate_type_names,
+            delegate_sigs,
+            &mut output_delegate_names,
+        );
+    }
 
     // Build imports
     let mut imports = Vec::new();
@@ -1344,8 +1454,28 @@ pub fn project_interface(
             dts_only: false,
             is_runtime_package: false,
         });
+        let callable = context.delegate_helper_name(dname, "delegate-callable", "Callable");
         imports.push(ProjectedImport {
-            symbols: vec![dname.to_string()],
+            symbols: vec![dname.to_string(), callable],
+            from: format!("./{}.js", dname),
+            runtime_only: false,
+            dts_only: true,
+            is_runtime_package: false,
+        });
+    }
+    let mut sorted_output_delegates: Vec<_> = output_delegate_names.iter().collect();
+    sorted_output_delegates.sort();
+    for dname in &sorted_output_delegates {
+        imports.push(ProjectedImport {
+            symbols: vec![context.delegate_helper_name(dname, "delegate-wrap", "FromValue")],
+            from: format!("./{}.js", dname),
+            runtime_only: true,
+            dts_only: false,
+            is_runtime_package: false,
+        });
+        let callable = context.delegate_helper_name(dname, "delegate-callable", "Callable");
+        imports.push(ProjectedImport {
+            symbols: vec![callable],
             from: format!("./{}.js", dname),
             runtime_only: false,
             dts_only: true,
@@ -1450,13 +1580,23 @@ pub fn project_interface(
         context,
         iface,
         known_types,
+        &delegate_names,
+        delegate_sigs,
         &mut members,
         &mut imports,
         "this._obj",
     );
 
     // Static create() for IVector / IMap
-    project_collection_create(context, iface, known_types, &mut members, &mut imports);
+    project_collection_create(
+        context,
+        iface,
+        known_types,
+        &delegate_names,
+        delegate_sigs,
+        &mut members,
+        &mut imports,
+    );
 
     if crate::codegen::winrt::is_ibuffer_interface(&iface.namespace, &iface.name, &iface.iid) {
         members.extend(project_ibuffer_members(
@@ -1877,30 +2017,92 @@ fn collect_runtime_delegate_names_from_methods(
     context: &JavaScriptProjectionContext,
     methods: &[MethodMeta],
     known_delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
     delegate_names: &mut HashSet<String>,
 ) {
     for parameter in methods.iter().flat_map(|method| &method.params) {
         if parameter.direction != ParamDirection::In {
             continue;
         }
-        let name = match &parameter.typ {
-            TypeMeta::Delegate { name, .. } => name.clone(),
-            TypeMeta::Interface { name, .. } if known_delegate_names.contains(name) => name.clone(),
-            TypeMeta::Parameterized {
-                namespace,
-                name,
-                piid,
-                args,
-            } => {
-                let name = context.projected_parameterized_name(namespace, name, piid, args);
-                if !known_delegate_names.contains(&name) {
-                    continue;
-                }
-                name
+        if let Some(name) =
+            supported_delegate_name(context, &parameter.typ, known_delegate_names, delegate_sigs)
+        {
+            delegate_names.insert(name);
+        }
+    }
+}
+
+fn collect_output_delegate_names_from_methods(
+    context: &JavaScriptProjectionContext,
+    methods: &[MethodMeta],
+    known_delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
+    delegate_names: &mut HashSet<String>,
+) {
+    for method in methods {
+        for parameter in &method.params {
+            if parameter.direction != ParamDirection::In {
+                collect_output_delegate_names_from_type(
+                    context,
+                    &parameter.typ,
+                    known_delegate_names,
+                    delegate_sigs,
+                    delegate_names,
+                );
             }
-            _ => continue,
-        };
+        }
+        if let Some(return_type) = &method.return_type {
+            collect_output_delegate_names_from_type(
+                context,
+                return_type,
+                known_delegate_names,
+                delegate_sigs,
+                delegate_names,
+            );
+        }
+    }
+}
+
+fn collect_output_delegate_names_from_type(
+    context: &JavaScriptProjectionContext,
+    typ: &TypeMeta,
+    known_delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
+    delegate_names: &mut HashSet<String>,
+) {
+    if let Some(name) = supported_delegate_name(context, typ, known_delegate_names, delegate_sigs) {
         delegate_names.insert(name);
+        return;
+    }
+    match typ {
+        TypeMeta::Array(inner)
+        | TypeMeta::AsyncOperation(inner)
+        | TypeMeta::AsyncActionWithProgress(inner) => {
+            collect_output_delegate_names_from_type(
+                context,
+                inner,
+                known_delegate_names,
+                delegate_sigs,
+                delegate_names,
+            );
+        }
+        TypeMeta::AsyncOperationWithProgress(result, progress) => {
+            collect_output_delegate_names_from_type(
+                context,
+                result,
+                known_delegate_names,
+                delegate_sigs,
+                delegate_names,
+            );
+            collect_output_delegate_names_from_type(
+                context,
+                progress,
+                known_delegate_names,
+                delegate_sigs,
+                delegate_names,
+            );
+        }
+        _ => {}
     }
 }
 
@@ -2025,22 +2227,24 @@ fn project_params(
         .map(|p| {
             let mut ts = ts_param_type_dts(context, &p.typ, known_types);
             let mut delegate_wrap = None;
-            if let Some(orig_name) = context
-                .delegate_name(&p.typ)
-                .or_else(|| delegate_names.contains(&ts).then(|| ts.clone()))
+            if let Some(orig_name) =
+                supported_delegate_name(context, &p.typ, delegate_names, delegate_sigs)
             {
-                if let Some(sig) = delegate_sigs.get(&orig_name) {
-                    ts = format!("{orig_name} | DynWinRtDelegate | DynWinRtValue");
-                    delegate_wrap = Some(DelegateWrapInfo {
-                        create_function: crate::codegen::winrt::javascript::signature::ref_marker(
-                            &context.delegate_helper_name(&orig_name, "delegate-create", "Create"),
-                        ),
-                        delegate_name: orig_name,
-                        callback_type: sig.clone(),
-                    });
-                } else {
-                    ts = "DynWinRtValue".to_string();
-                }
+                let sig = &delegate_sigs[&orig_name];
+                let callable =
+                    context.delegate_helper_name(&orig_name, "delegate-callable", "Callable");
+                ts = format!(
+                    "{orig_name} | Omit<{callable}, never> | DynWinRtDelegate | DynWinRtValue"
+                );
+                delegate_wrap = Some(DelegateWrapInfo {
+                    create_function: crate::codegen::winrt::javascript::signature::ref_marker(
+                        &context.delegate_helper_name(&orig_name, "delegate-create", "Create"),
+                    ),
+                    delegate_name: orig_name,
+                    callback_type: sig.clone(),
+                });
+            } else if context.delegate_name(&p.typ).is_some() || delegate_names.contains(&ts) {
+                ts = "DynWinRtValue".to_string();
             }
             ProjectedParam {
                 name: to_camel_case(&p.name),

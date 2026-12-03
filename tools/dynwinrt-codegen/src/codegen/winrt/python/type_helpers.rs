@@ -78,6 +78,16 @@ pub(super) fn unquoted(typ: &str) -> &str {
 }
 
 fn py_param_type(typ: &TypeMeta, context: &PythonProjectionContext) -> String {
+    if context.is_delegate_type(typ) {
+        return if context.is_callable_delegate(typ) {
+            format!(
+                "'{} | DynWinRTValue'",
+                context.delegate_helper_name(typ, "delegate-callable", "Callable")
+            )
+        } else {
+            "'DynWinRTValue'".to_string()
+        };
+    }
     match typ {
         TypeMeta::Bool => "bool".to_string(),
         TypeMeta::I8
@@ -251,6 +261,11 @@ fn callback_param_base(
     if context.is_delegate_type(typ) {
         return "DynWinRTValue".to_string();
     }
+    if let TypeMeta::Array(inner) = typ
+        && context.is_delegate_type(inner)
+    {
+        return "list[DynWinRTValue | None]".to_string();
+    }
     if let Some(inner) = ireference_inner_type(typ) {
         return callback_param_base(inner, site, context);
     }
@@ -258,6 +273,17 @@ fn callback_param_base(
         return format!("'{}'", context.reference_name_for_type(typ));
     }
     spell_member(typ, site, AnnotationSurface::Stub, context)
+}
+
+fn py_delegate_output_type(typ: &TypeMeta, context: &PythonProjectionContext) -> String {
+    if context.is_callable_delegate(typ) {
+        format!(
+            "'{}'",
+            context.delegate_helper_name(typ, "delegate-callable", "Callable")
+        )
+    } else {
+        "DynWinRTValue".to_string()
+    }
 }
 
 fn render_output(
@@ -289,7 +315,7 @@ fn spell_member(
     context: &PythonProjectionContext,
 ) -> String {
     if context.is_delegate_type(typ) {
-        return "DynWinRTValue".to_string();
+        return py_delegate_output_type(typ, context);
     }
     let nested = |typ: &TypeMeta, position: OutputPosition| {
         render_output(
@@ -336,6 +362,9 @@ fn spell_value(
     surface: AnnotationSurface,
     context: &PythonProjectionContext,
 ) -> String {
+    if context.is_delegate_type(typ) {
+        return py_delegate_output_type(typ, context);
+    }
     if let Some(inner) = ireference_inner_type(typ) {
         return render_output(inner, Spelling::Value, site, surface, context);
     }
@@ -643,6 +672,9 @@ pub(super) fn py_method_return_type(
 }
 
 fn py_native_element_type(inner: &TypeMeta, context: &PythonProjectionContext) -> String {
+    if context.is_delegate_type(inner) {
+        return py_delegate_output_type(inner, context);
+    }
     match inner {
         TypeMeta::Bool => "bool".to_string(),
         TypeMeta::String => "str".to_string(),
@@ -693,6 +725,9 @@ fn py_array_param_type(inner: &TypeMeta, context: &PythonProjectionContext) -> S
 }
 
 fn py_native_param_element_type(inner: &TypeMeta, context: &PythonProjectionContext) -> String {
+    if context.is_delegate_type(inner) {
+        return py_param_type(inner, context);
+    }
     match inner {
         TypeMeta::Object => py_param_type(inner, context),
         TypeMeta::RuntimeClass { name, .. } if context.is_known_type(inner) => {
@@ -810,7 +845,7 @@ pub(super) fn py_method_param_list_for_receiver(
                 .find_map(|(parameter, role)| (*parameter == index).then_some(*role));
             let param_type = collection_input_param_type(&param.typ, role, context, input_contract)
                 .unwrap_or_else(|| {
-                    if context.is_delegate_type(&param.typ) {
+                    if context.is_known_delegate(&param.typ) {
                         super::delegates::py_delegate_param_type(&param.typ, context)
                     } else {
                         py_param_type_safe(&param.typ, context)
@@ -853,7 +888,7 @@ pub(super) fn py_runtime_method_param_list_for_receiver(
                 .find_map(|(parameter, role)| (*parameter == index).then_some(*role));
             let param_type = collection_input_param_type(&param.typ, role, context, input_contract)
                 .unwrap_or_else(|| {
-                    if context.is_delegate_type(&param.typ) {
+                    if context.is_known_delegate(&param.typ) {
                         super::delegates::py_runtime_delegate_param_type().to_string()
                     } else {
                         py_param_type_safe(&param.typ, context)
@@ -872,7 +907,7 @@ pub(super) fn py_constructor_param_list(
     in_params
         .iter()
         .map(|param| {
-            let param_type = if context.is_delegate_type(&param.typ) {
+            let param_type = if context.is_known_delegate(&param.typ) {
                 super::delegates::py_delegate_constructor_param_type(&param.typ, context)
             } else {
                 py_param_type_safe(&param.typ, context)

@@ -7,7 +7,7 @@ import sys
 from collections import UserList
 from pathlib import Path
 
-from dynwinrt import DynWinRTValue, RoApartment, projected_lifetime_scope
+from dynwinrt import DynWinRTDelegateMethod, DynWinRTValue, RoApartment, projected_lifetime_scope, release_projected
 
 generated = Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(generated / "src"))
@@ -33,6 +33,7 @@ class Host:
     def __init__(self, value, notice):
         self.value = value
         self.notice = notice
+        self.batch = [value, None]
 
     def use_value(self, handler):
         result = handler(1, 2, 3)
@@ -57,11 +58,15 @@ class Host:
     def use_batch(self, handler):
         handler([self.notice, None])
 
+    def get_batch(self):
+        return self.batch
+
 
 with RoApartment(), projected_lifetime_scope():
     stored = package.ValueHandlerCreate(value_handler)
     notice = package.Notice_StringCreate(lambda value: None)
-    owner = package.IHost.implement(Host(stored, notice))
+    host_impl = Host(stored, notice)
+    owner = package.IHost.implement(host_impl)
     try:
         echo = package.EchoHostsFromValue(package.EchoHostsCreate(lambda values: UserList(values)))
         hosts = echo(UserList([owner.value, None]))
@@ -74,16 +79,125 @@ with RoApartment(), projected_lifetime_scope():
         else:
             raise AssertionError("a one-shot iterator is not a sequence")
         assert owner.value.use_value(value_handler) == 6
-        raw = owner.value.get_value()
-        assert isinstance(raw, DynWinRTValue)
-        returned = package.ValueHandlerFromValue(raw)
-        raw.release()
+        # Forward method returns a projected callable directly, retaining _obj identity.
+        with projected_lifetime_scope():
+            scoped_returned = owner.value.get_value()
+            assert callable(scoped_returned)
+            assert scoped_returned._obj.identity_raw() == stored.identity_raw()
+            assert scoped_returned(4, 5, 6) == {"text": "4/5/6", "result": 15}
+            assert owner.value.use_value(scoped_returned) == 6
+        assert scoped_returned._obj.is_released()
+        assert not stored.is_released()
+
+        # Null forward delegate return projects to None cleanly.
+        host_impl.value = None
+        assert owner.value.get_value() is None
+        host_impl.value = stored
+
+        # Explicit release_projected() works on forward-returned callables and arrays.
+        returned = owner.value.get_value()
         assert callable(returned)
-        assert returned(4, 5, 6) == {"text": "4/5/6", "result": 15}
+        release_projected(returned)
+        assert returned._obj.is_released()
+        first_batch, empty_batch = owner.value.get_batch()
+        assert callable(first_batch) and empty_batch is None
+        assert first_batch(4, 5, 6) == {"text": "4/5/6", "result": 15}
+        release_projected(first_batch)
+        assert first_batch._obj.is_released()
+
+        # Exception cleanup in _dynwinrt_delegate_from_value and _dynwinrt_delegate_from_native
+        # when DynWinRTDelegateMethod.create raises.
+        vh_mod = importlib.import_module(f"{generated.name}.tests__callbacks__value_handler")
+        runtime_mod = importlib.import_module(f"{generated.name}._runtime")
+        saved_method = vh_mod._ValueHandler_method[0]
+        vh_mod._ValueHandler_method[0] = None
+        original_create = DynWinRTDelegateMethod.create
+        created_natives = []
+        original_cast = stored.cast
+
+        class SpyValue:
+            def __init__(self, inner):
+                self._inner = inner
+                self.released = False
+
+            def is_released(self):
+                return self.released or self._inner.is_released()
+
+            def is_null(self):
+                return self._inner.is_null()
+
+            def cast(self, iid):
+                native = original_cast(iid)
+                created_natives.append(native)
+                return native
+
+            def release(self):
+                self.released = True
+
+        def fail_create(_iid, _sig):
+            raise RuntimeError("boom in delegate method create")
+
+        DynWinRTDelegateMethod.create = staticmethod(fail_create)
+        try:
+            spy = SpyValue(stored)
+            try:
+                package.ValueHandlerFromValue(spy)
+            except RuntimeError as error:
+                assert "boom" in str(error)
+            else:
+                raise AssertionError("ValueHandlerFromValue must propagate create failure")
+            assert len(created_natives) == 1 and created_natives[0].is_released()
+            assert not spy.released  # borrowed helper must not release caller value
+
+            spy_owned = SpyValue(stored)
+            try:
+                runtime_mod._dynwinrt_delegate_from_native(
+                    "tests__callbacks__value_handler", "ValueHandlerFromValue", spy_owned
+                )
+            except RuntimeError as error:
+                assert "boom" in str(error)
+            else:
+                raise AssertionError("_dynwinrt_delegate_from_native must propagate create failure")
+            assert len(created_natives) == 2 and created_natives[1].is_released()
+            assert spy_owned.released  # owned helper must release temporary raw value
+        finally:
+            DynWinRTDelegateMethod.create = original_create
+            vh_mod._ValueHandler_method[0] = saved_method
+
+        # Array rollback: if element 1 fails projection, element 0's callable and element 2's raw are released.
+        class FailingElem:
+            def __init__(self, should_fail):
+                self._fail = should_fail
+                self.released = False
+
+            def is_released(self):
+                return self.released
+
+            def is_null(self):
+                return False
+
+            def cast(self, iid):
+                if self._fail:
+                    raise RuntimeError("element 1 failed")
+                return stored.cast(iid)
+
+            def release(self):
+                self.released = True
+
+        e0, e1, e2 = FailingElem(False), FailingElem(True), FailingElem(False)
+        try:
+            runtime_mod._dynwinrt_wrap_delegates(
+                "tests__callbacks__value_handler", "ValueHandlerFromValue", [e0, e1, e2]
+            )
+        except RuntimeError as error:
+            assert "element 1 failed" in str(error)
+        else:
+            raise AssertionError("_dynwinrt_wrap_delegates must propagate element failure")
+        assert e0.released and e1.released and e2.released
+
         assert owner.value.use_arrays(array_handler)
-        assert callbacks == 3
+        assert callbacks == 5
         assert owner.value.use_value(stored) == 6
-        returned._obj.release()
 
         seen = []
         def on_bytes(data):

@@ -147,6 +147,7 @@ pub struct ProjectedEvent {
     pub subscribe_name: String,
     pub unsubscribe_name: String,
     pub callback_type: String,
+    pub callable_type: Option<String>,
     pub doc: Option<DocInfo>,
     // JS body details
     pub delegate_create: Option<String>,

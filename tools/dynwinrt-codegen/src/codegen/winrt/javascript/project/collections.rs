@@ -84,10 +84,26 @@ fn ts_array_from_items(
     ))
 }
 
+fn collection_input_ts(
+    context: &JavaScriptProjectionContext,
+    typ: &TypeMeta,
+    known_types: &HashSet<String>,
+    delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
+) -> String {
+    if let Some(name) = supported_delegate_name(context, typ, delegate_names, delegate_sigs) {
+        let callable = context.delegate_helper_name(&name, "delegate-callable", "Callable");
+        return format!("{callable} | DynWinRtValue | null");
+    }
+    ts_reference_input_type(context, typ, known_types)
+}
+
 pub(super) fn project_collection_helpers(
     context: &JavaScriptProjectionContext,
     iface: &InterfaceMeta,
     known_types: &HashSet<String>,
+    delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
     members: &mut Vec<ProjectedMember>,
     imports: &mut Vec<ProjectedImport>,
     object_expr: &str,
@@ -113,6 +129,7 @@ pub(super) fn project_collection_helpers(
             ]
             .contains(&type_name.as_str())
                 && known_types.contains(&type_name)
+                && !delegate_names.contains(&type_name)
             {
                 let already_imported = imports.iter().any(|i| i.symbols.contains(&type_name));
                 if !already_imported {
@@ -130,8 +147,14 @@ pub(super) fn project_collection_helpers(
 
     match piid {
         PIID_IVECTOR | PIID_IVECTOR_VIEW if iface.generic_args.len() == 1 => {
-            let elem_ts =
-                ts_return_type_safe(context, Some(&iface.generic_args[0]), false, known_types);
+            let elem_ts = methods::projected_ts_return_type(
+                context,
+                Some(&iface.generic_args[0]),
+                false,
+                known_types,
+                delegate_names,
+                delegate_sigs,
+            );
             members.push(ProjectedMember::Symbol(ProjectedSymbol {
                 kind: SymbolKind::CollectionLength,
                 doc: Some(
@@ -176,7 +199,13 @@ pub(super) fn project_collection_helpers(
                     }),
                     params: vec![ProjectedParam {
                         name: "value".into(),
-                        ts_type: ts_reference_input_type(context, &iface.generic_args[0], known_types),
+                        ts_type: collection_input_ts(
+                            context,
+                            &iface.generic_args[0],
+                            known_types,
+                            delegate_names,
+                            delegate_sigs,
+                        ),
                         optional: false,
                         delegate_wrap: None,
                     }],
@@ -313,8 +342,14 @@ pub(super) fn project_collection_helpers(
             }
         }
         PIID_IITERATOR if iface.generic_args.len() == 1 => {
-            let elem_ts =
-                ts_return_type_safe(context, Some(&iface.generic_args[0]), false, known_types);
+            let elem_ts = methods::projected_ts_return_type(
+                context,
+                Some(&iface.generic_args[0]),
+                false,
+                known_types,
+                delegate_names,
+                delegate_sigs,
+            );
             members.push(ProjectedMember::Symbol(ProjectedSymbol {
                 kind: SymbolKind::IteratorNext {
                     element_type: elem_ts.clone(),
@@ -331,8 +366,14 @@ pub(super) fn project_collection_helpers(
             }));
         }
         PIID_IITERABLE if iface.generic_args.len() == 1 => {
-            let elem_ts =
-                ts_return_type_safe(context, Some(&iface.generic_args[0]), false, known_types);
+            let elem_ts = methods::projected_ts_return_type(
+                context,
+                Some(&iface.generic_args[0]),
+                false,
+                known_types,
+                delegate_names,
+                delegate_sigs,
+            );
             members.push(ProjectedMember::Symbol(ProjectedSymbol {
                 kind: SymbolKind::Iterator {
                     element_type: elem_ts,
@@ -342,11 +383,28 @@ pub(super) fn project_collection_helpers(
             }));
         }
         PIID_IMAP | PIID_IMAP_VIEW if iface.generic_args.len() == 2 => {
-            let key_ts = ts_reference_input_type(context, &iface.generic_args[0], known_types);
-            let val_ts =
-                ts_return_type_safe(context, Some(&iface.generic_args[1]), false, known_types);
-            let val_input_ts =
-                ts_reference_input_type(context, &iface.generic_args[1], known_types);
+            let key_ts = collection_input_ts(
+                context,
+                &iface.generic_args[0],
+                known_types,
+                delegate_names,
+                delegate_sigs,
+            );
+            let val_ts = methods::projected_ts_return_type(
+                context,
+                Some(&iface.generic_args[1]),
+                false,
+                known_types,
+                delegate_names,
+                delegate_sigs,
+            );
+            let val_input_ts = collection_input_ts(
+                context,
+                &iface.generic_args[1],
+                known_types,
+                delegate_names,
+                delegate_sigs,
+            );
             let key_ts = if key_ts == "DynWinRtValue" {
                 "unknown".to_string()
             } else {
@@ -381,13 +439,13 @@ pub(super) fn project_collection_helpers(
                 // Conversion failures must not be mistaken for missing entries.
                 let invoke =
                     format!("{iface_var}.method({lookup_idx}).invoke({object_expr}, [_key])");
-                let return_convert = convert_return(
+                let return_convert = methods::convert_projected_return(
                     context,
                     &invoke,
                     Some(&iface.generic_args[1]),
-                    false,
                     known_types,
-                    &NO_DEFERRED,
+                    delegate_names,
+                    delegate_sigs,
                 );
                 members.push(ProjectedMember::Method(ProjectedMethod {
                     name: "get".into(),
@@ -547,6 +605,8 @@ pub(super) fn project_collection_create(
     context: &JavaScriptProjectionContext,
     iface: &InterfaceMeta,
     known_types: &HashSet<String>,
+    delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
     members: &mut Vec<ProjectedMember>,
     imports: &mut Vec<ProjectedImport>,
 ) {
@@ -555,7 +615,13 @@ pub(super) fn project_collection_create(
     };
     if piid == PIID_IVECTOR && iface.generic_args.len() == 1 {
         let elem_type = ts_dynwinrt_type(context, &iface.generic_args[0]);
-        let elem_ts = ts_reference_input_type(context, &iface.generic_args[0], known_types);
+        let elem_ts = collection_input_ts(
+            context,
+            &iface.generic_args[0],
+            known_types,
+            delegate_names,
+            delegate_sigs,
+        );
         let item_wrap = wrap_arg(context, "i", &iface.generic_args[0]);
         members.push(ProjectedMember::Method(ProjectedMethod {
             name: "create".into(),
@@ -590,7 +656,13 @@ pub(super) fn project_collection_create(
         }));
     } else if piid == PIID_IOBSERVABLE_VECTOR && iface.generic_args.len() == 1 {
         let elem_type = ts_dynwinrt_type(context, &iface.generic_args[0]);
-        let elem_ts = ts_reference_input_type(context, &iface.generic_args[0], known_types);
+        let elem_ts = collection_input_ts(
+            context,
+            &iface.generic_args[0],
+            known_types,
+            delegate_names,
+            delegate_sigs,
+        );
         let item_wrap = wrap_arg(context, "i", &iface.generic_args[0]);
         let vector_name = context.projected_parameterized_name(
             crate::meta::WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE,
@@ -676,13 +748,25 @@ pub(super) fn project_collection_create(
         let val_type = ts_dynwinrt_type(context, &iface.generic_args[1]);
         let key_wrap = wrap_arg(context, "k", &iface.generic_args[0]);
         let val_wrap = wrap_arg(context, "v", &iface.generic_args[1]);
-        let key_ts = ts_reference_input_type(context, &iface.generic_args[0], known_types);
+        let key_ts = collection_input_ts(
+            context,
+            &iface.generic_args[0],
+            known_types,
+            delegate_names,
+            delegate_sigs,
+        );
         let key_ts = if key_ts == "DynWinRtValue" {
             "unknown".to_string()
         } else {
             key_ts
         };
-        let val_ts = ts_reference_input_type(context, &iface.generic_args[1], known_types);
+        let val_ts = collection_input_ts(
+            context,
+            &iface.generic_args[1],
+            known_types,
+            delegate_names,
+            delegate_sigs,
+        );
         let val_ts = if val_ts == "DynWinRtValue" {
             "unknown".to_string()
         } else {

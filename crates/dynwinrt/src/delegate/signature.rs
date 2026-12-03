@@ -9,7 +9,7 @@ use std::{
     thread::{self, ThreadId},
 };
 
-use windows_core::{GUID, HRESULT, IInspectable, IUnknown, Interface};
+use windows_core::{GUID, HRESULT, IUnknown, Interface};
 
 use crate::{
     MethodSignature, WinRTValue,
@@ -17,7 +17,7 @@ use crate::{
     winrt_implementation::{MethodPlan, WinRtMethodDefinition},
 };
 
-use super::{DelegateCallback, E_FAIL, E_INVALIDARG, E_POINTER};
+use super::{DelegateCallback, E_FAIL, E_POINTER, validate_delegate_iid};
 
 const RPC_E_WRONG_THREAD: HRESULT = HRESULT(0x8001010Eu32 as i32);
 
@@ -78,22 +78,7 @@ impl SignatureDelegate {
         policy: DelegateThreadingPolicy,
         callback: Callback,
     ) -> windows_core::Result<IUnknown> {
-        if [
-            GUID::zeroed(),
-            IUnknown::IID,
-            IInspectable::IID,
-            windows_core::imp::IAgileObject::IID,
-            windows_core::imp::IMarshal::IID,
-            windows_core::imp::IWeakReferenceSource::IID,
-            windows_core::imp::IWeakReference::IID,
-        ]
-        .contains(&iid)
-        {
-            return Err(windows_core::Error::new(
-                E_INVALIDARG,
-                "A WinRT delegate requires its own resolved delegate IID",
-            ));
-        }
+        validate_delegate_iid(iid)?;
         let plan = MethodPlan::new(WinRtMethodDefinition {
             name: "Invoke".into(),
             vtable_index: 3,
@@ -488,7 +473,7 @@ mod tests {
         )
         .unwrap();
         assert!(delegate.cast::<windows_core::imp::IAgileObject>().is_err());
-        assert!(delegate.cast::<IInspectable>().is_err());
+        assert!(delegate.cast::<windows_core::IInspectable>().is_err());
         let raw = delegate.as_raw() as usize;
         let (hr, value) = std::thread::spawn(move || {
             let raw = raw as *mut c_void;

@@ -8,7 +8,7 @@
 //! parameters to `WinRTValue` and forwarding to a user-supplied callback.
 
 use core::ffi::c_void;
-use windows_core::{GUID, HRESULT, IUnknown, Interface};
+use windows_core::{GUID, HRESULT, IInspectable, IUnknown, Interface};
 use windows_future::IAsyncInfo;
 
 use crate::metadata_table::TypeHandle;
@@ -25,6 +25,26 @@ const E_POINTER: HRESULT = HRESULT(0x80004003u32 as i32);
 
 fn delegate_creation_error(code: HRESULT, message: impl AsRef<str>) -> crate::result::Error {
     crate::result::Error::WindowsError(windows_core::Error::new(code, message.as_ref()))
+}
+
+fn validate_delegate_iid(iid: GUID) -> windows_core::Result<()> {
+    if [
+        GUID::zeroed(),
+        IUnknown::IID,
+        IInspectable::IID,
+        windows_core::imp::IAgileObject::IID,
+        windows_core::imp::IMarshal::IID,
+        windows_core::imp::IWeakReferenceSource::IID,
+        windows_core::imp::IWeakReference::IID,
+    ]
+    .contains(&iid)
+    {
+        return Err(windows_core::Error::new(
+            E_INVALIDARG,
+            "A WinRT delegate requires its own resolved delegate IID",
+        ));
+    }
+    Ok(())
 }
 
 // ======================================================================
@@ -190,6 +210,7 @@ impl DynamicDelegate {
         param_types: Vec<TypeHandle>,
         callback: DelegateCallback,
     ) -> crate::result::Result<IUnknown> {
+        validate_delegate_iid(delegate_iid).map_err(crate::result::Error::WindowsError)?;
         if param_types.len() > 2 {
             return Err(delegate_creation_error(
                 E_INVALIDARG,
@@ -859,5 +880,51 @@ mod tests {
         let total = reference.get_field_object(1).unwrap().unwrap();
         let total: windows::Foundation::IReference<u64> = total.cast().unwrap();
         assert_eq!(total.Value().unwrap(), 99);
+    }
+
+    #[test]
+    fn delegate_creation_rejects_reserved_iids_across_both_backends() {
+        let table = MetadataTable::new();
+        let reserved = [
+            GUID::zeroed(),
+            IUnknown::IID,
+            IInspectable::IID,
+            windows_core::imp::IAgileObject::IID,
+            windows_core::imp::IMarshal::IID,
+            windows_core::imp::IWeakReferenceSource::IID,
+            windows_core::imp::IWeakReference::IID,
+        ];
+        for iid in reserved {
+            let fast = try_create_delegate(iid, vec![], Box::new(|_| HRESULT(0)));
+            let fast_err = fast.expect_err("DynamicDelegate must reject reserved IID");
+            assert!(
+                fast_err.message().contains("resolved delegate IID"),
+                "{iid:?}: {fast_err:?}"
+            );
+
+            let planned = try_create_delegate(
+                iid,
+                vec![table.i32_type(), table.i32_type(), table.i32_type()],
+                Box::new(|_| HRESULT(0)),
+            );
+            let planned_err =
+                planned.expect_err("legacy SignatureDelegate must reject reserved IID");
+            assert!(
+                planned_err.message().contains("resolved delegate IID"),
+                "{iid:?}: {planned_err:?}"
+            );
+
+            let signature = try_create_delegate_with_signature(
+                iid,
+                crate::MethodSignature::new(&table),
+                DelegateThreadingPolicy::Agile,
+                Box::new(|_| Ok(Vec::new())),
+            );
+            let sig_err = signature.expect_err("SignatureDelegate must reject reserved IID");
+            assert!(
+                sig_err.message().contains("resolved delegate IID"),
+                "{iid:?}: {sig_err:?}"
+            );
+        }
     }
 }

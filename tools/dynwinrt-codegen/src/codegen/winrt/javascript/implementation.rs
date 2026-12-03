@@ -970,8 +970,15 @@ impl Projector<'_> {
                 .iter()
                 .enumerate()
                 .map(|(index, parameter)| {
-                    let typ = if self.is_delegate_type(&parameter.typ.metadata) {
+                    let typ = if has_managed_struct(&parameter.typ) {
+                        self.annotation(&parameter.typ, false)
+                    } else if self.is_delegate_type(&parameter.typ.metadata) {
                         "DynWinRtValue".into()
+                    } else if matches!(
+                        &parameter.typ.metadata,
+                        TypeMeta::Array(inner) if self.is_delegate_type(inner)
+                    ) {
+                        "Array<DynWinRtValue | null>".into()
                     } else {
                         let ts = super::method::ts_notification_param_type(
                             self.context,
@@ -1107,6 +1114,15 @@ pub(crate) fn delegate_callback_type(
         plan: &plan,
         interface: iface,
     };
+    for delegate in &plan.delegates {
+        projector.parameters(&delegate.invoke, true)?;
+        projector.result_type(&delegate.invoke, false)?;
+        projector.output_names(&delegate.invoke)?;
+    }
+    let method = &plan.methods[0];
+    projector.parameters(method, true)?;
+    projector.result_type(method, false)?;
+    projector.output_names(method)?;
     projector.callback_type()
 }
 
@@ -1147,7 +1163,7 @@ function __implementationCallable(callback, label) {
         projector.signature(method)
     ));
     declarations.push_str(&format!(
-        "export type {callable} = (({}) => {}) & {{ readonly _obj: DynWinRtValue }};\n",
+        "export type {callable} = (({}) => {}) & {{ readonly _obj: DynWinRtValue; readonly __dynwinrt_delegate?: {label} }};\n",
         projector.parameters(method, true)?,
         projector.result_type(method, false)?,
     ));
@@ -1318,7 +1334,7 @@ function __implementationCallable(callback, label) {
     ));
     let callback_type = projector.callback_type()?;
     let factory_declarations = format!(
-        "export declare function {create}(callback: ({callback_type}) | DynWinRtDelegate | DynWinRtValue): DynWinRtValue;\nexport declare function {wrap}(value: DynWinRtValue): {callable} | null;\n",
+        "export declare function {create}(callback: ({callback_type}) | Omit<{callable}, never> | DynWinRtDelegate | DynWinRtValue): DynWinRtValue;\nexport declare function {wrap}(value: DynWinRtValue): {callable} | null;\n",
     );
     let exports =
         crate::codegen::winrt::shared::implementation_symbols::interface_helpers(iface, false)

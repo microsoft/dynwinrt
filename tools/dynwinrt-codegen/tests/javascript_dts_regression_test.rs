@@ -121,7 +121,7 @@ fn delegate_empty_iid_and_unified_signature_contracts() {
     );
     assert!(
         unnamed_dts.contains(
-            "export declare function UnnamedVoidCreate(callback: ((arg0: string) => void) | DynWinRtDelegate | DynWinRtValue): DynWinRtValue;"
+            "export declare function UnnamedVoidCreate(callback: ((arg0: string) => void) | Omit<UnnamedVoidCallable, never> | DynWinRtDelegate | DynWinRtValue): DynWinRtValue;"
         ),
         "{unnamed_dts}"
     );
@@ -243,9 +243,81 @@ fn delegate_empty_iid_and_unified_signature_contracts() {
     );
     assert!(
         outer_dts.contains(
-            "export declare function OuterVoidCreate(callback: ((nested: DynWinRtValue) => void) | DynWinRtDelegate | DynWinRtValue): DynWinRtValue;"
+            "export declare function OuterVoidCreate(callback: ((nested: DynWinRtValue) => void) | Omit<OuterVoidCallable, never> | DynWinRtDelegate | DynWinRtValue): DynWinRtValue;"
         ),
         "{outer_dts}"
+    );
+
+    // Part 2 Item 6: a void notification delegate taking a struct containing a
+    // delegate field must emit matching inline struct types in .d.ts (aligned
+    // with runtime read_struct_from).
+    let holder_struct = TypeMeta::Struct {
+        namespace: "Tests".into(),
+        name: "DelegateHolder".into(),
+        fields: vec![dynwinrt_codegen::types::FieldMeta {
+            name: "Handler".into(),
+            typ: TypeMeta::Delegate {
+                namespace: "Tests".into(),
+                name: "InnerHandler".into(),
+                iid: "33333333-3333-3333-3333-333333333333".into(),
+            },
+        }],
+    };
+    let mut struct_notice = InterfaceMeta {
+        namespace: "Tests".into(),
+        name: "StructNotice".into(),
+        iid: "55555555-5555-5555-5555-555555555555".into(),
+        methods: vec![
+            MethodMeta {
+                name: ".ctor".into(),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "Invoke".into(),
+                vtable_index: 3,
+                params: vec![ParamMeta {
+                    name: "holder".into(),
+                    typ: holder_struct,
+                    direction: ParamDirection::In,
+                }],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    struct_notice.implementation_metadata.delegates.push(
+        dynwinrt_codegen::meta::ImplementationDelegateMeta {
+            typ: TypeMeta::Delegate {
+                namespace: "Tests".into(),
+                name: "InnerHandler".into(),
+                iid: "33333333-3333-3333-3333-333333333333".into(),
+            },
+            invoke: MethodMeta {
+                name: "Invoke".into(),
+                vtable_index: 3,
+                ..Default::default()
+            },
+        },
+    );
+    let struct_names = HashSet::from(["InnerHandler".into(), "StructNotice".into()]);
+    let (struct_sigs, struct_refs) = project::build_delegate_signatures(
+        &Default::default(),
+        &[struct_notice.clone()],
+        &struct_names,
+        &struct_names,
+    );
+    let struct_dts = render_dts::render(&project::project_delegate(
+        &Default::default(),
+        &struct_notice,
+        &struct_names,
+        &struct_sigs,
+        &struct_refs,
+    ));
+    assert!(
+        struct_dts.contains(
+            "export type StructNotice = (holder: { handler: StructNoticeImplementationDelegate0 | null }) => void;"
+        ),
+        "{struct_dts}"
     );
 }
 

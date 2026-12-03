@@ -102,6 +102,12 @@ pub fn generate_class<'a>(
             .flat_map(|interface| interface.methods.iter()),
         collection_iface.is_some(),
     ));
+    out.push_str(&delegate_output_import(
+        context,
+        class
+            .all_interfaces()
+            .flat_map(|interface| interface.methods.iter()),
+    ));
     if input_contract == CollectionInputContract::ResourceDictionary {
         out.push_str(&format!(
             "from dynwinrt import to_winrt_object as {}\n\
@@ -162,6 +168,7 @@ pub fn generate_class<'a>(
     // Collect delegate names from all interfaces of this class
     let mut delegate_names = HashSet::new();
     let mut runtime_delegate_names = HashSet::new();
+    let mut callable_delegate_names = HashSet::new();
     let all_ifaces: Vec<&InterfaceMeta> = class.all_interfaces().collect();
     for iface in &all_ifaces {
         delegate_names.extend(super::super::collect_referenced_delegate_names(
@@ -170,6 +177,11 @@ pub fn generate_class<'a>(
         ));
         runtime_delegate_names.extend(super::super::collect_runtime_delegate_names(
             &iface.methods,
+            context,
+        ));
+        callable_delegate_names.extend(super::super::collect_callable_delegate_names(
+            &iface.methods,
+            &iface.generic_args,
             context,
         ));
     }
@@ -193,14 +205,14 @@ pub fn generate_class<'a>(
         }
     }
 
-    // Import delegate IID + PARAM_TYPES
+    // Import delegate IID + PARAM_TYPES (and Callable types for TYPE_CHECKING)
     let mut sorted_delegates: Vec<_> = runtime_delegate_names.iter().collect();
     sorted_delegates.sort();
     for identity in &sorted_delegates {
         let module = context.implementation_module(identity);
         let dname = context.projected_name(identity);
         let reference_name = context.reference_name(identity);
-        let imports = if dname == reference_name {
+        let mut imports = if dname == reference_name {
             format!("IID_{dname}, {dname}_PARAM_TYPES")
         } else {
             format!(
@@ -208,7 +220,23 @@ pub fn generate_class<'a>(
                  {dname}_PARAM_TYPES as {reference_name}_PARAM_TYPES"
             )
         };
+        if callable_delegate_names.contains(*identity) {
+            let callable =
+                context.delegate_helper_for_identity(identity, "delegate-callable", "Callable");
+            imports.push_str(&format!(", {callable}"));
+        }
         type_checking_imports.push(format!("from .{module} import {imports}  # noqa: F401\n",));
+    }
+    let mut output_only_delegates: Vec<_> = callable_delegate_names
+        .iter()
+        .filter(|identity| !runtime_delegate_names.contains(*identity))
+        .collect();
+    output_only_delegates.sort();
+    for identity in output_only_delegates {
+        let module = context.implementation_module(identity);
+        let callable =
+            context.delegate_helper_for_identity(identity, "delegate-callable", "Callable");
+        type_checking_imports.push(format!("from .{module} import {callable}  # noqa: F401\n"));
     }
 
     // Type imports

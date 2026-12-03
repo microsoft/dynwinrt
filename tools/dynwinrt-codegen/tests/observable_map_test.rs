@@ -306,7 +306,11 @@ fn observable_map_projects_python_mutable_mapping_and_typed_events() {
         pyi.contains("    def __delitem__(self, key: str) -> None: ..."),
         "{pyi}"
     );
-    for signature in common::event_stub_signatures("map_changed", MAP_CALLBACK) {
+    for signature in common::event_stub_signatures_with_callable(
+        "map_changed",
+        MAP_CALLBACK,
+        Some("MapChangedEventHandler_String_ObjectCallable"),
+    ) {
         assert!(pyi.contains(&signature), "{signature}\n{pyi}");
     }
     assert_eq!(
@@ -416,7 +420,11 @@ fn runtime_class_map_changed_events_project_observable_sender_and_arguments() {
         !pyi.contains("\nclass IObservableMap_String_Object"),
         "{pyi}"
     );
-    for signature in common::event_stub_signatures("map_changed", MAP_CALLBACK) {
+    for signature in common::event_stub_signatures_with_callable(
+        "map_changed",
+        MAP_CALLBACK,
+        Some("MapChangedEventHandler_String_ObjectCallable"),
+    ) {
         assert_eq!(
             pyi.matches(&signature).count(),
             2,
@@ -486,7 +494,11 @@ fn runtime_class_vector_changed_events_import_observable_sender_and_arguments() 
     ] {
         assert_eq!(pyi.matches(imported).count(), 1, "{pyi}");
     }
-    for signature in common::event_stub_signatures("vector_changed", callback) {
+    for signature in common::event_stub_signatures_with_callable(
+        "vector_changed",
+        callback,
+        Some("VectorChangedEventHandler_StringCallable"),
+    ) {
         assert!(pyi.contains(&signature), "{signature}\n{pyi}");
     }
     assert!(!pyi.contains("\nclass IObservableVector_String"), "{pyi}");
@@ -638,8 +650,13 @@ fn windows_observable_maps_type_and_project_map_changed_handlers() {
 
         let class_pyi = output.read(&format!("windows__foundation__collections__{class}.pyi"));
         let interface_pyi = output.read(&format!("{observable_module}.pyi"));
+        let callable = format!("MapChangedEventHandler_String_{value}Callable");
         for pyi in [&class_pyi, &interface_pyi] {
-            for signature in common::event_stub_signatures("map_changed", &callback) {
+            for signature in common::event_stub_signatures_with_callable(
+                "map_changed",
+                &callback,
+                Some(&callable),
+            ) {
                 assert!(pyi.contains(&signature), "{signature}\n{pyi}");
             }
             assert!(!pyi.contains("Callable[..., object]"), "{pyi}");

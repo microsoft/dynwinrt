@@ -847,6 +847,20 @@ fn full_signature_fixture() -> Vec<u8> {
         generics: vec![Type::Object],
     });
     file.Field("View", &object_view, FieldAttributes::Public);
+    file.TypeDef(
+        "Tests.Callbacks",
+        "DelegateHolder",
+        writer::TypeDefOrRef::TypeRef(value_type),
+        TypeAttributes::Public
+            | TypeAttributes::Sealed
+            | TypeAttributes::WindowsRuntime
+            | TypeAttributes::SequentialLayout,
+    );
+    file.Field(
+        "Handler",
+        &Type::named("Tests.Callbacks", "ValueHandler"),
+        FieldAttributes::Public,
+    );
     let base = file.TypeRef("System", "MulticastDelegate");
     let closed = |ns: &str, name: &str, arg| {
         Type::Name(TypeName {
@@ -1095,6 +1109,16 @@ fn full_signature_fixture() -> Vec<u8> {
                 ParamAttributes::In,
             )],
         ),
+        (
+            "VoidDelegateHolder",
+            0x5d516908,
+            Type::Void,
+            vec![(
+                "holder",
+                Type::named("Tests.Callbacks", "DelegateHolder"),
+                ParamAttributes::In,
+            )],
+        ),
     ] {
         let definition = file.TypeDef(
             "Tests.Callbacks",
@@ -1180,6 +1204,11 @@ fn full_signature_fixture() -> Vec<u8> {
             Type::Void,
             Some(Type::named("Tests.Callbacks", "VoidBatch")),
         ),
+        (
+            "GetBatch",
+            Type::Array(Box::new(Type::named("Tests.Callbacks", "ValueHandler"))),
+            None,
+        ),
     ] {
         file.MethodDef(
             name,
@@ -1222,7 +1251,7 @@ fn complete_delegate_contracts_round_trip_through_generated_native_callers() {
             &output,
             "Tests.Callbacks",
             Some(
-                "IHost,ValueHandler,ArrayHandler,VoidBytes,VoidNested,ReadBatch,ThenOutput,Units,EchoHosts,ExchangeNotices",
+                "IHost,ValueHandler,ArrayHandler,VoidBytes,VoidNested,ReadBatch,ThenOutput,Units,EchoHosts,ExchangeNotices,VoidDelegateHolder",
             ),
             language,
             false,
@@ -1238,8 +1267,8 @@ fn complete_delegate_contracts_round_trip_through_generated_native_callers() {
                 );
                 let consumer = output.parent().unwrap().join("consumer.py");
                 fs::write(&consumer, r#"
-from dynwinrt import DynWinRTValue
-from generated.tests.callbacks import IHost, ValueHandlerCreate, ValueHandlerFromValue, ArrayHandlerCreate, VoidBytesCreate, VoidNestedCreate, VoidBatchCreate, ReadBatchCreate, ReadBatchFromValue, EchoHostsCreate, EchoHostsFromValue
+from dynwinrt import DynWinRTValue, release_projected
+from generated.tests.callbacks import IHost, ValueHandlerCallable, ValueHandlerCreate, ValueHandlerFromValue, ArrayHandlerCreate, VoidBytesCreate, VoidNestedCreate, VoidBatchCreate, ReadBatchCreate, ReadBatchFromValue, EchoHostsCreate, EchoHostsFromValue
 
 def on_bytes(data: bytes) -> str:
     return data.hex()
@@ -1268,11 +1297,16 @@ def consume(host: IHost, raw_host: DynWinRTValue) -> int:
     assert callback is not None
     result: int = callback(1, 2, 3)["result"]
     host.use_value(callback)
-    callback._obj.release()
-    received = host.get_value()
+    release_projected(callback)
+    received: ValueHandlerCallable | None = host.get_value()
     if received is not None:
+        result += received(4, 5, 6)["result"]
         host.use_value(received)
-        received.release()
+        release_projected(received)
+    for item in host.get_batch():
+        if item is not None:
+            result += item(1, 2, 3)["result"]
+            release_projected(item)
     host.use_value(lambda a, b, c: {"text": "sum", "result": a + b + c})
     host.use_arrays(lambda values, capacity: {"filled": [0] * capacity, "received": values, "result": True})
     host.use_bytes(on_bytes)
@@ -1349,20 +1383,38 @@ def consume(host: IHost, raw_host: DynWinRTValue) -> int:
                 let consumer = output.parent().unwrap().join("consumer.ts");
                 fs::write(&consumer, r#"
 import { DynWinRtValue } from '@microsoft/dynwinrt';
-import { IHost, ValueHandlerCreate, ValueHandlerFromValue, ArrayHandlerCreate, VoidBytesCreate, VoidBatchCreate, ReadBatchCreate, ReadBatchFromValue, ThenOutputCreate, ThenOutputFromValue } from './generated/index.js';
+import { IHost, ValueHandlerCallable, ValueHandlerCreate, ValueHandlerFromValue, ArrayHandlerCreate, VoidBytesCreate, VoidBatchCreate, ReadBatchCreate, ReadBatchFromValue, ThenOutputCreate, ThenOutputFromValue, VoidDelegateHolderCreate, releaseProjected } from './generated/index.js';
 declare const host: IHost;
 declare const rawHost: DynWinRtValue;
 const native = ValueHandlerCreate((a, b, c) => ({ text: 'sum', result: a + b + c }));
 const callback = ValueHandlerFromValue(native)!;
 const result: number = callback(1, 2, 3).result;
-callback._obj.release();
+releaseProjected(callback);
 host.useValue(native);
-const received = host.getValue();
-if (received !== null) { host.useValue(received); received.release(); }
+const received: ValueHandlerCallable | null = host.getValue();
+if (received !== null) {
+    const direct: number = received(4, 5, 6).result;
+    void direct;
+    host.useValue(received);
+    releaseProjected(received);
+}
+for (const item of host.getBatch()) {
+    if (item !== null) {
+        item(1, 2, 3);
+        releaseProjected(item);
+    }
+}
+VoidDelegateHolderCreate(({ handler }) => {
+    handler?.(1, 2, 3);
+}).release();
 host.useValue((a, b, c) => ({ text: 'sum', result: a + b + c }));
 host.useArrays((values, capacity) => ({ filled: Array<number>(capacity).fill(0), received: values, result: true }));
 host.useBytes(data => data.readUInt8(0));
 VoidBytesCreate(data => { const buffer: Buffer = data; buffer.readUInt8(0); }).release();
+// @ts-expect-error A ValueHandlerCallable must not be accepted as a VoidBytes delegate.
+host.useBytes(callback);
+// @ts-expect-error A ValueHandlerCallable must not be accepted by VoidBytesCreate.
+VoidBytesCreate(callback);
 VoidBatchCreate(items => {
     // @ts-expect-error Null elements are delivered as null, not as native handles.
     const nonNull: DynWinRtValue[] = items;
@@ -1868,7 +1920,9 @@ fn explicitly_selected_delegate_callables_pass_strict_typescript() {
     generate_ok(
         &winmd,
         &output,
-        Some("ThreadPool,WorkItemHandler,Windows.System.Threading.Core.PreallocatedWorkItem"),
+        Some(
+            "ThreadPool,WorkItemHandler,Windows.System.Threading.Core.PreallocatedWorkItem,Windows.Foundation.IAsyncAction,Windows.Foundation.Collections.StringMap",
+        ),
         "js",
         false,
     );
@@ -1883,19 +1937,39 @@ fn explicitly_selected_delegate_callables_pass_strict_typescript() {
         r#"{"name":"@microsoft/dynwinrt","types":"index.d.ts"}"#,
     )
     .unwrap();
-    fs::write(package.join("index.d.ts"), "export declare class DynWinRtType {}\nexport declare class WinGuid {}\nexport declare class DynWinRtValue { release(): void; }\nexport declare class DynWinRtMethodSig {}\nexport declare class DynWinRtArray {}\nexport declare class DynWinRtStruct {}\nexport declare class DynWinRtDelegate { toValue(): DynWinRtValue; release(): void; }\nexport declare class DynWinRtDelegateMethod {}\n").unwrap();
+    fs::write(package.join("index.d.ts"), "export declare class DynWinRtType {}\nexport declare class WinGuid {}\nexport declare class DynWinRtValue { release(): void; }\nexport declare class DynWinRtMethodSig {}\nexport declare class DynWinRtArray {}\nexport declare class DynWinRtStruct {}\nexport declare class DynWinRtDelegate { toValue(): DynWinRtValue; release(): void; }\nexport declare class DynWinRtDelegateMethod {}\nexport declare class DynWinRtInterfacePlan {}\nexport declare class DynWinRtImplementation {}\nexport declare class DynWinRtImplementationHandle<T = unknown> { readonly value: T; dispose(): void; }\nexport declare class DynWinRtImplementationDescriptor {}\nexport declare type DynWinRtImplementationOptions<T = unknown> = { interfaces?: T };\nexport declare type DynWinRtImplementationType = unknown;\n").unwrap();
     fs::write(fixture.0.join("consumer.ts"), r#"
 import { ThreadPool } from './generated/windows/system/threading/ThreadPool.js';
 import { PreallocatedWorkItem } from './generated/windows/system/threading/core/PreallocatedWorkItem.js';
-import { WorkItemHandler, IID_WorkItemHandler, WorkItemHandler_PARAM_TYPES, WorkItemHandlerCreate } from './generated/windows/system/threading/WorkItemHandler.js';
+import { WorkItemHandler, WorkItemHandlerCallable, IID_WorkItemHandler, WorkItemHandler_PARAM_TYPES, WorkItemHandlerCreate, WorkItemHandlerFromValue } from './generated/windows/system/threading/WorkItemHandler.js';
+import { IAsyncAction } from './generated/windows/foundation/IAsyncAction.js';
+import { AsyncActionCompletedHandlerCallable } from './generated/windows/foundation/AsyncActionCompletedHandler.js';
+import { StringMap } from './generated/windows/foundation/collections/StringMap.js';
+import { MapChangedEventHandler_String_StringCallable } from './generated/windows/foundation/collections/MapChangedEventHandler_String_String.js';
 import { DynWinRtValue, DynWinRtType, WinGuid } from '@microsoft/dynwinrt';
 const handler: WorkItemHandler = (operation: DynWinRtValue): void => { operation.release(); };
 const operation: Promise<void> = ThreadPool.runAsync(handler);
 const native = WorkItemHandlerCreate(handler);
+const callable: WorkItemHandlerCallable = WorkItemHandlerFromValue(native)!;
 ThreadPool.runAsync(native);
+ThreadPool.runAsync(callable);
+ThreadPool.runAsync(op => { op.release(); });
 new PreallocatedWorkItem(native);
 PreallocatedWorkItem.createWorkItem(native);
+PreallocatedWorkItem.createWorkItem(callable);
 native.release();
+declare const action: IAsyncAction;
+const completed: AsyncActionCompletedHandlerCallable | null = action.completed;
+action.completed = completed;
+action.completed = (info, status) => { void info; void status; };
+declare const map: StringMap;
+declare const mapChanged: MapChangedEventHandler_String_StringCallable;
+// @ts-expect-error A MapChangedEventHandlerCallable must not be assigned to AsyncActionCompletedHandler setter.
+action.completed = mapChanged;
+map.onMapChanged(mapChanged);
+map.onMapChanged((sender, args) => { void sender; void args; });
+// @ts-expect-error A WorkItemHandlerCallable must not be accepted by onMapChanged.
+map.onMapChanged(callable);
 const iid: WinGuid = IID_WorkItemHandler;
 const parameters: DynWinRtType[] = WorkItemHandler_PARAM_TYPES;
 // @ts-expect-error A delegate input must be a callback or a native delegate.

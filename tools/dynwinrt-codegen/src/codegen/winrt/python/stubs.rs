@@ -172,6 +172,19 @@ pub fn generate_struct_stub(context: &PythonProjectionContext, s: &TypeMeta) -> 
 
     let mut imports = collect_struct_field_type_imports(s)
         .into_iter()
+        .filter(|type_ref| {
+            let kind = match type_ref.kind {
+                TypeKind::Class => crate::types::TypeIdentityKind::Class,
+                TypeKind::Interface => crate::types::TypeIdentityKind::Interface,
+                TypeKind::Enum => crate::types::TypeIdentityKind::Enum,
+            };
+            let identity = context.normalize_identity(&crate::types::TypeIdentity::named(
+                kind,
+                type_ref.namespace.clone(),
+                type_ref.name.clone(),
+            ));
+            identity.kind() != Some(crate::types::TypeIdentityKind::Delegate)
+        })
         .map(|type_ref| {
             format_py_type_import(context, &type_ref.namespace, &type_ref.name, type_ref.kind)
         })
@@ -179,8 +192,11 @@ pub fn generate_struct_stub(context: &PythonProjectionContext, s: &TypeMeta) -> 
     imports.extend(
         collect_used_generic_identities_from_type(s)
             .into_iter()
-            .map(|identity| {
+            .filter_map(|identity| {
                 let identity = context.normalize_identity(&identity);
+                if identity.kind() == Some(crate::types::TypeIdentityKind::Delegate) {
+                    return None;
+                }
                 let name = context.projected_name(&identity);
                 let reference_name = context.reference_name(&identity);
                 let import = if name == reference_name {
@@ -188,10 +204,10 @@ pub fn generate_struct_stub(context: &PythonProjectionContext, s: &TypeMeta) -> 
                 } else {
                     format!("{name} as {reference_name}")
                 };
-                format!(
+                Some(format!(
                     "from .{} import {import}  # noqa: F401\n",
                     context.implementation_module(&identity),
-                )
+                ))
             }),
     );
     imports.sort();
@@ -250,15 +266,20 @@ fn delegate_callback_import(
     context: &PythonProjectionContext,
     identity: &crate::types::TypeIdentity,
 ) -> String {
+    let mut extra = String::new();
     if context.delegate_has_outputs(identity) {
-        format!(
-            ", {}, {}",
+        extra.push_str(&format!(
+            ", {}",
             context.delegate_helper_for_identity(identity, "delegate-callback", "Callback"),
-            context.delegate_helper_for_identity(identity, "delegate-callable", "Callable")
-        )
-    } else {
-        String::new()
+        ));
     }
+    if context.delegate_has_outputs(identity) || context.is_callable_delegate_identity(identity) {
+        extra.push_str(&format!(
+            ", {}",
+            context.delegate_helper_for_identity(identity, "delegate-callable", "Callable"),
+        ));
+    }
+    extra
 }
 
 /// Generate a `.pyi` stub for an interface (or a delegate).
@@ -410,6 +431,8 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
 
     let delegate_names = super::collect_referenced_delegate_names(&iface.methods, context);
     let runtime_delegate_names = super::collect_runtime_delegate_names(&iface.methods, context);
+    let callable_delegate_names =
+        super::collect_callable_delegate_names(&iface.methods, &iface.generic_args, context);
 
     let mut collection_identities = collect_used_generic_identities_from_methods(&iface.methods);
     for delegate in &iface.implementation_metadata.delegates {
@@ -475,6 +498,19 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
         out.push_str(&format!(
             "from .{module} import {imports}{callback}  # noqa: F401\n"
         ));
+    }
+    let mut output_only_delegates: Vec<_> = callable_delegate_names
+        .iter()
+        .filter(|identity| {
+            !runtime_delegate_names.contains(*identity) && **identity != iface.type_identity()
+        })
+        .collect();
+    output_only_delegates.sort();
+    for identity in output_only_delegates {
+        let module = context.implementation_module(identity);
+        let callable =
+            context.delegate_helper_for_identity(identity, "delegate-callable", "Callable");
+        out.push_str(&format!("from .{module} import {callable}  # noqa: F401\n"));
     }
 
     let mut sorted_type_imports: Vec<_> = type_imports.iter().collect();
@@ -812,6 +848,7 @@ pub fn generate_class_stub<'a>(
 
     let mut delegate_names = HashSet::new();
     let mut runtime_delegate_names = HashSet::new();
+    let mut callable_delegate_names = HashSet::new();
     for iface in class.all_interfaces() {
         delegate_names.extend(super::collect_referenced_delegate_names(
             &iface.methods,
@@ -819,6 +856,11 @@ pub fn generate_class_stub<'a>(
         ));
         runtime_delegate_names.extend(super::collect_runtime_delegate_names(
             &iface.methods,
+            context,
+        ));
+        callable_delegate_names.extend(super::collect_callable_delegate_names(
+            &iface.methods,
+            &iface.generic_args,
             context,
         ));
     }
@@ -859,6 +901,17 @@ pub fn generate_class_stub<'a>(
         out.push_str(&format!(
             "from .{module} import {imports}{callback}  # noqa: F401\n"
         ));
+    }
+    let mut output_only_delegates: Vec<_> = callable_delegate_names
+        .iter()
+        .filter(|identity| !runtime_delegate_names.contains(*identity))
+        .collect();
+    output_only_delegates.sort();
+    for identity in output_only_delegates {
+        let module = context.implementation_module(identity);
+        let callable =
+            context.delegate_helper_for_identity(identity, "delegate-callable", "Callable");
+        out.push_str(&format!("from .{module} import {callable}  # noqa: F401\n"));
     }
 
     let imports =

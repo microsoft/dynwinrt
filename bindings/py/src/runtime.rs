@@ -3822,7 +3822,7 @@ impl DynWinRtDelegate {
                         )?
                         .call1((result,))?
                         .extract::<Vec<Py<DynWinRTValue>>>()?;
-                        native_arguments(py, "delegate callback outputs", outputs)
+                        native_outputs(py, "delegate callback outputs", outputs)
                     })();
                     result.map_err(|error| {
                         error.write_unraisable(py, Some(callback.bind(py)));
@@ -4897,14 +4897,15 @@ mod tests {
             sys.setattr("unraisablehook", locals.get_item("hook").unwrap().unwrap())
                 .unwrap();
 
+            let test_iid = GUID::from_u128(0x4b120286_99f3_4c2a_8e4f_1b9f4e6a9c01);
             let success = create_python_delegate(
-                GUID::zeroed(),
+                test_iid,
                 Vec::new(),
                 locals.get_item("success").unwrap().unwrap().unbind(),
             )
             .unwrap();
             let failure = create_python_delegate(
-                GUID::zeroed(),
+                test_iid,
                 Vec::new(),
                 locals
                     .get_item("failure")
@@ -4915,7 +4916,7 @@ mod tests {
             )
             .unwrap();
             let cross_thread_failure = create_python_delegate(
-                GUID::zeroed(),
+                test_iid,
                 Vec::new(),
                 locals.get_item("failure").unwrap().unwrap().unbind(),
             )
@@ -5290,7 +5291,14 @@ mod tests {
         let callback =
             Python::attach(|py| py.eval(c"lambda *args: None", None, None).unwrap().unbind());
         let mut delegate = DynWinRtDelegate(
-            Some(create_python_delegate(GUID::zeroed(), vec![], callback).unwrap()),
+            Some(
+                create_python_delegate(
+                    GUID::from_u128(0x4b120286_99f3_4c2a_8e4f_1b9f4e6a9c02),
+                    vec![],
+                    callback,
+                )
+                .unwrap(),
+            ),
             Some(thread::current().id()),
         );
         let (mut element_factory, factory_interface) = Python::attach(|py| {

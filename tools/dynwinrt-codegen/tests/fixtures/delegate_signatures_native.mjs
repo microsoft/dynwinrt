@@ -29,13 +29,14 @@ const noticeIid = runtime.DynWinRtType.parameterized(runtime.WinGuid.parse('5d51
 const noticeOwner = runtime.DynWinRtDelegate.create(noticeIid, [stringType], () => {});
 const notice = noticeOwner.toValue();
 noticeOwner.release();
+let hostValue = stored;
 const owner = generated.IHost.implement({
     useValue(handler) {
         const result = handler(1, 2, 3);
         assert.deepEqual(result, { text: '1/2/3', result: 6 });
         return result.result;
     },
-    getValue() { return stored; },
+    getValue() { return hostValue; },
     useArrays(handler) {
         const result = handler([2, 4], 3);
         assert.deepEqual(result, { filled: [6, 7, 8], received: [9, 10], result: true });
@@ -44,22 +45,84 @@ const owner = generated.IHost.implement({
     useBytes(handler) { handler(Uint8Array.from([1, 255])); },
     useNested(handler) { handler(stored); },
     useBatch(handler) { handler([notice, null]); },
+    getBatch() { return [stored, null]; },
 });
 let returned;
 try {
     assert.equal(owner.value.useValue(valueHandler), 6);
-    const raw = owner.value.getValue();
-    assert.ok(raw instanceof runtime.DynWinRtValue);
-    returned = generated.ValueHandlerFromValue(raw);
-    raw.release();
+    // Forward method returns a projected callable directly, retaining _obj identity.
+    returned = owner.value.getValue();
+    assert.equal(typeof returned, 'function');
+    assert.equal(returned._obj.asRaw(), stored.asRaw());
     assert.deepEqual(returned(4, 5, 6), { text: '4/5/6', result: 15 });
+    assert.equal(owner.value.useValue(returned), 6);
+    generated.releaseProjected(returned);
+    assert.ok(returned._obj.isNull());
+    returned = undefined;
+
+    // Null forward delegate return projects to null cleanly.
+    hostValue = null;
+    assert.equal(owner.value.getValue(), null);
+    hostValue = stored;
+
+    // Forward array of delegates returns projected callables tracked by active scope.
+    const batchScope = generated.createProjectedLifetimeScope();
+    const [batchFirst, batchEmpty] = owner.value.getBatch();
+    assert.equal(typeof batchFirst, 'function');
+    assert.equal(batchEmpty, null);
+    assert.deepEqual(batchFirst(4, 5, 6), { text: '4/5/6', result: 15 });
+    batchScope.dispose();
+    assert.ok(batchFirst._obj.isNull());
+    assert.ok(!stored.isNull());
+
+    // Array rollback via projectOwnedDelegateArray releases remaining raw and prior projected handles.
+    const lifetime = require(path.join(process.argv[3], 'lifetime.js'));
+    const rollbackScope = generated.createProjectedLifetimeScope();
+    let releasedCount = 0;
+    const makeFake = (shouldFail) => ({
+        isNull() { return false; },
+        cast(iid) {
+            if (shouldFail) throw new Error('element 1 failed');
+            return stored.cast(iid);
+        },
+        release() { releasedCount++; },
+    });
+    const fakes = [makeFake(false), makeFake(true), makeFake(false)];
+    assert.throws(
+        () => lifetime.projectOwnedDelegateArray(fakes, generated.ValueHandlerFromValue),
+        /element 1 failed/,
+    );
+    assert.equal(releasedCount, 3);
+    rollbackScope.dispose();
+
+    // Void notification delegate with struct-containing-delegate-field delivers callable field (Item 6).
+    const holderSeen = [];
+    const voidHolder = generated.VoidDelegateHolderCreate(({ handler }) => {
+        try {
+            holderSeen.push(handler ? handler(1, 2, 3).result : null);
+        } finally {
+            if (handler) generated.releaseProjected(handler);
+        }
+    });
+    const callVoidHolder = generated.VoidDelegateHolderFromValue(voidHolder);
+    try {
+        callVoidHolder({ handler: stored });
+        callVoidHolder({ handler: null });
+    } finally {
+        generated.releaseProjected(callVoidHolder);
+        voidHolder.release();
+    }
+    assert.deepEqual(holderSeen, [6, null]);
+
     assert.equal(owner.value.useArrays(arrayHandler), true);
-    assert.equal(callbacks, 3);
+    assert.equal(callbacks, 6);
 
     const scope = generated.createProjectedLifetimeScope();
     const scoped = generated.ValueHandlerFromValue(stored);
+    const scopedForward = owner.value.getValue();
     scope.dispose();
     assert.ok(scoped._obj.isNull());
+    assert.ok(scopedForward._obj.isNull());
     assert.ok(!stored.isNull());
     assert.equal(owner.value.useValue(stored), 6);
 

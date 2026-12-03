@@ -111,6 +111,7 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
         iface.methods.iter(),
         interface_kind(iface).is_some(),
     ));
+    out.push_str(&delegate_output_import(context, iface.methods.iter()));
     if implementation.supported {
         out.push_str(super::super::implementation::IMPORTS);
     }
@@ -144,6 +145,8 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
     let delegate_names = super::super::collect_referenced_delegate_names(&iface.methods, context);
     let runtime_delegate_names =
         super::super::collect_runtime_delegate_names(&iface.methods, context);
+    let callable_delegate_names =
+        super::super::collect_callable_delegate_names(&iface.methods, &iface.generic_args, context);
 
     // Import parameterized collection types (skip delegates)
     let mut collection_identities = collect_used_generic_identities_from_methods(&iface.methods);
@@ -185,14 +188,14 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
         }
     }
 
-    // Import delegate IID + PARAM_TYPES
+    // Import delegate IID + PARAM_TYPES (and Callable types for TYPE_CHECKING)
     let mut sorted_delegates: Vec<_> = runtime_delegate_names.iter().collect();
     sorted_delegates.sort();
     for identity in &sorted_delegates {
         let module = context.implementation_module(identity);
         let dname = context.projected_name(identity);
         let reference_name = context.reference_name(identity);
-        let imports = if dname == reference_name {
+        let mut imports = if dname == reference_name {
             format!("IID_{dname}, {dname}_PARAM_TYPES")
         } else {
             format!(
@@ -200,7 +203,25 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
                  {dname}_PARAM_TYPES as {reference_name}_PARAM_TYPES"
             )
         };
+        if callable_delegate_names.contains(*identity) {
+            let callable =
+                context.delegate_helper_for_identity(identity, "delegate-callable", "Callable");
+            imports.push_str(&format!(", {callable}"));
+        }
         type_checking_imports.push(format!("from .{module} import {imports}  # noqa: F401\n",));
+    }
+    let mut output_only_delegates: Vec<_> = callable_delegate_names
+        .iter()
+        .filter(|identity| {
+            !runtime_delegate_names.contains(*identity) && **identity != iface.type_identity()
+        })
+        .collect();
+    output_only_delegates.sort();
+    for identity in output_only_delegates {
+        let module = context.implementation_module(identity);
+        let callable =
+            context.delegate_helper_for_identity(identity, "delegate-callable", "Callable");
+        type_checking_imports.push(format!("from .{module} import {callable}  # noqa: F401\n"));
     }
 
     // Type imports for referenced types

@@ -69,6 +69,19 @@ pub fn generate_struct(context: &PythonProjectionContext, s: &TypeMeta) -> Optio
 
     let mut type_checking_imports = collect_struct_field_type_imports(s)
         .into_iter()
+        .filter(|type_ref| {
+            let kind = match type_ref.kind {
+                TypeKind::Class => crate::types::TypeIdentityKind::Class,
+                TypeKind::Interface => crate::types::TypeIdentityKind::Interface,
+                TypeKind::Enum => crate::types::TypeIdentityKind::Enum,
+            };
+            let identity = context.normalize_identity(&crate::types::TypeIdentity::named(
+                kind,
+                type_ref.namespace.clone(),
+                type_ref.name.clone(),
+            ));
+            identity.kind() != Some(crate::types::TypeIdentityKind::Delegate)
+        })
         .map(|type_ref| {
             format_py_type_import(context, &type_ref.namespace, &type_ref.name, type_ref.kind)
         })
@@ -76,8 +89,11 @@ pub fn generate_struct(context: &PythonProjectionContext, s: &TypeMeta) -> Optio
     type_checking_imports.extend(
         collect_used_generic_identities_from_type(s)
             .into_iter()
-            .map(|identity| {
+            .filter_map(|identity| {
                 let identity = context.normalize_identity(&identity);
+                if identity.kind() == Some(crate::types::TypeIdentityKind::Delegate) {
+                    return None;
+                }
                 let name = context.projected_name(&identity);
                 let reference_name = context.reference_name(&identity);
                 let import = if name == reference_name {
@@ -85,10 +101,10 @@ pub fn generate_struct(context: &PythonProjectionContext, s: &TypeMeta) -> Optio
                 } else {
                     format!("{name} as {reference_name}")
                 };
-                format!(
+                Some(format!(
                     "from .{} import {import}  # noqa: F401\n",
                     context.implementation_module(&identity),
-                )
+                ))
             }),
     );
     emit_type_checking_imports(&mut out, type_checking_imports);

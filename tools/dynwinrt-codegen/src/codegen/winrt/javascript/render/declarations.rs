@@ -471,9 +471,19 @@ fn render_member_dts(out: &mut String, member: &ProjectedMember) {
                         event_name
                     ));
                 }
+                let on_type = match event.callable_type.as_deref() {
+                    Some(callable) => format!(
+                        "({}) | Omit<{callable}, never> | DynWinRtDelegate | DynWinRtValue",
+                        event.callback_type
+                    ),
+                    None => format!(
+                        "({}) | DynWinRtDelegate | DynWinRtValue",
+                        event.callback_type
+                    ),
+                };
                 out.push_str(&format!(
-                    "    {}(callback: ({}) | DynWinRtDelegate | DynWinRtValue): () => void;\n",
-                    event.subscribe_name, event.callback_type
+                    "    {}(callback: {}): () => void;\n",
+                    event.subscribe_name, on_type
                 ));
                 // onceXxx — fire-and-forget version
                 let once_name = format!(

@@ -111,6 +111,9 @@ pub(crate) fn ts_notification_param_type(
 ) -> String {
     match typ {
         typ if typ.is_async() || context.delegate_name(typ).is_some() => "DynWinRtValue".into(),
+        TypeMeta::Array(inner) if context.delegate_name(inner).is_some() => {
+            "Array<DynWinRtValue | null>".into()
+        }
         TypeMeta::Enum { name, .. } if !known.contains(name) => "number".into(),
         // A package can also contain the unrelated Windows.Storage.Streams.Buffer.
         TypeMeta::Array(inner) if **inner == TypeMeta::U8 => "import('node:buffer').Buffer".into(),

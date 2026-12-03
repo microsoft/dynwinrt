@@ -340,3 +340,47 @@ def test_delegate_closures_are_collected_after_worker_thread_com_release(apartme
         time.sleep(0.02)
     assert called == [True]
     assert ref_work() is None, "ThreadPool worker-thread Release leaked Python delegate closure"
+
+
+def test_delegate_create_and_create_with_signature_reject_reserved_iids(apartment):
+    reserved = (
+        "00000000-0000-0000-0000-000000000000",  # zeroed
+        "00000000-0000-0000-c000-000000000046",  # IUnknown
+        "af86e2e0-b12d-4c6a-9c5a-d7aa65101e90",  # IInspectable
+        "94ea2b94-e9cc-49e0-c0ff-ee64ca8f5b90",  # IAgileObject
+        "00000003-0000-0000-c000-000000000046",  # IMarshal
+        "00000038-0000-0000-c000-000000000046",  # IWeakReferenceSource
+        "00000037-0000-0000-c000-000000000046",  # IWeakReference
+    )
+    signature = DynWinRTMethodSig()
+    for text in reserved:
+        iid = WinGUID.parse(text)
+        with pytest.raises(OSError, match="resolved delegate IID"):
+            DynWinRtDelegate.create(iid, [], lambda: None)
+        with pytest.raises(OSError, match="resolved delegate IID"):
+            DynWinRtDelegate.create_with_signature(iid, signature, lambda: [])
+
+
+def test_signature_delegate_released_output_reports_output_slot(apartment, monkeypatch):
+    iid = WinGUID.parse("7f0a4b21-1f8e-4d5e-969f-6b19be317a4d")
+    signature = DynWinRTMethodSig().add_out(DynWinRTType.object())
+    reports = []
+    monkeypatch.setattr(sys, "unraisablehook", reports.append)
+
+    released = DynWinRTValue.from_hstring("temporary")
+    released.release()
+
+    owner = DynWinRtDelegate.create_with_signature(iid, signature, lambda: [released])
+    native = owner.to_value()
+    try:
+        with pytest.raises(OSError):
+            native.invoke_delegate(iid, signature, [])
+        assert len(reports) == 1
+        assert isinstance(reports[0].exc_value, RuntimeError)
+        message = str(reports[0].exc_value)
+        assert "output 0 of delegate callback outputs" in message, message
+        assert "argument 0" not in message, message
+    finally:
+        native.release()
+        owner.release()
+

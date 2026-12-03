@@ -117,10 +117,12 @@ Complete WinRT delegate signatures are supported across both bindings without a
 two-parameter limit: arbitrary parameter counts, GUIDs, structs, return values,
 explicit outputs, and pass/fill/receive arrays. Generated delegate modules emit
 `NameCreate(callback)` and `NameFromValue(value)` helpers alongside `IID_*` and
-parameter metadata, while ordinary forward methods keep returning raw delegate
-values (`DynWinRtValue | null` / `DynWinRTValue | None`). Python result
-delegates are agile with GIL guards; Node result delegates run synchronously on
-the creating thread while input-only void notifications retain cross-thread TSFN
+parameter metadata; forward methods, properties, out parameters, arrays,
+collections, and async results return projected callable views directly for
+supported delegates and fail closed to raw values (`DynWinRtValue | null` /
+`DynWinRTValue | None`) when unknown or unsupported. Python result delegates
+are agile with GIL guards; Node result delegates run synchronously on the
+creating thread while input-only void notifications retain cross-thread TSFN
 queuing.
 
 ## Activation, composition, and WinUI

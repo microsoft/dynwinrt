@@ -46,21 +46,35 @@ fn is_projected_delegate_type(
     }
 }
 
-fn projected_ts_return_type(
+pub(super) fn projected_ts_return_type(
     context: &JavaScriptProjectionContext,
     typ: Option<&TypeMeta>,
     is_async: bool,
     known_types: &HashSet<String>,
     delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
 ) -> String {
     match typ {
         Some(TypeMeta::AsyncOperation(inner)) => format!(
             "Promise<{}>",
-            projected_ts_return_type(context, Some(inner), false, known_types, delegate_names)
+            projected_ts_return_type(
+                context,
+                Some(inner),
+                false,
+                known_types,
+                delegate_names,
+                delegate_sigs,
+            )
         ),
         Some(TypeMeta::AsyncOperationWithProgress(result, _)) => {
-            let inner =
-                projected_ts_return_type(context, Some(result), false, known_types, delegate_names);
+            let inner = projected_ts_return_type(
+                context,
+                Some(result),
+                false,
+                known_types,
+                delegate_names,
+                delegate_sigs,
+            );
             format!(
                 "Promise<{i}> & {{ progress(cb: (value: unknown) => void): Promise<{i}> & {{ progress: any; toPromise(): Promise<{i}>; cancel(): void; }}; toPromise(): Promise<{i}>; cancel(): void; }}",
                 i = inner
@@ -69,34 +83,72 @@ fn projected_ts_return_type(
         Some(TypeMeta::Array(inner))
             if is_projected_delegate_type(context, Some(inner), delegate_names) =>
         {
-            "Array<DynWinRtValue | null>".into()
+            if let Some(name) =
+                supported_delegate_name(context, inner, delegate_names, delegate_sigs)
+            {
+                let callable = context.delegate_helper_name(&name, "delegate-callable", "Callable");
+                format!("Array<{callable} | null>")
+            } else {
+                "Array<DynWinRtValue | null>".into()
+            }
         }
-        _ if is_projected_delegate_type(context, typ, delegate_names) => {
-            if is_async {
-                "Promise<DynWinRtValue | null>".into()
+        Some(inner) if is_projected_delegate_type(context, Some(inner), delegate_names) => {
+            let projected = if let Some(name) =
+                supported_delegate_name(context, inner, delegate_names, delegate_sigs)
+            {
+                let callable = context.delegate_helper_name(&name, "delegate-callable", "Callable");
+                format!("{callable} | null")
             } else {
                 "DynWinRtValue | null".into()
+            };
+            if is_async {
+                format!("Promise<{projected}>")
+            } else {
+                projected
             }
         }
         _ => ts_return_type_safe(context, typ, is_async, known_types),
     }
 }
 
-fn convert_projected_return(
+pub(super) fn convert_projected_return(
     context: &JavaScriptProjectionContext,
     expr: &str,
     typ: Option<&TypeMeta>,
     known_types: &HashSet<String>,
     delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
 ) -> String {
     match typ {
         Some(TypeMeta::Array(inner))
             if is_projected_delegate_type(context, Some(inner), delegate_names) =>
         {
-            format!("{expr}.asArray().toValues().map(v => v.isNull() ? null : v)")
+            if let Some(name) =
+                supported_delegate_name(context, inner, delegate_names, delegate_sigs)
+            {
+                let from_value =
+                    ref_marker(&context.delegate_helper_name(&name, "delegate-wrap", "FromValue"));
+                format!(
+                    "{}({expr}.asArray().toValues(), {from_value})",
+                    ref_marker("projectOwnedDelegateArray"),
+                )
+            } else {
+                format!("{expr}.asArray().toValues().map(v => v.isNull() ? null : v)")
+            }
         }
-        _ if is_projected_delegate_type(context, typ, delegate_names) => {
-            format!("((v) => v.isNull() ? null : v)({expr})")
+        Some(inner) if is_projected_delegate_type(context, Some(inner), delegate_names) => {
+            if let Some(name) =
+                supported_delegate_name(context, inner, delegate_names, delegate_sigs)
+            {
+                let from_value =
+                    ref_marker(&context.delegate_helper_name(&name, "delegate-wrap", "FromValue"));
+                format!(
+                    "{}({expr}, {from_value})",
+                    ref_marker("projectOwnedDelegate"),
+                )
+            } else {
+                format!("((v) => v.isNull() ? null : v)({expr})")
+            }
         }
         _ => convert_return(context, expr, typ, false, known_types, &NO_DEFERRED),
     }
@@ -111,6 +163,7 @@ fn fast_getter_expression(
     invoke_expr: &str,
     known_types: &HashSet<String>,
     delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
 ) -> Option<String> {
     let method = match typ.map(TypeMeta::underlying_type) {
         Some(TypeMeta::String) => "getString",
@@ -125,7 +178,14 @@ fn fast_getter_expression(
         ) => "getObj",
         _ => return None,
     };
-    let fallback = convert_projected_return(context, invoke_expr, typ, known_types, delegate_names);
+    let fallback = convert_projected_return(
+        context,
+        invoke_expr,
+        typ,
+        known_types,
+        delegate_names,
+        delegate_sigs,
+    );
     if method != "getObj" {
         return Some(format!(
             "(() => {{ const _m = {iface}.method({index}); return typeof _m.{method} === 'function' ? _m.{method}({obj}) : {fallback}; }})()",
@@ -147,6 +207,7 @@ fn fast_getter_expression(
         typ,
         known_types,
         delegate_names,
+        delegate_sigs,
     ))
 }
 
@@ -156,8 +217,12 @@ fn setter_line(
     vtable_index: usize,
     obj_expr: &str,
     typ: Option<&TypeMeta>,
+    delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
 ) -> String {
-    if let Some(name) = typ.and_then(|typ| context.delegate_name(typ)) {
+    if let Some(name) =
+        typ.and_then(|typ| supported_delegate_name(context, typ, delegate_names, delegate_sigs))
+    {
         let create = ref_marker(&context.delegate_helper_name(&name, "delegate-create", "Create"));
         return format!(
             "{{ const delegate = value == null ? DynWinRtValue.nullValue() : {create}(value); try {{ {iface_var}.method({vtable_index}).invoke({obj_expr}, [delegate]); }} finally {{ delegate.release(); }} }}"
@@ -198,15 +263,30 @@ fn output_ts_type(
     typ: &TypeMeta,
     known_types: &HashSet<String>,
     delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
 ) -> String {
     match typ {
         TypeMeta::Array(inner)
             if is_projected_delegate_type(context, Some(inner), delegate_names) =>
         {
-            projected_ts_return_type(context, Some(typ), false, known_types, delegate_names)
+            projected_ts_return_type(
+                context,
+                Some(typ),
+                false,
+                known_types,
+                delegate_names,
+                delegate_sigs,
+            )
         }
         TypeMeta::Array(inner) => ts_array_element_type(context, inner, known_types),
-        _ => projected_ts_return_type(context, Some(typ), false, known_types, delegate_names),
+        _ => projected_ts_return_type(
+            context,
+            Some(typ),
+            false,
+            known_types,
+            delegate_names,
+            delegate_sigs,
+        ),
     }
 }
 
@@ -216,13 +296,21 @@ fn convert_output(
     typ: &TypeMeta,
     known_types: &HashSet<String>,
     delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
     deferred: &HashSet<String>,
 ) -> String {
     match typ {
         TypeMeta::Array(inner)
             if is_projected_delegate_type(context, Some(inner), delegate_names) =>
         {
-            convert_projected_return(context, expr, Some(typ), known_types, delegate_names)
+            convert_projected_return(
+                context,
+                expr,
+                Some(typ),
+                known_types,
+                delegate_names,
+                delegate_sigs,
+            )
         }
         TypeMeta::Array(inner) => convert_array_return(
             context,
@@ -232,7 +320,14 @@ fn convert_output(
             deferred,
         ),
         _ if is_projected_delegate_type(context, Some(typ), delegate_names) => {
-            convert_projected_return(context, expr, Some(typ), known_types, delegate_names)
+            convert_projected_return(
+                context,
+                expr,
+                Some(typ),
+                known_types,
+                delegate_names,
+                delegate_sigs,
+            )
         }
         _ => convert_return(context, expr, Some(typ), false, known_types, deferred),
     }
@@ -244,15 +339,22 @@ fn project_multi_output(
     invoke_expr: &str,
     known_types: &HashSet<String>,
     delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
 ) -> (String, String) {
     let outputs = projected_method_outputs(method);
     let return_type = match outputs.as_slice() {
-        [(_, typ)] => output_ts_type(context, typ, known_types, delegate_names),
+        [(_, typ)] => output_ts_type(context, typ, known_types, delegate_names, delegate_sigs),
         _ => format!(
             "[{}]",
             outputs
                 .iter()
-                .map(|(_, typ)| output_ts_type(context, typ, known_types, delegate_names))
+                .map(|(_, typ)| output_ts_type(
+                    context,
+                    typ,
+                    known_types,
+                    delegate_names,
+                    delegate_sigs,
+                ))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -261,24 +363,42 @@ fn project_multi_output(
     let converted = outputs
         .iter()
         .map(|(index, typ)| {
-            let converted = convert_output(
-                context,
-                &format!("_r[{}]", index),
-                typ,
-                known_types,
-                delegate_names,
-                &NO_DEFERRED,
-            );
             if fill_array_uses_retval_count(method)
                 && fill_array_output_index(method) == Some(*index)
             {
-                format!(
-                    "{}.slice(0, _r[{}].toNumber())",
-                    converted,
-                    method_abi_output_count(method) - 1
-                )
+                let count_index = method_abi_output_count(method) - 1;
+                if let TypeMeta::Array(inner) = typ
+                    && let Some(name) =
+                        supported_delegate_name(context, inner, delegate_names, delegate_sigs)
+                {
+                    let from_value = ref_marker(
+                        &context.delegate_helper_name(&name, "delegate-wrap", "FromValue"),
+                    );
+                    return format!(
+                        "{}(_r[{index}].asArray().toValues(), {from_value}, _r[{count_index}].toNumber())",
+                        ref_marker("projectOwnedDelegateArray"),
+                    );
+                }
+                let converted = convert_output(
+                    context,
+                    &format!("_r[{}]", index),
+                    typ,
+                    known_types,
+                    delegate_names,
+                    delegate_sigs,
+                    &NO_DEFERRED,
+                );
+                format!("{}.slice(0, _r[{}].toNumber())", converted, count_index)
             } else {
-                converted
+                convert_output(
+                    context,
+                    &format!("_r[{}]", index),
+                    typ,
+                    known_types,
+                    delegate_names,
+                    delegate_sigs,
+                    &NO_DEFERRED,
+                )
             }
         })
         .collect::<Vec<_>>();
@@ -478,6 +598,7 @@ pub(super) fn project_static_method(
             false,
             known_types,
             delegate_names,
+            delegate_sigs,
         );
         let invoke_expr = format!(
             "_{}.method({}).invoke({}, [])",
@@ -492,6 +613,7 @@ pub(super) fn project_static_method(
             &invoke_expr,
             known_types,
             delegate_names,
+            delegate_sigs,
         )
         .unwrap_or_else(|| {
             convert_projected_return(
@@ -500,6 +622,7 @@ pub(super) fn project_static_method(
                 return_type_meta,
                 known_types,
                 delegate_names,
+                delegate_sigs,
             )
         });
         let doc = build_method_doc(method, &in_params);
@@ -516,13 +639,16 @@ pub(super) fn project_static_method(
     }
 
     let mut ts_return = if let Some(elem) = array_out_elem {
-        if is_projected_delegate_type(context, Some(elem), delegate_names) {
+        if let Some(name) = supported_delegate_name(context, elem, delegate_names, delegate_sigs) {
+            let callable = context.delegate_helper_name(&name, "delegate-callable", "Callable");
+            format!("Array<{callable} | null>")
+        } else if is_projected_delegate_type(context, Some(elem), delegate_names) {
             "Array<DynWinRtValue | null>".into()
         } else {
             ts_array_element_type(context, elem, known_types)
         }
     } else if let Some(output) = single_out {
-        output_ts_type(context, output, known_types, delegate_names)
+        output_ts_type(context, output, known_types, delegate_names, delegate_sigs)
     } else {
         projected_ts_return_type(
             context,
@@ -530,6 +656,7 @@ pub(super) fn project_static_method(
             is_async,
             known_types,
             delegate_names,
+            delegate_sigs,
         )
     };
     let params = project_params(
@@ -572,22 +699,49 @@ pub(super) fn project_static_method(
             _ => None,
         };
         let progress_ts = progress_type
-            .map(|p| projected_ts_return_type(context, Some(p), false, known_types, delegate_names))
+            .map(|p| {
+                projected_ts_return_type(
+                    context,
+                    Some(p),
+                    false,
+                    known_types,
+                    delegate_names,
+                    delegate_sigs,
+                )
+            })
             .unwrap_or_else(|| "unknown".to_string());
         // Build conversion expression for progress value
-        let p_convert =
-            convert_projected_return(context, "_p", progress_type, known_types, delegate_names);
+        let p_convert = convert_projected_return(
+            context,
+            "_p",
+            progress_type,
+            known_types,
+            delegate_names,
+            delegate_sigs,
+        );
         if p_convert != "_p" {
             progress_convert = Some(p_convert);
         }
         let is_action = matches!(return_type_meta, Some(TypeMeta::AsyncActionWithProgress(_)));
-        let inner_convert =
-            convert_projected_return(context, "_v", inner_type, known_types, delegate_names);
+        let inner_convert = convert_projected_return(
+            context,
+            "_v",
+            inner_type,
+            known_types,
+            delegate_names,
+            delegate_sigs,
+        );
         if is_action {
             async_kind = AsyncKind::ActionWithProgress(progress_ts);
         } else {
-            let inner_ts =
-                projected_ts_return_type(context, inner_type, false, known_types, delegate_names);
+            let inner_ts = projected_ts_return_type(
+                context,
+                inner_type,
+                false,
+                known_types,
+                delegate_names,
+                delegate_sigs,
+            );
             async_kind = AsyncKind::OperationWithProgress(inner_ts, progress_ts);
         }
         sync_return_expr = None;
@@ -600,10 +754,22 @@ pub(super) fn project_static_method(
             async_kind = AsyncKind::Action;
             async_convert_v = None;
         } else {
-            let convert_v =
-                convert_projected_return(context, "_v", inner_type, known_types, delegate_names);
-            let inner_ts =
-                projected_ts_return_type(context, inner_type, false, known_types, delegate_names);
+            let convert_v = convert_projected_return(
+                context,
+                "_v",
+                inner_type,
+                known_types,
+                delegate_names,
+                delegate_sigs,
+            );
+            let inner_ts = projected_ts_return_type(
+                context,
+                inner_type,
+                false,
+                known_types,
+                delegate_names,
+                delegate_sigs,
+            );
             async_kind = AsyncKind::Operation(inner_ts);
             async_convert_v = Some(convert_v);
         }
@@ -611,8 +777,14 @@ pub(super) fn project_static_method(
         array_return_expr = None;
     } else if is_multi_output {
         async_kind = AsyncKind::None;
-        let (multi_return, multi_expr) =
-            project_multi_output(context, method, &invoke_expr, known_types, delegate_names);
+        let (multi_return, multi_expr) = project_multi_output(
+            context,
+            method,
+            &invoke_expr,
+            known_types,
+            delegate_names,
+            delegate_sigs,
+        );
         ts_return = multi_return;
         sync_return_expr = Some(multi_expr);
         async_convert_v = None;
@@ -627,22 +799,46 @@ pub(super) fn project_static_method(
         } else {
             format!("{}.asArray()", invoke_expr)
         };
-        let converted = if is_projected_delegate_type(context, Some(elem), delegate_names) {
-            format!("{}.toValues().map(v => v.isNull() ? null : v)", arr_expr)
-        } else {
-            convert_array_return(context, &arr_expr, elem, known_types, &NO_DEFERRED)
-        };
         sync_return_expr = None;
         async_convert_v = None;
-        array_return_expr = if fill_array_uses_retval_count(method) {
-            Some(format!(
-                "(() => {{ const _r = {}; return {}.slice(0, _r[{}].toNumber()); }})()",
-                invoke_expr,
-                converted,
-                method_abi_output_count(method) - 1
-            ))
+        array_return_expr = if let Some(name) =
+            supported_delegate_name(context, elem, delegate_names, delegate_sigs)
+        {
+            let from_value =
+                ref_marker(&context.delegate_helper_name(&name, "delegate-wrap", "FromValue"));
+            if fill_array_uses_retval_count(method) {
+                Some(format!(
+                    "(() => {{ const _r = {}; return {}({}.toValues(), {}, _r[{}].toNumber()); }})()",
+                    invoke_expr,
+                    ref_marker("projectOwnedDelegateArray"),
+                    arr_expr,
+                    from_value,
+                    method_abi_output_count(method) - 1
+                ))
+            } else {
+                Some(format!(
+                    "{}({}.toValues(), {})",
+                    ref_marker("projectOwnedDelegateArray"),
+                    arr_expr,
+                    from_value
+                ))
+            }
         } else {
-            Some(converted)
+            let converted = if is_projected_delegate_type(context, Some(elem), delegate_names) {
+                format!("{}.toValues().map(v => v.isNull() ? null : v)", arr_expr)
+            } else {
+                convert_array_return(context, &arr_expr, elem, known_types, &NO_DEFERRED)
+            };
+            if fill_array_uses_retval_count(method) {
+                Some(format!(
+                    "(() => {{ const _r = {}; return {}.slice(0, _r[{}].toNumber()); }})()",
+                    invoke_expr,
+                    converted,
+                    method_abi_output_count(method) - 1
+                ))
+            } else {
+                Some(converted)
+            }
         };
     } else if let Some(output) = single_out {
         async_kind = AsyncKind::None;
@@ -652,6 +848,7 @@ pub(super) fn project_static_method(
             output,
             known_types,
             delegate_names,
+            delegate_sigs,
             &NO_DEFERRED,
         ));
         async_convert_v = None;
@@ -664,6 +861,7 @@ pub(super) fn project_static_method(
             return_type_meta,
             known_types,
             delegate_names,
+            delegate_sigs,
         );
         sync_return_expr = if return_type_meta.is_some() {
             Some(converted)
@@ -764,6 +962,7 @@ pub(super) fn project_instance_method(
             obj_expr,
             method,
             known_types,
+            delegate_type_names,
             iface,
             delegate_sigs,
             doc,
@@ -777,6 +976,7 @@ pub(super) fn project_instance_method(
             subscribe_name: String::new(),
             unsubscribe_name: format!("off{}", capitalize(&event_name)),
             callback_type: String::new(),
+            callable_type: None,
             doc,
             delegate_create: None,
             legacy_callback: None,
@@ -798,6 +998,7 @@ pub(super) fn project_instance_method(
             false,
             known_types,
             delegate_type_names,
+            delegate_sigs,
         );
         let invoke_expr = format!(
             "{}.method({}).invoke({}, [])",
@@ -812,6 +1013,7 @@ pub(super) fn project_instance_method(
             &invoke_expr,
             known_types,
             delegate_type_names,
+            delegate_sigs,
         )
         .unwrap_or_else(|| {
             convert_projected_return(
@@ -820,6 +1022,7 @@ pub(super) fn project_instance_method(
                 return_type_meta,
                 known_types,
                 delegate_type_names,
+                delegate_sigs,
             )
         });
 
@@ -831,6 +1034,8 @@ pub(super) fn project_instance_method(
             obj_expr,
             iface_methods,
             known_types,
+            delegate_type_names,
+            delegate_sigs,
         );
         let (setter_line, setter_ts_type) = match setter {
             Some((line, ts_type)) => (Some(line), ts_type),
@@ -852,11 +1057,11 @@ pub(super) fn project_instance_method(
     // Property setter (standalone — if paired with getter, handled above)
     if method.is_property_setter {
         let prop_name = to_camel_case(method.name.strip_prefix("put_").unwrap_or(&method.name));
-        let param_type = if let Some(name) = in_params
-            .first()
-            .and_then(|p| context.delegate_name(&p.typ))
-        {
-            format!("{name} | DynWinRtDelegate | DynWinRtValue | null")
+        let param_type = if let Some(name) = in_params.first().and_then(|p| {
+            supported_delegate_name(context, &p.typ, delegate_type_names, delegate_sigs)
+        }) {
+            let callable = context.delegate_helper_name(&name, "delegate-callable", "Callable");
+            format!("{name} | Omit<{callable}, never> | DynWinRtDelegate | DynWinRtValue | null")
         } else if in_params
             .first()
             .is_some_and(|p| is_delegate_type(Some(&p.typ)))
@@ -880,6 +1085,8 @@ pub(super) fn project_instance_method(
             method.vtable_index,
             obj_expr,
             in_params.first().map(|param| &param.typ),
+            delegate_type_names,
+            delegate_sigs,
         );
 
         // Check if there's a corresponding getter (if so, it will add the property)
@@ -947,13 +1154,24 @@ pub(super) fn project_instance_method(
     };
 
     let mut ts_return = if let Some(elem) = array_out_elem {
-        if is_projected_delegate_type(context, Some(elem), delegate_type_names) {
+        if let Some(name) =
+            supported_delegate_name(context, elem, delegate_type_names, delegate_sigs)
+        {
+            let callable = context.delegate_helper_name(&name, "delegate-callable", "Callable");
+            format!("Array<{callable} | null>")
+        } else if is_projected_delegate_type(context, Some(elem), delegate_type_names) {
             "Array<DynWinRtValue | null>".into()
         } else {
             ts_array_element_type(context, elem, known_types)
         }
     } else if let Some(output) = single_out {
-        output_ts_type(context, output, known_types, delegate_type_names)
+        output_ts_type(
+            context,
+            output,
+            known_types,
+            delegate_type_names,
+            delegate_sigs,
+        )
     } else {
         projected_ts_return_type(
             context,
@@ -961,6 +1179,7 @@ pub(super) fn project_instance_method(
             is_async,
             known_types,
             delegate_type_names,
+            delegate_sigs,
         )
     };
 
@@ -994,7 +1213,14 @@ pub(super) fn project_instance_method(
         };
         let progress_ts = progress_type
             .map(|p| {
-                projected_ts_return_type(context, Some(p), false, known_types, delegate_type_names)
+                projected_ts_return_type(
+                    context,
+                    Some(p),
+                    false,
+                    known_types,
+                    delegate_type_names,
+                    delegate_sigs,
+                )
             })
             .unwrap_or_else(|| "unknown".to_string());
         let p_convert = convert_projected_return(
@@ -1003,13 +1229,20 @@ pub(super) fn project_instance_method(
             progress_type,
             known_types,
             delegate_type_names,
+            delegate_sigs,
         );
         if p_convert != "_p" {
             progress_convert = Some(p_convert);
         }
         let is_action = matches!(return_type_meta, Some(TypeMeta::AsyncActionWithProgress(_)));
-        let inner_convert =
-            convert_projected_return(context, "_v", inner_type, known_types, delegate_type_names);
+        let inner_convert = convert_projected_return(
+            context,
+            "_v",
+            inner_type,
+            known_types,
+            delegate_type_names,
+            delegate_sigs,
+        );
         if is_action {
             async_kind = AsyncKind::ActionWithProgress(progress_ts);
         } else {
@@ -1019,6 +1252,7 @@ pub(super) fn project_instance_method(
                 false,
                 known_types,
                 delegate_type_names,
+                delegate_sigs,
             );
             async_kind = AsyncKind::OperationWithProgress(inner_ts, progress_ts);
         }
@@ -1038,6 +1272,7 @@ pub(super) fn project_instance_method(
                 inner_type,
                 known_types,
                 delegate_type_names,
+                delegate_sigs,
             );
             let inner_ts = projected_ts_return_type(
                 context,
@@ -1045,6 +1280,7 @@ pub(super) fn project_instance_method(
                 false,
                 known_types,
                 delegate_type_names,
+                delegate_sigs,
             );
             async_kind = AsyncKind::Operation(inner_ts);
             async_convert_v = Some(convert_v);
@@ -1059,6 +1295,7 @@ pub(super) fn project_instance_method(
             &invoke_expr,
             known_types,
             delegate_type_names,
+            delegate_sigs,
         );
         ts_return = multi_return;
         sync_return_expr = Some(multi_expr);
@@ -1074,22 +1311,47 @@ pub(super) fn project_instance_method(
         } else {
             format!("{}.asArray()", invoke_expr)
         };
-        let converted = if is_projected_delegate_type(context, Some(elem), delegate_type_names) {
-            format!("{}.toValues().map(v => v.isNull() ? null : v)", arr_expr)
-        } else {
-            convert_array_return(context, &arr_expr, elem, known_types, &NO_DEFERRED)
-        };
         sync_return_expr = None;
         async_convert_v = None;
-        array_return_expr = if fill_array_uses_retval_count(method) {
-            Some(format!(
-                "(() => {{ const _r = {}; return {}.slice(0, _r[{}].toNumber()); }})()",
-                invoke_expr,
-                converted,
-                method_abi_output_count(method) - 1
-            ))
+        array_return_expr = if let Some(name) =
+            supported_delegate_name(context, elem, delegate_type_names, delegate_sigs)
+        {
+            let from_value =
+                ref_marker(&context.delegate_helper_name(&name, "delegate-wrap", "FromValue"));
+            if fill_array_uses_retval_count(method) {
+                Some(format!(
+                    "(() => {{ const _r = {}; return {}({}.toValues(), {}, _r[{}].toNumber()); }})()",
+                    invoke_expr,
+                    ref_marker("projectOwnedDelegateArray"),
+                    arr_expr,
+                    from_value,
+                    method_abi_output_count(method) - 1
+                ))
+            } else {
+                Some(format!(
+                    "{}({}.toValues(), {})",
+                    ref_marker("projectOwnedDelegateArray"),
+                    arr_expr,
+                    from_value
+                ))
+            }
         } else {
-            Some(converted)
+            let converted = if is_projected_delegate_type(context, Some(elem), delegate_type_names)
+            {
+                format!("{}.toValues().map(v => v.isNull() ? null : v)", arr_expr)
+            } else {
+                convert_array_return(context, &arr_expr, elem, known_types, &NO_DEFERRED)
+            };
+            if fill_array_uses_retval_count(method) {
+                Some(format!(
+                    "(() => {{ const _r = {}; return {}.slice(0, _r[{}].toNumber()); }})()",
+                    invoke_expr,
+                    converted,
+                    method_abi_output_count(method) - 1
+                ))
+            } else {
+                Some(converted)
+            }
         };
     } else if let Some(output) = single_out {
         async_kind = AsyncKind::None;
@@ -1099,6 +1361,7 @@ pub(super) fn project_instance_method(
             output,
             known_types,
             delegate_type_names,
+            delegate_sigs,
             &NO_DEFERRED,
         ));
         async_convert_v = None;
@@ -1112,6 +1375,7 @@ pub(super) fn project_instance_method(
                 return_type_meta,
                 known_types,
                 delegate_type_names,
+                delegate_sigs,
             );
             sync_return_expr = Some(converted);
         } else {
@@ -1177,6 +1441,7 @@ fn project_event_add(
     obj_expr: &str,
     method: &MethodMeta,
     known_types: &HashSet<String>,
+    delegate_type_names: &HashSet<String>,
     iface: Option<&InterfaceMeta>,
     delegate_sigs: &HashMap<String, String>,
     doc: Option<DocInfo>,
@@ -1185,17 +1450,8 @@ fn project_event_add(
     let event_name = to_camel_case(method.name.strip_prefix("add_").unwrap_or(&method.name));
     let cap = capitalize(&event_name);
     let delegate_first_param = in_params.first().map(|p| &p.typ);
-    let delegate_name = delegate_first_param.and_then(|t| match t {
-        TypeMeta::Parameterized {
-            namespace,
-            name,
-            piid,
-            args,
-        } => Some(context.projected_parameterized_name(namespace, name, piid, args)),
-        TypeMeta::Delegate { name, .. } => Some(name.clone()),
-        TypeMeta::Interface { name, .. } => Some(name.clone()),
-        _ => None,
-    });
+    let delegate_name = delegate_first_param
+        .and_then(|t| supported_delegate_name(context, t, delegate_type_names, delegate_sigs));
     let suffix = method.name.strip_prefix("add_").unwrap_or(&method.name);
     let remove_idx = iface.and_then(|iface| {
         let target = format!("remove_{}", suffix);
@@ -1274,10 +1530,12 @@ fn project_event_add(
     let needs_wrap = sender_wrap.as_deref().is_some_and(|s| s != "__a0__")
         || args_wrap.as_deref().is_some_and(|s| s != "__a1__");
 
-    let delegate_name = delegate_name.filter(|name| delegate_sigs.contains_key(name));
     let delegate_create = delegate_name
         .as_ref()
         .map(|name| ref_marker(&context.delegate_helper_name(name, "delegate-create", "Create")));
+    let callable_type = delegate_name
+        .as_ref()
+        .map(|name| context.delegate_helper_name(name, "delegate-callable", "Callable"));
     // Existing on*/once* subscriptions projected only EventHandler and
     // TypedEventHandler inputs. In particular MapChanged delivered raw handles.
     let legacy_callback = delegate_name.as_ref().and_then(|name| {
@@ -1316,6 +1574,7 @@ fn project_event_add(
         subscribe_name: format!("on{}", cap),
         unsubscribe_name: format!("off{}", cap),
         callback_type,
+        callable_type,
         doc,
         delegate_create,
         legacy_callback,
@@ -1335,6 +1594,8 @@ fn find_setter_for_property(
     obj_expr: &str,
     iface_methods: Option<&[MethodMeta]>,
     known_types: &HashSet<String>,
+    delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
 ) -> Option<(String, Option<String>)> {
     let prop_suffix = getter.name.strip_prefix("get_")?;
     let setter_name = format!("put_{}", prop_suffix);
@@ -1344,8 +1605,16 @@ fn find_setter_for_property(
         .find(|m| m.name == setter_name && m.is_property_setter)?;
     let setter_in_params = get_in_params(setter);
     let setter_ts_type = setter_in_params.first().and_then(|param| {
-        if let Some(name) = context.delegate_name(&param.typ) {
-            return Some(format!("{name} | DynWinRtDelegate | DynWinRtValue | null"));
+        if let Some(name) =
+            supported_delegate_name(context, &param.typ, delegate_names, delegate_sigs)
+        {
+            let callable = context.delegate_helper_name(&name, "delegate-callable", "Callable");
+            return Some(format!(
+                "{name} | Omit<{callable}, never> | DynWinRtDelegate | DynWinRtValue | null"
+            ));
+        }
+        if is_projected_delegate_type(context, Some(&param.typ), delegate_names) {
+            return Some("DynWinRtValue | null".into());
         }
         (ireference_inner_type(&param.typ).is_some()
             || CollectionInput::from_type(&param.typ).is_some())
@@ -1358,6 +1627,8 @@ fn find_setter_for_property(
             setter.vtable_index,
             obj_expr,
             setter_in_params.first().map(|param| &param.typ),
+            delegate_names,
+            delegate_sigs,
         ),
         setter_ts_type,
     ))

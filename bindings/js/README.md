@@ -310,22 +310,26 @@ capacity. Only callback handlers receive capacities.
 Regenerate wrappers with the matching runtime to use complete delegate
 signatures: arbitrary parameter counts, GUIDs, structs, return values, explicit
 outputs, and pass/fill/receive arrays. `NameCreate(callback)` creates an owned
-native value; `NameFromValue(value)` returns an independently retained callable
-(or `null`). Ordinary method, property, and out results retain the existing
-`DynWinRtValue | null` contract, also inside arrays and promises. For a non-null
-result, call `NameFromValue(raw)` explicitly; it borrows `raw` without consuming
-it. The new view participates in `createProjectedLifetimeScope()` and can also
-be released with `releaseProjected(view)`. Nested delegate views returned by a
-call (including array elements) belong to the scope active at invocation.
-Receiving a delegate or managed object as a callback argument does not give
-that scope ownership.
-Reverse interface handlers continue
-to receive callable views. Delegate property setters accept `null`, and generated
-methods and unambiguous constructors accept a callback, an existing delegate,
-or its native value. For constructor overloads with the same argument count,
-use the named factory to pass a raw delegate without ambiguity. Callback
-shapes requiring the newer ABI check for `createWithSignature`
-before registering with native code. Regenerate with a matching addon for reference-array
+native value; `NameFromValue(value)` borrows a raw `DynWinRtValue` without
+consuming it and returns an independently retained callable (or `null`).
+Forward WinRT methods, properties, out parameters, arrays, generic collections,
+and promises return projected callables (`NameCallable | null`) directly when
+the delegate contract is supported, consuming the temporary raw handle and
+retaining `._obj` so passing the callable back to WinRT keeps native COM
+identity. Unknown or unsupported delegate contracts fail closed to raw
+`DynWinRtValue | null`. Returned callable views participate in
+`createProjectedLifetimeScope()` and can also be released with
+`releaseProjected(view)`. Nested delegate views returned by a call (including
+array elements) belong to the scope active at invocation. Receiving a delegate
+or managed object as a callback argument does not give that scope ownership.
+Reverse interface handlers continue to receive callable views. Delegate property
+setters accept `null`, and generated methods, setters, events, `NameCreate`,
+and constructors accept a callback, a projected `NameCallable`, an existing
+`DynWinRtDelegate`, or its native value (overloaded constructors with the same
+arity accept function callbacks and `NameCallable` views; use the named factory
+to pass a raw `DynWinRtValue` without ambiguity). Callback shapes requiring the
+newer ABI check for `createWithSignature` before registering with native code.
+Regenerate with a matching addon for reference-array
 (`DynWinRtValue.prototype.arrayValues`) and reference-struct
 (`DynWinRtStruct.prototype.release`) handoff; an older addon is rejected when
 the affected callback is created or invoked.

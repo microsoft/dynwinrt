@@ -226,7 +226,7 @@ pub(super) fn emit_method_stub_named(
     let return_type = method.return_type.as_ref();
 
     let is_delegate_type =
-        |typ: Option<&TypeMeta>| -> bool { typ.is_some_and(|typ| context.is_delegate_type(typ)) };
+        |typ: Option<&TypeMeta>| -> bool { typ.is_some_and(|typ| context.is_known_delegate(typ)) };
 
     let mut out = String::new();
     let body_indent = format!("{indent}    ");

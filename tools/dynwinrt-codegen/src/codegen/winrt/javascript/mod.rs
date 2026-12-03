@@ -434,6 +434,10 @@ impl JavaScriptProjectionContext {
             .map_or_else(|| format!("{name}{suffix}"), |helper| helper.name.clone())
     }
 
+    /// Return the projected name when `typ` semantically represents a delegate
+    /// (either via `TypeMeta::Delegate` or a delegate layout target). This does
+    /// not prove a generated delegate projection exists; projection callers must
+    /// gate helper emission with `project::supported_delegate_name`.
     pub(crate) fn delegate_name(&self, typ: &TypeMeta) -> Option<String> {
         let name = match typ {
             TypeMeta::Delegate { name, .. } | TypeMeta::Interface { name, .. } => name.clone(),
