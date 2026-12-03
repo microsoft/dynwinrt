@@ -199,11 +199,67 @@ def _dynwinrt_create_delegate(iid, parameter_types, callback):
         _dynwinrt_wrap_delegate_callback(callback),
     )
 
-def _dynwinrt_check_delegate_callable(callback, *, needs_signature=False):
+def _dynwinrt_check_delegate_callable(callback, *, needs_signature=False, require_sync=False):
     if needs_signature and not callable(getattr(DynWinRtDelegate, 'create_with_signature', None)):
         raise RuntimeError('This delegate requires DynWinRtDelegate.create_with_signature; install a matching dynwinrt runtime.')
-    if not callable(callback) or _implementation_async_callable(callback):
-        raise TypeError('WinRT delegate callbacks must be synchronous callables')
+    if not callable(callback):
+        raise TypeError('WinRT delegate callback must be callable')
+    if require_sync and _implementation_async_callable(callback):
+        raise TypeError('WinRT delegate callbacks with outputs must be synchronous callables')
+
+
+def _dynwinrt_delegate_create(callback, iid, build_owner, *, needs_signature=False, require_sync=False):
+    if isinstance(callback, DynWinRtDelegate):
+        value = callback.to_value()
+        try:
+            return value.cast(iid)
+        finally:
+            value.release()
+    raw = getattr(callback, '_obj', callback)
+    if isinstance(raw, DynWinRTValue):
+        if raw.is_released():
+            raise RuntimeError('WinRT delegate value has been released')
+        return DynWinRTValue.null_value() if raw.is_null() else raw.cast(iid)
+    _dynwinrt_check_delegate_callable(callback, needs_signature=needs_signature, require_sync=require_sync)
+    owner = build_owner(callback)
+    try:
+        return owner.to_value()
+    finally:
+        owner.release()
+
+
+def _dynwinrt_delegate_create_with_signature(callback, iid, signature, project_inputs, project_outputs, label, *, needs_signature=False):
+    def build_owner(fn):
+        def dispatch(*args):
+            token = _active_projected_lifetime_scope.set(None)
+            try:
+                projected = project_inputs(*args)
+            finally:
+                _active_projected_lifetime_scope.reset(token)
+            result = _implementation_sync(fn(*projected), label)
+            return project_outputs(args, result)
+        return DynWinRtDelegate.create_with_signature(iid, signature, _dynwinrt_wrap_delegate_callback(dispatch))
+    return _dynwinrt_delegate_create(callback, iid, build_owner, needs_signature=needs_signature, require_sync=True)
+
+
+def _dynwinrt_delegate_from_value(value, iid, signature, method_cache, arity, pack_inputs, unpack_result):
+    if value.is_released():
+        raise RuntimeError('WinRT delegate value has been released')
+    if value.is_null():
+        return None
+    native = value.cast(iid)
+    method = method_cache[0]
+    if method is None:
+        from dynwinrt import DynWinRTDelegateMethod
+        method = DynWinRTDelegateMethod.create(iid, signature)
+        method_cache[0] = method
+    def callback(*args):
+        if len(args) != arity:
+            raise TypeError('delegate argument count mismatch')
+        result = method.invoke(native, pack_inputs(args))
+        return unpack_result(result)
+    callback._obj = native
+    return callback
 
 
 def _dynwinrt_delegate(value, iid, parameter_types, project=None, *, needs_signature=False):

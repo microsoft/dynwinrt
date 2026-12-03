@@ -132,6 +132,19 @@ with RoApartment(), projected_lifetime_scope():
             read._obj.release()
             batch.release()
 
+        async def async_callback(*_args):
+            return {"text": "bad", "result": 0}
+
+        try:
+            package.ValueHandlerCreate(async_callback)
+        except TypeError as error:
+            assert "synchronous" in str(error)
+        else:
+            raise AssertionError("result-bearing delegate must reject async def")
+
+        async_notice = package.VoidBytesCreate(async_callback)
+        async_notice.release()
+
         null = DynWinRTValue.null_value()
         copy = package.ValueHandlerCreate(null)
         copy.release()

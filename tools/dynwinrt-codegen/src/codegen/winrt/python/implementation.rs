@@ -642,11 +642,10 @@ impl Projector<'_> {
         )
     }
 
-    fn delegate_call_body(
+    fn delegate_call_parts(
         &self,
         method: &ImplementationMethod,
-        invoke: impl FnOnce(&str) -> String,
-    ) -> Result<String, String> {
+    ) -> Result<(String, String), String> {
         let inputs = method
             .parameters
             .iter()
@@ -679,6 +678,15 @@ impl Projector<'_> {
                     .join(", ")
             ),
         };
+        Ok((inputs, returned))
+    }
+
+    fn delegate_call_body(
+        &self,
+        method: &ImplementationMethod,
+        invoke: impl FnOnce(&str) -> String,
+    ) -> Result<String, String> {
+        let (inputs, returned) = self.delegate_call_parts(method)?;
         Ok(format!(
             "        if len(args) != {}:\n            raise TypeError('delegate argument count mismatch')\n        result = {}\n        return {returned}\n",
             method.input_count,
@@ -824,8 +832,14 @@ fn project_delegate_root(
             .implementation_helper_name(iface, "delegate-callback", "Callback");
     let label = quote(&projector.plan.name);
     let signature = format!("_{name}_signature");
+    let method_cache = format!("_{name}_method");
+    let runtime_imports = if method.output_count == 0 {
+        "_dynwinrt_create_delegate, _dynwinrt_delegate_create, _dynwinrt_delegate_from_value, _dynwinrt_project_callback"
+    } else {
+        "_dynwinrt_delegate_create_with_signature, _dynwinrt_delegate_from_value"
+    };
     support.push_str(&format!(
-        "\nfrom dynwinrt import DynWinRTDelegateMethod\nfrom ._runtime import _dynwinrt_check_delegate_callable, _dynwinrt_wrap_delegate_callback, _active_projected_lifetime_scope\n{signature} = {}\n",
+        "\nfrom ._runtime import {runtime_imports}\n{signature} = {}\n{method_cache} = [None]\n",
         projector.signature(method),
     ));
     let params = projector.parameters(method, DelegateWrite)?;
@@ -937,26 +951,6 @@ fn project_delegate_root(
     } else {
         format!("({inputs},)")
     };
-    let mut dispatch = format!(
-        "        token = _active_projected_lifetime_scope.set(None)\n        try:\n            projected = {projected_inputs}\n        finally:\n            _active_projected_lifetime_scope.reset(token)\n"
-    );
-    dispatch.push_str(&if method.output_count == 0 {
-        "        return callback(*projected)\n".into()
-    } else {
-        format!(
-            "        result = _implementation_sync(callback(*projected), {label})\n        return [{}]\n",
-            outputs.join(", "),
-        )
-    });
-    let create_body = if method.output_count == 0 {
-        format!(
-            "DynWinRtDelegate.create(IID_{name}, {name}_PARAM_TYPES, _dynwinrt_wrap_delegate_callback(dispatch))"
-        )
-    } else {
-        format!(
-            "DynWinRtDelegate.create_with_signature(IID_{name}, {signature}, _dynwinrt_wrap_delegate_callback(dispatch))"
-        )
-    };
     let requirement = super::delegates::runtime_requirement(
         iface
             .methods
@@ -964,15 +958,21 @@ fn project_delegate_root(
             .find(|m| m.name == "Invoke")
             .expect("validated delegate"),
     );
-    let mut factory_body = format!(
-        "\ndef {create}(callback):\n    if isinstance(callback, DynWinRtDelegate):\n        value = callback.to_value()\n        try:\n            return value.cast(IID_{name})\n        finally:\n            value.release()\n    raw = getattr(callback, '_obj', callback)\n    if isinstance(raw, DynWinRTValue):\n        if raw.is_released():\n            raise RuntimeError('WinRT delegate value has been released')\n        return DynWinRTValue.null_value() if raw.is_null() else raw.cast(IID_{name})\n    _dynwinrt_check_delegate_callable(callback{requirement})\n    def dispatch(*args):\n{dispatch}    owner = {create_body}\n    try:\n        return owner.to_value()\n    finally:\n        owner.release()\n"
+    let create_call = if method.output_count == 0 {
+        format!(
+            "_dynwinrt_delegate_create(callback, IID_{name}, lambda fn: _dynwinrt_create_delegate(IID_{name}, {name}_PARAM_TYPES, _dynwinrt_project_callback(fn, lambda *args: {projected_inputs})){requirement})"
+        )
+    } else {
+        format!(
+            "_dynwinrt_delegate_create_with_signature(callback, IID_{name}, {signature}, lambda *args: {projected_inputs}, lambda args, result: [{}], {label}{requirement})",
+            outputs.join(", "),
+        )
+    };
+    let (call_inputs, call_returned) = projector.delegate_call_parts(method)?;
+    let factory_body = format!(
+        "\ndef {create}(callback):\n    return {create_call}\n\ndef {wrap}(value):\n    return _dynwinrt_delegate_from_value(value, IID_{name}, {signature}, {method_cache}, {}, lambda args: [{call_inputs}], lambda result: {call_returned})\n",
+        method.input_count,
     );
-    let body = projector.delegate_call_body(method, |inputs| {
-        format!("method.invoke(native, [{inputs}])")
-    })?;
-    factory_body.push_str(&format!(
-        "\n_{name}_method = None\n\ndef {wrap}(value):\n    global _{name}_method\n    if value.is_released():\n        raise RuntimeError('WinRT delegate value has been released')\n    if value.is_null():\n        return None\n    native = value.cast(IID_{name})\n    if _{name}_method is None:\n        _{name}_method = DynWinRTDelegateMethod.create(IID_{name}, {signature})\n    method = _{name}_method\n    def callback(*args):\n{body}    callback._obj = native\n    return callback\n",
-    ));
     let factory_declarations = format!(
         "def {create}(callback: {callback} | {callable} | DynWinRtDelegate | DynWinRTValue) -> DynWinRTValue: ...\ndef {wrap}(value: DynWinRTValue) -> {callable} | None: ...\n"
     );

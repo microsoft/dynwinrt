@@ -134,9 +134,14 @@ def test_delegate_rejects_async_callables_before_publication(apartment):
         async def __call__(self):
             pass
 
+    with pytest.raises(TypeError, match="callable"):
+        DynWinRtDelegate.create(iid, [], 42)
+    # Input-only notification delegates preserve legacy bare async-def behavior
+    # (documented for subscribe_* / AsyncEventScope compatibility).
+    legacy = DynWinRtDelegate.create(iid, [], coroutine)
+    legacy.release()
+
     for callback in (coroutine, generator, Handler()):
-        with pytest.raises(TypeError, match="synchronous"):
-            DynWinRtDelegate.create(iid, [], callback)
         with pytest.raises(TypeError, match="synchronous"):
             DynWinRtDelegate.create_with_signature(iid, DynWinRTMethodSig(), callback)
 
@@ -155,7 +160,7 @@ def test_delegate_reports_and_closes_an_unawaited_coroutine_result(apartment, mo
         coroutines.append(result)
         return result
 
-    owner = DynWinRtDelegate.create(iid, [], callback)
+    owner = DynWinRtDelegate.create_with_signature(iid, DynWinRTMethodSig(), callback)
     native = owner.to_value()
     with pytest.raises(OSError) as caught:
         native.invoke_delegate(iid, DynWinRTMethodSig(), [])

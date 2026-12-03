@@ -32,18 +32,6 @@ def _dynwinrt_require_sync_delegate_callable(callback):
     _dynwinrt_require_sync_callable(callback, "WinRT delegate")
 
 
-def _dynwinrt_validate_delegate_void_result(result):
-    if (
-        _implementation_inspect.iscoroutine(result)
-        or _implementation_inspect.isasyncgen(result)
-    ):
-        if _implementation_inspect.iscoroutine(result):
-            result.close()
-        raise TypeError(
-            "WinRT delegate callbacks cannot return an unawaited coroutine or async generator"
-        )
-
-
 def _dynwinrt_validate_callback_outputs(result, label):
     if (
         _implementation_inspect.isawaitable(result)

@@ -3873,6 +3873,8 @@ async def run_check(
             shared_definitions = (
                 'def _dynwinrt_enum(',
                 'def _dynwinrt_delegate(',
+                'def _dynwinrt_delegate_create(',
+                'def _dynwinrt_delegate_from_value(',
                 'def _dynwinrt_wrap_values(',
             )
             for module_path in module_paths:
@@ -4048,6 +4050,20 @@ async def run_check(
                 cr['error'] = 'shared runtime did not wrap a callable delegate'
                 return cr
             callback_value.release()
+            create_delegate = getattr(delegate_module, f'{delegate_name}Create')
+            wrap_delegate = getattr(delegate_module, f'{delegate_name}FromValue')
+            invoked = []
+            created_delegate = create_delegate(lambda s, a: invoked.append((s, a)))
+            callable_delegate = wrap_delegate(created_delegate)
+            if callable_delegate is None or wrap_delegate(raw) is not None:
+                cr['error'] = 'generated delegate Create/FromValue helper failed'
+                return cr
+            callable_delegate(None, None)
+            if invoked != [(None, None)]:
+                cr['error'] = f'generated delegate FromValue call failed: {invoked!r}'
+                return cr
+            callable_delegate._obj.release()
+            created_delegate.release()
             counters['delegate'] = 1
 
             wrapped = runtime_module._dynwinrt_wrap_values(
