@@ -34,6 +34,14 @@ helper. Apartment, message-pumping, and shutdown requirements are unchanged.
 This is not a general older-Windows compatibility or addon feature-isolation
 guarantee.
 
+For any WinRT async action or operation converted to a Promise via
+`toPromise()`, the completion callback only signals completion and schedules
+`GetResults` on the originating JS thread (via the registered WinUI
+`DispatcherQueue` when active, or Node's shared async dispatcher otherwise).
+Keeping the native async handle on its owning thread preserves apartment and
+UI-thread affinity for both void actions and data-returning operations and
+returns results directly in the JS thread's apartment.
+
 `npm run test:imports` checks every `.node` file in `dist` directly, including
 x64 and ARM64 artifacts, without loading it or requiring Visual Studio discovery
 or `dumpbin`. It rejects CoreMessaging DLL imports (including ordinal imports)

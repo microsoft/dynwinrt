@@ -960,6 +960,7 @@ interface NativeHooks {
   winrtImplementationTestBackgroundInstance(): DynWinRtValue
   winrtImplementationTestBackgroundProgress(value: DynWinRtValue): number
   winrtImplementationTestDelegateResult(value: DynWinRtValue, foreignThread?: boolean): { hresult: number; value: number }
+  winrtImplementationTestInvokeAsyncHandlerForeign(handler: DynWinRtValue, handlerIid: WinGuid, status: number): void
 }
 const hooks = createRequire(import.meta.url)('../dist/index.js') as Partial<NativeHooks>
 
@@ -1067,6 +1068,23 @@ if (!hooks.winrtImplementationTestBackgroundInstance) {
       )
       t.is(child.status, 0, `${child.error ?? ''}\n${child.stdout}\n${child.stderr}`)
       t.regex(child.stdout, new RegExp(`winrt-${mode}-ok`))
+    })
+  }
+
+  for (const mode of ['sta', 'sta-winui-queue', 'mta']) {
+    test.serial(`foreign-thread async completion runs GetResults on owning JS thread: ${mode}`, (t) => {
+      const child = spawnSync(
+        process.execPath,
+        [fileURLToPath(new URL('./foreign-async-completion-child.mjs', import.meta.url)), mode],
+        {
+          env: { ...process.env, DYNWINRT_TEST_RUNTIME: fileURLToPath(new URL('../dist/index.js', import.meta.url)) },
+          encoding: 'utf8',
+          timeout: 20_000,
+          windowsHide: true,
+        },
+      )
+      t.is(child.status, 0, `${child.error ?? ''}\n${child.stdout}\n${child.stderr}`)
+      t.regex(child.stdout, new RegExp(`foreign-async-${mode}-ok`))
     })
   }
 }
