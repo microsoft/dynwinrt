@@ -477,8 +477,11 @@ def _dynwinrt_array(value, wrap, element_type, bytes_like=False):
         return raw
     if isinstance(raw, DynWinRTArray):
         return raw.to_value()
-    if bytes_like and isinstance(raw, (bytes, bytearray)):
-        return DynWinRTArray.from_bytes(raw).to_value()
+    if bytes_like and (
+        isinstance(raw, (bytes, bytearray))
+        or (isinstance(raw, memoryview) and raw.format == 'B' and raw.ndim == 1)
+    ):
+        return _dynwinrt_bytes_array_value(raw)
     return DynWinRTArray.from_values([wrap(item) for item in raw], element_type).to_value()
 
 def _dynwinrt_vector(value, wrap, element_type):
@@ -879,6 +882,11 @@ def _dynwinrt_dispatch_progress(dispatch_state, value):
         m.add_class::<super::runtime::DynWinRTOverrideInterface>()?;
         m.add_class::<super::runtime::DynWinRTXamlRegistration>()?;
         m.add_class::<super::runtime::DynWinRTValue>()?;
+        m.add(
+            "_DynWinRTBufferBase",
+            super::runtime::create_buffer_base_type(m.py())?,
+        )?;
+        m.add_class::<super::runtime::DynWinRTIBufferExport>()?;
         m.add_class::<super::delegate_method::DynWinRTDelegateMethod>()?;
         m.add_class::<super::runtime::DynWinRTArray>()?;
         m.add_class::<super::runtime::DynWinRTStruct>()?;
@@ -927,6 +935,10 @@ _Coroutine.register(_DynWinRTAsyncWithProgress)
             .call_method1("register", (m.getattr("_dynwinrt_close_callback_gate")?,))?;
         m.add_function(wrap_pyfunction!(
             super::runtime::_managed_apartment_depth,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::runtime::_dynwinrt_bytes_array_value,
             m
         )?)?;
         m.add_function(wrap_pyfunction!(super::object_value::unbox_object, m)?)?;

@@ -71,11 +71,18 @@ fn python_projects_copied_ibuffer_conversions() {
     let known = HashSet::from(["Buffer".into(), "IBuffer".into()]);
     let implementation = common::generate_class(&class, &known, &HashSet::new(), &HashSet::new());
     let stub = common::generate_class_stub(&class, &known, &HashSet::new(), &HashSet::new());
-    assert!(implementation.contains("def from_bytes(data: bytes | bytearray) -> 'Buffer':"));
+    assert!(implementation.contains("from dynwinrt.dynwinrt import _DynWinRTBufferBase"));
+    assert!(implementation.contains("class Buffer(_DynWinRTBufferBase):"));
+    assert!(
+        implementation
+            .contains("def from_bytes(data: bytes | bytearray | memoryview) -> 'Buffer':")
+    );
     assert!(implementation.contains("return Buffer._from_native(DynWinRTValue.from_bytes(data))"));
     assert!(implementation.contains("return self._obj.to_bytes()"));
-    assert!(stub.contains("def from_bytes(data: bytes | bytearray) -> 'Buffer': ..."));
+    assert!(stub.contains("def from_bytes(data: bytes | bytearray | memoryview) -> 'Buffer': ..."));
     assert!(stub.contains("def to_bytes(self) -> bytes: ..."));
+    assert!(stub.contains("def __buffer__(self, flags: int, /) -> memoryview: ..."));
+    assert!(stub.contains("def __release_buffer__(self, buffer: memoryview, /) -> None: ..."));
 
     let interface = ibuffer();
     let implementation = common::generate_interface(
@@ -88,10 +95,19 @@ fn python_projects_copied_ibuffer_conversions() {
         &HashSet::from(["IBuffer".into()]),
         &HashSet::new(),
     );
-    assert!(implementation.contains("def from_bytes(data: bytes | bytearray) -> 'IBuffer':"));
+    assert!(implementation.contains("from dynwinrt.dynwinrt import _DynWinRTBufferBase"));
+    assert!(implementation.contains("class IBuffer(_DynWinRTBufferBase):"));
+    assert!(
+        implementation
+            .contains("def from_bytes(data: bytes | bytearray | memoryview) -> 'IBuffer':")
+    );
     assert!(implementation.contains("return IBuffer._from_native(DynWinRTValue.from_bytes(data))"));
-    assert!(stub.contains("def from_bytes(cls, data: bytes | bytearray) -> IBuffer: ..."));
+    assert!(
+        stub.contains("def from_bytes(cls, data: bytes | bytearray | memoryview) -> IBuffer: ...")
+    );
     assert!(stub.contains("def to_bytes(self) -> bytes: ..."));
+    assert!(stub.contains("def __buffer__(self, flags: int, /) -> memoryview: ..."));
+    assert!(stub.contains("def __release_buffer__(self, buffer: memoryview, /) -> None: ..."));
 }
 
 #[test]
@@ -103,6 +119,13 @@ fn lookalike_interfaces_do_not_receive_ibuffer_conversions() {
         &HashSet::from(["IBuffer".into()]),
         &HashSet::new(),
     );
+    let stub = common::generate_interface_stub(
+        &interface,
+        &HashSet::from(["IBuffer".into()]),
+        &HashSet::new(),
+    );
     assert!(!implementation.contains("def from_bytes"));
     assert!(!implementation.contains("def to_bytes"));
+    assert!(!implementation.contains("_DynWinRTBufferBase"));
+    assert!(!stub.contains("def __buffer__"));
 }

@@ -571,11 +571,11 @@ pub fn call_fill_array_1in(
 use crate::metadata_table::TypeHandle;
 
 /// Stable heap storage for array in-param data.
-/// Owns the serialized byte buffer so it stays alive for the FFI call.
-struct ArrayInSlot {
+/// Borrows contiguous ABI bytes directly or owns a serialized fallback buffer for the FFI call.
+struct ArrayInSlot<'a> {
     length: u32,
     data_ptr: *const u8,
-    _buffer: Vec<u8>, // keeps serialized bytes alive
+    _buffer: std::borrow::Cow<'a, [u8]>,
 }
 
 /// Stable heap storage for array out-param data (callee writes into these fields).
@@ -805,7 +805,7 @@ where
     let mut array_out_data_ptrs: Vec<*mut *mut c_void> = Vec::new();
 
     // Array in-param storage: pre-compute all before building ffi_args
-    let mut array_in_slots: Vec<Box<ArrayInSlot>> = Vec::new();
+    let mut array_in_slots: Vec<Box<ArrayInSlot<'_>>> = Vec::new();
     let mut native_struct_in_slots: Vec<Option<NativeStructStorage>> = Vec::new();
     let mut bstr_in_slots: Vec<BstrCallValue> = Vec::new();
     let mut native_union_in_slots: Vec<Option<NativeUnionStorage>> = Vec::new();
@@ -1198,10 +1198,16 @@ where
                 .get_value(p.value_index)
                 .as_array()
                 .expect("Expected WinRTValue::Array for array in-parameter");
-            let buffer = array_data.serialize_for_abi();
+            let length = u32::try_from(array_data.len()).map_err(|_| {
+                windows_core::Error::new(
+                    windows_core::HRESULT(0x80070057u32 as i32),
+                    "WinRT array length exceeds UINT32_MAX",
+                )
+            })?;
+            let buffer = array_data.as_abi_bytes();
             let data_ptr = buffer.as_ptr();
             array_in_slots.push(Box::new(ArrayInSlot {
-                length: array_data.len() as u32,
+                length,
                 data_ptr,
                 _buffer: buffer,
             }));

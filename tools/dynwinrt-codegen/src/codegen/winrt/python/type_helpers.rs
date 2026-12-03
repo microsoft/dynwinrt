@@ -182,7 +182,7 @@ pub(super) fn py_collection_contract_input_type(
             element
         };
         return if matches!(inner.as_ref(), TypeMeta::U8) {
-            format!("DynWinRTArray | bytes | bytearray | Sequence[{element}]")
+            format!("DynWinRTArray | bytes | bytearray | memoryview | Sequence[{element}]")
         } else {
             format!("DynWinRTArray | Sequence[{element}]")
         };
@@ -718,7 +718,7 @@ fn py_native_element_type(inner: &TypeMeta, context: &PythonProjectionContext) -
 fn py_array_param_type(inner: &TypeMeta, context: &PythonProjectionContext) -> String {
     let element = py_native_param_element_type(inner, context);
     if matches!(inner, TypeMeta::U8) {
-        format!("DynWinRTArray | bytes | bytearray | Sequence[{element}]")
+        format!("DynWinRTArray | bytes | bytearray | memoryview | Sequence[{element}]")
     } else {
         format!("DynWinRTArray | Sequence[{element}]")
     }

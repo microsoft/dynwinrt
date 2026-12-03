@@ -236,26 +236,41 @@ references by COM identity.
 
 Method inputs accept normal Python sequences and mappings in place of compatible
 WinRT collection interfaces, subject to the producer limits below.
-Byte arrays accept `bytes` and `bytearray`; GUID,
+Byte arrays accept `bytes`, `bytearray`, and 1-byte `memoryview`s (with zero-copy
+immutable backing for `bytes` and contiguous raw storage for scalar arrays); GUID,
 `DateTime`, and `TimeSpan` values use `uuid.UUID`, `datetime.datetime`, and
 `datetime.timedelta`.
 
-Generated `Windows.Storage.Streams.Buffer` and `IBuffer` projections also
-provide copied byte conversion:
+Generated `Windows.Storage.Streams.Buffer` and `IBuffer` projections provide both
+copied byte conversion and the Python Buffer Protocol (`memoryview(buf)` across
+Python 3.11–3.14):
 
 ```python
 winrt_buffer = IBuffer.from_bytes(bytearray(b"\x00\x01\xff"))
 data: bytes = winrt_buffer.to_bytes()
+
+with memoryview(winrt_buffer) as view:
+    assert bytes(view) == b"\x00\x01\xff"
+    view[0] = 0x42  # writable in-place view over Length bytes
 ```
 
-Both directions copy exactly `Length` bytes. Mutating the input or releasing
-the WinRT object does not change the returned `bytes`, and no native buffer
-pointer is exposed.
+`from_bytes` and `to_bytes` copy exactly `Length` bytes; mutating the input or
+releasing the WinRT object does not change the returned `bytes`.
+
+`memoryview(buf)` (and `DynWinRTValue.as_memoryview()` on raw `IBuffer` values)
+exposes a live, writable, zero-copy 1D byte view (`format="B"`) over the
+initialized `Length` bytes (`0 <= Length <= Capacity`) via `IBufferByteAccess`.
+Each view snapshots `Length` at creation time, so updating `buf.length` later
+does not resize an existing `memoryview`.
+While any `memoryview` remains active, `release()`, `release_projected()`,
+`ProjectedLifetimeScope.close()`, and `RoApartment.close()` raise `BufferError`
+and retain ownership so cleanup can be retried after releasing the view.
 
 Byte conversion can be repeated in independent `RoApartment` scopes. Buffer
 creation uses a call-local activation factory, so it does not retain a stale
-factory across apartment teardown. Release native values before leaving their
-apartment, or let `RoApartment` release its tracked owners:
+factory across apartment teardown. Release active `memoryview`s and native
+values before leaving their apartment, or let `RoApartment` release its tracked
+owners:
 
 ```python
 from dynwinrt import DynWinRTValue, RoApartment

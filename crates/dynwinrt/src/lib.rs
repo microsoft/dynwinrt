@@ -43,7 +43,7 @@ pub mod async_test_fixture;
 #[cfg(test)]
 mod test_apartment;
 
-pub use crate::array::ArrayData;
+pub use crate::array::{ArrayData, RawArrayBacking};
 pub use crate::composition::{
     LocalOverrideAbi, LocalOverrideInterface, LocalOverrideSizeCallback, LocalOverrideVoidCallback,
     compose_winrt, compose_winrt_with_overrides,
@@ -61,7 +61,7 @@ pub use crate::element_factory::{
     ElementFactoryGetCallback, ElementFactoryRecycleCallback, create_element_factory,
     create_element_factory_value,
 };
-pub use crate::ibuffer::{copy_from_ibuffer, copy_to_ibuffer};
+pub use crate::ibuffer::{IBufferLease, acquire_ibuffer_lease, copy_from_ibuffer, copy_to_ibuffer};
 pub use crate::metadata_table::{MetadataTable, MethodHandle, TypeHandle, TypeKind, ValueTypeData};
 pub use crate::property_value::{
     PropertyValueData, PropertyValueUnboxResult, box_property_value, unbox_property_value,

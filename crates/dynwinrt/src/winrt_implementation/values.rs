@@ -303,6 +303,20 @@ impl ValuePlan {
                 "Nonempty WinRT input array has a null data pointer",
             ));
         }
+        if crate::array::is_strictly_blittable(&self.typ) {
+            let array = unsafe {
+                ArrayData::from_blittable_abi_copy(
+                    self.typ.clone(),
+                    source.cast::<u8>(),
+                    length as usize,
+                )
+            }
+            .map_err(|cause| match cause {
+                crate::result::Error::WindowsError(err) => err,
+                other => invalid_argument(other.message()),
+            })?;
+            return Ok(WinRTValue::Array(array));
+        }
         let mut values = Vec::new();
         values
             .try_reserve_exact(length as usize)
@@ -350,6 +364,24 @@ impl ValuePlan {
             length,
             element_type: self.typ.clone(),
         };
+        if self.iid.is_none()
+            && crate::array::is_strictly_blittable(&self.typ)
+            && let Some(raw_bytes) = array.as_raw_bytes()
+        {
+            debug_assert_eq!(raw_bytes.len(), bytes);
+            if bytes != 0 {
+                if self.typ.kind() == TypeKind::Bool {
+                    for (index, &byte) in raw_bytes.iter().enumerate() {
+                        unsafe { data.cast::<u8>().add(index).write(u8::from(byte != 0)) };
+                    }
+                } else {
+                    unsafe {
+                        ptr::copy_nonoverlapping(raw_bytes.as_ptr(), data.cast::<u8>(), bytes);
+                    }
+                }
+            }
+            return Ok(prepared);
+        }
         for index in 0..array.len() {
             let value = array
                 .try_get(index)

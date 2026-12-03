@@ -6,18 +6,23 @@ use std::{
     marker::PhantomData,
     rc::Rc,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, ThreadId},
     time::Instant,
 };
 
 use dynwinrt;
-use pyo3::exceptions::{PyIndexError, PyOverflowError, PyRuntimeError, PyTypeError};
+use pyo3::buffer::PyBuffer;
+use pyo3::exceptions::{
+    PyAttributeError, PyBufferError, PyIndexError, PyOverflowError, PyRuntimeError, PyTypeError,
+    PyValueError,
+};
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBytes, PyDict, PyMemoryView};
 use windows::Win32::System::WinRT::{
     RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED, RO_INIT_TYPE, RoInitialize,
 };
@@ -2028,14 +2033,312 @@ impl DynWinRTMethodHandle {
 // ======================================================================
 
 #[pyclass(weakref, skip_from_py_object)]
-#[derive(Clone)]
 pub struct DynWinRTValue(
     pub(crate) dynwinrt::WinRTValue,
     Lifecycle,
     Option<ThreadId>,
     bool,
     pub(crate) Option<Arc<crate::async_runtime::SharedAsyncState>>,
+    OnceLock<Arc<AtomicUsize>>,
 );
+
+impl Clone for DynWinRTValue {
+    fn clone(&self) -> Self {
+        Self(
+            self.0.clone(),
+            self.1,
+            self.2,
+            self.3,
+            self.4.clone(),
+            OnceLock::new(),
+        )
+    }
+}
+
+struct PyBytesBacking(PyBackedBytes);
+
+// Safety: PyBackedBytes is immutable, Send + Sync, and holds no COM references.
+unsafe impl dynwinrt::RawArrayBacking for PyBytesBacking {
+    fn as_ptr(&self) -> *const u8 {
+        self.0.as_ref().as_ptr()
+    }
+
+    fn byte_len(&self) -> usize {
+        self.0.as_ref().len()
+    }
+
+    fn alignment(&self) -> usize {
+        1
+    }
+}
+
+fn with_1d_byte_buffer<R>(
+    data: &Bound<'_, PyAny>,
+    consume: impl FnOnce(&[u8]) -> PyResult<R>,
+) -> PyResult<R> {
+    if let Ok(bytes) = data.cast::<PyBytes>() {
+        return consume(bytes.as_bytes());
+    }
+    let py = data.py();
+    match PyBuffer::<u8>::get(data) {
+        Ok(buf) => {
+            if buf.dimensions() != 1 {
+                return Err(PyTypeError::new_err(
+                    "from_bytes: expected bytes, bytearray, or a 1D 1-byte buffer such as memoryview",
+                ));
+            }
+            if buf.is_c_contiguous() {
+                let len = buf.len_bytes();
+                let slice = if len == 0 {
+                    &[]
+                } else {
+                    unsafe { std::slice::from_raw_parts(buf.buf_ptr().cast::<u8>(), len) }
+                };
+                consume(slice)
+            } else {
+                let bytes = buf.to_vec(py)?;
+                consume(&bytes)
+            }
+        }
+        Err(err) if err.is_instance_of::<PyValueError>(py) => Err(err),
+        Err(_) => Err(PyTypeError::new_err(
+            "from_bytes: expected bytes, bytearray, or a 1D 1-byte buffer such as memoryview",
+        )),
+    }
+}
+
+fn u8_array_from_bytes_like(data: &Bound<'_, PyAny>) -> PyResult<dynwinrt::ArrayData> {
+    if let Ok(bytes) = data.cast::<PyBytes>() {
+        if bytes.as_bytes().is_empty() {
+            return Ok(dynwinrt::ArrayData::empty(TABLE.u8_type()));
+        }
+        let backed = PyBackedBytes::from(bytes.to_owned());
+        return dynwinrt::ArrayData::from_raw_backing(
+            TABLE.u8_type(),
+            Arc::new(PyBytesBacking(backed)),
+        )
+        .map_err(map_dynwinrt_error);
+    }
+    with_1d_byte_buffer(data, |slice| {
+        dynwinrt::ArrayData::from_u8_slice(TABLE.u8_type(), slice).map_err(map_dynwinrt_error)
+    })
+}
+
+#[pyfunction]
+pub(crate) fn _dynwinrt_bytes_array_value(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+) -> PyResult<Py<DynWinRTValue>> {
+    let array = u8_array_from_bytes_like(data)?;
+    Py::new(py, DynWinRTValue::new(dynwinrt::WinRTValue::Array(array)))
+}
+
+struct ExportedIBuffer {
+    lease: Option<dynwinrt::IBufferLease>,
+    exports: Arc<AtomicUsize>,
+    _owner_value: Py<DynWinRTValue>,
+    owner_thread: Option<ThreadId>,
+    release_any_thread: bool,
+    shape: pyo3::ffi::Py_ssize_t,
+    stride: pyo3::ffi::Py_ssize_t,
+}
+
+unsafe fn export_ibuffer_to_py_buffer(
+    exporter: *mut pyo3::ffi::PyObject,
+    owner: &Bound<'_, DynWinRTValue>,
+    view: *mut pyo3::ffi::Py_buffer,
+    flags: std::ffi::c_int,
+) -> PyResult<()> {
+    if view.is_null() {
+        return Err(PyBufferError::new_err("null Py_buffer pointer"));
+    }
+    unsafe {
+        (*view).obj = std::ptr::null_mut();
+        (*view).internal = std::ptr::null_mut();
+    }
+
+    let value_ref = owner.try_borrow()?;
+    value_ref.ensure_live()?;
+    let mut lease = dynwinrt::acquire_ibuffer_lease(&value_ref.0).map_err(map_dynwinrt_error)?;
+    let len = pyo3::ffi::Py_ssize_t::try_from(lease.len()).map_err(|_| {
+        PyBufferError::new_err(format!(
+            "IBuffer length {} exceeds platform Py_ssize_t maximum",
+            lease.len()
+        ))
+    })?;
+    let buf_ptr = lease.as_mut_ptr().cast::<std::ffi::c_void>();
+    let owner_thread = value_ref.2;
+    let release_any_thread = value_ref.3;
+    let exports = value_ref.increment_buffer_exports();
+    drop(value_ref);
+
+    let mut exported = Box::new(ExportedIBuffer {
+        lease: Some(lease),
+        exports,
+        _owner_value: owner.clone().unbind(),
+        owner_thread,
+        release_any_thread,
+        shape: len,
+        stride: 1,
+    });
+
+    let shape_ptr = if (flags & pyo3::ffi::PyBUF_ND) == pyo3::ffi::PyBUF_ND {
+        &mut exported.shape as *mut pyo3::ffi::Py_ssize_t
+    } else {
+        std::ptr::null_mut()
+    };
+    let strides_ptr = if (flags & pyo3::ffi::PyBUF_STRIDES) == pyo3::ffi::PyBUF_STRIDES {
+        &mut exported.stride as *mut pyo3::ffi::Py_ssize_t
+    } else {
+        std::ptr::null_mut()
+    };
+    let format_ptr = if (flags & pyo3::ffi::PyBUF_FORMAT) == pyo3::ffi::PyBUF_FORMAT {
+        c"B".as_ptr().cast_mut()
+    } else {
+        std::ptr::null_mut()
+    };
+
+    unsafe {
+        pyo3::ffi::Py_INCREF(exporter);
+        (*view).buf = buf_ptr;
+        (*view).obj = exporter;
+        (*view).len = len;
+        (*view).itemsize = 1;
+        (*view).readonly = 0;
+        (*view).ndim = 1;
+        (*view).format = format_ptr;
+        (*view).shape = shape_ptr;
+        (*view).strides = strides_ptr;
+        (*view).suboffsets = std::ptr::null_mut();
+        (*view).internal = Box::into_raw(exported).cast::<std::ffi::c_void>();
+    }
+    Ok(())
+}
+
+unsafe fn release_exported_ibuffer(view: *mut pyo3::ffi::Py_buffer) {
+    if view.is_null() {
+        return;
+    }
+    let internal = unsafe { (*view).internal };
+    if internal.is_null() {
+        return;
+    }
+    unsafe {
+        (*view).internal = std::ptr::null_mut();
+        (*view).shape = std::ptr::null_mut();
+        (*view).strides = std::ptr::null_mut();
+    }
+    let mut exported = unsafe { Box::from_raw(internal.cast::<ExportedIBuffer>()) };
+    if let Some(lease) = exported.lease.take() {
+        if must_quarantine_owner(exported.owner_thread, exported.release_any_thread) {
+            std::mem::forget(lease);
+            log_unsafe_native_owner_drop();
+        } else {
+            drop(lease);
+        }
+    }
+    exported.exports.fetch_sub(1, Ordering::Release);
+    drop(exported);
+}
+
+unsafe extern "C" fn buffer_base_getbuffer(
+    exporter: *mut pyo3::ffi::PyObject,
+    view: *mut pyo3::ffi::Py_buffer,
+    flags: std::ffi::c_int,
+) -> std::ffi::c_int {
+    let result = std::panic::catch_unwind(|| {
+        // Safety: CPython invokes bf_getbuffer while attached to Python with a valid borrowed `exporter`.
+        let py = unsafe { Python::assume_attached() };
+        let borrowed = unsafe { pyo3::Borrowed::from_ptr(py, exporter) };
+        let obj = borrowed.getattr("_obj").map_err(|err| {
+            if err.is_instance_of::<PyAttributeError>(py) {
+                PyTypeError::new_err(
+                    "buffer wrapper is missing its native DynWinRTValue '_obj' handle",
+                )
+            } else {
+                err
+            }
+        })?;
+        let owner = obj.cast::<DynWinRTValue>().map_err(|_| {
+            PyTypeError::new_err("buffer wrapper '_obj' attribute must be a DynWinRTValue")
+        })?;
+        unsafe { export_ibuffer_to_py_buffer(exporter, owner, view, flags) }
+    });
+    match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(err)) => {
+            let py = unsafe { Python::assume_attached() };
+            err.restore(py);
+            -1
+        }
+        Err(_) => {
+            let py = unsafe { Python::assume_attached() };
+            PyRuntimeError::new_err("internal Rust panic in _DynWinRTBufferBase.__getbuffer__")
+                .restore(py);
+            -1
+        }
+    }
+}
+
+unsafe extern "C" fn buffer_base_releasebuffer(
+    _exporter: *mut pyo3::ffi::PyObject,
+    view: *mut pyo3::ffi::Py_buffer,
+) {
+    let _ = std::panic::catch_unwind(|| unsafe { release_exported_ibuffer(view) });
+}
+
+/// Create the internal `_DynWinRTBufferBase` mixin type using `PyType_FromSpec`
+/// with `basicsize = 0` so subclasses (`Buffer`, `IBuffer`, and user subclasses)
+/// keep `object`'s exact C layout and `object.__new__` compatibility while
+/// exposing C-level `bf_getbuffer`/`bf_releasebuffer` on Python 3.11–3.14.
+pub(crate) fn create_buffer_base_type(py: Python<'_>) -> PyResult<Py<PyAny>> {
+    let mut slots = [
+        pyo3::ffi::PyType_Slot {
+            slot: pyo3::ffi::Py_bf_getbuffer,
+            pfunc: buffer_base_getbuffer as *mut std::ffi::c_void,
+        },
+        pyo3::ffi::PyType_Slot {
+            slot: pyo3::ffi::Py_bf_releasebuffer,
+            pfunc: buffer_base_releasebuffer as *mut std::ffi::c_void,
+        },
+        pyo3::ffi::PyType_Slot {
+            slot: 0,
+            pfunc: std::ptr::null_mut(),
+        },
+    ];
+    let mut spec = pyo3::ffi::PyType_Spec {
+        name: c"dynwinrt.dynwinrt._DynWinRTBufferBase".as_ptr(),
+        basicsize: 0,
+        itemsize: 0,
+        flags: (pyo3::ffi::Py_TPFLAGS_DEFAULT | pyo3::ffi::Py_TPFLAGS_BASETYPE) as std::ffi::c_uint,
+        slots: slots.as_mut_ptr(),
+    };
+    let raw = unsafe { pyo3::ffi::PyType_FromSpec(&mut spec) };
+    if raw.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    Ok(unsafe { Bound::from_owned_ptr(py, raw) }.unbind())
+}
+
+/// Internal buffer exporter backing `DynWinRTValue.as_memoryview()`.
+#[pyclass(name = "_DynWinRTIBufferExport")]
+pub struct DynWinRTIBufferExport(Py<DynWinRTValue>);
+
+#[pymethods]
+impl DynWinRTIBufferExport {
+    unsafe fn __getbuffer__(
+        slf: Bound<'_, Self>,
+        view: *mut pyo3::ffi::Py_buffer,
+        flags: std::ffi::c_int,
+    ) -> PyResult<()> {
+        let owner = slf.borrow().0.clone_ref(slf.py());
+        unsafe { export_ibuffer_to_py_buffer(slf.as_ptr(), owner.bind(slf.py()), view, flags) }
+    }
+
+    unsafe fn __releasebuffer__(&self, view: *mut pyo3::ffi::Py_buffer) {
+        unsafe { release_exported_ibuffer(view) };
+    }
+}
 
 impl Drop for DynWinRTValue {
     fn drop(&mut self) {
@@ -2132,6 +2435,9 @@ pub(crate) fn tracked_native_value_with_policy(
 }
 
 fn native_array_is_agile(array: &dynwinrt::ArrayData) -> PyResult<bool> {
+    if !array.contains_com_references() {
+        return Ok(true);
+    }
     for index in 0..array.len() {
         if !native_value_is_agile(&array.try_get(index).map_err(map_dynwinrt_error)?)? {
             return Ok(false);
@@ -2256,13 +2562,42 @@ impl DynWinRTValue {
 
     pub(crate) fn new(value: dynwinrt::WinRTValue) -> Self {
         let shared = Self::async_state_for(&value);
-        Self(value, Lifecycle::Live, None, false, shared)
+        Self(value, Lifecycle::Live, None, false, shared, OnceLock::new())
     }
 
     fn new_managed(value: dynwinrt::WinRTValue, release_any_thread: bool) -> Self {
         let owner = current_native_owner_thread(value.contains_com_references());
         let shared = Self::async_state_for(&value);
-        Self(value, Lifecycle::Live, owner, release_any_thread, shared)
+        Self(
+            value,
+            Lifecycle::Live,
+            owner,
+            release_any_thread,
+            shared,
+            OnceLock::new(),
+        )
+    }
+
+    fn active_buffer_exports(&self) -> usize {
+        self.5
+            .get()
+            .map_or(0, |counter| counter.load(Ordering::Acquire))
+    }
+
+    fn increment_buffer_exports(&self) -> Arc<AtomicUsize> {
+        let counter = self.5.get_or_init(|| Arc::new(AtomicUsize::new(0)));
+        counter.fetch_add(1, Ordering::AcqRel);
+        Arc::clone(counter)
+    }
+
+    fn ensure_no_active_buffer_exports(&self) -> PyResult<()> {
+        let count = self.active_buffer_exports();
+        if count > 0 {
+            return Err(PyBufferError::new_err(format!(
+                "cannot release a WinRT IBuffer while {count} exported memoryview(s) are still active; release all memoryviews and retry"
+            )));
+        }
+        Ok(())
     }
 
     fn check_async_release(
@@ -2440,21 +2775,13 @@ impl DynWinRTValue {
             .and_then(|value| tracked_native_value(py, value))
     }
 
-    /// Create an owned WinRT IBuffer by copying Python bytes or bytearray data.
+    /// Create an owned WinRT IBuffer by copying Python bytes, bytearray, or a 1D 1-byte buffer.
     #[staticmethod]
     fn from_bytes(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Py<DynWinRTValue>> {
-        let bytes = if let Ok(data) = data.cast::<pyo3::types::PyBytes>() {
-            data.as_bytes().to_vec()
-        } else if let Ok(data) = data.cast::<pyo3::types::PyByteArray>() {
-            data.to_vec()
-        } else {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "from_bytes: expected bytes or bytearray",
-            ));
-        };
-        dynwinrt::copy_to_ibuffer(&bytes)
-            .map_err(map_dynwinrt_error)
-            .and_then(|value| tracked_native_value(py, value))
+        let value = with_1d_byte_buffer(data, |slice| {
+            dynwinrt::copy_to_ibuffer(slice).map_err(map_dynwinrt_error)
+        })?;
+        tracked_native_value(py, value)
     }
 
     /// Compose a WinUI `Microsoft.UI.Xaml.Application` whose outer object
@@ -2690,10 +3017,12 @@ impl DynWinRTValue {
     }
 
     fn _check_apartment_release(&self, py: Python<'_>) -> PyResult<()> {
+        self.ensure_no_active_buffer_exports()?;
         self.check_async_release(py, super::async_runtime::ReleaseTarget::Apartment)
     }
 
     fn _check_scope_release(&self, py: Python<'_>) -> PyResult<()> {
+        self.ensure_no_active_buffer_exports()?;
         self.check_async_release(py, super::async_runtime::ReleaseTarget::Scope)
     }
 
@@ -2858,11 +3187,20 @@ impl DynWinRTValue {
     }
 
     /// Copy the initialized bytes from a WinRT IBuffer into Python bytes.
-    fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
+    fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         self.ensure_live()?;
-        dynwinrt::copy_from_ibuffer(&self.0)
-            .map(|bytes| pyo3::types::PyBytes::new(py, &bytes))
-            .map_err(map_dynwinrt_error)
+        let lease = dynwinrt::acquire_ibuffer_lease(&self.0).map_err(map_dynwinrt_error)?;
+        Ok(PyBytes::new(py, lease.as_slice()))
+    }
+
+    /// Return a live, writable, zero-copy `memoryview` over the initialized
+    /// (`Length`) bytes of a WinRT IBuffer via `IBufferByteAccess`.
+    fn as_memoryview<'py>(
+        slf: &Bound<'py, Self>,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyMemoryView>> {
+        let exporter = Bound::new(py, DynWinRTIBufferExport(slf.clone().unbind()))?;
+        PyMemoryView::from(exporter.as_any())
     }
 
     fn is_null(&self) -> bool {
@@ -2888,7 +3226,8 @@ impl DynWinRTValue {
             value.check_input("collection input", InputSlot::Argument(0))?;
             match &value.0 {
                 dynwinrt::WinRTValue::Array(data) => {
-                    (0..data.len()).any(|index| data.get(index).is_null_object())
+                    data.contains_com_references()
+                        && (0..data.len()).any(|index| data.get(index).is_null_object())
                 }
                 other => other.is_null_object(),
             }
@@ -2947,6 +3286,7 @@ impl DynWinRTValue {
             return Ok(());
         }
         ensure_native_owner_thread(self.2, self.3, "DynWinRTValue")?;
+        self.ensure_no_active_buffer_exports()?;
         if let Some(shared) = self.4.take() {
             shared.clear_raw_progress();
         }
@@ -3187,49 +3527,77 @@ impl DynWinRTArray {
             .collect()
     }
 
-    // -- Typed list extraction (works for both Values and CoTaskMem arrays) --
+    // -- Typed list extraction (fast contiguous paths for Raw & CoTaskMem arrays) --
 
     fn to_i8_list(&self) -> PyResult<Vec<i32>> {
         let data = self.data()?;
+        if data.element_type.kind() == dynwinrt::TypeKind::I8
+            && let Some(slice) = unsafe { data.try_as_typed_slice::<i8>() }
+        {
+            return Ok(slice.iter().map(|&v| i32::from(v)).collect());
+        }
         Ok((0..data.len())
             .map(|i| data.get(i).as_i32().unwrap_or(0))
             .collect())
     }
-    fn to_u8_list(&self) -> PyResult<Vec<u8>> {
-        let data = self.data()?;
-        Ok((0..data.len())
-            .map(|i| match data.get(i) {
-                dynwinrt::WinRTValue::U8(v) => v,
-                other => other.as_i32().unwrap_or(0) as u8,
-            })
-            .collect())
+    fn to_u8_list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        self.to_bytes(py)
     }
     fn to_i16_list(&self) -> PyResult<Vec<i32>> {
         let data = self.data()?;
+        if data.element_type.kind() == dynwinrt::TypeKind::I16
+            && let Some(slice) = unsafe { data.try_as_typed_slice::<i16>() }
+        {
+            return Ok(slice.iter().map(|&v| i32::from(v)).collect());
+        }
         Ok((0..data.len())
             .map(|i| data.get(i).as_i32().unwrap_or(0))
             .collect())
     }
     fn to_u16_list(&self) -> PyResult<Vec<u32>> {
         let data = self.data()?;
+        if matches!(
+            data.element_type.kind(),
+            dynwinrt::TypeKind::U16 | dynwinrt::TypeKind::Char16
+        ) && let Some(slice) = unsafe { data.try_as_typed_slice::<u16>() }
+        {
+            return Ok(slice.iter().map(|&v| u32::from(v)).collect());
+        }
         Ok((0..data.len())
             .map(|i| data.get(i).as_i32().unwrap_or(0) as u32)
             .collect())
     }
     fn to_i32_list(&self) -> PyResult<Vec<i32>> {
         let data = self.data()?;
+        if matches!(
+            data.element_type.underlying_kind(),
+            dynwinrt::TypeKind::I32 | dynwinrt::TypeKind::HResult
+        ) && let Some(slice) = unsafe { data.try_as_typed_slice::<i32>() }
+        {
+            return Ok(slice.to_vec());
+        }
         (0..data.len())
             .map(|i| data.get_i32(i).map_err(map_dynwinrt_error))
             .collect()
     }
     fn to_u32_list(&self) -> PyResult<Vec<u32>> {
         let data = self.data()?;
+        if data.element_type.underlying_kind() == dynwinrt::TypeKind::U32
+            && let Some(slice) = unsafe { data.try_as_typed_slice::<u32>() }
+        {
+            return Ok(slice.to_vec());
+        }
         (0..data.len())
             .map(|i| data.get_u32(i).map_err(map_dynwinrt_error))
             .collect()
     }
     fn to_f32_list(&self) -> PyResult<Vec<f32>> {
         let data = self.data()?;
+        if data.element_type.kind() == dynwinrt::TypeKind::F32
+            && let Some(slice) = unsafe { data.try_as_typed_slice::<f32>() }
+        {
+            return Ok(slice.to_vec());
+        }
         Ok((0..data.len())
             .map(|i| match data.get(i) {
                 dynwinrt::WinRTValue::F32(v) => v,
@@ -3240,6 +3608,11 @@ impl DynWinRTArray {
     }
     fn to_f64_list(&self) -> PyResult<Vec<f64>> {
         let data = self.data()?;
+        if data.element_type.kind() == dynwinrt::TypeKind::F64
+            && let Some(slice) = unsafe { data.try_as_typed_slice::<f64>() }
+        {
+            return Ok(slice.to_vec());
+        }
         Ok((0..data.len())
             .map(|i| match data.get(i) {
                 dynwinrt::WinRTValue::F64(v) => v,
@@ -3250,6 +3623,11 @@ impl DynWinRTArray {
     }
     fn to_i64_list(&self) -> PyResult<Vec<i64>> {
         let data = self.data()?;
+        if data.element_type.kind() == dynwinrt::TypeKind::I64
+            && let Some(slice) = unsafe { data.try_as_typed_slice::<i64>() }
+        {
+            return Ok(slice.to_vec());
+        }
         Ok((0..data.len())
             .map(|i| match data.get(i) {
                 dynwinrt::WinRTValue::I64(v) => v,
@@ -3259,6 +3637,11 @@ impl DynWinRTArray {
     }
     fn to_u64_list(&self) -> PyResult<Vec<u64>> {
         let data = self.data()?;
+        if data.element_type.kind() == dynwinrt::TypeKind::U64
+            && let Some(slice) = unsafe { data.try_as_typed_slice::<u64>() }
+        {
+            return Ok(slice.to_vec());
+        }
         Ok((0..data.len())
             .map(|i| match data.get(i) {
                 dynwinrt::WinRTValue::U64(v) => v,
@@ -3276,88 +3659,79 @@ impl DynWinRTArray {
             .collect())
     }
 
-    // -- Construction from Python lists --
+    // -- Construction from Python lists (contiguous aligned storage) --
 
     #[staticmethod]
     fn from_i8_values(values: Vec<i32>) -> PyResult<DynWinRTArray> {
-        let wvals: Vec<dynwinrt::WinRTValue> = values
+        let raw: Vec<i8> = values
             .into_iter()
-            .map(|value| {
-                Ok(dynwinrt::WinRTValue::I8(checked_i8(
-                    value,
-                    "from_i8_values",
-                )?))
-            })
+            .map(|value| checked_i8(value, "from_i8_values"))
             .collect::<PyResult<_>>()?;
-        Ok(Self::scalar_array(TABLE.i8_type(), &wvals))
+        let data = dynwinrt::ArrayData::from_i8_slice(TABLE.i8_type(), &raw)
+            .map_err(map_dynwinrt_error)?;
+        Ok(Self(Some(data), None, false))
     }
     #[staticmethod]
-    fn from_u8_values(values: Vec<u8>) -> DynWinRTArray {
-        let wvals: Vec<dynwinrt::WinRTValue> =
-            values.into_iter().map(dynwinrt::WinRTValue::U8).collect();
-        Self::scalar_array(TABLE.u8_type(), &wvals)
+    fn from_u8_values(values: Vec<u8>) -> PyResult<DynWinRTArray> {
+        let data = dynwinrt::ArrayData::from_u8_slice(TABLE.u8_type(), &values)
+            .map_err(map_dynwinrt_error)?;
+        Ok(Self(Some(data), None, false))
     }
     #[staticmethod]
     fn from_i16_values(values: Vec<i32>) -> PyResult<DynWinRTArray> {
-        let wvals: Vec<dynwinrt::WinRTValue> = values
+        let raw: Vec<i16> = values
             .into_iter()
-            .map(|value| {
-                Ok(dynwinrt::WinRTValue::I16(checked_i16(
-                    value,
-                    "from_i16_values",
-                )?))
-            })
+            .map(|value| checked_i16(value, "from_i16_values"))
             .collect::<PyResult<_>>()?;
-        Ok(Self::scalar_array(TABLE.i16_type(), &wvals))
+        let data = dynwinrt::ArrayData::from_i16_slice(TABLE.i16_type(), &raw)
+            .map_err(map_dynwinrt_error)?;
+        Ok(Self(Some(data), None, false))
     }
     #[staticmethod]
     fn from_u16_values(values: Vec<u32>) -> PyResult<DynWinRTArray> {
-        let wvals: Vec<dynwinrt::WinRTValue> = values
+        let raw: Vec<u16> = values
             .into_iter()
-            .map(|value| {
-                Ok(dynwinrt::WinRTValue::U16(checked_u16(
-                    value,
-                    "from_u16_values",
-                )?))
-            })
+            .map(|value| checked_u16(value, "from_u16_values"))
             .collect::<PyResult<_>>()?;
-        Ok(Self::scalar_array(TABLE.u16_type(), &wvals))
+        let data = dynwinrt::ArrayData::from_u16_slice(TABLE.u16_type(), &raw)
+            .map_err(map_dynwinrt_error)?;
+        Ok(Self(Some(data), None, false))
     }
     #[staticmethod]
-    fn from_i32_values(values: Vec<i32>) -> DynWinRTArray {
-        let wvals: Vec<dynwinrt::WinRTValue> =
-            values.into_iter().map(dynwinrt::WinRTValue::I32).collect();
-        Self::scalar_array(TABLE.i32_type(), &wvals)
+    fn from_i32_values(values: Vec<i32>) -> PyResult<DynWinRTArray> {
+        let data = dynwinrt::ArrayData::from_i32_slice(TABLE.i32_type(), &values)
+            .map_err(map_dynwinrt_error)?;
+        Ok(Self(Some(data), None, false))
     }
     #[staticmethod]
-    fn from_u32_values(values: Vec<u32>) -> DynWinRTArray {
-        let wvals: Vec<dynwinrt::WinRTValue> =
-            values.into_iter().map(dynwinrt::WinRTValue::U32).collect();
-        Self::scalar_array(TABLE.u32_type(), &wvals)
+    fn from_u32_values(values: Vec<u32>) -> PyResult<DynWinRTArray> {
+        let data = dynwinrt::ArrayData::from_u32_slice(TABLE.u32_type(), &values)
+            .map_err(map_dynwinrt_error)?;
+        Ok(Self(Some(data), None, false))
     }
     #[staticmethod]
-    fn from_f32_values(values: Vec<f32>) -> DynWinRTArray {
-        let wvals: Vec<dynwinrt::WinRTValue> =
-            values.into_iter().map(dynwinrt::WinRTValue::F32).collect();
-        Self::scalar_array(TABLE.f32_type(), &wvals)
+    fn from_f32_values(values: Vec<f32>) -> PyResult<DynWinRTArray> {
+        let data = dynwinrt::ArrayData::from_f32_slice(TABLE.f32_type(), &values)
+            .map_err(map_dynwinrt_error)?;
+        Ok(Self(Some(data), None, false))
     }
     #[staticmethod]
-    fn from_f64_values(values: Vec<f64>) -> DynWinRTArray {
-        let wvals: Vec<dynwinrt::WinRTValue> =
-            values.into_iter().map(dynwinrt::WinRTValue::F64).collect();
-        Self::scalar_array(TABLE.f64_type(), &wvals)
+    fn from_f64_values(values: Vec<f64>) -> PyResult<DynWinRTArray> {
+        let data = dynwinrt::ArrayData::from_f64_slice(TABLE.f64_type(), &values)
+            .map_err(map_dynwinrt_error)?;
+        Ok(Self(Some(data), None, false))
     }
     #[staticmethod]
-    fn from_i64_values(values: Vec<i64>) -> DynWinRTArray {
-        let wvals: Vec<dynwinrt::WinRTValue> =
-            values.into_iter().map(dynwinrt::WinRTValue::I64).collect();
-        Self::scalar_array(TABLE.i64_type(), &wvals)
+    fn from_i64_values(values: Vec<i64>) -> PyResult<DynWinRTArray> {
+        let data = dynwinrt::ArrayData::from_i64_slice(TABLE.i64_type(), &values)
+            .map_err(map_dynwinrt_error)?;
+        Ok(Self(Some(data), None, false))
     }
     #[staticmethod]
-    fn from_u64_values(values: Vec<u64>) -> DynWinRTArray {
-        let wvals: Vec<dynwinrt::WinRTValue> =
-            values.into_iter().map(dynwinrt::WinRTValue::U64).collect();
-        Self::scalar_array(TABLE.u64_type(), &wvals)
+    fn from_u64_values(values: Vec<u64>) -> PyResult<DynWinRTArray> {
+        let data = dynwinrt::ArrayData::from_u64_slice(TABLE.u64_type(), &values)
+            .map_err(map_dynwinrt_error)?;
+        Ok(Self(Some(data), None, false))
     }
     #[staticmethod]
     fn from_string_values(values: Vec<String>) -> DynWinRTArray {
@@ -3403,10 +3777,15 @@ impl DynWinRTArray {
         )
     }
 
-    /// Return the u8 array data as a Python `bytes` object. Safe for both
-    /// `Values`-backed and `CoTaskMem`-backed arrays.
-    fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
+    /// Return the u8 array data as a Python `bytes` object. Fast-paths contiguous
+    /// `Raw` and `CoTaskMem` storage and falls back safely for `Values` arrays.
+    fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let data = self.data()?;
+        if data.element_type.kind() == dynwinrt::TypeKind::U8
+            && let Some(slice) = unsafe { data.try_as_typed_slice::<u8>() }
+        {
+            return Ok(PyBytes::new(py, slice));
+        }
         let len = data.len();
         let mut buf: Vec<u8> = Vec::with_capacity(len);
         for i in 0..len {
@@ -3415,26 +3794,14 @@ impl DynWinRTArray {
                 other => other.as_i32().unwrap_or(0) as u8,
             });
         }
-        Ok(pyo3::types::PyBytes::new(py, &buf))
+        Ok(PyBytes::new(py, &buf))
     }
 
-    /// Build a u8 DynWinRTArray from a Python `bytes` or `bytearray` (much more
-    /// efficient than `from_u8_values` for large byte buffers because the caller
-    /// avoids boxing each byte into a Python int).
+    /// Build a u8 DynWinRTArray from Python `bytes` (zero-copy immutable backing),
+    /// `bytearray`, or a 1-byte buffer such as `memoryview`.
     #[staticmethod]
     fn from_bytes(data: &Bound<'_, PyAny>) -> PyResult<DynWinRTArray> {
-        let slice: Vec<u8> = if let Ok(b) = data.cast::<pyo3::types::PyBytes>() {
-            b.as_bytes().to_vec()
-        } else if let Ok(ba) = data.cast::<pyo3::types::PyByteArray>() {
-            ba.to_vec()
-        } else {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "from_bytes: expected bytes or bytearray",
-            ));
-        };
-        let wvals: Vec<dynwinrt::WinRTValue> =
-            slice.into_iter().map(dynwinrt::WinRTValue::U8).collect();
-        Ok(Self::scalar_array(TABLE.u8_type(), &wvals))
+        Ok(Self(Some(u8_array_from_bytes_like(data)?), None, false))
     }
 
     /// Wrap as DynWinRTValue::Array for passing to call().

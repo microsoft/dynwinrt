@@ -163,3 +163,59 @@ test('round-trip WinRT structs through Geopoint', (t) => {
     t.deepEqual([position.getF64(0), position.getF64(1), position.getF64(2)], expected)
   }
 })
+
+test('contiguous scalar and Uint8Array arrays round-trip through DataWriter', (t) => {
+  t.deepEqual(DynWinRtArray.fromI8Values([-128, 0, 127]).toI8Vec(), [-128, 0, 127])
+  t.deepEqual(DynWinRtArray.fromU8Values([0, 1, 255]).toU8Vec(), [0, 1, 255])
+  t.deepEqual(DynWinRtArray.fromI16Values([-32768, 0, 32767]).toI16Vec(), [-32768, 0, 32767])
+  t.deepEqual(DynWinRtArray.fromU16Values([0, 1000, 65535]).toU16Vec(), [0, 1000, 65535])
+  t.deepEqual(DynWinRtArray.fromI32Values([-2147483648, 42, 2147483647]).toI32Vec(), [-2147483648, 42, 2147483647])
+  t.deepEqual(DynWinRtArray.fromU32Values([0, 42, 0xffffffff]).toU32Vec(), [0, 42, 0xffffffff])
+  t.deepEqual(DynWinRtArray.fromF32Values([-1.5, 0, 2.25]).toF32Vec(), [-1.5, 0, 2.25])
+  t.deepEqual(DynWinRtArray.fromF64Values([-1.5, 0, 3.125]).toF64Vec(), [-1.5, 0, 3.125])
+  t.deepEqual(DynWinRtArray.fromI64Values([-(1n << 60n), 0n, 1n << 60n]).toI64Vec(), [-(1n << 60n), 0n, 1n << 60n])
+  t.deepEqual(DynWinRtArray.fromU64Values([0n, (1n << 63n) + 7n]).toU64Vec(), [0n, (1n << 63n) + 7n])
+  t.deepEqual(DynWinRtArray.fromHresultValues([-2147467262, 0]).toI32Vec(), [-2147467262, 0])
+
+  const payload = new Uint8Array(64 * 1024)
+  for (let i = 0; i < payload.length; i++) {
+    payload[i] = i & 0xff
+  }
+  const arr = DynWinRtArray.fromUint8Array(payload)
+  t.deepEqual(arr.toBuffer(), Buffer.from(payload))
+
+  const writerIid = WinGuid.parse('64b89265-d341-4922-b38a-dd4af8808c4e')
+  let writerInterface = DynWinRtType.registerInterface('IDataWriterContiguousTest', writerIid)
+  for (let slot = 6; slot < 12; slot++) {
+    writerInterface = writerInterface.addMethod(`Unused${slot}`, new DynWinRtMethodSig())
+  }
+  writerInterface = writerInterface.addMethod(
+    'WriteBytes',
+    new DynWinRtMethodSig().addIn(DynWinRtType.arrayType(DynWinRtType.u8())),
+  )
+  for (let slot = 13; slot < 31; slot++) {
+    writerInterface = writerInterface.addMethod(`Unused${slot}`, new DynWinRtMethodSig())
+  }
+  writerInterface = writerInterface.addMethod(
+    'DetachBuffer',
+    new DynWinRtMethodSig().addOut(DynWinRtType.object()),
+  )
+  const writeBytes = writerInterface.method(12)
+  const detachBuffer = writerInterface.method(31)
+  const activationFactoryIid = WinGuid.parse('00000035-0000-0000-c000-000000000046')
+  const activateInstance = registerMethodAt(
+    'IActivationFactoryDataWriterTest',
+    activationFactoryIid,
+    6,
+    'ActivateInstance',
+    new DynWinRtMethodSig().addOut(DynWinRtType.object()),
+  )
+  const factory = own(t, DynWinRtValue.activationFactory('Windows.Storage.Streams.DataWriter'))
+  const writer = own(t, activateInstance.invoke(factory, []))
+  const writerView = own(t, writer.cast(writerIid))
+  const arg = own(t, arr.toValue())
+  writeBytes.invoke(writerView, [arg])
+  const detached = own(t, detachBuffer.invoke(writerView, []))
+  t.deepEqual(detached.toBuffer(), Buffer.from(payload))
+})
+

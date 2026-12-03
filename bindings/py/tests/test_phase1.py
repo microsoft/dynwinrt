@@ -1723,7 +1723,86 @@ def test_bytes_round_trip_binary():
 def test_from_bytes_accepts_bytearray():
     data = bytearray(b"\x00\x01\x02\xff")
     arr = DynWinRTArray.from_bytes(data)
-    assert arr.to_bytes() == bytes(data)
+    data[:] = b"\x09" * len(data)
+    assert arr.to_bytes() == b"\x00\x01\x02\xff"
+
+
+def test_from_bytes_accepts_memoryview_and_rejects_invalid():
+    import array as py_array
+
+    src = bytearray(b"0123456789")
+    mv = memoryview(src)
+    sliced = mv[2:7]
+    strided = mv[1:9:2]
+    arr_slice = DynWinRTArray.from_bytes(sliced)
+    arr_stride = DynWinRTArray.from_bytes(strided)
+    src[:] = b"xxxxxxxxxx"
+    assert arr_slice.to_bytes() == b"23456"
+    assert arr_stride.to_bytes() == b"1357"
+
+    with pytest.raises(TypeError, match="from_bytes"):
+        DynWinRTArray.from_bytes("not bytes")
+    with pytest.raises(TypeError, match="from_bytes"):
+        DynWinRTArray.from_bytes(memoryview(py_array.array("i", [1, 2, 3])))
+
+    mv_2d = memoryview(b"abcd").cast("B", (2, 2))
+    mv_0d = memoryview(b"a").cast("B", ())
+    try:
+        for bad_view in (mv_2d, mv_0d):
+            with pytest.raises(TypeError, match="1D"):
+                DynWinRTArray.from_bytes(bad_view)
+            with pytest.raises(TypeError, match="1D"):
+                DynWinRTValue.from_bytes(bad_view)
+    finally:
+        mv_2d.release()
+        mv_0d.release()
+
+    strided.release()
+    sliced.release()
+    mv.release()
+    with pytest.raises(ValueError):
+        DynWinRTArray.from_bytes(mv)
+    with pytest.raises(ValueError):
+        DynWinRTValue.from_bytes(mv)
+
+
+def test_buffer_base_propagates_non_attribute_errors_from_obj_property():
+    from dynwinrt.dynwinrt import _DynWinRTBufferBase
+
+    class MissingObj(_DynWinRTBufferBase):
+        pass
+
+    class FailingObj(_DynWinRTBufferBase):
+        @property
+        def _obj(self):
+            raise RuntimeError("boom from _obj")
+
+    with pytest.raises(TypeError, match="missing its native DynWinRTValue '_obj' handle"):
+        memoryview(MissingObj())
+    with pytest.raises(RuntimeError, match="boom from _obj"):
+        memoryview(FailingObj())
+
+
+def test_contiguous_scalar_array_round_trips():
+    assert DynWinRTArray.from_i8_values([-128, 0, 127]).to_i8_list() == [-128, 0, 127]
+    assert DynWinRTArray.from_u8_values([0, 1, 255]).to_u8_list() == b"\x00\x01\xff"
+    assert DynWinRTArray.from_i16_values([-32768, 0, 32767]).to_i16_list() == [-32768, 0, 32767]
+    assert DynWinRTArray.from_u16_values([0, 1000, 65535]).to_u16_list() == [0, 1000, 65535]
+    assert DynWinRTArray.from_i32_values([-2147483648, 42, 2147483647]).to_i32_list() == [
+        -2147483648,
+        42,
+        2147483647,
+    ]
+    assert DynWinRTArray.from_u32_values([0, 42, 4294967295]).to_u32_list() == [0, 42, 4294967295]
+    assert DynWinRTArray.from_i64_values([-(2**62), 0, 2**62]).to_i64_list() == [
+        -(2**62),
+        0,
+        2**62,
+    ]
+    assert DynWinRTArray.from_u64_values([0, 2**63 + 7]).to_u64_list() == [0, 2**63 + 7]
+    assert DynWinRTArray.from_f32_values([-1.5, 0.0, 2.25]).to_f32_list() == [-1.5, 0.0, 2.25]
+    assert DynWinRTArray.from_f64_values([-1.5, 0.0, 3.125]).to_f64_list() == [-1.5, 0.0, 3.125]
+    assert DynWinRTArray.from_i32_values([]).to_i32_list() == []
 
 
 def test_ibuffer_bytes_round_trip_and_copy_isolation():
@@ -1740,13 +1819,132 @@ def test_ibuffer_bytes_round_trip_and_copy_isolation():
     assert copied == b"\x00\x01\x02\x00\xff\x80"
 
 
+def test_ibuffer_as_memoryview_zero_copy_flags_and_release_guard():
+    import collections.abc
+    import ctypes
+    import io
+    import struct
+    import sys
+
+    if sys.version_info >= (3, 12):
+        assert not isinstance(DynWinRTValue.from_i32(42), collections.abc.Buffer)
+
+    empty = DynWinRTValue.from_bytes(b"")
+    with empty.as_memoryview() as mv_empty:
+        assert len(mv_empty) == 0
+        assert mv_empty.format == "B"
+        assert mv_empty.ndim == 1
+        assert mv_empty.shape == (0,)
+        assert mv_empty.strides == (1,)
+        assert mv_empty.readonly is False
+        assert bytes(mv_empty) == b""
+    empty.release()
+
+    value = DynWinRTValue.from_bytes(b"\x01\x02\x03\x04\x05\x06\x07\x08")
+    mv1 = value.as_memoryview()
+    mv2 = value.as_memoryview()
+    sub = mv1[2:6]
+    assert bytes(mv1) == b"\x01\x02\x03\x04\x05\x06\x07\x08"
+    assert bytes(sub) == b"\x03\x04\x05\x06"
+
+    # In-place mutation is immediately visible across views and to_bytes().
+    mv1[0] = 0xAA
+    struct.pack_into("<I", mv1, 4, 0x11223344)
+    assert bytes(mv2) == b"\xaa\x02\x03\x04\x44\x33\x22\x11"
+    assert value.to_bytes() == b"\xaa\x02\x03\x04\x44\x33\x22\x11"
+    assert io.BytesIO(b"XY").readinto(sub) == 2
+    assert bytes(mv2[2:4]) == b"XY"
+
+    # Copying from a memoryview into a new IBuffer isolates the copy.
+    cloned = DynWinRTValue.from_bytes(mv2[1:5])
+    mv2[1] = 0xFF
+    assert cloned.to_bytes() == b"\x02XY\x44"
+    cloned.release()
+
+    # Release must fail closed while any memoryview or slice remains active.
+    with pytest.raises(BufferError):
+        value.release()
+    assert not value.is_released()
+    mv1.release()
+    with pytest.raises(BufferError):
+        value.release()
+    sub.release()
+    with pytest.raises(BufferError):
+        value.release()
+    mv2.release()
+
+    # Verify PyObject_GetBuffer flag compliance directly on the exported object.
+    class PyBufferStruct(ctypes.Structure):
+        _fields_ = [
+            ("buf", ctypes.c_void_p),
+            ("obj", ctypes.c_void_p),
+            ("len", ctypes.c_ssize_t),
+            ("itemsize", ctypes.c_ssize_t),
+            ("readonly", ctypes.c_int),
+            ("ndim", ctypes.c_int),
+            ("format", ctypes.c_char_p),
+            ("shape", ctypes.POINTER(ctypes.c_ssize_t)),
+            ("strides", ctypes.POINTER(ctypes.c_ssize_t)),
+            ("suboffsets", ctypes.POINTER(ctypes.c_ssize_t)),
+            ("internal", ctypes.c_void_p),
+        ]
+
+    get_buffer = ctypes.pythonapi.PyObject_GetBuffer
+    get_buffer.argtypes = [ctypes.py_object, ctypes.POINTER(PyBufferStruct), ctypes.c_int]
+    get_buffer.restype = ctypes.c_int
+    release_buffer = ctypes.pythonapi.PyBuffer_Release
+    release_buffer.argtypes = [ctypes.POINTER(PyBufferStruct)]
+    release_buffer.restype = None
+
+    with value.as_memoryview() as exporter_view:
+        exporter = exporter_view.obj
+        for flags, expect_format, expect_shape, expect_strides in [
+            (0x0000, False, False, False),  # PyBUF_SIMPLE
+            (0x0001, False, False, False),  # PyBUF_WRITABLE
+            (0x0004, True, False, False),   # PyBUF_FORMAT
+            (0x0008, False, True, False),   # PyBUF_ND
+            (0x0018, False, True, True),    # PyBUF_STRIDES
+            (0x0038, False, True, True),    # PyBUF_C_CONTIGUOUS
+            (0x0058, False, True, True),    # PyBUF_F_CONTIGUOUS
+            (0x0098, False, True, True),    # PyBUF_ANY_CONTIGUOUS
+            (0x011C, True, True, True),     # PyBUF_FULL_RO
+            (0x011D, True, True, True),     # PyBUF_FULL
+        ]:
+            buf = PyBufferStruct()
+            assert get_buffer(exporter, ctypes.byref(buf), flags) == 0
+            try:
+                assert buf.len == 8
+                assert buf.itemsize == 1
+                assert buf.readonly == 0
+                assert buf.ndim == 1
+                assert (buf.format == b"B") if expect_format else (buf.format is None)
+                assert bool(buf.shape) is expect_shape
+                if expect_shape:
+                    assert buf.shape[0] == 8
+                assert bool(buf.strides) is expect_strides
+                if expect_strides:
+                    assert buf.strides[0] == 1
+            finally:
+                release_buffer(ctypes.byref(buf))
+
+    value.release()
+    assert value.is_released()
+    with pytest.raises(RuntimeError, match="release"):
+        value.as_memoryview()
+
+
 def test_ibuffer_bytes_rejects_unsupported_values():
     with pytest.raises(RuntimeError, match="Windows.Storage.Streams.IBuffer"):
         DynWinRTValue.from_u8(1).to_bytes()
+    with pytest.raises(RuntimeError, match="Windows.Storage.Streams.IBuffer"):
+        DynWinRTValue.from_u8(1).as_memoryview()
 
     uri_factory = DynWinRTValue.activation_factory("Windows.Foundation.Uri")
     with pytest.raises(OSError) as exc_info:
         uri_factory.to_bytes()
+    assert exc_info.value.winerror == -2147467262  # E_NOINTERFACE
+    with pytest.raises(OSError) as exc_info:
+        uri_factory.as_memoryview()
     assert exc_info.value.winerror == -2147467262  # E_NOINTERFACE
 
 
