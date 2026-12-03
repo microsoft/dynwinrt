@@ -20,7 +20,7 @@ use windows::{
   Foundation::IStringable,
 };
 
-use crate::{winrt_implementation, DynWinRTValue};
+use crate::{winrt_implementation, DynWinRTValue, WinGUID};
 
 static RETAINED: Mutex<Option<WinRTValue>> = Mutex::new(None);
 
@@ -198,13 +198,14 @@ pub fn winrt_implementation_test_background_progress(value: &DynWinRTValue) -> n
 struct SendAgileUnknown(windows_core::IUnknown);
 unsafe impl Send for SendAgileUnknown {}
 
-/// Invoke an agile WinRT async completion handler (vtable slot 3:
-/// `Invoke(sender, AsyncStatus)`) from a freshly spawned MTA OS thread.
+/// Invoke an agile WinRT async completion handler (vtable slot 3 on the queried
+/// delegate IID: `Invoke(sender, AsyncStatus)`) from a freshly spawned MTA OS
+/// thread and join that thread before returning.
 #[napi]
 pub fn winrt_implementation_test_invoke_async_handler_foreign(
   handler: &DynWinRTValue,
+  handler_iid: &WinGUID,
   status: i32,
-  join: Option<bool>,
 ) -> napi::Result<()> {
   use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
@@ -222,7 +223,18 @@ pub fn winrt_implementation_test_invoke_async_handler_foreign(
       ))
     })?;
   let _agile = unsafe { windows_core::IUnknown::from_raw(agile) };
-  let send_handler = SendAgileUnknown(object);
+
+  let mut delegate_ptr = std::ptr::null_mut();
+  unsafe { object.query(&handler_iid.0, &mut delegate_ptr) }
+    .ok()
+    .map_err(|error| {
+      napi::Error::from_reason(format!(
+        "Completion handler does not implement expected delegate IID: {}",
+        error.message()
+      ))
+    })?;
+  let delegate = unsafe { windows_core::IUnknown::from_raw(delegate_ptr) };
+  let send_handler = SendAgileUnknown(delegate);
 
   let handle = std::thread::Builder::new()
     .name("dynwinrt-test-foreign-completion".into())
@@ -245,11 +257,8 @@ pub fn winrt_implementation_test_invoke_async_handler_foreign(
     })
     .map_err(|error| napi::Error::from_reason(format!("Failed to spawn thread: {error}")))?;
 
-  if join.unwrap_or(true) {
-    handle
-      .join()
-      .map_err(|_| napi::Error::from_reason("Foreign completion thread panicked"))?
-      .map_err(napi::Error::from_reason)?;
-  }
-  Ok(())
+  handle
+    .join()
+    .map_err(|_| napi::Error::from_reason("Foreign completion thread panicked"))?
+    .map_err(napi::Error::from_reason)
 }

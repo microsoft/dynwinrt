@@ -72,7 +72,7 @@ try {
   for (const fixture of fixtures) {
     assert.ok(fixture.handler, 'toPromise must register a Completed handler')
     const status = fixture.markCompleted()
-    winrtImplementationTestInvokeAsyncHandlerForeign(fixture.handler, status, true)
+    winrtImplementationTestInvokeAsyncHandlerForeign(fixture.handler, fixture.completedHandlerIid, status)
     assert.equal(fixture.resultCalls, 0)
   }
 
@@ -84,7 +84,7 @@ try {
     for (const fixture of lateFixtures) {
       assert.equal(fixture.resultCalls, 0)
       const status = fixture.markCompleted()
-      winrtImplementationTestInvokeAsyncHandlerForeign(fixture.handler, status, false)
+      winrtImplementationTestInvokeAsyncHandlerForeign(fixture.handler, fixture.completedHandlerIid, status)
     }
   }
 

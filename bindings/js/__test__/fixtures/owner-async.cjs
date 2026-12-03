@@ -142,10 +142,12 @@ function createOwnerAsync(
     if (iface === 2) return [identity]
     if (iface === 0) {
       if (hasProgress && slot === 6) {
+        progressHandler?.release()
         progressHandler = args[0]
       } else if (hasProgress && slot === 7) {
         return [progressHandler ?? V.nullValue()]
       } else if (slot === putCompletedSlot) {
+        completedHandler?.release()
         completedHandler = args[0]
         if (completed) notify()
       } else if (slot === getCompletedSlot) {
@@ -175,12 +177,9 @@ function createOwnerAsync(
 
   return {
     operation,
-    stringableIid,
+    completedHandlerIid,
     get handler() {
       return completedHandler
-    },
-    get statusCode() {
-      return statusNumber()
     },
     finish() {
       completed = true

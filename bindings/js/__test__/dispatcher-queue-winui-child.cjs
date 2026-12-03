@@ -178,13 +178,17 @@ function scheduleApplicationStart(runtime, callback) {
   const callbackIid = runtime.WinGuid.parse('d8eef1c9-1234-56f1-9963-45dd9c80a661')
   const callbackParam = runtime.DynWinRtType.runtimeClass(
     'Microsoft.UI.Xaml.ApplicationInitializationCallbackParams',
-    runtime.DynWinRtType.interface(runtime.WinGuid.parse('1b1906ea-5b7b-5876-81ab-7c2281ac3d20')),
+    runtime.DynWinRtType.interface(
+      runtime.WinGuid.parse('1b1906ea-5b7b-5876-81ab-7c2281ac3d20'),
+    ),
   )
   const callbackDelegate = runtime.DynWinRtDelegate.create(callbackIid, [callbackParam], callback).toValue()
   const staticsIid = runtime.WinGuid.parse('4e0d09f5-4358-512c-a987-503b52848e95')
   const applicationType = runtime.DynWinRtType.runtimeClass(
     'Microsoft.UI.Xaml.Application',
-    runtime.DynWinRtType.interface(runtime.WinGuid.parse('06a8f4e7-1146-55af-820d-ebd55643b021')),
+    runtime.DynWinRtType.interface(
+      runtime.WinGuid.parse('06a8f4e7-1146-55af-820d-ebd55643b021'),
+    ),
   )
   const staticsType = runtime.DynWinRtType.registerInterface('IApplicationStaticsScheduledTest', staticsIid)
     .addMethod('get_Current', new runtime.DynWinRtMethodSig().addOut(applicationType))
@@ -279,14 +283,19 @@ async function main() {
         assert.ok(reactionElapsed < 4500, `Promise reaction was delayed ${reactionElapsed}ms`)
         assert.ok(reactionElapsed < timerElapsed - 500)
         if (startMode === 'scheduled') {
-          assert.ifError(actionError)
-          assert.equal(actionResult?.toNumber(), 0, 'action must settle inside Application.Start')
-          assert.equal(action.resultCalls, 1)
-          action.dispose()
-          assert.ifError(ownerOpError)
-          assert.equal(ownerOpResult?.toString(), 'winui-owner-op', 'operation must settle inside Application.Start')
-          assert.equal(ownerOp.resultCalls, 1)
-          ownerOp.dispose()
+          try {
+            assert.ifError(actionError)
+            assert.equal(actionResult?.toNumber(), 0, 'action must settle inside Application.Start')
+            assert.equal(action.resultCalls, 1)
+            assert.ifError(ownerOpError)
+            assert.equal(ownerOpResult?.toString(), 'winui-owner-op', 'operation must settle inside Application.Start')
+            assert.equal(ownerOp.resultCalls, 1)
+          } finally {
+            actionResult?.release()
+            ownerOpResult?.release()
+            action.dispose()
+            ownerOp.dispose()
+          }
           assert.ok(nextTickElapsed < 1000, `nextTick was delayed ${nextTickElapsed}ms`)
           assert.deepEqual(order, ['nextTick', 'promise', 'timer'])
         } else {
