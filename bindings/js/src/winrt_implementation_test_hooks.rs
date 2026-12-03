@@ -20,7 +20,7 @@ use windows::{
   Foundation::IStringable,
 };
 
-use crate::{winrt_implementation, DynWinRTValue};
+use crate::{winrt_implementation, DynWinRTValue, WinGUID};
 
 static RETAINED: Mutex<Option<WinRTValue>> = Mutex::new(None);
 
@@ -193,4 +193,72 @@ pub fn winrt_implementation_test_background_progress(value: &DynWinRTValue) -> n
     .cast::<IBackgroundTaskInstance>()
     .and_then(|instance| instance.Progress())
     .map_err(|error| napi::Error::from_reason(error.message()))
+}
+
+struct SendAgileUnknown(windows_core::IUnknown);
+unsafe impl Send for SendAgileUnknown {}
+
+/// Invoke an agile WinRT async completion handler (vtable slot 3 on the queried
+/// delegate IID: `Invoke(sender, AsyncStatus)`) from a freshly spawned MTA OS
+/// thread and join that thread before returning.
+#[napi]
+pub fn winrt_implementation_test_invoke_async_handler_foreign(
+  handler: &DynWinRTValue,
+  handler_iid: &WinGUID,
+  status: i32,
+) -> napi::Result<()> {
+  use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+
+  let object = handler
+    .winrt()
+    .as_object()
+    .ok_or_else(|| napi::Error::from_reason("Expected a WinRT completion handler object"))?;
+  let mut agile = std::ptr::null_mut();
+  unsafe { object.query(&windows_core::imp::IAgileObject::IID, &mut agile) }
+    .ok()
+    .map_err(|error| {
+      napi::Error::from_reason(format!(
+        "Completion handler is not agile (cannot invoke off-thread): {}",
+        error.message()
+      ))
+    })?;
+  let _agile = unsafe { windows_core::IUnknown::from_raw(agile) };
+
+  let mut delegate_ptr = std::ptr::null_mut();
+  unsafe { object.query(&handler_iid.0, &mut delegate_ptr) }
+    .ok()
+    .map_err(|error| {
+      napi::Error::from_reason(format!(
+        "Completion handler does not implement expected delegate IID: {}",
+        error.message()
+      ))
+    })?;
+  let delegate = unsafe { windows_core::IUnknown::from_raw(delegate_ptr) };
+  let send_handler = SendAgileUnknown(delegate);
+
+  let handle = std::thread::Builder::new()
+    .name("dynwinrt-test-foreign-completion".into())
+    .spawn(move || -> Result<(), String> {
+      let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+      let raw = send_handler.0.as_raw();
+      let vtable = unsafe { *(raw as *const *const *const std::ffi::c_void) };
+      let invoke: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *mut std::ffi::c_void,
+        i32,
+      ) -> windows_core::HRESULT = unsafe { std::mem::transmute(*vtable.add(3)) };
+      let hr = unsafe { invoke(raw, std::ptr::null_mut(), status) };
+      drop(send_handler);
+      if initialized {
+        unsafe { RoUninitialize() };
+      }
+      hr.ok()
+        .map_err(|error| format!("Foreign completion Invoke failed: {}", error.message()))
+    })
+    .map_err(|error| napi::Error::from_reason(format!("Failed to spawn thread: {error}")))?;
+
+  handle
+    .join()
+    .map_err(|_| napi::Error::from_reason("Foreign completion thread panicked"))?
+    .map_err(napi::Error::from_reason)
 }

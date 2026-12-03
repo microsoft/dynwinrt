@@ -8,6 +8,7 @@ const fs = require('node:fs')
 const Module = require('node:module')
 const path = require('node:path')
 const { spawn } = require('node:child_process')
+const createOwnerAsync = require('./fixtures/owner-async.cjs')
 
 const applicationModule = process.argv[2]
 const bootstrapDll = process.argv[3]
@@ -242,6 +243,38 @@ async function main() {
       })
     }
     app = Application.create(() => {
+      let action
+      let actionResult
+      let actionError
+      let ownerOp
+      let ownerOpResult
+      let ownerOpError
+      if (startMode === 'scheduled') {
+        action = createOwnerAsync(runtime, { kind: 'action', completed: true })
+        action.operation.toPromise().then(
+          (result) => {
+            actionResult = result
+          },
+          (error) => {
+            actionError = error
+          },
+        )
+        ownerOp = createOwnerAsync(runtime, {
+          kind: 'operationString',
+          completed: true,
+          resultText: 'winui-owner-op',
+        })
+        ownerOp.operation.toPromise().then(
+          (result) => {
+            ownerOpResult = result
+          },
+          (error) => {
+            ownerOpError = error
+          },
+        )
+        assert.equal(action.resultCalls, 0)
+        assert.equal(ownerOp.resultCalls, 0)
+      }
       exitTimer = startExitTimer(runtime, 5000, () => {
         timerElapsed = performance.now() - startedAt
         order.push('timer')
@@ -250,6 +283,19 @@ async function main() {
         assert.ok(reactionElapsed < 4500, `Promise reaction was delayed ${reactionElapsed}ms`)
         assert.ok(reactionElapsed < timerElapsed - 500)
         if (startMode === 'scheduled') {
+          try {
+            assert.ifError(actionError)
+            assert.equal(actionResult?.toNumber(), 0, 'action must settle inside Application.Start')
+            assert.equal(action.resultCalls, 1)
+            assert.ifError(ownerOpError)
+            assert.equal(ownerOpResult?.toString(), 'winui-owner-op', 'operation must settle inside Application.Start')
+            assert.equal(ownerOp.resultCalls, 1)
+          } finally {
+            actionResult?.release()
+            ownerOpResult?.release()
+            action.dispose()
+            ownerOp.dispose()
+          }
           assert.ok(nextTickElapsed < 1000, `nextTick was delayed ${nextTickElapsed}ms`)
           assert.deepEqual(order, ['nextTick', 'promise', 'timer'])
         } else {
