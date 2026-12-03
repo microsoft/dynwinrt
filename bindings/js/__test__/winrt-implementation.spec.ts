@@ -458,9 +458,11 @@ test('delegate owner release is idempotent and preserves independently retained 
 
 for (const mode of ['remove', 'once', 'add-failure', 'add-failure-retained']) {
   test.serial(`generated event ownership exits naturally after ${mode}`, (t) => {
-    const child = spawnSync(process.execPath, [
-      fileURLToPath(new URL('./winrt-event-lifetime-child.mjs', import.meta.url)), mode,
-    ], { encoding: 'utf8', timeout: 10_000, windowsHide: true })
+    const child = spawnSync(
+      process.execPath,
+      [fileURLToPath(new URL('./winrt-event-lifetime-child.mjs', import.meta.url)), mode],
+      { encoding: 'utf8', timeout: 10_000, windowsHide: true },
+    )
     t.is(child.status, 0, `${child.error ?? ''}\n${child.stdout}\n${child.stderr}`)
     t.regex(child.stdout, new RegExp(`generated-event-lifetime-ok:${mode}`))
   })
@@ -850,6 +852,7 @@ test('non-null async elements stay awaitable after pass, receive and fill array 
 interface NativeHooks {
   winrtImplementationTestBackgroundInstance(): DynWinRtValue
   winrtImplementationTestBackgroundProgress(value: DynWinRtValue): number
+  winrtImplementationTestInvokeAsyncHandlerForeign(handler: DynWinRtValue, status: number, join?: boolean): void
 }
 const hooks = createRequire(import.meta.url)('../dist/index.js') as Partial<NativeHooks>
 
@@ -906,6 +909,23 @@ if (!hooks.winrtImplementationTestBackgroundInstance) {
       )
       t.is(child.status, 0, `${child.error ?? ''}\n${child.stdout}\n${child.stderr}`)
       t.regex(child.stdout, new RegExp(`winrt-${mode}-ok`))
+    })
+  }
+
+  for (const mode of ['sta', 'sta-winui-queue', 'mta']) {
+    test.serial(`foreign-thread async completion runs GetResults on owning JS thread: ${mode}`, (t) => {
+      const child = spawnSync(
+        process.execPath,
+        [fileURLToPath(new URL('./foreign-async-completion-child.mjs', import.meta.url)), mode],
+        {
+          env: { ...process.env, DYNWINRT_TEST_RUNTIME: fileURLToPath(new URL('../dist/index.js', import.meta.url)) },
+          encoding: 'utf8',
+          timeout: 20_000,
+          windowsHide: true,
+        },
+      )
+      t.is(child.status, 0, `${child.error ?? ''}\n${child.stdout}\n${child.stderr}`)
+      t.regex(child.stdout, new RegExp(`foreign-async-${mode}-ok`))
     })
   }
 }

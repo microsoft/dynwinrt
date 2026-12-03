@@ -204,9 +204,7 @@ impl WinRTAsyncFuture {
             out.sanitize_null_object();
             Ok(out)
         } else {
-            let mut dummy: *mut std::ffi::c_void = std::ptr::null_mut();
-            let hr =
-                crate::call::call_winrt_method_1(get_results_index, concrete.as_raw(), &mut dummy);
+            let hr = crate::call::call_winrt_method_0(get_results_index, concrete.as_raw());
             hr.ok().map_err(Error::WindowsError)?;
             Ok(WinRTValue::HResult(HRESULT(0)))
         }
@@ -1022,6 +1020,230 @@ mod tests {
         // Cancel after completion — must not error.
         async_info.cancel()?;
         println!("cancel() after completion succeeded (no-op)");
+        Ok(())
+    }
+
+    #[test]
+    fn test_void_action_get_results_calls_zero_arg_slots() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use windows_core::HRESULT;
+
+        use crate::metadata_table::{
+            ASYNC_ACTION_COMPLETED_HANDLER, ASYNC_ACTION_PROGRESS_HANDLER,
+            ASYNC_ACTION_WITH_PROGRESS_COMPLETED_HANDLER,
+        };
+        use crate::signature::MethodSignature;
+        use crate::winrt_implementation::{
+            WinRtImplementation, WinRtImplementationPlan, WinRtInterfaceDefinition,
+            WinRtMethodDefinition, WinRtThreadingPolicy,
+        };
+
+        let table = MetadataTable::new();
+        let status_type = table.enum_type("Windows.Foundation.AsyncStatus", Vec::new());
+        let info_def = WinRtInterfaceDefinition {
+            name: "Windows.Foundation.IAsyncInfo".into(),
+            interface_type: table.interface(IAsyncInfo::IID),
+            required_iids: Vec::new(),
+            methods: vec![
+                WinRtMethodDefinition {
+                    name: "get_Id".into(),
+                    vtable_index: 6,
+                    signature: MethodSignature::new(&table).add_out(table.u32_type()),
+                },
+                WinRtMethodDefinition {
+                    name: "get_Status".into(),
+                    vtable_index: 7,
+                    signature: MethodSignature::new(&table).add_out(status_type.clone()),
+                },
+                WinRtMethodDefinition {
+                    name: "get_ErrorCode".into(),
+                    vtable_index: 8,
+                    signature: MethodSignature::new(&table).add_out(table.hresult()),
+                },
+                WinRtMethodDefinition {
+                    name: "Cancel".into(),
+                    vtable_index: 9,
+                    signature: MethodSignature::new(&table),
+                },
+                WinRtMethodDefinition {
+                    name: "Close".into(),
+                    vtable_index: 10,
+                    signature: MethodSignature::new(&table),
+                },
+            ],
+        };
+
+        // 1. IAsyncAction (GetResults at vtable slot 8, zero arguments)
+        let action_type = table.async_action();
+        let action_iid = action_type.iid().unwrap();
+        let action_handler = table.delegate(ASYNC_ACTION_COMPLETED_HANDLER);
+        let action_calls = Arc::new(AtomicUsize::new(0));
+        let action_fail = Arc::new(AtomicBool::new(false));
+        let action_calls_cb = action_calls.clone();
+        let action_fail_cb = action_fail.clone();
+        let action_plan = WinRtImplementationPlan::new(
+            vec![
+                WinRtInterfaceDefinition {
+                    name: "Windows.Foundation.IAsyncAction".into(),
+                    interface_type: table.interface(action_iid),
+                    required_iids: vec![IAsyncInfo::IID],
+                    methods: vec![
+                        WinRtMethodDefinition {
+                            name: "put_Completed".into(),
+                            vtable_index: 6,
+                            signature: MethodSignature::new(&table).add_in(action_handler.clone()),
+                        },
+                        WinRtMethodDefinition {
+                            name: "get_Completed".into(),
+                            vtable_index: 7,
+                            signature: MethodSignature::new(&table).add_out(action_handler),
+                        },
+                        WinRtMethodDefinition {
+                            name: "GetResults".into(),
+                            vtable_index: 8,
+                            signature: MethodSignature::new(&table),
+                        },
+                    ],
+                },
+                info_def.clone(),
+            ],
+            WinRtThreadingPolicy::OwnerThread,
+        )
+        .map_err(Error::WindowsError)?;
+        let action_owner = WinRtImplementation::new(
+            action_plan,
+            Arc::new(move |iface, slot, _| {
+                if iface == 0 && slot == 8 {
+                    action_calls_cb.fetch_add(1, Ordering::SeqCst);
+                    if action_fail_cb.load(Ordering::SeqCst) {
+                        return Err(windows_core::Error::new(
+                            HRESULT(0x80004005u32 as i32),
+                            "action failed",
+                        ));
+                    }
+                }
+                Ok(Vec::new())
+            }),
+            None,
+        )
+        .map_err(Error::WindowsError)?;
+        let action_info: IAsyncInfo = action_owner
+            .to_value()
+            .map_err(Error::WindowsError)?
+            .as_object()
+            .unwrap()
+            .cast()
+            .map_err(Error::WindowsError)?;
+        let action_value = WinRTValue::Async(AsyncInfo {
+            info: action_info,
+            async_type: action_type,
+        });
+        assert!(matches!(
+            super::get_async_results(&action_value)?,
+            WinRTValue::HResult(HRESULT(0))
+        ));
+        assert_eq!(action_calls.load(Ordering::SeqCst), 1);
+        action_fail.store(true, Ordering::SeqCst);
+        let err = super::get_async_results(&action_value).unwrap_err();
+        assert!(
+            matches!(err, Error::WindowsError(ref e) if e.code() == HRESULT(0x80004005u32 as i32))
+        );
+        assert_eq!(action_calls.load(Ordering::SeqCst), 2);
+
+        // 2. IAsyncActionWithProgress<u32> (GetResults at vtable slot 10, zero arguments)
+        let u32_type = table.u32_type();
+        let awp_type = table.async_action_with_progress(&u32_type);
+        let awp_iid = awp_type.iid().unwrap();
+        let progress_iid = table
+            .parameterized(
+                &table.generic(ASYNC_ACTION_PROGRESS_HANDLER, 1),
+                &[u32_type.clone()],
+            )
+            .iid()
+            .unwrap();
+        let completed_iid = table
+            .parameterized(
+                &table.generic(ASYNC_ACTION_WITH_PROGRESS_COMPLETED_HANDLER, 1),
+                &[u32_type],
+            )
+            .iid()
+            .unwrap();
+        let progress_handler = table.delegate(progress_iid);
+        let completed_handler = table.delegate(completed_iid);
+        let awp_calls = Arc::new(AtomicUsize::new(0));
+        let awp_calls_cb = awp_calls.clone();
+        let awp_plan = WinRtImplementationPlan::new(
+            vec![
+                WinRtInterfaceDefinition {
+                    name: "Windows.Foundation.IAsyncActionWithProgress`1<UInt32>".into(),
+                    interface_type: table.interface(awp_iid),
+                    required_iids: vec![IAsyncInfo::IID],
+                    methods: vec![
+                        WinRtMethodDefinition {
+                            name: "put_Progress".into(),
+                            vtable_index: 6,
+                            signature: MethodSignature::new(&table)
+                                .add_in(progress_handler.clone()),
+                        },
+                        WinRtMethodDefinition {
+                            name: "get_Progress".into(),
+                            vtable_index: 7,
+                            signature: MethodSignature::new(&table).add_out(progress_handler),
+                        },
+                        WinRtMethodDefinition {
+                            name: "put_Completed".into(),
+                            vtable_index: 8,
+                            signature: MethodSignature::new(&table)
+                                .add_in(completed_handler.clone()),
+                        },
+                        WinRtMethodDefinition {
+                            name: "get_Completed".into(),
+                            vtable_index: 9,
+                            signature: MethodSignature::new(&table).add_out(completed_handler),
+                        },
+                        WinRtMethodDefinition {
+                            name: "GetResults".into(),
+                            vtable_index: 10,
+                            signature: MethodSignature::new(&table),
+                        },
+                    ],
+                },
+                info_def,
+            ],
+            WinRtThreadingPolicy::OwnerThread,
+        )
+        .map_err(Error::WindowsError)?;
+        let awp_owner = WinRtImplementation::new(
+            awp_plan,
+            Arc::new(move |iface, slot, _| {
+                if iface == 0 && slot == 10 {
+                    awp_calls_cb.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(Vec::new())
+            }),
+            None,
+        )
+        .map_err(Error::WindowsError)?;
+        let awp_info: IAsyncInfo = awp_owner
+            .to_value()
+            .map_err(Error::WindowsError)?
+            .as_object()
+            .unwrap()
+            .cast()
+            .map_err(Error::WindowsError)?;
+        let awp_value = WinRTValue::Async(AsyncInfo {
+            info: awp_info,
+            async_type: awp_type,
+        });
+        assert!(matches!(
+            super::get_async_results(&awp_value)?,
+            WinRTValue::HResult(HRESULT(0))
+        ));
+        assert_eq!(awp_calls.load(Ordering::SeqCst), 1);
+
         Ok(())
     }
 }

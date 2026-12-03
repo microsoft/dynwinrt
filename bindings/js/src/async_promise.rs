@@ -6,10 +6,8 @@ use std::{
   ffi::c_void,
   sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc::{sync_channel, Receiver, SyncSender, TrySendError},
     Arc, LazyLock, Mutex, Weak,
   },
-  thread::JoinHandle,
 };
 
 use napi::{
@@ -17,17 +15,7 @@ use napi::{
   Env,
 };
 use napi_derive::napi;
-use windows::{
-  core::{Array, IUnknown, Interface},
-  Win32::System::{
-    Threading::GetCurrentThreadId,
-    WinRT::{
-      IAgileReference, RoGetAgileReference, RoInitialize, RoUninitialize, AGILEREFERENCE_DEFAULT,
-      RO_INIT_MULTITHREADED,
-    },
-  },
-};
-use windows_future::IAsyncInfo;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 
 use super::DynWinRTValue;
 
@@ -59,296 +47,17 @@ fn status_result(context: &str, status: napi::sys::napi_status) -> napi::Result<
   }
 }
 
-type AsyncResultJob = Box<dyn FnOnce(Result<(), String>) + Send + 'static>;
-
-struct AsyncResultWorkerPool {
-  sender: Mutex<Option<SyncSender<AsyncResultJob>>>,
-  workers: Mutex<Vec<JoinHandle<()>>>,
+enum Completion {
+  Ready,
+  Failed(String),
 }
-
-impl AsyncResultWorkerPool {
-  fn new() -> Result<Self, String> {
-    let worker_count = std::thread::available_parallelism()
-      .map(|count| count.get().min(4))
-      .unwrap_or(2)
-      .max(1);
-    let (sender, receiver) = sync_channel::<AsyncResultJob>(256);
-    let receiver = Arc::new(Mutex::new(receiver));
-    let mut workers = Vec::with_capacity(worker_count);
-
-    for index in 0..worker_count {
-      let receiver = receiver.clone();
-      match std::thread::Builder::new()
-        .name(format!("dynwinrt-async-results-{index}"))
-        .spawn(move || run_async_result_worker(receiver))
-      {
-        Ok(worker) => workers.push(worker),
-        Err(error) => {
-          drop(sender);
-          for worker in workers {
-            let _ = worker.join();
-          }
-          return Err(format!("Failed to start async result worker: {error}"));
-        }
-      }
-    }
-
-    Ok(Self {
-      sender: Mutex::new(Some(sender)),
-      workers: Mutex::new(workers),
-    })
-  }
-
-  fn submit(&self, job: AsyncResultJob) -> Result<(), String> {
-    let sender = self
-      .sender
-      .lock()
-      .unwrap_or_else(|error| error.into_inner());
-    let Some(sender) = sender.as_ref() else {
-      return Err("Async result workers are shutting down".to_string());
-    };
-    match sender.try_send(job) {
-      Ok(()) => Ok(()),
-      Err(TrySendError::Full(_)) => Err("Async result worker queue is full".to_string()),
-      Err(TrySendError::Disconnected(_)) => Err("Async result workers are unavailable".to_string()),
-    }
-  }
-
-  fn shutdown(&self) {
-    self
-      .sender
-      .lock()
-      .unwrap_or_else(|error| error.into_inner())
-      .take();
-    for worker in self
-      .workers
-      .lock()
-      .unwrap_or_else(|error| error.into_inner())
-      .drain(..)
-    {
-      let _ = worker.join();
-    }
-  }
-}
-
-fn run_async_result_worker(receiver: Arc<Mutex<Receiver<AsyncResultJob>>>) {
-  let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
-  let (initialization, _guard) = match initialized {
-    Ok(()) => (Ok(()), Some(RoInitializeGuard)),
-    Err(error) => (
-      Err(format!(
-        "Failed to initialize an async result worker: {error}"
-      )),
-      None,
-    ),
-  };
-
-  loop {
-    let job = receiver
-      .lock()
-      .unwrap_or_else(|error| error.into_inner())
-      .recv();
-    let Ok(job) = job else {
-      break;
-    };
-    job(initialization.clone());
-  }
-}
-
-struct AgileObject(IAgileReference);
-
-unsafe impl Send for AgileObject {}
-unsafe impl Sync for AgileObject {}
-
-impl AgileObject {
-  fn capture(object: &IUnknown) -> Result<Self, String> {
-    unsafe {
-      RoGetAgileReference(AGILEREFERENCE_DEFAULT, &IUnknown::IID, object)
-        .map(Self)
-        .map_err(|error| format!("Failed to marshal async COM result: {error}"))
-    }
-  }
-
-  fn resolve(self) -> Result<IUnknown, String> {
-    unsafe {
-      self
-        .0
-        .Resolve::<IUnknown>()
-        .map_err(|error| format!("Failed to resolve async COM result on the JS thread: {error}"))
-    }
-  }
-}
-
-// GetResults runs away from the JavaScript apartment. COM interfaces, including
-// interfaces nested in arrays and structs, are carried back as agile references
-// and resolved only on the JavaScript thread.
-struct StoredStruct {
-  data: dynwinrt::ValueTypeData,
-  objects: Vec<(usize, AgileObject)>,
-}
-
-unsafe impl Send for StoredStruct {}
-unsafe impl Sync for StoredStruct {}
-
-impl StoredStruct {
-  fn capture(mut data: dynwinrt::ValueTypeData) -> Result<Self, String> {
-    let mut objects = Vec::new();
-    let handle = data.type_handle().clone();
-    unsafe {
-      Self::capture_fields(&handle, data.as_mut_ptr(), 0, &mut objects)?;
-    }
-    Ok(Self { data, objects })
-  }
-
-  unsafe fn capture_fields(
-    handle: &dynwinrt::TypeHandle,
-    root: *mut u8,
-    base_offset: usize,
-    objects: &mut Vec<(usize, AgileObject)>,
-  ) -> Result<(), String> {
-    for index in 0..handle.field_count() {
-      let field_handle = handle.field_type(index);
-      let field_kind = field_handle.kind();
-      let offset = base_offset + handle.field_offset(index);
-      if field_kind.is_com_pointer() {
-        let slot = unsafe { root.add(offset) as *mut *mut c_void };
-        let raw = unsafe { slot.read() };
-        if !raw.is_null() {
-          let object = unsafe { IUnknown::from_raw(raw) };
-          unsafe { slot.write(std::ptr::null_mut()) };
-          let agile = AgileObject::capture(&object)?;
-          objects.push((offset, agile));
-        }
-      } else if matches!(field_kind, dynwinrt::TypeKind::Struct(_)) {
-        unsafe { Self::capture_fields(&field_handle, root, offset, objects)? };
-      }
-    }
-    Ok(())
-  }
-
-  fn resolve(mut self) -> Result<dynwinrt::ValueTypeData, String> {
-    for (offset, agile) in self.objects {
-      let object = agile.resolve()?;
-      unsafe {
-        (self.data.as_mut_ptr().add(offset) as *mut *mut c_void).write(object.into_raw());
-      }
-    }
-    Ok(self.data)
-  }
-}
-
-enum StoredWinRTValue {
-  Direct(dynwinrt::WinRTValue),
-  Object(AgileObject),
-  Async {
-    object: AgileObject,
-    async_type: dynwinrt::TypeHandle,
-  },
-  ArrayOfIUnknown(Vec<Option<AgileObject>>),
-  Struct(StoredStruct),
-  Array {
-    element_type: dynwinrt::TypeHandle,
-    values: Vec<StoredWinRTValue>,
-  },
-}
-
-unsafe impl Send for StoredWinRTValue {}
-unsafe impl Sync for StoredWinRTValue {}
-
-impl StoredWinRTValue {
-  fn capture(value: dynwinrt::WinRTValue) -> Result<Self, String> {
-    match value {
-      dynwinrt::WinRTValue::Object(object) => {
-        AgileObject::capture(&object).map(StoredWinRTValue::Object)
-      }
-      dynwinrt::WinRTValue::Async(info) => {
-        let object: IUnknown = info
-          .info
-          .cast()
-          .map_err(|error| format!("Failed to access nested async result: {error}"))?;
-        Ok(StoredWinRTValue::Async {
-          object: AgileObject::capture(&object)?,
-          async_type: info.async_type,
-        })
-      }
-      dynwinrt::WinRTValue::ArrayOfIUnknown(data) => {
-        let mut values = Vec::with_capacity(data.0.len());
-        for object in data.0.iter() {
-          values.push(object.as_ref().map(AgileObject::capture).transpose()?);
-        }
-        Ok(StoredWinRTValue::ArrayOfIUnknown(values))
-      }
-      dynwinrt::WinRTValue::Struct(data) => {
-        StoredStruct::capture(data).map(StoredWinRTValue::Struct)
-      }
-      dynwinrt::WinRTValue::Array(data) => {
-        let element_type = data.element_type.clone();
-        let mut values = Vec::with_capacity(data.len());
-        for index in 0..data.len() {
-          values.push(Self::capture(data.get(index))?);
-        }
-        Ok(StoredWinRTValue::Array {
-          element_type,
-          values,
-        })
-      }
-      dynwinrt::WinRTValue::RawPtr(_) | dynwinrt::WinRTValue::OutValue(_, _) => {
-        Err("Async GetResults returned an unresolved ABI pointer".to_string())
-      }
-      direct => Ok(StoredWinRTValue::Direct(direct)),
-    }
-  }
-
-  fn resolve(self) -> Result<dynwinrt::WinRTValue, String> {
-    match self {
-      StoredWinRTValue::Direct(value) => Ok(value),
-      StoredWinRTValue::Object(object) => object.resolve().map(dynwinrt::WinRTValue::Object),
-      StoredWinRTValue::Async { object, async_type } => {
-        let object = object.resolve()?;
-        let info: IAsyncInfo = object
-          .cast()
-          .map_err(|error| format!("Failed to restore nested async result: {error}"))?;
-        Ok(dynwinrt::WinRTValue::Async(dynwinrt::AsyncInfo {
-          info,
-          async_type,
-        }))
-      }
-      StoredWinRTValue::ArrayOfIUnknown(values) => {
-        let mut array = Array::<IUnknown>::with_len(values.len());
-        for (index, value) in values.into_iter().enumerate() {
-          array[index] = value.map(AgileObject::resolve).transpose()?;
-        }
-        Ok(dynwinrt::WinRTValue::ArrayOfIUnknown(
-          dynwinrt::ArrayOfIUnknownData(array),
-        ))
-      }
-      StoredWinRTValue::Struct(value) => value.resolve().map(dynwinrt::WinRTValue::Struct),
-      StoredWinRTValue::Array {
-        element_type,
-        values,
-      } => {
-        let values = values
-          .into_iter()
-          .map(StoredWinRTValue::resolve)
-          .collect::<Result<Vec<_>, _>>()?;
-        Ok(dynwinrt::WinRTValue::Array(
-          dynwinrt::ArrayData::from_values(element_type, &values),
-        ))
-      }
-    }
-  }
-}
-
-type StoredCompletion = Result<StoredWinRTValue, String>;
 
 struct AsyncPromiseState {
   id: u64,
   deferred: napi::sys::napi_deferred,
   async_context: napi::sys::napi_async_context,
   resource_ref: napi::sys::napi_ref,
-  js_thread_id: u32,
-  operation: Mutex<Option<dynwinrt::WinRTValue>>,
-  result: Mutex<Option<StoredCompletion>>,
+  completion: Mutex<Option<Completion>>,
   settled: AtomicBool,
   fallback_queued: AtomicBool,
   dispatcher: Weak<EnvAsyncDispatcher>,
@@ -358,7 +67,7 @@ unsafe impl Send for AsyncPromiseState {}
 unsafe impl Sync for AsyncPromiseState {}
 
 impl AsyncPromiseState {
-  fn complete(self: &Arc<Self>, result: StoredCompletion) {
+  fn complete(self: &Arc<Self>, completion: Completion) {
     let Some(dispatcher) = self.dispatcher.upgrade() else {
       self.abandon();
       return;
@@ -369,13 +78,13 @@ impl AsyncPromiseState {
     }
 
     let mut stored = self
-      .result
+      .completion
       .lock()
       .unwrap_or_else(|error| error.into_inner());
     if stored.is_some() || self.settled.load(Ordering::Acquire) {
       return;
     }
-    *stored = Some(result);
+    *stored = Some(completion);
     drop(stored);
     dispatcher.route_completion(self.clone());
   }
@@ -383,24 +92,11 @@ impl AsyncPromiseState {
   fn abandon(&self) {
     if !self.settled.swap(true, Ordering::AcqRel) {
       self
-        .operation
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take();
-      self
-        .result
+        .completion
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .take();
     }
-  }
-
-  fn take_operation(&self) -> Option<dynwinrt::WinRTValue> {
-    self
-      .operation
-      .lock()
-      .unwrap_or_else(|error| error.into_inner())
-      .take()
   }
 
   fn settle_on_js(self: &Arc<Self>, env: napi::sys::napi_env) {
@@ -416,12 +112,11 @@ impl AsyncPromiseState {
       return;
     }
 
-    let result = self
-      .result
+    let completion = self
+      .completion
       .lock()
       .unwrap_or_else(|error| error.into_inner())
-      .take()
-      .unwrap_or_else(|| Err("Async completion result was unavailable".to_string()));
+      .take();
 
     let mut resource = std::ptr::null_mut();
     let get_resource_status =
@@ -435,6 +130,14 @@ impl AsyncPromiseState {
       get_resource_status
     };
     if open_scope_status == napi::sys::Status::napi_ok {
+      let result = match completion {
+        Some(Completion::Ready) => dispatcher
+          .take_operation(self.id)
+          .ok_or_else(|| "Async operation was unavailable".to_string())
+          .and_then(|operation| collect_async_result(self, &operation)),
+        Some(Completion::Failed(error)) => Err(error),
+        None => Err("Async completion result was unavailable".to_string()),
+      };
       self.settle_deferred(env, result);
       let close_status = unsafe { napi::sys::napi_close_callback_scope(env, callback_scope) };
       if close_status != napi::sys::Status::napi_ok {
@@ -461,13 +164,15 @@ impl AsyncPromiseState {
     dispatcher.finish_promise(self.id, env);
   }
 
-  fn settle_deferred(&self, env: napi::sys::napi_env, result: StoredCompletion) {
-    let result = result
-      .and_then(StoredWinRTValue::resolve)
-      .and_then(|value| {
-        unsafe { DynWinRTValue::to_napi_value(env, DynWinRTValue::new(value)) }
-          .map_err(|error| format!("Async result conversion failed: {error}"))
-      });
+  fn settle_deferred(
+    &self,
+    env: napi::sys::napi_env,
+    result: Result<dynwinrt::WinRTValue, String>,
+  ) {
+    let result = result.and_then(|value| {
+      unsafe { DynWinRTValue::to_napi_value(env, DynWinRTValue::new(value)) }
+        .map_err(|error| format!("Async result conversion failed: {error}"))
+    });
 
     match result {
       Ok(value) => {
@@ -512,16 +217,23 @@ struct QueueRegistration {
   pending: HashMap<u64, Arc<AsyncPromiseState>>,
 }
 
+struct RegisteredPromise {
+  state: Arc<AsyncPromiseState>,
+  // Only the owning JS thread takes or drops this WinRT async handle, including
+  // at environment cleanup. Completion callbacks can run on foreign threads or
+  // outlive the apartment; they retain only `state`.
+  operation: Option<dynwinrt::WinRTValue>,
+}
+
 struct EnvAsyncDispatcher {
   env: napi::sys::napi_env,
   js_thread_id: u32,
   tsfn: napi::sys::napi_threadsafe_function,
   closing: AtomicBool,
   next_id: AtomicU64,
-  registry: Mutex<HashMap<u64, Arc<AsyncPromiseState>>>,
+  registry: Mutex<HashMap<u64, RegisteredPromise>>,
   tsfn_referenced: AtomicBool,
   queue: Mutex<Option<QueueRegistration>>,
-  result_workers: Mutex<Option<AsyncResultWorkerPool>>,
 }
 
 unsafe impl Send for EnvAsyncDispatcher {}
@@ -580,7 +292,6 @@ impl EnvAsyncDispatcher {
       registry: Mutex::new(HashMap::new()),
       tsfn_referenced: AtomicBool::new(false),
       queue: Mutex::new(None),
-      result_workers: Mutex::new(None),
     });
     let cleanup_dispatcher = dispatcher.clone();
     if let Err(error) = env.add_env_cleanup_hook(cleanup_dispatcher, |dispatcher| {
@@ -626,6 +337,7 @@ impl EnvAsyncDispatcher {
   fn register_promise(
     self: &Arc<Self>,
     state: Arc<AsyncPromiseState>,
+    operation: dynwinrt::WinRTValue,
     env: napi::sys::napi_env,
   ) -> napi::Result<()> {
     if self.closing.load(Ordering::Acquire) {
@@ -641,18 +353,25 @@ impl EnvAsyncDispatcher {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
       let should_ref = registry.is_empty();
-      registry.insert(state.id, state);
+      registry.insert(
+        state.id,
+        RegisteredPromise {
+          state,
+          operation: Some(operation),
+        },
+      );
       should_ref
     };
 
     if should_ref {
       let status = unsafe { napi::sys::napi_ref_threadsafe_function(env, self.tsfn) };
       if status != napi::sys::Status::napi_ok {
-        self
+        let removed = self
           .registry
           .lock()
           .unwrap_or_else(|error| error.into_inner())
           .remove(&state_id);
+        drop(removed);
         return Err(status_error(
           "Failed to keep the shared async dispatcher alive",
           status,
@@ -663,57 +382,35 @@ impl EnvAsyncDispatcher {
     Ok(())
   }
 
+  fn take_operation(&self, id: u64) -> Option<dynwinrt::WinRTValue> {
+    debug_assert_eq!(unsafe { GetCurrentThreadId() }, self.js_thread_id);
+    self
+      .registry
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .get_mut(&id)?
+      .operation
+      .take()
+  }
+
   fn finish_promise(&self, id: u64, env: napi::sys::napi_env) {
-    let should_unref = {
+    let (removed, should_unref) = {
       let mut registry = self
         .registry
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-      let removed = registry.remove(&id).is_some();
-      removed && registry.is_empty() && self.tsfn_referenced.swap(false, Ordering::AcqRel)
+      let removed = registry.remove(&id);
+      let should_unref = removed.is_some()
+        && registry.is_empty()
+        && self.tsfn_referenced.swap(false, Ordering::AcqRel);
+      (removed, should_unref)
     };
+    drop(removed);
     if should_unref && !self.closing.load(Ordering::Acquire) {
       let status = unsafe { napi::sys::napi_unref_threadsafe_function(env, self.tsfn) };
       if status != napi::sys::Status::napi_ok {
         eprintln!("[dynwinrt] shared async dispatcher unref failed: {status:?}");
       }
-    }
-  }
-
-  fn collect_result_on_worker(
-    &self,
-    state: Arc<AsyncPromiseState>,
-    operation: dynwinrt::WinRTValue,
-  ) {
-    let worker_state = state.clone();
-    let submit_result = {
-      let mut workers = self
-        .result_workers
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-      if workers.is_none() {
-        match AsyncResultWorkerPool::new() {
-          Ok(pool) => *workers = Some(pool),
-          Err(error) => {
-            state.complete(Err(error));
-            return;
-          }
-        }
-      }
-      workers
-        .as_ref()
-        .expect("result workers initialized")
-        .submit(Box::new(move |initialization| {
-          if let Err(error) = initialization {
-            worker_state.complete(Err(error));
-            return;
-          }
-          let result = collect_async_result(&worker_state, &operation);
-          worker_state.complete(result);
-        }))
-    };
-    if let Err(error) = submit_result {
-      state.complete(Err(error));
     }
   }
 
@@ -948,18 +645,10 @@ impl EnvAsyncDispatcher {
       .lock()
       .unwrap_or_else(|error| error.into_inner())
       .drain()
-      .map(|(_, state)| state)
+      .map(|(_, promise)| promise)
       .collect::<Vec<_>>();
-    for state in pending {
-      state.abandon();
-    }
-    if let Some(workers) = self
-      .result_workers
-      .lock()
-      .unwrap_or_else(|error| error.into_inner())
-      .take()
-    {
-      workers.shutdown();
+    for promise in pending {
+      promise.state.abandon();
     }
 
     ENV_DISPATCHERS
@@ -1008,50 +697,28 @@ extern "C" fn shared_tsfn_callback(
   state.settle_on_js(env);
 }
 
-struct RoInitializeGuard;
-
-impl Drop for RoInitializeGuard {
-  fn drop(&mut self) {
-    unsafe { RoUninitialize() };
-  }
-}
-
 fn collect_async_result(
-  state: &Arc<AsyncPromiseState>,
+  state: &AsyncPromiseState,
   operation: &dynwinrt::WinRTValue,
-) -> StoredCompletion {
+) -> Result<dynwinrt::WinRTValue, String> {
   dynwinrt::get_async_results(operation)
     .map_err(async_error_message)
-    .and_then(StoredWinRTValue::capture)
+    .and_then(|value| match value {
+      dynwinrt::WinRTValue::RawPtr(_) | dynwinrt::WinRTValue::OutValue(_, _) => {
+        Err("Async GetResults returned an unresolved ABI pointer".to_string())
+      }
+      resolved => Ok(resolved),
+    })
     .map_err(|error| {
       trace_async(format!("promise {} GetResults failed: {error}", state.id));
       error
     })
 }
 
-fn complete_async_operation(state: Arc<AsyncPromiseState>, operation: dynwinrt::WinRTValue) {
-  let current_thread_id = unsafe { GetCurrentThreadId() };
-  if current_thread_id != state.js_thread_id {
-    let result = collect_async_result(&state, &operation);
-    state.complete(result);
-    return;
-  }
-
-  let Some(dispatcher) = state.dispatcher.upgrade() else {
-    state.abandon();
-    return;
-  };
-  dispatcher.collect_result_on_worker(state, operation);
-}
-
 fn create_async_promise<'env>(
   env: Env,
   operation: dynwinrt::WinRTValue,
-) -> napi::Result<(
-  PromiseRaw<'env, DynWinRTValue>,
-  Arc<AsyncPromiseState>,
-  Arc<EnvAsyncDispatcher>,
-)> {
+) -> napi::Result<(PromiseRaw<'env, DynWinRTValue>, Arc<AsyncPromiseState>)> {
   let raw_env = env.raw();
   let dispatcher = EnvAsyncDispatcher::get_or_create(env)?;
   let mut deferred = std::ptr::null_mut();
@@ -1108,14 +775,12 @@ fn create_async_promise<'env>(
     deferred,
     async_context,
     resource_ref,
-    js_thread_id: unsafe { GetCurrentThreadId() },
-    operation: Mutex::new(Some(operation)),
-    result: Mutex::new(None),
+    completion: Mutex::new(None),
     settled: AtomicBool::new(false),
     fallback_queued: AtomicBool::new(false),
     dispatcher: Arc::downgrade(&dispatcher),
   });
-  if let Err(error) = dispatcher.register_promise(state.clone(), raw_env) {
+  if let Err(error) = dispatcher.register_promise(state.clone(), operation, raw_env) {
     unsafe {
       napi::sys::napi_async_destroy(raw_env, async_context);
       napi::sys::napi_delete_reference(raw_env, resource_ref);
@@ -1124,29 +789,25 @@ fn create_async_promise<'env>(
   }
 
   trace_async(format!("registered promise {id}"));
-  Ok((PromiseRaw::new(raw_env, promise), state, dispatcher))
+  Ok((PromiseRaw::new(raw_env, promise), state))
 }
 
 pub fn to_promise<'env>(
   env: Env,
   operation: dynwinrt::WinRTValue,
 ) -> napi::Result<PromiseRaw<'env, DynWinRTValue>> {
-  let (promise, state, dispatcher) = create_async_promise(env, operation.clone())?;
+  let (promise, state) = create_async_promise(env, operation.clone())?;
   let completion_state = state.clone();
   let registration = dynwinrt::set_async_completed_handler(
     &operation,
     Box::new(move || {
-      if let Some(completion_operation) = completion_state.take_operation() {
-        complete_async_operation(completion_state.clone(), completion_operation);
-      }
+      completion_state.complete(Completion::Ready);
     }),
   );
   if let Err(error) = registration {
-    state.take_operation();
-    state.complete(Err(async_error_message(error)));
+    state.complete(Completion::Failed(async_error_message(error)));
   }
 
-  drop(dispatcher);
   Ok(promise)
 }
 
