@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -342,6 +343,33 @@ class WorkflowTests(unittest.TestCase):
             r".\eng\release\test_validate_release_notes.ps1",
         ])
 
+    def test_all_workflow_actions_are_pinned_to_full_commit_sha(self):
+        sha_pattern = re.compile(r"^[0-9a-f]{40}$")
+        workflow_files = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+        self.assertTrue(workflow_files)
+        checked = 0
+        for workflow_path in workflow_files:
+            workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+            for job_name, job in workflow.get("jobs", {}).items():
+                refs = []
+                if isinstance(job.get("uses"), str):
+                    refs.append(job["uses"])
+                for step in job.get("steps", []):
+                    if isinstance(step.get("uses"), str):
+                        refs.append(step["uses"])
+                for uses in refs:
+                    if uses.startswith("./"):
+                        continue
+                    checked += 1
+                    self.assertIn("@", uses, f"{workflow_path.name}:{job_name} uses {uses!r}")
+                    _, ref = uses.rsplit("@", 1)
+                    self.assertRegex(
+                        ref,
+                        sha_pattern,
+                        f"{workflow_path.name}:{job_name} has unpinned action {uses!r}",
+                    )
+        self.assertGreater(checked, 0)
+
     def test_gate_truth_tables_execute_the_real_gate(self):
         # Run the entire matrix in one PowerShell process, not hundreds of shells.
         cases = []
@@ -449,7 +477,7 @@ class NativeImportGateTests(unittest.TestCase):
     def test_prebuilt_python_gate_uses_node_and_installed_no_hooks_extension(self):
         steps = JOBS["e2e-runtime"]["steps"]
         node = next(index for index, step in enumerate(steps)
-                    if step.get("uses") == "actions/setup-node@v4")
+                    if step.get("uses", "").startswith("actions/setup-node@"))
         gate = next(index for index, step in enumerate(steps)
                     if step.get("name") == "Check prebuilt Python native imports")
         install = next(index for index, step in enumerate(steps)
@@ -469,7 +497,7 @@ class NativeImportGateTests(unittest.TestCase):
         for architecture in ("x64", "arm64"):
             steps = workflow["jobs"][f"consume-runtime-{architecture}"]["steps"]
             node = next(index for index, step in enumerate(steps)
-                        if step.get("uses") == "actions/setup-node@v4")
+                        if step.get("uses", "").startswith("actions/setup-node@"))
             consumer = next(index for index, step in enumerate(steps)
                             if "test_python_runtime_wheel.ps1" in step.get("run", ""))
             self.assertLess(node, consumer)
