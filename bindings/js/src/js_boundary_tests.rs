@@ -51,10 +51,10 @@ fn hresult_arrays_use_the_i32_projection() {
 fn progress_type_validation_allows_structs_and_rejects_unsupported_shapes() {
   let progress = TABLE.struct_type("Test.JsStructProgress", &[TABLE.u64_type()]);
   assert!(ensure_progress_type_supported(&progress).is_ok());
+  assert!(ensure_progress_type_supported(&TABLE.guid_type()).is_ok());
 
   let value_type = TABLE.u32_type();
   for unsupported in [
-    TABLE.guid_type(),
     TABLE.array_of_iunknown(),
     TABLE.generic(
       windows::core::GUID::from_u128(0x11111111_2222_3333_4444_555555555555),

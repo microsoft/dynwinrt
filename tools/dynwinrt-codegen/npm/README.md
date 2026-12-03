@@ -80,7 +80,7 @@ For each WinRT class, the codegen emits:
   events and `IVector<T>` mutation helpers
 - **Structs** with `pack`/`unpack` helpers
 - **Enums** (`Object.freeze`'d in JS, `enum` in `.d.ts`)
-- **Delegate types** (IID + parameter signatures) for event handlers
+- **Delegate types** (IID, parameter signatures, and `NameCreate`/`NameFromValue` helpers for complete `Invoke` contracts)
 - **An `index.js` + `index.d.ts`** re-exporting every emitted symbol from one place
 
 Classic COM generation from `Windows.Win32.winmd` is available as a preview.

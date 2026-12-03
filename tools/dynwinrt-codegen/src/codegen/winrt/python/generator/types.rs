@@ -88,7 +88,7 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
     let iface = &projected_iface;
     let is_delegate = iface.is_delegate();
     if is_delegate {
-        return generate_delegate(iface);
+        return generate_delegate(context, iface);
     }
     let implementation = super::super::implementation::project(context, iface);
     let plan = interface_member_plan(iface, context);
@@ -700,11 +700,71 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
 }
 
 /// Generate a Python file for a delegate type.
-fn generate_delegate(iface: &InterfaceMeta) -> String {
+fn generate_delegate(context: &PythonProjectionContext, iface: &InterfaceMeta) -> String {
     let mut out = String::new();
     out.push_str(HEADER);
     out.push_str(FUTURE_ANNOTATIONS);
-    out.push_str("from dynwinrt import DynWinRTType, WinGUID\n\n");
+    out.push_str(&import_line(context, false, false));
+    out.push_str("from typing import Protocol, TypedDict\n");
+    let used_structs = collect_used_structs_from_iface(iface);
+    if context.is_packaged() {
+        out.push_str(&generate_struct_imports(context, &used_structs));
+    } else {
+        for structure in &used_structs {
+            out.push_str(&generate_struct_helpers(context, structure));
+        }
+    }
+    let delegates = super::super::collect_referenced_delegate_names(&iface.methods, context);
+    let mut collection_identities = collect_used_generic_identities_from_methods(&iface.methods);
+    for delegate in &iface.implementation_metadata.delegates {
+        collection_identities.extend(collect_used_generic_identities_from_methods(
+            std::slice::from_ref(&delegate.invoke),
+        ));
+    }
+    collection_identities.sort();
+    collection_identities.dedup();
+    let mut imports = Vec::new();
+    for identity in &collection_identities {
+        let identity = context.normalize_identity(identity);
+        if identity != iface.type_identity() && !delegates.contains(&identity) {
+            let module = context.implementation_module(&identity);
+            let name = context.projected_name(&identity);
+            let reference_name = context.reference_name(&identity);
+            let import = if name == reference_name {
+                name
+            } else {
+                format!("{name} as {reference_name}")
+            };
+            imports.push(format!("from .{module} import {import}  # noqa: F401\n"));
+        }
+    }
+    imports.extend(
+        collect_iface_type_imports_by_identity(iface)
+            .iter()
+            .filter(|reference| {
+                let identity = context.normalize_identity(&TypeIdentity::named(
+                    match reference.kind {
+                        TypeKind::Class => TypeIdentityKind::Class,
+                        TypeKind::Interface => TypeIdentityKind::Interface,
+                        TypeKind::Enum => TypeIdentityKind::Enum,
+                    },
+                    reference.namespace.clone(),
+                    reference.name.clone(),
+                ));
+                context.is_known_ref(reference) && !delegates.contains(&identity)
+            })
+            .map(|reference| {
+                format_py_type_import(
+                    context,
+                    &reference.namespace,
+                    &reference.name,
+                    reference.kind,
+                )
+            }),
+    );
+    imports.sort();
+    imports.dedup();
+    emit_type_checking_imports(&mut out, imports);
 
     let invoke = iface.methods.iter().find(|m| m.name == "Invoke");
     if iface.generic_piid.is_some() {
@@ -734,13 +794,21 @@ fn generate_delegate(iface: &InterfaceMeta) -> String {
             .filter(|p| p.direction == ParamDirection::In)
             .map(|p| py_dynwinrt_type(&p.typ))
             .collect();
+        let input_only = !invoke.has_outputs();
         out.push_str(&format!(
-            "{}_PARAM_TYPES = [{}]\n",
+            "{}_PARAM_TYPES = {}\n",
             iface.name,
-            param_exprs.join(", ")
+            if input_only {
+                format!("[{}]", param_exprs.join(", "))
+            } else {
+                "None".into()
+            }
         ));
     }
-
+    let projection = super::super::implementation::project_delegate(context, iface);
+    out.push_str(&projection.support_code);
+    out.push_str(&projection.declarations);
+    out.push_str(&projection.factory_body);
     out
 }
 
@@ -766,7 +834,7 @@ mod tests {
             ..Default::default()
         };
 
-        let code = generate_delegate(&iface);
+        let code = generate_delegate(&PythonProjectionContext::default(), &iface);
         assert!(code.contains(
             "IID_WorkItemHandler = WinGUID.parse('1d1a8b8b-fa66-414f-9cbd-b65fc99d17fa')"
         ));

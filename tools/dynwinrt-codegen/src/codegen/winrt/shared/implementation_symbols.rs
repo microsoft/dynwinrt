@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::meta::InterfaceMeta;
 
-use super::implementation::project_implementation;
+use super::implementation::{project_delegate, project_implementation};
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct ImplementationHelper {
@@ -21,6 +21,10 @@ pub struct ImplementationHelper {
 }
 
 impl ImplementationHelper {
+    pub fn is_value_export(&self) -> bool {
+        matches!(self.key.as_str(), "delegate-create" | "delegate-wrap")
+    }
+
     pub fn is_valid(&self) -> bool {
         let identifier = |value: &str| {
             !value.is_empty()
@@ -65,11 +69,31 @@ impl ImplementationHelper {
 }
 
 pub fn interface_helpers(interface: &InterfaceMeta, python: bool) -> Vec<ImplementationHelper> {
-    let Ok(plan) = project_implementation(interface) else {
-        return Vec::new();
-    };
+    let delegate = interface.is_delegate();
     let owner = &interface.name;
-    let mut helpers = vec![ImplementationHelper::new(owner, "handlers", "Handlers")];
+    let mut helpers = if delegate {
+        vec![
+            ImplementationHelper::new(owner, "delegate-create", "Create"),
+            ImplementationHelper::new(owner, "delegate-wrap", "FromValue"),
+            ImplementationHelper::new(owner, "delegate-callable", "Callable"),
+        ]
+    } else {
+        vec![ImplementationHelper::new(owner, "handlers", "Handlers")]
+    };
+    if delegate && python {
+        helpers.push(ImplementationHelper::new(
+            owner,
+            "delegate-callback",
+            "Callback",
+        ));
+    }
+    let Ok(plan) = (if delegate {
+        project_delegate(interface)
+    } else {
+        project_implementation(interface)
+    }) else {
+        return if delegate { helpers } else { Vec::new() };
+    };
     for (index, delegate) in plan.delegates.iter().enumerate() {
         helpers.push(ImplementationHelper::new(
             owner,
@@ -92,6 +116,13 @@ pub fn interface_helpers(interface: &InterfaceMeta, python: bool) -> Vec<Impleme
                     format!("method-result:{}", method.vtable_index),
                     format!("Implementation{}Result", method.name),
                 ));
+                if delegate {
+                    helpers.push(ImplementationHelper::new(
+                        owner,
+                        "delegate-read-result",
+                        "CallableResult",
+                    ));
+                }
             }
         }
     }

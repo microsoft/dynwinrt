@@ -43,7 +43,6 @@ fn project_factory(piid: &str, args: Vec<TypeMeta>) -> (String, String) {
         &HashSet::new(),
         &HashMap::new(),
         &HashMap::new(),
-        &HashMap::new(),
     );
     (
         render_js::render(&projected),

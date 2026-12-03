@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::codegen::winrt::javascript::JavaScriptProjectionContext;
+use crate::codegen::winrt::javascript::signature::ref_marker;
 
 fn projected_method_outputs(method: &MethodMeta) -> Vec<(usize, &TypeMeta)> {
     let mut result_index = 0;
@@ -92,13 +93,10 @@ fn convert_projected_return(
         Some(TypeMeta::Array(inner))
             if is_projected_delegate_type(context, Some(inner), delegate_names) =>
         {
-            format!(
-                "{}.asArray().toValues().map(v => v.isNull() ? null : v)",
-                expr
-            )
+            format!("{expr}.asArray().toValues().map(v => v.isNull() ? null : v)")
         }
         _ if is_projected_delegate_type(context, typ, delegate_names) => {
-            format!("((v) => v.isNull() ? null : v)({})", expr)
+            format!("((v) => v.isNull() ? null : v)({expr})")
         }
         _ => convert_return(context, expr, typ, false, known_types, &NO_DEFERRED),
     }
@@ -159,6 +157,12 @@ fn setter_line(
     obj_expr: &str,
     typ: Option<&TypeMeta>,
 ) -> String {
+    if let Some(name) = typ.and_then(|typ| context.delegate_name(typ)) {
+        let create = ref_marker(&context.delegate_helper_name(&name, "delegate-create", "Create"));
+        return format!(
+            "{{ const delegate = value == null ? DynWinRtValue.nullValue() : {create}(value); try {{ {iface_var}.method({vtable_index}).invoke({obj_expr}, [delegate]); }} finally {{ delegate.release(); }} }}"
+        );
+    }
     let wrapped = typ
         .map(|typ| wrap_arg(context, "value", typ))
         .unwrap_or_else(|| "value".into());
@@ -199,7 +203,7 @@ fn output_ts_type(
         TypeMeta::Array(inner)
             if is_projected_delegate_type(context, Some(inner), delegate_names) =>
         {
-            "Array<DynWinRtValue | null>".into()
+            projected_ts_return_type(context, Some(typ), false, known_types, delegate_names)
         }
         TypeMeta::Array(inner) => ts_array_element_type(context, inner, known_types),
         _ => projected_ts_return_type(context, Some(typ), false, known_types, delegate_names),
@@ -218,10 +222,7 @@ fn convert_output(
         TypeMeta::Array(inner)
             if is_projected_delegate_type(context, Some(inner), delegate_names) =>
         {
-            format!(
-                "{}.asArray().toValues().map(v => v.isNull() ? null : v)",
-                expr
-            )
+            convert_projected_return(context, expr, Some(typ), known_types, delegate_names)
         }
         TypeMeta::Array(inner) => convert_array_return(
             context,
@@ -231,7 +232,7 @@ fn convert_output(
             deferred,
         ),
         _ if is_projected_delegate_type(context, Some(typ), delegate_names) => {
-            format!("((v) => v.isNull() ? null : v)({})", expr)
+            convert_projected_return(context, expr, Some(typ), known_types, delegate_names)
         }
         _ => convert_return(context, expr, Some(typ), false, known_types, deferred),
     }
@@ -307,7 +308,6 @@ pub(super) fn project_factory_method(
     known_types: &HashSet<String>,
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
-    delegate_param_wraps: &HashMap<String, Vec<String>>,
 ) -> ProjectedMember {
     let in_params = get_in_params(method);
     let params = project_params(
@@ -316,7 +316,6 @@ pub(super) fn project_factory_method(
         known_types,
         delegate_names,
         delegate_sigs,
-        delegate_param_wraps,
     );
     let mut argument_kinds = in_params
         .iter()
@@ -427,7 +426,6 @@ pub(super) fn project_static_method(
     known_types: &HashSet<String>,
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
-    delegate_param_wraps: &HashMap<String, Vec<String>>,
 ) -> ProjectedMember {
     let in_params = get_in_params(method);
     let return_type_meta = method.return_type.as_ref();
@@ -540,7 +538,6 @@ pub(super) fn project_static_method(
         known_types,
         delegate_names,
         delegate_sigs,
-        delegate_param_wraps,
     );
     let mut argument_kinds = in_params
         .iter()
@@ -734,10 +731,10 @@ pub(super) fn project_instance_method(
     method: &MethodMeta,
     known_types: &HashSet<String>,
     delegate_type_names: &HashSet<String>,
-    iface_methods: Option<&[MethodMeta]>,
+    iface: Option<&InterfaceMeta>,
     delegate_sigs: &HashMap<String, String>,
-    delegate_param_wraps: &HashMap<String, Vec<String>>,
 ) -> Option<ProjectedMember> {
+    let iface_methods = iface.map(|iface| iface.methods.as_slice());
     let in_params = get_in_params(method);
     let return_type_meta = method.return_type.as_ref();
     let is_with_progress = return_type_meta.is_some_and(|rt| {
@@ -767,7 +764,8 @@ pub(super) fn project_instance_method(
             obj_expr,
             method,
             known_types,
-            iface_methods,
+            iface,
+            delegate_sigs,
             doc,
         ));
     }
@@ -780,16 +778,14 @@ pub(super) fn project_instance_method(
             unsubscribe_name: format!("off{}", capitalize(&event_name)),
             callback_type: String::new(),
             doc,
-            delegate_name: None,
+            delegate_create: None,
+            legacy_callback: None,
             add_iface_var: String::new(),
             add_vtable_index: 0,
             add_obj_expr: String::new(),
             remove_vtable_index: Some(method.vtable_index),
             remove_iface_var: iface_var.into(),
             remove_obj_expr: obj_expr.into(),
-            needs_wrap: false,
-            sender_wrap: None,
-            args_wrap: None,
         }));
     }
 
@@ -856,11 +852,16 @@ pub(super) fn project_instance_method(
     // Property setter (standalone — if paired with getter, handled above)
     if method.is_property_setter {
         let prop_name = to_camel_case(method.name.strip_prefix("put_").unwrap_or(&method.name));
-        let param_type = if in_params
+        let param_type = if let Some(name) = in_params
+            .first()
+            .and_then(|p| context.delegate_name(&p.typ))
+        {
+            format!("{name} | DynWinRtDelegate | DynWinRtValue | null")
+        } else if in_params
             .first()
             .is_some_and(|p| is_delegate_type(Some(&p.typ)))
         {
-            "DynWinRtValue".to_string()
+            "DynWinRtValue | null".to_string()
         } else {
             in_params
                 .first()
@@ -915,7 +916,6 @@ pub(super) fn project_instance_method(
         known_types,
         delegate_type_names,
         delegate_sigs,
-        delegate_param_wraps,
     );
     let mut argument_kinds = in_params
         .iter()
@@ -1177,7 +1177,8 @@ fn project_event_add(
     obj_expr: &str,
     method: &MethodMeta,
     known_types: &HashSet<String>,
-    iface_methods: Option<&[MethodMeta]>,
+    iface: Option<&InterfaceMeta>,
+    delegate_sigs: &HashMap<String, String>,
     doc: Option<DocInfo>,
 ) -> ProjectedMember {
     let in_params = get_in_params(method);
@@ -1196,9 +1197,10 @@ fn project_event_add(
         _ => None,
     });
     let suffix = method.name.strip_prefix("add_").unwrap_or(&method.name);
-    let remove_idx = iface_methods.and_then(|methods| {
+    let remove_idx = iface.and_then(|iface| {
         let target = format!("remove_{}", suffix);
-        methods
+        iface
+            .methods
             .iter()
             .find(|m| m.name == target)
             .map(|m| m.vtable_index)
@@ -1272,21 +1274,57 @@ fn project_event_add(
     let needs_wrap = sender_wrap.as_deref().is_some_and(|s| s != "__a0__")
         || args_wrap.as_deref().is_some_and(|s| s != "__a1__");
 
+    let delegate_name = delegate_name.filter(|name| delegate_sigs.contains_key(name));
+    let delegate_create = delegate_name
+        .as_ref()
+        .map(|name| ref_marker(&context.delegate_helper_name(name, "delegate-create", "Create")));
+    // Existing on*/once* subscriptions projected only EventHandler and
+    // TypedEventHandler inputs. In particular MapChanged delivered raw handles.
+    let legacy_callback = delegate_name.as_ref().and_then(|name| {
+        use crate::codegen::winrt::shared::implementation::{DelegateRuntime, delegate_runtime};
+        let typ = delegate_first_param?;
+        let invoke = &iface?
+            .implementation_metadata
+            .delegates
+            .iter()
+            .find(|d| d.typ == *typ)?
+            .invoke;
+        let runtime = delegate_runtime(invoke);
+        (runtime != DelegateRuntime::Current).then(|| LegacyEventCallback {
+            delegate_name: name.clone(),
+            callback: if needs_wrap {
+                format!(
+                    "(__a0__, __a1__) => callback({}, {})",
+                    sender_wrap.as_deref().unwrap_or("__a0__"),
+                    args_wrap.as_deref().unwrap_or("__a1__")
+                )
+            } else {
+                "callback".into()
+            },
+            runtime_guard: super::super::implementation::delegate_runtime_guard(
+                runtime,
+                &format!("'{name}'"),
+            ),
+        })
+    });
+    let callback_type = if legacy_callback.is_some() {
+        callback_ts
+    } else {
+        delegate_name.unwrap_or(callback_ts)
+    };
     ProjectedMember::Event(ProjectedEvent {
         subscribe_name: format!("on{}", cap),
         unsubscribe_name: format!("off{}", cap),
-        callback_type: callback_ts,
+        callback_type,
         doc,
-        delegate_name,
+        delegate_create,
+        legacy_callback,
         add_iface_var: iface_var.into(),
         add_vtable_index: method.vtable_index,
         add_obj_expr: obj_expr.into(),
         remove_vtable_index: remove_idx,
         remove_iface_var: iface_var.into(),
         remove_obj_expr: obj_expr.into(),
-        needs_wrap,
-        sender_wrap,
-        args_wrap,
     })
 }
 
@@ -1306,6 +1344,9 @@ fn find_setter_for_property(
         .find(|m| m.name == setter_name && m.is_property_setter)?;
     let setter_in_params = get_in_params(setter);
     let setter_ts_type = setter_in_params.first().and_then(|param| {
+        if let Some(name) = context.delegate_name(&param.typ) {
+            return Some(format!("{name} | DynWinRtDelegate | DynWinRtValue | null"));
+        }
         (ireference_inner_type(&param.typ).is_some()
             || CollectionInput::from_type(&param.typ).is_some())
         .then(|| ts_param_type_dts(context, &param.typ, known_types))
@@ -1342,9 +1383,8 @@ mod tests {
         method: &MethodMeta,
         known_types: &HashSet<String>,
         delegate_type_names: &HashSet<String>,
-        iface_methods: Option<&[MethodMeta]>,
+        iface: Option<&InterfaceMeta>,
         delegate_sigs: &HashMap<String, String>,
-        delegate_param_wraps: &HashMap<String, Vec<String>>,
     ) -> Option<ProjectedMember> {
         super::project_instance_method(
             context(),
@@ -1353,9 +1393,8 @@ mod tests {
             method,
             known_types,
             delegate_type_names,
-            iface_methods,
+            iface,
             delegate_sigs,
-            delegate_param_wraps,
         )
     }
 
@@ -1366,7 +1405,6 @@ mod tests {
         known_types: &HashSet<String>,
         delegate_names: &HashSet<String>,
         delegate_sigs: &HashMap<String, String>,
-        delegate_param_wraps: &HashMap<String, Vec<String>>,
     ) -> ProjectedMember {
         super::project_static_method(
             context(),
@@ -1376,7 +1414,6 @@ mod tests {
             known_types,
             delegate_names,
             delegate_sigs,
-            delegate_param_wraps,
         )
     }
 
@@ -1399,7 +1436,6 @@ mod tests {
     fn projects_non_counted_multi_outputs_for_instance_and_static_methods() {
         let method = fill_array_with_boolean_result();
         let delegate_sigs: HashMap<String, String> = HashMap::new();
-        let delegate_wraps: HashMap<String, Vec<String>> = HashMap::new();
         let instance = project_instance_method(
             "_IWidget",
             "this._obj",
@@ -1408,7 +1444,6 @@ mod tests {
             &HashSet::new(),
             None,
             &delegate_sigs,
-            &delegate_wraps,
         )
         .expect("instance method");
         let ProjectedMember::Method(instance) = instance else {
@@ -1436,7 +1471,6 @@ mod tests {
             &HashSet::new(),
             &HashSet::new(),
             &delegate_sigs,
-            &delegate_wraps,
         ) else {
             panic!("expected static method");
         };

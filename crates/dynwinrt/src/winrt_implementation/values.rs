@@ -479,7 +479,26 @@ impl ParameterPlan {
 }
 
 impl MethodPlan {
-    pub unsafe fn initialize_outputs(
+    pub(crate) unsafe fn invoke<C>(
+        &self,
+        args: *const *const c_void,
+        acquire_callback: impl FnOnce() -> windows_core::Result<C>,
+    ) -> windows_core::Result<()>
+    where
+        C: FnOnce(&[WinRTValue]) -> windows_core::Result<Vec<WinRTValue>>,
+    {
+        let outputs = unsafe { self.initialize_outputs(args)? };
+        let callback = acquire_callback()?;
+        let inputs = unsafe { self.inputs(args)? };
+        let values = callback(&inputs)?;
+        let prepared = self.prepare_outputs(outputs, &values)?;
+        for output in prepared {
+            unsafe { output.commit() };
+        }
+        Ok(())
+    }
+
+    pub(super) unsafe fn initialize_outputs(
         &self,
         args: *const *const c_void,
     ) -> windows_core::Result<Vec<OutputTarget>> {
@@ -533,7 +552,7 @@ impl MethodPlan {
         failure.map_or(Ok(outputs), Err)
     }
 
-    pub unsafe fn inputs(
+    pub(super) unsafe fn inputs(
         &self,
         args: *const *const c_void,
     ) -> windows_core::Result<Vec<WinRTValue>> {
@@ -563,7 +582,7 @@ impl MethodPlan {
         Ok(inputs)
     }
 
-    pub fn prepare_outputs(
+    pub(super) fn prepare_outputs(
         &self,
         targets: Vec<OutputTarget>,
         values: &[WinRTValue],
@@ -603,5 +622,47 @@ impl MethodPlan {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MetadataTable;
+
+    #[test]
+    fn read_borrowed_reads_eight_byte_scalars_from_four_byte_alignment() {
+        #[repr(align(8))]
+        struct AlignedStorage([u8; 16]);
+
+        let table = MetadataTable::new();
+        let mut storage = AlignedStorage([0; 16]);
+        let pointer = unsafe { storage.0.as_mut_ptr().add(4).cast::<c_void>() };
+        assert_eq!(pointer as usize % 4, 0);
+        assert_ne!(pointer as usize % 8, 0);
+
+        let expected_i64 = -0x1020_3040_5060_708i64;
+        storage.0[4..12].copy_from_slice(&expected_i64.to_ne_bytes());
+        let plan = ValuePlan::new(table.i64_type()).unwrap();
+        assert!(matches!(
+            unsafe { plan.read_borrowed(pointer) },
+            Ok(WinRTValue::I64(value)) if value == expected_i64
+        ));
+
+        let expected_u64 = 0xfedc_ba98_7654_3210u64;
+        storage.0[4..12].copy_from_slice(&expected_u64.to_ne_bytes());
+        let plan = ValuePlan::new(table.u64_type()).unwrap();
+        assert!(matches!(
+            unsafe { plan.read_borrowed(pointer) },
+            Ok(WinRTValue::U64(value)) if value == expected_u64
+        ));
+
+        let expected_f64 = -12345.625f64;
+        storage.0[4..12].copy_from_slice(&expected_f64.to_ne_bytes());
+        let plan = ValuePlan::new(table.f64_type()).unwrap();
+        assert!(matches!(
+            unsafe { plan.read_borrowed(pointer) },
+            Ok(WinRTValue::F64(value)) if value.to_bits() == expected_f64.to_bits()
+        ));
     }
 }

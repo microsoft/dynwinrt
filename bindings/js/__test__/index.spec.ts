@@ -1351,16 +1351,6 @@ test('build WinRT types', (t) => {
 
 test('delegate creation failures are reported as JavaScript errors', (t) => {
   const objectType = DynWinRtType.object()
-  t.throws(
-    () =>
-      DynWinRtDelegate.create(
-        WinGuid.parse('699a62d5-a8a5-431c-9c00-a75c70b30524'),
-        [objectType, objectType, objectType],
-        () => {},
-      ),
-    { message: /supports up to 2 parameters/ },
-  )
-
   const emptyStruct = DynWinRtType.structType('DynWinRT.Tests.EmptyDelegateArgument', [])
   t.throws(
       () =>
@@ -1369,8 +1359,27 @@ test('delegate creation failures are reported as JavaScript errors', (t) => {
           [objectType, emptyStruct],
           () => {},
         ),
-      { message: /struct callbacks do not support/ },
+      { message: /incomplete ABI layout/ },
   )
+})
+
+test('input-only delegates support more than two parameters', (t) => {
+  roInitialize(1)
+  const iid = WinGuid.parse('699a62d5-a8a5-431c-9c00-a75c70b30524')
+  const parameterTypes = Array.from({ length: 3 }, () => DynWinRtType.object())
+  let observed: boolean[] = []
+  const owner = DynWinRtDelegate.create(iid, parameterTypes, (...args) => {
+    observed = args.map((value) => value.isNull())
+  })
+  const signature = parameterTypes.reduce((result, parameter) => result.addIn(parameter), new DynWinRtMethodSig())
+  const value = owner.toValue()
+  try {
+    t.deepEqual(value.invokeDelegate(iid, signature, parameterTypes.map(() => DynWinRtValue.nullValue())), [])
+    t.deepEqual(observed, [true, true, true])
+  } finally {
+    value.release()
+    owner.release()
+  }
 })
 
 test('invoke WinRT through dynamic metadata', (t) => {

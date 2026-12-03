@@ -106,15 +106,22 @@ failures as failing HRESULTs instead of unconditional success.
 Python derives each callback's annotation and argument projection from the
 delegate's `Invoke` signature, with generic arguments substituted. This applies
 wherever a Python callable becomes a delegate: instance and static events,
-callback parameters, and delegate-typed properties. Callback arguments are
-non-null except WinRT `Object` (`DynWinRTValue | None`) and `IReference<T>`
-(`T | None`). Async-operation arguments stay raw `DynWinRTValue` objects so
-callback projection does not take ownership of their completion.
+callback parameters, and delegate-typed properties. Input-only callback
+arguments are non-null except WinRT `Object` (`DynWinRTValue | None`),
+`IReference<T>` (`T | None`), and delegate-typed values (`DynWinRTValue | None`);
+full-signature callbacks use nullable managed references. Async-operation
+arguments stay raw `DynWinRTValue` objects so callback projection does not take
+ownership of their completion.
 
-The shared dynamic WinRT delegate currently supports up to two ABI parameters.
-This covers common handlers such as `TypedEventHandler<TSender,TArgs>`,
-`EventHandler<T>`, and async completion/progress handlers. Delegates with more
-than two ABI parameters remain unsupported.
+Complete WinRT delegate signatures are supported across both bindings without a
+two-parameter limit: arbitrary parameter counts, GUIDs, structs, return values,
+explicit outputs, and pass/fill/receive arrays. Generated delegate modules emit
+`NameCreate(callback)` and `NameFromValue(value)` helpers alongside `IID_*` and
+parameter metadata, while ordinary forward methods keep returning raw delegate
+values (`DynWinRtValue | null` / `DynWinRTValue | None`). Python result
+delegates are agile with GIL guards; Node result delegates run synchronously on
+the creating thread while input-only void notifications retain cross-thread TSFN
+queuing.
 
 ## Activation, composition, and WinUI
 
@@ -140,7 +147,9 @@ Coverage is enforced through:
 
 Current limits that affect type coverage:
 
-1. Dynamic WinRT delegates accept at most two ABI parameters.
+1. Node synchronous result-bearing WinRT delegates are owner-thread-only
+   (foreign native threads receive `RPC_E_WRONG_THREAD`); input-only void
+   notifications retain cross-thread queuing.
 2. JavaScript GUID and Boolean arrays use per-element conversion rather than a
    dedicated bulk fast path.
 3. Python does not yet expose a zero-copy buffer protocol for WinRT buffers.

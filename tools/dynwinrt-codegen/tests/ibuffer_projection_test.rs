@@ -38,7 +38,6 @@ fn javascript_projects_copied_ibuffer_conversions() {
         &HashSet::new(),
         &HashMap::new(),
         &HashMap::new(),
-        &HashMap::new(),
     );
     let js = render_js::render(&projected);
     let dts = render_dts::render(&projected);
@@ -56,7 +55,6 @@ fn javascript_projects_copied_ibuffer_conversions() {
         &interface,
         &HashSet::from(["IBuffer".into()]),
         &HashSet::new(),
-        &HashMap::new(),
         &HashMap::new(),
         &HashMap::new(),
     );

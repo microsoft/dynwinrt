@@ -93,7 +93,7 @@ The call mechanism works as follows:
   - **arena.rs**: Arena-based type storage with `TypeKind` → `TypeHandle` mapping
   - **iid.rs**: Parameterized interface IID computation (SHA-1 based)
   - **method_handle.rs**: Bound method invocation with fast-path getters
-- **delegate.rs**: Dynamic WinRT delegate (callback) COM objects — supports up to 2 ABI params, covers TypedEventHandler, EventHandler, etc.
+- **delegate.rs** + **delegate/signature.rs**: IUnknown-rooted dynamic WinRT delegates; static notification fast paths and complete-signature reverse calls sharing the interface-implementation marshaller.
 - **dasync.rs**: Async operation support — `WinRTAsyncFuture` implementing Rust's `Future` trait for IAsyncAction/IAsyncOperation with progress handler support
 - **vector.rs**: Dynamic IVector\<T\> / IVectorView\<T\> / IIterable\<T\> COM implementation
 - **map.rs**: Dynamic IMap\<K,V\> / IMapView\<K,V\> / IKeyValuePair\<K,V\> COM implementation
@@ -116,7 +116,7 @@ PyO3 binding exposing: `DynWinRTType`, `DynWinRTMethodSig`, `DynWinRTMethodHandl
 Reads .winmd metadata and generates typed wrapper code:
 - `--lang js` (default): emits CommonJS `.js`, ESM index facades, and `.d.ts` declarations using the `DynWinRtType`/`DynWinRtValue` API; no tsc step is required
 - `--lang py`: Python classes using the `DynWinRTType`/`DynWinRTValue` API, with `.pyi` stubs and a `py.typed` marker by default; `--no-pyi` opts out
-- Handles: classes, interfaces, enums, structs (pack/unpack), delegates (IID + param types), async operations (with `AbortSignal`/cancellation), generic collections, events
+- Handles: classes, interfaces, enums, structs (pack/unpack), delegates (IID, param types, and `NameCreate`/`NameFromValue` full-signature helpers), async operations (with `AbortSignal`/cancellation), generic collections, events
 - Auto-detects Windows SDK winmd, auto-discovers sibling `.winmd` files in the same directory, resolves transitive dependencies
 
 Key codegen modules:
@@ -187,7 +187,7 @@ result = value.wait()  # Low-level blocking fallback; releases the GIL.
 
 ## Known Limitations
 
-- Delegate callbacks support up to 2 ABI parameters (covers ~95% of WinRT delegates)
+- Synchronous result delegates are owner-thread-only in Node; input-only notifications retain cross-thread queuing. Python delegates can enter from native threads with the GIL acquired.
 - WinUI/XAML hosting and DispatcherQueue support remain experimental and require matching Windows App SDK metadata and runtime inputs.
 - Python generated async operations integrate with `asyncio`; synchronous interface-implementation callbacks must not return coroutines.
 

@@ -79,7 +79,6 @@ fn project_reader(
         &shared,
         &HashMap::new(),
         &HashMap::new(),
-        &HashMap::new(),
     )
 }
 
@@ -234,7 +233,6 @@ fn interface_aliases_execute_the_original_slots_and_qi_views() {
             interface,
             &HashSet::new(),
             &HashSet::new(),
-            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
         );

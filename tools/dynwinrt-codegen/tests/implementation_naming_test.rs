@@ -703,7 +703,7 @@ fn python_handler_annotations_resolve_colliding_struct_and_interface_names() {
             assert!(source.contains(&format!(
                 "def echo_array(self, value: list[{namespace}_Payload_struct]) -> list[{namespace}_Payload_struct]: ..."
             )));
-            assert!(source.contains("def __call__(self, value: IValue | None, /)"));
+            assert!(source.contains("def __call__(self, value: IValue | DynWinRTValue | None, /)"));
             assert!(source.contains("    owner: IValue | None\n"));
             assert!(source.contains(&format!("    result: list[{namespace}_Payload_struct]\n")));
             assert!(!source.contains(&format!("{namespace}_IValue_interface")));

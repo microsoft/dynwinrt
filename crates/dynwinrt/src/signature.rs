@@ -51,6 +51,24 @@ impl MethodSignature {
         Self(self.0.add_out_fill_type(ParameterType::winrt(typ)))
     }
 
+    /// Logical outbound inputs, including the preallocated array for a fill parameter.
+    pub fn input_types(&self) -> impl Iterator<Item = &TypeHandle> {
+        self.0
+            .parameters()
+            .iter()
+            .filter(|p| p.input_index.is_some())
+            .map(|p| p.typ.as_winrt().expect("WinRT signature parameter"))
+    }
+
+    /// Logical outputs in call order, including fill and receive arrays.
+    pub fn output_types(&self) -> impl Iterator<Item = &TypeHandle> {
+        self.0
+            .parameters()
+            .iter()
+            .filter(|p| p.is_out())
+            .map(|p| p.typ.as_winrt().expect("WinRT signature parameter"))
+    }
+
     pub fn build(self, index: usize) -> Method {
         Method(self.0.build(index))
     }

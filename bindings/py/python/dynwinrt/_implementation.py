@@ -9,9 +9,9 @@ from typing import Generic as _ImplementationGeneric, TypeVar as _Implementation
 _ImplementationValue = _ImplementationTypeVar("_ImplementationValue", covariant=True)
 
 
-def _dynwinrt_require_sync_implementation_callable(callback):
+def _dynwinrt_require_sync_callable(callback, label):
     if not callable(callback):
-        raise TypeError("WinRT implementation callback must be callable")
+        raise TypeError(f"{label} callback must be callable")
     call = getattr(callback, "__call__", None)
     if any(
         _implementation_inspect.iscoroutinefunction(candidate)
@@ -19,12 +19,20 @@ def _dynwinrt_require_sync_implementation_callable(callback):
         for candidate in (callback, call)
     ):
         raise TypeError(
-            "WinRT implementation callbacks must be synchronous; "
+            f"{label} callbacks must be synchronous; "
             "async callables are not supported"
         )
 
 
-def _dynwinrt_validate_implementation_result(result):
+def _dynwinrt_require_sync_implementation_callable(callback):
+    _dynwinrt_require_sync_callable(callback, "WinRT implementation")
+
+
+def _dynwinrt_require_sync_delegate_callable(callback):
+    _dynwinrt_require_sync_callable(callback, "WinRT delegate")
+
+
+def _dynwinrt_validate_callback_outputs(result, label):
     if (
         _implementation_inspect.isawaitable(result)
         or _implementation_inspect.isasyncgen(result)
@@ -32,17 +40,25 @@ def _dynwinrt_validate_implementation_result(result):
         if _implementation_inspect.iscoroutine(result):
             result.close()
         raise TypeError(
-            "WinRT implementation callbacks must return synchronously; "
+            f"{label} callbacks must return synchronously; "
             "coroutine and awaitable results are not supported"
         )
     if not isinstance(result, list) or any(
         not isinstance(value, DynWinRTValue) for value in result
     ):
         raise TypeError(
-            "WinRT implementation callbacks must return a list of DynWinRTValue "
+            f"{label} callbacks must return a list of DynWinRTValue "
             "outputs in signature order (use [] for a void method)"
         )
     return result
+
+
+def _dynwinrt_validate_implementation_result(result):
+    return _dynwinrt_validate_callback_outputs(result, "WinRT implementation")
+
+
+def _dynwinrt_validate_delegate_outputs(result):
+    return _dynwinrt_validate_callback_outputs(result, "WinRT delegate")
 
 
 def _dynwinrt_checked_implementation_callback(callback):

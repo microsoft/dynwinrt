@@ -26,7 +26,6 @@ fn observable_vector_projects_mutable_create_helper() {
         &HashSet::new(),
         &HashMap::new(),
         &HashMap::new(),
-        &HashMap::new(),
     );
     let js = render_js::render(&projected);
     let dts = render_dts::render(&projected);
@@ -221,6 +220,7 @@ fn generic_delegate_iid_uses_declared_type_arguments() {
     let projected = project::project_delegate(
         &Default::default(),
         &interface,
+        &HashSet::new(),
         &HashMap::new(),
         &HashMap::new(),
     );
@@ -243,4 +243,36 @@ fn generic_delegate_iid_uses_declared_type_arguments() {
     assert!(py.contains(
         "VectorChangedEventHandler_Object_PARAM_TYPES = [DynWinRTType.object(), DynWinRTType.interface("
     ));
+
+    let mut with_delegate = interface;
+    with_delegate.name = "VectorChangedEventHandler_Handler".into();
+    with_delegate.generic_args = vec![TypeMeta::Delegate {
+        namespace: "Tests".into(),
+        name: "Handler".into(),
+        iid: "699a62d5-a8a5-431c-9c00-a75c70b30524".into(),
+    }];
+    let js = render_js::render(&project::project_delegate(
+        &Default::default(),
+        &with_delegate,
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    let py = common::generate_interface(
+        &with_delegate,
+        &HashSet::new(),
+        &HashSet::from([with_delegate.name.clone()]),
+    );
+    assert!(
+        js.contains(
+            "[DynWinRtType.delegate(WinGuid.parse('699a62d5-a8a5-431c-9c00-a75c70b30524'))]).iid()"
+        ),
+        "{js}"
+    );
+    assert!(
+        py.contains(
+            "[DynWinRTType.delegate(WinGUID.parse('699a62d5-a8a5-431c-9c00-a75c70b30524'))]).iid()"
+        ),
+        "{py}"
+    );
 }

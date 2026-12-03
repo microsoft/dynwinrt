@@ -26,8 +26,12 @@ pub fn implementation_helper_records(
 ) -> Vec<ImplementationHelper> {
     let mut projected = interface.clone();
     projected.name = context.projected_name_for_interface(interface);
-    let projection = implementation::project(context, &projected);
-    if !projection.supported {
+    let projection = if interface.is_delegate() {
+        implementation::project_delegate(context, &projected)
+    } else {
+        implementation::project(context, &projected)
+    };
+    if !projection.supported && !interface.is_delegate() {
         return Vec::new();
     }
     super::shared::implementation_symbols::interface_helpers(&projected, true)
@@ -38,6 +42,7 @@ pub fn implementation_helper_records(
             helper.implementation_name = helper.name.clone();
             helper
         })
+        .filter(|helper| projection.exports.contains(&helper.name))
         .collect()
 }
 pub use naming::{

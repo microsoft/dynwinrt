@@ -74,6 +74,16 @@ pub struct MethodMeta {
     pub contract_nullable_outputs: Vec<usize>,
 }
 
+impl MethodMeta {
+    pub(crate) fn has_outputs(&self) -> bool {
+        self.return_type.is_some()
+            || self
+                .params
+                .iter()
+                .any(|p| p.direction != ParamDirection::In)
+    }
+}
+
 /// How a member reads the elements of the `Windows.Foundation.Collections`
 /// interface declaring it: `GetAt`, `GetMany`, `Lookup`, `Current`, `Key` and
 /// `Value`.
@@ -1082,6 +1092,9 @@ fn visit_type_refs(typ: &TypeMeta, named: &mut Vec<TypeRef>, parameterized: &mut
     match typ {
         TypeMeta::Interface {
             namespace, name, ..
+        }
+        | TypeMeta::Delegate {
+            namespace, name, ..
         } => {
             named.push(TypeRef {
                 namespace: namespace.clone(),
@@ -1253,6 +1266,7 @@ fn type_meta_short_name(typ: &TypeMeta) -> String {
         TypeMeta::Object => "Object".to_string(),
         TypeMeta::RuntimeClass { name, .. }
         | TypeMeta::Interface { name, .. }
+        | TypeMeta::Delegate { name, .. }
         | TypeMeta::Enum { name, .. }
         | TypeMeta::Struct { name, .. } => name.clone(),
         TypeMeta::Parameterized { name, args, .. } => make_parameterized_name(name, args),
@@ -1948,8 +1962,26 @@ fn parse_interface_methods(
             .diagnostics
             .push("not a Windows Runtime interface; Classic COM uses a separate planner".into());
     }
+    let delegate = is_delegate_definition(def);
     for (i, method) in def.methods().enumerate() {
-        let vtable_index = 6 + i;
+        if delegate && method.name() == ".ctor" {
+            // A CLR delegate constructor identifies the metadata type, but is
+            // not a native method and its Object/IntPtr parameters are not ABI inputs.
+            methods.push(MethodMeta {
+                name: ".ctor".into(),
+                raw_name: ".ctor".into(),
+                ..Default::default()
+            });
+            continue;
+        }
+        if delegate && method.name() != "Invoke" {
+            implementation_metadata.diagnostics.push(format!(
+                "unexpected WinRT delegate member {}",
+                method.name()
+            ));
+            continue;
+        }
+        let vtable_index = if delegate { 3 } else { 6 + i };
         if def
             .flags()
             .contains(windows_metadata::TypeAttributes::WindowsRuntime)
@@ -2873,7 +2905,13 @@ fn resolve_named_type(
             (extends.namespace(), extends.name()),
             ("System", "Delegate") | ("System", "MulticastDelegate")
         );
-        if !is_delegate {
+        if is_delegate {
+            return TypeMeta::Delegate {
+                namespace: namespace.to_string(),
+                name: name.to_string(),
+                iid: extract_iid(&def),
+            };
+        } else {
             let default_interface = find_default_interface_type(&def, index);
             if let Some(default_type) = default_interface.as_ref() {
                 if default_type.is_async() {

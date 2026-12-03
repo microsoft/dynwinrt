@@ -133,6 +133,9 @@ fn render_delegate_dts(out: &mut String, file: &ProjectedFile) {
         }
     }
     out.push('\n');
+    for structure in &file.structs {
+        render_struct_dts(out, structure);
+    }
     for d in &file.delegates {
         // Export a type alias so consumers can import the delegate name as a type
         if let Some(ref cb_type) = d.callback_type {
@@ -144,10 +147,12 @@ fn render_delegate_dts(out: &mut String, file: &ProjectedFile) {
         ));
         if d.has_param_types {
             out.push_str(&format!(
-                "export declare const {}_PARAM_TYPES: DynWinRtType[];\n",
-                d.name
+                "export declare const {}_PARAM_TYPES: {};\n",
+                d.name, d.param_types_ts_type,
             ));
         }
+        out.push_str(&d.projection.declarations);
+        out.push_str(&d.projection.factory_declarations);
     }
 }
 
@@ -467,7 +472,7 @@ fn render_member_dts(out: &mut String, member: &ProjectedMember) {
                     ));
                 }
                 out.push_str(&format!(
-                    "    {}(callback: {}): () => void;\n",
+                    "    {}(callback: ({}) | DynWinRtDelegate | DynWinRtValue): () => void;\n",
                     event.subscribe_name, event.callback_type
                 ));
                 // onceXxx — fire-and-forget version

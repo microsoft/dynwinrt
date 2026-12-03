@@ -798,6 +798,9 @@ pub(crate) fn py_dynwinrt_type(typ: &TypeMeta) -> String {
             }
         }
 
+        TypeMeta::Delegate { iid, .. } if !iid.is_empty() => {
+            format!("DynWinRTType.delegate(WinGUID.parse('{iid}'))")
+        }
         TypeMeta::Delegate { .. } => "DynWinRTType.object()".to_string(),
         TypeMeta::AsyncOperation(inner) => {
             format!(
@@ -1355,7 +1358,7 @@ pub(crate) fn py_convert_return(
             context.struct_symbol(typ, PythonSymbol::PrivateUnpack),
             expr
         ),
-        Some(TypeMeta::Delegate { .. }) => {
+        Some(typ) if context.is_delegate_type(typ) => {
             format!(
                 "(lambda value: None if value.is_null() else value)({})",
                 expr
@@ -1369,7 +1372,12 @@ pub(crate) fn py_convert_return(
                 wrapper, expr
             )
         }
-        Some(TypeMeta::Object | TypeMeta::RuntimeClass { .. } | TypeMeta::Interface { .. }) => {
+        Some(
+            TypeMeta::Object
+            | TypeMeta::RuntimeClass { .. }
+            | TypeMeta::Interface { .. }
+            | TypeMeta::Delegate { .. },
+        ) => {
             format!(
                 "(lambda value: None if value.is_null() else value)({})",
                 expr
@@ -1455,6 +1463,11 @@ pub(crate) fn py_convert_array_return(
     context: &PythonProjectionContext,
 ) -> String {
     match inner {
+        typ if matches!(typ, TypeMeta::Object | TypeMeta::Delegate { .. })
+            || context.is_delegate_type(typ) =>
+        {
+            format!("[None if v.is_null() else v for v in {arr_expr}.to_values()]")
+        }
         TypeMeta::I8 => format!("{}.to_i8_list()", arr_expr),
         TypeMeta::U8 => format!("{}.to_bytes()", arr_expr),
         TypeMeta::I16 => format!("{}.to_i16_list()", arr_expr),
@@ -1524,10 +1537,6 @@ pub(crate) fn py_convert_array_return(
                 )
             }
         }
-        TypeMeta::Object | TypeMeta::Delegate { .. } => format!(
-            "[None if v.is_null() else v for v in {}.to_values()]",
-            arr_expr
-        ),
         _ => format!("{}.to_values()", arr_expr),
     }
 }

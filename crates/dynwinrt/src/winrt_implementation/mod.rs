@@ -33,6 +33,8 @@ mod identity;
 mod plan;
 mod values;
 
+pub(crate) use plan::MethodPlan;
+
 pub use plan::{
     WinRtImplementationPlan, WinRtInterfaceDefinition, WinRtMethodDefinition, WinRtThreadingPolicy,
 };
@@ -486,18 +488,12 @@ impl Host {
             };
             let context = format!("{}::{} (slot {slot})", interface.name, method.name);
             let invocation = catch_unwind(AssertUnwindSafe(|| -> windows_core::Result<()> {
-                // Failure outputs are initialized even for disconnected and
-                // wrong-thread calls, before any language/runtime entry.
-                let outputs = unsafe { method.initialize_outputs(args)? };
-                let callback = control.callback()?;
-                let inputs = unsafe { method.inputs(args)? };
-                let values = callback(view.index, slot, &inputs)?;
-                let prepared = method.prepare_outputs(outputs, &values)?;
-                // Every fallible conversion and reference acquisition is done.
-                for output in prepared {
-                    unsafe { output.commit() };
+                unsafe {
+                    method.invoke(args, || {
+                        let callback = control.callback()?;
+                        Ok(move |inputs: &[WinRTValue]| callback(view.index, slot, inputs))
+                    })
                 }
-                Ok(())
             }))
             .unwrap_or_else(|_| Err(error(E_FAIL, "Rust panic in WinRT implementation callback")));
             (control, context, invocation)

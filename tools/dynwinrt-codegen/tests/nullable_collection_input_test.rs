@@ -56,7 +56,6 @@ fn render_method(typ: TypeMeta) -> (String, String) {
         &HashSet::new(),
         &HashMap::new(),
         &HashMap::new(),
-        &HashMap::new(),
     );
     (
         render_js::render(&projected),
@@ -220,7 +219,6 @@ fn hint_shaped_factory_and_constructor_keep_three_required_nullable_slots() {
         &HashSet::from(["Hint".into()]),
         &HashSet::new(),
         &HashSet::new(),
-        &HashMap::new(),
         &HashMap::new(),
         &HashMap::new(),
     );

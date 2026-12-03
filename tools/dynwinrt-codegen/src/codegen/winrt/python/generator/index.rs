@@ -47,6 +47,9 @@ pub fn generate_index(
                 module = module,
                 iname = name
             ));
+            for helper in super::super::implementation::exports(context, iface) {
+                out.push_str(&format!("from .{module} import {helper}  # noqa: F401\n"));
+            }
         } else {
             out.push_str(&format!(
                 "from .{module} import IID_{iname}, {iname}  # noqa: F401\n",
@@ -114,6 +117,14 @@ pub fn generate_public_index(
     interfaces.sort_by(|left, right| left.name.cmp(&right.name));
     for interface in interfaces {
         let is_delegate = interface.is_delegate();
+        if is_delegate {
+            for helper in super::super::implementation::exports(context, interface) {
+                out.push_str(&format!(
+                    "from .{} import {helper}  # noqa: F401\n",
+                    context.public_qualified_module(&interface.type_identity()),
+                ));
+            }
+        }
         if !is_delegate && seen.insert(context.projected_name_for_interface(interface)) {
             let identity = interface.type_identity();
             let name = context.projected_name(&identity);

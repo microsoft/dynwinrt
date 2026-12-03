@@ -89,7 +89,6 @@ fn composable_factory_returns_public_instance() {
         &HashSet::new(),
         &HashMap::new(),
         &HashMap::new(),
-        &HashMap::new(),
     );
     let js = render_js::render(&projected);
     let dts = render_dts::render(&projected);
@@ -220,7 +219,6 @@ fn composable_factory_returns_public_instance() {
         &HashSet::new(),
         &HashMap::new(),
         &HashMap::new(),
-        &HashMap::new(),
     );
     let protected_js = render_js::render(&projected);
     let protected_dts = render_dts::render(&projected);
@@ -312,7 +310,6 @@ fn class_without_default_interface_tracks_each_ownership_path_once() {
         &HashSet::from(["Opaque".into()]),
         &HashSet::new(),
         &HashSet::new(),
-        &HashMap::new(),
         &HashMap::new(),
         &HashMap::new(),
     );
@@ -446,7 +443,6 @@ fn parameterized_default_interface_uses_computed_iid() {
         &HashSet::new(),
         &HashMap::new(),
         &HashMap::new(),
-        &HashMap::new(),
     );
     let js = render_js::render(&projected);
     let dts = render_dts::render(&projected);
@@ -542,18 +538,14 @@ fn winui_application_projects_fluent_bootstrap_helpers() {
         &HashSet::new(),
         &delegate_sigs,
         &HashMap::new(),
-        &HashMap::from([(
-            "ApplicationInitializationCallback".into(),
-            vec!["__a0__".into()],
-        )]),
     );
     let js = render_js::render(&projected);
     let dts = render_dts::render(&projected);
 
     assert!(js.contains("static createWithMetadataProvider(metadataProvider, onLaunched)"));
     assert!(js.contains("static create(onLaunched)"));
-    assert!(js.contains("const _callback_d = DynWinRtDelegate.create("));
-    assert!(js.contains("IID_ApplicationInitializationCallback"));
+    assert!(js.contains("const _callback_d = (__get_ApplicationInitializationCallbackCreate())("));
+    assert!(js.contains("ApplicationInitializationCallback.js"));
     assert!(js.contains("f81c4e72-7a18-4a30-9126-6f62b6bdac83"));
     assert!(js.contains("DynWinRtValue.createXamlApplication"));
     assert!(js.contains("static startScheduled(callback)"));
@@ -614,7 +606,6 @@ fn winui_application_without_extension_dependencies_has_no_bootstrap_helpers() {
         &known_types,
         &HashSet::new(),
         &HashSet::new(),
-        &HashMap::new(),
         &HashMap::new(),
         &HashMap::new(),
     );

@@ -59,13 +59,12 @@ fn nullable_runtime_class_returns_are_guarded_without_type_changes() {
         })
         .map(|interface| interface.name.clone())
         .collect();
-    let (delegate_sigs, delegate_sig_refs, delegate_param_wraps) =
-        project::build_delegate_signatures(
-            &Default::default(),
-            &interfaces,
-            &delegate_type_names,
-            &known_types,
-        );
+    let (delegate_sigs, delegate_sig_refs) = project::build_delegate_signatures(
+        &Default::default(),
+        &interfaces,
+        &delegate_type_names,
+        &known_types,
+    );
 
     let class = classes
         .iter()
@@ -79,7 +78,6 @@ fn nullable_runtime_class_returns_are_guarded_without_type_changes() {
         &HashSet::new(),
         &delegate_sigs,
         &delegate_sig_refs,
-        &delegate_param_wraps,
     );
     let js = render_js::render(&projected);
     let dts = render_dts::render(&projected);
@@ -143,13 +141,12 @@ fn ireference_values_are_projected_as_native_nullable_values() {
         .iter()
         .find(|class| class.name == "ContactDate")
         .expect("ContactDate class missing after dependency resolution");
-    let (delegate_sigs, delegate_sig_refs, delegate_param_wraps) =
-        project::build_delegate_signatures(
-            &Default::default(),
-            &interfaces,
-            &delegate_type_names,
-            &known_types,
-        );
+    let (delegate_sigs, delegate_sig_refs) = project::build_delegate_signatures(
+        &Default::default(),
+        &interfaces,
+        &delegate_type_names,
+        &known_types,
+    );
     let projected = project::project_class(
         &Default::default(),
         class,
@@ -158,7 +155,6 @@ fn ireference_values_are_projected_as_native_nullable_values() {
         &HashSet::new(),
         &delegate_sigs,
         &delegate_sig_refs,
-        &delegate_param_wraps,
     );
     let js = render_js::render(&projected);
     let dts = render_dts::render(&projected);

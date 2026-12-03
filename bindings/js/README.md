@@ -300,11 +300,78 @@ managed values for the call, and return all outputs in signature order (`[]` for
 WinRT interface method. The IID and full signature must come from delegate
 metadata, including concrete type arguments for generic delegates. This helper
 uses only the WinRT call planner and performs no COM registration.
-Its arguments follow the existing outbound `invokeAll()` contract: a fill-array
-input is a preallocated, correctly typed `DynWinRtArray.toValue()`, not a U32
-capacity value. Only reverse-entry implementation handlers receive capacities.
-Generated callable delegate bridges must allocate this outbound storage before
-invoking the helper.
+Existing `DynWinRtArray.toValue()` and `DynWinRtStruct.toValue()` arguments
+remain supported. At delegate array and struct slots you may also pass
+recursive JS lists of `DynWinRtValue` elements or fields: the signature
+supplies their types and the native bridge owns the materialized container for
+the call. A fill input supplies storage of the requested length, not a U32
+capacity. Only callback handlers receive capacities.
+
+Regenerate wrappers with the matching runtime to use complete delegate
+signatures: arbitrary parameter counts, GUIDs, structs, return values, explicit
+outputs, and pass/fill/receive arrays. `NameCreate(callback)` creates an owned
+native value; `NameFromValue(value)` returns an independently retained callable
+(or `null`). Ordinary method, property, and out results retain the existing
+`DynWinRtValue | null` contract, also inside arrays and promises. For a non-null
+result, call `NameFromValue(raw)` explicitly; it borrows `raw` without consuming
+it. The new view participates in `createProjectedLifetimeScope()` and can also
+be released with `releaseProjected(view)`. Nested delegate views returned by a
+call (including array elements) belong to the scope active at invocation.
+Receiving a delegate or managed object as a callback argument does not give
+that scope ownership.
+Reverse interface handlers continue
+to receive callable views. Delegate property setters accept `null`, and generated
+methods and unambiguous constructors accept a callback, an existing delegate,
+or its native value. For constructor overloads with the same argument count,
+use the named factory to pass a raw delegate without ambiguity. Callback
+shapes requiring the newer ABI check for `createWithSignature`
+before registering with native code. Regenerate with a matching addon for reference-array
+(`DynWinRtValue.prototype.arrayValues`) and reference-struct
+(`DynWinRtStruct.prototype.release`) handoff; an older addon is rejected when
+the affected callback is created or invoked.
+A callback returns its single output directly, or a named result object for
+multiple outputs, with explicit outputs followed by the logical `result`.
+If a delegate-valued output is named `then`, the generated field is `then_`
+(with additional underscores if necessary) so the result is not a thenable.
+An interface output accepts a projected wrapper or a raw `DynWinRtValue`
+that supports the requested IID. The callable view still returns the projected
+interface (or `null`). Passing a managed reference to a delegate borrows it;
+the native call plan checks the IID and pins the reference during the call.
+This does not consume the caller's value or create another JS-owned view.
+Fill-array inputs are capacities; their returned arrays must match exactly.
+This keeps dynwinrt's reverse-call projection rather than adopting PyWinRT's
+tuple and mutable-buffer conventions.
+
+`DynWinRtDelegate.createWithSignature(iid, signature, callback)` is the low-level
+complete-signature factory. Its callback receives raw `DynWinRtValue` arguments
+and returns one entry per output in signature order. Entries are normally
+`DynWinRtValue` handles; **array and struct slots** also accept JS lists of
+element or field handles recursively, letting Rust materialize and drop the
+container without creating an extra JS owner. In the other direction, `value.arrayValues()` borrows an
+array and returns independently owned elements, without creating a native
+array wrapper in JS. It does not release `value`. The callback executes
+synchronously on the creating thread; another native thread receives
+`RPC_E_WRONG_THREAD`, with outputs cleared, without entering JavaScript.
+Async functions, generators, promises, and thenable results are rejected.
+A returned Promise's rejection is observed without awaiting it; the invocation
+still fails synchronously. A thrown callback error retains its message at the
+native caller.
+Existing native WinRT async objects can be returned as native values; JavaScript
+promises are not converted to them.
+
+Generated input-only void callbacks receive `Byte[]` as a Node `Buffer`, not
+a `DynWinRtArray`. An array of delegates, including closed generic delegates,
+arrives as `Array<DynWinRtValue | null>`. An `IReference<T>` argument is
+delivered as `T | null`, not as an `IReference_*` wrapper. Input-only void
+delegates still use `create()` and retain their existing cross-thread TSFN queue behavior.
+Success on that path means queued, not that
+the JavaScript callback has finished. No blocking cross-thread result bridge is
+provided. The full-signature factory's cleanup TSFN does not keep Node alive.
+
+Existing `on*` and `once*` subscriptions keep their notification arguments:
+for example, `StringMap.onMapChanged` passes two raw `DynWinRtValue` handles.
+To receive projected map/event objects instead, pass a delegate made by
+`MapChangedEventHandler_String_StringCreate(callback)` to `onMapChanged`.
 
 `DynWinRtDelegate.release()` deterministically drops the creator's native
 reference, without disconnecting references retained by a native event source.

@@ -116,6 +116,27 @@ if (mode === 'retention') {
   assert.equal(references.box.value.isNull(), true)
   assert.equal(await collect(references.sentinel), true, 'the invocation pin releases the final native reference')
   assert.equal(runtime.tsfnTestRegisteredHandleCount(), 0)
+} else if (mode === 'delegate-signature-release') {
+  const delegateIid = WinGuid.parse('2d8be91c-ac87-4a47-8376-17b9cc588fc9')
+  const signature = new Signature().addOut(Type.i32())
+  const box = {}
+  const owner = runtime.DynWinRtDelegate.createWithSignature(delegateIid, signature, () => {
+    box.value.release()
+    return [Value.i32(42)]
+  })
+  box.value = owner.toValue()
+  owner.release()
+  const outputs = box.value.invokeDelegate(delegateIid, signature, [])
+  assert.equal(outputs[0].toNumber(), 42)
+  assert.equal(box.value.isNull(), true)
+  for (let i = 0; i < 10; i++) await tick()
+  assert.equal(runtime.tsfnTestRegisteredHandleCount(), 0)
+} else if (mode === 'delegate-signature-natural-exit') {
+  globalThis.retainedDelegate = runtime.DynWinRtDelegate.createWithSignature(
+    WinGuid.parse('2d8be91c-ac87-4a47-8376-17b9cc588fc9'),
+    new Signature().addOut(Type.i32()),
+    () => [Value.i32(42)],
+  )
 } else if (mode === 'shutdown') {
   const before = stats()
   for (const terminate of [false, true]) {

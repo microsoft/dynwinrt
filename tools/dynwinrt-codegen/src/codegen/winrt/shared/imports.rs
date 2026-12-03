@@ -151,6 +151,9 @@ fn visit_type_for_imports(
         }
         TypeMeta::Interface {
             namespace, name, ..
+        }
+        | TypeMeta::Delegate {
+            namespace, name, ..
         } => {
             if name != self_name || include_self_interfaces {
                 imports.insert(TypeRef {

@@ -126,13 +126,12 @@ fn snapshot_uri_class() {
         .filter(|interface| interface.generic_piid.is_none())
         .map(|interface| interface.iid.clone())
         .collect::<HashSet<_>>();
-    let (delegate_sigs, delegate_sig_refs, delegate_param_wraps) =
-        project::build_delegate_signatures(
-            &context,
-            &all_interfaces,
-            &delegate_type_names,
-            &known_types,
-        );
+    let (delegate_sigs, delegate_sig_refs) = project::build_delegate_signatures(
+        &context,
+        &all_interfaces,
+        &delegate_type_names,
+        &known_types,
+    );
 
     // Generate all files into a map (.js + .d.ts pair per type)
     let mut generated: HashMap<String, String> = HashMap::new();
@@ -144,7 +143,6 @@ fn snapshot_uri_class() {
             &delegate_type_names,
             &delegate_sigs,
             &delegate_sig_refs,
-            &delegate_param_wraps,
         );
         let target = context.configure_projected_file(&mut projected).unwrap();
         let mut js = render_js::render(&projected);
@@ -166,7 +164,6 @@ fn snapshot_uri_class() {
             &shared_iids,
             &delegate_sigs,
             &delegate_sig_refs,
-            &delegate_param_wraps,
         );
         let target = context.configure_projected_file(&mut projected).unwrap();
         let mut js = render_js::render(&projected);
@@ -569,7 +566,7 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
         .map(|i| i.name.clone())
         .collect();
     let shared: HashSet<String> = HashSet::new();
-    let (dw_delegate_sigs, dw_delegate_sig_refs, dw_delegate_param_wraps) =
+    let (dw_delegate_sigs, dw_delegate_sig_refs) =
         project::build_delegate_signatures(&Default::default(), &dw_ifaces, &delegates, &known);
 
     let dw_class = dw_all_classes
@@ -584,7 +581,6 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
         &shared,
         &dw_delegate_sigs,
         &dw_delegate_sig_refs,
-        &dw_delegate_param_wraps,
     );
     let dw_code = render_js::render(&dw_projected);
 
@@ -645,13 +641,12 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
         })
         .map(|i| i.name.clone())
         .collect();
-    let (hc_delegate_sigs, hc_delegate_sig_refs, hc_delegate_param_wraps) =
-        project::build_delegate_signatures(
-            &Default::default(),
-            &hc_ifaces,
-            &hc_delegates,
-            &hc_known,
-        );
+    let (hc_delegate_sigs, hc_delegate_sig_refs) = project::build_delegate_signatures(
+        &Default::default(),
+        &hc_ifaces,
+        &hc_delegates,
+        &hc_known,
+    );
 
     let hc_class = hc_all_classes
         .iter()
@@ -665,7 +660,6 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
         &shared,
         &hc_delegate_sigs,
         &hc_delegate_sig_refs,
-        &hc_delegate_param_wraps,
     );
     let hc_code = render_js::render(&hc_projected);
 
@@ -746,7 +740,6 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
             &hc_delegates,
             &hc_delegate_sigs,
             &hc_delegate_sig_refs,
-            &hc_delegate_param_wraps,
         );
         let code = render_js::render(&projected);
         assert!(
@@ -780,7 +773,6 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
             &hc_delegates,
             &hc_delegate_sigs,
             &hc_delegate_sig_refs,
-            &hc_delegate_param_wraps,
         );
         let code = render_js::render(&projected);
         assert!(
@@ -803,7 +795,6 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
             &hc_delegates,
             &hc_delegate_sigs,
             &hc_delegate_sig_refs,
-            &hc_delegate_param_wraps,
         );
         let code = render_js::render(&projected);
         assert!(
@@ -826,7 +817,6 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
             &hc_delegates,
             &hc_delegate_sigs,
             &hc_delegate_sig_refs,
-            &hc_delegate_param_wraps,
         );
         let code = render_js::render(&projected);
         assert!(
@@ -872,7 +862,6 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
         &uri_known,
         &HashSet::new(),
         &shared,
-        &HashMap::new(),
         &HashMap::new(),
         &HashMap::new(),
     );
@@ -936,7 +925,7 @@ fn data_package_view_projects_text_async_overloads_and_hstring_results() {
         .map(|interface| interface.name.clone())
         .collect();
     let shared = HashSet::new();
-    let (delegate_sigs, delegate_sig_refs, delegate_param_wraps) =
+    let (delegate_sigs, delegate_sig_refs) =
         project::build_delegate_signatures(&Default::default(), &interfaces, &delegates, &known);
     let class = all_classes
         .iter()
@@ -950,7 +939,6 @@ fn data_package_view_projects_text_async_overloads_and_hstring_results() {
         &shared,
         &delegate_sigs,
         &delegate_sig_refs,
-        &delegate_param_wraps,
     );
     let code = render_js::render(&projected);
     let declarations = render_dts::render(&projected);

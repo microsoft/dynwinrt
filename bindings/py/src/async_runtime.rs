@@ -72,8 +72,7 @@ fn ensure_async(value: &dynwinrt::WinRTValue) -> PyResult<()> {
 
 pub(crate) fn ensure_progress_type_supported(progress_type: &dynwinrt::TypeHandle) -> PyResult<()> {
     match progress_type.kind() {
-        dynwinrt::TypeKind::Guid
-        | dynwinrt::TypeKind::ArrayOfIUnknown
+        dynwinrt::TypeKind::ArrayOfIUnknown
         | dynwinrt::TypeKind::Generic { .. }
         | dynwinrt::TypeKind::OutValue(_)
         | dynwinrt::TypeKind::Array(_) => Err(PyRuntimeError::new_err(format!(
@@ -92,6 +91,7 @@ pub(crate) fn ensure_progress_type_supported(progress_type: &dynwinrt::TypeHandl
         | dynwinrt::TypeKind::U64
         | dynwinrt::TypeKind::F32
         | dynwinrt::TypeKind::F64
+        | dynwinrt::TypeKind::Guid
         | dynwinrt::TypeKind::HString
         | dynwinrt::TypeKind::Object
         | dynwinrt::TypeKind::HResult
@@ -1192,10 +1192,10 @@ mod tests {
         let table = dynwinrt::MetadataTable::new();
         let progress = table.struct_type("Test.PythonStructProgress", &[table.u64_type()]);
         assert!(ensure_progress_type_supported(&progress).is_ok());
+        assert!(ensure_progress_type_supported(&table.guid_type()).is_ok());
 
         let value_type = table.u32_type();
         for unsupported in [
-            table.guid_type(),
             table.array_of_iunknown(),
             table.generic(
                 windows::core::GUID::from_u128(0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee),

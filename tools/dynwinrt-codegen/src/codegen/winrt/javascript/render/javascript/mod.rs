@@ -15,8 +15,9 @@ use crate::codegen::winrt::javascript::signature::ref_marker;
 
 use commonjs::convert_to_cjs_with_lazy;
 use helpers::{
-    emit_abortable_async_body, emit_delegate_wraps, emit_with_progress_body, inject_unsigned_flags,
-    inject_unwrap, render_jsdoc, render_overload_dispatcher_js, render_same_class_overload_js,
+    emit_abortable_async_body, emit_delegate_releases, emit_delegate_wraps,
+    emit_with_progress_body, inject_unsigned_flags, inject_unwrap, render_jsdoc,
+    render_overload_dispatcher_js, render_same_class_overload_js,
 };
 
 /// Render a projected file as CJS with lazy sibling requires.
@@ -46,7 +47,7 @@ fn render_esm(file: &ProjectedFile) -> String {
     // Delegate files are special
     if !file.delegates.is_empty() {
         render_delegate_js(&mut out, file);
-        return out;
+        return inject_unsigned_flags(out, &file.flags_helper);
     }
 
     // Imports (all, including runtime_only, but skip dts_only) — deduplicate symbols
@@ -75,6 +76,23 @@ fn render_esm(file: &ProjectedFile) -> String {
         out.push_str(
             "import { castProjectedValueBorrowed, castProjectedValueOwned, trackProjectedValue } from './lifetime.js';\n\n",
         );
+    } else {
+        let mut lifetime = Vec::new();
+        for symbol in ["trackProjectedValue", "withoutProjectedLifetimeScope"] {
+            if file
+                .ifaces
+                .iter()
+                .any(|i| uses_lifetime_symbol(&i.implementation, symbol))
+            {
+                lifetime.push(symbol);
+            }
+        }
+        if !lifetime.is_empty() {
+            out.push_str(&format!(
+                "import {{ {} }} from './lifetime.js';\n\n",
+                lifetime.join(", ")
+            ));
+        }
     }
 
     // IID consts
@@ -142,6 +160,14 @@ fn render_esm(file: &ProjectedFile) -> String {
     out
 }
 
+fn uses_lifetime_symbol(
+    projection: &crate::codegen::winrt::shared::implementation::ImplementationProjection,
+    symbol: &str,
+) -> bool {
+    let marker = ref_marker(symbol);
+    projection.support_code.contains(&marker) || projection.factory_body.contains(&marker)
+}
+
 fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
     // Import — deduplicate, skip dts_only
     let mut seen_symbols: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -163,7 +189,26 @@ fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
             ));
         }
     }
+    if file.delegates.iter().any(|d| d.projection.supported) {
+        let mut lifetime = vec!["castProjectedValueBorrowed"];
+        for symbol in ["trackProjectedValue", "withoutProjectedLifetimeScope"] {
+            if file
+                .delegates
+                .iter()
+                .any(|d| uses_lifetime_symbol(&d.projection, symbol))
+            {
+                lifetime.push(symbol);
+            }
+        }
+        out.push_str(&format!(
+            "import {{ {} }} from './lifetime.js';\n",
+            lifetime.join(", ")
+        ));
+    }
     out.push('\n');
+    for structure in &file.structs {
+        render_struct_js(out, structure);
+    }
     for d in &file.delegates {
         out.push_str(&format!("export const IID_{} = {};\n", d.name, d.iid_rhs));
         if d.has_param_types {
@@ -172,6 +217,8 @@ fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
                 d.name, d.param_types_expr
             ));
         }
+        out.push_str(&d.projection.support_code);
+        out.push_str(&d.projection.factory_body);
     }
 }
 
@@ -458,6 +505,7 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, _class_name: &st
                     );
                 }
             }
+            emit_delegate_releases(out, method);
             out.push_str("    }\n");
         }
         ProjectedMember::Event(event) => {
@@ -467,32 +515,30 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, _class_name: &st
                     out.push_str(&render_jsdoc(doc, "    "));
                 }
                 out.push_str(&format!("    {}(callback) {{\n", event.subscribe_name));
-                if event.needs_wrap {
-                    let s_expr = event.sender_wrap.as_deref().unwrap_or("__a0__");
-                    let a_expr = event.args_wrap.as_deref().unwrap_or("__a1__");
-                    out.push_str(&format!(
-                        "        const wrapped = (__a0__, __a1__) => callback({}, {});\n",
-                        s_expr, a_expr
-                    ));
-                } else {
-                    out.push_str("        const wrapped = callback;\n");
-                }
-                if let Some(ref dname) = event.delegate_name {
-                    out.push_str(&format!(
-                        "        const handler = DynWinRtDelegate.create(IID_{}, {}_PARAM_TYPES, wrapped);\n",
-                        dname, dname
-                    ));
+                out.push_str("        let __token;\n");
+                if let Some(ref create) = event.delegate_create {
+                    let add = format!(
+                        "__token = {}.method({}).invoke({}, [__handlerValue]);",
+                        event.add_iface_var, event.add_vtable_index, event.add_obj_expr
+                    );
+                    if let Some(legacy) = &event.legacy_callback {
+                        let name = &legacy.delegate_name;
+                        out.push_str("        let __handlerValue;\n        if (typeof callback === 'function' && !(callback._obj instanceof DynWinRtValue)) {\n");
+                        if let Some(guard) = &legacy.runtime_guard {
+                            out.push_str(&format!("            {guard}\n"));
+                        }
+                        out.push_str(&format!("            const owner = DynWinRtDelegate.create(IID_{name}, {name}_PARAM_TYPES, {});\n            try {{ __handlerValue = owner.toValue(); }} finally {{ owner.release(); }}\n        }} else {{\n            __handlerValue = {create}(callback);\n        }}\n", legacy.callback));
+                    } else {
+                        out.push_str(&format!(
+                            "        const __handlerValue = {create}(callback);\n"
+                        ));
+                    }
+                    out.push_str(&format!("        try {{\n            {add}\n        }} finally {{\n            __handlerValue.release();\n        }}\n"));
                 } else {
                     out.push_str(
-                        "        const handler = DynWinRtDelegate.create(DynWinRtType.object().iid(), [DynWinRtType.object(), DynWinRtType.object()], wrapped);\n"
+                        "        throw new TypeError('Event delegate metadata is incomplete; provide the defining WinMD reference');\n"
                     );
                 }
-                out.push_str("        let __handlerValue;\n        let __token;\n        try {\n            __handlerValue = handler.toValue();\n");
-                out.push_str(&format!(
-                    "            __token = {}.method({}).invoke({}, [__handlerValue]);\n",
-                    event.add_iface_var, event.add_vtable_index, event.add_obj_expr
-                ));
-                out.push_str("        } finally {\n            __handlerValue?.release();\n            handler.release();\n        }\n");
                 if let Some(idx) = event.remove_vtable_index {
                     out.push_str(&format!(
                         "        return () => {{ {}.method({}).invoke({}, [__token]); }};\n",
@@ -519,7 +565,7 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, _class_name: &st
                         .unwrap_or(&event.subscribe_name)
                 );
                 out.push_str(&format!("    {}(callback) {{\n", once_name));
-                out.push_str(&format!("        const unsub = this.{}((...args) => {{ unsub(); callback(...args); }});\n", event.subscribe_name));
+                out.push_str(&format!("        const unsub = this.{}((...args) => {{ unsub(); return callback(...args); }});\n", event.subscribe_name));
                 out.push_str("        return unsub;\n");
                 out.push_str("    }\n");
 

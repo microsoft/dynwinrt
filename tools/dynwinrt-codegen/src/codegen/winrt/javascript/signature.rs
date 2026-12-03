@@ -84,7 +84,7 @@ pub(crate) fn ts_dynwinrt_type(context: &JavaScriptProjectionContext, typ: &Type
         TypeMeta::Bool => "DynWinRtType.boolType()".to_string(),
         TypeMeta::I8 => "DynWinRtType.i8Type()".to_string(),
         TypeMeta::I16 => "DynWinRtType.i16()".to_string(),
-        TypeMeta::Char16 => "DynWinRtType.u16()".to_string(),
+        TypeMeta::Char16 => "DynWinRtType.char16()".to_string(),
         TypeMeta::I32 => "DynWinRtType.i32()".to_string(),
         TypeMeta::U8 => "DynWinRtType.u8()".to_string(),
         TypeMeta::U16 => "DynWinRtType.u16()".to_string(),
@@ -130,7 +130,9 @@ pub(crate) fn ts_dynwinrt_type(context: &JavaScriptProjectionContext, typ: &Type
             }
         }
 
-        // Delegate — COM pointer
+        TypeMeta::Delegate { iid, .. } if !iid.is_empty() => {
+            format!("DynWinRtType.delegate(WinGuid.parse('{iid}'))")
+        }
         TypeMeta::Delegate { .. } => "DynWinRtType.object()".to_string(),
 
         // Async patterns — recursively expand inner types
@@ -691,6 +693,9 @@ pub(crate) fn convert_array_return(
     known_types: &HashSet<String>,
     deferred: &HashSet<String>,
 ) -> String {
+    if context.delegate_name(inner).is_some() {
+        return format!("{arr_expr}.toValues().map(v => v.isNull() ? null : v)");
+    }
     if ireference_inner_type(inner).is_some() {
         let value = convert_return(context, "v", Some(inner), false, known_types, deferred);
         return format!("{arr_expr}.toValues().map(v => {value})");
@@ -751,10 +756,7 @@ pub(crate) fn convert_array_return(
                 format!("{}.toValues().map(v => v.isNull() ? null : v)", arr_expr)
             }
         }
-        TypeMeta::Object
-        | TypeMeta::Delegate { .. }
-        | TypeMeta::RuntimeClass { .. }
-        | TypeMeta::Interface { .. } => {
+        TypeMeta::Object | TypeMeta::RuntimeClass { .. } | TypeMeta::Interface { .. } => {
             format!("{}.toValues().map(v => v.isNull() ? null : v)", arr_expr)
         }
         _ => format!("{}.toValues()", arr_expr),

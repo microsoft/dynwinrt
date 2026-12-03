@@ -15,6 +15,44 @@ use crate::types::TypeMeta;
 const IUNKNOWN: &str = "00000000-0000-0000-c000-000000000046";
 const IINSPECTABLE: &str = "af86e2e0-b12d-4c6a-9c5a-d7aa65101e90";
 
+/// Which installed runtimes can safely *create* this callback. This is a
+/// compatibility boundary, not the selection of a thunk in the current runtime.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DelegateRuntime {
+    Legacy,
+    Current,
+    CurrentOnX86,
+}
+
+pub(crate) fn delegate_runtime(invoke: &crate::meta::MethodMeta) -> DelegateRuntime {
+    use TypeMeta::*;
+    let args = &invoke.params;
+    if invoke.has_outputs() || args.len() > 2 || args.iter().any(|p| matches!(p.typ, Array(_))) {
+        return DelegateRuntime::Current;
+    }
+    // The old struct path already used libffi for the entire call.
+    if args
+        .iter()
+        .any(|p| matches!(&p.typ, Struct { name, .. } if name != "HResult"))
+    {
+        return DelegateRuntime::Legacy;
+    }
+    if args.iter().any(|p| matches!(p.typ, Guid))
+        || (args.len() == 2 && matches!(args[0].typ, F32 | F64))
+    {
+        return DelegateRuntime::Current;
+    }
+    if args.is_empty()
+        || (args.len() == 1 && !matches!(args[0].typ, F32 | F64))
+        || args.iter().any(|p| matches!(p.typ, I64 | U64))
+    {
+        // The old general-purpose trampoline had two pointer-sized arguments,
+        // which also determines how many stack bytes x86 stdcall pops.
+        return DelegateRuntime::CurrentOnX86;
+    }
+    DelegateRuntime::Legacy
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ImplementationAbi {
     Scalar,
@@ -33,6 +71,17 @@ pub(crate) enum ImplementationAbi {
 pub(crate) struct ImplementationType {
     pub metadata: TypeMeta,
     pub abi: ImplementationAbi,
+}
+
+impl ImplementationType {
+    pub(crate) fn carries_references(&self) -> bool {
+        match &self.abi {
+            ImplementationAbi::Reference => true,
+            ImplementationAbi::Array(element) => element.carries_references(),
+            ImplementationAbi::Struct(fields) => fields.iter().any(Self::carries_references),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -265,6 +314,164 @@ pub(crate) fn validate_type(typ: &TypeMeta, in_struct: bool) -> Result<Implement
     })
 }
 
+fn validate_iid_and_diagnostics(
+    iface: &InterfaceMeta,
+    fail: &impl Fn(String) -> String,
+) -> Result<(), String> {
+    if !valid_iid(&iface.iid) {
+        return Err(fail("interface IID is unresolved or invalid".into()));
+    }
+    if [IUNKNOWN, IINSPECTABLE]
+        .iter()
+        .any(|iid| iface.iid.eq_ignore_ascii_case(iid))
+    {
+        return Err(fail(
+            "IUnknown and IInspectable are reserved host interfaces".into(),
+        ));
+    }
+    if !iface.implementation_metadata.diagnostics.is_empty() {
+        return Err(fail(iface.implementation_metadata.diagnostics.join("; ")));
+    }
+    Ok(())
+}
+
+fn validate_method(
+    method: &crate::meta::MethodMeta,
+    expected_slot: usize,
+    slot_description: &str,
+    fail: &impl Fn(String) -> String,
+) -> Result<ImplementationMethod, String> {
+    if method.vtable_index != expected_slot {
+        return Err(fail(format!(
+            "{} must occupy {slot_description}, not {}; incomplete or non-WinRT vtable",
+            method.name, method.vtable_index
+        )));
+    }
+    if method.name.is_empty() || method.name.starts_with('.') {
+        return Err(fail(format!("unsupported method {}", method.name)));
+    }
+    let mut parameters = Vec::new();
+    let mut input_count = 0;
+    let mut output_count = 0;
+    for parameter in &method.params {
+        let typ = validate_type(&parameter.typ, false).map_err(|reason| {
+            fail(format!(
+                "{} parameter {}: {reason}",
+                method.name, parameter.name
+            ))
+        })?;
+        if parameter.direction == ParamDirection::OutFill
+            && !matches!(typ.abi, ImplementationAbi::Array(_))
+        {
+            return Err(fail(format!(
+                "{} parameter {}: FillArray requires an array",
+                method.name, parameter.name
+            )));
+        }
+        let input_index = if parameter.direction != ParamDirection::Out {
+            let index = input_count;
+            input_count += 1;
+            Some(index)
+        } else {
+            None
+        };
+        let output_index = if parameter.direction != ParamDirection::In {
+            let index = output_count;
+            output_count += 1;
+            Some(index)
+        } else {
+            None
+        };
+        parameters.push(ImplementationParameter {
+            name: parameter.name.clone(),
+            typ,
+            direction: parameter.direction.clone(),
+            input_index,
+            output_index,
+        });
+    }
+    let return_type = method
+        .return_type
+        .as_ref()
+        .map(|typ| {
+            validate_type(typ, false)
+                .map_err(|reason| fail(format!("{} return: {reason}", method.name)))
+        })
+        .transpose()?;
+    output_count += usize::from(return_type.is_some());
+    let mut output_names = parameters
+        .iter()
+        .filter_map(|parameter| {
+            parameter.output_index.map(|index| {
+                if parameter.name.is_empty() {
+                    format!("out{index}")
+                } else {
+                    parameter.name.clone()
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    if return_type.is_some() {
+        let occupied = output_names
+            .iter()
+            .map(|name| name.to_lowercase())
+            .collect::<HashSet<_>>();
+        let mut result_name = "result".to_string();
+        while occupied.contains(&result_name) {
+            result_name.push('_');
+        }
+        output_names.push(result_name);
+    }
+    let kind_count = [
+        method.is_property_getter,
+        method.is_property_setter,
+        method.is_event_add,
+        method.is_event_remove,
+    ]
+    .into_iter()
+    .filter(|flag| *flag)
+    .count();
+    if kind_count > 1 {
+        return Err(fail(format!(
+            "{} has conflicting method semantics",
+            method.name
+        )));
+    }
+    Ok(ImplementationMethod {
+        name: method.name.clone(),
+        vtable_index: method.vtable_index,
+        parameters,
+        return_type,
+        input_count,
+        output_count,
+        output_names,
+        handler_kind: if method.is_property_getter {
+            ImplementationHandlerKind::Getter
+        } else if method.is_property_setter {
+            ImplementationHandlerKind::Setter
+        } else if method.is_event_add {
+            ImplementationHandlerKind::Add
+        } else if method.is_event_remove {
+            ImplementationHandlerKind::Remove
+        } else {
+            ImplementationHandlerKind::Method
+        },
+    })
+}
+
+fn validate_embedded_delegates(
+    iface: &InterfaceMeta,
+    fail: &impl Fn(String) -> String,
+) -> Result<Vec<ImplementationDelegate>, String> {
+    let mut delegates = Vec::new();
+    for delegate in &iface.implementation_metadata.delegates {
+        let typ = validate_type(&delegate.typ, false).map_err(fail)?;
+        let invoke = validate_method(&delegate.invoke, 3, "IUnknown slot 3", fail)?;
+        delegates.push(ImplementationDelegate { typ, invoke });
+    }
+    Ok(delegates)
+}
+
 pub(crate) fn project_implementation(
     iface: &InterfaceMeta,
 ) -> Result<WinRtImplementationPlan, String> {
@@ -285,141 +492,16 @@ pub(crate) fn project_implementation(
             "generic interface implementations are not supported".into(),
         ));
     }
-    if !valid_iid(&iface.iid) {
-        return Err(fail("interface IID is unresolved or invalid".into()));
-    }
-    if [IUNKNOWN, IINSPECTABLE]
+    validate_iid_and_diagnostics(iface, &fail)?;
+    let methods = iface
+        .methods
         .iter()
-        .any(|iid| iface.iid.eq_ignore_ascii_case(iid))
-    {
-        return Err(fail(
-            "IUnknown and IInspectable are reserved host interfaces".into(),
-        ));
-    }
-    if !iface.implementation_metadata.diagnostics.is_empty() {
-        return Err(fail(iface.implementation_metadata.diagnostics.join("; ")));
-    }
-    let mut methods = Vec::new();
-    for (position, method) in iface.methods.iter().enumerate() {
-        if method.vtable_index != 6 + position {
-            return Err(fail(format!(
-                "{} must occupy WinRT slot {}, not {}; incomplete or non-WinRT vtable",
-                method.name,
-                6 + position,
-                method.vtable_index
-            )));
-        }
-        if method.name.is_empty() || method.name.starts_with('.') {
-            return Err(fail(format!("unsupported method {}", method.name)));
-        }
-        let mut parameters = Vec::new();
-        let mut input_count = 0;
-        let mut output_count = 0;
-        for parameter in &method.params {
-            let typ = validate_type(&parameter.typ, false).map_err(|reason| {
-                fail(format!(
-                    "{} parameter {}: {reason}",
-                    method.name, parameter.name
-                ))
-            })?;
-            if parameter.direction == ParamDirection::OutFill
-                && !matches!(typ.abi, ImplementationAbi::Array(_))
-            {
-                return Err(fail(format!(
-                    "{} parameter {}: FillArray requires an array",
-                    method.name, parameter.name
-                )));
-            }
-            let input_index = if parameter.direction != ParamDirection::Out {
-                let index = input_count;
-                input_count += 1;
-                Some(index)
-            } else {
-                None
-            };
-            let output_index = if parameter.direction != ParamDirection::In {
-                let index = output_count;
-                output_count += 1;
-                Some(index)
-            } else {
-                None
-            };
-            parameters.push(ImplementationParameter {
-                name: parameter.name.clone(),
-                typ,
-                direction: parameter.direction.clone(),
-                input_index,
-                output_index,
-            });
-        }
-        let return_type = method
-            .return_type
-            .as_ref()
-            .map(|typ| {
-                validate_type(typ, false)
-                    .map_err(|reason| fail(format!("{} return: {reason}", method.name)))
-            })
-            .transpose()?;
-        output_count += usize::from(return_type.is_some());
-        let mut output_names = parameters
-            .iter()
-            .filter_map(|parameter| {
-                parameter.output_index.map(|index| {
-                    if parameter.name.is_empty() {
-                        format!("out{index}")
-                    } else {
-                        parameter.name.clone()
-                    }
-                })
-            })
-            .collect::<Vec<_>>();
-        if return_type.is_some() {
-            let occupied = output_names
-                .iter()
-                .map(|name| name.to_lowercase())
-                .collect::<HashSet<_>>();
-            let mut result_name = "result".to_string();
-            while occupied.contains(&result_name) {
-                result_name.push('_');
-            }
-            output_names.push(result_name);
-        }
-        let kind_count = [
-            method.is_property_getter,
-            method.is_property_setter,
-            method.is_event_add,
-            method.is_event_remove,
-        ]
-        .into_iter()
-        .filter(|flag| *flag)
-        .count();
-        if kind_count > 1 {
-            return Err(fail(format!(
-                "{} has conflicting method semantics",
-                method.name
-            )));
-        }
-        methods.push(ImplementationMethod {
-            name: method.name.clone(),
-            vtable_index: method.vtable_index,
-            parameters,
-            return_type,
-            input_count,
-            output_count,
-            output_names,
-            handler_kind: if method.is_property_getter {
-                ImplementationHandlerKind::Getter
-            } else if method.is_property_setter {
-                ImplementationHandlerKind::Setter
-            } else if method.is_event_add {
-                ImplementationHandlerKind::Add
-            } else if method.is_event_remove {
-                ImplementationHandlerKind::Remove
-            } else {
-                ImplementationHandlerKind::Method
-            },
-        });
-    }
+        .enumerate()
+        .map(|(position, method)| {
+            let slot = 6 + position;
+            validate_method(method, slot, &format!("WinRT slot {slot}"), &fail)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let mut required_interfaces = Vec::new();
     let mut seen = HashSet::new();
     for typ in iface
@@ -460,29 +542,55 @@ pub(crate) fn project_implementation(
             required_interfaces.push(required);
         }
     }
-    let mut delegates = Vec::new();
-    for delegate in &iface.implementation_metadata.delegates {
-        let typ = validate_type(&delegate.typ, false).map_err(&fail)?;
-        // Invoke uses slot 3, but the value and output contracts are identical
-        // to WinRT methods. It is not a published interface implementation.
-        let mut method = delegate.invoke.clone();
-        method.vtable_index = 6;
-        let delegate_iface = InterfaceMeta {
-            namespace: iface.namespace.clone(),
-            name: "DelegateInvokeContract".into(),
-            iid: iface.iid.clone(),
-            methods: vec![method],
-            ..Default::default()
-        };
-        let mut invoke = project_implementation(&delegate_iface)?.methods.remove(0);
-        invoke.vtable_index = 3;
-        delegates.push(ImplementationDelegate { typ, invoke });
-    }
+    let delegates = validate_embedded_delegates(iface, &fail)?;
     Ok(WinRtImplementationPlan {
         name: full_name,
         iid: iface.iid.clone(),
         required_interfaces,
         methods,
+        delegates,
+    })
+}
+
+/// Validate a delegate's complete Invoke contract directly at IUnknown slot 3.
+pub(crate) fn project_delegate(iface: &InterfaceMeta) -> Result<WinRtImplementationPlan, String> {
+    let name = format!("{}.{}", iface.namespace, iface.name);
+    let fail = |reason: String| format!("{name} cannot be implemented: {reason}");
+    if !iface.is_delegate() {
+        return Err(format!("{name} is not a WinRT delegate"));
+    }
+    if !iface.base_interfaces.is_empty()
+        || !iface.implementation_metadata.required_interfaces.is_empty()
+    {
+        return Err(format!(
+            "{name} has unexpected required interface contracts"
+        ));
+    }
+    if (iface.generic_piid.is_some()
+        || iface.implementation_metadata.is_generic_definition
+        || iface.name.contains('`'))
+        && iface.generic_args.is_empty()
+    {
+        return Err(format!("{name} requires closed delegate type arguments"));
+    }
+    let invokes = iface
+        .methods
+        .iter()
+        .filter(|method| method.name == "Invoke")
+        .collect::<Vec<_>>();
+    if invokes.len() != 1 || invokes[0].vtable_index != 3 {
+        return Err(format!(
+            "{name} requires exactly one Invoke method at IUnknown slot 3"
+        ));
+    }
+    validate_iid_and_diagnostics(iface, &fail)?;
+    let invoke = validate_method(invokes[0], 3, "IUnknown slot 3", &fail)?;
+    let delegates = validate_embedded_delegates(iface, &fail)?;
+    Ok(WinRtImplementationPlan {
+        name,
+        iid: iface.iid.clone(),
+        required_interfaces: Vec::new(),
+        methods: vec![invoke],
         delegates,
     })
 }

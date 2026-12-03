@@ -11,13 +11,16 @@ use core::ffi::c_void;
 use windows_core::{GUID, HRESULT, IUnknown, Interface};
 use windows_future::IAsyncInfo;
 
-use crate::metadata_table::{TypeHandle, ValueTypeData};
-use crate::native_callback::{CallbackAbiType, CallbackSignature};
+use crate::metadata_table::TypeHandle;
 use crate::value::{AsyncInfo, WinRTValue};
+
+mod signature;
+pub use signature::{
+    DelegateThreadingPolicy, SignatureDelegateCallback, try_create_delegate_with_signature,
+};
 
 const E_FAIL: HRESULT = HRESULT(0x80004005u32 as i32);
 const E_INVALIDARG: HRESULT = HRESULT(0x80070057u32 as i32);
-const E_NOTIMPL: HRESULT = HRESULT(0x80004001u32 as i32);
 const E_POINTER: HRESULT = HRESULT(0x80004003u32 as i32);
 
 fn delegate_creation_error(code: HRESULT, message: impl AsRef<str>) -> crate::result::Error {
@@ -30,6 +33,18 @@ fn delegate_creation_error(code: HRESULT, message: impl AsRef<str>) -> crate::re
 
 /// Callback type: receives marshalled Invoke arguments, returns HRESULT.
 pub type DelegateCallback = Box<dyn Fn(&[WinRTValue]) -> HRESULT + Send + Sync>;
+
+#[repr(C)]
+struct Delegate0Vtbl {
+    base: windows_core::IUnknown_Vtbl,
+    invoke: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct Delegate1Vtbl {
+    base: windows_core::IUnknown_Vtbl,
+    invoke: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+}
 
 /// Static vtable for a delegate with two general-purpose-register parameters.
 #[repr(C)]
@@ -68,19 +83,11 @@ struct Delegate1F32Vtbl {
     invoke: unsafe extern "system" fn(*mut c_void, f32) -> HRESULT,
 }
 
-#[repr(C)]
-struct DynamicDelegateVtbl {
-    base: windows_core::IUnknown_Vtbl,
-    invoke: *const c_void,
-}
-
 /// A dynamically-constructed WinRT delegate COM object.
 ///
-/// Supports delegates with up to 2 ABI parameters. Struct parameters use an
-/// ABI-aware libffi closure; established scalar and float shapes keep their
-/// static trampolines.
-/// This covers TypedEventHandler<T,U>, AsyncOperationCompletedHandler<T>,
-/// EventHandler<T>, and most other standard delegates.
+/// Optimized input-only backend for up to two pointer/scalar/float parameters.
+/// Structs, arrays, GUIDs, extended arity, and output signatures use the
+/// shared planned backend.
 #[repr(C)]
 struct DynamicDelegate {
     vtable: *const c_void,
@@ -88,7 +95,6 @@ struct DynamicDelegate {
     delegate_iid: GUID,
     param_types: Vec<TypeHandle>,
     callback: DelegateCallback,
-    _owned_vtable: Option<Box<DynamicDelegateVtbl>>,
 }
 
 // Safety: DynamicDelegate is ref-counted and the callback is Send+Sync.
@@ -96,6 +102,39 @@ unsafe impl Send for DynamicDelegate {}
 unsafe impl Sync for DynamicDelegate {}
 
 impl DynamicDelegate {
+    unsafe fn pin(this: *mut c_void) -> IUnknown {
+        unsafe {
+            Self::add_ref(this);
+            IUnknown::from_raw(this)
+        }
+    }
+
+    fn call_callback(&self, values: &[WinRTValue]) -> HRESULT {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.callback)(values)))
+            .unwrap_or_else(|_| {
+                eprintln!("[dynwinrt] panic in a WinRT delegate callback");
+                E_FAIL
+            })
+    }
+
+    const VTBL_0: Delegate0Vtbl = Delegate0Vtbl {
+        base: windows_core::IUnknown_Vtbl {
+            QueryInterface: Self::qi,
+            AddRef: Self::add_ref,
+            Release: Self::release,
+        },
+        invoke: Self::invoke_0,
+    };
+
+    const VTBL_1: Delegate1Vtbl = Delegate1Vtbl {
+        base: windows_core::IUnknown_Vtbl {
+            QueryInterface: Self::qi,
+            AddRef: Self::add_ref,
+            Release: Self::release,
+        },
+        invoke: Self::invoke_1,
+    };
+
     const VTBL: Delegate2Vtbl = Delegate2Vtbl {
         base: windows_core::IUnknown_Vtbl {
             QueryInterface: Self::qi,
@@ -163,54 +202,22 @@ impl DynamicDelegate {
 
         use crate::metadata_table::TypeKind;
 
-        let owned_vtable = if param_types
-            .iter()
-            .any(|typ| matches!(typ.kind(), TypeKind::Struct(_)))
-        {
-            let signature = Self::libffi_signature(&param_types).ok_or_else(|| {
-                delegate_creation_error(
-                    E_NOTIMPL,
-                    "WinRT delegate struct callbacks do not support one or more parameter types",
-                )
-            })?;
-            let invoke = crate::native_callback::callback_code(3, signature, Self::invoke_libffi)
-                .map_err(|error| {
-                delegate_creation_error(
-                    E_FAIL,
-                    format!("failed to create the WinRT delegate callback closure: {error}"),
-                )
-            })?;
-            Some(Box::new(DynamicDelegateVtbl {
-                base: windows_core::IUnknown_Vtbl {
-                    QueryInterface: Self::qi,
-                    AddRef: Self::add_ref,
-                    Release: Self::release,
-                },
-                invoke,
-            }))
-        } else {
-            None
-        };
-
         // Pick the right vtable based on parameter types.
         // Float types go in float registers on ARM64/x64, so each distinct
         // float signature needs its own trampoline with the correct ABI.
-        let vtable = if let Some(vtable) = owned_vtable.as_deref() {
-            vtable as *const DynamicDelegateVtbl as *const c_void
-        } else {
-            match param_types.len() {
-                1 => match param_types[0].kind() {
-                    TypeKind::F64 => &Self::VTBL_1_F64 as *const _ as *const c_void,
-                    TypeKind::F32 => &Self::VTBL_1_F32 as *const _ as *const c_void,
-                    _ => &Self::VTBL as *const _ as *const c_void,
-                },
-                2 => match param_types[1].kind() {
-                    TypeKind::F64 => &Self::VTBL_PTR_F64 as *const _ as *const c_void,
-                    TypeKind::F32 => &Self::VTBL_PTR_F32 as *const _ as *const c_void,
-                    _ => &Self::VTBL as *const _ as *const c_void,
-                },
+        let vtable = match param_types.len() {
+            0 => &Self::VTBL_0 as *const _ as *const c_void,
+            1 => match param_types[0].kind() {
+                TypeKind::F64 => &Self::VTBL_1_F64 as *const _ as *const c_void,
+                TypeKind::F32 => &Self::VTBL_1_F32 as *const _ as *const c_void,
+                _ => &Self::VTBL_1 as *const _ as *const c_void,
+            },
+            2 => match param_types[1].kind() {
+                TypeKind::F64 => &Self::VTBL_PTR_F64 as *const _ as *const c_void,
+                TypeKind::F32 => &Self::VTBL_PTR_F32 as *const _ as *const c_void,
                 _ => &Self::VTBL as *const _ as *const c_void,
-            }
+            },
+            _ => &Self::VTBL as *const _ as *const c_void,
         };
 
         let delegate = Box::new(Self {
@@ -219,73 +226,8 @@ impl DynamicDelegate {
             delegate_iid,
             param_types,
             callback,
-            _owned_vtable: owned_vtable,
         });
         Ok(unsafe { IUnknown::from_raw(Box::into_raw(delegate) as *mut c_void) })
-    }
-
-    fn libffi_signature(param_types: &[TypeHandle]) -> Option<CallbackSignature> {
-        let parameters = param_types
-            .iter()
-            .map(|typ| Some((Self::callback_abi_type(typ)?, typ.libffi_type())))
-            .collect::<Option<Vec<_>>>()?;
-        Some(CallbackSignature::hresult(parameters))
-    }
-
-    fn callback_abi_type(typ: &TypeHandle) -> Option<CallbackAbiType> {
-        use crate::metadata_table::TypeKind;
-
-        match typ.underlying_kind() {
-            TypeKind::Enum(_) => unreachable!("enum backing types are scalar"),
-            TypeKind::I8 => Some(CallbackAbiType::I8),
-            TypeKind::Bool | TypeKind::U8 => Some(CallbackAbiType::U8),
-            TypeKind::I16 => Some(CallbackAbiType::I16),
-            TypeKind::U16 | TypeKind::Char16 => Some(CallbackAbiType::U16),
-            TypeKind::I32 | TypeKind::HResult => Some(CallbackAbiType::I32),
-            TypeKind::U32 => Some(CallbackAbiType::U32),
-            TypeKind::I64 => Some(CallbackAbiType::I64),
-            TypeKind::U64 => Some(CallbackAbiType::U64),
-            TypeKind::F32 => Some(CallbackAbiType::F32),
-            TypeKind::F64 => Some(CallbackAbiType::F64),
-            TypeKind::Guid => Some(CallbackAbiType::Guid),
-            TypeKind::HString
-            | TypeKind::Object
-            | TypeKind::Interface(_)
-            | TypeKind::Delegate(_)
-            | TypeKind::RuntimeClass(_)
-            | TypeKind::Parameterized(_)
-            | TypeKind::IAsyncAction
-            | TypeKind::IAsyncActionWithProgress(_)
-            | TypeKind::IAsyncOperation(_)
-            | TypeKind::IAsyncOperationWithProgress(_) => Some(CallbackAbiType::Pointer),
-            // The full recursive WinRT signature identifies the ABI layout in
-            // the process-wide closure cache. Dispatch still recovers the
-            // table-qualified TypeHandle from the delegate instance.
-            TypeKind::Struct(_) => {
-                if !Self::supports_callback_struct(typ) {
-                    return None;
-                }
-                Some(CallbackAbiType::NativeStruct(
-                    typ.table()
-                        .try_closed_signature_string_kind(typ.kind())
-                        .ok()?,
-                    typ.size_of(),
-                ))
-            }
-            TypeKind::ArrayOfIUnknown
-            | TypeKind::Generic { .. }
-            | TypeKind::OutValue(_)
-            | TypeKind::Array(_) => None,
-        }
-    }
-
-    fn supports_callback_struct(typ: &TypeHandle) -> bool {
-        let field_count = typ.field_count();
-        field_count != 0
-            && (0..field_count).all(|index| {
-                let field = typ.field_type(index);
-                Self::callback_abi_type(&field).is_some()
-            })
     }
 
     // ------------------------------------------------------------------
@@ -335,14 +277,29 @@ impl DynamicDelegate {
     }
 
     // ------------------------------------------------------------------
-    // Invoke trampoline (2 pointer-sized ABI params)
+    // Invoke trampolines with exact argument counts (including x86 stdcall).
     // ------------------------------------------------------------------
+
+    unsafe extern "system" fn invoke_0(this: *mut c_void) -> HRESULT {
+        let _pin = unsafe { Self::pin(this) };
+        unsafe { &*this.cast::<Self>() }.call_callback(&[])
+    }
+
+    unsafe extern "system" fn invoke_1(this: *mut c_void, value: *mut c_void) -> HRESULT {
+        let _pin = unsafe { Self::pin(this) };
+        let delegate = unsafe { &*this.cast::<Self>() };
+        match marshal_abi_ptr(value, &delegate.param_types[0]) {
+            Ok(value) => delegate.call_callback(&[value]),
+            Err(error) => error,
+        }
+    }
 
     unsafe extern "system" fn invoke_2(
         this: *mut c_void,
         arg0: *mut c_void,
         arg1: *mut c_void,
     ) -> HRESULT {
+        let _pin = unsafe { Self::pin(this) };
         let delegate = unsafe { &*(this as *const Self) };
         let raw_args = [arg0, arg1];
         let mut values = Vec::with_capacity(delegate.param_types.len());
@@ -356,7 +313,7 @@ impl DynamicDelegate {
             }
         }
 
-        (delegate.callback)(&values)
+        delegate.call_callback(&values)
     }
 
     /// Invoke trampoline for delegates where arg1 is f64.
@@ -367,6 +324,7 @@ impl DynamicDelegate {
         arg0: *mut c_void,
         arg1: f64,
     ) -> HRESULT {
+        let _pin = unsafe { Self::pin(this) };
         let delegate = unsafe { &*(this as *const Self) };
         let mut values = Vec::with_capacity(delegate.param_types.len());
 
@@ -380,7 +338,7 @@ impl DynamicDelegate {
             values.push(WinRTValue::F64(arg1));
         }
 
-        (delegate.callback)(&values)
+        delegate.call_callback(&values)
     }
 
     /// Invoke trampoline for delegates where arg1 is f32.
@@ -389,6 +347,7 @@ impl DynamicDelegate {
         arg0: *mut c_void,
         arg1: f32,
     ) -> HRESULT {
+        let _pin = unsafe { Self::pin(this) };
         let delegate = unsafe { &*(this as *const Self) };
         let mut values = Vec::with_capacity(delegate.param_types.len());
 
@@ -402,56 +361,21 @@ impl DynamicDelegate {
             values.push(WinRTValue::F32(arg1));
         }
 
-        (delegate.callback)(&values)
+        delegate.call_callback(&values)
     }
 
     /// Invoke trampoline for 1-param delegate where the param is f64.
     unsafe extern "system" fn invoke_1_f64(this: *mut c_void, arg0: f64) -> HRESULT {
+        let _pin = unsafe { Self::pin(this) };
         let delegate = unsafe { &*(this as *const Self) };
-        (delegate.callback)(&[WinRTValue::F64(arg0)])
+        delegate.call_callback(&[WinRTValue::F64(arg0)])
     }
 
     /// Invoke trampoline for 1-param delegate where the param is f32.
     unsafe extern "system" fn invoke_1_f32(this: *mut c_void, arg0: f32) -> HRESULT {
+        let _pin = unsafe { Self::pin(this) };
         let delegate = unsafe { &*(this as *const Self) };
-        (delegate.callback)(&[WinRTValue::F32(arg0)])
-    }
-
-    unsafe fn invoke_libffi(
-        _slot: usize,
-        signature: &CallbackSignature,
-        args: *const *const c_void,
-        result: *mut c_void,
-    ) {
-        if result.is_null() {
-            return;
-        }
-        unsafe { signature.initialize_failure_result(result, E_FAIL) };
-        let invocation = (|| -> Result<HRESULT, HRESULT> {
-            if args.is_null() {
-                return Err(E_POINTER);
-            }
-            let this_storage = unsafe { *args };
-            if this_storage.is_null() {
-                return Err(E_POINTER);
-            }
-            let this = unsafe { *this_storage.cast::<*mut c_void>() };
-            if this.is_null() {
-                return Err(E_POINTER);
-            }
-            let delegate = unsafe { &*(this.cast::<Self>()) };
-            if signature.parameters().len() != delegate.param_types.len() {
-                return Err(E_FAIL);
-            }
-            let mut values = Vec::with_capacity(delegate.param_types.len());
-            for (index, typ) in delegate.param_types.iter().enumerate() {
-                let storage = unsafe { *args.add(index + 1) };
-                values.push(unsafe { marshal_libffi_arg(storage, typ)? });
-            }
-            Ok((delegate.callback)(&values))
-        })();
-        let hresult = invocation.unwrap_or_else(|error| error);
-        unsafe { result.cast::<i32>().write(hresult.0) };
+        delegate.call_callback(&[WinRTValue::F32(arg0)])
     }
 }
 
@@ -500,7 +424,7 @@ fn marshal_abi_ptr(raw: *mut c_void, typ: &TypeHandle) -> Result<WinRTValue, HRE
             }
         }
         // Small integer types packed into pointer-sized arg
-        TypeKind::Bool => Ok(WinRTValue::Bool((raw as usize) != 0)),
+        TypeKind::Bool => Ok(WinRTValue::Bool((raw as u8) != 0)),
         TypeKind::I8 => Ok(WinRTValue::I8(raw as i8)),
         TypeKind::U8 => Ok(WinRTValue::U8(raw as u8)),
         TypeKind::I16 => Ok(WinRTValue::I16(raw as i16)),
@@ -525,69 +449,6 @@ fn marshal_abi_ptr(raw: *mut c_void, typ: &TypeHandle) -> Result<WinRTValue, HRE
     }
 }
 
-/// Convert libffi callback argument storage to an owned WinRT value.
-///
-/// # Safety
-///
-/// `storage` must point to a readable ABI value matching `typ`.
-unsafe fn marshal_libffi_arg(
-    storage: *const c_void,
-    typ: &TypeHandle,
-) -> Result<WinRTValue, HRESULT> {
-    use crate::metadata_table::TypeKind;
-
-    if storage.is_null() {
-        return Err(E_POINTER);
-    }
-    match typ.kind() {
-        TypeKind::Bool => Ok(WinRTValue::Bool(unsafe { *storage.cast::<u8>() } != 0)),
-        TypeKind::I8 => Ok(WinRTValue::I8(unsafe { *storage.cast::<i8>() })),
-        TypeKind::U8 => Ok(WinRTValue::U8(unsafe { *storage.cast::<u8>() })),
-        TypeKind::I16 => Ok(WinRTValue::I16(unsafe { *storage.cast::<i16>() })),
-        TypeKind::U16 | TypeKind::Char16 => Ok(WinRTValue::U16(unsafe { *storage.cast::<u16>() })),
-        TypeKind::I32 => Ok(WinRTValue::I32(unsafe { *storage.cast::<i32>() })),
-        TypeKind::Enum(_) => Ok(WinRTValue::Enum {
-            value: unsafe { *storage.cast::<i32>() },
-            type_handle: typ.clone(),
-        }),
-        TypeKind::U32 => Ok(WinRTValue::U32(unsafe { *storage.cast::<u32>() })),
-        TypeKind::HResult => Ok(WinRTValue::HResult(HRESULT(unsafe {
-            *storage.cast::<i32>()
-        }))),
-        TypeKind::I64 => Ok(WinRTValue::I64(unsafe {
-            std::ptr::read_unaligned(storage.cast::<i64>())
-        })),
-        TypeKind::U64 => Ok(WinRTValue::U64(unsafe {
-            std::ptr::read_unaligned(storage.cast::<u64>())
-        })),
-        TypeKind::F32 => Ok(WinRTValue::F32(unsafe { *storage.cast::<f32>() })),
-        TypeKind::F64 => Ok(WinRTValue::F64(unsafe {
-            std::ptr::read_unaligned(storage.cast::<f64>())
-        })),
-        TypeKind::Guid => Ok(WinRTValue::Guid(unsafe { *storage.cast::<GUID>() })),
-        TypeKind::Struct(_) => Ok(WinRTValue::Struct(unsafe {
-            ValueTypeData::from_borrowed_abi(typ, storage)
-        })),
-        TypeKind::HString
-        | TypeKind::Object
-        | TypeKind::Interface(_)
-        | TypeKind::Delegate(_)
-        | TypeKind::RuntimeClass(_)
-        | TypeKind::Parameterized(_)
-        | TypeKind::IAsyncAction
-        | TypeKind::IAsyncActionWithProgress(_)
-        | TypeKind::IAsyncOperation(_)
-        | TypeKind::IAsyncOperationWithProgress(_) => {
-            let raw = unsafe { *storage.cast::<*mut c_void>() };
-            marshal_abi_ptr(raw, typ)
-        }
-        TypeKind::ArrayOfIUnknown
-        | TypeKind::Generic { .. }
-        | TypeKind::OutValue(_)
-        | TypeKind::Array(_) => Err(E_NOTIMPL),
-    }
-}
-
 // ======================================================================
 // Public API
 // ======================================================================
@@ -596,7 +457,7 @@ unsafe fn marshal_libffi_arg(
 ///
 /// # Arguments
 /// - `delegate_iid`: the delegate interface IID
-/// - `param_types`: Invoke parameter types (max 2)
+/// - `param_types`: Invoke input parameter types (use a full signature for outputs)
 /// - `callback`: called when WinRT invokes the delegate
 ///
 /// # Returns
@@ -607,6 +468,25 @@ pub fn try_create_delegate(
     param_types: Vec<TypeHandle>,
     callback: DelegateCallback,
 ) -> crate::result::Result<IUnknown> {
+    if param_types.len() > 2
+        || param_types.iter().enumerate().any(|(index, typ)| {
+            matches!(
+                typ.kind(),
+                crate::TypeKind::Array(_)
+                    | crate::TypeKind::Guid
+                    | crate::TypeKind::Struct(_)
+                    | crate::TypeKind::OutValue(_)
+                    | crate::TypeKind::Generic { .. }
+                    | crate::TypeKind::ArrayOfIUnknown
+            ) || (index == 0
+                && param_types.len() == 2
+                && matches!(typ.kind(), crate::TypeKind::F32 | crate::TypeKind::F64))
+                || (cfg!(target_pointer_width = "32")
+                    && matches!(typ.kind(), crate::TypeKind::I64 | crate::TypeKind::U64))
+        })
+    {
+        return signature::create_legacy(delegate_iid, param_types, callback);
+    }
     DynamicDelegate::try_create(delegate_iid, param_types, callback)
 }
 
@@ -660,6 +540,55 @@ mod tests {
     struct StructProgressHandlerVtbl<T> {
         base: IUnknown_Vtbl,
         invoke: unsafe extern "system" fn(*mut c_void, *mut c_void, T) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct BoolHandlerVtbl {
+        base: IUnknown_Vtbl,
+        invoke: unsafe extern "system" fn(*mut c_void, bool) -> HRESULT,
+    }
+
+    #[test]
+    fn zero_and_one_parameter_delegates_match_native_calling_conventions() {
+        use windows::Foundation::DeferralCompletedHandler;
+        let called = Arc::new(AtomicBool::new(false));
+        let callback_called = called.clone();
+        let delegate = create_delegate(
+            DeferralCompletedHandler::IID,
+            vec![],
+            Box::new(move |values| {
+                assert!(values.is_empty());
+                callback_called.store(true, Ordering::SeqCst);
+                HRESULT(0)
+            }),
+        );
+        delegate
+            .cast::<DeferralCompletedHandler>()
+            .unwrap()
+            .Invoke()
+            .unwrap();
+        assert!(called.load(Ordering::SeqCst));
+
+        let table = MetadataTable::new();
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let values = received.clone();
+        let delegate = create_delegate(
+            GUID::from_u128(0x9cfed0ed_60fa_43da_9710_4cd30274aa29),
+            vec![table.bool_type()],
+            Box::new(move |args| {
+                let [WinRTValue::Bool(value)] = args else {
+                    panic!("expected one Boolean");
+                };
+                values.lock().unwrap().push(*value);
+                HRESULT(0)
+            }),
+        );
+        let raw = delegate.as_raw();
+        let vtable = unsafe { *raw.cast::<*const BoolHandlerVtbl>() };
+        for value in [false, true] {
+            unsafe { ((*vtable).invoke)(raw, value) }.ok().unwrap();
+        }
+        assert_eq!(*received.lock().unwrap(), [false, true]);
     }
 
     /// P2: Verify that a 2-param delegate with f32 second param
@@ -777,11 +706,7 @@ mod tests {
             Ok(_) => panic!("unsupported struct callback signature unexpectedly succeeded"),
             Err(error) => error,
         };
-        assert!(
-            error
-                .message()
-                .contains("do not support one or more parameter types")
-        );
+        assert!(error.message().contains("WinRT signature"), "{error:?}");
     }
 
     #[test]
@@ -804,45 +729,8 @@ mod tests {
                 Ok(_) => panic!("empty struct callback signature unexpectedly succeeded"),
                 Err(error) => error,
             };
-            assert!(
-                error
-                    .message()
-                    .contains("do not support one or more parameter types")
-            );
+            assert!(error.message().contains("ABI layout"), "{error:?}");
         }
-    }
-
-    #[test]
-    fn marshal_libffi_arg_reads_eight_byte_scalars_from_four_byte_alignment() {
-        #[repr(align(8))]
-        struct AlignedStorage([u8; 16]);
-
-        let table = MetadataTable::new();
-        let mut storage = AlignedStorage([0; 16]);
-        let pointer = unsafe { storage.0.as_mut_ptr().add(4).cast::<c_void>() };
-        assert_eq!(pointer as usize % 4, 0);
-        assert_ne!(pointer as usize % 8, 0);
-
-        let expected_i64 = -0x1020_3040_5060_708i64;
-        storage.0[4..12].copy_from_slice(&expected_i64.to_ne_bytes());
-        assert!(matches!(
-            unsafe { marshal_libffi_arg(pointer, &table.i64_type()) },
-            Ok(WinRTValue::I64(value)) if value == expected_i64
-        ));
-
-        let expected_u64 = 0xfedc_ba98_7654_3210u64;
-        storage.0[4..12].copy_from_slice(&expected_u64.to_ne_bytes());
-        assert!(matches!(
-            unsafe { marshal_libffi_arg(pointer, &table.u64_type()) },
-            Ok(WinRTValue::U64(value)) if value == expected_u64
-        ));
-
-        let expected_f64 = -12345.625f64;
-        storage.0[4..12].copy_from_slice(&expected_f64.to_ne_bytes());
-        assert!(matches!(
-            unsafe { marshal_libffi_arg(pointer, &table.f64_type()) },
-            Ok(WinRTValue::F64(value)) if value.to_bits() == expected_f64.to_bits()
-        ));
     }
 
     #[test]
