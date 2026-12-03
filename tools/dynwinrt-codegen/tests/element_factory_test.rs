@@ -73,7 +73,6 @@ fn projection_properties_feature_detect_fast_accessors() {
         &HashSet::new(),
         &HashMap::new(),
         &HashMap::new(),
-        &HashMap::new(),
     );
     let js = render_js::render(&projected);
 
@@ -143,7 +142,6 @@ fn projection_caches_activation_factories_and_activate_method() {
         &HashSet::from(["Widget".into()]),
         &HashSet::new(),
         &HashSet::new(),
-        &HashMap::new(),
         &HashMap::new(),
         &HashMap::new(),
     );
@@ -242,7 +240,6 @@ fn element_factory_projects_js_callback_constructor() {
         &interface,
         &known_types,
         &HashSet::new(),
-        &HashMap::new(),
         &HashMap::new(),
         &HashMap::new(),
     );

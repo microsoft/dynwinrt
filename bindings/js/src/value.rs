@@ -19,8 +19,7 @@ pub(crate) fn ensure_progress_type_supported(
   progress_type: &dynwinrt::TypeHandle,
 ) -> napi::Result<()> {
   match progress_type.kind() {
-    dynwinrt::TypeKind::Guid
-    | dynwinrt::TypeKind::ArrayOfIUnknown
+    dynwinrt::TypeKind::ArrayOfIUnknown
     | dynwinrt::TypeKind::Generic { .. }
     | dynwinrt::TypeKind::OutValue(_)
     | dynwinrt::TypeKind::Array(_) => Err(napi::Error::from_reason(format!(
@@ -39,6 +38,7 @@ pub(crate) fn ensure_progress_type_supported(
     | dynwinrt::TypeKind::U64
     | dynwinrt::TypeKind::F32
     | dynwinrt::TypeKind::F64
+    | dynwinrt::TypeKind::Guid
     | dynwinrt::TypeKind::HString
     | dynwinrt::TypeKind::Object
     | dynwinrt::TypeKind::HResult
@@ -67,6 +67,20 @@ native_class! {
 // that bound state and its native owners instead of releasing them off-thread.
 unsafe impl Send for DynWinRTValue {}
 unsafe impl Sync for DynWinRTValue {}
+
+impl DynWinRTValue {
+  /// Borrow the WinRT carrier before pinning it in a typed native call. A
+  /// Classic COM sidecar has no WinRT representation; its placeholder is not NULL.
+  pub(crate) fn checked_winrt_value(&self) -> napi::Result<&dynwinrt::WinRTValue> {
+    self.ensure_existing_com_apartment()?;
+    if self.has_com_payload() {
+      return Err(napi::Error::from_reason(
+        "Expected a WinRT value, not a Classic COM payload",
+      ));
+    }
+    Ok(self.winrt())
+  }
+}
 
 #[napi]
 impl DynWinRTValue {
@@ -401,17 +415,16 @@ impl DynWinRTValue {
 
   /// Invoke a metadata-described WinRT delegate at IUnknown slot 3.
   /// Returns every output in signature order ([] for void), retaining the target
-  /// and arguments across native calls. FillArray inputs require typed Array
-  /// storage, just like outbound invokeAll; they are not U32 capacities.
+  /// and arguments across native calls. Array slots also accept JS lists of native
+  /// elements. Fill inputs provide storage of the requested length, not a U32 capacity.
   #[napi(strict)]
   pub fn invoke_delegate(
     &self,
     #[napi(ts_arg_type = "WinGuid")] iid: Unknown<'_>,
     #[napi(ts_arg_type = "DynWinRtMethodSig")] signature: Unknown<'_>,
-    #[napi(ts_arg_type = "DynWinRtValue[]")] args: Vec<Unknown<'_>>,
+    #[napi(ts_arg_type = "(DynWinRtValue | readonly DynWinRtValue[])[]")] args: Vec<Unknown<'_>>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
-    self.ensure_existing_com_apartment()?;
-    let target = self.winrt.clone();
+    let target = self.checked_winrt_value()?.clone();
     winrt_delegate_method::invoke_delegate_value(target, iid, signature, args)
   }
 
@@ -546,6 +559,17 @@ impl DynWinRTValue {
   #[napi]
   pub fn is_array(&self) -> bool {
     self.winrt.as_array().is_some()
+  }
+
+  /// Borrow the array and return independent element handles, without an
+  /// intermediate array wrapper. The caller retains ownership of this value.
+  #[napi]
+  pub fn array_values(&self) -> napi::Result<Vec<DynWinRTValue>> {
+    let data = self
+      .checked_winrt_value()?
+      .as_array()
+      .ok_or_else(|| napi::Error::from_reason("Value is not an Array"))?;
+    crate::winrt_array::array_values(data, self.input_bindings())
   }
 
   #[napi]

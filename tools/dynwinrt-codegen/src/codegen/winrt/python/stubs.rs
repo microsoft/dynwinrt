@@ -246,6 +246,21 @@ pub fn generate_enum_stub(context: &PythonProjectionContext, en: &TypeMeta) -> O
     Some(out)
 }
 
+fn delegate_callback_import(
+    context: &PythonProjectionContext,
+    identity: &crate::types::TypeIdentity,
+) -> String {
+    if context.delegate_has_outputs(identity) {
+        format!(
+            ", {}, {}",
+            context.delegate_helper_for_identity(identity, "delegate-callback", "Callback"),
+            context.delegate_helper_for_identity(identity, "delegate-callable", "Callable")
+        )
+    } else {
+        String::new()
+    }
+}
+
 /// Generate a `.pyi` stub for an interface (or a delegate).
 pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &InterfaceMeta) -> String {
     let used_structs = collect_used_structs_from_iface(iface);
@@ -262,13 +277,85 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
     let iface = &projected_iface;
     let is_delegate = iface.is_delegate();
     if is_delegate {
-        // Delegate stub: only IID + PARAM_TYPES declarations
         let mut out = String::new();
         out.push_str(HEADER);
         out.push_str(FUTURE_ANNOTATIONS);
-        out.push_str("from dynwinrt import DynWinRTType, WinGUID\n\n");
+        out.push_str(&import_line(context));
+        out.push_str("from typing import Protocol, TypedDict, Never\nfrom dynwinrt import DynWinRTMethodSig\n");
+        if context.is_packaged() {
+            out.push_str(&generate_struct_stub_imports(context, &used_structs));
+        } else {
+            for structure in &used_structs {
+                out.push_str(&emit_struct_stub(context, structure));
+                out.push('\n');
+            }
+        }
+        let delegates = super::collect_referenced_delegate_names(&iface.methods, context);
+        let mut collection_identities =
+            collect_used_generic_identities_from_methods(&iface.methods);
+        for delegate in &iface.implementation_metadata.delegates {
+            collection_identities.extend(collect_used_generic_identities_from_methods(
+                std::slice::from_ref(&delegate.invoke),
+            ));
+        }
+        collection_identities.sort();
+        collection_identities.dedup();
+        for identity in collection_identities {
+            let identity = context.normalize_identity(&identity);
+            if identity != iface.type_identity() && !delegates.contains(&identity) {
+                let module = context.implementation_module(&identity);
+                let name = context.projected_name(&identity);
+                let reference_name = context.reference_name(&identity);
+                out.push_str(&format!(
+                    "from .{module} import {name} as {reference_name}\n"
+                ));
+            }
+        }
+        let mut sorted_imports = type_imports.iter().collect::<Vec<_>>();
+        sorted_imports.sort_by(|left, right| {
+            (&left.namespace, &left.name, &left.kind).cmp(&(
+                &right.namespace,
+                &right.name,
+                &right.kind,
+            ))
+        });
+        for reference in sorted_imports {
+            let identity = context.normalize_identity(&crate::types::TypeIdentity::named(
+                match reference.kind {
+                    crate::types::TypeKind::Class => crate::types::TypeIdentityKind::Class,
+                    crate::types::TypeKind::Interface => crate::types::TypeIdentityKind::Interface,
+                    crate::types::TypeKind::Enum => crate::types::TypeIdentityKind::Enum,
+                },
+                reference.namespace.clone(),
+                reference.name.clone(),
+            ));
+            if context.is_known_ref(reference) && !delegates.contains(&identity) {
+                out.push_str(&super::naming::format_py_type_import(
+                    context,
+                    &reference.namespace,
+                    &reference.name,
+                    reference.kind,
+                ));
+            }
+        }
         out.push_str(&format!("IID_{}: WinGUID\n", iface.name));
-        out.push_str(&format!("{}_PARAM_TYPES: list[DynWinRTType]\n", iface.name));
+        let input_only = iface
+            .methods
+            .iter()
+            .find(|method| method.name == "Invoke")
+            .is_some_and(|method| !method.has_outputs());
+        out.push_str(&format!(
+            "{}_PARAM_TYPES: {}\n",
+            iface.name,
+            if input_only {
+                "list[DynWinRTType]"
+            } else {
+                "None"
+            }
+        ));
+        let projection = super::implementation::project_delegate(context, iface);
+        out.push_str(&projection.declarations);
+        out.push_str(&projection.factory_declarations);
         return out;
     }
     let implementation = super::implementation::project(context, iface);
@@ -384,7 +471,10 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
                  {dname}_PARAM_TYPES as {reference_name}_PARAM_TYPES"
             )
         };
-        out.push_str(&format!("from .{module} import {imports}  # noqa: F401\n",));
+        let callback = delegate_callback_import(context, identity);
+        out.push_str(&format!(
+            "from .{module} import {imports}{callback}  # noqa: F401\n"
+        ));
     }
 
     let mut sorted_type_imports: Vec<_> = type_imports.iter().collect();
@@ -765,7 +855,10 @@ pub fn generate_class_stub<'a>(
                  {dname}_PARAM_TYPES as {reference_name}_PARAM_TYPES"
             )
         };
-        out.push_str(&format!("from .{module} import {imports}  # noqa: F401\n",));
+        let callback = delegate_callback_import(context, identity);
+        out.push_str(&format!(
+            "from .{module} import {imports}{callback}  # noqa: F401\n"
+        ));
     }
 
     let imports =
@@ -1927,6 +2020,9 @@ pub fn generate_index_stub(
                 module = module,
                 iname = name
             ));
+            for helper in super::implementation::exports(context, iface) {
+                out.push_str(&format!("from .{module} import {helper} as {helper}\n"));
+            }
         } else {
             out.push_str(&format!(
                 "from .{module} import IID_{iname}, {iname} as {iname}\n",
@@ -1996,6 +2092,14 @@ pub fn generate_public_index_stub(
     interfaces.sort_by(|left, right| left.name.cmp(&right.name));
     for interface in interfaces {
         let is_delegate = interface.is_delegate();
+        if is_delegate {
+            for helper in super::implementation::exports(context, interface) {
+                out.push_str(&format!(
+                    "from .{} import {helper} as {helper}\n",
+                    context.public_qualified_module(&interface.type_identity()),
+                ));
+            }
+        }
         if !is_delegate && seen.insert(context.projected_name_for_interface(interface)) {
             let identity = interface.type_identity();
             let name = context.projected_name(&identity);

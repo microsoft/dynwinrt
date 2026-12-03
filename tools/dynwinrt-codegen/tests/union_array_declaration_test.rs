@@ -413,6 +413,7 @@ fn sdk_backed_union_arrays_pass_strict_tsc_and_reject_scalar_containers() {
 export declare class WinGuid { private readonly brand: unknown; }
 export declare class DynWinRtType { private readonly brand: unknown; }
 export declare class DynWinRtValue { private readonly brand: unknown; }
+export declare class DynWinRtDelegate { private readonly brand: unknown; }
 export declare class DynWinRtStruct { private readonly brand: unknown; }
 export declare class DynWinRtImplementation { private readonly brand: unknown; }
 export declare class DynWinRtImplementationHandle<T> { readonly value: T; }

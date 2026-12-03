@@ -18,23 +18,8 @@ native_class! {
   pub struct DynWinRtDelegateMethod {
     iid: GUID,
     call: Box<DelegateCall>,
+    input_types: Vec<dynwinrt::TypeHandle>,
   }
-}
-
-fn clone_arguments(args: Vec<Unknown<'_>>) -> napi::Result<Vec<dynwinrt::WinRTValue>> {
-  args
-    .into_iter()
-    .map(|value| {
-      require_instance::<DynWinRTValue>(&value, "DynWinRtValue")?;
-      unsafe {
-        crate::native_class_ref::with_ref::<DynWinRTValue, _>(
-          value.value().env,
-          value.raw(),
-          |value| Ok(value.winrt().clone()),
-        )
-      }
-    })
-    .collect()
 }
 
 pub(crate) fn invoke_delegate_value(
@@ -44,11 +29,19 @@ pub(crate) fn invoke_delegate_value(
   args: Vec<Unknown<'_>>,
 ) -> napi::Result<Vec<DynWinRTValue>> {
   let caller = DynWinRtDelegateMethod::create(iid, signature)?;
-  let args = clone_arguments(args)?;
+  let args = caller.arguments(args)?;
   caller.invoke_native(target, &args)
 }
 
 impl DynWinRtDelegateMethod {
+  fn arguments(&self, args: Vec<Unknown<'_>>) -> napi::Result<Vec<dynwinrt::WinRTValue>> {
+    args
+      .into_iter()
+      .enumerate()
+      .map(|(i, value)| crate::winrt_array::read_delegate_slot(value, self.input_types.get(i)))
+      .collect()
+  }
+
   fn invoke_native(
     &self,
     target: dynwinrt::WinRTValue,
@@ -108,9 +101,11 @@ impl DynWinRtDelegateMethod {
         |signature| Ok(signature.0.clone()),
       )
     }?;
+    let input_types = crate::winrt_array::delegate_slots(signature.input_types());
     let method = signature.build(3);
     Ok(Self {
       iid,
+      input_types,
       // Keep the native facade's unnameable prepared Method type opaque.
       call: Box::new(move |object, args| method.call_dynamic(object.as_raw(), args)),
     })
@@ -119,26 +114,23 @@ impl DynWinRtDelegateMethod {
   /// Query the delegate IID and synchronously invoke its native Invoke method.
   /// Returns all outputs in signature order; void delegates return [].
   /// Target and arguments are retained across QI and reentrant native calls.
-  /// Like outbound invokeAll, FillArray inputs must be preallocated typed Array
-  /// values. U32 capacities apply only to reverse interface handler inputs.
+  /// Array and struct slots accept a native value or recursive JS lists of handles.
+  /// A fill input has the requested length; it is not a U32 capacity.
   #[napi(strict)]
   pub fn invoke(
     &self,
     #[napi(ts_arg_type = "DynWinRtValue")] value: Unknown<'_>,
-    #[napi(ts_arg_type = "DynWinRtValue[]")] args: Vec<Unknown<'_>>,
+    #[napi(ts_arg_type = "(DynWinRtValue | readonly DynWinRtValue[])[]")] args: Vec<Unknown<'_>>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
     require_instance::<DynWinRTValue>(&value, "DynWinRtValue")?;
     let target = unsafe {
       crate::native_class_ref::with_ref::<DynWinRTValue, _>(
         value.value().env,
         value.raw(),
-        |value| {
-          value.ensure_existing_com_apartment()?;
-          Ok(value.winrt().clone())
-        },
+        |value| Ok(value.checked_winrt_value()?.clone()),
       )
     }?;
-    let args = clone_arguments(args)?;
+    let args = self.arguments(args)?;
     self.invoke_native(target, &args)
   }
 }

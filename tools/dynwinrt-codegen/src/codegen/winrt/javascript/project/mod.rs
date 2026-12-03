@@ -98,9 +98,9 @@ fn visit_projected_generics(
     }
 }
 
-fn collect_used_generics_from_methods(
+fn collect_used_generics_from_methods<'a>(
     context: &JavaScriptProjectionContext,
-    methods: &[MethodMeta],
+    methods: impl IntoIterator<Item = &'a MethodMeta>,
 ) -> Vec<String> {
     let mut names = HashSet::new();
     for method in methods {
@@ -114,6 +114,19 @@ fn collect_used_generics_from_methods(
     let mut names = names.into_iter().collect::<Vec<_>>();
     names.sort();
     names
+}
+
+fn interface_generics(context: &JavaScriptProjectionContext, iface: &InterfaceMeta) -> Vec<String> {
+    collect_used_generics_from_methods(
+        context,
+        iface.methods.iter().chain(
+            iface
+                .implementation_metadata
+                .delegates
+                .iter()
+                .map(|d| &d.invoke),
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -297,77 +310,37 @@ fn interface_iid_rhs(
 // Top-level projection functions
 // ======================================================================
 
-/// Build a map from delegate name → (TypeScript callback signature, referenced type names).
-///
-/// For example, `StreamedFileDataRequestedHandler` → `("(streamedFileDataRequest: StreamedFileDataRequest) => void", ["StreamedFileDataRequest"])`.
+/// Build TypeScript callback signatures and referenced type names, both keyed by delegate name.
 pub fn build_delegate_signatures(
     context: &JavaScriptProjectionContext,
     all_interfaces: &[InterfaceMeta],
     delegate_type_names: &HashSet<String>,
     known_types: &HashSet<String>,
-) -> (
-    HashMap<String, String>,
-    HashMap<String, Vec<String>>,
-    HashMap<String, Vec<String>>,
-) {
+) -> (HashMap<String, String>, HashMap<String, Vec<String>>) {
     let mut sigs = HashMap::new();
     let mut refs = HashMap::new();
-    let mut wraps = HashMap::new();
-    for i in all_interfaces.iter().filter(|i| {
-        i.methods.iter().any(|m| m.name == ".ctor") && i.methods.iter().any(|m| m.name == "Invoke")
-    }) {
-        let Some(invoke) = i.methods.iter().find(|m| m.name == "Invoke") else {
-            continue;
-        };
-        let mut ref_types = Vec::new();
-        let mut param_wraps = Vec::new();
-        let in_params: Vec<_> = invoke
-            .params
-            .iter()
-            .filter(|p| p.direction == ParamDirection::In)
-            .collect();
-        let params: Vec<String> = in_params
-            .iter()
-            .enumerate()
-            .map(|(idx, p)| {
-                let ts = ts_param_type_safe(context, &p.typ, known_types);
-                let arg_var = format!("__a{}__", idx);
-                // If the type is a known delegate, use DynWinRtValue (avoid recursion)
-                let ts_clean = if delegate_type_names.contains(&ts) {
-                    param_wraps.push(arg_var.clone());
-                    "DynWinRtValue".to_string()
-                } else {
-                    if known_types.contains(&ts) {
-                        ref_types.push(ts.clone());
-                    }
-                    // Build wrapping expression: new Type(argN) for known types, argN.toString() for string, etc.
-                    let wrap = convert_return(
-                        context,
-                        &arg_var,
-                        Some(&p.typ),
-                        false,
-                        known_types,
-                        &NO_DEFERRED,
-                    );
-                    param_wraps.push(wrap);
-                    ts
-                };
-                format!("{}: {}", to_camel_case(&p.name), ts_clean)
+    for i in all_interfaces.iter().filter(|i| i.is_delegate()) {
+        let callback = super::implementation::delegate_callback_type(
+            context,
+            i,
+            known_types,
+            delegate_type_names,
+        )
+        .unwrap_or_else(|_| "(...args: never[]) => never".into());
+        let mut ref_types: Vec<String> = collect_iface_type_imports(i)
+            .into_iter()
+            .map(|reference| reference.name)
+            .chain(interface_generics(context, i))
+            .filter(|name| {
+                known_types.contains(name) && name != &i.name && !delegate_type_names.contains(name)
             })
             .collect();
-        let ret = if invoke.return_type.is_some() {
-            "DynWinRtValue"
-        } else {
-            "void"
-        };
-        sigs.insert(
-            i.name.clone(),
-            format!("({}) => {}", params.join(", "), ret),
-        );
+        ref_types.sort();
+        ref_types.dedup();
+        sigs.insert(i.name.clone(), callback);
         refs.insert(i.name.clone(), ref_types);
-        wraps.insert(i.name.clone(), param_wraps);
     }
-    (sigs, refs, wraps)
+    (sigs, refs)
 }
 
 /// Project a single RuntimeClass into a ProjectedFile.
@@ -379,7 +352,6 @@ pub fn project_class(
     shared_iids: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
     delegate_sig_refs: &HashMap<String, Vec<String>>,
-    delegate_param_wraps: &HashMap<String, Vec<String>>,
 ) -> ProjectedFile {
     let used_structs = collect_used_structs_from_class(class);
     let scoped = context.with_flags_scope(
@@ -449,12 +421,12 @@ pub fn project_class(
         }
     }
 
-    // Delegate imports (runtime only — IID + PARAM_TYPES)
+    // Only direct inputs need a delegate creation helper.
     let mut sorted_delegates: Vec<_> = runtime_delegate_names.iter().collect();
     sorted_delegates.sort();
     for dname in &sorted_delegates {
         imports.push(ProjectedImport {
-            symbols: vec![format!("IID_{}", dname), format!("{}_PARAM_TYPES", dname)],
+            symbols: vec![context.delegate_helper_name(dname, "delegate-create", "Create")],
             from: format!("./{}.js", dname),
             runtime_only: true,
             dts_only: false,
@@ -682,7 +654,6 @@ pub fn project_class(
         known_types,
         &delegate_names,
         delegate_sigs,
-        delegate_param_wraps,
     )));
     let tracker = ref_marker("trackProjectedValue");
     let owned_obj = if let Some(ref iface) = class.default_interface {
@@ -815,7 +786,6 @@ pub fn project_class(
                 known_types,
                 &delegate_names,
                 delegate_sigs,
-                delegate_param_wraps,
             );
             members.push(projected.clone());
 
@@ -960,7 +930,6 @@ pub fn project_class(
                 known_types,
                 &delegate_names,
                 delegate_sigs,
-                delegate_param_wraps,
             );
             if winui::is_application(class) && method.name == "Start" {
                 if let ProjectedMember::Method(projected_method) = &projected {
@@ -1002,9 +971,8 @@ pub fn project_class(
                 method,
                 known_types,
                 &delegate_names,
-                Some(&default_iface.methods),
+                Some(default_iface),
                 delegate_sigs,
-                delegate_param_wraps,
             ) {
                 members.push(m);
             }
@@ -1155,9 +1123,8 @@ pub fn project_class(
                 method,
                 known_types,
                 &delegate_names,
-                Some(&req_iface.methods),
+                Some(req_iface),
                 delegate_sigs,
-                delegate_param_wraps,
             ) {
                 ri_members.push(m);
             }
@@ -1186,9 +1153,8 @@ pub fn project_class(
                     method,
                     known_types,
                     &delegate_names,
-                    Some(&req_iface.methods),
+                    Some(req_iface),
                     delegate_sigs,
-                    delegate_param_wraps,
                 ) {
                     ri_own_members.push(m);
                 }
@@ -1276,6 +1242,12 @@ pub fn project_class(
 
     // Check if _unwrap is used
     let needs_unwrap = check_needs_unwrap(&members, &required_ifaces);
+    add_legacy_event_imports(
+        &mut imports,
+        members
+            .iter()
+            .chain(required_ifaces.iter().flat_map(|iface| &iface.members)),
+    );
 
     let doc = build_doc_info(class.doc.as_deref(), class.deprecated.as_deref(), None, &[]);
 
@@ -1310,7 +1282,6 @@ pub fn project_interface(
     delegate_type_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
     delegate_sig_refs: &HashMap<String, Vec<String>>,
-    delegate_param_wraps: &HashMap<String, Vec<String>>,
 ) -> ProjectedFile {
     let scoped = context.with_flags_scope(&iface.name, &[iface], known_types);
     let context = &scoped;
@@ -1318,7 +1289,14 @@ pub fn project_interface(
     let is_delegate = iface.methods.iter().any(|m| m.name == ".ctor")
         && iface.methods.iter().any(|m| m.name == "Invoke");
     if is_delegate {
-        return project_delegate(context, iface, delegate_sigs, delegate_sig_refs);
+        return project_delegate_with_names(
+            context,
+            iface,
+            known_types,
+            delegate_type_names,
+            delegate_sigs,
+            delegate_sig_refs,
+        );
     }
 
     let used_structs = collect_used_structs_from_iface(iface);
@@ -1343,15 +1321,7 @@ pub fn project_interface(
     let mut imports = Vec::new();
     imports.push(build_runtime_import(context, has_structs));
 
-    let mut collection_names = collect_used_generics_from_methods(context, &iface.methods);
-    for delegate in &iface.implementation_metadata.delegates {
-        collection_names.extend(collect_used_generics_from_methods(
-            context,
-            std::slice::from_ref(&delegate.invoke),
-        ));
-    }
-    collection_names.sort();
-    collection_names.dedup();
+    let collection_names = interface_generics(context, iface);
     for cname in &collection_names {
         if cname != &iface.name && !delegate_names.contains(cname) {
             imports.push(ProjectedImport {
@@ -1368,10 +1338,17 @@ pub fn project_interface(
     sorted_delegates.sort();
     for dname in &sorted_delegates {
         imports.push(ProjectedImport {
-            symbols: vec![format!("IID_{}", dname), format!("{}_PARAM_TYPES", dname)],
+            symbols: vec![context.delegate_helper_name(dname, "delegate-create", "Create")],
             from: format!("./{}.js", dname),
             runtime_only: true,
             dts_only: false,
+            is_runtime_package: false,
+        });
+        imports.push(ProjectedImport {
+            symbols: vec![dname.to_string()],
+            from: format!("./{}.js", dname),
+            runtime_only: false,
+            dts_only: true,
             is_runtime_package: false,
         });
     }
@@ -1461,9 +1438,8 @@ pub fn project_interface(
             method,
             known_types,
             &delegate_names,
-            Some(&iface.methods),
+            Some(iface),
             delegate_sigs,
-            delegate_param_wraps,
         ) {
             members.push(m);
         }
@@ -1545,6 +1521,7 @@ pub fn project_interface(
 
     let has_parameterized_cast = iface.generic_piid.is_some();
     let needs_unwrap = check_needs_unwrap_simple(&members);
+    add_legacy_event_imports(&mut imports, members.iter());
 
     let doc = build_doc_info(iface.doc.as_deref(), iface.deprecated.as_deref(), None, &[]);
     let implementation = super::implementation::project(context, iface, known_types);
@@ -1640,6 +1617,26 @@ pub fn project_enum(en: &TypeMeta) -> Option<ProjectedFile> {
 pub fn project_delegate(
     context: &JavaScriptProjectionContext,
     iface: &InterfaceMeta,
+    known_types: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
+    delegate_sig_refs: &HashMap<String, Vec<String>>,
+) -> ProjectedFile {
+    let delegate_type_names: HashSet<String> = delegate_sigs.keys().cloned().collect();
+    project_delegate_with_names(
+        context,
+        iface,
+        known_types,
+        &delegate_type_names,
+        delegate_sigs,
+        delegate_sig_refs,
+    )
+}
+
+fn project_delegate_with_names(
+    context: &JavaScriptProjectionContext,
+    iface: &InterfaceMeta,
+    known_types: &HashSet<String>,
+    delegate_type_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
     delegate_sig_refs: &HashMap<String, Vec<String>>,
 ) -> ProjectedFile {
@@ -1682,24 +1679,45 @@ pub fn project_delegate(
         "any"
     };
 
-    let param_types_expr = format!("[{}]", param_exprs.join(", "));
+    let input_only = invoke.is_some_and(|invoke| !invoke.has_outputs());
+    let param_types_expr = if input_only {
+        format!("[{}]", param_exprs.join(", "))
+    } else {
+        "undefined".into()
+    };
 
     let callback_type = delegate_sigs.get(&iface.name).cloned();
 
-    let mut runtime_symbols = vec!["DynWinRtType".into(), "WinGuid".into()];
-    if callback_type
-        .as_deref()
-        .is_some_and(|callback| callback.contains("DynWinRtValue"))
-    {
-        runtime_symbols.push("DynWinRtValue".into());
+    let used_structs = collect_used_structs_from_iface(iface);
+    let mut runtime_symbols = vec![
+        "DynWinRtType".into(),
+        "WinGuid".into(),
+        "DynWinRtValue".into(),
+        "DynWinRtDelegate".into(),
+    ];
+    if !used_structs.is_empty() {
+        runtime_symbols.push("DynWinRtStruct".into());
     }
-    let mut imports = vec![ProjectedImport {
-        symbols: runtime_symbols,
-        from: context.runtime_import_name().into(),
-        runtime_only: false,
-        dts_only: false,
-        is_runtime_package: true,
-    }];
+    let mut imports = vec![
+        ProjectedImport {
+            symbols: runtime_symbols,
+            from: context.runtime_import_name().into(),
+            runtime_only: false,
+            dts_only: false,
+            is_runtime_package: true,
+        },
+        ProjectedImport {
+            symbols: vec![
+                "DynWinRtMethodSig".into(),
+                "DynWinRtArray".into(),
+                "DynWinRtDelegateMethod".into(),
+            ],
+            from: context.runtime_import_name().into(),
+            runtime_only: true,
+            dts_only: false,
+            is_runtime_package: true,
+        },
+    ];
     if let Some(ref_types) = delegate_sig_refs.get(&iface.name) {
         for rt in ref_types {
             imports.push(ProjectedImport {
@@ -1712,13 +1730,42 @@ pub fn project_delegate(
         }
     }
 
+    for reference in collect_iface_type_imports(iface) {
+        if known_types.contains(&reference.name)
+            && reference.name != iface.name
+            && !delegate_sigs.contains_key(&reference.name)
+        {
+            imports.push(format_type_import_projected(
+                &reference.name,
+                reference.kind,
+            ));
+        }
+    }
+    for name in interface_generics(context, iface) {
+        if name != iface.name && !delegate_sigs.contains_key(&name) {
+            imports.push(ProjectedImport {
+                symbols: vec![name.clone()],
+                from: format!("./{name}.js"),
+                runtime_only: false,
+                dts_only: false,
+                is_runtime_package: false,
+            });
+        }
+    }
+    let projection =
+        super::implementation::project_delegate(context, iface, known_types, delegate_type_names);
+    let runtime_helpers = ["delegate-create", "delegate-wrap"]
+        .into_iter()
+        .zip(["Create", "FromValue"])
+        .map(|(key, suffix)| context.implementation_helper_name(iface, key, suffix))
+        .collect();
     ProjectedFile {
         name: iface.name.clone(),
-        flags_helper: String::new(),
+        flags_helper: context.flags_helper.clone(),
         imports,
         iid_consts: vec![],
         registrations: vec![],
-        structs: vec![],
+        structs: project_struct_helpers(context, &used_structs),
         classes: vec![],
         enums: vec![],
         ifaces: vec![],
@@ -1728,7 +1775,15 @@ pub fn project_delegate(
             iid_ts_type: iid_ts_type.into(),
             has_param_types: invoke.is_some(),
             param_types_expr,
+            param_types_ts_type: if input_only {
+                "DynWinRtType[]"
+            } else {
+                "undefined"
+            }
+            .into(),
             callback_type,
+            runtime_helpers,
+            projection,
         }],
         needs_unwrap_helper: false,
         needs_activation_factory: false,
@@ -1778,6 +1833,26 @@ fn build_runtime_import(
     }
 }
 
+fn add_legacy_event_imports<'a>(
+    imports: &mut Vec<ProjectedImport>,
+    members: impl Iterator<Item = &'a ProjectedMember>,
+) {
+    for member in members {
+        if let ProjectedMember::Event(event) = member
+            && let Some(legacy) = &event.legacy_callback
+        {
+            let name = &legacy.delegate_name;
+            imports.push(ProjectedImport {
+                symbols: vec![format!("IID_{name}"), format!("{name}_PARAM_TYPES")],
+                from: format!("./{name}.js"),
+                runtime_only: true,
+                dts_only: false,
+                is_runtime_package: false,
+            });
+        }
+    }
+}
+
 fn format_type_import_projected(name: &str, kind: TypeKind) -> ProjectedImport {
     if kind == TypeKind::Interface {
         ProjectedImport {
@@ -1804,33 +1879,28 @@ fn collect_runtime_delegate_names_from_methods(
     known_delegate_names: &HashSet<String>,
     delegate_names: &mut HashSet<String>,
 ) {
-    for method in methods {
-        for parameter in &method.params {
-            if parameter.direction != ParamDirection::In {
-                continue;
-            }
-            match &parameter.typ {
-                TypeMeta::Delegate { name, .. } => {
-                    delegate_names.insert(name.clone());
-                }
-                TypeMeta::Interface { name, .. } if known_delegate_names.contains(name) => {
-                    delegate_names.insert(name.clone());
-                }
-                TypeMeta::Parameterized {
-                    namespace,
-                    name,
-                    piid,
-                    args,
-                } => {
-                    let concrete =
-                        context.projected_parameterized_name(namespace, name, piid, args);
-                    if known_delegate_names.contains(&concrete) {
-                        delegate_names.insert(concrete);
-                    }
-                }
-                _ => {}
-            }
+    for parameter in methods.iter().flat_map(|method| &method.params) {
+        if parameter.direction != ParamDirection::In {
+            continue;
         }
+        let name = match &parameter.typ {
+            TypeMeta::Delegate { name, .. } => name.clone(),
+            TypeMeta::Interface { name, .. } if known_delegate_names.contains(name) => name.clone(),
+            TypeMeta::Parameterized {
+                namespace,
+                name,
+                piid,
+                args,
+            } => {
+                let name = context.projected_parameterized_name(namespace, name, piid, args);
+                if !known_delegate_names.contains(&name) {
+                    continue;
+                }
+                name
+            }
+            _ => continue,
+        };
+        delegate_names.insert(name);
     }
 }
 
@@ -1949,25 +2019,24 @@ fn project_params(
     known_types: &HashSet<String>,
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
-    delegate_param_wraps: &HashMap<String, Vec<String>>,
 ) -> Vec<ProjectedParam> {
     in_params
         .iter()
         .map(|p| {
             let mut ts = ts_param_type_dts(context, &p.typ, known_types);
             let mut delegate_wrap = None;
-            if delegate_names.contains(&ts) {
-                let orig_name = ts.clone();
-                if let Some(sig) = delegate_sigs.get(&ts) {
-                    ts = sig.clone();
-                    let wraps = delegate_param_wraps
-                        .get(&orig_name)
-                        .cloned()
-                        .unwrap_or_default();
+            if let Some(orig_name) = context
+                .delegate_name(&p.typ)
+                .or_else(|| delegate_names.contains(&ts).then(|| ts.clone()))
+            {
+                if let Some(sig) = delegate_sigs.get(&orig_name) {
+                    ts = format!("{orig_name} | DynWinRtDelegate | DynWinRtValue");
                     delegate_wrap = Some(DelegateWrapInfo {
+                        create_function: crate::codegen::winrt::javascript::signature::ref_marker(
+                            &context.delegate_helper_name(&orig_name, "delegate-create", "Create"),
+                        ),
                         delegate_name: orig_name,
                         callback_type: sig.clone(),
-                        param_wraps: wraps,
                     });
                 } else {
                     ts = "DynWinRtValue".to_string();
@@ -2145,10 +2214,11 @@ fn check_needs_unwrap_simple(members: &[ProjectedMember]) -> bool {
                 }
             }
             ProjectedMember::Event(pe) => {
-                if pe.sender_wrap.as_deref().map_or(false, contains_unwrap) {
-                    return true;
-                }
-                if pe.args_wrap.as_deref().map_or(false, contains_unwrap) {
+                if pe
+                    .legacy_callback
+                    .as_ref()
+                    .is_some_and(|legacy| contains_unwrap(&legacy.callback))
+                {
                     return true;
                 }
             }

@@ -24,6 +24,56 @@ use crate::{winrt_implementation, DynWinRTValue};
 
 static RETAINED: Mutex<Option<WinRTValue>> = Mutex::new(None);
 
+#[repr(C)]
+struct ResultDelegateVtbl {
+  base: windows_core::IUnknown_Vtbl,
+  invoke: unsafe extern "system" fn(*mut core::ffi::c_void, *mut i32) -> windows_core::HRESULT,
+}
+
+#[napi(object)]
+pub struct WinRtImplementationTestDelegateCall {
+  pub hresult: i32,
+  pub value: i32,
+}
+
+#[napi]
+pub fn winrt_implementation_test_delegate_result(
+  value: &DynWinRTValue,
+  foreign_thread: Option<bool>,
+) -> napi::Result<WinRtImplementationTestDelegateCall> {
+  let object = value
+    .winrt()
+    .as_object()
+    .ok_or_else(|| napi::Error::from_reason("Expected a delegate"))?;
+  let mut pointer = std::ptr::null_mut();
+  unsafe {
+    object.query(
+      &windows_core::GUID::from_u128(0x2d8be91c_ac87_4a47_8376_17b9cc588fc9),
+      &mut pointer,
+    )
+  }
+  .ok()
+  .map_err(|error| napi::Error::from_reason(error.message()))?;
+  if pointer.is_null() {
+    return Err(napi::Error::from_reason("QueryInterface returned null"));
+  }
+  let delegate = WinRTValue::Object(unsafe { windows_core::IUnknown::from_raw(pointer) });
+  let invoke = move || {
+    let pointer = delegate.as_object().unwrap().as_raw();
+    let vtable = unsafe { *pointer.cast::<*const ResultDelegateVtbl>() };
+    let mut value = 99;
+    let hresult = unsafe { ((*vtable).invoke)(pointer, &mut value) }.0;
+    WinRtImplementationTestDelegateCall { hresult, value }
+  };
+  if foreign_thread.unwrap_or(false) {
+    std::thread::spawn(invoke)
+      .join()
+      .map_err(|_| napi::Error::from_reason("Delegate invocation thread panicked"))
+  } else {
+    Ok(invoke())
+  }
+}
+
 #[napi(object)]
 pub struct WinRtImplementationTestCall {
   pub hresult: i32,

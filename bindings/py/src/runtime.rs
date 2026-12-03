@@ -76,6 +76,19 @@ pub(crate) fn log_unavailable_python_callback() {
 pub(crate) fn with_python_callback<R>(
     callback: impl for<'py> FnOnce(Python<'py>) -> R,
 ) -> Option<R> {
+    with_python_gate(true, callback)
+}
+
+pub(crate) fn with_python_drop_gil<R>(
+    callback: impl for<'py> FnOnce(Python<'py>) -> R,
+) -> Option<R> {
+    with_python_gate(false, callback)
+}
+
+fn with_python_gate<R>(
+    enter_callback_guard: bool,
+    callback: impl for<'py> FnOnce(Python<'py>) -> R,
+) -> Option<R> {
     if !python_callback_available() {
         log_unavailable_python_callback();
         return None;
@@ -100,8 +113,10 @@ pub(crate) fn with_python_callback<R>(
         NativeCallbackPermit
     };
     #[cfg(test)]
-    CALLBACK_ATTACH_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
-    let callback_guard = NativeCallbackGuard::enter();
+    if enter_callback_guard {
+        CALLBACK_ATTACH_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+    }
+    let callback_guard = enter_callback_guard.then(NativeCallbackGuard::enter);
     let result = Python::try_attach(callback);
     drop(callback_guard);
     drop(permit);
@@ -1927,20 +1942,56 @@ impl Drop for DynWinRTValue {
 
 static TRACK_NATIVE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static TRACK_APARTMENT_CALLBACK_COPY: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static REQUIRE_SYNC_DELEGATE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static VALIDATE_DELEGATE_VOID: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static VALIDATE_DELEGATE_OUTPUTS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 pub(crate) fn init_native_tracking(module: &Bound<'_, PyModule>) -> PyResult<()> {
     PYTHON_SHUTTING_DOWN.store(false, Ordering::Release);
-    TRACK_NATIVE.get_or_try_init(module.py(), || {
+    let py = module.py();
+    TRACK_NATIVE.get_or_try_init(py, || {
         Ok::<Py<PyAny>, PyErr>(module.getattr("_dynwinrt_track_native")?.unbind())
     })?;
-    TRACK_APARTMENT_CALLBACK_COPY.get_or_try_init(module.py(), || {
+    TRACK_APARTMENT_CALLBACK_COPY.get_or_try_init(py, || {
         Ok::<Py<PyAny>, PyErr>(
             module
                 .getattr("_dynwinrt_track_apartment_callback_copy")?
                 .unbind(),
         )
     })?;
+    REQUIRE_SYNC_DELEGATE.get_or_try_init(py, || {
+        Ok::<Py<PyAny>, PyErr>(
+            module
+                .getattr("_dynwinrt_require_sync_delegate_callable")?
+                .unbind(),
+        )
+    })?;
+    VALIDATE_DELEGATE_VOID.get_or_try_init(py, || {
+        Ok::<Py<PyAny>, PyErr>(
+            module
+                .getattr("_dynwinrt_validate_delegate_void_result")?
+                .unbind(),
+        )
+    })?;
+    VALIDATE_DELEGATE_OUTPUTS.get_or_try_init(py, || {
+        Ok::<Py<PyAny>, PyErr>(
+            module
+                .getattr("_dynwinrt_validate_delegate_outputs")?
+                .unbind(),
+        )
+    })?;
     Ok(())
+}
+
+fn delegate_helper<'py>(
+    py: Python<'py>,
+    slot: &PyOnceLock<Py<PyAny>>,
+    name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let helper = slot.get_or_try_init(py, || {
+        Ok::<Py<PyAny>, PyErr>(py.import("dynwinrt.dynwinrt")?.getattr(name)?.unbind())
+    })?;
+    Ok(helper.bind(py).clone())
 }
 
 pub(crate) fn track_native_owner(py: Python<'_>, owner: Py<PyAny>) -> PyResult<()> {
@@ -3649,21 +3700,28 @@ pub(crate) const PYWINRT_E_UNRAISABLE_PYTHON_EXCEPTION: windows::core::HRESULT =
 pub(crate) const PYWINRT_E_INTERPRETER_CLOSED: windows::core::HRESULT =
     windows::core::HRESULT(0x80000013_u32 as i32);
 
-fn create_python_delegate(
+fn create_python_delegate_cell(
     iid: GUID,
     type_handles: Vec<dynwinrt::TypeHandle>,
-    callback: Py<PyAny>,
+    cell: Arc<crate::implementation::CallbackCell>,
 ) -> PyResult<dynwinrt::WinRTValue> {
     let delegate_callback: dynwinrt::delegate::DelegateCallback =
         Box::new(move |args: &[dynwinrt::WinRTValue]| {
             with_python_callback(|py| {
+                let callback = match cell.clone_callback(py) {
+                    Ok(callback) => callback,
+                    Err(error) => return error.code(),
+                };
                 let result = (|| -> PyResult<()> {
                     let py_args = args
                         .iter()
                         .map(|arg| Ok(callback_native_argument(py, arg.clone())?.into_any()))
                         .collect::<PyResult<Vec<Py<PyAny>>>>()?;
                     let py_tuple = pyo3::types::PyTuple::new(py, &py_args)?;
-                    callback.call1(py, py_tuple)?;
+                    let result = callback.call1(py, py_tuple)?;
+                    if let Some(validate) = VALIDATE_DELEGATE_VOID.get(py) {
+                        validate.bind(py).call1((result,))?;
+                    }
                     Ok(())
                 })();
                 match result {
@@ -3680,6 +3738,35 @@ fn create_python_delegate(
         .map_err(|error| map_dynwinrt_error_with_context(error, "DynWinRtDelegate.create failed"))
 }
 
+#[cfg(test)]
+fn create_python_delegate(
+    iid: GUID,
+    type_handles: Vec<dynwinrt::TypeHandle>,
+    callback: Py<PyAny>,
+) -> PyResult<dynwinrt::WinRTValue> {
+    create_python_delegate_cell(
+        iid,
+        type_handles,
+        crate::implementation::CallbackCell::standalone(callback),
+    )
+}
+
+fn validate_python_delegate(py: Python<'_>, callback: &Py<PyAny>) -> PyResult<()> {
+    ensure_python_callbacks_open()?;
+    if unsafe { pyo3::ffi::PyInterpreterState_Get() != pyo3::ffi::PyInterpreterState_Main() } {
+        return Err(PyRuntimeError::new_err(
+            "WinRT delegates do not support Python subinterpreters",
+        ));
+    }
+    delegate_helper(
+        py,
+        &REQUIRE_SYNC_DELEGATE,
+        "_dynwinrt_require_sync_delegate_callable",
+    )?
+    .call1((callback,))?;
+    Ok(())
+}
+
 #[pymethods]
 impl DynWinRtDelegate {
     /// Create a delegate COM object from a Python callback function.
@@ -3694,14 +3781,77 @@ impl DynWinRtDelegate {
         param_types: Vec<PyRef<DynWinRTType>>,
         callback: Py<PyAny>,
     ) -> PyResult<Py<DynWinRtDelegate>> {
-        ensure_python_callbacks_open()?;
+        validate_python_delegate(py, &callback)?;
+        let cell = crate::implementation::register_callback(py, callback)?;
         let type_handles: Vec<dynwinrt::TypeHandle> =
             param_types.iter().map(|t| t.0.clone()).collect();
-        let value = create_python_delegate(iid.0, type_handles, callback)?;
+        let value = create_python_delegate_cell(iid.0, type_handles, cell)?;
         ensure_python_callbacks_open()?;
         let output = Py::new(
             py,
             DynWinRtDelegate(Some(value), current_native_owner_thread(true)),
+        )?;
+        track_native_owner(py, output.clone_ref(py).into_any())?;
+        Ok(output)
+    }
+
+    /// Create a delegate with every Invoke input, output and fill-array contract.
+    /// The callback returns a list of native outputs in signature order.
+    #[staticmethod]
+    fn create_with_signature(
+        py: Python<'_>,
+        iid: &WinGUID,
+        signature: &DynWinRTMethodSig,
+        callback: Py<PyAny>,
+    ) -> PyResult<Py<DynWinRtDelegate>> {
+        validate_python_delegate(py, &callback)?;
+        let cell = crate::implementation::register_callback(py, callback)?;
+        let native_callback: dynwinrt::delegate::SignatureDelegateCallback =
+            Box::new(move |args| {
+                with_python_callback(|py| {
+                    let callback = cell.clone_callback(py)?;
+                    let result = (|| {
+                        let args = args
+                            .iter()
+                            .map(|value| callback_native_argument(py, value.clone()))
+                            .collect::<PyResult<Vec<_>>>()?;
+                        let result = callback.call1(py, pyo3::types::PyTuple::new(py, args)?)?;
+                        let outputs = delegate_helper(
+                            py,
+                            &VALIDATE_DELEGATE_OUTPUTS,
+                            "_dynwinrt_validate_delegate_outputs",
+                        )?
+                        .call1((result,))?
+                        .extract::<Vec<Py<DynWinRTValue>>>()?;
+                        native_arguments(py, "delegate callback outputs", outputs)
+                    })();
+                    result.map_err(|error| {
+                        error.write_unraisable(py, Some(callback.bind(py)));
+                        windows::core::Error::from_hresult(PYWINRT_E_UNRAISABLE_PYTHON_EXCEPTION)
+                    })
+                })
+                .unwrap_or_else(|| {
+                    Err(windows::core::Error::from_hresult(
+                        PYWINRT_E_INTERPRETER_CLOSED,
+                    ))
+                })
+            });
+        let object = dynwinrt::delegate::try_create_delegate_with_signature(
+            iid.0,
+            signature.0.clone(),
+            dynwinrt::delegate::DelegateThreadingPolicy::Agile,
+            native_callback,
+        )
+        .map_err(|error| {
+            map_dynwinrt_error_with_context(error, "DynWinRtDelegate.create_with_signature failed")
+        })?;
+        ensure_python_callbacks_open()?;
+        let output = Py::new(
+            py,
+            DynWinRtDelegate(
+                Some(dynwinrt::WinRTValue::Object(object)),
+                current_native_owner_thread(true),
+            ),
         )?;
         track_native_owner(py, output.clone_ref(py).into_any())?;
         Ok(output)

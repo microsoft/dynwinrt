@@ -272,7 +272,6 @@ fn generated(interface: &InterfaceMeta) -> [String; 4] {
         &HashSet::new(),
         &HashMap::new(),
         &HashMap::new(),
-        &HashMap::new(),
     );
     let context = common::projection_context(
         &[],

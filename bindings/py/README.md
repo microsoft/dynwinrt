@@ -24,8 +24,9 @@ the dedicated codegen output and regenerating the complete bindings selection;
 incompatible generation fails without changing existing output.
 See the [producer-version and path contracts](../../tools/dynwinrt-codegen/python/README.md#producer-version-and-regeneration).
 
-Generated `IReference<T>` values are projected as `T | None`; native values,
-`None`, and generated `IReference_*` wrappers are accepted as inputs.
+An individual `IReference<T>` is projected as `T | None`; native values,
+`None`, and generated `IReference_*` wrappers are accepted as inputs. Ordinary
+array results keep their reference elements as `IReference_*` wrappers or `None`.
 
 ### Nullability in type stubs
 
@@ -37,7 +38,7 @@ results, async results and out values. For example,
 
 These values keep `| None`:
 
-- `IReference<T>` values, projected as `T | None` everywhere;
+- `IReference<T>` values, including null entries in arrays;
 - results of `Try*` members, such as `try_get_item_async()` or
   `JsonObject.try_parse()`, where null means "not found";
 - results of Windows SDK members whose documentation says they can return
@@ -263,8 +264,15 @@ parameter such as `ThreadPool.run_async(handler)`, or a delegate-typed
 property) receives the delegate's arguments as projected Python values, typed
 from the delegate's `Invoke` signature. WinRT `Object` arguments stay
 `DynWinRTValue | None`, and `IReference<T>` arguments are native values or
-`None`. Delegate-typed callback arguments are raw `DynWinRTValue | None`
-because a null native delegate is passed to the callable as `None`.
+`None`. For input-only notifications, passing `callback` directly or passing
+`NameCreate(callback)` gives the callback the same arguments: `Byte[]` arrives
+as `bytes`, and a nested delegate arrives as `DynWinRTValue | None`. An array
+of delegates, including closed generic delegates, is a list of those raw
+values or `None`. Notification arrays follow ordinary return projection:
+for `IReference<Int32>[]`, a non-null element is an `IReference_Int32`
+wrapper; read its `.value`. A result-bearing delegate instead reads each
+element through the full-signature marshaller and receives `list[int | None]`.
+Both forms preserve null elements.
 Async-operation arguments stay raw `DynWinRTValue` objects so a
 callback projection cannot take over or cancel the operation's completion.
 For example, `map_changed` handlers of `PropertySet`, `StringMap`,
@@ -283,7 +291,7 @@ value passed to a runtime class is reserved for wrapping an existing native
 instance before constructor overload dispatch. Keep the delegate object for a
 constructor, or pass the raw delegate to a named factory/method instead.
 
-Callback parameter annotations are non-null by default except for `Object`,
+Input-only callback parameter annotations are non-null by default except for `Object`,
 `IReference<T>`, and delegate-typed arguments. This is an intentionally
 optimistic typing policy, not a guarantee from the `Invoke` metadata: WinMD
 carries no nullability information, and the runtime still passes `None` when
@@ -937,6 +945,55 @@ helpers do not infer signatures or turn arbitrary objects into delegates.
 Generated received-delegate callables use positional-only arguments in both
 their Protocol declarations and runtime wrappers; ordinary projected methods
 continue to accept their existing keyword arguments.
+
+### Complete delegate signatures
+
+Regenerate wrappers with the matching runtime to use return values, explicit
+outputs, pass/fill/receive arrays, GUIDs, and signatures with more than two
+parameters. Generated `NameCreate(callback)` returns an owned native
+`DynWinRTValue`; `NameFromValue(value)` borrows that value and returns an
+independently retained callable, or `None` for native null. Ordinary method
+results, properties, and out parameters still return `DynWinRTValue | None`,
+including delegate elements in arrays and async results. Use `NameFromValue(raw)`
+when you want to call a non-null result; `raw.release()` does not invalidate
+that callable. Use `projected_lifetime_scope()` or `release_projected()` to
+release its independent reference. Reverse interface handlers still receive
+callable views. Creating a callback that needs the newer ABI checks for
+`create_with_signature` at use time, not when importing unrelated generated types.
+
+Callbacks with one output return that value. Multiple outputs use the generated
+named-result dict contract: explicit outputs first, then `result` for the
+logical return. A fill-array argument is a capacity; the callback returns an
+array of exactly that length. This preserves dynwinrt's reverse-call convention,
+not PyWinRT's return-first tuple/mutable-buffer convention. Ordinary method
+result ordering is unchanged. Full-signature callbacks use nullable managed
+reference annotations and callable views for nested native delegates. A callback
+can return a raw `DynWinRTValue` for an interface output if it supports the
+requested IID. Calling the `NameFromValue` view reads back the projected
+interface. The same distinction applies to named results: for example, a
+callback can return `bytes` for a `Byte[]` field, but the caller reads a `list[int]`.
+Projected delegate arguments and callback outputs that represent arrays accept
+a `Sequence` of compatible elements (including tuples and existing typed lists).
+Array results read from a full-signature callable are lists. A fill result must
+still match its capacity.
+A `NameFromValue` view can be passed back to `NameCreate` without changing
+native identity. A callback can also forward the named result of another
+delegate with the same contract without rebuilding its dict.
+
+The low-level `DynWinRtDelegate.create_with_signature(iid, signature, callback)`
+accepts a complete `DynWinRTMethodSig`. The callback receives raw logical
+`DynWinRTValue` arguments and returns a list of raw outputs in signature order.
+The native object is agile: callbacks may run synchronously on another native
+thread with the GIL acquired. This does not make apartment-bound callback
+arguments agile. Subinterpreter callbacks are unsupported.
+
+Both delegate factories reject coroutine functions and async generators.
+Returning an unawaited coroutine from a normal callback also fails the native
+call and closes the coroutine. Already-scheduled tasks remain allowed only for
+input-only void notifications. Full-signature callbacks must return
+synchronously; existing native async values may be passed through, but Python
+coroutines are not converted into native WinRT async objects. Callback failures
+use `sys.unraisablehook` and the existing failing HRESULT.
 
 ### Implementation lifetime and callback failures
 

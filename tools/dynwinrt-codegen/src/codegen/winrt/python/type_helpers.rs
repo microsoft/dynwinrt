@@ -257,7 +257,7 @@ fn callback_param_base(
     if matches!(typ, TypeMeta::Parameterized { .. }) {
         return format!("'{}'", context.reference_name_for_type(typ));
     }
-    spell_value(typ, site, AnnotationSurface::Stub, context)
+    spell_member(typ, site, AnnotationSurface::Stub, context)
 }
 
 fn render_output(

@@ -158,36 +158,6 @@ impl ValueTypeData {
         }
     }
 
-    /// Copies a borrowed ABI struct into owned storage, retaining every
-    /// non-blittable field so the result can outlive the native callback.
-    ///
-    /// # Safety
-    ///
-    /// `source` must point to a readable ABI value matching `handle` for the
-    /// duration of this call.
-    pub(crate) unsafe fn from_borrowed_abi(handle: &TypeHandle, source: *const c_void) -> Self {
-        assert!(
-            matches!(handle.kind(), TypeKind::Struct(_)),
-            "from_borrowed_abi requires a struct type"
-        );
-        let result = Self::new(handle);
-        let size = handle.size_of();
-        if size == 0 {
-            return result;
-        }
-        assert!(
-            !source.is_null(),
-            "from_borrowed_abi requires non-null storage for a non-empty struct"
-        );
-        unsafe {
-            std::ptr::copy_nonoverlapping(source.cast::<u8>(), result.ptr, size);
-            if has_non_blittable_fields(handle) {
-                duplicate_non_blittable_fields(handle, result.ptr);
-            }
-        }
-        result
-    }
-
     pub fn type_handle(&self) -> &TypeHandle {
         &self.type_handle
     }
@@ -347,7 +317,13 @@ impl ValueTypeData {
                 })?
             };
             let mut queried = std::ptr::null_mut();
-            unsafe { object.query(&iid, &mut queried) }.ok()?;
+            let hr = unsafe { object.query(&iid, &mut queried) };
+            if hr.is_err() {
+                if !queried.is_null() {
+                    unsafe { drop(IUnknown::from_raw(queried)) };
+                }
+                hr.ok()?;
+            }
             queried
         } else {
             std::ptr::null_mut()
@@ -357,6 +333,102 @@ impl ValueTypeData {
             unsafe { drop(IUnknown::from_raw(old_raw)) };
         }
         Ok(())
+    }
+
+    /// Construct an owned struct from logical WinRT field values in declaration
+    /// order, coercing scalars and QueryInterfacing reference fields. Partial
+    /// progress drops cleanly via RAII if any later field fails validation.
+    pub fn try_from_fields(
+        handle: &TypeHandle,
+        fields: &[crate::WinRTValue],
+    ) -> windows_core::Result<Self> {
+        let invalid = |message: String| {
+            windows_core::Error::new(windows_core::HRESULT(0x80070057u32 as i32), &message)
+        };
+        let map_err = |error: crate::result::Error| match error {
+            crate::result::Error::WindowsError(error) => error,
+            other => invalid(other.message()),
+        };
+        if !matches!(handle.kind(), TypeKind::Struct(_)) {
+            return Err(invalid(format!(
+                "Expected a struct type, found {:?}",
+                handle.kind()
+            )));
+        }
+        let expected_count = handle.field_count();
+        if fields.len() != expected_count {
+            return Err(invalid(format!(
+                "Struct {} requires {expected_count} field(s), received {}",
+                handle.signature_string(),
+                fields.len()
+            )));
+        }
+        let mut data = Self::try_new(handle)?;
+        for (index, value) in fields.iter().enumerate() {
+            let field_type = handle.field_type(index);
+            if field_type.kind().is_com_pointer() {
+                if value.is_null_object() {
+                    data.set_field_object(index, None).map_err(map_err)?;
+                } else if matches!(value, crate::WinRTValue::RawPtr(_)) {
+                    return Err(invalid(format!(
+                        "Struct field {index} ({}): raw pointers are not valid COM references",
+                        field_type.signature_string()
+                    )));
+                } else {
+                    let object = value.as_object().ok_or_else(|| {
+                        invalid(format!(
+                            "Struct field {index} expected {}, received {:?}",
+                            field_type.signature_string(),
+                            value.get_type_kind()
+                        ))
+                    })?;
+                    data.set_field_object(index, Some(&object))
+                        .map_err(map_err)?;
+                }
+                continue;
+            }
+            let coerced = crate::native_call::coerce_scalar_input(&field_type, value)?;
+            let value = coerced.as_ref().unwrap_or(value);
+            match (field_type.kind(), value) {
+                (TypeKind::Bool, crate::WinRTValue::Bool(v)) => data.set_field(index, u8::from(*v)),
+                (TypeKind::I8, crate::WinRTValue::I8(v)) => data.set_field(index, *v),
+                (TypeKind::U8, crate::WinRTValue::U8(v)) => data.set_field(index, *v),
+                (TypeKind::I16, crate::WinRTValue::I16(v)) => data.set_field(index, *v),
+                (TypeKind::U16 | TypeKind::Char16, crate::WinRTValue::U16(v)) => {
+                    data.set_field(index, *v)
+                }
+                (
+                    TypeKind::I32 | TypeKind::Enum(_) | TypeKind::HResult,
+                    crate::WinRTValue::I32(v),
+                ) => data.set_field(index, *v),
+                (TypeKind::Enum(_), crate::WinRTValue::Enum { value, .. }) => {
+                    data.set_field(index, *value)
+                }
+                (TypeKind::U32 | TypeKind::Enum(_), crate::WinRTValue::U32(v)) => {
+                    data.set_field(index, *v)
+                }
+                (TypeKind::HResult, crate::WinRTValue::HResult(v)) => data.set_field(index, v.0),
+                (TypeKind::I64, crate::WinRTValue::I64(v)) => data.set_field(index, *v),
+                (TypeKind::U64, crate::WinRTValue::U64(v)) => data.set_field(index, *v),
+                (TypeKind::F32, crate::WinRTValue::F32(v)) => data.set_field(index, *v),
+                (TypeKind::F64, crate::WinRTValue::F64(v)) => data.set_field(index, *v),
+                (TypeKind::Guid, crate::WinRTValue::Guid(v)) => data.set_field(index, *v),
+                (TypeKind::HString, crate::WinRTValue::HString(v)) => {
+                    data.set_field_hstring(index, v.clone()).map_err(map_err)?;
+                }
+                (TypeKind::Struct(_), crate::WinRTValue::Struct(v)) => {
+                    data.set_field_struct_checked(index, v).map_err(map_err)?;
+                }
+                _ => {
+                    return Err(invalid(format!(
+                        "Struct field {index} expected {}, received {:?}",
+                        field_type.signature_string(),
+                        value.get_type_kind()
+                    )));
+                }
+            }
+        }
+        Ok(data)
     }
 
     pub fn get_field_struct(&self, index: usize) -> ValueTypeData {

@@ -30,14 +30,19 @@ function __implementationArray(value, label, bytes = false, capacity = undefined
     if (capacity !== undefined && value.length !== capacity) throw new RangeError(`${label}: FillArray result must match capacity ${capacity}`);
     return Array.from(value);
 }
-function __implementationReference(value, iid, label) {
+function __implementationReference(value, label) {
     if (value === null) return DynWinRtValue.nullValue();
     const raw = value instanceof DynWinRtValue ? value : value?._obj;
     if (!(raw instanceof DynWinRtValue)) throw new TypeError(`${label}: expected a managed WinRT value or null`);
-    return raw.isNull() ? DynWinRtValue.nullValue() : raw.cast(iid);
+    return raw;
 }
 function __implementationSync(value, label) {
-    if (value !== null && (typeof value === 'object' || typeof value === 'function') && typeof value.then === 'function') {
+    if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
+        if (require('node:util').types.isPromise(value)) {
+            Promise.prototype.then.call(value, undefined, () => {});
+        } else if (typeof value.then !== 'function') {
+            return value;
+        }
         throw new TypeError(`${label}: implementation callbacks must return synchronously, not a Promise or thenable`);
     }
     return value;

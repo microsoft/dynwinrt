@@ -57,13 +57,12 @@ fn delegate_overloads_emit_local_delegate_values() {
         })
         .map(|interface| interface.name.clone())
         .collect();
-    let (delegate_sigs, delegate_sig_refs, delegate_param_wraps) =
-        project::build_delegate_signatures(
-            &Default::default(),
-            &interfaces,
-            &delegate_type_names,
-            &known_types,
-        );
+    let (delegate_sigs, delegate_sig_refs) = project::build_delegate_signatures(
+        &Default::default(),
+        &interfaces,
+        &delegate_type_names,
+        &known_types,
+    );
 
     let class = classes
         .iter()
@@ -77,12 +76,11 @@ fn delegate_overloads_emit_local_delegate_values() {
         &HashSet::new(),
         &delegate_sigs,
         &delegate_sig_refs,
-        &delegate_param_wraps,
     );
     let js = render_js::render(&projected);
 
     assert_eq!(
-        js.matches("const _callback_d = DynWinRtDelegate.create(")
+        js.matches("const _callback_d = (__get_DispatcherQueueHandlerCreate())(")
             .count(),
         3,
         "Each tryEnqueue overload and its interface alias must declare its callback delegate:\n{js}"

@@ -156,46 +156,25 @@ pub(super) fn inject_unsigned_flags(code: String, name: &str) -> String {
 }
 
 pub(super) fn emit_delegate_wraps(out: &mut String, method: &ProjectedMethod) {
-    for (param_name, delegate_name) in &method.delegate_wraps {
-        let needs_wrap = method
+    for (param_name, _) in &method.delegate_wraps {
+        let wrap = method
             .params
             .iter()
-            .find(|p| &p.name == param_name)
-            .and_then(|p| p.delegate_wrap.as_ref())
-            .map(|dw| {
-                dw.param_wraps
-                    .iter()
-                    .enumerate()
-                    .any(|(i, wrap)| *wrap != format!("__a{}__", i))
-            })
-            .unwrap_or(false);
-        if needs_wrap {
-            let wrap = method
-                .params
-                .iter()
-                .find(|p| &p.name == param_name)
-                .and_then(|p| p.delegate_wrap.as_ref())
-                .unwrap();
-            let arg_vars: Vec<String> = (0..wrap.param_wraps.len())
-                .map(|i| format!("__a{}__", i))
-                .collect();
-            out.push_str(&format!(
-                "        const _{}_wrapped = ({}) => {}({});\n",
-                param_name,
-                arg_vars.join(", "),
-                param_name,
-                wrap.param_wraps.join(", ")
-            ));
-            out.push_str(&format!(
-                "        const _{}_d = DynWinRtDelegate.create(IID_{}, {}_PARAM_TYPES, _{}_wrapped).toValue();\n",
-                param_name, delegate_name, delegate_name, param_name
-            ));
-        } else {
-            out.push_str(&format!(
-                "        const _{}_d = DynWinRtDelegate.create(IID_{}, {}_PARAM_TYPES, {}).toValue();\n",
-                param_name, delegate_name, delegate_name, param_name
-            ));
-        }
+            .find(|parameter| &parameter.name == param_name)
+            .and_then(|parameter| parameter.delegate_wrap.as_ref())
+            .expect("projected delegate argument must specify its creation helper");
+        out.push_str(&format!(
+            "        const _{param_name}_d = {}({param_name});\n        try {{\n",
+            wrap.create_function,
+        ));
+    }
+}
+
+pub(super) fn emit_delegate_releases(out: &mut String, method: &ProjectedMethod) {
+    for (param_name, _) in method.delegate_wraps.iter().rev() {
+        out.push_str(&format!(
+            "        }} finally {{ _{param_name}_d.release(); }}\n"
+        ));
     }
 }
 
@@ -286,6 +265,7 @@ pub(super) fn render_same_class_overload_js(
                 );
             }
         }
+        emit_delegate_releases(out, method);
         out.push_str("    }\n");
     }
 
@@ -636,5 +616,6 @@ pub(super) fn render_overload_dispatcher_js(
             );
         }
     }
+    emit_delegate_releases(out, main_method);
     out.push_str("    }\n");
 }

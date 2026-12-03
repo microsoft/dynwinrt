@@ -86,10 +86,7 @@ pub struct ProjectedParam {
 pub struct DelegateWrapInfo {
     pub delegate_name: String,
     pub callback_type: String,
-    /// Per-param conversion expressions for wrapping DynWinRtValue → high-level types
-    /// e.g. ["StreamedFileDataRequest._fromNative(__a0__)"]
-    /// Empty if no wrapping needed (all params are primitives/DynWinRtValue)
-    pub param_wraps: Vec<String>,
+    pub create_function: String,
 }
 
 #[derive(Clone)]
@@ -152,17 +149,21 @@ pub struct ProjectedEvent {
     pub callback_type: String,
     pub doc: Option<DocInfo>,
     // JS body details
-    pub delegate_name: Option<String>,
+    pub delegate_create: Option<String>,
+    pub legacy_callback: Option<LegacyEventCallback>,
     pub add_iface_var: String,
     pub add_vtable_index: usize,
     pub add_obj_expr: String,
     pub remove_vtable_index: Option<usize>,
     pub remove_iface_var: String,
     pub remove_obj_expr: String,
-    /// Whether the callback needs wrapping (sender/args conversion)
-    pub needs_wrap: bool,
-    pub sender_wrap: Option<String>,
-    pub args_wrap: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct LegacyEventCallback {
+    pub delegate_name: String,
+    pub callback: String,
+    pub runtime_guard: Option<String>,
 }
 
 #[derive(Clone)]
@@ -293,8 +294,11 @@ pub struct ProjectedDelegate {
     pub iid_ts_type: String,
     pub has_param_types: bool,
     pub param_types_expr: String,
+    pub param_types_ts_type: String,
     /// Callback type signature for .d.ts, e.g. `(stream: StreamedFileDataRequest) => void`
     pub callback_type: Option<String>,
+    pub runtime_helpers: Vec<String>,
+    pub(crate) projection: super::super::shared::implementation::ImplementationProjection,
 }
 
 /// A complete projected file ready for rendering.
@@ -319,10 +323,22 @@ pub struct ProjectedFile {
 
 impl ProjectedFile {
     pub fn public_type_exports(&self) -> BTreeSet<String> {
-        self.ifaces
+        let mut exports = self
+            .ifaces
             .iter()
             .flat_map(|iface| iface.implementation.exports.iter().cloned())
-            .collect()
+            .collect::<BTreeSet<_>>();
+        for delegate in &self.delegates {
+            exports.extend(
+                delegate
+                    .projection
+                    .exports
+                    .iter()
+                    .filter(|name| !delegate.runtime_helpers.contains(name))
+                    .cloned(),
+            );
+        }
+        exports
     }
 
     pub fn public_exports(&self) -> BTreeSet<String> {
@@ -345,6 +361,11 @@ impl ProjectedFile {
             exports.insert(format!("pack{}", structure.name));
             exports.insert(format!("unpack{}", structure.name));
         }
+        exports.extend(
+            self.delegates
+                .iter()
+                .flat_map(|delegate| delegate.runtime_helpers.iter().cloned()),
+        );
         exports
     }
 

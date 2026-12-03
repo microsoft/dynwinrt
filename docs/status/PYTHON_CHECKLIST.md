@@ -211,7 +211,8 @@ of a dynamic projection.
 ## Later
 
 - [x] Preserve projected object identity where it affects Python semantics.
-- [ ] Support delegates with more than two ABI parameters.
+- [x] Support complete delegate signatures, including more than two parameters,
+      returns, explicit outputs, and pass/fill/receive arrays.
 - [ ] Add zero-copy Python buffer protocol integration.
 - [ ] Add performance benchmarks against pywinrt for representative APIs.
 - [ ] Add diagnostics for active COM wrappers, delegates, and async operations.

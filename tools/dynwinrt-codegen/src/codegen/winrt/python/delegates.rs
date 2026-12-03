@@ -8,6 +8,7 @@
 //! substituted, drives both the `Callable[...]` annotation offered to callers
 //! and the adapter that projects native arguments before the callable runs.
 
+use crate::codegen::winrt::shared::implementation::{DelegateRuntime, delegate_runtime};
 use crate::meta::{ParamDirection, ParamMeta};
 use crate::types::TypeMeta;
 
@@ -21,6 +22,16 @@ pub(crate) struct DelegateAbi {
     pub(crate) iid: String,
     /// Expression evaluating to the delegate's `Invoke` parameter types.
     pub(crate) param_types: String,
+}
+
+pub(super) fn runtime_requirement(invoke: &crate::meta::MethodMeta) -> &'static str {
+    match delegate_runtime(invoke) {
+        DelegateRuntime::Legacy => "",
+        DelegateRuntime::Current => ", needs_signature=True",
+        DelegateRuntime::CurrentOnX86 => {
+            ", needs_signature=__import__('sys').maxsize <= 0x7fffffff"
+        }
+    }
 }
 
 /// Resolve the generated IID and parameter-type symbols of a delegate type.
@@ -90,7 +101,11 @@ pub(crate) fn py_delegate_argument_type(
 }
 
 /// Project one native callback argument the way a method return is projected.
-fn py_delegate_argument(expr: &str, typ: &TypeMeta, context: &PythonProjectionContext) -> String {
+pub(super) fn py_delegate_argument(
+    expr: &str,
+    typ: &TypeMeta,
+    context: &PythonProjectionContext,
+) -> String {
     // An awaitable wrapper would take over the operation's completion and
     // cancel it on release, so async arguments stay raw values.
     if typ.is_async() {
@@ -108,6 +123,9 @@ pub(crate) fn py_delegate_callable_type(
     typ: &TypeMeta,
     context: &PythonProjectionContext,
 ) -> String {
+    if context.delegate_has_outputs(&context.identity_for_type(typ)) {
+        return context.delegate_helper_name(typ, "delegate-callback", "Callback");
+    }
     let Some(params) = callback_params(typ, context) else {
         return "Callable[..., object]".to_string();
     };
@@ -132,7 +150,7 @@ pub(crate) fn py_runtime_delegate_param_type() -> &'static str {
 /// Annotation for a delegate-typed input: a Python callable or an existing
 /// native delegate object/value.
 pub(crate) fn py_delegate_param_type(typ: &TypeMeta, context: &PythonProjectionContext) -> String {
-    let sig = py_delegate_callable_type(typ, context);
+    let sig = accepted_delegate_callable_type(typ, context);
     format!("{sig} | 'DynWinRTValue | DynWinRtDelegate'")
 }
 
@@ -143,8 +161,18 @@ pub(crate) fn py_delegate_constructor_param_type(
     typ: &TypeMeta,
     context: &PythonProjectionContext,
 ) -> String {
-    let sig = py_delegate_callable_type(typ, context);
+    let sig = accepted_delegate_callable_type(typ, context);
     format!("{sig} | 'DynWinRtDelegate'")
+}
+
+fn accepted_delegate_callable_type(typ: &TypeMeta, context: &PythonProjectionContext) -> String {
+    let callback = py_delegate_callable_type(typ, context);
+    if context.delegate_has_outputs(&context.identity_for_type(typ)) {
+        let view = context.delegate_helper_name(typ, "delegate-callable", "Callable");
+        format!("{callback} | {view}")
+    } else {
+        callback
+    }
 }
 
 /// `lambda <native args>: (<projected args>)`, projecting a delegate's native
@@ -183,13 +211,22 @@ pub(crate) fn py_delegate_input_arg(
     context: &PythonProjectionContext,
 ) -> Option<String> {
     let abi = delegate_abi(typ, context)?;
+    if context.delegate_has_outputs(&context.identity_for_type(typ)) {
+        let identity = context.identity_for_type(typ);
+        let create = context.delegate_helper_name(typ, "delegate-create", "Create");
+        return Some(format!(
+            "{}({name})",
+            py_runtime_symbol(context, &identity, &create)
+        ));
+    }
+    let requirement = context.delegate_invoke(typ).map_or("", runtime_requirement);
     Some(match py_callback_projection(typ, context) {
         Some(projection) => format!(
-            "_dynwinrt_delegate({name}, {}, {}, {projection})",
+            "_dynwinrt_delegate({name}, {}, {}, {projection}{requirement})",
             abi.iid, abi.param_types
         ),
         None => format!(
-            "_dynwinrt_delegate({name}, {}, {})",
+            "_dynwinrt_delegate({name}, {}, {}{requirement})",
             abi.iid, abi.param_types
         ),
     })
@@ -397,7 +434,7 @@ mod tests {
             py_delegate_input_arg("handler", &work, &context).unwrap(),
             "_dynwinrt_delegate(handler, \
              _dynwinrt_symbol('work_item_handler', 'IID_WorkItemHandler'), \
-             _dynwinrt_symbol('work_item_handler', 'WorkItemHandler_PARAM_TYPES'))"
+             _dynwinrt_symbol('work_item_handler', 'WorkItemHandler_PARAM_TYPES'), needs_signature=__import__('sys').maxsize <= 0x7fffffff)"
         );
     }
 
@@ -456,7 +493,7 @@ mod tests {
             py_delegate_input_arg("handler", &empty, &context).unwrap(),
             "_dynwinrt_delegate(handler, \
              _dynwinrt_symbol('dispatched_handler', 'IID_DispatchedHandler'), \
-             _dynwinrt_symbol('dispatched_handler', 'DispatchedHandler_PARAM_TYPES'))"
+             _dynwinrt_symbol('dispatched_handler', 'DispatchedHandler_PARAM_TYPES'), needs_signature=__import__('sys').maxsize <= 0x7fffffff)"
         );
         assert_eq!(
             py_delegate_callable_type(&unknown, &context),

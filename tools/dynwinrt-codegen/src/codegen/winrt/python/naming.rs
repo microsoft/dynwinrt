@@ -1155,13 +1155,26 @@ impl PythonProjectionContext {
         &mut self,
         owners: impl IntoIterator<Item = (PythonTypeIdentity, Vec<ImplementationHelper>)>,
     ) {
+        let mut ambiguous_delegate_helpers = Vec::new();
         let owners = owners
             .into_iter()
-            .map(|(identity, helpers)| HelperOwner {
-                identity: identity.canonical_key(),
-                projected_name: self.projected_name(&identity),
-                qualified_name: semantic_qualifier(&identity),
-                helpers,
+            .map(|(identity, helpers)| {
+                let projected_name = self.projected_name(&identity);
+                if helpers.iter().any(|helper| helper.key == "delegate-create")
+                    && self.reference_name(&identity) != projected_name
+                {
+                    ambiguous_delegate_helpers.extend(
+                        helpers
+                            .iter()
+                            .map(|helper| format!("{projected_name}{}", helper.suffix)),
+                    );
+                }
+                HelperOwner {
+                    identity: identity.canonical_key(),
+                    projected_name,
+                    qualified_name: semantic_qualifier(&identity),
+                    helpers,
+                }
             })
             .collect::<Vec<_>>();
         let reserved = self.projections.iter().flat_map(|(identity, projection)| {
@@ -1172,7 +1185,8 @@ impl PythonProjectionContext {
                 format!("IID_{}", projection.projected_name),
             ]
         });
-        self.implementation_helpers = allocate_helpers(owners, reserved, false);
+        self.implementation_helpers =
+            allocate_helpers(owners, reserved.chain(ambiguous_delegate_helpers), false);
     }
 
     pub fn implementation_helpers(&self, identity: &PythonTypeIdentity) -> &[ImplementationHelper] {
@@ -1201,6 +1215,32 @@ impl PythonProjectionContext {
     /// The `Invoke` signature of a registered delegate type.
     pub(crate) fn delegate_invoke(&self, typ: &TypeMeta) -> Option<&MethodMeta> {
         self.delegate_invokes.get(&self.identity_for_type(typ))
+    }
+
+    pub(crate) fn delegate_helper_name(&self, typ: &TypeMeta, key: &str, suffix: &str) -> String {
+        let identity = self.identity_for_type(typ);
+        self.delegate_helper_for_identity(&identity, key, suffix)
+    }
+
+    pub(crate) fn delegate_has_outputs(&self, identity: &PythonTypeIdentity) -> bool {
+        self.delegate_invokes
+            .get(identity)
+            .is_some_and(MethodMeta::has_outputs)
+    }
+
+    pub(crate) fn delegate_helper_for_identity(
+        &self,
+        identity: &PythonTypeIdentity,
+        key: &str,
+        suffix: &str,
+    ) -> String {
+        self.implementation_helpers(identity)
+            .iter()
+            .find(|helper| helper.key == key)
+            .map_or_else(
+                || format!("{}{suffix}", self.projected_name(identity)),
+                |helper| helper.name.clone(),
+            )
     }
 
     pub(crate) fn implementation_helper_name(

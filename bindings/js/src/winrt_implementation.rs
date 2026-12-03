@@ -216,7 +216,7 @@ impl DynWinRtImplementation {
       .collect::<napi::Result<Vec<_>>>()?;
     let plan = WinRtImplementationPlan::new(definitions, WinRtThreadingPolicy::OwnerThread)
       .map_err(binding_error)?;
-    reject_async_function(env.raw(), callback.raw())?;
+    reject_async_function(env.raw(), callback.raw(), "WinRT implementation")?;
 
     let id = NEXT_IMPLEMENTATION_ID.fetch_add(1, Ordering::Relaxed);
     let env_key = env.raw() as usize;
@@ -324,7 +324,11 @@ impl DynWinRtImplementation {
   }
 }
 
-fn reject_async_function(env: sys::napi_env, callback: sys::napi_value) -> napi::Result<()> {
+pub(crate) fn reject_async_function(
+  env: sys::napi_env,
+  callback: sys::napi_value,
+  label: &str,
+) -> napi::Result<()> {
   let mut constructor = ptr::null_mut();
   crate::napi_status("napi_get_named_property(callback constructor)", unsafe {
     sys::napi_get_named_property(env, callback, c"constructor".as_ptr(), &mut constructor)
@@ -341,19 +345,39 @@ fn reject_async_function(env: sys::napi_env, callback: sys::napi_value) -> napi:
     )?;
     let name = unsafe { String::from_napi_value(env, name) }?;
     if name == "AsyncFunction" || name == "AsyncGeneratorFunction" || name == "GeneratorFunction" {
-      return Err(napi::Error::from_reason(
-        "WinRT implementation handlers must be synchronous functions, not async/generator functions",
-      ));
+      return Err(napi::Error::from_reason(format!(
+        "{label} handlers must be synchronous functions, not async/generator functions",
+      )));
     }
   }
   Ok(())
 }
 
-fn parse_outputs(env: sys::napi_env, result: sys::napi_value) -> napi::Result<Vec<WinRTValue>> {
+fn parse_outputs(
+  env: sys::napi_env,
+  result: sys::napi_value,
+  label: &str,
+  output_types: &[dynwinrt::TypeHandle],
+) -> napi::Result<Vec<WinRTValue>> {
   let mut promise = false;
   crate::napi_status("napi_is_promise(WinRT result)", unsafe {
     sys::napi_is_promise(env, result, &mut promise)
   })?;
+  if promise {
+    // Observe the rejection without awaiting it or calling a user-defined then/catch.
+    use napi::bindgen_prelude::{FnArgs, JsObjectValue, Object};
+    let promise = unsafe { Unknown::from_napi_value(env, result) }?;
+    let env = Env::from_raw(env);
+    let constructor: Function = env.get_global()?.get_named_property("Promise")?;
+    let prototype: Object = constructor.get_named_property("prototype")?;
+    let then: Function<FnArgs<((), Function<(), ()>)>, Unknown> =
+      prototype.get_named_property("then")?;
+    let ignore = env.create_function_from_closure("ignoreUnsupportedWinRtRejection", |_| Ok(()))?;
+    then.apply(promise, ((), ignore).into())?;
+    return Err(napi::Error::from_reason(format!(
+      "{label} handlers must return synchronous DynWinRtValue[] results, not a Promise/thenable",
+    )));
+  }
   let mut typ = sys::ValueType::napi_undefined;
   crate::napi_status("napi_typeof(WinRT result)", unsafe {
     sys::napi_typeof(env, result, &mut typ)
@@ -370,21 +394,20 @@ fn parse_outputs(env: sys::napi_env, result: sys::napi_value) -> napi::Result<Ve
     crate::napi_status("napi_typeof(WinRT result then)", unsafe {
       sys::napi_typeof(env, then, &mut then_type)
     })?;
-    promise |= then_type == sys::ValueType::napi_function;
-  }
-  if promise {
-    return Err(napi::Error::from_reason(
-      "WinRT implementation handlers must return synchronous DynWinRtValue[] results, not a Promise/thenable",
-    ));
+    if then_type == sys::ValueType::napi_function {
+      return Err(napi::Error::from_reason(format!(
+        "{label} handlers must return synchronous DynWinRtValue[] results, not a Promise/thenable",
+      )));
+    }
   }
   let mut array = false;
   crate::napi_status("napi_is_array(WinRT outputs)", unsafe {
     sys::napi_is_array(env, result, &mut array)
   })?;
   if !array {
-    return Err(napi::Error::from_reason(
-      "WinRT implementation handlers must return a DynWinRtValue[] (use [] for void)",
-    ));
+    return Err(napi::Error::from_reason(format!(
+      "{label} handlers must return a DynWinRtValue[] (use [] for void)",
+    )));
   }
   let mut length = 0;
   crate::napi_status("napi_get_array_length(WinRT outputs)", unsafe {
@@ -397,17 +420,11 @@ fn parse_outputs(env: sys::napi_env, result: sys::napi_value) -> napi::Result<Ve
       sys::napi_get_element(env, result, index, &mut raw)
     })?;
     let value = unsafe { Unknown::from_napi_value(env, raw) }?;
-    require_instance::<DynWinRTValue>(&value, "DynWinRtValue").map_err(|error| {
-      napi::Error::from_reason(format!(
-        "WinRT output {index} must be a DynWinRtValue: {}",
-        error.reason
-      ))
-    })?;
-    outputs.push(unsafe {
-      crate::native_class_ref::with_ref::<DynWinRTValue, _>(env, raw, |value| {
-        Ok(value.winrt().clone())
-      })
-    }?);
+    outputs.push(
+      crate::winrt_array::read_delegate_slot(value, output_types.get(index as usize)).map_err(
+        |error| napi::Error::from_reason(format!("Invalid WinRT output {index}: {}", error.reason)),
+      )?,
+    );
   }
   Ok(outputs)
 }
@@ -482,10 +499,37 @@ fn invoke_callback(
   vtable_index: usize,
   values: &[WinRTValue],
 ) -> napi::Result<Vec<WinRTValue>> {
+  invoke_signature_callback(direct, "WinRT implementation", &[], |env| {
+    let js_values = values
+      .iter()
+      .cloned()
+      .map(DynWinRTValue::new)
+      .collect::<Vec<_>>();
+    unsafe {
+      Ok(vec![
+        u32::to_napi_value(env, interface_index as u32)?,
+        u32::to_napi_value(env, vtable_index as u32)?,
+        Vec::<DynWinRTValue>::to_napi_value(env, js_values)?,
+      ])
+    }
+  })
+}
+
+pub(crate) fn invoke_signature_callback(
+  direct: &crate::DirectJsCallback,
+  label: &str,
+  output_types: &[dynwinrt::TypeHandle],
+  build_args: impl FnOnce(sys::napi_env) -> napi::Result<Vec<sys::napi_value>>,
+) -> napi::Result<Vec<WinRTValue>> {
+  if dynwinrt::com::borrowed::callbacks_suppressed() {
+    return Err(napi::Error::from_reason(format!(
+      "{label} callbacks are forbidden during a native borrowed-copy transaction",
+    )));
+  }
   if direct.lifecycle.is_closing() {
-    return Err(napi::Error::from_reason(
-      "WinRT implementation's Node environment is closing",
-    ));
+    return Err(napi::Error::from_reason(format!(
+      "{label}'s Node environment is closing",
+    )));
   }
   let env = direct.env;
   let mut scope = CallbackHandleScope::open(env)?;
@@ -494,18 +538,7 @@ fn invoke_callback(
     crate::napi_status("napi_get_reference_value(WinRT callback)", unsafe {
       sys::napi_get_reference_value(env, direct.callback_ref, &mut function)
     })?;
-    let js_values = values
-      .iter()
-      .cloned()
-      .map(DynWinRTValue::new)
-      .collect::<Vec<_>>();
-    let args = unsafe {
-      [
-        u32::to_napi_value(env, interface_index as u32)?,
-        u32::to_napi_value(env, vtable_index as u32)?,
-        Vec::<DynWinRTValue>::to_napi_value(env, js_values)?,
-      ]
-    };
+    let args = build_args(env)?;
     let mut receiver = ptr::null_mut();
     crate::napi_status("napi_get_global(WinRT callback)", unsafe {
       sys::napi_get_global(env, &mut receiver)
@@ -522,7 +555,7 @@ fn invoke_callback(
         &mut result,
       )
     })?;
-    parse_outputs(env, result)
+    parse_outputs(env, result, label, output_types)
   })()
   .map_err(|error| callback_error(env, error));
   let close = scope.close();

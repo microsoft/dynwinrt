@@ -100,9 +100,14 @@ dynwinrt-codegen generate `
 ```
 
 Delegates can also be selected alone or emitted through their namespace. Their
-IID and callback parameter types come from the same metadata pipeline used for
-automatic dependencies. Open generic delegate definitions are not supported as
-explicit roots; closed instantiations continue to be resolved as dependencies.
+IID, parameter metadata, and generated `NameCreate(callback)` /
+`NameFromValue(value)` helpers come from the same metadata pipeline used for
+automatic dependencies, supporting complete `Invoke` signatures (arbitrary
+parameter counts, GUIDs, structs, returns, explicit outputs, and pass/fill/receive
+arrays). Ordinary methods still return raw delegate values; wrap them explicitly
+with `NameFromValue(raw)` when you want a callable view. Open generic delegate
+definitions are not supported as explicit roots; closed instantiations continue
+to be resolved as dependencies.
 
 Load emitted metadata and reference metadata from list files:
 

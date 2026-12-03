@@ -38,7 +38,6 @@ pub(super) fn project_constructor(
     known_types: &HashSet<String>,
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
-    delegate_param_wraps: &HashMap<String, Vec<String>>,
 ) -> ProjectedConstructor {
     if winui::is_application(class) {
         return inaccessible_constructor(class);
@@ -77,7 +76,6 @@ pub(super) fn project_constructor(
                         known_types,
                         delegate_names,
                         delegate_sigs,
-                        delegate_param_wraps,
                     ));
                 }
             }
@@ -105,7 +103,6 @@ pub(super) fn project_constructor(
                         known_types,
                         delegate_names,
                         delegate_sigs,
-                        delegate_param_wraps,
                     ));
                 }
             }
@@ -119,15 +116,7 @@ pub(super) fn project_constructor(
         return inaccessible_constructor(class);
     }
 
-    let overloads = supported
-        .iter()
-        .map(|&index| candidates[index].params.clone())
-        .collect();
-    let body_lines = constructor_dispatch_body(class, &candidates, &supported);
-    ProjectedConstructor {
-        overloads,
-        body_lines,
-    }
+    constructor_dispatch(class, &candidates, &supported)
 }
 
 fn inaccessible_constructor(class: &ClassMeta) -> ProjectedConstructor {
@@ -198,7 +187,6 @@ fn factory_candidate(
     known_types: &HashSet<String>,
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
-    delegate_param_wraps: &HashMap<String, Vec<String>>,
 ) -> ConstructorCandidate {
     ConstructorCandidate {
         params: project_params(
@@ -207,7 +195,6 @@ fn factory_candidate(
             known_types,
             delegate_names,
             delegate_sigs,
-            delegate_param_wraps,
         ),
         param_types: public_params
             .iter()
@@ -288,11 +275,11 @@ fn supported_candidate_indices(candidates: &[ConstructorCandidate]) -> Vec<usize
     supported
 }
 
-fn constructor_dispatch_body(
+fn constructor_dispatch(
     class: &ClassMeta,
     candidates: &[ConstructorCandidate],
     supported: &[usize],
-) -> Vec<String> {
+) -> ProjectedConstructor {
     let mut indices = supported.to_vec();
     indices.sort_by_key(|&index| {
         let candidate = &candidates[index];
@@ -307,6 +294,22 @@ fn constructor_dispatch_body(
         *arity_counts.entry(candidate.params.len()).or_insert(0usize) += 1;
     }
 
+    let overloads = supported
+        .iter()
+        .map(|&index| {
+            let mut params = candidates[index].params.clone();
+            if arity_counts[&params.len()] > 1 {
+                // The dispatch predicate recognizes a function, not an arbitrary
+                // raw object. Named factories have no such ambiguity.
+                for param in &mut params {
+                    if let Some(delegate) = &param.delegate_wrap {
+                        param.ts_type = delegate.delegate_name.clone();
+                    }
+                }
+            }
+            params
+        })
+        .collect();
     let mut body = Vec::new();
     for index in indices {
         let candidate = &candidates[index];
@@ -323,7 +326,10 @@ fn constructor_dispatch_body(
         "throw new TypeError('No matching constructor for {}.');",
         class.name
     ));
-    body
+    ProjectedConstructor {
+        overloads,
+        body_lines: body,
+    }
 }
 
 fn candidate_type_predicate(candidate: &ConstructorCandidate) -> String {
@@ -335,7 +341,13 @@ fn candidate_type_conditions(candidate: &ConstructorCandidate) -> Vec<String> {
         .param_types
         .iter()
         .enumerate()
-        .filter_map(|(index, typ)| js_type_condition(index, typ))
+        .filter_map(|(index, typ)| {
+            if candidate.params[index].delegate_wrap.is_some() {
+                Some(format!("typeof args[{index}] === 'function'"))
+            } else {
+                js_type_condition(index, typ)
+            }
+        })
         .collect()
 }
 
@@ -434,6 +446,39 @@ mod tests {
             candidate("SecondEnum", TypeMeta::U32),
         ];
         assert!(supported_candidate_indices(&candidates).is_empty());
+    }
+
+    #[test]
+    fn raw_delegates_are_advertised_only_when_arity_dispatch_accepts_them() {
+        let native_input = "Handler | DynWinRtDelegate | DynWinRtValue";
+        let mut handler = candidate(
+            native_input,
+            TypeMeta::Delegate {
+                namespace: "Test".into(),
+                name: "Handler".into(),
+                iid: String::new(),
+            },
+        );
+        handler.params[0].delegate_wrap = Some(DelegateWrapInfo {
+            delegate_name: "Handler".into(),
+            callback_type: "() => void".into(),
+            create_function: "HandlerCreate".into(),
+        });
+        let class = ClassMeta::default();
+        let single = constructor_dispatch(&class, std::slice::from_ref(&handler), &[0]);
+        assert_eq!(single.overloads[0][0].ts_type, native_input);
+        let ambiguous = constructor_dispatch(
+            &class,
+            &[handler, candidate("unknown", TypeMeta::Object)],
+            &[0, 1],
+        );
+        assert_eq!(ambiguous.overloads[0][0].ts_type, "Handler");
+        assert!(
+            ambiguous
+                .body_lines
+                .iter()
+                .any(|line| line.contains("typeof args[0] === 'function'"))
+        );
     }
 
     #[test]

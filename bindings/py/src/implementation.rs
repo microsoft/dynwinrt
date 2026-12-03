@@ -22,7 +22,7 @@ use crate::runtime::{
     DynWinRTMethodSig, DynWinRTType, DynWinRTValue, PYWINRT_E_UNRAISABLE_PYTHON_EXCEPTION, WinGUID,
     callback_native_argument, ensure_python_callbacks_open, log_unsafe_native_owner_drop,
     native_outputs, python_gil_usable, track_native_owner, tracked_native_value_with_policy,
-    with_python_callback, wrap_python_callback_context,
+    with_python_callback, with_python_drop_gil, wrap_python_callback_context,
 };
 
 const RO_E_CLOSED: HRESULT = HRESULT(0x80000013_u32 as i32);
@@ -167,14 +167,69 @@ impl ImplementationRuntime {
     }
 }
 
-struct CallbackCell {
+pub(crate) struct CallbackCell {
     // Exactly one Python reference is shared by the native callback and the GC
     // visitor. The owner and shutdown registry hold only Weak references here.
     callback: Mutex<Option<Py<PyAny>>>,
     interpreter: Arc<InterpreterState>,
 }
 
+impl Drop for CallbackCell {
+    fn drop(&mut self) {
+        let Some(callback) = self
+            .callback
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        else {
+            return;
+        };
+        if self.interpreter.stopping.load(Ordering::Acquire) {
+            std::mem::forget(callback);
+            log_unsafe_native_owner_drop();
+            return;
+        }
+        if python_gil_usable() {
+            drop(callback);
+            return;
+        }
+        // A native worker thread (such as the Windows thread pool) often releases
+        // the last COM reference without holding the GIL. Attach through the
+        // shutdown-synchronized gate (without marking a native callback frame)
+        // when Python is still alive, and quarantine only after shutdown/finalization.
+        let mut callback = Some(callback);
+        let dropped = with_python_drop_gil(|_py| {
+            drop(callback.take());
+        })
+        .is_some();
+        if !dropped && let Some(callback) = callback.take() {
+            std::mem::forget(callback);
+            log_unsafe_native_owner_drop();
+        }
+    }
+}
+
 impl CallbackCell {
+    #[cfg(test)]
+    pub(crate) fn standalone(callback: Py<PyAny>) -> Arc<Self> {
+        Arc::new(Self {
+            callback: Mutex::new(Some(callback)),
+            interpreter: Arc::new(InterpreterState::default()),
+        })
+    }
+
+    pub(crate) fn clone_callback(&self, py: Python<'_>) -> windows::core::Result<Py<PyAny>> {
+        if self.interpreter.stopping.load(Ordering::Acquire) {
+            return Err(closed_error());
+        }
+        self.callback
+            .lock()
+            .map_err(|_| Error::new(E_FAIL, "Python WinRT callback state is poisoned"))?
+            .as_ref()
+            .map(|callback| callback.clone_ref(py))
+            .ok_or_else(closed_error)
+    }
+
     fn clear(&self) {
         let callback = self
             .callback
@@ -195,16 +250,7 @@ impl CallbackCell {
             return Err(closed_error());
         }
         with_python_callback(|py| {
-            if self.interpreter.stopping.load(Ordering::Acquire) {
-                return Err(closed_error());
-            }
-            let callback = self
-                .callback
-                .lock()
-                .map_err(|_| Error::new(E_FAIL, "Python WinRT callback state is poisoned"))?
-                .as_ref()
-                .map(|callback| callback.clone_ref(py))
-                .ok_or_else(closed_error)?;
+            let callback = self.clone_callback(py)?;
             let result = (|| -> PyResult<Vec<dynwinrt::WinRTValue>> {
                 let inputs = args
                     .iter()
@@ -225,6 +271,25 @@ impl CallbackCell {
         })
         .unwrap_or_else(|| Err(closed_error()))
     }
+}
+
+pub(crate) fn register_callback(
+    py: Python<'_>,
+    callback: Py<PyAny>,
+) -> PyResult<Arc<CallbackCell>> {
+    let runtime = py
+        .import("dynwinrt.dynwinrt")?
+        .getattr("_dynwinrt_implementation_runtime")?;
+    let interpreter = runtime
+        .extract::<PyRef<'_, ImplementationRuntime>>()?
+        .0
+        .clone();
+    let cell = Arc::new(CallbackCell {
+        callback: Mutex::new(Some(callback)),
+        interpreter: interpreter.clone(),
+    });
+    interpreter.register(&cell)?;
+    Ok(cell)
 }
 
 #[pyclass(weakref, module = "dynwinrt")]
@@ -763,7 +828,7 @@ mod tests {
         assert_eq!(unsafe { pyo3::ffi::Py_FinalizeEx() }, 0);
         assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
         assert_eq!(cell.invoke(0, 6, &[]).unwrap_err().code(), RO_E_CLOSED);
-        std::mem::forget(cell);
+        drop(cell);
         drop(owner);
         assert_eq!(dropped.load(Ordering::SeqCst), 0);
         println!("implementation-Py_FinalizeEx-safe");

@@ -103,7 +103,6 @@ fn generate_javascript(class: &ClassMeta, known: &HashSet<String>) -> (String, S
         &HashSet::new(),
         &HashMap::new(),
         &HashMap::new(),
-        &HashMap::new(),
     );
     (
         render_js::render(&projected),

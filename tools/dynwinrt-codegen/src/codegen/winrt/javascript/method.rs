@@ -102,6 +102,22 @@ pub(crate) fn ts_reference_input_type(
     }
 }
 
+/// A notification describes values delivered to JS, not the wider set of
+/// inputs accepted by a forward call. Async objects and delegates stay raw.
+pub(crate) fn ts_notification_param_type(
+    context: &JavaScriptProjectionContext,
+    typ: &TypeMeta,
+    known: &HashSet<String>,
+) -> String {
+    match typ {
+        typ if typ.is_async() || context.delegate_name(typ).is_some() => "DynWinRtValue".into(),
+        TypeMeta::Enum { name, .. } if !known.contains(name) => "number".into(),
+        // A package can also contain the unrelated Windows.Storage.Streams.Buffer.
+        TypeMeta::Array(inner) if **inner == TypeMeta::U8 => "import('node:buffer').Buffer".into(),
+        _ => ts_return_type_safe(context, Some(typ), false, known),
+    }
+}
+
 /// Collection inputs also accept their JS-native equivalent and an absent reference.
 pub(crate) fn ts_param_type_dts(
     context: &JavaScriptProjectionContext,
@@ -305,6 +321,9 @@ pub(crate) fn ts_array_element_type(
     inner: &TypeMeta,
     known_types: &HashSet<String>,
 ) -> String {
+    if context.delegate_name(inner).is_some() {
+        return "Array<DynWinRtValue | null>".into();
+    }
     if ireference_inner_type(inner).is_some() || CollectionInput::from_type(inner).is_some() {
         return ts_array_type(&ts_return_type_safe(
             context,

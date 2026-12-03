@@ -49,10 +49,10 @@ pub(super) struct ParameterPlan {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct MethodPlan {
+pub(crate) struct MethodPlan {
     pub name: String,
     pub slot: usize,
-    pub parameters: Vec<ParameterPlan>,
+    pub(super) parameters: Vec<ParameterPlan>,
     pub signature: CallbackSignature,
     pub input_count: usize,
     pub output_count: usize,
@@ -204,7 +204,7 @@ impl WinRtImplementationPlan {
 }
 
 impl MethodPlan {
-    fn new(definition: WinRtMethodDefinition) -> windows_core::Result<Self> {
+    pub(crate) fn new(definition: WinRtMethodDefinition) -> windows_core::Result<Self> {
         let mut parameters = Vec::new();
         let mut native = Vec::new();
         let mut input_count = 0;

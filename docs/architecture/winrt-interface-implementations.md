@@ -203,6 +203,48 @@ reference. This prevents an unsubscribe closure's shared lexical environment
 from keeping a removed delegate's referenced TSFN alive. It neither globally
 unrefs callbacks nor changes cross-thread delegate dispatch.
 
+### Shared delegate reverse calls
+
+Complete delegate creation reuses the private `MethodPlan` and value marshaller
+from interface implementations, not an IInspectable interface registration.
+Delegates remain IUnknown-rooted, with exactly one `Invoke` at slot 3. Metadata
+constructors are identification markers, never native vtable entries. Delegate
+type descriptors retain `delegate(IID)` identity when used as generic arguments.
+Native descriptors also preserve `Char16` (`c2`) versus `UInt16` (`u2`) when
+computing a closed IID; their shared 16-bit value storage is not a type identity.
+
+The shared dispatcher initializes outputs before checking thread/lifetime
+policy, retains borrowed inputs, prepares every output before publishing any,
+and pins the native object until an invocation finishes. Existing scalar
+notification fast paths remain; extended signatures use cached libffi closures.
+There is no global two-parameter limit.
+
+Generated delegate factories and explicit `NameFromValue` views share the validated
+reverse-call projection: named multi-output results, capacity inputs for fill
+arrays, and explicit native ownership. Python result delegates are agile
+callbacks with interpreter/GIL guards. Node result delegates are owner-thread
+only, while input-only notification delegates preserve queued foreign-thread
+delivery. Neither language implicitly implements native async interfaces from
+coroutines or promises. Ordinary forward methods and properties return owned
+raw delegate values (or language null); they do not opt the caller into a
+callable projection. Reverse interface handlers keep their callable arguments.
+The JS bridge borrows managed references for marshalling. The native forward
+plan queries the required IID for a call-local pin; the reverse plan queries
+it when preparing an owned output. Neither direction needs a second,
+GC-owned `QueryInterface` result in the generated wrapper.
+
+For delegate values containing managed references (scalar references, arrays,
+and structs), the JS-to-native boundary accepts borrowed element/field lists at
+signature-declared array and struct slots so JS allocates no intermediate owning
+native array or struct wrappers. Rust owns the materialized array or struct and
+drops partial conversions on error. In the other direction, generated delegate
+code splits its owned array or struct into independent handles and releases the
+original handle whenever projection acquires a distinct view or unboxes a value.
+A projection failure rolls back every undelivered handle across all slots; once
+delivered, the callback or caller may retain them. This does not consume arrays
+or structs passed to the low-level API by user code or change legacy
+notification element types.
+
 ## Value and output ownership
 
 Incoming native interface pointers and HSTRINGs are borrowed. The reverse

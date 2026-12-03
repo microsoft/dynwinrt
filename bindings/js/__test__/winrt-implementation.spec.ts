@@ -23,6 +23,7 @@ import {
   type DynWinRtImplementationMethod,
 } from '../dist/winrt.js'
 import * as com from '../dist/com.js'
+import { DynCom } from '../dist/com-unsafe.js'
 
 roInitialize(1)
 
@@ -46,6 +47,114 @@ const closePlan = DynWinRtInterfacePlan.create('Windows.Foundation.IClosable', c
 const toString = stringType.method(6)
 const close = closeType.method(6)
 const textResult = () => [DynWinRtValue.hstring('standalone')]
+
+test('delegate signature invokes mixed inputs and retains all native outputs', (t) => {
+  const iid = WinGuid.parse('3aec2802-07c0-4325-a95a-305a9ce4f7bd')
+  const signature = new DynWinRtMethodSig()
+    .addIn(DynWinRtType.f32())
+    .addIn(DynWinRtType.f64())
+    .addIn(DynWinRtType.guidType())
+    .addIn(DynWinRtType.u64())
+    .addOut(DynWinRtType.hstring())
+    .addOut(DynWinRtType.u64())
+  const owner = DynWinRtDelegate.createWithSignature(iid, signature, (single, double, guid, integer) => {
+    t.is(single.toF64(), 1.5)
+    t.is(double.toF64(), 2.5)
+    t.is(guid.toGuid().toString(), iid.toString())
+    return [DynWinRtValue.hstring('retained'), integer]
+  })
+  const value = owner.toValue()
+  owner.release()
+  try {
+    const outputs = DynWinRtDelegateMethod.create(iid, signature).invoke(value, [
+      DynWinRtValue.f32(1.5),
+      DynWinRtValue.f64(2.5),
+      DynWinRtValue.guid(iid),
+      DynWinRtValue.u64(2n ** 64n - 1n),
+    ])
+    t.is(outputs[0].toString(), 'retained')
+    t.is(outputs[1].toU64Bigint(), 2n ** 64n - 1n)
+  } finally {
+    value.release()
+  }
+})
+
+test('delegate signature transports pass fill and receive arrays', (t) => {
+  const iid = WinGuid.parse('970accdf-7092-4c80-a89a-2d126c702019')
+  const array = DynWinRtType.arrayType(DynWinRtType.i32())
+  const signature = new DynWinRtMethodSig().addIn(array).addOutFill(array).addOut(array)
+  const owner = DynWinRtDelegate.createWithSignature(iid, signature, (values, capacity) => {
+    t.deepEqual(values.asArray().toI32Vec(), [1, 2, 3])
+    t.is(capacity.toNumber(), 2)
+    return [
+      DynWinRtArray.fromI32Values([4, 5]).toValue(),
+      DynWinRtArray.fromI32Values([6, 7, 8]).toValue(),
+    ]
+  })
+  const value = owner.toValue()
+  try {
+    const [filled, received] = DynWinRtDelegateMethod.create(iid, signature).invoke(value, [
+      DynWinRtArray.fromI32Values([1, 2, 3]).toValue(),
+      DynWinRtArray.fromI32Values([0, 0]).toValue(),
+    ])
+    t.deepEqual(filled.asArray().toI32Vec(), [4, 5])
+    t.deepEqual(received.asArray().toI32Vec(), [6, 7, 8])
+    const elements = received.arrayValues()
+    received.release()
+    t.deepEqual(elements.map(item => item.toNumber()), [6, 7, 8])
+    elements.forEach(item => item.release())
+  } finally {
+    value.release()
+    owner.release()
+  }
+})
+
+test('WinRT delegate marshalling never interprets a Classic COM payload as null', (t) => {
+  const iid = WinGuid.parse('0f09d932-3d92-49db-af69-69471fbc0e53')
+  const type = DynWinRtType.object()
+  const sig = new DynWinRtMethodSig().addIn(type).addOut(type)
+  const comOnly = DynCom.bstr('not a WinRT reference')
+  let calls = 0
+  const owner = DynWinRtDelegate.createWithSignature(iid, sig, () => { calls++; return [comOnly] })
+  const value = owner.toValue()
+  const caller = DynWinRtDelegateMethod.create(iid, sig)
+  try {
+    t.throws(() => caller.invoke(value, [comOnly]), { message: /Classic COM payload/ })
+    t.is(calls, 0)
+    t.throws(() => caller.invoke(value, [DynWinRtValue.nullValue()]), { message: /Classic COM payload/ })
+    t.is(calls, 1)
+    t.throws(() => DynWinRtArray.fromObjectValues([comOnly], type), { message: /Classic COM payload/ })
+    const holder = DynWinRtStruct.create(DynWinRtType.structType('Tests.WinRtRefHolder', [type]))
+    t.throws(() => holder.setObject(0, comOnly), { message: /Classic COM payload/ })
+  } finally {
+    value.release()
+    owner.release()
+    comOnly.release()
+  }
+})
+
+test('delegate signature rejects async handlers and reports thrown or invalid results', (t) => {
+  const iid = WinGuid.parse('2d8be91c-ac87-4a47-8376-17b9cc588fc9')
+  const signature = new DynWinRtMethodSig().addOut(DynWinRtType.i32())
+  t.throws(() => {
+    // @ts-expect-error The native boundary must reject async callbacks too.
+    return DynWinRtDelegate.createWithSignature(iid, signature, async () => [DynWinRtValue.i32(1)])
+  }, { message: /synchronous/ })
+  for (const [callback, message] of [
+    [() => { throw new Error('delegate failed') }, /delegate failed/],
+    [() => [], /requires 1/],
+    [() => [DynWinRtValue.hstring('wrong output')], /output/i],
+  ] as const) {
+    const owner = DynWinRtDelegate.createWithSignature(iid, signature, callback)
+    const value = owner.toValue()
+    try {
+      t.throws(() => DynWinRtDelegateMethod.create(iid, signature).invoke(value, []), { message })
+    } finally {
+      value.release()
+      owner.release()
+    }
+  }
+})
 
 function viewOf(owner: DynWinRtImplementation, iid = stringableIid) {
   const identity = owner.toValue()
@@ -850,12 +959,62 @@ test('non-null async elements stay awaitable after pass, receive and fill array 
 interface NativeHooks {
   winrtImplementationTestBackgroundInstance(): DynWinRtValue
   winrtImplementationTestBackgroundProgress(value: DynWinRtValue): number
+  winrtImplementationTestDelegateResult(value: DynWinRtValue, foreignThread?: boolean): { hresult: number; value: number }
 }
 const hooks = createRequire(import.meta.url)('../dist/index.js') as Partial<NativeHooks>
 
 if (!hooks.winrtImplementationTestBackgroundInstance) {
   test.skip('native retention and SDK fixtures require the test-hooks Cargo feature', () => {})
 } else {
+  test('result delegates reject foreign native threads without entering JavaScript', (t) => {
+    const iid = WinGuid.parse('2d8be91c-ac87-4a47-8376-17b9cc588fc9')
+    let calls = 0
+    const owner = DynWinRtDelegate.createWithSignature(
+      iid, new DynWinRtMethodSig().addOut(DynWinRtType.i32()),
+      () => { calls++; return [DynWinRtValue.i32(42)] },
+    )
+    const value = owner.toValue()
+    owner.release()
+    try {
+      t.deepEqual(hooks.winrtImplementationTestDelegateResult!(value, true), {
+        hresult: 0x8001010e | 0, value: 0,
+      })
+      t.is(calls, 0)
+      t.deepEqual(hooks.winrtImplementationTestDelegateResult!(value), { hresult: 0, value: 42 })
+      t.is(calls, 1)
+    } finally {
+      value.release()
+    }
+  })
+
+  test('DynWinRtStruct.release drops native storage and delegate callers reject Classic COM sidecars', (t) => {
+    const structType = DynWinRtType.structType('Tests.ReleasableStruct', [
+      DynWinRtType.i32(),
+      DynWinRtType.interface(stringableIid),
+    ])
+    const s = DynWinRtStruct.create(structType)
+    t.false(s.isReleased())
+    s.setI32(0, 7)
+    t.is(s.getI32(0), 7)
+    s.release()
+    t.true(s.isReleased())
+    s.release()
+    t.throws(() => s.getI32(0), { message: /DynWinRtStruct has been released/ })
+    t.throws(() => s.toValue(), { message: /DynWinRtStruct has been released/ })
+
+    const comUnsafe = createRequire(import.meta.url)('../dist/com-unsafe.js')
+    const sidecar = comUnsafe.DynCom.bstr('classic-com-sidecar')
+    const iid = WinGuid.parse('2d8be91c-ac87-4a47-8376-17b9cc588fc9')
+    const sig = new DynWinRtMethodSig()
+    const method = DynWinRtDelegateMethod.create(iid, sig)
+    try {
+      t.throws(() => sidecar.invokeDelegate(iid, sig, []), { message: /Classic COM payload/ })
+      t.throws(() => method.invoke(sidecar, []), { message: /Classic COM payload/ })
+    } finally {
+      sidecar.release()
+    }
+  })
+
   test('IBackgroundTask receives and can retain a complete native IBackgroundTaskInstance fixture', (t) => {
     const taskIid = WinGuid.parse('7d13d534-fd12-43ce-8c22-ea1ff13c06df')
     const instanceIid = WinGuid.parse('865bda7a-21d8-4573-8f32-928a1b0641f6')
@@ -890,6 +1049,8 @@ if (!hooks.winrtImplementationTestBackgroundInstance) {
     'reentrant-release',
     'delegate-release',
     'delegate-value-release',
+    'delegate-signature-release',
+    'delegate-signature-natural-exit',
     'shutdown',
     'natural-exit',
   ]) {

@@ -73,7 +73,6 @@ fn progress_probe() -> ProjectedFile {
         &HashSet::new(),
         &HashMap::new(),
         &HashMap::new(),
-        &HashMap::new(),
     )
 }
 

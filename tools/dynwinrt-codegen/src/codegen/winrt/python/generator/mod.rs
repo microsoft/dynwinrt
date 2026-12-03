@@ -199,7 +199,14 @@ def _dynwinrt_create_delegate(iid, parameter_types, callback):
         _dynwinrt_wrap_delegate_callback(callback),
     )
 
-def _dynwinrt_delegate(value, iid, parameter_types, project=None):
+def _dynwinrt_check_delegate_callable(callback, *, needs_signature=False):
+    if needs_signature and not callable(getattr(DynWinRtDelegate, 'create_with_signature', None)):
+        raise RuntimeError('This delegate requires DynWinRtDelegate.create_with_signature; install a matching dynwinrt runtime.')
+    if not callable(callback) or _implementation_async_callable(callback):
+        raise TypeError('WinRT delegate callbacks must be synchronous callables')
+
+
+def _dynwinrt_delegate(value, iid, parameter_types, project=None, *, needs_signature=False):
     if isinstance(value, DynWinRtDelegate):
         return value.to_value()
     raw = getattr(value, '_obj', value)
@@ -207,6 +214,7 @@ def _dynwinrt_delegate(value, iid, parameter_types, project=None):
         return raw
     if not callable(value):
         raise TypeError('delegate value must be callable or a DynWinRTValue')
+    _dynwinrt_check_delegate_callable(value, needs_signature=needs_signature)
     if project is not None:
         value = _dynwinrt_project_callback(value, project)
     return _dynwinrt_create_delegate(iid, parameter_types, value).to_value()

@@ -157,7 +157,6 @@ fn setup_metadata(
     HashSet<String>,
     HashMap<String, String>,
     HashMap<String, Vec<String>>,
-    HashMap<String, Vec<String>>,
 )> {
     let classes = match meta::parse_class(winmd, ns, class_name) {
         Some(c) => vec![c],
@@ -193,13 +192,12 @@ fn setup_metadata(
     let context =
         dynwinrt_codegen::codegen::winrt::javascript::create_javascript_projection_context([])
             .unwrap();
-    let (delegate_sigs, delegate_sig_refs, delegate_param_wraps) =
-        project::build_delegate_signatures(
-            &context,
-            &all_interfaces,
-            &delegate_type_names,
-            &known_types,
-        );
+    let (delegate_sigs, delegate_sig_refs) = project::build_delegate_signatures(
+        &context,
+        &all_interfaces,
+        &delegate_type_names,
+        &known_types,
+    );
 
     Some((
         all_classes,
@@ -210,7 +208,6 @@ fn setup_metadata(
         shared_iids,
         delegate_sigs,
         delegate_sig_refs,
-        delegate_param_wraps,
     ))
 }
 
@@ -321,7 +318,6 @@ fn js_dts_structural_consistency_uri() {
         shared_iids,
         delegate_sigs,
         delegate_sig_refs,
-        delegate_param_wraps,
     ) = match setup_metadata(WINDOWS_WINMD, "Windows.Foundation", "Uri") {
         Some(v) => v,
         None => {
@@ -342,7 +338,6 @@ fn js_dts_structural_consistency_uri() {
             &shared_iids,
             &delegate_sigs,
             &delegate_sig_refs,
-            &delegate_param_wraps,
         );
         let js = render_js::render(&projected);
         let dts = render_dts::render(&projected);
@@ -357,7 +352,6 @@ fn js_dts_structural_consistency_uri() {
             &delegate_type_names,
             &delegate_sigs,
             &delegate_sig_refs,
-            &delegate_param_wraps,
         );
         let js = render_js::render(&projected);
         let dts = render_dts::render(&projected);
@@ -378,7 +372,6 @@ fn js_dts_structural_consistency_storage_file() {
         shared_iids,
         delegate_sigs,
         delegate_sig_refs,
-        delegate_param_wraps,
     ) = match setup_metadata(WINDOWS_WINMD, "Windows.Storage", "StorageFile") {
         Some(v) => v,
         None => {
@@ -399,7 +392,6 @@ fn js_dts_structural_consistency_storage_file() {
             &shared_iids,
             &delegate_sigs,
             &delegate_sig_refs,
-            &delegate_param_wraps,
         );
         let js = render_js::render(&projected);
         let dts = render_dts::render(&projected);
@@ -414,7 +406,6 @@ fn js_dts_structural_consistency_storage_file() {
             &delegate_type_names,
             &delegate_sigs,
             &delegate_sig_refs,
-            &delegate_param_wraps,
         );
         let js = render_js::render(&projected);
         let dts = render_dts::render(&projected);
@@ -458,13 +449,12 @@ fn js_dts_structural_consistency_user_watcher() {
     let context =
         dynwinrt_codegen::codegen::winrt::javascript::create_javascript_projection_context([])
             .unwrap();
-    let (delegate_sigs, delegate_sig_refs, delegate_param_wraps) =
-        project::build_delegate_signatures(
-            &context,
-            &all_interfaces,
-            &delegate_type_names,
-            &known_types,
-        );
+    let (delegate_sigs, delegate_sig_refs) = project::build_delegate_signatures(
+        &context,
+        &all_interfaces,
+        &delegate_type_names,
+        &known_types,
+    );
 
     for class in &all_classes {
         let projected = project::project_class(
@@ -475,7 +465,6 @@ fn js_dts_structural_consistency_user_watcher() {
             &shared_iids,
             &delegate_sigs,
             &delegate_sig_refs,
-            &delegate_param_wraps,
         );
         let js = render_js::render(&projected);
         let dts = render_dts::render(&projected);

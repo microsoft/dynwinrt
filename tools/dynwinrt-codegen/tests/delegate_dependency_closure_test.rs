@@ -18,7 +18,7 @@ fn delegate_interface(name: &str) -> TypeMeta {
 }
 
 #[test]
-fn generated_interfaces_import_only_runtime_delegates() {
+fn generated_interfaces_import_only_input_delegate_adapters() {
     let interface = InterfaceMeta {
         name: "IDataSource".into(),
         namespace: "Contoso".into(),
@@ -108,7 +108,6 @@ fn generated_interfaces_import_only_runtime_delegates() {
         &delegates,
         &signatures,
         &HashMap::new(),
-        &HashMap::new(),
     );
     let js = render_js::render(&projected);
     let dts = render_dts::render(&projected);
@@ -133,7 +132,7 @@ fn generated_interfaces_import_only_runtime_delegates() {
     for generated in [&js, &py, &pyi] {
         assert!(
             !generated.contains("AsyncHandler") && !generated.contains("async_handler"),
-            "{generated}",
+            "{generated}"
         );
         assert!(
             !generated.contains("UnrelatedHandler") && !generated.contains("unrelated_handler"),
@@ -149,7 +148,7 @@ fn generated_interfaces_import_only_runtime_delegates() {
     );
     assert!(
         js.contains("getCallback()")
-            && js.contains("((v) => v.isNull() ? null : v)",)
+            && js.contains("((v) => v.isNull() ? null : v)")
             && js.contains("getCallbackOut()"),
         "{js}",
     );
@@ -232,7 +231,6 @@ fn generated_classes_do_not_import_output_only_delegates() {
         &HashSet::new(),
         &signatures,
         &HashMap::new(),
-        &HashMap::new(),
     );
     let js = render_js::render(&projected);
     let dts = render_dts::render(&projected);
@@ -250,9 +248,9 @@ fn generated_classes_do_not_import_output_only_delegates() {
     );
     for generated in [&py, &pyi] {
         assert!(
-            generated.contains("from .input_handler import",)
-                && !generated.contains("from .output_handler import",),
-            "{generated}",
+            generated.contains("from .input_handler import")
+                && !generated.contains("from .output_handler import"),
+            "{generated}"
         );
     }
 }
@@ -272,7 +270,6 @@ fn delegate_free_interfaces_do_not_import_global_delegates() {
         &interface,
         &known_types,
         &delegates,
-        &HashMap::new(),
         &HashMap::new(),
         &HashMap::new(),
     );

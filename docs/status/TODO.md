@@ -138,8 +138,7 @@ _None currently. Reserved for issues that make v0.1 unshippable (crash on happy 
 
 - [ ] **Python binding follow-ups**. Remaining work is tracked in
       `PYTHON_CHECKLIST.md`: WinApp CLI integration, consolidated
-      troubleshooting, native ARM64 WinUI E2E, delegates with more than two ABI
-      parameters, zero-copy buffers, and diagnostics.
+      troubleshooting, native ARM64 WinUI E2E, zero-copy buffers, and diagnostics.
 
 - [ ] **Consolidate troubleshooting docs**. Apartment, bootstrap, package
       identity, architecture, and capability guidance exists across the root,

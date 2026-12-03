@@ -27,7 +27,6 @@ fn generated(iface: &InterfaceMeta) -> [String; 4] {
         &HashSet::new(),
         &HashMap::new(),
         &HashMap::new(),
-        &HashMap::new(),
     );
     let context =
         common::projection_context(&[], std::slice::from_ref(iface), &known, &HashSet::new());
@@ -578,7 +577,7 @@ const handleModule = { exports: {} };
 new Function('require', 'module', payload.handle)(() => runtime, handleModule);
 runtime.DynWinRtImplementationHandle = handleModule.exports.DynWinRtImplementationHandle;
 const moduleObject = { exports: {} };
-new Function('require', 'module', 'exports', input)((name) => runtime, moduleObject, moduleObject.exports);
+new Function('require', 'module', 'exports', input)((name) => name === 'node:util' ? require(name) : runtime, moduleObject, moduleObject.exports);
 const IContract = moduleObject.exports.IContract;
 let title = 'start', seen;
 const handlers = {
@@ -1007,6 +1006,13 @@ raises('match capacity', lambda: Contract.implementation(ShortBuffer()).dispatch
 class LargeInteger(Handlers):
     def transform(self, values, capacity): return {'label':'bad','buffer':[2147483648],'result':True}
 raises('invalid implementation result', lambda: Contract.implementation(LargeInteger()).dispatch(8,[values,Value.from_u32(1)]))
+for bad_seq in ('hello', b'ab', bytearray(b'ab'), memoryview(b'ab')):
+    raises('expected a sequence', lambda v=bad_seq: runtime._implementation_array(v, 'Int32[]', False))
+for bad_bytes in ('hello', memoryview(b'ab')):
+    raises('expected a sequence', lambda v=bad_bytes: runtime._implementation_array(v, 'UInt8[]', True))
+assert runtime._implementation_array(b'ab', 'UInt8[]', True) == b'ab'
+assert runtime._implementation_array(bytearray(b'ab'), 'UInt8[]', True) == b'ab'
+assert runtime._implementation_array(range(2), 'Int32[]', False) == [0, 1]
 handle = Contract.implement(handlers)
 owner = Implementation.last
 probe = Value('object', types.SimpleNamespace(owner=owner))
@@ -1072,7 +1078,6 @@ fn implementation_helper_types_are_separate_from_javascript_runtime_exports() {
         &iface,
         &HashSet::new(),
         &HashSet::new(),
-        &HashMap::new(),
         &HashMap::new(),
         &HashMap::new(),
     );

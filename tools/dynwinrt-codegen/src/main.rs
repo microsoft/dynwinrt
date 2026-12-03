@@ -1625,7 +1625,7 @@ fn generate_for_types(
             ),
         )?;
     }
-    let (delegate_signatures, delegate_sig_refs, delegate_param_wraps) =
+    let (delegate_signatures, delegate_sig_refs) =
         if let Some(context) = javascript_context.as_ref() {
             project::build_delegate_signatures(
                 context,
@@ -1705,7 +1705,6 @@ fn generate_for_types(
                 &shared_iids,
                 &delegate_signatures,
                 &delegate_sig_refs,
-                &delegate_param_wraps,
             )?;
             let context = javascript_context.as_ref().expect("JavaScript context");
             write_retained_javascript_projected_aliases(
@@ -2462,11 +2461,26 @@ fn write_retained_javascript_projected_aliases(
                 continue;
             };
             if helper.name != previous.implementation_name {
+                if helper.is_value_export() {
+                    append(
+                        &mut js,
+                        format!(
+                            "exports.{} = exports.{};\n",
+                            helper.name, previous.implementation_name
+                        ),
+                    );
+                }
                 append(
                     &mut dts,
                     format!(
-                        "export type {{ {} as {} }};\n",
-                        previous.implementation_name, helper.name
+                        "export {}{{ {} as {} }};\n",
+                        if helper.is_value_export() {
+                            ""
+                        } else {
+                            "type "
+                        },
+                        previous.implementation_name,
+                        helper.name
                     ),
                 );
             }
@@ -2770,8 +2784,22 @@ fn load_effective_generation_plan(
             module.public_type_exports = context
                 .implementation_helpers(&target.identity)
                 .iter()
+                .filter(|helper| !helper.is_value_export())
                 .map(|helper| helper.name.clone())
                 .collect();
+        }
+        if target.identity.kind == javascript::JavaScriptTypeKind::Delegate {
+            // A delegate module can also own public struct pack/unpack functions.
+            module
+                .public_exports
+                .retain(|name| !target.previous_value_helpers.contains(name));
+            module.public_exports.extend(
+                context
+                    .implementation_helpers(&target.identity)
+                    .iter()
+                    .filter(|helper| helper.is_value_export())
+                    .map(|helper| helper.name.clone()),
+            );
         }
         module.compatibility_aliases = target.compatibility_aliases.clone();
     }
@@ -3106,7 +3134,6 @@ fn generate_js_files(
     shared_iids: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
     delegate_sig_refs: &HashMap<String, Vec<String>>,
-    delegate_param_wraps: &HashMap<String, Vec<String>>,
 ) -> Result<dynwinrt_codegen::codegen::projected::GenerationPlan, String> {
     // Exclusive interfaces paired with a runtime class are implementation
     // details. The projected layout already qualifies genuine cross-namespace
@@ -3177,7 +3204,6 @@ fn generate_js_files(
             delegate_type_names,
             delegate_sigs,
             delegate_sig_refs,
-            delegate_param_wraps,
         );
         plan.insert(emit_javascript_projected_file(context, projected)?)?;
     }
@@ -3195,7 +3221,6 @@ fn generate_js_files(
             delegate_type_names,
             delegate_sigs,
             delegate_sig_refs,
-            delegate_param_wraps,
         );
         plan.insert(emit_javascript_projected_file(context, projected)?)?;
     }
@@ -3246,7 +3271,6 @@ fn generate_js_files(
             shared_iids,
             delegate_sigs,
             delegate_sig_refs,
-            delegate_param_wraps,
         );
         plan.insert(emit_javascript_projected_file(context, projected)?)?;
         emitted_class_names.insert(class.name.clone());
@@ -3944,6 +3968,12 @@ function trackProjectedValue(value, typeName) {\n\
   activeScope?.track(value, typeName);\n\
   return value;\n\
 }\n\
+function withoutProjectedLifetimeScope(fn) {\n\
+  const previousScope = activeScope;\n\
+  activeScope = null;\n\
+  try { return fn(); }\n\
+  finally { activeScope = previousScope; }\n\
+}\n\
 function isObjectLike(value) {\n\
   return value !== null && (typeof value === 'object' || typeof value === 'function');\n\
 }\n\
@@ -4036,6 +4066,7 @@ function createProjectedLifetimeScope() {\n\
   return scope;\n\
 }\n\
 exports.trackProjectedValue = trackProjectedValue;\n\
+exports.withoutProjectedLifetimeScope = withoutProjectedLifetimeScope;\n\
 exports.castProjectedValue = castProjectedValue;\n\
 exports.castProjectedValueOwned = castProjectedValueOwned;\n\
 exports.castProjectedValueBorrowed = castProjectedValueBorrowed;\n\
@@ -4043,6 +4074,7 @@ exports.projectAs = projectAs;\n\
 exports.releaseProjected = releaseProjected;\n\
 exports.createProjectedLifetimeScope = createProjectedLifetimeScope;\n";
     let dts = "export declare function trackProjectedValue<T extends object>(value: T, typeName: string): T;\n\
+export declare function withoutProjectedLifetimeScope<T>(fn: () => T): T;\n\
 export declare function castProjectedValue<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
 export declare function castProjectedValueOwned<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
 export declare function castProjectedValueBorrowed<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
@@ -4152,7 +4184,7 @@ fn generate_py_files(
         .collect::<HashSet<_>>();
     for typ in &mut current {
         if let Some(item) = &mut typ.implementation {
-            item.pair_eligible = public_interfaces.contains(&typ.identity);
+            item.pair_eligible = public_interfaces.contains(&typ.identity) && !item.is_delegate();
         }
     }
     let mut types = merge_python_generated_types(previous.clone(), current.clone());
@@ -4368,6 +4400,14 @@ struct PythonImplementationInventory {
     pair_eligible: bool,
 }
 
+impl PythonImplementationInventory {
+    fn is_delegate(&self) -> bool {
+        self.helpers
+            .iter()
+            .any(|helper| helper.key == "delegate-callable")
+    }
+}
+
 fn merge_python_generated_types(
     previous: Vec<PythonGeneratedType>,
     current: Vec<PythonGeneratedType>,
@@ -4418,8 +4458,8 @@ fn update_python_helper_layout(
             item.handler_export = item
                 .helpers
                 .iter()
-                .find(|helper| helper.key == "handlers")
-                .expect("validated implementation has handlers")
+                .find(|helper| matches!(helper.key.as_str(), "handlers" | "delegate-callable"))
+                .expect("validated callback projection has a handler contract")
                 .name
                 .clone();
         }
@@ -4568,7 +4608,7 @@ fn reconcile_retained_python_helpers(
             }
             write_file(&path, &source)?;
         }
-        if !item.pair_eligible {
+        if !item.pair_eligible && !item.is_delegate() {
             continue;
         }
         let namespace = typ.identity.namespace().expect("named interface");
@@ -4577,11 +4617,16 @@ fn reconcile_retained_python_helpers(
         for segment in &segments {
             directory.push(segment);
         }
+        let value_export = if item.is_delegate() {
+            format!("{}_PARAM_TYPES", item.interface_export)
+        } else {
+            item.interface_export.clone()
+        };
         let implementation_index = format!(
             "from .{} import IID_{}, {}\n{}",
             item.module,
             item.interface_export,
-            item.interface_export,
+            value_export,
             item.helpers
                 .iter()
                 .map(|helper| format!("from .{} import {}\n", item.module, helper.name))
@@ -4658,11 +4703,14 @@ fn reconcile_python_implementation_root_exports(
                 context.public_qualified_module_for_export(&typ.identity, &record.interface_export)
             ));
         }
-        if let Some(item) = item
-            .filter(|item| item.pair_eligible && context.root_name_is_unambiguous(&typ.identity))
-        {
+        if let Some(item) = item.filter(|item| {
+            (item.pair_eligible || item.is_delegate())
+                && context.root_name_is_unambiguous(&typ.identity)
+        }) {
             let module = context.public_qualified_module(&typ.identity);
-            for name in std::iter::once(item.interface_export.as_str())
+            for name in (!item.is_delegate())
+                .then_some(item.interface_export.as_str())
+                .into_iter()
                 .chain(item.helpers.iter().map(|helper| helper.name.as_str()))
             {
                 generated.push_str(&format!("from .{module} import {name} as {name}\n"));
@@ -5460,7 +5508,7 @@ fn python_interface_implementation_inventory(
     let helpers = python::implementation_helper_records(context, interface);
     let handler_export = helpers
         .iter()
-        .find(|helper| helper.key == "handlers")?
+        .find(|helper| matches!(helper.key.as_str(), "handlers" | "delegate-callable"))?
         .name
         .clone();
     Some(PythonImplementationInventory {
@@ -5468,7 +5516,7 @@ fn python_interface_implementation_inventory(
         interface_export: context.projected_name_for_interface(interface),
         handler_export,
         helpers,
-        pair_eligible: true,
+        pair_eligible: !interface.is_delegate(),
     })
 }
 
@@ -5513,8 +5561,10 @@ fn read_python_type_inventory(output_dir: &Path) -> Result<Vec<PythonGeneratedTy
                         .len()
                         != item.helpers.len()
                     || !item.helpers.iter().any(|helper| {
-                        helper.key == "handlers" && helper.name == item.handler_export
+                        matches!(helper.key.as_str(), "handlers" | "delegate-callable")
+                            && helper.name == item.handler_export
                     })
+                    || (item.is_delegate() && item.pair_eligible)
                 {
                     return Err(format!(
                         "Invalid Python implementation inventory for {}",
@@ -7929,7 +7979,6 @@ mod tests {
             &HashSet::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &HashMap::new(),
         )?;
         let freshly_generated_modules = plan.modules.keys().cloned().collect();
         write_retained_javascript_projected_aliases(&context, output, &retained_renames)?;
@@ -8170,7 +8219,6 @@ mod tests {
             &HashSet::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &HashMap::new(),
         )
         .unwrap();
         write_javascript_type_inventory(
@@ -8230,7 +8278,6 @@ mod tests {
             &HashSet::from(["IWidget".into()]),
             &HashSet::new(),
             &HashSet::new(),
-            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
         )
@@ -9043,7 +9090,6 @@ mod tests {
             &HashSet::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &HashMap::new(),
         )
         .unwrap();
 
@@ -9120,7 +9166,7 @@ mod tests {
             .iter()
             .map(|interface| interface.name.clone())
             .collect::<HashSet<_>>();
-        let (signatures, references, wraps) = project::build_delegate_signatures(
+        let (signatures, references) = project::build_delegate_signatures(
             &context,
             &interfaces,
             &delegate_names,
@@ -9141,7 +9187,6 @@ mod tests {
             &HashSet::new(),
             &signatures,
             &references,
-            &wraps,
         )
         .unwrap();
 
@@ -9192,7 +9237,6 @@ mod tests {
             &known_types,
             &HashSet::new(),
             &HashSet::new(),
-            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
         )
@@ -9276,7 +9320,6 @@ mod tests {
             &HashSet::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &HashMap::new(),
         );
         let js = render_js::render(&projected);
 
@@ -9315,7 +9358,6 @@ mod tests {
             &interfaces[0],
             &known,
             &HashSet::new(),
-            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
         );
@@ -9403,7 +9445,6 @@ mod tests {
             &known_types,
             &HashSet::new(),
             &HashSet::new(),
-            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
         )
@@ -9604,6 +9645,7 @@ mod tests {
                 },
                 meta::MethodMeta {
                     name: "Invoke".into(),
+                    vtable_index: 3,
                     params: vec![meta::ParamMeta {
                         name: "value".into(),
                         typ: TypeMeta::String,

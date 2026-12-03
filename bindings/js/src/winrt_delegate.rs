@@ -1,7 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use crate::{direct_callback::*, managed_tsfn, DynWinRTType, DynWinRTValue, WinGUID};
+use crate::{
+  direct_callback::*, managed_tsfn, DynWinRTMethodSig, DynWinRTType, DynWinRTValue, WinGUID,
+};
+use napi::Env;
 use napi_derive::napi;
 use std::sync::Arc;
 
@@ -11,6 +14,96 @@ native_class! {
 
 #[napi]
 impl DynWinRtDelegate {
+  /// Create a synchronous owner-thread delegate with a complete Invoke contract.
+  /// Return native outputs in signature order; array and struct slots also accept
+  /// recursive lists of native element/field handles.
+  /// Use create() for queued void notifications.
+  #[napi(factory, strict)]
+  pub fn create_with_signature(
+    env: Env,
+    #[napi(ts_arg_type = "WinGuid")] iid: napi::bindgen_prelude::Unknown<'_>,
+    #[napi(ts_arg_type = "DynWinRtMethodSig")] signature: napi::bindgen_prelude::Unknown<'_>,
+    #[napi(
+      ts_arg_type = "(...args: DynWinRtValue[]) => (DynWinRtValue | readonly DynWinRtValue[])[]"
+    )]
+    callback: napi::bindgen_prelude::Function<'_, (), napi::bindgen_prelude::Unknown<'_>>,
+  ) -> napi::Result<Self> {
+    use napi::{bindgen_prelude::ToNapiValue, JsValue};
+
+    crate::winrt_implementation::require_instance::<WinGUID>(&iid, "WinGuid")?;
+    crate::winrt_implementation::require_instance::<DynWinRTMethodSig>(
+      &signature,
+      "DynWinRtMethodSig",
+    )?;
+    let iid = unsafe {
+      crate::native_class_ref::with_ref::<WinGUID, _>(env.raw(), iid.raw(), |value| Ok(value.0))
+    }?;
+    let signature = unsafe {
+      crate::native_class_ref::with_ref::<DynWinRTMethodSig, _>(
+        env.raw(),
+        signature.raw(),
+        |value| Ok(value.0.clone()),
+      )
+    }?;
+    crate::winrt_implementation::reject_async_function(
+      env.raw(),
+      callback.raw(),
+      "WinRT delegate",
+    )?;
+    let (callback_ref, async_context, finalizer) =
+      create_direct_callback_resources(env.raw(), callback.raw(), b"dynwinrt.delegateSignature")?;
+    let cleanup = managed_tsfn::ManagedTsfn::create(
+      env.raw(),
+      callback.raw(),
+      1,
+      true,
+      |(), _| Ok(Vec::new()),
+      Some(finalizer),
+    )?;
+    let direct = DirectJsCallback {
+      env: env.raw(),
+      callback_ref,
+      async_context,
+      lifecycle: cleanup.lifecycle(),
+    };
+    let output_types = crate::winrt_array::delegate_slots(signature.output_types());
+    let native_callback: dynwinrt::delegate::SignatureDelegateCallback = Box::new(move |values| {
+      let _resources = &cleanup;
+      crate::winrt_implementation::invoke_signature_callback(
+        &direct,
+        "WinRT delegate",
+        &output_types,
+        |env| {
+          values
+            .iter()
+            .cloned()
+            .map(DynWinRTValue::new)
+            .map(|value| unsafe { DynWinRTValue::to_napi_value(env, value) })
+            .collect()
+        },
+      )
+      .map_err(|error| {
+        windows::core::Error::new(
+          windows::core::HRESULT(0x80004005u32 as i32),
+          format!("WinRT delegate callback failed: {}", error.reason),
+        )
+      })
+    });
+    dynwinrt::delegate::try_create_delegate_with_signature(
+      iid,
+      signature,
+      dynwinrt::delegate::DelegateThreadingPolicy::OwnerThread,
+      native_callback,
+    )
+    .map(|object| Self(dynwinrt::WinRTValue::Object(object)))
+    .map_err(|error| {
+      napi::Error::from_reason(format!(
+        "DynWinRtDelegate.createWithSignature: {}",
+        error.message()
+      ))
+    })
+  }
+
   /// Create a delegate COM object from a JS callback function.
   ///
   /// - `iid`: delegate interface IID

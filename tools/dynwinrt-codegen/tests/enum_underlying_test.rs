@@ -81,7 +81,6 @@ fn render(interface: &InterfaceMeta) -> (String, String) {
         &HashSet::new(),
         &HashMap::new(),
         &HashMap::new(),
-        &HashMap::new(),
     );
     (
         render_js::render(&projected),

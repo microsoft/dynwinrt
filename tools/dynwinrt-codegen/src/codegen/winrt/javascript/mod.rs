@@ -52,6 +52,18 @@ pub fn resolve_dependencies(
 }
 
 pub fn implementation_helper_records(interface: &InterfaceMeta) -> Vec<ImplementationHelper> {
+    if interface.is_delegate() {
+        let projection = implementation::project_delegate(
+            &Default::default(),
+            interface,
+            &Default::default(),
+            &Default::default(),
+        );
+        return interface_helpers(interface, false)
+            .into_iter()
+            .filter(|helper| projection.supported || projection.exports.contains(&helper.name))
+            .collect();
+    }
     let context = JavaScriptProjectionContext::default();
     let projection = implementation::project(&context, interface, &Default::default());
     if projection.supported {
@@ -254,6 +266,8 @@ pub struct JavaScriptOutputTarget {
     pub canonical_module: String,
     pub collides: bool,
     pub compatibility_aliases: BTreeSet<String>,
+    /// Value helpers exported under the previous layout, before name allocation.
+    pub previous_value_helpers: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -406,6 +420,39 @@ impl JavaScriptProjectionContext {
             .map_or(&[], Vec::as_slice)
     }
 
+    pub(crate) fn delegate_helper_name(&self, name: &str, key: &str, suffix: &str) -> String {
+        self.output_targets()
+            .find(|target| {
+                target.identity.kind == JavaScriptTypeKind::Delegate
+                    && target.projected_name == name
+            })
+            .and_then(|target| {
+                self.implementation_helpers(&target.identity)
+                    .iter()
+                    .find(|helper| helper.key == key)
+            })
+            .map_or_else(|| format!("{name}{suffix}"), |helper| helper.name.clone())
+    }
+
+    pub(crate) fn delegate_name(&self, typ: &TypeMeta) -> Option<String> {
+        let name = match typ {
+            TypeMeta::Delegate { name, .. } | TypeMeta::Interface { name, .. } => name.clone(),
+            TypeMeta::Parameterized {
+                namespace,
+                name,
+                piid,
+                args,
+            } => self.projected_parameterized_name(namespace, name, piid, args),
+            _ => return None,
+        };
+        (matches!(typ, TypeMeta::Delegate { .. })
+            || self.output_targets().any(|target| {
+                target.identity.kind == JavaScriptTypeKind::Delegate
+                    && target.projected_name == name
+            }))
+        .then_some(name)
+    }
+
     pub(crate) fn implementation_helper_name(
         &self,
         interface: &InterfaceMeta,
@@ -416,7 +463,11 @@ impl JavaScriptProjectionContext {
         let identity = JavaScriptTypeIdentity::new(
             &interface.namespace,
             native,
-            JavaScriptTypeKind::Interface,
+            if interface.is_delegate() {
+                JavaScriptTypeKind::Delegate
+            } else {
+                JavaScriptTypeKind::Interface
+            },
         );
         self.implementation_helpers(&identity)
             .iter()
@@ -1406,6 +1457,13 @@ pub fn create_javascript_projection_context_with_records(
             canonical_module,
             collides: counts[&identity.name] > 1 || projected_name != identity.name,
             compatibility_aliases,
+            previous_value_helpers: previous_by_identity
+                .get(&identity)
+                .into_iter()
+                .flat_map(|record| &record.implementation_helpers)
+                .filter(|helper| helper.is_value_export())
+                .map(|helper| helper.name.clone())
+                .collect(),
         };
         targets.insert(identity, target);
     }

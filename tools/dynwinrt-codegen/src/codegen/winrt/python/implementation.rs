@@ -7,7 +7,8 @@ use std::collections::HashSet;
 
 use crate::codegen::winrt::shared::implementation::{
     ImplementationAbi, ImplementationHandlerKind, ImplementationMethod, ImplementationProjection,
-    ImplementationType, WinRtImplementationPlan, project_implementation, validate_type,
+    ImplementationType, WinRtImplementationPlan, project_delegate as delegate_contract,
+    project_implementation, validate_type,
 };
 use crate::codegen::winrt::shared::imports::ireference_inner_type;
 use crate::meta::{InterfaceMeta, ParamDirection};
@@ -34,6 +35,7 @@ from ._runtime import (
 
 pub(super) const HELPERS: &str = r#"
 import inspect as _implementation_inspect
+from collections.abc import Sequence as _ImplementationSequence
 
 
 def _implementation_check(value, valid, label):
@@ -49,11 +51,15 @@ def _implementation_field(value, name, label):
 
 
 def _implementation_array(value, label, bytes_allowed=False, capacity=None):
-    if not isinstance(value, (list, tuple)) and not (bytes_allowed and isinstance(value, (bytes, bytearray))):
-        raise TypeError(f'{label}: expected an array')
-    if capacity is not None and len(value) != capacity:
+    if bytes_allowed and isinstance(value, (bytes, bytearray)):
+        items = bytes(value)
+    elif isinstance(value, _ImplementationSequence) and not isinstance(value, (str, bytes, bytearray, memoryview)):
+        items = list(value)
+    else:
+        raise TypeError(f'{label}: expected a sequence')
+    if capacity is not None and len(items) != capacity:
         raise ValueError(f'{label}: FillArray result must match capacity {capacity}')
-    return list(value)
+    return items
 
 
 def _implementation_reference(value, iid, label):
@@ -75,6 +81,11 @@ def _implementation_sync(value, label):
     return value
 
 
+def _implementation_async_callable(callback):
+    return any(_implementation_inspect.iscoroutinefunction(fn) or _implementation_inspect.isasyncgenfunction(fn)
+               for fn in (callback, getattr(callback, '__call__', None)))
+
+
 def _implementation_handler(handlers, name, count, label):
     try:
         member = _implementation_inspect.getattr_static(handlers, name)
@@ -85,10 +96,7 @@ def _implementation_handler(handlers, name, count, label):
     callback = getattr(handlers, name)
     if not callable(callback):
         raise TypeError(f'{label}: missing synchronous handler {name}')
-    if (_implementation_inspect.iscoroutinefunction(callback)
-            or _implementation_inspect.isasyncgenfunction(callback)
-            or _implementation_inspect.iscoroutinefunction(getattr(callback, '__call__', None))
-            or _implementation_inspect.isasyncgenfunction(getattr(callback, '__call__', None))):
+    if _implementation_async_callable(callback):
         raise TypeError(f'{label}.{name}: async handlers are not supported')
     try:
         signature = _implementation_inspect.signature(callback)
@@ -146,6 +154,15 @@ fn output_names(method: &ImplementationMethod) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
+fn output_types(method: &ImplementationMethod) -> impl Iterator<Item = &ImplementationType> {
+    method
+        .parameters
+        .iter()
+        .filter(|p| p.output_index.is_some())
+        .map(|p| &p.typ)
+        .chain(method.return_type.iter())
+}
+
 fn collect_structs(typ: &ImplementationType, output: &mut Vec<ImplementationType>) {
     match &typ.abi {
         ImplementationAbi::Struct(fields) => {
@@ -179,6 +196,15 @@ struct Projector<'a> {
     structs: Vec<ImplementationType>,
     interface: &'a InterfaceMeta,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnnotationSite {
+    Received,
+    DelegateWrite,
+    // Keep the established interface implementation protocol and its named result types.
+    InterfaceHandlerResult,
+}
+use AnnotationSite::{DelegateWrite, InterfaceHandlerResult, Received};
 
 impl Projector<'_> {
     fn delegate_name(&self, index: usize) -> String {
@@ -287,27 +313,41 @@ impl Projector<'_> {
         }
     }
 
-    fn annotation(&self, typ: &ImplementationType, writing: bool) -> String {
+    fn annotation(&self, typ: &ImplementationType, site: AnnotationSite) -> String {
         if let Some(index) = self.delegate_index(&typ.metadata) {
             return format!(
                 "{}{} | None",
                 self.delegate_name(index),
-                if writing { " | DynWinRTValue" } else { "" }
+                if site != Received {
+                    " | DynWinRTValue"
+                } else {
+                    ""
+                }
             );
         }
         if let Some(inner) = ireference_inner_type(&typ.metadata) {
             return format!(
-                "{} | None",
+                "{}{} | None",
                 self.annotation(
                     &validate_type(inner, false).expect("validated IReference"),
-                    writing
-                )
+                    site
+                ),
+                if site == DelegateWrite {
+                    " | DynWinRTValue"
+                } else {
+                    ""
+                },
             );
         }
         match &typ.abi {
             ImplementationAbi::Array(element) => {
-                let array = format!("list[{}]", self.annotation(element, writing));
-                if writing && element.metadata == TypeMeta::U8 {
+                let container = if site == DelegateWrite {
+                    "Sequence"
+                } else {
+                    "list"
+                };
+                let array = format!("{container}[{}]", self.annotation(element, site));
+                if site == InterfaceHandlerResult && element.metadata == TypeMeta::U8 {
                     format!("{array} | bytes | bytearray")
                 } else {
                     array
@@ -337,7 +377,11 @@ impl Projector<'_> {
                     }
                     _ => "DynWinRTValue".into(),
                 };
-                format!("{name} | None")
+                if site == DelegateWrite && name != "DynWinRTValue" {
+                    format!("{name} | DynWinRTValue | None")
+                } else {
+                    format!("{name} | None")
+                }
             }
             ImplementationAbi::Scalar | ImplementationAbi::Guid | ImplementationAbi::HString => {
                 match typ.metadata {
@@ -598,7 +642,55 @@ impl Projector<'_> {
         )
     }
 
-    fn parameters(&self, method: &ImplementationMethod, writing: bool) -> Result<String, String> {
+    fn delegate_call_body(
+        &self,
+        method: &ImplementationMethod,
+        invoke: impl FnOnce(&str) -> String,
+    ) -> Result<String, String> {
+        let inputs = method
+            .parameters
+            .iter()
+            .filter_map(|parameter| {
+                parameter.input_index.map(|index| {
+                    let arg = format!("args[{index}]");
+                    if parameter.direction == ParamDirection::OutFill {
+                        self.delegate_fill_input(&parameter.typ, &arg)
+                    } else {
+                        self.write(&parameter.typ, &arg, "delegate argument", None)
+                    }
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let outputs = output_types(method)
+            .enumerate()
+            .map(|(index, typ)| self.read(typ, &format!("result[{index}]")))
+            .collect::<Vec<_>>();
+        let returned = match outputs.as_slice() {
+            [] => "None".into(),
+            [value] => value.clone(),
+            _ => format!(
+                "{{ {} }}",
+                output_names(method)?
+                    .iter()
+                    .zip(outputs)
+                    .map(|(name, expr)| format!("{}: {expr}", quote(name)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        Ok(format!(
+            "        if len(args) != {}:\n            raise TypeError('delegate argument count mismatch')\n        result = {}\n        return {returned}\n",
+            method.input_count,
+            invoke(&inputs),
+        ))
+    }
+
+    fn parameters(
+        &self,
+        method: &ImplementationMethod,
+        site: AnnotationSite,
+    ) -> Result<String, String> {
         let mut names = HashSet::new();
         let mut params = Vec::new();
         for parameter in &method.parameters {
@@ -619,7 +711,7 @@ impl Projector<'_> {
                     if fill {
                         "int".into()
                     } else {
-                        self.annotation(&parameter.typ, writing)
+                        self.annotation(&parameter.typ, site)
                     }
                 ));
             }
@@ -635,19 +727,25 @@ impl Projector<'_> {
         )
     }
 
-    fn result_type(&self, method: &ImplementationMethod, writing: bool) -> String {
-        let types = method
-            .parameters
-            .iter()
-            .filter(|p| p.output_index.is_some())
-            .map(|p| &p.typ)
-            .chain(method.return_type.iter())
-            .collect::<Vec<_>>();
-        match types.as_slice() {
-            [] => "None".into(),
-            [typ] => self.annotation(typ, writing),
+    fn result_type(&self, method: &ImplementationMethod, site: AnnotationSite) -> String {
+        match method.output_count {
+            0 => "None".into(),
+            1 => self.annotation(output_types(method).next().expect("single output"), site),
             _ => self.result_name(method),
         }
+    }
+
+    fn named_result(
+        &self,
+        name: &str,
+        method: &ImplementationMethod,
+        site: AnnotationSite,
+    ) -> Result<String, String> {
+        let mut declaration = format!("\nclass {name}(TypedDict):\n");
+        for (field, typ) in output_names(method)?.iter().zip(output_types(method)) {
+            declaration.push_str(&format!("    {field}: {}\n", self.annotation(typ, site)));
+        }
+        Ok(declaration)
     }
 }
 
@@ -675,6 +773,229 @@ pub(super) fn project(
             factory_declarations: format!("    # {}\n", reason.replace('\n', " ")),
             ..Default::default()
         })
+}
+
+pub(super) fn project_delegate(
+    context: &PythonProjectionContext,
+    iface: &InterfaceMeta,
+) -> ImplementationProjection {
+    delegate_contract(iface)
+        .and_then(|plan| project_validated(context, iface, &plan))
+        .unwrap_or_else(|reason| {
+            let create = context.implementation_helper_name(iface, "delegate-create", "Create");
+            let wrap = context.implementation_helper_name(iface, "delegate-wrap", "FromValue");
+            let callable = context.implementation_helper_name(iface, "delegate-callable", "Callable");
+            let callback = context.implementation_helper_name(iface, "delegate-callback", "Callback");
+            ImplementationProjection {
+                factory_body: format!(
+                    "\nfrom typing import Never as {callable}\n{callback} = {callable}\n\ndef {create}(callback):\n    raise TypeError({0})\n\ndef {wrap}(value):\n    raise TypeError({0})\n",
+                    quote(&reason),
+                ),
+                factory_declarations: format!(
+                    "{callable} = Never\n{callback} = Never\ndef {create}(callback: Never) -> Never: ...\ndef {wrap}(value: Never) -> Never: ...\n"
+                ),
+                exports: vec![callable, callback, create, wrap],
+                ..Default::default()
+            }
+        })
+}
+
+fn project_delegate_root(
+    projector: &Projector<'_>,
+    mut support: String,
+    mut declarations: String,
+) -> Result<ImplementationProjection, String> {
+    let method = &projector.plan.methods[0];
+    let iface = projector.interface;
+    let name = &iface.name;
+    let create = projector
+        .context
+        .implementation_helper_name(iface, "delegate-create", "Create");
+    let wrap = projector
+        .context
+        .implementation_helper_name(iface, "delegate-wrap", "FromValue");
+    let callable =
+        projector
+            .context
+            .implementation_helper_name(iface, "delegate-callable", "Callable");
+    let callback =
+        projector
+            .context
+            .implementation_helper_name(iface, "delegate-callback", "Callback");
+    let label = quote(&projector.plan.name);
+    let signature = format!("_{name}_signature");
+    support.push_str(&format!(
+        "\nfrom dynwinrt import DynWinRTDelegateMethod\nfrom ._runtime import _dynwinrt_check_delegate_callable, _dynwinrt_wrap_delegate_callback, _active_projected_lifetime_scope\n{signature} = {}\n",
+        projector.signature(method),
+    ));
+    let params = projector.parameters(method, DelegateWrite)?;
+    let comma = if params.is_empty() { "" } else { ", " };
+    let distinct_read_result = method.output_count > 1
+        && output_types(method).any(|typ| {
+            projector.annotation(typ, Received) != projector.annotation(typ, DelegateWrite)
+        });
+    let read_result = if distinct_read_result {
+        let name = projector.context.implementation_helper_name(
+            iface,
+            "delegate-read-result",
+            "CallableResult",
+        );
+        declarations.push_str(&projector.named_result(&name, method, Received)?);
+        name
+    } else {
+        projector.result_type(method, Received)
+    };
+    declarations.push_str(&format!(
+        "\nclass {callable}(Protocol):\n    @property\n    def _obj(self) -> DynWinRTValue: ...\n    def __call__(self{comma}{params}, /) -> {read_result}: ...\n",
+    ));
+    let callback_inputs = method
+        .parameters
+        .iter()
+        .filter_map(|parameter| {
+            parameter.input_index.map(|_| {
+                if method.output_count == 0 {
+                    let typ = super::delegates::py_delegate_argument_type(
+                        &parameter.typ.metadata,
+                        projector.context,
+                    );
+                    return quote(super::type_helpers::unquoted(&typ));
+                }
+                quote(&if parameter.direction == ParamDirection::OutFill {
+                    "int".into()
+                } else {
+                    projector.annotation(&parameter.typ, Received)
+                })
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let callback_result = if method.output_count == 0 {
+        "object".into()
+    } else {
+        let writable = projector.result_type(method, DelegateWrite);
+        if distinct_read_result {
+            format!("{writable} | {read_result}")
+        } else {
+            writable
+        }
+    };
+    declarations.push_str(&format!(
+        "{callback} = Callable[[{callback_inputs}], {}]\n",
+        quote(&callback_result),
+    ));
+    let inputs = method
+        .parameters
+        .iter()
+        .filter_map(|parameter| {
+            parameter.input_index.map(|index| {
+                let raw = format!("args[{index}]");
+                if method.output_count == 0 {
+                    super::delegates::py_delegate_argument(
+                        &raw,
+                        &parameter.typ.metadata,
+                        projector.context,
+                    )
+                } else if parameter.direction == ParamDirection::OutFill {
+                    format!("args[{index}].to_u32()")
+                } else {
+                    projector.read(&parameter.typ, &raw)
+                }
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let names = output_names(method)?;
+    let outputs = method
+        .parameters
+        .iter()
+        .filter(|parameter| parameter.output_index.is_some())
+        .map(|parameter| {
+            (
+                &parameter.typ,
+                (parameter.direction == ParamDirection::OutFill)
+                    .then_some(parameter.input_index)
+                    .flatten(),
+            )
+        })
+        .chain(method.return_type.iter().map(|typ| (typ, None)))
+        .enumerate()
+        .map(|(index, (typ, fill))| {
+            let value = if method.output_count == 1 {
+                "result".into()
+            } else {
+                format!(
+                    "_implementation_field(result, {}, {label})",
+                    quote(&names[index])
+                )
+            };
+            let capacity = fill.map(|input| format!("args[{input}].to_u32()"));
+            projector.write(typ, &value, &projector.plan.name, capacity.as_deref())
+        })
+        .collect::<Vec<_>>();
+    let projected_inputs = if method.input_count == 0 {
+        "()".into()
+    } else {
+        format!("({inputs},)")
+    };
+    let mut dispatch = format!(
+        "        token = _active_projected_lifetime_scope.set(None)\n        try:\n            projected = {projected_inputs}\n        finally:\n            _active_projected_lifetime_scope.reset(token)\n"
+    );
+    dispatch.push_str(&if method.output_count == 0 {
+        "        return callback(*projected)\n".into()
+    } else {
+        format!(
+            "        result = _implementation_sync(callback(*projected), {label})\n        return [{}]\n",
+            outputs.join(", "),
+        )
+    });
+    let create_body = if method.output_count == 0 {
+        format!(
+            "DynWinRtDelegate.create(IID_{name}, {name}_PARAM_TYPES, _dynwinrt_wrap_delegate_callback(dispatch))"
+        )
+    } else {
+        format!(
+            "DynWinRtDelegate.create_with_signature(IID_{name}, {signature}, _dynwinrt_wrap_delegate_callback(dispatch))"
+        )
+    };
+    let requirement = super::delegates::runtime_requirement(
+        iface
+            .methods
+            .iter()
+            .find(|m| m.name == "Invoke")
+            .expect("validated delegate"),
+    );
+    let mut factory_body = format!(
+        "\ndef {create}(callback):\n    if isinstance(callback, DynWinRtDelegate):\n        value = callback.to_value()\n        try:\n            return value.cast(IID_{name})\n        finally:\n            value.release()\n    raw = getattr(callback, '_obj', callback)\n    if isinstance(raw, DynWinRTValue):\n        if raw.is_released():\n            raise RuntimeError('WinRT delegate value has been released')\n        return DynWinRTValue.null_value() if raw.is_null() else raw.cast(IID_{name})\n    _dynwinrt_check_delegate_callable(callback{requirement})\n    def dispatch(*args):\n{dispatch}    owner = {create_body}\n    try:\n        return owner.to_value()\n    finally:\n        owner.release()\n"
+    );
+    let body = projector.delegate_call_body(method, |inputs| {
+        format!("method.invoke(native, [{inputs}])")
+    })?;
+    factory_body.push_str(&format!(
+        "\n_{name}_method = None\n\ndef {wrap}(value):\n    global _{name}_method\n    if value.is_released():\n        raise RuntimeError('WinRT delegate value has been released')\n    if value.is_null():\n        return None\n    native = value.cast(IID_{name})\n    if _{name}_method is None:\n        _{name}_method = DynWinRTDelegateMethod.create(IID_{name}, {signature})\n    method = _{name}_method\n    def callback(*args):\n{body}    callback._obj = native\n    return callback\n",
+    ));
+    let factory_declarations = format!(
+        "def {create}(callback: {callback} | {callable} | DynWinRtDelegate | DynWinRTValue) -> DynWinRTValue: ...\ndef {wrap}(value: DynWinRTValue) -> {callable} | None: ...\n"
+    );
+    let mut helpers =
+        crate::codegen::winrt::shared::implementation_symbols::interface_helpers(iface, true);
+    helpers.sort_by(|left, right| left.key.cmp(&right.key));
+    let exports = helpers
+        .into_iter()
+        .filter(|helper| helper.key != "delegate-read-result" || distinct_read_result)
+        .map(|helper| {
+            projector
+                .context
+                .implementation_helper_name(iface, &helper.key, &helper.suffix)
+        })
+        .collect();
+    Ok(ImplementationProjection {
+        support_code: support,
+        declarations,
+        factory_body,
+        factory_declarations,
+        supported: true,
+        exports,
+    })
 }
 
 fn project_validated(
@@ -707,15 +1028,22 @@ fn project_validated(
     let mut support = String::from(HELPER_IMPORTS);
     let mut declarations = String::new();
     let mut result_names = HashSet::new();
-    for (result_name, method) in
-        plan.methods
-            .iter()
-            .map(|method| (projector.result_name(method), method))
-            .chain(
-                plan.delegates.iter().enumerate().map(|(index, delegate)| {
-                    (projector.delegate_result_name(index), &delegate.invoke)
-                }),
+    let handler_output = if iface.is_delegate() {
+        DelegateWrite
+    } else {
+        InterfaceHandlerResult
+    };
+    for (result_name, method, site) in plan
+        .methods
+        .iter()
+        .map(|method| (projector.result_name(method), method, handler_output))
+        .chain(plan.delegates.iter().enumerate().map(|(index, delegate)| {
+            (
+                projector.delegate_result_name(index),
+                &delegate.invoke,
+                Received,
             )
+        }))
     {
         if method.output_count > 1 {
             if !result_names.insert(result_name.clone()) {
@@ -724,19 +1052,7 @@ fn project_validated(
                     plan.name
                 ));
             }
-            declarations.push_str(&format!("\nclass {result_name}(TypedDict):\n"));
-            let types = method
-                .parameters
-                .iter()
-                .filter(|p| p.output_index.is_some())
-                .map(|p| &p.typ)
-                .chain(method.return_type.iter());
-            for (name, typ) in output_names(method)?.iter().zip(types) {
-                declarations.push_str(&format!(
-                    "    {name}: {}\n",
-                    projector.annotation(typ, true)
-                ));
-            }
+            declarations.push_str(&projector.named_result(&result_name, method, site)?);
         }
     }
     for (index, typ) in projector.structs.iter().enumerate() {
@@ -793,57 +1109,26 @@ fn project_validated(
     }
     for (index, delegate) in plan.delegates.iter().enumerate() {
         let method = &delegate.invoke;
-        let params = projector.parameters(method, true)?;
+        let params = projector.parameters(method, DelegateWrite)?;
         let comma = if params.is_empty() { "" } else { ", " };
         declarations.push_str(&format!(
             "\nclass {}(Protocol):\n    @property\n    def _obj(self) -> DynWinRTValue: ...\n    def __call__(self{comma}{params}, /) -> {}: ...\n",
-            projector.delegate_name(index), if method.output_count > 1 { projector.delegate_result_name(index) } else { projector.result_type(method, false) }
+            projector.delegate_name(index), if method.output_count > 1 { projector.delegate_result_name(index) } else { projector.result_type(method, Received) }
         ));
-        let args = method
-            .parameters
-            .iter()
-            .filter_map(|parameter| {
-                parameter.input_index.map(|index| {
-                    if parameter.direction == ParamDirection::OutFill {
-                        projector.delegate_fill_input(&parameter.typ, &format!("args[{index}]"))
-                    } else {
-                        projector.write(
-                            &parameter.typ,
-                            &format!("args[{index}]"),
-                            "delegate argument",
-                            None,
-                        )
-                    }
-                })
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let outputs = method
-            .parameters
-            .iter()
-            .filter(|p| p.output_index.is_some())
-            .map(|p| &p.typ)
-            .chain(method.return_type.iter())
-            .enumerate()
-            .map(|(index, typ)| projector.read(typ, &format!("result[{index}]")))
-            .collect::<Vec<_>>();
-        let returned = match outputs.as_slice() {
-            [] => "None".into(),
-            [value] => value.clone(),
-            _ => format!(
-                "{{ {} }}",
-                output_names(method)?
-                    .iter()
-                    .zip(outputs)
-                    .map(|(name, expr)| format!("{}: {expr}", quote(name)))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        };
+        let body = projector.delegate_call_body(method, |inputs| {
+            format!(
+                "value.invoke_delegate({}, {}, [{inputs}])",
+                projector.iid(&delegate.typ),
+                projector.signature(method)
+            )
+        })?;
         support.push_str(&format!(
-            "\ndef _{}(value):\n    if value.is_null():\n        return None\n    def callback(*args):\n        if len(args) != {}:\n            raise TypeError('delegate argument count mismatch')\n        result = value.invoke_delegate({}, {}, [{args}])\n        return {returned}\n    callback._obj = value\n    return callback\n\n",
-            projector.delegate_name(index), method.input_count, projector.iid(&delegate.typ), projector.signature(method)
+            "\ndef _{}(value):\n    if value.is_null():\n        return None\n    def callback(*args):\n{body}    callback._obj = value\n    return callback\n\n",
+            projector.delegate_name(index),
         ));
+    }
+    if iface.is_delegate() {
+        return project_delegate_root(&projector, support, declarations);
     }
     let handler_type = context.implementation_helper_name(iface, "handlers", "Handlers");
     declarations.push_str(&format!(
@@ -861,12 +1146,12 @@ fn project_validated(
                 plan.name
             ));
         }
-        let params = projector.parameters(method, false)?;
+        let params = projector.parameters(method, Received)?;
         declarations.push_str(&format!(
             "    def {handler}(self{}{}) -> {}: ...\n",
             if params.is_empty() { "" } else { ", " },
             params,
-            projector.result_type(method, true)
+            projector.result_type(method, InterfaceHandlerResult)
         ));
         let slot = method.vtable_index;
         bindings.push(format!(
@@ -1007,5 +1292,9 @@ fn project_validated(
 pub(super) fn exports(context: &PythonProjectionContext, iface: &InterfaceMeta) -> Vec<String> {
     let mut projected = iface.clone();
     projected.name = context.projected_name_for_interface(iface);
-    project(context, &projected).exports
+    if iface.is_delegate() {
+        project_delegate(context, &projected).exports
+    } else {
+        project(context, &projected).exports
+    }
 }

@@ -2,10 +2,117 @@
 // Licensed under the MIT License.
 
 use crate::{com_input, js_numbers::*, DynWinRTType, DynWinRTValue, TABLE};
-use napi::bindgen_prelude::{BigInt, Either};
+use napi::{
+  bindgen_prelude::{Array, BigInt, Either, FromNapiValue, Unknown},
+  JsValue,
+};
 use napi_derive::napi;
 use std::mem;
 use windows::core::HSTRING;
+
+pub(crate) fn delegate_slots<'a>(
+  types: impl Iterator<Item = &'a dynwinrt::TypeHandle>,
+) -> Vec<dynwinrt::TypeHandle> {
+  types.cloned().collect()
+}
+
+fn clone_value(value: Unknown<'_>) -> napi::Result<dynwinrt::WinRTValue> {
+  crate::winrt_implementation::require_instance::<DynWinRTValue>(&value, "DynWinRtValue")?;
+  unsafe {
+    crate::native_class_ref::with_ref::<DynWinRTValue, _>(value.value().env, value.raw(), |v| {
+      Ok(v.checked_winrt_value()?.clone())
+    })
+  }
+}
+
+/// A projected JS array or struct-field list creates no intermediate owning
+/// native container in JS. Snapshot it recursively in Rust, under the
+/// signature's type contract, so partial conversion, failed calls, and
+/// successful calls all drop the same RAII owners.
+pub(crate) fn read_delegate_slot(
+  value: Unknown<'_>,
+  expected: Option<&dynwinrt::TypeHandle>,
+) -> napi::Result<dynwinrt::WinRTValue> {
+  read_delegate_slot_depth(value, expected, 0)
+}
+
+fn read_delegate_slot_depth(
+  value: Unknown<'_>,
+  expected: Option<&dynwinrt::TypeHandle>,
+  depth: usize,
+) -> napi::Result<dynwinrt::WinRTValue> {
+  if depth > 64 {
+    return Err(napi::Error::from_reason(
+      "WinRT delegate value nesting exceeds 64 levels",
+    ));
+  }
+  let Some(expected) = expected else {
+    return clone_value(value);
+  };
+  if !value.is_array()? {
+    return clone_value(value);
+  }
+  if expected.is_array() {
+    let element = expected.array_element_type();
+    let items = unsafe { Array::from_napi_value(value.value().env, value.raw()) }?;
+    let mut values = Vec::with_capacity(items.len() as usize);
+    for i in 0..items.len() {
+      let item = items
+        .get::<Unknown>(i)?
+        .ok_or_else(|| napi::Error::from_reason("Missing WinRT array element"))?;
+      values.push(read_delegate_slot_depth(item, Some(&element), depth + 1)?);
+    }
+    return dynwinrt::ArrayData::try_from_values(element, &values)
+      .map(dynwinrt::WinRTValue::Array)
+      .map_err(|error| napi::Error::from_reason(error.message()));
+  }
+  if matches!(expected.kind(), dynwinrt::TypeKind::Struct(_)) {
+    let items = unsafe { Array::from_napi_value(value.value().env, value.raw()) }?;
+    let field_count = expected.field_count();
+    if items.len() as usize != field_count {
+      return Err(napi::Error::from_reason(format!(
+        "Struct {} requires {field_count} field(s), received {}",
+        expected.signature_string(),
+        items.len()
+      )));
+    }
+    let mut values = Vec::with_capacity(field_count);
+    for i in 0..field_count {
+      let item = items
+        .get::<Unknown>(i as u32)?
+        .ok_or_else(|| napi::Error::from_reason("Missing WinRT struct field"))?;
+      let field_type = expected.field_type(i);
+      values.push(read_delegate_slot_depth(
+        item,
+        Some(&field_type),
+        depth + 1,
+      )?);
+    }
+    return dynwinrt::ValueTypeData::try_from_fields(expected, &values)
+      .map(dynwinrt::WinRTValue::Struct)
+      .map_err(|error| napi::Error::from_reason(error.message()));
+  }
+  clone_value(value)
+}
+
+pub(crate) fn array_values(
+  data: &dynwinrt::ArrayData,
+  inputs: Option<&com_input::InputBindings>,
+) -> napi::Result<Vec<DynWinRTValue>> {
+  (0..data.len())
+    .map(|i| {
+      let mut value = DynWinRTValue::new(
+        data
+          .try_get(i)
+          .map_err(|e| napi::Error::from_reason(e.message()))?,
+      );
+      if let Some(inputs) = inputs {
+        value.set_input_bindings(Some(inputs.element_bookkeeping(i)));
+      }
+      Ok(value)
+    })
+    .collect()
+}
 
 fn collect_typed_array<T, U>(
   array: &dynwinrt::ArrayData,
@@ -111,7 +218,7 @@ impl DynWinRTArray {
   #[napi]
   pub fn to_values(&self) -> napi::Result<Vec<DynWinRTValue>> {
     self.ensure_existing_com_apartment()?;
-    Ok((0..self.0.len()).map(|i| self.element_value(i)).collect())
+    array_values(&self.0, self.1.as_ref())
   }
 
   // -- Typed batch conversions --
@@ -435,11 +542,11 @@ impl DynWinRTArray {
     values: Vec<&DynWinRTValue>,
     element_type: &DynWinRTType,
   ) -> napi::Result<DynWinRTArray> {
-    for value in &values {
-      value.ensure_existing_com_apartment()?;
-    }
+    let wvals = values
+      .iter()
+      .map(|v| v.checked_winrt_value().cloned())
+      .collect::<napi::Result<Vec<_>>>()?;
     let inputs = com_input::InputBindings::inherit(&values);
-    let wvals: Vec<dynwinrt::WinRTValue> = values.iter().map(|v| v.winrt().clone()).collect();
     Ok(DynWinRTArray(
       dynwinrt::ArrayData::from_values(element_type.0.clone(), &wvals),
       Some(inputs),
