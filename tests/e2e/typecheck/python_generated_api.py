@@ -102,6 +102,9 @@ def check_runtime_stubs() -> None:
     )
     method = interface.add_method("GetName", signature).method(6)
     value: DynWinRTValue = DynWinRTValue.null_value()
+    assert_type(value.wait_terminal(), bool)
+    assert_type(value.wait_terminal(1.0), bool)
+    assert_type(value.wait_terminal(None), bool)
     outputs: List[DynWinRTValue] = method.invoke_all(value, [])
     _: List[DynWinRTValue] = outputs
 
@@ -156,11 +159,17 @@ def check_async_types(
     buffer: IBuffer,
 ) -> None:
     store: WinRTCoroutine[int] = writer.store_async()
+    assert_type(store.wait_terminal(), bool)
+    assert_type(store.wait_terminal(1.0), bool)
+    assert_type(store.wait_terminal(None), bool)
     legacy_store: WinRTAsync[int] = store
     awaitable: Awaitable[int] = store
     coroutine: Coroutine[Any, Any, int] = store
     task: asyncio.Task[int] = asyncio.create_task(store)
     write: WinRTCoroutineWithProgress[int, int] = output.write_async(buffer)
+    assert_type(write.wait_terminal(), bool)
+    assert_type(write.wait_terminal(1.0), bool)
+    assert_type(write.wait_terminal(None), bool)
     legacy_write: WinRTAsyncWithProgress[int, int] = write
     write.progress(lambda value: value)
     progress_awaitable: Awaitable[int] = write
