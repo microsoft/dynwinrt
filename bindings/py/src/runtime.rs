@@ -1646,6 +1646,8 @@ unsafe impl SameThreadNative for dynwinrt::WinRTValue {}
 unsafe impl SameThreadNative for &dynwinrt::WinRTValue {}
 unsafe impl SameThreadNative for Vec<dynwinrt::WinRTValue> {}
 unsafe impl SameThreadNative for &[dynwinrt::WinRTValue] {}
+unsafe impl SameThreadNative for &dynwinrt::ArrayData {}
+unsafe impl SameThreadNative for &dynwinrt::ValueTypeData {}
 unsafe impl SameThreadNative for dynwinrt::AsyncInfo {}
 unsafe impl SameThreadNative for &dynwinrt::AsyncInfo {}
 unsafe impl SameThreadNative for dynwinrt::AsyncCompletion {}
@@ -2679,10 +2681,6 @@ fn native_array_is_agile_core(array: &dynwinrt::ArrayData) -> dynwinrt::Result<b
     Ok(true)
 }
 
-fn native_array_is_agile(array: &dynwinrt::ArrayData) -> PyResult<bool> {
-    native_array_is_agile_core(array).map_err(map_dynwinrt_error)
-}
-
 fn native_struct_is_agile_core(data: &dynwinrt::ValueTypeData) -> dynwinrt::Result<bool> {
     for index in 0..data.type_handle().field_count() {
         let kind = data.field_kind_checked(index)?;
@@ -2763,7 +2761,8 @@ pub(crate) fn callback_native_argument(
 
 fn tracked_native_array(py: Python<'_>, array: dynwinrt::ArrayData) -> PyResult<Py<DynWinRTArray>> {
     let owns_com = array.contains_com_references();
-    let agile = owns_com && native_array_is_agile(&array)?;
+    let agile = owns_com
+        && detach_native(py, &array, native_array_is_agile_core).map_err(map_dynwinrt_error)?;
     let output = Py::new(
         py,
         DynWinRTArray(Some(array), current_native_owner_thread(owns_com), agile),
@@ -2779,7 +2778,8 @@ fn tracked_native_struct(
     data: dynwinrt::ValueTypeData,
 ) -> PyResult<Py<DynWinRTStruct>> {
     let owns_com = data.type_handle().contains_com_references();
-    let agile = owns_com && native_struct_is_agile(&data)?;
+    let agile = owns_com
+        && detach_native(py, &data, native_struct_is_agile_core).map_err(map_dynwinrt_error)?;
     let output = Py::new(
         py,
         DynWinRTStruct(Some(data), current_native_owner_thread(owns_com), agile),
@@ -3247,13 +3247,21 @@ impl DynWinRTValue {
     #[staticmethod]
     fn box_reference(
         py: Python<'_>,
-        value: &DynWinRTValue,
+        value: &Bound<'_, DynWinRTValue>,
         value_type: &DynWinRTType,
     ) -> PyResult<Py<DynWinRTValue>> {
-        value.check_input("DynWinRTValue.box_reference()", InputSlot::Argument(0))?;
-        dynwinrt::box_ireference(value.0.clone(), value_type.0.clone())
-            .map_err(map_dynwinrt_error)
-            .and_then(|value| tracked_native_value(py, value))
+        let native = {
+            let value = value.try_borrow()?;
+            value.check_input("DynWinRTValue.box_reference()", InputSlot::Argument(0))?;
+            value.0.clone()
+        };
+        let value_type = value_type.0.clone();
+        let boxed = detach_native(py, native, move |native| {
+            let boxed = dynwinrt::box_ireference(native, value_type)?;
+            DetachedValue::resolve(boxed)
+        })
+        .map_err(map_dynwinrt_error)?;
+        tracked_detached_value(py, boxed)
     }
 
     /// Get the signed or unsigned numeric value of an enum. Returns None if not an enum.
@@ -3653,13 +3661,11 @@ impl DynWinRTValue {
             return Ok(false);
         };
         let iid = iid.0;
-        let query_result =
-            detach_native(py, &receiver, move |receiver| receiver.query_iunknown(&iid));
+        let query_result = detach_native(py, &receiver, move |receiver| {
+            receiver.query_iunknown(&iid).map(|_| ())
+        });
         match query_result {
-            Ok(interface) => {
-                drop(interface);
-                Ok(true)
-            }
+            Ok(()) => Ok(true),
             Err(dynwinrt::Error::WindowsError(error))
                 if error.code() == windows::Win32::Foundation::E_NOINTERFACE =>
             {
@@ -3859,24 +3865,34 @@ impl DynWinRTValue {
         self.0.as_array().is_some()
     }
 
-    fn as_array(&self, py: Python<'_>) -> PyResult<Py<DynWinRTArray>> {
-        self.ensure_live()?;
-        match &self.0 {
-            dynwinrt::WinRTValue::Array(data) => tracked_native_array(py, data.clone()),
-            _ => Err(PyRuntimeError::new_err("Value is not an Array")),
-        }
+    fn as_array(slf: &Bound<'_, Self>) -> PyResult<Py<DynWinRTArray>> {
+        let py = slf.py();
+        let data = {
+            let borrowed = slf.try_borrow()?;
+            borrowed.ensure_live()?;
+            match &borrowed.0 {
+                dynwinrt::WinRTValue::Array(data) => data.clone(),
+                _ => return Err(PyRuntimeError::new_err("Value is not an Array")),
+            }
+        };
+        tracked_native_array(py, data)
     }
 
     fn is_struct(&self) -> bool {
         self.0.as_struct().is_some()
     }
 
-    fn as_struct(&self, py: Python<'_>) -> PyResult<Py<DynWinRTStruct>> {
-        self.ensure_live()?;
-        match &self.0 {
-            dynwinrt::WinRTValue::Struct(data) => tracked_native_struct(py, data.clone()),
-            _ => Err(PyRuntimeError::new_err("Value is not a Struct")),
-        }
+    fn as_struct(slf: &Bound<'_, Self>) -> PyResult<Py<DynWinRTStruct>> {
+        let py = slf.py();
+        let data = {
+            let borrowed = slf.try_borrow()?;
+            borrowed.ensure_live()?;
+            match &borrowed.0 {
+                dynwinrt::WinRTValue::Struct(data) => data.clone(),
+                _ => return Err(PyRuntimeError::new_err("Value is not a Struct")),
+            }
+        };
+        tracked_native_struct(py, data)
     }
 }
 
@@ -4523,9 +4539,11 @@ impl DynWinRTStruct {
         )
     }
 
-    fn get_struct(&self, py: Python<'_>, index: i64) -> PyResult<Py<DynWinRTStruct>> {
+    fn get_struct(slf: &Bound<'_, Self>, index: i64) -> PyResult<Py<DynWinRTStruct>> {
+        let py = slf.py();
         let index = checked_index(index)?;
-        let data = self
+        let data = slf
+            .try_borrow()?
             .data()?
             .get_field_struct_checked(index)
             .map_err(map_dynwinrt_error)?;
@@ -6148,6 +6166,38 @@ mod tests {
                 .release()
                 .unwrap();
             unsafe { windows::Win32::System::WinRT::RoUninitialize() };
+
+            // tracked_native_array / tracked_native_struct probe IAgileObject while detached.
+            let probe_iunk = probe_val.borrow().0.as_object().unwrap();
+            let array_val = Bound::new(
+                py,
+                DynWinRTValue::new(dynwinrt::WinRTValue::Array(
+                    dynwinrt::ArrayData::from_values(
+                        table.object(),
+                        &[dynwinrt::WinRTValue::Object(probe_iunk.clone())],
+                    ),
+                )),
+            )
+            .unwrap();
+            let before_array = observed.lock().unwrap().len();
+            let extracted_array = DynWinRTValue::as_array(&array_val).unwrap();
+            assert!(observed.lock().unwrap().len() > before_array);
+            extracted_array.borrow_mut(py).release().unwrap();
+
+            let struct_type = table.struct_type("Tests.GilProbeStruct", &[table.object()]);
+            let mut struct_data = struct_type.default_value();
+            let before_setup = observed.lock().unwrap().len();
+            struct_data.set_field_object(0, Some(&probe_iunk)).unwrap();
+            // Discard the QI performed by raw Rust test setup above.
+            observed.lock().unwrap().truncate(before_setup);
+            let struct_val = Bound::new(
+                py,
+                DynWinRTValue::new(dynwinrt::WinRTValue::Struct(struct_data)),
+            )
+            .unwrap();
+            let extracted_struct = DynWinRTValue::as_struct(&struct_val).unwrap();
+            assert!(observed.lock().unwrap().len() > before_setup);
+            extracted_struct.borrow_mut(py).release().unwrap();
 
             let caller_thread = thread::current().id();
             let events = observed.lock().unwrap();
