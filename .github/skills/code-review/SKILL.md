@@ -98,8 +98,8 @@ than forcing every change through recent bug patterns.
 - **Apartment identity, implicit MTA & shutdown gates:** With implicit MTA
   leaving `managed_apartment_depth() == 0` by default, audit `depth > 0` gates
   (e.g., `callback_native_argument`, tracking fast paths) so zero-boilerplate
-  and external-apartment callers keep non-agile owner checks (`owner = None`)
-  and post-finalization quarantine. Ownership tokens (e.g., `NativeOwner`) must
+  and external-apartment callers never fall back to `owner = None` or lose
+  non-agile owner checks and post-finalization quarantine. Ownership tokens (e.g., `NativeOwner`) must
   combine thread, OS apartment category (`CoGetApartmentType` STA vs MTA), and
   managed STA epoch so external `CoInitializeEx(STA)` / `CoUninitialize()`
   transitions cannot alias `sta_epoch == 0` across MTA↔STA boundaries; when
