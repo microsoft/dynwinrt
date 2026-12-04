@@ -334,12 +334,14 @@ impl<'a> ScopePlan<'a> {
         &self.aliases
     }
 
+    #[allow(dead_code)]
     pub(crate) fn has_legacy_fallback(&self) -> bool {
         self.groups
             .iter()
             .any(|group| group.legacy_fallback.is_some())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn has_legacy_int_guard(&self) -> bool {
         self.groups
             .iter()

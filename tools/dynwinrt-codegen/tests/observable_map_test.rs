@@ -193,7 +193,7 @@ fn standalone_map_interfaces_declare_their_native_dispatch() {
             "{py}"
         );
         assert!(
-            py.contains(&format!("self._obj = obj.cast(IID_{name})")),
+            py.contains(&format!("_dynwinrt_interface_iid = IID_{name}")),
             "{py}"
         );
         let pyi = common::generate_interface_stub(interface, &map_known_types(), &map_delegates());
@@ -234,7 +234,9 @@ fn observable_map_projects_python_mutable_mapping_and_typed_events() {
         .find("_observable_obj = obj.cast(IID_IObservableMap_String_Object)")
         .expect("observable IID validation");
     let companion = py
-        .find(&format!("{map_base}._set_native(self, obj)"))
+        .find(&format!(
+            "_companion = {map_base}\n        _companion._set_native(self, obj, cache=cache, _iid=_companion._dynwinrt_interface_iid)"
+        ))
         .expect("mutable map companion");
     let saved = py
         .find("self._observable_obj = _observable_obj")
@@ -380,27 +382,15 @@ fn runtime_class_map_changed_events_project_observable_sender_and_arguments() {
         ),
         "{py}"
     );
-    let type_checking = py
-        .split_once("if TYPE_CHECKING:\n")
-        .map(|(_, rest)| rest.split_once("\n\n").map_or(rest, |(block, _)| block))
-        .unwrap_or_else(|| panic!("missing TYPE_CHECKING imports:\n{py}"));
-    for imported in [
-        "import IObservableMap_String_Object  # noqa: F401",
-        "import IMapChangedEventArgs_String  # noqa: F401",
-    ] {
-        assert!(type_checking.contains(imported), "{py}");
-    }
     // The projected sender comes from the standalone observable-map module,
     // so the class module no longer embeds a protocol-less duplicate.
     assert!(!py.contains("\nclass IObservableMap_String_Object"), "{py}");
     assert!(
-        py.contains("\nclass IMap_String_Object(_WinRTMutableMappingMixin):"),
+        py.contains("\nclass IMap_String_Object(_WinRTMutableMappingMixin, _InterfaceBase):"),
         "{py}"
     );
     assert!(
-        py.contains(
-            "class IMap_String_Object(_WinRTMutableMappingMixin):\n    _dynwinrt_interface_type = True\n    _dynwinrt_interface_iid = IID_IMap_String_Object\n    _dynwinrt_map_dispatch = (IID_IMap_String_Object, '_obj')"
-        ),
+        py.contains("_dynwinrt_interface_iid = IID_IMap_String_Object\n    _dynwinrt_map_dispatch = (IID_IMap_String_Object, '_obj')"),
         "{py}"
     );
 
@@ -479,12 +469,6 @@ fn runtime_class_vector_changed_events_import_observable_sender_and_arguments() 
         )),
         "{py}"
     );
-    for imported in [
-        "import IObservableVector_String  # noqa: F401",
-        "IVectorChangedEventArgs  # noqa: F401",
-    ] {
-        assert!(py.contains(imported), "{py}");
-    }
     assert!(!py.contains("\nclass IObservableVector_String"), "{py}");
 
     let pyi = common::generate_class_stub(&class, &known_types, &delegates, &HashSet::new());
@@ -617,6 +601,11 @@ fn windows_observable_maps_type_and_project_map_changed_handlers() {
         } else {
             "_obj"
         };
+        let iid_attr = if class == "property_set" {
+            "_dynwinrt_collection_iid"
+        } else {
+            "_dynwinrt_default_iid"
+        };
         assert!(
             class_py.contains(&format!(
                 "_dynwinrt_map_dispatch = (IID_IMap_String_{value}, '{dispatch}')"
@@ -624,9 +613,7 @@ fn windows_observable_maps_type_and_project_map_changed_handlers() {
             "{class_py}"
         );
         assert!(
-            class_py.contains(&format!(
-                "self.{dispatch} = obj.cast(IID_IMap_String_{value})"
-            )),
+            class_py.contains(&format!("{iid_attr} = IID_IMap_String_{value}")),
             "{class_py}"
         );
         for py in [&class_py, &interface_py] {
@@ -640,12 +627,6 @@ fn windows_observable_maps_type_and_project_map_changed_handlers() {
                 "class IObservableMap_String_{value}(_dynwinrt_symbol('{map_module}', 'IMap_String_{value}')):",
             )),
             "{interface_py}"
-        );
-        assert!(
-            class_py.contains(&format!(
-                "import IObservableMap_String_{value}  # noqa: F401"
-            )),
-            "{class_py}"
         );
 
         let class_pyi = output.read(&format!("windows__foundation__collections__{class}.pyi"));
@@ -698,7 +679,9 @@ fn windows_observable_map_returns_emit_their_mutable_map_base() {
     );
     let map = output.read("windows__foundation__collections__i_map_string_string.py");
     assert!(
-        map.contains("class IMap_String_String(_WinRTMutableMappingMixin):"),
+        map.contains(
+            "class IMap_String_String(_WinRTMutableMappingMixin, _UnsupportedInterfaceBase):"
+        ),
         "{map}"
     );
 }

@@ -61,7 +61,7 @@ fn stubs_model_runtime_class_and_interface_bases_without_runtime_inheritance() {
         "{interface_stub}"
     );
     assert!(
-        interface_stub.contains("from typing import Protocol, Self"),
+        interface_stub.contains("from typing import Protocol"),
         "{interface_stub}"
     );
     assert!(
@@ -103,7 +103,7 @@ fn stubs_model_runtime_class_and_interface_bases_without_runtime_inheritance() {
         &HashSet::new(),
     );
     assert!(
-        class_stub.contains("from .contoso__base import _BaseIdentity"),
+        class_stub.contains("from .contoso__base import ") && class_stub.contains("_BaseIdentity"),
         "{class_stub}"
     );
     assert!(
@@ -239,7 +239,8 @@ fn real_windows_metadata_exposes_xaml_and_stream_typing_relationships() {
         "{with_content_stub}"
     );
     assert!(
-        with_content_runtime.contains("def as_interface(self, interface_class):"),
+        with_content_runtime
+            .contains("class IRandomAccessStreamWithContentType(_ImplementableInterfaceBase):"),
         "{with_content_runtime}"
     );
     assert!(

@@ -95,32 +95,31 @@ fn generated_interface_constructor_validates_before_retaining_or_caching() {
         return;
     };
     let buffer = generated.module("windows__storage__streams__i_buffer.py");
-    let initializer = buffer
-        .split("def _set_native(self, obj: DynWinRTValue, *, cache=True):\n")
+    assert!(
+        buffer.contains("class IBuffer(_DynWinRTBufferBase, _ImplementableInterfaceBase):")
+            && buffer.contains("_dynwinrt_interface_iid = IID_IBuffer"),
+        "{buffer}"
+    );
+    let support = generated.module("_runtime.py");
+    let initializer = support
+        .split("def _set_native(self, obj: DynWinRTValue, *, cache=True, _iid=None):\n")
         .nth(1)
         .expect("IBuffer native initializer")
         .split("    def __init__")
         .next()
         .unwrap();
     assert!(
-        initializer.contains("self._obj = obj.cast(IID_IBuffer)")
+        initializer.contains("self._obj = obj.cast(iid)")
             && !initializer.contains("self._obj = obj\n"),
         "{initializer}"
     );
-    let validated = initializer
-        .find("self._obj = obj.cast(IID_IBuffer)")
-        .unwrap();
+    let validated = initializer.find("self._obj = obj.cast(iid)").unwrap();
     let cached = initializer.find("_dynwinrt_cache_projected(self)").unwrap();
     assert!(validated < cached, "{initializer}");
     assert!(
-        buffer.contains(
-            "return _dynwinrt_projected_from_native(cls, args[0], '_set_native', release_redundant=False)"
-        ) && buffer.contains("return cls._from_native(obj.cast(IID_IBuffer))"),
-        "{buffer}"
-    );
-    let support = generated.module("_runtime.py");
-    assert!(
-        support.contains("_dynwinrt_projected_from_native"),
+        support.contains(
+            "_dynwinrt_projected_from_native(\n                cls, args[0], '_set_native', release_redundant=False"
+        ) && support.contains("return cls._from_native(obj.cast(iid))"),
         "{support}"
     );
 }

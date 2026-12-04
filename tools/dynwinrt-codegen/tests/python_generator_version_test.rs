@@ -251,7 +251,8 @@ fn same_version_flat_layout_is_rejected_and_clean_src_regeneration_keeps_import_
     assert!(fixture.output.join("src\\bindings\\__init__.py").is_file());
     assert!(!fixture.output.join("__init__.py").exists());
     let project = fs::read_to_string(fixture.output.join("pyproject.toml")).unwrap();
-    assert!(project.contains("package-dir = { \"\" = \"src\" }"));
+    assert!(project.contains("package-dir = \"src\""));
+    assert!(project.contains("build-backend = \"_dynwinrt_build\""));
     assert!(project.contains("name = \"bindings\""));
 }
 

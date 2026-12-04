@@ -70,7 +70,7 @@ fn sdk_color_palette_resources_projects_inherited_generic_map_interfaces() {
     let py = common::generate_class(&class, &known_types, &HashSet::new(), &HashSet::new());
     assert!(js.contains("lookup(") && js.contains("insert("), "{js}");
     assert!(
-        py.contains("class ColorPaletteResources(_WinRTMutableMappingMixin):")
+        py.contains("class ColorPaletteResources(_WinRTMutableMappingMixin, _RuntimeClassBase):")
             && py.contains("def lookup(")
             && py.contains("def insert("),
         "{py}"

@@ -252,7 +252,7 @@ fn enum_projection_preserves_backing_type_in_properties_arrays_structs_and_callb
                 "s.get_u32(0)",
                 "s.set_u32(0,",
                 ".to_u32_list()",
-                "v <= 4294967295",
+                "'u32'",
             ] {
                 assert!(py.contains(expected), "{expected}: {py}");
             }

@@ -64,11 +64,10 @@ fn system_returned_class_keeps_only_internal_native_wrapping() {
     let py = common::generate_class(&class, &known, &HashSet::new(), &HashSet::new());
     let pyi = common::generate_class_stub(&class, &known, &HashSet::new(), &HashSet::new());
 
-    assert!(py.contains("def _from_native(cls, obj: DynWinRTValue):"));
+    assert!(py.contains("class SystemResult(_RuntimeClassBase):"));
     assert!(py.contains("_dynwinrt_runtime_class_type = True"));
     assert!(!py.contains("from_value = classmethod"), "{py}");
-    assert!(py.contains("isinstance(args[0], DynWinRTValue)"));
-    assert!(py.contains("SystemResult cannot be constructed directly"));
+    assert!(!py.contains("def __init__("));
     assert!(!py.contains("self._set_native(type(self).create("));
     assert!(!py.contains("_IActivationFactory ="));
     assert!(pyi.contains("def __init__(self, _not_constructible: NoReturn) -> None: ..."));
@@ -98,18 +97,15 @@ fn static_only_class_has_only_qi_checked_projection_entry() {
     let py = common::generate_class(&class, &known, &HashSet::new(), &HashSet::new());
     let pyi = common::generate_class_stub(&class, &known, &HashSet::new(), &HashSet::new());
 
-    assert!(
-        py.contains("def _from_native(cls, obj: DynWinRTValue):"),
-        "{py}"
-    );
+    assert!(py.contains("class ApiInformation(_ProjectedBase):"), "{py}");
     assert!(
         py.contains("_dynwinrt_projectable_class_type = True"),
         "{py}"
     );
-    assert!(py.contains("self._obj = obj.cast(IID_IApiInformation)"));
+    assert!(py.contains("_dynwinrt_default_iid = IID_IApiInformation"));
     assert!(!py.contains("_dynwinrt_runtime_class_type = True"), "{py}");
     assert!(!py.contains("from_value = classmethod"), "{py}");
-    assert!(py.contains("isinstance(args[0], DynWinRTValue)"), "{py}");
+    assert!(!py.contains("_RuntimeClassBase"), "{py}");
     assert!(!py.contains("def as_interface("), "{py}");
     assert!(!pyi.contains("def from_value("), "{pyi}");
     assert!(!pyi.contains("_DynWinRTRuntimeClass"), "{pyi}");
@@ -157,7 +153,7 @@ fn static_only_class_has_only_qi_checked_projection_entry() {
                 "{namespace}.{name}:\n{py}"
             );
             assert_eq!(
-                py.contains("def _from_native(cls, obj: DynWinRTValue):"),
+                py.contains("(_ProjectedBase):"),
                 has_qi_default,
                 "{namespace}.{name}:\n{py}"
             );
@@ -248,7 +244,7 @@ fn externally_returned_empty_class_keeps_native_projection() {
 
     assert!(py.contains("_dynwinrt_runtime_class_type = True"), "{py}");
     assert!(
-        py.contains("def _from_native(cls, obj: DynWinRTValue):"),
+        py.contains("class DeviceWatcherTrigger(_RuntimeClassBase):"),
         "{py}"
     );
     assert!(pyi.contains("_DynWinRTRuntimeClass"), "{pyi}");
@@ -285,7 +281,7 @@ fn externally_returned_empty_class_with_static_interface_keeps_native_projection
     let py = common::generate_class(&class, &known, &HashSet::new(), &HashSet::new());
     let pyi = common::generate_class_stub(&class, &known, &HashSet::new(), &HashSet::new());
     assert!(
-        py.contains("def _from_native(cls, obj: DynWinRTValue):"),
+        py.contains("class ExternallyReturned(_RuntimeClassBase):"),
         "{py}"
     );
     assert!(py.contains("_dynwinrt_runtime_class_type = True"), "{py}");
@@ -293,7 +289,10 @@ fn externally_returned_empty_class_with_static_interface_keeps_native_projection
 
     class.is_referenced_as_value = false;
     let static_only = common::generate_class(&class, &known, &HashSet::new(), &HashSet::new());
-    assert!(static_only.contains("def _from_native("), "{static_only}");
+    assert!(
+        static_only.contains("class ExternallyReturned(_ProjectedBase):"),
+        "{static_only}"
+    );
     assert!(
         static_only.contains("_dynwinrt_projectable_class_type = True"),
         "{static_only}"
@@ -338,8 +337,8 @@ fn only_referenced_public_factory_metadata_becomes_a_constructor() {
 
     assert!(py.contains("type(self).create_result(_bound[0])"));
     assert!(!py.contains("self._set_native(type(self).create()._obj)"));
-    assert!(py.contains("Expected one of: SystemResult(value: str)"));
-    assert!(!py.contains("Expected one of: SystemResult()"));
+    assert!(py.contains("_dynwinrt_ctor_error('SystemResult', \"SystemResult(value: str)\""));
+    assert!(!py.contains("SystemResult()"));
     assert!(pyi.contains("def __init__(self, value: str) -> None: ..."));
     assert!(!pyi.contains("def __init__(self) -> None: ..."));
 }
@@ -467,7 +466,7 @@ fn constructor_diagnostics_use_public_python_parameters_and_types() {
     let pyi = common::generate_class_stub(&class, &known, &HashSet::new(), &HashSet::new());
     let diagnostic = py
         .lines()
-        .find(|line| line.contains("No matching constructor"))
+        .find(|line| line.contains("_dynwinrt_ctor_error("))
         .expect("constructor diagnostic");
     assert!(diagnostic.contains("SystemResult()"), "{diagnostic}");
     assert!(

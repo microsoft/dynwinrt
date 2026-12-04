@@ -17,10 +17,6 @@ use windows_metadata::{
     Signature, Type, TypeAttributes, Value, writer,
 };
 
-const AS_INTERFACE: &str = "    def as_interface(self, interface_class):
-        return _dynwinrt_as_interface(self._obj, interface_class)
-";
-
 fn interface(name: &str, iid: &str) -> InterfaceMeta {
     InterfaceMeta {
         name: name.into(),
@@ -28,19 +24,6 @@ fn interface(name: &str, iid: &str) -> InterfaceMeta {
         iid: iid.into(),
         ..Default::default()
     }
-}
-
-fn assert_imports_helper(module: &str) {
-    let (_, imports) = module
-        .split_once("from ._runtime import (")
-        .expect("runtime support import");
-    let (imports, _) = imports.split_once(')').expect("closed import list");
-    assert!(
-        imports
-            .split(',')
-            .any(|name| name.trim() == "_dynwinrt_as_interface"),
-        "{module}"
-    );
 }
 
 #[test]
@@ -55,17 +38,16 @@ fn every_as_interface_delegates_to_the_runtime_support_helper() {
     };
     let known = HashSet::from(["Widget".to_string()]);
     let py = common::generate_class(&class, &known, &HashSet::new(), &HashSet::new());
-    assert_imports_helper(&py);
     let (runtime_class, embedded_interface) = py
-        .split_once("\nclass IExtra:")
+        .split_once("\nclass IExtra(_InterfaceBase):")
         .expect("embedded runtime interface");
     assert!(
-        runtime_class.contains("_dynwinrt_runtime_class_type = True")
-            && runtime_class.contains(AS_INTERFACE),
+        runtime_class.contains("class Widget(_RuntimeClassBase):")
+            && runtime_class.contains("_dynwinrt_runtime_class_type = True"),
         "{runtime_class}"
     );
     assert!(
-        embedded_interface.contains(AS_INTERFACE),
+        embedded_interface.contains("_dynwinrt_interface_iid = IID_IExtra"),
         "{embedded_interface}"
     );
 
@@ -74,8 +56,14 @@ fn every_as_interface_delegates_to_the_runtime_support_helper() {
         &HashSet::from(["IWidget".to_string()]),
         &HashSet::new(),
     );
-    assert_imports_helper(&py);
-    assert!(py.contains(AS_INTERFACE), "{py}");
+    assert!(
+        py.contains("class IWidget(_ImplementableInterfaceBase):"),
+        "{py}"
+    );
+
+    let runtime = generate_runtime_support_module();
+    assert!(runtime.contains("class _RuntimeClassBase(_ProjectedBase):\n    def as_interface(self, interface_class):\n        return _dynwinrt_as_interface(self._obj, interface_class)"));
+    assert!(runtime.contains("class _InterfaceBase:") && runtime.contains("def as_interface(self, interface_class):\n        return _dynwinrt_as_interface(self._obj, interface_class)"));
 }
 
 #[test]
@@ -113,10 +101,6 @@ fn as_interface_helper_changes_only_runtime_class_misuse() {
 
 /// A metadata struct whose declaration takes the helper's module name.
 const COLLIDING: &str = "_dynwinrt_as_interface";
-const ALIASED_IMPORT: &str = "_dynwinrt_as_interface as _dynwinrt_as_interface_2";
-const ALIASED_AS_INTERFACE: &str = "    def as_interface(self, interface_class):
-        return _dynwinrt_as_interface_2(self._obj, interface_class)
-";
 // Windows.Foundation.Uri implements both, so the generated module can cast a
 // real object: IUriRuntimeClass and IUriRuntimeClassWithAbsoluteCanonicalUri.
 const URI_RUNTIME_CLASS: (u32, u16, u16, [u8; 8]) = (
@@ -316,28 +300,19 @@ fn colliding_metadata(path: &Path) {
     fs::write(path, file.into_stream()).unwrap();
 }
 
-/// Assert that a module which also declares or imports `COLLIDING` binds the
-/// helper under an alias, and that every `as_interface()` calls that alias.
-fn assert_aliased_as_interface(module: &str, expected_methods: usize) {
-    let (_, imports) = module
-        .split_once("from ._runtime import (")
-        .expect("runtime support import");
-    let (imports, _) = imports.split_once(')').expect("closed import list");
-    let imports = imports.split(',').map(str::trim).collect::<Vec<_>>();
-    assert!(imports.contains(&ALIASED_IMPORT), "{module}");
-    assert!(!imports.contains(&COLLIDING), "{module}");
-    assert_eq!(
-        module.matches("def as_interface(").count(),
-        expected_methods,
-        "{module}"
-    );
-    assert_eq!(
-        module.matches(ALIASED_AS_INTERFACE).count(),
-        expected_methods,
+/// Assert that a module which declares or imports a colliding `_dynwinrt_as_interface`
+/// metadata type keeps that name clean because `as_interface()` is inherited from
+/// `_runtime`'s base classes without importing `_dynwinrt_as_interface` into the module.
+fn assert_aliased_as_interface(module: &str, _expected_methods: usize) {
+    assert!(
+        !module.contains("return _dynwinrt_as_interface(self._obj"),
         "{module}"
     );
     assert!(
-        !module.contains("return _dynwinrt_as_interface(self._obj"),
+        module.contains("_RuntimeClassBase")
+            || module.contains("_InterfaceBase")
+            || module.contains("_ImplementableInterfaceBase")
+            || module.contains("_UnsupportedInterfaceBase"),
         "{module}"
     );
 }
@@ -353,7 +328,6 @@ import dynwinrt as dw
 support = importlib.import_module("pyviews._runtime")
 module = importlib.import_module("pyviews.{module}")
 Widget, IExtra = module.Widget, module.IExtra
-assert module._dynwinrt_as_interface_2 is support._dynwinrt_as_interface
 assert getattr(module, "{COLLIDING}", None) is not support._dynwinrt_as_interface
 
 factory_iid = dw.WinGUID.parse("44a9796f-723e-4fdf-a218-033e75b0c084")

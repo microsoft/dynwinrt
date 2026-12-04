@@ -22,11 +22,12 @@ use crate::codegen::winrt::shared::imports::ireference_inner_type;
 
 pub(super) use super::naming::{format_py_type_import, py_struct_export_names};
 
-pub(super) fn generate_struct_stub_imports(
+pub(super) fn generate_struct_stub_imports_filtered(
     context: &PythonProjectionContext,
     structs: &[TypeMeta],
+    used: &std::collections::HashSet<&str>,
 ) -> String {
-    let mut imports = structs
+    let lines = structs
         .iter()
         .filter_map(|typ| {
             let TypeMeta::Struct { .. } = typ else {
@@ -45,9 +46,7 @@ pub(super) fn generate_struct_stub_imports(
             ))
         })
         .collect::<Vec<_>>();
-    imports.sort();
-    imports.dedup();
-    imports.concat()
+    super::generator::imports::filter_relative_import_lines(lines, used).concat()
 }
 
 pub(super) fn emit_struct_stub(context: &PythonProjectionContext, s: &TypeMeta) -> String {

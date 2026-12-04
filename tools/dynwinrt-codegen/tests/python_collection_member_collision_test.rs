@@ -535,7 +535,9 @@ with RoApartment(1), projected_lifetime_scope():
         (NativeVector, ("extend", "iadd__", "__iadd__")),
         (NativePropertyMap, ("update",)),
     ):
-        path = Path(cls.__init__.__code__.co_filename)
+        member = getattr(cls, names[0])
+        fn = member.fget if isinstance(member, property) else member
+        path = Path(fn.__code__.co_filename)
         node = next(node for node in ast.parse(path.read_text(encoding="utf-8")).body
                     if isinstance(node, ast.ClassDef) and node.name == cls.__name__)
         for name in names:

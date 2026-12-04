@@ -72,7 +72,7 @@ fn python_projects_copied_ibuffer_conversions() {
     let implementation = common::generate_class(&class, &known, &HashSet::new(), &HashSet::new());
     let stub = common::generate_class_stub(&class, &known, &HashSet::new(), &HashSet::new());
     assert!(implementation.contains("from dynwinrt.dynwinrt import _DynWinRTBufferBase"));
-    assert!(implementation.contains("class Buffer(_DynWinRTBufferBase):"));
+    assert!(implementation.contains("class Buffer(_DynWinRTBufferBase, _ProjectedBase):"));
     assert!(
         implementation
             .contains("def from_bytes(data: bytes | bytearray | memoryview) -> 'Buffer':")
@@ -96,7 +96,9 @@ fn python_projects_copied_ibuffer_conversions() {
         &HashSet::new(),
     );
     assert!(implementation.contains("from dynwinrt.dynwinrt import _DynWinRTBufferBase"));
-    assert!(implementation.contains("class IBuffer(_DynWinRTBufferBase):"));
+    assert!(
+        implementation.contains("class IBuffer(_DynWinRTBufferBase, _ImplementableInterfaceBase):")
+    );
     assert!(
         implementation
             .contains("def from_bytes(data: bytes | bytearray | memoryview) -> 'IBuffer':")
