@@ -158,6 +158,7 @@ fn generated_interfaces_lazily_import_input_and_output_delegate_helpers() {
             && js.contains("__get_AsyncHandlerFromValue")
             && js.contains("__get_DataProviderHandlerFromValue")
             && js.contains("__get_projectOwnedDelegate")
+            && !js.contains(".asArray().toValues(), (__get_AsyncHandlerFromValue())")
             && !js.contains("new AsyncHandler")
             && !js.contains("__get_AsyncHandler()"),
         "{js}",
@@ -596,6 +597,131 @@ fn generic_collections_of_delegates_project_callable_elements_and_values() {
         map_pyi.contains("MutableMapping[str, AsyncHandlerCallable | None]")
             && map_pyi.contains("def lookup(self, key: str) -> AsyncHandlerCallable | None: ..."),
         "{map_pyi}"
+    );
+}
+
+#[test]
+fn parameterized_delegate_collection_inputs_handle_null_safely() {
+    let notice_string = TypeMeta::Parameterized {
+        namespace: "Contoso".into(),
+        name: "Notice`1".into(),
+        piid: "5d5168f9-0002-0003-0405-060708090a0b".into(),
+        args: vec![TypeMeta::String],
+    };
+    let vector = InterfaceMeta {
+        name: "IVector_Notice_String".into(),
+        namespace: "Windows.Foundation.Collections".into(),
+        iid: "913337e9-11a1-4345-a3a2-4e7f956e222d".into(),
+        generic_piid: Some("913337e9-11a1-4345-a3a2-4e7f956e222d".into()),
+        generic_args: vec![notice_string.clone()],
+        methods: vec![
+            MethodMeta {
+                name: "GetAt".into(),
+                raw_name: "GetAt".into(),
+                vtable_index: 6,
+                params: vec![ParamMeta {
+                    name: "index".into(),
+                    typ: TypeMeta::U32,
+                    direction: ParamDirection::In,
+                }],
+                return_type: Some(notice_string.clone()),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "IndexOf".into(),
+                raw_name: "IndexOf".into(),
+                vtable_index: 9,
+                params: vec![
+                    ParamMeta {
+                        name: "value".into(),
+                        typ: notice_string.clone(),
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "index".into(),
+                        typ: TypeMeta::U32,
+                        direction: ParamDirection::Out,
+                    },
+                ],
+                return_type: Some(TypeMeta::Bool),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let consumer = InterfaceMeta {
+        name: "INoticeConsumer".into(),
+        namespace: "Contoso".into(),
+        iid: "66666666-6666-6666-6666-666666666666".into(),
+        methods: vec![MethodMeta {
+            name: "Accept".into(),
+            raw_name: "Accept".into(),
+            vtable_index: 6,
+            params: vec![ParamMeta {
+                name: "items".into(),
+                typ: TypeMeta::Parameterized {
+                    namespace: "Windows.Foundation.Collections".into(),
+                    name: "IVector".into(),
+                    piid: "913337e9-11a1-4345-a3a2-4e7f956e222d".into(),
+                    args: vec![notice_string],
+                },
+                direction: ParamDirection::In,
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let notice_name = dynwinrt_codegen::codegen::winrt::javascript::parameterized_name(
+        "Contoso",
+        "Notice`1",
+        "5d5168f9-0002-0003-0405-060708090a0b",
+        &[TypeMeta::String],
+    );
+    let known_types = HashSet::from([
+        "IVector_Notice_String".into(),
+        "INoticeConsumer".into(),
+        notice_name.clone(),
+    ]);
+    let delegates = HashSet::from([notice_name.clone()]);
+    let signatures = HashMap::from([(notice_name.clone(), "(value: string) => void".into())]);
+
+    let vec_projected = project::project_interface(
+        &Default::default(),
+        &vector,
+        &known_types,
+        &delegates,
+        &signatures,
+        &HashMap::new(),
+    );
+    let vec_js = render_js::render(&vec_projected);
+    let vec_dts = render_dts::render(&vec_projected);
+    assert!(
+        vec_dts.contains(&format!(
+            "indexOf(value: {notice_name}Callable | DynWinRtValue | null): number;"
+        )) && vec_dts.contains(&format!(
+            "static create(items: ({notice_name}Callable | DynWinRtValue | null)[]): IVector_Notice_String;"
+        )),
+        "{vec_dts}"
+    );
+    assert!(
+        vec_js.contains("(value == null ? DynWinRtValue.nullValue() : _unwrap(value))")
+            && vec_js.contains("(i == null ? DynWinRtValue.nullValue() : _unwrap(i))"),
+        "{vec_js}"
+    );
+
+    let consumer_projected = project::project_interface(
+        &Default::default(),
+        &consumer,
+        &known_types,
+        &delegates,
+        &signatures,
+        &HashMap::new(),
+    );
+    let consumer_js = render_js::render(&consumer_projected);
+    assert!(
+        consumer_js
+            .contains("items.map(_i => (_i == null ? DynWinRtValue.nullValue() : _unwrap(_i)))"),
+        "{consumer_js}"
     );
 }
 

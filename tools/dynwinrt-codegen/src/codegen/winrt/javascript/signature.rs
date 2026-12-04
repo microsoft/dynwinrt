@@ -440,7 +440,10 @@ pub(crate) fn wrap_arg(
                         "({name} === null ? DynWinRtValue.nullValue() : {name} instanceof Map ? {collection} : {reference})"
                     )
                 }
-                None => format!("_unwrap({})", name),
+                None => format!(
+                    "({0} == null ? DynWinRtValue.nullValue() : _unwrap({0}))",
+                    name
+                ),
             }
         }
         TypeMeta::Array(inner) => {
@@ -592,7 +595,10 @@ fn vector_item_wrap_expr(
             let reference = nullable_reference_cast_expr(var, &iid);
             format!("({var} === null ? DynWinRtValue.nullValue() : {reference})")
         }
-        _ => format!("_unwrap({})", var),
+        _ => format!(
+            "({0} == null ? DynWinRtValue.nullValue() : _unwrap({0}))",
+            var
+        ),
     }
 }
 

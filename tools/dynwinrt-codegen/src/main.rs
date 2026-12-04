@@ -4025,8 +4025,24 @@ function projectOwnedDelegate(value, fromValue) {\n\
   }\n\
   return projected;\n\
 }\n\
-function projectOwnedDelegateArray(values, fromValue, limit = values.length) {\n\
-  const count = Math.min(values.length, Math.max(0, limit));\n\
+function projectOwnedDelegateArray(arrayValue, fromValue, limit) {\n\
+  let values;\n\
+  try {\n\
+    values = typeof arrayValue.arrayValues === 'function'\n\
+      ? arrayValue.arrayValues()\n\
+      : arrayValue.asArray().toValues();\n\
+  } catch (error) {\n\
+    try { arrayValue.release(); } catch {}\n\
+    throw error;\n\
+  }\n\
+  try { arrayValue.release(); }\n\
+  catch (error) {\n\
+    for (const value of values) {\n\
+      try { value.release(); } catch {}\n\
+    }\n\
+    throw error;\n\
+  }\n\
+  const count = limit === undefined ? values.length : Math.min(values.length, Math.max(0, limit));\n\
   const results = [];\n\
   for (let i = 0; i < count; i++) {\n\
     try { results.push(projectOwnedDelegate(values[i], fromValue)); }\n\
@@ -4120,7 +4136,7 @@ export declare function castProjectedValue<T extends object>(value: T, iid: unkn
 export declare function castProjectedValueOwned<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
 export declare function castProjectedValueBorrowed<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
 export declare function projectOwnedDelegate<T extends object>(value: unknown, fromValue: (value: any) => T | null): T | null;\n\
-export declare function projectOwnedDelegateArray<T extends object>(values: unknown[], fromValue: (value: any) => T | null, limit?: number): Array<T | null>;\n\
+export declare function projectOwnedDelegateArray<T extends object>(arrayValue: unknown, fromValue: (value: any) => T | null, limit?: number): Array<T | null>;\n\
 export interface ProjectedType<T extends object> {\n\
   readonly prototype: T;\n\
 }\n\

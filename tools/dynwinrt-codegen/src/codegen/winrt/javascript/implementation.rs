@@ -1163,7 +1163,7 @@ function __implementationCallable(callback, label) {
         projector.signature(method)
     ));
     declarations.push_str(&format!(
-        "export type {callable} = (({}) => {}) & {{ readonly _obj: DynWinRtValue; readonly __dynwinrt_delegate?: {label} }};\n",
+        "export type {callable} = (({}) => {}) & {{ readonly _obj: DynWinRtValue; readonly __dynwinrt_delegate: {label} }};\n",
         projector.parameters(method, true)?,
         projector.result_type(method, false)?,
     ));

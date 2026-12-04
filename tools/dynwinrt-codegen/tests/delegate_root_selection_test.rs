@@ -1383,7 +1383,7 @@ def consume(host: IHost, raw_host: DynWinRTValue) -> int:
                 let consumer = output.parent().unwrap().join("consumer.ts");
                 fs::write(&consumer, r#"
 import { DynWinRtValue } from '@microsoft/dynwinrt';
-import { IHost, ValueHandlerCallable, ValueHandlerCreate, ValueHandlerFromValue, ArrayHandlerCreate, VoidBytesCreate, VoidBatchCreate, ReadBatchCreate, ReadBatchFromValue, ThenOutputCreate, ThenOutputFromValue, VoidDelegateHolderCreate, releaseProjected } from './generated/index.js';
+import { IHost, IHostHandlers, ValueHandlerCallable, ValueHandlerCreate, ValueHandlerFromValue, ArrayHandlerCreate, VoidBytesCallable, VoidBytesCreate, VoidBytesFromValue, VoidBatchCreate, ReadBatchCreate, ReadBatchFromValue, ThenOutputCreate, ThenOutputFromValue, VoidDelegateHolderCreate, releaseProjected } from './generated/index.js';
 declare const host: IHost;
 declare const rawHost: DynWinRtValue;
 const native = ValueHandlerCreate((a, b, c) => ({ text: 'sum', result: a + b + c }));
@@ -1410,11 +1410,43 @@ VoidDelegateHolderCreate(({ handler }) => {
 host.useValue((a, b, c) => ({ text: 'sum', result: a + b + c }));
 host.useArrays((values, capacity) => ({ filled: Array<number>(capacity).fill(0), received: values, result: true }));
 host.useBytes(data => data.readUInt8(0));
-VoidBytesCreate(data => { const buffer: Buffer = data; buffer.readUInt8(0); }).release();
+const voidBytesRaw = VoidBytesCreate(data => { const buffer: Buffer = data; buffer.readUInt8(0); });
+const voidBytesCallable: VoidBytesCallable = VoidBytesFromValue(voidBytesRaw)!;
+host.useBytes(voidBytesCallable);
+VoidBytesCreate(voidBytesCallable).release();
+releaseProjected(voidBytesCallable);
+voidBytesRaw.release();
 // @ts-expect-error A ValueHandlerCallable must not be accepted as a VoidBytes delegate.
 host.useBytes(callback);
 // @ts-expect-error A ValueHandlerCallable must not be accepted by VoidBytesCreate.
 VoidBytesCreate(callback);
+// @ts-expect-error A plain unbranded { _obj } object must not satisfy Omit<Callable, never>.
+host.useBytes({ _obj: rawHost });
+// @ts-expect-error A plain unbranded { _obj } object must not satisfy ValueHandlerCreate.
+ValueHandlerCreate({ _obj: rawHost });
+declare const reverseValue: NonNullable<Parameters<IHostHandlers['useValue']>[0]>;
+declare const reverseBytes: NonNullable<Parameters<IHostHandlers['useBytes']>[0]>;
+// @ts-expect-error Unbranded reverse-interface delegate view rejected by host.useBytes.
+host.useBytes(reverseValue);
+// @ts-expect-error Unbranded reverse-interface delegate view rejected by VoidBytesCreate.
+VoidBytesCreate(reverseValue);
+// @ts-expect-error Unbranded reverse-interface delegate view rejected by host.useValue.
+host.useValue(reverseBytes);
+declare class OverloadedDelegateCtor {
+    constructor(handler: import('./generated/tests/callbacks/VoidBytes.js').VoidBytes | Omit<VoidBytesCallable, never>);
+    constructor(count: number);
+}
+new OverloadedDelegateCtor(data => { const buffer: Buffer = data; buffer.readUInt8(0); });
+new OverloadedDelegateCtor(voidBytesCallable);
+new OverloadedDelegateCtor(42);
+// @ts-expect-error Raw DynWinRtValue must not match overloaded delegate constructor.
+new OverloadedDelegateCtor(rawHost);
+// @ts-expect-error Unbranded { _obj } object must not match overloaded delegate constructor.
+new OverloadedDelegateCtor({ _obj: rawHost });
+// @ts-expect-error Wrong branded delegate must not match overloaded delegate constructor.
+new OverloadedDelegateCtor(callback);
+// @ts-expect-error Unbranded reverse-interface callable must not match overloaded delegate constructor.
+new OverloadedDelegateCtor(reverseValue);
 VoidBatchCreate(items => {
     // @ts-expect-error Null elements are delivered as null, not as native handles.
     const nonNull: DynWinRtValue[] = items;

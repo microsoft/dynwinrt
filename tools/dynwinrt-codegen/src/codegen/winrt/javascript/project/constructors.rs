@@ -303,7 +303,10 @@ fn constructor_dispatch(
                 // raw object. Named factories have no such ambiguity.
                 for param in &mut params {
                     if let Some(delegate) = &param.delegate_wrap {
-                        param.ts_type = delegate.delegate_name.clone();
+                        param.ts_type = format!(
+                            "{} | Omit<{}, never>",
+                            delegate.delegate_name, delegate.callable_type
+                        );
                     }
                 }
             }
@@ -450,7 +453,8 @@ mod tests {
 
     #[test]
     fn raw_delegates_are_advertised_only_when_arity_dispatch_accepts_them() {
-        let native_input = "Handler | DynWinRtDelegate | DynWinRtValue";
+        let native_input =
+            "Handler | Omit<HandlerCallable, never> | DynWinRtDelegate | DynWinRtValue";
         let mut handler = candidate(
             native_input,
             TypeMeta::Delegate {
@@ -461,6 +465,7 @@ mod tests {
         );
         handler.params[0].delegate_wrap = Some(DelegateWrapInfo {
             delegate_name: "Handler".into(),
+            callable_type: "HandlerCallable".into(),
             callback_type: "() => void".into(),
             create_function: "HandlerCreate".into(),
         });
@@ -472,7 +477,10 @@ mod tests {
             &[handler, candidate("unknown", TypeMeta::Object)],
             &[0, 1],
         );
-        assert_eq!(ambiguous.overloads[0][0].ts_type, "Handler");
+        assert_eq!(
+            ambiguous.overloads[0][0].ts_type,
+            "Handler | Omit<HandlerCallable, never>"
+        );
         assert!(
             ambiguous
                 .body_lines

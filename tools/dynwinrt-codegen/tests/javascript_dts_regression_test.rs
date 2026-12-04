@@ -121,6 +121,12 @@ fn delegate_empty_iid_and_unified_signature_contracts() {
     );
     assert!(
         unnamed_dts.contains(
+            "export type UnnamedVoidCallable = ((arg0: string) => void) & { readonly _obj: DynWinRtValue; readonly __dynwinrt_delegate: \"Tests.UnnamedVoid\" };"
+        ),
+        "{unnamed_dts}"
+    );
+    assert!(
+        unnamed_dts.contains(
             "export declare function UnnamedVoidCreate(callback: ((arg0: string) => void) | Omit<UnnamedVoidCallable, never> | DynWinRtDelegate | DynWinRtValue): DynWinRtValue;"
         ),
         "{unnamed_dts}"
@@ -318,6 +324,124 @@ fn delegate_empty_iid_and_unified_signature_contracts() {
             "export type StructNotice = (holder: { handler: StructNoticeImplementationDelegate0 | null }) => void;"
         ),
         "{struct_dts}"
+    );
+}
+
+#[test]
+fn overloaded_constructor_exports_and_imports_delegate_callable() {
+    use dynwinrt_codegen::meta::{ConstructorKind, ConstructorMeta};
+    use dynwinrt_codegen::types::{TypeKind, TypeRef};
+
+    let bytes_delegate = InterfaceMeta {
+        namespace: "Tests".into(),
+        name: "VoidBytes".into(),
+        iid: "11111111-1111-1111-1111-111111111111".into(),
+        methods: vec![
+            MethodMeta {
+                name: ".ctor".into(),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "Invoke".into(),
+                vtable_index: 3,
+                params: vec![ParamMeta {
+                    name: "data".into(),
+                    typ: TypeMeta::Array(Box::new(TypeMeta::U8)),
+                    direction: ParamDirection::In,
+                }],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let factory = InterfaceMeta {
+        namespace: "Tests".into(),
+        name: "IDualCtorFactory".into(),
+        iid: "22222222-2222-2222-2222-222222222222".into(),
+        methods: vec![
+            MethodMeta {
+                name: "CreateFromHandler".into(),
+                raw_name: "CreateFromHandler".into(),
+                vtable_index: 6,
+                params: vec![ParamMeta {
+                    name: "handler".into(),
+                    typ: TypeMeta::Delegate {
+                        namespace: "Tests".into(),
+                        name: "VoidBytes".into(),
+                        iid: "11111111-1111-1111-1111-111111111111".into(),
+                    },
+                    direction: ParamDirection::In,
+                }],
+                return_type: Some(TypeMeta::RuntimeClass {
+                    namespace: "Tests".into(),
+                    name: "DualCtor".into(),
+                    default_interface: None,
+                }),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "CreateFromCount".into(),
+                raw_name: "CreateFromCount".into(),
+                vtable_index: 7,
+                params: vec![ParamMeta {
+                    name: "count".into(),
+                    typ: TypeMeta::I32,
+                    direction: ParamDirection::In,
+                }],
+                return_type: Some(TypeMeta::RuntimeClass {
+                    namespace: "Tests".into(),
+                    name: "DualCtor".into(),
+                    default_interface: None,
+                }),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let class = ClassMeta {
+        namespace: "Tests".into(),
+        name: "DualCtor".into(),
+        full_name: "Tests.DualCtor".into(),
+        default_interface: Some(InterfaceMeta {
+            namespace: "Tests".into(),
+            name: "IDualCtor".into(),
+            iid: "33333333-3333-3333-3333-333333333333".into(),
+            ..Default::default()
+        }),
+        factory_interfaces: vec![factory],
+        constructors: vec![ConstructorMeta {
+            kind: ConstructorKind::FactoryActivation,
+            factory_interface: Some(TypeRef {
+                namespace: "Tests".into(),
+                name: "IDualCtorFactory".into(),
+                kind: TypeKind::Interface,
+            }),
+        }],
+        ..Default::default()
+    };
+    let known_types = HashSet::from(["DualCtor".into(), "VoidBytes".into()]);
+    let delegate_names = HashSet::from(["VoidBytes".into()]);
+    let (sigs, refs) = project::build_delegate_signatures(
+        &Default::default(),
+        std::slice::from_ref(&bytes_delegate),
+        &delegate_names,
+        &known_types,
+    );
+    let projected = project::project_class(
+        &Default::default(),
+        &class,
+        &known_types,
+        &delegate_names,
+        &HashSet::new(),
+        &sigs,
+        &refs,
+    );
+    let dts = render_dts::render(&projected);
+    assert!(
+        dts.contains("import { VoidBytes, VoidBytesCallable } from './VoidBytes.js';")
+            && dts.contains("constructor(handler: VoidBytes | Omit<VoidBytesCallable, never>);")
+            && dts.contains("constructor(count: number);"),
+        "{dts}"
     );
 }
 

@@ -51,7 +51,7 @@ class IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce {
     }
 
     getMany(items) {
-        return (() => { const _r = _IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce.method(9).invokeAll(this._obj, [(Array.isArray(items) ? DynWinRtArray.fromObjectValues(items.map(_i => _unwrap(_i)), DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))).toValue() : _unwrap(items))]); return _r[0].asArray().toValues().map(v => v.isNull() ? null : new (__get_IWwwFormUrlDecoderEntry())(v)).slice(0, _r[1].toNumber()); })();
+        return (() => { const _r = _IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce.method(9).invokeAll(this._obj, [(Array.isArray(items) ? DynWinRtArray.fromObjectValues(items.map(_i => (_i == null ? DynWinRtValue.nullValue() : _unwrap(_i))), DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))).toValue() : _unwrap(items))]); return _r[0].asArray().toValues().map(v => v.isNull() ? null : new (__get_IWwwFormUrlDecoderEntry())(v)).slice(0, _r[1].toNumber()); })();
     }
 
     /** JS iterator protocol: returns the current element and advances. */

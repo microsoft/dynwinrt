@@ -85,6 +85,7 @@ pub struct ProjectedParam {
 #[derive(Clone)]
 pub struct DelegateWrapInfo {
     pub delegate_name: String,
+    pub callable_type: String,
     pub callback_type: String,
     pub create_function: String,
 }

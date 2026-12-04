@@ -164,11 +164,15 @@ with RoApartment(), projected_lifetime_scope():
             DynWinRTDelegateMethod.create = original_create
             vh_mod._ValueHandler_method[0] = saved_method
 
-        # Array rollback: if element 1 fails projection, element 0's callable and element 2's raw are released.
+        # Array rollback: if element 1 fails projection, element 0's callable and remaining raw elements
+        # are released, and errors during rollback release() do not mask the original exception or abort cleanup.
         class FailingElem:
-            def __init__(self, should_fail):
+            def __init__(self, should_fail, release_boom=False, cast_release_boom=False):
                 self._fail = should_fail
+                self._release_boom = release_boom
+                self._cast_release_boom = cast_release_boom
                 self.released = False
+                self.cast_released = False
 
             def is_released(self):
                 return self.released
@@ -179,21 +183,40 @@ with RoApartment(), projected_lifetime_scope():
             def cast(self, iid):
                 if self._fail:
                     raise RuntimeError("element 1 failed")
-                return stored.cast(iid)
+                native = stored.cast(iid)
+                if not self._cast_release_boom:
+                    return native
+
+                class BoomNative:
+                    def is_released(self_inner):
+                        return native.is_released()
+
+                    def release(self_inner):
+                        if not self.cast_released:
+                            self.cast_released = True
+                            native.release()
+                            raise RuntimeError("projected rollback release boom")
+
+                return BoomNative()
 
             def release(self):
                 self.released = True
+                if self._release_boom:
+                    raise RuntimeError("remaining rollback release boom")
 
-        e0, e1, e2 = FailingElem(False), FailingElem(True), FailingElem(False)
+        e0 = FailingElem(False, cast_release_boom=True)
+        e1 = FailingElem(True)
+        e2 = FailingElem(False, release_boom=True)
+        e3 = FailingElem(False)
         try:
             runtime_mod._dynwinrt_wrap_delegates(
-                "tests__callbacks__value_handler", "ValueHandlerFromValue", [e0, e1, e2]
+                "tests__callbacks__value_handler", "ValueHandlerFromValue", [e0, e1, e2, e3]
             )
         except RuntimeError as error:
-            assert "element 1 failed" in str(error)
+            assert "element 1 failed" in str(error), str(error)
         else:
             raise AssertionError("_dynwinrt_wrap_delegates must propagate element failure")
-        assert e0.released and e1.released and e2.released
+        assert e0.released and e0.cast_released and e1.released and e2.released and e3.released
 
         assert owner.value.use_arrays(array_handler)
         assert callbacks == 5

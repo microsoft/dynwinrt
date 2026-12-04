@@ -343,10 +343,16 @@ def _dynwinrt_wrap_delegates(module, name, values, limit=None):
         except BaseException:
             for remaining in values[index + 1:]:
                 if not remaining.is_released():
-                    remaining.release()
+                    try:
+                        remaining.release()
+                    except Exception:
+                        pass
             for item in results:
                 if item is not None and not item._obj.is_released():
-                    item._obj.release()
+                    try:
+                        item._obj.release()
+                    except Exception:
+                        pass
             raise
     for remaining in values[count:]:
         if not remaining.is_released():

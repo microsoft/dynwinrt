@@ -2241,6 +2241,7 @@ fn project_params(
                         &context.delegate_helper_name(&orig_name, "delegate-create", "Create"),
                     ),
                     delegate_name: orig_name,
+                    callable_type: callable,
                     callback_type: sig.clone(),
                 });
             } else if context.delegate_name(&p.typ).is_some() || delegate_names.contains(&ts) {

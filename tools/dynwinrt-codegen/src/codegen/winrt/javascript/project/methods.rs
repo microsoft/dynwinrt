@@ -129,7 +129,7 @@ pub(super) fn convert_projected_return(
                 let from_value =
                     ref_marker(&context.delegate_helper_name(&name, "delegate-wrap", "FromValue"));
                 format!(
-                    "{}({expr}.asArray().toValues(), {from_value})",
+                    "{}({expr}, {from_value})",
                     ref_marker("projectOwnedDelegateArray"),
                 )
             } else {
@@ -371,11 +371,13 @@ fn project_multi_output(
                     && let Some(name) =
                         supported_delegate_name(context, inner, delegate_names, delegate_sigs)
                 {
-                    let from_value = ref_marker(
-                        &context.delegate_helper_name(&name, "delegate-wrap", "FromValue"),
-                    );
+                    let from_value = ref_marker(&context.delegate_helper_name(
+                        &name,
+                        "delegate-wrap",
+                        "FromValue",
+                    ));
                     return format!(
-                        "{}(_r[{index}].asArray().toValues(), {from_value}, _r[{count_index}].toNumber())",
+                        "{}(_r[{index}], {from_value}, _r[{count_index}].toNumber())",
                         ref_marker("projectOwnedDelegateArray"),
                     );
                 }
@@ -807,19 +809,20 @@ pub(super) fn project_static_method(
             let from_value =
                 ref_marker(&context.delegate_helper_name(&name, "delegate-wrap", "FromValue"));
             if fill_array_uses_retval_count(method) {
+                let fill_index = fill_array_output_index(method).expect("FillArray output index");
                 Some(format!(
-                    "(() => {{ const _r = {}; return {}({}.toValues(), {}, _r[{}].toNumber()); }})()",
+                    "(() => {{ const _r = {}; return {}(_r[{}], {}, _r[{}].toNumber()); }})()",
                     invoke_expr,
                     ref_marker("projectOwnedDelegateArray"),
-                    arr_expr,
+                    fill_index,
                     from_value,
                     method_abi_output_count(method) - 1
                 ))
             } else {
                 Some(format!(
-                    "{}({}.toValues(), {})",
+                    "{}({}, {})",
                     ref_marker("projectOwnedDelegateArray"),
-                    arr_expr,
+                    invoke_expr,
                     from_value
                 ))
             }
@@ -1319,19 +1322,20 @@ pub(super) fn project_instance_method(
             let from_value =
                 ref_marker(&context.delegate_helper_name(&name, "delegate-wrap", "FromValue"));
             if fill_array_uses_retval_count(method) {
+                let fill_index = fill_array_output_index(method).expect("FillArray output index");
                 Some(format!(
-                    "(() => {{ const _r = {}; return {}({}.toValues(), {}, _r[{}].toNumber()); }})()",
+                    "(() => {{ const _r = {}; return {}(_r[{}], {}, _r[{}].toNumber()); }})()",
                     invoke_expr,
                     ref_marker("projectOwnedDelegateArray"),
-                    arr_expr,
+                    fill_index,
                     from_value,
                     method_abi_output_count(method) - 1
                 ))
             } else {
                 Some(format!(
-                    "{}({}.toValues(), {})",
+                    "{}({}, {})",
                     ref_marker("projectOwnedDelegateArray"),
-                    arr_expr,
+                    invoke_expr,
                     from_value
                 ))
             }

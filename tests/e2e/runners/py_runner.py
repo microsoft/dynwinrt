@@ -4135,17 +4135,65 @@ async def run_check(
 
             rb_first = create_delegate(lambda s, a: None)
             rb_third = create_delegate(lambda s, a: None)
+
+            class _BoomRollbackValue:
+                def __init__(self, inner, *, boom_self=False, boom_projected=False):
+                    self._inner = inner
+                    self._boom_self = boom_self
+                    self._boom_projected = boom_projected
+                    self.called = False
+
+                def is_released(self):
+                    return False
+
+                def is_null(self):
+                    return False
+
+                def cast(self, iid):
+                    native = self._inner.cast(iid)
+                    if not self._boom_projected:
+                        return native
+
+                    class _BoomNative:
+                        def __init__(self_inner):
+                            self_inner._boomed = False
+
+                        def is_released(self_inner):
+                            return native.is_released()
+
+                        def release(self_inner):
+                            if not self_inner._boomed:
+                                self_inner._boomed = True
+                                native.release()
+                                raise RuntimeError('projected cleanup boom')
+
+                    return _BoomNative()
+
+                def release(self):
+                    self.called = True
+                    self._inner.release()
+                    if self._boom_self:
+                        raise RuntimeError('remaining cleanup boom')
+
+            rb_boom_first = _BoomRollbackValue(
+                create_delegate(lambda s, a: None), boom_projected=True
+            )
+            rb_boom_rem = _BoomRollbackValue(
+                create_delegate(lambda s, a: None), boom_self=True
+            )
             try:
                 wrap_delegates_helper(
                     delegate_rel_module,
                     from_native_name,
-                    [rb_first, released_delegate, rb_third],
+                    [rb_first, rb_boom_first, released_delegate, rb_boom_rem, rb_third],
                 )
                 cr['error'] = '_dynwinrt_wrap_delegates accepted a released element'
                 return cr
-            except RuntimeError:
-                pass
-            if not rb_first.is_released() or not rb_third.is_released():
+            except RuntimeError as error:
+                if 'released' not in str(error):
+                    cr['error'] = f'rollback masked original error: {error}'
+                    return cr
+            if not rb_first.is_released() or not rb_third.is_released() or not rb_boom_rem.called:
                 cr['error'] = '_dynwinrt_wrap_delegates did not roll back remaining elements'
                 return cr
             counters['delegate'] = 1
