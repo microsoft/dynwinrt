@@ -10,18 +10,14 @@
 use core::ffi::c_void;
 use std::collections::HashMap;
 use std::sync::{
-    Mutex,
+    Arc, Mutex,
     atomic::{AtomicI64, Ordering},
 };
-use windows_core::{GUID, HRESULT, HSTRING, IUnknown, Interface};
+use windows_core::{GUID, HRESULT, IUnknown, Interface};
 
-use crate::collection_element::{
-    CollectionElementPlan, CollectionEquality, CollectionStorage, PreparedCollectionItem,
-};
-use crate::com_helpers::{
-    E_BOUNDS, E_FAIL, E_NOTIMPL, IInspectableVtbl, S_OK, com_to_usize, com_usize_addref_out,
-    com_usize_release,
-};
+use crate::collection_element::{BorrowedItem, ElementPlan, ElementSpec, ElementStorage};
+use crate::collection_vtables::VectorVtables;
+use crate::com_helpers::{E_BOUNDS, E_FAIL, E_NOTIMPL, E_POINTER, IInspectableVtbl, S_OK};
 #[allow(unused_imports)]
 use crate::com_helpers::{dual_vtable_com, inspectable_stubs, lock_or, single_vtable_com};
 
@@ -51,33 +47,40 @@ struct IterableVtbl {
     first: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
 }
 
-/// IVector<T> vtable: IInspectable + 12 methods
+/// IVector<T> vtable: IInspectable + 12 methods.
+///
+/// By-value slots are typed for the word/reference fast path. When `ElementSpec`
+/// uses `LibffiByValue`, `VectorVtables` replaces those 4 slots with libffi
+/// closures matching the native WinRT element signature.
 #[repr(C)]
-struct VectorVtbl {
-    base: IInspectableVtbl,
-    get_at: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT,
-    get_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
-    get_view: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
-    index_of: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut u32, *mut bool) -> HRESULT,
-    set_at: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> HRESULT,
-    insert_at: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> HRESULT,
-    remove_at: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
-    append: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
-    remove_at_end: unsafe extern "system" fn(*mut c_void) -> HRESULT,
-    clear: unsafe extern "system" fn(*mut c_void) -> HRESULT,
-    get_many:
+pub(crate) struct VectorVtbl {
+    pub(crate) base: IInspectableVtbl,
+    pub(crate) get_at: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT,
+    pub(crate) get_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+    pub(crate) get_view: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    pub(crate) index_of:
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut u32, *mut bool) -> HRESULT,
+    pub(crate) set_at: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> HRESULT,
+    pub(crate) insert_at: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> HRESULT,
+    pub(crate) remove_at: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+    pub(crate) append: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+    pub(crate) remove_at_end: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    pub(crate) clear: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    pub(crate) get_many:
         unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void, *mut u32) -> HRESULT,
-    replace_all: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void) -> HRESULT,
+    pub(crate) replace_all:
+        unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void) -> HRESULT,
 }
 
-/// IVectorView<T> vtable: IInspectable + 4 methods
+/// IVectorView<T> vtable: IInspectable + 4 methods.
 #[repr(C)]
-struct VectorViewVtbl {
-    base: IInspectableVtbl,
-    get_at: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT,
-    get_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
-    index_of: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut u32, *mut bool) -> HRESULT,
-    get_many:
+pub(crate) struct VectorViewVtbl {
+    pub(crate) base: IInspectableVtbl,
+    pub(crate) get_at: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT,
+    pub(crate) get_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+    pub(crate) index_of:
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut u32, *mut bool) -> HRESULT,
+    pub(crate) get_many:
         unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void, *mut u32) -> HRESULT,
 }
 
@@ -155,7 +158,7 @@ impl VectorChangedEventArgs {
         result: *mut i32,
     ) -> HRESULT {
         if result.is_null() {
-            return crate::com_helpers::E_POINTER;
+            return E_POINTER;
         }
         *result = Self::from_ptr(this).collection_change;
         S_OK
@@ -163,7 +166,7 @@ impl VectorChangedEventArgs {
 
     unsafe extern "system" fn get_index(this: *mut c_void, result: *mut u32) -> HRESULT {
         if result.is_null() {
-            return crate::com_helpers::E_POINTER;
+            return E_POINTER;
         }
         *result = Self::from_ptr(this).index;
         S_OK
@@ -174,151 +177,16 @@ impl VectorChangedEventArgs {
     }
 }
 
-/// Write a raw usize item to an output pointer, AddRef'ing if it's a COM reference type.
-/// For value types, only writes `elem_size` bytes to avoid overwriting adjacent memory.
-#[inline(always)]
-pub(crate) unsafe fn write_item_out(
-    storage: CollectionStorage,
-    raw: usize,
-    result: *mut *mut c_void,
-) {
-    if storage.is_hstring() {
-        *result = clone_hstring_raw(raw) as *mut c_void;
-    } else if storage.is_value_type() {
-        let write_size = storage.element_size();
-        debug_assert!(!storage.is_empty_only());
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                &raw as *const usize as *const u8,
-                result as *mut u8,
-                write_size,
-            );
-        }
-    } else {
-        *result = com_usize_addref_out(raw);
-    }
-}
-
-unsafe fn write_array_items(storage: CollectionStorage, items: &[usize], result: *mut *mut c_void) {
-    for (index, &raw) in items.iter().enumerate() {
-        let slot = result
-            .cast::<u8>()
-            .add(index * storage.array_stride())
-            .cast();
-        write_item_out(storage, raw, slot);
-    }
-}
-
-unsafe fn store_array_item(
-    storage: CollectionStorage,
-    values: *const *mut c_void,
-    index: usize,
-) -> usize {
-    let slot = values.cast::<u8>().add(index * storage.array_stride());
-    let raw = if storage.is_value_type() {
-        debug_assert!(!storage.is_empty_only());
-        let mut word = 0usize;
-        std::ptr::copy_nonoverlapping(
-            slot,
-            (&mut word as *mut usize).cast::<u8>(),
-            storage.element_size(),
-        );
-        word as *mut c_void
-    } else {
-        slot.cast::<*mut c_void>().read()
-    };
-    store_abi_item(storage, raw)
-}
-
-unsafe fn clone_hstring_raw(raw: usize) -> usize {
-    if raw == 0 {
-        return 0;
-    }
-    let raw_ptr = raw as *mut c_void;
-    let value: &HSTRING = &*(&raw_ptr as *const *mut c_void as *const HSTRING);
-    let cloned: *mut c_void = std::mem::transmute(value.clone());
-    cloned as usize
-}
-
-unsafe fn release_hstring_raw(raw: usize) {
-    if raw != 0 {
-        let _value: HSTRING = std::mem::transmute(raw as *mut c_void);
-    }
-}
-
-pub(crate) unsafe fn clone_stored_item(storage: CollectionStorage, raw: usize) -> usize {
-    if storage.is_hstring() {
-        clone_hstring_raw(raw)
-    } else if storage.is_value_type() {
-        raw
-    } else {
-        com_to_usize(raw as *mut c_void)
-    }
-}
-
-pub(crate) unsafe fn store_abi_item(storage: CollectionStorage, raw: *mut c_void) -> usize {
-    if storage.is_hstring() {
-        clone_hstring_raw(raw as usize)
-    } else if storage.is_value_type() {
-        normalize_value_word(raw as usize, storage.element_size())
-    } else {
-        com_to_usize(raw)
-    }
-}
-
-pub(crate) unsafe fn release_stored_item(storage: CollectionStorage, raw: usize) {
-    if storage.is_hstring() {
-        release_hstring_raw(raw);
-    } else if !storage.is_value_type() {
-        com_usize_release(raw);
-    }
-}
-
-pub(crate) unsafe fn stored_items_equal(
-    storage: CollectionStorage,
-    equality: &CollectionEquality,
-    left: usize,
-    right: usize,
-) -> bool {
-    if let Some(equal) = equality.struct_words_equal(left, right) {
-        return equal;
-    }
-    if !storage.is_hstring() {
-        return if storage.is_value_type() {
-            normalize_value_word(left, storage.element_size())
-                == normalize_value_word(right, storage.element_size())
-        } else {
-            left == right
-        };
-    }
-    if left == 0 || right == 0 {
-        return left == right;
-    }
-    let left_ptr = left as *mut c_void;
-    let right_ptr = right as *mut c_void;
-    let left: &HSTRING = &*(&left_ptr as *const *mut c_void as *const HSTRING);
-    let right: &HSTRING = &*(&right_ptr as *const *mut c_void as *const HSTRING);
-    left == right
-}
-
-fn normalize_value_word(value: usize, elem_size: usize) -> usize {
-    if elem_size == 0 || elem_size >= std::mem::size_of::<usize>() {
-        value
-    } else {
-        value & ((1usize << (elem_size * 8)) - 1)
-    }
-}
-
 // ======================================================================
 // SingleThreadedVector
 // ======================================================================
 
 /// A dynamically-constructed observable WinRT vector COM object.
 ///
-/// Stores items as raw `usize` values. For reference types (COM objects),
-/// each usize is a raw IUnknown pointer with manual AddRef/Release.
-/// For value types (structs ≤ pointer size), each usize holds the struct
-/// bytes directly — no refcounting needed.
+/// Word-sized values, `HSTRING`s, and COM references use the `Vec<usize>` fast
+/// path. All `LibffiByValue` elements (multi-word/HFA/indirect POD structs,
+/// top-level `f32`/`f64`/`GUID`, x86 `i64`/`u64`) live in a single contiguous
+/// `Layout`-aligned byte buffer with cached libffi by-value vtable closures.
 ///
 /// Implements four interfaces:
 /// - IIterable<T>: First() for iteration
@@ -326,18 +194,18 @@ fn normalize_value_word(value: usize, elem_size: usize) -> usize {
 /// - IVectorView<T>: read-only live view over the same data
 /// - IObservableVector<T>: change notifications for native controls
 #[repr(C)]
-struct SingleThreadedVector {
+pub(crate) struct SingleThreadedVector {
     vtable_iterable: *const IterableVtbl,
     vtable_vector: *const VectorVtbl,
     vtable_view: *const VectorViewVtbl,
     vtable_observable: *const ObservableVectorVtbl,
     ref_count: windows_core::imp::RefCount,
-    items: Mutex<Vec<usize>>,
+    items: Mutex<ElementStorage>,
     handlers: Mutex<HashMap<i64, IUnknown>>,
     next_token: AtomicI64,
-    storage: CollectionStorage,
-    equality: CollectionEquality,
+    spec: ElementSpec,
     iids: VectorIids,
+    vtables: Option<Arc<VectorVtables>>,
 }
 
 unsafe impl Send for SingleThreadedVector {}
@@ -358,7 +226,7 @@ impl SingleThreadedVector {
         first: Self::first,
     };
 
-    const VECTOR_VTBL: VectorVtbl = VectorVtbl {
+    pub(crate) const VECTOR_VTBL: VectorVtbl = VectorVtbl {
         base: IInspectableVtbl {
             base: windows_core::IUnknown_Vtbl {
                 QueryInterface: Self::qi_vector,
@@ -383,7 +251,7 @@ impl SingleThreadedVector {
         replace_all: Self::replace_all,
     };
 
-    const VIEW_VTBL: VectorViewVtbl = VectorViewVtbl {
+    pub(crate) const VIEW_VTBL: VectorViewVtbl = VectorViewVtbl {
         base: IInspectableVtbl {
             base: windows_core::IUnknown_Vtbl {
                 QueryInterface: Self::qi_view,
@@ -431,13 +299,16 @@ impl SingleThreadedVector {
     // ------------------------------------------------------------------
 
     unsafe extern "system" fn first(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_iterable_ptr(this);
         let items = lock_or!(me.items, E_FAIL);
-        let snapshot = items
-            .iter()
-            .map(|&raw| unsafe { clone_stored_item(me.storage, raw) })
-            .collect();
-        let iter = SingleThreadedIterator::create(snapshot, me.storage, me.iids.iterator);
+        let snapshot = match items.try_clone() {
+            Ok(snapshot) => snapshot,
+            Err(hr) => return hr,
+        };
+        let iter = SingleThreadedIterator::create(snapshot, me.iids.iterator);
         *result = iter.into_raw();
         S_OK
     }
@@ -448,6 +319,12 @@ impl SingleThreadedVector {
 
     fn observable_ptr(&self) -> *mut c_void {
         unsafe { (self as *const Self as *const *const c_void).add(3) as *mut c_void }
+    }
+
+    // Keep the owner alive across the entire mutation, including element
+    // retention/release, event callbacks, and handler destruction.
+    unsafe fn retain_mutation(this: *mut c_void) -> Option<IUnknown> {
+        IUnknown::from_raw_borrowed(&this).map(Clone::clone)
     }
 
     fn notify_changed(&self, collection_change: i32, index: u32) -> HRESULT {
@@ -486,12 +363,12 @@ impl SingleThreadedVector {
         token: *mut i64,
     ) -> HRESULT {
         if handler.is_null() || token.is_null() {
-            return crate::com_helpers::E_POINTER;
+            return E_POINTER;
         }
         let me = Self::from_observable_ptr(this);
         let borrowed = match IUnknown::from_raw_borrowed(&handler) {
             Some(handler) => handler,
-            None => return crate::com_helpers::E_POINTER,
+            None => return E_POINTER,
         };
         let next = me.next_token.fetch_add(1, Ordering::Relaxed);
         lock_or!(me.handlers, E_FAIL).insert(next, borrowed.clone());
@@ -514,34 +391,44 @@ impl SingleThreadedVector {
         index: u32,
         result: *mut *mut c_void,
     ) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_vector_ptr(this);
         let items = lock_or!(me.items, E_FAIL);
         if (index as usize) >= items.len() {
             return E_BOUNDS;
         }
-        let raw = items[index as usize];
-        write_item_out(me.storage, raw, result);
-        S_OK
+        match items.write_out(index as usize, result.cast::<u8>()) {
+            Ok(()) => S_OK,
+            Err(hr) => hr,
+        }
     }
 
     unsafe extern "system" fn get_size(this: *mut c_void, result: *mut u32) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_vector_ptr(this);
         *result = lock_or!(me.items, E_FAIL).len() as u32;
         S_OK
     }
 
     unsafe extern "system" fn get_view(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_vector_ptr(this);
         let items = lock_or!(me.items, E_FAIL);
-        let snapshot = items
-            .iter()
-            .map(|&raw| unsafe { clone_stored_item(me.storage, raw) })
-            .collect();
+        let snapshot = match items.try_clone() {
+            Ok(snapshot) => snapshot,
+            Err(hr) => return hr,
+        };
         let view = SingleThreadedVectorView::create(
             snapshot,
-            me.storage,
-            me.equality.clone(),
+            me.spec.clone(),
             me.iids.clone(),
+            me.vtables.clone(),
         );
         // WinRT ABI: get_view must return an IVectorView pointer (second vtable),
         // not the identity/IIterable pointer (first vtable).
@@ -556,39 +443,57 @@ impl SingleThreadedVector {
         index: *mut u32,
         found: *mut bool,
     ) -> HRESULT {
+        Self::index_of_impl(this, BorrowedItem::Word(value as usize), index, found)
+    }
+
+    pub(crate) unsafe fn index_of_impl(
+        this: *mut c_void,
+        needle: BorrowedItem,
+        index: *mut u32,
+        found: *mut bool,
+    ) -> HRESULT {
+        if index.is_null() || found.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_vector_ptr(this);
         // Empty-only aggregates lower to one pointer, but have no value storage.
-        if me.storage.is_empty_only() {
+        if me.spec.is_empty_only() {
             return E_NOTIMPL;
         }
         let items = lock_or!(me.items, E_FAIL);
-        let needle = value as usize;
-        for (i, &item) in items.iter().enumerate() {
-            if stored_items_equal(me.storage, &me.equality, item, needle) {
-                *index = i as u32;
-                *found = true;
-                return S_OK;
-            }
+        if let Some(pos) = items.position(needle) {
+            *index = pos as u32;
+            *found = true;
+        } else {
+            *index = 0;
+            *found = false;
         }
-        *index = 0;
-        *found = false;
         S_OK
     }
 
     unsafe extern "system" fn set_at(this: *mut c_void, index: u32, value: *mut c_void) -> HRESULT {
+        Self::set_at_impl(this, index, BorrowedItem::Word(value as usize))
+    }
+
+    pub(crate) unsafe fn set_at_impl(this: *mut c_void, index: u32, item: BorrowedItem) -> HRESULT {
+        let Some(_keep_alive) = Self::retain_mutation(this) else {
+            return E_POINTER;
+        };
         let me = Self::from_vector_ptr(this);
-        {
+        let displaced = {
             let mut items = lock_or!(me.items, E_FAIL);
             if (index as usize) >= items.len() {
                 return E_BOUNDS;
             }
-            if me.storage.is_empty_only() {
+            if me.spec.is_empty_only() {
                 return E_NOTIMPL;
             }
-            let old = items[index as usize];
-            items[index as usize] = store_abi_item(me.storage, value);
-            release_stored_item(me.storage, old);
-        }
+            match items.replace_from_abi(index as usize, item) {
+                Ok(old) => old,
+                Err(hr) => return hr,
+            }
+        };
+        drop(displaced);
         me.notify_changed(COLLECTION_CHANGE_ITEM_CHANGED, index)
     }
 
@@ -597,22 +502,37 @@ impl SingleThreadedVector {
         index: u32,
         value: *mut c_void,
     ) -> HRESULT {
+        Self::insert_at_impl(this, index, BorrowedItem::Word(value as usize))
+    }
+
+    pub(crate) unsafe fn insert_at_impl(
+        this: *mut c_void,
+        index: u32,
+        item: BorrowedItem,
+    ) -> HRESULT {
+        let Some(_keep_alive) = Self::retain_mutation(this) else {
+            return E_POINTER;
+        };
         let me = Self::from_vector_ptr(this);
         {
             let mut items = lock_or!(me.items, E_FAIL);
             if (index as usize) > items.len() {
                 return E_BOUNDS;
             }
-            if me.storage.is_empty_only() {
+            if me.spec.is_empty_only() {
                 return E_NOTIMPL;
             }
-            let val = store_abi_item(me.storage, value);
-            items.insert(index as usize, val);
+            if let Err(hr) = items.insert_from_abi(index as usize, item) {
+                return hr;
+            }
         }
         me.notify_changed(COLLECTION_CHANGE_ITEM_INSERTED, index)
     }
 
     unsafe extern "system" fn remove_at(this: *mut c_void, index: u32) -> HRESULT {
+        let Some(_keep_alive) = Self::retain_mutation(this) else {
+            return E_POINTER;
+        };
         let me = Self::from_vector_ptr(this);
         let removed = {
             let mut items = lock_or!(me.items, E_FAIL);
@@ -621,26 +541,37 @@ impl SingleThreadedVector {
             }
             items.remove(index as usize)
         };
-        release_stored_item(me.storage, removed);
+        drop(removed);
         me.notify_changed(COLLECTION_CHANGE_ITEM_REMOVED, index)
     }
 
     unsafe extern "system" fn append(this: *mut c_void, value: *mut c_void) -> HRESULT {
+        Self::append_impl(this, BorrowedItem::Word(value as usize))
+    }
+
+    pub(crate) unsafe fn append_impl(this: *mut c_void, item: BorrowedItem) -> HRESULT {
+        let Some(_keep_alive) = Self::retain_mutation(this) else {
+            return E_POINTER;
+        };
         let me = Self::from_vector_ptr(this);
-        if me.storage.is_empty_only() {
+        if me.spec.is_empty_only() {
             return E_NOTIMPL;
         }
-        let val = store_abi_item(me.storage, value);
         let index = {
             let mut items = lock_or!(me.items, E_FAIL);
             let index = items.len() as u32;
-            items.push(val);
+            if let Err(hr) = items.push_from_abi(item) {
+                return hr;
+            }
             index
         };
         me.notify_changed(COLLECTION_CHANGE_ITEM_INSERTED, index)
     }
 
     unsafe extern "system" fn remove_at_end(this: *mut c_void) -> HRESULT {
+        let Some(_keep_alive) = Self::retain_mutation(this) else {
+            return E_POINTER;
+        };
         let me = Self::from_vector_ptr(this);
         let (removed, index) = {
             let mut items = lock_or!(me.items, E_FAIL);
@@ -648,22 +579,22 @@ impl SingleThreadedVector {
                 return E_BOUNDS;
             }
             let index = (items.len() - 1) as u32;
-            let removed = match items.pop() {
-                Some(v) => v,
-                None => return E_BOUNDS,
+            let Some(removed) = items.pop() else {
+                return E_BOUNDS;
             };
             (removed, index)
         };
-        release_stored_item(me.storage, removed);
+        drop(removed);
         me.notify_changed(COLLECTION_CHANGE_ITEM_REMOVED, index)
     }
 
     unsafe extern "system" fn clear(this: *mut c_void) -> HRESULT {
+        let Some(_keep_alive) = Self::retain_mutation(this) else {
+            return E_POINTER;
+        };
         let me = Self::from_vector_ptr(this);
-        let old_items: Vec<usize> = lock_or!(me.items, E_FAIL).drain(..).collect();
-        for raw in old_items {
-            release_stored_item(me.storage, raw);
-        }
+        let old_items = lock_or!(me.items, E_FAIL).take_all();
+        drop(old_items);
         me.notify_changed(COLLECTION_CHANGE_RESET, 0)
     }
 
@@ -674,6 +605,9 @@ impl SingleThreadedVector {
         items_out: *mut *mut c_void,
         actual: *mut u32,
     ) -> HRESULT {
+        if actual.is_null() || (capacity > 0 && items_out.is_null()) {
+            return E_POINTER;
+        }
         let me = Self::from_vector_ptr(this);
         let items = lock_or!(me.items, E_FAIL);
         let start = start_index as usize;
@@ -682,7 +616,12 @@ impl SingleThreadedVector {
             return S_OK;
         }
         let count = std::cmp::min(capacity as usize, items.len() - start);
-        write_array_items(me.storage, &items[start..start + count], items_out);
+        if count > 0
+            && let Err(hr) = items.write_many_out(start, count, items_out.cast::<u8>())
+        {
+            *actual = 0;
+            return hr;
+        }
         *actual = count as u32;
         S_OK
     }
@@ -692,20 +631,36 @@ impl SingleThreadedVector {
         count: u32,
         values: *const *mut c_void,
     ) -> HRESULT {
+        let Some(_keep_alive) = Self::retain_mutation(this) else {
+            return E_POINTER;
+        };
+        if count > 0 && values.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_vector_ptr(this);
-        if count > 0 && me.storage.is_empty_only() {
+        if count > 0 && me.spec.is_empty_only() {
             return E_NOTIMPL;
         }
-        let old_items: Vec<usize> = lock_or!(me.items, E_FAIL).drain(..).collect();
-        for raw in old_items {
-            release_stored_item(me.storage, raw);
-        }
-        let mut items = lock_or!(me.items, E_FAIL);
-        for i in 0..count as usize {
-            let val = store_array_item(me.storage, values, i);
-            items.push(val);
-        }
-        drop(items);
+        let replacement = if count == 0 {
+            match ElementStorage::with_capacity(me.spec.clone(), 0) {
+                Ok(storage) => storage,
+                Err(hr) => return hr,
+            }
+        } else {
+            match ElementStorage::from_abi_array(
+                me.spec.clone(),
+                count as usize,
+                values.cast::<u8>(),
+            ) {
+                Ok(storage) => storage,
+                Err(hr) => return hr,
+            }
+        };
+        let old_items = {
+            let mut items = lock_or!(me.items, E_FAIL);
+            std::mem::replace(&mut *items, replacement)
+        };
+        drop(old_items);
         me.notify_changed(COLLECTION_CHANGE_RESET, 0)
     }
 
@@ -718,16 +673,24 @@ impl SingleThreadedVector {
         index: u32,
         result: *mut *mut c_void,
     ) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_view_ptr(this);
         let items = lock_or!(me.items, E_FAIL);
         if (index as usize) >= items.len() {
             return E_BOUNDS;
         }
-        write_item_out(me.storage, items[index as usize], result);
-        S_OK
+        match items.write_out(index as usize, result.cast::<u8>()) {
+            Ok(()) => S_OK,
+            Err(hr) => hr,
+        }
     }
 
     unsafe extern "system" fn view_get_size(this: *mut c_void, result: *mut u32) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_view_ptr(this);
         *result = lock_or!(me.items, E_FAIL).len() as u32;
         S_OK
@@ -739,21 +702,30 @@ impl SingleThreadedVector {
         index: *mut u32,
         found: *mut bool,
     ) -> HRESULT {
+        Self::view_index_of_impl(this, BorrowedItem::Word(value as usize), index, found)
+    }
+
+    pub(crate) unsafe fn view_index_of_impl(
+        this: *mut c_void,
+        needle: BorrowedItem,
+        index: *mut u32,
+        found: *mut bool,
+    ) -> HRESULT {
+        if index.is_null() || found.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_view_ptr(this);
-        if me.storage.is_empty_only() {
+        if me.spec.is_empty_only() {
             return E_NOTIMPL;
         }
         let items = lock_or!(me.items, E_FAIL);
-        let needle = value as usize;
-        for (i, &item) in items.iter().enumerate() {
-            if stored_items_equal(me.storage, &me.equality, item, needle) {
-                *index = i as u32;
-                *found = true;
-                return S_OK;
-            }
+        if let Some(pos) = items.position(needle) {
+            *index = pos as u32;
+            *found = true;
+        } else {
+            *index = 0;
+            *found = false;
         }
-        *index = 0;
-        *found = false;
         S_OK
     }
 
@@ -764,6 +736,9 @@ impl SingleThreadedVector {
         items_out: *mut *mut c_void,
         actual: *mut u32,
     ) -> HRESULT {
+        if actual.is_null() || (capacity > 0 && items_out.is_null()) {
+            return E_POINTER;
+        }
         let me = Self::from_view_ptr(this);
         let items = lock_or!(me.items, E_FAIL);
         let start = start_index as usize;
@@ -772,37 +747,33 @@ impl SingleThreadedVector {
             return S_OK;
         }
         let count = std::cmp::min(capacity as usize, items.len() - start);
-        write_array_items(me.storage, &items[start..start + count], items_out);
+        if count > 0
+            && let Err(hr) = items.write_many_out(start, count, items_out.cast::<u8>())
+        {
+            *actual = 0;
+            return hr;
+        }
         *actual = count as u32;
         S_OK
     }
 }
 
-impl Drop for SingleThreadedVector {
-    fn drop(&mut self) {
-        if let Ok(items) = self.items.lock() {
-            for &raw in items.iter() {
-                unsafe {
-                    release_stored_item(self.storage, raw);
-                }
-            }
-        }
-    }
-}
+// `Mutex<ElementStorage>` drops its inner `ElementStorage` unconditionally,
+// including if the mutex was poisoned.
 
 // ======================================================================
 // SingleThreadedVectorView
 // ======================================================================
 
 #[repr(C)]
-struct SingleThreadedVectorView {
+pub(crate) struct SingleThreadedVectorView {
     vtable_iterable: *const IterableVtbl,
     vtable_view: *const VectorViewVtbl,
     ref_count: windows_core::imp::RefCount,
-    items: Vec<usize>,
-    storage: CollectionStorage,
-    equality: CollectionEquality,
+    items: ElementStorage,
+    spec: ElementSpec,
     iids: VectorIids,
+    vtables: Option<Arc<VectorVtables>>,
 }
 
 unsafe impl Send for SingleThreadedVectorView {}
@@ -823,7 +794,7 @@ impl SingleThreadedVectorView {
         first: Self::first,
     };
 
-    const VIEW_VTBL: VectorViewVtbl = VectorViewVtbl {
+    pub(crate) const VIEW_VTBL: VectorViewVtbl = VectorViewVtbl {
         base: IInspectableVtbl {
             base: windows_core::IUnknown_Vtbl {
                 QueryInterface: Self::qi_view,
@@ -841,19 +812,21 @@ impl SingleThreadedVectorView {
     };
 
     fn create(
-        items: Vec<usize>,
-        storage: CollectionStorage,
-        equality: CollectionEquality,
+        items: ElementStorage,
+        spec: ElementSpec,
         iids: VectorIids,
+        vtables: Option<Arc<VectorVtables>>,
     ) -> IUnknown {
         let view = Box::new(Self {
             vtable_iterable: &Self::ITERABLE_VTBL,
-            vtable_view: &Self::VIEW_VTBL,
+            vtable_view: vtables
+                .as_ref()
+                .map_or(&Self::VIEW_VTBL, |tables| &tables.snapshot),
             ref_count: windows_core::imp::RefCount::new(1),
             items,
-            storage,
-            equality,
+            spec,
             iids,
+            vtables,
         });
         unsafe { IUnknown::from_raw(Box::into_raw(view) as *mut c_void) }
     }
@@ -864,13 +837,15 @@ impl SingleThreadedVectorView {
     // -- IIterable<T> --
 
     unsafe extern "system" fn first(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_iterable_ptr(this);
-        let snapshot = me
-            .items
-            .iter()
-            .map(|&raw| unsafe { clone_stored_item(me.storage, raw) })
-            .collect();
-        let iter = SingleThreadedIterator::create(snapshot, me.storage, me.iids.iterator);
+        let snapshot = match me.items.try_clone() {
+            Ok(snapshot) => snapshot,
+            Err(hr) => return hr,
+        };
+        let iter = SingleThreadedIterator::create(snapshot, me.iids.iterator);
         *result = iter.into_raw();
         S_OK
     }
@@ -882,16 +857,23 @@ impl SingleThreadedVectorView {
         index: u32,
         result: *mut *mut c_void,
     ) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_view_ptr(this);
         if (index as usize) >= me.items.len() {
             return E_BOUNDS;
         }
-        let raw = me.items[index as usize];
-        write_item_out(me.storage, raw, result);
-        S_OK
+        match me.items.write_out(index as usize, result.cast::<u8>()) {
+            Ok(()) => S_OK,
+            Err(hr) => hr,
+        }
     }
 
     unsafe extern "system" fn get_size(this: *mut c_void, result: *mut u32) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_view_ptr(this);
         *result = me.items.len() as u32;
         S_OK
@@ -903,20 +885,29 @@ impl SingleThreadedVectorView {
         index: *mut u32,
         found: *mut bool,
     ) -> HRESULT {
+        Self::index_of_impl(this, BorrowedItem::Word(value as usize), index, found)
+    }
+
+    pub(crate) unsafe fn index_of_impl(
+        this: *mut c_void,
+        needle: BorrowedItem,
+        index: *mut u32,
+        found: *mut bool,
+    ) -> HRESULT {
+        if index.is_null() || found.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_view_ptr(this);
-        if me.storage.is_empty_only() {
+        if me.spec.is_empty_only() {
             return E_NOTIMPL;
         }
-        let needle = value as usize;
-        for (i, &item) in me.items.iter().enumerate() {
-            if stored_items_equal(me.storage, &me.equality, item, needle) {
-                *index = i as u32;
-                *found = true;
-                return S_OK;
-            }
+        if let Some(pos) = me.items.position(needle) {
+            *index = pos as u32;
+            *found = true;
+        } else {
+            *index = 0;
+            *found = false;
         }
-        *index = 0;
-        *found = false;
         S_OK
     }
 
@@ -927,6 +918,9 @@ impl SingleThreadedVectorView {
         items_out: *mut *mut c_void,
         actual: *mut u32,
     ) -> HRESULT {
+        if actual.is_null() || (capacity > 0 && items_out.is_null()) {
+            return E_POINTER;
+        }
         let me = Self::from_view_ptr(this);
         let start = start_index as usize;
         if start > me.items.len() {
@@ -934,19 +928,16 @@ impl SingleThreadedVectorView {
             return S_OK;
         }
         let count = std::cmp::min(capacity as usize, me.items.len() - start);
-        write_array_items(me.storage, &me.items[start..start + count], items_out);
+        if count > 0
+            && let Err(hr) = me
+                .items
+                .write_many_out(start, count, items_out.cast::<u8>())
+        {
+            *actual = 0;
+            return hr;
+        }
         *actual = count as u32;
         S_OK
-    }
-}
-
-impl Drop for SingleThreadedVectorView {
-    fn drop(&mut self) {
-        for &raw in &self.items {
-            unsafe {
-                release_stored_item(self.storage, raw);
-            }
-        }
     }
 }
 
@@ -958,8 +949,7 @@ impl Drop for SingleThreadedVectorView {
 pub(crate) struct SingleThreadedIterator {
     vtable: *const IteratorVtbl,
     ref_count: windows_core::imp::RefCount,
-    items: Vec<usize>,
-    storage: CollectionStorage,
+    items: ElementStorage,
     cursor: Mutex<usize>,
     iid_iterator: GUID,
 }
@@ -985,16 +975,11 @@ impl SingleThreadedIterator {
         get_many: Self::get_many,
     };
 
-    pub(crate) fn create(
-        items: Vec<usize>,
-        storage: CollectionStorage,
-        iid_iterator: GUID,
-    ) -> IUnknown {
+    pub(crate) fn create(items: ElementStorage, iid_iterator: GUID) -> IUnknown {
         let iter = Box::new(Self {
             vtable: &Self::VTBL,
             ref_count: windows_core::imp::RefCount::new(1),
             items,
-            storage,
             cursor: Mutex::new(0),
             iid_iterator,
         });
@@ -1005,23 +990,33 @@ impl SingleThreadedIterator {
     inspectable_stubs!(stub);
 
     unsafe extern "system" fn get_current(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = &*(this as *const Self);
         let cursor = *lock_or!(me.cursor, E_FAIL);
         if cursor >= me.items.len() {
             return E_BOUNDS;
         }
-        let raw = me.items[cursor];
-        write_item_out(me.storage, raw, result);
-        S_OK
+        match me.items.write_out(cursor, result.cast::<u8>()) {
+            Ok(()) => S_OK,
+            Err(hr) => hr,
+        }
     }
 
     unsafe extern "system" fn get_has_current(this: *mut c_void, result: *mut bool) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = &*(this as *const Self);
         *result = *lock_or!(me.cursor, E_FAIL) < me.items.len();
         S_OK
     }
 
     unsafe extern "system" fn move_next(this: *mut c_void, result: *mut bool) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = &*(this as *const Self);
         let mut cursor = lock_or!(me.cursor, E_FAIL);
         if *cursor < me.items.len() {
@@ -1037,26 +1032,24 @@ impl SingleThreadedIterator {
         items_out: *mut *mut c_void,
         actual: *mut u32,
     ) -> HRESULT {
+        if actual.is_null() || (capacity > 0 && items_out.is_null()) {
+            return E_POINTER;
+        }
         let me = &*(this as *const Self);
         let mut cursor = lock_or!(me.cursor, E_FAIL);
         let remaining = me.items.len().saturating_sub(*cursor);
         let count = std::cmp::min(capacity as usize, remaining);
-        if count > 0 {
-            write_array_items(me.storage, &me.items[*cursor..*cursor + count], items_out);
+        if count > 0
+            && let Err(hr) = me
+                .items
+                .write_many_out(*cursor, count, items_out.cast::<u8>())
+        {
+            *actual = 0;
+            return hr;
         }
         *cursor += count;
         *actual = count as u32;
         S_OK
-    }
-}
-
-impl Drop for SingleThreadedIterator {
-    fn drop(&mut self) {
-        for &raw in &self.items {
-            unsafe {
-                release_stored_item(self.storage, raw);
-            }
-        }
     }
 }
 
@@ -1067,31 +1060,33 @@ impl Drop for SingleThreadedIterator {
 /// Create an IVector<T> COM object from WinRTValue items.
 ///
 /// Validates the complete IID set, exact element types, native argument ABI,
-/// and ownership before publication. Only word-sized POD values are stored.
-/// Some indirectly passed large POD types support empty-only vectors.
-/// Admitted struct fields compare by value, ignoring padding; floating fields
-/// use numerical equality, including equal signed zeros and unequal NaNs.
+/// and ownership before publication. Supports all WinRT scalar types (including
+/// `f32`, `f64`, `GUID`, and x86 `i64`/`u64`), `HSTRING`, COM references, and
+/// validated POD structs of any size across x64, ARM64, and i686.
+/// Struct fields compare by value, ignoring padding; floating values use
+/// numerical equality (`+0 == -0`, `NaN != NaN`).
 pub fn create_vector_from_values(
     items: &[crate::WinRTValue],
     element_type: &crate::TypeHandle,
     iids: VectorIids,
 ) -> crate::Result<IUnknown> {
-    let plan = CollectionElementPlan::new(element_type, items.is_empty())?;
+    let plan = ElementPlan::new(element_type)?;
     if iids != element_type.table().vector_iids(element_type) {
         return Err(crate::Error::InvalidCollectionValue(
             "collection IIDs matching the declared element type",
         ));
     }
-    let prepared = items
-        .iter()
-        .map(|item| plan.prepare(item))
-        .collect::<crate::Result<Vec<_>>>()?;
+    let vtables = VectorVtables::for_spec(plan.spec())?;
+    let mut storage = ElementStorage::with_capacity(plan.spec().clone(), items.len())
+        .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
+    for item in items {
+        let validated = plan.validate_input(item)?;
+        storage
+            .push_validated(validated)
+            .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
+    }
     crate::apartment::ensure_winrt_apartment()?;
-    let packed = prepared
-        .into_iter()
-        .map(PreparedCollectionItem::into_raw)
-        .collect();
-    Ok(new_vector(packed, plan.storage, plan.equality, iids))
+    Ok(new_vector(storage, plan.spec().clone(), iids, vtables))
 }
 
 /// Create an IVector<T> COM object from a Vec of IUnknown items (reference types).
@@ -1105,16 +1100,9 @@ pub fn create_vector_from_values(
 /// adjusted to that element's interface (IInspectable for Object). The collection
 /// transfers these owned references and returns that same interface view.
 pub unsafe fn create_vector(items: Vec<IUnknown>, iids: VectorIids) -> IUnknown {
-    let raw_items: Vec<usize> = items
-        .into_iter()
-        .map(|obj| obj.into_raw() as usize)
-        .collect();
-    new_vector(
-        raw_items,
-        CollectionStorage::Object,
-        CollectionEquality::Storage,
-        iids,
-    )
+    let spec = ElementSpec::raw_object();
+    let storage = ElementStorage::from_objects(items);
+    new_vector(storage, spec, iids, None)
 }
 
 /// Create an IVector<T> COM object from raw POD value bytes.
@@ -1140,7 +1128,7 @@ pub unsafe fn create_value_vector(
     elem_size: usize,
     iids: VectorIids,
 ) -> IUnknown {
-    let storage = CollectionStorage::raw_value(elem_size, items.is_empty());
+    let spec = ElementSpec::raw_value(elem_size, items.is_empty());
     assert!(
         items.iter().all(|bytes| bytes.len() == elem_size),
         "create_value_vector: every item must match the declared element size"
@@ -1159,27 +1147,32 @@ pub unsafe fn create_value_vector(
             val
         })
         .collect();
-    new_vector(packed, storage, CollectionEquality::Storage, iids)
+    let storage = ElementStorage::from_raw_words(packed, spec.clone());
+    new_vector(storage, spec, iids, None)
 }
 
 fn new_vector(
-    items: Vec<usize>,
-    storage: CollectionStorage,
-    equality: CollectionEquality,
+    items: ElementStorage,
+    spec: ElementSpec,
     iids: VectorIids,
+    vtables: Option<Arc<VectorVtables>>,
 ) -> IUnknown {
     let vector = Box::new(SingleThreadedVector {
         vtable_iterable: &SingleThreadedVector::ITERABLE_VTBL,
-        vtable_vector: &SingleThreadedVector::VECTOR_VTBL,
-        vtable_view: &SingleThreadedVector::VIEW_VTBL,
+        vtable_vector: vtables
+            .as_ref()
+            .map_or(&SingleThreadedVector::VECTOR_VTBL, |tables| &tables.vector),
+        vtable_view: vtables
+            .as_ref()
+            .map_or(&SingleThreadedVector::VIEW_VTBL, |tables| &tables.live),
         vtable_observable: &SingleThreadedVector::OBSERVABLE_VTBL,
         ref_count: windows_core::imp::RefCount::new(1),
         items: Mutex::new(items),
         handlers: Mutex::new(HashMap::new()),
         next_token: AtomicI64::new(1),
-        storage,
-        equality,
+        spec,
         iids,
+        vtables,
     });
     unsafe { IUnknown::from_raw(Box::into_raw(vector) as *mut c_void) }
 }
@@ -1510,7 +1503,7 @@ mod tests {
     }
 
     #[test]
-    fn test_nonempty_large_struct_vector_remains_unsupported() {
+    fn test_nonempty_large_struct_vector() {
         let table = MetadataTable::new();
         let rect = table.struct_type(
             "Windows.Graphics.RectInt32",
@@ -1522,14 +1515,26 @@ mod tests {
             ],
         );
         let iids = table.vector_iids(&rect);
-        let item = crate::WinRTValue::Struct(rect.default_value());
+        let mut data = rect.default_value();
+        data.set_field(0, 10i32);
+        data.set_field(1, 20i32);
+        data.set_field(2, 30i32);
+        data.set_field(3, 40i32);
+        let item = crate::WinRTValue::Struct(data);
 
-        assert!(matches!(
-            create_vector_from_values(&[item], &rect, iids),
-            Err(crate::Error::UnsupportedCollectionElement(
-                crate::TypeKind::Struct(_)
-            ))
-        ));
+        let object = create_vector_from_values(&[item], &rect, iids).unwrap();
+        let vector: windows_collections::IVector<windows::Graphics::RectInt32> =
+            object.cast().unwrap();
+        assert_eq!(vector.Size().unwrap(), 1);
+        assert_eq!(
+            vector.GetAt(0).unwrap(),
+            windows::Graphics::RectInt32 {
+                X: 10,
+                Y: 20,
+                Width: 30,
+                Height: 40,
+            }
+        );
     }
 
     #[test]

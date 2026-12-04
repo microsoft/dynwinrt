@@ -3772,6 +3772,195 @@ async def run_check(
             else:
                 cr['pass'] = True
 
+        elif kind == 'pod_point_input':
+            from dynwinrt import release_projected
+
+            point_type = generated_type(pkg_name, 'Point')
+            points = [point_type(x=1.25, y=2.5), point_type(x=3.5, y=4.75)]
+            owned = []
+            try:
+                stroke = obj.create_stroke(points)
+                assert stroke is not None
+                owned.append(stroke)
+                view = stroke.get_ink_points()
+                assert view is not None
+                owned.append(view)
+                output = list(view)
+                owned.extend(output)
+                assert [point.position for point in output] == points
+                cr['pass'] = True
+            finally:
+                for value in reversed(owned):
+                    release_projected(value)
+
+        elif kind == 'pod_geoposition_input':
+            from dynwinrt import release_projected
+
+            position_type = generated_type(pkg_name, 'BasicGeoposition')
+            positions = [
+                position_type(latitude=10, longitude=20, altitude=30),
+                position_type(latitude=11, longitude=21, altitude=40),
+            ]
+            box_type = generated_type(pkg_name, 'GeoboundingBox')
+            altitude_type = generated_type(pkg_name, 'AltitudeReferenceSystem')
+            shape_type = generated_type(pkg_name, 'GeoshapeType')
+            reference = altitude_type.Ellipsoid
+            factories = [
+                cls.create,
+                cls.create_with_altitude_reference,
+                cls.create_with_altitude_reference_and_spatial_reference,
+            ]
+            computations = [
+                box_type.try_compute,
+                box_type.try_compute_with_altitude_reference,
+                box_type.try_compute_with_altitude_reference_and_spatial_reference,
+            ]
+            for factory, compute, args in zip(
+                factories, computations, [(), (reference,), (reference, 4326)]
+            ):
+                owned = []
+                try:
+                    path = factory(positions, *args)
+                    owned.append(path)
+                    view = path.positions
+                    assert view is not None
+                    owned.append(view)
+                    assert list(view) == positions
+                    assert view.get_many(1, positions) == positions[1:]
+                    assert view.index_of(positions[1]) == (1, True)
+                    constructed = cls(positions, *args)
+                    owned.append(constructed)
+                    constructed_view = constructed.positions
+                    assert constructed_view is not None
+                    owned.append(constructed_view)
+                    assert list(constructed_view) == positions
+                    expected_altitude = reference if args else altitude_type.Terrain
+                    for candidate in (path, constructed):
+                        assert candidate.geoshape_type == shape_type.Geopath
+                        assert candidate.spatial_reference_id == 4326
+                        assert candidate.altitude_reference_system == expected_altitude
+                    bounds = compute(positions, *args)
+                    assert bounds is not None
+                    owned.append(bounds)
+                    assert bounds.northwest_corner == position_type(
+                        latitude=11, longitude=20, altitude=40
+                    )
+                    assert bounds.southeast_corner == position_type(
+                        latitude=10, longitude=21, altitude=30
+                    )
+                    assert bounds.min_altitude == 30
+                    assert bounds.max_altitude == 40
+                    rebuilt = box_type(
+                        bounds.northwest_corner, bounds.southeast_corner, *args
+                    )
+                    owned.append(rebuilt)
+                    assert rebuilt.northwest_corner == bounds.northwest_corner
+                    assert rebuilt.southeast_corner == bounds.southeast_corner
+                    assert rebuilt.center == bounds.center
+                    for candidate in (bounds, rebuilt):
+                        assert candidate.geoshape_type == shape_type.GeoboundingBox
+                        assert candidate.spatial_reference_id == 4326
+                        assert candidate.altitude_reference_system == expected_altitude
+                    assert compute([], *args) is None
+                finally:
+                    for value in reversed(owned):
+                        release_projected(value)
+            cr['pass'] = True
+
+        elif kind == 'scalar_and_struct_collections':
+            from dynwinrt import (
+                DynWinRTMethodSig,
+                DynWinRTStruct,
+                DynWinRTType,
+                DynWinRTValue,
+                WinGUID,
+            )
+
+            geo_type = DynWinRTType.struct_type(
+                'Windows.Devices.Geolocation.BasicGeoposition',
+                [DynWinRTType.f64_type()] * 3,
+            )
+            pos = DynWinRTStruct.create(geo_type)
+            pos.set_f64(0, 47.64)
+            pos.set_f64(1, -122.13)
+            pos.set_f64(2, 50.0)
+            guid_val = DynWinRTValue.from_guid(
+                WinGUID.parse('9e365e57-48b2-4160-956f-c7385120bbfc')
+            )
+            owned = []
+            try:
+                # Map<GUID, BasicGeoposition> + Vector<f64>
+                m = DynWinRTValue.create_map(
+                    [guid_val],
+                    [pos.to_value()],
+                    DynWinRTType.guid_type(),
+                    geo_type,
+                )
+                owned.append(m)
+                map_iid = DynWinRTType.parameterized(
+                    WinGUID.parse('3c2925fe-8519-45c1-aa79-197b6718c1c1'),
+                    [DynWinRTType.guid_type(), geo_type],
+                ).iid()
+                map_iface = DynWinRTType.register_interface(
+                    f'E2E.GuidGeoMap.{map_iid}', map_iid
+                ).add_method(
+                    'Lookup',
+                    DynWinRTMethodSig()
+                    .add_in(DynWinRTType.guid_type())
+                    .add_out(geo_type),
+                )
+                typed_map = m.cast(map_iid)
+                owned.append(typed_map)
+                looked = map_iface.method(6).invoke(typed_map, [guid_val])
+                owned.append(looked)
+                assert looked.as_struct().get_f64(0) == 47.64
+                assert looked.as_struct().get_f64(2) == 50.0
+
+                fv = DynWinRTValue.create_vector(
+                    [DynWinRTValue.from_f64(-0.0), DynWinRTValue.from_f64(3.5)],
+                    DynWinRTType.f64_type(),
+                )
+                owned.append(fv)
+                vec_iid = DynWinRTType.parameterized(
+                    WinGUID.parse('913337e9-11a1-4345-a3a2-4e7f956e222d'),
+                    [DynWinRTType.f64_type()],
+                ).iid()
+                vec_iface = (
+                    DynWinRTType.register_interface(f'E2E.F64Vec.{vec_iid}', vec_iid)
+                    .add_method(
+                        'GetAt',
+                        DynWinRTMethodSig()
+                        .add_in(DynWinRTType.u32_type())
+                        .add_out(DynWinRTType.f64_type()),
+                    )
+                    .add_method('get_Size', DynWinRTMethodSig().add_out(DynWinRTType.u32_type()))
+                    .add_method('GetView', DynWinRTMethodSig().add_out(DynWinRTType.object()))
+                    .add_method(
+                        'IndexOf',
+                        DynWinRTMethodSig()
+                        .add_in(DynWinRTType.f64_type())
+                        .add_out(DynWinRTType.u32_type())
+                        .add_out(DynWinRTType.bool_type()),
+                    )
+                )
+                typed_vec = fv.cast(vec_iid)
+                owned.append(typed_vec)
+                idx_out, found_out = vec_iface.method(9).invoke_all(
+                    typed_vec, [DynWinRTValue.from_f64(0.0)]
+                )
+                assert found_out.to_bool() is True
+                assert idx_out.to_number() == 0
+                assert (
+                    vec_iface.method(6)
+                    .invoke(typed_vec, [DynWinRTValue.from_u32(1)])
+                    .to_f64()
+                    == 3.5
+                )
+                cr['pass'] = True
+            finally:
+                for value in reversed(owned):
+                    value.release()
+
         elif kind == 'nested_struct_runtime':
             from typing import get_type_hints
 

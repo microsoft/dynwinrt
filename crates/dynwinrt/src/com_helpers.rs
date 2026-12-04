@@ -31,6 +31,7 @@ pub(crate) const E_NOINTERFACE: HRESULT = HRESULT(0x80004002u32 as i32);
 pub(crate) const E_NOTIMPL: HRESULT = HRESULT(0x80004001u32 as i32);
 pub(crate) const E_FAIL: HRESULT = HRESULT(0x80004005u32 as i32);
 pub(crate) const E_POINTER: HRESULT = HRESULT(0x80004003u32 as i32);
+pub(crate) const E_OUTOFMEMORY: HRESULT = HRESULT(0x8007000Eu32 as i32);
 pub(crate) const S_OK: HRESULT = HRESULT(0);
 
 // ======================================================================
@@ -81,6 +82,9 @@ macro_rules! inspectable_stubs {
                     count: *mut u32,
                     iids: *mut *mut ::windows_core::GUID,
                 ) -> ::windows_core::HRESULT {
+                    if count.is_null() || iids.is_null() {
+                        return $crate::com_helpers::E_POINTER;
+                    }
                     *count = 0;
                     *iids = ::std::ptr::null_mut();
                     $crate::com_helpers::S_OK
@@ -90,6 +94,9 @@ macro_rules! inspectable_stubs {
                     _this: *mut ::core::ffi::c_void,
                     name: *mut *mut ::core::ffi::c_void,
                 ) -> ::windows_core::HRESULT {
+                    if name.is_null() {
+                        return $crate::com_helpers::E_POINTER;
+                    }
                     *name = ::std::ptr::null_mut();
                     $crate::com_helpers::S_OK
                 }
@@ -98,6 +105,9 @@ macro_rules! inspectable_stubs {
                     _this: *mut ::core::ffi::c_void,
                     level: *mut i32,
                 ) -> ::windows_core::HRESULT {
+                    if level.is_null() {
+                        return $crate::com_helpers::E_POINTER;
+                    }
                     *level = 0; // BaseTrust
                     $crate::com_helpers::S_OK
                 }

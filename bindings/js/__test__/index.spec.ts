@@ -1949,17 +1949,13 @@ test('round-trip WinRT value arrays', (t) => {
   t.throws(() => array.get(1.9), { message: /integer in the u32 range/ })
 })
 
-test('create empty vectors for large struct element types', (t) => {
+test('create vectors for large struct element types', (t) => {
   const rectType = DynWinRtType.structType('Windows.Graphics.RectInt32', [
     DynWinRtType.i32(),
     DynWinRtType.i32(),
     DynWinRtType.i32(),
     DynWinRtType.i32(),
   ])
-  if (process.arch !== 'x64') {
-    t.throws(() => DynWinRtValue.createVector([], rectType))
-    return
-  }
   const vector = DynWinRtValue.createVector([], rectType)
   const vectorIid = DynWinRtType.parameterized(WinGuid.parse('913337e9-11a1-4345-a3a2-4e7f956e222d'), [rectType]).iid()
 
@@ -2166,13 +2162,11 @@ test('collection producers retain direct strings and nullable references with th
   }
 })
 
-test('collection producers enforce the architecture-specific small POD boundary', (t) => {
+test('collection producers support all small POD structs across vectors and maps', (t) => {
   const cases = [
     {
       name: 'CollectionBoundary.Byte',
       fields: [DynWinRtType.u8()],
-      size: 1,
-      hfa: false,
       write: (s: DynWinRtStruct) => s.setU8(0, 201),
       read: (s: DynWinRtStruct) => s.getU8(0),
       expected: 201,
@@ -2180,8 +2174,6 @@ test('collection producers enforce the architecture-specific small POD boundary'
     {
       name: 'CollectionBoundary.Short',
       fields: [DynWinRtType.i16()],
-      size: 2,
-      hfa: false,
       write: (s: DynWinRtStruct) => s.setI16(0, -1234),
       read: (s: DynWinRtStruct) => s.getI16(0),
       expected: -1234,
@@ -2189,8 +2181,6 @@ test('collection producers enforce the architecture-specific small POD boundary'
     {
       name: 'CollectionBoundary.Int',
       fields: [DynWinRtType.i32()],
-      size: 4,
-      hfa: false,
       write: (s: DynWinRtStruct) => s.setI32(0, 123456),
       read: (s: DynWinRtStruct) => s.getI32(0),
       expected: 123456,
@@ -2198,8 +2188,6 @@ test('collection producers enforce the architecture-specific small POD boundary'
     {
       name: 'Windows.Graphics.PointInt32',
       fields: [DynWinRtType.i32(), DynWinRtType.i32()],
-      size: 8,
-      hfa: false,
       write: (s: DynWinRtStruct) => s.setI32(1, -42),
       read: (s: DynWinRtStruct) => s.getI32(1),
       expected: -42,
@@ -2207,8 +2195,6 @@ test('collection producers enforce the architecture-specific small POD boundary'
     ...['Point', 'Size'].map((name) => ({
       name: `Windows.Foundation.${name}`,
       fields: [DynWinRtType.f32(), DynWinRtType.f32()],
-      size: 8,
-      hfa: true,
       write: (s: DynWinRtStruct) => s.setF32(1, 2.5),
       read: (s: DynWinRtStruct) => s.getF32(1),
       expected: 2.5,
@@ -2218,47 +2204,47 @@ test('collection producers enforce the architecture-specific small POD boundary'
     const type = DynWinRtType.structType(entry.name, entry.fields)
     const value = DynWinRtStruct.create(type)
     entry.write(value)
-    const supported =
-      process.arch === 'x64' || (process.arch === 'arm64' && !entry.hfa) || (process.arch === 'ia32' && entry.size <= 4)
     for (const producer of collectionProducerCases(type, [])) {
-      if (supported) {
-        t.false(producer.create().isNull())
-      } else {
-        t.throws(producer.create, undefined, entry.name)
-      }
+      t.false(producer.create().isNull())
     }
-    if (supported) {
-      const [fromVector, fromMap, keyLookup] = collectionProducerRoundTrips(type, value.toValue())
-      t.is(entry.read(fromVector.asStruct()), entry.expected)
-      t.is(entry.read(fromMap.asStruct()), entry.expected)
-      t.is(keyLookup.toNumber(), 0)
-    } else {
-      for (const producer of collectionProducerCases(type, [value.toValue()])) {
-        t.throws(producer.create, undefined, entry.name)
-      }
-    }
+    const [fromVector, fromMap, keyLookup] = collectionProducerRoundTrips(type, value.toValue())
+    t.is(entry.read(fromVector.asStruct()), entry.expected)
+    t.is(entry.read(fromMap.asStruct()), entry.expected)
+    t.is(keyLookup.toNumber(), 0)
   }
 })
 
-test('collection producers restrict large POD to ABI-compatible empty vectors', (t) => {
+test('collection producers support empty and populated large POD vectors and maps', (t) => {
   const cases = [
     {
       name: 'Windows.Graphics.RectInt32',
       fields: Array.from({ length: 4 }, () => DynWinRtType.i32()),
-      hfa: false,
-      size: 16,
+      write: (s: DynWinRtStruct) => {
+        s.setI32(0, 10)
+        s.setI32(3, 40)
+      },
+      read: (s: DynWinRtStruct) => s.getI32(3),
+      expected: 40,
     },
     {
       name: 'Windows.Foundation.Rect',
       fields: Array.from({ length: 4 }, () => DynWinRtType.f32()),
-      hfa: true,
-      size: 16,
+      write: (s: DynWinRtStruct) => {
+        s.setF32(0, 1.5)
+        s.setF32(3, 9.25)
+      },
+      read: (s: DynWinRtStruct) => s.getF32(3),
+      expected: 9.25,
     },
     {
       name: 'Windows.Devices.Geolocation.BasicGeoposition',
       fields: Array.from({ length: 3 }, () => DynWinRtType.f64()),
-      hfa: true,
-      size: 24,
+      write: (s: DynWinRtStruct) => {
+        s.setF64(0, 47.64)
+        s.setF64(2, 123.5)
+      },
+      read: (s: DynWinRtStruct) => s.getF64(2),
+      expected: 123.5,
     },
     {
       name: 'Windows.UI.Input.ManipulationDelta',
@@ -2268,61 +2254,74 @@ test('collection producers restrict large POD to ABI-compatible empty vectors', 
         DynWinRtType.f32(),
         DynWinRtType.f32(),
       ],
-      hfa: false,
-      size: 20,
+      write: (s: DynWinRtStruct) => {
+        s.setF32(1, 2.5)
+        s.setF32(3, -3.5)
+      },
+      read: (s: DynWinRtStruct) => s.getF32(3),
+      expected: -3.5,
     },
   ]
   for (const entry of cases) {
     const type = DynWinRtType.structType(entry.name, entry.fields)
-    const emptySupported = process.arch === 'x64' || (process.arch === 'arm64' && entry.size > 16 && !entry.hfa)
-    if (emptySupported) {
-      const vector = DynWinRtValue.createVector([], type)
-      t.is(invokeCollectionReader(collectionVectorReader(type), vector, 7, []).toNumber(), 0)
-      vector.release()
-    } else {
-      t.throws(() => DynWinRtValue.createVector([], type))
+    for (const producer of collectionProducerCases(type, [])) {
+      const col = producer.create()
+      t.false(col.isNull())
+      col.release()
     }
-    for (const producer of collectionProducerCases(type, []).slice(1)) {
-      t.throws(producer.create, undefined, producer.name)
-    }
-    for (const producer of collectionProducerCases(type, [DynWinRtStruct.create(type).toValue()])) {
-      t.throws(producer.create, undefined, producer.name)
-    }
+    const item = DynWinRtStruct.create(type)
+    entry.write(item)
+    const [fromVector, fromMap, keyLookup] = collectionProducerRoundTrips(type, item.toValue())
+    t.is(entry.read(fromVector.asStruct()), entry.expected)
+    t.is(entry.read(fromMap.asStruct()), entry.expected)
+    t.is(keyLookup.toNumber(), 0)
   }
 })
 
-test('collection producers reject floating scalars and GUIDs even when empty', (t) => {
-  const cases: [DynWinRtType, DynWinRtValue][] = [
-    [DynWinRtType.f32(), DynWinRtValue.f32(1.5)],
-    [DynWinRtType.f64(), DynWinRtValue.f64(1.5)],
-    [DynWinRtType.guidType(), DynWinRtValue.guid(WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc'))],
+test('collection producers support floating scalars and GUIDs across vectors and maps', (t) => {
+  const guidStr = '9e365e57-48b2-4160-956f-c7385120bbfc'
+  const cases = [
+    {
+      type: DynWinRtType.f32(),
+      value: DynWinRtValue.f32(1.5),
+      read: (v: DynWinRtValue) => v.toF64(),
+      expected: 1.5,
+    },
+    {
+      type: DynWinRtType.f64(),
+      value: DynWinRtValue.f64(-2.25),
+      read: (v: DynWinRtValue) => v.toF64(),
+      expected: -2.25,
+    },
+    {
+      type: DynWinRtType.guidType(),
+      value: DynWinRtValue.guid(WinGuid.parse(guidStr)),
+      read: (v: DynWinRtValue) => v.toGuid().toString().toLowerCase(),
+      expected: guidStr,
+    },
   ]
-  for (const [type, value] of cases) {
-    for (const items of [[], [value]]) {
-      for (const producer of collectionProducerCases(type, items)) {
-        t.throws(producer.create, undefined, producer.name)
-      }
+  for (const entry of cases) {
+    for (const producer of collectionProducerCases(entry.type, [])) {
+      const col = producer.create()
+      t.false(col.isNull())
+      col.release()
     }
+    const [fromVector, fromMap, keyLookup] = collectionProducerRoundTrips(entry.type, entry.value)
+    t.is(entry.read(fromVector), entry.expected)
+    t.is(entry.read(fromMap), entry.expected)
+    t.is(keyLookup.toNumber(), 0)
   }
 })
 
-test('collection producers reject 64-bit scalars on i686 even when empty', (t) => {
+test('collection producers support 64-bit scalars on all architectures', (t) => {
   for (const [type, value, read] of [
     [DynWinRtType.i64(), DynWinRtValue.i64(-123n), (value: DynWinRtValue) => value.toI64Bigint()],
     [DynWinRtType.u64(), DynWinRtValue.u64(123n), (value: DynWinRtValue) => value.toU64Bigint()],
   ] as const) {
-    if (process.arch === 'ia32') {
-      for (const items of [[], [value]]) {
-        for (const producer of collectionProducerCases(type, items)) {
-          t.throws(producer.create, undefined, producer.name)
-        }
-      }
-    } else {
-      const [fromVector, fromMap, keyLookup] = collectionProducerRoundTrips(type, value)
-      t.is(read(fromVector), read(value))
-      t.is(read(fromMap), read(value))
-      t.is(keyLookup.toNumber(), 0)
-    }
+    const [fromVector, fromMap, keyLookup] = collectionProducerRoundTrips(type, value)
+    t.is(read(fromVector), read(value))
+    t.is(read(fromMap), read(value))
+    t.is(keyLookup.toNumber(), 0)
   }
 })
 
