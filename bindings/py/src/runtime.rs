@@ -1308,7 +1308,7 @@ pub fn register_xaml_runtime_class(
 // WinGUID
 // ======================================================================
 
-#[pyclass(from_py_object)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone, Copy)]
 pub struct WinGUID(pub(crate) GUID);
 
@@ -1334,7 +1334,7 @@ impl WinGUID {
 // DynWinRTType — wraps TypeHandle
 // ======================================================================
 
-#[pyclass(from_py_object)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Clone)]
 pub struct DynWinRTType(pub(crate) dynwinrt::TypeHandle);
 
@@ -1570,7 +1570,7 @@ impl DynWinRTType {
 // DynWinRTMethodSig — builder for method parameter descriptions
 // ======================================================================
 
-#[pyclass(from_py_object)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Clone)]
 pub struct DynWinRTMethodSig(pub(crate) dynwinrt::MethodSignature);
 
@@ -1638,6 +1638,7 @@ unsafe impl SameThreadNative for u64 {}
 unsafe impl SameThreadNative for usize {}
 unsafe impl SameThreadNative for String {}
 unsafe impl SameThreadNative for Vec<u8> {}
+unsafe impl SameThreadNative for Vec<bool> {}
 unsafe impl SameThreadNative for GUID {}
 unsafe impl SameThreadNative for HSTRING {}
 unsafe impl SameThreadNative for IUnknown {}
@@ -1646,12 +1647,16 @@ unsafe impl SameThreadNative for dynwinrt::WinRTValue {}
 unsafe impl SameThreadNative for &dynwinrt::WinRTValue {}
 unsafe impl SameThreadNative for Vec<dynwinrt::WinRTValue> {}
 unsafe impl SameThreadNative for &[dynwinrt::WinRTValue] {}
+unsafe impl SameThreadNative for &[(dynwinrt::WinRTValue, dynwinrt::WinRTValue)] {}
+unsafe impl SameThreadNative for dynwinrt::ArrayData {}
 unsafe impl SameThreadNative for &dynwinrt::ArrayData {}
+unsafe impl SameThreadNative for dynwinrt::ValueTypeData {}
 unsafe impl SameThreadNative for &dynwinrt::ValueTypeData {}
 unsafe impl SameThreadNative for dynwinrt::AsyncInfo {}
 unsafe impl SameThreadNative for &dynwinrt::AsyncInfo {}
 unsafe impl SameThreadNative for dynwinrt::AsyncCompletion {}
 unsafe impl SameThreadNative for dynwinrt::AsyncStatus {}
+unsafe impl SameThreadNative for dynwinrt::IBufferLease {}
 unsafe impl SameThreadNative for dynwinrt::PropertyValueData {}
 unsafe impl SameThreadNative for &dynwinrt::PropertyValueData {}
 unsafe impl SameThreadNative for dynwinrt::PropertyValueUnboxResult {}
@@ -2364,9 +2369,28 @@ unsafe fn export_ibuffer_to_py_buffer(
         (*view).internal = std::ptr::null_mut();
     }
 
-    let value_ref = owner.try_borrow()?;
-    value_ref.ensure_live()?;
-    let mut lease = dynwinrt::acquire_ibuffer_lease(&value_ref.0).map_err(map_dynwinrt_error)?;
+    struct ExportReserveGuard(Option<Arc<AtomicUsize>>);
+    impl Drop for ExportReserveGuard {
+        fn drop(&mut self) {
+            if let Some(exports) = self.0.take() {
+                exports.fetch_sub(1, Ordering::Release);
+            }
+        }
+    }
+
+    let (pinned, owner_thread, release_any_thread, mut reserve) = {
+        let value_ref = owner.try_borrow()?;
+        value_ref.ensure_live()?;
+        let exports = value_ref.increment_buffer_exports();
+        (
+            value_ref.0.clone(),
+            value_ref.2,
+            value_ref.3,
+            ExportReserveGuard(Some(exports)),
+        )
+    };
+    let mut lease = detach_native(owner.py(), &pinned, dynwinrt::acquire_ibuffer_lease)
+        .map_err(map_dynwinrt_error)?;
     let len = pyo3::ffi::Py_ssize_t::try_from(lease.len()).map_err(|_| {
         PyBufferError::new_err(format!(
             "IBuffer length {} exceeds platform Py_ssize_t maximum",
@@ -2374,10 +2398,7 @@ unsafe fn export_ibuffer_to_py_buffer(
         ))
     })?;
     let buf_ptr = lease.as_mut_ptr().cast::<std::ffi::c_void>();
-    let owner_thread = value_ref.2;
-    let release_any_thread = value_ref.3;
-    let exports = value_ref.increment_buffer_exports();
-    drop(value_ref);
+    let exports = reserve.0.take().expect("buffer export counter reserved");
 
     let exported = Box::new(ExportedIBuffer {
         lease: Some(lease),
@@ -2633,13 +2654,6 @@ pub(crate) fn track_native_owner(py: Python<'_>, owner: Py<PyAny>) -> PyResult<(
 
 /// Keep native COM ownership on the creating thread until the active lifetime
 /// scope closes. Python retains the exact returned value, not an extra AddRef.
-pub(crate) fn tracked_native_value(
-    py: Python<'_>,
-    value: dynwinrt::WinRTValue,
-) -> PyResult<Py<DynWinRTValue>> {
-    tracked_native_value_with_policy(py, value, false)
-}
-
 pub(crate) fn tracked_detached_value(
     py: Python<'_>,
     detached: DetachedValue,
@@ -2655,18 +2669,13 @@ pub(crate) fn tracked_detached_value(
     Ok(output)
 }
 
-pub(crate) fn tracked_native_value_with_policy(
-    py: Python<'_>,
-    value: dynwinrt::WinRTValue,
-    release_any_thread: bool,
-) -> PyResult<Py<DynWinRTValue>> {
-    let owns_native = value.contains_com_references();
-    let agile = release_any_thread || (owns_native && native_value_is_agile(&value)?);
-    let output = Py::new(py, DynWinRTValue::new_managed(value, agile))?;
-    if owns_native {
-        track_native_owner(py, output.clone_ref(py).into_any())?;
+fn resolve_detached_value(py: Python<'_>, value: dynwinrt::WinRTValue) -> PyResult<DetachedValue> {
+    if !value.contains_com_references() {
+        return Ok(DetachedValue::scalar(value));
     }
-    Ok(output)
+    let agile =
+        detach_native(py, &value, native_value_is_agile_core).map_err(map_dynwinrt_error)?;
+    Ok(DetachedValue::with_known_agility(value, agile))
 }
 
 fn native_array_is_agile_core(array: &dynwinrt::ArrayData) -> dynwinrt::Result<bool> {
@@ -2706,10 +2715,6 @@ fn native_struct_is_agile_core(data: &dynwinrt::ValueTypeData) -> dynwinrt::Resu
     Ok(true)
 }
 
-fn native_struct_is_agile(data: &dynwinrt::ValueTypeData) -> PyResult<bool> {
-    native_struct_is_agile_core(data).map_err(map_dynwinrt_error)
-}
-
 pub(crate) fn native_value_is_agile_core(value: &dynwinrt::WinRTValue) -> dynwinrt::Result<bool> {
     match value {
         dynwinrt::WinRTValue::Object(object) => {
@@ -2727,10 +2732,6 @@ pub(crate) fn native_value_is_agile_core(value: &dynwinrt::WinRTValue) -> dynwin
         dynwinrt::WinRTValue::Struct(data) => native_struct_is_agile_core(data),
         _ => Ok(true),
     }
-}
-
-pub(crate) fn native_value_is_agile(value: &dynwinrt::WinRTValue) -> PyResult<bool> {
-    native_value_is_agile_core(value).map_err(map_dynwinrt_error)
 }
 
 pub(crate) fn callback_native_argument(
@@ -2759,10 +2760,12 @@ pub(crate) fn callback_native_argument(
     Py::new(py, DynWinRTValue::new(value))
 }
 
-fn tracked_native_array(py: Python<'_>, array: dynwinrt::ArrayData) -> PyResult<Py<DynWinRTArray>> {
-    let owns_com = array.contains_com_references();
-    let agile = owns_com
-        && detach_native(py, &array, native_array_is_agile_core).map_err(map_dynwinrt_error)?;
+fn tracked_detached_array(
+    py: Python<'_>,
+    array: dynwinrt::ArrayData,
+    owns_com: bool,
+    agile: bool,
+) -> PyResult<Py<DynWinRTArray>> {
     let output = Py::new(
         py,
         DynWinRTArray(Some(array), current_native_owner_thread(owns_com), agile),
@@ -2771,6 +2774,13 @@ fn tracked_native_array(py: Python<'_>, array: dynwinrt::ArrayData) -> PyResult<
         track_native_owner(py, output.clone_ref(py).into_any())?;
     }
     Ok(output)
+}
+
+fn tracked_native_array(py: Python<'_>, array: dynwinrt::ArrayData) -> PyResult<Py<DynWinRTArray>> {
+    let owns_com = array.contains_com_references();
+    let agile = owns_com
+        && detach_native(py, &array, native_array_is_agile_core).map_err(map_dynwinrt_error)?;
+    tracked_detached_array(py, array, owns_com, agile)
 }
 
 fn tracked_native_struct(
@@ -3292,10 +3302,15 @@ impl DynWinRTValue {
             items,
             InputSlot::Element,
         )?;
-        let iids = TABLE.vector_iids(&element_type.0);
-        let vector = dynwinrt::vector::create_vector_from_values(&wrt_items, &element_type.0, iids)
-            .map_err(map_dynwinrt_error)?;
-        tracked_native_value(py, dynwinrt::WinRTValue::Object(vector))
+        let element_type = element_type.0.clone();
+        let iids = TABLE.vector_iids(&element_type);
+        let vector = detach_native(py, wrt_items.as_slice(), move |wrt_items| {
+            let vector =
+                dynwinrt::vector::create_vector_from_values(wrt_items, &element_type, iids)?;
+            DetachedValue::resolve(dynwinrt::WinRTValue::Object(vector))
+        })
+        .map_err(map_dynwinrt_error)?;
+        tracked_detached_value(py, vector)
     }
 
     /// Create an IMap<K,V> from parallel key/value lists.
@@ -3315,12 +3330,17 @@ impl DynWinRTValue {
         const OPERATION: &str = "DynWinRTValue.create_map()";
         let keys = native_inputs(py, OPERATION, keys, InputSlot::Key)?;
         let values = native_inputs(py, OPERATION, values, InputSlot::Value)?;
-        let iids = TABLE.map_iids(&key_type.0, &value_type.0);
+        let key_type = key_type.0.clone();
+        let value_type = value_type.0.clone();
+        let iids = TABLE.map_iids(&key_type, &value_type);
         let entries: Vec<(dynwinrt::WinRTValue, dynwinrt::WinRTValue)> =
             keys.into_iter().zip(values).collect();
-        let map = dynwinrt::map::create_map_from_values(&entries, &key_type.0, &value_type.0, iids)
-            .map_err(map_dynwinrt_error)?;
-        tracked_native_value(py, dynwinrt::WinRTValue::Object(map))
+        let map = detach_native(py, entries.as_slice(), move |entries| {
+            let map = dynwinrt::map::create_map_from_values(entries, &key_type, &value_type, iids)?;
+            DetachedValue::resolve(dynwinrt::WinRTValue::Object(map))
+        })
+        .map_err(map_dynwinrt_error)?;
+        tracked_detached_value(py, map)
     }
 
     /// Await an async WinRT operation (blocks the current thread).
@@ -3944,10 +3964,18 @@ impl DynWinRTArray {
         operation: &str,
         values: Vec<Py<DynWinRTValue>>,
         element_type: &DynWinRTType,
-    ) -> PyResult<dynwinrt::ArrayData> {
+    ) -> PyResult<Py<DynWinRTArray>> {
         let values = native_inputs(py, operation, values, InputSlot::Element)?;
-        dynwinrt::ArrayData::try_from_values(element_type.0.clone(), &values)
-            .map_err(map_windows_error)
+        let element_type = element_type.0.clone();
+        let (array, owns_com, agile) = detach_native(py, values.as_slice(), move |values| {
+            let array = dynwinrt::ArrayData::try_from_values(element_type, values)
+                .map_err(dynwinrt::Error::WindowsError)?;
+            let owns_com = array.contains_com_references();
+            let agile = owns_com && native_array_is_agile_core(&array)?;
+            Ok::<_, dynwinrt::Error>((array, owns_com, agile))
+        })
+        .map_err(map_dynwinrt_error)?;
+        tracked_detached_array(py, array, owns_com, agile)
     }
 }
 
@@ -3958,19 +3986,54 @@ impl DynWinRTArray {
     }
 
     /// Per-element access.
-    fn get(&self, py: Python<'_>, index: i64) -> PyResult<Py<DynWinRTValue>> {
-        let data = self.data()?;
+    fn get(slf: &Bound<'_, Self>, index: i64) -> PyResult<Py<DynWinRTValue>> {
+        let py = slf.py();
         let index = checked_index(index)?;
-        data.try_get(index)
-            .map_err(map_dynwinrt_error)
-            .and_then(|value| tracked_native_value(py, value))
+        let value = slf
+            .try_borrow()?
+            .data()?
+            .try_get(index)
+            .map_err(map_dynwinrt_error)?;
+        let detached = resolve_detached_value(py, value)?;
+        tracked_detached_value(py, detached)
     }
 
     /// Convert all elements to a list of DynWinRTValue.
-    fn to_values(&self, py: Python<'_>) -> PyResult<Vec<Py<DynWinRTValue>>> {
-        let data = self.data()?;
-        (0..data.len())
-            .map(|i| tracked_native_value(py, data.get(i)))
+    fn to_values(slf: &Bound<'_, Self>) -> PyResult<Vec<Py<DynWinRTValue>>> {
+        let py = slf.py();
+        let values: Vec<dynwinrt::WinRTValue> = {
+            let borrowed = slf.try_borrow()?;
+            let data = borrowed.data()?;
+            (0..data.len()).map(|i| data.get(i)).collect()
+        };
+        if !values
+            .iter()
+            .any(dynwinrt::WinRTValue::contains_com_references)
+        {
+            return values
+                .into_iter()
+                .map(|value| tracked_detached_value(py, DetachedValue::scalar(value)))
+                .collect();
+        }
+        let agilities = detach_native(py, values.as_slice(), |values| {
+            values
+                .iter()
+                .map(|value| {
+                    if value.contains_com_references() {
+                        native_value_is_agile_core(value)
+                    } else {
+                        Ok(true)
+                    }
+                })
+                .collect::<dynwinrt::Result<Vec<bool>>>()
+        })
+        .map_err(map_dynwinrt_error)?;
+        values
+            .into_iter()
+            .zip(agilities)
+            .map(|(value, agile)| {
+                tracked_detached_value(py, DetachedValue::with_known_agility(value, agile))
+            })
             .collect()
     }
 
@@ -4195,10 +4258,7 @@ impl DynWinRTArray {
         values: Vec<Py<DynWinRTValue>>,
         element_type: &DynWinRTType,
     ) -> PyResult<Py<DynWinRTArray>> {
-        tracked_native_array(
-            py,
-            Self::from_elements(py, "DynWinRTArray.from_values()", values, element_type)?,
-        )
+        Self::from_elements(py, "DynWinRTArray.from_values()", values, element_type)
     }
 
     /// Build a DynWinRTArray of WinRT object/interface elements.
@@ -4213,14 +4273,11 @@ impl DynWinRTArray {
         values: Vec<Py<DynWinRTValue>>,
         element_type: &DynWinRTType,
     ) -> PyResult<Py<DynWinRTArray>> {
-        tracked_native_array(
+        Self::from_elements(
             py,
-            Self::from_elements(
-                py,
-                "DynWinRTArray.from_object_values()",
-                values,
-                element_type,
-            )?,
+            "DynWinRTArray.from_object_values()",
+            values,
+            element_type,
         )
     }
 
@@ -4252,8 +4309,11 @@ impl DynWinRTArray {
     }
 
     /// Wrap as DynWinRTValue::Array for passing to call().
-    fn to_value(&self, py: Python<'_>) -> PyResult<Py<DynWinRTValue>> {
-        tracked_native_value(py, dynwinrt::WinRTValue::Array(self.data()?.clone()))
+    fn to_value(slf: &Bound<'_, Self>) -> PyResult<Py<DynWinRTValue>> {
+        let py = slf.py();
+        let data = slf.try_borrow()?.data()?.clone();
+        let detached = resolve_detached_value(py, dynwinrt::WinRTValue::Array(data))?;
+        tracked_detached_value(py, detached)
     }
 
     fn is_released(&self) -> bool {
@@ -4316,12 +4376,12 @@ impl DynWinRTStruct {
             .ok_or_else(|| released_native_container_error("DynWinRTStruct"))
     }
 
-    fn complete_field_mutation(&mut self, py: Python<'_>, mutation: PyResult<()>) -> PyResult<()> {
-        let agility = self
-            .0
-            .as_ref()
-            .ok_or_else(|| released_native_container_error("DynWinRTStruct"))
-            .and_then(native_struct_is_agile);
+    fn apply_field_mutation_result(
+        &mut self,
+        py: Python<'_>,
+        mutation: PyResult<()>,
+        agility: PyResult<bool>,
+    ) -> PyResult<()> {
         // Derive foreign-thread eligibility from the payload even if a setter failed.
         self.2 = match &agility {
             Ok(agile) => *agile,
@@ -4335,6 +4395,17 @@ impl DynWinRTStruct {
                 Err(error)
             }
         }
+    }
+
+    #[cfg(test)]
+    fn complete_field_mutation(&mut self, py: Python<'_>, mutation: PyResult<()>) -> PyResult<()> {
+        let agility = match self.0.as_ref() {
+            Some(data) => {
+                detach_native(py, data, native_struct_is_agile_core).map_err(map_dynwinrt_error)
+            }
+            None => Err(released_native_container_error("DynWinRTStruct")),
+        };
+        self.apply_field_mutation_result(py, mutation, agility)
     }
 }
 
@@ -4550,68 +4621,164 @@ impl DynWinRTStruct {
         tracked_native_struct(py, data)
     }
 
-    fn set_struct(&mut self, py: Python<'_>, index: i64, value: &DynWinRTStruct) -> PyResult<()> {
-        let index = checked_index(index)?;
-        self.data()?;
-        let nested = value.data()?;
-        if self.1.is_some_and(|owner| owner != thread::current().id())
-            && !native_struct_is_agile(nested)?
-        {
-            return Err(PyRuntimeError::new_err(
-                "cannot store non-agile COM fields in a struct from another apartment thread",
-            ));
+    fn set_struct(
+        slf: &Bound<'_, Self>,
+        index: i64,
+        value: &Bound<'_, DynWinRTStruct>,
+    ) -> PyResult<()> {
+        enum SetStructError {
+            ForeignNonAgile,
+            Native(dynwinrt::Error),
         }
-        let mutation = self
-            .data_mut()?
-            .set_field_struct_checked(index, nested)
-            .map_err(map_dynwinrt_error);
-        self.complete_field_mutation(py, mutation)
-    }
 
-    fn get_object(&self, py: Python<'_>, index: i64) -> PyResult<Py<DynWinRTValue>> {
+        let py = slf.py();
         let index = checked_index(index)?;
-        let value = match self
-            .data()?
-            .get_field_object(index)
-            .map_err(map_dynwinrt_error)?
-        {
-            Some(object) => dynwinrt::WinRTValue::Object(object),
-            None => dynwinrt::WinRTValue::Null,
+        let (working, foreign_thread) = {
+            let borrowed = slf.try_borrow()?;
+            let data = borrowed.data()?.clone();
+            let foreign = borrowed
+                .1
+                .is_some_and(|owner| owner != thread::current().id());
+            (data, foreign)
         };
-        tracked_native_value(py, value)
-    }
-
-    fn set_object(&mut self, py: Python<'_>, index: i64, value: &DynWinRTValue) -> PyResult<()> {
-        let index = checked_index(index)?;
-        self.data()?;
-        value.check_input("DynWinRTStruct.set_object()", InputSlot::Field(index))?;
-        let object = match &value.0 {
-            dynwinrt::WinRTValue::Object(obj) => Some(obj),
-            dynwinrt::WinRTValue::Null => None,
-            _ => {
-                return Err(PyTypeError::new_err(
-                    "set_object requires a WinRT object or null value",
+        let nested = value.try_borrow()?.data()?.clone();
+        let (working, mutation, agility) =
+            detach_native(py, (working, &nested), move |(mut working, nested)| {
+                if foreign_thread {
+                    match native_struct_is_agile_core(nested) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return (working, Err(SetStructError::ForeignNonAgile), Ok(false));
+                        }
+                        Err(error) => {
+                            return (working, Err(SetStructError::Native(error)), Ok(false));
+                        }
+                    }
+                }
+                let mutation = working
+                    .set_field_struct_checked(index, nested)
+                    .map_err(SetStructError::Native);
+                let agility = native_struct_is_agile_core(&working);
+                (working, mutation, agility)
+            });
+        let mutation = match mutation {
+            Ok(()) => Ok(()),
+            Err(SetStructError::ForeignNonAgile) => {
+                return Err(PyRuntimeError::new_err(
+                    "cannot store non-agile COM fields in a struct from another apartment thread",
                 ));
             }
+            Err(SetStructError::Native(error)) => Err(map_dynwinrt_error(error)),
         };
-        if self.1.is_some_and(|owner| owner != thread::current().id())
-            && object.is_some()
-            && !native_value_is_agile(&value.0)?
-        {
-            return Err(PyRuntimeError::new_err(
-                "cannot store a non-agile COM field from another apartment thread",
-            ));
+        let mut borrowed = slf.try_borrow_mut()?;
+        if borrowed.0.is_none() {
+            return match mutation {
+                Ok(()) => Err(released_native_container_error("DynWinRTStruct")),
+                Err(error) => Err(error),
+            };
         }
-        let mutation = self
-            .data_mut()?
-            .set_field_object(index, object)
-            .map_err(map_dynwinrt_error);
-        self.complete_field_mutation(py, mutation)
+        if mutation.is_ok() {
+            let _old = borrowed.0.replace(working);
+        }
+        borrowed.apply_field_mutation_result(py, mutation, agility.map_err(map_dynwinrt_error))
+    }
+
+    fn get_object(slf: &Bound<'_, Self>, index: i64) -> PyResult<Py<DynWinRTValue>> {
+        let py = slf.py();
+        let index = checked_index(index)?;
+        let value = {
+            let borrowed = slf.try_borrow()?;
+            match borrowed
+                .data()?
+                .get_field_object(index)
+                .map_err(map_dynwinrt_error)?
+            {
+                Some(object) => dynwinrt::WinRTValue::Object(object),
+                None => dynwinrt::WinRTValue::Null,
+            }
+        };
+        let detached = resolve_detached_value(py, value)?;
+        tracked_detached_value(py, detached)
+    }
+
+    fn set_object(
+        slf: &Bound<'_, Self>,
+        index: i64,
+        value: &Bound<'_, DynWinRTValue>,
+    ) -> PyResult<()> {
+        enum SetObjectError {
+            ForeignNonAgile,
+            Native(dynwinrt::Error),
+        }
+
+        let py = slf.py();
+        let index = checked_index(index)?;
+        let (working, foreign_thread) = {
+            let borrowed = slf.try_borrow()?;
+            let data = borrowed.data()?.clone();
+            let foreign = borrowed
+                .1
+                .is_some_and(|owner| owner != thread::current().id());
+            (data, foreign)
+        };
+        let object = {
+            let value = value.try_borrow()?;
+            value.check_input("DynWinRTStruct.set_object()", InputSlot::Field(index))?;
+            match &value.0 {
+                dynwinrt::WinRTValue::Object(obj) => Some(obj.clone()),
+                dynwinrt::WinRTValue::Null => None,
+                _ => {
+                    return Err(PyTypeError::new_err(
+                        "set_object requires a WinRT object or null value",
+                    ));
+                }
+            }
+        };
+        let (working, mutation, agility) = detach_native(
+            py,
+            (working, object.as_ref()),
+            move |(mut working, object)| {
+                if foreign_thread
+                    && let Some(object) = object
+                    && object.cast::<windows::core::imp::IAgileObject>().is_err()
+                {
+                    return (working, Err(SetObjectError::ForeignNonAgile), Ok(false));
+                }
+                let mutation = working
+                    .set_field_object(index, object)
+                    .map_err(SetObjectError::Native);
+                let agility = native_struct_is_agile_core(&working);
+                (working, mutation, agility)
+            },
+        );
+        let mutation = match mutation {
+            Ok(()) => Ok(()),
+            Err(SetObjectError::ForeignNonAgile) => {
+                return Err(PyRuntimeError::new_err(
+                    "cannot store a non-agile COM field from another apartment thread",
+                ));
+            }
+            Err(SetObjectError::Native(error)) => Err(map_dynwinrt_error(error)),
+        };
+        let mut borrowed = slf.try_borrow_mut()?;
+        if borrowed.0.is_none() {
+            return match mutation {
+                Ok(()) => Err(released_native_container_error("DynWinRTStruct")),
+                Err(error) => Err(error),
+            };
+        }
+        if mutation.is_ok() {
+            let _old = borrowed.0.replace(working);
+        }
+        borrowed.apply_field_mutation_result(py, mutation, agility.map_err(map_dynwinrt_error))
     }
 
     /// Wrap as DynWinRTValue::Struct for passing to call().
-    fn to_value(&self, py: Python<'_>) -> PyResult<Py<DynWinRTValue>> {
-        tracked_native_value(py, dynwinrt::WinRTValue::Struct(self.data()?.clone()))
+    fn to_value(slf: &Bound<'_, Self>) -> PyResult<Py<DynWinRTValue>> {
+        let py = slf.py();
+        let data = slf.try_borrow()?.data()?.clone();
+        let detached = resolve_detached_value(py, dynwinrt::WinRTValue::Struct(data))?;
+        tracked_detached_value(py, detached)
     }
 
     fn is_released(&self) -> bool {
@@ -4824,7 +4991,7 @@ impl DynWinRtDelegate {
             .0
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("DynWinRtDelegate has been released"))?;
-        tracked_native_value_with_policy(py, value.clone(), true)
+        tracked_detached_value(py, DetachedValue::with_known_agility(value.clone(), true))
     }
 
     fn is_released(&self) -> bool {
@@ -4996,7 +5163,7 @@ impl DynWinRtElementFactory {
             .value
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("DynWinRtElementFactory has been released"))?;
-        tracked_native_value_with_policy(py, value.clone(), true)
+        tracked_detached_value(py, DetachedValue::with_known_agility(value.clone(), true))
     }
 
     fn release_callbacks(&self) -> PyResult<()> {
@@ -5058,7 +5225,7 @@ pub fn get_computer_name() -> PyResult<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use pyo3::types::PyDict;
     use std::ffi::c_void;
@@ -5381,7 +5548,7 @@ mod tests {
         .unwrap();
     }
 
-    fn initialize_embedded_binding(py: Python<'_>) {
+    pub(crate) fn initialize_embedded_binding(py: Python<'_>) {
         let package_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("python")
             .join("dynwinrt");
@@ -6198,6 +6365,75 @@ mod tests {
             let extracted_struct = DynWinRTValue::as_struct(&struct_val).unwrap();
             assert!(observed.lock().unwrap().len() > before_setup);
             extracted_struct.borrow_mut(py).release().unwrap();
+
+            // Container / array / struct entry points detach COM QI & IAgileObject checks.
+            let probe_py = probe_val.clone().unbind();
+            let obj_type = DynWinRTType(TABLE.object());
+            let key_type = DynWinRTType(TABLE.hstring());
+
+            let before = observed.lock().unwrap().len();
+            let vec_val =
+                DynWinRTValue::create_vector(py, vec![probe_py.clone_ref(py)], &obj_type).unwrap();
+            assert!(observed.lock().unwrap().len() > before);
+            vec_val.borrow_mut(py).release().unwrap();
+
+            let before = observed.lock().unwrap().len();
+            let map_key = Py::new(py, DynWinRTValue::from_hstring("k".into())).unwrap();
+            let map_val = DynWinRTValue::create_map(
+                py,
+                vec![map_key],
+                vec![probe_py.clone_ref(py)],
+                &key_type,
+                &obj_type,
+            )
+            .unwrap();
+            assert!(observed.lock().unwrap().len() > before);
+            map_val.borrow_mut(py).release().unwrap();
+
+            let before = observed.lock().unwrap().len();
+            let built_array =
+                DynWinRTArray::from_values(py, vec![probe_py.clone_ref(py)], &obj_type).unwrap();
+            assert!(observed.lock().unwrap().len() > before);
+            let before = observed.lock().unwrap().len();
+            let got_elem = DynWinRTArray::get(built_array.bind(py), 0).unwrap();
+            assert!(observed.lock().unwrap().len() > before);
+            got_elem.borrow_mut(py).release().unwrap();
+            let before = observed.lock().unwrap().len();
+            let all_elems = DynWinRTArray::to_values(built_array.bind(py)).unwrap();
+            assert!(observed.lock().unwrap().len() > before);
+            for elem in all_elems {
+                elem.borrow_mut(py).release().unwrap();
+            }
+            let before = observed.lock().unwrap().len();
+            let arr_as_val = DynWinRTArray::to_value(built_array.bind(py)).unwrap();
+            assert!(observed.lock().unwrap().len() > before);
+            arr_as_val.borrow_mut(py).release().unwrap();
+            built_array.borrow_mut(py).release().unwrap();
+
+            let struct_py_type =
+                DynWinRTType(TABLE.struct_type("Tests.GilProbeObjStruct", &[TABLE.object()]));
+            let outer_py_type = DynWinRTType(
+                TABLE.struct_type("Tests.GilProbeOuterStruct", &[struct_py_type.0.clone()]),
+            );
+            let s = DynWinRTStruct::create(py, &struct_py_type).unwrap();
+            let before = observed.lock().unwrap().len();
+            DynWinRTStruct::set_object(s.bind(py), 0, &probe_val).unwrap();
+            assert!(observed.lock().unwrap().len() > before);
+            let before = observed.lock().unwrap().len();
+            let got_obj = DynWinRTStruct::get_object(s.bind(py), 0).unwrap();
+            assert!(observed.lock().unwrap().len() > before);
+            got_obj.borrow_mut(py).release().unwrap();
+            let before = observed.lock().unwrap().len();
+            let s_as_val = DynWinRTStruct::to_value(s.bind(py)).unwrap();
+            assert!(observed.lock().unwrap().len() > before);
+            s_as_val.borrow_mut(py).release().unwrap();
+
+            let outer_s = DynWinRTStruct::create(py, &outer_py_type).unwrap();
+            let before = observed.lock().unwrap().len();
+            DynWinRTStruct::set_struct(outer_s.bind(py), 0, s.bind(py)).unwrap();
+            assert!(observed.lock().unwrap().len() > before);
+            outer_s.borrow_mut(py).release().unwrap();
+            s.borrow_mut(py).release().unwrap();
 
             let caller_thread = thread::current().id();
             let events = observed.lock().unwrap();

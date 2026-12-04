@@ -19,10 +19,11 @@ use windows::core::{Error, HRESULT};
 
 use crate::errors::map_windows_error;
 use crate::runtime::{
-    DynWinRTMethodSig, DynWinRTType, DynWinRTValue, PYWINRT_E_UNRAISABLE_PYTHON_EXCEPTION, WinGUID,
-    callback_native_argument, ensure_python_callbacks_open, log_unsafe_native_owner_drop,
-    native_outputs, python_gil_usable, track_native_owner, tracked_native_value_with_policy,
-    with_python_callback, with_python_drop_gil, wrap_python_callback_context,
+    DetachedValue, DynWinRTMethodSig, DynWinRTType, DynWinRTValue,
+    PYWINRT_E_UNRAISABLE_PYTHON_EXCEPTION, WinGUID, callback_native_argument,
+    ensure_python_callbacks_open, log_unsafe_native_owner_drop, native_outputs, python_gil_usable,
+    track_native_owner, tracked_detached_value, with_python_callback, with_python_drop_gil,
+    wrap_python_callback_context,
 };
 
 const RO_E_CLOSED: HRESULT = HRESULT(0x80000013_u32 as i32);
@@ -442,7 +443,9 @@ impl DynWinRTImplementation {
             native
                 .to_value()
                 .map_err(map_windows_error)
-                .and_then(|value| tracked_native_value_with_policy(py, value, true))
+                .and_then(|value| {
+                    tracked_detached_value(py, DetachedValue::with_known_agility(value, true))
+                })
         })
     }
 

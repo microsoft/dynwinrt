@@ -759,10 +759,13 @@ impl SharedAsyncState {
             .progress_type()
             .ok_or_else(|| PyRuntimeError::new_err("on_progress: not a WithProgress async type"))?;
         ensure_progress_type_supported(&progress_type)?;
-        if !self.progress_active.load(Ordering::Acquire)
-            || self.cancel_requested()
-            || !detach_native(py, info, |info| info.is_started()).map_err(map_dynwinrt_error)?
-        {
+        if !self.progress_active.load(Ordering::Acquire) || self.cancel_requested() {
+            return Ok(());
+        }
+        let started =
+            detach_native(py, info, |info| info.is_started()).map_err(map_dynwinrt_error)?;
+        ensure_python_callbacks_open()?;
+        if !started || !self.progress_active.load(Ordering::Acquire) || self.cancel_requested() {
             return Ok(());
         }
         let handler_iid = info.progress_handler_iid().ok_or_else(|| {
@@ -824,6 +827,10 @@ impl SharedAsyncState {
         });
         match set_result {
             Ok(()) => {
+                if let Err(error) = ensure_python_callbacks_open() {
+                    dispatcher.active.store(false, Ordering::Release);
+                    return Err(error);
+                }
                 self.progress_registered.store(true, Ordering::Release);
                 if !self.progress_active.load(Ordering::Acquire) || self.cancel_requested() {
                     dispatcher.active.store(false, Ordering::Release);
@@ -844,9 +851,13 @@ impl SharedAsyncState {
             Err(error) => {
                 dispatcher.active.store(false, Ordering::Release);
                 drop(dispatcher);
-                finish_progress_registration(Err(error), || {
+                let result = finish_progress_registration(Err(error), || {
                     detach_native(py, info, |info| info.is_started()).map_err(map_dynwinrt_error)
-                })
+                });
+                match result {
+                    Ok(()) => ensure_python_callbacks_open(),
+                    Err(err) => Err(err),
+                }
             }
         }
     }
@@ -1801,6 +1812,7 @@ impl AsyncOperation {
         let result_box = PyList::empty(py).into_any();
         let info = self.async_info()?;
         let completion = self.shared.ensure_completion(py, info)?;
+        ensure_python_callbacks_open()?;
 
         let settle_terminal = py
             .import("dynwinrt.dynwinrt")?
@@ -2431,7 +2443,16 @@ impl DynWinRTAsyncWithProgress {
         let info = operation.async_info()?;
         if !operation.shared.progress_active.load(Ordering::Acquire)
             || operation.shared.cancel_requested()
-            || !detach_native(py, info, |info| info.is_started()).map_err(map_dynwinrt_error)?
+        {
+            // Fast or already-cancelled operations cannot deliver future progress.
+            return Ok(());
+        }
+        let started =
+            detach_native(py, info, |info| info.is_started()).map_err(map_dynwinrt_error)?;
+        ensure_python_callbacks_open()?;
+        if !started
+            || !operation.shared.progress_active.load(Ordering::Acquire)
+            || operation.shared.cancel_requested()
         {
             // Fast or already-cancelled operations cannot deliver future progress.
             return Ok(());
@@ -2516,6 +2537,9 @@ impl DynWinRTAsyncWithProgress {
         });
         match set_result {
             Ok(()) => {
+                if let Err(error) = ensure_python_callbacks_open() {
+                    return finish_with_cleanup(py, Err(error), dispatcher.deactivate(py));
+                }
                 operation
                     .shared
                     .progress_registered
@@ -2531,6 +2555,10 @@ impl DynWinRTAsyncWithProgress {
                 let registration_result = finish_progress_registration(Err(error), || {
                     detach_native(py, info, |info| info.is_started()).map_err(map_dynwinrt_error)
                 });
+                let registration_result = match registration_result {
+                    Ok(()) => ensure_python_callbacks_open(),
+                    Err(err) => Err(err),
+                };
                 finish_with_cleanup(py, registration_result, dispatcher.deactivate(py))
             }
         }
@@ -2913,6 +2941,389 @@ mod tests {
 
         let recorded = observed_gil.lock().unwrap();
         assert_eq!(recorded.as_slice(), &[(0, tid_a), (0, cancel_tid)]);
+    }
+
+    #[test]
+    fn shutdown_during_detached_registration_fails_closed() {
+        use std::ffi::c_void;
+        use std::sync::atomic::AtomicU32;
+        use windows::core::{GUID, HRESULT, IInspectable, IUnknown, Interface};
+
+        const ENV_MODE: &str = "DYNWINRT_ASYNC_SHUTDOWN_TOCTOU_MODE";
+        const IID_IASYNC_INFO: GUID = GUID::from_u128(0x00000036_0000_0000_c000_000000000046);
+
+        let Ok(mode) = std::env::var(ENV_MODE) else {
+            for mode in ["awaiting", "raw_progress", "projected_progress"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "async_runtime::tests::shutdown_during_detached_registration_fails_closed",
+                        "--nocapture",
+                    ])
+                    .env(ENV_MODE, mode)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "mode={mode}\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(
+                    String::from_utf8_lossy(&output.stdout)
+                        .contains(&format!("shutdown-toctou-ok:{mode}"))
+                );
+            }
+            return;
+        };
+
+        #[repr(C)]
+        struct InfoVtbl {
+            qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+            get_iids: unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut GUID) -> HRESULT,
+            get_runtime_class_name:
+                unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+            get_trust_level: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+            get_id: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+            get_status: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+            get_error_code: unsafe extern "system" fn(*mut c_void, *mut HRESULT) -> HRESULT,
+            cancel: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+            close: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+        }
+
+        #[repr(C)]
+        struct ConcreteVtbl {
+            qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+            get_iids: unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut GUID) -> HRESULT,
+            get_runtime_class_name:
+                unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+            get_trust_level: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+            put_progress: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+            get_progress: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+            put_completed: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+            get_completed: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+            get_results: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+        }
+
+        #[repr(C)]
+        struct ShutdownProbe {
+            info_vtable: *const InfoVtbl,
+            concrete_vtable: *const ConcreteVtbl,
+            refs: AtomicU32,
+            concrete_iid: GUID,
+            pause_on_status: AtomicBool,
+            pause_on_put_progress: AtomicBool,
+            entered: Arc<Barrier>,
+            resume: Arc<Barrier>,
+        }
+
+        impl ShutdownProbe {
+            const INFO_VTBL: InfoVtbl = InfoVtbl {
+                qi: Self::info_qi,
+                add_ref: Self::info_add_ref,
+                release: Self::info_release,
+                get_iids: Self::stub_iids,
+                get_runtime_class_name: Self::stub_name,
+                get_trust_level: Self::stub_trust,
+                get_id: Self::get_id,
+                get_status: Self::get_status,
+                get_error_code: Self::get_error_code,
+                cancel: Self::cancel,
+                close: Self::close,
+            };
+
+            const CONCRETE_VTBL: ConcreteVtbl = ConcreteVtbl {
+                qi: Self::concrete_qi,
+                add_ref: Self::concrete_add_ref,
+                release: Self::concrete_release,
+                get_iids: Self::stub_iids,
+                get_runtime_class_name: Self::stub_name,
+                get_trust_level: Self::stub_trust,
+                put_progress: Self::put_progress,
+                get_progress: Self::stub_get_handler,
+                put_completed: Self::put_completed,
+                get_completed: Self::stub_get_handler,
+                get_results: Self::get_results,
+            };
+
+            fn new(
+                concrete_iid: GUID,
+                pause_on_status: bool,
+                pause_on_put_progress: bool,
+                entered: Arc<Barrier>,
+                resume: Arc<Barrier>,
+            ) -> IUnknown {
+                let obj = Box::new(Self {
+                    info_vtable: &Self::INFO_VTBL,
+                    concrete_vtable: &Self::CONCRETE_VTBL,
+                    refs: AtomicU32::new(1),
+                    concrete_iid,
+                    pause_on_status: AtomicBool::new(pause_on_status),
+                    pause_on_put_progress: AtomicBool::new(pause_on_put_progress),
+                    entered,
+                    resume,
+                });
+                unsafe { IUnknown::from_raw(Box::into_raw(obj).cast()) }
+            }
+
+            unsafe fn from_concrete(this: *mut c_void) -> *mut Self {
+                unsafe {
+                    this.cast::<u8>()
+                        .sub(std::mem::offset_of!(Self, concrete_vtable))
+                        .cast::<Self>()
+                }
+            }
+
+            unsafe extern "system" fn info_qi(
+                this: *mut c_void,
+                iid: *const GUID,
+                out: *mut *mut c_void,
+            ) -> HRESULT {
+                let me = unsafe { &*this.cast::<Self>() };
+                unsafe { *out = std::ptr::null_mut() };
+                let requested = unsafe { *iid };
+                if requested == IUnknown::IID
+                    || requested == IInspectable::IID
+                    || requested == IID_IASYNC_INFO
+                    || requested == windows::core::imp::IAgileObject::IID
+                {
+                    unsafe { *out = this };
+                    unsafe { Self::info_add_ref(this) };
+                    HRESULT(0)
+                } else if requested == me.concrete_iid {
+                    unsafe {
+                        *out = std::ptr::addr_of!(me.concrete_vtable) as *mut c_void;
+                        Self::info_add_ref(this);
+                    }
+                    HRESULT(0)
+                } else {
+                    windows::Win32::Foundation::E_NOINTERFACE
+                }
+            }
+
+            unsafe extern "system" fn concrete_qi(
+                this: *mut c_void,
+                iid: *const GUID,
+                out: *mut *mut c_void,
+            ) -> HRESULT {
+                unsafe { Self::info_qi(Self::from_concrete(this).cast(), iid, out) }
+            }
+
+            unsafe extern "system" fn info_add_ref(this: *mut c_void) -> u32 {
+                let me = unsafe { &*this.cast::<Self>() };
+                me.refs.fetch_add(1, Ordering::SeqCst) + 1
+            }
+
+            unsafe extern "system" fn concrete_add_ref(this: *mut c_void) -> u32 {
+                unsafe { Self::info_add_ref(Self::from_concrete(this).cast()) }
+            }
+
+            unsafe extern "system" fn info_release(this: *mut c_void) -> u32 {
+                let me = unsafe { &*this.cast::<Self>() };
+                let remaining = me.refs.fetch_sub(1, Ordering::SeqCst) - 1;
+                if remaining == 0 {
+                    unsafe { drop(Box::from_raw(this.cast::<Self>())) };
+                }
+                remaining
+            }
+
+            unsafe extern "system" fn concrete_release(this: *mut c_void) -> u32 {
+                unsafe { Self::info_release(Self::from_concrete(this).cast()) }
+            }
+
+            unsafe extern "system" fn stub_iids(
+                _: *mut c_void,
+                _: *mut u32,
+                _: *mut *mut GUID,
+            ) -> HRESULT {
+                HRESULT(0x80004001u32 as i32)
+            }
+
+            unsafe extern "system" fn stub_name(_: *mut c_void, _: *mut *mut c_void) -> HRESULT {
+                HRESULT(0x80004001u32 as i32)
+            }
+
+            unsafe extern "system" fn stub_trust(_: *mut c_void, _: *mut i32) -> HRESULT {
+                HRESULT(0x80004001u32 as i32)
+            }
+
+            unsafe extern "system" fn stub_get_handler(
+                _: *mut c_void,
+                out: *mut *mut c_void,
+            ) -> HRESULT {
+                unsafe { *out = std::ptr::null_mut() };
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn get_id(_: *mut c_void, id: *mut u32) -> HRESULT {
+                unsafe { *id = 1 };
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn get_status(this: *mut c_void, status: *mut i32) -> HRESULT {
+                let me = unsafe { &*this.cast::<Self>() };
+                if me.pause_on_status.swap(false, Ordering::SeqCst) {
+                    me.entered.wait();
+                    me.resume.wait();
+                }
+                unsafe { *status = AsyncStatus::Started.0 };
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn get_error_code(
+                _: *mut c_void,
+                code: *mut HRESULT,
+            ) -> HRESULT {
+                unsafe { *code = HRESULT(0) };
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn cancel(_: *mut c_void) -> HRESULT {
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn close(_: *mut c_void) -> HRESULT {
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn put_progress(
+                this: *mut c_void,
+                _handler: *mut c_void,
+            ) -> HRESULT {
+                let me = unsafe { &*Self::from_concrete(this) };
+                if me.pause_on_put_progress.swap(false, Ordering::SeqCst) {
+                    me.entered.wait();
+                    me.resume.wait();
+                }
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn put_completed(_: *mut c_void, _: *mut c_void) -> HRESULT {
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn get_results(_: *mut c_void) -> HRESULT {
+                HRESULT(0)
+            }
+        }
+
+        Python::initialize();
+        Python::attach(|py| {
+            crate::runtime::tests::initialize_embedded_binding(py);
+            let table = dynwinrt::MetadataTable::new();
+            let async_type = table.async_action_with_progress(&table.u32_type());
+            let concrete_iid = async_type.iid().unwrap();
+            let entered = Arc::new(Barrier::new(2));
+            let resume = Arc::new(Barrier::new(2));
+            let probe = ShutdownProbe::new(
+                concrete_iid,
+                mode == "awaiting",
+                mode != "awaiting",
+                entered.clone(),
+                resume.clone(),
+            );
+            let info = dynwinrt::AsyncInfo {
+                info: probe.cast().unwrap(),
+                async_type,
+            };
+
+            let shutdown_entered = entered.clone();
+            let shutdown_resume = resume.clone();
+            let shutdown_thread = thread::spawn(move || {
+                shutdown_entered.wait();
+                Python::attach(|py| {
+                    crate::runtime::shutdown_python_callbacks(py).unwrap();
+                });
+                shutdown_resume.wait();
+            });
+
+            let asyncio = py.import("asyncio").unwrap();
+            let loop_ = asyncio.call_method0("new_event_loop").unwrap();
+            let events = py.import("asyncio.events").unwrap();
+            events.call_method1("_set_running_loop", (&loop_,)).unwrap();
+
+            let err = match mode.as_str() {
+                "awaiting" => {
+                    let converter = py
+                        .eval(c"lambda value: value", None, None)
+                        .unwrap()
+                        .unbind();
+                    let shared = Arc::new(SharedAsyncState::with_agility(true));
+                    let op = Arc::new(
+                        AsyncOperation::new(
+                            py,
+                            dynwinrt::WinRTValue::Async(info),
+                            Some(shared),
+                            converter,
+                        )
+                        .unwrap(),
+                    );
+                    let err = op.ensure_awaiting_state(py).unwrap_err();
+                    assert!(
+                        matches!(*op.state.lock().unwrap(), ExecutionState::Idle),
+                        "StartAwaitingGuard must roll ExecutionState back to Idle"
+                    );
+                    assert!(op.completion_dispatcher.lock().unwrap().is_none());
+                    err
+                }
+                "raw_progress" => {
+                    let callback = py.eval(c"lambda value: None", None, None).unwrap().unbind();
+                    let shared = SharedAsyncState::with_agility(true);
+                    let err = shared
+                        .register_raw_progress(py, &info, callback)
+                        .unwrap_err();
+                    assert!(shared.raw_progress.lock().unwrap().is_none());
+                    assert!(!shared.progress_registered());
+                    err
+                }
+                "projected_progress" => {
+                    let converter = py
+                        .eval(c"lambda value: value", None, None)
+                        .unwrap()
+                        .unbind();
+                    let callback = py.eval(c"lambda value: None", None, None).unwrap().unbind();
+                    let shared = Arc::new(SharedAsyncState::with_agility(true));
+                    let op = Arc::new(
+                        AsyncOperation::new(
+                            py,
+                            dynwinrt::WinRTValue::Async(info),
+                            Some(shared),
+                            converter.clone_ref(py),
+                        )
+                        .unwrap(),
+                    );
+                    let wrapper = DynWinRTAsyncWithProgress {
+                        operation: Mutex::new(Some(op.clone())),
+                        coroutine: CoroutineProtocol::new(),
+                        progress_converter: Some(converter),
+                        owner_thread: current_native_owner_thread(true),
+                        release_any_thread: true,
+                    };
+                    let err = wrapper.progress(py, callback).unwrap_err();
+                    assert!(op.progress_dispatcher.lock().unwrap().is_none());
+                    assert!(!op.shared.progress_registered());
+                    err
+                }
+                other => panic!("unexpected mode: {other}"),
+            };
+
+            events
+                .call_method1("_set_running_loop", (py.None(),))
+                .unwrap();
+            loop_.call_method0("close").unwrap();
+            shutdown_thread.join().unwrap();
+
+            assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
+            assert!(
+                err.to_string().contains("shut down"),
+                "expected shutdown RuntimeError, got: {err}"
+            );
+            println!("shutdown-toctou-ok:{mode}");
+        });
     }
 
     #[test]
