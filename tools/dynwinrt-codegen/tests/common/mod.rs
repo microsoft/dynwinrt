@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use dynwinrt_codegen::codegen::python::{self, PythonProjectionContext};
 use dynwinrt_codegen::codegen::python_stub;
@@ -8,6 +10,140 @@ use dynwinrt_codegen::meta::{
     ClassMeta, ImplementationDelegateMeta, InterfaceMeta, MethodMeta, ParamDirection, ParamMeta,
 };
 use dynwinrt_codegen::types::{TypeIdentity, TypeIdentityKind, TypeMeta};
+
+pub const DEFAULT_WINDOWS_WINMD: &str =
+    r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd";
+
+pub fn python_binding_stubs_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("bindings")
+        .join("py")
+}
+
+pub fn require_mypy() -> bool {
+    std::env::var("DYNWINRT_REQUIRE_MYPY").as_deref() == Ok("1")
+}
+
+pub fn require_pyright() -> bool {
+    std::env::var("DYNWINRT_REQUIRE_PYRIGHT").as_deref() == Ok("1")
+}
+
+pub fn resolve_windows_winmd() -> Option<PathBuf> {
+    if let Some(configured) = std::env::var_os("DYNWINRT_WINDOWS_WINMD") {
+        let path = PathBuf::from(configured);
+        assert!(
+            path.is_file(),
+            "Configured DYNWINRT_WINDOWS_WINMD does not exist: {}",
+            path.display()
+        );
+        return Some(path);
+    }
+    let default = PathBuf::from(DEFAULT_WINDOWS_WINMD);
+    if default.is_file() {
+        return Some(default);
+    }
+    let required = require_mypy()
+        || require_pyright()
+        || std::env::var("DYNWINRT_REQUIRE_TSC").as_deref() == Ok("1")
+        || std::env::var("DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME").as_deref() == Ok("1");
+    assert!(
+        !required,
+        "Strict declaration/runtime checking requires Windows.winmd, but it is missing at {}",
+        default.display()
+    );
+    eprintln!("Skipping: Windows.winmd not found at {}", default.display());
+    None
+}
+
+pub fn resolve_python() -> PathBuf {
+    if let Some(configured) = std::env::var_os("DYNWINRT_TEST_PYTHON") {
+        let path = PathBuf::from(configured);
+        if path.components().count() > 1 {
+            assert!(
+                path.is_file(),
+                "Configured DYNWINRT_TEST_PYTHON does not exist: {}",
+                path.display()
+            );
+        }
+        return path;
+    }
+    let venv = python_binding_stubs_dir()
+        .join(".venv")
+        .join("Scripts")
+        .join("python.exe");
+    if venv.is_file() {
+        venv
+    } else {
+        PathBuf::from("python")
+    }
+}
+
+pub fn resolve_mypy() -> Option<PathBuf> {
+    resolve_mypy_with_requirement(require_mypy(), "DYNWINRT_REQUIRE_MYPY=1")
+}
+
+pub fn resolve_mypy_with_requirement(required: bool, reason: &str) -> Option<PathBuf> {
+    let python = resolve_python();
+    match Command::new(&python)
+        .args(["-m", "mypy", "--version"])
+        .output()
+    {
+        Ok(output) if output.status.success() => Some(python),
+        result => {
+            assert!(
+                !required,
+                "{reason} requires mypy under {}, but `-m mypy --version` failed: {result:?}",
+                python.display()
+            );
+            eprintln!(
+                "Skipping: mypy unavailable under {}; set DYNWINRT_TEST_PYTHON.",
+                python.display()
+            );
+            None
+        }
+    }
+}
+
+pub fn resolve_pyright() -> Option<PathBuf> {
+    resolve_pyright_with_requirement(require_pyright(), "DYNWINRT_REQUIRE_PYRIGHT=1")
+}
+
+pub fn resolve_pyright_with_requirement(required: bool, reason: &str) -> Option<PathBuf> {
+    if let Some(configured) = std::env::var_os("DYNWINRT_PYRIGHT") {
+        let path = PathBuf::from(configured);
+        if path.components().count() > 1 {
+            assert!(
+                path.is_file(),
+                "Configured DYNWINRT_PYRIGHT does not exist: {}",
+                path.display()
+            );
+        }
+        let check = Command::new(&path).arg("--version").output();
+        assert!(
+            matches!(&check, Ok(output) if output.status.success()),
+            "Configured DYNWINRT_PYRIGHT could not run {}: {check:?}",
+            path.display()
+        );
+        return Some(path);
+    }
+    for candidate in [PathBuf::from("pyright.cmd"), PathBuf::from("pyright")] {
+        if Command::new(&candidate)
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            return Some(candidate);
+        }
+    }
+    assert!(
+        !required,
+        "{reason} requires pyright; set DYNWINRT_PYRIGHT or install pyright on PATH"
+    );
+    eprintln!("Skipping: pyright unavailable; set DYNWINRT_PYRIGHT.");
+    None
+}
 
 pub fn python_package_dir(project: &std::path::Path) -> std::path::PathBuf {
     let metadata: serde_json::Value =
@@ -48,19 +184,21 @@ pub fn python_fixture_mypy_path(
 ) -> std::ffi::OsString {
     let mut paths = std::env::split_paths(&python_fixture_search_path(root)).collect::<Vec<_>>();
     if source_runtime {
-        paths.push(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("..")
-                .join("..")
-                .join("bindings")
-                .join("py"),
-        );
+        paths.push(python_binding_stubs_dir());
     }
     std::env::join_paths(paths).unwrap()
 }
 
 pub fn python_fixture_pyright_config(root: &std::path::Path) {
-    let paths = std::env::split_paths(&python_fixture_search_path(root)).collect::<Vec<_>>();
+    let installed = std::env::var("DYNWINRT_TEST_INSTALLED_RUNTIME").as_deref() == Ok("1");
+    python_fixture_pyright_config_with_runtime(root, !installed);
+}
+
+pub fn python_fixture_pyright_config_with_runtime(root: &std::path::Path, source_runtime: bool) {
+    let mut paths = std::env::split_paths(&python_fixture_search_path(root)).collect::<Vec<_>>();
+    if source_runtime {
+        paths.push(python_binding_stubs_dir());
+    }
     std::fs::write(
         root.join("pyrightconfig.json"),
         serde_json::json!({"extraPaths": paths}).to_string(),

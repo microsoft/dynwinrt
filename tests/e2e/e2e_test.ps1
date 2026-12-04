@@ -33,6 +33,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "codegen.ps1")
+. (Join-Path $PSScriptRoot "typecheck.ps1")
 $codegenInvocation = Get-CodegenInvocation -Codegen $Codegen -CargoProfile $CargoProfile -CargoTarget $CargoTarget
 $codegenCommand = $codegenInvocation.Command
 $codegenArguments = $codegenInvocation.Arguments
@@ -401,14 +402,12 @@ if ("py" -in $Lang) {
     if ($LASTEXITCODE -ne 0) { Write-Error "Generated Python name check failed"; exit 1 }
 
     Write-Host "`n--- Python static type check ---" -ForegroundColor Yellow
-    $previousMypyPath = $env:MYPYPATH
-    try {
-        $env:MYPYPATH = Join-Path $pyBindingsDir "src"
-        & $pythonExe -m mypy --strict (Join-Path $PSScriptRoot "typecheck\python_generated_api.py")
-        if ($LASTEXITCODE -ne 0) { Write-Error "Python static type check failed"; exit 1 }
-    } finally {
-        $env:MYPYPATH = $previousMypyPath
-    }
+    $pyTypecheck = Invoke-StrictPythonTypecheck `
+        -PythonExe $pythonExe `
+        -GeneratedProjectDir $pyBindingsDir `
+        -ConsumerFile (Join-Path $PSScriptRoot "typecheck\python_generated_api.py") `
+        -WorkingDir $e2eDir
+    if (-not $pyTypecheck.Ok) { Write-Error $pyTypecheck.Error; exit 1 }
 
     Write-Host "`n--- Python E2E ---" -ForegroundColor Yellow
     $pyResult = Join-Path $e2eDir "results_py.json"
@@ -425,6 +424,15 @@ if ("py" -in $Lang) {
 }
 
 if ("ts" -in $Lang) {
+    Write-Host "`n--- TypeScript static type check ---" -ForegroundColor Yellow
+    $tsBindingsDir = Join-Path $e2eDir "ts"
+    $tsTypecheck = Invoke-StrictTypeScriptTypecheck `
+        -Root $root `
+        -WorkingDir $e2eDir `
+        -ConfigFileName "tsconfig.ts.json" `
+        -Include @("ts/**/*.d.ts", "../typecheck/ts_generated_api.ts")
+    if (-not $tsTypecheck.Ok) { Write-Error $tsTypecheck.Error; exit 1 }
+
     Write-Host "`n--- TypeScript E2E ---" -ForegroundColor Yellow
     $tsResult = Join-Path $e2eDir "results_ts.json"
     $tsx = Join-Path $root "bindings\js\node_modules\.bin\tsx.cmd"
@@ -434,13 +442,13 @@ if ("ts" -in $Lang) {
     }
     & $tsx (Join-Path $runnersDir "ts_runner.ts") `
         --specs $specsFile `
-        --generated (Join-Path $e2eDir "ts") `
+        --generated $tsBindingsDir `
         --runtime (Join-Path $root "bindings\js\dist\winrt.js") `
         --output $tsResult
     if ($LASTEXITCODE -ne 0) { $totalFail++ } else { $totalPass++ }
     if (Test-Path $tsResult) { $allResults += (Get-Content $tsResult -Raw | ConvertFrom-Json) }
     & node (Join-Path $runnersDir "implementation_js.mjs") `
-        --generated (Join-Path $e2eDir "ts") --runtime (Join-Path $root "bindings\js\dist\winrt.js") `
+        --generated $tsBindingsDir --runtime (Join-Path $root "bindings\js\dist\winrt.js") `
         --cases "management_handle,property_views,multi_interface_lifetime,memory_buffer_event" `
         --output (Join-Path $e2eDir "standard_implementation_ts.json")
     if ($LASTEXITCODE -ne 0) { $totalFail++ } else { $totalPass++ }

@@ -430,22 +430,29 @@ pub(super) fn protocol_helper_methods(
                 .expect("serialize a Python type annotation");
             let mapping = format!("{supports}[{key_reference}, {value_input}]");
             let pairs = format!("Iterable[tuple[{key_input}, {value_input}]]");
-            let keywords = if matches!(key, TypeMeta::String | TypeMeta::Char16)
-                || input_contract.string_key(key, CollectionInputRole::Key)
-            {
-                format!(", **kwargs: {value_input}")
-            } else {
-                String::new()
-            };
+            let accepts_kwargs = matches!(key, TypeMeta::String | TypeMeta::Char16)
+                || input_contract.string_key(key, CollectionInputRole::Key);
             let mut result = String::new();
             if helpers.update {
-                result.push_str(&format!(
-                    "\n{indent}{key_variable} = TypeVar('{key_variable}', bound={key_bound})\n\
-                     \n{indent}@overload\n\
-                     {indent}def update(self, other: {mapping}, /{keywords}) -> None: ...\n\
-                     {indent}@overload\n\
-                     {indent}def update(self, other: {pairs} = (), /{keywords}) -> None: ...\n"
-                ));
+                if accepts_kwargs {
+                    result.push_str(&format!(
+                        "\n{indent}{key_variable} = TypeVar('{key_variable}', bound={key_bound})\n\
+                         \n{indent}@overload\n\
+                         {indent}def update(self, other: {mapping}, /, **kwargs: {value_input}) -> None: ...\n\
+                         {indent}@overload\n\
+                         {indent}def update(self, other: {pairs}, /, **kwargs: {value_input}) -> None: ...\n\
+                         {indent}@overload\n\
+                         {indent}def update(self, **kwargs: {value_input}) -> None: ...\n"
+                    ));
+                } else {
+                    result.push_str(&format!(
+                        "\n{indent}{key_variable} = TypeVar('{key_variable}', bound={key_bound})\n\
+                         \n{indent}@overload\n\
+                         {indent}def update(self, other: {mapping}, /) -> None: ...\n\
+                         {indent}@overload\n\
+                         {indent}def update(self, other: {pairs} = (), /) -> None: ...\n"
+                    ));
+                }
                 if !is_stub {
                     // Keep runtime kwargs handling, including partial updates, in
                     // the existing checked mixin even for non-string key types.

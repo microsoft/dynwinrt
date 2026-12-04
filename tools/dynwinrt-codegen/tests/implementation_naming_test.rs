@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 mod common;
+mod support;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -337,95 +338,49 @@ fn success(output: Output) {
 }
 
 fn typecheck_js(output: &Path) {
-    let tsc = root()
+    let require_runtime =
+        std::env::var("DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME").as_deref() == Ok("1");
+    if !root()
         .join("bindings")
         .join("js")
-        .join("node_modules")
-        .join("typescript")
-        .join("bin")
-        .join("tsc");
-    if !tsc.is_file()
-        || !root()
-            .join("bindings")
-            .join("js")
-            .join("dist")
-            .join("winrt.d.ts")
-            .is_file()
+        .join("dist")
+        .join("winrt.d.ts")
+        .is_file()
     {
-        assert_ne!(
-            std::env::var("DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME").as_deref(),
-            Ok("1"),
-            "the native naming E2E requires built runtime declarations and the existing TypeScript dependency"
+        assert!(
+            !require_runtime,
+            "the native naming E2E requires built runtime declarations"
         );
         eprintln!("Native naming typechecks run after building bindings in the E2E job.");
         return;
     }
-    success(
-        Command::new("node")
-            .arg(tsc)
-            .args([
-                "--noEmit",
-                "--strict",
-                "--target",
-                "ES2022",
-                "--module",
-                "Node16",
-                "--moduleResolution",
-                "Node16",
-                "--types",
-                "node",
-                "--typeRoots",
-            ])
-            .arg(
-                root()
-                    .join("bindings")
-                    .join("js")
-                    .join("node_modules")
-                    .join("@types"),
-            )
-            .arg(output.join("index.d.ts"))
-            .output()
-            .unwrap(),
-    );
+    let Some(tsc) = support::resolve_tsc_with_requirement(
+        require_runtime || support::require_tsc(),
+        "DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME=1 / DYNWINRT_REQUIRE_TSC=1",
+    ) else {
+        return;
+    };
+    let mut options = support::StrictTscOptions::default();
+    support::configure_node_types(&mut options, output, &root().join("bindings").join("js"));
+    support::run_strict_tsc_with_options(&tsc, output, &options);
 }
 
 fn python() -> PathBuf {
-    std::env::var_os("DYNWINRT_TEST_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let venv = root()
-                .join("bindings")
-                .join("py")
-                .join(".venv")
-                .join("Scripts")
-                .join("python.exe");
-            if venv.is_file() {
-                venv
-            } else {
-                PathBuf::from("python")
-            }
-        })
+    common::resolve_python()
 }
 
 fn typecheck_py(directory: &Path, source: &str) {
-    if !Command::new(python())
-        .args(["-m", "mypy", "--version"])
-        .output()
-        .is_ok_and(|output| output.status.success())
-    {
-        assert_ne!(
-            std::env::var("DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME").as_deref(),
-            Ok("1"),
-            "mypy is required by the native naming E2E"
-        );
-        eprintln!(
-            "Python naming typechecks require the E2E environment's existing mypy dependency."
-        );
+    let require_runtime =
+        std::env::var("DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME").as_deref() == Ok("1");
+    let Some(mypy_python) = common::resolve_mypy_with_requirement(
+        common::require_mypy() || require_runtime,
+        "DYNWINRT_REQUIRE_MYPY=1 / DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME=1",
+    ) else {
         return;
-    }
+    };
     fs::write(directory.join("consumer.py"), source).unwrap();
     success(
-        Command::new(python())
+        Command::new(mypy_python)
             .args([
                 "-m",
                 "mypy",
@@ -461,13 +416,14 @@ fn runtime_available() -> bool {
 }
 
 fn typecheck_py_package(directory: &Path) {
-    if Command::new(python())
-        .args(["-m", "mypy", "--version"])
-        .output()
-        .is_ok_and(|output| output.status.success())
-    {
+    let require_runtime =
+        std::env::var("DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME").as_deref() == Ok("1");
+    if let Some(mypy_python) = common::resolve_mypy_with_requirement(
+        common::require_mypy() || require_runtime,
+        "DYNWINRT_REQUIRE_MYPY=1 / DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME=1",
+    ) {
         success(
-            Command::new(python())
+            Command::new(mypy_python)
                 .args(["-m", "mypy", "--no-incremental", "--follow-imports=silent"])
                 .arg(common::python_fixture_package(&directory.join("pyviews")))
                 .current_dir(directory)

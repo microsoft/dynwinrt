@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 mod common;
+mod support;
 
 use std::collections::{HashMap, HashSet};
 
@@ -603,8 +604,6 @@ fn generic_collections_of_delegates_project_callable_elements_and_values() {
 #[test]
 fn parameterized_delegate_collection_inputs_handle_null_safely() {
     use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
 
     const IVECTOR_PIID: &str = "913337e9-11a1-4345-a3a2-4e7f956e222d";
     const IMAP_PIID: &str = "3c2925fe-8519-45c1-aa79-197b6718c1c1";
@@ -1172,59 +1171,12 @@ fn parameterized_delegate_collection_inputs_handle_null_safely() {
         "{host_dts}"
     );
 
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
-    let tsc = std::env::var_os("DYNWINRT_TSC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            repo_root
-                .join("bindings")
-                .join("js")
-                .join("node_modules")
-                .join("typescript")
-                .join("bin")
-                .join("tsc")
-        });
-    if !tsc.is_file() {
-        assert!(
-            std::env::var("DYNWINRT_REQUIRE_TSC").as_deref() != Ok("1"),
-            "Missing TypeScript compiler"
-        );
+    let Some(tsc) = support::resolve_tsc() else {
         return;
-    }
+    };
 
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join(format!("delegate-container-dts-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    let pkg = dir.join("node_modules").join("@microsoft").join("dynwinrt");
-    fs::create_dir_all(&pkg).unwrap();
-    fs::write(
-        pkg.join("package.json"),
-        r#"{"name":"@microsoft/dynwinrt","types":"index.d.ts"}"#,
-    )
-    .unwrap();
-    fs::write(
-        pkg.join("index.d.ts"),
-        "export declare class DynWinRtType {}\n\
-         export declare class WinGuid {}\n\
-         export declare class DynWinRtValue { release(): void; }\n\
-         export declare class DynWinRtMethodSig {}\n\
-         export declare class DynWinRtArray {}\n\
-         export declare class DynWinRtStruct {}\n\
-         export declare class DynWinRtDelegate { toValue(): DynWinRtValue; release(): void; }\n\
-         export declare class DynWinRtDelegateMethod {}\n\
-         export declare class DynWinRtInterfacePlan {}\n\
-         export declare class DynWinRtImplementation {}\n\
-         export declare class DynWinRtImplementationHandle<T = unknown> { readonly value: T; dispose(): void; }\n\
-         export declare class DynWinRtImplementationDescriptor {}\n\
-         export declare type DynWinRtImplementationOptions<T = unknown> = { interfaces?: T };\n\
-         export declare type DynWinRtImplementationType = unknown;\n",
-    )
-    .unwrap();
+    let dir = support::TempDir::new("delegate-container-dts");
+    support::write_winrt_runtime_stub(dir.path());
 
     for (name, content) in [
         (
@@ -1296,7 +1248,7 @@ fn parameterized_delegate_collection_inputs_handle_null_safely() {
         ("INoticeConsumer.d.ts".into(), consumer_dts),
         ("NoticeHost.d.ts".into(), host_dts),
     ] {
-        fs::write(dir.join(name), content).unwrap();
+        fs::write(dir.path().join(name), content).unwrap();
     }
 
     let consumer_ts = format!(
@@ -1343,31 +1295,9 @@ consumer.acceptArray([valueHandler]);
 consumer.acceptUnsupported([notice], [raw], null);
 "#
     );
-    let consumer_path = dir.join("consumer.ts");
-    fs::write(&consumer_path, consumer_ts).unwrap();
+    fs::write(dir.path().join("consumer.ts"), consumer_ts).unwrap();
 
-    let checked = Command::new("node")
-        .arg(&tsc)
-        .args([
-            "--noEmit",
-            "--strict",
-            "--target",
-            "ES2022",
-            "--module",
-            "Node16",
-            "--moduleResolution",
-            "Node16",
-        ])
-        .arg(&consumer_path)
-        .output()
-        .unwrap();
-    let _ = fs::remove_dir_all(&dir);
-    assert!(
-        checked.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&checked.stdout),
-        String::from_utf8_lossy(&checked.stderr)
-    );
+    support::run_strict_tsc(&tsc, dir.path());
 }
 
 #[test]

@@ -10,6 +10,8 @@ use windows_metadata::{
     TypeAttributes, TypeName, Value, writer,
 };
 
+mod support;
+
 const COLLECTIONS: &str = "Windows.Foundation.Collections";
 const VECTOR: &str = "913337e9-11a1-4345-a3a2-4e7f956e222d";
 const OBSERVABLE_VECTOR: &str = "5917eb53-50b4-4a0d-b309-65862b3f1dbc";
@@ -322,47 +324,17 @@ fn native_collection_input_fixture_matches_metadata_builder() {
 #[test]
 fn sdk_backed_union_arrays_pass_strict_tsc_and_reject_scalar_containers() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let required = std::env::var("DYNWINRT_REQUIRE_TSC").as_deref() == Ok("1");
-    let windows_winmd = std::env::var_os("DYNWINRT_WINDOWS_WINMD")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(
-                r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd",
-            )
-        });
-    let tsc = std::env::var_os("DYNWINRT_TSC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| manifest.join("../../bindings/js/node_modules/typescript/bin/tsc"));
-    for path in [&windows_winmd, &tsc] {
-        if !path.is_file() {
-            assert!(
-                !required,
-                "Required declaration test dependency is missing: {}",
-                path.display()
-            );
-            eprintln!(
-                "Skipping union array declaration test: missing {}",
-                path.display()
-            );
-            return;
-        }
-    }
-    let version = Command::new("node").arg(&tsc).arg("--version").output();
-    match version {
-        Ok(output) if output.status.success() => {}
-        result => {
-            assert!(
-                !required,
-                "Required TypeScript compiler could not run: {result:?}"
-            );
-            eprintln!("Skipping union array declaration test: node could not run tsc");
-            return;
-        }
-    }
+    let Some(windows_winmd) = support::resolve_windows_winmd() else {
+        return;
+    };
+    let Some(tsc) = support::resolve_tsc() else {
+        return;
+    };
 
     let directory = manifest
         .join("target")
         .join(format!("union-arrays-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&directory);
     fs::create_dir_all(&directory).unwrap();
     let input = directory.join("Input.winmd");
     fs::write(
@@ -405,28 +377,7 @@ fn sdk_backed_union_arrays_pass_strict_tsc_and_reject_scalar_containers() {
         assert!(link.status.success(), "Runtime link failed: {link:?}");
     } else {
         // Declarations can also be checked without a built native addon.
-        fs::create_dir_all(&runtime).unwrap();
-        fs::write(runtime.join("package.json"), r#"{"types":"index.d.ts"}"#).unwrap();
-        fs::write(
-            runtime.join("index.d.ts"),
-            r#"
-export declare class WinGuid { private readonly brand: unknown; }
-export declare class DynWinRtType { private readonly brand: unknown; }
-export declare class DynWinRtValue { private readonly brand: unknown; }
-export declare class DynWinRtDelegate { private readonly brand: unknown; }
-export declare class DynWinRtStruct { private readonly brand: unknown; }
-export declare class DynWinRtImplementation { private readonly brand: unknown; }
-export declare class DynWinRtImplementationHandle<T> { readonly value: T; }
-export interface DynWinRtImplementationDescriptor { readonly plan: DynWinRtType; }
-export interface DynWinRtImplementationType {
-    implementation(handlers: never): DynWinRtImplementationDescriptor;
-}
-export interface DynWinRtImplementationOptions<T extends readonly DynWinRtImplementationType[]> {
-    readonly interfaces: T;
-}
-"#,
-        )
-        .unwrap();
+        support::write_winrt_runtime_stub(&directory);
     }
     let reference = TypeMeta::Parameterized {
         namespace: "Windows.Foundation".into(),
@@ -684,36 +635,50 @@ exact<Equal<ReturnType<Iterator{suffix}['next']>, IteratorResult<Pair{suffix}>>>
         ),
     )
     .unwrap();
-    let compile = |file| {
-        let mut command = Command::new("node");
-        command.arg(&tsc);
-        if let Some(runtime) = &native_runtime {
-            command
-                .arg("--typeRoots")
-                .arg(runtime.join("node_modules/@types"));
-        }
-        command
-            .args([
-                "--noEmit",
-                "--strict",
-                "--skipLibCheck",
-                "false",
-                "--target",
-                "ES2022",
-                "--module",
-                "Node16",
-                "--moduleResolution",
-                "Node16",
-                "--pretty",
-                "false",
-                file,
-            ])
-            .current_dir(&directory)
-            .output()
-            .expect("run TypeScript")
+    let mut positive_options = support::StrictTscOptions {
+        include: vec!["generated/**/*.d.ts", "valid.ts"],
+        ..Default::default()
     };
-    let positive = compile("valid.ts");
-    let negative = compile("invalid.ts");
+    let has_node_types = if let Some(runtime) = &native_runtime {
+        let has_types = support::configure_node_types(&mut positive_options, &directory, runtime);
+        if !has_types {
+            positive_options.include.insert(0, "globals.d.ts");
+        }
+        has_types
+    } else {
+        positive_options.include.insert(0, "globals.d.ts");
+        false
+    };
+    support::run_strict_tsc_with_options(&tsc, &directory, &positive_options);
+
+    let mut negative_cmd = support::tsc_command(&tsc);
+    if has_node_types {
+        negative_cmd
+            .arg("--typeRoots")
+            .arg(native_runtime.as_ref().unwrap().join("node_modules/@types"));
+    }
+    negative_cmd.args([
+        "--noEmit",
+        "--strict",
+        "--skipLibCheck",
+        "false",
+        "--target",
+        "ES2022",
+        "--module",
+        "Node16",
+        "--moduleResolution",
+        "Node16",
+        "--pretty",
+        "false",
+    ]);
+    if !has_node_types {
+        negative_cmd.arg("globals.d.ts");
+    }
+    let negative = negative_cmd
+        .arg("invalid.ts")
+        .current_dir(&directory)
+        .output()
+        .expect("run TypeScript");
     let diagnostics = String::from_utf8_lossy(&negative.stdout);
     let regex = regex::Regex::new(r"^invalid\.ts\((\d+),\d+\): error TS(\d+):").unwrap();
     let actual = diagnostics
@@ -735,8 +700,8 @@ exact<Equal<ReturnType<Iterator{suffix}['next']>, IteratorResult<Pair{suffix}>>>
         .map(|(index, (_, code))| (prefix.lines().count() + index + 1, code.to_string()))
         .collect::<Vec<_>>();
     assert!(
-        positive.status.success() && negative.status.code() == Some(2) && actual == expected,
-        "Strict valid-array check: {positive:?}\nInvalid-container diagnostics:\n{diagnostics}\n\
+        negative.status.code() == Some(2) && actual == expected,
+        "Invalid-container diagnostics:\n{diagnostics}\n\
          Expected: {expected:?}\nActual: {actual:?}\nFixture: {}",
         directory.display()
     );

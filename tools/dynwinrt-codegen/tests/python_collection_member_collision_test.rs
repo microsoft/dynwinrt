@@ -13,8 +13,6 @@ use windows_metadata::{
     TypeAttributes, TypeName, Value, writer,
 };
 
-const WINDOWS_WINMD: &str =
-    r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd";
 const NAMESPACE: &str = "Audit.HelperMembers";
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -45,9 +43,7 @@ impl Drop for Fixture {
 }
 
 fn python() -> PathBuf {
-    std::env::var_os("DYNWINRT_TEST_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "python".into())
+    common::resolve_python()
 }
 
 fn success(output: Output) {
@@ -325,21 +321,15 @@ fn metadata(path: &Path) {
     fs::write(path, file.into_stream()).unwrap();
 }
 
-fn generate(fixture: &Fixture, metadata: &Path, no_pyi: bool) -> PathBuf {
+fn generate(fixture: &Fixture, metadata: &Path, windows_winmd: &Path, no_pyi: bool) -> PathBuf {
     let package = fixture.0.join("views");
     let mut command = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"));
     command
         .args(["generate", "--winmd"])
         .arg(metadata)
-        .args([
-            "--ref",
-            WINDOWS_WINMD,
-            "--namespace",
-            NAMESPACE,
-            "--lang",
-            "py",
-            "--output",
-        ])
+        .args(["--ref"])
+        .arg(windows_winmd)
+        .args(["--namespace", NAMESPACE, "--lang", "py", "--output"])
         .arg(&package);
     if no_pyi {
         command.arg("--no-pyi");
@@ -558,15 +548,14 @@ print("native-member-collisions-ok", flush=True)
 
 #[test]
 fn native_collection_members_keep_their_names_dispatch_and_aliases_in_both_output_modes() {
-    if !Path::new(WINDOWS_WINMD).is_file() {
-        eprintln!("Skipping collection member SDK test: Windows.winmd unavailable.");
+    let Some(windows_winmd) = common::resolve_windows_winmd() else {
         return;
-    }
+    };
     for no_pyi in [false, true] {
         let fixture = Fixture::new();
         let metadata_path = fixture.0.join("Members.winmd");
         metadata(&metadata_path);
-        generate(&fixture, &metadata_path, no_pyi);
+        generate(&fixture, &metadata_path, &windows_winmd, no_pyi);
         let runtime = Command::new(python())
             .args(["-c", "from dynwinrt import DynWinRTImplementation"])
             .output()
@@ -586,18 +575,13 @@ fn native_collection_members_keep_their_names_dispatch_and_aliases_in_both_outpu
                     .unwrap(),
             );
         }
-        let mypy = Command::new(python())
-            .args(["-m", "mypy", "--version"])
-            .output()
-            .is_ok_and(|output| output.status.success());
-        assert!(mypy || std::env::var("DYNWINRT_REQUIRE_MYPY").as_deref() != Ok("1"));
-        if mypy {
+        if let Some(mypy_python) = common::resolve_mypy() {
             fs::write(
                 fixture.0.join("consumer.py"),
                 if no_pyi { INLINE_CONSUMER } else { CONSUMER },
             )
             .unwrap();
-            let mut command = Command::new(python());
+            let mut command = Command::new(mypy_python);
             command
                 .args([
                     "-B",

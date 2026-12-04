@@ -86,13 +86,27 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
-      - name: Install declaration test compiler
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Install declaration test compilers
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           npm install --prefix target/tsc --no-save --ignore-scripts --no-package-lock typescript@5.9.3
           $tsc = (Resolve-Path target/tsc/node_modules/typescript/bin/tsc).Path
           "DYNWINRT_TSC=$tsc" >> $env:GITHUB_ENV
           "DYNWINRT_REQUIRE_TSC=1" >> $env:GITHUB_ENV
+          npm install --prefix target/pyright --no-save --ignore-scripts --no-package-lock pyright@1.1.408
+          $pyright = (Resolve-Path target/pyright/node_modules/.bin/pyright.cmd).Path
+          "DYNWINRT_PYRIGHT=$pyright" >> $env:GITHUB_ENV
+          "DYNWINRT_REQUIRE_PYRIGHT=1" >> $env:GITHUB_ENV
+          python -m venv target/py-typecheck
+          $python = (Resolve-Path target/py-typecheck/Scripts/python.exe).Path
+          & $python -m pip install "mypy>=1.13,<2" --quiet
+          "DYNWINRT_TEST_PYTHON=$python" >> $env:GITHUB_ENV
+          "DYNWINRT_REQUIRE_MYPY=1" >> $env:GITHUB_ENV
       - uses: NuGet/setup-nuget@d105a947828025cd7a980103c35ba2bfae586d0f # v2.0.2
       - name: Restore pinned Windows SDK corpus
         shell: pwsh
@@ -547,8 +561,12 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           npm install --prefix target\pyright --no-save --ignore-scripts --no-package-lock `
             --registry https://packagefeedproxy.microsoft.io/npm/ pyright@1.1.408
+          $pyright = (Resolve-Path target\pyright\node_modules\.bin\pyright.cmd).Path
+          "DYNWINRT_PYRIGHT=$pyright" >> $env:GITHUB_ENV
+          "DYNWINRT_REQUIRE_PYRIGHT=1" >> $env:GITHUB_ENV
           $env:DYNWINRT_TEST_PYTHON = (Resolve-Path .\bindings\py\.venv\Scripts\python.exe).Path
-          $env:DYNWINRT_PYRIGHT = (Resolve-Path target\pyright\node_modules\.bin\pyright.cmd).Path
+          $env:DYNWINRT_PYRIGHT = $pyright
+          $env:DYNWINRT_REQUIRE_PYRIGHT = '1'
           $env:DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME = '1'
           $env:DYNWINRT_REQUIRE_MYPY = '1'
           $env:DYNWINRT_REQUIRE_XML_NULLABILITY = '1'

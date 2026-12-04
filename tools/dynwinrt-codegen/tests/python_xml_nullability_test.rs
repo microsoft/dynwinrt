@@ -13,8 +13,6 @@ use dynwinrt_codegen::codegen::{python, python_stub};
 use dynwinrt_codegen::meta::{self, InterfaceMeta, MethodMeta};
 use dynwinrt_codegen::types::{TypeIdentity, TypeIdentityKind, TypeMeta};
 
-const WINDOWS_WINMD: &str =
-    r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd";
 const VALID: &str = include_str!("fixtures/python_xml_nullability_valid.py");
 const INVALID: &str = include_str!("fixtures/python_xml_nullability_invalid.py");
 const NATIVE: &str = include_str!("fixtures/python_xml_nullability_native.py");
@@ -109,9 +107,7 @@ fn success(output: Output) {
 }
 
 fn python() -> PathBuf {
-    std::env::var_os("DYNWINRT_TEST_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("python"))
+    common::resolve_python()
 }
 
 fn python_available(arguments: &[&str], required: &str) -> bool {
@@ -129,18 +125,17 @@ fn python_available(arguments: &[&str], required: &str) -> bool {
 
 impl Fixture {
     fn new() -> Option<Self> {
-        // The TSC job's metadata override can name the CLR Facade, which has
-        // no native default-interface contract. Use the same SDK as the facts.
-        let winmd = PathBuf::from(WINDOWS_WINMD);
-        if !winmd.is_file() {
-            assert_ne!(
-                std::env::var("DYNWINRT_REQUIRE_XML_NULLABILITY").as_deref(),
-                Ok("1"),
-                "XML nullability tests require Windows.winmd",
-            );
-            eprintln!("Skipping XML nullability tests: Windows.winmd not found");
-            return None;
-        }
+        let winmd = match common::resolve_windows_winmd() {
+            Some(path) => path,
+            None => {
+                assert_ne!(
+                    std::env::var("DYNWINRT_REQUIRE_XML_NULLABILITY").as_deref(),
+                    Ok("1"),
+                    "XML nullability tests require Windows.winmd",
+                );
+                return None;
+            }
+        };
         let winmd_paths = meta::expand_winmd_paths(winmd.to_str().unwrap());
         let fixture = Self(
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -242,9 +237,9 @@ impl Fixture {
 
 #[test]
 fn guarded_xml_reads_pass_and_unguarded_reads_fail_strict_typechecking() {
-    if !python_available(&["-m", "mypy", "--version"], "DYNWINRT_REQUIRE_MYPY") {
+    let Some(python_exe) = common::resolve_mypy() else {
         return;
-    }
+    };
     let Some(fixture) = Fixture::new() else {
         return;
     };
@@ -252,16 +247,10 @@ fn guarded_xml_reads_pass_and_unguarded_reads_fail_strict_typechecking() {
         &["-c", "import dynwinrt"],
         "DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME",
     );
-    let source_stubs = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("bindings")
-        .join("py");
+    let source_stubs = common::python_binding_stubs_dir();
     assert!(source_stubs.join("dynwinrt.pyi").is_file());
     let source_path = fixture.0.join("xml_generated").join("src");
-    let mut stub_paths = vec![source_stubs, source_path.clone()];
+    let mut stub_paths = vec![source_stubs.clone(), source_path.clone()];
     if let Some(paths) = std::env::var_os("MYPYPATH") {
         stub_paths.extend(std::env::split_paths(&paths));
     }
@@ -272,6 +261,7 @@ fn guarded_xml_reads_pass_and_unguarded_reads_fail_strict_typechecking() {
         .filter_map(|(index, line)| line.ends_with("# unsafe").then_some(index + 1))
         .collect::<BTreeSet<_>>();
     assert_eq!(expected_lines.len(), 20);
+    let pyright = common::resolve_pyright();
     for (name, consumer) in [("valid.py", VALID), ("invalid.py", INVALID)] {
         fs::write(fixture.0.join(name), consumer).unwrap();
         for use_source_stubs in if installed_runtime {
@@ -279,7 +269,7 @@ fn guarded_xml_reads_pass_and_unguarded_reads_fail_strict_typechecking() {
         } else {
             &[true][..]
         } {
-            let mut command = Command::new(python());
+            let mut command = Command::new(&python_exe);
             command
                 .args([
                     "-B",
@@ -319,48 +309,60 @@ fn guarded_xml_reads_pass_and_unguarded_reads_fail_strict_typechecking() {
             }
         }
 
-        if let Some(pyright) = std::env::var_os("DYNWINRT_PYRIGHT") {
-            fs::write(
-                fixture.0.join("pyrightconfig.json"),
-                serde_json::json!({
-                    "extraPaths": [source_path],
-                })
-                .to_string(),
-            )
-            .unwrap();
-            let output = Command::new(pyright)
-                .args(["--pythonpath"])
-                .arg(python())
-                .args(["--outputjson", name])
-                .current_dir(&fixture.0)
-                .output()
-                .unwrap();
-            let text = diagnostics(&output);
-            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            let errors = report["generalDiagnostics"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|diagnostic| diagnostic["severity"] == "error")
-                .collect::<Vec<_>>();
-            if name == "valid.py" {
-                assert!(errors.is_empty(), "{text}");
-                success(output);
+        if let Some(pyright) = &pyright {
+            for use_source_stubs in if installed_runtime {
+                &[true, false][..]
             } else {
-                assert_eq!(output.status.code(), Some(1), "{text}");
-                assert_eq!(errors.len(), expected_lines.len(), "{text}");
-                let lines = errors
-                    .iter()
-                    .map(|error| {
-                        assert_eq!(error["rule"], "reportOptionalMemberAccess", "{text}");
-                        assert!(
-                            Path::new(error["file"].as_str().unwrap()).ends_with(name),
-                            "{text}",
-                        );
-                        error["range"]["start"]["line"].as_u64().unwrap() as usize + 1
+                &[true][..]
+            } {
+                let extra_paths = if *use_source_stubs {
+                    vec![source_stubs.clone(), source_path.clone()]
+                } else {
+                    vec![source_path.clone()]
+                };
+                fs::write(
+                    fixture.0.join("pyrightconfig.json"),
+                    serde_json::json!({
+                        "extraPaths": extra_paths,
                     })
-                    .collect::<BTreeSet<_>>();
-                assert_eq!(lines, expected_lines, "{text}");
+                    .to_string(),
+                )
+                .unwrap();
+                let output = Command::new(pyright)
+                    .args(["--pythonpath"])
+                    .arg(&python_exe)
+                    .args(["--outputjson", name])
+                    .current_dir(&fixture.0)
+                    .env_remove("PYTHONPATH")
+                    .output()
+                    .unwrap();
+                let text = diagnostics(&output);
+                let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                let errors = report["generalDiagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|diagnostic| diagnostic["severity"] == "error")
+                    .collect::<Vec<_>>();
+                if name == "valid.py" {
+                    assert!(errors.is_empty(), "{text}");
+                    success(output);
+                } else {
+                    assert_eq!(output.status.code(), Some(1), "{text}");
+                    assert_eq!(errors.len(), expected_lines.len(), "{text}");
+                    let lines = errors
+                        .iter()
+                        .map(|error| {
+                            assert_eq!(error["rule"], "reportOptionalMemberAccess", "{text}");
+                            assert!(
+                                Path::new(error["file"].as_str().unwrap()).ends_with(name),
+                                "{text}",
+                            );
+                            error["range"]["start"]["line"].as_u64().unwrap() as usize + 1
+                        })
+                        .collect::<BTreeSet<_>>();
+                    assert_eq!(lines, expected_lines, "{text}");
+                }
             }
         }
     }

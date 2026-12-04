@@ -2,63 +2,44 @@
 // Licensed under the MIT License.
 
 use std::fs;
-use std::path::Path;
 use std::process::Command;
 
 mod support;
 
 #[test]
 fn generated_com_sink_dts_passes_tsc_no_emit() {
-    let winmd = std::env::var("DYNWINRT_WIN32_WINMD")
-        .unwrap_or_else(|_| r"C:\s\win32metadata\Windows.Win32.winmd".into());
-    if !Path::new(&winmd).exists() {
-        eprintln!("Skipping: Windows.Win32.winmd not found");
+    let Some(winmd) = support::resolve_win32_winmd() else {
         return;
-    }
-    let tsc =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join(r"..\..\bindings\js\node_modules\.bin\tsc.cmd");
-    let tsc_check = Command::new("cmd")
-        .arg("/c")
-        .arg(&tsc)
-        .arg("--version")
-        .output();
-    if !matches!(tsc_check, Ok(output) if output.status.success()) {
-        eprintln!("Skipping: repository TypeScript compiler not available");
+    };
+    let Some(tsc) = support::resolve_tsc() else {
         return;
-    }
+    };
 
     let exe = env!("CARGO_BIN_EXE_dynwinrt-codegen");
-    let tmp = std::env::temp_dir().join(format!(
-        "dynwinrt-codegen-com-sink-tsc-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).expect("create COM sink temp dir");
+    let tmp = support::TempDir::new("com-sink-tsc");
     let status = Command::new(exe)
+        .args(["generate", "--winmd"])
+        .arg(&winmd)
         .args([
-            "generate",
-            "--winmd",
-            &winmd,
             "--namespace",
             "Windows.Win32.UI.Shell",
             "--class-name",
             "FileOpenDialog,IFileDialogEvents,TaskbarList",
             "--output",
         ])
-        .arg(&tmp)
+        .arg(tmp.path())
         .status()
         .expect("spawn COM sink codegen");
     assert!(status.success(), "COM sink codegen failed: {status:?}");
     let status = Command::new(exe)
+        .args(["generate", "--winmd"])
+        .arg(&winmd)
         .args([
-            "generate",
-            "--winmd",
-            &winmd,
             "--class-name",
             "Windows.Win32.System.Ole.IDropTarget",
             "--output",
         ])
-        .arg(&tmp)
+        .arg(tmp.path())
         .status()
         .expect("spawn IDropTarget codegen");
     assert!(
@@ -66,7 +47,7 @@ fn generated_com_sink_dts_passes_tsc_no_emit() {
         "IDropTarget sink codegen failed: {status:?}"
     );
 
-    let com_dir = tmp.join("com");
+    let com_dir = tmp.path().join("com");
     fs::write(
         com_dir.join("sink-usage.ts"),
         r#"import { FileOpenDialog } from "./windows/win32/ui/shell/FileOpenDialog.js";
@@ -143,40 +124,14 @@ const composed = IDropTarget.implement(
 const composedEvents = composed.as(IFileDialogEvents);
 composedEvents.release();
 composed.release();
+
+// @ts-expect-error Implementation handler return values remain strictly typed.
+IDropTarget.implementation({ ...dropHandlers, dragOver: () => "invalid" });
+// @ts-expect-error Raw numbers do not satisfy COM interface implementation contracts.
+IFileDialogEvents.implement(42);
 "#,
     )
     .expect("write COM sink usage");
-    support::write_com_runtime_stub(&tmp);
-    fs::write(
-        tmp.join("tsconfig.json"),
-        r#"{
-  "compilerOptions": {
-    "target": "ES2022",
-    "module": "Node16",
-    "moduleResolution": "Node16",
-    "strict": true,
-    "noEmit": true,
-    "skipLibCheck": false,
-    "types": []
-  },
-  "include": ["globals.d.ts", "com/**/*.d.ts", "com/*.ts"]
-}"#,
-    )
-    .expect("write COM sink tsconfig");
-
-    let output = Command::new("cmd")
-        .arg("/c")
-        .arg(&tsc)
-        .args(["--noEmit", "-p"])
-        .arg(tmp.join("tsconfig.json"))
-        .current_dir(&tmp)
-        .output()
-        .expect("spawn COM sink tsc");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let _ = fs::remove_dir_all(&tmp);
-    assert!(
-        output.status.success(),
-        "tsc --noEmit failed on generated COM sink declarations!\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
+    support::write_com_runtime_stub(tmp.path());
+    support::run_strict_tsc(&tsc, tmp.path());
 }

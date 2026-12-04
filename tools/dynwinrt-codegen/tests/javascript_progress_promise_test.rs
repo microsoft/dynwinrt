@@ -4,12 +4,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use dynwinrt_codegen::codegen::{project, projected::ProjectedFile, render_dts, render_js};
 use dynwinrt_codegen::meta::{ClassMeta, InterfaceMeta, MethodMeta, ParamDirection, ParamMeta};
 use dynwinrt_codegen::types::TypeMeta;
+
+mod support;
 
 fn method(name: &str, slot: usize, action: bool, parameter: bool) -> MethodMeta {
     MethodMeta {
@@ -108,48 +109,18 @@ fn generated_progress_promises_register_native_completion_once() {
 
 #[test]
 fn generated_progress_promise_declarations_pass_strict_tsc() {
-    let tsc = std::env::var_os("DYNWINRT_TSC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join(r"..\..\bindings\js\node_modules\typescript\bin\tsc")
-        });
-    if !tsc.is_file() {
-        assert_ne!(
-            std::env::var("DYNWINRT_REQUIRE_TSC").as_deref(),
-            Ok("1"),
-            "the generated progress Promise declarations require TypeScript"
-        );
-        eprintln!("Skipping: repository TypeScript compiler is unavailable");
+    let Some(tsc) = support::resolve_tsc() else {
         return;
-    }
-    let directory = std::env::temp_dir().join(format!(
-        "dynwinrt-progress-promise-types-{}",
-        std::process::id()
-    ));
-    fs::create_dir(&directory).unwrap();
+    };
+    let directory = support::TempDir::new("progress-promise-types");
     fs::write(
-        directory.join("ProgressProbe.d.ts"),
+        directory.path().join("ProgressProbe.d.ts"),
         render_dts::render(&progress_probe()),
     )
     .unwrap();
-    let runtime = directory
-        .join("node_modules")
-        .join("@microsoft")
-        .join("dynwinrt");
-    fs::create_dir_all(&runtime).unwrap();
+    support::write_winrt_runtime_stub(directory.path());
     fs::write(
-        runtime.join("package.json"),
-        r#"{"name":"@microsoft/dynwinrt","types":"index.d.ts"}"#,
-    )
-    .unwrap();
-    fs::write(
-        runtime.join("index.d.ts"),
-        "export declare class WinGuid {}\nexport declare class DynWinRtValue {}\nexport declare class DynWinRtType {}\n",
-    )
-    .unwrap();
-    fs::write(
-        directory.join("consumer.ts"),
+        directory.path().join("consumer.ts"),
         r#"import { ProgressProbe } from './ProgressProbe.js';
 declare const probe: ProgressProbe;
 declare const signal: AbortSignal;
@@ -158,9 +129,9 @@ async function consume() {
     const operation = probe.runOperation(signal);
     const number: number = await operation;
     const promise: Promise<number> = operation.toPromise();
-    const chained: typeof operation = operation.progress(value => { const n: number = value; });
+    const chained: typeof operation = operation.progress(value => { const n: number = value; void n; });
     const together: number[] = await Promise.all([operation, promise, chained.toPromise()]);
-    const action: Promise<void> = probe.runAction(signal).progress(value => { const n: number = value; }).toPromise();
+    const action: Promise<void> = probe.runAction(signal).progress(value => { const n: number = value; void n; }).toPromise();
     const nothing: void = await action;
     const short: Promise<number> = probe.runOverloadedOperation(signal).toPromise();
     const long: Promise<number> = probe.runOverloadedOperation(7, signal).toPromise();
@@ -170,34 +141,14 @@ async function consume() {
     const crossAction: Promise<void> = probe.runCrossAction(7, signal).toPromise();
     operation.cancel();
     // @ts-expect-error Progress is projected to a number, not a raw native value.
-    operation.progress((value: string) => {});
+    operation.progress((value: string) => { void value; });
     // @ts-expect-error Action-with-progress resolves to void.
     const invalid: Promise<number> = probe.runAction().toPromise();
+    void [number, together, nothing, short, long, shortAction, longAction, cross, crossAction, invalid];
 }
+void consume;
 "#,
     )
     .unwrap();
-    let output = Command::new("node")
-        .arg(tsc)
-        .args([
-            "--noEmit",
-            "--strict",
-            "--target",
-            "ES2022",
-            "--module",
-            "Node16",
-            "--moduleResolution",
-            "Node16",
-            "consumer.ts",
-        ])
-        .current_dir(&directory)
-        .output()
-        .expect("run TypeScript on generated progress Promise declarations");
-    fs::remove_dir_all(directory).unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+    support::run_strict_tsc(&tsc, directory.path());
 }

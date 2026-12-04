@@ -407,22 +407,9 @@ fn independently_generated_packages_reject_wrong_closures_and_accept_identical_c
             .unwrap();
         assert!(output.status.success(), "{}", diagnostics(&output));
     }
-    let python = std::env::var_os("DYNWINRT_TEST_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("python"));
-    if !Command::new(&python)
-        .args(["-m", "mypy", "--version"])
-        .output()
-        .is_ok_and(|output| output.status.success())
-    {
-        assert_ne!(
-            std::env::var("DYNWINRT_REQUIRE_MYPY").as_deref(),
-            Ok("1"),
-            "DYNWINRT_REQUIRE_MYPY=1 but mypy is unavailable"
-        );
-        eprintln!("Skipping static consumer checks: mypy unavailable; set DYNWINRT_TEST_PYTHON.");
+    let Some(python) = common::resolve_mypy() else {
         return;
-    }
+    };
     let imports = "\
 from typing import assert_type
 from alpha.boxes.i_token_payload import IToken_Payload as AlphaToken

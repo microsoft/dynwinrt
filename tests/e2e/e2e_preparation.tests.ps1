@@ -20,6 +20,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "e2e_test.ps1") -Destination $scripts
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "check_generated_python.py") -Destination $scripts
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "codegen.ps1") -Destination $scripts
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "typecheck.ps1") -Destination $scripts
     New-Item -ItemType File -Path $venv, $explicit, $codegen | Out-Null
     Set-Content -LiteralPath $standard -Value '{"retained": true}' -NoNewline
 

@@ -8,8 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const WINDOWS_WINMD: &str =
-    r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd";
 const JSON_CLASSES: &str =
     "Windows.Data.Json.JsonArray,Windows.Data.Json.JsonObject,Windows.Data.Json.JsonValue";
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -51,10 +49,7 @@ impl Generated {
     }
 
     fn generate(no_pyi: bool) -> Option<Self> {
-        if !Path::new(WINDOWS_WINMD).is_file() {
-            eprintln!("Skipping JSON SDK regression: Windows.winmd not found");
-            return None;
-        }
+        let winmd = common::resolve_windows_winmd()?;
         let package = format!(
             "json_native_null_{}_{}",
             std::process::id(),
@@ -62,10 +57,7 @@ impl Generated {
         );
         let root = repo_root().join("target").join(&package);
         let mut command = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"));
-        command.args([
-            "generate",
-            "--winmd",
-            WINDOWS_WINMD,
+        command.args(["generate", "--winmd"]).arg(&winmd).args([
             "--class-name",
             JSON_CLASSES,
             "--lang",
@@ -466,20 +458,11 @@ fn stock_json_stubs_reject_null_with_strict_typecheckers() {
     let Some(generated) = Generated::new() else {
         return;
     };
-    let available = Command::new(python())
-        .args(["-m", "mypy", "--version"])
-        .output()
-        .is_ok_and(|output| output.status.success());
-    assert!(
-        available || std::env::var("DYNWINRT_REQUIRE_MYPY").as_deref() != Ok("1"),
-        "strict JSON typing test requires mypy"
-    );
-    if !available {
-        eprintln!("Skipping JSON typing test: mypy not installed");
+    let Some(python_exe) = common::resolve_mypy() else {
         return;
-    }
+    };
     for (source, expected_errors) in [(VALID_CONSUMER, 0), (INVALID_CONSUMER, 9)] {
-        let mut command = Command::new(python());
+        let mut command = Command::new(&python_exe);
         command.args([
             "-m",
             "mypy",
@@ -509,7 +492,8 @@ fn stock_json_stubs_reject_null_with_strict_typecheckers() {
         );
     }
 
-    if let Some(pyright) = std::env::var_os("DYNWINRT_PYRIGHT") {
+    if let Some(pyright) = common::resolve_pyright() {
+        common::python_fixture_pyright_config(&generated.root);
         for (file, source, expected_errors) in [
             ("valid.py", VALID_CONSUMER, 0),
             ("invalid.py", INVALID_CONSUMER, 9),
@@ -523,10 +507,14 @@ fn stock_json_stubs_reject_null_with_strict_typecheckers() {
                 ),
             )
             .unwrap();
-            let mut command = Command::new(&pyright);
-            command.args(["--pythonpath"]).arg(python()).arg(&path);
-            generated.typing_environment(&mut command);
-            let output = command.output().expect("run pyright");
+            let output = Command::new(&pyright)
+                .args(["--pythonpath"])
+                .arg(&python_exe)
+                .arg(file)
+                .current_dir(&generated.root)
+                .env_remove("PYTHONPATH")
+                .output()
+                .expect("run pyright");
             let diagnostics = format!(
                 "{}\n{}",
                 String::from_utf8_lossy(&output.stdout),
