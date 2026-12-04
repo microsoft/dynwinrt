@@ -12,6 +12,7 @@ $shell = (Get-Process -Id $PID).Path
 $trace = Join-Path $scratch "trace.jsonl"
 $prebuilt = Join-Path $scratch "artifact with spaces\codegen.ps1"
 $python = Join-Path $scratch "python.ps1"
+$pyrightStub = Join-Path $scratch "pyright.ps1"
 try {
     New-Item -ItemType Directory -Path $scripts, (Split-Path $prebuilt) -Force | Out-Null
     foreach ($file in @(
@@ -26,13 +27,24 @@ try {
     Set-Content -LiteralPath (Join-Path $scratch "metadata.winmd") -Value "external metadata boundary"
     @'
 if ($env:TYPECHECK_TRACE) {
-    @{ arguments = @($args); mypyPath = $env:MYPYPATH } | ConvertTo-Json -Compress |
+    @{ kind = "python"; arguments = @($args); mypyPath = $env:MYPYPATH } | ConvertTo-Json -Compress |
         Add-Content -LiteralPath $env:TYPECHECK_TRACE
 }
 $global:LASTEXITCODE = if ($args.Count -ge 2 -and $args[0] -eq "-m" -and $args[1] -eq "mypy") {
     [int]$env:TYPECHECK_EXIT
 } else { 0 }
 '@ | Set-Content -LiteralPath $python
+    @'
+if ($env:TYPECHECK_TRACE) {
+    $record = @{ kind = "pyright"; arguments = @($args) }
+    $projectIndex = [Array]::IndexOf($args, "-p")
+    if ($projectIndex -ge 0 -and $projectIndex + 1 -lt $args.Count -and (Test-Path -LiteralPath $args[$projectIndex + 1])) {
+        $record.config = Get-Content -LiteralPath $args[$projectIndex + 1] -Raw | ConvertFrom-Json
+    }
+    $record | ConvertTo-Json -Depth 8 -Compress | Add-Content -LiteralPath $env:TYPECHECK_TRACE
+}
+$global:LASTEXITCODE = if ($env:PYRIGHT_EXIT) { [int]$env:PYRIGHT_EXIT } else { 0 }
+'@ | Set-Content -LiteralPath $pyrightStub
     @'
 @{ kind = "prebuilt"; arguments = @($args) } | ConvertTo-Json -Compress |
     Add-Content -LiteralPath $env:CODEGEN_TRACE
@@ -81,6 +93,9 @@ $env:TYPECHECK_TRACE = if ($case.ContainsKey("typecheckExit")) {
     Join-Path $PSScriptRoot "typecheck-trace.jsonl"
 } else { $null }
 $env:TYPECHECK_EXIT = $case.typecheckExit
+$env:DYNWINRT_PYRIGHT = if ($case.ContainsKey("pyrightPath")) { $case.pyrightPath } else { $null }
+$env:DYNWINRT_REQUIRE_PYRIGHT = if ($case.ContainsKey("requirePyright")) { $case.requirePyright } else { $null }
+$env:PYRIGHT_EXIT = if ($case.ContainsKey("pyrightExit")) { $case.pyrightExit } else { 0 }
 $env:MYPYPATH = "preserved-mypy-path"
 $parameters = $case.parameters
 & (Join-Path $PSScriptRoot "tests\e2e\$($case.script)") @parameters
@@ -163,23 +178,55 @@ exit $LASTEXITCODE
                 $parameters.SkipBuild = $true
             }
             $caseFile = Join-Path $scratch "typecheck-case.json"
-            @{
+            $casePayload = @{
                 script = $script; parameters = $parameters; stop = 0
                 typecheckExit = $typecheckExit
-            } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $caseFile
+            }
+            if ($script -eq "e2e_test.ps1") {
+                $casePayload.pyrightPath = $pyrightStub
+                $casePayload.requirePyright = "1"
+                $casePayload.pyrightExit = 0
+            }
+            $casePayload | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $caseFile
             $output = & $shell -NoProfile -File (Join-Path $scratch "harness.ps1") $caseFile 2>&1 | Out-String
             $expectedExit = if ($typecheckExit -eq 0) { 0 } else { 1 }
             if ($LASTEXITCODE -ne $expectedExit) {
                 throw "Unexpected $script typecheck exit $LASTEXITCODE (expected $expectedExit): $output"
             }
             $records = @(Get-Content -LiteralPath $typecheckTrace | ForEach-Object { $_ | ConvertFrom-Json })
-            $checks = @($records | Where-Object { $_.arguments[0] -eq "-m" -and $_.arguments[1] -eq "mypy" })
+            $checks = @($records | Where-Object { $_.kind -eq "python" -and $_.arguments[0] -eq "-m" -and $_.arguments[1] -eq "mypy" })
             $prefix = if ($script -eq "implementation_test.ps1") { "implementations\" } else { "" }
             $expectedSource = Join-Path $scripts "e2e_generated\${prefix}python_bindings\src"
             if ($checks.Count -ne 1 -or $checks[0].mypyPath.Replace('\\?\', '') -ne $expectedSource) {
                 throw "$script must check the generated project's src directory: $($checks | ConvertTo-Json -Depth 5)"
             }
-            $native = @($records | Where-Object { $_.arguments[0] -like "*\runners\*.py" })
+            if ($script -eq "e2e_test.ps1") {
+                $expectedPackage = Join-Path $expectedSource "python_bindings"
+                $expectedConsumer = Join-Path $scripts "typecheck\python_generated_api.py"
+                $mypyArgs = @($checks[0].arguments)
+                if ($expectedPackage -notin $mypyArgs -or $expectedConsumer -notin $mypyArgs) {
+                    throw "e2e_test.ps1 mypy must check both generated package and consumer fixture: $($mypyArgs -join ' ')"
+                }
+                $pyrightChecks = @($records | Where-Object { $_.kind -eq "pyright" })
+                if ($typecheckExit -eq 0) {
+                    if ($pyrightChecks.Count -ne 2) {
+                        throw "e2e_test.ps1 must invoke pyright for both generated stubs and consumer: $($pyrightChecks | ConvertTo-Json -Depth 6)"
+                    }
+                    $stubsCfg = $pyrightChecks[0].config
+                    $consumerCfg = $pyrightChecks[1].config
+                    if (
+                        $stubsCfg.typeCheckingMode -ne "strict" -or
+                        "python_bindings/src/python_bindings/**/*.pyi" -notin @($stubsCfg.include) -or
+                        $consumerCfg.typeCheckingMode -ne "strict" -or
+                        "../typecheck/python_generated_api.py" -notin @($consumerCfg.include)
+                    ) {
+                        throw "e2e_test.ps1 pyright configs weakened or incomplete: $($pyrightChecks | ConvertTo-Json -Depth 6)"
+                    }
+                } elseif ($pyrightChecks.Count -ne 0) {
+                    throw "e2e_test.ps1 ran pyright after failing mypy"
+                }
+            }
+            $native = @($records | Where-Object { $_.kind -eq "python" -and $_.arguments[0] -like "*\runners\*.py" })
             if ($typecheckExit -eq 0 -or $script -eq "implementation_test.ps1") {
                 if ($native.Count -eq 0) { throw "$script did not reach the expected native runner boundary" }
                 if (@($native | Where-Object { $_.mypyPath -ne "preserved-mypy-path" }).Count -ne 0) {
@@ -188,6 +235,37 @@ exit $LASTEXITCODE
             } elseif ($native.Count -ne 0) {
                 throw "$script continued past its failing static typecheck"
             }
+        }
+    }
+
+    # Verify pyright failure and invalid DYNWINRT_PYRIGHT fail fast before py_runner.py.
+    foreach ($pyrightCase in @(
+        @{ pyrightPath = $pyrightStub; requirePyright = "1"; pyrightExit = 29 },
+        @{ pyrightPath = (Join-Path $scratch "missing-pyright.cmd"); requirePyright = "1"; pyrightExit = 0 }
+    )) {
+        $typecheckTrace = Join-Path $scratch "typecheck-trace.jsonl"
+        if (Test-Path $typecheckTrace) { Remove-Item -LiteralPath $typecheckTrace }
+        $caseFile = Join-Path $scratch "pyright-fail-case.json"
+        @{
+            script = "e2e_test.ps1"
+            parameters = @{
+                Lang = @("py"); Suite = "standard"; SkipBuild = $true
+                Python = $python; Codegen = $prebuilt; KeepGenerated = $true
+            }
+            stop = 0
+            typecheckExit = 0
+            pyrightPath = $pyrightCase.pyrightPath
+            requirePyright = $pyrightCase.requirePyright
+            pyrightExit = $pyrightCase.pyrightExit
+        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $caseFile
+        $output = & $shell -NoProfile -File (Join-Path $scratch "harness.ps1") $caseFile 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 1) {
+            throw "Expected pyright failure case to exit 1, got ${LASTEXITCODE}: $output"
+        }
+        $records = @(Get-Content -LiteralPath $typecheckTrace | ForEach-Object { $_ | ConvertFrom-Json })
+        $native = @($records | Where-Object { $_.kind -eq "python" -and $_.arguments[0] -like "*\runners\*.py" })
+        if ($native.Count -ne 0) {
+            throw "e2e_test.ps1 continued past failing pyright check: $($records | ConvertTo-Json -Depth 5)"
         }
     }
 

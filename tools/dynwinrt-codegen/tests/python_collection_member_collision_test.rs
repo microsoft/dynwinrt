@@ -45,9 +45,7 @@ impl Drop for Fixture {
 }
 
 fn python() -> PathBuf {
-    std::env::var_os("DYNWINRT_TEST_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "python".into())
+    common::resolve_python()
 }
 
 fn success(output: Output) {
@@ -586,18 +584,13 @@ fn native_collection_members_keep_their_names_dispatch_and_aliases_in_both_outpu
                     .unwrap(),
             );
         }
-        let mypy = Command::new(python())
-            .args(["-m", "mypy", "--version"])
-            .output()
-            .is_ok_and(|output| output.status.success());
-        assert!(mypy || std::env::var("DYNWINRT_REQUIRE_MYPY").as_deref() != Ok("1"));
-        if mypy {
+        if let Some(mypy_python) = common::resolve_mypy() {
             fs::write(
                 fixture.0.join("consumer.py"),
                 if no_pyi { INLINE_CONSUMER } else { CONSUMER },
             )
             .unwrap();
-            let mut command = Command::new(python());
+            let mut command = Command::new(mypy_python);
             command
                 .args([
                     "-B",

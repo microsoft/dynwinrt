@@ -44,9 +44,7 @@ impl Drop for Fixture {
 }
 
 fn python() -> PathBuf {
-    std::env::var_os("DYNWINRT_TEST_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("python"))
+    common::resolve_python()
 }
 
 fn success(output: Output) {
@@ -387,18 +385,9 @@ fn old_hardcoded_binding_fails(root: &Path, modules: &Modules) {
 }
 
 fn strict_typecheck(root: &Path, modules: &Modules, no_pyi: bool) {
-    let available = Command::new(python())
-        .args(["-m", "mypy", "--version"])
-        .output()
-        .is_ok_and(|output| output.status.success());
-    assert!(
-        available || std::env::var("DYNWINRT_REQUIRE_MYPY").as_deref() != Ok("1"),
-        "DYNWINRT_REQUIRE_MYPY=1 but mypy is unavailable"
-    );
-    if !available {
-        eprintln!("Skipping collection-helper strict typing: mypy unavailable.");
+    let Some(python_exe) = common::resolve_mypy() else {
         return;
-    }
+    };
     let consumer = format!(
         r#"
 from typing import assert_type
@@ -512,19 +501,20 @@ def invalid(vector: Vector, mapping: Map, value: DynWinRTValue) -> None:
             );
         }
     }
-    if !no_pyi && let Some(pyright) = std::env::var_os("DYNWINRT_PYRIGHT") {
+    if !no_pyi && let Some(pyright) = common::resolve_pyright() {
         fs::write(
             root.join("pyright_probe.py"),
             format!("# pyright: strict, reportPrivateUsage=false\n{consumer}"),
         )
         .unwrap();
+        common::python_fixture_pyright_config(root);
         success(
             Command::new(pyright)
                 .args(["--pythonpath"])
-                .arg(python())
+                .arg(&python_exe)
                 .arg("pyright_probe.py")
                 .current_dir(root)
-                .env("PYTHONPATH", common::python_fixture_search_path(root))
+                .env_remove("PYTHONPATH")
                 .output()
                 .unwrap(),
         );

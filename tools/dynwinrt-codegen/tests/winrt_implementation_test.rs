@@ -1187,17 +1187,9 @@ fn implementation_public_python_views_type_check_without_internal_constructors()
         eprintln!("Skipping: Windows.winmd is unavailable");
         return;
     }
-    let available = Command::new("python")
-        .args(["-m", "mypy", "--version"])
-        .output();
-    if !available.is_ok_and(|output| output.status.success()) {
-        assert!(
-            std::env::var("DYNWINRT_REQUIRE_MYPY").as_deref() != Ok("1"),
-            "DYNWINRT_REQUIRE_MYPY=1 but the existing mypy runner is unavailable"
-        );
-        eprintln!("Skipping: mypy is unavailable");
+    let Some(mypy_python) = common::resolve_mypy() else {
         return;
-    }
+    };
     let tool_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let scratch = tool_root
         .join("target")
@@ -1436,7 +1428,7 @@ assert_type(
         .canonicalize()
         .unwrap();
     let check = |file: &str| {
-        Command::new("python")
+        Command::new(&mypy_python)
             .args([
                 "-m",
                 "mypy",

@@ -443,7 +443,13 @@ fn synthetic_long_metadata_installs_through_a_utf16_output_root() {
         assert!(source.contains(&format!("class {name}(")), "{source}");
     }
 
-    let Some(python) = std::env::var_os("DYNWINRT_TEST_PYTHON") else {
+    let Some(python) =
+        (if std::env::var_os("DYNWINRT_TEST_PYTHON").is_some() || common::require_mypy() {
+            common::resolve_mypy()
+        } else {
+            None
+        })
+    else {
         return;
     };
     let installed = fixture.0.join("installed");

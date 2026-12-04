@@ -401,13 +401,56 @@ if ("py" -in $Lang) {
     if ($LASTEXITCODE -ne 0) { Write-Error "Generated Python name check failed"; exit 1 }
 
     Write-Host "`n--- Python static type check ---" -ForegroundColor Yellow
+    $pySourceRoot = Join-Path $pyBindingsDir "src"
+    $pyPackageDir = Join-Path $pySourceRoot "python_bindings"
+    $pyTypecheckFile = Join-Path $PSScriptRoot "typecheck\python_generated_api.py"
     $previousMypyPath = $env:MYPYPATH
     try {
-        $env:MYPYPATH = Join-Path $pyBindingsDir "src"
-        & $pythonExe -m mypy --strict (Join-Path $PSScriptRoot "typecheck\python_generated_api.py")
+        $env:MYPYPATH = $pySourceRoot
+        & $pythonExe -m mypy --strict --no-incremental --cache-dir (Join-Path $e2eDir ".mypy_cache") `
+            $pyPackageDir $pyTypecheckFile
         if ($LASTEXITCODE -ne 0) { Write-Error "Python static type check failed"; exit 1 }
     } finally {
         $env:MYPYPATH = $previousMypyPath
+    }
+
+    $pyrightExe = $null
+    if ($env:DYNWINRT_PYRIGHT) {
+        if (-not (Test-Path -LiteralPath $env:DYNWINRT_PYRIGHT -PathType Leaf)) {
+            Write-Error "Configured DYNWINRT_PYRIGHT does not exist: $($env:DYNWINRT_PYRIGHT)"
+            exit 1
+        }
+        $pyrightExe = $env:DYNWINRT_PYRIGHT
+    } else {
+        $pyrightCmd = Get-Command pyright -ErrorAction SilentlyContinue
+        if ($pyrightCmd) { $pyrightExe = $pyrightCmd.Source }
+    }
+    if (-not $pyrightExe) {
+        if ($env:DYNWINRT_REQUIRE_PYRIGHT -eq "1") {
+            Write-Error "Python static type check requires pyright (DYNWINRT_REQUIRE_PYRIGHT=1). Set DYNWINRT_PYRIGHT or install pyright on PATH."
+            exit 1
+        }
+        Write-Host "  SKIP pyright (not installed; set DYNWINRT_PYRIGHT to enable)" -ForegroundColor DarkYellow
+    } else {
+        $pyrightStubsConfig = Join-Path $e2eDir "pyrightconfig.stubs.json"
+        @{
+            typeCheckingMode = "strict"
+            reportUnusedImport = "none"
+            reportPrivateUsage = "none"
+            extraPaths = @("python_bindings/src")
+            include = @("python_bindings/src/python_bindings/**/*.pyi")
+        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $pyrightStubsConfig
+        & $pyrightExe --pythonpath $pythonExe -p $pyrightStubsConfig
+        if ($LASTEXITCODE -ne 0) { Write-Error "Python generated stub pyright check failed"; exit 1 }
+
+        $pyrightConsumerConfig = Join-Path $e2eDir "pyrightconfig.consumer.json"
+        @{
+            typeCheckingMode = "strict"
+            extraPaths = @("python_bindings/src")
+            include = @("../typecheck/python_generated_api.py")
+        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $pyrightConsumerConfig
+        & $pyrightExe --pythonpath $pythonExe -p $pyrightConsumerConfig
+        if ($LASTEXITCODE -ne 0) { Write-Error "Python consumer pyright check failed"; exit 1 }
     }
 
     Write-Host "`n--- Python E2E ---" -ForegroundColor Yellow

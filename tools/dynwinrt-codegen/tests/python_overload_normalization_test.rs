@@ -783,21 +783,11 @@ impl Drop for Fixture {
 }
 
 fn python() -> std::path::PathBuf {
-    std::env::var_os("DYNWINRT_TEST_PYTHON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("python"))
+    common::resolve_python()
 }
 
 fn has_mypy() -> bool {
-    let available = std::process::Command::new(python())
-        .args(["-m", "mypy", "--version"])
-        .output()
-        .is_ok_and(|output| output.status.success());
-    assert!(
-        available || std::env::var("DYNWINRT_REQUIRE_MYPY").as_deref() != Ok("1"),
-        "DYNWINRT_REQUIRE_MYPY=1 but mypy is unavailable",
-    );
-    available
+    common::resolve_mypy().is_some()
 }
 
 #[test]

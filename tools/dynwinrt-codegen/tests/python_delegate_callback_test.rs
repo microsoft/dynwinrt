@@ -277,9 +277,7 @@ fn nested_delegate_callback_argument_preserves_native_null() {
         eprintln!("#191 main and #190 IEmitter stubs: {signature}");
     }
 
-    let python = std::env::var_os("DYNWINRT_TEST_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("python"));
+    let python = common::resolve_python();
     let checker = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -299,14 +297,8 @@ fn nested_delegate_callback_argument_preserves_native_null() {
         String::from_utf8_lossy(&checked.stdout),
         String::from_utf8_lossy(&checked.stderr)
     );
-    let mypy_available = Command::new(&python)
-        .args(["-m", "mypy", "--version"])
-        .output()
-        .is_ok_and(|output| output.status.success());
-    assert!(
-        mypy_available || std::env::var("DYNWINRT_REQUIRE_MYPY").as_deref() != Ok("1"),
-        "DYNWINRT_REQUIRE_MYPY=1 but mypy is unavailable"
-    );
+    let mypy_available = common::resolve_mypy().is_some();
+    let pyright = common::resolve_pyright();
     for (file, consumer, expected_errors) in [
         (
             "valid.py",
@@ -383,13 +375,14 @@ def invalid(emitter: IEmitter) -> None:
                 assert!(diagnostics.contains("[arg-type]"), "{diagnostics}");
             }
         }
-        if let Some(pyright) = std::env::var_os("DYNWINRT_PYRIGHT") {
+        if let Some(pyright) = &pyright {
             common::python_fixture_pyright_config(&fixture.0);
             let output = Command::new(pyright)
                 .args(["--pythonpath"])
                 .arg(&python)
                 .arg(file)
                 .current_dir(&fixture.0)
+                .env_remove("PYTHONPATH")
                 .output()
                 .unwrap();
             let diagnostics = format!(

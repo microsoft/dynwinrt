@@ -53,32 +53,8 @@ impl Drop for Fixture {
     }
 }
 
-fn root() -> PathBuf {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .canonicalize()
-        .unwrap();
-    let text = path.to_string_lossy();
-    PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
-}
-
 fn python() -> PathBuf {
-    std::env::var_os("DYNWINRT_TEST_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let venv = root()
-                .join("bindings")
-                .join("py")
-                .join(".venv")
-                .join("Scripts")
-                .join("python.exe");
-            if venv.is_file() {
-                venv
-            } else {
-                PathBuf::from("python")
-            }
-        })
+    common::resolve_python()
 }
 
 fn success(output: Output) {
@@ -116,16 +92,18 @@ fn strict_typecheck(directory: &Path, consumer: &str) {
 }
 
 fn check_consumer(directory: &Path, consumer: &str, strict: bool) {
-    if !available(
-        &["-m", "mypy", "--version"],
-        "whole-package Python typechecking",
-    ) {
+    let require_runtime =
+        std::env::var("DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME").as_deref() == Ok("1");
+    let Some(mypy_python) = common::resolve_mypy_with_requirement(
+        common::require_mypy() || require_runtime,
+        "DYNWINRT_REQUIRE_MYPY=1 / DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME=1",
+    ) else {
         return;
-    }
+    };
     fs::write(directory.join("consumer.py"), consumer).unwrap();
     // Explicitly check every generated module, not only the public consumer.
     success(
-        Command::new(python())
+        Command::new(mypy_python)
             .args([
                 "-m",
                 "mypy",
@@ -147,14 +125,16 @@ fn check_consumer(directory: &Path, consumer: &str, strict: bool) {
 }
 
 fn reject_consumer(directory: &Path, consumer: &str, codes: &[&str]) {
-    if !available(
-        &["-m", "mypy", "--version"],
-        "strict negative consumer typechecking",
-    ) {
+    let require_runtime =
+        std::env::var("DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME").as_deref() == Ok("1");
+    let Some(mypy_python) = common::resolve_mypy_with_requirement(
+        common::require_mypy() || require_runtime,
+        "DYNWINRT_REQUIRE_MYPY=1 / DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME=1",
+    ) else {
         return;
-    }
+    };
     fs::write(directory.join("negative.py"), consumer).unwrap();
-    let output = Command::new(python())
+    let output = Command::new(mypy_python)
         .args([
             "-m",
             "mypy",

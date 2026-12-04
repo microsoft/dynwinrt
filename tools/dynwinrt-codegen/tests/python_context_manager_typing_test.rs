@@ -427,9 +427,7 @@ impl Drop for Fixture {
 }
 
 fn python() -> PathBuf {
-    std::env::var_os("DYNWINRT_TEST_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "python".into())
+    common::resolve_python()
 }
 
 fn diagnostics(output: &Output) -> String {
@@ -636,9 +634,12 @@ print('real stream close/context, exceptions, aliases, retry, and existing class
 
 #[test]
 fn generated_stream_context_typing_preserves_self_and_non_suppression() {
-    if !Path::new(WINDOWS_WINMD).exists() || !available("import mypy", "DYNWINRT_REQUIRE_MYPY") {
+    if !Path::new(WINDOWS_WINMD).exists() {
         return;
     }
+    let Some(mypy_python) = common::resolve_mypy() else {
+        return;
+    };
     let fixture = Fixture::new();
     generate_streams(&fixture, false);
     fs::write(fixture.0.join("consumer.py"), r#"
@@ -670,7 +671,7 @@ def interfaces(input: IInputStream, output: IOutputStream, content: IRandomAcces
         assert_type(writer, DataWriter)
 "#).unwrap();
     let typecheck = || {
-        Command::new(python())
+        Command::new(&mypy_python)
             .args([
                 "-B",
                 "-m",

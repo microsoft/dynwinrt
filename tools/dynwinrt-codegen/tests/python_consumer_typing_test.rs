@@ -42,9 +42,7 @@ impl Drop for Fixture {
 }
 
 fn python() -> PathBuf {
-    std::env::var_os("DYNWINRT_TEST_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("python"))
+    common::resolve_python()
 }
 
 fn diagnostics(output: &Output) -> String {
@@ -56,18 +54,7 @@ fn diagnostics(output: &Output) -> String {
 }
 
 fn has_mypy() -> bool {
-    let available = Command::new(python())
-        .args(["-m", "mypy", "--version"])
-        .output()
-        .is_ok_and(|output| output.status.success());
-    assert!(
-        available || std::env::var("DYNWINRT_REQUIRE_MYPY").as_deref() != Ok("1"),
-        "DYNWINRT_REQUIRE_MYPY=1 but mypy is unavailable",
-    );
-    if !available {
-        eprintln!("Skipping consumer checks: mypy unavailable; set DYNWINRT_TEST_PYTHON.");
-    }
-    available
+    common::resolve_mypy().is_some()
 }
 
 fn has_implementation_runtime() -> bool {
@@ -152,7 +139,7 @@ fn typecheck_with_imports(
 }
 
 fn pyright_typecheck(fixture: &Fixture, consumer: &str, expected_errors: usize) {
-    let Some(pyright) = std::env::var_os("DYNWINRT_PYRIGHT") else {
+    let Some(pyright) = common::resolve_pyright() else {
         return;
     };
     fs::write(
@@ -166,7 +153,7 @@ fn pyright_typecheck(fixture: &Fixture, consumer: &str, expected_errors: usize) 
         .arg(python())
         .arg("pyright_consumer.py")
         .current_dir(&fixture.0)
-        .env("PYTHONPATH", common::python_fixture_search_path(&fixture.0))
+        .env_remove("PYTHONPATH")
         .output()
         .unwrap();
     let text = diagnostics(&output);
@@ -2233,9 +2220,45 @@ def typed(
         lambda sender, args: assert_type(sender, IObservableMap_String_String)
     )
     strings.subscribe_map_changed(lambda sender, args: assert_type(sender[args.key], str))
+    strings.update()
+    strings.update({"a": "b"})
+    strings.update([("a", "b")])
+    strings.update(a="b")
+    strings.update({"a": "b"}, c="d")
 "#;
     typecheck(&fixture, &["sdk"], valid, &[]);
     pyright_typecheck(&fixture, valid, 0);
+    if let Some(pyright) = common::resolve_pyright() {
+        let mut extra_paths =
+            std::env::split_paths(&common::python_fixture_search_path(&fixture.0))
+                .collect::<Vec<_>>();
+        if std::env::var("DYNWINRT_TEST_INSTALLED_RUNTIME").as_deref() != Ok("1") {
+            extra_paths.push(common::python_binding_stubs_dir());
+        }
+        let stubs_config = fixture.0.join("pyrightconfig.stubs.json");
+        fs::write(
+            &stubs_config,
+            serde_json::json!({
+                "typeCheckingMode": "strict",
+                "reportUnusedImport": "none",
+                "reportPrivateUsage": "none",
+                "extraPaths": extra_paths,
+                "include": ["sdk/src/sdk/**/*.pyi"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let output = Command::new(pyright)
+            .args(["--pythonpath"])
+            .arg(python())
+            .args(["-p"])
+            .arg(&stubs_config)
+            .current_dir(&fixture.0)
+            .env_remove("PYTHONPATH")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", diagnostics(&output));
+    }
 
     let invalid = r#"from dynwinrt import DynWinRtDelegate
 from sdk.windows.foundation.collections import PropertySet, StringMap
@@ -2266,7 +2289,12 @@ def untyped(
             "[arg-type]",
         ],
     );
-    pyright_typecheck(&fixture, invalid, 7);
+    // The 5 invalid calls produce 9 pyright strict diagnostics because
+    // `on_map_changed` accepts both a plain callback and the branded
+    // `MapChangedEventHandler_String_ObjectCallable` protocol, so the
+    // missing `.index` attribute on line 15 is reported across all members
+    // of the callable union.
+    pyright_typecheck(&fixture, invalid, 9);
 
     if has_implementation_runtime() {
         fs::write(

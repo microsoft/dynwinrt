@@ -761,9 +761,23 @@ fn malformed_or_non_winrt_delegate_roots_fail_before_class_fallback() {
 }
 
 fn python() -> PathBuf {
-    std::env::var_os("DYNWINRT_TEST_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("python"))
+    common::resolve_python()
+}
+
+fn has_python_delegate_runtime() -> bool {
+    let available = Command::new(python())
+        .args([
+            "-I",
+            "-c",
+            "from dynwinrt import DynWinRtDelegate; assert hasattr(DynWinRtDelegate, 'create_with_signature')",
+        ])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    assert!(
+        available || std::env::var("DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME").as_deref() != Ok("1"),
+        "DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME=1 requires the matching Python delegate runtime"
+    );
+    available
 }
 
 fn js_runtime_package(output: &Path, runtime: &Path) {
@@ -1247,15 +1261,21 @@ fn complete_delegate_contracts_round_trip_through_generated_native_callers() {
         );
         assert!(result.status.success(), "{}", diagnostics(&result));
         if language == "py" {
-            if std::env::var_os("DYNWINRT_TEST_PYTHON").is_some() {
+            let has_runtime = has_python_delegate_runtime();
+            if has_runtime {
                 bounded_native(
                     Command::new(python())
                         .arg("-B")
                         .arg(scripts.join("delegate_signatures_native.py"))
                         .arg(&output),
                 );
-                let consumer = output.parent().unwrap().join("consumer.py");
-                fs::write(&consumer, r#"
+            } else {
+                eprintln!(
+                    "Skipping native Python delegate signatures: set DYNWINRT_TEST_PYTHON to the matching wheel"
+                );
+            }
+            let consumer = output.parent().unwrap().join("consumer.py");
+            fs::write(&consumer, r#"
 from dynwinrt import DynWinRTValue, release_projected
 from generated.tests.callbacks import IHost, ValueHandlerCallable, ValueHandlerCreate, ValueHandlerFromValue, ArrayHandlerCreate, VoidBytesCreate, VoidNestedCreate, VoidBatchCreate, ReadBatchCreate, ReadBatchFromValue, EchoHostsCreate, EchoHostsFromValue
 
@@ -1321,30 +1341,19 @@ def consume(host: IHost, raw_host: DynWinRTValue) -> int:
     native.release()
     return result
 "#).unwrap();
-                let has_mypy = Command::new(python())
-                    .args(["-m", "mypy", "--version"])
+            if let Some(mypy_python) = common::resolve_mypy() {
+                let checked = Command::new(&mypy_python)
+                    .args(["-m", "mypy", "--strict"])
+                    .arg("--cache-dir")
+                    .arg(fixture.0.join("mypy-cache"))
+                    .env(
+                        "MYPYPATH",
+                        common::python_fixture_mypy_path(output.parent().unwrap(), !has_runtime),
+                    )
+                    .arg(&consumer)
                     .output()
-                    .is_ok_and(|result| result.status.success());
-                assert!(
-                    has_mypy || std::env::var("DYNWINRT_REQUIRE_MYPY").as_deref() != Ok("1"),
-                    "Missing mypy"
-                );
-                if has_mypy {
-                    let checked = Command::new(python())
-                        .args(["-m", "mypy", "--strict"])
-                        .arg("--cache-dir")
-                        .arg(fixture.0.join("mypy-cache"))
-                        .env(
-                            "MYPYPATH",
-                            common::python_fixture_mypy_path(output.parent().unwrap(), false),
-                        )
-                        .arg(&consumer)
-                        .output()
-                        .unwrap();
-                    assert!(checked.status.success(), "{}", diagnostics(&checked));
-                }
-            } else {
-                eprintln!("Skipping native Python delegate signatures: set DYNWINRT_TEST_PYTHON");
+                    .unwrap();
+                assert!(checked.status.success(), "{}", diagnostics(&checked));
             }
         } else {
             let runtime = std::env::var_os("DYNWINRT_TEST_JS_RUNTIME")
@@ -1713,7 +1722,10 @@ console.log(JSON.stringify({callbacks: 2}));
 #[test]
 fn python_boxed_array_elements_keep_their_notification_and_result_contracts() {
     let Some(winmd) = windows_winmd() else { return };
-    if std::env::var_os("DYNWINRT_TEST_PYTHON").is_none() {
+    if !has_python_delegate_runtime() {
+        eprintln!(
+            "Skipping native Python boxed array checks: set DYNWINRT_TEST_PYTHON to the matching wheel"
+        );
         return;
     }
     let fixture = Fixture::new();
@@ -1814,7 +1826,7 @@ fn explicitly_selected_python_delegate_runs_a_real_thread_pool_callback_with_and
     let Some(winmd) = windows_winmd() else {
         return;
     };
-    if std::env::var_os("DYNWINRT_TEST_PYTHON").is_none() {
+    if !has_python_delegate_runtime() {
         eprintln!(
             "Skipping native Python delegate checks: set DYNWINRT_TEST_PYTHON to the matching wheel"
         );
@@ -1846,11 +1858,18 @@ fn explicitly_selected_python_delegate_runs_a_real_thread_pool_callback_with_and
 
 #[test]
 fn python_package_defers_the_extended_runtime_requirement_until_callback_creation() {
-    let (Some(winmd), Some(interpreter)) =
-        (windows_winmd(), std::env::var_os("DYNWINRT_TEST_PYTHON"))
-    else {
+    let Some(winmd) = windows_winmd() else {
         return;
     };
+    if std::env::var_os("DYNWINRT_TEST_LEGACY_PYTHONPATH").is_none()
+        && !has_python_delegate_runtime()
+    {
+        eprintln!(
+            "Skipping extended runtime deferral probe: set DYNWINRT_TEST_PYTHON to the matching wheel"
+        );
+        return;
+    }
+    let interpreter = python();
     let fixture = Fixture::new();
     let output = fixture.0.join("generated");
     generate_ok(
@@ -1967,18 +1986,10 @@ fn explicitly_selected_delegate_callables_pass_strict_mypy_and_pyright() {
     let Some(winmd) = windows_winmd() else {
         return;
     };
-    let available = Command::new(python())
-        .args(["-m", "mypy", "--version"])
-        .output()
-        .is_ok_and(|output| output.status.success());
-    assert!(
-        available || std::env::var("DYNWINRT_REQUIRE_MYPY").as_deref() != Ok("1"),
-        "Missing mypy"
-    );
-    if !available {
-        eprintln!("Skipping strict delegate consumers: mypy unavailable");
+    let Some(_mypy_python) = common::resolve_mypy() else {
         return;
-    }
+    };
+    let pyright = common::resolve_pyright();
     let installed_runtime = Command::new(python())
         .args([
             "-I",
@@ -2097,7 +2108,7 @@ fn explicitly_selected_delegate_callables_pass_strict_mypy_and_pyright() {
                         "{text}"
                     );
                 }
-                if let Some(pyright) = std::env::var_os("DYNWINRT_PYRIGHT") {
+                if let Some(pyright) = &pyright {
                     fs::write(
                         fixture.0.join("pyrightconfig.json"),
                         serde_json::to_vec(&serde_json::json!({ "extraPaths": stub_paths }))
