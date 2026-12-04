@@ -103,6 +103,15 @@ than forcing every change through recent bug patterns.
   (`get_Status`, `put_Completed`, `Release`) or host callbacks, and check
   reentrant calls from callbacks into `wait()`, `close()`, or shutdown gates for
   self-wait deadlocks.
+- **Python GIL detachment & TOCTOU safety:** Before releasing the GIL
+  (`py.detach` / `detach_native`), drop all `PyRef`/`PyRefMut` borrows (or use
+  `#[pyclass(frozen)]`) and never keep borrowed slices/pointers into mutable
+  Python buffers (`bytearray` / `memoryview`) across a detached call; after
+  re-acquiring the GIL, re-check lifecycle and shutdown gates (such as
+  `ensure_python_callbacks_open()` or execution state) that could change while
+  detached. When auditing GIL-deadlock freedom, check indirect COM
+  `QueryInterface` / `IAgileObject` callers (collection, array, and struct
+  element coercion/probing) as well as direct method invocation.
 - **Host↔Rust GC cycles & post-apartment drops:** Trace host↔Rust retention
   cycles (e.g., Python exception `__traceback__` -> frame locals -> `#[pyclass]`
   `Arc` -> `Py<PyAny>` without `__traverse__`/`__clear__`), which leak COM
