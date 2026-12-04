@@ -2,7 +2,6 @@ import asyncio
 import tempfile
 from pathlib import Path
 
-from dynwinrt import RoApartment, projected_lifetime_scope
 from generated.windows.storage import (
     FileIO,
     StorageFolder,
@@ -13,27 +12,26 @@ async def run() -> None:
     expected = "Hello from dynwinrt.\nAsync WinRT file I/O works."
 
     with tempfile.TemporaryDirectory(prefix="dynwinrt-python-") as directory:
-        with RoApartment(), projected_lifetime_scope():
-            folder = await StorageFolder.get_folder_from_path_async(directory)
-            file = await folder.create_file_async("sample.txt")
-            await FileIO.write_text_async(file, "Hello from dynwinrt.")
-            await FileIO.append_text_async(
-                file,
-                "\nAsync WinRT file I/O works.",
+        folder = await StorageFolder.get_folder_from_path_async(directory)
+        file = await folder.create_file_async("sample.txt")
+        await FileIO.write_text_async(file, "Hello from dynwinrt.")
+        await FileIO.append_text_async(
+            file,
+            "\nAsync WinRT file I/O works.",
+        )
+        actual = await FileIO.read_text_async(file)
+        if actual != expected:
+            raise RuntimeError(
+                f"Unexpected file contents: {actual!r}"
             )
-            actual = await FileIO.read_text_async(file)
-            if actual != expected:
-                raise RuntimeError(
-                    f"Unexpected file contents: {actual!r}"
-                )
 
-            print(
-                "python-file-io-ok",
-                {
-                    "path": str(Path(directory) / "sample.txt"),
-                    "characters": len(actual),
-                },
-            )
+        print(
+            "python-file-io-ok",
+            {
+                "path": str(Path(directory) / "sample.txt"),
+                "characters": len(actual),
+            },
+        )
 
 
 if __name__ == "__main__":

@@ -19,12 +19,12 @@ python .\app.py --fail
 After upgrading from preview.23 or earlier, clean and regenerate the complete
 output and reinstall it; the import name remains `generated`.
 
-The application owns the asyncio loop. Inside its COM apartment and projection
-scope, it registers an async `PropertySet.MapChanged` handler, mutates the map
-on that same thread, and unsubscribes immediately. The accepted handler still
-finishes its native asynchronous temporary-file I/O before the event scope
-exits; later notifications are ignored. `--fail` demonstrates a handler error
-reaching the enclosing `except*` only after task cleanup.
+The application owns the asyncio loop. It registers an async
+`PropertySet.MapChanged` handler, mutates the map on that same thread, and
+unsubscribes immediately. The accepted handler still finishes its native
+asynchronous temporary-file I/O before the event scope exits; later
+notifications are ignored. `--fail` demonstrates a handler error reaching the
+enclosing `except*` only after task cleanup.
 
 This is a concurrent TaskGroup adapter for notifications that allow deferred
 work, not a WinUI pump, cross-thread COM bridge, or deferral implementation.

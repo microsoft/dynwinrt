@@ -254,6 +254,7 @@ pub fn unbox_property_value(value: &WinRTValue) -> Result<PropertyValueUnboxResu
 /// and the matching `IReference<T>` / `IReferenceArray<T>`, exactly like values
 /// boxed by C#, C++/WinRT or `PropertyValue.Create*`.
 pub fn box_property_value(data: &PropertyValueData) -> Result<WinRTValue> {
+    crate::apartment::ensure_winrt_apartment()?;
     let boxed = match data {
         PropertyValueData::UInt8(value) => PropertyValue::CreateUInt8(*value),
         PropertyValueData::Int16(value) => PropertyValue::CreateInt16(*value),

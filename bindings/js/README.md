@@ -72,14 +72,19 @@ npx dynwinrt-codegen generate \
 ```
 
 ```js
-const { roInitialize } = require('@microsoft/dynwinrt');
 const { Uri } = require('./generated');
 
-roInitialize(1);                                      // MTA
 const uri = new Uri('https://example.com/path?q=1');
 console.log(uri.host);                                // "example.com"
 console.log(uri.port);                                // 443
 ```
+
+Ordinary WinRT calls lazily initialize an implicit multithreaded apartment
+(MTA) via `CoIncrementMTAUsage` on first use; importing `@microsoft/dynwinrt`
+stays passive. Call `roInitialize(0)` for STA threads (such as WinUI 3), which
+remains valid even after earlier implicit-MTA WinRT calls on the same thread.
+`roInitialize(1)` remains available for callers that want explicit MTA
+initialization (for example before `initWinappsdk()`).
 
 ### Generated module layout
 
@@ -510,10 +515,12 @@ Both directions copy. Mutating the input or releasing the WinRT object does not
 change the returned bytes, and no native buffer pointer is exposed.
 
 Generated packages export `createProjectedLifetimeScope()`. WinUI/XAML hosts
-can create a scope after Application and Window setup, then dispose it before
-the native window and XAML core are destroyed. Active scopes retain projected
-native values strongly for deterministic release; `releaseProjected()` removes
-an individually released wrapper from its scope. Projects that never create a
+and callers needing deterministic bulk release can create a scope and dispose it
+(or use `using scope = createProjectedLifetimeScope()` on Node.js 24+ /
+TypeScript 5.2+ via `[Symbol.dispose]()`), for example before the native window
+and XAML core are destroyed. Active scopes retain projected native values
+strongly for deterministic LIFO release; `releaseProjected()` removes an
+individually released wrapper from its scope. Projects that never create a
 scope do not retain projected values. Direct runtime users can release an
 individual `DynWinRtValue` with `value.release()`.
 `projectAs(value, Type)` is the public conversion for APIs whose metadata

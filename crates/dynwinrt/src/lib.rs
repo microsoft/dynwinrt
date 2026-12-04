@@ -4,6 +4,7 @@
 use windows::core::*;
 
 mod abi;
+mod apartment;
 mod call;
 mod collection_element;
 pub mod com;
@@ -43,6 +44,7 @@ pub mod async_test_fixture;
 #[cfg(test)]
 mod test_apartment;
 
+pub use crate::apartment::ensure_winrt_apartment;
 pub use crate::array::{ArrayData, RawArrayBacking};
 pub use crate::composition::{
     LocalOverrideAbi, LocalOverrideInterface, LocalOverrideSizeCallback, LocalOverrideVoidCallback,

@@ -1086,6 +1086,7 @@ pub fn create_vector_from_values(
         .iter()
         .map(|item| plan.prepare(item))
         .collect::<crate::Result<Vec<_>>>()?;
+    crate::apartment::ensure_winrt_apartment()?;
     let packed = prepared
         .into_iter()
         .map(PreparedCollectionItem::into_raw)

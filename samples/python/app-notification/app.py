@@ -8,7 +8,7 @@ os.environ["WINAPPSDK_BOOTSTRAP_DLL_PATH"] = str(
     ROOT / ".runtime" / "Microsoft.WindowsAppRuntime.Bootstrap.dll"
 )
 
-from dynwinrt import RoApartment, init_winappsdk, projected_lifetime_scope
+from dynwinrt import init_winappsdk
 from generated.microsoft.windows.app_notifications import (
     AppNotification,
     AppNotificationActivatedEventArgs,
@@ -42,56 +42,55 @@ async def run(
 ) -> None:
     runtime = init_winappsdk(major, minor)
     try:
-        with RoApartment(), projected_lifetime_scope():
-            supported = AppNotificationManager.is_supported()
-            notification = build_notification()
-            if smoke:
-                print(
-                    "python-app-notification-ok",
-                    {
-                        "supported": supported,
-                        "payload_length": len(notification.payload),
-                    },
-                )
-                return
-            if not supported:
-                raise RuntimeError("App notifications are not supported")
+        supported = AppNotificationManager.is_supported()
+        notification = build_notification()
+        if smoke:
+            print(
+                "python-app-notification-ok",
+                {
+                    "supported": supported,
+                    "payload_length": len(notification.payload),
+                },
+            )
+            return
+        if not supported:
+            raise RuntimeError("App notifications are not supported")
 
-            manager = AppNotificationManager.get_default()
-            if manager is None:
-                raise RuntimeError("AppNotificationManager is unavailable")
+        manager = AppNotificationManager.get_default()
+        if manager is None:
+            raise RuntimeError("AppNotificationManager is unavailable")
 
-            loop = asyncio.get_running_loop()
-            invoked = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        invoked = asyncio.Event()
 
-            def on_invoked(
-                _sender: AppNotificationManager | None,
-                args: AppNotificationActivatedEventArgs | None,
-            ) -> None:
-                argument = "" if args is None else args.argument
-                print("Notification activated:", argument)
-                loop.call_soon_threadsafe(invoked.set)
+        def on_invoked(
+            _sender: AppNotificationManager | None,
+            args: AppNotificationActivatedEventArgs | None,
+        ) -> None:
+            argument = "" if args is None else args.argument
+            print("Notification activated:", argument)
+            loop.call_soon_threadsafe(invoked.set)
 
-            unsubscribe = manager.subscribe_notification_invoked(on_invoked)
-            registered = False
+        unsubscribe = manager.subscribe_notification_invoked(on_invoked)
+        registered = False
+        try:
+            manager.register()
+            registered = True
+            manager.show(notification)
+            print(f"Notification shown. Click it within {timeout} seconds.")
             try:
-                manager.register()
-                registered = True
-                manager.show(notification)
-                print(f"Notification shown. Click it within {timeout} seconds.")
-                try:
-                    await asyncio.wait_for(invoked.wait(), timeout=timeout)
-                except TimeoutError:
-                    print("No activation was received before the timeout.")
+                await asyncio.wait_for(invoked.wait(), timeout=timeout)
+            except TimeoutError:
+                print("No activation was received before the timeout.")
+        finally:
+            try:
+                unsubscribe()
             finally:
-                try:
-                    unsubscribe()
-                finally:
-                    if registered:
-                        try:
-                            await manager.remove_by_tag_async(TAG)
-                        finally:
-                            manager.unregister_all()
+                if registered:
+                    try:
+                        await manager.remove_by_tag_async(TAG)
+                    finally:
+                        manager.unregister_all()
     finally:
         del runtime
 

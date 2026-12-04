@@ -3,12 +3,8 @@
 
 """Actionable errors for common runtime misuse."""
 
-import errno
-import json
 import re
-import subprocess
 import sys
-import textwrap
 import threading
 from uuid import uuid4
 
@@ -50,11 +46,6 @@ IID_IPROPERTY_VALUE_STATICS = WinGUID.parse("629BDBC8-D932-4FF4-96B9-8D96C5C1E85
 PYTHON_EXCEPTION = -1594998779  # 0xA0EE4005
 RPC_E_CHANGED_MODE = -2147417850
 CO_E_NOTINITIALIZED = -2147221008
-NOT_INITIALIZED_HINT = (
-    "WinRT is not initialized on this thread; use `with dynwinrt.RoApartment():` "
-    "(or call `dynwinrt.ro_initialize(dynwinrt.RO_INIT_MULTITHREADED)`) before "
-    "calling WinRT APIs."
-)
 RELEASED_REASON = re.escape(
     "has been released (its projected_lifetime_scope() or managed COM "
     "apartment exited, or "
@@ -490,52 +481,25 @@ def test_apartment_constants_name_the_ro_init_models():
     ]
 
 
-def test_uninitialized_thread_error_explains_apartment_setup():
-    # Test modules initialize the process MTA at import, which makes every new
-    # thread an implicit MTA member. Observe a genuinely uninitialized thread
-    # in a fresh interpreter instead.
-    script = r'''
-        import json
-        import threading
-        from dynwinrt import DynWinRTValue
-
-        caught = []
-
-        def call_without_apartment():
+def test_cross_thread_projected_lifetime_scope_error_explains_optional_apartment():
+    errors = []
+    with projected_lifetime_scope() as scope:
+        def touch_on_worker():
             try:
-                DynWinRTValue.activation_factory("Windows.Foundation.Uri")
+                scope.close()
             except BaseException as error:
-                caught.append(error)
+                errors.append(error)
 
-        thread = threading.Thread(target=call_without_apartment)
+        thread = threading.Thread(target=touch_on_worker)
         thread.start()
         thread.join()
-        error = caught[0]
-        print(json.dumps({
-            "type": type(error).__name__,
-            "winerror": getattr(error, "winerror", None),
-            "errno": getattr(error, "errno", None),
-            "strerror": getattr(error, "strerror", None),
-            "message": str(error),
-        }))
-    '''
-    result = subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(script)],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    report = json.loads(result.stdout)
 
-    assert report["type"] == "OSError"
-    assert report["winerror"] == CO_E_NOTINITIALIZED
-    assert report["errno"] == errno.EINVAL
-    strerror = report["strerror"]
-    assert report["message"] == f"[WinError {CO_E_NOTINITIALIZED}] {strerror}"
-    assert strerror.endswith(f" {NOT_INITIALIZED_HINT}"), strerror
-    assert strerror[: -len(NOT_INITIALIZED_HINT)].strip(), "Windows text must remain"
+    assert len(errors) == 1
+    assert isinstance(errors[0], RuntimeError)
+    message = str(errors[0])
+    assert "different thread" in message
+    assert "`with projected_lifetime_scope():`" in message
+    assert "when using an explicit apartment" in message
 
 
 def test_other_hresults_do_not_mention_apartment_setup():

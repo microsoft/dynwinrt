@@ -44,20 +44,20 @@ python -m pip install .\generated_uri
 The generated package can then be imported normally:
 
 ```python
-from dynwinrt import RoApartment, projected_lifetime_scope
 from generated_uri.windows.foundation import Uri
 
-with RoApartment(), projected_lifetime_scope():
-    uri = Uri("https://example.com/path")
-    print(uri.host)
+uri = Uri("https://example.com/path")
+print(uri.host)
 ```
 
-The matching Python binding also tracks raw native `DynWinRTValue` results
-from generated factories and methods in an active lifetime scope. For example,
-`PropertyValue.create_uint32(8080)` returns a raw value; if it escapes the
-scope, its owned COM reference has already been released before the apartment
-exits. A raw result retained without a scope must instead be released
-explicitly inside its apartment.
+Ordinary WinRT calls lazily initialize an implicit multithreaded apartment
+(MTA) and release wrappers via CPython reference counting (use `with` for
+`IClosable` resources). When you need STA initialization (such as WinUI 3) or
+deterministic bulk cleanup before an apartment exits, opt in to
+`with RoApartment(...), projected_lifetime_scope():`. Inside an active
+`projected_lifetime_scope()`, the runtime also tracks raw native `DynWinRTValue`
+results from generated factories and methods (for example,
+`PropertyValue.create_uint32(8080)`), releasing them before the scope exits.
 
 ## CLI options
 

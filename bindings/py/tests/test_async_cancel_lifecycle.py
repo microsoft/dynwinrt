@@ -1649,4 +1649,132 @@ def test_cross_thread_agile_await_and_unstarted_driver_close_cleanly():
     assert "cross-thread-agile-driver-ok" in result.stdout
 
 
+@requires_test_hooks
+def test_implicit_mta_and_external_sta_cancelled_ops_do_not_block_same_thread_ro_apartment_sta():
+    """Unsettled cancelled ops from implicit MTA or an earlier external STA must not block closing a same-thread RoApartment(STA), while ops owned by that STA still do."""
+    result = _run_child("""
+        import asyncio
+        import ctypes
+        from dynwinrt import (
+            RO_INIT_SINGLETHREADED,
+            DynWinRTValue,
+            RoApartment,
+        )
+        from dynwinrt.dynwinrt import _TestSlowCancelResource
+
+        # 1. Start and cancel unsettled non-agile and agile ops under implicit MTA (T, Mta, 0).
+        factory = DynWinRTValue.activation_factory("Windows.Foundation.Uri")
+        factory.release()
+
+        ctx_mta_na = _TestSlowCancelResource()
+        raw_mta_na, probe_mta_na = ctx_mta_na.start_operation(
+            mode="ignore_cancel",
+            agile=False,
+            progress_interval_ms=5,
+        )
+        raw_mta_na.cancel()
+        raw_mta_na.release()
+
+        ctx_mta_ag = _TestSlowCancelResource()
+        raw_mta_ag, probe_mta_ag = ctx_mta_ag.start_operation(
+            mode="ignore_cancel",
+            agile=True,
+            progress_interval_ms=5,
+        )
+        raw_mta_ag.cancel()
+        raw_mta_ag.release()
+
+        # 2. Also create and cancel an unsettled op in an external STA (T, Sta, 0),
+        # then return to implicit MTA.
+        ole32 = ctypes.WinDLL("ole32")
+        ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        ole32.CoInitializeEx.restype = ctypes.c_long
+        ole32.CoUninitialize.argtypes = []
+        ole32.CoUninitialize.restype = None
+        assert ole32.CoInitializeEx(None, 2) >= 0  # COINIT_APARTMENTTHREADED
+        ctx_ext_sta = _TestSlowCancelResource()
+        raw_ext_sta, probe_ext_sta = ctx_ext_sta.start_operation(
+            mode="ignore_cancel",
+            agile=False,
+            progress_interval_ms=5,
+        )
+        raw_ext_sta.cancel()
+        raw_ext_sta.release()
+        ole32.CoUninitialize()
+
+        # 3. Closing a same-thread RoApartment(STA) inside a running asyncio loop must
+        # NOT be blocked by the implicit-MTA or external-STA cancelled ops.
+        async def inside_loop():
+            with RoApartment(RO_INIT_SINGLETHREADED):
+                pass
+
+            # 4. Conversely, an unsettled agile cancelled op owned by the RoApartment(STA)
+            # itself MUST fail closed while the event loop is running, and succeed after settling.
+            sta_loop = RoApartment(RO_INIT_SINGLETHREADED)
+            sta_loop.__enter__()
+            ctx_sta_ag = _TestSlowCancelResource()
+            raw_sta_ag, probe_sta_ag = ctx_sta_ag.start_operation(
+                mode="ignore_cancel",
+                agile=True,
+                progress_interval_ms=5,
+            )
+            raw_sta_ag.cancel()
+            raw_sta_ag.release()
+            try:
+                sta_loop.close()
+            except RuntimeError as err:
+                assert "running asyncio event loop" in str(err), err
+            else:
+                raise AssertionError("RoApartment(STA) closed while its own agile op was unsettled on a running loop")
+
+            probe_sta_ag.release_hung()
+            assert probe_sta_ag.wait_worker_exit(5000)
+            ctx_sta_ag.close()
+            assert not ctx_sta_ag.closed_while_active
+            sta_loop.close()
+
+        asyncio.run(inside_loop())
+
+        # 5. Outside the event loop, a non-agile cancelled op owned by RoApartment(STA)
+        # itself MUST still fail closed until settled.
+        sta_na = RoApartment(RO_INIT_SINGLETHREADED)
+        sta_na.__enter__()
+        ctx_sta_na = _TestSlowCancelResource()
+        raw_sta_na, probe_sta_na = ctx_sta_na.start_operation(
+            mode="ignore_cancel",
+            agile=False,
+            progress_interval_ms=5,
+        )
+        raw_sta_na.cancel()
+        raw_sta_na.release()
+        try:
+            sta_na.close()
+        except RuntimeError as err:
+            assert "non-agile" in str(err), err
+        else:
+            raise AssertionError("RoApartment(STA) closed while its own non-agile op was unsettled")
+
+        probe_sta_na.release_hung()
+        assert probe_sta_na.wait_worker_exit(5000)
+        ctx_sta_na.close()
+        assert not ctx_sta_na.closed_while_active
+        sta_na.close()
+
+        # 6. Clean up all remaining hung background ops before process exit.
+        for ctx, probe in (
+            (ctx_mta_na, probe_mta_na),
+            (ctx_mta_ag, probe_mta_ag),
+            (ctx_ext_sta, probe_ext_sta),
+        ):
+            probe.release_hung()
+            assert probe.wait_worker_exit(5000)
+            ctx.close()
+            assert not ctx.closed_while_active
+
+        print("owner-scoped-cancelled-drain-ok", flush=True)
+    """)
+    assert "owner-scoped-cancelled-drain-ok" in result.stdout
+
+
+
 

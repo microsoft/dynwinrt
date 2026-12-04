@@ -163,6 +163,7 @@ pub fn copy_from_ibuffer(value: &WinRTValue) -> Result<Vec<u8>> {
 pub fn copy_to_ibuffer(bytes: &[u8]) -> Result<WinRTValue> {
     let length =
         u32::try_from(bytes.len()).map_err(|_| Error::IBufferInputTooLarge(bytes.len()))?;
+    crate::apartment::ensure_winrt_apartment()?;
     // Buffer::Create caches a factory whose DLL can unload at RoUninitialize.
     // Use the same activation loader, but keep the factory local to this call.
     let buffer: Buffer = {

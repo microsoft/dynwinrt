@@ -2,7 +2,6 @@
 // Licensed under the MIT License.
 
 import assert from 'node:assert/strict';
-import { roInitialize } from '@microsoft/dynwinrt';
 import {
     IBackgroundTask,
     IBackgroundTaskInstance,
@@ -10,8 +9,6 @@ import {
     IStringable,
     releaseProjected,
 } from './generated/index.js';
-
-roInitialize(1);
 
 function unavailable() {
     throw new Error('This local task-instance fixture has no OS registration, trigger, or deferral');

@@ -95,7 +95,7 @@ test('entry-level failures propagate as nonzero process exits', () => {
 for (const name of ['uri', 'async-file', 'struct-geopoint', 'array-property-value']) {
     test(`${name} uses only the WinRT domain and propagates native import failures`, () => {
         const source = readFileSync(new URL(`../${name}.ts`, import.meta.url), 'utf8')
-        assert.match(source, /roInitialize\(1\)/)
+        assert.doesNotMatch(source, /roInitialize\(1\)/)
         assert.match(source, /process\.exitCode = await runExample/)
         assert.doesNotMatch(source, /generated[/\\]|initWinappsdk|@microsoft\/dynwinrt\/(?:com|win32)/)
         const child = spawnSync(process.execPath, [

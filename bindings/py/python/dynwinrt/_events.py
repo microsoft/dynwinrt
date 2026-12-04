@@ -18,9 +18,10 @@ _Args = _ParamSpec("_Args")
 class AsyncEventScope:
     """Own notification subscriptions and their concurrent TaskGroup tasks.
 
-    The application must drive ``loop`` on the creating OS thread and keep its
-    COM apartment and projected lifetimes alive until this context has exited.
-    Only ordinary notifications that may be handled later are supported.
+    The application must drive ``loop`` on the creating OS thread and keep any
+    explicit COM apartment or projected lifetime scope alive until this context
+    has exited. Only ordinary notifications that may be handled later are
+    supported.
     """
 
     def __init__(self, *, loop: _asyncio.AbstractEventLoop) -> None:

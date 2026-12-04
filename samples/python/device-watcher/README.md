@@ -6,7 +6,7 @@ demonstrates typed `Added`, `Updated`, `Removed`, `EnumerationCompleted`, and
 
 Callbacks read WinRT objects on the callback apartment, then safely schedule
 only Python-native values back onto the `asyncio` loop. The watcher is stopped
-and every subscription is removed before the apartment exits.
+and every subscription is removed before the function returns.
 
 ```powershell
 .\generate.ps1 -Codegen ..\..\..\target\release\dynwinrt-codegen.exe

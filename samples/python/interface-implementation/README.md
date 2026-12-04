@@ -33,8 +33,7 @@ by the handle; context exit disposes it without a separate view-release call.
 
 Releasing the implementation handle's own references leaves independently retained
 typed views usable. Explicit disposal or context exit disconnects every view's
-future callbacks. Already-entered callbacks may finish. The projected lifetime
-scope releases typed wrappers before the apartment exits. The implementation
+future callbacks. Already-entered callbacks may finish. The implementation
 owner's own context-manager exit, when used, performs **dispose**, not release.
 The public `dynwinrt.release_projected(view)` helper independently releases a
 typed view without disconnecting its controller or other views.

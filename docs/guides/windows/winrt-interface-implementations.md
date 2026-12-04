@@ -36,10 +36,8 @@ cargo run -p dynwinrt-codegen -- generate `
 ```
 
 ```js
-import { roInitialize } from '@microsoft/dynwinrt';
 import { IStringable } from './generated/index.js';
 
-roInitialize(1);
 const impl = IStringable.implement({ toString: () => 'Implemented in JavaScript' });
 try {
     console.log(impl.value.toString()); // Native call, then reverse callback.
@@ -64,14 +62,13 @@ cargo run -p dynwinrt-codegen -- generate `
 ```
 
 ```python
-from dynwinrt import RoApartment
 from generated.windows.foundation import IStringable
 
 class TextHandler:
     def to_string(self) -> str:
         return "Implemented in Python"
 
-with RoApartment(), IStringable.implement(TextHandler()) as impl:
+with IStringable.implement(TextHandler()) as impl:
     print(impl.value.to_string())  # Crosses the native vtable in both directions.
 ```
 
