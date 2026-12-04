@@ -42,32 +42,29 @@ fn runtime_class_generation_uses_projected_identity_cache() {
     );
 
     assert!(
-        py.contains("_dynwinrt_projected_from_native"),
-        "missing projected identity helper import:\n{py}"
+        py.contains("class Widget(_RuntimeClassBase):"),
+        "missing shared runtime base class:\n{py}"
     );
     assert!(
-        py.contains("_dynwinrt_cache_projected"),
-        "missing projected cache helper import:\n{py}"
+        py.contains("_dynwinrt_default_iid = IID_IWidget"),
+        "missing default IID attribute:\n{py}"
+    );
+    let runtime = dynwinrt_codegen::codegen::python::generate_runtime_support_module();
+    assert!(
+        runtime.contains("return _dynwinrt_projected_from_native(cls, args[0], '_set_native')"),
+        "missing cached native-wrap path:\n{runtime}"
     );
     assert!(
-        py.contains("def __new__(cls, *args, **kwargs):"),
-        "missing native-wrap __new__:\n{py}"
+        runtime.contains("self._dynwinrt_native_ready = True"),
+        "missing native initialization flag:\n{runtime}"
     );
     assert!(
-        py.contains("return _dynwinrt_projected_from_native(cls, args[0], '_set_native')"),
-        "missing cached native-wrap path:\n{py}"
+        runtime.contains("_dynwinrt_cache_projected(self)"),
+        "missing projected cache registration:\n{runtime}"
     );
     assert!(
-        py.contains("self._dynwinrt_native_ready = True"),
-        "missing native initialization flag:\n{py}"
-    );
-    assert!(
-        py.contains("_dynwinrt_cache_projected(self)"),
-        "missing projected cache registration:\n{py}"
-    );
-    assert!(
-        py.contains("def _from_native(cls, obj: DynWinRTValue):\n        return cls(obj)"),
-        "missing cached _from_native helper:\n{py}"
+        runtime.contains("def _from_native(cls, obj: DynWinRTValue):\n        return cls(obj)"),
+        "missing cached _from_native helper:\n{runtime}"
     );
 }
 
@@ -124,16 +121,16 @@ fn runtime_class_public_constructor_registers_final_self() {
     );
 
     assert!(
+        py.contains("class Widget(_RuntimeClassBase):"),
+        "constructible classes must inherit _set_native/_dynwinrt_cache_projected:\n{py}"
+    );
+    assert!(
         py.contains("return cls.create_widget(_bound[0])"),
         "exact-class constructors must return the cached factory wrapper:\n{py}"
     );
     assert!(
         py.contains("self._set_native(type(self).create_widget(_bound[0])._obj)"),
         "subclass constructors must retain the self-binding fallback:\n{py}"
-    );
-    assert!(
-        py.contains("_dynwinrt_cache_projected(self)"),
-        "public constructors must register the final self:\n{py}"
     );
 }
 
@@ -153,30 +150,30 @@ fn interface_generation_uses_projected_identity_cache() {
     );
 
     assert!(
-        py.contains("def __new__(cls, *args, **kwargs):"),
-        "missing native-wrap __new__:\n{py}"
+        py.contains("class IWidget(_ImplementableInterfaceBase):"),
+        "missing shared interface base class:\n{py}"
     );
     assert!(
-        py.contains("def _set_native(self, obj: DynWinRTValue, *, cache=True):"),
-        "missing native initializer:\n{py}"
+        py.contains("_dynwinrt_interface_iid = IID_IWidget"),
+        "missing interface IID:\n{py}"
+    );
+    let runtime = dynwinrt_codegen::codegen::python::generate_runtime_support_module();
+    assert!(
+        runtime.contains("def _set_native(self, obj: DynWinRTValue, *, cache=True, _iid=None):"),
+        "missing native initializer:\n{runtime}"
     );
     assert!(
-        py.contains("_dynwinrt_cache_projected(self)"),
-        "interfaces should register cache entries for initialized wrappers:\n{py}"
+        runtime.contains("_dynwinrt_cache_projected(self)"),
+        "interfaces should register cache entries for initialized wrappers:\n{runtime}"
     );
     assert!(
-        py.contains(
-            "def _from_native(cls, obj: DynWinRTValue) -> 'IWidget':\n        return cls(obj)"
-        ),
-        "missing cached _from_native helper:\n{py}"
+        runtime.contains("return cls._from_native(obj.cast(iid))"),
+        "from_value should reuse the cached wrapper path:\n{runtime}"
     );
     assert!(
-        py.contains("return cls._from_native(obj.cast(IID_IWidget))"),
-        "from_value should reuse the cached wrapper path:\n{py}"
-    );
-    assert!(
-        py.contains("self._obj = obj.cast(IID_IWidget)") && py.contains("release_redundant=False"),
-        "direct interface projection must validate IID without consuming its source:\n{py}"
+        runtime.contains("self._obj = obj.cast(iid)")
+            && runtime.contains("release_redundant=False"),
+        "direct interface projection must validate IID without consuming its source:\n{runtime}"
     );
     let pyi = common::generate_interface_stub(
         &iface,
@@ -220,7 +217,7 @@ fn embedded_interface_projection_preserves_subclasses_and_qi_helpers() {
     let py = common::generate_class(&class, &known, &HashSet::new(), &HashSet::new());
     let pyi = common::generate_class_stub(&class, &known, &HashSet::new(), &HashSet::new());
     let inline = py
-        .split("\nclass IExtra:")
+        .split("\nclass IExtra(_InterfaceBase):")
         .nth(1)
         .expect("embedded runtime interface");
     let inline_stub = pyi
@@ -229,25 +226,7 @@ fn embedded_interface_projection_preserves_subclasses_and_qi_helpers() {
         .expect("embedded stub interface");
 
     assert!(
-        inline.contains("@classmethod\n    def from_value(cls, obj: DynWinRTValue)"),
-        "{inline}"
-    );
-    assert!(
-        inline.contains("_dynwinrt_interface_type = True")
-            && inline.contains("_dynwinrt_interface_iid = IID_IExtra"),
-        "{inline}"
-    );
-    assert!(
-        inline.contains("return cls._from_native(obj.cast(IID_IExtra))"),
-        "{inline}"
-    );
-    assert!(
-        inline.contains("self._obj = obj.cast(IID_IExtra)")
-            && inline.contains("release_redundant=False"),
-        "{inline}"
-    );
-    assert!(
-        inline.contains("def as_interface(self, interface_class):"),
+        inline.contains("_dynwinrt_interface_iid = IID_IExtra"),
         "{inline}"
     );
     assert!(

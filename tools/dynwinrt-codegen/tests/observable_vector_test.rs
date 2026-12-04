@@ -120,7 +120,7 @@ fn observable_vector_projects_python_mutable_sequence_and_typed_events() {
         .find("_observable_obj = obj.cast(IID_IObservableVector_Object)")
         .expect("observable IID validation");
     let companion = py
-        .find("_dynwinrt_symbol('i_vector_object', 'IVector_Object')._set_native(self, obj)")
+        .find("_companion = _dynwinrt_symbol('i_vector_object', 'IVector_Object')\n        _companion._set_native(self, obj, cache=cache, _iid=_companion._dynwinrt_interface_iid)")
         .expect("mutable vector companion");
     let saved = py
         .find("self._observable_obj = _observable_obj")
@@ -163,7 +163,7 @@ fn observable_vector_projects_python_mutable_sequence_and_typed_events() {
     );
     assert!(
         pyi.contains(&format!(
-            "from .{arguments_module} import IID_IVectorChangedEventArgs, IVectorChangedEventArgs"
+            "from .{arguments_module} import IVectorChangedEventArgs"
         )),
         "{pyi}"
     );

@@ -304,6 +304,7 @@ pub(crate) fn is_mapping_input(kind: CollectionKind, args: &[TypeMeta]) -> bool 
 }
 
 /// Keep helper-only imports out of unrelated collection and value projections.
+#[allow(dead_code)]
 pub(super) fn protocol_helper_imports<'a>(
     interfaces: impl IntoIterator<Item = &'a InterfaceMeta>,
     context: &PythonProjectionContext,

@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 mod class;
-mod imports;
+pub(super) mod imports;
 mod index;
 mod structs;
 mod types;
@@ -78,128 +78,97 @@ fn emit_map_dispatch(out: &mut String, iid: &str, attribute: &str) {
     ));
 }
 
-fn import_line(
+fn filtered_runtime_imports(
     context: &PythonProjectionContext,
-    needs_legacy_helper: bool,
-    needs_legacy_int_guard: bool,
+    used: &HashSet<&str>,
+    extra: &[String],
 ) -> String {
-    let object_input = context.support_symbol_import(PythonSupportSymbol::ObjectInput);
-    let can_cast = context.support_symbol_import(PythonSupportSymbol::CanCast);
-    let mut legacy_helpers = String::new();
-    if needs_legacy_helper {
-        legacy_helpers.push_str(&format!(
-            "    {},\n",
-            context.support_symbol_import(PythonSupportSymbol::LegacyCall)
-        ));
-    }
-    if needs_legacy_int_guard {
-        legacy_helpers.push_str(&format!(
-            "    {},\n",
-            context.support_symbol_import(PythonSupportSymbol::LegacyIntGuard)
-        ));
-    }
-    let as_interface = context.support_symbol_import(PythonSupportSymbol::AsInterface);
-    format!(
-        "\
-from ._runtime import (
-    Callable, Iterable, Iterator, Mapping, MutableMapping, MutableSequence, Sequence,
-    TYPE_CHECKING, UUID, WinGUID, datetime, timedelta,
-    DynWinRTType, DynWinRTMethodSig, DynWinRTValue, DynWinRTArray,
-    DynWinRTStruct, DynWinRtDelegate, DynWinRTOverrideInterface,
-    {object_input}, _property, _weakref_ref,
-    _dynwinrt_array, _dynwinrt_bind_overload, {can_cast}, _dynwinrt_create_delegate,
-    _dynwinrt_datetime_to_ticks, _dynwinrt_delegate, _dynwinrt_enum, _dynwinrt_guid,
-{legacy_helpers}    _dynwinrt_map, _dynwinrt_new_vector, _dynwinrt_ticks_to_datetime,
-    _dynwinrt_ticks_to_timedelta, _dynwinrt_timedelta_to_ticks,
-    {as_interface}, _dynwinrt_cache_projected, _dynwinrt_projected_from_native,
-    _dynwinrt_symbol, _dynwinrt_track_projected, _dynwinrt_uuid,
-    _dynwinrt_vector, _dynwinrt_wrap_values,
-)
-"
-    )
-}
-
-fn delegate_output_import<'a>(
-    context: &PythonProjectionContext,
-    methods: impl IntoIterator<Item = &'a MethodMeta>,
-) -> String {
-    fn visit(
-        typ: &TypeMeta,
-        context: &PythonProjectionContext,
-        single: &mut bool,
-        array: &mut bool,
-    ) {
-        if context.is_callable_delegate(typ) {
-            *single = true;
-            return;
-        }
-        match typ {
-            TypeMeta::Array(inner) if context.is_callable_delegate(inner) => {
-                *array = true;
-            }
-            TypeMeta::AsyncOperation(inner) | TypeMeta::AsyncActionWithProgress(inner) => {
-                visit(inner, context, single, array);
-            }
-            TypeMeta::AsyncOperationWithProgress(result, progress) => {
-                visit(result, context, single, array);
-                visit(progress, context, single, array);
-            }
-            _ => {}
-        }
-    }
-
-    let mut single = false;
-    let mut array = false;
-    for method in methods {
-        for parameter in &method.params {
-            if parameter.direction != ParamDirection::In {
-                visit(&parameter.typ, context, &mut single, &mut array);
-            }
-        }
-        if let Some(return_type) = &method.return_type {
-            visit(return_type, context, &mut single, &mut array);
-        }
-    }
-    let mut symbols = Vec::new();
-    if single {
-        symbols.push("_dynwinrt_delegate_from_native");
-    }
-    if array {
-        symbols.push("_dynwinrt_wrap_delegates");
-    }
-    if symbols.is_empty() {
-        String::new()
-    } else {
-        format!("from ._runtime import {}\n", symbols.join(", "))
-    }
-}
-
-fn collection_item_import<'a>(
-    context: &PythonProjectionContext,
-    methods: impl IntoIterator<Item = &'a MethodMeta>,
-    collection_interface: bool,
-) -> String {
-    let method_uses_helper = methods.into_iter().any(|method| {
-        !method.collection_inputs.is_empty()
-            || method.params.iter().any(|parameter| {
-                parameter.direction == ParamDirection::In
-                    && super::collections::type_kind(&parameter.typ).is_some()
-            })
-    });
-    if collection_interface || method_uses_helper {
-        format!(
-            "from ._runtime import {}\n",
-            context.support_symbol_import(PythonSupportSymbol::CollectionItem)
-        )
-    } else {
-        String::new()
-    }
+    let mut candidates: Vec<String> = vec![
+        "Callable".into(),
+        "Iterable".into(),
+        "Iterator".into(),
+        "Mapping".into(),
+        "MutableMapping".into(),
+        "MutableSequence".into(),
+        "Sequence".into(),
+        "TYPE_CHECKING".into(),
+        "Self".into(),
+        "TypeVar".into(),
+        "overload".into(),
+        "UUID".into(),
+        "WinGUID".into(),
+        "datetime".into(),
+        "timedelta".into(),
+        "DynWinRTType".into(),
+        "DynWinRTMethodSig".into(),
+        "DynWinRTValue".into(),
+        "DynWinRTArray".into(),
+        "DynWinRTStruct".into(),
+        "DynWinRtDelegate".into(),
+        "DynWinRTOverrideInterface".into(),
+        context.support_symbol_import(PythonSupportSymbol::ObjectInput),
+        context.support_symbol_import(PythonSupportSymbol::MappingInput),
+        context.support_symbol_import(PythonSupportSymbol::ProjectedBase),
+        context.support_symbol_import(PythonSupportSymbol::RuntimeClassBase),
+        context.support_symbol_import(PythonSupportSymbol::InterfaceBase),
+        context.support_symbol_import(PythonSupportSymbol::UnsupportedInterfaceBase),
+        context.support_symbol_import(PythonSupportSymbol::ImplementableInterfaceBase),
+        context.support_symbol_import(PythonSupportSymbol::ActivationFactory),
+        context.support_symbol_import(PythonSupportSymbol::CtorError),
+        context.support_symbol_import(PythonSupportSymbol::BoxReference),
+        context.support_symbol_import(PythonSupportSymbol::UnboxReference),
+        context.support_symbol_import(PythonSupportSymbol::CollectionItem),
+        "_property".into(),
+        "_weakref_ref".into(),
+        "_dynwinrt_array".into(),
+        "_dynwinrt_bind_overload".into(),
+        context.support_symbol_import(PythonSupportSymbol::CanCast),
+        "_dynwinrt_create_delegate".into(),
+        "_dynwinrt_datetime_to_ticks".into(),
+        "_dynwinrt_delegate".into(),
+        "_dynwinrt_delegate_create".into(),
+        "_dynwinrt_delegate_create_with_signature".into(),
+        "_dynwinrt_delegate_from_native".into(),
+        "_dynwinrt_delegate_from_value".into(),
+        "_dynwinrt_enum".into(),
+        "_dynwinrt_guid".into(),
+        context.support_symbol_import(PythonSupportSymbol::LegacyCall),
+        context.support_symbol_import(PythonSupportSymbol::LegacyIntGuard),
+        "_dynwinrt_map".into(),
+        "_dynwinrt_new_vector".into(),
+        "_dynwinrt_once_event".into(),
+        "_dynwinrt_project_callback".into(),
+        "_dynwinrt_subscribe_event".into(),
+        "_dynwinrt_ticks_to_datetime".into(),
+        "_dynwinrt_ticks_to_timedelta".into(),
+        "_dynwinrt_timedelta_to_ticks".into(),
+        context.support_symbol_import(PythonSupportSymbol::AsInterface),
+        "_dynwinrt_cache_projected".into(),
+        "_dynwinrt_projected_from_native".into(),
+        "_dynwinrt_symbol".into(),
+        "_dynwinrt_track_projected".into(),
+        "_dynwinrt_uuid".into(),
+        "_dynwinrt_vector".into(),
+        "_dynwinrt_wrap_delegates".into(),
+        "_dynwinrt_wrap_values".into(),
+        "_implementation_array".into(),
+        "_implementation_check".into(),
+        "_implementation_field".into(),
+        "_implementation_handler".into(),
+        "_implementation_reference".into(),
+        "_implementation_scalar".into(),
+        "_implementation_sync".into(),
+        "_implementation_void".into(),
+    ];
+    candidates.extend(extra.iter().cloned());
+    imports::format_filtered_from_import("._runtime", &candidates, used)
 }
 
 const RUNTIME_SUPPORT_BODY: &str = "\
 from builtins import property as _property
 from functools import lru_cache
 from importlib import import_module
+from math import isfinite as _math_isfinite
 from collections.abc import (
     Callable, Iterable, Iterator, Mapping, MutableMapping, MutableSequence, Sequence,
 )
@@ -207,9 +176,13 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Protocol, Self, TypeVar, overload
 from uuid import UUID
 from weakref import ref as _weakref_ref
+import dynwinrt as _dynwinrt_pkg
 from dynwinrt import (
     DynWinRTType, DynWinRTMethodSig, DynWinRTValue, DynWinRTArray,
     DynWinRTStruct, DynWinRtDelegate, DynWinRTOverrideInterface, WinGUID,
+    DynWinRTInterfacePlan, DynWinRTImplementationMethod,
+    DynWinRTImplementation, DynWinRTImplementationDescriptor,
+    DynWinRTImplementationHandle,
 )
 from dynwinrt.dynwinrt import (
     _dynwinrt_array, _dynwinrt_bind_overload, _dynwinrt_datetime_to_ticks, _dynwinrt_guid,
@@ -219,10 +192,78 @@ from dynwinrt.dynwinrt import (
     _dynwinrt_wrap_delegate_callback, _active_projected_lifetime_scope,
 )
 
+_REQUIRED_RUNTIME_CAPABILITIES = (
+    'winrt-core',
+    'projected-lifetime-scope',
+    'try-query-interface',
+)
+
+
+def _check_runtime_contract():
+    require = getattr(_dynwinrt_pkg, '_require_runtime_contract', None)
+    if not callable(require):
+        raise RuntimeError(
+            'Incompatible dynwinrt runtime: missing runtime ABI contract support '
+            f'(generated bindings require ABI >={_RUNTIME_ABI_MIN},<{_RUNTIME_ABI_MAX_EXCLUSIVE}). '
+            \"Upgrade 'dynwinrt' or regenerate bindings with a matching 'dynwinrt-codegen'.\"
+        )
+    require(_RUNTIME_ABI_MIN, _RUNTIME_ABI_MAX_EXCLUSIVE, _REQUIRED_RUNTIME_CAPABILITIES)
+
+
+_check_runtime_contract()
+
 
 @lru_cache(maxsize=None)
 def _dynwinrt_symbol(module, name):
     return getattr(import_module(f'.{module}', __package__), name)
+
+
+_IActivationFactory = None
+
+
+def _dynwinrt_activation_factory():
+    global _IActivationFactory
+    if _IActivationFactory is None:
+        _IActivationFactory = DynWinRTType.register_interface(
+            'IActivationFactory',
+            WinGUID.parse('00000035-0000-0000-c000-000000000046'),
+        ).add_method(
+            'ActivateInstance',
+            DynWinRTMethodSig().add_out(DynWinRTType.object()),
+        )
+    return _IActivationFactory
+
+
+def _dynwinrt_ctor_error(name, expected, args, kwargs):
+    _type_name = type.__dict__['__name__'].__get__
+    _received = ', '.join(
+        [_type_name(type(arg)) for arg in args]
+        + ['='.join((key, _type_name(type(value)))) for key, value in kwargs.items()]
+    )
+    return TypeError(
+        f'No matching constructor for {name}({_received}). Expected one of: {expected}'
+    )
+
+
+def _dynwinrt_box_reference(value, value_type, wrap):
+    raw = getattr(value, '_obj', value)
+    if isinstance(raw, DynWinRTValue):
+        return raw
+    if raw is None:
+        return DynWinRTValue.null_value()
+    return DynWinRTValue.box_reference(wrap(raw), value_type)
+
+
+def _dynwinrt_unbox_reference(value):
+    raw = getattr(value, '_obj', None)
+    if isinstance(raw, DynWinRTValue):
+        # A released wrapper is not a null reference: reading its value raises.
+        # Runtimes without is_released() keep treating it as None.
+        is_released = getattr(raw, 'is_released', None)
+        if raw.is_null() and not (is_released is not None and is_released()):
+            return None
+        return value.value
+    return value
 
 
 def _dynwinrt_wrap_values(module, name, values):
@@ -392,6 +433,43 @@ def _dynwinrt_project_callback(callback, project):
     return invoke
 
 
+def _dynwinrt_subscribe_event(on_fn, off_fn, callback):
+    _token = on_fn(callback)
+    _active = [True]
+    def _unsubscribe():
+        if not _active[0]:
+            return
+        _active[0] = False
+        try:
+            off_fn(_token)
+        except Exception:
+            _active[0] = True
+            raise
+    return _unsubscribe
+
+
+def _dynwinrt_once_event(subscribe_fn, callback, event_name):
+    if not callable(callback) or isinstance(getattr(callback, '_obj', callback), DynWinRTValue):
+        raise TypeError(
+            f'once_{event_name} requires a Python callable; '
+            f'use on_{event_name} or subscribe_{event_name} for native delegates'
+        )
+    _state = [True, None]
+    def _once(*args, **kwargs):
+        if not _state[0]:
+            return None
+        _state[0] = False
+        _unsub = _state[1]
+        if _unsub is not None:
+            _unsub()
+        return callback(*args, **kwargs)
+    _unsubscribe = subscribe_fn(_once)
+    _state[1] = _unsubscribe
+    if not _state[0]:
+        _unsubscribe()
+    return _unsubscribe
+
+
 def _dynwinrt_can_cast(value, iid):
     raw = getattr(value, '_obj', value)
     if not isinstance(raw, DynWinRTValue):
@@ -440,6 +518,134 @@ def _dynwinrt_as_interface(native, interface_class):
     return interface_class.from_value(native)
 \n";
 
+const RUNTIME_BASE_CLASSES: &str = "\
+class _ProjectedBase:
+    _dynwinrt_full_name = ''
+    _dynwinrt_default_iid = None
+    _dynwinrt_collection_iid = None
+    _dynwinrt_closable = False
+
+    def __new__(cls, *args, **kwargs):
+        if len(args) == 1 and not kwargs and isinstance(args[0], DynWinRTValue):
+            return _dynwinrt_projected_from_native(cls, args[0], '_set_native')
+        return object.__new__(cls)
+
+    def _set_native(self, obj: DynWinRTValue):
+        iid = self._dynwinrt_default_iid
+        self._obj = obj.cast(iid) if iid is not None else obj
+        ciid = self._dynwinrt_collection_iid
+        if ciid is not None:
+            self._collection_obj = obj.cast(ciid)
+        if self._dynwinrt_closable:
+            self._closed = False
+        self._dynwinrt_native_ready = True
+        _dynwinrt_track_projected(self, self._dynwinrt_full_name)
+        _dynwinrt_cache_projected(self)
+
+    def __init__(self, *args, **kwargs):
+        if getattr(self, '_dynwinrt_native_ready', False):
+            return
+        if len(args) == 1 and not kwargs and isinstance(args[0], DynWinRTValue):
+            self._set_native(args[0])
+            return
+        raise TypeError(f'{type(self).__name__} cannot be constructed directly')
+
+    @classmethod
+    def _from_native(cls, obj: DynWinRTValue):
+        return cls(obj)
+
+
+class _RuntimeClassBase(_ProjectedBase):
+    def as_interface(self, interface_class):
+        return _dynwinrt_as_interface(self._obj, interface_class)
+
+
+class _InterfaceBase:
+    _dynwinrt_interface_type = True
+    _dynwinrt_interface_iid = None
+    _dynwinrt_full_name = ''
+    _dynwinrt_closable = False
+
+    def __new__(cls, *args, **kwargs):
+        if len(args) == 1 and not kwargs and isinstance(args[0], DynWinRTValue):
+            return _dynwinrt_projected_from_native(
+                cls, args[0], '_set_native', release_redundant=False
+            )
+        return object.__new__(cls)
+
+    def _set_native(self, obj: DynWinRTValue, *, cache=True, _iid=None):
+        iid = self._dynwinrt_interface_iid if _iid is None else _iid
+        if iid is None:
+            raise TypeError('Cannot construct an interface without an IID')
+        self._obj = obj.cast(iid)
+        if self._dynwinrt_closable:
+            self._closed = False
+        self._dynwinrt_native_ready = True
+        _dynwinrt_track_projected(self, self._dynwinrt_full_name)
+        if cache:
+            _dynwinrt_cache_projected(self)
+
+    def __init__(self, obj: DynWinRTValue):
+        if getattr(self, '_dynwinrt_native_ready', False):
+            return
+        self._set_native(obj)
+
+    @classmethod
+    def _from_native(cls, obj: DynWinRTValue):
+        return cls(obj)
+
+    @classmethod
+    def from_value(cls, obj: DynWinRTValue):
+        iid = cls._dynwinrt_interface_iid
+        if iid is None:
+            raise TypeError('Cannot construct an interface without an IID')
+        return cls._from_native(obj.cast(iid))
+
+    def as_interface(self, interface_class):
+        return _dynwinrt_as_interface(self._obj, interface_class)
+
+
+class _UnsupportedInterfaceBase(_InterfaceBase):
+    _dynwinrt_impl_error = ''
+
+    @classmethod
+    def implementation(cls, handlers):
+        raise TypeError(cls._dynwinrt_impl_error)
+
+    @classmethod
+    def implement(cls, handlers, *additional):
+        raise TypeError(cls._dynwinrt_impl_error)
+
+
+class _ImplementableInterfaceBase(_InterfaceBase):
+    @classmethod
+    def implementation(cls, handlers):
+        return _implementation_make_descriptor(
+            cls._dynwinrt_impl_spec, cls._dynwinrt_impl_plan, handlers
+        )
+
+    @classmethod
+    def implement(cls, handlers, *additional, interfaces=()):
+        return DynWinRTImplementationHandle._create(cls, handlers, additional, interfaces)
+
+    @classmethod
+    def from_implementation(cls, owner):
+        if not isinstance(owner, (DynWinRTImplementation, DynWinRTImplementationHandle)):
+            raise TypeError('from_implementation requires a DynWinRTImplementation controller or handle')
+        value = owner.to_value()
+        try:
+            native = value.cast(cls._dynwinrt_interface_iid)
+            try:
+                view = object.__new__(cls)
+                cls._set_native(view, native, cache=False)
+                return view
+            except BaseException:
+                native.release()
+                raise
+        finally:
+            value.release()
+\n";
+
 /// `as_interface()`, emitted for every generated class and interface view.
 /// It references the module's allocated name for the runtime-support helper.
 fn as_interface_method(context: &PythonProjectionContext) -> String {
@@ -450,91 +656,24 @@ fn as_interface_method(context: &PythonProjectionContext) -> String {
 }
 
 pub fn generate_runtime_support_module() -> String {
+    let abi_constants = format!(
+        "_RUNTIME_ABI_MIN = {}\n_RUNTIME_ABI_MAX_EXCLUSIVE = {}\n",
+        crate::codegen::package::PYTHON_RUNTIME_ABI_VERSION,
+        crate::codegen::package::PYTHON_RUNTIME_ABI_MAX_EXCLUSIVE,
+    );
     format!(
-        "{HEADER}{FUTURE_ANNOTATIONS}{RUNTIME_SUPPORT_BODY}{}{}{}",
+        "{HEADER}{FUTURE_ANNOTATIONS}{abi_constants}{RUNTIME_SUPPORT_BODY}{}{}{}{RUNTIME_BASE_CLASSES}",
         super::shared::NATIVE_OBJECT_PROTOCOL,
         super::shared::MAPPING_INPUT_PROTOCOL,
         super::implementation::HELPERS
     )
 }
 
+#[allow(dead_code)]
 const ASYNC_IMPORT_LINE: &str = "\
 from dynwinrt import WinRTCoroutine, WinRTCoroutineWithProgress
 from dynwinrt.dynwinrt import _DynWinRTAsync, _DynWinRTAsyncWithProgress
 ";
-
-const IREFERENCE_HELPER: &str = "\
-def _dynwinrt_box_reference(value, value_type, wrap):
-    raw = getattr(value, '_obj', value)
-    if isinstance(raw, DynWinRTValue):
-        return raw
-    if raw is None:
-        return DynWinRTValue.null_value()
-    return DynWinRTValue.box_reference(wrap(raw), value_type)
-
-
-def _dynwinrt_unbox_reference(value):
-    raw = getattr(value, '_obj', None)
-    if isinstance(raw, DynWinRTValue):
-        # A released wrapper is not a null reference: reading its value raises.
-        # Runtimes without is_released() keep treating it as None.
-        is_released = getattr(raw, 'is_released', None)
-        if raw.is_null() and not (is_released is not None and is_released()):
-            return None
-        return value.value
-    return value
-
-
-";
-
-fn has_ireference_input<'a>(methods: impl IntoIterator<Item = &'a MethodMeta>) -> bool {
-    fn contains(typ: &TypeMeta) -> bool {
-        if ireference_inner_type(typ).is_some() {
-            return true;
-        }
-        match typ {
-            TypeMeta::Array(inner)
-            | TypeMeta::AsyncOperation(inner)
-            | TypeMeta::AsyncActionWithProgress(inner) => contains(inner),
-            TypeMeta::AsyncOperationWithProgress(result, progress) => {
-                contains(result) || contains(progress)
-            }
-            TypeMeta::Parameterized { args, .. } => args.iter().any(contains),
-            // Struct inputs use their generated pack helpers; those modules
-            // emit IREFERENCE_HELPER through has_ireference_struct_field.
-            _ => false,
-        }
-    }
-
-    methods.into_iter().any(|method| {
-        method.params.iter().any(|param| {
-            matches!(
-                param.direction,
-                ParamDirection::In | ParamDirection::OutFill
-            ) && contains(&param.typ)
-        })
-    })
-}
-
-fn has_ireference_struct_field(structs: &[TypeMeta]) -> bool {
-    fn contains(typ: &TypeMeta) -> bool {
-        match typ {
-            TypeMeta::Struct { fields, .. } => fields
-                .iter()
-                .any(|field| ireference_inner_type(&field.typ).is_some() || contains(&field.typ)),
-            TypeMeta::Array(inner)
-            | TypeMeta::AsyncOperation(inner)
-            | TypeMeta::AsyncActionWithProgress(inner) => contains(inner),
-            TypeMeta::AsyncOperationWithProgress(result, progress) => {
-                contains(result) || contains(progress)
-            }
-            TypeMeta::Parameterized { args, .. } => args.iter().any(contains),
-            _ => false,
-        }
-    }
-
-    structs.iter().any(contains)
-}
 
 fn generate_instance_compatibility_aliases<'a>(
     plan: &ScopePlan<'a>,
@@ -632,42 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn ireference_helper_detection_follows_nested_input_wrappers() {
-        let iterable = parameterized(
-            "IIterable`1",
-            super::super::collections::IITERABLE_PIID,
-            vec![reference()],
-        );
-        let mapping = parameterized(
-            "IMap`2",
-            super::super::collections::IMAP_PIID,
-            vec![TypeMeta::String, reference()],
-        );
-        assert!(has_ireference_input([&method(iterable)]));
-        assert!(has_ireference_input([&method(mapping)]));
-        assert!(has_ireference_input([&method(TypeMeta::Array(Box::new(
-            reference()
-        )))]));
-    }
-
-    #[test]
-    fn ireference_helper_detection_ignores_non_reference_nested_inputs() {
-        let iterable = parameterized(
-            "IIterable`1",
-            super::super::collections::IITERABLE_PIID,
-            vec![TypeMeta::I32],
-        );
-        let mapping = parameterized(
-            "IMap`2",
-            super::super::collections::IMAP_PIID,
-            vec![TypeMeta::String, TypeMeta::I32],
-        );
-        assert!(!has_ireference_input([&method(iterable)]));
-        assert!(!has_ireference_input([&method(mapping)]));
-    }
-
-    #[test]
-    fn generated_nested_ireference_inputs_emit_the_boxing_helper() {
+    fn generated_nested_ireference_inputs_import_the_shared_boxing_helper() {
         let reference = reference();
         let iterable = parameterized(
             "IIterable`1",
@@ -683,7 +787,8 @@ mod tests {
         let context = PythonProjectionContext::standalone([interface.type_identity()]).unwrap();
         let generated = generate_interface(&context, &interface);
 
-        assert!(generated.contains("def _dynwinrt_box_reference(value, value_type, wrap):"));
+        assert!(!generated.contains("def _dynwinrt_box_reference("));
+        assert!(generated.contains("_dynwinrt_box_reference"));
         assert!(generated.contains(
             "_dynwinrt_vector(value, lambda item: _dynwinrt_collection_item(item, lambda item: _dynwinrt_box_reference("
         ));
@@ -700,8 +805,12 @@ mod tests {
             vec![TypeMeta::I32],
         ))]);
         let generated = generate_interface(&context, &scalar);
-        assert!(!generated.contains("def _dynwinrt_box_reference(value, value_type, wrap):"));
-        assert!(!generated.contains("_dynwinrt_box_reference("));
+        assert!(!generated.contains("def _dynwinrt_box_reference("));
+        assert!(!generated.contains("_dynwinrt_box_reference"));
+
+        let runtime = generate_runtime_support_module();
+        assert!(runtime.contains("def _dynwinrt_box_reference(value, value_type, wrap):"));
+        assert!(runtime.contains("def _dynwinrt_unbox_reference(value):"));
     }
 
     #[test]

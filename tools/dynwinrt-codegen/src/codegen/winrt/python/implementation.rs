@@ -18,6 +18,7 @@ use super::naming::{PythonProjectionContext, to_snake_case};
 use super::native_types::{FoundationType, foundation_type};
 use super::signature::{py_convert_return, py_dynwinrt_type, py_runtime_type_symbol};
 
+#[allow(dead_code)]
 pub(super) const IMPORTS: &str = "\
 from typing import Protocol, TypedDict
 from dynwinrt import (
@@ -26,22 +27,60 @@ from dynwinrt import (
     DynWinRTImplementationHandle,
 )
 ";
-pub(super) const HELPER_IMPORTS: &str = "\
-from ._runtime import (
-    _implementation_check, _implementation_field, _implementation_array,
-    _implementation_reference, _implementation_sync, _implementation_handler,
-)
-";
 
 pub(super) const HELPERS: &str = r#"
 import inspect as _implementation_inspect
 from collections.abc import Sequence as _ImplementationSequence
+
+_IMPL_INT_BOUNDS = {
+    'i8': (-128, 127),
+    'u8': (0, 255),
+    'i16': (-32768, 32767),
+    'u16': (0, 65535),
+    'i32': (-2147483648, 2147483647),
+    'u32': (0, 4294967295),
+    'i64': (-9223372036854775808, 9223372036854775807),
+    'u64': (0, 18446744073709551615),
+}
 
 
 def _implementation_check(value, valid, label):
     if not valid:
         raise TypeError(f'{label}: invalid implementation result')
     return value
+
+
+def _implementation_scalar(value, kind, label):
+    bounds = _IMPL_INT_BOUNDS.get(kind)
+    if bounds is not None:
+        valid = isinstance(value, int) and not isinstance(value, bool) and bounds[0] <= value <= bounds[1]
+    elif kind == 'bool':
+        valid = isinstance(value, bool)
+    elif kind == 'str':
+        valid = isinstance(value, str)
+    elif kind == 'char16':
+        valid = isinstance(value, str) and len(value) == 1 and ord(value) <= 65535
+    elif kind == 'guid':
+        valid = isinstance(value, UUID)
+    elif kind == 'f32':
+        valid = (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and (not _math_isfinite(value) or abs(value) <= 3.4028234663852886e38)
+        )
+    elif kind == 'f64':
+        valid = isinstance(value, (int, float)) and not isinstance(value, bool)
+    else:
+        valid = False
+    if not valid:
+        raise TypeError(f'{label}: invalid implementation result')
+    return value
+
+
+def _implementation_void(result, label):
+    if result is not None:
+        raise TypeError(f'{label}: void handler must return None')
+    return []
 
 
 def _implementation_field(value, name, label):
@@ -108,6 +147,43 @@ def _implementation_handler(handlers, name, count, label):
         except TypeError as error:
             raise TypeError(f'{label}.{name}: invalid handler signature: {error}') from None
     return callback
+
+
+def _implementation_make_descriptor(spec, plan_box, handlers):
+    name, iid_str, method_specs, req_iids, needs_delegate = spec
+    bound = {}
+    for slot, abi_name, handler_name, arity, _sig_fn, invoke_fn in method_specs:
+        bound[slot] = (
+            arity,
+            _implementation_handler(handlers, handler_name, arity, name),
+            invoke_fn,
+            f'{name}.{handler_name}',
+        )
+    if needs_delegate and not callable(getattr(DynWinRTValue, 'invoke_delegate', None)):
+        raise TypeError('this interface requires WinRT delegate invocation support in the runtime')
+    plan = plan_box[0]
+    if plan is None:
+        plan = DynWinRTInterfacePlan.create(
+            name,
+            DynWinRTType.interface(WinGUID.parse(iid_str)),
+            [
+                DynWinRTImplementationMethod(abi_name, slot, sig_fn())
+                for slot, abi_name, _, _, sig_fn, _ in method_specs
+            ],
+            req_iids(),
+        )
+        plan_box[0] = plan
+    def dispatch(vtable_index, args):
+        if not isinstance(args, list):
+            raise TypeError('implementation arguments must be a list')
+        entry = bound.get(vtable_index)
+        if entry is None:
+            raise ValueError('unknown implementation vtable slot')
+        arity, handler, invoke_fn, label = entry
+        if len(args) != arity:
+            raise TypeError('implementation argument count mismatch')
+        return invoke_fn(handler, args, label)
+    return DynWinRTImplementationDescriptor(plan, dispatch)
 
 "#;
 
@@ -470,26 +546,25 @@ impl Projector<'_> {
     }
 
     fn check_scalar(&self, typ: &ImplementationType, value: &str, label: &str) -> String {
-        let integer = |min: &str, max: &str| {
-            format!("isinstance(v, int) and not isinstance(v, bool) and {min} <= v <= {max}")
-        };
-        let check = match typ.metadata.underlying_type() {
-            TypeMeta::Bool => "isinstance(v, bool)".into(),
-            TypeMeta::String => "isinstance(v, str)".into(),
-            TypeMeta::Char16 => "isinstance(v, str) and len(v) == 1 and ord(v) <= 65535".into(),
-            TypeMeta::Guid => "isinstance(v, UUID)".into(),
-            TypeMeta::I8 => integer("-128", "127"), TypeMeta::U8 => integer("0", "255"),
-            TypeMeta::I16 => integer("-32768", "32767"), TypeMeta::U16 => integer("0", "65535"),
-            TypeMeta::I32 | TypeMeta::Struct { .. } => integer("-2147483648", "2147483647"),
-            TypeMeta::U32 => integer("0", "4294967295"),
-            TypeMeta::I64 => integer("-9223372036854775808", "9223372036854775807"),
-            TypeMeta::U64 => integer("0", "18446744073709551615"),
-            TypeMeta::F32 => "isinstance(v, (int, float)) and not isinstance(v, bool) and (not __import__('math').isfinite(v) or abs(v) <= 3.4028234663852886e38)".into(),
-            TypeMeta::F64 => "isinstance(v, (int, float)) and not isinstance(v, bool)".into(),
+        let kind = match typ.metadata.underlying_type() {
+            TypeMeta::Bool => "bool",
+            TypeMeta::String => "str",
+            TypeMeta::Char16 => "char16",
+            TypeMeta::Guid => "guid",
+            TypeMeta::I8 => "i8",
+            TypeMeta::U8 => "u8",
+            TypeMeta::I16 => "i16",
+            TypeMeta::U16 => "u16",
+            TypeMeta::I32 | TypeMeta::Struct { .. } => "i32",
+            TypeMeta::U32 => "u32",
+            TypeMeta::I64 => "i64",
+            TypeMeta::U64 => "u64",
+            TypeMeta::F32 => "f32",
+            TypeMeta::F64 => "f64",
             _ => unreachable!("validated scalar"),
         };
         format!(
-            "(lambda v: _implementation_check(v, {check}, {}))({value})",
+            "_implementation_scalar({value}, '{kind}', {})",
             quote(label)
         )
     }
@@ -775,9 +850,7 @@ pub(super) fn project(
         project_validated(context, iface, &plan)
     })
         .unwrap_or_else(|reason| ImplementationProjection {
-            factory_body: format!(
-                "    @staticmethod\n    def implementation(handlers):\n        raise TypeError({0})\n\n    @staticmethod\n    def implement(handlers, *additional):\n        raise TypeError({0})\n\n", quote(&reason)
-            ),
+            factory_body: format!("    _dynwinrt_impl_error = {}\n", quote(&reason)),
             factory_declarations: format!("    # {}\n", reason.replace('\n', " ")),
             ..Default::default()
         })
@@ -833,13 +906,8 @@ fn project_delegate_root(
     let label = quote(&projector.plan.name);
     let signature = format!("_{name}_signature");
     let method_cache = format!("_{name}_method");
-    let runtime_imports = if method.output_count == 0 {
-        "_dynwinrt_create_delegate, _dynwinrt_delegate_create, _dynwinrt_delegate_from_value, _dynwinrt_project_callback"
-    } else {
-        "_dynwinrt_delegate_create_with_signature, _dynwinrt_delegate_from_value"
-    };
     support.push_str(&format!(
-        "\nfrom ._runtime import {runtime_imports}\n{signature} = {}\n{method_cache} = [None]\n",
+        "\n{signature} = {}\n{method_cache} = [None]\n",
         projector.signature(method),
     ));
     let params = projector.parameters(method, DelegateWrite)?;
@@ -1025,7 +1093,7 @@ fn project_validated(
         prefix: format!("{}Implementation", iface.name),
         interface: iface,
     };
-    let mut support = String::from(HELPER_IMPORTS);
+    let mut support = String::new();
     let mut declarations = String::new();
     let mut result_names = HashSet::new();
     let handler_output = if iface.is_delegate() {
@@ -1135,9 +1203,7 @@ fn project_validated(
         "\nclass {handler_type}(Protocol):\n    \"\"\"Synchronous handlers; multi-output results are named dicts and FillArray inputs are capacities.\"\"\"\n"
     ));
     let mut handlers = HashSet::new();
-    let mut bindings = Vec::new();
-    let mut dispatch = String::new();
-    let mut descriptors = Vec::new();
+    let mut method_specs = Vec::new();
     for method in &plan.methods {
         let handler = handler_name(method);
         if !handlers.insert(handler.clone()) {
@@ -1154,17 +1220,6 @@ fn project_validated(
             projector.result_type(method, InterfaceHandlerResult)
         ));
         let slot = method.vtable_index;
-        bindings.push(format!(
-            "        h{slot} = _implementation_handler(handlers, {}, {}, {})",
-            quote(&handler),
-            method.input_count,
-            quote(&plan.name)
-        ));
-        descriptors.push(format!(
-            "DynWinRTImplementationMethod({}, {slot}, {})",
-            quote(&method.name),
-            projector.signature(method)
-        ));
         let args = method
             .parameters
             .iter()
@@ -1180,9 +1235,6 @@ fn project_validated(
             .collect::<Vec<_>>()
             .join(", ");
         let label = format!("{}.{}", plan.name, handler);
-        dispatch.push_str(&format!(
-            "            if vtable_index == {slot}:\n                if len(args) != {}:\n                    raise TypeError('implementation argument count mismatch')\n                result = _implementation_sync(h{slot}({args}), {})\n", method.input_count, quote(&label)
-        ));
         let names = output_names(method)?;
         let mut outputs = Vec::new();
         for (index, (typ, fill)) in method
@@ -1219,33 +1271,51 @@ fn project_validated(
                 capacity.as_deref(),
             ));
         }
-        if outputs.is_empty() {
-            dispatch.push_str(&format!(
-                "                if result is not None:\n                    raise TypeError({})\n",
-                quote(&format!("{label}: void handler must return None"))
-            ));
-        }
-        dispatch.push_str(&format!(
-            "                return [{}]\n",
-            outputs.join(", ")
+        let invoke_expr = if outputs.is_empty() {
+            format!(
+                "lambda h, args, label: _implementation_void(_implementation_sync(h({args}), label), label)"
+            )
+        } else {
+            format!(
+                "lambda h, args, label: (lambda result: [{}])(_implementation_sync(h({args}), label))",
+                outputs.join(", ")
+            )
+        };
+        method_specs.push(format!(
+            "({slot}, {}, {}, {}, lambda: {}, {invoke_expr})",
+            quote(&method.name),
+            quote(&handler),
+            method.input_count,
+            projector.signature(method),
         ));
     }
-    support.push_str(&format!(
-        "\n_implementation_plan = None\n\ndef _get_implementation_plan():\n    global _implementation_plan\n    if _implementation_plan is None:\n        _implementation_plan = DynWinRTInterfacePlan.create({}, DynWinRTType.interface(WinGUID.parse({})), [\n            {}\n        ], [{}])\n    return _implementation_plan\n\n",
-        quote(&plan.name), quote(&plan.iid), descriptors.join(",\n            "),
-        plan.required_interfaces.iter().map(|typ| projector.iid(typ)).collect::<Vec<_>>().join(", ")
-    ));
-    if !plan.delegates.is_empty() {
-        bindings.push("        if not callable(getattr(DynWinRTValue, 'invoke_delegate', None)):\n            raise TypeError('this interface requires WinRT delegate invocation support in the runtime')".into());
-    }
-    let mut factory_body = format!(
-        "    @staticmethod\n    def implementation(handlers: {handler_type}) -> DynWinRTImplementationDescriptor:\n{}\n        plan = _get_implementation_plan()\n        def dispatch(vtable_index, args):\n            if not isinstance(args, list):\n                raise TypeError('implementation arguments must be a list')\n{dispatch}            raise ValueError('unknown implementation vtable slot')\n        return DynWinRTImplementationDescriptor(plan, dispatch)\n\n    @classmethod\n    def implement(cls, handlers: {handler_type}, *additional: DynWinRTImplementationDescriptor, interfaces=()) -> DynWinRTImplementationHandle:\n        return DynWinRTImplementationHandle._create(cls, handlers, additional, interfaces)\n\n",
-        bindings.join("\n")
+    let req_iids = plan
+        .required_interfaces
+        .iter()
+        .map(|typ| projector.iid(typ))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let needs_delegate = if plan.delegates.is_empty() {
+        "False"
+    } else {
+        "True"
+    };
+    let methods_tuple = if method_specs.is_empty() {
+        "()".to_string()
+    } else {
+        format!(
+            "(\n            {},\n        )",
+            method_specs.join(",\n            ")
+        )
+    };
+    let factory_body = format!(
+        "    _dynwinrt_impl_plan = [None]\n\
+         \x20   _dynwinrt_impl_spec = (\n\
+         \x20       {}, {}, {methods_tuple}, lambda: [{req_iids}], {needs_delegate},\n\
+         \x20   )\n",
+        quote(&plan.name),
+        quote(&plan.iid),
     );
-    factory_body.push_str(&format!(
-        "    @classmethod\n    def from_implementation(cls, owner: DynWinRTImplementation | DynWinRTImplementationHandle) -> '{}':\n        \"\"\"Query an independently owned view, tracked by the current lifetime scope.\"\"\"\n        if not isinstance(owner, (DynWinRTImplementation, DynWinRTImplementationHandle)):\n            raise TypeError('from_implementation requires a DynWinRTImplementation controller or handle')\n        value = owner.to_value()\n        try:\n            native = value.cast(IID_{})\n            try:\n                view = object.__new__(cls)\n                cls._set_native(view, native, cache=False)\n                return view\n            except BaseException:\n                native.release()\n                raise\n        finally:\n            value.release()\n\n",
-        iface.name, iface.name
-    ));
     let requirements = if plan.required_interfaces.is_empty() {
         String::new()
     } else {

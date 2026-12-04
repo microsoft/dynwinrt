@@ -3,7 +3,10 @@
 
 //! Python struct projection helpers.
 
-use super::imports::{emit_type_checking_imports, format_py_type_import};
+use super::imports::{
+    collect_identifiers, emit_type_checking_imports, filter_relative_import_lines,
+    format_py_type_import,
+};
 use super::*;
 use crate::codegen::winrt::python::naming::{PythonSymbol, STRUCT_SYMBOLS};
 use crate::codegen::winrt::python::native_types::{FoundationType, foundation_type};
@@ -16,11 +19,12 @@ pub(super) use super::super::naming::py_struct_export_names;
 // Struct helpers: Python dataclass-style + _unpack/_pack functions
 // ======================================================================
 
-pub(super) fn generate_struct_imports(
+pub(super) fn generate_struct_imports_filtered(
     context: &PythonProjectionContext,
     structs: &[TypeMeta],
+    used: &HashSet<&str>,
 ) -> String {
-    let mut imports = structs
+    let lines = structs
         .iter()
         .filter_map(|typ| {
             let TypeMeta::Struct { .. } = typ else {
@@ -38,9 +42,7 @@ pub(super) fn generate_struct_imports(
             ))
         })
         .collect::<Vec<_>>();
-    imports.sort();
-    imports.dedup();
-    imports.concat()
+    filter_relative_import_lines(lines, used).concat()
 }
 
 pub fn generate_struct(context: &PythonProjectionContext, s: &TypeMeta) -> Option<String> {
@@ -56,16 +58,8 @@ pub fn generate_struct(context: &PythonProjectionContext, s: &TypeMeta) -> Optio
     let context = context.for_struct_module(s, &module_structs);
     let context = context.as_ref();
 
-    let mut out = String::new();
-    out.push_str(HEADER);
-    out.push_str(FUTURE_ANNOTATIONS);
-    out.push_str(&import_line(context, false, false));
-
-    out.push_str(&generate_struct_imports(context, &dependencies));
-    if has_ireference_struct_field(std::slice::from_ref(s)) {
-        out.push_str(IREFERENCE_HELPER);
-    }
-    out.push('\n');
+    let body = generate_struct_helpers(context, s);
+    let used = collect_identifiers(&body);
 
     let mut type_checking_imports = collect_struct_field_type_imports(s)
         .into_iter()
@@ -107,8 +101,24 @@ pub fn generate_struct(context: &PythonProjectionContext, s: &TypeMeta) -> Optio
                 ))
             }),
     );
+    let type_checking_imports = filter_relative_import_lines(type_checking_imports, &used);
+    let mut runtime_used = used.clone();
+    if !type_checking_imports.is_empty() {
+        runtime_used.insert("TYPE_CHECKING");
+    }
+
+    let mut out = String::new();
+    out.push_str(HEADER);
+    out.push_str(FUTURE_ANNOTATIONS);
+    out.push_str(&filtered_runtime_imports(context, &runtime_used, &[]));
+    out.push_str(&generate_struct_imports_filtered(
+        context,
+        &dependencies,
+        &used,
+    ));
+    out.push('\n');
     emit_type_checking_imports(&mut out, type_checking_imports);
-    out.push_str(&generate_struct_helpers(context, s));
+    out.push_str(&body);
     Some(out)
 }
 
@@ -189,9 +199,10 @@ pub(super) fn generate_struct_helpers(context: &PythonProjectionContext, s: &Typ
                  \n\
                  \x20   @{snake}.setter\n\
                  \x20   def {snake}(self, value: {write_type}) -> None:\n\
-                 \x20       self._{snake} = _dynwinrt_unbox_reference(value)\n",
+                 \x20       self._{snake} = {unbox}(value)\n",
                 read_type = py_struct_field_read_type(context, &f.typ),
                 write_type = py_struct_field_type(context, &f.typ),
+                unbox = context.support_symbol_reference(PythonSupportSymbol::UnboxReference),
             ));
         }
     }

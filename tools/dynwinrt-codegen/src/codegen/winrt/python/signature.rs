@@ -918,8 +918,11 @@ pub(crate) fn py_wrap_arg(name: &str, typ: &TypeMeta, context: &PythonProjection
         let value_type = py_dynwinrt_type(inner);
         let wrapped = py_wrap_native_value("value", inner, context);
         return format!(
-            "_dynwinrt_box_reference({}, {}, lambda value: {})",
-            name, value_type, wrapped
+            "{}({}, {}, lambda value: {})",
+            context.support_symbol_reference(PythonSupportSymbol::BoxReference),
+            name,
+            value_type,
+            wrapped
         );
     }
 

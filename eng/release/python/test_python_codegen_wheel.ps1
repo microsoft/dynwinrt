@@ -50,7 +50,13 @@ if (-not (Get-ChildItem $pyOutput -Filter *.py -File -Recurse) -or
 }
 
 $manifest = Get-Content (Join-Path $pyOutput 'pyproject.toml') -Raw
-if ($manifest -notmatch [regex]::Escape("dependencies = [`"dynwinrt==$Version`"]")) {
-    throw "Generated package does not pin dynwinrt==$Version"
+if ($manifest -notmatch [regex]::Escape("dependencies = [`"dynwinrt>=$Version,<")) {
+    throw "Generated package does not declare a compatible dynwinrt>=$Version range"
+}
+if ($manifest -notmatch 'requires = \[\]' -or $manifest -notmatch 'build-backend = "_dynwinrt_build"') {
+    throw 'Generated package does not configure the zero-dependency PEP 517 backend'
+}
+if (-not (Test-Path (Join-Path $pyOutput '_dynwinrt_build.py'))) {
+    throw 'Generated package is missing _dynwinrt_build.py'
 }
 Write-Host "Standalone $Architecture codegen wheel consumed without cargo or rustc"

@@ -251,6 +251,7 @@ pub(crate) fn py_event_handler_arg(
 
 /// Reject native delegates in `once_<event>`, which must wrap a Python
 /// callable to remove the subscription after its first invocation.
+#[allow(dead_code)]
 pub(crate) fn py_once_callback_check(name: &str, event: &str, indent: &str) -> String {
     format!(
         "{indent}if not callable({name}) or isinstance(getattr({name}, '_obj', {name}), DynWinRTValue):\n\

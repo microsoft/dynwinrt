@@ -195,7 +195,7 @@ fn newly_dispatched_methods_end_with_their_guard_free_legacy_tier() {
     };
     let known = HashSet::from(["IWidget".into(), "Mode".into()]);
     let runtime = common::generate_interface(&interface, &known, &HashSet::new());
-    let wrapper = &runtime[runtime.rfind("\nclass IWidget:").unwrap()..];
+    let wrapper = &runtime[runtime.rfind("\nclass IWidget(").unwrap()..];
 
     for (name, parameter, private, conversion) in [
         ("open_async", "mode", "_open_async_6", "int(mode)"),

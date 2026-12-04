@@ -3,8 +3,11 @@
 
 //! Python runtime class generation.
 
-use super::imports::{emit_type_checking_imports, format_py_type_import};
-use super::structs::{generate_struct_helpers, generate_struct_imports};
+use super::imports::{
+    collect_identifiers, emit_type_checking_imports, filter_relative_import_lines,
+    format_filtered_from_import, format_py_type_import,
+};
+use super::structs::{generate_struct_helpers, generate_struct_imports_filtered};
 use super::*;
 use crate::codegen::winrt::extensions::winui::{self, WinUiAbiType};
 use crate::codegen::winrt::python::collections::{
@@ -29,6 +32,21 @@ fn project_winui_abi_types(types: &[WinUiAbiType]) -> String {
 
 fn interface_symbol(context: &PythonProjectionContext, interface: &InterfaceMeta) -> String {
     context.reference_name(&interface.type_identity())
+}
+
+fn is_shared_standalone_interface(
+    context: &PythonProjectionContext,
+    iface: &InterfaceMeta,
+    shared_iids: &HashSet<String>,
+) -> bool {
+    iface.generic_piid.is_none()
+        && !iface.iid.is_empty()
+        && shared_iids.contains(&iface.iid)
+        && context.is_known_type(&TypeMeta::Interface {
+            namespace: iface.namespace.clone(),
+            name: iface.name.clone(),
+            iid: iface.iid.clone(),
+        })
 }
 
 /// Generate a Python file for a single RuntimeClass.
@@ -68,62 +86,8 @@ pub fn generate_class<'a>(
     let projectable = super::super::has_projectable_default_interface(class);
     let native_projectable = super::super::has_native_projector(class);
     let plan = ClassMemberPlan::new(class, context);
-    let needs_legacy_helper = plan.statics.has_legacy_fallback()
-        || plan.instance.has_legacy_fallback()
-        || class
-            .required_interfaces
-            .iter()
-            .any(|interface| interface_member_plan(interface, context).has_legacy_fallback());
-    let needs_legacy_int_guard = plan.statics.has_legacy_int_guard()
-        || plan.instance.has_legacy_int_guard()
-        || class
-            .required_interfaces
-            .iter()
-            .any(|interface| interface_member_plan(interface, context).has_legacy_int_guard());
-    let mut out = String::new();
+    let is_buffer = crate::codegen::winrt::is_buffer_class(&class.namespace, &class.name);
 
-    // Header
-    out.push_str(HEADER);
-    out.push_str(FUTURE_ANNOTATIONS);
-    out.push_str(&import_line(
-        context,
-        needs_legacy_helper,
-        needs_legacy_int_guard,
-    ));
-    out.push_str(&super::super::collections::protocol_helper_imports(
-        class.all_interfaces(),
-        context,
-        super::super::nullability::AnnotationSurface::Runtime,
-    ));
-    out.push_str(&collection_item_import(
-        context,
-        class
-            .all_interfaces()
-            .flat_map(|interface| interface.methods.iter()),
-        collection_iface.is_some(),
-    ));
-    out.push_str(&delegate_output_import(
-        context,
-        class
-            .all_interfaces()
-            .flat_map(|interface| interface.methods.iter()),
-    ));
-    if input_contract == CollectionInputContract::ResourceDictionary {
-        out.push_str(&format!(
-            "from dynwinrt import to_winrt_object as {}\n\
-             from dynwinrt.values import PropertyType as {}\n",
-            context.support_symbol_reference(PythonSupportSymbol::BoxObject),
-            context.support_symbol_reference(PythonSupportSymbol::PropertyType),
-        ));
-    }
-    if has_public_composition {
-        out.push_str(
-            "from dynwinrt import register_xaml_runtime_class as _dynwinrt_register_xaml_runtime_class\n",
-        );
-    }
-    if winui::is_dispatcher_queue(class) {
-        out.push_str("import asyncio\n");
-    }
     let mut collection_mixins = class
         .default_interface
         .iter()
@@ -133,48 +97,13 @@ pub fn generate_class<'a>(
         .collect::<Vec<_>>();
     collection_mixins.sort_unstable();
     collection_mixins.dedup();
-    if !collection_mixins.is_empty() {
-        out.push_str(&format!(
-            "from dynwinrt.dynwinrt import {}\n",
-            collection_mixins.join(", ")
-        ));
-    }
-    let is_buffer = crate::codegen::winrt::is_buffer_class(&class.namespace, &class.name);
-    if is_buffer && collection_kind.and_then(runtime_mixin).is_none() {
-        out.push_str("from dynwinrt.dynwinrt import _DynWinRTBufferBase\n");
-    }
-    if methods_have_async_output(
-        class
-            .all_interfaces()
-            .flat_map(|interface| interface.methods.iter()),
-    ) {
-        out.push_str(ASYNC_IMPORT_LINE);
-    }
-    if context.is_packaged() {
-        out.push_str(&generate_struct_imports(context, &used_structs));
-    }
-    if has_ireference_input(
-        class
-            .all_interfaces()
-            .flat_map(|interface| interface.methods.iter()),
-    ) || has_ireference_struct_field(&used_structs)
-    {
-        out.push_str(IREFERENCE_HELPER);
-    }
-    out.push_str(&super::super::collections::protocol_helper_typevars(
-        &plan.instance.collection_helpers,
-        context,
-        input_contract,
-    ));
-    out.push('\n');
-    let mut type_checking_imports = Vec::new();
 
-    // Collect delegate names from all interfaces of this class
+    // Collect delegate names and known imported types upfront so inline
+    // required-interface wrappers are only emitted when no standalone module exists.
     let mut delegate_names = HashSet::new();
     let mut runtime_delegate_names = HashSet::new();
     let mut callable_delegate_names = HashSet::new();
-    let all_ifaces: Vec<&InterfaceMeta> = class.all_interfaces().collect();
-    for iface in &all_ifaces {
+    for iface in class.all_interfaces() {
         delegate_names.extend(super::super::collect_referenced_delegate_names(
             &iface.methods,
             context,
@@ -190,66 +119,18 @@ pub fn generate_class<'a>(
         ));
     }
 
-    // Collection generics import (skip delegates)
+    let mut declared_iids = HashSet::new();
     let mut imported_names: HashSet<String> = HashSet::new();
     let collection_identities = collect_used_generic_identities_from_class(class);
     for identity in &collection_identities {
         let identity = context.normalize_identity(identity);
         if !delegate_names.contains(&identity) {
-            let module = context.implementation_module(&identity);
-            let name = context.projected_name(&identity);
-            let reference_name = context.reference_name(&identity);
-            let import = if name == reference_name {
-                name
-            } else {
-                format!("{name} as {reference_name}")
-            };
-            type_checking_imports.push(format!("from .{module} import {import}  # noqa: F401\n"));
-            imported_names.insert(reference_name);
+            imported_names.insert(context.reference_name(&identity));
         }
     }
-
-    // Import delegate IID + PARAM_TYPES (and Callable types for TYPE_CHECKING)
-    let mut sorted_delegates: Vec<_> = runtime_delegate_names.iter().collect();
-    sorted_delegates.sort();
-    for identity in &sorted_delegates {
-        let module = context.implementation_module(identity);
-        let dname = context.projected_name(identity);
-        let reference_name = context.reference_name(identity);
-        let mut imports = if dname == reference_name {
-            format!("IID_{dname}, {dname}_PARAM_TYPES")
-        } else {
-            format!(
-                "IID_{dname} as IID_{reference_name}, \
-                 {dname}_PARAM_TYPES as {reference_name}_PARAM_TYPES"
-            )
-        };
-        if callable_delegate_names.contains(*identity) {
-            let callable =
-                context.delegate_helper_for_identity(identity, "delegate-callable", "Callable");
-            imports.push_str(&format!(", {callable}"));
-        }
-        type_checking_imports.push(format!("from .{module} import {imports}  # noqa: F401\n",));
-    }
-    let mut output_only_delegates: Vec<_> = callable_delegate_names
-        .iter()
-        .filter(|identity| !runtime_delegate_names.contains(*identity))
-        .collect();
-    output_only_delegates.sort();
-    for identity in output_only_delegates {
-        let module = context.implementation_module(identity);
-        let callable =
-            context.delegate_helper_for_identity(identity, "delegate-callable", "Callable");
-        type_checking_imports.push(format!("from .{module} import {callable}  # noqa: F401\n"));
-    }
-
-    // Type imports
-    let imports =
+    let class_type_imports =
         crate::codegen::winrt::shared::imports::collect_class_type_imports_by_identity(class);
-    let mut sorted_imports: Vec<_> = imports.iter().collect();
-    sorted_imports
-        .sort_by(|a, b| (&a.namespace, &a.name, &a.kind).cmp(&(&b.namespace, &b.name, &b.kind)));
-    for r in &sorted_imports {
+    for r in &class_type_imports {
         let identity_kind = match r.kind {
             TypeKind::Class => TypeIdentityKind::Class,
             TypeKind::Enum => TypeIdentityKind::Enum,
@@ -261,12 +142,6 @@ pub fn generate_class<'a>(
             r.name.clone(),
         ));
         if context.is_known_ref(r) && !delegate_names.contains(&identity) {
-            type_checking_imports.push(format_py_type_import(
-                context,
-                &r.namespace,
-                &r.name,
-                r.kind,
-            ));
             let reference_name = context.reference_name(&identity);
             imported_names.insert(reference_name.clone());
             if r.kind == TypeKind::Interface {
@@ -275,30 +150,39 @@ pub fn generate_class<'a>(
         }
     }
 
-    // Import shared required interfaces
+    // Shared required interfaces are imported at runtime from their standalone
+    // modules so their IIDs, DynWinRTType registrations, and wrapper classes are
+    // never duplicated inside every implementing class module.
+    let mut shared_reused_ifaces: HashSet<TypeIdentity> = HashSet::new();
+    let mut runtime_interface_imports: Vec<String> = Vec::new();
     for req_iface in &class.required_interfaces {
-        let symbol = interface_symbol(context, req_iface);
-        if req_iface.generic_piid.is_none()
-            && !req_iface.iid.is_empty()
-            && shared_iids.contains(&req_iface.iid)
-            && !imported_names.contains(&symbol)
-        {
-            type_checking_imports.push(format_py_type_import(
-                context,
-                &req_iface.namespace,
-                &req_iface.name,
-                TypeKind::Interface,
-            ));
-            imported_names.insert(symbol.clone());
-            imported_names.insert(format!("IID_{symbol}"));
+        if is_shared_standalone_interface(context, req_iface, shared_iids) {
+            let symbol = interface_symbol(context, req_iface);
+            if shared_reused_ifaces.insert(req_iface.type_identity()) {
+                runtime_interface_imports.push(format_py_type_import(
+                    context,
+                    &req_iface.namespace,
+                    &req_iface.name,
+                    TypeKind::Interface,
+                ));
+                let iid_name = format!("IID_{symbol}");
+                imported_names.insert(symbol);
+                imported_names.insert(iid_name.clone());
+                declared_iids.insert(iid_name);
+            }
         }
     }
-    emit_type_checking_imports(&mut out, type_checking_imports);
+    runtime_interface_imports.sort();
+    runtime_interface_imports.dedup();
 
-    // IID constants are emitted locally even when the interface type is shared.
-    // TYPE_CHECKING imports do not define runtime values, and interface
-    // registration happens while this module is loading.
-    let mut declared_iids = HashSet::new();
+    let mut body = String::new();
+    body.push_str(&super::super::collections::protocol_helper_typevars(
+        &plan.instance.collection_helpers,
+        context,
+        input_contract,
+    ));
+
+    // IID constants for interfaces not imported at runtime from a shared module.
     let all_class_ifaces: Vec<&InterfaceMeta> = class
         .all_interfaces()
         .chain(class.overridable_interfaces.iter())
@@ -307,7 +191,7 @@ pub fn generate_class<'a>(
         let iid_name = format!("IID_{}", interface_symbol(context, iface));
         if declared_iids.insert(iid_name.clone()) {
             if let Some(iid_expr) = py_interface_iid_expr(iface) {
-                out.push_str(&format!("{} = {}\n", iid_name, iid_expr));
+                body.push_str(&format!("{} = {}\n", iid_name, iid_expr));
             }
         }
     }
@@ -324,73 +208,101 @@ pub fn generate_class<'a>(
     for (name, iid) in argument_iids {
         let symbol = context.argument_iid_reference(&name);
         if declared_iids.insert(symbol.to_string()) {
-            out.push_str(&format!("{symbol} = WinGUID.parse('{iid}')\n"));
+            body.push_str(&format!("{symbol} = WinGUID.parse('{iid}')\n"));
         }
     }
-    out.push('\n');
+    body.push('\n');
 
-    // Interface registrations
+    // Interface registrations — reuse standalone registrations for shared interfaces.
     for iface in class.all_interfaces() {
         let symbol = interface_symbol(context, iface);
-        out.push_str(&py_generate_interface_registration(
-            iface,
-            &context.registration_symbol(iface),
-            &symbol,
-        ));
-        out.push('\n');
-    }
-    // IActivationFactory for default constructor
-    if class.has_default_activation() {
-        out.push_str(&format!(
-            "{} = DynWinRTType.register_interface(\n",
-            context.activation_factory_symbol(class),
-        ));
-        out.push_str(
-            "    'IActivationFactory', WinGUID.parse('00000035-0000-0000-c000-000000000046')) \\\n",
-        );
-        out.push_str("    .add_method('ActivateInstance', DynWinRTMethodSig().add_out(DynWinRTType.object()))\n");
-        out.push('\n');
+        let reg_var = context.registration_symbol(iface);
+        if shared_reused_ifaces.contains(&iface.type_identity()) {
+            body.push_str(&format!("{reg_var} = {symbol}._dynwinrt_interface_reg\n"));
+        } else if class
+            .default_interface
+            .as_ref()
+            .is_some_and(|default_iface| std::ptr::eq(default_iface, iface))
+            && is_shared_standalone_interface(context, iface, shared_iids)
+        {
+            let identity = iface.type_identity();
+            let projected_name = context.projected_name(&identity);
+            body.push_str(&format!(
+                "{reg_var} = {}._dynwinrt_interface_reg\n",
+                py_runtime_symbol(context, &identity, &projected_name),
+            ));
+        } else {
+            body.push_str(&py_generate_interface_registration(
+                iface, &reg_var, &symbol,
+            ));
+            body.push('\n');
+        }
     }
 
     // Struct helpers
     if !context.is_packaged() {
         for s in &used_structs {
-            out.push_str(&generate_struct_helpers(context, s));
-            out.push('\n');
+            body.push_str(&generate_struct_helpers(context, s));
+            body.push('\n');
         }
     }
 
     // Class declaration
+    let mut bases = Vec::new();
     if let Some(mixin) = collection_kind.and_then(runtime_mixin) {
-        out.push_str(&format!(
-            "\nclass {}({mixin}):\n",
-            context.class_name(class)
-        ));
+        bases.push(mixin.to_string());
     } else if is_buffer {
-        out.push_str(&format!(
-            "\nclass {}(_DynWinRTBufferBase):\n",
-            context.class_name(class)
-        ));
-    } else {
-        out.push_str(&format!("\nclass {}:\n", context.class_name(class)));
+        bases.push("_DynWinRTBufferBase".to_string());
     }
-    {
-        let doc = crate::codegen::winrt::shared::docs::DocText {
-            summary: class.doc.as_deref(),
-            deprecated: class.deprecated.as_deref(),
-            ..Default::default()
+    if native_projectable {
+        let base_sym = if projectable || !class.required_interfaces.is_empty() {
+            PythonSupportSymbol::RuntimeClassBase
+        } else {
+            PythonSupportSymbol::ProjectedBase
         };
-        out.push_str(&crate::codegen::winrt::python::docs::format_pydoc(
-            &doc, "    ",
+        bases.push(context.support_symbol_reference(base_sym).to_string());
+    }
+    if bases.is_empty() {
+        body.push_str(&format!("\nclass {}:\n", context.class_name(class)));
+    } else {
+        body.push_str(&format!(
+            "\nclass {}({}):\n",
+            context.class_name(class),
+            bases.join(", ")
         ));
     }
     if projectable {
-        out.push_str("    _dynwinrt_runtime_class_type = True\n");
+        body.push_str("    _dynwinrt_runtime_class_type = True\n");
     } else if native_projectable {
-        out.push_str("    _dynwinrt_projectable_class_type = True\n");
+        body.push_str("    _dynwinrt_projectable_class_type = True\n");
+    }
+    if native_projectable {
+        body.push_str(&format!(
+            "    _dynwinrt_full_name = '{}'\n",
+            class.full_name
+        ));
+        if let Some(default_iface) = &class.default_interface
+            && !default_iface.iid.is_empty()
+        {
+            let symbol = interface_symbol(context, default_iface);
+            body.push_str(&format!("    _dynwinrt_default_iid = IID_{symbol}\n"));
+        }
+        if let Some(collection_iface) = collection_iface
+            && !collection_uses_default
+        {
+            let symbol = interface_symbol(context, collection_iface);
+            body.push_str(&format!("    _dynwinrt_collection_iid = IID_{symbol}\n"));
+        }
+        if class
+            .required_interfaces
+            .iter()
+            .any(|iface| iface.iid == "30d5a829-7fa4-4026-83bb-d75bae4ea99e")
+        {
+            body.push_str("    _dynwinrt_closable = True\n");
+        }
     }
     if let Some(contract) = non_null_json {
-        out.push_str(&format!(
+        body.push_str(&format!(
             "    _dynwinrt_non_null_collection_contract = (WinGUID.parse('{}'), '{}')\n",
             contract.class_iid, contract.class_name
         ));
@@ -406,25 +318,17 @@ pub fn generate_class<'a>(
         } else {
             "_collection_obj"
         };
-        emit_map_dispatch(&mut out, &format!("IID_{symbol}"), dispatch);
+        emit_map_dispatch(&mut body, &format!("IID_{symbol}"), dispatch);
     }
 
-    out.push_str(&generate_python_constructor(
-        context,
-        class,
-        collection_iface,
-        collection_uses_default,
-        &plan.statics,
-    ));
+    body.push_str(&generate_python_constructor(context, class, &plan.statics));
 
     if is_buffer {
-        out.push_str(
+        body.push_str(
             "    @staticmethod\n\
              \x20   def from_bytes(data: bytes | bytearray | memoryview) -> 'Buffer':\n\
-             \x20       \"\"\"Create an owned IBuffer by copying bytes, bytearray, or memoryview data.\"\"\"\n\
              \x20       return Buffer._from_native(DynWinRTValue.from_bytes(data))\n\n\
              \x20   def to_bytes(self) -> bytes:\n\
-             \x20       \"\"\"Copy the initialized IBuffer data into a new bytes object.\"\"\"\n\
              \x20       return self._obj.to_bytes()\n\n",
         );
     }
@@ -437,28 +341,28 @@ pub fn generate_class<'a>(
         let symbol = interface_symbol(context, iface);
         let key = format!("f_{symbol}");
         if !iface.iid.is_empty() && declared.insert(key.clone()) {
-            out.push_str("    @staticmethod\n");
-            out.push_str(&format!("    def _get_{}():\n", key));
-            out.push_str(&format!(
+            body.push_str("    @staticmethod\n");
+            body.push_str(&format!("    def _get_{}():\n", key));
+            body.push_str(&format!(
                 "        return DynWinRTValue.activation_factory('{full}').cast(IID_{iface})\n",
                 iface = symbol,
                 full = class.full_name,
             ));
-            out.push('\n');
+            body.push('\n');
         }
     }
     for iface in &class.static_interfaces {
         let symbol = interface_symbol(context, iface);
         let key = format!("s_{symbol}");
         if !iface.iid.is_empty() && declared.insert(key.clone()) {
-            out.push_str("    @staticmethod\n");
-            out.push_str(&format!("    def _get_{}():\n", key));
-            out.push_str(&format!(
+            body.push_str("    @staticmethod\n");
+            body.push_str(&format!("    def _get_{}():\n", key));
+            body.push_str(&format!(
                 "        return DynWinRTValue.activation_factory('{full}').cast(IID_{iface})\n",
                 iface = symbol,
                 full = class.full_name,
             ));
-            out.push('\n');
+            body.push('\n');
         }
     }
 
@@ -471,17 +375,19 @@ pub fn generate_class<'a>(
             })
         });
         let ctor_name = default_constructor_name(has_create_factory);
-        out.push_str("    @staticmethod\n");
-        out.push_str(&format!(
+        body.push_str("    @staticmethod\n");
+        body.push_str(&format!(
             "    def {}() -> '{}':\n",
             ctor_name,
             context.class_name(class)
         ));
-        out.push_str(&format!(
-            "        return {}._from_native({}.method(6).invoke(DynWinRTValue.activation_factory('{}'), []))\n",
-            context.class_name(class), context.activation_factory_symbol(class), class.full_name
+        body.push_str(&format!(
+            "        return {}._from_native({}().method(6).invoke(DynWinRTValue.activation_factory('{}'), []))\n",
+            context.class_name(class),
+            context.support_symbol_reference(PythonSupportSymbol::ActivationFactory),
+            class.full_name
         ));
-        out.push('\n');
+        body.push('\n');
     }
 
     let static_overload = |iface: &'a InterfaceMeta, method: &'a MethodMeta| StaticOverload {
@@ -504,8 +410,8 @@ pub fn generate_class<'a>(
         .chain(class.static_interfaces.iter())
         .flat_map(|iface| iface.methods.iter().map(move |method| (iface, method)));
     for member in plan.statics.members(static_members) {
-        out.push('\n');
-        out.push_str(&match member {
+        body.push('\n');
+        body.push_str(&match member {
             PlannedMember::Accessor(iface, method) => {
                 generate_static_accessor(&static_overload(iface, method), context)
             }
@@ -522,8 +428,8 @@ pub fn generate_class<'a>(
         context,
     );
     if !static_aliases.is_empty() {
-        out.push('\n');
-        out.push_str(&static_aliases);
+        body.push('\n');
+        body.push_str(&static_aliases);
     }
 
     // Composable factories commonly expose a no-argument `CreateInstance`
@@ -545,17 +451,13 @@ pub fn generate_class<'a>(
                 })
         });
         if create_instance_no_args {
-            out.push('\n');
-            out.push_str("    @staticmethod\n");
-            out.push_str(&format!(
+            body.push('\n');
+            body.push_str("    @staticmethod\n");
+            body.push_str(&format!(
                 "    def create() -> '{}':\n",
                 context.class_name(class)
             ));
-            out.push_str(&format!(
-                "        \"\"\"Create a new `{}` instance. Alias for `create_instance()`.\"\"\"\n",
-                context.class_name(class)
-            ));
-            out.push_str(&format!(
+            body.push_str(&format!(
                 "        return {}.create_instance()\n",
                 context.class_name(class)
             ));
@@ -587,86 +489,76 @@ pub fn generate_class<'a>(
         let controls_resources = controls_resources.name;
         let resource_manager = resource_manager.name;
 
-        out.push('\n');
-        out.push_str("    @staticmethod\n");
-        out.push_str(&format!(
+        body.push('\n');
+        body.push_str("    @staticmethod\n");
+        body.push_str(&format!(
             "    def create_with_metadata_provider(metadata_provider: '{metadata_provider}', on_launched: Callable[[], object] | None = None) -> '{}':\n",
             context.class_name(class),
         ));
-        out.push_str(
-            "        \"\"\"Compose a WinUI `Application` that exposes the supplied XAML metadata provider.\n\
-             \n\
-             `on_launched` is invoked from `Application.OnLaunched`, when XAML resources\n\
-             and windows can be initialized.\"\"\"\n",
-        );
-        out.push_str("        _launched = None\n");
-        out.push_str("        if on_launched is not None:\n");
-        out.push_str(&format!(
+        body.push_str("        _launched = None\n");
+        body.push_str("        if on_launched is not None:\n");
+        body.push_str(&format!(
             "            _launched = _dynwinrt_create_delegate(WinGUID.parse('{callback_iid}'), [{callback_types}], lambda _args: on_launched()).to_value()\n",
             callback_iid = spec.launched_callback_iid,
         ));
-        out.push_str(&format!(
+        body.push_str(&format!(
             "        return {}._from_native(DynWinRTValue.create_xaml_application(getattr(metadata_provider, '_obj', metadata_provider), _launched))\n",
             context.class_name(class)
         ));
 
-        out.push('\n');
-        out.push_str("    @staticmethod\n");
-        out.push_str(&format!(
+        body.push('\n');
+        body.push_str("    @staticmethod\n");
+        body.push_str(&format!(
             "    def create(on_launched: Callable[[], object] | None = None) -> '{}':\n",
             context.class_name(class)
         ));
-        out.push_str(
-            "        \"\"\"Compose a WinUI `Application`, install WinUI's default Fluent resources,\n\
-             and optionally configure unpackaged resource resolution before running `on_launched`.\"\"\"\n",
-        );
-        out.push_str(&format!(
+        body.push_str(&format!(
             "        _provider = _dynwinrt_symbol('{metadata_module}', '{metadata_provider}').create()\n",
         ));
-        out.push_str("        _resources_initialized = [False]\n");
-        out.push_str("        def _on_launched_wrapped(_args):\n");
-        out.push_str(&format!(
+        body.push_str("        _resources_initialized = [False]\n");
+        body.push_str("        def _on_launched_wrapped(_args):\n");
+        body.push_str(&format!(
             "            _app = {}.get_current()\n",
             context.class_name(class)
         ));
-        out.push_str("            if _app is None:\n");
-        out.push_str(
+        body.push_str("            if _app is None:\n");
+        body.push_str(
             "                raise RuntimeError('WinUI Application.current is unavailable during on_launched')\n",
         );
-        out.push_str("            if not _resources_initialized[0]:\n");
-        out.push_str(&format!(
+        body.push_str("            if not _resources_initialized[0]:\n");
+        body.push_str(&format!(
             "                _app.resources.merged_dictionaries.append(_dynwinrt_symbol('{resources_module}', '{controls_resources}').create())\n",
         ));
-        out.push_str("                _resources_initialized[0] = True\n");
-        out.push_str("            if on_launched is not None:\n");
-        out.push_str("                on_launched()\n");
-        out.push_str(&format!(
+        body.push_str("                _resources_initialized[0] = True\n");
+        body.push_str("            if on_launched is not None:\n");
+        body.push_str("                on_launched()\n");
+        body.push_str(&format!(
             "        _launched = _dynwinrt_create_delegate(WinGUID.parse('{callback_iid}'), [{callback_types}], _on_launched_wrapped).to_value()\n",
             callback_iid = spec.launched_callback_iid,
         ));
-        out.push_str(&format!(
+        body.push_str(&format!(
             "        _app = {}._from_native(DynWinRTValue.create_xaml_application(getattr(_provider, '_obj', _provider), _launched))\n",
             context.class_name(class)
         ));
         if bootstrap.supports_unpackaged_resources {
-            out.push_str(
+            body.push_str(
                 "        from dynwinrt import has_package_identity, get_winappsdk_resource_pri_path\n",
             );
-            out.push_str("        if not has_package_identity():\n");
-            out.push_str(&format!(
+            body.push_str("        if not has_package_identity():\n");
+            body.push_str(&format!(
                 "            _resource_manager = _dynwinrt_symbol('{resource_manager_module}', '{resource_manager}').create_instance(get_winappsdk_resource_pri_path())\n",
             ));
-            out.push_str("            def _on_resource_manager_requested(_sender, args):\n");
-            out.push_str("                if args is None:\n");
-            out.push_str(
+            body.push_str("            def _on_resource_manager_requested(_sender, args):\n");
+            body.push_str("                if args is None:\n");
+            body.push_str(
                 "                    raise RuntimeError('WinUI ResourceManagerRequested did not supply event arguments')\n",
             );
-            out.push_str("                args.custom_resource_manager = _resource_manager\n");
-            out.push_str(
+            body.push_str("                args.custom_resource_manager = _resource_manager\n");
+            body.push_str(
                 "            _app.on_resource_manager_requested(_on_resource_manager_requested)\n",
             );
         }
-        out.push_str("        return _app\n");
+        body.push_str("        return _app\n");
     }
 
     let instance_ifaces = class_instance_interfaces(class).collect::<Vec<_>>();
@@ -718,8 +610,8 @@ pub fn generate_class<'a>(
         }
     }
     for member in plan.instance.members(instance_members) {
-        out.push('\n');
-        out.push_str(&match member {
+        body.push('\n');
+        body.push_str(&match member {
             PlannedMember::Accessor(iface, method) => {
                 generate_instance_accessor(&instance_overload(iface, method), context)
             }
@@ -736,8 +628,8 @@ pub fn generate_class<'a>(
         context,
     );
     if !instance_aliases.is_empty() {
-        out.push('\n');
-        out.push_str(&instance_aliases);
+        body.push('\n');
+        body.push_str(&instance_aliases);
     }
 
     if matches!(
@@ -747,9 +639,9 @@ pub fn generate_class<'a>(
         collection_iface.and_then(|iface| map_iterable_identity(&iface.generic_args))
     {
         let iterable_name = context.projected_name(&iterable_identity);
-        out.push('\n');
-        out.push_str("    def _iter_pairs(self):\n");
-        out.push_str(&format!(
+        body.push('\n');
+        body.push_str("    def _iter_pairs(self):\n");
+        body.push_str(&format!(
             "        return iter({}({}))\n",
             py_runtime_symbol(context, &iterable_identity, &iterable_name),
             collection_obj_expr
@@ -757,7 +649,7 @@ pub fn generate_class<'a>(
     }
 
     if let Some(iface) = collection_iface {
-        out.push_str(&super::super::collections::protocol_helper_methods(
+        body.push_str(&super::super::collections::protocol_helper_methods(
             iface,
             &plan.instance.collection_helpers,
             &context.class_name(class),
@@ -775,7 +667,7 @@ pub fn generate_class<'a>(
         .iter()
         .any(|ri| ri.iid == ICLOSABLE_IID)
     {
-        out.push_str(&generate_closable_methods(context, true));
+        body.push_str(&generate_closable_methods(context, true));
     }
 
     // IStringable → __str__ / __repr__ delegates to the runtime IStringable.
@@ -786,26 +678,27 @@ pub fn generate_class<'a>(
             .iter()
             .any(|ri| ri.iid == ISTRINGABLE_IID)
     {
-        out.push('\n');
-        out.push_str("    def __str__(self) -> str:\n");
-        out.push_str(
+        body.push('\n');
+        body.push_str("    def __str__(self) -> str:\n");
+        body.push_str(
             "        return _IStringable.method(6).invoke(self._obj.cast(IID_IStringable), []).to_string()\n",
         );
-        out.push('\n');
-        out.push_str("    def __repr__(self) -> str:\n");
-        out.push_str("        return f'{type(self).__name__}({self.__str__()!r})'\n");
+        body.push('\n');
+        body.push_str("    def __repr__(self) -> str:\n");
+        body.push_str("        return f'{type(self).__name__}({self.__str__()!r})'\n");
     }
 
-    // .as_interface() method for explicit, IID-checked interface projection.
-    if super::super::has_projectable_default_interface(class)
-        || !class.required_interfaces.is_empty()
+    // .as_interface() is inherited from _ProjectedBase when native_projectable.
+    if !native_projectable
+        && (super::super::has_projectable_default_interface(class)
+            || !class.required_interfaces.is_empty())
     {
-        out.push('\n');
-        out.push_str(&as_interface_method(context));
+        body.push('\n');
+        body.push_str(&as_interface_method(context));
     }
 
     if winui::is_dispatcher_queue(class) {
-        out.push_str(
+        body.push_str(
             r#"
 
     async def enqueue_async(self, callback, *args, **kwargs):
@@ -872,6 +765,8 @@ pub fn generate_class<'a>(
     }
 
     // Generate inline wrapper classes for required interfaces (non-default)
+    // that do not have a shared standalone module.
+    let iface_base = context.support_symbol_reference(PythonSupportSymbol::InterfaceBase);
     for req_iface in &class.required_interfaces {
         if req_iface.iid.is_empty() {
             continue;
@@ -881,18 +776,22 @@ pub fn generate_class<'a>(
             continue;
         }
         let reg_var = context.registration_symbol(req_iface);
-        out.push('\n');
+        body.push('\n');
         if let Some(mixin) = interface_kind(req_iface).and_then(runtime_mixin) {
-            out.push_str(&format!("\nclass {symbol}({mixin}):\n"));
+            body.push_str(&format!("\nclass {symbol}({mixin}, {iface_base}):\n"));
         } else {
-            out.push_str(&format!("\nclass {symbol}:\n"));
+            body.push_str(&format!("\nclass {symbol}({iface_base}):\n"));
         }
-        out.push_str("    _dynwinrt_interface_type = True\n");
-        out.push_str(&format!("    _dynwinrt_interface_iid = IID_{symbol}\n"));
+        body.push_str("    _dynwinrt_interface_type = True\n");
+        body.push_str(&format!(
+            "    _dynwinrt_full_name = '{}.{}'\n",
+            req_iface.namespace, req_iface.name
+        ));
+        body.push_str(&format!("    _dynwinrt_interface_iid = IID_{symbol}\n"));
         if let Some(contract) = interface_kind(req_iface)
             .and_then(|kind| non_null_json_collection(kind, &req_iface.generic_args))
         {
-            out.push_str(&format!(
+            body.push_str(&format!(
                 "    _dynwinrt_non_null_collection_contract = (WinGUID.parse('{}'), '{}')\n",
                 contract.class_iid, contract.class_name
             ));
@@ -901,47 +800,8 @@ pub fn generate_class<'a>(
             interface_kind(req_iface),
             Some(CollectionKind::Mapping | CollectionKind::MutableMapping)
         ) {
-            emit_map_dispatch(&mut out, &format!("IID_{symbol}"), "_obj");
+            emit_map_dispatch(&mut body, &format!("IID_{symbol}"), "_obj");
         }
-        out.push_str("    def __new__(cls, *args, **kwargs):\n");
-        out.push_str(
-            "        if len(args) == 1 and not kwargs and isinstance(args[0], DynWinRTValue):\n\
-             \x20           return _dynwinrt_projected_from_native(cls, args[0], '_set_native', release_redundant=False)\n\
-             \x20       return super().__new__(cls)\n\n",
-        );
-        out.push_str("    def _set_native(self, obj: DynWinRTValue):\n");
-        out.push_str(&format!("        self._obj = obj.cast(IID_{symbol})\n"));
-        out.push_str("        self._dynwinrt_native_ready = True\n");
-        out.push_str(&format!(
-            "        _dynwinrt_track_projected(self, '{}.{}')\n",
-            req_iface.namespace, req_iface.name
-        ));
-        out.push_str("        _dynwinrt_cache_projected(self)\n");
-        out.push('\n');
-        out.push_str("    def __init__(self, obj: DynWinRTValue):\n");
-        out.push_str(
-            "        if getattr(self, '_dynwinrt_native_ready', False):\n\
-             \x20           return\n",
-        );
-        out.push_str(&format!("        {symbol}._set_native(self, obj)\n"));
-        out.push('\n');
-        out.push_str("    @classmethod\n");
-        out.push_str(&format!(
-            "    def _from_native(cls, obj: DynWinRTValue) -> '{}':\n",
-            symbol
-        ));
-        out.push_str("        return cls(obj)\n");
-        out.push('\n');
-        out.push_str("    @classmethod\n");
-        out.push_str(&format!(
-            "    def from_value(cls, obj: DynWinRTValue) -> '{}':\n",
-            symbol
-        ));
-        out.push_str(&format!(
-            "        return cls._from_native(obj.cast(IID_{symbol}))\n"
-        ));
-        out.push('\n');
-        out.push_str(&as_interface_method(context));
         let iface_plan = interface_member_plan(req_iface, context);
         let overload = |method: &'a MethodMeta| InstanceOverload {
             iface_var: reg_var.clone(),
@@ -961,8 +821,8 @@ pub fn generate_class<'a>(
             .into_iter()
             .map(|method| (req_iface, method));
         for member in iface_plan.members(members) {
-            out.push('\n');
-            out.push_str(&match member {
+            body.push('\n');
+            body.push_str(&match member {
                 PlannedMember::Accessor(_, method) => {
                     generate_instance_accessor(&overload(method), context)
                 }
@@ -979,8 +839,8 @@ pub fn generate_class<'a>(
             context,
         );
         if !aliases.is_empty() {
-            out.push('\n');
-            out.push_str(&aliases);
+            body.push('\n');
+            body.push_str(&aliases);
         }
         if matches!(
             interface_kind(req_iface),
@@ -988,14 +848,14 @@ pub fn generate_class<'a>(
         ) && let Some(iterable_identity) = map_iterable_identity(&req_iface.generic_args)
         {
             let iterable_name = context.projected_name(&iterable_identity);
-            out.push('\n');
-            out.push_str("    def _iter_pairs(self):\n");
-            out.push_str(&format!(
+            body.push('\n');
+            body.push_str("    def _iter_pairs(self):\n");
+            body.push_str(&format!(
                 "        return iter({}(self._obj))\n",
                 py_runtime_symbol(context, &iterable_identity, &iterable_name)
             ));
         }
-        out.push_str(&super::super::collections::protocol_helper_methods(
+        body.push_str(&super::super::collections::protocol_helper_methods(
             req_iface,
             &iface_plan.collection_helpers,
             &symbol,
@@ -1005,6 +865,154 @@ pub fn generate_class<'a>(
             4,
         ));
     }
+
+    let used = collect_identifiers(&body);
+
+    // Collect TYPE_CHECKING imports and prune unused entries.
+    let mut type_checking_imports = Vec::new();
+    for identity in &collection_identities {
+        let identity = context.normalize_identity(identity);
+        if !delegate_names.contains(&identity) {
+            let module = context.implementation_module(&identity);
+            let name = context.projected_name(&identity);
+            let reference_name = context.reference_name(&identity);
+            let import = if name == reference_name {
+                name
+            } else {
+                format!("{name} as {reference_name}")
+            };
+            type_checking_imports.push(format!("from .{module} import {import}  # noqa: F401\n"));
+        }
+    }
+
+    let mut sorted_delegates: Vec<_> = runtime_delegate_names.iter().collect();
+    sorted_delegates.sort();
+    for identity in &sorted_delegates {
+        let module = context.implementation_module(identity);
+        let dname = context.projected_name(identity);
+        let reference_name = context.reference_name(identity);
+        let mut imports = if dname == reference_name {
+            format!("IID_{dname}, {dname}_PARAM_TYPES")
+        } else {
+            format!(
+                "IID_{dname} as IID_{reference_name}, \
+                 {dname}_PARAM_TYPES as {reference_name}_PARAM_TYPES"
+            )
+        };
+        if callable_delegate_names.contains(*identity) {
+            let callable =
+                context.delegate_helper_for_identity(identity, "delegate-callable", "Callable");
+            imports.push_str(&format!(", {callable}"));
+        }
+        type_checking_imports.push(format!("from .{module} import {imports}  # noqa: F401\n"));
+    }
+    let mut output_only_delegates: Vec<_> = callable_delegate_names
+        .iter()
+        .filter(|identity| !runtime_delegate_names.contains(*identity))
+        .collect();
+    output_only_delegates.sort();
+    for identity in output_only_delegates {
+        let module = context.implementation_module(identity);
+        let callable =
+            context.delegate_helper_for_identity(identity, "delegate-callable", "Callable");
+        type_checking_imports.push(format!("from .{module} import {callable}  # noqa: F401\n"));
+    }
+
+    let mut sorted_imports: Vec<_> = class_type_imports.iter().collect();
+    sorted_imports
+        .sort_by(|a, b| (&a.namespace, &a.name, &a.kind).cmp(&(&b.namespace, &b.name, &b.kind)));
+    for r in &sorted_imports {
+        let identity_kind = match r.kind {
+            TypeKind::Class => TypeIdentityKind::Class,
+            TypeKind::Enum => TypeIdentityKind::Enum,
+            TypeKind::Interface => TypeIdentityKind::Interface,
+        };
+        let identity = context.normalize_identity(&TypeIdentity::named(
+            identity_kind,
+            r.namespace.clone(),
+            r.name.clone(),
+        ));
+        if context.is_known_ref(r)
+            && !delegate_names.contains(&identity)
+            && !shared_reused_ifaces.contains(&identity)
+        {
+            type_checking_imports.push(format_py_type_import(
+                context,
+                &r.namespace,
+                &r.name,
+                r.kind,
+            ));
+        }
+    }
+    let type_checking_imports = filter_relative_import_lines(type_checking_imports, &used);
+    let mut runtime_used = used.clone();
+    if !type_checking_imports.is_empty() {
+        runtime_used.insert("TYPE_CHECKING");
+    }
+
+    let mut out = String::new();
+    out.push_str(HEADER);
+    out.push_str(FUTURE_ANNOTATIONS);
+    out.push_str(&filtered_runtime_imports(context, &runtime_used, &[]));
+    if input_contract == CollectionInputContract::ResourceDictionary {
+        out.push_str(&format!(
+            "from dynwinrt import to_winrt_object as {}\n\
+             from dynwinrt.values import PropertyType as {}\n",
+            context.support_symbol_reference(PythonSupportSymbol::BoxObject),
+            context.support_symbol_reference(PythonSupportSymbol::PropertyType),
+        ));
+    }
+    if has_public_composition {
+        out.push_str(
+            "from dynwinrt import register_xaml_runtime_class as _dynwinrt_register_xaml_runtime_class\n",
+        );
+    }
+    if winui::is_dispatcher_queue(class) {
+        out.push_str("import asyncio\n");
+    }
+    let used_mixins = collection_mixins
+        .iter()
+        .copied()
+        .filter(|mixin| used.contains(mixin))
+        .collect::<Vec<_>>();
+    if !used_mixins.is_empty() {
+        out.push_str(&format!(
+            "from dynwinrt.dynwinrt import {}\n",
+            used_mixins.join(", ")
+        ));
+    }
+    if is_buffer && collection_kind.and_then(runtime_mixin).is_none() {
+        out.push_str("from dynwinrt.dynwinrt import _DynWinRTBufferBase\n");
+    }
+    if methods_have_async_output(
+        class
+            .all_interfaces()
+            .flat_map(|interface| interface.methods.iter()),
+    ) {
+        out.push_str(&format_filtered_from_import(
+            "dynwinrt",
+            &["WinRTCoroutine".into(), "WinRTCoroutineWithProgress".into()],
+            &used,
+        ));
+        out.push_str(&format_filtered_from_import(
+            "dynwinrt.dynwinrt",
+            &["_DynWinRTAsync".into(), "_DynWinRTAsyncWithProgress".into()],
+            &used,
+        ));
+    }
+    if context.is_packaged() {
+        out.push_str(&generate_struct_imports_filtered(
+            context,
+            &used_structs,
+            &used,
+        ));
+    }
+    for import in runtime_interface_imports {
+        out.push_str(&import);
+    }
+    out.push('\n');
+    emit_type_checking_imports(&mut out, type_checking_imports);
+    out.push_str(&body);
     out
 }
 
@@ -1301,8 +1309,6 @@ fn python_tuple(values: &[String]) -> String {
 fn generate_python_constructor(
     context: &PythonProjectionContext,
     class: &ClassMeta,
-    collection_iface: Option<&InterfaceMeta>,
-    collection_uses_default: bool,
     statics: &ScopePlan<'_>,
 ) -> String {
     let mut out = String::new();
@@ -1311,6 +1317,7 @@ fn generate_python_constructor(
         .constructors
         .iter()
         .any(|constructor| constructor.kind == ConstructorKind::PublicComposition);
+    let json_contract = stock_json_class_contract(class);
     let native_override_names = if has_public_composition {
         let mut names = class
             .overridable_interfaces
@@ -1359,14 +1366,29 @@ fn generate_python_constructor(
         .then_with(|| left.order_key.cmp(&right.order_key))
     });
 
-    out.push_str("    def __new__(cls, *args, **kwargs):\n");
-    if native_projectable {
-        out.push_str(
-            "        if len(args) == 1 and not kwargs and isinstance(args[0], DynWinRTValue):\n\
-             \x20           return _dynwinrt_projected_from_native(cls, args[0], '_set_native')\n",
-        );
+    if !native_projectable {
+        if candidates.is_empty() {
+            out.push_str("    def __init__(self, *args, **kwargs):\n");
+            out.push_str(&format!(
+                "        raise TypeError(\"{} cannot be constructed directly\")\n\n",
+                context.class_name(class)
+            ));
+            return out;
+        }
+    } else if candidates.is_empty() && !has_public_composition && json_contract.is_none() {
+        // __new__, _set_native, __init__, _from_native, and as_interface are
+        // inherited directly from _ProjectedBase.
+        return out;
     }
+
     if !candidates.is_empty() {
+        out.push_str("    def __new__(cls, *args, **kwargs):\n");
+        if native_projectable {
+            out.push_str(
+                "        if len(args) == 1 and not kwargs and isinstance(args[0], DynWinRTValue):\n\
+                 \x20           return super().__new__(cls, args[0])\n",
+            );
+        }
         out.push_str(&format!(
             "        if cls is {}:\n",
             context.class_name(class)
@@ -1384,87 +1406,50 @@ fn generate_python_constructor(
             })
             .collect::<Vec<_>>();
         emit_dispatch(&mut out, "            ", &dispatch, None, context);
+        out.push_str("        return object.__new__(cls)\n\n");
     }
-    out.push_str("        return super().__new__(cls)\n\n");
 
-    if has_public_composition {
-        out.push_str(
-            "    def _set_native(self, obj: DynWinRTValue, _allow_native_overrides=False):\n",
-        );
-    } else {
-        out.push_str("    def _set_native(self, obj: DynWinRTValue):\n");
-    }
-    if let Some(native_override_names) = &native_override_names {
-        out.push_str(&format!(
-            "        if type(self) is not {}:\n",
-            context.class_name(class)
-        ));
-        out.push_str(&format!(
-            "            _native_members = set().union(*(set(_type.__dict__) for _type in type(self).__mro__ if _type is not {}))\n",
-            context.class_name(class)
-        ));
-        out.push_str(&format!(
-            "            _native_overrides = sorted(_native_members.intersection({native_override_names}))\n"
-        ));
-        out.push_str("            if _native_overrides:\n");
-        out.push_str(&format!(
-            "                if _allow_native_overrides:\n                    pass\n                else:\n                    raise TypeError(\"{} native overrides require public composable construction: \" + \", \".join(_native_overrides))\n",
-            context.class_name(class)
-        ));
-    }
-    if let Some(contract) = stock_json_class_contract(class) {
-        out.push_str(&format!(
-            "        if not obj._matches_runtime_class(WinGUID.parse('{}'), '{}'):\n\
-             \x20           raise TypeError('Expected a native {}')\n",
-            contract.class_iid, contract.class_name, contract.class_name
-        ));
-    }
-    if let Some(default_iface) = &class.default_interface {
-        if default_iface.iid.is_empty() {
-            out.push_str("        self._obj = obj\n");
+    if has_public_composition || json_contract.is_some() {
+        if has_public_composition {
+            out.push_str(
+                "    def _set_native(self, obj: DynWinRTValue, _allow_native_overrides=False):\n",
+            );
         } else {
-            let symbol = interface_symbol(context, default_iface);
-            out.push_str(&format!("        self._obj = obj.cast(IID_{symbol})\n"));
+            out.push_str("    def _set_native(self, obj: DynWinRTValue):\n");
         }
-    } else {
-        out.push_str("        self._obj = obj\n");
+        if let Some(native_override_names) = &native_override_names {
+            out.push_str(&format!(
+                "        if type(self) is not {}:\n",
+                context.class_name(class)
+            ));
+            out.push_str(&format!(
+                "            _native_members = set().union(*(set(_type.__dict__) for _type in type(self).__mro__ if _type is not {}))\n",
+                context.class_name(class)
+            ));
+            out.push_str(&format!(
+                "            _native_overrides = sorted(_native_members.intersection({native_override_names}))\n"
+            ));
+            out.push_str("            if _native_overrides:\n");
+            out.push_str(&format!(
+                "                if _allow_native_overrides:\n                    pass\n                else:\n                    raise TypeError(\"{} native overrides require public composable construction: \" + \", \".join(_native_overrides))\n",
+                context.class_name(class)
+            ));
+        }
+        if let Some(contract) = json_contract {
+            out.push_str(&format!(
+                "        if not obj._matches_runtime_class(WinGUID.parse('{}'), '{}'):\n\
+                 \x20           raise TypeError('Expected a native {}')\n",
+                contract.class_iid, contract.class_name, contract.class_name
+            ));
+        }
+        out.push_str("        super()._set_native(obj)\n\n");
     }
-    if let Some(collection_iface) = collection_iface
-        && !collection_uses_default
-    {
-        let symbol = interface_symbol(context, collection_iface);
-        out.push_str(&format!(
-            "        self._collection_obj = obj.cast(IID_{symbol})\n"
-        ));
-    }
-    if class
-        .required_interfaces
-        .iter()
-        .any(|iface| iface.iid == "30d5a829-7fa4-4026-83bb-d75bae4ea99e")
-    {
-        out.push_str("        self._closed = False\n");
-    }
-    out.push_str("        self._dynwinrt_native_ready = True\n");
-    out.push_str(&format!(
-        "        _dynwinrt_track_projected(self, '{}')\n",
-        class.full_name
-    ));
-    out.push_str("        _dynwinrt_cache_projected(self)\n");
-    out.push('\n');
-    if native_projectable {
-        out.push_str("    @classmethod\n");
-        out.push_str("    def _from_native(cls, obj: DynWinRTValue):\n");
-        out.push_str("        return cls(obj)\n\n");
-    }
+
     if let Some(native_override_names) = &native_override_names {
         out.push_str("    @classmethod\n");
         out.push_str(
             "    def register_xaml_runtime_class(cls, runtime_class_name: str, control_type: type):\n",
         );
-        out.push_str(&format!(
-            "        \"\"\"Register a Python `{}` subclass for process-local XAML markup activation.\"\"\"\n",
-            context.class_name(class)
-        ));
         out.push_str(&format!(
             "        if not isinstance(control_type, type) or control_type is {} or not issubclass(control_type, {}):\n",
             context.class_name(class), context.class_name(class)
@@ -1498,6 +1483,11 @@ fn generate_python_constructor(
             class.full_name
         ));
     }
+
+    if candidates.is_empty() && !has_public_composition {
+        return out;
+    }
+
     out.push_str("    def __init__(self, *args, **kwargs):\n");
     out.push_str(
         "        if getattr(self, '_dynwinrt_native_ready', False):\n\
@@ -1623,16 +1613,11 @@ fn generate_python_constructor(
             .filter(|signature| seen.insert(signature.clone()))
             .collect::<Vec<_>>()
             .join("; ");
-        let expected = serde_json::to_string(&format!("). Expected one of: {signatures}"))
-            .expect("constructor signature string");
-        // Avoid user-defined metaclass and string-formatting hooks on the failure path.
-        out.push_str(
-            "        _type_name = type.__dict__['__name__'].__get__\n\
-             \x20       _received = ', '.join([_type_name(type(arg)) for arg in args] + ['='.join((name, _type_name(type(value)))) for name, value in kwargs.items()])\n",
-        );
+        let expected = serde_json::to_string(&signatures).expect("constructor signature string");
         out.push_str(&format!(
-            "        raise TypeError(\"No matching constructor for {}(\" + _received + {expected})\n\n",
-            context.class_name(class)
+            "        raise {}('{}', {expected}, args, kwargs)\n\n",
+            context.support_symbol_reference(PythonSupportSymbol::CtorError),
+            context.class_name(class),
         ));
     }
     out
@@ -1807,7 +1792,7 @@ mod tests {
             "{code}"
         );
         assert!(
-            code.contains("self._collection_obj = obj.cast(IID_IMap_String_Object)"),
+            code.contains("_dynwinrt_collection_iid = IID_IMap_String_Object"),
             "{code}"
         );
     }
@@ -1855,15 +1840,11 @@ mod tests {
         let forward = generate_python_constructor(
             &context,
             &forward_class,
-            None,
-            false,
             &ClassMemberPlan::new(&forward_class, &context).statics,
         );
         let reverse = generate_python_constructor(
             &context,
             &reverse_class,
-            None,
-            false,
             &ClassMemberPlan::new(&reverse_class, &context).statics,
         );
 
@@ -1904,6 +1885,9 @@ def _dynwinrt_cache_projected(*args, **kwargs):
 
 def _dynwinrt_from_value(cls, obj):
     return cls(obj)
+
+def _dynwinrt_ctor_error(name, expected, args, kwargs):
+    return TypeError(f"No matching constructor for {{name}}")
 
 def _dynwinrt_symbol(module, name):
     return globals()[name]
@@ -1974,8 +1958,6 @@ print(json.dumps([exercise(WidgetForward), exercise(WidgetReverse)]))
         let code = generate_python_constructor(
             &context,
             &class,
-            None,
-            false,
             &ClassMemberPlan::new(&class, &context).statics,
         );
         assert!(
@@ -1989,6 +1971,9 @@ class DynWinRTValue:
 
 class DynWinRtDelegate:
     pass
+
+def _dynwinrt_ctor_error(name, expected, args, kwargs):
+    return TypeError(f"No matching constructor for {{name}}")
 
 def _dynwinrt_bind_overload(parameter_names, args, kwargs):
     if kwargs or len(args) != len(parameter_names):

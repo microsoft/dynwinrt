@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 mod python_output_paths;
+mod python_wheel;
 mod win32_census;
 mod win32_output;
 mod winappsdk_output;
@@ -191,6 +192,10 @@ enum Commands {
         /// Skip .pyi type stubs and the py.typed marker (requires --lang py).
         #[arg(long, conflicts_with = "pyi")]
         no_pyi: bool,
+
+        /// Emit a ready-to-install PEP 427 .whl archive under <output>/dist/ (requires --lang py).
+        #[arg(long)]
+        emit_wheel: bool,
 
         /// Stable Windows App SDK product MAJOR.MINOR for an explicit initializer configuration.
         /// For example, 2.5, not a full NuGet servicing version.
@@ -411,11 +416,15 @@ fn run() -> Result<(), String> {
             dry_run,
             pyi,
             no_pyi,
+            emit_wheel,
             winappsdk_version,
             winappsdk_bootstrap_path,
         } => {
             if lang != "py" && (pyi || no_pyi) {
                 return Err("--pyi and --no-pyi require --lang py".into());
+            }
+            if lang != "py" && emit_wheel {
+                return Err("--emit-wheel requires --lang py".into());
             }
             let pyi = lang == "py" && !no_pyi;
             let bootstrap_inputs = winappsdk_output::parse_inputs(
@@ -1314,14 +1323,40 @@ fn run() -> Result<(), String> {
             if !dry_run && let Some(bootstrap) = bootstrap {
                 bootstrap.write(output_dir, pyi)?;
             }
+            let mut emitted_wheel: Option<PathBuf> = None;
             if lang == "py" && !dry_run {
                 write_python_package_manifest(output_dir, final_output_dir)?;
                 write_python_generator_metadata(output_dir)?;
                 let files = write_python_generated_inventory(output_dir, pyi)?;
                 python_output_paths::warn(final_output_dir, &files)?;
+                if emit_wheel {
+                    let layout = PythonOutputLayout::new(output_dir, final_output_dir)?;
+                    let distribution_name = layout.import_name.replace('_', "-");
+                    let version = env!("CARGO_PKG_VERSION");
+                    let winappsdk = output_dir.join(winappsdk_output::MANIFEST).is_file();
+                    let platform_tags = winappsdk_output::python_platform_tags(output_dir)?;
+                    let staged_wheel = python_wheel::emit_wheel(
+                        output_dir,
+                        &python_wheel::WheelSpec {
+                            distribution_name: &distribution_name,
+                            import_name: &layout.import_name,
+                            package_version: version,
+                            runtime_version: version,
+                            winappsdk,
+                            platform_tags: &platform_tags,
+                        },
+                    )?;
+                    let relative = staged_wheel
+                        .strip_prefix(output_dir)
+                        .unwrap_or(&staged_wheel);
+                    emitted_wheel = Some(final_output_dir.join(relative));
+                }
             }
             if let Some(transaction) = output_transaction.take() {
                 transaction.commit()?;
+            }
+            if let Some(wheel_path) = emitted_wheel {
+                println!("Emitted wheel {}", wheel_path.display());
             }
             if let Some((classes, interfaces, enums)) = python_namespace_summary {
                 println!(
@@ -1548,7 +1583,14 @@ fn generate_for_types(
         .filter(|(_, (_, count))| *count >= 2)
         .map(|(iid, _)| iid.clone())
         .collect();
-    if lang != "py" {
+    if lang == "py" {
+        shared_iids.extend(
+            emittable_interfaces
+                .iter()
+                .filter(|interface| interface.generic_piid.is_none())
+                .map(|interface| interface.iid.clone()),
+        );
+    } else {
         shared_iids.extend(
             all_interfaces
                 .iter()
@@ -5354,6 +5396,28 @@ fn merge_python_lazy_root_indexes_replacing(
 
     let mut out = String::from(GENERATED_PYTHON_HEADER);
     out.push_str("from importlib import import_module as _import_module\n\n");
+    out.push_str(&format!(
+        "def _check_runtime_contract():\n\
+         \x20   try:\n\
+         \x20       import dynwinrt as _dynwinrt_pkg\n\
+         \x20   except ModuleNotFoundError as _exc:\n\
+         \x20       if _exc.name != \"dynwinrt\":\n\
+         \x20           raise\n\
+         \x20       return\n\
+         \x20   _require = getattr(_dynwinrt_pkg, \"_require_runtime_contract\", None)\n\
+         \x20   if not callable(_require):\n\
+         \x20       raise RuntimeError(\n\
+         \x20           \"Incompatible dynwinrt runtime: missing runtime ABI contract support \"\n\
+         \x20           \"(generated bindings require ABI >={min_abi},<{max_abi}). \"\n\
+         \x20           \"Upgrade 'dynwinrt' or regenerate bindings with a matching 'dynwinrt-codegen'.\"\n\
+         \x20       )\n\
+         \x20   _require({min_abi}, {max_abi}, (\"winrt-core\", \"projected-lifetime-scope\", \"try-query-interface\"))\n\
+         \n\
+         \n\
+         _check_runtime_contract()\n\n",
+        min_abi = package::PYTHON_RUNTIME_ABI_VERSION,
+        max_abi = package::PYTHON_RUNTIME_ABI_MAX_EXCLUSIVE,
+    ));
     out.push_str("__all__ = (\n");
     for name in exports.keys() {
         out.push_str(&format!("    \"{name}\",\n"));
@@ -6946,10 +7010,10 @@ fn remove_path_no_follow(path: &Path) -> std::io::Result<()> {
 
 fn write_python_package_manifest(output_dir: &Path, final_output_dir: &Path) -> Result<(), String> {
     let manifest_path = output_dir.join("pyproject.toml");
-    let setup_path = output_dir.join("setup.cfg");
+    let backend_path = output_dir.join("_dynwinrt_build.py");
     for (path, name) in [
         (&manifest_path, "pyproject.toml"),
-        (&setup_path, "setup.cfg"),
+        (&backend_path, "_dynwinrt_build.py"),
     ] {
         if path.exists() && !python_inventory_contains(output_dir, Path::new(name))? {
             return Err(format!(
@@ -6967,7 +7031,9 @@ fn write_python_package_manifest(output_dir: &Path, final_output_dir: &Path) -> 
     } else {
         Vec::new()
     };
-    let manifest = package::render_python_pyproject_with_winappsdk(
+    let winappsdk = output_dir.join(winappsdk_output::MANIFEST).is_file();
+    let platform_tags = winappsdk_output::python_platform_tags(output_dir)?;
+    let manifest = package::render_python_pyproject_with_platforms(
         &package::PythonPackageManifestInput {
             distribution_name: &distribution_name,
             import_name: &import_name,
@@ -6975,46 +7041,12 @@ fn write_python_package_manifest(output_dir: &Path, final_output_dir: &Path) -> 
             runtime_version: version,
             namespace_packages: &namespace_packages,
         },
-        output_dir.join(winappsdk_output::MANIFEST).is_file(),
+        winappsdk,
+        &platform_tags,
     );
-    let build_cache_key = python_build_cache_key(output_dir, &import_name)?;
-    let setup = package::render_python_setup_cfg(&build_cache_key);
+    let backend = package::render_python_build_backend();
     write_file(&manifest_path, &manifest)?;
-    write_file(&setup_path, &setup)
-}
-
-fn python_build_cache_key(output_dir: &Path, import_name: &str) -> Result<String, String> {
-    let mut hash = 0xcbf29ce484222325_u64;
-    for byte in b"package\0"
-        .iter()
-        .copied()
-        .chain(import_name.bytes())
-        .chain(std::iter::once(b'\n'))
-    {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    for path in collect_generated_python_files(output_dir, false, false)? {
-        let normalized = path
-            .components()
-            .map(|component| component.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
-        for byte in normalized.bytes().chain(std::iter::once(b'\n')) {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-    }
-    let bundle_manifest = output_dir.join(winappsdk_output::MANIFEST);
-    if bundle_manifest.is_file() {
-        for byte in fs::read(&bundle_manifest)
-            .map_err(|error| format!("Failed to read {}: {error}", bundle_manifest.display()))?
-        {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-    }
-    Ok(format!("{hash:016x}"))
+    write_file(&backend_path, &backend)
 }
 
 const PYTHON_GENERATED_INVENTORY: &str = ".dynwinrt-generated-files";
@@ -7052,9 +7084,16 @@ impl PythonOutputLayout {
                     final_output.display()
                 )
             })?;
+        let import_name = normalize_python_package_name(leaf);
+        if import_name == "_dynwinrt_build" {
+            return Err(
+                "Python output name `_dynwinrt_build` conflicts with the build-only helper; choose a different --output leaf name"
+                    .into(),
+            );
+        }
         Ok(Self {
             project_root: project_root.into(),
-            import_name: normalize_python_package_name(leaf),
+            import_name,
         })
     }
 
@@ -7498,7 +7537,9 @@ fn collect_generated_python_files(
                 Some("py.typed") => {
                     include_root_marker && (current == root || current == package_root)
                 }
-                Some("pyproject.toml" | "setup.cfg") => include_root_manifest && current == root,
+                Some("pyproject.toml" | "_dynwinrt_build.py") => {
+                    include_root_manifest && current == root
+                }
                 Some(PYTHON_GENERATOR_METADATA) => include_root_manifest && current == root,
                 Some(name) if name.ends_with(".py") || name.ends_with(".pyi") => {
                     fs::read_to_string(&path)
@@ -7571,7 +7612,12 @@ fn is_generator_owned_python_source_file(
         && relative.file_name().is_some_and(|name| {
             matches!(
                 name.to_str(),
-                Some("pyproject.toml" | "setup.cfg" | "py.typed" | PYTHON_GENERATOR_METADATA)
+                Some(
+                    "pyproject.toml"
+                        | "_dynwinrt_build.py"
+                        | "py.typed"
+                        | PYTHON_GENERATOR_METADATA
+                )
             )
         })
     {
@@ -7670,6 +7716,8 @@ fn print_capabilities() {
         "generate",
         "lang.js",
         "lang.py",
+        "python.emit-wheel",
+        "python.runtime-abi-contract",
         "python.winappsdk-bootstrap-config",
         "javascript.winappsdk-bootstrap-config",
         "input.winmd",
@@ -11268,21 +11316,14 @@ mod tests {
     }
 
     #[test]
-    fn python_build_cache_key_ignores_user_directories() {
-        let output = test_directory("python-build-cache-key");
+    fn python_manifest_writes_zero_dep_backend_and_ignores_user_directories() {
+        let output = test_directory("python-zero-dep-backend");
         fs::create_dir_all(&output).unwrap();
         fs::write(
             output.join("generated.py"),
             format!("{GENERATED_PYTHON_HEADER}VALUE = True\n"),
         )
         .unwrap();
-        let import_name = normalize_python_package_name(
-            output
-                .file_name()
-                .and_then(|name| name.to_str())
-                .expect("test output name"),
-        );
-        let initial = python_build_cache_key(&output, &import_name).unwrap();
         let cached = output
             .join(".venv")
             .join("Lib")
@@ -11295,24 +11336,15 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
-            python_build_cache_key(&output, &import_name).unwrap(),
-            initial
-        );
-        assert_ne!(
-            python_build_cache_key(&output, "renamed_bindings").unwrap(),
-            initial
-        );
-
         write_python_package_manifest(&output, &output).unwrap();
         write_python_generated_inventory(&output, true).unwrap();
-        assert!(
-            fs::read_to_string(output.join("setup.cfg"))
-                .unwrap()
-                .contains(&format!("build_base = .b/{initial}"))
-        );
+        let backend = fs::read_to_string(output.join("_dynwinrt_build.py")).unwrap();
+        assert!(backend.contains("def build_wheel("));
+        assert!(backend.contains("def build_editable("));
+        assert!(!output.join("setup.cfg").exists());
         let inventory = fs::read_to_string(output.join(PYTHON_GENERATED_INVENTORY)).unwrap();
-        assert!(inventory.lines().any(|line| line == "setup.cfg"));
+        assert!(inventory.lines().any(|line| line == "_dynwinrt_build.py"));
+        assert!(inventory.lines().any(|line| line == "pyproject.toml"));
         assert!(!inventory.contains(".venv"));
         fs::remove_dir_all(output).unwrap();
     }
@@ -11467,19 +11499,19 @@ mod tests {
     }
 
     #[test]
-    fn manual_python_build_config_is_not_overwritten() {
-        let output = test_directory("manual-build-config");
+    fn manual_python_build_backend_is_not_overwritten() {
+        let output = test_directory("manual-build-backend");
         fs::create_dir_all(&output).unwrap();
-        fs::write(output.join("setup.cfg"), "[build]\nbuild-base = custom\n").unwrap();
+        fs::write(output.join("_dynwinrt_build.py"), "# manual backend\n").unwrap();
 
         let error = write_python_package_manifest(&output, &output)
-            .expect_err("manual build config must be preserved");
+            .expect_err("manual build backend must be preserved");
 
         assert!(error.contains("Refusing to overwrite"));
         assert!(
-            fs::read_to_string(output.join("setup.cfg"))
+            fs::read_to_string(output.join("_dynwinrt_build.py"))
                 .unwrap()
-                .contains("build-base = custom")
+                .contains("# manual backend")
         );
         fs::remove_dir_all(output).unwrap();
     }

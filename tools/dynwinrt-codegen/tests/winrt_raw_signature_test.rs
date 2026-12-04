@@ -299,7 +299,10 @@ fn assert_implementable(interface: &InterfaceMeta) {
         dts.contains("IProbeHandlers") && !dts.contains("handlers: never"),
         "{dts}"
     );
-    assert!(py.contains("DynWinRTImplementationHandle._create"), "{py}");
+    assert!(
+        py.contains("_ImplementableInterfaceBase") && py.contains("_dynwinrt_impl_spec ="),
+        "{py}"
+    );
     assert!(pyi.contains("def implement("), "{pyi}");
 }
 
@@ -319,7 +322,8 @@ fn assert_rejected(interface: &InterfaceMeta, diagnostic: &str) {
         assert!(output.contains("class IProbe"), "{extension}: {output}");
     }
     assert!(!js.contains("DynWinRtImplementationHandle.create"));
-    assert!(!py.contains("DynWinRTImplementationHandle._create"));
+    assert!(!py.contains("_ImplementableInterfaceBase"));
+    assert!(py.contains("_UnsupportedInterfaceBase"));
     assert!(dts.contains("handlers: never"));
     assert!(!pyi.contains("def implement("));
 }
@@ -742,7 +746,10 @@ fn stock_winrt_scalar_out_and_array_signatures_remain_implementable() {
         let [js, dts, py, pyi] = generated(&interface);
         assert!(js.contains("DynWinRtImplementationHandle.create"), "{js}");
         assert!(!dts.contains("handlers: never"), "{dts}");
-        assert!(py.contains("DynWinRTImplementationHandle._create"), "{py}");
+        assert!(
+            py.contains("_ImplementableInterfaceBase") && py.contains("_dynwinrt_impl_spec ="),
+            "{py}"
+        );
         assert!(pyi.contains("def implement("), "{pyi}");
         eprintln!("Validated stock signature evidence for {}", interface.name);
     }

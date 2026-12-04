@@ -10,8 +10,8 @@ use crate::codegen::winrt::shared::imports::{
 
 use super::collections::{CollectionInputContract, non_null_json_input};
 use super::delegates::{
-    py_delegate_input_arg, py_event_handler_arg, py_once_callback_check,
-    py_runtime_delegate_callable_type, py_runtime_delegate_param_type,
+    py_delegate_input_arg, py_event_handler_arg, py_runtime_delegate_callable_type,
+    py_runtime_delegate_param_type,
 };
 use super::member_plan::{Candidate, LegacyPreservation, MethodGroup};
 use super::naming::{PythonProjectionContext, PythonSupportSymbol, to_snake_case};
@@ -22,9 +22,8 @@ use super::signature::{
     py_wrap_collection_input_for_receiver,
 };
 use super::type_helpers::{
-    method_pydoc, py_factory_return_type, py_method_abi_output_count, py_method_outputs,
-    py_method_return_type, py_property_type, py_runtime_method_param_list,
-    py_runtime_method_param_list_for_receiver,
+    py_factory_return_type, py_method_abi_output_count, py_method_outputs, py_method_return_type,
+    py_property_type, py_runtime_method_param_list, py_runtime_method_param_list_for_receiver,
 };
 
 fn is_delegate_type(typ: &TypeMeta, context: &PythonProjectionContext) -> bool {
@@ -399,7 +398,6 @@ fn generate_factory_method_invoke_named(
     context: &PythonProjectionContext,
     name_override: Option<&str>,
 ) -> String {
-    let in_params = get_in_params(method);
     let py_params = py_runtime_method_param_list(method, context);
 
     let return_py_type = py_factory_return_type(
@@ -426,7 +424,6 @@ fn generate_factory_method_invoke_named(
             method_name, py_params, return_py_type
         ));
     }
-    out.push_str(&method_pydoc(method, &in_params));
 
     let args_expr =
         py_build_method_args_expr(method, context, None, CollectionInputContract::General);
@@ -505,7 +502,6 @@ fn generate_static_method_invoke_named(
             "    def get_{}(cls) -> {}:\n",
             prop_name, py_return
         ));
-        out.push_str(&method_pydoc(method, &in_params));
         let call_expr = method_call_expr(
             &context.registration_symbol(iface),
             method,
@@ -526,7 +522,6 @@ fn generate_static_method_invoke_named(
                 method_name, py_params, py_return
             ));
         }
-        out.push_str(&method_pydoc(method, &in_params));
         let args_expr =
             py_build_method_args_expr(method, context, None, CollectionInputContract::General);
         let call_expr = method_call_expr(
@@ -611,8 +606,6 @@ pub(crate) fn generate_instance_method_group<'a>(
     }
 
     out.push_str(&format!("    def {public_name}(self, *args, **kwargs):\n"));
-    let public_params = get_in_params(group.candidates[0].method);
-    out.push_str(&method_pydoc(group.candidates[0].method, &public_params));
     let candidates = overloads
         .iter()
         .zip(&group.candidates)
@@ -755,8 +748,6 @@ pub(crate) fn generate_static_method_group<'a>(
 
     out.push_str("    @staticmethod\n");
     out.push_str(&format!("    def {public_name}(*args, **kwargs):\n"));
-    let public_params = get_in_params(group.candidates[0].method);
-    out.push_str(&method_pydoc(group.candidates[0].method, &public_params));
     let candidates = overloads
         .iter()
         .zip(&group.candidates)
@@ -831,7 +822,6 @@ pub(crate) fn generate_method_body(
             "    def on_{}(self, callback: {}):\n",
             event_name, input_signature,
         ));
-        out.push_str(&method_pydoc(method, &in_params));
         out.push_str(&format!(
             "        return {}.method({}).invoke({}, [{}])\n",
             iface_var,
@@ -849,23 +839,8 @@ pub(crate) fn generate_method_body(
                 event_name, input_signature,
             ));
             out.push_str(&format!(
-                "        _token = self.on_{}(callback)\n",
-                event_name
+                "        return _dynwinrt_subscribe_event(self.on_{event_name}, self.off_{event_name}, callback)\n"
             ));
-            out.push_str("        _active = [True]\n");
-            out.push_str("        def _unsubscribe():\n");
-            out.push_str("            if not _active[0]:\n");
-            out.push_str("                return\n");
-            out.push_str("            _active[0] = False\n");
-            out.push_str("            try:\n");
-            out.push_str(&format!(
-                "                self.off_{}(_token)\n",
-                event_name
-            ));
-            out.push_str("            except Exception:\n");
-            out.push_str("                _active[0] = True\n");
-            out.push_str("                raise\n");
-            out.push_str("        return _unsubscribe\n");
 
             // once_<event>: clear the active flag before callback invocation
             // so same-thread reentrant delivery cannot invoke it twice.
@@ -874,24 +849,9 @@ pub(crate) fn generate_method_body(
                 "    def once_{}(self, callback: {}):\n",
                 event_name, callable_signature,
             ));
-            out.push_str(&py_once_callback_check("callback", &event_name, "        "));
-            out.push_str("        _state = [True, None]\n");
-            out.push_str("        def _once(*args, **kwargs):\n");
-            out.push_str("            if not _state[0]:\n");
-            out.push_str("                return None\n");
-            out.push_str("            _state[0] = False\n");
-            out.push_str("            _unsub = _state[1]\n");
-            out.push_str("            if _unsub is not None:\n");
-            out.push_str("                _unsub()\n");
-            out.push_str("            return callback(*args, **kwargs)\n");
             out.push_str(&format!(
-                "        _unsubscribe = self.subscribe_{}(_once)\n",
-                event_name
+                "        return _dynwinrt_once_event(self.subscribe_{event_name}, callback, '{event_name}')\n"
             ));
-            out.push_str("        _state[1] = _unsubscribe\n");
-            out.push_str("        if not _state[0]:\n");
-            out.push_str("            _unsubscribe()\n");
-            out.push_str("        return _unsubscribe\n");
         }
         return out;
     }
@@ -902,7 +862,6 @@ pub(crate) fn generate_method_body(
             "    def off_{}(self, token: 'DynWinRTValue'):\n",
             event_name
         ));
-        out.push_str(&method_pydoc(method, &in_params));
         out.push_str(&format!(
             "        {}.method({}).invoke({}, [token])\n",
             iface_var, method.vtable_index, obj_expr
@@ -917,7 +876,6 @@ pub(crate) fn generate_method_body(
             .unwrap_or_else(|| "None".to_string());
         out.push_str("    @_property\n");
         out.push_str(&format!("    def {}(self) -> {}:\n", prop_name, py_return));
-        out.push_str(&method_pydoc(method, &in_params));
         let call_expr = method_call_expr(iface_var, method, obj_expr, "");
         emit_method_result(&mut out, &call_expr, method, context);
     } else if method.is_property_setter {
@@ -944,7 +902,6 @@ pub(crate) fn generate_method_body(
                 prop_name, param_type
             ));
         }
-        out.push_str(&method_pydoc(method, &in_params));
         let arg = in_params
             .first()
             .map(|p| py_wrap_method_arg("value", &p.typ, context))
@@ -969,7 +926,6 @@ pub(crate) fn generate_method_body(
             "    def {}({}) -> {}:\n",
             method_name, self_and_params, py_return
         ));
-        out.push_str(&method_pydoc(method, &in_params));
 
         let args_expr = py_build_method_args_expr(method, context, Some(obj_expr), input_contract);
         let call_expr = method_call_expr(iface_var, method, obj_expr, &args_expr);
@@ -1483,17 +1439,22 @@ print(Runner().run(DynWinRtDelegate()))
             "return _IWidget.method(6).invoke(self._obj, [_dynwinrt_delegate(callback, "
         ));
         assert!(code.contains("def subscribe_changed(self, callback:"));
-        assert!(code.contains("if not _active[0]:"));
-        assert!(code.contains("self.off_changed(_token)"));
-        assert!(code.contains("except Exception:\n                _active[0] = True"));
-        assert!(code.contains("def once_changed(self, callback:"));
         assert!(code.contains(
-            "raise TypeError('once_changed requires a Python callable; \
-             use on_changed or subscribe_changed for native delegates')"
+            "return _dynwinrt_subscribe_event(self.on_changed, self.off_changed, callback)"
         ));
-        assert!(code.contains("if not _state[0]:"));
-        assert!(code.contains("_state[0] = False"));
-        assert!(code.contains("if not _state[0]:\n            _unsubscribe()"));
+        assert!(code.contains("def once_changed(self, callback:"));
+        assert!(
+            code.contains(
+                "return _dynwinrt_once_event(self.subscribe_changed, callback, 'changed')"
+            )
+        );
+        let runtime = super::super::generator::generate_runtime_support_module();
+        assert!(runtime.contains("if not _active[0]:"));
+        assert!(runtime.contains("except Exception:\n            _active[0] = True"));
+        assert!(runtime.contains("f'once_{event_name} requires a Python callable; '"));
+        assert!(runtime.contains("if not _state[0]:"));
+        assert!(runtime.contains("_state[0] = False"));
+        assert!(runtime.contains("if not _state[0]:\n        _unsubscribe()"));
     }
 
     #[test]

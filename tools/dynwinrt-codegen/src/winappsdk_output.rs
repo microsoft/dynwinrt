@@ -13,7 +13,6 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const MANIFEST: &str = ".dynwinrt-winappsdk.json";
 const CONFIG: &str = "_winappsdk.json";
-const WHEEL_HOOK: &str = "_dynwinrt_build/wheel.py";
 const DLL_NAME: &str = "Microsoft.WindowsAppRuntime.Bootstrap.dll";
 const NOTICE: &str = "_native/winappsdk/NOTICE.txt";
 const LICENSE: &str = "_native/winappsdk/LICENSE.txt";
@@ -512,7 +511,7 @@ fn read_manifest(output: &Path) -> Result<Option<Manifest>, String> {
             !mapped(&dll_path(arch)).is_ok_and(|path| manifest.files.get(&path) == Some(hash))
         })
         || (manifest.language == "py"
-            && !["_winappsdk.py", WHEEL_HOOK, "MANIFEST.in"]
+            && !["_winappsdk.py"]
                 .iter()
                 .all(|path| mapped(path).is_ok_and(|path| manifest.files.contains_key(&path))))
         || (manifest.language == "js" && !manifest.files.contains_key("_winappsdk.cjs"))
@@ -524,6 +523,26 @@ fn read_manifest(output: &Path) -> Result<Option<Manifest>, String> {
     Ok(Some(manifest))
 }
 
+pub(crate) fn python_platform_tags(output: &Path) -> Result<Vec<String>, String> {
+    let Some(manifest) = read_manifest(output)? else {
+        return Ok(Vec::new());
+    };
+    Ok(manifest
+        .configuration
+        .dlls
+        .keys()
+        .map(|arch| {
+            if arch == "x64" {
+                "win_amd64".to_string()
+            } else {
+                "win_arm64".to_string()
+            }
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
 fn valid_hash(hash: &str) -> bool {
     hash.len() == 64
         && hash
@@ -532,11 +551,8 @@ fn valid_hash(hash: &str) -> bool {
 }
 
 fn resource_path(output: &Path, language: &str, relative: &str) -> Result<String, String> {
-    if language != "py" || relative == "MANIFEST.in" {
+    if language != "py" {
         return Ok(relative.into());
-    }
-    if relative == WHEEL_HOOK {
-        return Ok(format!("src/{WHEEL_HOOK}"));
     }
     let layout = super::python_output_layout(output)?;
     Ok(format!("src/{}/{relative}", layout.import_name))
@@ -553,7 +569,7 @@ fn allowed_files(
         .chain(config.dlls.keys().map(|arch| dll_path(arch)))
         .chain(
             if language == "py" {
-                vec!["_winappsdk.py", "_winappsdk.pyi", WHEEL_HOOK, "MANIFEST.in"]
+                vec!["_winappsdk.py", "_winappsdk.pyi"]
             } else {
                 vec!["_winappsdk.cjs"]
             }
@@ -792,16 +808,6 @@ impl Bundle {
         if self.manifest.language == "py" {
             self.contents
                 .insert("_winappsdk.py".into(), python_provider().into_bytes());
-            self.contents
-                .insert(WHEEL_HOOK.into(), self.python_wheel_hook().into_bytes());
-            self.contents.insert(
-                "MANIFEST.in".into(),
-                format!(
-                    "{}include src/{WHEEL_HOOK}\n",
-                    super::GENERATED_PYTHON_HEADER
-                )
-                .into_bytes(),
-            );
             if pyi {
                 self.contents.insert(
                     "_winappsdk.pyi".into(),
@@ -893,36 +899,6 @@ impl Bundle {
             decorate_javascript_package(output, &self.manifest)?;
         }
         Ok(())
-    }
-
-    fn python_wheel_hook(&self) -> String {
-        let platforms = self
-            .manifest
-            .configuration
-            .dlls
-            .keys()
-            .map(|arch| {
-                if arch == "x64" {
-                    "win_amd64"
-                } else {
-                    "win_arm64"
-                }
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>()
-            .join(".");
-        format!(
-            "{}\
-             from wheel.bdist_wheel import bdist_wheel\n\n\
-             class BootstrapWheel(bdist_wheel):\n\
-             \x20   def finalize_options(self):\n\
-             \x20       super().finalize_options()\n\
-             \x20       self.root_is_pure = False\n\n\
-             \x20   def get_tag(self):\n\
-             \x20       return ('py3', 'none', '{platforms}')\n",
-            super::GENERATED_PYTHON_HEADER
-        )
     }
 }
 

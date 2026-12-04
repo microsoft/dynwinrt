@@ -85,7 +85,11 @@ def verify_source(tag: str | None, release_version: str | None) -> None:
         ROOT / "tools" / "dynwinrt-codegen" / "src" / "codegen" / "package.rs"
     ).read_text(encoding="utf-8")
     assert f'requires-python = \\"{RUNTIME_REQUIRES}\\"' in generated_manifest
-    assert 'dependencies = [\\"dynwinrt=={runtime_version}\\"]' in generated_manifest
+    assert 'requires = []' in generated_manifest
+    assert 'build-backend = \\"_dynwinrt_build\\"' in generated_manifest
+    assert 'backend-path = [\\".\\"]' in generated_manifest
+    assert 'dependencies = [\\"{runtime_dep}\\"]' in generated_manifest
+    assert "pub fn python_runtime_dependency_spec(" in generated_manifest
 
     pyo3 = runtime_manifest["dependencies"]["pyo3"]
     assert Version(str(pyo3)) >= Version("0.29.0")
@@ -154,6 +158,7 @@ def verify_wheel(args: argparse.Namespace) -> None:
         names = archive.namelist()
         if args.package == "dynwinrt":
             assert "dynwinrt/auto_init.py" in names, "Missing opt-in Bootstrap module"
+            assert "dynwinrt/_contract.py" in names, "Missing runtime ABI contract module"
             assert any(name.endswith(".pyd") for name in names)
             assert any(name.endswith("/py.typed") for name in names)
             assert any(name.endswith(".pyi") for name in names)

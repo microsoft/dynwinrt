@@ -646,7 +646,7 @@ fn raw_async_interface_arguments_dispatch_to_their_native_slot() {
     let manifest = fs::read_to_string(package.join("pyproject.toml")).unwrap();
     assert!(
         manifest.contains(&format!(
-            "dependencies = [\"dynwinrt=={}\"]",
+            "dependencies = [\"dynwinrt>={},<",
             env!("CARGO_PKG_VERSION")
         )),
         "{manifest}"
@@ -895,7 +895,7 @@ fn colliding_legacy_support_names_keep_metadata_types_and_native_targets() {
             )
             .unwrap();
             assert!(
-                source.contains(&format!("\nclass {name}:")),
+                source.contains(&format!("\nclass {name}(")),
                 "{flavor}: {source}"
             );
             assert!(
@@ -913,7 +913,7 @@ fn colliding_legacy_support_names_keep_metadata_types_and_native_targets() {
         assert!(
             interface_source.contains("_dynwinrt_legacy_int_guard as _dynwinrt_legacy_int_guard_2")
                 && interface_source.contains("_dynwinrt_legacy_int_guard_2(")
-                && interface_source.contains("\nclass IIntGuardDispatch:"),
+                && interface_source.contains("\nclass IIntGuardDispatch("),
             "{flavor}: {interface_source}"
         );
         let iid_name = "IID_ARG_Tests_OverloadCompatibility_IAliasCanonical";
@@ -923,7 +923,7 @@ fn colliding_legacy_support_names_keep_metadata_types_and_native_targets() {
         )
         .unwrap();
         assert!(
-            iid_source.contains(&format!("\nclass {iid_name}:")),
+            iid_source.contains(&format!("\nclass {iid_name}(")),
             "{iid_source}"
         );
         assert!(

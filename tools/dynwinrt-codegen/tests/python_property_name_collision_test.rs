@@ -45,7 +45,7 @@ fn property_named_property_does_not_shadow_the_decorator() {
     let py = common::generate_class(&class, &known, &HashSet::new(), &HashSet::new());
     let pyi = common::generate_class_stub(&class, &known, &HashSet::new(), &HashSet::new());
 
-    assert!(py.contains("_property, _weakref_ref,"));
+    assert!(py.contains("_property"));
     assert!(pyi.contains("import builtins"));
     for name in ["property", "old_value"] {
         assert!(
