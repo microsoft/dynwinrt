@@ -602,18 +602,176 @@ fn generic_collections_of_delegates_project_callable_elements_and_values() {
 
 #[test]
 fn parameterized_delegate_collection_inputs_handle_null_safely() {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const IVECTOR_PIID: &str = "913337e9-11a1-4345-a3a2-4e7f956e222d";
+    const IMAP_PIID: &str = "3c2925fe-8519-45c1-aa79-197b6718c1c1";
+
     let notice_string = TypeMeta::Parameterized {
         namespace: "Contoso".into(),
         name: "Notice`1".into(),
         piid: "5d5168f9-0002-0003-0405-060708090a0b".into(),
         args: vec![TypeMeta::String],
     };
-    let vector = InterfaceMeta {
-        name: "IVector_Notice_String".into(),
+    let broken_notice = TypeMeta::Parameterized {
+        namespace: "Contoso".into(),
+        name: "BrokenNotice`1".into(),
+        piid: "5d5168fa-0002-0003-0405-060708090a0b".into(),
+        args: vec![TypeMeta::String],
+    };
+    let value_handler = TypeMeta::Delegate {
+        namespace: "Contoso".into(),
+        name: "ValueHandler".into(),
+        iid: "5d5168fb-0002-0003-0405-060708090a0b".into(),
+    };
+    let missing_handler = TypeMeta::Delegate {
+        namespace: "External".into(),
+        name: "MissingHandler".into(),
+        iid: "5d5168fc-0002-0003-0405-060708090a0b".into(),
+    };
+
+    let notice_name = dynwinrt_codegen::codegen::winrt::javascript::parameterized_name(
+        "Contoso",
+        "Notice`1",
+        "5d5168f9-0002-0003-0405-060708090a0b",
+        &[TypeMeta::String],
+    );
+    let broken_name = dynwinrt_codegen::codegen::winrt::javascript::parameterized_name(
+        "Contoso",
+        "BrokenNotice`1",
+        "5d5168fa-0002-0003-0405-060708090a0b",
+        &[TypeMeta::String],
+    );
+
+    let vec_type = |elem: TypeMeta| TypeMeta::Parameterized {
         namespace: "Windows.Foundation.Collections".into(),
-        iid: "913337e9-11a1-4345-a3a2-4e7f956e222d".into(),
-        generic_piid: Some("913337e9-11a1-4345-a3a2-4e7f956e222d".into()),
-        generic_args: vec![notice_string.clone()],
+        name: "IVector".into(),
+        piid: IVECTOR_PIID.into(),
+        args: vec![elem],
+    };
+    let map_type = |val: TypeMeta| TypeMeta::Parameterized {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IMap".into(),
+        piid: IMAP_PIID.into(),
+        args: vec![TypeMeta::String, val],
+    };
+
+    let vec_notice_name = dynwinrt_codegen::codegen::winrt::javascript::parameterized_name(
+        "Windows.Foundation.Collections",
+        "IVector",
+        IVECTOR_PIID,
+        std::slice::from_ref(&notice_string),
+    );
+    let map_notice_name = dynwinrt_codegen::codegen::winrt::javascript::parameterized_name(
+        "Windows.Foundation.Collections",
+        "IMap",
+        IMAP_PIID,
+        &[TypeMeta::String, notice_string.clone()],
+    );
+    let vec_value_name = dynwinrt_codegen::codegen::winrt::javascript::parameterized_name(
+        "Windows.Foundation.Collections",
+        "IVector",
+        IVECTOR_PIID,
+        std::slice::from_ref(&value_handler),
+    );
+    let vec_broken_name = dynwinrt_codegen::codegen::winrt::javascript::parameterized_name(
+        "Windows.Foundation.Collections",
+        "IVector",
+        IVECTOR_PIID,
+        std::slice::from_ref(&broken_notice),
+    );
+    let map_broken_name = dynwinrt_codegen::codegen::winrt::javascript::parameterized_name(
+        "Windows.Foundation.Collections",
+        "IMap",
+        IMAP_PIID,
+        &[TypeMeta::String, broken_notice.clone()],
+    );
+    let vec_missing_name = dynwinrt_codegen::codegen::winrt::javascript::parameterized_name(
+        "Windows.Foundation.Collections",
+        "IVector",
+        IVECTOR_PIID,
+        std::slice::from_ref(&missing_handler),
+    );
+
+    let notice_delegate = InterfaceMeta {
+        name: notice_name.clone(),
+        namespace: "Contoso".into(),
+        iid: "5d5168f9-0002-0003-0405-060708090a0b".into(),
+        generic_piid: Some("5d5168f9-0002-0003-0405-060708090a0b".into()),
+        generic_args: vec![TypeMeta::String],
+        methods: vec![
+            MethodMeta {
+                name: ".ctor".into(),
+                raw_name: ".ctor".into(),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "Invoke".into(),
+                raw_name: "Invoke".into(),
+                vtable_index: 3,
+                params: vec![ParamMeta {
+                    name: "value".into(),
+                    typ: TypeMeta::String,
+                    direction: ParamDirection::In,
+                }],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let value_delegate = InterfaceMeta {
+        name: "ValueHandler".into(),
+        namespace: "Contoso".into(),
+        iid: "5d5168fb-0002-0003-0405-060708090a0b".into(),
+        methods: vec![
+            MethodMeta {
+                name: ".ctor".into(),
+                raw_name: ".ctor".into(),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "Invoke".into(),
+                raw_name: "Invoke".into(),
+                vtable_index: 3,
+                params: vec![ParamMeta {
+                    name: "x".into(),
+                    typ: TypeMeta::I32,
+                    direction: ParamDirection::In,
+                }],
+                return_type: Some(TypeMeta::I32),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let broken_delegate = InterfaceMeta {
+        name: broken_name.clone(),
+        namespace: "Contoso".into(),
+        iid: String::new(),
+        methods: vec![
+            MethodMeta {
+                name: ".ctor".into(),
+                raw_name: ".ctor".into(),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "Invoke".into(),
+                raw_name: "Invoke".into(),
+                vtable_index: 3,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let make_vector = |name: String, elem: TypeMeta| InterfaceMeta {
+        name,
+        namespace: "Windows.Foundation.Collections".into(),
+        iid: IVECTOR_PIID.into(),
+        generic_piid: Some(IVECTOR_PIID.into()),
+        generic_args: vec![elem.clone()],
         methods: vec![
             MethodMeta {
                 name: "GetAt".into(),
@@ -624,7 +782,7 @@ fn parameterized_delegate_collection_inputs_handle_null_safely() {
                     typ: TypeMeta::U32,
                     direction: ParamDirection::In,
                 }],
-                return_type: Some(notice_string.clone()),
+                return_type: Some(elem.clone()),
                 ..Default::default()
             },
             MethodMeta {
@@ -634,7 +792,7 @@ fn parameterized_delegate_collection_inputs_handle_null_safely() {
                 params: vec![
                     ParamMeta {
                         name: "value".into(),
-                        typ: notice_string.clone(),
+                        typ: elem,
                         direction: ParamDirection::In,
                     },
                     ParamMeta {
@@ -649,49 +807,255 @@ fn parameterized_delegate_collection_inputs_handle_null_safely() {
         ],
         ..Default::default()
     };
+    let make_map = |name: String, val: TypeMeta| InterfaceMeta {
+        name,
+        namespace: "Windows.Foundation.Collections".into(),
+        iid: IMAP_PIID.into(),
+        generic_piid: Some(IMAP_PIID.into()),
+        generic_args: vec![TypeMeta::String, val.clone()],
+        methods: vec![
+            MethodMeta {
+                name: "Lookup".into(),
+                raw_name: "Lookup".into(),
+                vtable_index: 6,
+                params: vec![ParamMeta {
+                    name: "key".into(),
+                    typ: TypeMeta::String,
+                    direction: ParamDirection::In,
+                }],
+                return_type: Some(val),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "HasKey".into(),
+                raw_name: "HasKey".into(),
+                vtable_index: 8,
+                params: vec![ParamMeta {
+                    name: "key".into(),
+                    typ: TypeMeta::String,
+                    direction: ParamDirection::In,
+                }],
+                return_type: Some(TypeMeta::Bool),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let vec_notice = make_vector(vec_notice_name.clone(), notice_string.clone());
+    let map_notice = make_map(map_notice_name.clone(), notice_string.clone());
+    let vec_value = make_vector(vec_value_name.clone(), value_handler.clone());
+    let vec_broken = make_vector(vec_broken_name.clone(), broken_notice.clone());
+    let map_broken = make_map(map_broken_name.clone(), broken_notice.clone());
+    let vec_missing = make_vector(vec_missing_name.clone(), missing_handler.clone());
+
     let consumer = InterfaceMeta {
         name: "INoticeConsumer".into(),
         namespace: "Contoso".into(),
         iid: "66666666-6666-6666-6666-666666666666".into(),
-        methods: vec![MethodMeta {
-            name: "Accept".into(),
-            raw_name: "Accept".into(),
-            vtable_index: 6,
-            params: vec![ParamMeta {
-                name: "items".into(),
-                typ: TypeMeta::Parameterized {
-                    namespace: "Windows.Foundation.Collections".into(),
-                    name: "IVector".into(),
-                    piid: "913337e9-11a1-4345-a3a2-4e7f956e222d".into(),
-                    args: vec![notice_string],
-                },
-                direction: ParamDirection::In,
-            }],
-            ..Default::default()
-        }],
+        methods: vec![
+            MethodMeta {
+                name: "Accept".into(),
+                raw_name: "Accept".into(),
+                vtable_index: 6,
+                params: vec![ParamMeta {
+                    name: "items".into(),
+                    typ: vec_type(notice_string.clone()),
+                    direction: ParamDirection::In,
+                }],
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "AcceptArray".into(),
+                raw_name: "AcceptArray".into(),
+                vtable_index: 7,
+                params: vec![ParamMeta {
+                    name: "items".into(),
+                    typ: TypeMeta::Array(Box::new(notice_string.clone())),
+                    direction: ParamDirection::In,
+                }],
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "AcceptMap".into(),
+                raw_name: "AcceptMap".into(),
+                vtable_index: 8,
+                params: vec![ParamMeta {
+                    name: "items".into(),
+                    typ: map_type(notice_string.clone()),
+                    direction: ParamDirection::In,
+                }],
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "AcceptNonGeneric".into(),
+                raw_name: "AcceptNonGeneric".into(),
+                vtable_index: 9,
+                params: vec![
+                    ParamMeta {
+                        name: "items".into(),
+                        typ: vec_type(value_handler.clone()),
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "arr".into(),
+                        typ: TypeMeta::Array(Box::new(value_handler.clone())),
+                        direction: ParamDirection::In,
+                    },
+                ],
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "AcceptUnsupported".into(),
+                raw_name: "AcceptUnsupported".into(),
+                vtable_index: 10,
+                params: vec![
+                    ParamMeta {
+                        name: "items".into(),
+                        typ: vec_type(broken_notice.clone()),
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "arr".into(),
+                        typ: TypeMeta::Array(Box::new(broken_notice.clone())),
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "map".into(),
+                        typ: map_type(broken_notice.clone()),
+                        direction: ParamDirection::In,
+                    },
+                ],
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "AcceptUnknown".into(),
+                raw_name: "AcceptUnknown".into(),
+                vtable_index: 11,
+                params: vec![
+                    ParamMeta {
+                        name: "items".into(),
+                        typ: vec_type(missing_handler.clone()),
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "arr".into(),
+                        typ: TypeMeta::Array(Box::new(missing_handler.clone())),
+                        direction: ParamDirection::In,
+                    },
+                ],
+                ..Default::default()
+            },
+        ],
         ..Default::default()
     };
-    let notice_name = dynwinrt_codegen::codegen::winrt::javascript::parameterized_name(
-        "Contoso",
-        "Notice`1",
-        "5d5168f9-0002-0003-0405-060708090a0b",
-        &[TypeMeta::String],
-    );
+
+    let host_class = ClassMeta {
+        name: "NoticeHost".into(),
+        namespace: "Contoso".into(),
+        full_name: "Contoso.NoticeHost".into(),
+        default_interface: Some(InterfaceMeta {
+            name: "INoticeHost".into(),
+            namespace: "Contoso".into(),
+            iid: "77777777-7777-7777-7777-777777777777".into(),
+            methods: vec![
+                MethodMeta {
+                    name: "get_Notices".into(),
+                    raw_name: "get_Notices".into(),
+                    vtable_index: 6,
+                    return_type: Some(vec_type(notice_string.clone())),
+                    is_property_getter: true,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "put_Notices".into(),
+                    raw_name: "put_Notices".into(),
+                    vtable_index: 7,
+                    params: vec![ParamMeta {
+                        name: "value".into(),
+                        typ: vec_type(notice_string.clone()),
+                        direction: ParamDirection::In,
+                    }],
+                    is_property_setter: true,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "put_WriteOnlyNotices".into(),
+                    raw_name: "put_WriteOnlyNotices".into(),
+                    vtable_index: 8,
+                    params: vec![ParamMeta {
+                        name: "value".into(),
+                        typ: vec_type(value_handler.clone()),
+                        direction: ParamDirection::In,
+                    }],
+                    is_property_setter: true,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "TakeArray".into(),
+                    raw_name: "TakeArray".into(),
+                    vtable_index: 9,
+                    params: vec![ParamMeta {
+                        name: "items".into(),
+                        typ: TypeMeta::Array(Box::new(notice_string.clone())),
+                        direction: ParamDirection::In,
+                    }],
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "TakeMap".into(),
+                    raw_name: "TakeMap".into(),
+                    vtable_index: 10,
+                    params: vec![ParamMeta {
+                        name: "items".into(),
+                        typ: map_type(notice_string.clone()),
+                        direction: ParamDirection::In,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
     let known_types = HashSet::from([
-        "IVector_Notice_String".into(),
+        vec_notice_name.clone(),
+        map_notice_name.clone(),
+        vec_value_name.clone(),
+        vec_broken_name.clone(),
+        map_broken_name.clone(),
+        vec_missing_name.clone(),
         "INoticeConsumer".into(),
+        "NoticeHost".into(),
         notice_name.clone(),
+        "ValueHandler".into(),
+        broken_name.clone(),
     ]);
-    let delegates = HashSet::from([notice_name.clone()]);
-    let signatures = HashMap::from([(notice_name.clone(), "(value: string) => void".into())]);
+    let delegates = HashSet::from([
+        notice_name.clone(),
+        "ValueHandler".into(),
+        broken_name.clone(),
+    ]);
+    let all_delegates = [
+        notice_delegate.clone(),
+        value_delegate.clone(),
+        broken_delegate,
+    ];
+    let (signatures, sig_refs) = project::build_delegate_signatures(
+        &Default::default(),
+        &all_delegates,
+        &delegates,
+        &known_types,
+    );
 
     let vec_projected = project::project_interface(
         &Default::default(),
-        &vector,
+        &vec_notice,
         &known_types,
         &delegates,
         &signatures,
-        &HashMap::new(),
+        &sig_refs,
     );
     let vec_js = render_js::render(&vec_projected);
     let vec_dts = render_dts::render(&vec_projected);
@@ -699,7 +1063,7 @@ fn parameterized_delegate_collection_inputs_handle_null_safely() {
         vec_dts.contains(&format!(
             "indexOf(value: {notice_name}Callable | DynWinRtValue | null): number;"
         )) && vec_dts.contains(&format!(
-            "static create(items: ({notice_name}Callable | DynWinRtValue | null)[]): IVector_Notice_String;"
+            "static create(items: ({notice_name}Callable | DynWinRtValue | null)[]): {vec_notice_name};"
         )),
         "{vec_dts}"
     );
@@ -709,19 +1073,300 @@ fn parameterized_delegate_collection_inputs_handle_null_safely() {
         "{vec_js}"
     );
 
+    let vec_broken_dts = render_dts::render(&project::project_interface(
+        &Default::default(),
+        &vec_broken,
+        &known_types,
+        &delegates,
+        &signatures,
+        &sig_refs,
+    ));
+    assert!(
+        vec_broken_dts.contains("indexOf(value: DynWinRtValue | null): number;")
+            && vec_broken_dts.contains(&format!(
+                "static create(items: (DynWinRtValue | null)[]): {vec_broken_name};"
+            ))
+            && !vec_broken_dts.contains(&format!("import {{ {broken_name}")),
+        "{vec_broken_dts}"
+    );
+
     let consumer_projected = project::project_interface(
         &Default::default(),
         &consumer,
         &known_types,
         &delegates,
         &signatures,
-        &HashMap::new(),
+        &sig_refs,
     );
     let consumer_js = render_js::render(&consumer_projected);
+    let consumer_dts = render_dts::render(&consumer_projected);
     assert!(
         consumer_js
-            .contains("items.map(_i => (_i == null ? DynWinRtValue.nullValue() : _unwrap(_i)))"),
+            .contains("items.map(_i => (_i == null ? DynWinRtValue.nullValue() : _unwrap(_i)))")
+            && !consumer_js.contains(&format!("require('./{notice_name}.js')"))
+            && !consumer_js.contains("require('./ValueHandler.js')")
+            && !consumer_js.contains(&format!("require('./{broken_name}.js')"))
+            && !consumer_js.contains("require('./MissingHandler.js')"),
         "{consumer_js}"
+    );
+    assert!(
+        consumer_dts.contains(&format!(
+            "import {{ {notice_name}Callable }} from './{notice_name}.js';"
+        )) && consumer_dts.contains("import { ValueHandlerCallable } from './ValueHandler.js';")
+            && consumer_dts.contains(&format!(
+                "accept(items: {vec_notice_name} | ({notice_name}Callable | DynWinRtValue | null)[] | null): void;"
+            ))
+            && consumer_dts.contains(&format!(
+                "acceptArray(items: ({notice_name}Callable | DynWinRtValue | null)[]): void;"
+            ))
+            && consumer_dts.contains(&format!(
+                "acceptMap(items: {map_notice_name} | Map<string, {notice_name}Callable | DynWinRtValue | null> | null): void;"
+            ))
+            && consumer_dts.contains(&format!(
+                "acceptNonGeneric(items: {vec_value_name} | (ValueHandlerCallable | DynWinRtValue | null)[] | null, arr: (ValueHandlerCallable | DynWinRtValue | null)[]): void;"
+            ))
+            && consumer_dts.contains(&format!(
+                "acceptUnsupported(items: {vec_broken_name} | (DynWinRtValue | null)[] | null, arr: (DynWinRtValue | null)[], map: {map_broken_name} | Map<string, DynWinRtValue | null> | null): void;"
+            ))
+            && consumer_dts.contains(&format!(
+                "acceptUnknown(items: {vec_missing_name} | (DynWinRtValue | null)[] | null, arr: (DynWinRtValue | null)[]): void;"
+            ))
+            && !consumer_dts.contains(&format!("from './{broken_name}.js'"))
+            && !consumer_dts.contains("from './MissingHandler.js'")
+            && !consumer_dts.contains("MissingHandlerCallable"),
+        "{consumer_dts}"
+    );
+
+    let host_projected = project::project_class(
+        &Default::default(),
+        &host_class,
+        &known_types,
+        &delegates,
+        &HashSet::new(),
+        &signatures,
+        &sig_refs,
+    );
+    let host_js = render_js::render(&host_projected);
+    let host_dts = render_dts::render(&host_projected);
+    assert!(
+        !host_js.contains(&format!("require('./{notice_name}.js')"))
+            && !host_js.contains("require('./ValueHandler.js')"),
+        "{host_js}"
+    );
+    assert!(
+        host_dts.contains(&format!(
+            "import {{ {notice_name}Callable }} from './{notice_name}.js';"
+        )) && host_dts.contains("import { ValueHandlerCallable } from './ValueHandler.js';")
+            && host_dts.contains(&format!(
+                "set notices(value: {vec_notice_name} | ({notice_name}Callable | DynWinRtValue | null)[] | null);"
+            ))
+            && host_dts.contains(&format!(
+                "set writeOnlyNotices(value: {vec_value_name} | (ValueHandlerCallable | DynWinRtValue | null)[] | null);"
+            ))
+            && host_dts.contains(&format!(
+                "takeArray(items: ({notice_name}Callable | DynWinRtValue | null)[]): void;"
+            ))
+            && host_dts.contains(&format!(
+                "takeMap(items: {map_notice_name} | Map<string, {notice_name}Callable | DynWinRtValue | null> | null): void;"
+            )),
+        "{host_dts}"
+    );
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let tsc = std::env::var_os("DYNWINRT_TSC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            repo_root
+                .join("bindings")
+                .join("js")
+                .join("node_modules")
+                .join("typescript")
+                .join("bin")
+                .join("tsc")
+        });
+    if !tsc.is_file() {
+        assert!(
+            std::env::var("DYNWINRT_REQUIRE_TSC").as_deref() != Ok("1"),
+            "Missing TypeScript compiler"
+        );
+        return;
+    }
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("delegate-container-dts-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let pkg = dir.join("node_modules").join("@microsoft").join("dynwinrt");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r#"{"name":"@microsoft/dynwinrt","types":"index.d.ts"}"#,
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("index.d.ts"),
+        "export declare class DynWinRtType {}\n\
+         export declare class WinGuid {}\n\
+         export declare class DynWinRtValue { release(): void; }\n\
+         export declare class DynWinRtMethodSig {}\n\
+         export declare class DynWinRtArray {}\n\
+         export declare class DynWinRtStruct {}\n\
+         export declare class DynWinRtDelegate { toValue(): DynWinRtValue; release(): void; }\n\
+         export declare class DynWinRtDelegateMethod {}\n\
+         export declare class DynWinRtInterfacePlan {}\n\
+         export declare class DynWinRtImplementation {}\n\
+         export declare class DynWinRtImplementationHandle<T = unknown> { readonly value: T; dispose(): void; }\n\
+         export declare class DynWinRtImplementationDescriptor {}\n\
+         export declare type DynWinRtImplementationOptions<T = unknown> = { interfaces?: T };\n\
+         export declare type DynWinRtImplementationType = unknown;\n",
+    )
+    .unwrap();
+
+    for (name, content) in [
+        (
+            format!("{notice_name}.d.ts"),
+            render_dts::render(&project::project_delegate(
+                &Default::default(),
+                &notice_delegate,
+                &known_types,
+                &signatures,
+                &sig_refs,
+            )),
+        ),
+        (
+            "ValueHandler.d.ts".into(),
+            render_dts::render(&project::project_delegate(
+                &Default::default(),
+                &value_delegate,
+                &known_types,
+                &signatures,
+                &sig_refs,
+            )),
+        ),
+        (format!("{vec_notice_name}.d.ts"), vec_dts),
+        (
+            format!("{map_notice_name}.d.ts"),
+            render_dts::render(&project::project_interface(
+                &Default::default(),
+                &map_notice,
+                &known_types,
+                &delegates,
+                &signatures,
+                &sig_refs,
+            )),
+        ),
+        (
+            format!("{vec_value_name}.d.ts"),
+            render_dts::render(&project::project_interface(
+                &Default::default(),
+                &vec_value,
+                &known_types,
+                &delegates,
+                &signatures,
+                &sig_refs,
+            )),
+        ),
+        (format!("{vec_broken_name}.d.ts"), vec_broken_dts),
+        (
+            format!("{map_broken_name}.d.ts"),
+            render_dts::render(&project::project_interface(
+                &Default::default(),
+                &map_broken,
+                &known_types,
+                &delegates,
+                &signatures,
+                &sig_refs,
+            )),
+        ),
+        (
+            format!("{vec_missing_name}.d.ts"),
+            render_dts::render(&project::project_interface(
+                &Default::default(),
+                &vec_missing,
+                &known_types,
+                &delegates,
+                &signatures,
+                &sig_refs,
+            )),
+        ),
+        ("INoticeConsumer.d.ts".into(), consumer_dts),
+        ("NoticeHost.d.ts".into(), host_dts),
+    ] {
+        fs::write(dir.join(name), content).unwrap();
+    }
+
+    let consumer_ts = format!(
+        r#"
+import {{ DynWinRtValue }} from '@microsoft/dynwinrt';
+import {{ {notice_name}Callable }} from './{notice_name}.js';
+import {{ ValueHandlerCallable }} from './ValueHandler.js';
+import {{ INoticeConsumer }} from './INoticeConsumer.js';
+import {{ NoticeHost }} from './NoticeHost.js';
+
+declare const consumer: INoticeConsumer;
+declare const host: NoticeHost;
+declare const notice: {notice_name}Callable;
+declare const valueHandler: ValueHandlerCallable;
+declare const raw: DynWinRtValue;
+
+consumer.accept([notice, raw, null]);
+consumer.accept(null);
+consumer.acceptArray([notice, raw, null]);
+consumer.acceptMap(new Map<string, {notice_name}Callable | DynWinRtValue | null>([['a', notice], ['b', raw], ['c', null]]));
+consumer.acceptNonGeneric([valueHandler, raw, null], [valueHandler, raw, null]);
+consumer.acceptUnsupported([raw, null], [raw, null], new Map<string, DynWinRtValue | null>([['a', raw], ['b', null]]));
+consumer.acceptUnknown([raw, null], [raw, null]);
+
+host.notices = [notice, raw, null];
+host.notices = null;
+host.writeOnlyNotices = [valueHandler, raw, null];
+host.takeArray([notice, raw, null]);
+host.takeMap(new Map<string, {notice_name}Callable | DynWinRtValue | null>([['a', notice], ['b', raw], ['c', null]]));
+
+// @ts-expect-error Bare JS callback functions cannot be passed inside container inputs.
+consumer.accept([(s: string) => {{ void s; }}]);
+// @ts-expect-error Bare JS callback functions cannot be passed inside array inputs.
+consumer.acceptArray([(s: string) => {{ void s; }}]);
+// @ts-expect-error Bare JS callback functions cannot be passed inside Map inputs.
+consumer.acceptMap(new Map([['a', (s: string) => {{ void s; }}]]));
+// @ts-expect-error Bare JS callback functions cannot be passed inside class collection setters.
+host.notices = [(s: string) => {{ void s; }}];
+// @ts-expect-error Wrong delegate callable must be rejected in container inputs.
+consumer.accept([valueHandler]);
+// @ts-expect-error Wrong delegate callable must be rejected in array inputs.
+consumer.acceptArray([valueHandler]);
+// @ts-expect-error Unsupported delegate containers only accept raw DynWinRtValue or null.
+consumer.acceptUnsupported([notice], [raw], null);
+"#
+    );
+    let consumer_path = dir.join("consumer.ts");
+    fs::write(&consumer_path, consumer_ts).unwrap();
+
+    let checked = Command::new("node")
+        .arg(&tsc)
+        .args([
+            "--noEmit",
+            "--strict",
+            "--target",
+            "ES2022",
+            "--module",
+            "Node16",
+            "--moduleResolution",
+            "Node16",
+        ])
+        .arg(&consumer_path)
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        checked.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
     );
 }
 

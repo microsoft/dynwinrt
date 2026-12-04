@@ -65,7 +65,12 @@ pub fn implementation_helper_records(interface: &InterfaceMeta) -> Vec<Implement
             .collect();
     }
     let context = JavaScriptProjectionContext::default();
-    let projection = implementation::project(&context, interface, &Default::default());
+    let projection = implementation::project(
+        &context,
+        interface,
+        &Default::default(),
+        &Default::default(),
+    );
     if projection.supported {
         interface_helpers(interface, false)
     } else {

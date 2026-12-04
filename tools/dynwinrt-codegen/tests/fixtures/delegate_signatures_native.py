@@ -218,6 +218,18 @@ with RoApartment(), projected_lifetime_scope():
             raise AssertionError("_dynwinrt_wrap_delegates must propagate element failure")
         assert e0.released and e0.cast_released and e1.released and e2.released and e3.released
 
+        # Trailing values[count:] cleanup also guards release() failures so all trailing items are released
+        # and projected results are still returned cleanly.
+        t0 = FailingElem(False)
+        t1 = FailingElem(False, release_boom=True)
+        t2 = FailingElem(False)
+        trailing_results = runtime_mod._dynwinrt_wrap_delegates(
+            "tests__callbacks__value_handler", "ValueHandlerFromValue", [t0, t1, t2], 1
+        )
+        assert len(trailing_results) == 1 and callable(trailing_results[0])
+        assert t0.released and t1.released and t2.released
+        release_projected(trailing_results[0])
+
         assert owner.value.use_arrays(array_handler)
         assert callbacks == 5
         assert owner.value.use_value(stored) == 6

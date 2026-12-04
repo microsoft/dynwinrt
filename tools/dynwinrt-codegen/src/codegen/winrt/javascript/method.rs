@@ -122,10 +122,11 @@ pub(crate) fn ts_notification_param_type(
 }
 
 /// Collection inputs also accept their JS-native equivalent and an absent reference.
-pub(crate) fn ts_param_type_dts(
+pub(crate) fn ts_param_type_dts_with_element(
     context: &JavaScriptProjectionContext,
     typ: &TypeMeta,
     known: &HashSet<String>,
+    element_input: impl Fn(&TypeMeta) -> String,
 ) -> String {
     // Array params: show as T[] in DTS (runtime uses DynWinRtArray but users pass arrays).
     // For byte[] (U8) also advertise Uint8Array — far more memory-efficient than
@@ -134,24 +135,35 @@ pub(crate) fn ts_param_type_dts(
         if matches!(inner.as_ref(), TypeMeta::U8) {
             return "Uint8Array | number[]".to_string();
         }
-        let elem_ts = ts_reference_input_type(context, inner, known);
+        let elem_ts = element_input(inner);
         return ts_array_type(&elem_ts);
     }
     if let Some(collection) = CollectionInput::from_type(typ) {
         let base = ts_param_type_safe(context, typ, known);
         return match collection {
             CollectionInput::Vector(element) => {
-                let elem_ts = ts_reference_input_type(context, element, known);
+                let elem_ts = element_input(element);
                 format!("{} | {} | null", base, ts_array_type(&elem_ts))
             }
             CollectionInput::Map(key, value) | CollectionInput::MapView(key, value) => {
-                let k_ts = ts_reference_input_type(context, key, known);
-                let v_ts = ts_reference_input_type(context, value, known);
+                let k_ts = element_input(key);
+                let v_ts = element_input(value);
                 format!("{} | Map<{}, {}> | null", base, k_ts, v_ts)
             }
         };
     }
     ts_param_type_safe(context, typ, known)
+}
+
+#[cfg(test)]
+pub(crate) fn ts_param_type_dts(
+    context: &JavaScriptProjectionContext,
+    typ: &TypeMeta,
+    known: &HashSet<String>,
+) -> String {
+    ts_param_type_dts_with_element(context, typ, known, |element| {
+        ts_reference_input_type(context, element, known)
+    })
 }
 
 pub(crate) fn ts_return_type_safe(

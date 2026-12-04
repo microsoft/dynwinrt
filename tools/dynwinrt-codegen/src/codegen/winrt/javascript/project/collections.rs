@@ -84,20 +84,6 @@ fn ts_array_from_items(
     ))
 }
 
-fn collection_input_ts(
-    context: &JavaScriptProjectionContext,
-    typ: &TypeMeta,
-    known_types: &HashSet<String>,
-    delegate_names: &HashSet<String>,
-    delegate_sigs: &HashMap<String, String>,
-) -> String {
-    if let Some(name) = supported_delegate_name(context, typ, delegate_names, delegate_sigs) {
-        let callable = context.delegate_helper_name(&name, "delegate-callable", "Callable");
-        return format!("{callable} | DynWinRtValue | null");
-    }
-    ts_reference_input_type(context, typ, known_types)
-}
-
 pub(super) fn project_collection_helpers(
     context: &JavaScriptProjectionContext,
     iface: &InterfaceMeta,

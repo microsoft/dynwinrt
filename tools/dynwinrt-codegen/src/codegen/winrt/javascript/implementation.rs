@@ -252,6 +252,17 @@ impl Projector<'_> {
         self.delegate_index(typ).is_some()
             || self.context.delegate_name(typ).is_some()
             || matches!(typ, TypeMeta::Interface { name, .. } if self.delegate_type_names.contains(name))
+            || matches!(
+                typ,
+                TypeMeta::Parameterized {
+                    namespace,
+                    name,
+                    piid,
+                    args,
+                } if self.delegate_type_names.contains(
+                    &self.context.projected_parameterized_name(namespace, name, piid, args)
+                )
+            )
     }
 
     fn output_names(&self, method: &ImplementationMethod) -> Result<Vec<String>, String> {
@@ -429,28 +440,32 @@ impl Projector<'_> {
                 _ => "number".into(),
             },
             ImplementationAbi::Reference => {
-                let name = match &typ.metadata {
-                    TypeMeta::RuntimeClass { name, .. } | TypeMeta::Interface { name, .. }
-                        if self.known.contains(name) =>
-                    {
-                        name.clone()
-                    }
-                    TypeMeta::Parameterized {
-                        namespace,
-                        name,
-                        piid,
-                        args,
-                    } => {
-                        let concrete = self
-                            .context
-                            .projected_parameterized_name(namespace, name, piid, args);
-                        if self.known.contains(&concrete) {
-                            concrete
-                        } else {
-                            "DynWinRtValue".into()
+                let name = if self.is_delegate_type(&typ.metadata) {
+                    "DynWinRtValue".into()
+                } else {
+                    match &typ.metadata {
+                        TypeMeta::RuntimeClass { name, .. } | TypeMeta::Interface { name, .. }
+                            if self.known.contains(name) =>
+                        {
+                            name.clone()
                         }
+                        TypeMeta::Parameterized {
+                            namespace,
+                            name,
+                            piid,
+                            args,
+                        } => {
+                            let concrete = self
+                                .context
+                                .projected_parameterized_name(namespace, name, piid, args);
+                            if self.known.contains(&concrete) {
+                                concrete
+                            } else {
+                                "DynWinRtValue".into()
+                            }
+                        }
+                        _ => "DynWinRtValue".into(),
                     }
-                    _ => "DynWinRtValue".into(),
                 };
                 if writing && name != "DynWinRtValue" && self.interface.is_delegate() {
                     format!("{name} | DynWinRtValue | null")
@@ -1058,10 +1073,10 @@ pub(super) fn project(
     context: &JavaScriptProjectionContext,
     iface: &InterfaceMeta,
     known: &HashSet<String>,
+    delegate_type_names: &HashSet<String>,
 ) -> ImplementationProjection {
-    let empty = HashSet::new();
     let result = project_implementation(iface)
-        .and_then(|plan| project_validated(context, iface, known, &empty, &plan));
+        .and_then(|plan| project_validated(context, iface, known, delegate_type_names, &plan));
     result.unwrap_or_else(|reason| ImplementationProjection {
         factory_body: format!(
             "    static implementation() {{ throw new TypeError({0}); }}\n    static implement() {{ throw new TypeError({0}); }}\n", quote(&reason)

@@ -27,25 +27,6 @@ fn projected_method_outputs(method: &MethodMeta) -> Vec<(usize, &TypeMeta)> {
     outputs
 }
 
-fn is_projected_delegate_type(
-    context: &JavaScriptProjectionContext,
-    typ: Option<&TypeMeta>,
-    delegate_names: &HashSet<String>,
-) -> bool {
-    match typ {
-        Some(TypeMeta::Delegate { .. }) => true,
-        Some(TypeMeta::Interface { name, .. }) => delegate_names.contains(name),
-        Some(TypeMeta::Parameterized {
-            namespace,
-            name,
-            piid,
-            args,
-        }) => delegate_names
-            .contains(&context.projected_parameterized_name(namespace, name, piid, args)),
-        _ => false,
-    }
-}
-
 pub(super) fn projected_ts_return_type(
     context: &JavaScriptProjectionContext,
     typ: Option<&TypeMeta>,
@@ -1075,7 +1056,13 @@ pub(super) fn project_instance_method(
                 .first()
                 .map(|p| {
                     if CollectionInput::from_type(&p.typ).is_some() {
-                        ts_param_type_dts(context, &p.typ, known_types)
+                        projected_param_type_dts(
+                            context,
+                            &p.typ,
+                            known_types,
+                            delegate_type_names,
+                            delegate_sigs,
+                        )
                     } else {
                         ts_param_type_safe(context, &p.typ, known_types)
                     }
@@ -1622,7 +1609,15 @@ fn find_setter_for_property(
         }
         (ireference_inner_type(&param.typ).is_some()
             || CollectionInput::from_type(&param.typ).is_some())
-        .then(|| ts_param_type_dts(context, &param.typ, known_types))
+        .then(|| {
+            projected_param_type_dts(
+                context,
+                &param.typ,
+                known_types,
+                delegate_names,
+                delegate_sigs,
+            )
+        })
     });
     Some((
         setter_line(

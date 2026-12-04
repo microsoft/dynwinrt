@@ -57,8 +57,12 @@ pub fn generate_index(
         if is_delegate {
             continue;
         }
-        let implementation =
-            super::implementation::project(&Default::default(), iface, &HashSet::new());
+        let implementation = super::implementation::project(
+            &Default::default(),
+            iface,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
         if !implementation.exports.is_empty() {
             out.push_str(&format!(
                 "export type {{ {} }} from './{}.js';\n",

@@ -356,7 +356,10 @@ def _dynwinrt_wrap_delegates(module, name, values, limit=None):
             raise
     for remaining in values[count:]:
         if not remaining.is_released():
-            remaining.release()
+            try:
+                remaining.release()
+            except Exception:
+                pass
     return results
 
 
