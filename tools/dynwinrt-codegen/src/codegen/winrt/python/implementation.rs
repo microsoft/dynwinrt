@@ -30,6 +30,7 @@ pub(super) const HELPER_IMPORTS: &str = "\
 from ._runtime import (
     _implementation_check, _implementation_field, _implementation_array,
     _implementation_reference, _implementation_sync, _implementation_handler,
+    _threading_lock,
 )
 ";
 
@@ -1231,7 +1232,7 @@ fn project_validated(
         ));
     }
     support.push_str(&format!(
-        "\n_implementation_plan = None\n\ndef _get_implementation_plan():\n    global _implementation_plan\n    if _implementation_plan is None:\n        _implementation_plan = DynWinRTInterfacePlan.create({}, DynWinRTType.interface(WinGUID.parse({})), [\n            {}\n        ], [{}])\n    return _implementation_plan\n\n",
+        "\n_implementation_plan = None\n_implementation_plan_lock = _threading_lock()\n\ndef _get_implementation_plan():\n    global _implementation_plan\n    plan = _implementation_plan\n    if plan is None:\n        with _implementation_plan_lock:\n            plan = _implementation_plan\n            if plan is None:\n                plan = DynWinRTInterfacePlan.create({}, DynWinRTType.interface(WinGUID.parse({})), [\n            {}\n        ], [{}])\n                _implementation_plan = plan\n    return plan\n\n",
         quote(&plan.name), quote(&plan.iid), descriptors.join(",\n            "),
         plan.required_interfaces.iter().map(|typ| projector.iid(typ)).collect::<Vec<_>>().join(", ")
     ));

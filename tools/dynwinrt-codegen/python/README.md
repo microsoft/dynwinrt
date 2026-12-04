@@ -76,6 +76,7 @@ results from generated factories and methods (for example,
 | `--no-pyi` | Omit `.pyi` files and the `py.typed` marker. |
 | `--winappsdk-version MAJOR.MINOR` | Stable SDK product version, such as `2.5`, not a NuGet servicing version. Requires `--winappsdk-bootstrap-path`. |
 | `--winappsdk-bootstrap-path PATH` | Bootstrap DLL file or recursively searched directory; repeat for multiple inputs. Requires `--winappsdk-version`. |
+| `--native-dll-path PATH` | Third-party WinRT component DLL file or recursively searched directory to bundle in generated Python packages; repeat for multiple inputs. Architecture (x64/arm64) comes from each PE header. |
 
 Use `--lang py` for every Python generation command. Run
 `dynwinrt-codegen generate --help` for the complete command reference.
@@ -114,17 +115,42 @@ call **`dynwinrt.init_winappsdk()`** without passing a project root, version, pa
 or environment variable, even before importing the generated projection.
 Initialization remains an explicit application action.
 
-Normal wheel installs and `pip install -e` work independently of the runtime
-working directory. A generated source folder added only to `sys.path`, without
-installing its distribution metadata, is not automatically discovered; the
-runtime's explicit version/path API remains available. Moving an editable source
-tree requires reinstalling it. Zip imports and frozen-app resource extraction
-are not supported by this configuration provider.
+Normal wheel installs, `pip install -e`, and PyInstaller frozen applications
+work independently of the runtime working directory. A generated source folder
+added only to `sys.path`, without installing its distribution metadata, is not
+automatically discovered; the runtime's explicit version/path API remains
+available. Moving an editable source tree requires reinstalling it. Generated
+packages publish a `pyinstaller40` `hook-dirs` entry point so PyInstaller
+collects lazy submodules, package metadata, and bundled `_native/` DLLs with
+`sys._MEIPASS` resolution and SHA-256 verification.
 
 The generated wheel is Windows/platform-specific, with a compressed
 `py3-none-win_amd64.win_arm64` tag when both DLLs are present. A small build-only
 setuptools hook supplies the tag and is retained in sdists, not installed as
-runtime code. Matching `dynwinrt` CPython 3.11-3.14 wheels are still required.
+runtime code. Matching `dynwinrt` CPython 3.11–3.15 (including 3.14t/3.15t)
+wheels are still required.
+
+### Bundling third-party component DLLs
+
+Pass `--native-dll-path` (repeatable) to bundle third-party WinRT component DLLs
+and their sibling dependencies inside a generated Python package:
+
+```powershell
+dynwinrt-codegen generate `
+  --winmd .\Contoso.Widgets.winmd `
+  --lang py --output .\contoso_bindings `
+  --native-dll-path .\bin\x64\Contoso.Widgets.dll `
+  --native-dll-path .\bin\arm64\Contoso.Widgets.dll
+python -m pip install .\contoso_bindings
+```
+
+Each DLL's architecture (`x64` or `arm64`) is read from its PE header and placed
+under `_native/components/<arch>/` alongside `_native_dlls.json` (SHA-256
+digests) and `_native_dlls.py`. Importing the generated package verifies the
+digests for the running interpreter's architecture and calls
+`dynwinrt.add_component_dll_directory()` automatically. When combined with
+`--winappsdk-bootstrap-path`, the wheel platform tag uses the architectures
+supported by both bundles.
 
 `MAJOR.MINOR` identifies the stable product, not a NuGet patch version or the
 DLL's FileVersion. Metadata/configuration presence does not prove that an
@@ -178,7 +204,7 @@ dynwinrt-codegen generate `
 ## Generated output
 
 The output is an installable Python package. Its generated `pyproject.toml` pins
-`dynwinrt` to the generator's exact version and requires CPython 3.11–3.14.
+`dynwinrt` to the generator's exact version and requires CPython 3.11–3.15.
 `.pyi` files and a `py.typed` marker are emitted by default.
 
 `--output` is the **installable project root**, not the import package directory:

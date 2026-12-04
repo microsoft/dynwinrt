@@ -434,14 +434,14 @@ extends:
                     throw "GitHub release target '$($release.target_commitish)' does not match $(Build.SourceVersion)"
                   }
                   $wheels = @($release.assets | Where-Object name -Like '*.whl')
-                  if ($wheels.Count -eq 10) {
+                  if ($wheels.Count -eq 16) {
                     $ready = $true
                     break
                   }
-                  if ($wheels.Count -gt 10) {
-                    throw "Expected 10 Python wheel assets, found $($wheels.Count)"
+                  if ($wheels.Count -gt 16) {
+                    throw "Expected 16 Python wheel assets, found $($wheels.Count)"
                   }
-                  Write-Host "Waiting for Python release wheels ($($wheels.Count)/10, attempt $attempt/120)..."
+                  Write-Host "Waiting for Python release wheels ($($wheels.Count)/16, attempt $attempt/120)..."
                   Start-Sleep -Seconds 30
                 }
                 if (-not $ready) {
@@ -573,8 +573,8 @@ extends:
                   New-Item $destination -ItemType Directory -Force | Out-Null
                   $wheels = @(Get-ChildItem '$(Pipeline.Workspace)/python-packages' `
                     -Filter 'dynwinrt-*.whl' -File -Recurse)
-                  if ($wheels.Count -ne 8) {
-                    throw "Expected 8 dynwinrt wheels, found $($wheels.Count)"
+                  if ($wheels.Count -ne 14) {
+                    throw "Expected 14 dynwinrt wheels, found $($wheels.Count)"
                   }
                   $wheels | Copy-Item -Destination $destination
 

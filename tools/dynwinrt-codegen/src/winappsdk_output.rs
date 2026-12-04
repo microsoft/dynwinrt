@@ -778,7 +778,20 @@ pub(crate) fn owns(output: &Path, relative: &Path) -> Result<bool, String> {
 }
 
 impl Bundle {
-    pub(crate) fn write(mut self, output: &Path, pyi: bool) -> Result<(), String> {
+    pub(crate) fn architectures(&self) -> BTreeSet<String> {
+        self.manifest.configuration.dlls.keys().cloned().collect()
+    }
+
+    pub(crate) fn write(self, output: &Path, pyi: bool) -> Result<(), String> {
+        self.write_with_wheel_architectures(output, pyi, None)
+    }
+
+    pub(crate) fn write_with_wheel_architectures(
+        mut self,
+        output: &Path,
+        pyi: bool,
+        wheel_architectures: Option<&BTreeSet<String>>,
+    ) -> Result<(), String> {
         self.contents.insert(
             CONFIG.into(),
             format!(
@@ -792,8 +805,13 @@ impl Bundle {
         if self.manifest.language == "py" {
             self.contents
                 .insert("_winappsdk.py".into(), python_provider().into_bytes());
-            self.contents
-                .insert(WHEEL_HOOK.into(), self.python_wheel_hook().into_bytes());
+            let effective_arches: BTreeSet<String> = wheel_architectures
+                .cloned()
+                .unwrap_or_else(|| self.architectures());
+            self.contents.insert(
+                WHEEL_HOOK.into(),
+                render_python_wheel_hook(&effective_arches).into_bytes(),
+            );
             self.contents.insert(
                 "MANIFEST.in".into(),
                 format!(
@@ -894,36 +912,33 @@ impl Bundle {
         }
         Ok(())
     }
+}
 
-    fn python_wheel_hook(&self) -> String {
-        let platforms = self
-            .manifest
-            .configuration
-            .dlls
-            .keys()
-            .map(|arch| {
-                if arch == "x64" {
-                    "win_amd64"
-                } else {
-                    "win_arm64"
-                }
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>()
-            .join(".");
-        format!(
-            "{}\
-             from wheel.bdist_wheel import bdist_wheel\n\n\
-             class BootstrapWheel(bdist_wheel):\n\
-             \x20   def finalize_options(self):\n\
-             \x20       super().finalize_options()\n\
-             \x20       self.root_is_pure = False\n\n\
-             \x20   def get_tag(self):\n\
-             \x20       return ('py3', 'none', '{platforms}')\n",
-            super::GENERATED_PYTHON_HEADER
-        )
-    }
+pub(crate) fn render_python_wheel_hook(architectures: &BTreeSet<String>) -> String {
+    let platforms = architectures
+        .iter()
+        .map(|arch| {
+            if arch == "x64" {
+                "win_amd64"
+            } else {
+                "win_arm64"
+            }
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join(".");
+    format!(
+        "{}\
+         from wheel.bdist_wheel import bdist_wheel\n\n\
+         class BootstrapWheel(bdist_wheel):\n\
+         \x20   def finalize_options(self):\n\
+         \x20       super().finalize_options()\n\
+         \x20       self.root_is_pure = False\n\n\
+         \x20   def get_tag(self):\n\
+         \x20       return ('py3', 'none', '{platforms}')\n",
+        super::GENERATED_PYTHON_HEADER
+    )
 }
 
 fn python_provider() -> String {
@@ -931,9 +946,16 @@ fn python_provider() -> String {
         "{}\
          \"\"\"Generated SDK configuration; importing this module does not initialize anything.\"\"\"\n\
          import json\n\
-         from pathlib import Path\n\n\
+         from pathlib import Path\n\
+         import sys\n\n\
          def get_config() -> tuple[str, dict[str, object]]:\n\
          \x20   root = Path(__file__).resolve().parent\n\
+         \x20   if not (root / '{CONFIG}').is_file():\n\
+         \x20       meipass = getattr(sys, '_MEIPASS', None)\n\
+         \x20       if meipass is not None:\n\
+         \x20           candidate = Path(meipass) / (__package__ or root.name)\n\
+         \x20           if (candidate / '{CONFIG}').is_file():\n\
+         \x20               root = candidate\n\
          \x20   return str(root), json.loads((root / '{CONFIG}').read_text(encoding='utf-8'))\n",
         super::GENERATED_PYTHON_HEADER
     )

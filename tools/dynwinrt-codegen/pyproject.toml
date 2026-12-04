@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "dynwinrt-codegen"
 description = "WinRT metadata reader and typed wrapper code generator for dynwinrt"
 readme = { file = "python/README.md", content-type = "text/markdown" }
-requires-python = ">=3.8,<3.15"
+requires-python = ">=3.8"
 license = {text = "MIT"}
 authors = [
     {name = "Microsoft"},
@@ -22,6 +22,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "License :: OSI Approved :: MIT License",
     "Operating System :: Microsoft :: Windows",
 ]
