@@ -477,10 +477,7 @@ def _dynwinrt_array(value, wrap, element_type, bytes_like=False):
         return raw
     if isinstance(raw, DynWinRTArray):
         return raw.to_value()
-    if bytes_like and (
-        isinstance(raw, (bytes, bytearray))
-        or (isinstance(raw, memoryview) and raw.format == 'B' and raw.ndim == 1)
-    ):
+    if bytes_like and isinstance(raw, (bytes, bytearray, memoryview)):
         return _dynwinrt_bytes_array_value(raw)
     return DynWinRTArray.from_values([wrap(item) for item in raw], element_type).to_value()
 

@@ -17,7 +17,6 @@ use dynwinrt;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{
     PyAttributeError, PyBufferError, PyIndexError, PyOverflowError, PyRuntimeError, PyTypeError,
-    PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
@@ -2100,10 +2099,14 @@ fn with_1d_byte_buffer<R>(
                 consume(&bytes)
             }
         }
-        Err(err) if err.is_instance_of::<PyValueError>(py) => Err(err),
-        Err(_) => Err(PyTypeError::new_err(
-            "from_bytes: expected bytes, bytearray, or a 1D 1-byte buffer such as memoryview",
-        )),
+        Err(err)
+            if err.is_instance_of::<PyTypeError>(py) || err.is_instance_of::<PyBufferError>(py) =>
+        {
+            Err(PyTypeError::new_err(
+                "from_bytes: expected bytes, bytearray, or a 1D 1-byte buffer such as memoryview",
+            ))
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -2172,7 +2175,7 @@ unsafe fn export_ibuffer_to_py_buffer(
     let exports = value_ref.increment_buffer_exports();
     drop(value_ref);
 
-    let mut exported = Box::new(ExportedIBuffer {
+    let exported = Box::new(ExportedIBuffer {
         lease: Some(lease),
         exports,
         _owner_value: owner.clone().unbind(),
@@ -2181,14 +2184,15 @@ unsafe fn export_ibuffer_to_py_buffer(
         shape: len,
         stride: 1,
     });
+    let raw = Box::into_raw(exported);
 
     let shape_ptr = if (flags & pyo3::ffi::PyBUF_ND) == pyo3::ffi::PyBUF_ND {
-        &mut exported.shape as *mut pyo3::ffi::Py_ssize_t
+        unsafe { std::ptr::addr_of_mut!((*raw).shape) }
     } else {
         std::ptr::null_mut()
     };
     let strides_ptr = if (flags & pyo3::ffi::PyBUF_STRIDES) == pyo3::ffi::PyBUF_STRIDES {
-        &mut exported.stride as *mut pyo3::ffi::Py_ssize_t
+        unsafe { std::ptr::addr_of_mut!((*raw).stride) }
     } else {
         std::ptr::null_mut()
     };
@@ -2210,7 +2214,7 @@ unsafe fn export_ibuffer_to_py_buffer(
         (*view).shape = shape_ptr;
         (*view).strides = strides_ptr;
         (*view).suboffsets = std::ptr::null_mut();
-        (*view).internal = Box::into_raw(exported).cast::<std::ffi::c_void>();
+        (*view).internal = raw.cast::<std::ffi::c_void>();
     }
     Ok(())
 }
@@ -2246,6 +2250,12 @@ unsafe extern "C" fn buffer_base_getbuffer(
     view: *mut pyo3::ffi::Py_buffer,
     flags: std::ffi::c_int,
 ) -> std::ffi::c_int {
+    if !view.is_null() {
+        unsafe {
+            (*view).obj = std::ptr::null_mut();
+            (*view).internal = std::ptr::null_mut();
+        }
+    }
     let result = std::panic::catch_unwind(|| {
         // Safety: CPython invokes bf_getbuffer while attached to Python with a valid borrowed `exporter`.
         let py = unsafe { Python::assume_attached() };
@@ -2331,6 +2341,12 @@ impl DynWinRTIBufferExport {
         view: *mut pyo3::ffi::Py_buffer,
         flags: std::ffi::c_int,
     ) -> PyResult<()> {
+        if !view.is_null() {
+            unsafe {
+                (*view).obj = std::ptr::null_mut();
+                (*view).internal = std::ptr::null_mut();
+            }
+        }
         let owner = slf.borrow().0.clone_ref(slf.py());
         unsafe { export_ibuffer_to_py_buffer(slf.as_ptr(), owner.bind(slf.py()), view, flags) }
     }

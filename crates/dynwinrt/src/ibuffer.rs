@@ -25,7 +25,16 @@ fn validate_bounds(length: u32, capacity: u32) -> Result<usize> {
     if length > capacity {
         return Err(Error::InvalidIBufferBounds { length, capacity });
     }
-    Ok(length as usize)
+    let len = isize::try_from(length).map_err(|_| {
+        Error::WindowsError(windows_core::Error::new(
+            windows_core::HRESULT(0x80070057u32 as i32),
+            format!(
+                "IBuffer length {length} exceeds maximum supported slice length {}",
+                isize::MAX
+            ),
+        ))
+    })?;
+    Ok(len as usize)
 }
 
 fn query_byte_access(owner: &IUnknown) -> Result<IBufferByteAccess> {
@@ -108,8 +117,8 @@ impl IBufferLease {
             &[]
         } else {
             // Safety: `acquire_ibuffer_lease` verified `ptr` is non-null when
-            // `len > 0` and `len <= capacity`, and `_ibuffer` + `_access` keep
-            // the backing allocation alive for `&self`.
+            // `len > 0`, `len <= capacity`, and `len <= isize::MAX`, and
+            // `_ibuffer` + `_access` keep the backing allocation alive for `&self`.
             unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
         }
     }
@@ -271,6 +280,18 @@ mod tests {
                 capacity: 4
             })
         ));
+        let max_valid = u32::try_from(isize::MAX).unwrap_or(u32::MAX);
+        assert_eq!(
+            validate_bounds(max_valid, max_valid).unwrap(),
+            max_valid as usize
+        );
+        #[cfg(target_pointer_width = "32")]
+        {
+            let overflow = (isize::MAX as u32) + 1;
+            let error = validate_bounds(overflow, overflow).unwrap_err();
+            assert!(matches!(error, Error::WindowsError(_)));
+            assert!(error.message().contains("0x80070057"));
+        }
     }
 
     #[test]
