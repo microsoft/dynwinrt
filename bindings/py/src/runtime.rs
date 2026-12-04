@@ -2792,7 +2792,7 @@ fn tracked_native_struct(
         && detach_native(py, &data, native_struct_is_agile_core).map_err(map_dynwinrt_error)?;
     let output = Py::new(
         py,
-        DynWinRTStruct(Some(data), current_native_owner_thread(owns_com), agile),
+        DynWinRTStruct::new(Some(data), current_native_owner_thread(owns_com), agile),
     )?;
     if owns_com {
         track_native_owner(py, output.clone_ref(py).into_any())?;
@@ -4338,12 +4338,28 @@ impl DynWinRTArray {
 // DynWinRTStruct — typed field access by index
 // ======================================================================
 
+const STRUCT_MUTATION_IN_PROGRESS_ERR: &str = "DynWinRTStruct cannot be accessed, mutated, or released while another field mutation is in progress";
+
+struct StructMutationGuard(Arc<AtomicBool>);
+
+impl Drop for StructMutationGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 #[pyclass(weakref)]
-pub struct DynWinRTStruct(Option<dynwinrt::ValueTypeData>, Option<ThreadId>, bool);
+pub struct DynWinRTStruct(
+    Option<dynwinrt::ValueTypeData>,
+    Option<ThreadId>,
+    bool,
+    Arc<AtomicBool>,
+);
 
 // PyO3 serializes mutable borrows of the owned struct allocation. Shared
-// reads cannot race setters, and non-agile COM field access stays on its
-// creating thread; a foreign Drop quarantines such fields without Release.
+// reads cannot race setters, detached field mutations hold an exclusive
+// AtomicBool lease, and non-agile COM field access stays on its creating
+// thread; a foreign Drop quarantines such fields without Release.
 unsafe impl Send for DynWinRTStruct {}
 unsafe impl Sync for DynWinRTStruct {}
 
@@ -4362,7 +4378,26 @@ impl Drop for DynWinRTStruct {
 }
 
 impl DynWinRTStruct {
+    fn new(data: Option<dynwinrt::ValueTypeData>, owner: Option<ThreadId>, agile: bool) -> Self {
+        Self(data, owner, agile, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn ensure_not_mutating(&self) -> PyResult<()> {
+        if self.3.load(Ordering::Acquire) {
+            return Err(PyRuntimeError::new_err(STRUCT_MUTATION_IN_PROGRESS_ERR));
+        }
+        Ok(())
+    }
+
+    fn acquire_mutation_guard(&self) -> PyResult<StructMutationGuard> {
+        self.3
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| StructMutationGuard(Arc::clone(&self.3)))
+            .map_err(|_| PyRuntimeError::new_err(STRUCT_MUTATION_IN_PROGRESS_ERR))
+    }
+
     fn data(&self) -> PyResult<&dynwinrt::ValueTypeData> {
+        self.ensure_not_mutating()?;
         ensure_native_access_thread(self.1, self.2, "DynWinRTStruct")?;
         self.0
             .as_ref()
@@ -4370,6 +4405,7 @@ impl DynWinRTStruct {
     }
 
     fn data_mut(&mut self) -> PyResult<&mut dynwinrt::ValueTypeData> {
+        self.ensure_not_mutating()?;
         ensure_native_access_thread(self.1, self.2, "DynWinRTStruct")?;
         self.0
             .as_mut()
@@ -4633,15 +4669,25 @@ impl DynWinRTStruct {
 
         let py = slf.py();
         let index = checked_index(index)?;
-        let (working, foreign_thread) = {
+        // Validate receiver liveness / thread affinity / non-reentrancy first
+        // without acquiring the lease yet, then snapshot `value` so passing
+        // `slf` as `value` does not trip `slf`'s own lease before validation.
+        slf.try_borrow()?.data()?;
+        let nested = value.try_borrow()?.data()?.clone();
+        let (working, foreign_thread, _mutation_guard) = {
             let borrowed = slf.try_borrow()?;
-            let data = borrowed.data()?.clone();
+            borrowed.data()?;
+            let guard = borrowed.acquire_mutation_guard()?;
+            let data = borrowed
+                .0
+                .as_ref()
+                .ok_or_else(|| released_native_container_error("DynWinRTStruct"))?
+                .clone();
             let foreign = borrowed
                 .1
                 .is_some_and(|owner| owner != thread::current().id());
-            (data, foreign)
+            (data, foreign, guard)
         };
-        let nested = value.try_borrow()?.data()?.clone();
         let (working, outcome) =
             detach_native(py, (working, &nested), move |(mut working, nested)| {
                 if foreign_thread {
@@ -4717,14 +4763,7 @@ impl DynWinRTStruct {
 
         let py = slf.py();
         let index = checked_index(index)?;
-        let (working, foreign_thread) = {
-            let borrowed = slf.try_borrow()?;
-            let data = borrowed.data()?.clone();
-            let foreign = borrowed
-                .1
-                .is_some_and(|owner| owner != thread::current().id());
-            (data, foreign)
-        };
+        slf.try_borrow()?.data()?;
         let object = {
             let value = value.try_borrow()?;
             value.check_input("DynWinRTStruct.set_object()", InputSlot::Field(index))?;
@@ -4737,6 +4776,20 @@ impl DynWinRTStruct {
                     ));
                 }
             }
+        };
+        let (working, foreign_thread, _mutation_guard) = {
+            let borrowed = slf.try_borrow()?;
+            borrowed.data()?;
+            let guard = borrowed.acquire_mutation_guard()?;
+            let data = borrowed
+                .0
+                .as_ref()
+                .ok_or_else(|| released_native_container_error("DynWinRTStruct"))?
+                .clone();
+            let foreign = borrowed
+                .1
+                .is_some_and(|owner| owner != thread::current().id());
+            (data, foreign, guard)
         };
         let (working, outcome) = detach_native(
             py,
@@ -4794,6 +4847,7 @@ impl DynWinRTStruct {
     }
 
     fn release(&mut self) -> PyResult<()> {
+        self.ensure_not_mutating()?;
         ensure_native_owner_thread(self.1, self.2, "DynWinRTStruct")?;
         drop(self.0.take());
         Ok(())
@@ -5805,7 +5859,7 @@ pub(crate) mod tests {
                     TABLE.struct_type("Tests.PartialAgilityOuter", &[inner_type.clone()]);
                 let mut inner = inner_type.default_value();
                 inner.set_field_object(0, Some(&source)).unwrap();
-                let mut outer = DynWinRTStruct(
+                let mut outer = DynWinRTStruct::new(
                     Some(outer_type.default_value()),
                     Some(thread::current().id()),
                     true,
@@ -5819,7 +5873,7 @@ pub(crate) mod tests {
                 outer
             } else {
                 let struct_type = TABLE.struct_type("Tests.PartialAgilityObject", &[field_type]);
-                let mut direct = DynWinRTStruct(
+                let mut direct = DynWinRTStruct::new(
                     Some(struct_type.default_value()),
                     Some(thread::current().id()),
                     true,
@@ -5896,14 +5950,14 @@ pub(crate) mod tests {
             inner_data.set_field_object(0, Some(&source)).unwrap();
             let direct = Bound::new(
                 py,
-                DynWinRTStruct(Some(inner_data.clone()), Some(thread::current().id()), true),
+                DynWinRTStruct::new(Some(inner_data.clone()), Some(thread::current().id()), true),
             )
             .unwrap();
             let mut outer_data = outer_type.default_value();
             outer_data.set_field_struct_checked(0, &inner_data).unwrap();
             let outer = Bound::new(
                 py,
-                DynWinRTStruct(Some(outer_data), Some(thread::current().id()), true),
+                DynWinRTStruct::new(Some(outer_data), Some(thread::current().id()), true),
             )
             .unwrap();
 
@@ -5914,7 +5968,7 @@ pub(crate) mod tests {
             .unwrap();
             let wrong_nested = Bound::new(
                 py,
-                DynWinRTStruct(Some(other_type.default_value()), None, true),
+                DynWinRTStruct::new(Some(other_type.default_value()), None, true),
             )
             .unwrap();
 
@@ -5929,7 +5983,7 @@ pub(crate) mod tests {
             );
             let incompatible = Bound::new(
                 py,
-                DynWinRTStruct(
+                DynWinRTStruct::new(
                     Some(incompatible_type.default_value()),
                     Some(thread::current().id()),
                     true,
@@ -5949,12 +6003,12 @@ pub(crate) mod tests {
             let foreign_owner = thread::spawn(|| thread::current().id()).join().unwrap();
             let foreign_outer = Bound::new(
                 py,
-                DynWinRTStruct(Some(outer_type.default_value()), Some(foreign_owner), true),
+                DynWinRTStruct::new(Some(outer_type.default_value()), Some(foreign_owner), true),
             )
             .unwrap();
             let foreign_direct = Bound::new(
                 py,
-                DynWinRTStruct(Some(inner_type.default_value()), Some(foreign_owner), true),
+                DynWinRTStruct::new(Some(inner_type.default_value()), Some(foreign_owner), true),
             )
             .unwrap();
             let err = DynWinRTStruct::set_struct(&foreign_outer, 0, &direct).unwrap_err();
@@ -5971,6 +6025,284 @@ pub(crate) mod tests {
             foreign_outer.borrow_mut().release().unwrap();
             foreign_direct.borrow_mut().release().unwrap();
         });
+    }
+
+    #[test]
+    fn detached_struct_mutation_holds_exclusive_lease_and_releases_on_exit() {
+        use std::sync::Barrier;
+
+        #[repr(C)]
+        struct BlockingLeaseProbe {
+            vtable: *const windows::core::IUnknown_Vtbl,
+            references: AtomicU32,
+            pause_iid: GUID,
+            pause_once: AtomicBool,
+            accept_pause_iid: bool,
+            entered: Arc<Barrier>,
+            resume: Arc<Barrier>,
+        }
+
+        impl BlockingLeaseProbe {
+            const VTABLE: windows::core::IUnknown_Vtbl = windows::core::IUnknown_Vtbl {
+                QueryInterface: Self::query,
+                AddRef: Self::add_ref,
+                Release: Self::release,
+            };
+
+            fn new(
+                pause_iid: GUID,
+                accept_pause_iid: bool,
+                entered: Arc<Barrier>,
+                resume: Arc<Barrier>,
+            ) -> IUnknown {
+                let object = Box::new(Self {
+                    vtable: &Self::VTABLE,
+                    references: AtomicU32::new(1),
+                    pause_iid,
+                    pause_once: AtomicBool::new(false),
+                    accept_pause_iid,
+                    entered,
+                    resume,
+                });
+                unsafe { IUnknown::from_raw(Box::into_raw(object).cast()) }
+            }
+
+            fn arm(object: &IUnknown) {
+                let probe = unsafe { &*object.as_raw().cast::<Self>() };
+                probe.pause_once.store(true, Ordering::SeqCst);
+            }
+
+            unsafe extern "system" fn query(
+                this: *mut c_void,
+                iid: *const GUID,
+                result: *mut *mut c_void,
+            ) -> windows::core::HRESULT {
+                if iid.is_null() || result.is_null() {
+                    return windows::core::HRESULT(0x80004003u32 as i32);
+                }
+                let probe = unsafe { &*this.cast::<Self>() };
+                unsafe { *result = std::ptr::null_mut() };
+                let requested = unsafe { *iid };
+                if requested == probe.pause_iid && probe.pause_once.swap(false, Ordering::SeqCst) {
+                    probe.entered.wait();
+                    probe.resume.wait();
+                }
+                if requested == probe.pause_iid && !probe.accept_pause_iid {
+                    return windows::Win32::Foundation::E_NOINTERFACE;
+                }
+                if requested == IUnknown::IID
+                    || requested == IInspectable::IID
+                    || requested == windows::core::imp::IAgileObject::IID
+                {
+                    unsafe { *result = this };
+                    unsafe { Self::add_ref(this) };
+                    windows::core::HRESULT(0)
+                } else {
+                    windows::Win32::Foundation::E_NOINTERFACE
+                }
+            }
+
+            unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+                let probe = unsafe { &*this.cast::<Self>() };
+                probe.references.fetch_add(1, Ordering::SeqCst) + 1
+            }
+
+            unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+                let probe = unsafe { &*this.cast::<Self>() };
+                let remaining = probe.references.fetch_sub(1, Ordering::SeqCst) - 1;
+                if remaining == 0 {
+                    unsafe { drop(Box::from_raw(this.cast::<Self>())) };
+                }
+                remaining
+            }
+        }
+
+        fn assert_mutation_in_progress(py: Python<'_>, err: PyErr) {
+            assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
+            assert!(
+                err.to_string().contains(STRUCT_MUTATION_IN_PROGRESS_ERR),
+                "unexpected error: {err}"
+            );
+        }
+
+        Python::initialize();
+
+        let inner_type = TABLE.struct_type(
+            "Tests.LeaseInnerStruct",
+            &[TABLE.object(), TABLE.i32_type()],
+        );
+        let outer_type = TABLE.struct_type(
+            "Tests.LeaseOuterStruct",
+            &[inner_type.clone(), TABLE.i32_type()],
+        );
+
+        // Case 1 & 2: set_object (success and QI error)
+        for succeed in [true, false] {
+            let entered = Arc::new(Barrier::new(2));
+            let resume = Arc::new(Barrier::new(2));
+            let probe = BlockingLeaseProbe::new(
+                IInspectable::IID,
+                succeed,
+                entered.clone(),
+                resume.clone(),
+            );
+            BlockingLeaseProbe::arm(&probe);
+
+            let (target, outer, probe_val, null_val) = Python::attach(|py| {
+                let mut data = inner_type.default_value();
+                data.set_field(1, 7i32);
+                let target = Py::new(
+                    py,
+                    DynWinRTStruct::new(Some(data), Some(thread::current().id()), true),
+                )
+                .unwrap();
+                let outer = Py::new(
+                    py,
+                    DynWinRTStruct::new(
+                        Some(outer_type.default_value()),
+                        Some(thread::current().id()),
+                        true,
+                    ),
+                )
+                .unwrap();
+                let probe_val = Py::new(
+                    py,
+                    DynWinRTValue::new(dynwinrt::WinRTValue::Object(probe.clone())),
+                )
+                .unwrap();
+                let null_val = Py::new(py, DynWinRTValue::null_value()).unwrap();
+                (target, outer, probe_val, null_val)
+            });
+
+            let worker_target = Python::attach(|py| target.clone_ref(py));
+            let worker_probe = Python::attach(|py| probe_val.clone_ref(py));
+            let worker = thread::spawn(move || {
+                Python::attach(|py| {
+                    DynWinRTStruct::set_object(worker_target.bind(py), 0, worker_probe.bind(py))
+                        .is_ok()
+                })
+            });
+
+            // Wait until the worker is detached inside set_object() with the lease held.
+            entered.wait();
+
+            Python::attach(|py| {
+                let bound = target.bind(py);
+                assert_mutation_in_progress(py, bound.borrow().get_i32(1).unwrap_err());
+                assert_mutation_in_progress(py, bound.borrow_mut().set_i32(1, 42).unwrap_err());
+                assert_mutation_in_progress(py, DynWinRTStruct::get_object(bound, 0).unwrap_err());
+                assert_mutation_in_progress(
+                    py,
+                    DynWinRTStruct::set_object(bound, 0, null_val.bind(py)).unwrap_err(),
+                );
+                assert_mutation_in_progress(
+                    py,
+                    DynWinRTStruct::set_struct(outer.bind(py), 0, bound).unwrap_err(),
+                );
+                assert_mutation_in_progress(py, DynWinRTStruct::to_value(bound).unwrap_err());
+                assert_mutation_in_progress(py, bound.borrow_mut().release().unwrap_err());
+            });
+
+            resume.wait();
+            assert_eq!(worker.join().unwrap(), succeed);
+
+            Python::attach(|py| {
+                let bound = target.bind(py);
+                assert!(!bound.borrow().3.load(Ordering::Acquire));
+                assert_eq!(bound.borrow().get_i32(1).unwrap(), 7);
+                bound.borrow_mut().set_i32(1, 99).unwrap();
+                assert_eq!(bound.borrow().get_i32(1).unwrap(), 99);
+                let field_obj = DynWinRTStruct::get_object(bound, 0).unwrap();
+                assert_eq!(field_obj.borrow(py).is_null(), !succeed);
+                field_obj.borrow_mut(py).release().unwrap();
+                let as_val = DynWinRTStruct::to_value(bound).unwrap();
+                as_val.borrow_mut(py).release().unwrap();
+                bound.borrow_mut().release().unwrap();
+                outer.borrow_mut(py).release().unwrap();
+            });
+        }
+
+        // Case 3 & 4: set_struct (success and foreign non-agile error)
+        for succeed in [true, false] {
+            let entered = Arc::new(Barrier::new(2));
+            let resume = Arc::new(Barrier::new(2));
+            let probe = BlockingLeaseProbe::new(
+                windows::core::imp::IAgileObject::IID,
+                succeed,
+                entered.clone(),
+                resume.clone(),
+            );
+
+            let (outer, nested, empty_nested) = Python::attach(|py| {
+                let mut inner_data = inner_type.default_value();
+                inner_data.set_field_object(0, Some(&probe)).unwrap();
+                inner_data.set_field(1, 13i32);
+                let mut outer_data = outer_type.default_value();
+                outer_data.set_field(1, 21i32);
+                // Arm AFTER setup so pausing occurs inside set_struct()'s detached probe.
+                BlockingLeaseProbe::arm(&probe);
+                let outer = Py::new(
+                    py,
+                    DynWinRTStruct::new(Some(outer_data), Some(thread::current().id()), true),
+                )
+                .unwrap();
+                let nested =
+                    Py::new(py, DynWinRTStruct::new(Some(inner_data), None, true)).unwrap();
+                let empty_nested = Py::new(
+                    py,
+                    DynWinRTStruct::new(Some(inner_type.default_value()), None, true),
+                )
+                .unwrap();
+                (outer, nested, empty_nested)
+            });
+
+            let worker_outer = Python::attach(|py| outer.clone_ref(py));
+            let worker_nested = Python::attach(|py| nested.clone_ref(py));
+            let worker = thread::spawn(move || {
+                Python::attach(|py| {
+                    DynWinRTStruct::set_struct(worker_outer.bind(py), 0, worker_nested.bind(py))
+                        .is_ok()
+                })
+            });
+
+            entered.wait();
+
+            Python::attach(|py| {
+                let bound = outer.bind(py);
+                assert_mutation_in_progress(py, bound.borrow().get_i32(1).unwrap_err());
+                assert_mutation_in_progress(py, bound.borrow_mut().set_i32(1, 42).unwrap_err());
+                assert_mutation_in_progress(py, DynWinRTStruct::get_struct(bound, 0).unwrap_err());
+                assert_mutation_in_progress(
+                    py,
+                    DynWinRTStruct::set_struct(bound, 0, empty_nested.bind(py)).unwrap_err(),
+                );
+                assert_mutation_in_progress(py, DynWinRTStruct::to_value(bound).unwrap_err());
+                assert_mutation_in_progress(py, bound.borrow_mut().release().unwrap_err());
+            });
+
+            resume.wait();
+            assert_eq!(worker.join().unwrap(), succeed);
+
+            Python::attach(|py| {
+                let bound = outer.bind(py);
+                assert!(!bound.borrow().3.load(Ordering::Acquire));
+                assert!(bound.borrow().2);
+                assert_eq!(bound.borrow().get_i32(1).unwrap(), 21);
+                bound.borrow_mut().set_i32(1, 77).unwrap();
+                assert_eq!(bound.borrow().get_i32(1).unwrap(), 77);
+                let inner_after = DynWinRTStruct::get_struct(bound, 0).unwrap();
+                assert_eq!(
+                    inner_after.borrow(py).get_i32(1).unwrap(),
+                    if succeed { 13 } else { 0 }
+                );
+                inner_after.borrow_mut(py).release().unwrap();
+                let as_val = DynWinRTStruct::to_value(bound).unwrap();
+                as_val.borrow_mut(py).release().unwrap();
+                bound.borrow_mut().release().unwrap();
+                nested.borrow_mut(py).release().unwrap();
+                empty_nested.borrow_mut(py).release().unwrap();
+            });
+        }
     }
 
     #[test]
@@ -7301,7 +7633,7 @@ pub(crate) mod tests {
         let mut record = outer_type.default_value();
         record.set_field_struct_checked(0, &inner).unwrap();
         drop(inner);
-        let structured = DynWinRTStruct(Some(record), Some(thread::current().id()), false);
+        let structured = DynWinRTStruct::new(Some(record), Some(thread::current().id()), false);
         let cotaskmem = QueryProbe::received_finalization_array(&source, false);
         let cotaskmem_nested = QueryProbe::received_finalization_array(&source, true);
         let callback =
