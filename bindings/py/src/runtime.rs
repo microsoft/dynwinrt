@@ -86,7 +86,7 @@ impl Drop for NativeCallbackPermit {
     }
 }
 
-fn wait_callbacks_idle_until(deadline: Instant, max_self_active: usize) -> bool {
+fn wait_callbacks_idle_until(deadline: Option<Instant>, max_self_active: usize) -> bool {
     let mut active = CALLBACKS_IN_FLIGHT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -94,19 +94,31 @@ fn wait_callbacks_idle_until(deadline: Instant, max_self_active: usize) -> bool 
         if *active <= max_self_active {
             return true;
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return *active <= max_self_active;
-        }
-        let (next, res) = CALLBACKS_IDLE_CV
-            .wait_timeout(active, deadline - now)
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        active = next;
-        if *active <= max_self_active {
-            return true;
-        }
-        if res.timed_out() {
-            return false;
+        match deadline {
+            None => {
+                active = CALLBACKS_IDLE_CV
+                    .wait(active)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            Some(limit) => {
+                let now = Instant::now();
+                let Some(remaining) = limit.checked_duration_since(now) else {
+                    return *active <= max_self_active;
+                };
+                if remaining.is_zero() {
+                    return *active <= max_self_active;
+                }
+                let (next, res) = CALLBACKS_IDLE_CV
+                    .wait_timeout(active, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                active = next;
+                if *active <= max_self_active {
+                    return true;
+                }
+                if res.timed_out() {
+                    return false;
+                }
+            }
         }
     }
 }
@@ -199,7 +211,7 @@ fn with_python_gate<R>(
 pub(crate) fn _dynwinrt_close_callback_gate(py: Python<'_>) {
     PYTHON_SHUTTING_DOWN.store(true, Ordering::Release);
     crate::async_runtime::deactivate_all_async_gates();
-    let deadline = Instant::now() + crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT;
+    let deadline = Instant::now().checked_add(crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT);
     let self_permits = CURRENT_THREAD_CALLBACK_PERMITS
         .try_with(Cell::get)
         .unwrap_or(0);
@@ -229,6 +241,11 @@ fn close_native_callback_gate() -> PyResult<()> {
             *active
         )));
     }
+    if crate::async_runtime::has_unsettled_cancelled_ops() {
+        return Err(PyRuntimeError::new_err(
+            "cannot shut down Python WinRT callbacks while a cancelled WinRT async operation is still winding down; settle it and retry",
+        ));
+    }
     PYTHON_SHUTTING_DOWN.store(true, Ordering::Release);
     Ok(())
 }
@@ -238,6 +255,10 @@ pub fn shutdown_python_callbacks(py: Python<'_>) -> PyResult<()> {
     let runtime = py
         .import("dynwinrt.dynwinrt")?
         .getattr("_dynwinrt_implementation_runtime")?;
+    crate::async_runtime::drain_pending_cancelled_for_shutdown_gate(
+        py,
+        crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT,
+    )?;
     close_native_callback_gate()?;
     crate::async_runtime::deactivate_all_async_gates();
     runtime.call_method0("shutdown")?;
@@ -2244,6 +2265,30 @@ impl DynWinRTValue {
         Self(value, Lifecycle::Live, owner, release_any_thread, shared)
     }
 
+    fn check_async_release(
+        &self,
+        py: Python<'_>,
+        target: super::async_runtime::ReleaseTarget,
+    ) -> PyResult<()> {
+        if matches!(self.1, Lifecycle::Released) {
+            return Ok(());
+        }
+        if let dynwinrt::WinRTValue::Async(info) = &self.0 {
+            if let Some(shared) = &self.4 {
+                shared.check_release_safe(py, info, false, target)?;
+            } else if info.is_started().map_err(map_dynwinrt_error)? && !info.is_agile() {
+                let subject = match target {
+                    super::async_runtime::ReleaseTarget::Apartment => "the COM apartment",
+                    super::async_runtime::ReleaseTarget::Scope => "the projection lifetime scope",
+                };
+                return Err(PyRuntimeError::new_err(format!(
+                    "cannot close {subject} while a non-agile WinRT async reference is pending; settle it and retry on its owner thread"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The WinRT object receiving `operation`.
     fn receiver(&self, operation: &str) -> PyResult<&IUnknown> {
         self.ensure_live()?;
@@ -2638,20 +2683,18 @@ impl DynWinRTValue {
         }
     }
 
+    fn _register_lifetime_scope(&self, scope_id: u64) {
+        if let Some(shared) = &self.4 {
+            shared.register_scope_id(scope_id);
+        }
+    }
+
     fn _check_apartment_release(&self, py: Python<'_>) -> PyResult<()> {
-        if matches!(self.1, Lifecycle::Released) {
-            return Ok(());
-        }
-        if let dynwinrt::WinRTValue::Async(info) = &self.0 {
-            if let Some(shared) = &self.4 {
-                shared.check_apartment_release(py, info, false)?;
-            } else if info.is_started().map_err(map_dynwinrt_error)? && !info.is_agile() {
-                return Err(PyRuntimeError::new_err(
-                    "cannot close the COM apartment while a non-agile WinRT async reference is pending; settle it and retry on its owner thread",
-                ));
-            }
-        }
-        Ok(())
+        self.check_async_release(py, super::async_runtime::ReleaseTarget::Apartment)
+    }
+
+    fn _check_scope_release(&self, py: Python<'_>) -> PyResult<()> {
+        self.check_async_release(py, super::async_runtime::ReleaseTarget::Scope)
     }
 
     /// Cancel the underlying WinRT async operation (calls `IAsyncInfo::Cancel`).

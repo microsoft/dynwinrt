@@ -292,7 +292,9 @@ impl CompletionState {
     }
 
     pub fn wait_terminal_timeout(&self, timeout: Duration) -> Option<AsyncStatus> {
-        let deadline = Instant::now() + timeout;
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return Some(self.wait_terminal());
+        };
         let mut inner = self
             .inner
             .lock()
@@ -302,12 +304,15 @@ impl CompletionState {
                 return Some(status);
             }
             let now = Instant::now();
-            if now >= deadline {
+            let Some(remaining) = deadline.checked_duration_since(now) else {
+                return None;
+            };
+            if remaining.is_zero() {
                 return None;
             }
             let (guard, wait_result) = self
                 .condvar
-                .wait_timeout(inner, deadline - now)
+                .wait_timeout(inner, remaining)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             inner = guard;
             if let Some(status) = inner.terminal {
@@ -1488,5 +1493,36 @@ mod tests {
         assert_eq!(awp_calls.load(Ordering::SeqCst), 1);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_completion_wait_terminal_timeout_handles_duration_max() {
+        use std::time::Duration;
+
+        let already_done = super::AsyncCompletion::from_terminal_status(AsyncStatus::Completed);
+        assert_eq!(
+            already_done.wait_terminal_timeout(Duration::MAX),
+            Some(AsyncStatus::Completed)
+        );
+        assert_eq!(
+            already_done.wait_terminal_timeout(Duration::ZERO),
+            Some(AsyncStatus::Completed)
+        );
+
+        let handler = WorkItemHandler::new(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            Ok(())
+        });
+        let op = ThreadPool::RunAsync(&handler).unwrap();
+        let info: IAsyncInfo = op.cast().unwrap();
+        let async_info = AsyncInfo {
+            info,
+            async_type: MetadataTable::new().async_action(),
+        };
+        let completion = super::AsyncCompletion::attach(&async_info).unwrap();
+        assert_eq!(
+            completion.wait_terminal_timeout(Duration::MAX),
+            Some(AsyncStatus::Completed)
+        );
     }
 }

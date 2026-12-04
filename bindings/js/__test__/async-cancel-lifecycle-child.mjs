@@ -109,4 +109,43 @@ native.roInitialize(1)
   op.release()
 }
 
+// 4. Duplicate toPromise() while Started must NOT disable progress callbacks for the first promise
+{
+  const resource = new native.TestSlowCancelResource()
+  const handle = resource.startOperation({
+    mode: 'ignore_cancel',
+    agile: true,
+    progressIntervalMs: 4,
+    resultText: 'dup-ok',
+  })
+  const op = handle.takeValue()
+  const probe = handle.takeProbe()
+
+  const firstPromise = op.toPromise()
+  // Second toPromise() fails with E_ILLEGAL_DELEGATE_ASSIGNMENT while op is still Started.
+  await assert.rejects(op.toPromise(), /Async operation failed/)
+
+  let resolveProgress
+  const progressSeen = new Promise((resolve) => {
+    resolveProgress = resolve
+  })
+  const tokens = []
+  op.onProgress((value) => {
+    tokens.push(value.toString())
+    resolveProgress()
+  })
+
+  await progressSeen
+  assert.ok(tokens.length >= 1, 'progress callbacks must remain active after duplicate toPromise() failure')
+
+  probe.releaseHung()
+  const result = await firstPromise
+  assert.equal(result.toString(), 'dup-ok')
+  resource.close()
+  assert.equal(resource.closedWhileActive, false)
+  assert.equal(probe.waitWorkerExit(5000), true)
+  result.release()
+  op.release()
+}
+
 console.log('js-async-cancel-lifecycle-ok')

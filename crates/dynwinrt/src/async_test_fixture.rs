@@ -295,6 +295,7 @@ pub struct SlowCancelOpState {
     post_cancel_progress_invocations: AtomicUsize,
     completed_invocations: AtomicUsize,
     worker_exited: AtomicBool,
+    com_destroyed: AtomicBool,
     error_code: AtomicI32,
     result_text: String,
     resource: Arc<SlowCancelResourceState>,
@@ -320,6 +321,10 @@ impl SlowCancelOpState {
 
     pub fn worker_exited(&self) -> bool {
         self.worker_exited.load(Ordering::Acquire)
+    }
+
+    pub fn com_destroyed(&self) -> bool {
+        self.com_destroyed.load(Ordering::Acquire)
     }
 
     pub fn status(&self) -> AsyncStatus {
@@ -466,6 +471,7 @@ impl SlowCancelOperationCom {
         let obj = unsafe { &*(this as *const Self) };
         let remaining = obj.ref_count.release();
         if remaining == 0 {
+            obj.state.com_destroyed.store(true, Ordering::Release);
             unsafe { drop(Box::from_raw(this as *mut Self)) };
         }
         remaining
@@ -785,6 +791,7 @@ pub fn start_slow_cancel_operation(
         post_cancel_progress_invocations: AtomicUsize::new(0),
         completed_invocations: AtomicUsize::new(0),
         worker_exited: AtomicBool::new(false),
+        com_destroyed: AtomicBool::new(false),
         error_code: AtomicI32::new(config.error_hresult.0),
         result_text: config.result_text.clone(),
         resource: resource.clone(),

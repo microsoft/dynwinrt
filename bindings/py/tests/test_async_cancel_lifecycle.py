@@ -94,13 +94,16 @@ def test_wait_terminal_validation_and_fast_completion(tmp_path):
             factory, [DynWinRTValue.from_hstring(str(path))]
         )
         op = _DynWinRTAsync(raw, lambda v: v)
-        for bad in (-1.0, float("nan"), float("inf")):
-            with pytest.raises(ValueError, match="non-negative finite"):
+        for bad in (-1.0, float("nan"), float("inf"), 1e20, sys.float_info.max):
+            with pytest.raises(ValueError):
                 op.wait_terminal(bad)
-            with pytest.raises(ValueError, match="non-negative finite"):
+            with pytest.raises(ValueError):
                 raw.wait_terminal(bad)
         assert op.wait_terminal(5.0) is True
         assert raw.wait_terminal(0.0) is True
+        # Huge finite Duration that overflows Windows QPC Instant::now() + d must not panic.
+        assert op.wait_terminal(1e12) is True
+        assert raw.wait_terminal(1e12) is True
         op.release()
         raw.release()
         factory.release()
@@ -984,4 +987,411 @@ def test_reentrant_callback_gate_close_does_not_self_wait_subprocess():
         print(f"reentrant-gate-close-ok {elapsed_holder[0]:.4f}s", flush=True)
     """)
     assert "reentrant-gate-close-ok" in result.stdout
+
+
+@requires_test_hooks
+def test_failed_and_cancelled_ops_release_com_without_cycle_or_apartment_escape():
+    """Failed/cancelled ops must not leak COM via result_box<->driver cycles or outlive RoApartment."""
+    result = _run_child("""
+        import asyncio
+        import gc
+        import weakref
+        from dynwinrt import RoApartment
+        from dynwinrt.dynwinrt import _DynWinRTAsyncWithProgress, _TestSlowCancelResource
+
+        # 1. Failed WinRT OSError + converter exception: no Rust<->Python cycle leak on gc.collect()
+        with RoApartment():
+            async def check_no_cycle_leak():
+                # (a) WinRT OSError
+                ctx1 = _TestSlowCancelResource()
+                raw1, probe1 = ctx1.start_operation(
+                    mode="error",
+                    agile=True,
+                    progress_interval_ms=2,
+                    initial_progress=1,
+                    error_hresult=-2147024891,  # E_ACCESSDENIED
+                )
+                op1 = _DynWinRTAsyncWithProgress(
+                    raw1, lambda v: v.to_string(), lambda v: v.to_string()
+                )
+                raw1.release()
+                del raw1
+                op1_ref = weakref.ref(op1)
+                try:
+                    await op1
+                except PermissionError as err:
+                    assert err.winerror == -2147024891
+                else:
+                    raise AssertionError("expected PermissionError")
+                # Repeated await still replays exact PermissionError + winerror without cycle
+                try:
+                    await op1
+                except PermissionError as err2:
+                    assert err2.winerror == -2147024891
+                else:
+                    raise AssertionError("expected replayed PermissionError")
+                del op1
+                gc.collect()
+                assert probe1.wait_worker_exit(5000)
+                gc.collect()
+                assert op1_ref() is None, "failed _DynWinRTAsyncWithProgress leaked via cycle"
+                assert probe1.com_destroyed, "IAsyncInfo COM object leaked after failed op"
+                ctx1.close()
+
+                # (b) Arbitrary converter exception
+                ctx2 = _TestSlowCancelResource()
+                raw2, probe2 = ctx2.start_operation(
+                    mode="complete",
+                    agile=True,
+                    progress_interval_ms=2,
+                    initial_progress=1,
+                    result_text="trigger-converter-error",
+                )
+                calls = 0
+
+                def bad_converter(_v):
+                    nonlocal calls
+                    calls += 1
+                    raise LookupError("converter exploded")
+
+                op2 = _DynWinRTAsyncWithProgress(raw2, bad_converter, lambda v: v.to_string())
+                raw2.release()
+                del raw2
+                op2_ref = weakref.ref(op2)
+                for _ in range(2):
+                    try:
+                        await op2
+                    except LookupError as err:
+                        assert str(err) == "converter exploded"
+                    else:
+                        raise AssertionError("expected LookupError")
+                assert calls == 1
+                del op2
+                gc.collect()
+                assert probe2.wait_worker_exit(5000)
+                gc.collect()
+                assert op2_ref() is None, "converter-failed op leaked via cycle"
+                assert probe2.com_destroyed, "IAsyncInfo leaked after converter exception"
+                ctx2.close()
+
+            asyncio.run(check_no_cycle_leak())
+
+        # 2. Holding caught OSError, CancelledError, or unstarted __await__() across RoApartment exit
+        # must still release IAsyncInfo BEFORE RoUninitialize().
+        caught_os_error = None
+        caught_cancel_error = None
+        unstarted_coro = None
+        probes = []
+        with RoApartment():
+            async def run_and_hold():
+                global caught_os_error, caught_cancel_error, unstarted_coro
+
+                # Caught OSError from temporary op
+                ctx_err = _TestSlowCancelResource()
+                raw_err, probe_err = ctx_err.start_operation(
+                    mode="error",
+                    agile=True,
+                    progress_interval_ms=2,
+                    initial_progress=1,
+                    error_hresult=-2147024891,
+                )
+                probes.append((ctx_err, probe_err))
+                try:
+                    await _DynWinRTAsyncWithProgress(
+                        raw_err, lambda v: v.to_string(), lambda v: v.to_string()
+                    )
+                except OSError as exc:
+                    caught_os_error = exc
+                raw_err.release()
+
+                # Caught CancelledError from task.cancel()
+                ctx_can = _TestSlowCancelResource()
+                raw_can, probe_can = ctx_can.start_operation(
+                    mode="slow_cancel",
+                    agile=True,
+                    progress_interval_ms=2,
+                    cancel_delay_ms=40,
+                    post_cancel_progress=2,
+                )
+                probes.append((ctx_can, probe_can))
+                op_can = _DynWinRTAsyncWithProgress(
+                    raw_can, lambda v: v.to_string(), lambda v: v.to_string()
+                )
+                task = asyncio.create_task(op_can)
+                await asyncio.sleep(0.01)
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError as exc:
+                    caught_cancel_error = exc
+                raw_can.release()
+
+                # Unstarted __await__() coroutine on an already-completed op
+                ctx_unstarted = _TestSlowCancelResource()
+                raw_u, probe_u = ctx_unstarted.start_operation(
+                    mode="complete",
+                    agile=True,
+                    progress_interval_ms=1,
+                    initial_progress=1,
+                    result_text="done",
+                )
+                probes.append((ctx_unstarted, probe_u))
+                assert probe_u.wait_worker_exit(5000)
+                op_u = _DynWinRTAsyncWithProgress(
+                    raw_u, lambda v: v.to_string(), lambda v: v.to_string()
+                )
+                unstarted_coro = op_u.__await__()
+                raw_u.release()
+
+            asyncio.run(run_and_hold())
+
+        # Still holding caught_os_error, caught_cancel_error, and unstarted_coro AFTER RoApartment exit!
+        assert caught_os_error is not None
+        assert caught_cancel_error is not None
+        assert unstarted_coro is not None
+        for ctx, probe in probes:
+            assert probe.wait_worker_exit(5000)
+            assert probe.com_destroyed, "IAsyncInfo outlived RoApartment exit!"
+            ctx.close()
+        unstarted_coro.close()
+        print("no-cycle-and-no-apartment-escape-ok", flush=True)
+    """)
+    assert "no-cycle-and-no-apartment-escape-ok" in result.stdout
+
+
+@requires_test_hooks
+def test_projected_lifetime_scope_is_isolated_from_unrelated_cancelling_task():
+    """Task B's projected_lifetime_scope() must close cleanly while Task A cancels an op, whereas Task A's own scope fails closed."""
+    with RoApartment():
+        async def run():
+            ctx_a = _TestSlowCancelResource()
+            raw_a, probe_a = ctx_a.start_operation(
+                mode="slow_cancel",
+                agile=True,
+                progress_interval_ms=2,
+                cancel_delay_ms=120,
+                post_cancel_progress=4,
+            )
+            op_a = _DynWinRTAsyncWithProgress(
+                raw_a, lambda v: v.to_string(), lambda v: v.to_string()
+            )
+            cancel_started = asyncio.Event()
+
+            async def task_a():
+                inner = asyncio.create_task(op_a)
+                await asyncio.sleep(0.01)
+                inner.cancel()
+                await asyncio.sleep(0)
+                cancel_started.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await inner
+
+            async def task_b():
+                await cancel_started.wait()
+                # Task A's op is mid-cancel in PENDING_CANCELLED_OPS on this same thread/loop.
+                # Unrelated Task B's projected_lifetime_scope() must close with zero interference!
+                with projected_lifetime_scope() as scope_b:
+                    val = DynWinRTValue.activation_factory("Windows.Foundation.Uri")
+                    assert not val.is_released()
+                assert scope_b.disposed
+                assert val.is_released()
+
+            await asyncio.gather(task_a(), task_b())
+            assert probe_a.wait_worker_exit(5000)
+            ctx_a.close()
+            assert not ctx_a.closed_while_active
+
+            # Conversely, a scope that OWNS a winding-down cancelled op must fail closed with a scope-specific message.
+            ctx_owned = _TestSlowCancelResource()
+            scope_owned = projected_lifetime_scope()
+            scope_owned.__enter__()
+            raw_o, probe_o = ctx_owned.start_operation(
+                mode="ignore_cancel",
+                agile=True,
+                progress_interval_ms=5,
+            )
+            raw_o.cancel()
+            raw_o.release()
+            with pytest.raises(RuntimeError, match="cannot close the projection lifetime scope"):
+                scope_owned.close()
+            assert not scope_owned.disposed
+
+            # Settling the op allows retrying scope_owned.close() cleanly.
+            probe_o.release_hung()
+            assert probe_o.wait_worker_exit(5000)
+            scope_owned.close()
+            assert scope_owned.disposed
+            ctx_owned.close()
+
+        asyncio.run(run())
+
+
+@requires_test_hooks
+def test_shutdown_python_callbacks_drains_or_fails_closed_on_cancelled_ops_subprocess():
+    """shutdown_python_callbacks() must fail closed on unsettled ops (preserving retry) and drain agile ops."""
+    result = _run_child("""
+        import asyncio
+        from dynwinrt import (
+            RO_INIT_SINGLETHREADED, RoApartment, shutdown_python_callbacks,
+        )
+        from dynwinrt.dynwinrt import _DynWinRTAsyncWithProgress, _TestSlowCancelResource
+
+        # 1. Unsettled non-agile cancelled op fails closed without closing callback gate; retry succeeds after settling.
+        with RoApartment(RO_INIT_SINGLETHREADED):
+            ctx_na = _TestSlowCancelResource()
+            raw_na, probe_na = ctx_na.start_operation(
+                mode="ignore_cancel",
+                agile=False,
+                progress_interval_ms=5,
+            )
+            raw_na.cancel()
+            try:
+                shutdown_python_callbacks()
+            except RuntimeError as err:
+                assert "non-agile" in str(err), err
+            else:
+                raise AssertionError("shutdown_python_callbacks closed gate while non-agile op unsettled")
+
+            # Gate must still be open because shutdown_python_callbacks failed closed!
+            ctx_ag = _TestSlowCancelResource()
+            raw_ag, probe_ag = ctx_ag.start_operation(
+                mode="slow_cancel",
+                agile=True,
+                progress_interval_ms=2,
+                cancel_delay_ms=60,
+                post_cancel_progress=2,
+            )
+            raw_ag.on_progress(lambda _: None)  # succeeds only if callback gate is still open
+
+            probe_na.release_hung()
+            assert probe_na.wait_worker_exit(5000)
+            ctx_na.close()
+
+            # 2. Agile slow-canceling op is drained cleanly by shutdown_python_callbacks().
+            raw_ag.cancel()
+            shutdown_python_callbacks()
+            assert probe_ag.completed_invocations == 1
+            assert probe_ag.wait_worker_exit(5000)
+            ctx_ag.close()
+            assert not ctx_ag.closed_while_active
+
+        print("shutdown-python-callbacks-drain-ok", flush=True)
+    """)
+    assert "shutdown-python-callbacks-drain-ok" in result.stdout
+
+
+@requires_test_hooks
+def test_reentrant_wait_and_wait_terminal_inside_raw_on_progress_fail_closed():
+    """Calling raw.wait() or raw.wait_terminal() inside that op's own on_progress callback must raise instead of deadlocking."""
+    with RoApartment():
+        with _TestSlowCancelResource() as ctx:
+            raw, probe = ctx.start_operation(
+                mode="slow_cancel",
+                agile=True,
+                progress_interval_ms=3,
+                cancel_delay_ms=30,
+                post_cancel_progress=1,
+            )
+            errors = []
+            done = threading.Event()
+
+            def on_progress(_value):
+                if done.is_set():
+                    return
+                for fn in (raw.wait, lambda: raw.wait_terminal(5.0)):
+                    try:
+                        fn()
+                    except RuntimeError as err:
+                        errors.append(str(err))
+                    else:
+                        errors.append("UNEXPECTED_SUCCESS")
+                done.set()
+
+            raw.on_progress(on_progress)
+            assert done.wait(5), "on_progress never fired"
+            raw.cancel()
+            assert raw.wait_terminal(5.0) is True
+            assert probe.wait_worker_exit(5000)
+            assert len(errors) == 2
+            assert all("reentrantly" in msg for msg in errors), errors
+        assert not ctx.closed_while_active
+
+
+@requires_test_hooks
+def test_double_cancel_records_cancelled_even_if_op_later_completes():
+    """After double-cancel escapes, even an op that finishes as Completed in the background must still report CancelledError on re-await."""
+    with RoApartment():
+        async def run():
+            # 1. Hung ignore_cancel op
+            ctx1 = _TestSlowCancelResource()
+            raw1, probe1 = ctx1.start_operation(
+                mode="ignore_cancel",
+                agile=True,
+                progress_interval_ms=5,
+            )
+            op1 = _DynWinRTAsyncWithProgress(
+                raw1, lambda v: v.to_string(), lambda v: v.to_string()
+            )
+            task1 = asyncio.create_task(op1)
+            await asyncio.sleep(0.015)
+            task1.cancel()
+            with pytest.raises((asyncio.CancelledError, TimeoutError)):
+                await asyncio.wait_for(task1, timeout=0.04)
+
+            probe1.release_hung()
+            assert probe1.wait_worker_exit(5000)
+            await asyncio.sleep(0.02)
+
+            with pytest.raises(asyncio.CancelledError):
+                await op1
+            ctx1.close()
+            assert not ctx1.closed_while_active
+
+            # 2. race_complete op that transitions to AsyncStatus::Completed (1) after double-cancel
+            ctx2 = _TestSlowCancelResource()
+            raw2, probe2 = ctx2.start_operation(
+                mode="race_complete",
+                agile=True,
+                progress_interval_ms=5,
+                cancel_delay_ms=120,
+                post_cancel_progress=2,
+                result_text="should-not-be-returned",
+            )
+            op2 = _DynWinRTAsyncWithProgress(
+                raw2, lambda v: v.to_string(), lambda v: v.to_string()
+            )
+            task2 = asyncio.create_task(op2)
+            await asyncio.sleep(0.015)
+            task2.cancel()
+            with pytest.raises((asyncio.CancelledError, TimeoutError)):
+                await asyncio.wait_for(task2, timeout=0.03)
+
+            assert probe2.wait_worker_exit(5000)
+            assert probe2.status == 1  # AsyncStatus::Completed
+            await asyncio.sleep(0.02)
+
+            with pytest.raises(asyncio.CancelledError):
+                await op2
+            ctx2.close()
+            assert not ctx2.closed_while_active
+
+        asyncio.run(run())
+
+
+@requires_test_hooks
+def test_wait_terminal_huge_timeout_on_pending_op_does_not_panic():
+    """wait_terminal(1e12) on a live pending op overflows QPC deadline math and must fall back cleanly."""
+    with RoApartment():
+        with _TestSlowCancelResource() as ctx:
+            raw, probe = ctx.start_operation(
+                mode="complete",
+                agile=True,
+                progress_interval_ms=5,
+                initial_progress=2,
+                result_text="done",
+            )
+            assert raw.wait_terminal(1e12) is True
+            assert probe.wait_worker_exit(5000)
+        assert not ctx.closed_while_active
+
 

@@ -810,8 +810,14 @@ pub fn to_promise<'env>(
     }),
   );
   if let Err(error) = registration {
-    if let Some(active) = &progress_active {
-      active.store(false, Ordering::Release);
+    let still_started = matches!(
+      &operation,
+      dynwinrt::WinRTValue::Async(info) if info.is_started().unwrap_or(false)
+    );
+    if !still_started {
+      if let Some(active) = &progress_active {
+        active.store(false, Ordering::Release);
+      }
     }
     state.complete(Completion::Failed(async_error_message(error)));
   }

@@ -223,6 +223,11 @@ impl TestSlowCancelOpProbe {
     }
 
     #[getter]
+    fn com_destroyed(&self) -> bool {
+        self.state.com_destroyed()
+    }
+
+    #[getter]
     fn status(&self) -> i32 {
         self.state.status().0
     }
