@@ -170,8 +170,9 @@ async function httpCancellation() {
       assert.equal(results[0].reason, results[1].reason)
       assert.equal(results[1].reason, results[2].reason)
       if (mode === 'abort') assert.equal(results[0].reason, reason)
-      // GetResults on a canceled stock operation can also report E_ILLEGAL_METHOD_CALL.
-      else assert.match(results[0].reason.message, /0x80004004|0x800704c7|0x8000000e/i)
+      // AsyncStatus::Canceled reports Error::Canceled instead of calling GetResults (E_ILLEGAL_METHOD_CALL);
+      // HttpClient may also end in AsyncStatus::Error with E_ABORT / ERROR_CANCELLED.
+      else assert.match(results[0].reason.message, /Async operation was canceled|0x80004004|0x800704c7/i)
     }
 
     const failed = client.getStringAsync(uri('/error'))

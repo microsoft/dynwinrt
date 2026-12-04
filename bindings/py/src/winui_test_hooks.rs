@@ -71,3 +71,174 @@ pub(crate) fn _test_winui_with_mta_runtime(
     result?;
     Ok(crate::async_runtime::MTA_THREAD_EVENTS.lock().unwrap()[start..].to_vec())
 }
+
+// ======================================================================
+// Synthetic slow-canceling async + IClosable COM fixture hooks
+// ======================================================================
+
+#[pyclass(name = "_TestSlowCancelResource")]
+pub(crate) struct TestSlowCancelResource {
+    inner: dynwinrt::async_test_fixture::SlowCancelResource,
+}
+
+#[pymethods]
+impl TestSlowCancelResource {
+    #[new]
+    fn new() -> Self {
+        Self {
+            inner: dynwinrt::async_test_fixture::SlowCancelResource::new(),
+        }
+    }
+
+    fn close(&self) -> PyResult<()> {
+        self.inner.close_native().ok().map_err(map_windows_error)
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &self,
+        _exc_type: &Bound<'_, PyAny>,
+        _exc_value: &Bound<'_, PyAny>,
+        _traceback: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        self.close()?;
+        Ok(false)
+    }
+
+    #[getter]
+    fn is_closed(&self) -> bool {
+        self.inner.state.is_closed()
+    }
+
+    #[getter]
+    fn close_count(&self) -> usize {
+        self.inner.state.close_count()
+    }
+
+    #[getter]
+    fn active_ops(&self) -> usize {
+        self.inner.state.active_ops()
+    }
+
+    #[getter]
+    fn closed_while_active(&self) -> bool {
+        self.inner.state.closed_while_active()
+    }
+
+    #[getter]
+    fn use_after_close_count(&self) -> usize {
+        self.inner.state.use_after_close_count()
+    }
+
+    #[pyo3(signature = (
+        *,
+        mode="slow_cancel",
+        agile=true,
+        progress_interval_ms=5,
+        initial_progress=4,
+        cancel_delay_ms=60,
+        post_cancel_progress=3,
+        error_hresult=-2147467259,
+        result_text="synthetic-result",
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn start_operation(
+        &self,
+        py: Python<'_>,
+        mode: &str,
+        agile: bool,
+        progress_interval_ms: u64,
+        initial_progress: usize,
+        cancel_delay_ms: u64,
+        post_cancel_progress: usize,
+        error_hresult: i32,
+        result_text: &str,
+    ) -> PyResult<(Py<crate::runtime::DynWinRTValue>, Py<TestSlowCancelOpProbe>)> {
+        use dynwinrt::async_test_fixture::{SlowCancelConfig, SlowCancelMode};
+        let parsed_mode = match mode {
+            "slow_cancel" => SlowCancelMode::SlowCancel,
+            "ignore_cancel" => SlowCancelMode::IgnoreCancel,
+            "race_complete" => SlowCancelMode::RaceCompleteOnCancel,
+            "error" => SlowCancelMode::FailWithError,
+            "complete" => SlowCancelMode::CompleteNormally,
+            other => {
+                return Err(PyRuntimeError::new_err(format!(
+                    "unknown slow-cancel fixture mode: {other}"
+                )));
+            }
+        };
+        let op = dynwinrt::async_test_fixture::start_slow_cancel_operation(
+            &crate::runtime::TABLE,
+            &self.inner.state,
+            SlowCancelConfig {
+                mode: parsed_mode,
+                agile,
+                progress_interval_ms,
+                initial_progress,
+                cancel_delay_ms,
+                post_cancel_progress,
+                error_hresult: windows::core::HRESULT(error_hresult),
+                result_text: result_text.to_string(),
+            },
+        );
+        let raw = crate::runtime::tracked_native_value(py, op.value)?;
+        let probe = Py::new(py, TestSlowCancelOpProbe { state: op.state })?;
+        Ok((raw, probe))
+    }
+}
+
+#[pyclass(name = "_TestSlowCancelOpProbe")]
+pub(crate) struct TestSlowCancelOpProbe {
+    state: std::sync::Arc<dynwinrt::async_test_fixture::SlowCancelOpState>,
+}
+
+#[pymethods]
+impl TestSlowCancelOpProbe {
+    #[getter]
+    fn cancel_count(&self) -> usize {
+        self.state.cancel_count()
+    }
+
+    #[getter]
+    fn progress_invocations(&self) -> usize {
+        self.state.progress_invocations()
+    }
+
+    #[getter]
+    fn post_cancel_progress_invocations(&self) -> usize {
+        self.state.post_cancel_progress_invocations()
+    }
+
+    #[getter]
+    fn completed_invocations(&self) -> usize {
+        self.state.completed_invocations()
+    }
+
+    #[getter]
+    fn worker_exited(&self) -> bool {
+        self.state.worker_exited()
+    }
+
+    #[getter]
+    fn com_destroyed(&self) -> bool {
+        self.state.com_destroyed()
+    }
+
+    #[getter]
+    fn status(&self) -> i32 {
+        self.state.status().0
+    }
+
+    fn release_hung(&self) {
+        self.state.release_hung();
+    }
+
+    #[pyo3(signature = (timeout_ms=5000))]
+    fn wait_worker_exit(&self, py: Python<'_>, timeout_ms: u64) -> bool {
+        let state = self.state.clone();
+        py.detach(move || state.wait_worker_exit(std::time::Duration::from_millis(timeout_ms)))
+    }
+}

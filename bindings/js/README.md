@@ -642,6 +642,18 @@ padding, rather than metadata-directed field equality.
 Complete native struct collection support is tracked in
 [microsoft/dynwinrt#161](https://github.com/microsoft/dynwinrt/issues/161).
 
+### Async cancellation and progress
+
+Generated WinRT async methods accept an optional `AbortSignal`, and
+`WithProgress` operations expose `.progress(cb)` and `.cancel()`. Calling
+`AbortController.abort()` or `op.cancel()` disables further native progress
+queueing and requests `IAsyncInfo::Cancel()`. `await op` / `await op.toPromise()`
+settles only after the native `Completed` callback fires (rejecting with
+`signal.reason` when aborted via `AbortSignal`, or `"Async operation was canceled"`
+when cancelled directly), so closing parent `IClosable` resources after `await`
+runs after cooperative native work has finished. Calling `onProgress()` after
+an operation has already reached a terminal state or been cancelled is a no-op.
+
 ## Platform support
 
 - **Windows 10 / 11** — x64 and arm64 native binaries shipped via `napi-rs` prebuilds

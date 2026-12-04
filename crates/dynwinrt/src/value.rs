@@ -78,11 +78,24 @@ impl AsyncInfo {
         self.async_type.progress_handler_iid()
     }
 
+    pub fn status(&self) -> result::Result<windows_future::AsyncStatus> {
+        self.info.Status().map_err(result::Error::WindowsError)
+    }
+
     pub fn is_started(&self) -> result::Result<bool> {
-        self.info
-            .Status()
-            .map(|status| status == windows_future::AsyncStatus::Started)
-            .map_err(result::Error::WindowsError)
+        Ok(self.status()? == windows_future::AsyncStatus::Started)
+    }
+
+    pub fn is_terminal(&self) -> result::Result<bool> {
+        Ok(self.status()? != windows_future::AsyncStatus::Started)
+    }
+
+    pub fn is_agile(&self) -> bool {
+        self.info.cast::<windows_core::imp::IAgileObject>().is_ok()
+    }
+
+    pub fn close(&self) -> result::Result<()> {
+        self.info.Close().map_err(result::Error::WindowsError)
     }
 
     /// Register a progress handler on a WithProgress async operation (vtable index 6 = put_Progress).

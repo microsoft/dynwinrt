@@ -145,10 +145,24 @@ remain private.
 Regenerated bindings no longer block inside async methods. Existing code that
 expects an immediate result must use `await operation` or `operation.wait()`.
 
-`asyncio` task cancellation calls `IAsyncInfo.Cancel()` on the underlying
-WinRT operation. Operations with supported progress values also expose
-`operation.progress(callback)`. Fast operations can finish before registration;
-in that case no future progress exists and registration is a no-op.
+`asyncio` task cancellation (including `task.cancel()`, `asyncio.wait_for()`,
+and `asyncio.timeout()`) immediately disables Python progress delivery, calls
+`IAsyncInfo.Cancel()` synchronously on the event-loop thread, and awaits the
+native `Completed` notification (non-blocking) before propagating
+`asyncio.CancelledError`. This ensures surrounding `with` blocks calling
+`IClosable.close()` or closing a `RoApartment` run after cooperative native
+background work has reached a terminal state. If a non-cooperative native
+operation ignores `Cancel()`, cancelling the awaiting task a second time (for
+example via `task.cancel()` followed by `await asyncio.wait_for(task, timeout=...)`)
+breaks out immediately while keeping the native operation tracked as unsettled
+for apartment teardown checks.
+
+Operations with supported progress values also expose
+`operation.progress(callback)`. Fast or already-cancelled operations can finish
+before registration; in that case no future progress exists and registration is
+a no-op. Calling `operation.cancel()` directly while awaiting `operation`
+deactivates progress callbacks, requests `IAsyncInfo.Cancel()`, and lets the
+existing `await` finish when the native operation reaches its terminal state.
 
 An operation can be awaited directly more than once; every direct await observes
 the same converted completion, failure, or cancellation. Its coroutine driver is
@@ -158,10 +172,14 @@ Directly awaiting that operation after its task completes remains supported.
 Calling `close()` cancels pending WinRT work and permanently closes the coroutine
 driver.
 
-For scripts without an event loop, `operation.wait()` remains available as an
-explicit blocking API. It rejects started operations when called from a running
-asyncio loop or an STA thread, where blocking could freeze or deadlock the
-caller.
+For scripts without an event loop, `operation.wait()` and
+`operation.wait_terminal(timeout=None)` remain available as explicit blocking
+APIs (releasing the GIL while waiting). `wait_terminal()` waits until the
+native operation reaches any terminal state and in-flight progress callbacks
+exit, without calling `GetResults()` or raising `CancelledError` / WinRT
+`OSError`, returning `True` once settled or `False` on timeout. Both reject
+started operations when called from a running asyncio loop or an STA thread,
+where blocking could freeze or deadlock the caller.
 
 WinRT HRESULT failures raise `OSError` (or a standard `OSError` subclass) with
 the signed HRESULT in `error.winerror`. The exception message preserves
@@ -1287,16 +1305,25 @@ managed apartment finally closes. Agile callback inputs can be retained and
 released normally; a non-agile progress input cannot cross callback threads
 and reports an error instead.
 
-An unfinished async future prevents the final apartment close without
+An unfinished uncancelled async operation (pending future, blocking `wait()`,
+non-agile started operation, or agile started operation with registered
+progress/completion callbacks) prevents the final apartment close without
 silently cancelling work. Settle or explicitly cancel it, then call the
-owner-thread guard's `close()` again. If an unnamed `RoApartment` context's
+owner-thread guard's `close()` again. Already-cancelled agile operations are
+tracked until terminal completion even after `release()` or garbage collection;
+when closing a `ProjectedLifetimeScope` or final `RoApartment` outside a
+running asyncio loop (and during interpreter `atexit`), the runtime releases
+the GIL and performs a bounded drain (up to 5 seconds) before releasing
+apartment-owned resources or calling `RoUninitialize`. Cancelled non-agile
+operations, operations still winding down on a running asyncio loop, or
+operations that exceed the drain timeout fail closed so the apartment remains
+active and retryable. If an unnamed `RoApartment` context's
 owner cleanup failed, use `retry_pending_apartment_close()` on the same thread;
 if it was rejected during a native callback, use `RoApartment.recover_pending()`
-after the outer native call returns. A
-non-agile WinRT async operation awaited from asyncio checks completion on its
-own apartment thread rather than passing its native reference to a worker.
-Explicitly cancelling that asyncio task calls native `IAsyncInfo::Cancel` on
-the owner thread; ordinary apartment cleanup never cancels an external task.
+after the outer native call returns. Both agile and non-agile WinRT async
+operations use event-driven `SetCompleted` registration on their owning
+apartment thread and run `IAsyncInfo::Cancel` and `GetResults` on that thread;
+ordinary apartment cleanup never cancels an uncancelled external task.
 Calls to `RoApartment.close()` on another OS thread raise without changing the
 apartment state. An implicit wrong-thread finalizer preserves its pending
 native initialization for explicit recovery on the owner OS thread. If that

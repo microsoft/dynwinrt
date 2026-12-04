@@ -6,10 +6,11 @@ use std::{
     marker::PhantomData,
     rc::Rc,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, ThreadId},
+    time::Instant,
 };
 
 use dynwinrt;
@@ -29,26 +30,94 @@ use crate::errors::{
 };
 
 /// Shared MetadataTable — created once, used everywhere.
-static TABLE: std::sync::LazyLock<Arc<dynwinrt::MetadataTable>> =
+pub(crate) static TABLE: std::sync::LazyLock<Arc<dynwinrt::MetadataTable>> =
     std::sync::LazyLock::new(|| dynwinrt::MetadataTable::new());
 
 pub(crate) static WINUI_MODULES: dynwinrt::WinUiProcessModules =
     dynwinrt::WinUiProcessModules::new();
 static PYTHON_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static CALLBACKS_IN_FLIGHT: Mutex<usize> = Mutex::new(0);
+static CALLBACKS_IDLE_CV: Condvar = Condvar::new();
 #[cfg(test)]
 static CALLBACK_ATTACH_ATTEMPTS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-struct NativeCallbackPermit;
+struct NativeCallbackPermit {
+    counted_local: bool,
+    _owner_thread: PhantomData<Rc<()>>,
+}
+
+impl NativeCallbackPermit {
+    fn enter() -> Self {
+        let counted_local = CURRENT_THREAD_CALLBACK_PERMITS
+            .try_with(|depth| {
+                let Some(next) = depth.get().checked_add(1) else {
+                    return false;
+                };
+                depth.set(next);
+                true
+            })
+            .unwrap_or(false);
+        Self {
+            counted_local,
+            _owner_thread: PhantomData,
+        }
+    }
+}
 
 impl Drop for NativeCallbackPermit {
     fn drop(&mut self) {
+        if self.counted_local {
+            let _ = CURRENT_THREAD_CALLBACK_PERMITS.try_with(|depth| depth.set(depth.get() - 1));
+        }
         match CALLBACKS_IN_FLIGHT.lock() {
-            Ok(mut active) if *active > 0 => *active -= 1,
+            Ok(mut active) if *active > 0 => {
+                *active -= 1;
+                if *active == 0 || PYTHON_SHUTTING_DOWN.load(Ordering::Acquire) {
+                    CALLBACKS_IDLE_CV.notify_all();
+                }
+            }
             _ => {
                 PYTHON_SHUTTING_DOWN.store(true, Ordering::Release);
+                CALLBACKS_IDLE_CV.notify_all();
                 log_unavailable_python_callback();
+            }
+        }
+    }
+}
+
+fn wait_callbacks_idle_until(deadline: Option<Instant>, max_self_active: usize) -> bool {
+    let mut active = CALLBACKS_IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        if *active <= max_self_active {
+            return true;
+        }
+        match deadline {
+            None => {
+                active = CALLBACKS_IDLE_CV
+                    .wait(active)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            Some(limit) => {
+                let now = Instant::now();
+                let Some(remaining) = limit.checked_duration_since(now) else {
+                    return *active <= max_self_active;
+                };
+                if remaining.is_zero() {
+                    return *active <= max_self_active;
+                }
+                let (next, res) = CALLBACKS_IDLE_CV
+                    .wait_timeout(active, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                active = next;
+                if *active <= max_self_active {
+                    return true;
+                }
+                if res.timed_out() {
+                    return false;
+                }
             }
         }
     }
@@ -70,6 +139,15 @@ pub(crate) fn ensure_python_callbacks_open() -> PyResult<()> {
 pub(crate) fn log_unavailable_python_callback() {
     unsafe {
         OutputDebugStringA(b"dynwinrt: rejecting a WinRT callback after Python shutdown\0".as_ptr())
+    };
+}
+
+pub(crate) fn log_progress_drain_timeout() {
+    unsafe {
+        OutputDebugStringA(
+            b"dynwinrt: timed out draining an in-flight WinRT progress callback after terminal completion\0"
+                .as_ptr(),
+        )
     };
 }
 
@@ -110,7 +188,7 @@ fn with_python_gate<R>(
             return None;
         };
         *active = next;
-        NativeCallbackPermit
+        NativeCallbackPermit::enter()
     };
     #[cfg(test)]
     if enter_callback_guard {
@@ -130,8 +208,25 @@ fn with_python_gate<R>(
 }
 
 #[pyfunction]
-pub(crate) fn _dynwinrt_close_callback_gate() {
+pub(crate) fn _dynwinrt_close_callback_gate(py: Python<'_>) {
     PYTHON_SHUTTING_DOWN.store(true, Ordering::Release);
+    crate::async_runtime::deactivate_all_async_gates();
+    let deadline = Instant::now().checked_add(crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT);
+    let self_permits = CURRENT_THREAD_CALLBACK_PERMITS
+        .try_with(Cell::get)
+        .unwrap_or(0);
+    let self_callback_depth = NATIVE_CALLBACK_DEPTH.try_with(Cell::get).unwrap_or(0);
+    let min_self_active = self_permits.max(self_callback_depth);
+    let callbacks_idle = py.detach(|| wait_callbacks_idle_until(deadline, min_self_active));
+    let remaining_ops = crate::async_runtime::drain_all_cancelled_until(py, deadline);
+    if !callbacks_idle || remaining_ops > 0 {
+        unsafe {
+            OutputDebugStringA(
+                b"dynwinrt: timed out draining native callbacks or cancelled WinRT async operations during Python shutdown\0"
+                    .as_ptr(),
+            );
+        }
+    }
 }
 
 fn close_native_callback_gate() -> PyResult<()> {
@@ -146,6 +241,11 @@ fn close_native_callback_gate() -> PyResult<()> {
             *active
         )));
     }
+    if crate::async_runtime::has_unsettled_cancelled_ops() {
+        return Err(PyRuntimeError::new_err(
+            "cannot shut down Python WinRT callbacks while a cancelled WinRT async operation is still winding down; settle it and retry",
+        ));
+    }
     PYTHON_SHUTTING_DOWN.store(true, Ordering::Release);
     Ok(())
 }
@@ -155,7 +255,12 @@ pub fn shutdown_python_callbacks(py: Python<'_>) -> PyResult<()> {
     let runtime = py
         .import("dynwinrt.dynwinrt")?
         .getattr("_dynwinrt_implementation_runtime")?;
+    crate::async_runtime::drain_pending_cancelled_for_shutdown_gate(
+        py,
+        crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT,
+    )?;
     close_native_callback_gate()?;
+    crate::async_runtime::deactivate_all_async_gates();
     runtime.call_method0("shutdown")?;
     Ok(())
 }
@@ -316,6 +421,7 @@ thread_local! {
     static PENDING_APARTMENT_CLOSES: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
     static CALLBACK_PENDING_APARTMENTS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
     static PENDING_RETRY_IN_PROGRESS: Cell<bool> = const { Cell::new(false) };
+    static CURRENT_THREAD_CALLBACK_PERMITS: Cell<usize> = const { Cell::new(0) };
     static NATIVE_CALLBACK_DEPTH: Cell<usize> = const { Cell::new(0) };
     static FOREIGN_DROPS: OwnerDropQueue = OwnerDropQueue::new();
 }
@@ -522,13 +628,25 @@ fn leave_managed_apartment_with_drain(
     Ok(())
 }
 
+fn drain_apartment_owners(py: Python<'_>) -> PyResult<()> {
+    crate::async_runtime::drain_pending_cancelled_for_thread(
+        py,
+        thread::current().id(),
+        crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT,
+    )?;
+    py.import("dynwinrt.dynwinrt")?
+        .getattr("_dynwinrt_drain_apartment_owners")?
+        .call0()?;
+    crate::async_runtime::drain_pending_cancelled_for_thread(
+        py,
+        thread::current().id(),
+        crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT,
+    )?;
+    Ok(())
+}
+
 fn leave_managed_apartment(py: Python<'_>, operation: &str) -> PyResult<()> {
-    leave_managed_apartment_with_drain(operation, || {
-        py.import("dynwinrt.dynwinrt")?
-            .getattr("_dynwinrt_drain_apartment_owners")?
-            .call0()?;
-        Ok(())
-    })
+    leave_managed_apartment_with_drain(operation, || drain_apartment_owners(py))
 }
 
 /// `apartment_type` used when Python omits it: the multithreaded apartment.
@@ -614,12 +732,7 @@ impl RoApartment {
     }
 
     fn finish(&mut self, py: Python<'_>, operation: &str) -> PyResult<()> {
-        self.finish_with_drain(operation, || {
-            py.import("dynwinrt.dynwinrt")?
-                .getattr("_dynwinrt_drain_apartment_owners")?
-                .call0()?;
-            Ok(())
-        })
+        self.finish_with_drain(operation, || drain_apartment_owners(py))
     }
 
     #[cfg(test)]
@@ -1007,12 +1120,7 @@ fn retry_pending_apartment_close_with_drain(drain: impl FnOnce() -> PyResult<()>
 
 #[pyfunction]
 pub fn retry_pending_apartment_close(py: Python<'_>) -> PyResult<()> {
-    retry_pending_apartment_close_with_drain(|| {
-        py.import("dynwinrt.dynwinrt")?
-            .getattr("_dynwinrt_drain_apartment_owners")?
-            .call0()?;
-        Ok(())
-    })
+    retry_pending_apartment_close_with_drain(|| drain_apartment_owners(py))
 }
 
 #[pyfunction]
@@ -1926,15 +2034,22 @@ pub struct DynWinRTValue(
     Lifecycle,
     Option<ThreadId>,
     bool,
+    pub(crate) Option<Arc<crate::async_runtime::SharedAsyncState>>,
 );
 
 impl Drop for DynWinRTValue {
     fn drop(&mut self) {
+        let safe_foreign = self.3
+            && self
+                .4
+                .as_ref()
+                .is_none_or(|state| state.can_drop_on_foreign_thread());
         if matches!(self.1, Lifecycle::Live)
             && self.0.contains_com_references()
-            && must_quarantine_owner(self.2, self.3)
+            && must_quarantine_owner(self.2, safe_foreign)
         {
             std::mem::forget(std::mem::replace(&mut self.0, dynwinrt::WinRTValue::Null));
+            std::mem::forget(self.4.take());
             log_unsafe_native_owner_drop();
         }
     }
@@ -2128,13 +2243,50 @@ enum Lifecycle {
 }
 
 impl DynWinRTValue {
+    fn async_state_for(
+        value: &dynwinrt::WinRTValue,
+    ) -> Option<Arc<crate::async_runtime::SharedAsyncState>> {
+        match value {
+            dynwinrt::WinRTValue::Async(info) => {
+                Some(Arc::new(crate::async_runtime::SharedAsyncState::new(info)))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn new(value: dynwinrt::WinRTValue) -> Self {
-        Self(value, Lifecycle::Live, None, false)
+        let shared = Self::async_state_for(&value);
+        Self(value, Lifecycle::Live, None, false, shared)
     }
 
     fn new_managed(value: dynwinrt::WinRTValue, release_any_thread: bool) -> Self {
         let owner = current_native_owner_thread(value.contains_com_references());
-        Self(value, Lifecycle::Live, owner, release_any_thread)
+        let shared = Self::async_state_for(&value);
+        Self(value, Lifecycle::Live, owner, release_any_thread, shared)
+    }
+
+    fn check_async_release(
+        &self,
+        py: Python<'_>,
+        target: super::async_runtime::ReleaseTarget,
+    ) -> PyResult<()> {
+        if matches!(self.1, Lifecycle::Released) {
+            return Ok(());
+        }
+        if let dynwinrt::WinRTValue::Async(info) = &self.0 {
+            if let Some(shared) = &self.4 {
+                shared.check_release_safe(py, info, false, target)?;
+            } else if info.is_started().map_err(map_dynwinrt_error)? && !info.is_agile() {
+                let subject = match target {
+                    super::async_runtime::ReleaseTarget::Apartment => "the COM apartment",
+                    super::async_runtime::ReleaseTarget::Scope => "the projection lifetime scope",
+                };
+                return Err(PyRuntimeError::new_err(format!(
+                    "cannot close {subject} while a non-agile WinRT async reference is pending; settle it and retry on its owner thread"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The WinRT object receiving `operation`.
@@ -2491,10 +2643,31 @@ impl DynWinRTValue {
     /// Await an async WinRT operation (blocks the current thread).
     /// Releases the Python GIL while waiting so other threads can proceed.
     fn wait(&self, py: Python<'_>) -> PyResult<Py<DynWinRTValue>> {
-        tracked_native_value(py, super::async_runtime::wait_for_async(&self.0, py)?)
+        self.ensure_live()?;
+        tracked_native_value(
+            py,
+            super::async_runtime::wait_for_async(&self.0, self.4.as_ref(), py)?,
+        )
+    }
+
+    #[pyo3(signature = (timeout=None))]
+    fn wait_terminal(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<bool> {
+        self.ensure_live()?;
+        let info = match &self.0 {
+            dynwinrt::WinRTValue::Async(info) => info,
+            _ => {
+                return Err(PyRuntimeError::new_err("wait_terminal: not an async value"));
+            }
+        };
+        if let Some(shared) = &self.4 {
+            shared.wait_terminal(py, info, timeout)
+        } else {
+            super::async_runtime::SharedAsyncState::new(info).wait_terminal(py, info, timeout)
+        }
     }
 
     fn _get_async_results(&self, py: Python<'_>) -> PyResult<Py<DynWinRTValue>> {
+        self.ensure_live()?;
         dynwinrt::get_async_results(&self.0)
             .map_err(map_dynwinrt_error)
             .and_then(|value| tracked_native_value(py, value))
@@ -2510,19 +2683,18 @@ impl DynWinRTValue {
         }
     }
 
-    fn _check_apartment_release(&self) -> PyResult<()> {
-        if let dynwinrt::WinRTValue::Async(info) = &self.0
-            && info.is_started().map_err(map_dynwinrt_error)?
-            && info
-                .info
-                .cast::<windows::core::imp::IAgileObject>()
-                .is_err()
-        {
-            return Err(PyRuntimeError::new_err(
-                "cannot close the COM apartment while a non-agile WinRT async reference is pending; settle it and retry on its owner thread",
-            ));
+    fn _register_lifetime_scope(&self, scope_id: u64) {
+        if let Some(shared) = &self.4 {
+            shared.register_scope_id(scope_id);
         }
-        Ok(())
+    }
+
+    fn _check_apartment_release(&self, py: Python<'_>) -> PyResult<()> {
+        self.check_async_release(py, super::async_runtime::ReleaseTarget::Apartment)
+    }
+
+    fn _check_scope_release(&self, py: Python<'_>) -> PyResult<()> {
+        self.check_async_release(py, super::async_runtime::ReleaseTarget::Scope)
     }
 
     /// Cancel the underlying WinRT async operation (calls `IAsyncInfo::Cancel`).
@@ -2530,61 +2702,32 @@ impl DynWinRTValue {
     ///
     /// Raises if this value is not an async operation.
     fn cancel(&self) -> PyResult<()> {
+        self.ensure_live()?;
         let async_info = match &self.0 {
             dynwinrt::WinRTValue::Async(a) => a,
             _ => return Err(PyRuntimeError::new_err("cancel: not an async value")),
         };
-        async_info
-            .cancel()
-            .map_err(|error| map_dynwinrt_error_with_context(error, "Cancel failed"))
+        if let Some(shared) = &self.4 {
+            shared.request_cancel(async_info)
+        } else {
+            async_info
+                .cancel()
+                .map_err(|error| map_dynwinrt_error_with_context(error, "Cancel failed"))
+        }
     }
 
     /// Register a progress callback on an async-with-progress operation.
     fn on_progress(&self, py: Python<'_>, callback: Py<PyAny>) -> PyResult<()> {
-        ensure_python_callbacks_open()?;
+        self.ensure_live()?;
         let async_info = match &self.0 {
             dynwinrt::WinRTValue::Async(a) => a,
             _ => return Err(PyRuntimeError::new_err("on_progress: not an async value")),
         };
-        let progress_type = async_info
-            .progress_type()
-            .ok_or_else(|| PyRuntimeError::new_err("on_progress: not a WithProgress async type"))?;
-        super::async_runtime::ensure_progress_type_supported(&progress_type)?;
-        if !async_info.is_started().map_err(map_dynwinrt_error)? {
-            return Ok(());
+        if let Some(shared) = &self.4 {
+            shared.register_raw_progress(py, async_info, callback)
+        } else {
+            Err(PyRuntimeError::new_err("on_progress: not an async value"))
         }
-
-        let handler_iid = async_info.progress_handler_iid().ok_or_else(|| {
-            PyRuntimeError::new_err("on_progress: cannot compute progress handler IID")
-        })?;
-        let callback_for_error = callback.clone_ref(py);
-        let callback = wrap_python_callback_context(py, callback)?;
-
-        let progress_cb: dynwinrt::ProgressCallback = Box::new(move |val: dynwinrt::WinRTValue| {
-            let _ = with_python_callback(|py| {
-                let result = (|| -> PyResult<()> {
-                    let py_val = callback_native_argument(py, val)?;
-                    callback.call1(py, (py_val,))?;
-                    Ok(())
-                })();
-                if let Err(error) = result {
-                    error.write_unraisable(py, Some(callback_for_error.bind(py)));
-                }
-            });
-        });
-        let handler =
-            dynwinrt::try_create_progress_handler(handler_iid, progress_type, progress_cb)
-                .map_err(|error| {
-                    map_dynwinrt_error_with_context(
-                        error,
-                        "on_progress: failed to create progress handler",
-                    )
-                })?;
-
-        super::async_runtime::finish_progress_registration(
-            async_info.set_progress_handler(&handler),
-            || async_info.is_started().map_err(map_dynwinrt_error),
-        )
     }
 
     // -- Conversion methods --
@@ -2804,6 +2947,9 @@ impl DynWinRTValue {
             return Ok(());
         }
         ensure_native_owner_thread(self.2, self.3, "DynWinRTValue")?;
+        if let Some(shared) = self.4.take() {
+            shared.clear_raw_progress();
+        }
         let value = std::mem::replace(&mut self.0, dynwinrt::WinRTValue::Null);
         self.1 = Lifecycle::Released;
         drop(value);
