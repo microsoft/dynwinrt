@@ -313,31 +313,33 @@ impl SingleThreadedMap {
             return E_POINTER;
         }
         let me = Self::from_map_ptr(this);
-        let displaced = {
+        let (hr, displaced) = {
             let mut entries = lock_or!(me.entries, E_FAIL);
             match entries.keys.find_map_key(key) {
                 Some(i) => match entries.values.replace_from_abi(i, value) {
                     Ok(old) => {
                         *replaced = true;
-                        Some(old)
+                        (S_OK, Some(old))
                     }
-                    Err(hr) => return hr,
+                    Err(hr) => (hr, None),
                 },
                 None => {
                     if let Err(hr) = entries.keys.push_from_abi(key) {
-                        return hr;
+                        (hr, None)
+                    } else if let Err(hr) = entries.values.push_from_abi(value) {
+                        // Move the rolled-back key out of the lock guard so any COM
+                        // Release() runs after `me.entries` is unlocked.
+                        let rolled_back_key = entries.keys.pop();
+                        (hr, rolled_back_key)
+                    } else {
+                        *replaced = false;
+                        (S_OK, None)
                     }
-                    if let Err(hr) = entries.values.push_from_abi(value) {
-                        let _ = entries.keys.pop();
-                        return hr;
-                    }
-                    *replaced = false;
-                    None
                 }
             }
         };
         drop(displaced);
-        S_OK
+        hr
     }
 
     unsafe extern "system" fn remove(this: *mut c_void, key: *mut c_void) -> HRESULT {

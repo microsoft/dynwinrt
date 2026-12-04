@@ -1234,3 +1234,151 @@ fn observable_non_pod_vector_retains_owner_across_final_release_in_callback() {
         assert!(holder.lock().unwrap().is_none());
     }
 }
+
+#[test]
+fn map_insert_rollback_drops_key_outside_entries_lock() {
+    use std::mem::ManuallyDrop;
+
+    let table = MetadataTable::new();
+    let key_type = table.interface(IStringable::IID);
+    let value_type = nested_owned_type(&table);
+    let iids = table.map_iids(&key_type, &value_type);
+    let map_obj = create_map_from_values(&[], &key_type, &value_type, iids.clone()).unwrap();
+    let mut map_ptr = std::ptr::null_mut();
+    unsafe { map_obj.query(&iids.map, &mut map_ptr) }
+        .ok()
+        .unwrap();
+    let map_vtbl = unsafe { &**(map_ptr as *const *const crate::map::MapVtbl) };
+
+    type MapInsertFn = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        ManuallyDrop<NestedOwnedOuter>,
+        *mut bool,
+    ) -> HRESULT;
+    let map_insert: MapInsertFn = unsafe { std::mem::transmute(map_vtbl.insert) };
+
+    // Use a custom IStringable whose Release() on drop re-enters IMap::Size().
+    // During Insert, the map AddRefs key (ref=2), fails to clone value's HSTRING,
+    // rolls back key, and drops it outside the lock. To trigger Drop inside
+    // rollback itself, we release the caller's ref immediately before Insert
+    // completes? Even simpler: keep refcount=1 in a raw ManuallyDrop key? No,
+    // Insert AddRefs to 2 and rollback Releases back to 1; instead use a custom
+    // IUnknown vtable hook OR verify via a raw IStringable with refcount tracking.
+    // Better: a custom COM object whose Release() re-enters IMap::Size() on EVERY
+    // Release() (not just final drop)!
+    #[repr(C)]
+    struct ReleaseHookVtbl {
+        base: crate::com_helpers::IInspectableVtbl,
+        to_string: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    }
+    #[repr(C)]
+    struct ReleaseHook {
+        vtable: *const ReleaseHookVtbl,
+        refs: std::sync::atomic::AtomicU32,
+        map_ptr: *mut c_void,
+        reentered: Arc<AtomicUsize>,
+    }
+    unsafe extern "system" fn hook_qi(
+        this: *mut c_void,
+        iid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        let me = unsafe { &*(this as *const ReleaseHook) };
+        let iid = unsafe { &*iid };
+        if *iid == IUnknown::IID || *iid == IStringable::IID {
+            me.refs.fetch_add(1, Ordering::Relaxed);
+            unsafe { *ppv = this };
+            S_OK
+        } else {
+            unsafe { *ppv = std::ptr::null_mut() };
+            crate::com_helpers::E_NOINTERFACE
+        }
+    }
+    unsafe extern "system" fn hook_add_ref(this: *mut c_void) -> u32 {
+        let me = unsafe { &*(this as *const ReleaseHook) };
+        me.refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+    unsafe extern "system" fn hook_release(this: *mut c_void) -> u32 {
+        let me = unsafe { &*(this as *const ReleaseHook) };
+        let prev = me.refs.fetch_sub(1, Ordering::SeqCst);
+        // Re-enter IMap::Size() on every Release(); if the map held its mutex, this would deadlock!
+        let map_vtbl = unsafe { &**(me.map_ptr as *const *const crate::map::MapVtbl) };
+        let mut size = u32::MAX;
+        assert_eq!(unsafe { (map_vtbl.get_size)(me.map_ptr, &mut size) }, S_OK);
+        assert_eq!(size, 0);
+        me.reentered.fetch_add(1, Ordering::SeqCst);
+        if prev == 1 {
+            drop(unsafe { Box::from_raw(this as *mut ReleaseHook) });
+            0
+        } else {
+            prev - 1
+        }
+    }
+    unsafe extern "system" fn stub_iids(_: *mut c_void, c: *mut u32, p: *mut *mut GUID) -> HRESULT {
+        unsafe {
+            *c = 0;
+            *p = std::ptr::null_mut();
+        }
+        S_OK
+    }
+    unsafe extern "system" fn stub_name(_: *mut c_void, p: *mut *mut c_void) -> HRESULT {
+        unsafe { *p = std::ptr::null_mut() };
+        S_OK
+    }
+    unsafe extern "system" fn stub_trust(_: *mut c_void, l: *mut i32) -> HRESULT {
+        unsafe { *l = 0 };
+        S_OK
+    }
+    unsafe extern "system" fn stub_to_string(_: *mut c_void, p: *mut *mut c_void) -> HRESULT {
+        unsafe { *p = std::ptr::null_mut() };
+        S_OK
+    }
+    static HOOK_VTBL: ReleaseHookVtbl = ReleaseHookVtbl {
+        base: crate::com_helpers::IInspectableVtbl {
+            base: windows_core::IUnknown_Vtbl {
+                QueryInterface: hook_qi,
+                AddRef: hook_add_ref,
+                Release: hook_release,
+            },
+            get_iids: stub_iids,
+            get_runtime_class_name: stub_name,
+            get_trust_level: stub_trust,
+        },
+        to_string: stub_to_string,
+    };
+
+    let reentered = Arc::new(AtomicUsize::new(0));
+    let hook = Box::into_raw(Box::new(ReleaseHook {
+        vtable: &HOOK_VTBL,
+        refs: std::sync::atomic::AtomicU32::new(1),
+        map_ptr,
+        reentered: reentered.clone(),
+    }));
+    let value = NestedOwnedOuter {
+        score: 1.0,
+        inner: NestedOwnedInner {
+            tag: 1,
+            text: HSTRING::from("ok"),
+            obj: None,
+        },
+        extra_text: HSTRING::from("fail-here"),
+        extra_obj: None,
+    };
+    {
+        let _fault = ScopedHStringDuplicateFault::fail_after(1);
+        let mut replaced = true;
+        assert_eq!(
+            unsafe { map_insert(map_ptr, hook.cast(), borrowed_abi(&value), &mut replaced) },
+            E_OUTOFMEMORY
+        );
+    }
+    // Rollback invoked hook_release() outside `me.entries` mutex and observed Size() == 0!
+    assert_eq!(reentered.load(Ordering::SeqCst), 1);
+
+    // Final release of caller's ref on hook (also re-enters Size() == 0 cleanly).
+    let _ = unsafe { IUnknown::from_raw(hook.cast()) };
+    assert_eq!(reentered.load(Ordering::SeqCst), 2);
+    let _ = unsafe { IUnknown::from_raw(map_ptr) };
+    drop(map_obj);
+}

@@ -3482,14 +3482,14 @@ impl DynWinRTValue {
         let element_type = element_type.0.clone();
         let iids = TABLE.vector_iids(&element_type);
         let vector = detach_native(py, wrt_items.as_slice(), move |wrt_items| {
-            let items_agile = wrt_items.iter().try_fold(true, |acc, item| {
-                Ok::<_, dynwinrt::Error>(acc && native_value_is_agile_core(item)?)
-            })?;
             let vector =
                 dynwinrt::vector::create_vector_from_values(wrt_items, &element_type, iids)?;
+            // Mutable collections (`IVector`/`IObservableVector`) can later store non-agile
+            // items or event handlers, so keep Python handles apartment-bound even though the
+            // native COM wrapper answers `QI(IAgileObject)`.
             Ok::<_, dynwinrt::Error>(DetachedValue::with_known_agility(
                 dynwinrt::WinRTValue::Object(vector),
-                items_agile,
+                false,
             ))
         })
         .map_err(map_dynwinrt_error)?;
@@ -3519,15 +3519,13 @@ impl DynWinRTValue {
         let entries: Vec<(dynwinrt::WinRTValue, dynwinrt::WinRTValue)> =
             keys.into_iter().zip(values).collect();
         let map = detach_native(py, entries.as_slice(), move |entries| {
-            let items_agile = entries.iter().try_fold(true, |acc, (k, v)| {
-                Ok::<_, dynwinrt::Error>(
-                    acc && native_value_is_agile_core(k)? && native_value_is_agile_core(v)?,
-                )
-            })?;
             let map = dynwinrt::map::create_map_from_values(entries, &key_type, &value_type, iids)?;
+            // Mutable `IMap` containers can later receive non-agile COM keys or values, so
+            // keep Python handles apartment-bound even though the native COM wrapper answers
+            // `QI(IAgileObject)`.
             Ok::<_, dynwinrt::Error>(DetachedValue::with_known_agility(
                 dynwinrt::WinRTValue::Object(map),
-                items_agile,
+                false,
             ))
         })
         .map_err(map_dynwinrt_error)?;
@@ -7762,6 +7760,53 @@ pub(crate) mod tests {
         assert_eq!(counts.wrong_thread_releases.load(Ordering::SeqCst), 0);
         Python::attach(|py| value.borrow_mut(py).release().unwrap());
         drop((value, element_type, key_type, source));
+    }
+
+    #[test]
+    fn empty_mutable_collections_stay_non_agile_and_block_foreign_thread_access_and_release() {
+        Python::initialize();
+        let (vec_val, map_val) = Python::attach(|py| {
+            let obj_type = DynWinRTType(TABLE.object());
+            let key_type = DynWinRTType(TABLE.hstring());
+            let vec_val = DynWinRTValue::create_vector(py, Vec::new(), &obj_type).unwrap();
+            let map_val =
+                DynWinRTValue::create_map(py, Vec::new(), Vec::new(), &key_type, &obj_type)
+                    .unwrap();
+            assert!(!vec_val.borrow(py).3);
+            assert!(!map_val.borrow(py).3);
+            (vec_val, map_val)
+        });
+        let (vec_val, map_val) = std::thread::spawn(move || {
+            Python::attach(|py| {
+                for container in [&vec_val, &map_val] {
+                    let access_err = container
+                        .borrow(py)
+                        .check_input("foreign access", InputSlot::Argument(0))
+                        .unwrap_err();
+                    assert!(access_err.is_instance_of::<PyRuntimeError>(py));
+                    assert!(
+                        access_err
+                            .to_string()
+                            .contains("owning COM apartment thread")
+                    );
+
+                    let release_err = container.borrow_mut(py).release().unwrap_err();
+                    assert!(release_err.is_instance_of::<PyRuntimeError>(py));
+                    assert!(
+                        release_err
+                            .to_string()
+                            .contains("owning COM apartment thread")
+                    );
+                }
+            });
+            (vec_val, map_val)
+        })
+        .join()
+        .unwrap();
+        Python::attach(|py| {
+            vec_val.borrow_mut(py).release().unwrap();
+            map_val.borrow_mut(py).release().unwrap();
+        });
     }
 
     #[test]
