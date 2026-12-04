@@ -1,12 +1,123 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use std::io::ErrorKind;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, RwLock};
+
+use windows::Win32::Foundation::{
+    ERROR_DIRECTORY, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, FreeLibrary, HMODULE,
+};
+use windows::Win32::System::LibraryLoader::{
+    AddDllDirectory, GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW, LoadLibraryW,
+};
 use windows::Win32::System::WinRT::{IActivationFactory, RoGetActivationFactory};
-use windows_core::{HRESULT, HSTRING, IUnknown, Interface, PCSTR};
+use windows_core::{Error, HRESULT, HSTRING, IUnknown, Interface, PCSTR, PCWSTR};
 
 use crate::value::WinRTValue;
 use crate::winui_module::{ModuleReference, WinUiProcessModules};
+
+static COMPONENT_DLL_DIRS: LazyLock<RwLock<Vec<(String, PathBuf)>>> =
+    LazyLock::new(|| RwLock::new(Vec::new()));
+
+fn normalize_component_dir(canonical: PathBuf) -> PathBuf {
+    if let Some(raw) = canonical.to_str()
+        && let Some(stripped) = raw.strip_prefix(r"\\?\")
+        && !stripped.starts_with(r"UNC\")
+        && stripped.len() < 248
+    {
+        return PathBuf::from(stripped);
+    }
+    canonical
+}
+
+/// Register a directory to search when resolving regfree WinRT component DLLs
+/// via `DllGetActivationFactory` fallback.
+///
+/// The directory must exist on disk. Registered directories are searched in
+/// registration order using `LoadLibraryExW` with
+/// `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`
+/// before falling back to standard `LoadLibraryW`, and are also added via
+/// `AddDllDirectory` so sibling dependencies across registered component
+/// directories resolve cleanly without changing default `LoadLibraryW` order.
+pub fn add_component_dll_directory(path: impl AsRef<Path>) -> windows_core::Result<()> {
+    let path = path.as_ref();
+    let os_str = path.as_os_str();
+    if os_str.is_empty()
+        || path.to_str().is_some_and(|s| s.trim().is_empty())
+        || os_str.encode_wide().any(|unit| unit == 0)
+    {
+        return Err(Error::new(
+            HRESULT::from_win32(ERROR_INVALID_PARAMETER.0),
+            "Component DLL directory path must be a non-empty path without NUL characters",
+        ));
+    }
+
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(Error::new(
+                HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0),
+                format!("Component DLL directory does not exist: {}", path.display()),
+            ));
+        }
+        Err(error) => {
+            return Err(Error::new(
+                HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0),
+                format!(
+                    "Cannot inspect component DLL directory {}: {error}",
+                    path.display()
+                ),
+            ));
+        }
+    };
+    if !metadata.is_dir() {
+        return Err(Error::new(
+            HRESULT::from_win32(ERROR_DIRECTORY.0),
+            format!("Component DLL path is not a directory: {}", path.display()),
+        ));
+    }
+
+    let canonical = std::fs::canonicalize(path).map_err(|error| {
+        Error::new(
+            HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0),
+            format!(
+                "Cannot resolve component DLL directory {}: {error}",
+                path.display()
+            ),
+        )
+    })?;
+    let normalized = normalize_component_dir(canonical);
+    let key = normalized.to_string_lossy().to_ascii_lowercase();
+
+    let mut dirs = COMPONENT_DLL_DIRS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if dirs.iter().any(|(existing_key, _)| existing_key == &key) {
+        return Ok(());
+    }
+
+    let mut wide: Vec<u16> = normalized.as_os_str().encode_wide().collect();
+    wide.push(0);
+    // Register with Windows user DLL directories so transitive dependencies
+    // across registered component directories resolve under
+    // LOAD_LIBRARY_SEARCH_DEFAULT_DIRS without altering plain LoadLibraryW.
+    let _ = unsafe { AddDllDirectory(PCWSTR(wide.as_ptr())) };
+
+    dirs.push((key, normalized));
+    Ok(())
+}
+
+/// Return a snapshot of registered component DLL search directories in
+/// registration order.
+pub fn component_dll_directories() -> Vec<PathBuf> {
+    let dirs = COMPONENT_DLL_DIRS
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    dirs.iter().map(|(_, path)| path.clone()).collect()
+}
 
 #[allow(dead_code)]
 pub fn ro_get_activation_factory(class_name: &HSTRING) -> windows_core::Result<IActivationFactory> {
@@ -56,9 +167,83 @@ pub(crate) fn activation_factory_with_modules(
     }
 }
 
+fn try_get_factory_from_module(
+    module: HMODULE,
+    dll_label: &str,
+    class_name: &HSTRING,
+    modules: Option<&'static WinUiProcessModules>,
+) -> crate::result::Result<Option<WinRTValue>> {
+    type DllGetActivationFactoryFn = unsafe extern "system" fn(
+        class_id: *mut std::ffi::c_void,     // HSTRING
+        factory: *mut *mut std::ffi::c_void, // IActivationFactory**
+    ) -> HRESULT;
+
+    let mut owned_module = modules.map(|_| unsafe { ModuleReference::adopt(module) });
+
+    let proc = unsafe {
+        GetProcAddress(
+            module,
+            PCSTR::from_raw(b"DllGetActivationFactory\0".as_ptr()),
+        )
+    };
+    let Some(proc) = proc else {
+        if modules.is_none() {
+            unsafe {
+                let _ = FreeLibrary(module);
+            }
+        }
+        return Ok(None);
+    };
+
+    let dll_get_factory: DllGetActivationFactoryFn = unsafe { std::mem::transmute(proc) };
+    let mut factory_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+
+    // HSTRING is a transparent wrapper around a pointer; pass it as the raw handle value.
+    let class_id: *mut std::ffi::c_void = unsafe { std::mem::transmute_copy(class_name) };
+    let hr = unsafe { dll_get_factory(class_id, &mut factory_ptr) };
+
+    if hr.is_ok() && !factory_ptr.is_null() {
+        if let Some(modules) = modules {
+            let factory = unsafe { IActivationFactory::from_raw(factory_ptr) };
+            modules.retain_factory(class_name, &factory, &mut owned_module)?;
+            return Ok(Some(WinRTValue::Object(factory.into())));
+        }
+        // Success — keep the DLL loaded (don't FreeLibrary) so the factory
+        // and any objects it creates remain valid for the process lifetime.
+        let factory_unk = unsafe { IUnknown::from_raw(factory_ptr) };
+        return Ok(Some(WinRTValue::Object(factory_unk)));
+    }
+
+    if modules.is_some()
+        && hr != windows::Win32::Foundation::CLASS_E_CLASSNOTAVAILABLE
+        && hr != windows::Win32::Foundation::REGDB_E_CLASSNOTREG
+    {
+        let code = if hr.is_ok() {
+            windows::Win32::Foundation::E_POINTER
+        } else {
+            hr
+        };
+        return Err(windows_core::Error::new(
+            code,
+            format!("WinUI DLL `{dll_label}` failed to create factory `{class_name}`"),
+        )
+        .into());
+    }
+
+    // Factory not found in this DLL — unload and try next
+    if modules.is_none() {
+        unsafe {
+            let _ = FreeLibrary(module);
+        }
+    }
+
+    Ok(None)
+}
+
 /// C++/WinRT-style fallback: probe DLLs by trimming the class name at each '.'
 /// and calling DllGetActivationFactory. This enables regfree WinRT activation
-/// for WinAppSDK classes whose factories aren't in the COM registry.
+/// for WinAppSDK and third-party component classes whose factories aren't in
+/// the COM registry.
 ///
 /// Mirrors the logic in C++/WinRT base.h `get_runtime_activation_factory_impl`
 /// (lines 6116-6156): for class "A.B.C.Name", tries loading "A.B.C.dll",
@@ -67,80 +252,50 @@ fn dll_get_activation_factory_fallback(
     class_name: &HSTRING,
     modules: Option<&'static WinUiProcessModules>,
 ) -> crate::result::Result<Option<WinRTValue>> {
-    use windows::Win32::Foundation::FreeLibrary;
-
-    type DllGetActivationFactoryFn = unsafe extern "system" fn(
-        class_id: *mut std::ffi::c_void,     // HSTRING
-        factory: *mut *mut std::ffi::c_void, // IActivationFactory**
-    ) -> HRESULT;
-
+    let search_dirs = component_dll_directories();
     let mut path = class_name.to_string();
 
     while let Some(pos) = path.rfind('.') {
         path.truncate(pos);
-        let dll_hstring = HSTRING::from(format!("{}.dll", path));
+        let dll_name = format!("{path}.dll");
 
+        // Probe explicitly registered component DLL directories first so
+        // package-bundled component DLLs and their sibling dependencies load
+        // deterministically via LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR.
+        for dir in &search_dirs {
+            let candidate = dir.join(&dll_name);
+            if !candidate.is_file() {
+                continue;
+            }
+            let candidate_hstring = HSTRING::from(candidate.as_os_str());
+            let module = match unsafe {
+                LoadLibraryExW(
+                    PCWSTR(candidate_hstring.as_ptr()),
+                    None,
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                )
+            } {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if let Some(factory) = try_get_factory_from_module(
+                module,
+                &candidate.to_string_lossy(),
+                class_name,
+                modules,
+            )? {
+                return Ok(Some(factory));
+            }
+        }
+
+        let dll_hstring = HSTRING::from(&dll_name);
         let module = match unsafe { LoadLibraryW(&dll_hstring) } {
             Ok(m) => m,
             Err(_) => continue,
         };
-        let mut owned_module = modules.map(|_| unsafe { ModuleReference::adopt(module) });
-
-        let proc = unsafe {
-            GetProcAddress(
-                module,
-                PCSTR::from_raw(b"DllGetActivationFactory\0".as_ptr()),
-            )
-        };
-        let Some(proc) = proc else {
-            if modules.is_none() {
-                unsafe {
-                    let _ = FreeLibrary(module);
-                }
-            }
-            continue;
-        };
-
-        let dll_get_factory: DllGetActivationFactoryFn = unsafe { std::mem::transmute(proc) };
-        let mut factory_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-
-        // HSTRING is a transparent wrapper around a pointer; pass it as the raw handle value.
-        let class_id: *mut std::ffi::c_void = unsafe { std::mem::transmute_copy(class_name) };
-        let hr = unsafe { dll_get_factory(class_id, &mut factory_ptr) };
-
-        if hr.is_ok() && !factory_ptr.is_null() {
-            if let Some(modules) = modules {
-                let factory = unsafe { IActivationFactory::from_raw(factory_ptr) };
-                modules.retain_factory(class_name, &factory, &mut owned_module)?;
-                return Ok(Some(WinRTValue::Object(factory.into())));
-            }
-            // Success — keep the DLL loaded (don't FreeLibrary) so the factory
-            // and any objects it creates remain valid for the process lifetime.
-            let factory_unk = unsafe { IUnknown::from_raw(factory_ptr) };
-            return Ok(Some(WinRTValue::Object(factory_unk)));
-        }
-
-        if modules.is_some()
-            && hr != windows::Win32::Foundation::CLASS_E_CLASSNOTAVAILABLE
-            && hr != windows::Win32::Foundation::REGDB_E_CLASSNOTREG
+        if let Some(factory) = try_get_factory_from_module(module, &dll_name, class_name, modules)?
         {
-            let code = if hr.is_ok() {
-                windows::Win32::Foundation::E_POINTER
-            } else {
-                hr
-            };
-            return Err(windows_core::Error::new(
-                code,
-                format!("WinUI DLL `{dll_hstring}` failed to create factory `{class_name}`"),
-            )
-            .into());
-        }
-
-        // Factory not found in this DLL — unload and try next
-        if modules.is_none() {
-            unsafe {
-                let _ = FreeLibrary(module);
-            }
+            return Ok(Some(factory));
         }
     }
 
@@ -206,5 +361,60 @@ mod tests {
         let inspect: IInspectable = factory.cast()?;
         let _activate_factory: IActivationFactory = inspect.cast()?;
         Ok(())
+    }
+
+    #[test]
+    fn add_component_dll_directory_validates_and_deduplicates() {
+        use super::*;
+
+        assert!(add_component_dll_directory("").is_err());
+        assert!(add_component_dll_directory("   ").is_err());
+        assert!(add_component_dll_directory("C:\\bad\0dir").is_err());
+
+        let unique = std::env::temp_dir().join(format!(
+            "dynwinrt-comp-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let missing = unique.join("does-not-exist");
+        let missing_err = add_component_dll_directory(&missing).unwrap_err();
+        assert_eq!(
+            missing_err.code(),
+            HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0)
+        );
+
+        std::fs::create_dir_all(&unique).unwrap();
+        let file_path = unique.join("not-a-dir.dll");
+        std::fs::write(&file_path, b"not a directory").unwrap();
+        let file_err = add_component_dll_directory(&file_path).unwrap_err();
+        assert_eq!(file_err.code(), HRESULT::from_win32(ERROR_DIRECTORY.0));
+
+        let expected = normalize_component_dir(std::fs::canonicalize(&unique).unwrap());
+        let expected_key = expected.to_string_lossy().to_ascii_lowercase();
+
+        add_component_dll_directory(&unique).unwrap();
+        let count_after_first = component_dll_directories()
+            .iter()
+            .filter(|dir| dir.to_string_lossy().to_ascii_lowercase() == expected_key)
+            .count();
+        assert_eq!(count_after_first, 1);
+
+        // Registering again via a different casing / relative segment is a no-op.
+        add_component_dll_directory(unique.join(".")).unwrap();
+        let count_after_second = component_dll_directories()
+            .iter()
+            .filter(|dir| dir.to_string_lossy().to_ascii_lowercase() == expected_key)
+            .count();
+        assert_eq!(count_after_second, 1);
+
+        // Verify standard WinRT activation still works after registering custom dirs.
+        let uri_factory = ro_get_activation_factory_2(h!("Windows.Foundation.Uri")).unwrap();
+        assert!(uri_factory.as_object().is_some());
+
+        // Cleanup directory (leave registry entry harmlessly inert for non-existent path).
+        let _ = std::fs::remove_dir_all(&unique);
     }
 }
