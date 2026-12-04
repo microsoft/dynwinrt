@@ -8,8 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const WINDOWS_WINMD: &str =
-    r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd";
 const JSON_CLASSES: &str =
     "Windows.Data.Json.JsonArray,Windows.Data.Json.JsonObject,Windows.Data.Json.JsonValue";
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -51,10 +49,7 @@ impl Generated {
     }
 
     fn generate(no_pyi: bool) -> Option<Self> {
-        if !Path::new(WINDOWS_WINMD).is_file() {
-            eprintln!("Skipping JSON SDK regression: Windows.winmd not found");
-            return None;
-        }
+        let winmd = common::resolve_windows_winmd()?;
         let package = format!(
             "json_native_null_{}_{}",
             std::process::id(),
@@ -62,10 +57,7 @@ impl Generated {
         );
         let root = repo_root().join("target").join(&package);
         let mut command = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"));
-        command.args([
-            "generate",
-            "--winmd",
-            WINDOWS_WINMD,
+        command.args(["generate", "--winmd"]).arg(&winmd).args([
             "--class-name",
             JSON_CLASSES,
             "--lang",

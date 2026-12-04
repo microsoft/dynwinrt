@@ -57,6 +57,12 @@ pub fn require_tsc() -> bool {
     std::env::var("DYNWINRT_REQUIRE_TSC").as_deref() == Ok("1")
 }
 
+pub fn require_any_typechecker() -> bool {
+    require_tsc()
+        || std::env::var("DYNWINRT_REQUIRE_MYPY").as_deref() == Ok("1")
+        || std::env::var("DYNWINRT_REQUIRE_PYRIGHT").as_deref() == Ok("1")
+}
+
 pub fn require_win32_metadata() -> bool {
     std::env::var("DYNWINRT_REQUIRE_WIN32_METADATA").as_deref() == Ok("1")
 }
@@ -76,8 +82,8 @@ pub fn resolve_windows_winmd() -> Option<PathBuf> {
         return Some(default);
     }
     assert!(
-        !require_tsc(),
-        "DYNWINRT_REQUIRE_TSC=1 but Windows metadata is missing at {}",
+        !require_any_typechecker(),
+        "Strict declaration checking (DYNWINRT_REQUIRE_TSC / DYNWINRT_REQUIRE_MYPY / DYNWINRT_REQUIRE_PYRIGHT) requires Windows.winmd, but it is missing at {}",
         default.display()
     );
     eprintln!("Skipping: Windows.winmd not found at {}", default.display());
@@ -106,23 +112,51 @@ pub fn resolve_win32_winmd() -> Option<PathBuf> {
     None
 }
 
+pub fn tsc_command(tsc: &Path) -> Command {
+    match tsc
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("cmd" | "bat") => {
+            let mut cmd = Command::new("cmd");
+            cmd.arg("/c").arg(tsc);
+            cmd
+        }
+        Some("exe") => Command::new(tsc),
+        _ => {
+            let mut cmd = Command::new("node");
+            cmd.arg(tsc);
+            cmd
+        }
+    }
+}
+
 pub fn resolve_tsc() -> Option<PathBuf> {
     resolve_tsc_with_requirement(require_tsc(), "DYNWINRT_REQUIRE_TSC=1")
 }
 
 pub fn resolve_tsc_with_requirement(required: bool, reason: &str) -> Option<PathBuf> {
-    let tsc = std::env::var_os("DYNWINRT_TSC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
+    let (tsc, explicitly_configured) = match std::env::var_os("DYNWINRT_TSC") {
+        Some(configured) => (PathBuf::from(configured), true),
+        None => (
             repo_root()
                 .join("bindings")
                 .join("js")
                 .join("node_modules")
                 .join("typescript")
                 .join("bin")
-                .join("tsc")
-        });
+                .join("tsc"),
+            false,
+        ),
+    };
     if !tsc.is_file() {
+        assert!(
+            !explicitly_configured,
+            "Configured DYNWINRT_TSC does not exist: {}",
+            tsc.display()
+        );
         assert!(
             !required,
             "{reason} requires a TypeScript compiler, but it is missing at {}",
@@ -134,15 +168,20 @@ pub fn resolve_tsc_with_requirement(required: bool, reason: &str) -> Option<Path
         );
         return None;
     }
-    match Command::new("node").arg(&tsc).arg("--version").output() {
+    match tsc_command(&tsc).arg("--version").output() {
         Ok(output) if output.status.success() => Some(tsc),
         result => {
             assert!(
-                !required,
-                "{reason} requires a runnable TypeScript compiler at {}, but node failed: {result:?}",
+                !explicitly_configured,
+                "Configured DYNWINRT_TSC could not run {}: {result:?}",
                 tsc.display()
             );
-            eprintln!("Skipping: node could not run {}", tsc.display());
+            assert!(
+                !required,
+                "{reason} requires a runnable TypeScript compiler at {}, but execution failed: {result:?}",
+                tsc.display()
+            );
+            eprintln!("Skipping: could not run {}", tsc.display());
             None
         }
     }
@@ -203,8 +242,7 @@ pub fn run_strict_tsc_output(
     options: &StrictTscOptions<'_>,
 ) -> std::process::Output {
     let tsconfig = write_strict_tsconfig(dir, options);
-    Command::new("node")
-        .arg(tsc)
+    tsc_command(tsc)
         .args(["--noEmit", "-p"])
         .arg(&tsconfig)
         .current_dir(dir)

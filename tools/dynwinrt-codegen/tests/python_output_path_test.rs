@@ -14,8 +14,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows_metadata::{FieldAttributes, Type, TypeAttributes, Value, writer};
 
-const WINDOWS_WINMD: &str =
-    r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd";
 const WARNING: &str = "warning: longest Python output path";
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -56,8 +54,8 @@ fn path_length(path: &Path) -> usize {
     path.as_os_str().encode_wide().count()
 }
 
-fn command(output: &Path) -> Command {
-    command_with_metadata(output, Path::new(WINDOWS_WINMD))
+fn command(output: &Path, winmd: &Path) -> Command {
+    command_with_metadata(output, winmd)
 }
 
 fn command_with_metadata(output: &Path, metadata: &Path) -> Command {
@@ -71,8 +69,8 @@ fn command_with_metadata(output: &Path, metadata: &Path) -> Command {
     command
 }
 
-fn device_command(output: &Path) -> Command {
-    let mut command = command(output);
+fn device_command(output: &Path, winmd: &Path) -> Command {
+    let mut command = command(output, winmd);
     command.args([
         "--class-name",
         "Windows.Devices.Enumeration.DeviceInformationCustomPairing",
@@ -114,10 +112,9 @@ fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 
 #[test]
 fn python_dry_run_aggregates_multiple_namespaces_into_one_warning_without_writes() {
-    if !Path::new(WINDOWS_WINMD).exists() {
-        eprintln!("Skipping: Windows.winmd not found");
+    let Some(winmd) = common::resolve_windows_winmd() else {
         return;
-    }
+    };
     let fixture = Fixture::new();
     let metadata = fixture.0.join("MultipleNamespaces.winmd");
     let mut file = writer::File::new("PythonOutputPaths");
@@ -153,7 +150,9 @@ fn python_dry_run_aggregates_multiple_namespaces_into_one_warning_without_writes
     let output = fixture.output("multiple-namespaces", 220);
     let before = files(&fixture.0);
     let dry_run = command_with_metadata(&output, &metadata)
-        .args(["--ref", WINDOWS_WINMD, "--dry-run"])
+        .args(["--ref"])
+        .arg(&winmd)
+        .arg("--dry-run")
         .output()
         .unwrap();
     successful(&dry_run);
@@ -176,14 +175,13 @@ fn python_dry_run_aggregates_multiple_namespaces_into_one_warning_without_writes
 
 #[test]
 fn python_path_diagnostic_uses_actual_final_files_not_transactional_paths() {
-    if !Path::new(WINDOWS_WINMD).exists() {
-        eprintln!("Skipping: Windows.winmd not found");
+    let Some(winmd) = common::resolve_windows_winmd() else {
         return;
-    }
+    };
     let fixture = Fixture::new();
     let deep = fixture.output("deep", 201 - 23);
     let shallow = fixture.output("short", 194 - 23);
-    let output = device_command(&deep).output().unwrap();
+    let output = device_command(&deep, &winmd).output().unwrap();
     successful(&output);
     let generated = files(&deep);
     let (longest, length) = generated
@@ -210,7 +208,7 @@ fn python_path_diagnostic_uses_actual_final_files_not_transactional_paths() {
     assert!(message.contains("at least 3 code units"));
     assert!(!message.contains(".dynwinrt-stage-"));
 
-    let ordinary = device_command(&shallow).output().unwrap();
+    let ordinary = device_command(&shallow, &winmd).output().unwrap();
     successful(&ordinary);
     assert!(!stderr(&ordinary).contains(WARNING));
     assert_eq!(generated, files(&shallow));
@@ -223,7 +221,7 @@ fn python_path_diagnostic_uses_actual_final_files_not_transactional_paths() {
     );
 
     let unpublished = fixture.output("failure", 201 - 23);
-    let failure = device_command(&unpublished)
+    let failure = device_command(&unpublished, &winmd)
         .env("DYNWINRT_CODEGEN_TEST_FAIL_OUTPUT_COMMIT", "before_publish")
         .output()
         .unwrap();
@@ -239,14 +237,13 @@ fn python_path_diagnostic_uses_actual_final_files_not_transactional_paths() {
 
 #[test]
 fn python_path_diagnostic_respects_relative_dry_run_and_no_pyi_boundary() {
-    if !Path::new(WINDOWS_WINMD).exists() {
-        eprintln!("Skipping: Windows.winmd not found");
+    let Some(winmd) = common::resolve_windows_winmd() else {
         return;
-    }
+    };
     let fixture = Fixture::new();
     let output = fixture.output("boundary-\u{1f642}", 199 - 23);
     let relative = output.strip_prefix(&fixture.0).unwrap();
-    let dry_run = device_command(relative)
+    let dry_run = device_command(relative, &winmd)
         .current_dir(&fixture.0)
         .arg("--dry-run")
         .output()
@@ -257,7 +254,7 @@ fn python_path_diagnostic_respects_relative_dry_run_and_no_pyi_boundary() {
     assert_eq!(message.matches(WARNING).count(), 1, "{message}");
     assert!(message.contains("260 UTF-16 code units"));
     assert!(message.contains(&output.display().to_string()));
-    let runtime_dry_run = device_command(relative)
+    let runtime_dry_run = device_command(relative, &winmd)
         .current_dir(&fixture.0)
         .args(["--dry-run", "--no-pyi"])
         .output()
@@ -267,12 +264,15 @@ fn python_path_diagnostic_respects_relative_dry_run_and_no_pyi_boundary() {
     assert!(!output.exists());
 
     let extended = PathBuf::from(format!(r"\\?\{}", output.display()));
-    let typed = device_command(&extended).output().unwrap();
+    let typed = device_command(&extended, &winmd).output().unwrap();
     successful(&typed);
     assert!(stderr(&typed).contains("260 UTF-16 code units"));
     assert!(!stderr(&typed).contains(r"\\?\"));
     let typed_files = files(&output);
-    let runtime = device_command(&output).arg("--no-pyi").output().unwrap();
+    let runtime = device_command(&output, &winmd)
+        .arg("--no-pyi")
+        .output()
+        .unwrap();
     successful(&runtime);
     assert!(!stderr(&runtime).contains(WARNING));
     let runtime_files = files(&output);
@@ -296,15 +296,14 @@ fn python_path_diagnostic_respects_relative_dry_run_and_no_pyi_boundary() {
 
 #[test]
 fn python_path_diagnostic_precedes_namespace_completion() {
-    if !Path::new(WINDOWS_WINMD).exists() {
-        eprintln!("Skipping: Windows.winmd not found");
+    let Some(winmd) = common::resolve_windows_winmd() else {
         return;
-    }
+    };
     let fixture = Fixture::new();
     let output = fixture.output("namespace", 220);
     let log_path = fixture.0.join("combined.log");
     let log = fs::File::create(&log_path).unwrap();
-    let status = command(&output)
+    let status = command(&output, &winmd)
         .args(["--namespace", "Windows.Security.Cryptography"])
         .stdout(Stdio::from(log.try_clone().unwrap()))
         .stderr(Stdio::from(log))
@@ -322,10 +321,9 @@ fn python_path_diagnostic_precedes_namespace_completion() {
 
 #[test]
 fn same_version_incremental_output_matches_fresh_typed_and_untyped_union() {
-    if !Path::new(WINDOWS_WINMD).exists() {
-        eprintln!("Skipping: Windows.winmd not found");
+    let Some(winmd) = common::resolve_windows_winmd() else {
         return;
-    }
+    };
     let fixture = Fixture::new();
     let roots = [
         "Windows.Foundation.Uri",
@@ -333,7 +331,7 @@ fn same_version_incremental_output_matches_fresh_typed_and_untyped_union() {
     ];
     for pyi in [true, false] {
         let generate = |output: &Path, roots: &[&str]| {
-            let mut command = command(output);
+            let mut command = command(output, &winmd);
             command.args(["--class-name", &roots.join(",")]);
             if !pyi {
                 command.arg("--no-pyi");
@@ -443,36 +441,10 @@ fn synthetic_long_metadata_installs_through_a_utf16_output_root() {
         assert!(source.contains(&format!("class {name}(")), "{source}");
     }
 
-    let Some(python) =
-        (if std::env::var_os("DYNWINRT_TEST_PYTHON").is_some() || common::require_mypy() {
-            common::resolve_mypy()
-        } else {
-            None
-        })
-    else {
+    let Some(python) = common::resolve_mypy() else {
         return;
     };
-    let installed = fixture.0.join("installed");
-    successful(
-        &Command::new(&python)
-            .args([
-                "-m",
-                "pip",
-                "install",
-                "--no-deps",
-                "--no-cache-dir",
-                "--target",
-            ])
-            .arg(&installed)
-            .arg(&output)
-            .env(
-                "PIP_INDEX_URL",
-                "https://packagefeedproxy.microsoft.io/pypi/simple/",
-            )
-            .env_remove("PIP_EXTRA_INDEX_URL")
-            .output()
-            .unwrap(),
-    );
+    let source_root = output.join("src");
     let public_namespace =
         dynwinrt_codegen::codegen::python::python_namespace_segments(namespace).join(".");
     let code = format!(
@@ -485,7 +457,7 @@ fn synthetic_long_metadata_installs_through_a_utf16_output_root() {
     successful(
         &Command::new(&python)
             .args(["-I", "-c", &code])
-            .arg(&installed)
+            .arg(&source_root)
             .output()
             .unwrap(),
     );
@@ -493,19 +465,89 @@ fn synthetic_long_metadata_installs_through_a_utf16_output_root() {
     fs::write(
         &consumer,
         format!(
-            "from generated_bindings.{public_namespace} import {} as Options\n\
+            "# pyright: strict\n\
+         from generated_bindings.{public_namespace} import {} as Options\n\
          value: Options = Options(1)\n",
             names[0],
         ),
     )
     .unwrap();
+    let mypy_path = std::env::join_paths([source_root.clone(), common::python_binding_stubs_dir()])
+        .expect("MYPYPATH");
     successful(
         &Command::new(&python)
             .args(["-m", "mypy", "--strict", "--no-incremental", "--cache-dir"])
             .arg(fixture.0.join("m"))
+            .arg(common::python_package_dir(&output))
             .arg(&consumer)
-            .env("MYPYPATH", &installed)
+            .env("MYPYPATH", &mypy_path)
             .output()
             .unwrap(),
     );
+    if let Some(pyright) = common::resolve_pyright() {
+        fs::write(
+            fixture.0.join("pyrightconfig.json"),
+            serde_json::json!({
+                "extraPaths": [&source_root, common::python_binding_stubs_dir()],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        successful(
+            &Command::new(pyright)
+                .args(["--pythonpath"])
+                .arg(&python)
+                .arg(&consumer)
+                .current_dir(&fixture.0)
+                .env_remove("PYTHONPATH")
+                .output()
+                .unwrap(),
+        );
+    }
+
+    // Exercise offline wheel/target installation too when build backend deps
+    // are already present locally, without ever reaching out to the network.
+    let has_offline_build_backend = Command::new(&python)
+        .args(["-I", "-c", "import setuptools, wheel"])
+        .output()
+        .is_ok_and(|result| result.status.success());
+    if has_offline_build_backend {
+        let installed = fixture.0.join("installed");
+        successful(
+            &Command::new(&python)
+                .args([
+                    "-m",
+                    "pip",
+                    "install",
+                    "--no-build-isolation",
+                    "--no-deps",
+                    "--no-index",
+                    "--no-cache-dir",
+                    "--target",
+                ])
+                .arg(&installed)
+                .arg(&output)
+                .output()
+                .unwrap(),
+        );
+        successful(
+            &Command::new(&python)
+                .args(["-I", "-c", &code])
+                .arg(&installed)
+                .output()
+                .unwrap(),
+        );
+        let installed_mypy_path =
+            std::env::join_paths([installed.clone(), common::python_binding_stubs_dir()])
+                .expect("MYPYPATH");
+        successful(
+            &Command::new(&python)
+                .args(["-m", "mypy", "--strict", "--no-incremental", "--cache-dir"])
+                .arg(fixture.0.join("m-installed"))
+                .arg(&consumer)
+                .env("MYPYPATH", &installed_mypy_path)
+                .output()
+                .unwrap(),
+        );
+    }
 }

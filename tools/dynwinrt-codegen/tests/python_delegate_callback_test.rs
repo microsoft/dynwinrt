@@ -19,20 +19,13 @@ use windows_metadata::{
     TypeAttributes, Value, writer,
 };
 
-const WINDOWS_WINMD: &str =
-    r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd";
-
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 struct Output(PathBuf);
 
 impl Output {
     fn generate(classes: &str) -> Option<Self> {
-        let winmd = Path::new(WINDOWS_WINMD);
-        if !winmd.is_file() {
-            eprintln!("Skipping Windows.winmd delegate checks: SDK metadata unavailable.");
-            return None;
-        }
+        let winmd = common::resolve_windows_winmd()?;
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -46,7 +39,7 @@ impl Output {
             ));
         let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
             .args(["generate", "--winmd"])
-            .arg(winmd)
+            .arg(&winmd)
             .args(["--class-name", classes, "--lang", "py", "--output"])
             .arg(&path)
             .output()

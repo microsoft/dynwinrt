@@ -13,8 +13,6 @@ use dynwinrt_codegen::meta::{self, ClassMeta, InterfaceMeta};
 use dynwinrt_codegen::types::{TypeIdentity, TypeIdentityKind};
 use windows_metadata::{MethodCallAttributes, Signature, Type, TypeAttributes, TypeName, writer};
 
-const WINDOWS_WINMD: &str =
-    r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd";
 const COLLIDING: &str = "_dynwinrt_collection_item";
 const HELPER_ALIAS: &str = "_dynwinrt_collection_item_2";
 const COLLECTIONS: &str = "Windows.Foundation.Collections";
@@ -128,15 +126,15 @@ fn collision_metadata(path: &Path) {
     fs::write(path, file.into_stream()).unwrap();
 }
 
-fn metadata_set(custom: &Path) -> String {
-    format!("{};{WINDOWS_WINMD}", custom.display())
+fn metadata_set(custom: &Path, windows_winmd: &Path) -> String {
+    format!("{};{}", custom.display(), windows_winmd.display())
 }
 
-fn parse_classes(custom: &Path) -> Vec<ClassMeta> {
+fn parse_classes(custom: &Path, windows_winmd: &Path) -> Vec<ClassMeta> {
     ["Audit.Vector", "Audit.Map"]
         .into_iter()
         .map(|namespace| {
-            meta::parse_class(&metadata_set(custom), namespace, COLLIDING)
+            meta::parse_class(&metadata_set(custom, windows_winmd), namespace, COLLIDING)
                 .unwrap_or_else(|| panic!("parse {namespace}.{COLLIDING}"))
         })
         .collect()
@@ -218,13 +216,21 @@ fn write_standalone(root: &Path, classes: &[ClassMeta]) -> Modules {
     modules(&context)
 }
 
-fn generate_packaged(root: &Path, custom: &Path, classes: &[ClassMeta], no_pyi: bool) -> Modules {
+fn generate_packaged(
+    root: &Path,
+    custom: &Path,
+    windows_winmd: &Path,
+    classes: &[ClassMeta],
+    no_pyi: bool,
+) -> Modules {
     let package = root.join("pyviews");
     let mut command = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"));
     command
         .args(["generate", "--winmd"])
         .arg(custom)
-        .args(["--ref", WINDOWS_WINMD, "--output"])
+        .args(["--ref"])
+        .arg(windows_winmd)
+        .args(["--output"])
         .arg(&package)
         .args([
             "--lang",
@@ -521,7 +527,13 @@ def invalid(vector: Vector, mapping: Map, value: DynWinRTValue) -> None:
     }
 }
 
-fn assert_incremental_parity(complete: &Path, root: &Path, custom: &Path, no_pyi: bool) {
+fn assert_incremental_parity(
+    complete: &Path,
+    root: &Path,
+    custom: &Path,
+    windows_winmd: &Path,
+    no_pyi: bool,
+) {
     let incremental = root.join("pyviews");
     for class in [
         "Audit.Vector._dynwinrt_collection_item",
@@ -531,15 +543,9 @@ fn assert_incremental_parity(complete: &Path, root: &Path, custom: &Path, no_pyi
         command
             .args(["generate", "--winmd"])
             .arg(custom)
-            .args([
-                "--ref",
-                WINDOWS_WINMD,
-                "--lang",
-                "py",
-                "--class-name",
-                class,
-                "--output",
-            ])
+            .args(["--ref"])
+            .arg(windows_winmd)
+            .args(["--lang", "py", "--class-name", class, "--output"])
             .arg(&incremental);
         if no_pyi {
             command.arg("--no-pyi");
@@ -573,14 +579,13 @@ fn assert_incremental_parity(complete: &Path, root: &Path, custom: &Path, no_pyi
 
 #[test]
 fn collection_helper_aliases_execute_for_packaged_and_standalone_outputs() {
-    if !Path::new(WINDOWS_WINMD).is_file() {
-        eprintln!("Skipping collection-helper collision test: Windows.winmd unavailable.");
+    let Some(windows_winmd) = common::resolve_windows_winmd() else {
         return;
-    }
+    };
     let fixture = Fixture::new();
     let custom = fixture.0.join("metadata").join("Collision.winmd");
     collision_metadata(&custom);
-    let classes = parse_classes(&custom);
+    let classes = parse_classes(&custom, &windows_winmd);
     assert_eq!(classes.len(), 2);
 
     let standalone = fixture.0.join("standalone");
@@ -591,19 +596,26 @@ fn collection_helper_aliases_execute_for_packaged_and_standalone_outputs() {
     }
 
     let packaged = fixture.0.join("packaged");
-    let modules = generate_packaged(&packaged, &custom, &classes, false);
-    assert_incremental_parity(&packaged, &fixture.0.join("incremental"), &custom, false);
+    let modules = generate_packaged(&packaged, &custom, &windows_winmd, &classes, false);
+    assert_incremental_parity(
+        &packaged,
+        &fixture.0.join("incremental"),
+        &custom,
+        &windows_winmd,
+        false,
+    );
     strict_typecheck(&packaged, &modules, false);
     if runtime_available() {
         runtime_probe(&packaged, &modules);
     }
 
     let no_pyi = fixture.0.join("no_pyi");
-    let modules = generate_packaged(&no_pyi, &custom, &classes, true);
+    let modules = generate_packaged(&no_pyi, &custom, &windows_winmd, &classes, true);
     assert_incremental_parity(
         &no_pyi,
         &fixture.0.join("incremental_no_pyi"),
         &custom,
+        &windows_winmd,
         true,
     );
     assert!(

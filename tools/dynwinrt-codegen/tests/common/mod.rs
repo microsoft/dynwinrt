@@ -11,6 +11,9 @@ use dynwinrt_codegen::meta::{
 };
 use dynwinrt_codegen::types::{TypeIdentity, TypeIdentityKind, TypeMeta};
 
+pub const DEFAULT_WINDOWS_WINMD: &str =
+    r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd";
+
 pub fn python_binding_stubs_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -25,6 +28,33 @@ pub fn require_mypy() -> bool {
 
 pub fn require_pyright() -> bool {
     std::env::var("DYNWINRT_REQUIRE_PYRIGHT").as_deref() == Ok("1")
+}
+
+pub fn resolve_windows_winmd() -> Option<PathBuf> {
+    if let Some(configured) = std::env::var_os("DYNWINRT_WINDOWS_WINMD") {
+        let path = PathBuf::from(configured);
+        assert!(
+            path.is_file(),
+            "Configured DYNWINRT_WINDOWS_WINMD does not exist: {}",
+            path.display()
+        );
+        return Some(path);
+    }
+    let default = PathBuf::from(DEFAULT_WINDOWS_WINMD);
+    if default.is_file() {
+        return Some(default);
+    }
+    let required = require_mypy()
+        || require_pyright()
+        || std::env::var("DYNWINRT_REQUIRE_TSC").as_deref() == Ok("1")
+        || std::env::var("DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME").as_deref() == Ok("1");
+    assert!(
+        !required,
+        "Strict declaration/runtime checking requires Windows.winmd, but it is missing at {}",
+        default.display()
+    );
+    eprintln!("Skipping: Windows.winmd not found at {}", default.display());
+    None
 }
 
 pub fn resolve_python() -> PathBuf {
@@ -113,13 +143,6 @@ pub fn resolve_pyright_with_requirement(required: bool, reason: &str) -> Option<
     );
     eprintln!("Skipping: pyright unavailable; set DYNWINRT_PYRIGHT.");
     None
-}
-
-pub fn python_runtime_installed(python: &Path) -> bool {
-    Command::new(python)
-        .args(["-I", "-c", "from dynwinrt import DynWinRTValue"])
-        .output()
-        .is_ok_and(|output| output.status.success())
 }
 
 pub fn python_package_dir(project: &std::path::Path) -> std::path::PathBuf {

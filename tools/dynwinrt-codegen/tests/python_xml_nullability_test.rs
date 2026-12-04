@@ -13,8 +13,6 @@ use dynwinrt_codegen::codegen::{python, python_stub};
 use dynwinrt_codegen::meta::{self, InterfaceMeta, MethodMeta};
 use dynwinrt_codegen::types::{TypeIdentity, TypeIdentityKind, TypeMeta};
 
-const WINDOWS_WINMD: &str =
-    r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd";
 const VALID: &str = include_str!("fixtures/python_xml_nullability_valid.py");
 const INVALID: &str = include_str!("fixtures/python_xml_nullability_invalid.py");
 const NATIVE: &str = include_str!("fixtures/python_xml_nullability_native.py");
@@ -127,18 +125,17 @@ fn python_available(arguments: &[&str], required: &str) -> bool {
 
 impl Fixture {
     fn new() -> Option<Self> {
-        // The TSC job's metadata override can name the CLR Facade, which has
-        // no native default-interface contract. Use the same SDK as the facts.
-        let winmd = PathBuf::from(WINDOWS_WINMD);
-        if !winmd.is_file() {
-            assert_ne!(
-                std::env::var("DYNWINRT_REQUIRE_XML_NULLABILITY").as_deref(),
-                Ok("1"),
-                "XML nullability tests require Windows.winmd",
-            );
-            eprintln!("Skipping XML nullability tests: Windows.winmd not found");
-            return None;
-        }
+        let winmd = match common::resolve_windows_winmd() {
+            Some(path) => path,
+            None => {
+                assert_ne!(
+                    std::env::var("DYNWINRT_REQUIRE_XML_NULLABILITY").as_deref(),
+                    Ok("1"),
+                    "XML nullability tests require Windows.winmd",
+                );
+                return None;
+            }
+        };
         let winmd_paths = meta::expand_winmd_paths(winmd.to_str().unwrap());
         let fixture = Self(
             Path::new(env!("CARGO_MANIFEST_DIR"))

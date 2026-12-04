@@ -11,9 +11,6 @@ use dynwinrt_codegen::meta::{
 };
 use dynwinrt_codegen::types::{TypeMeta, TypeMeta::AsyncOperation};
 
-const WINDOWS_WINMD: &str =
-    r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd";
-
 fn storage_file() -> TypeMeta {
     TypeMeta::RuntimeClass {
         namespace: "Windows.Storage".into(),
@@ -233,11 +230,10 @@ fn newly_dispatched_methods_end_with_their_guard_free_legacy_tier() {
 
 #[test]
 fn real_storage_folder_default_options_method_is_normalized() {
-    if !Path::new(WINDOWS_WINMD).exists() {
-        eprintln!("Skipping: Windows.winmd not found");
+    let Some(winmd) = common::resolve_windows_winmd() else {
         return;
-    }
-    let class = meta::parse_class(WINDOWS_WINMD, "Windows.Storage", "StorageFolder")
+    };
+    let class = meta::parse_class(winmd.to_str().unwrap(), "Windows.Storage", "StorageFolder")
         .expect("StorageFolder metadata");
     let known = HashSet::from([
         "CreationCollisionOption".into(),
@@ -373,9 +369,9 @@ fn single_definition() -> Member {
     }
 }
 
-fn real_class(namespace: &str, name: &str) -> Option<(ClassMeta, String, String)> {
-    let class = meta::parse_class(WINDOWS_WINMD, namespace, name)?;
-    let deps = meta::resolve_python_dependencies(WINDOWS_WINMD, &[class.clone()], &[], &[]);
+fn real_class(winmd: &str, namespace: &str, name: &str) -> Option<(ClassMeta, String, String)> {
+    let class = meta::parse_class(winmd, namespace, name)?;
+    let deps = meta::resolve_python_dependencies(winmd, &[class.clone()], &[], &[]);
     let mut known = HashSet::from([class.name.clone()]);
     known.extend(deps.classes.iter().map(|class| class.name.clone()));
     known.extend(
@@ -434,12 +430,12 @@ const REPRESENTATIVE_CLASSES: &[(&str, &str)] = &[
 
 #[test]
 fn real_classes_keep_every_previous_public_method_name() {
-    if !Path::new(WINDOWS_WINMD).exists() {
-        eprintln!("Skipping: Windows.winmd not found");
+    let Some(winmd) = common::resolve_windows_winmd() else {
         return;
-    }
+    };
+    let winmd = winmd.to_str().unwrap();
     for (namespace, name) in REPRESENTATIVE_CLASSES {
-        let (class, runtime, stub) = real_class(namespace, name).expect("class metadata");
+        let (class, runtime, stub) = real_class(winmd, namespace, name).expect("class metadata");
         let runtime_members = class_members(&runtime, name);
         let stub_members = class_members(&stub, name);
         for previous in previous_method_names(&class) {
@@ -457,10 +453,10 @@ fn real_classes_keep_every_previous_public_method_name() {
 
 #[test]
 fn real_classes_project_overloads_under_documented_clr_names() {
-    if !Path::new(WINDOWS_WINMD).exists() {
-        eprintln!("Skipping: Windows.winmd not found");
+    let Some(winmd) = common::resolve_windows_winmd() else {
         return;
-    }
+    };
+    let winmd = winmd.to_str().unwrap();
     // (class, documented name, overloads, previous names kept as aliases)
     let expectations: &[(&str, &str, &str, usize, &[&str])] = &[
         (
@@ -549,7 +545,7 @@ fn real_classes_project_overloads_under_documented_clr_names() {
     for (namespace, name, documented, overloads, aliases) in expectations {
         let (_, runtime, stub) = generated
             .entry((*namespace, *name))
-            .or_insert_with(|| real_class(namespace, name).expect("class metadata"));
+            .or_insert_with(|| real_class(winmd, namespace, name).expect("class metadata"));
         let runtime_members = class_members(runtime, name);
         let stub_members = class_members(stub, name);
         assert_eq!(
@@ -626,14 +622,14 @@ fn real_classes_project_overloads_under_documented_clr_names() {
 
 #[test]
 fn real_collisions_keep_previous_python_names() {
-    if !Path::new(WINDOWS_WINMD).exists() {
-        eprintln!("Skipping: Windows.winmd not found");
+    let Some(winmd) = common::resolve_windows_winmd() else {
         return;
-    }
+    };
+    let winmd = winmd.to_str().unwrap();
     // IWebSocket.CloseWithStatus is a `Close` overload, but `close()` is the
     // generated IClosable member of every WebSocket runtime class.
     let (_, runtime, stub) =
-        real_class("Windows.Networking.Sockets", "StreamWebSocket").expect("class metadata");
+        real_class(winmd, "Windows.Networking.Sockets", "StreamWebSocket").expect("class metadata");
     let members = class_members(&runtime, "StreamWebSocket");
     assert_eq!(
         members.get("close_with_status"),
@@ -649,8 +645,12 @@ fn real_collisions_keep_previous_python_names() {
     // `CreateTileUpdaterForApplication()` is an overload name of
     // `CreateTileUpdaterForApplicationForUser`, so the documented
     // `CreateTileUpdaterForApplication(String)` cannot take over that name.
-    let (_, runtime, stub) =
-        real_class("Windows.UI.Notifications", "TileUpdateManagerForUser").expect("class metadata");
+    let (_, runtime, stub) = real_class(
+        winmd,
+        "Windows.UI.Notifications",
+        "TileUpdateManagerForUser",
+    )
+    .expect("class metadata");
     let members = class_members(&runtime, "TileUpdateManagerForUser");
     assert_eq!(
         members.get("create_tile_updater_for_application_for_user"),
@@ -689,14 +689,13 @@ fn member_body<'a>(code: &'a str, name: &str) -> &'a str {
 
 #[test]
 fn real_former_standalone_names_keep_calling_their_own_overload() {
-    if !Path::new(WINDOWS_WINMD).exists() {
-        eprintln!("Skipping: Windows.winmd not found");
+    let Some(winmd) = common::resolve_windows_winmd() else {
         return;
-    }
+    };
+    let winmd = winmd.to_str().unwrap();
     // INumberFormatter.Format(UInt64) was `format_u_int`. Through `format`,
     // format_u_int(5) would reach Format(Int64); the alias must keep UInt64.
-    let interfaces =
-        meta::parse_interfaces(WINDOWS_WINMD, "Windows.Globalization.NumberFormatting");
+    let interfaces = meta::parse_interfaces(winmd, "Windows.Globalization.NumberFormatting");
     let formatter = interfaces
         .iter()
         .find(|interface| interface.name == "INumberFormatter")
@@ -729,7 +728,7 @@ fn real_former_standalone_names_keep_calling_their_own_overload() {
     // PropertyMetadata.Create(Object) was `create_with_default_value`. Through
     // `create`, a projected object would reach Create(CreateDefaultValueCallback).
     let (class, runtime, stub) =
-        real_class("Windows.UI.Xaml", "PropertyMetadata").expect("class metadata");
+        real_class(winmd, "Windows.UI.Xaml", "PropertyMetadata").expect("class metadata");
     let with_default = class
         .static_interfaces
         .iter()
@@ -792,13 +791,17 @@ fn has_mypy() -> bool {
 
 #[test]
 fn real_merged_overload_stubs_pass_strict_mypy() {
-    if !Path::new(WINDOWS_WINMD).exists() || !has_mypy() {
-        eprintln!("Skipping: Windows.winmd or mypy unavailable");
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    if !has_mypy() {
         return;
     }
     let fixture = Fixture::new();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
-        .args(["generate", "--winmd", WINDOWS_WINMD, "--class-name"])
+        .args(["generate", "--winmd"])
+        .arg(&winmd)
+        .args(["--class-name"])
         .arg(
             "Windows.Globalization.NumberFormatting.DecimalFormatter,Windows.Storage.StorageFile,\
              Windows.System.Launcher,Windows.Data.Xml.Dom.XmlDocument,\

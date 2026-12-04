@@ -651,8 +651,7 @@ exact<Equal<ReturnType<Iterator{suffix}['next']>, IteratorResult<Pair{suffix}>>>
     };
     support::run_strict_tsc_with_options(&tsc, &directory, &positive_options);
 
-    let mut negative_cmd = Command::new("node");
-    negative_cmd.arg(&tsc);
+    let mut negative_cmd = support::tsc_command(&tsc);
     if has_node_types {
         negative_cmd
             .arg("--typeRoots")

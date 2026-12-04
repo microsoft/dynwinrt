@@ -8,8 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const WINDOWS_WINMD: &str =
-    r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd";
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 struct Generated {
@@ -19,10 +17,7 @@ struct Generated {
 
 impl Generated {
     fn new() -> Option<Self> {
-        if !Path::new(WINDOWS_WINMD).is_file() {
-            eprintln!("Skipping interface constructor regression: Windows.winmd not found");
-            return None;
-        }
+        let winmd = common::resolve_windows_winmd()?;
         let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -35,10 +30,9 @@ impl Generated {
         );
         let root = repo.join("target").join(&package);
         let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&winmd)
             .args([
-                "generate",
-                "--winmd",
-                WINDOWS_WINMD,
                 "--class-name",
                 "Windows.Foundation.Uri,Windows.Storage.Streams.Buffer",
                 "--lang",

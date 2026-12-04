@@ -33,6 +33,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "codegen.ps1")
+. (Join-Path $PSScriptRoot "typecheck.ps1")
 $codegenInvocation = Get-CodegenInvocation -Codegen $Codegen -CargoProfile $CargoProfile -CargoTarget $CargoTarget
 $codegenCommand = $codegenInvocation.Command
 $codegenArguments = $codegenInvocation.Arguments
@@ -401,57 +402,12 @@ if ("py" -in $Lang) {
     if ($LASTEXITCODE -ne 0) { Write-Error "Generated Python name check failed"; exit 1 }
 
     Write-Host "`n--- Python static type check ---" -ForegroundColor Yellow
-    $pySourceRoot = Join-Path $pyBindingsDir "src"
-    $pyPackageDir = Join-Path $pySourceRoot "python_bindings"
-    $pyTypecheckFile = Join-Path $PSScriptRoot "typecheck\python_generated_api.py"
-    $previousMypyPath = $env:MYPYPATH
-    try {
-        $env:MYPYPATH = $pySourceRoot
-        & $pythonExe -m mypy --strict --no-incremental --cache-dir (Join-Path $e2eDir ".mypy_cache") `
-            $pyPackageDir $pyTypecheckFile
-        if ($LASTEXITCODE -ne 0) { Write-Error "Python static type check failed"; exit 1 }
-    } finally {
-        $env:MYPYPATH = $previousMypyPath
-    }
-
-    $pyrightExe = $null
-    if ($env:DYNWINRT_PYRIGHT) {
-        if (-not (Test-Path -LiteralPath $env:DYNWINRT_PYRIGHT -PathType Leaf)) {
-            Write-Error "Configured DYNWINRT_PYRIGHT does not exist: $($env:DYNWINRT_PYRIGHT)"
-            exit 1
-        }
-        $pyrightExe = $env:DYNWINRT_PYRIGHT
-    } else {
-        $pyrightCmd = Get-Command pyright -ErrorAction SilentlyContinue
-        if ($pyrightCmd) { $pyrightExe = $pyrightCmd.Source }
-    }
-    if (-not $pyrightExe) {
-        if ($env:DYNWINRT_REQUIRE_PYRIGHT -eq "1") {
-            Write-Error "Python static type check requires pyright (DYNWINRT_REQUIRE_PYRIGHT=1). Set DYNWINRT_PYRIGHT or install pyright on PATH."
-            exit 1
-        }
-        Write-Host "  SKIP pyright (not installed; set DYNWINRT_PYRIGHT to enable)" -ForegroundColor DarkYellow
-    } else {
-        $pyrightStubsConfig = Join-Path $e2eDir "pyrightconfig.stubs.json"
-        @{
-            typeCheckingMode = "strict"
-            reportUnusedImport = "none"
-            reportPrivateUsage = "none"
-            extraPaths = @("python_bindings/src")
-            include = @("python_bindings/src/python_bindings/**/*.pyi")
-        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $pyrightStubsConfig
-        & $pyrightExe --pythonpath $pythonExe -p $pyrightStubsConfig
-        if ($LASTEXITCODE -ne 0) { Write-Error "Python generated stub pyright check failed"; exit 1 }
-
-        $pyrightConsumerConfig = Join-Path $e2eDir "pyrightconfig.consumer.json"
-        @{
-            typeCheckingMode = "strict"
-            extraPaths = @("python_bindings/src")
-            include = @("../typecheck/python_generated_api.py")
-        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $pyrightConsumerConfig
-        & $pyrightExe --pythonpath $pythonExe -p $pyrightConsumerConfig
-        if ($LASTEXITCODE -ne 0) { Write-Error "Python consumer pyright check failed"; exit 1 }
-    }
+    $pyTypecheck = Invoke-StrictPythonTypecheck `
+        -PythonExe $pythonExe `
+        -GeneratedProjectDir $pyBindingsDir `
+        -ConsumerFile (Join-Path $PSScriptRoot "typecheck\python_generated_api.py") `
+        -WorkingDir $e2eDir
+    if (-not $pyTypecheck.Ok) { Write-Error $pyTypecheck.Error; exit 1 }
 
     Write-Host "`n--- Python E2E ---" -ForegroundColor Yellow
     $pyResult = Join-Path $e2eDir "results_py.json"
@@ -470,44 +426,12 @@ if ("py" -in $Lang) {
 if ("ts" -in $Lang) {
     Write-Host "`n--- TypeScript static type check ---" -ForegroundColor Yellow
     $tsBindingsDir = Join-Path $e2eDir "ts"
-    $tsc = if ($env:DYNWINRT_TSC) {
-        $env:DYNWINRT_TSC
-    } else {
-        Join-Path $root "bindings\js\node_modules\typescript\bin\tsc"
-    }
-    if (-not (Test-Path -LiteralPath $tsc -PathType Leaf)) {
-        Write-Error "TypeScript static type check requires TypeScript compiler at $tsc. Run npm install in bindings/js first."
-        exit 1
-    }
-    $winrtDeclarations = Join-Path $root "bindings\js\dist\winrt.d.ts"
-    if (-not (Test-Path -LiteralPath $winrtDeclarations -PathType Leaf)) {
-        Write-Error "TypeScript static type check requires built runtime declarations at $winrtDeclarations."
-        exit 1
-    }
-    $tsTypecheckConfig = Join-Path $e2eDir "tsconfig.ts.json"
-    $typeRoots = Join-Path $root "bindings\js\node_modules\@types"
-    $tsConfig = @{
-        compilerOptions = @{
-            target = "ES2022"
-            module = "Node16"
-            moduleResolution = "Node16"
-            strict = $true
-            noEmit = $true
-            skipLibCheck = $false
-            types = @("node")
-            typeRoots = @([IO.Path]::GetRelativePath($e2eDir, $typeRoots).Replace('\', '/'))
-            paths = @{
-                "@microsoft/dynwinrt" = @([IO.Path]::GetRelativePath($e2eDir, $winrtDeclarations).Replace('\', '/'))
-            }
-        }
-        include = @(
-            "ts/**/*.d.ts",
-            "../typecheck/ts_generated_api.ts"
-        )
-    }
-    $tsConfig | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $tsTypecheckConfig
-    & node $tsc --noEmit -p $tsTypecheckConfig
-    if ($LASTEXITCODE -ne 0) { Write-Error "TypeScript static type check failed"; exit 1 }
+    $tsTypecheck = Invoke-StrictTypeScriptTypecheck `
+        -Root $root `
+        -WorkingDir $e2eDir `
+        -ConfigFileName "tsconfig.ts.json" `
+        -Include @("ts/**/*.d.ts", "../typecheck/ts_generated_api.ts")
+    if (-not $tsTypecheck.Ok) { Write-Error $tsTypecheck.Error; exit 1 }
 
     Write-Host "`n--- TypeScript E2E ---" -ForegroundColor Yellow
     $tsResult = Join-Path $e2eDir "results_ts.json"

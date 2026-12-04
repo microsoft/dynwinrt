@@ -19,6 +19,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "codegen.ps1")
+. (Join-Path $PSScriptRoot "typecheck.ps1")
 $codegenInvocation = Get-CodegenInvocation -Codegen $Codegen -CargoProfile $CargoProfile -CargoTarget $CargoTarget
 $codegenCommand = $codegenInvocation.Command
 $codegenArguments = $codegenInvocation.Arguments
@@ -85,21 +86,19 @@ foreach ($language in $Lang) {
     # diagnostics so an integration run reports the complete blocked matrix.
     if ($language -eq "py") {
         Write-Host "`n--- Implementation .pyi consumer typecheck ---" -ForegroundColor Yellow
-        $previousMypyPath = $env:MYPYPATH
-        try {
-            $sourceRoot = Join-Path $directory "src"
-            # Long generic delegate facade names can exceed MAX_PATH in a
-            # shared-worktree checkout. Use extended paths, not registry/OS
-            # changes or suppressed import diagnostics.
-            $env:MYPYPATH = if ($env:OS -eq "Windows_NT" -and -not $sourceRoot.StartsWith('\\?\')) {
-                if ($sourceRoot.StartsWith('\\')) { '\\?\UNC\' + $sourceRoot.Substring(2) }
-                else { '\\?\' + $sourceRoot }
-            } else { $sourceRoot }
-            & $Python -m mypy --strict (Join-Path $PSScriptRoot "typecheck\python_implementation_api.py")
-            $typecheckResults[$language] = $LASTEXITCODE -eq 0
-            if ($LASTEXITCODE -ne 0) { $failed++ }
-        } finally {
-            $env:MYPYPATH = $previousMypyPath
+        # Long generic delegate facade names can exceed MAX_PATH in a
+        # shared-worktree checkout. Use extended paths, not registry/OS
+        # changes or suppressed import diagnostics.
+        $pyTypecheck = Invoke-StrictPythonTypecheck `
+            -PythonExe $Python `
+            -GeneratedProjectDir $directory `
+            -ConsumerFile (Join-Path $PSScriptRoot "typecheck\python_implementation_api.py") `
+            -WorkingDir $out `
+            -UseExtendedMypyPath
+        $typecheckResults[$language] = $pyTypecheck.Ok
+        if (-not $pyTypecheck.Ok) {
+            Write-Host "  FAIL: $($pyTypecheck.Error)" -ForegroundColor Red
+            $failed++
         }
         Write-Host "`n--- Python implementation native E2E ---" -ForegroundColor Yellow
         & $Python (Join-Path $PSScriptRoot "runners\implementation_py.py") `
@@ -107,17 +106,15 @@ foreach ($language in $Lang) {
         if ($LASTEXITCODE -ne 0) { $failed++ }
     } else {
         Write-Host "`n--- Implementation .d.ts consumer typecheck ---" -ForegroundColor Yellow
-        $tsc = Join-Path $root "bindings\js\node_modules\typescript\bin\tsc"
-        if (-not (Test-Path -LiteralPath $tsc)) {
-            Write-Host "  FAIL: TypeScript compiler missing at $tsc (install the existing bindings/js dependencies)." -ForegroundColor Red
+        $tsTypecheck = Invoke-StrictTypeScriptTypecheck `
+            -Root $root `
+            -WorkingDir $out `
+            -ConfigFileName "tsconfig.ts.json" `
+            -Include @("js/**/*.d.ts", "../../typecheck/ts_implementation_api.ts")
+        $typecheckResults[$language] = $tsTypecheck.Ok
+        if (-not $tsTypecheck.Ok) {
+            Write-Host "  FAIL: $($tsTypecheck.Error)" -ForegroundColor Red
             $failed++
-            $typecheckResults[$language] = $false
-        } else {
-            & node $tsc --noEmit --strict --target ES2022 --module Node16 --moduleResolution Node16 `
-                --types node --typeRoots (Join-Path $root "bindings\js\node_modules\@types") `
-                (Join-Path $PSScriptRoot "typecheck\ts_implementation_api.ts")
-            $typecheckResults[$language] = $LASTEXITCODE -eq 0
-            if ($LASTEXITCODE -ne 0) { $failed++ }
         }
         Write-Host "`n--- Node implementation native E2E ---" -ForegroundColor Yellow
         & node (Join-Path $PSScriptRoot "runners\implementation_js.mjs") `

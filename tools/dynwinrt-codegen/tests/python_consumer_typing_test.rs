@@ -814,17 +814,16 @@ print("nullable-reference-array-native-ok", flush=True)
 
 #[test]
 fn real_windows_consumers_accept_file_stream_content_and_composition_instances() {
-    let winmd = Path::new(
-        r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd",
-    );
-    if !winmd.is_file() || !has_mypy() {
-        eprintln!("Skipping SDK consumers: Windows.winmd or mypy unavailable.");
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    if !has_mypy() {
         return;
     }
     let fixture = Fixture::new();
     let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
         .args(["generate", "--winmd"])
-        .arg(winmd)
+        .arg(&winmd)
         .args([
             "--class-name",
             "Windows.Storage.FileIO,Windows.Storage.StorageFile,\
@@ -879,17 +878,16 @@ def reference(animation: ExpressionAnimation, visual: ContainerVisual) -> None:
 
 #[test]
 fn interface_factory_preserves_subclass_types_and_runtime_identity() {
-    let winmd = Path::new(
-        r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd",
-    );
-    if !winmd.is_file() || !has_mypy() {
-        eprintln!("Skipping SDK factories: Windows.winmd or mypy unavailable.");
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    if !has_mypy() {
         return;
     }
     let fixture = Fixture::new();
     let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
         .args(["generate", "--winmd"])
-        .arg(winmd)
+        .arg(&winmd)
         .args([
             "--class-name",
             "Windows.Storage.Streams.Buffer",
@@ -1001,13 +999,9 @@ print("subclass-factory-native-ok", flush=True)
 
 #[test]
 fn resource_dictionary_keys_are_scoped_and_typed_in_stubs_and_inline_sources() {
-    let winmd = Path::new(
-        r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd",
-    );
-    assert!(
-        winmd.is_file(),
-        "ResourceDictionary fixtures require Windows.winmd"
-    );
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
     if !has_mypy() {
         return;
     }
@@ -1457,17 +1451,16 @@ print("resource-key-fixture-ok")
 
 #[test]
 fn collection_subscripts_accept_projected_inputs_and_keep_raw_outputs() {
-    let winmd = Path::new(
-        r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd",
-    );
-    if !winmd.is_file() || !has_mypy() {
-        eprintln!("Skipping SDK collections: Windows.winmd or mypy unavailable.");
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    if !has_mypy() {
         return;
     }
     let fixture = Fixture::new();
     let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
         .args(["generate", "--winmd"])
-        .arg(winmd)
+        .arg(&winmd)
         .args([
             "--class-name",
             "Windows.Foundation.Collections.PropertySet,Windows.Foundation.Uri",
@@ -1772,17 +1765,17 @@ print("collection-subscript-native-ok", flush=True)
 
 #[test]
 fn collection_comparisons_preserve_native_identity_and_python_value_semantics() {
-    let winmd = Path::new(
-        r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd",
-    );
-    if !winmd.is_file() || !has_mypy() || !has_implementation_runtime() {
-        eprintln!("Skipping SDK collection comparisons: metadata, mypy or runtime unavailable.");
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    if !has_mypy() || !has_implementation_runtime() {
+        eprintln!("Skipping SDK collection comparisons: mypy or runtime unavailable.");
         return;
     }
     let fixture = Fixture::new();
     let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
         .args(["generate", "--winmd"])
-        .arg(winmd)
+        .arg(&winmd)
         .args([
             "--class-name",
             "Windows.Data.Json.JsonArray,Windows.Data.Json.JsonObject,Windows.Data.Json.JsonValue,\
@@ -2084,17 +2077,16 @@ print("collection-comparison-native-ok", flush=True)
 
 #[test]
 fn thread_pool_abi_names_keep_precise_callable_and_native_inputs() {
-    let winmd = Path::new(
-        r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd",
-    );
-    if !winmd.is_file() || !has_mypy() {
-        eprintln!("Skipping ThreadPool typing: Windows.winmd or mypy unavailable.");
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    if !has_mypy() {
         return;
     }
     let fixture = Fixture::new();
     let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
         .args(["generate", "--winmd"])
-        .arg(winmd)
+        .arg(&winmd)
         .args([
             "--class-name",
             "Windows.System.Threading.ThreadPool",
@@ -2159,17 +2151,16 @@ def invalid(native: DynWinRtDelegate) -> None:
 
 #[test]
 fn map_changed_handlers_receive_typed_observable_maps_and_arguments() {
-    let winmd = Path::new(
-        r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd",
-    );
-    if !winmd.is_file() || !has_mypy() {
-        eprintln!("Skipping SDK map events: Windows.winmd or mypy unavailable.");
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    if !has_mypy() {
         return;
     }
     let fixture = Fixture::new();
     let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
         .args(["generate", "--winmd"])
-        .arg(winmd)
+        .arg(&winmd)
         .args([
             "--class-name",
             "Windows.Foundation.Collections.PropertySet,Windows.Foundation.Collections.StringMap,\
@@ -2398,17 +2389,16 @@ print("map-changed-native-ok", changes, string_changes, flush=True)
 
 #[test]
 fn natural_sdk_consumers_guard_only_nullable_results() {
-    let winmd = Path::new(
-        r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd",
-    );
-    if !winmd.is_file() || !has_mypy() {
-        eprintln!("Skipping natural SDK consumers: Windows.winmd or mypy unavailable.");
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    if !has_mypy() {
         return;
     }
     let fixture = Fixture::new();
     let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
         .args(["generate", "--winmd"])
-        .arg(winmd)
+        .arg(&winmd)
         .args([
             "--class-name",
             "Windows.Foundation.Uri,Windows.Foundation.Collections.PropertySet,\
@@ -2505,16 +2495,10 @@ async def storage_demo(path: str) -> list[str]:
 
 #[test]
 fn detach_stream_results_require_none_guards_on_classes_and_interfaces() {
-    let winmd = r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd";
-    if !Path::new(winmd).is_file() {
-        assert_ne!(
-            std::env::var("DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME").as_deref(),
-            Ok("1"),
-            "DetachStream regression requires native Windows.winmd",
-        );
-        eprintln!("Skipping DetachStream regression: Windows.winmd unavailable.");
+    let Some(winmd_path) = common::resolve_windows_winmd() else {
         return;
-    }
+    };
+    let winmd = winmd_path.to_str().unwrap();
     let fixture = Fixture::new();
     let package = fixture.0.join("streams_generated");
     let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
@@ -2636,17 +2620,16 @@ fn detach_stream_results_require_none_guards_on_classes_and_interfaces() {
 
 #[test]
 fn mutable_collection_mutators_accept_none() {
-    let winmd = Path::new(
-        r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd",
-    );
-    if !winmd.is_file() || !has_mypy() {
-        eprintln!("Skipping mutable collection mutators: Windows.winmd or mypy unavailable.");
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    if !has_mypy() {
         return;
     }
     let fixture = Fixture::new();
     let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
         .args(["generate", "--winmd"])
-        .arg(winmd)
+        .arg(&winmd)
         .args([
             "--class-name",
             "Windows.Storage.StorageLibrary,Windows.Data.Json.JsonObject,\

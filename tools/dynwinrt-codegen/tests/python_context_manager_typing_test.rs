@@ -18,8 +18,6 @@ use windows_metadata::{
     writer,
 };
 
-const WINDOWS_WINMD: &str =
-    r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd";
 const ICLOSABLE_IID: &str = "30d5a829-7fa4-4026-83bb-d75bae4ea99e";
 
 #[test]
@@ -226,11 +224,10 @@ fn closable_helpers_yield_to_native_members_and_aliases() {
 
 #[test]
 fn real_stream_requirements_include_transitive_closable_without_inheriting_methods() {
-    if !Path::new(WINDOWS_WINMD).exists() {
-        eprintln!("Skipping: Windows.winmd not found");
+    let Some(winmd) = common::resolve_windows_winmd() else {
         return;
-    }
-    let interfaces = meta::parse_interfaces(WINDOWS_WINMD, "Windows.Storage.Streams");
+    };
+    let interfaces = meta::parse_interfaces(winmd.to_str().unwrap(), "Windows.Storage.Streams");
     for name in [
         "IInputStream",
         "IOutputStream",
@@ -272,10 +269,9 @@ fn real_stream_requirements_include_transitive_closable_without_inheriting_metho
 
 #[test]
 fn closed_generic_required_interface_closure_is_not_its_type_argument_closure() {
-    if !Path::new(WINDOWS_WINMD).exists() {
-        eprintln!("Skipping: Windows.winmd not found");
+    let Some(windows_winmd) = common::resolve_windows_winmd() else {
         return;
-    }
+    };
     let fixture = Fixture::new();
     let mut file = writer::File::new("ClosableGenerics");
     let mut define = |name: &str, id, generic, required: Type| {
@@ -377,7 +373,7 @@ fn closed_generic_required_interface_closure_is_not_its_type_argument_closure() 
     );
     let winmd = fixture.0.join("ClosableGenerics.winmd");
     fs::write(&winmd, file.into_stream()).unwrap();
-    let inputs = format!("{};{WINDOWS_WINMD}", winmd.display());
+    let inputs = format!("{};{}", winmd.display(), windows_winmd.display());
     let roots = meta::parse_interfaces(&inputs, "Contoso");
     let root = roots
         .iter()
@@ -457,10 +453,15 @@ fn available(import: &str, required: &str) -> bool {
     available
 }
 
-fn generate_streams(fixture: &Fixture, no_pyi: bool) {
+fn generate_streams(fixture: &Fixture, winmd: &Path, no_pyi: bool) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"));
-    command.args(["generate", "--lang", "py", "--winmd", WINDOWS_WINMD, "--class-name",
-        "Windows.Storage.StorageFile,Windows.Storage.Streams.InMemoryRandomAccessStream,Windows.Storage.Streams.DataWriter,Windows.Storage.Streams.Buffer,Windows.Storage.Streams.IRandomAccessStreamWithContentType"]);
+    command
+        .args(["generate", "--lang", "py", "--winmd"])
+        .arg(winmd)
+        .args([
+            "--class-name",
+            "Windows.Storage.StorageFile,Windows.Storage.Streams.InMemoryRandomAccessStream,Windows.Storage.Streams.DataWriter,Windows.Storage.Streams.Buffer,Windows.Storage.Streams.IRandomAccessStreamWithContentType",
+        ]);
     let project = fixture.0.join("views");
     command.arg("--output").arg(&project);
     if no_pyi {
@@ -476,17 +477,18 @@ fn generate_streams(fixture: &Fixture, no_pyi: bool) {
 
 #[test]
 fn generated_stream_contexts_close_real_native_resources() {
-    if !Path::new(WINDOWS_WINMD).exists()
-        || !available(
-            "from dynwinrt import DynWinRTImplementationHandle",
-            "DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME",
-        )
-    {
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    if !available(
+        "from dynwinrt import DynWinRTImplementationHandle",
+        "DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME",
+    ) {
         return;
     }
     for no_pyi in [false, true] {
         let fixture = Fixture::new();
-        generate_streams(&fixture, no_pyi);
+        generate_streams(&fixture, &winmd, no_pyi);
         fs::write(fixture.0.join("probe.py"), NATIVE_PROBE).unwrap();
         success(
             Command::new(python())
@@ -634,14 +636,14 @@ print('real stream close/context, exceptions, aliases, retry, and existing class
 
 #[test]
 fn generated_stream_context_typing_preserves_self_and_non_suppression() {
-    if !Path::new(WINDOWS_WINMD).exists() {
+    let Some(winmd) = common::resolve_windows_winmd() else {
         return;
-    }
+    };
     let Some(mypy_python) = common::resolve_mypy() else {
         return;
     };
     let fixture = Fixture::new();
-    generate_streams(&fixture, false);
+    generate_streams(&fixture, &winmd, false);
     fs::write(fixture.0.join("consumer.py"), r#"
 from typing import assert_type
 from views import IClosable, IInputStream, IOutputStream, IRandomAccessStream, IRandomAccessStreamWithContentType, InMemoryRandomAccessStream, DataWriter, StorageFile, FileAccessMode

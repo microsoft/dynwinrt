@@ -15,9 +15,6 @@ use dynwinrt_codegen::meta::{
 };
 use dynwinrt_codegen::types::{FieldMeta, TypeIdentity, TypeIdentityKind, TypeMeta};
 
-const WINDOWS_WINMD: &str =
-    r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd";
-
 fn generated(iface: &InterfaceMeta) -> [String; 4] {
     let known = HashSet::from([iface.name.clone()]);
     let projected = project::project_interface(
@@ -375,12 +372,12 @@ fn implementation_invalid_contracts_keep_outbound_generation_and_reject_factorie
 #[test]
 fn implementation_stock_winmd_covers_background_strings_closing_properties_events_arrays_and_multiout()
  {
-    if !Path::new(WINDOWS_WINMD).is_file() {
-        eprintln!("Skipping: Windows.winmd is unavailable");
+    let Some(winmd) = common::resolve_windows_winmd() else {
         return;
-    }
-    let foundation = meta::parse_interfaces(WINDOWS_WINMD, "Windows.Foundation");
-    let background = meta::parse_interfaces(WINDOWS_WINMD, "Windows.ApplicationModel.Background");
+    };
+    let winmd = winmd.to_str().unwrap();
+    let foundation = meta::parse_interfaces(winmd, "Windows.Foundation");
+    let background = meta::parse_interfaces(winmd, "Windows.ApplicationModel.Background");
     for (interfaces, name, method) in [
         (&foundation, "IStringable", "ToString"),
         (&foundation, "IClosable", "Close"),
@@ -420,7 +417,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
             && pyi.contains("add_canceled")
     );
     assert!(js.contains(".invokeDelegate(") && py.contains(".invoke_delegate("));
-    let reader = meta::parse_class(WINDOWS_WINMD, "Windows.Storage.Streams", "DataReader")
+    let reader = meta::parse_class(winmd, "Windows.Storage.Streams", "DataReader")
         .unwrap()
         .default_interface
         .unwrap();
@@ -452,8 +449,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
         py.contains("DynWinRTArray.from_object_values")
             && py.contains("DynWinRTImplementationHandle._create")
     );
-    let transforms =
-        meta::parse_class(WINDOWS_WINMD, "Windows.UI.Xaml.Media", "GeneralTransform").unwrap();
+    let transforms = meta::parse_class(winmd, "Windows.UI.Xaml.Media", "GeneralTransform").unwrap();
     let transform = transforms.default_interface.unwrap();
     assert!(transform.methods.iter().any(|method| {
         method.return_type.is_some()
@@ -468,7 +464,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
             && py.contains("DynWinRTImplementationHandle._create")
     );
     assert!(dts.contains("result: boolean") && pyi.contains("result: bool"));
-    let streams = meta::parse_interfaces(WINDOWS_WINMD, "Windows.Storage.Streams");
+    let streams = meta::parse_interfaces(winmd, "Windows.Storage.Streams");
     let random_access = streams
         .iter()
         .find(|interface| interface.name == "IRandomAccessStream")
@@ -1105,10 +1101,9 @@ fn implementation_helper_types_are_separate_from_javascript_runtime_exports() {
 
 #[test]
 fn implementation_cli_emits_background_instance_public_views() {
-    if !Path::new(WINDOWS_WINMD).is_file() {
-        eprintln!("Skipping: Windows.winmd is unavailable");
+    let Some(winmd) = common::resolve_windows_winmd() else {
         return;
-    }
+    };
     let scratch = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join(format!("cli-public-views-{}", std::process::id()));
@@ -1123,9 +1118,9 @@ fn implementation_cli_emits_background_instance_public_views() {
                 "--lang",
                 language,
                 "--winmd",
-                WINDOWS_WINMD,
-                "--output",
             ])
+            .arg(&winmd)
+            .args(["--output"])
             .arg(&output)
             .output()
             .expect("run the built CLI executable");
@@ -1183,10 +1178,9 @@ fn implementation_cli_emits_background_instance_public_views() {
 
 #[test]
 fn implementation_public_python_views_type_check_without_internal_constructors() {
-    if !Path::new(WINDOWS_WINMD).is_file() {
-        eprintln!("Skipping: Windows.winmd is unavailable");
+    let Some(winmd) = common::resolve_windows_winmd() else {
         return;
-    }
+    };
     let Some(mypy_python) = common::resolve_mypy() else {
         return;
     };
@@ -1204,9 +1198,9 @@ fn implementation_public_python_views_type_check_without_internal_constructors()
             "--lang",
             "py",
             "--winmd",
-            WINDOWS_WINMD,
-            "--output",
         ])
+        .arg(&winmd)
+        .args(["--output"])
         .arg(&package)
         .output()
         .expect("run the existing generator");
