@@ -195,9 +195,23 @@ than forcing every change through recent bug patterns.
 
 ### 7. Validation, test truthfulness & documentation accuracy
 - **Real typecheckers & truthful native tests:** Confirm tests exercise real
-  strict typecheckers (`tsc --strict`, `mypy --strict`, `stubtest`), negative
-  fail-closed and `@ts-expect-error` checks, and truthful native boundaries
-  (complete vtables/QI rather than substring-only checks or silent skips).
+  strict typecheckers (`tsc --strict` with `skipLibCheck: false` and no
+  `[key: string]: any` or `strict: false` escape hatches in declaration stubs,
+  `pyright` strict mode, `mypy --strict`, and `stubtest`), negative fail-closed
+  and `@ts-expect-error` checks, and truthful native boundaries (complete
+  vtables/QI rather than substring-only checks or silent skips).
+- **Fail-closed test gates & environment portability:** When adding or
+  tightening `DYNWINRT_REQUIRE_*` gates, tool/metadata resolvers, or E2E
+  scripts, verify: (a) explicitly configured tool or metadata paths
+  (`DYNWINRT_TSC`, `DYNWINRT_PYRIGHT`, `DYNWINRT_TEST_PYTHON`,
+  `DYNWINRT_WINDOWS_WINMD`, `DYNWINRT_WIN32_WINMD`) fail fast even when
+  `DYNWINRT_REQUIRE_*` is unset rather than silently skipping; (b) sibling
+  tests and companion E2E runners honor pinned metadata env vars and the new
+  requirement flags instead of hardcoding machine SDK paths or silently
+  returning; and (c) enabling a local type-check gate neither introduces hidden
+  network or internal-proxy dependencies (such as unisolated `pip install` or
+  hardcoded internal registry URLs) nor assumes uniform `.js` vs `.cmd`/`.exe`
+  invocation without checking.
 - **Apartment-isolated tests:** Tests requiring a truly uninitialized COM
   apartment must run in a separate subprocess because in-process tests may
   retain a process-wide MTA.
