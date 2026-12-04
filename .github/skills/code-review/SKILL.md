@@ -67,11 +67,20 @@ than forcing every change through recent bug patterns.
 - **`libffi` call storage & native layout:** Verify argument/result storage
   outlives the `libffi` invocation, struct alignment and packing match the native
   Windows ABI, and mutable/shared pointer aliasing rules hold.
+- **Raw pointer provenance & slice invariants:** Derive interior raw pointers
+  only *after* `Box::into_raw` (never retain `&mut` or raw pointers across a
+  `Box` move), and verify `slice::from_raw_parts` byte and element lengths
+  satisfy `<= isize::MAX` (especially `u32 -> usize` conversions on 32-bit
+  `i686`).
 - **`Send` / `Sync` safety proofs:** Audit manual `unsafe impl Send/Sync` and
   raw-pointer wrappers for thread affinity, aliasing, and drop-thread invariants.
 - **Cross-architecture portability (`x64` / `i686` / `arm64`):** Check `i686`
   `stdcall` calling conventions and pointer-width assumptions (`usize` vs
   `u32`/`u64`, pointer/handle truncation or sign extension).
+- **Host C-API slot error contracts:** Verify raw C-API slots (e.g., CPython
+  `bf_getbuffer`) initialize required output fields (such as `view->obj = NULL`)
+  before *every* early return or failure path rather than assuming callers
+  zero-initialize output structs.
 - **N-API native class identity:** Handwritten bridges must use tag-checked
   `native_class_ref::with_ref` / `with_mut`, never JavaScript `instanceof`,
   constructor names, or unguarded `napi_unwrap`.
@@ -118,9 +127,12 @@ than forcing every change through recent bug patterns.
 - **Borrowed vs owned discipline:** Never promote borrowed pointers or handles
   into owned wrappers without explicit ownership transfer, and never double-free
   transferred resources.
-- **No silent error swallowing:** Scrutinize `let _ = ...` and catch-all error
-  handlers that discard `HRESULT`, `GetLastError()`, or cleanup failures where
-  errors must propagate or fail closed.
+- **No silent error swallowing or over-broad error remapping:** Scrutinize
+  `let _ = ...`, catch-all error handlers, and broad remaps (such as
+  `Err(_) => TypeError`) that discard `HRESULT`, `GetLastError()`, or cleanup
+  failures—or disguise released-handle, COM `HRESULT`, or property-getter
+  failures as generic type errors—where the underlying error must propagate or
+  fail closed.
 - **Explicit WinAppSDK bootstrap:** Keep bootstrap DLL selection explicit
   (`bootstrap_dll_path` or `WINAPPSDK_BOOTSTRAP_DLL_PATH`); never auto-discover
   paths, and return errors instead of panicking on missing paths, invalid
@@ -130,7 +142,9 @@ than forcing every change through recent bug patterns.
 - **Unified validation across paths:** Fast paths and general paths (e.g.,
   `DynamicDelegate` vs `SignatureDelegate`) must enforce identical IID validation
   (rejecting `GUID::zeroed()` and reserved COM/WinRT host IIDs), null handling,
-  and slot diagnostics (`output N` vs `argument N`).
+  and slot diagnostics (`output N` vs `argument N`). Ensure a narrow fast-path
+  guard cannot silently fall through into a looser slow path that accepts
+  invalid inputs or diverges in error type or behavior across entrypoints.
 - **Core WinRT type invariants:**
   - Parameterized IID signatures preserve distinct type identities (e.g.,
     `Char16` `c2` vs `UInt16` `u2`).
