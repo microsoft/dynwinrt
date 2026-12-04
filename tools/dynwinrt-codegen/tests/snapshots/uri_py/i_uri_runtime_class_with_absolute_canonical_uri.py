@@ -36,25 +36,15 @@ class IUriRuntimeClassWithAbsoluteCanonicalUriHandlers(Protocol):
 from ._runtime import (
     _implementation_check, _implementation_field, _implementation_array,
     _implementation_reference, _implementation_sync, _implementation_handler,
-    _threading_lock,
+    _implementation_once,
 )
 
-_implementation_plan = None
-_implementation_plan_lock = _threading_lock()
-
+@_implementation_once
 def _get_implementation_plan():
-    global _implementation_plan
-    plan = _implementation_plan
-    if plan is None:
-        with _implementation_plan_lock:
-            plan = _implementation_plan
-            if plan is None:
-                plan = DynWinRTInterfacePlan.create("Windows.Foundation.IUriRuntimeClassWithAbsoluteCanonicalUri", DynWinRTType.interface(WinGUID.parse("758d9661-221c-480f-a339-50656673f46f")), [
-            DynWinRTImplementationMethod("get_AbsoluteCanonicalUri", 6, DynWinRTMethodSig().add_out(DynWinRTType.hstring())),
-            DynWinRTImplementationMethod("get_DisplayIri", 7, DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
-        ], [])
-                _implementation_plan = plan
-    return plan
+    return DynWinRTInterfacePlan.create("Windows.Foundation.IUriRuntimeClassWithAbsoluteCanonicalUri", DynWinRTType.interface(WinGUID.parse("758d9661-221c-480f-a339-50656673f46f")), [
+        DynWinRTImplementationMethod("get_AbsoluteCanonicalUri", 6, DynWinRTMethodSig().add_out(DynWinRTType.hstring())),
+        DynWinRTImplementationMethod("get_DisplayIri", 7, DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
+    ], [])
 
 
 class IUriRuntimeClassWithAbsoluteCanonicalUri:

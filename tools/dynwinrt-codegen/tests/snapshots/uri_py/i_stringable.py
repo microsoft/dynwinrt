@@ -34,24 +34,14 @@ class IStringableHandlers(Protocol):
 from ._runtime import (
     _implementation_check, _implementation_field, _implementation_array,
     _implementation_reference, _implementation_sync, _implementation_handler,
-    _threading_lock,
+    _implementation_once,
 )
 
-_implementation_plan = None
-_implementation_plan_lock = _threading_lock()
-
+@_implementation_once
 def _get_implementation_plan():
-    global _implementation_plan
-    plan = _implementation_plan
-    if plan is None:
-        with _implementation_plan_lock:
-            plan = _implementation_plan
-            if plan is None:
-                plan = DynWinRTInterfacePlan.create("Windows.Foundation.IStringable", DynWinRTType.interface(WinGUID.parse("96369f54-8eb6-48f0-abce-c1b211e627c3")), [
-            DynWinRTImplementationMethod("ToString", 6, DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
-        ], [])
-                _implementation_plan = plan
-    return plan
+    return DynWinRTInterfacePlan.create("Windows.Foundation.IStringable", DynWinRTType.interface(WinGUID.parse("96369f54-8eb6-48f0-abce-c1b211e627c3")), [
+        DynWinRTImplementationMethod("ToString", 6, DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
+    ], [])
 
 
 class IStringable:

@@ -30,13 +30,32 @@ pub(super) const HELPER_IMPORTS: &str = "\
 from ._runtime import (
     _implementation_check, _implementation_field, _implementation_array,
     _implementation_reference, _implementation_sync, _implementation_handler,
-    _threading_lock,
+    _implementation_once,
 )
 ";
 
 pub(super) const HELPERS: &str = r#"
 import inspect as _implementation_inspect
 from collections.abc import Sequence as _ImplementationSequence
+from threading import Lock as _ImplementationLock
+
+
+def _implementation_once(factory):
+    lock = _ImplementationLock()
+    value = None
+
+    def get():
+        nonlocal value
+        cached = value
+        if cached is None:
+            with lock:
+                cached = value
+                if cached is None:
+                    cached = factory()
+                    value = cached
+        return cached
+
+    return get
 
 
 def _implementation_check(value, valid, label):
@@ -1232,8 +1251,8 @@ fn project_validated(
         ));
     }
     support.push_str(&format!(
-        "\n_implementation_plan = None\n_implementation_plan_lock = _threading_lock()\n\ndef _get_implementation_plan():\n    global _implementation_plan\n    plan = _implementation_plan\n    if plan is None:\n        with _implementation_plan_lock:\n            plan = _implementation_plan\n            if plan is None:\n                plan = DynWinRTInterfacePlan.create({}, DynWinRTType.interface(WinGUID.parse({})), [\n            {}\n        ], [{}])\n                _implementation_plan = plan\n    return plan\n\n",
-        quote(&plan.name), quote(&plan.iid), descriptors.join(",\n            "),
+        "\n@_implementation_once\ndef _get_implementation_plan():\n    return DynWinRTInterfacePlan.create({}, DynWinRTType.interface(WinGUID.parse({})), [\n        {}\n    ], [{}])\n\n",
+        quote(&plan.name), quote(&plan.iid), descriptors.join(",\n        "),
         plan.required_interfaces.iter().map(|typ| projector.iid(typ)).collect::<Vec<_>>().join(", ")
     ));
     if !plan.delegates.is_empty() {
