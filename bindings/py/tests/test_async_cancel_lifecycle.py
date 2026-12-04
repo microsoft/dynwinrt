@@ -1438,12 +1438,14 @@ def test_os_error_and_builtin_subclass_replay_preserves_type_args_and_no_leaks()
                 assert op_ref() is None
                 assert probe.com_destroyed
 
-            # (b)-(d) Single-arg OSError, built-in subclasses, and structured subclasses
+            # (b)-(e) Single-arg OSError, built-in subclasses, structured subclasses,
+            # BlockingIOError(characters_written), and 5-arg OSError with filename=None
             converter_cases = [
                 (
                     lambda: OSError("custom message"),
                     OSError,
                     ("custom message",),
+                    None,
                     None,
                     None,
                     None,
@@ -1455,11 +1457,13 @@ def test_os_error_and_builtin_subclass_replay_preserves_type_args_and_no_leaks()
                     None,
                     None,
                     None,
+                    None,
                 ),
                 (
                     lambda: FileNotFoundError("missing.txt"),
                     FileNotFoundError,
                     ("missing.txt",),
+                    None,
                     None,
                     None,
                     None,
@@ -1471,6 +1475,7 @@ def test_os_error_and_builtin_subclass_replay_preserves_type_args_and_no_leaks()
                     None,
                     None,
                     None,
+                    None,
                 ),
                 (
                     lambda: FileNotFoundError(2, "no file", "a.txt"),
@@ -1479,6 +1484,7 @@ def test_os_error_and_builtin_subclass_replay_preserves_type_args_and_no_leaks()
                     2,
                     "no file",
                     "a.txt",
+                    None,
                 ),
                 (
                     lambda: FileNotFoundError(999, "weird", "a.txt"),
@@ -1487,9 +1493,36 @@ def test_os_error_and_builtin_subclass_replay_preserves_type_args_and_no_leaks()
                     999,
                     "weird",
                     "a.txt",
+                    None,
+                ),
+                (
+                    lambda: BlockingIOError(11, "would block", 42),
+                    BlockingIOError,
+                    (11, "would block", 42),
+                    11,
+                    "would block",
+                    None,
+                    42,
+                ),
+                (
+                    lambda: OSError(22, "msg", None, None, "f2"),
+                    OSError,
+                    (22, "msg", None, None, "f2"),
+                    22,
+                    "msg",
+                    None,
+                    None,
                 ),
             ]
-            for make_exc, expected_cls, expected_args, expected_errno, expected_strerror, expected_filename in converter_cases:
+            for (
+                make_exc,
+                expected_cls,
+                expected_args,
+                expected_errno,
+                expected_strerror,
+                expected_filename,
+                expected_chars_written,
+            ) in converter_cases:
                 with _TestSlowCancelResource() as ctx:
                     raw, probe = ctx.start_operation(
                         mode="complete",
@@ -1527,6 +1560,7 @@ def test_os_error_and_builtin_subclass_replay_preserves_type_args_and_no_leaks()
                     assert second.value.filename == expected_filename
                     assert second.value.filename2 is None
                     assert getattr(second.value, "winerror", None) is None
+                    assert getattr(second.value, "characters_written", None) == expected_chars_written
 
                     del first, second, op
                     assert probe.wait_worker_exit(5000)

@@ -754,11 +754,9 @@ def _dynwinrt_cache_exception(exc):
     if isinstance(exc, OSError) and cls.__module__ == 'builtins':
         winerror = getattr(exc, 'winerror', None)
         if (
-            winerror is not None
-            or exc.errno is not None
-            or exc.strerror is not None
-            or exc.filename is not None
+            exc.filename is not None
             or exc.filename2 is not None
+            or (winerror is not None and len(exc.args) < 4)
         ):
             errno = 0 if winerror is not None else exc.errno
             return [
