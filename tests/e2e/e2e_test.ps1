@@ -425,6 +425,47 @@ if ("py" -in $Lang) {
 }
 
 if ("ts" -in $Lang) {
+    Write-Host "`n--- TypeScript static type check ---" -ForegroundColor Yellow
+    $tsBindingsDir = Join-Path $e2eDir "ts"
+    $tsc = if ($env:DYNWINRT_TSC) {
+        $env:DYNWINRT_TSC
+    } else {
+        Join-Path $root "bindings\js\node_modules\typescript\bin\tsc"
+    }
+    if (-not (Test-Path -LiteralPath $tsc -PathType Leaf)) {
+        Write-Error "TypeScript static type check requires TypeScript compiler at $tsc. Run npm install in bindings/js first."
+        exit 1
+    }
+    $winrtDeclarations = Join-Path $root "bindings\js\dist\winrt.d.ts"
+    if (-not (Test-Path -LiteralPath $winrtDeclarations -PathType Leaf)) {
+        Write-Error "TypeScript static type check requires built runtime declarations at $winrtDeclarations."
+        exit 1
+    }
+    $tsTypecheckConfig = Join-Path $e2eDir "tsconfig.ts.json"
+    $typeRoots = Join-Path $root "bindings\js\node_modules\@types"
+    $tsConfig = @{
+        compilerOptions = @{
+            target = "ES2022"
+            module = "Node16"
+            moduleResolution = "Node16"
+            strict = $true
+            noEmit = $true
+            skipLibCheck = $false
+            types = @("node")
+            typeRoots = @([IO.Path]::GetRelativePath($e2eDir, $typeRoots).Replace('\', '/'))
+            paths = @{
+                "@microsoft/dynwinrt" = @([IO.Path]::GetRelativePath($e2eDir, $winrtDeclarations).Replace('\', '/'))
+            }
+        }
+        include = @(
+            "ts/**/*.d.ts",
+            "../typecheck/ts_generated_api.ts"
+        )
+    }
+    $tsConfig | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $tsTypecheckConfig
+    & node $tsc --noEmit -p $tsTypecheckConfig
+    if ($LASTEXITCODE -ne 0) { Write-Error "TypeScript static type check failed"; exit 1 }
+
     Write-Host "`n--- TypeScript E2E ---" -ForegroundColor Yellow
     $tsResult = Join-Path $e2eDir "results_ts.json"
     $tsx = Join-Path $root "bindings\js\node_modules\.bin\tsx.cmd"
@@ -434,13 +475,13 @@ if ("ts" -in $Lang) {
     }
     & $tsx (Join-Path $runnersDir "ts_runner.ts") `
         --specs $specsFile `
-        --generated (Join-Path $e2eDir "ts") `
+        --generated $tsBindingsDir `
         --runtime (Join-Path $root "bindings\js\dist\winrt.js") `
         --output $tsResult
     if ($LASTEXITCODE -ne 0) { $totalFail++ } else { $totalPass++ }
     if (Test-Path $tsResult) { $allResults += (Get-Content $tsResult -Raw | ConvertFrom-Json) }
     & node (Join-Path $runnersDir "implementation_js.mjs") `
-        --generated (Join-Path $e2eDir "ts") --runtime (Join-Path $root "bindings\js\dist\winrt.js") `
+        --generated $tsBindingsDir --runtime (Join-Path $root "bindings\js\dist\winrt.js") `
         --cases "management_handle,property_views,multi_interface_lifetime,memory_buffer_event" `
         --output (Join-Path $e2eDir "standard_implementation_ts.json")
     if ($LASTEXITCODE -ne 0) { $totalFail++ } else { $totalPass++ }

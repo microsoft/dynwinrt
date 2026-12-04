@@ -2,15 +2,16 @@
 // Licensed under the MIT License.
 
 use dynwinrt_codegen::{codegen::com, com_metadata};
-use std::{fs, path::Path, process::Command};
+use std::{fs, process::Command};
 
 mod support;
 
 #[test]
 fn ambiguous_native_overloads_expose_exact_callable_slots() {
-    let Ok(winmd) = std::env::var("DYNWINRT_WIN32_WINMD") else {
+    let Some(winmd_path) = support::resolve_win32_winmd() else {
         return;
     };
+    let winmd = winmd_path.to_str().unwrap();
     for (namespace, interface_name, method_name, camel_name) in [
         (
             "Windows.Win32.Graphics.Direct2D",
@@ -44,8 +45,8 @@ fn ambiguous_native_overloads_expose_exact_callable_slots() {
         ),
     ] {
         let interface =
-            com_metadata::parse_com_interface(&winmd, namespace, interface_name).unwrap();
-        let output = com::generate_com_interface_files(&interface, &winmd)
+            com_metadata::parse_com_interface(winmd, namespace, interface_name).unwrap();
+        let output = com::generate_com_interface_files(&interface, winmd)
             .unwrap_or_else(|error| panic!("{interface_name}: {error}"));
         let slots = interface
             .raw_methods
@@ -88,46 +89,34 @@ fn ambiguous_native_overloads_expose_exact_callable_slots() {
 
 #[test]
 fn generated_explicit_overload_declarations_typecheck() {
-    let Ok(winmd) = std::env::var("DYNWINRT_WIN32_WINMD") else {
+    let Some(winmd_path) = support::resolve_win32_winmd() else {
         return;
     };
-    let package = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join(r"bindings\js");
-    let tsc = package.join(r"node_modules\typescript\bin\tsc");
-    if !tsc.is_file() {
-        eprintln!("Skipping: repository TypeScript compiler not available");
+    let Some(tsc) = support::resolve_tsc() else {
         return;
-    }
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let output = std::env::temp_dir().join(format!(
-        "dynwinrt-com-overloads-{}-{nonce}",
-        std::process::id()
-    ));
+    };
+    let winmd = winmd_path.to_str().unwrap();
+    let output = support::TempDir::new("com-overloads");
     let generation = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
-                .args(["generate", "--winmd", &winmd, "--class-name",
-                    "Windows.Win32.Graphics.Direct2D.ID2D1Device1,Windows.Win32.Graphics.DirectWrite.IDWriteFontCollection1",
-                    "--output"])
-                .arg(&output)
-                .output()
-                .expect("run overload codegen");
+        .args([
+            "generate",
+            "--winmd",
+            winmd,
+            "--class-name",
+            "Windows.Win32.Graphics.Direct2D.ID2D1Device1,Windows.Win32.Graphics.DirectWrite.IDWriteFontCollection1",
+            "--output",
+        ])
+        .arg(output.path())
+        .output()
+        .expect("run overload codegen");
     assert!(
         generation.status.success(),
         "{}",
         String::from_utf8_lossy(&generation.stderr)
     );
-    let device = com_metadata::parse_com_interface(
-        &winmd,
-        "Windows.Win32.Graphics.Direct2D",
-        "ID2D1Device1",
-    )
-    .unwrap();
+    let device =
+        com_metadata::parse_com_interface(winmd, "Windows.Win32.Graphics.Direct2D", "ID2D1Device1")
+            .unwrap();
     let slots = device
         .raw_methods
         .as_ref()
@@ -142,7 +131,7 @@ fn generated_explicit_overload_declarations_typecheck() {
         .collect::<Vec<_>>()
         .join("\n");
     fs::write(
-        output.join("usage.ts"),
+        output.path().join("usage.ts"),
         format!(
             "import type {{ ID2D1Device1 }} from './com/index.js';\n\
                  declare const device: ID2D1Device1;\n{calls}\n\
@@ -154,31 +143,6 @@ fn generated_explicit_overload_declarations_typecheck() {
         ),
     )
     .unwrap();
-    support::write_com_runtime_stub(&output);
-    let config = serde_json::json!({
-        "compilerOptions": {
-            "target": "ES2022", "module": "Node16", "moduleResolution": "Node16",
-            "strict": true, "noEmit": true, "skipLibCheck": false,
-            "types": []
-        },
-        "include": ["globals.d.ts", "usage.ts", "com/**/*.d.ts"]
-    });
-    fs::write(
-        output.join("tsconfig.json"),
-        serde_json::to_vec(&config).unwrap(),
-    )
-    .unwrap();
-    let checked = Command::new("node")
-        .arg(tsc)
-        .args(["--noEmit", "-p"])
-        .arg(output.join("tsconfig.json"))
-        .output()
-        .expect("run overload tsc");
-    fs::remove_dir_all(&output).unwrap();
-    assert!(
-        checked.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&checked.stdout),
-        String::from_utf8_lossy(&checked.stderr)
-    );
+    support::write_com_runtime_stub(output.path());
+    support::run_strict_tsc(&tsc, output.path());
 }

@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 mod common;
+mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,19 +53,7 @@ fn repo() -> PathBuf {
 }
 
 fn windows_winmd() -> Option<PathBuf> {
-    let path = std::env::var_os("DYNWINRT_WINDOWS_WINMD")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_WINDOWS_WINMD));
-    if path.is_file() {
-        return Some(path);
-    }
-    assert!(
-        std::env::var("DYNWINRT_REQUIRE_TSC").as_deref() != Ok("1"),
-        "Windows metadata is missing at {}",
-        path.display()
-    );
-    eprintln!("Skipping stock delegate checks: Windows metadata unavailable");
-    None
+    support::resolve_windows_winmd()
 }
 
 fn stock_metadata_paths(winmd: &Path) -> String {
@@ -1361,7 +1350,8 @@ def consume(host: IHost, raw_host: DynWinRTValue) -> int:
             let runtime = std::env::var_os("DYNWINRT_TEST_JS_RUNTIME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| repo().join("bindings").join("js"));
-            if runtime.join("dist").join("winrt.js").is_file() {
+            let has_built_runtime = runtime.join("dist").join("winrt.js").is_file();
+            if has_built_runtime {
                 js_runtime_package(&fixture.0, &runtime);
                 let node = std::env::var_os("DYNWINRT_TEST_NODE").unwrap_or_else(|| "node".into());
                 bounded_native(
@@ -1380,8 +1370,14 @@ def consume(host: IHost, raw_host: DynWinRTValue) -> int:
                         .arg(&runtime)
                         .arg(&output),
                 );
-                let consumer = output.parent().unwrap().join("consumer.ts");
-                fs::write(&consumer, r#"
+            } else {
+                eprintln!(
+                    "Skipping native JS delegate signatures: production binding is not built"
+                );
+                support::write_winrt_runtime_stub(&fixture.0);
+            }
+            let consumer = output.parent().unwrap().join("consumer.ts");
+            fs::write(&consumer, r#"
 import { DynWinRtValue } from '@microsoft/dynwinrt';
 import { IHost, IHostHandlers, ValueHandlerCallable, ValueHandlerCreate, ValueHandlerFromValue, ArrayHandlerCreate, VoidBytesCallable, VoidBytesCreate, VoidBytesFromValue, VoidBatchCreate, ReadBatchCreate, ReadBatchFromValue, ThenOutputCreate, ThenOutputFromValue, VoidDelegateHolderCreate, releaseProjected } from './generated/index.js';
 declare const host: IHost;
@@ -1466,50 +1462,23 @@ named.then;
 ArrayHandlerCreate((values, capacity) => ({ filled: Array<number>(capacity).fill(0), received: values, result: true })).release();
 // @ts-expect-error The native result requires a named text output and an integer return.
 ValueHandlerCreate(() => false);
-void result;
+void [result, data, source, scalarThen];
 "#).unwrap();
-                check_typescript(&runtime, &consumer);
-            } else {
-                eprintln!(
-                    "Skipping native JS delegate signatures: production binding is not built"
-                );
-            }
+            check_typescript(&runtime, &fixture.0, has_built_runtime);
         }
     }
 }
 
-fn check_typescript(runtime: &Path, consumer: &Path) {
-    let modules = runtime.join("node_modules");
-    let tsc = std::env::var_os("DYNWINRT_TSC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| modules.join("typescript").join("bin").join("tsc"));
-    if !tsc.is_file() {
-        assert!(
-            std::env::var("DYNWINRT_REQUIRE_TSC").as_deref() != Ok("1"),
-            "Missing TypeScript compiler"
-        );
+fn check_typescript(runtime: &Path, dir: &Path, has_built_runtime: bool) {
+    let Some(tsc) = support::resolve_tsc() else {
         return;
+    };
+    let mut options = support::StrictTscOptions::default();
+    if has_built_runtime {
+        options.types = vec!["node"];
+        options.type_roots = Some(runtime.join("node_modules").join("@types"));
     }
-    let checked = Command::new("node")
-        .arg(tsc)
-        .args([
-            "--noEmit",
-            "--strict",
-            "--target",
-            "ES2022",
-            "--module",
-            "Node16",
-            "--moduleResolution",
-            "Node16",
-            "--types",
-            "node",
-            "--typeRoots",
-        ])
-        .arg(modules.join("@types"))
-        .arg(consumer)
-        .output()
-        .unwrap();
-    assert!(checked.status.success(), "{}", diagnostics(&checked));
+    support::run_strict_tsc_with_options(&tsc, dir, &options);
 }
 
 #[test]
@@ -1559,10 +1528,12 @@ fn nested_delegate_result_and_struct_exports_work_after_incremental_generation()
     let runtime = std::env::var_os("DYNWINRT_TEST_JS_RUNTIME")
         .map(PathBuf::from)
         .unwrap_or_else(|| repo().join("bindings").join("js"));
-    if !runtime.join("dist").join("winrt.js").is_file() {
-        return;
+    let has_built_runtime = runtime.join("dist").join("winrt.js").is_file();
+    if has_built_runtime {
+        js_runtime_package(&fixture.0, &runtime);
+    } else {
+        support::write_winrt_runtime_stub(&fixture.0);
     }
-    js_runtime_package(&fixture.0, &runtime);
     let consumer = fixture.0.join("consumer.ts");
     fs::write(&consumer, r#"
 import { DynWinRtType, DynWinRtValue } from '@microsoft/dynwinrt';
@@ -1574,8 +1545,12 @@ const vector = DynWinRtValue.createVector([DynWinRtValue.hstring('nested')], Dyn
 const factory = ViewFactoryCreate(() => vector);
 const view = ViewFactoryFromValue(factory)!();
 const first: string | undefined = view?.getAt(0);
+void first;
 "#).unwrap();
-    check_typescript(&runtime, &consumer);
+    check_typescript(&runtime, &fixture.0, has_built_runtime);
+    if !has_built_runtime {
+        return;
+    }
     bounded_native(Command::new("node").arg("-e").arg(r#"
 const assert = require('node:assert/strict');
 const r = require(process.argv[1]), g = require(process.argv[2]);
@@ -1928,25 +1903,9 @@ fn explicitly_selected_delegate_callables_pass_strict_typescript() {
     let Some(winmd) = windows_winmd() else {
         return;
     };
-    let tsc = std::env::var_os("DYNWINRT_TSC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            repo()
-                .join("bindings")
-                .join("js")
-                .join("node_modules")
-                .join("typescript")
-                .join("bin")
-                .join("tsc")
-        });
-    if !tsc.is_file() {
-        assert!(
-            std::env::var("DYNWINRT_REQUIRE_TSC").as_deref() != Ok("1"),
-            "Missing TypeScript compiler"
-        );
-        eprintln!("Skipping strict delegate consumer: TypeScript unavailable");
+    let Some(tsc) = support::resolve_tsc() else {
         return;
-    }
+    };
     let fixture = Fixture::new();
     let output = fixture.0.join("generated");
     generate_ok(
@@ -1958,18 +1917,7 @@ fn explicitly_selected_delegate_callables_pass_strict_typescript() {
         "js",
         false,
     );
-    let package = fixture
-        .0
-        .join("node_modules")
-        .join("@microsoft")
-        .join("dynwinrt");
-    fs::create_dir_all(&package).unwrap();
-    fs::write(
-        package.join("package.json"),
-        r#"{"name":"@microsoft/dynwinrt","types":"index.d.ts"}"#,
-    )
-    .unwrap();
-    fs::write(package.join("index.d.ts"), "export declare class DynWinRtType {}\nexport declare class WinGuid {}\nexport declare class DynWinRtValue { release(): void; }\nexport declare class DynWinRtMethodSig {}\nexport declare class DynWinRtArray {}\nexport declare class DynWinRtStruct {}\nexport declare class DynWinRtDelegate { toValue(): DynWinRtValue; release(): void; }\nexport declare class DynWinRtDelegateMethod {}\nexport declare class DynWinRtInterfacePlan {}\nexport declare class DynWinRtImplementation {}\nexport declare class DynWinRtImplementationHandle<T = unknown> { readonly value: T; dispose(): void; }\nexport declare class DynWinRtImplementationDescriptor {}\nexport declare type DynWinRtImplementationOptions<T = unknown> = { interfaces?: T };\nexport declare type DynWinRtImplementationType = unknown;\n").unwrap();
+    support::write_winrt_runtime_stub(&fixture.0);
     fs::write(fixture.0.join("consumer.ts"), r#"
 import { ThreadPool } from './generated/windows/system/threading/ThreadPool.js';
 import { PreallocatedWorkItem } from './generated/windows/system/threading/core/PreallocatedWorkItem.js';
@@ -2012,23 +1960,7 @@ ThreadPool.runAsync((first: DynWinRtValue, second: DynWinRtValue) => {});
 new WorkItemHandler();
 void [operation, iid, parameters];
 "#).unwrap();
-    let result = Command::new("node")
-        .arg(tsc)
-        .args([
-            "--noEmit",
-            "--strict",
-            "--target",
-            "ES2022",
-            "--module",
-            "Node16",
-            "--moduleResolution",
-            "Node16",
-            "consumer.ts",
-        ])
-        .current_dir(&fixture.0)
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{}", diagnostics(&result));
+    support::run_strict_tsc(&tsc, &fixture.0);
 }
 
 #[test]

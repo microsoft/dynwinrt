@@ -13,6 +13,8 @@ use dynwinrt_codegen::{
     win32_metadata,
 };
 
+mod support;
+
 struct Scratch(PathBuf);
 
 impl Drop for Scratch {
@@ -23,34 +25,15 @@ impl Drop for Scratch {
 
 #[test]
 fn all_supported_win32_modules_load_and_have_valid_declarations() {
-    let required = std::env::var("DYNWINRT_REQUIRE_WIN32_METADATA").as_deref() == Ok("1");
-    let metadata = std::env::var("DYNWINRT_WIN32_WINMD").ok();
-    let Some(metadata) = metadata else {
-        assert!(
-            !required,
-            "DYNWINRT_REQUIRE_WIN32_METADATA=1 requires a metadata path"
-        );
-        eprintln!("Skipping generated Win32 module test: metadata is not configured");
+    let Some(metadata_path) = support::resolve_win32_winmd() else {
         return;
     };
-    assert!(
-        Path::new(&metadata).is_file(),
-        "configured Win32 metadata does not exist"
-    );
-    let tsc = std::env::var_os("DYNWINRT_TSC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join(r"..\..\bindings\js\node_modules\typescript\bin\tsc")
-        });
-    let require_tsc = std::env::var("DYNWINRT_REQUIRE_TSC").as_deref() == Ok("1");
-    assert!(
-        !require_tsc || tsc.is_file(),
-        "DYNWINRT_REQUIRE_TSC=1 requires a TypeScript compiler"
-    );
+    let metadata = metadata_path.to_str().unwrap().to_owned();
+    let tsc = support::resolve_tsc();
     let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join(format!("win32-generated-modules-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&directory);
     fs::create_dir_all(directory.parent().unwrap()).unwrap();
     fs::create_dir(&directory).unwrap();
     let scratch = Scratch(directory);
@@ -224,7 +207,7 @@ const { pathToFileURL } = require('node:url');
         .output()
         .expect("Node is required for module loading tests");
     eprintln!("{}", String::from_utf8_lossy(&node.stdout).trim());
-    if !tsc.is_file() {
+    let Some(tsc) = tsc else {
         assert!(
             node.status.success(),
             "{}\n{}",
@@ -233,7 +216,7 @@ const { pathToFileURL } = require('node:url');
         );
         eprintln!("Skipping declaration compilation only: TypeScript is not installed");
         return;
-    }
+    };
     let module = |namespace, name| {
         format!(
             "./{}.js",
@@ -298,29 +281,19 @@ const invalidFlags: REG_SAM_FLAGS = 'read'
         ),
     )
     .unwrap();
-    fs::write(
-        scratch.0.join("tsconfig.json"),
-        r#"{
-      "compilerOptions":{
-        "noEmit":true,"strict":true,"skipLibCheck":false,
-        "target":"ES2022","module":"NodeNext","moduleResolution":"NodeNext","types":[]
-      },
-      "include":["**/*.ts"]
-    }"#,
-    )
-    .unwrap();
-    let result = Command::new("node")
-        .arg(tsc)
-        .args(["--project"])
-        .arg(scratch.0.join("tsconfig.json"))
-        .output()
-        .expect("run TypeScript declaration compiler");
     assert!(
-        node.status.success() && result.status.success(),
-        "Module loading:\n{}\n{}\nDeclaration compilation:\n{}\n{}",
+        node.status.success(),
+        "Module loading:\n{}\n{}",
         String::from_utf8_lossy(&node.stdout),
-        String::from_utf8_lossy(&node.stderr),
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
+        String::from_utf8_lossy(&node.stderr)
+    );
+    support::run_strict_tsc_with_options(
+        &tsc,
+        &scratch.0,
+        &support::StrictTscOptions {
+            module: "NodeNext",
+            module_resolution: "NodeNext",
+            ..Default::default()
+        },
     );
 }

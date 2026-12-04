@@ -116,6 +116,11 @@ belong to the codegen projection layer; the renderer must not infer ABI
 semantics. Classic COM changes must preserve existing WinRT models, generated
 output, runtime behavior, and the `@microsoft/dynwinrt` root API.
 
+### Declaration Type-Checking
+
+- **JavaScript / TypeScript (`.d.ts` and `bindings/js` declarations)**: Any change to generated `.d.ts` output or JS binding declarations must include `tsc --noEmit --strict` verification (`skipLibCheck: false`) covering both positive usage and `@ts-expect-error` negative cases. Reuse the shared helper in `tools/dynwinrt-codegen/tests/support/mod.rs` and run `cargo test -p dynwinrt-codegen` with `DYNWINRT_REQUIRE_TSC=1` (pointing `DYNWINRT_TSC` to a local `tsc` if `bindings/js/node_modules` is absent). Do not weaken checks with `strict: false`, `skipLibCheck: true`, or `[key: string]: any` escape hatches. WinRT TS E2E (`.\tests\e2e\e2e_test.ps1 -Lang ts`) also enforces strict `tsc --noEmit` across all generated `.d.ts` files and `tests/e2e/typecheck/ts_generated_api.ts` against `bindings/js/dist/winrt.d.ts`.
+- **Python (`.pyi` stubs and runtime protocols)**: Any change to generated `.pyi` stubs or `bindings/py` runtime typing must be verified with `mypy --strict` / `pyright` (including negative cases) and recursive API verification via `python bindings\py\tests\run_stubtest.py dynwinrt --allowlist bindings\py\stubtest_allowlist.txt --ignore-disjoint-bases`.
+
 ### Code Generator (dynwinrt-codegen)
 - `src/codegen/winrt/javascript/project/` + `ir.rs` — Build the JavaScript/TypeScript projection IR from parsed metadata
 - `src/codegen/winrt/javascript/render/` — Render CommonJS `.js` and `.d.ts` declarations
