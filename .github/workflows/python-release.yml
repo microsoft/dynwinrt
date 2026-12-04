@@ -5,7 +5,7 @@ env:
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, 'dev/**']
     paths:
       - '.github/workflows/python-release.yml'
       - 'bindings/py/**'
