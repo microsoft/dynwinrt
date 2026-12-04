@@ -298,6 +298,45 @@ class WorkflowTests(unittest.TestCase):
             self.assertTrue({"test", "e2e", "build-arm64"} <= self.ancestors(final))
         self.assertEqual(set(JOBS["ci-success"]["needs"]), set(JOBS) - {"ci-success"})
 
+    def test_pr_workflows_trigger_on_main_and_dev_integration_branches(self):
+        expected = {
+            "build.yml": {
+                "pull_request_branches": ["main", "dev/**"],
+                "push": {"branches": ["main"], "tags": ["v*"]},
+            },
+            "coverage.yml": {
+                "pull_request_branches": ["main", "dev/**"],
+                "push": {"branches": ["main"]},
+            },
+            "python-release.yml": {
+                "pull_request_branches": ["main", "dev/**"],
+                "push": {"tags": ["v*"]},
+            },
+        }
+        pr_workflows = {}
+        for workflow_path in sorted((ROOT / ".github" / "workflows").iterdir()):
+            if workflow_path.suffix not in {".yml", ".yaml"}:
+                continue
+            workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+            # PyYAML uses YAML 1.1: an unquoted "on" key is represented by True.
+            triggers = workflow.get("on", workflow.get(True))
+            if (
+                triggers == "pull_request"
+                or (isinstance(triggers, list) and "pull_request" in triggers)
+                or (isinstance(triggers, dict) and "pull_request" in triggers)
+            ):
+                pr_workflows[workflow_path.name] = triggers
+        self.assertEqual(set(pr_workflows), set(expected))
+        for name, spec in expected.items():
+            with self.subTest(workflow=name):
+                triggers = pr_workflows[name]
+                self.assertIsInstance(triggers, dict)
+                pr = triggers["pull_request"]
+                self.assertIsInstance(pr, dict)
+                self.assertEqual(pr["branches"], spec["pull_request_branches"])
+                self.assertNotIn("branches-ignore", pr)
+                self.assertEqual(triggers["push"], spec["push"])
+
     def test_current_run_artifacts_and_no_consumer_rebuilds(self):
         uploads = {}
         for job, config in JOBS.items():
