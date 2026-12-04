@@ -572,7 +572,7 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
         }
         if is_buffer {
             out.push_str(&format!(
-                "    def from_bytes(cls, data: bytes | bytearray) -> {}: ...\n",
+                "    def from_bytes(cls, data: bytes | bytearray | memoryview) -> {}: ...\n",
                 iface.name
             ));
         }
@@ -642,7 +642,11 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
         );
     }
     if is_buffer {
-        out.push_str("\n    def to_bytes(self) -> bytes: ...\n");
+        out.push_str(
+            "\n    def to_bytes(self) -> bytes: ...\n\
+             \x20   def __buffer__(self, flags: int, /) -> memoryview: ...\n\
+             \x20   def __release_buffer__(self, buffer: memoryview, /) -> None: ...\n",
+        );
     }
 
     // IVector<T> / IMap<K,V> create()
@@ -1056,7 +1060,11 @@ pub fn generate_class_stub<'a>(
         has_closable,
     );
     if crate::codegen::winrt::is_buffer_class(&class.namespace, &class.name) {
-        instance_stub_body.push_str("    def to_bytes(self) -> bytes: ...\n");
+        instance_stub_body.push_str(
+            "    def to_bytes(self) -> bytes: ...\n\
+             \x20   def __buffer__(self, flags: int, /) -> memoryview: ...\n\
+             \x20   def __release_buffer__(self, buffer: memoryview, /) -> None: ...\n",
+        );
     }
     let identity_name = format!("_{}Identity", context.class_name(class));
     let mut identity_bases = base_identity.into_iter().collect::<Vec<_>>();
@@ -1118,7 +1126,7 @@ pub fn generate_class_stub<'a>(
     if crate::codegen::winrt::is_buffer_class(&class.namespace, &class.name) {
         out.push_str(
             "    @staticmethod\n\
-             \x20   def from_bytes(data: bytes | bytearray) -> 'Buffer': ...\n",
+             \x20   def from_bytes(data: bytes | bytearray | memoryview) -> 'Buffer': ...\n",
         );
     }
     if collection_base.is_some() {

@@ -25,7 +25,16 @@ fn validate_bounds(length: u32, capacity: u32) -> Result<usize> {
     if length > capacity {
         return Err(Error::InvalidIBufferBounds { length, capacity });
     }
-    Ok(length as usize)
+    let len = isize::try_from(length).map_err(|_| {
+        Error::WindowsError(windows_core::Error::new(
+            windows_core::HRESULT(0x80070057u32 as i32),
+            format!(
+                "IBuffer length {length} exceeds maximum supported slice length {}",
+                isize::MAX
+            ),
+        ))
+    })?;
+    Ok(len as usize)
 }
 
 fn query_byte_access(owner: &IUnknown) -> Result<IBufferByteAccess> {
@@ -42,6 +51,7 @@ fn query_byte_pointer(owner: &IBuffer) -> Result<(IBufferByteAccess, *mut u8)> {
     Ok((access, bytes))
 }
 
+#[cfg(test)]
 fn copy_borrowed_bytes(bytes: *const u8, length: usize) -> Result<Vec<u8>> {
     if length == 0 {
         return Ok(Vec::new());
@@ -55,21 +65,97 @@ fn copy_borrowed_bytes(bytes: *const u8, length: usize) -> Result<Vec<u8>> {
     Ok(copy)
 }
 
-/// Copy the initialized bytes from a WinRT `Windows.Storage.Streams.IBuffer`.
-///
-/// The native byte pointer is borrowed from the buffer and remains internal to
-/// this function. The owning `IBuffer` and its `IBufferByteAccess` interface are
-/// retained until the copy completes.
-pub fn copy_from_ibuffer(value: &WinRTValue) -> Result<Vec<u8>> {
+/// Owns live COM references to a WinRT `Windows.Storage.Streams.IBuffer` and
+/// its `IBufferByteAccess` interface, exposing the validated byte span
+/// captured at acquisition time.
+pub struct IBufferLease {
+    _ibuffer: IBuffer,
+    _access: IBufferByteAccess,
+    ptr: *mut u8,
+    len: usize,
+    capacity: usize,
+}
+
+impl IBufferLease {
+    /// Number of initialized bytes (`IBuffer.Length`) validated against `Capacity`.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Backing allocation capacity (`IBuffer.Capacity`) in bytes.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Non-null pointer to the start of the buffer (returns a valid dangling
+    /// pointer when `len == 0` and the underlying COM object returned null).
+    pub fn as_ptr(&self) -> *const u8 {
+        if self.len == 0 && self.ptr.is_null() {
+            std::ptr::NonNull::<u8>::dangling().as_ptr()
+        } else {
+            self.ptr
+        }
+    }
+
+    /// Non-null mutable pointer to the start of the buffer (returns a valid
+    /// dangling pointer when `len == 0` and the underlying COM object returned null).
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        if self.len == 0 && self.ptr.is_null() {
+            std::ptr::NonNull::<u8>::dangling().as_ptr()
+        } else {
+            self.ptr
+        }
+    }
+
+    /// Borrow the initialized bytes (`0..len`) while this lease is alive.
+    pub fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            // Safety: `acquire_ibuffer_lease` verified `ptr` is non-null when
+            // `len > 0`, `len <= capacity`, and `len <= isize::MAX`, and
+            // `_ibuffer` + `_access` keep the backing allocation alive for `&self`.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+}
+
+/// Acquire an owned lease over a WinRT `Windows.Storage.Streams.IBuffer` and
+/// its `IBufferByteAccess` byte pointer, validating `Length <= Capacity` and
+/// rejecting null pointers for non-empty buffers.
+pub fn acquire_ibuffer_lease(value: &WinRTValue) -> Result<IBufferLease> {
     let object = value
         .as_object()
         .ok_or_else(|| Error::ExpectedIBuffer(value.get_type_kind()))?;
     let buffer: IBuffer = object.cast().map_err(Error::WindowsError)?;
     let capacity = buffer.Capacity().map_err(Error::WindowsError)?;
     let length = buffer.Length().map_err(Error::WindowsError)?;
-    let length = validate_bounds(length, capacity)?;
-    let (_access, bytes) = query_byte_pointer(&buffer)?;
-    copy_borrowed_bytes(bytes, length)
+    let len = validate_bounds(length, capacity)?;
+    let (access, ptr) = query_byte_pointer(&buffer)?;
+    if len > 0 && ptr.is_null() {
+        return Err(Error::NullIBufferPointer { length: len });
+    }
+    Ok(IBufferLease {
+        _ibuffer: buffer,
+        _access: access,
+        ptr,
+        len,
+        capacity: capacity as usize,
+    })
+}
+
+/// Copy the initialized bytes from a WinRT `Windows.Storage.Streams.IBuffer`.
+///
+/// The native byte pointer is borrowed from the buffer and remains internal to
+/// this function. The owning `IBuffer` and its `IBufferByteAccess` interface are
+/// retained until the copy completes.
+pub fn copy_from_ibuffer(value: &WinRTValue) -> Result<Vec<u8>> {
+    let lease = acquire_ibuffer_lease(value)?;
+    Ok(lease.as_slice().to_vec())
 }
 
 /// Create an owned WinRT `IBuffer` whose `Length` and `Capacity` equal the
@@ -194,6 +280,18 @@ mod tests {
                 capacity: 4
             })
         ));
+        let max_valid = u32::try_from(isize::MAX).unwrap_or(u32::MAX);
+        assert_eq!(
+            validate_bounds(max_valid, max_valid).unwrap(),
+            max_valid as usize
+        );
+        #[cfg(target_pointer_width = "32")]
+        {
+            let overflow = (isize::MAX as u32) + 1;
+            let error = validate_bounds(overflow, overflow).unwrap_err();
+            assert!(matches!(error, Error::WindowsError(_)));
+            assert!(error.message().contains("0x80070057"));
+        }
     }
 
     #[test]
@@ -258,5 +356,31 @@ mod tests {
     fn rejects_non_object_values() {
         let error = copy_from_ibuffer(&WinRTValue::U8(1)).unwrap_err();
         assert!(matches!(error, Error::ExpectedIBuffer(_)));
+    }
+
+    #[test]
+    fn lease_outlives_value_and_reflects_in_place_writes() -> Result<()> {
+        let buffer = copy_to_ibuffer(&[1, 2, 3, 4])?;
+        let mut lease = acquire_ibuffer_lease(&buffer)?;
+        assert_eq!(lease.len(), 4);
+        assert_eq!(lease.capacity(), 4);
+        assert_eq!(lease.as_slice(), &[1, 2, 3, 4]);
+
+        unsafe {
+            *lease.as_mut_ptr().add(1) = 99;
+        }
+        assert_eq!(copy_from_ibuffer(&buffer)?, &[1, 99, 3, 4]);
+
+        // Lease owns its own IBuffer and IBufferByteAccess refs.
+        drop(buffer);
+        assert_eq!(lease.as_slice(), &[1, 99, 3, 4]);
+
+        let empty = copy_to_ibuffer(&[])?;
+        let mut empty_lease = acquire_ibuffer_lease(&empty)?;
+        assert!(empty_lease.is_empty());
+        assert!(!empty_lease.as_ptr().is_null());
+        assert!(!empty_lease.as_mut_ptr().is_null());
+        assert_eq!(empty_lease.as_slice(), &[] as &[u8]);
+        Ok(())
     }
 }

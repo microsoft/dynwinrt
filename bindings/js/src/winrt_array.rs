@@ -393,130 +393,111 @@ impl DynWinRTArray {
 
   #[napi]
   pub fn from_i8_values(values: Vec<i32>) -> DynWinRTArray {
-    let wvals: Vec<dynwinrt::WinRTValue> = values
-      .into_iter()
-      .map(|v| dynwinrt::WinRTValue::I8(v as i8))
-      .collect();
-    DynWinRTArray::new(dynwinrt::ArrayData::from_values(TABLE.i8_type(), &wvals))
+    let raw: Vec<i8> = values.into_iter().map(|v| v as i8).collect();
+    DynWinRTArray::new(
+      dynwinrt::ArrayData::from_i8_slice(TABLE.i8_type(), &raw).expect("matching i8 type"),
+    )
   }
 
   #[napi]
   pub fn from_u8_values(values: Vec<u8>) -> DynWinRTArray {
-    let wvals: Vec<dynwinrt::WinRTValue> =
-      values.into_iter().map(dynwinrt::WinRTValue::U8).collect();
-    DynWinRTArray::new(dynwinrt::ArrayData::from_values(TABLE.u8_type(), &wvals))
+    DynWinRTArray::new(
+      dynwinrt::ArrayData::from_u8_slice(TABLE.u8_type(), &values).expect("matching u8 type"),
+    )
   }
 
-  /// Build a u8 DynWinRtArray from a JS `Uint8Array` (zero-copy view into V8
-  /// memory on the way in; much more efficient than fromU8Values for large
-  /// byte buffers because the caller doesn't need to allocate a boxed
-  /// `Array<number>` of length N).
+  /// Build a u8 DynWinRtArray from a JS `Uint8Array` (contiguous raw byte storage;
+  /// avoids boxing each byte into a JS number or WinRTValue enum).
   #[napi]
   pub fn from_uint8_array(values: napi::bindgen_prelude::Uint8Array) -> DynWinRTArray {
-    let wvals: Vec<dynwinrt::WinRTValue> = values
-      .iter()
-      .map(|&v| dynwinrt::WinRTValue::U8(v))
-      .collect();
-    DynWinRTArray::new(dynwinrt::ArrayData::from_values(TABLE.u8_type(), &wvals))
+    DynWinRTArray::new(
+      dynwinrt::ArrayData::from_u8_slice(TABLE.u8_type(), &values).expect("matching u8 type"),
+    )
   }
 
   #[napi]
   pub fn from_i16_values(values: Vec<i32>) -> DynWinRTArray {
-    let wvals: Vec<dynwinrt::WinRTValue> = values
-      .into_iter()
-      .map(|v| dynwinrt::WinRTValue::I16(v as i16))
-      .collect();
-    DynWinRTArray::new(dynwinrt::ArrayData::from_values(TABLE.i16_type(), &wvals))
+    let raw: Vec<i16> = values.into_iter().map(|v| v as i16).collect();
+    DynWinRTArray::new(
+      dynwinrt::ArrayData::from_i16_slice(TABLE.i16_type(), &raw).expect("matching i16 type"),
+    )
   }
 
   #[napi]
   pub fn from_u16_values(values: Vec<u32>) -> DynWinRTArray {
-    let wvals: Vec<dynwinrt::WinRTValue> = values
-      .into_iter()
-      .map(|v| dynwinrt::WinRTValue::U16(v as u16))
-      .collect();
-    DynWinRTArray::new(dynwinrt::ArrayData::from_values(TABLE.u16_type(), &wvals))
+    let raw: Vec<u16> = values.into_iter().map(|v| v as u16).collect();
+    DynWinRTArray::new(
+      dynwinrt::ArrayData::from_u16_slice(TABLE.u16_type(), &raw).expect("matching u16 type"),
+    )
   }
 
   #[napi]
   pub fn from_i32_values(values: Vec<i32>) -> DynWinRTArray {
-    let wvals: Vec<dynwinrt::WinRTValue> =
-      values.into_iter().map(dynwinrt::WinRTValue::I32).collect();
-    DynWinRTArray::new(dynwinrt::ArrayData::from_values(TABLE.i32_type(), &wvals))
+    DynWinRTArray::new(
+      dynwinrt::ArrayData::from_i32_slice(TABLE.i32_type(), &values).expect("matching i32 type"),
+    )
   }
 
   /// Build an array whose native element type is HRESULT, not I32.
   #[napi]
   pub fn from_hresult_values(values: Vec<f64>) -> napi::Result<DynWinRTArray> {
-    let values = values
+    let raw = values
       .into_iter()
-      .map(|value| {
-        js_i32(value, "fromHresultValues")
-          .map(|value| dynwinrt::WinRTValue::HResult(windows::core::HRESULT(value)))
-      })
+      .map(|value| js_i32(value, "fromHresultValues"))
       .collect::<napi::Result<Vec<_>>>()?;
-    Ok(DynWinRTArray::new(dynwinrt::ArrayData::from_values(
-      TABLE.hresult(),
-      &values,
-    )))
+    Ok(DynWinRTArray::new(
+      dynwinrt::ArrayData::from_i32_slice(TABLE.hresult(), &raw).expect("matching HRESULT type"),
+    ))
   }
 
   #[napi]
   pub fn from_u32_values(values: Vec<f64>) -> napi::Result<DynWinRTArray> {
-    let wvals = values
+    let raw = values
       .into_iter()
-      .map(|value| js_u32(value, "fromU32Values").map(dynwinrt::WinRTValue::U32))
+      .map(|value| js_u32(value, "fromU32Values"))
       .collect::<napi::Result<Vec<_>>>()?;
-    Ok(DynWinRTArray::new(dynwinrt::ArrayData::from_values(
-      TABLE.u32_type(),
-      &wvals,
-    )))
+    Ok(DynWinRTArray::new(
+      dynwinrt::ArrayData::from_u32_slice(TABLE.u32_type(), &raw).expect("matching u32 type"),
+    ))
   }
 
   #[napi]
   pub fn from_f32_values(values: Vec<f64>) -> DynWinRTArray {
-    let wvals: Vec<dynwinrt::WinRTValue> = values
-      .into_iter()
-      .map(|v| dynwinrt::WinRTValue::F32(v as f32))
-      .collect();
-    DynWinRTArray::new(dynwinrt::ArrayData::from_values(TABLE.f32_type(), &wvals))
+    let raw: Vec<f32> = values.into_iter().map(|v| v as f32).collect();
+    DynWinRTArray::new(
+      dynwinrt::ArrayData::from_f32_slice(TABLE.f32_type(), &raw).expect("matching f32 type"),
+    )
   }
 
   #[napi]
   pub fn from_f64_values(values: Vec<f64>) -> DynWinRTArray {
-    let wvals: Vec<dynwinrt::WinRTValue> =
-      values.into_iter().map(dynwinrt::WinRTValue::F64).collect();
-    DynWinRTArray::new(dynwinrt::ArrayData::from_values(TABLE.f64_type(), &wvals))
+    DynWinRTArray::new(
+      dynwinrt::ArrayData::from_f64_slice(TABLE.f64_type(), &values).expect("matching f64 type"),
+    )
   }
 
   #[napi]
   pub fn from_i64_values(values: Vec<Either<BigInt, f64>>) -> napi::Result<DynWinRTArray> {
-    let wvals: Vec<dynwinrt::WinRTValue> = values
+    let raw = values
       .into_iter()
       .enumerate()
-      .map(|(index, value)| {
-        js_i64(value, &format!("fromI64Values[{index}]")).map(dynwinrt::WinRTValue::I64)
-      })
-      .collect::<napi::Result<_>>()?;
-    Ok(DynWinRTArray::new(dynwinrt::ArrayData::from_values(
-      TABLE.i64_type(),
-      &wvals,
-    )))
+      .map(|(index, value)| js_i64(value, &format!("fromI64Values[{index}]")))
+      .collect::<napi::Result<Vec<_>>>()?;
+    Ok(DynWinRTArray::new(
+      dynwinrt::ArrayData::from_i64_slice(TABLE.i64_type(), &raw).expect("matching i64 type"),
+    ))
   }
 
   #[napi]
   pub fn from_u64_values(values: Vec<Either<BigInt, f64>>) -> napi::Result<DynWinRTArray> {
-    let wvals: Vec<dynwinrt::WinRTValue> = values
+    let raw = values
       .into_iter()
       .enumerate()
-      .map(|(index, value)| {
-        js_u64(value, &format!("fromU64Values[{index}]")).map(dynwinrt::WinRTValue::U64)
-      })
-      .collect::<napi::Result<_>>()?;
-    Ok(DynWinRTArray::new(dynwinrt::ArrayData::from_values(
-      TABLE.u64_type(),
-      &wvals,
-    )))
+      .map(|(index, value)| js_u64(value, &format!("fromU64Values[{index}]")))
+      .collect::<napi::Result<Vec<_>>>()?;
+    Ok(DynWinRTArray::new(
+      dynwinrt::ArrayData::from_u64_slice(TABLE.u64_type(), &raw).expect("matching u64 type"),
+    ))
   }
 
   #[napi]

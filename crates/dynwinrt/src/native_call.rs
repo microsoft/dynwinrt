@@ -938,6 +938,16 @@ impl AbiMethodSignature {
                 && scalar_out_count == 0
             {
                 CallStrategy::DirectReceiveArray
+            // PassArray + 0 out: fn(this, u32, *const u8) -> HRESULT
+            } else if returns_hresult
+                && self.parameters.len() == 1
+                && scalar_in_count == 0
+                && array_in_count == 1
+                && array_out_count == 0
+                && fill_out_count == 0
+                && scalar_out_count == 0
+            {
+                CallStrategy::DirectPassArray0Out
             // PassArray + 1 out: fn(this, u32, *const u8, out) -> HRESULT
             } else if returns_hresult
                 && scalar_in_count == 0
@@ -1047,6 +1057,8 @@ enum CallStrategy {
     Direct1In1Out,
     /// ReceiveArray: fn(this, *mut u32, *mut *mut c_void) -> HRESULT.
     DirectReceiveArray,
+    /// PassArray + 0 out: fn(this, u32, *const u8) -> HRESULT.
+    DirectPassArray0Out,
     /// PassArray + 1 out: fn(this, u32, *const u8, out) -> HRESULT.
     DirectPassArray1Out,
     /// FillArray only: fn(this, u32, *mut u8) -> HRESULT.
@@ -1181,12 +1193,27 @@ fn coerce_input_array(
         ));
     }
 
+    if !is_object_array {
+        // Raw and CoTaskMem arrays are already ABI-formatted for their
+        // validated element_type, so matching element types need no per-element scan.
+        if array.is_raw_or_cotaskmem() {
+            return Ok(None);
+        }
+        // Values arrays may contain mismatched WinRTValues; validate in place
+        // without allocating a discarded Vec<WinRTValue>.
+        for index in 0..array.len() {
+            let value = array.get(index);
+            validate_array_element(&element_type, &value, index)?;
+        }
+        return Ok(None);
+    }
+
     let mut values = Vec::with_capacity(array.len());
     let mut changed = false;
     for index in 0..array.len() {
         let value = array.get(index);
         validate_array_element(&element_type, &value, index)?;
-        if is_object_array && let Some(coerced) = coerce_input_object(&element_type, &value)? {
+        if let Some(coerced) = coerce_input_object(&element_type, &value)? {
             values.push(coerced);
             changed = true;
         } else {
@@ -1970,12 +1997,35 @@ impl Method {
                 };
                 Ok(vec![WinRTValue::Array(array)])
             }
+            CallStrategy::DirectPassArray0Out => {
+                // fn(this, u32, *const u8) -> HRESULT
+                let in_param = self.info.parameters.iter().find(|p| p.is_input()).unwrap();
+                let array_data = args.get_value(in_param.value_index).as_array().unwrap();
+                let length = u32::try_from(array_data.len())
+                    .map_err(|_| invalid_argument("WinRT array length exceeds UINT32_MAX"))?;
+                let buffer = array_data.as_abi_bytes();
+                let fptr = call::get_vtable_function_ptr(obj, self.info.index);
+                mark_dispatched()?;
+                let hr: windows_core::HRESULT = unsafe {
+                    let method: unsafe extern "system" fn(
+                        *mut std::ffi::c_void,
+                        u32,
+                        *const u8,
+                    )
+                        -> windows_core::HRESULT = std::mem::transmute(fptr);
+                    method(obj, length, buffer.as_ptr())
+                };
+                hr.ok()?;
+                Ok(vec![])
+            }
             CallStrategy::DirectPassArray1Out => {
                 // fn(this, u32, *const u8, out) -> HRESULT
                 let in_param = self.info.parameters.iter().find(|p| p.is_input()).unwrap();
                 let out_param = self.info.parameters.iter().find(|p| p.is_out()).unwrap();
                 let array_data = args.get_value(in_param.value_index).as_array().unwrap();
-                let buffer = array_data.serialize_for_abi();
+                let length = u32::try_from(array_data.len())
+                    .map_err(|_| invalid_argument("WinRT array length exceeds UINT32_MAX"))?;
+                let buffer = array_data.as_abi_bytes();
                 let mut out = out_param.typ.default_value();
                 let fptr = call::get_vtable_function_ptr(obj, self.info.index);
                 mark_dispatched()?;
@@ -1987,7 +2037,7 @@ impl Method {
                         *mut std::ffi::c_void,
                     )
                         -> windows_core::HRESULT = std::mem::transmute(fptr);
-                    method(obj, array_data.len() as u32, buffer.as_ptr(), out.out_ptr())
+                    method(obj, length, buffer.as_ptr(), out.out_ptr())
                 };
                 if hr.is_err() {
                     if let WinRTValue::RawPtr(ptr) = &mut out {

@@ -72,3 +72,69 @@ print('buffer-apartment-clean-exit', flush=True)
     )
     assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
     assert "buffer-apartment-clean-exit" in result.stdout
+
+
+@pytest.mark.parametrize("model", [0, 1])
+def test_ibuffer_memoryview_blocks_scope_and_apartment_teardown_until_released(model):
+    script = r"""
+import ctypes
+import gc
+import sys
+from dynwinrt import DynWinRTValue, RoApartment, projected_lifetime_scope
+
+model = int(sys.argv[1])
+get_apartment = ctypes.WinDLL('combase').CoGetApartmentType
+get_apartment.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+get_apartment.restype = ctypes.c_long
+
+def assert_uninitialized():
+    apartment, qualifier = ctypes.c_int(), ctypes.c_int()
+    assert get_apartment(ctypes.byref(apartment), ctypes.byref(qualifier)) == -2147221008
+
+assert_uninitialized()
+
+# Active memoryview keeps the COM object alive even if the Python value is dropped,
+# and refuses both ProjectedLifetimeScope.close() and RoApartment.close() until released.
+apt = RoApartment(model)
+apt.__enter__()
+scope = projected_lifetime_scope()
+scope.__enter__()
+val = DynWinRTValue.from_bytes(b"hello apartment")
+mv = val.as_memoryview()
+mv[0] = ord("H")
+
+try:
+    scope.close()
+except BufferError:
+    pass
+else:
+    raise AssertionError("ProjectedLifetimeScope.close() should fail while memoryview is active")
+
+try:
+    apt.close()
+except BufferError:
+    pass
+else:
+    raise AssertionError("RoApartment.close() should fail while memoryview is active")
+
+assert bytes(mv) == b"Hello apartment"
+del val
+gc.collect()
+assert bytes(mv) == b"Hello apartment"
+
+mv.release()
+scope.close()
+apt.close()
+assert_uninitialized()
+print("memoryview-apartment-clean-exit", flush=True)
+"""
+    result = subprocess.run(
+        [sys.executable, "-X", "faulthandler", "-c", script, str(model)],
+        capture_output=True,
+        text=True,
+        timeout=45,
+        check=False,
+    )
+    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+    assert "memoryview-apartment-clean-exit" in result.stdout
+

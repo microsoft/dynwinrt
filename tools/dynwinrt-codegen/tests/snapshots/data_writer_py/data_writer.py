@@ -177,7 +177,7 @@ class DataWriter:
     def write_byte(self, value: int) -> None:
         _IDataWriter.method(11).invoke(self._obj, [DynWinRTValue.from_u8(value)])
 
-    def write_bytes(self, value: DynWinRTArray | bytes | bytearray | Sequence[int]) -> None:
+    def write_bytes(self, value: DynWinRTArray | bytes | bytearray | memoryview | Sequence[int]) -> None:
         _IDataWriter.method(12).invoke(self._obj, [_dynwinrt_array(value, lambda item: DynWinRTValue.from_u8(item), DynWinRTType.u8_type(), True)])
 
     def _write_buffer_13(self, buffer: 'IBuffer') -> None:

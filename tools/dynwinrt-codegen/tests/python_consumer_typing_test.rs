@@ -944,6 +944,11 @@ def valid(raw: DynWinRTValue, buffer: Buffer, factory: type[TaggedBuffer]) -> No
     projector: _DynWinRTProjector[TaggedBuffer] = TaggedBuffer
     assert_type(projector.from_value(raw), TaggedBuffer)
     assert_type(TaggedBuffer.from_bytes(b"static factory"), IBuffer)
+    assert_type(memoryview(buffer), memoryview)
+    assert_type(memoryview(IBuffer.from_value(raw)), memoryview)
+    assert_type(memoryview(TaggedBuffer.from_value(raw)), memoryview)
+    assert_type(IBuffer.from_bytes(memoryview(buffer)), IBuffer)
+    assert_type(Buffer.from_bytes(memoryview(buffer)), Buffer)
 "#
         ),
         &[],
@@ -976,7 +981,11 @@ def invalid(raw: DynWinRTValue, buffer: Buffer) -> None:
             fixture.0.join("factory_runtime.py"),
             format!(
                 r#"{prelude}
-from dynwinrt import RoApartment, projected_lifetime_scope
+import collections.abc
+import hashlib
+import io
+import sys
+from dynwinrt import RoApartment, projected_lifetime_scope, release_projected
 
 with RoApartment(1), projected_lifetime_scope():
     buffer = Buffer.from_bytes(b"subclass factory")
@@ -992,6 +1001,40 @@ with RoApartment(1), projected_lifetime_scope():
     assert buffer.as_interface(TaggedBuffer) is tagged
     assert buffer.as_interface(SpecializedBuffer) is specialized
     assert type(TaggedBuffer.from_bytes(b"static factory")) is IBuffer
+
+    if sys.version_info >= (3, 12):
+        assert isinstance(buffer, collections.abc.Buffer)
+        assert isinstance(base, collections.abc.Buffer)
+        assert isinstance(tagged, collections.abc.Buffer)
+        assert isinstance(specialized, collections.abc.Buffer)
+        assert not isinstance(buffer._obj, collections.abc.Buffer)
+
+    with memoryview(buffer) as mv_buf, memoryview(base) as mv_base, memoryview(tagged) as mv_tag, memoryview(specialized) as mv_spec:
+        assert bytes(mv_buf) == b"subclass factory"
+        assert bytes(mv_base) == b"subclass factory"
+        assert bytes(mv_tag) == b"subclass factory"
+        assert bytes(mv_spec) == b"subclass factory"
+        mv_buf[0] = ord("S")
+        assert bytes(mv_base) == b"Subclass factory"
+        assert specialized.to_bytes() == b"Subclass factory"
+        assert hashlib.sha256(base).digest() == hashlib.sha256(b"Subclass factory").digest()
+        assert io.BytesIO(b"SUB").readinto(tagged) == 3
+        assert bytes(mv_spec[:3]) == b"SUB"
+        try:
+            release_projected(buffer)
+        except BufferError:
+            pass
+        else:
+            raise AssertionError("release_projected must fail while memoryview is active")
+
+    # Verify Length < Capacity exposes only initialized Length bytes.
+    partial = Buffer(64)
+    partial.length = 5
+    with memoryview(partial) as mv_partial:
+        assert len(mv_partial) == 5
+        mv_partial[:] = b"hello"
+    assert bytes(partial) == b"hello"
+    assert IBuffer.from_bytes(memoryview(partial)).to_bytes() == b"hello"
 print("subclass-factory-native-ok", flush=True)
 "#
             ),

@@ -139,6 +139,10 @@ pub fn generate_class<'a>(
             collection_mixins.join(", ")
         ));
     }
+    let is_buffer = crate::codegen::winrt::is_buffer_class(&class.namespace, &class.name);
+    if is_buffer && collection_kind.and_then(runtime_mixin).is_none() {
+        out.push_str("from dynwinrt.dynwinrt import _DynWinRTBufferBase\n");
+    }
     if methods_have_async_output(
         class
             .all_interfaces()
@@ -362,6 +366,11 @@ pub fn generate_class<'a>(
             "\nclass {}({mixin}):\n",
             context.class_name(class)
         ));
+    } else if is_buffer {
+        out.push_str(&format!(
+            "\nclass {}(_DynWinRTBufferBase):\n",
+            context.class_name(class)
+        ));
     } else {
         out.push_str(&format!("\nclass {}:\n", context.class_name(class)));
     }
@@ -408,11 +417,11 @@ pub fn generate_class<'a>(
         &plan.statics,
     ));
 
-    if crate::codegen::winrt::is_buffer_class(&class.namespace, &class.name) {
+    if is_buffer {
         out.push_str(
             "    @staticmethod\n\
-             \x20   def from_bytes(data: bytes | bytearray) -> 'Buffer':\n\
-             \x20       \"\"\"Create an owned IBuffer by copying bytes or bytearray data.\"\"\"\n\
+             \x20   def from_bytes(data: bytes | bytearray | memoryview) -> 'Buffer':\n\
+             \x20       \"\"\"Create an owned IBuffer by copying bytes, bytearray, or memoryview data.\"\"\"\n\
              \x20       return Buffer._from_native(DynWinRTValue.from_bytes(data))\n\n\
              \x20   def to_bytes(self) -> bytes:\n\
              \x20       \"\"\"Copy the initialized IBuffer data into a new bytes object.\"\"\"\n\

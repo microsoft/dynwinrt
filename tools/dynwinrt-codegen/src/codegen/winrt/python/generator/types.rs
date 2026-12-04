@@ -123,11 +123,15 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
     let collection_kind = interface_kind(iface);
     let observable_vector = observable_vector_identity(iface);
     let observable_map = observable_map_identity(iface);
+    let is_buffer =
+        crate::codegen::winrt::is_ibuffer_interface(&iface.namespace, &iface.name, &iface.iid);
     let observable_collection = observable_collection_identity(iface);
     if observable_vector.is_none()
         && let Some(mixin) = collection_kind.and_then(runtime_mixin)
     {
         out.push_str(&format!("from dynwinrt.dynwinrt import {mixin}\n"));
+    } else if is_buffer && observable_collection.is_none() {
+        out.push_str("from dynwinrt.dynwinrt import _DynWinRTBufferBase\n");
     }
     if methods_have_async_output(iface.methods.iter()) {
         out.push_str(ASYNC_IMPORT_LINE);
@@ -300,6 +304,8 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
         ));
     } else if let Some(mixin) = collection_kind.and_then(runtime_mixin) {
         out.push_str(&format!("\nclass {}({mixin}):\n", iface.name));
+    } else if is_buffer {
+        out.push_str(&format!("\nclass {}(_DynWinRTBufferBase):\n", iface.name));
     } else {
         out.push_str(&format!("\nclass {}:\n", iface.name));
     }
@@ -519,11 +525,11 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
         }
     }
 
-    if crate::codegen::winrt::is_ibuffer_interface(&iface.namespace, &iface.name, &iface.iid) {
+    if is_buffer {
         out.push_str(
             "    @staticmethod\n\
-             \x20   def from_bytes(data: bytes | bytearray) -> 'IBuffer':\n\
-             \x20       \"\"\"Create an owned IBuffer by copying bytes or bytearray data.\"\"\"\n\
+             \x20   def from_bytes(data: bytes | bytearray | memoryview) -> 'IBuffer':\n\
+             \x20       \"\"\"Create an owned IBuffer by copying bytes, bytearray, or memoryview data.\"\"\"\n\
              \x20       return IBuffer._from_native(DynWinRTValue.from_bytes(data))\n\n\
              \x20   def to_bytes(self) -> bytes:\n\
              \x20       \"\"\"Copy the initialized IBuffer data into a new bytes object.\"\"\"\n\
