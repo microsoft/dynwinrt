@@ -4642,45 +4642,49 @@ impl DynWinRTStruct {
             (data, foreign)
         };
         let nested = value.try_borrow()?.data()?.clone();
-        let (working, mutation, agility) =
+        let (working, outcome) =
             detach_native(py, (working, &nested), move |(mut working, nested)| {
                 if foreign_thread {
                     match native_struct_is_agile_core(nested) {
                         Ok(true) => {}
                         Ok(false) => {
-                            return (working, Err(SetStructError::ForeignNonAgile), Ok(false));
+                            return (working, Err(SetStructError::ForeignNonAgile));
                         }
                         Err(error) => {
-                            return (working, Err(SetStructError::Native(error)), Ok(false));
+                            return (working, Err(SetStructError::Native(error)));
                         }
                     }
                 }
-                let mutation = working
-                    .set_field_struct_checked(index, nested)
-                    .map_err(SetStructError::Native);
+                if let Err(error) = working.set_field_struct_checked(index, nested) {
+                    return (working, Err(SetStructError::Native(error)));
+                }
                 let agility = native_struct_is_agile_core(&working);
-                (working, mutation, agility)
+                (working, Ok(agility))
             });
-        let mutation = match mutation {
-            Ok(()) => Ok(()),
+        let agility = match outcome {
+            Ok(agility) => agility,
             Err(SetStructError::ForeignNonAgile) => {
                 return Err(PyRuntimeError::new_err(
                     "cannot store non-agile COM fields in a struct from another apartment thread",
                 ));
             }
-            Err(SetStructError::Native(error)) => Err(map_dynwinrt_error(error)),
+            Err(SetStructError::Native(error)) => return Err(map_dynwinrt_error(error)),
         };
-        let mut borrowed = slf.try_borrow_mut()?;
-        if borrowed.0.is_none() {
-            return match mutation {
-                Ok(()) => Err(released_native_container_error("DynWinRTStruct")),
-                Err(error) => Err(error),
-            };
-        }
-        if mutation.is_ok() {
-            let _old = borrowed.0.replace(working);
-        }
-        borrowed.apply_field_mutation_result(py, mutation, agility.map_err(map_dynwinrt_error))
+        let (old, result) = {
+            let mut borrowed = slf.try_borrow_mut()?;
+            if borrowed.0.is_none() {
+                return Err(released_native_container_error("DynWinRTStruct"));
+            }
+            let old = borrowed.0.replace(working);
+            let result = borrowed.apply_field_mutation_result(
+                py,
+                Ok(()),
+                agility.map_err(map_dynwinrt_error),
+            );
+            (old, result)
+        };
+        drop(old);
+        result
     }
 
     fn get_object(slf: &Bound<'_, Self>, index: i64) -> PyResult<Py<DynWinRTValue>> {
@@ -4734,7 +4738,7 @@ impl DynWinRTStruct {
                 }
             }
         };
-        let (working, mutation, agility) = detach_native(
+        let (working, outcome) = detach_native(
             py,
             (working, object.as_ref()),
             move |(mut working, object)| {
@@ -4742,35 +4746,39 @@ impl DynWinRTStruct {
                     && let Some(object) = object
                     && object.cast::<windows::core::imp::IAgileObject>().is_err()
                 {
-                    return (working, Err(SetObjectError::ForeignNonAgile), Ok(false));
+                    return (working, Err(SetObjectError::ForeignNonAgile));
                 }
-                let mutation = working
-                    .set_field_object(index, object)
-                    .map_err(SetObjectError::Native);
+                if let Err(error) = working.set_field_object(index, object) {
+                    return (working, Err(SetObjectError::Native(error)));
+                }
                 let agility = native_struct_is_agile_core(&working);
-                (working, mutation, agility)
+                (working, Ok(agility))
             },
         );
-        let mutation = match mutation {
-            Ok(()) => Ok(()),
+        let agility = match outcome {
+            Ok(agility) => agility,
             Err(SetObjectError::ForeignNonAgile) => {
                 return Err(PyRuntimeError::new_err(
                     "cannot store a non-agile COM field from another apartment thread",
                 ));
             }
-            Err(SetObjectError::Native(error)) => Err(map_dynwinrt_error(error)),
+            Err(SetObjectError::Native(error)) => return Err(map_dynwinrt_error(error)),
         };
-        let mut borrowed = slf.try_borrow_mut()?;
-        if borrowed.0.is_none() {
-            return match mutation {
-                Ok(()) => Err(released_native_container_error("DynWinRTStruct")),
-                Err(error) => Err(error),
-            };
-        }
-        if mutation.is_ok() {
-            let _old = borrowed.0.replace(working);
-        }
-        borrowed.apply_field_mutation_result(py, mutation, agility.map_err(map_dynwinrt_error))
+        let (old, result) = {
+            let mut borrowed = slf.try_borrow_mut()?;
+            if borrowed.0.is_none() {
+                return Err(released_native_container_error("DynWinRTStruct"));
+            }
+            let old = borrowed.0.replace(working);
+            let result = borrowed.apply_field_mutation_result(
+                py,
+                Ok(()),
+                agility.map_err(map_dynwinrt_error),
+            );
+            (old, result)
+        };
+        drop(old);
+        result
     }
 
     /// Wrap as DynWinRTValue::Struct for passing to call().
@@ -5866,6 +5874,103 @@ pub(crate) mod tests {
                 counts.addrefs.load(Ordering::SeqCst) + 1
             );
         }
+    }
+
+    #[test]
+    fn failed_set_object_and_set_struct_preserve_existing_agility() {
+        Python::initialize();
+        Python::attach(|py| {
+            let (source, _counts) = QueryProbe::new();
+            let field_type = TABLE.interface(QueryProbe::SUPPORTED);
+            let inner_type =
+                TABLE.struct_type("Tests.FailedMutationPreserveInner", &[field_type.clone()]);
+            let outer_type =
+                TABLE.struct_type("Tests.FailedMutationPreserveOuter", &[inner_type.clone()]);
+            let other_type =
+                TABLE.struct_type("Tests.FailedMutationPreserveOther", &[TABLE.i32_type()]);
+
+            // Seed a sentinel struct with `self.2 = true` and a non-agile COM
+            // field so any spurious agility recomputation on a failed setter
+            // would immediately flip `self.2` to `false`.
+            let mut inner_data = inner_type.default_value();
+            inner_data.set_field_object(0, Some(&source)).unwrap();
+            let direct = Bound::new(
+                py,
+                DynWinRTStruct(Some(inner_data.clone()), Some(thread::current().id()), true),
+            )
+            .unwrap();
+            let mut outer_data = outer_type.default_value();
+            outer_data.set_field_struct_checked(0, &inner_data).unwrap();
+            let outer = Bound::new(
+                py,
+                DynWinRTStruct(Some(outer_data), Some(thread::current().id()), true),
+            )
+            .unwrap();
+
+            let probe_val = Bound::new(
+                py,
+                DynWinRTValue::new(dynwinrt::WinRTValue::Object(source.clone())),
+            )
+            .unwrap();
+            let wrong_nested = Bound::new(
+                py,
+                DynWinRTStruct(Some(other_type.default_value()), None, true),
+            )
+            .unwrap();
+
+            // Failing set_object (out-of-bounds index) must not clobber `self.2`.
+            assert!(DynWinRTStruct::set_object(&direct, 99, &probe_val).is_err());
+            assert!(direct.borrow().2);
+
+            // Failing set_object (QI failure) must not clobber `self.2`.
+            let incompatible_type = TABLE.struct_type(
+                "Tests.FailedMutationPreserveUnknownIid",
+                &[TABLE.interface(QueryProbe::UNKNOWN)],
+            );
+            let incompatible = Bound::new(
+                py,
+                DynWinRTStruct(
+                    Some(incompatible_type.default_value()),
+                    Some(thread::current().id()),
+                    true,
+                ),
+            )
+            .unwrap();
+            assert!(DynWinRTStruct::set_object(&incompatible, 0, &probe_val).is_err());
+            assert!(incompatible.borrow().2);
+
+            // Failing set_struct (out-of-bounds index and wrong struct type) must not clobber `self.2`.
+            assert!(DynWinRTStruct::set_struct(&outer, 99, &direct).is_err());
+            assert!(outer.borrow().2);
+            assert!(DynWinRTStruct::set_struct(&outer, 0, &wrong_nested).is_err());
+            assert!(outer.borrow().2);
+
+            // Foreign-thread pre-check rejection must also leave `self.2` intact.
+            let foreign_owner = thread::spawn(|| thread::current().id()).join().unwrap();
+            let foreign_outer = Bound::new(
+                py,
+                DynWinRTStruct(Some(outer_type.default_value()), Some(foreign_owner), true),
+            )
+            .unwrap();
+            let foreign_direct = Bound::new(
+                py,
+                DynWinRTStruct(Some(inner_type.default_value()), Some(foreign_owner), true),
+            )
+            .unwrap();
+            let err = DynWinRTStruct::set_struct(&foreign_outer, 0, &direct).unwrap_err();
+            assert!(err.to_string().contains("non-agile"), "{err}");
+            assert!(foreign_outer.borrow().2);
+            let err = DynWinRTStruct::set_object(&foreign_direct, 0, &probe_val).unwrap_err();
+            assert!(err.to_string().contains("non-agile"), "{err}");
+            assert!(foreign_direct.borrow().2);
+
+            // Clean up on this thread.
+            direct.borrow_mut().release().unwrap();
+            outer.borrow_mut().release().unwrap();
+            incompatible.borrow_mut().release().unwrap();
+            foreign_outer.borrow_mut().release().unwrap();
+            foreign_direct.borrow_mut().release().unwrap();
+        });
     }
 
     #[test]
