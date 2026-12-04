@@ -90,6 +90,18 @@ than forcing every change through recent bug patterns.
   `GetResults()`, `SetCompleted`, and `Cancel()`—run on the owning apartment
   thread across all async shapes (`IAsyncAction`, `IAsyncOperation<T>`,
   `*WithProgress`) and both WinUI and non-WinUI STAs.
+- **Implicit MTA, dynamic STA transitions & `depth == 0` defaults:** When
+  implicit MTA makes `managed_apartment_depth() == 0` the default, audit every
+  `managed_apartment_depth() > 0` gate (such as `callback_native_argument` and
+  tracking fast paths) so zero-boilerplate and external-apartment callers do not
+  silently lose non-agile owner checks (`owner = None`) or post-finalization
+  quarantine. Verify apartment-ownership tokens (`NativeOwner`) distinguish
+  actual OS apartment kind (`CoGetApartmentType` STA vs MTA) in addition to
+  managed STA epochs so external `CoInitializeEx(STA)` / `CoUninitialize()`
+  transitions cannot alias `sta_epoch == 0` across MTA↔STA boundaries. Never
+  guard cross-runtime async completion shutdown with an unlocked boolean check
+  (such as `python_callback_available()` outside the callback gate), which
+  introduces a TOCTOU race with `atexit` / `Py_FinalizeEx`.
 - **Cooperative cancellation & teardown drain:** `IAsyncInfo::Cancel()` is
   asynchronous. Confirm cancellation synchronously disables progress callbacks,
   awaits native terminal completion (with an escape hatch for hung providers),
