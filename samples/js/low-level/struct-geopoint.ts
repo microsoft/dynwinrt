@@ -2,12 +2,11 @@
 // Licensed under the MIT License.
 
 import assert from 'node:assert/strict'
-import { DynWinRtStruct, DynWinRtValue, roInitialize } from '@microsoft/dynwinrt'
+import { DynWinRtStruct, DynWinRtValue } from '@microsoft/dynwinrt'
 import { registerGeopoint } from './contracts.ts'
 import { runExample } from './example.ts'
 
 process.exitCode = await runExample('struct-geopoint', ({ own }) => {
-    roInitialize(1)
     const { factory, point, position } = registerGeopoint()
     const expected = [47.643, -122.131, 100]
     const input = DynWinRtStruct.create(position)

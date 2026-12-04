@@ -3,7 +3,6 @@ import asyncio
 import re
 from pathlib import Path
 
-from dynwinrt import RoApartment, projected_lifetime_scope
 from generated.windows.graphics.imaging import BitmapDecoder
 from generated.windows.media.ocr import OcrEngine
 from generated.windows.storage import StorageFile
@@ -15,10 +14,8 @@ def normalized_words(value: str) -> set[str]:
 
 
 async def recognize(path: Path) -> str:
-    with RoApartment(), projected_lifetime_scope():
-        file = await StorageFile.get_file_from_path_async(str(path.resolve()))
-        stream = await file.open_read_async()
-
+    file = await StorageFile.get_file_from_path_async(str(path.resolve()))
+    with await file.open_read_async() as stream:
         decoder = await BitmapDecoder.create_async(
             stream.as_interface(IRandomAccessStream)
         )

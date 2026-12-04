@@ -150,6 +150,49 @@ contactDate.day = "17";
 
     support::write_winrt_runtime_stub(tmp.path());
     support::run_strict_tsc(&tsc, tmp.path());
+
+    // Also verify `using` with `ProjectedLifetimeScope` when ESNext.Disposable is enabled.
+    fs::write(
+        tmp.path().join("using-scope.ts"),
+        r#"import { createProjectedLifetimeScope } from "./lifetime.js";
+{
+    using scope = createProjectedLifetimeScope();
+    const _disposed: boolean = scope.disposed;
+    void _disposed;
+}
+"#,
+    )
+    .expect("write using-scope.ts");
+    let esnext_tsconfig = tmp.path().join("tsconfig.esnext.json");
+    fs::write(
+        &esnext_tsconfig,
+        r#"{
+  "compilerOptions": {
+    "target": "ESNext",
+    "lib": ["ESNext", "ESNext.Disposable"],
+    "module": "Node16",
+    "moduleResolution": "Node16",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": false,
+    "types": []
+  },
+  "include": ["lifetime.d.ts", "using-scope.ts"]
+}"#,
+    )
+    .expect("write esnext tsconfig");
+    let esnext_output = support::tsc_command(&tsc)
+        .args(["--noEmit", "-p"])
+        .arg(&esnext_tsconfig)
+        .current_dir(tmp.path())
+        .output()
+        .expect("spawn esnext tsc");
+    assert!(
+        esnext_output.status.success(),
+        "tsc --noEmit (ESNext + using) failed on lifetime.d.ts!\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&esnext_output.stdout),
+        String::from_utf8_lossy(&esnext_output.stderr)
+    );
 }
 
 #[test]

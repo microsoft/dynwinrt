@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-const { roInitialize } = require('@microsoft/dynwinrt')
 const {
   UserConsentVerifier,
   UserConsentVerifierAvailability,
@@ -12,7 +11,6 @@ function enumName(values, value) {
 }
 
 async function main() {
-  roInitialize(1)
   const availability = await UserConsentVerifier.checkAvailabilityAsync()
   console.log(`Windows Hello availability: ${enumName(UserConsentVerifierAvailability, availability)}`)
 }

@@ -11,7 +11,7 @@ os.environ["WINAPPSDK_BOOTSTRAP_DLL_PATH"] = str(
     ROOT / ".runtime" / "Microsoft.WindowsAppRuntime.Bootstrap.dll"
 )
 
-from dynwinrt import RoApartment, init_winappsdk, projected_lifetime_scope
+from dynwinrt import init_winappsdk
 from generated.microsoft.windows.app_lifecycle import (
     AppActivationArguments,
     AppInstance,
@@ -27,36 +27,35 @@ async def run_primary(
 ) -> None:
     runtime = init_winappsdk(major, minor)
     try:
-        with RoApartment(), projected_lifetime_scope():
-            instance = AppInstance.find_or_register_for_key(key)
-            if instance is None or not instance.is_current:
-                raise RuntimeError("Could not register the primary instance")
+        instance = AppInstance.find_or_register_for_key(key)
+        if instance is None or not instance.is_current:
+            raise RuntimeError("Could not register the primary instance")
 
-            loop = asyncio.get_running_loop()
-            activated = asyncio.Event()
-            activation_kind: list[str] = []
+        loop = asyncio.get_running_loop()
+        activated = asyncio.Event()
+        activation_kind: list[str] = []
 
-            def on_activated(
-                _sender: object,
-                args: AppActivationArguments | None,
-            ) -> None:
-                activation_kind.append(
-                    "None" if args is None else args.kind.name
-                )
-                loop.call_soon_threadsafe(activated.set)
+        def on_activated(
+            _sender: object,
+            args: AppActivationArguments | None,
+        ) -> None:
+            activation_kind.append(
+                "None" if args is None else args.kind.name
+            )
+            loop.call_soon_threadsafe(activated.set)
 
-            unsubscribe = instance.subscribe_activated(on_activated)
-            ready.write_text(str(os.getpid()), encoding="utf-8")
-            try:
-                await asyncio.wait_for(activated.wait(), timeout=timeout)
-                print(
-                    "primary-received-activation",
-                    activation_kind[-1],
-                    flush=True,
-                )
-            finally:
-                unsubscribe()
-                instance.unregister_key()
+        unsubscribe = instance.subscribe_activated(on_activated)
+        ready.write_text(str(os.getpid()), encoding="utf-8")
+        try:
+            await asyncio.wait_for(activated.wait(), timeout=timeout)
+            print(
+                "primary-received-activation",
+                activation_kind[-1],
+                flush=True,
+            )
+        finally:
+            unsubscribe()
+            instance.unregister_key()
     finally:
         del runtime
 
@@ -64,19 +63,18 @@ async def run_primary(
 async def redirect_to_primary(key: str, major: int, minor: int) -> None:
     runtime = init_winappsdk(major, minor)
     try:
-        with RoApartment(), projected_lifetime_scope():
-            current = AppInstance.get_current()
-            target = AppInstance.find_or_register_for_key(key)
-            if current is None or target is None:
-                raise RuntimeError("AppInstance is unavailable")
-            if target.is_current:
-                target.unregister_key()
-                raise RuntimeError("No primary instance was registered")
-            arguments = current.get_activated_event_args()
-            if arguments is None:
-                raise RuntimeError("Current process has no activation arguments")
-            await target.redirect_activation_to_async(arguments)
-            print("secondary-redirected-activation", flush=True)
+        current = AppInstance.get_current()
+        target = AppInstance.find_or_register_for_key(key)
+        if current is None or target is None:
+            raise RuntimeError("AppInstance is unavailable")
+        if target.is_current:
+            target.unregister_key()
+            raise RuntimeError("No primary instance was registered")
+        arguments = current.get_activated_event_args()
+        if arguments is None:
+            raise RuntimeError("Current process has no activation arguments")
+        await target.redirect_activation_to_async(arguments)
+        print("secondary-redirected-activation", flush=True)
     finally:
         del runtime
 

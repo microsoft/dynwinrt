@@ -637,6 +637,7 @@ pub fn create_map_from_values(
             unique.push((key, value));
         }
     }
+    crate::apartment::ensure_winrt_apartment()?;
     let entries = unique
         .into_iter()
         .map(|(key, value)| (key.into_raw(), value.into_raw()))

@@ -11,10 +11,11 @@ use crate::errors::{
     map_dynwinrt_error, map_dynwinrt_error_with_context, map_windows_error_with_context,
 };
 use crate::runtime::{
-    DetachedValue, DynWinRTValue, callback_native_argument, current_native_owner_thread,
-    detach_native, ensure_native_owner_thread, ensure_python_callbacks_open,
-    log_unsafe_native_owner_drop, must_quarantine_owner, native_value_is_agile_core,
-    track_native_owner, tracked_detached_value, with_python_callback, wrap_python_callback_context,
+    DetachedValue, DynWinRTValue, NativeOwner, callback_native_argument,
+    current_native_owner_thread, detach_native, ensure_native_owner_thread,
+    ensure_python_callbacks_open, log_unsafe_native_owner_drop, must_quarantine_owner,
+    native_value_is_agile_core, track_native_owner, tracked_detached_value, with_python_callback,
+    wrap_python_callback_context,
 };
 use dynwinrt::AsyncStatus;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -236,7 +237,7 @@ struct PendingCancelledEntry {
     progress_in_flight: Arc<InFlightCounter>,
     scope_ids: Arc<Mutex<Vec<u64>>>,
     is_agile: bool,
-    owner_thread: ThreadId,
+    owner_thread: NativeOwner,
 }
 
 impl PendingCancelledEntry {
@@ -362,11 +363,11 @@ fn drain_cancelled_entries(
     Ok(())
 }
 
-/// Drain all cancelled native async operations owned by `owner_thread` before
+/// Drain all cancelled native async operations owned by `owner` before
 /// closing its final managed `RoApartment` / `ro_uninitialize`.
-pub(crate) fn drain_pending_cancelled_for_thread(
+pub(crate) fn drain_pending_cancelled_for_owner(
     py: Python<'_>,
-    owner_thread: ThreadId,
+    owner: NativeOwner,
     timeout: Duration,
 ) -> PyResult<()> {
     let entries: Vec<PendingCancelledEntry> = {
@@ -376,7 +377,7 @@ pub(crate) fn drain_pending_cancelled_for_thread(
         pending.retain(|item| !item.is_settled());
         pending
             .iter()
-            .filter(|item| item.owner_thread == owner_thread)
+            .filter(|item| item.owner_thread == owner)
             .cloned()
             .collect()
     };
@@ -537,7 +538,7 @@ pub(crate) struct SharedAsyncState {
     scope_ids: Arc<Mutex<Vec<u64>>>,
     raw_progress: Mutex<Option<Arc<RawProgressDispatcher>>>,
     is_agile: bool,
-    owner_thread: ThreadId,
+    owner_thread: NativeOwner,
 }
 
 impl SharedAsyncState {
@@ -556,7 +557,7 @@ impl SharedAsyncState {
             scope_ids: Arc::new(Mutex::new(Vec::new())),
             raw_progress: Mutex::new(None),
             is_agile,
-            owner_thread: thread::current().id(),
+            owner_thread: NativeOwner::current(),
         }
     }
 
@@ -1525,7 +1526,7 @@ struct AsyncOperation {
 
 struct ProgressDispatcher {
     event_loop: Py<PyAny>,
-    owner_thread: ThreadId,
+    owner_thread: NativeOwner,
     // Loop handles retain this list, which is cleared to release captures and disable queued work.
     dispatch_state: Py<PyAny>,
     dispatch_progress: Py<PyAny>,
@@ -1547,7 +1548,7 @@ impl ProgressDispatcher {
             return Ok(());
         }
 
-        let raw = if thread::current().id() == self.owner_thread {
+        let raw = if NativeOwner::current() == self.owner_thread {
             callback_native_argument(py, value)?
         } else if value.contains_com_references() {
             let is_agile = detach_native(py, &value, native_value_is_agile_core)
@@ -1557,7 +1558,7 @@ impl ProgressDispatcher {
                     "non-agile WinRT progress arguments cannot cross an apartment thread",
                 ));
             }
-            Py::new(py, DynWinRTValue::new_with_known_agility(value, true))?
+            Py::new(py, DynWinRTValue::new_managed(value, true))?
         } else {
             Py::new(py, DynWinRTValue::new(value))?
         };
@@ -1949,7 +1950,7 @@ impl AsyncOperation {
 #[pyclass(frozen, name = "_DynWinRTAsyncDriver", weakref)]
 pub(crate) struct DynWinRTAsyncDriver {
     operation: Mutex<Option<Arc<AsyncOperation>>>,
-    owner_thread: Option<ThreadId>,
+    owner_thread: Option<NativeOwner>,
     release_any_thread: bool,
 }
 
@@ -2081,7 +2082,7 @@ pub(crate) fn finish_progress_registration(
 pub struct DynWinRTAsync {
     operation: Mutex<Option<Arc<AsyncOperation>>>,
     coroutine: CoroutineProtocol,
-    owner_thread: Option<ThreadId>,
+    owner_thread: Option<NativeOwner>,
     release_any_thread: bool,
 }
 
@@ -2256,7 +2257,7 @@ pub struct DynWinRTAsyncWithProgress {
     operation: Mutex<Option<Arc<AsyncOperation>>>,
     coroutine: CoroutineProtocol,
     progress_converter: Option<Py<PyAny>>,
-    owner_thread: Option<ThreadId>,
+    owner_thread: Option<NativeOwner>,
     release_any_thread: bool,
 }
 
@@ -2468,7 +2469,7 @@ impl DynWinRTAsyncWithProgress {
         register_async_gate(&active);
         let dispatcher = Arc::new(ProgressDispatcher {
             event_loop: loop_,
-            owner_thread: std::thread::current().id(),
+            owner_thread: NativeOwner::current(),
             dispatch_state: PyList::new(
                 py,
                 [
@@ -3371,7 +3372,7 @@ mod tests {
         let owner = DynWinRTAsync {
             operation: Mutex::new(Some(shared)),
             coroutine: CoroutineProtocol::new(),
-            owner_thread: Some(thread::current().id()),
+            owner_thread: Some(NativeOwner::current()),
             release_any_thread: true,
         };
         drop((value, handler));
@@ -3383,5 +3384,161 @@ mod tests {
         drop(owner);
         assert_eq!(observed.strong_count(), 1);
         println!("async-Py_FinalizeEx-safe");
+    }
+
+    #[test]
+    fn drain_pending_cancelled_for_owner_scopes_to_exact_apartment_owner() {
+        use std::sync::mpsc;
+        use windows::System::Threading::{ThreadPool, WorkItemHandler};
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+        };
+        use windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED;
+        use windows::core::{HSTRING, Interface};
+
+        fn start_blocked_completion() -> (dynwinrt::AsyncCompletion, Arc<(Mutex<bool>, Condvar)>) {
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let (started_tx, started_rx) = mpsc::channel();
+            let worker_gate = gate.clone();
+            let handler = WorkItemHandler::new(move |_| {
+                let _ = started_tx.send(());
+                let (lock, cv) = &*worker_gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+                Ok(())
+            });
+            let action = ThreadPool::RunAsync(&handler).unwrap();
+            started_rx.recv().unwrap();
+            let info = dynwinrt::AsyncInfo {
+                info: action.cast().unwrap(),
+                async_type: dynwinrt::MetadataTable::new().async_action(),
+            };
+            let completion = dynwinrt::AsyncCompletion::attach(&info).unwrap();
+            assert!(!completion.is_completed());
+            (completion, gate)
+        }
+
+        fn release_completion(
+            completion: &dynwinrt::AsyncCompletion,
+            gate: &(Mutex<bool>, Condvar),
+        ) {
+            let (lock, cv) = gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+            let _ = completion.wait_terminal();
+        }
+
+        Python::initialize();
+        std::thread::spawn(|| {
+            Python::attach(|py| {
+                // Ensure implicit MTA on this thread (managed depth == 0).
+                let _factory =
+                    dynwinrt::ro_get_activation_factory_2(&HSTRING::from("Windows.Foundation.Uri"))
+                        .unwrap();
+                let implicit_mta_owner = NativeOwner::current();
+
+                // Register both non-agile and agile unsettled ops owned by implicit MTA.
+                let (mta_na_comp, mta_na_gate) = start_blocked_completion();
+                let (mta_ag_comp, mta_ag_gate) = start_blocked_completion();
+                register_pending_cancelled(PendingCancelledEntry {
+                    completion: mta_na_comp.clone(),
+                    progress_in_flight: Arc::new(InFlightCounter::new()),
+                    scope_ids: Arc::new(Mutex::new(Vec::new())),
+                    is_agile: false,
+                    owner_thread: implicit_mta_owner,
+                });
+                register_pending_cancelled(PendingCancelledEntry {
+                    completion: mta_ag_comp.clone(),
+                    progress_in_flight: Arc::new(InFlightCounter::new()),
+                    scope_ids: Arc::new(Mutex::new(Vec::new())),
+                    is_agile: true,
+                    owner_thread: implicit_mta_owner,
+                });
+
+                // Also register an unsettled op owned by an external STA (T, Sta, 0),
+                // then return to implicit MTA before entering a managed RoApartment(STA).
+                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+                    .ok()
+                    .unwrap();
+                let external_sta_owner = NativeOwner::current();
+                assert_ne!(external_sta_owner, implicit_mta_owner);
+                let (ext_sta_comp, ext_sta_gate) = start_blocked_completion();
+                register_pending_cancelled(PendingCancelledEntry {
+                    completion: ext_sta_comp.clone(),
+                    progress_in_flight: Arc::new(InFlightCounter::new()),
+                    scope_ids: Arc::new(Mutex::new(Vec::new())),
+                    is_agile: false,
+                    owner_thread: external_sta_owner,
+                });
+                unsafe { CoUninitialize() };
+
+                // Enter managed RoApartment(STA) -> (T, Sta, k) with k >= 1.
+                crate::runtime::ro_initialize(Some(RO_INIT_SINGLETHREADED.0)).unwrap();
+                let managed_sta_owner = NativeOwner::current();
+                assert_ne!(managed_sta_owner, implicit_mta_owner);
+                assert_ne!(managed_sta_owner, external_sta_owner);
+
+                // Implicit-MTA and external-STA cancelled ops on the same thread must NOT
+                // block draining the managed STA owner.
+                drain_pending_cancelled_for_owner(py, managed_sta_owner, Duration::from_millis(50))
+                    .unwrap();
+
+                // Conversely, cancelled ops owned by this managed STA itself MUST block/drain:
+                // 1) non-agile fails closed immediately.
+                let (sta_na_comp, sta_na_gate) = start_blocked_completion();
+                register_pending_cancelled(PendingCancelledEntry {
+                    completion: sta_na_comp.clone(),
+                    progress_in_flight: Arc::new(InFlightCounter::new()),
+                    scope_ids: Arc::new(Mutex::new(Vec::new())),
+                    is_agile: false,
+                    owner_thread: managed_sta_owner,
+                });
+                let err = drain_pending_cancelled_for_owner(
+                    py,
+                    managed_sta_owner,
+                    Duration::from_millis(20),
+                )
+                .unwrap_err();
+                assert!(err.to_string().contains("non-agile"), "{err}");
+
+                release_completion(&sta_na_comp, &sta_na_gate);
+                prune_settled_cancelled();
+
+                // 2) agile blocks until timeout when unsettled, then succeeds once settled.
+                let (sta_ag_comp, sta_ag_gate) = start_blocked_completion();
+                register_pending_cancelled(PendingCancelledEntry {
+                    completion: sta_ag_comp.clone(),
+                    progress_in_flight: Arc::new(InFlightCounter::new()),
+                    scope_ids: Arc::new(Mutex::new(Vec::new())),
+                    is_agile: true,
+                    owner_thread: managed_sta_owner,
+                });
+                let err = drain_pending_cancelled_for_owner(
+                    py,
+                    managed_sta_owner,
+                    Duration::from_millis(25),
+                )
+                .unwrap_err();
+                assert!(err.to_string().contains("timed out"), "{err}");
+
+                release_completion(&sta_ag_comp, &sta_ag_gate);
+                drain_pending_cancelled_for_owner(py, managed_sta_owner, Duration::from_secs(2))
+                    .unwrap();
+
+                // Closing the managed STA itself must still ignore the unsettled implicit-MTA
+                // and external-STA entries.
+                crate::runtime::test_ro_uninitialize_with_cancelled_drain(py).unwrap();
+
+                // Clean up all background ThreadPool work items and prune global state.
+                release_completion(&mta_na_comp, &mta_na_gate);
+                release_completion(&mta_ag_comp, &mta_ag_gate);
+                release_completion(&ext_sta_comp, &ext_sta_gate);
+                prune_settled_cancelled();
+            });
+        })
+        .join()
+        .unwrap();
     }
 }

@@ -1667,6 +1667,32 @@ test('resolve WinRT async operations on an STA without a WinUI message pump', as
   t.regex(stdout, /sta-async-ok/)
 })
 
+test('WinRT calls lazily initialize an implicit MTA without blocking later STA', async (t) => {
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./implicit-mta-child.mjs', import.meta.url))], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  })
+
+  let stdout = ''
+  let stderr = ''
+  child.stdout.setEncoding('utf8')
+  child.stderr.setEncoding('utf8')
+  child.stdout.on('data', (chunk) => {
+    stdout += chunk
+  })
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk
+  })
+
+  const code = await new Promise<number | null>((resolveClose, reject) => {
+    child.once('error', reject)
+    child.once('close', resolveClose)
+  })
+
+  t.is(code, 0, stderr)
+  t.regex(stdout, /js-implicit-mta-ok/)
+})
+
 const testDirectory = fileURLToPath(new URL('.', import.meta.url))
 const siblingJsxRoot = resolve(testDirectory, '..', '..', '..', '..', 'dynwinrt-jsx')
 const winuiApplicationModule =

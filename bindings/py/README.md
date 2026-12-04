@@ -358,7 +358,7 @@ Use the public `AsyncEventScope` to attach an async handler to an existing
 
 ```python
 import asyncio
-from dynwinrt import AsyncEventScope, RoApartment, projected_lifetime_scope
+from dynwinrt import AsyncEventScope
 from generated.windows.foundation.collections import (
     IMapChangedEventArgs_String, IObservableMap_String_Object, PropertySet,
 )
@@ -370,15 +370,15 @@ async def on_changed(
     print(args.key, len(sender))
 
 async def main() -> None:
-    with RoApartment(), projected_lifetime_scope():
-        properties = PropertySet()
-        async with AsyncEventScope(loop=asyncio.get_running_loop()) as events:
-            unsubscribe = events.subscribe(properties.subscribe_map_changed, on_changed)
-            properties["first"] = None
-            unsubscribe()  # Stop future notifications; the accepted task still runs.
-            properties["not-delivered"] = None
-        # Subscriptions are removed and all accepted tasks have finished here.
-        # Only now may the projection scope and COM apartment close.
+    properties = PropertySet()
+    async with AsyncEventScope(loop=asyncio.get_running_loop()) as events:
+        unsubscribe = events.subscribe(properties.subscribe_map_changed, on_changed)
+        properties["first"] = None
+        unsubscribe()  # Stop future notifications; the accepted task still runs.
+        properties["not-delivered"] = None
+    # Subscriptions are removed and all accepted tasks have finished here.
+    # If you use an explicit RoApartment or projected_lifetime_scope(), keep
+    # them open until this block exits.
 
 asyncio.run(main())
 ```
@@ -771,8 +771,41 @@ sender. The returned view keeps `.raw is sender`; null entries still read as
 
 ## COM apartments and cleanup
 
-Use `RoApartment` to initialize COM for a thread and balance every successful
-initialization:
+Ordinary WinRT calls work without opening an apartment or lifetime scope:
+
+```python
+from generated.windows.foundation import Uri
+
+uri = Uri("https://example.com/path")
+print(uri.host)
+```
+
+Importing `dynwinrt` (and calling `has_package_identity()` or
+`init_winappsdk()`) never initializes COM. On the first actual WinRT call from
+a thread without an explicit apartment, the runtime lazily acquires one
+process-wide implicit MTA via `CoIncrementMTAUsage` (the same model used by
+`windows-rs`, C++/WinRT, and PyWinRT). This covers both the calling thread and
+worker threads without leaking per-thread initialization counts, and still
+allows the **same thread** to enter `RoApartment(RO_INIT_SINGLETHREADED)` later
+without `RPC_E_CHANGED_MODE`.
+
+Under implicit MTA:
+- **Ordinary WinRT wrappers** are released automatically by CPython reference
+  counting as soon as they go out of scope (and during interpreter teardown
+  while the implicit MTA stays alive). The runtime does not uninitialize the
+  implicit MTA in `atexit`; post-finalization and foreign-thread drops of
+  non-agile objects remain quarantined.
+- **`IClosable` resources** (files, streams, sockets) should use `with` so OS
+  handles close deterministically.
+- **Async operations** should be awaited or cancelled by the caller as in
+  standard `asyncio`; process exit does not raise for unfinished futures, while
+  `atexit` still closes the native callback gate and guards background async
+  completions so late native callbacks cannot enter a finalizing interpreter.
+
+Use explicit `RoApartment` when you need an STA thread (such as WinUI 3), an
+embedded host with deterministic COM teardown, or strict exit checks that
+reject pending async operations and drain surviving COM owners before
+`RoUninitialize`:
 
 ```python
 from dynwinrt import RO_INIT_SINGLETHREADED, RoApartment
@@ -781,15 +814,21 @@ with RoApartment(RO_INIT_SINGLETHREADED):
     use_winrt()
 ```
 
+When a thread already enters an explicit `RoApartment(...)` or
+`ro_initialize(...)` before any implicit-MTA WinRT call, `CoIncrementMTAUsage`
+is not called, so closing that apartment returns the thread to an uninitialized
+state.
+
 `RoApartment()` uses `RO_INIT_MULTITHREADED`, the same as
 `RoApartment(RO_INIT_MULTITHREADED)`. Nested contexts using the same
-model are supported. Requesting a conflicting model raises `OSError` with
-`RPC_E_CHANGED_MODE`. The low-level `ro_initialize()` API remains available, but
-each successful call, including `S_FALSE`, must be paired with one
-`ro_uninitialize()` call on the same thread. `ro_uninitialize()` rejects calls
-without a matching `dynwinrt.ro_initialize()` on that thread, including calls
-intended to balance an initialization made by another library. Only this
-library's successful initializations count toward its managed apartment depth.
+model are supported. Requesting a conflicting model on a thread with an active
+explicit initialization raises `OSError` with `RPC_E_CHANGED_MODE`. The
+low-level `ro_initialize()` API remains available, but each successful call,
+including `S_FALSE`, must be paired with one `ro_uninitialize()` call on the
+same thread. `ro_uninitialize()` rejects calls without a matching
+`dynwinrt.ro_initialize()` on that thread, including calls intended to balance
+an initialization made by another library or the implicit MTA. Only this
+library's explicit initializations count toward its managed apartment depth.
 
 Do not close the final managed apartment from a synchronous native-to-Python
 callback (for example, a `PropertySet.map_changed` handler). `close()`,
@@ -841,9 +880,9 @@ guard drop. If cleanup fails, that exact lease remains retryable without
 discarding any initialization or pending lease acquired during cleanup. Owners
 already released by the drain stay released.
 
-WinRT is never initialized implicitly. A call on a thread without an apartment
-raises `OSError` with `CO_E_NOTINITIALIZED` in `error.winerror`; its message
-explains how to open one.
+Direct low-level COM calls that still fail with `CO_E_NOTINITIALIZED` raise
+`OSError` with `CO_E_NOTINITIALIZED` in `error.winerror` and an actionable
+message.
 
 Generated runtime classes that implement `IClosable`, and interfaces whose
 WinMD required-interface closure includes it, support `with` and an idempotent

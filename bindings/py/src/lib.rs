@@ -42,7 +42,7 @@ from types import TracebackType as _TracebackType
 from typing import Any as _Any, Awaitable as _Awaitable, Callable as _Callable
 from typing import Protocol as _Protocol, TypeVar as _TypeVar
 from uuid import UUID as _UUID
-from weakref import WeakValueDictionary as _WeakValueDictionary
+from weakref import WeakValueDictionary as _WeakValueDictionary, finalize as _weakref_finalize
 
 _T = _TypeVar('_T', covariant=True)
 _P = _TypeVar('_P', covariant=True)
@@ -222,6 +222,7 @@ class ProjectedLifetimeScope:
         self._token = None
         self._owner_thread = None
         self._active = False
+        self._scope_finalizer = None
         self._disposed = False
         self._retry_pending = False
         self._projection_cache_token = None
@@ -238,8 +239,9 @@ class ProjectedLifetimeScope:
         ):
             raise RuntimeError(
                 f'Cannot {operation} a projection lifetime scope from a different '
-                'thread. Worker threads must use their own ordered '
-                '`with RoApartment(...), projected_lifetime_scope():`.'
+                'thread. Worker threads must use their own '
+                '`with projected_lifetime_scope():` (and `RoApartment(...)` when '
+                'using an explicit apartment).'
             )
 
     def __enter__(self):
@@ -251,6 +253,10 @@ class ProjectedLifetimeScope:
         self._owner_thread = _thread_current_thread()
         self._token = _active_projected_lifetime_scope.set(self)
         self._active = True
+        finalizer = _weakref_finalize(self, _dynwinrt_scope_exited)
+        finalizer.atexit = False
+        self._scope_finalizer = finalizer
+        _dynwinrt_scope_entered()
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
@@ -299,6 +305,10 @@ class ProjectedLifetimeScope:
             _active_projected_lifetime_scope.reset(self._token)
             self._token = None
             self._active = False
+            finalizer = self._scope_finalizer
+            self._scope_finalizer = None
+            if finalizer is not None and finalizer.detach() is not None:
+                _dynwinrt_scope_exited()
 
         try:
             _dynwinrt_drain_scope_cancelled(self._scope_id)
@@ -936,6 +946,15 @@ _Coroutine.register(_DynWinRTAsyncWithProgress)
         )?)?;
         m.add_function(wrap_pyfunction!(
             super::runtime::_dynwinrt_bytes_array_value,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::runtime::_dynwinrt_scope_entered,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(super::runtime::_dynwinrt_scope_exited, m)?)?;
+        m.add_function(wrap_pyfunction!(
+            super::runtime::_active_projected_scope_count,
             m
         )?)?;
         m.add_function(wrap_pyfunction!(super::object_value::unbox_object, m)?)?;

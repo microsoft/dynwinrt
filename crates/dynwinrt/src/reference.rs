@@ -155,6 +155,7 @@ pub fn box_ireference(value: WinRTValue, value_type: TypeHandle) -> Result<WinRT
     let iid = reference_type
         .iid()
         .ok_or_else(|| Error::TypeNotFound("Windows.Foundation.IReference<T>".into()))?;
+    crate::apartment::ensure_winrt_apartment()?;
     Ok(WinRTValue::Object(DynamicReference::create(
         value, value_type, iid,
     )))

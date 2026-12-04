@@ -298,12 +298,11 @@ pub struct DynWinRTImplementation {
     native: Mutex<Option<WinRtImplementation>>,
     callback: Weak<CallbackCell>,
     interpreter: Arc<InterpreterState>,
-    created_with_managed_apartment: bool,
 }
 
 impl Drop for DynWinRTImplementation {
     fn drop(&mut self) {
-        if self.created_with_managed_apartment && !python_gil_usable() {
+        if !python_gil_usable() {
             let native = self
                 .native
                 .get_mut()
@@ -431,7 +430,6 @@ impl DynWinRTImplementation {
                 native: Mutex::new(Some(native)),
                 callback: Arc::downgrade(&callback),
                 interpreter,
-                created_with_managed_apartment: crate::runtime::_managed_apartment_depth() > 0,
             },
         )?;
         track_native_owner(py, output.clone_ref(py).into_any())?;
@@ -606,7 +604,6 @@ mod tests {
                     native: Mutex::new(Some(native)),
                     callback: Weak::new(),
                     interpreter: Arc::new(InterpreterState::default()),
-                    created_with_managed_apartment: false,
                 },
             )
             .unwrap();
@@ -701,7 +698,6 @@ mod tests {
                     native: Mutex::new(Some(native)),
                     callback: Arc::downgrade(&cell),
                     interpreter,
-                    created_with_managed_apartment: false,
                 },
             )
             .unwrap();
@@ -818,7 +814,6 @@ mod tests {
             native: Mutex::new(Some(native)),
             callback: Weak::new(),
             interpreter: Arc::new(InterpreterState::default()),
-            created_with_managed_apartment: true,
         };
         let cell = Arc::new(CallbackCell {
             callback: Mutex::new(Some(Python::attach(|py| {

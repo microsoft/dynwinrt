@@ -10,6 +10,7 @@ use crate::winui_module::{ModuleReference, WinUiProcessModules};
 
 #[allow(dead_code)]
 pub fn ro_get_activation_factory(class_name: &HSTRING) -> windows_core::Result<IActivationFactory> {
+    crate::apartment::ensure_winrt_apartment_win32()?;
     unsafe { RoGetActivationFactory::<IActivationFactory>(class_name) }
 }
 pub fn ro_get_activation_factory_2(class_name: &HSTRING) -> crate::result::Result<WinRTValue> {
@@ -20,6 +21,7 @@ pub(crate) fn activation_factory_with_modules(
     class_name: &HSTRING,
     modules: Option<&'static WinUiProcessModules>,
 ) -> crate::result::Result<WinRTValue> {
+    crate::apartment::ensure_winrt_apartment()?;
     let r = unsafe { RoGetActivationFactory::<IActivationFactory>(class_name) };
     match r {
         Ok(factory) => {

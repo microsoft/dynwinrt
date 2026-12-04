@@ -22,6 +22,12 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyMemoryView};
+use windows::Win32::Foundation::CO_E_NOTINITIALIZED;
+use windows::Win32::System::Com::{
+    APTTYPE, APTTYPE_MAINSTA, APTTYPE_MTA, APTTYPE_NA, APTTYPE_STA, APTTYPEQUALIFIER,
+    APTTYPEQUALIFIER_NA_ON_IMPLICIT_MTA, APTTYPEQUALIFIER_NA_ON_MAINSTA,
+    APTTYPEQUALIFIER_NA_ON_MTA, APTTYPEQUALIFIER_NA_ON_STA, CoGetApartmentType,
+};
 use windows::Win32::System::WinRT::{
     RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED, RO_INIT_TYPE, RoInitialize,
 };
@@ -421,6 +427,8 @@ fn native_apartment_diagnostic(message: &str) {
 
 thread_local! {
     static MANAGED_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static MANAGED_STA_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static NEXT_STA_EPOCH: Cell<u64> = const { Cell::new(1) };
     static MANUAL_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
     static PENDING_APARTMENT_CLOSES: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
     static CALLBACK_PENDING_APARTMENTS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
@@ -559,32 +567,136 @@ pub(crate) fn log_unsafe_native_owner_drop() {
     };
 }
 
-pub(crate) fn current_native_owner_thread(owns_com: bool) -> Option<ThreadId> {
-    owns_com.then(|| thread::current().id())
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApartmentCategory {
+    Sta,
+    Mta,
+    Uninitialized,
+    Other,
+}
+
+impl std::fmt::Display for ApartmentCategory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sta => f.write_str("STA"),
+            Self::Mta => f.write_str("MTA"),
+            Self::Uninitialized => f.write_str("uninitialized"),
+            Self::Other => f.write_str("another apartment"),
+        }
+    }
+}
+
+fn current_apartment_category() -> ApartmentCategory {
+    let mut apartment_type = APTTYPE::default();
+    let mut qualifier = APTTYPEQUALIFIER::default();
+    match unsafe { CoGetApartmentType(&mut apartment_type, &mut qualifier) } {
+        Ok(()) => match apartment_type {
+            APTTYPE_STA | APTTYPE_MAINSTA => ApartmentCategory::Sta,
+            APTTYPE_MTA => ApartmentCategory::Mta,
+            APTTYPE_NA => match qualifier {
+                APTTYPEQUALIFIER_NA_ON_STA | APTTYPEQUALIFIER_NA_ON_MAINSTA => {
+                    ApartmentCategory::Sta
+                }
+                APTTYPEQUALIFIER_NA_ON_MTA | APTTYPEQUALIFIER_NA_ON_IMPLICIT_MTA => {
+                    ApartmentCategory::Mta
+                }
+                _ => ApartmentCategory::Other,
+            },
+            _ => ApartmentCategory::Other,
+        },
+        Err(error) if error.code() == CO_E_NOTINITIALIZED => ApartmentCategory::Uninitialized,
+        Err(_) => ApartmentCategory::Other,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NativeOwner {
+    thread: ThreadId,
+    apartment: ApartmentCategory,
+    sta_epoch: u64,
+}
+
+impl NativeOwner {
+    pub(crate) fn current() -> Self {
+        Self {
+            thread: thread::current().id(),
+            apartment: current_apartment_category(),
+            sta_epoch: current_managed_sta_epoch(),
+        }
+    }
+}
+
+fn thread_is_already_sta() -> bool {
+    current_apartment_category() == ApartmentCategory::Sta
+}
+
+fn current_managed_sta_epoch() -> u64 {
+    MANAGED_APARTMENT_DEPTH
+        .try_with(|depth| {
+            if depth.get() > 0 {
+                MANAGED_STA_EPOCH.get()
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0)
+}
+
+pub(crate) fn current_native_owner_thread(owns_com: bool) -> Option<NativeOwner> {
+    owns_com.then(NativeOwner::current)
+}
+
+fn apartment_mismatch_error(action: &str, owner: NativeOwner, current: NativeOwner) -> PyErr {
+    if owner.apartment != current.apartment {
+        PyRuntimeError::new_err(format!(
+            "{action} requires its owning COM apartment (thread apartment changed from {} to {})",
+            owner.apartment, current.apartment
+        ))
+    } else {
+        PyRuntimeError::new_err(format!(
+            "{action} requires its owning COM apartment (thread entered a different STA)"
+        ))
+    }
 }
 
 fn ensure_native_access_thread(
-    owner: Option<ThreadId>,
+    owner: Option<NativeOwner>,
     release_any_thread: bool,
     name: &str,
 ) -> PyResult<()> {
-    if !release_any_thread && owner.is_some_and(|thread| thread != thread::current().id()) {
-        return Err(PyRuntimeError::new_err(format!(
-            "{name} requires its owning COM apartment thread"
-        )));
+    if !release_any_thread && let Some(owner) = owner {
+        let current = NativeOwner::current();
+        if owner.thread != current.thread {
+            return Err(PyRuntimeError::new_err(format!(
+                "{name} requires its owning COM apartment thread"
+            )));
+        }
+        if owner.apartment != current.apartment || owner.sta_epoch != current.sta_epoch {
+            return Err(apartment_mismatch_error(name, owner, current));
+        }
     }
     Ok(())
 }
 
 pub(crate) fn ensure_native_owner_thread(
-    owner: Option<ThreadId>,
+    owner: Option<NativeOwner>,
     release_any_thread: bool,
     name: &str,
 ) -> PyResult<()> {
-    if !release_any_thread && owner.is_some_and(|thread| thread != thread::current().id()) {
-        return Err(PyRuntimeError::new_err(format!(
-            "{name}.release() must run on its owning COM apartment thread"
-        )));
+    if !release_any_thread && let Some(owner) = owner {
+        let current = NativeOwner::current();
+        if owner.thread != current.thread {
+            return Err(PyRuntimeError::new_err(format!(
+                "{name}.release() must run on its owning COM apartment thread"
+            )));
+        }
+        if owner.apartment != current.apartment || owner.sta_epoch != current.sta_epoch {
+            return Err(apartment_mismatch_error(
+                &format!("{name}.release()"),
+                owner,
+                current,
+            ));
+        }
     }
     Ok(())
 }
@@ -594,9 +706,9 @@ pub(crate) fn python_gil_usable() -> bool {
         && Python::try_attach(|_| ()).is_some()
 }
 
-pub(crate) fn must_quarantine_owner(owner: Option<ThreadId>, release_any_thread: bool) -> bool {
+pub(crate) fn must_quarantine_owner(owner: Option<NativeOwner>, release_any_thread: bool) -> bool {
     owner.is_some()
-        && ((!release_any_thread && owner != Some(thread::current().id())) || !python_gil_usable())
+        && ((!release_any_thread && owner != Some(NativeOwner::current())) || !python_gil_usable())
 }
 
 fn managed_apartment_depth() -> usize {
@@ -607,8 +719,24 @@ fn enter_managed_apartment(apartment_type: i32) -> PyResult<()> {
     MANAGED_APARTMENT_DEPTH.try_with(|_| ()).map_err(|_| {
         PyRuntimeError::new_err("owner-thread apartment state is unavailable during teardown")
     })?;
-    unsafe { RoInitialize(ro_init_type(apartment_type)) }.map_err(map_windows_error)?;
-    MANAGED_APARTMENT_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    let init_type = ro_init_type(apartment_type);
+    // Distinguish entering a brand-new STA from nesting onto an already-active
+    // external or outer STA (where RoInitialize returns S_FALSE).
+    let was_already_sta = init_type == RO_INIT_SINGLETHREADED && thread_is_already_sta();
+    unsafe { RoInitialize(init_type) }.map_err(map_windows_error)?;
+    MANAGED_APARTMENT_DEPTH.with(|depth| {
+        let current = depth.get();
+        if current == 0 {
+            if init_type == RO_INIT_SINGLETHREADED && !was_already_sta {
+                let epoch = NEXT_STA_EPOCH.get();
+                NEXT_STA_EPOCH.set(epoch.checked_add(1).unwrap_or(1));
+                MANAGED_STA_EPOCH.set(epoch);
+            } else {
+                MANAGED_STA_EPOCH.set(0);
+            }
+        }
+        depth.set(current + 1);
+    });
     Ok(())
 }
 
@@ -627,23 +755,30 @@ fn leave_managed_apartment_with_drain(
         drain()?;
     }
     // Releasing an owner can run Python finalizers that successfully initialize again.
-    MANAGED_APARTMENT_DEPTH.with(|state| state.set(state.get() - 1));
+    MANAGED_APARTMENT_DEPTH.with(|state| {
+        let next = state.get() - 1;
+        state.set(next);
+        if next == 0 {
+            MANAGED_STA_EPOCH.set(0);
+        }
+    });
     unsafe { windows::Win32::System::WinRT::RoUninitialize() };
     Ok(())
 }
 
 fn drain_apartment_owners(py: Python<'_>) -> PyResult<()> {
-    crate::async_runtime::drain_pending_cancelled_for_thread(
+    let owner = NativeOwner::current();
+    crate::async_runtime::drain_pending_cancelled_for_owner(
         py,
-        thread::current().id(),
+        owner,
         crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT,
     )?;
     py.import("dynwinrt.dynwinrt")?
         .getattr("_dynwinrt_drain_apartment_owners")?
         .call0()?;
-    crate::async_runtime::drain_pending_cancelled_for_thread(
+    crate::async_runtime::drain_pending_cancelled_for_owner(
         py,
-        thread::current().id(),
+        owner,
         crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT,
     )?;
     Ok(())
@@ -651,6 +786,28 @@ fn drain_apartment_owners(py: Python<'_>) -> PyResult<()> {
 
 fn leave_managed_apartment(py: Python<'_>, operation: &str) -> PyResult<()> {
     leave_managed_apartment_with_drain(operation, || drain_apartment_owners(py))
+}
+
+#[cfg(test)]
+pub(crate) fn test_ro_uninitialize_with_cancelled_drain(py: Python<'_>) -> PyResult<()> {
+    let depth = MANUAL_APARTMENT_DEPTH.with(Cell::get);
+    if depth == 0 {
+        return Err(PyRuntimeError::new_err(
+            "ro_uninitialize() requires a successful ro_initialize() on this thread",
+        ));
+    }
+    MANUAL_APARTMENT_DEPTH.with(|state| state.set(depth - 1));
+    let result = leave_managed_apartment_with_drain("ro_uninitialize()", || {
+        crate::async_runtime::drain_pending_cancelled_for_owner(
+            py,
+            NativeOwner::current(),
+            std::time::Duration::from_millis(50),
+        )
+    });
+    if result.is_err() {
+        MANUAL_APARTMENT_DEPTH.with(|state| state.set(state.get() + 1));
+    }
+    result
 }
 
 /// `apartment_type` used when Python omits it: the multithreaded apartment.
@@ -2244,7 +2401,7 @@ impl DynWinRTMethodHandle {
 pub struct DynWinRTValue(
     pub(crate) dynwinrt::WinRTValue,
     Lifecycle,
-    Option<ThreadId>,
+    Option<NativeOwner>,
     bool,
     pub(crate) Option<Arc<crate::async_runtime::SharedAsyncState>>,
     OnceLock<Arc<AtomicUsize>>,
@@ -2349,7 +2506,7 @@ struct ExportedIBuffer {
     lease: Option<dynwinrt::IBufferLease>,
     exports: Arc<AtomicUsize>,
     _owner_value: Py<DynWinRTValue>,
-    owner_thread: Option<ThreadId>,
+    owner_thread: Option<NativeOwner>,
     release_any_thread: bool,
     shape: pyo3::ffi::Py_ssize_t,
     stride: pyo3::ffi::Py_ssize_t,
@@ -2603,9 +2760,38 @@ static TRACK_NATIVE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static TRACK_APARTMENT_CALLBACK_COPY: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static REQUIRE_SYNC_DELEGATE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static VALIDATE_DELEGATE_OUTPUTS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static ACTIVE_PROJECTED_SCOPES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[pyfunction]
+pub(crate) fn _dynwinrt_scope_entered() {
+    ACTIVE_PROJECTED_SCOPES.fetch_add(1, Ordering::AcqRel);
+}
+
+#[pyfunction]
+pub(crate) fn _dynwinrt_scope_exited() {
+    let mut current = ACTIVE_PROJECTED_SCOPES.load(Ordering::Acquire);
+    while current > 0 {
+        match ACTIVE_PROJECTED_SCOPES.compare_exchange_weak(
+            current,
+            current - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+#[pyfunction]
+pub(crate) fn _active_projected_scope_count() -> usize {
+    ACTIVE_PROJECTED_SCOPES.load(Ordering::Acquire)
+}
 
 pub(crate) fn init_native_tracking(module: &Bound<'_, PyModule>) -> PyResult<()> {
     PYTHON_SHUTTING_DOWN.store(false, Ordering::Release);
+    ACTIVE_PROJECTED_SCOPES.store(0, Ordering::Release);
     let py = module.py();
     TRACK_NATIVE.get_or_try_init(py, || {
         Ok::<Py<PyAny>, PyErr>(module.getattr("_dynwinrt_track_native")?.unbind())
@@ -2646,6 +2832,9 @@ fn delegate_helper<'py>(
 }
 
 pub(crate) fn track_native_owner(py: Python<'_>, owner: Py<PyAny>) -> PyResult<()> {
+    if managed_apartment_depth() == 0 && ACTIVE_PROJECTED_SCOPES.load(Ordering::Acquire) == 0 {
+        return Ok(());
+    }
     if let Some(track) = TRACK_NATIVE.get(py) {
         track.call1(py, (owner,))?;
     }
@@ -2739,23 +2928,16 @@ pub(crate) fn callback_native_argument(
     value: dynwinrt::WinRTValue,
 ) -> PyResult<Py<DynWinRTValue>> {
     if value.contains_com_references() {
-        if managed_apartment_depth() > 0 {
-            let is_agile = detach_native(py, &value, native_value_is_agile_core)
-                .map_err(map_dynwinrt_error)?;
-            if !is_agile {
-                let output = Py::new(py, DynWinRTValue::new_managed(value, false))?;
-                let track = TRACK_APARTMENT_CALLBACK_COPY.get(py).ok_or_else(|| {
-                    PyRuntimeError::new_err("native callback lifetime tracker is missing")
-                })?;
-                track.call1(py, (output.clone_ref(py).into_any(),))?;
-                return Ok(output);
-            }
-            return Py::new(py, DynWinRTValue::new_with_known_agility(value, true));
+        let is_agile =
+            detach_native(py, &value, native_value_is_agile_core).map_err(map_dynwinrt_error)?;
+        let output = Py::new(py, DynWinRTValue::new_managed(value, is_agile))?;
+        if !is_agile && managed_apartment_depth() > 0 {
+            let track = TRACK_APARTMENT_CALLBACK_COPY.get(py).ok_or_else(|| {
+                PyRuntimeError::new_err("native callback lifetime tracker is missing")
+            })?;
+            track.call1(py, (output.clone_ref(py).into_any(),))?;
         }
-        if let dynwinrt::WinRTValue::Async(info) = &value {
-            let is_agile = detach_native(py, info, |info| info.is_agile());
-            return Py::new(py, DynWinRTValue::new_with_known_agility(value, is_agile));
-        }
+        return Ok(output);
     }
     Py::new(py, DynWinRTValue::new(value))
 }
@@ -2838,12 +3020,7 @@ impl DynWinRTValue {
         Self(value, Lifecycle::Live, None, false, shared, OnceLock::new())
     }
 
-    pub(crate) fn new_with_known_agility(value: dynwinrt::WinRTValue, is_agile: bool) -> Self {
-        let shared = Self::async_state_for_with_agility(&value, is_agile);
-        Self(value, Lifecycle::Live, None, false, shared, OnceLock::new())
-    }
-
-    fn new_managed(value: dynwinrt::WinRTValue, release_any_thread: bool) -> Self {
+    pub(crate) fn new_managed(value: dynwinrt::WinRTValue, release_any_thread: bool) -> Self {
         let owner = current_native_owner_thread(value.contains_com_references());
         let shared = Self::async_state_for_with_agility(&value, release_any_thread);
         Self(
@@ -3921,7 +4098,7 @@ impl DynWinRTValue {
 // ======================================================================
 
 #[pyclass(weakref)]
-pub struct DynWinRTArray(Option<dynwinrt::ArrayData>, Option<ThreadId>, bool);
+pub struct DynWinRTArray(Option<dynwinrt::ArrayData>, Option<NativeOwner>, bool);
 
 // PyO3 enforces exclusive mutable borrows even on free-threaded Python.
 // Shared borrows only read the owned buffer, and off-thread COM reads require
@@ -3971,6 +4148,9 @@ impl DynWinRTArray {
             let array = dynwinrt::ArrayData::try_from_values(element_type, values)
                 .map_err(dynwinrt::Error::WindowsError)?;
             let owns_com = array.contains_com_references();
+            if owns_com {
+                dynwinrt::ensure_winrt_apartment()?;
+            }
             let agile = owns_com && native_array_is_agile_core(&array)?;
             Ok::<_, dynwinrt::Error>((array, owns_com, agile))
         })
@@ -4351,7 +4531,7 @@ impl Drop for StructMutationGuard {
 #[pyclass(weakref)]
 pub struct DynWinRTStruct(
     Option<dynwinrt::ValueTypeData>,
-    Option<ThreadId>,
+    Option<NativeOwner>,
     bool,
     Arc<AtomicBool>,
 );
@@ -4378,7 +4558,7 @@ impl Drop for DynWinRTStruct {
 }
 
 impl DynWinRTStruct {
-    fn new(data: Option<dynwinrt::ValueTypeData>, owner: Option<ThreadId>, agile: bool) -> Self {
+    fn new(data: Option<dynwinrt::ValueTypeData>, owner: Option<NativeOwner>, agile: bool) -> Self {
         Self(data, owner, agile, Arc::new(AtomicBool::new(false)))
     }
 
@@ -4450,7 +4630,12 @@ impl DynWinRTStruct {
     /// Create a zero-initialized struct of the given type.
     #[staticmethod]
     fn create(py: Python<'_>, typ: &DynWinRTType) -> PyResult<Py<DynWinRTStruct>> {
-        tracked_native_struct(py, typ.0.default_value())
+        let data = typ.0.default_value();
+        if data.type_handle().contains_com_references() {
+            detach_native(py, (), |_| dynwinrt::ensure_winrt_apartment())
+                .map_err(map_dynwinrt_error)?;
+        }
+        tracked_native_struct(py, data)
     }
 
     // -- Blittable field access (get/set pairs) --
@@ -4685,7 +4870,7 @@ impl DynWinRTStruct {
                 .clone();
             let foreign = borrowed
                 .1
-                .is_some_and(|owner| owner != thread::current().id());
+                .is_some_and(|owner| owner != NativeOwner::current());
             (data, foreign, guard)
         };
         let (working, outcome) =
@@ -4788,7 +4973,7 @@ impl DynWinRTStruct {
                 .clone();
             let foreign = borrowed
                 .1
-                .is_some_and(|owner| owner != thread::current().id());
+                .is_some_and(|owner| owner != NativeOwner::current());
             (data, foreign, guard)
         };
         let (working, outcome) = detach_native(
@@ -4867,7 +5052,7 @@ impl DynWinRTStruct {
 // ======================================================================
 
 #[pyclass(weakref)]
-pub struct DynWinRtDelegate(Option<dynwinrt::WinRTValue>, Option<ThreadId>);
+pub struct DynWinRtDelegate(Option<dynwinrt::WinRTValue>, Option<NativeOwner>);
 
 impl Drop for DynWinRtDelegate {
     fn drop(&mut self) {
@@ -5089,7 +5274,7 @@ struct ElementFactoryCallbacks {
 pub struct DynWinRtElementFactory {
     value: Option<dynwinrt::WinRTValue>,
     callbacks: Arc<Mutex<ElementFactoryCallbacks>>,
-    owner_thread: Option<ThreadId>,
+    owner_thread: Option<NativeOwner>,
 }
 
 impl Drop for DynWinRtElementFactory {
@@ -5784,7 +5969,7 @@ pub(crate) mod tests {
                 panic!("expected a received native array");
             };
             assert!(format!("{array:?}").contains("CoTaskMem("));
-            DynWinRTArray(Some(array), Some(thread::current().id()), false)
+            DynWinRTArray(Some(array), Some(NativeOwner::current()), false)
         }
 
         unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
@@ -5861,7 +6046,7 @@ pub(crate) mod tests {
                 inner.set_field_object(0, Some(&source)).unwrap();
                 let mut outer = DynWinRTStruct::new(
                     Some(outer_type.default_value()),
-                    Some(thread::current().id()),
+                    Some(NativeOwner::current()),
                     true,
                 );
                 outer
@@ -5875,7 +6060,7 @@ pub(crate) mod tests {
                 let struct_type = TABLE.struct_type("Tests.PartialAgilityObject", &[field_type]);
                 let mut direct = DynWinRTStruct::new(
                     Some(struct_type.default_value()),
-                    Some(thread::current().id()),
+                    Some(NativeOwner::current()),
                     true,
                 );
                 direct
@@ -5950,14 +6135,14 @@ pub(crate) mod tests {
             inner_data.set_field_object(0, Some(&source)).unwrap();
             let direct = Bound::new(
                 py,
-                DynWinRTStruct::new(Some(inner_data.clone()), Some(thread::current().id()), true),
+                DynWinRTStruct::new(Some(inner_data.clone()), Some(NativeOwner::current()), true),
             )
             .unwrap();
             let mut outer_data = outer_type.default_value();
             outer_data.set_field_struct_checked(0, &inner_data).unwrap();
             let outer = Bound::new(
                 py,
-                DynWinRTStruct::new(Some(outer_data), Some(thread::current().id()), true),
+                DynWinRTStruct::new(Some(outer_data), Some(NativeOwner::current()), true),
             )
             .unwrap();
 
@@ -5985,7 +6170,7 @@ pub(crate) mod tests {
                 py,
                 DynWinRTStruct::new(
                     Some(incompatible_type.default_value()),
-                    Some(thread::current().id()),
+                    Some(NativeOwner::current()),
                     true,
                 ),
             )
@@ -6000,7 +6185,7 @@ pub(crate) mod tests {
             assert!(outer.borrow().2);
 
             // Foreign-thread pre-check rejection must also leave `self.2` intact.
-            let foreign_owner = thread::spawn(|| thread::current().id()).join().unwrap();
+            let foreign_owner = thread::spawn(NativeOwner::current).join().unwrap();
             let foreign_outer = Bound::new(
                 py,
                 DynWinRTStruct::new(Some(outer_type.default_value()), Some(foreign_owner), true),
@@ -6153,14 +6338,14 @@ pub(crate) mod tests {
                 data.set_field(1, 7i32);
                 let target = Py::new(
                     py,
-                    DynWinRTStruct::new(Some(data), Some(thread::current().id()), true),
+                    DynWinRTStruct::new(Some(data), Some(NativeOwner::current()), true),
                 )
                 .unwrap();
                 let outer = Py::new(
                     py,
                     DynWinRTStruct::new(
                         Some(outer_type.default_value()),
-                        Some(thread::current().id()),
+                        Some(NativeOwner::current()),
                         true,
                     ),
                 )
@@ -6243,7 +6428,7 @@ pub(crate) mod tests {
                 BlockingLeaseProbe::arm(&probe);
                 let outer = Py::new(
                     py,
-                    DynWinRTStruct::new(Some(outer_data), Some(thread::current().id()), true),
+                    DynWinRTStruct::new(Some(outer_data), Some(NativeOwner::current()), true),
                 )
                 .unwrap();
                 let nested =
@@ -7620,7 +7805,7 @@ pub(crate) mod tests {
                 TABLE.interface(IUnknown::IID),
                 &[dynwinrt::WinRTValue::Object(source.clone())],
             )),
-            Some(thread::current().id()),
+            Some(NativeOwner::current()),
             false,
         );
         let inner_type = TABLE.struct_type(
@@ -7633,7 +7818,7 @@ pub(crate) mod tests {
         let mut record = outer_type.default_value();
         record.set_field_struct_checked(0, &inner).unwrap();
         drop(inner);
-        let structured = DynWinRTStruct::new(Some(record), Some(thread::current().id()), false);
+        let structured = DynWinRTStruct::new(Some(record), Some(NativeOwner::current()), false);
         let cotaskmem = QueryProbe::received_finalization_array(&source, false);
         let cotaskmem_nested = QueryProbe::received_finalization_array(&source, true);
         let callback =
@@ -7647,7 +7832,7 @@ pub(crate) mod tests {
                 )
                 .unwrap(),
             ),
-            Some(thread::current().id()),
+            Some(NativeOwner::current()),
         );
         let (mut element_factory, factory_interface) = Python::attach(|py| {
             let callback = py.eval(c"lambda args: None", None, None).unwrap().unbind();
@@ -8036,5 +8221,493 @@ state = {
             "embedded-public-gate-complete: {attempts_after_gate} pre-gate Python attachments, \
              none after gate, three native aliases released on their owner thread"
         );
+    }
+
+    #[test]
+    fn non_agile_owner_rejects_access_and_quarantines_after_entering_managed_sta() {
+        Python::initialize();
+        std::thread::spawn(|| {
+            Python::attach(|py| {
+                dynwinrt::ensure_winrt_apartment().unwrap();
+                assert_eq!(current_apartment_category(), ApartmentCategory::Mta);
+                let (source, counts) = QueryProbe::new();
+                // Created outside a managed STA (under implicit MTA).
+                let value =
+                    DynWinRTValue::new_managed(dynwinrt::WinRTValue::Object(source.clone()), false);
+                let dropped_in_sta =
+                    DynWinRTValue::new_managed(dynwinrt::WinRTValue::Object(source.clone()), false);
+                assert!(value.ensure_live().is_ok());
+
+                let mut sta = RoApartment::new(Some(RO_INIT_SINGLETHREADED.0)).unwrap();
+                sta.initialize().unwrap();
+
+                let access_error = value.ensure_live().unwrap_err();
+                assert!(access_error.is_instance_of::<PyRuntimeError>(py));
+                assert!(
+                    access_error
+                        .to_string()
+                        .contains("thread apartment changed")
+                );
+
+                let releases_before = counts.releases.load(Ordering::SeqCst);
+                drop(dropped_in_sta);
+                assert_eq!(
+                    counts.releases.load(Ordering::SeqCst),
+                    releases_before,
+                    "dropping a non-agile implicit-MTA value inside managed STA must quarantine it"
+                );
+
+                sta.uninitialize("RoApartment.close()").unwrap();
+
+                // After leaving managed STA, the owner apartment matches again.
+                assert!(value.ensure_live().is_ok());
+                let mut value = value;
+                value.release().unwrap();
+                assert_eq!(counts.releases.load(Ordering::SeqCst), releases_before + 1);
+                drop(source);
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn existing_host_and_manual_sta_keep_preexisting_non_agile_objects_accessible() {
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+        };
+        use windows::Win32::System::WinRT::RoUninitialize;
+
+        Python::initialize();
+
+        // (a) External COM host STA (CoInitializeEx) + nested RoApartment(STA) / ro_initialize(STA).
+        std::thread::spawn(|| {
+            Python::attach(|_py| {
+                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+                    .ok()
+                    .unwrap();
+                let (source, counts) = QueryProbe::new();
+                let mut preexisting =
+                    DynWinRTValue::new_managed(dynwinrt::WinRTValue::Object(source.clone()), false);
+                assert!(preexisting.ensure_live().is_ok());
+
+                let mut nested_apartment =
+                    RoApartment::new(Some(RO_INIT_SINGLETHREADED.0)).unwrap();
+                nested_apartment.initialize().unwrap();
+                assert!(preexisting.ensure_live().is_ok());
+
+                ro_initialize(Some(RO_INIT_SINGLETHREADED.0)).unwrap();
+                assert!(preexisting.ensure_live().is_ok());
+                test_ro_uninitialize().unwrap();
+                assert!(preexisting.ensure_live().is_ok());
+
+                nested_apartment
+                    .uninitialize("RoApartment.close()")
+                    .unwrap();
+                assert!(preexisting.ensure_live().is_ok());
+
+                let releases_before = counts.releases.load(Ordering::SeqCst);
+                preexisting.release().unwrap();
+                assert_eq!(counts.releases.load(Ordering::SeqCst), releases_before + 1);
+                drop(source);
+                unsafe { CoUninitialize() };
+            });
+        })
+        .join()
+        .unwrap();
+
+        // (b) External WinRT host STA (RoInitialize) + nested RoApartment(STA).
+        std::thread::spawn(|| {
+            Python::attach(|_py| {
+                unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.unwrap();
+                let (source, counts) = QueryProbe::new();
+                let mut preexisting =
+                    DynWinRTValue::new_managed(dynwinrt::WinRTValue::Object(source.clone()), false);
+
+                let mut nested_apartment =
+                    RoApartment::new(Some(RO_INIT_SINGLETHREADED.0)).unwrap();
+                nested_apartment.initialize().unwrap();
+                assert!(preexisting.ensure_live().is_ok());
+                nested_apartment
+                    .uninitialize("RoApartment.close()")
+                    .unwrap();
+                assert!(preexisting.ensure_live().is_ok());
+
+                let releases_before = counts.releases.load(Ordering::SeqCst);
+                preexisting.release().unwrap();
+                assert_eq!(counts.releases.load(Ordering::SeqCst), releases_before + 1);
+                drop(source);
+                unsafe { RoUninitialize() };
+            });
+        })
+        .join()
+        .unwrap();
+
+        // (c) Prior manual ro_initialize(STA) + nested RoApartment(STA).
+        std::thread::spawn(|| {
+            Python::attach(|_py| {
+                ro_initialize(Some(RO_INIT_SINGLETHREADED.0)).unwrap();
+                let (source, counts) = QueryProbe::new();
+                let mut preexisting =
+                    DynWinRTValue::new_managed(dynwinrt::WinRTValue::Object(source.clone()), false);
+
+                let mut nested_apartment =
+                    RoApartment::new(Some(RO_INIT_SINGLETHREADED.0)).unwrap();
+                nested_apartment.initialize().unwrap();
+                assert!(preexisting.ensure_live().is_ok());
+                nested_apartment
+                    .uninitialize("RoApartment.close()")
+                    .unwrap();
+                assert!(preexisting.ensure_live().is_ok());
+
+                let releases_before = counts.releases.load(Ordering::SeqCst);
+                preexisting.release().unwrap();
+                assert_eq!(counts.releases.load(Ordering::SeqCst), releases_before + 1);
+                drop(source);
+                test_ro_uninitialize().unwrap();
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn manual_ro_initialize_sta_rejects_and_quarantines_non_agile_implicit_mta_owners() {
+        Python::initialize();
+        std::thread::spawn(|| {
+            Python::attach(|py| {
+                dynwinrt::ensure_winrt_apartment().unwrap();
+                assert_eq!(current_apartment_category(), ApartmentCategory::Mta);
+                let (source, counts) = QueryProbe::new();
+                let mut value =
+                    DynWinRTValue::new_managed(dynwinrt::WinRTValue::Object(source.clone()), false);
+                let dropped_in_manual_sta =
+                    DynWinRTValue::new_managed(dynwinrt::WinRTValue::Object(source.clone()), false);
+                assert!(value.ensure_live().is_ok());
+
+                ro_initialize(Some(RO_INIT_SINGLETHREADED.0)).unwrap();
+
+                let access_error = value.ensure_live().unwrap_err();
+                assert!(access_error.is_instance_of::<PyRuntimeError>(py));
+                assert!(
+                    access_error
+                        .to_string()
+                        .contains("thread apartment changed")
+                );
+
+                let release_error = value.release().unwrap_err();
+                assert!(release_error.is_instance_of::<PyRuntimeError>(py));
+                assert!(
+                    release_error
+                        .to_string()
+                        .contains("thread apartment changed")
+                );
+
+                let releases_before = counts.releases.load(Ordering::SeqCst);
+                drop(dropped_in_manual_sta);
+                assert_eq!(
+                    counts.releases.load(Ordering::SeqCst),
+                    releases_before,
+                    "dropping a non-agile implicit-MTA value inside manual STA must quarantine it"
+                );
+
+                test_ro_uninitialize().unwrap();
+
+                assert!(value.ensure_live().is_ok());
+                value.release().unwrap();
+                assert_eq!(counts.releases.load(Ordering::SeqCst), releases_before + 1);
+                drop(source);
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn external_sta_and_implicit_mta_transitions_block_and_quarantine_non_agile_owners() {
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+        };
+
+        Python::initialize();
+
+        // Transitions (1) & (2): Implicit MTA -> external STA -> nested RoApartment(STA).
+        std::thread::spawn(|| {
+            Python::attach(|py| {
+                // Ensure the process implicit MTA is active on this thread (depth == 0).
+                let _factory =
+                    dynwinrt::ro_get_activation_factory_2(&HSTRING::from("Windows.Foundation.Uri"))
+                        .unwrap();
+                assert_eq!(managed_apartment_depth(), 0);
+                assert_eq!(current_apartment_category(), ApartmentCategory::Mta);
+
+                let (source, counts) = QueryProbe::new();
+                let mut mta_value =
+                    DynWinRTValue::new_managed(dynwinrt::WinRTValue::Object(source.clone()), false);
+                let dropped_in_ext_sta =
+                    DynWinRTValue::new_managed(dynwinrt::WinRTValue::Object(source.clone()), false);
+                assert!(mta_value.ensure_live().is_ok());
+
+                // (1) Enter external STA directly via CoInitializeEx (depth remains 0).
+                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+                    .ok()
+                    .unwrap();
+                assert_eq!(current_apartment_category(), ApartmentCategory::Sta);
+
+                let err = mta_value.ensure_live().unwrap_err();
+                assert!(err.is_instance_of::<PyRuntimeError>(py));
+                assert!(
+                    err.to_string()
+                        .contains("thread apartment changed from MTA to STA"),
+                    "{err}"
+                );
+                assert!(mta_value.release().is_err());
+
+                let releases_before = counts.releases.load(Ordering::SeqCst);
+                drop(dropped_in_ext_sta);
+                assert_eq!(
+                    counts.releases.load(Ordering::SeqCst),
+                    releases_before,
+                    "dropping a non-agile implicit-MTA value in external STA must quarantine it"
+                );
+
+                // Create an external-STA object while in external STA.
+                let mut ext_sta_value =
+                    DynWinRTValue::new_managed(dynwinrt::WinRTValue::Object(source.clone()), false);
+                assert!(ext_sta_value.ensure_live().is_ok());
+
+                // (2) Nest RoApartment(STA) on top of the external STA (was_already_sta == true).
+                let mut nested_sta = RoApartment::new(Some(RO_INIT_SINGLETHREADED.0)).unwrap();
+                nested_sta.initialize().unwrap();
+                assert!(
+                    mta_value.ensure_live().is_err(),
+                    "non-agile implicit-MTA object must stay blocked inside nested RoApartment(STA)"
+                );
+                assert!(
+                    ext_sta_value.ensure_live().is_ok(),
+                    "pre-existing external-STA object must stay accessible inside nested RoApartment(STA)"
+                );
+                nested_sta.uninitialize("RoApartment.close()").unwrap();
+
+                // (3) CoUninitialize external STA back to implicit MTA: external-STA object must
+                // now be blocked on access/release and quarantined on drop.
+                let dropped_after_ext_sta =
+                    DynWinRTValue::new_managed(dynwinrt::WinRTValue::Object(source.clone()), false);
+                unsafe { CoUninitialize() };
+                assert_eq!(current_apartment_category(), ApartmentCategory::Mta);
+
+                let sta_err = ext_sta_value.ensure_live().unwrap_err();
+                assert!(sta_err.is_instance_of::<PyRuntimeError>(py));
+                assert!(
+                    sta_err
+                        .to_string()
+                        .contains("thread apartment changed from STA to MTA"),
+                    "{sta_err}"
+                );
+                assert!(ext_sta_value.release().is_err());
+
+                let releases_after_uninit = counts.releases.load(Ordering::SeqCst);
+                drop(dropped_after_ext_sta);
+                drop(ext_sta_value);
+                assert_eq!(
+                    counts.releases.load(Ordering::SeqCst),
+                    releases_after_uninit,
+                    "dropping a non-agile external-STA value after CoUninitialize must quarantine it"
+                );
+
+                // The implicit-MTA object is usable and releasable again back in implicit MTA.
+                assert!(mta_value.ensure_live().is_ok());
+                mta_value.release().unwrap();
+                assert_eq!(
+                    counts.releases.load(Ordering::SeqCst),
+                    releases_after_uninit + 1
+                );
+                drop(source);
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn callback_native_argument_protects_non_agile_objects_without_managed_apartment() {
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+        };
+
+        Python::initialize();
+        std::thread::spawn(|| {
+            let (source, counts) = QueryProbe::new();
+            let (for_foreign_access, for_foreign_drop, for_sta_switch, for_sta_drop) =
+                Python::attach(|py| {
+                    let _factory = dynwinrt::ro_get_activation_factory_2(&HSTRING::from(
+                        "Windows.Foundation.Uri",
+                    ))
+                    .unwrap();
+                    assert_eq!(managed_apartment_depth(), 0);
+                    assert_eq!(current_apartment_category(), ApartmentCategory::Mta);
+
+                    let a =
+                        callback_native_argument(py, dynwinrt::WinRTValue::Object(source.clone()))
+                            .unwrap();
+                    let b =
+                        callback_native_argument(py, dynwinrt::WinRTValue::Object(source.clone()))
+                            .unwrap();
+                    let c =
+                        callback_native_argument(py, dynwinrt::WinRTValue::Object(source.clone()))
+                            .unwrap();
+                    let d =
+                        callback_native_argument(py, dynwinrt::WinRTValue::Object(source.clone()))
+                            .unwrap();
+                    assert!(a.borrow(py).ensure_live().is_ok());
+                    (a, b, c, d)
+                });
+
+            // Foreign thread access & release fail; foreign drop quarantines without Release.
+            let releases_before_foreign = counts.releases.load(Ordering::SeqCst);
+            let for_foreign_access = std::thread::spawn(move || {
+                Python::attach(|py| {
+                    let err = for_foreign_access.borrow(py).ensure_live().unwrap_err();
+                    assert!(err.is_instance_of::<PyRuntimeError>(py));
+                    assert!(err.to_string().contains("owning COM apartment thread"));
+                    assert!(for_foreign_access.borrow_mut(py).release().is_err());
+                    drop(for_foreign_drop);
+                });
+                for_foreign_access
+            })
+            .join()
+            .unwrap();
+            assert_eq!(counts.wrong_thread_releases.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                counts.releases.load(Ordering::SeqCst),
+                releases_before_foreign
+            );
+
+            // Same-thread switch to external STA rejects access/release and quarantines drop.
+            Python::attach(|py| {
+                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+                    .ok()
+                    .unwrap();
+                let err = for_sta_switch.borrow(py).ensure_live().unwrap_err();
+                assert!(err.is_instance_of::<PyRuntimeError>(py));
+                assert!(
+                    err.to_string()
+                        .contains("thread apartment changed from MTA to STA"),
+                    "{err}"
+                );
+                assert!(for_sta_switch.borrow_mut(py).release().is_err());
+                let releases_before_sta_drop = counts.releases.load(Ordering::SeqCst);
+                drop(for_sta_drop);
+                assert_eq!(
+                    counts.releases.load(Ordering::SeqCst),
+                    releases_before_sta_drop
+                );
+                unsafe { CoUninitialize() };
+
+                // Back in implicit MTA: owner-thread release succeeds cleanly.
+                for_foreign_access.borrow_mut(py).release().unwrap();
+                for_sta_switch.borrow_mut(py).release().unwrap();
+                assert_eq!(
+                    counts.releases.load(Ordering::SeqCst),
+                    releases_before_sta_drop + 2
+                );
+            });
+            drop(source);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn struct_setters_reject_non_agile_fields_after_same_thread_apartment_switch() {
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+        };
+
+        Python::initialize();
+        std::thread::spawn(|| {
+            Python::attach(|py| {
+                let _factory =
+                    dynwinrt::ro_get_activation_factory_2(&HSTRING::from("Windows.Foundation.Uri"))
+                        .unwrap();
+                assert_eq!(managed_apartment_depth(), 0);
+                assert_eq!(current_apartment_category(), ApartmentCategory::Mta);
+
+                let field_type = TABLE.interface(QueryProbe::SUPPORTED);
+                let inner_type = TABLE.struct_type("Tests.SameThreadSwitchInner", &[field_type]);
+                let outer_type =
+                    TABLE.struct_type("Tests.SameThreadSwitchOuter", &[inner_type.clone()]);
+
+                // Agile structs created under implicit MTA.
+                let mta_direct = Bound::new(
+                    py,
+                    DynWinRTStruct::new(
+                        Some(inner_type.default_value()),
+                        Some(NativeOwner::current()),
+                        true,
+                    ),
+                )
+                .unwrap();
+                let mta_outer = Bound::new(
+                    py,
+                    DynWinRTStruct::new(
+                        Some(outer_type.default_value()),
+                        Some(NativeOwner::current()),
+                        true,
+                    ),
+                )
+                .unwrap();
+
+                // Switch same thread to external STA and try storing STA non-agile fields.
+                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+                    .ok()
+                    .unwrap();
+                let (source, _counts) = QueryProbe::new();
+                let sta_obj = Bound::new(
+                    py,
+                    DynWinRTValue::new_managed(dynwinrt::WinRTValue::Object(source.clone()), false),
+                )
+                .unwrap();
+                let mut sta_inner_data = inner_type.default_value();
+                sta_inner_data.set_field_object(0, Some(&source)).unwrap();
+                let sta_inner = Bound::new(
+                    py,
+                    DynWinRTStruct::new(Some(sta_inner_data), Some(NativeOwner::current()), false),
+                )
+                .unwrap();
+
+                let err = DynWinRTStruct::set_object(&mta_direct, 0, &sta_obj).unwrap_err();
+                assert!(err.to_string().contains("non-agile"), "{err}");
+                assert!(mta_direct.borrow().2);
+
+                let err = DynWinRTStruct::set_struct(&mta_outer, 0, &sta_inner).unwrap_err();
+                assert!(err.to_string().contains("non-agile"), "{err}");
+                assert!(mta_outer.borrow().2);
+
+                sta_inner.borrow_mut().release().unwrap();
+                sta_obj.borrow_mut().release().unwrap();
+                unsafe { CoUninitialize() };
+
+                // Also verify RoApartment(RO_INIT_SINGLETHREADED) transition.
+                let mut sta_apt = RoApartment::new(Some(RO_INIT_SINGLETHREADED.0)).unwrap();
+                sta_apt.initialize().unwrap();
+                let sta_obj2 = Bound::new(
+                    py,
+                    DynWinRTValue::new_managed(dynwinrt::WinRTValue::Object(source.clone()), false),
+                )
+                .unwrap();
+                let err = DynWinRTStruct::set_object(&mta_direct, 0, &sta_obj2).unwrap_err();
+                assert!(err.to_string().contains("non-agile"), "{err}");
+                assert!(mta_direct.borrow().2);
+                sta_obj2.borrow_mut().release().unwrap();
+                sta_apt.uninitialize("RoApartment.close()").unwrap();
+
+                mta_direct.borrow_mut().release().unwrap();
+                mta_outer.borrow_mut().release().unwrap();
+                drop(source);
+            });
+        })
+        .join()
+        .unwrap();
     }
 }

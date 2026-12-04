@@ -13,9 +13,9 @@ pub(crate) static UNRAISABLE_HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::M
 /// Guidance appended to the Windows description of specific HRESULTs.
 const HRESULT_HINTS: &[(HRESULT, &str)] = &[(
     CO_E_NOTINITIALIZED,
-    "WinRT is not initialized on this thread; use `with dynwinrt.RoApartment():` \
-     (or call `dynwinrt.ro_initialize(dynwinrt.RO_INIT_MULTITHREADED)`) before calling \
-     WinRT APIs.",
+    "COM/WinRT is not initialized on this thread; ordinary WinRT APIs initialize \
+     an implicit MTA automatically, or use `with dynwinrt.RoApartment():` \
+     (`RO_INIT_SINGLETHREADED` for STA/UI threads) when explicit apartment control is needed.",
 )];
 
 fn hresult_hint(code: HRESULT) -> Option<&'static str> {
@@ -169,6 +169,23 @@ mod tests {
             );
             assert_eq!(winerror, E_POINTER.0);
             assert!(!message.contains("RoApartment"), "{message}");
+        });
+    }
+
+    #[test]
+    fn co_e_notinitialized_reports_implicit_mta_and_sta_guidance() {
+        Python::initialize();
+        Python::attach(|py| {
+            let error = map_windows_error(windows::core::Error::from_hresult(CO_E_NOTINITIALIZED));
+            let (winerror, errno, message) = os_error_fields(py, error);
+            assert_eq!(winerror, CO_E_NOTINITIALIZED.0);
+            assert_eq!(errno, 22);
+            assert!(message.contains("implicit MTA"), "{message}");
+            assert!(
+                message.contains("with dynwinrt.RoApartment():"),
+                "{message}"
+            );
+            assert!(message.contains("RO_INIT_SINGLETHREADED"), "{message}");
         });
     }
 }

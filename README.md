@@ -81,11 +81,9 @@ npx dynwinrt-codegen generate `
 Save this as `example.cjs`:
 
 ```js
-const { roInitialize } = require('@microsoft/dynwinrt');
 const { Uri } = require('./generated');
 const { releaseProjected } = require('./generated/lifetime');
 
-roInitialize(1); // Initialize WinRT on this thread (MTA).
 const uri = new Uri('https://example.com/path?q=1');
 try {
   console.log(uri.host); // "example.com"
@@ -98,7 +96,9 @@ try {
 node .\example.cjs
 ```
 
-The generated `.js` files run directly; accompanying `.d.ts` files provide
+Ordinary WinRT calls lazily initialize an implicit multithreaded apartment
+(MTA); call `roInitialize(0)` before WinUI 3 or other STA-only APIs. The
+generated `.js` files run directly; accompanying `.d.ts` files provide
 IntelliSense and TypeScript type checking.
 
 ### Python
@@ -121,21 +121,21 @@ python -m pip install .\generated_uri
 Save this as `example.py`:
 
 ```python
-from dynwinrt import RoApartment, projected_lifetime_scope
 from generated_uri.windows.foundation import Uri
 
-with RoApartment(), projected_lifetime_scope():
-    uri = Uri("https://example.com/path?q=1")
-    print(uri.host)  # "example.com"
+uri = Uri("https://example.com/path?q=1")
+print(uri.host)  # "example.com"
 ```
 
 ```powershell
 python .\example.py
 ```
 
-`RoApartment()` initializes WinRT on the current thread (multithreaded by
-default). The lifetime scope releases generated wrappers before the apartment
-closes.
+Ordinary WinRT calls lazily initialize an implicit multithreaded apartment
+(MTA), and CPython reference counting releases ordinary wrappers automatically
+(use `with` for `IClosable` resources such as streams and files). For WinUI 3,
+STA threads, or deterministic teardown boundaries, opt in to explicit
+`RoApartment(RO_INIT_SINGLETHREADED)` and `projected_lifetime_scope()`.
 
 ## Examples
 

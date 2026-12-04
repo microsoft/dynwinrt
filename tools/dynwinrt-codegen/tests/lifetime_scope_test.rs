@@ -164,6 +164,20 @@ if (stable.released !== 1 || flaky.attempts !== 1) throw new Error('first releas
 retryScope.dispose();
 if (!retryScope.disposed) throw new Error('retried scope was not disposed');
 if (stable.released !== 1 || flaky.attempts !== 2) throw new Error('retry did not retain only failed values');
+
+if (typeof Symbol.dispose === 'symbol') {
+  const disposableValue = { released: 0, release() { this.released += 1; } };
+  const disposableScope = lifetime.createProjectedLifetimeScope();
+  if (typeof disposableScope[Symbol.dispose] !== 'function') {
+    throw new Error('ProjectedLifetimeScope is missing [Symbol.dispose]()');
+  }
+  lifetime.trackProjectedValue(disposableValue, 'Disposable');
+  disposableScope[Symbol.dispose]();
+  disposableScope[Symbol.dispose]();
+  if (!disposableScope.disposed || disposableValue.released !== 1) {
+    throw new Error('[Symbol.dispose]() did not dispose idempotently');
+  }
+}
 "#;
     let result = Command::new(node)
         .args(["-e", script])

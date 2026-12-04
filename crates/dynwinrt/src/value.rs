@@ -2,7 +2,6 @@
 // Licensed under the MIT License.
 
 use libffi::middle::Arg;
-use windows::Win32::System::WinRT::IActivationFactory;
 use windows_core::{GUID, IUnknown, Interface};
 use windows_future::IAsyncInfo;
 
@@ -170,13 +169,7 @@ unsafe impl Sync for WinRTValue {}
 
 impl WinRTValue {
     pub fn from_activation_factory(name: &windows::core::HSTRING) -> result::Result<WinRTValue> {
-        let factory = unsafe {
-            windows::Win32::System::WinRT::RoGetActivationFactory::<IActivationFactory>(name)
-        };
-        match factory {
-            Ok(factory) => Ok(WinRTValue::Object(factory.cast()?)),
-            Err(e) => Err(result::Error::WindowsError(e)),
-        }
+        crate::roapi::ro_get_activation_factory_2(name)
     }
 
     pub fn as_hstring(&self) -> Option<windows::core::HSTRING> {

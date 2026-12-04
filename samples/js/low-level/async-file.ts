@@ -5,12 +5,11 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DynWinRtValue, roInitialize } from '@microsoft/dynwinrt'
+import { DynWinRtValue } from '@microsoft/dynwinrt'
 import { registerAsyncFile } from './contracts.ts'
 import { runExample } from './example.ts'
 
 process.exitCode = await runExample('async-file', async ({ own, defer }) => {
-    roInitialize(1)
     const directory = mkdtempSync(join(tmpdir(), 'dynwinrt-low-level-'))
     defer('owned temporary directory', () => rmSync(directory, { recursive: true }))
     const filename = join(directory, 'input.txt')

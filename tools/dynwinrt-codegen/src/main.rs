@@ -4117,6 +4117,9 @@ function createProjectedLifetimeScope() {\n\
       activeScope = previousScope;\n\
     },\n\
   };\n\
+  if (typeof Symbol !== 'undefined' && typeof Symbol.dispose === 'symbol') {\n\
+    scope[Symbol.dispose] = () => scope.dispose();\n\
+  }\n\
   activeScope = scope;\n\
   return scope;\n\
 }\n\
@@ -4147,10 +4150,15 @@ export interface ProjectedType<T extends object> {\n\
  */\n\
 export declare function projectAs<T extends object>(value: unknown, type: ProjectedType<T>): T;\n\
 export declare function releaseProjected(value: object): void;\n\
-export interface ProjectedLifetimeScope {\n\
+type _DisposableProjectedLifetimeScope = SymbolConstructor extends {\n\
+  readonly dispose: infer DisposeSymbol extends symbol;\n\
+}\n\
+  ? { [K in DisposeSymbol]: () => void }\n\
+  : {};\n\
+export type ProjectedLifetimeScope = {\n\
   readonly disposed: boolean;\n\
   dispose(): void;\n\
-}\n\
+} & _DisposableProjectedLifetimeScope;\n\
 export declare function createProjectedLifetimeScope(): ProjectedLifetimeScope;\n";
     let js_path = output_dir.join("lifetime.js");
     let dts_path = output_dir.join("lifetime.d.ts");

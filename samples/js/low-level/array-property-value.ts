@@ -2,12 +2,11 @@
 // Licensed under the MIT License.
 
 import assert from 'node:assert/strict'
-import { DynWinRtArray, DynWinRtValue, roInitialize } from '@microsoft/dynwinrt'
+import { DynWinRtArray, DynWinRtValue } from '@microsoft/dynwinrt'
 import { registerPropertyValue } from './contracts.ts'
 import { runExample } from './example.ts'
 
 process.exitCode = await runExample('array-property-value', ({ own }) => {
-    roInitialize(1)
     const { factory, property } = registerPropertyValue()
     const activation = own(DynWinRtValue.activationFactory('Windows.Foundation.PropertyValue'))
     const factoryObject = own(activation.cast(factory.iid()))
