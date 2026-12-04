@@ -3482,9 +3482,15 @@ impl DynWinRTValue {
         let element_type = element_type.0.clone();
         let iids = TABLE.vector_iids(&element_type);
         let vector = detach_native(py, wrt_items.as_slice(), move |wrt_items| {
+            let items_agile = wrt_items.iter().try_fold(true, |acc, item| {
+                Ok::<_, dynwinrt::Error>(acc && native_value_is_agile_core(item)?)
+            })?;
             let vector =
                 dynwinrt::vector::create_vector_from_values(wrt_items, &element_type, iids)?;
-            DetachedValue::resolve(dynwinrt::WinRTValue::Object(vector))
+            Ok::<_, dynwinrt::Error>(DetachedValue::with_known_agility(
+                dynwinrt::WinRTValue::Object(vector),
+                items_agile,
+            ))
         })
         .map_err(map_dynwinrt_error)?;
         tracked_detached_value(py, vector)
@@ -3513,8 +3519,16 @@ impl DynWinRTValue {
         let entries: Vec<(dynwinrt::WinRTValue, dynwinrt::WinRTValue)> =
             keys.into_iter().zip(values).collect();
         let map = detach_native(py, entries.as_slice(), move |entries| {
+            let items_agile = entries.iter().try_fold(true, |acc, (k, v)| {
+                Ok::<_, dynwinrt::Error>(
+                    acc && native_value_is_agile_core(k)? && native_value_is_agile_core(v)?,
+                )
+            })?;
             let map = dynwinrt::map::create_map_from_values(entries, &key_type, &value_type, iids)?;
-            DetachedValue::resolve(dynwinrt::WinRTValue::Object(map))
+            Ok::<_, dynwinrt::Error>(DetachedValue::with_known_agility(
+                dynwinrt::WinRTValue::Object(map),
+                items_agile,
+            ))
         })
         .map_err(map_dynwinrt_error)?;
         tracked_detached_value(py, map)

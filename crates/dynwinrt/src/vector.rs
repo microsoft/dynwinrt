@@ -1062,9 +1062,11 @@ impl SingleThreadedIterator {
 /// Validates the complete IID set, exact element types, native argument ABI,
 /// and ownership before publication. Supports all WinRT scalar types (including
 /// `f32`, `f64`, `GUID`, and x86 `i64`/`u64`), `HSTRING`, COM references, and
-/// validated POD structs of any size across x64, ARM64, and i686.
-/// Struct fields compare by value, ignoring padding; floating values use
-/// numerical equality (`+0 == -0`, `NaN != NaN`).
+/// validated structs of any size (both POD and non-POD recursively containing
+/// `HSTRING` and/or COM references) across x64, ARM64, and i686.
+/// Struct fields compare by value, ignoring padding (`HSTRING` by content, COM
+/// fields by pointer identity, floating values numerically with `+0 == -0` and
+/// `NaN != NaN`).
 pub fn create_vector_from_values(
     items: &[crate::WinRTValue],
     element_type: &crate::TypeHandle,
@@ -1188,6 +1190,10 @@ mod bulk_tests;
 #[cfg(test)]
 #[path = "vector_abi_tests.rs"]
 mod abi_tests;
+
+#[cfg(test)]
+#[path = "vector_owned_struct_tests.rs"]
+mod owned_struct_tests;
 
 #[cfg(test)]
 #[allow(unused_must_use)]

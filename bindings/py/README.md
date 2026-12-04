@@ -518,14 +518,14 @@ sequences/mappings, not to consuming collections returned by Windows.
 | Boolean, integers (including I64/U64), F32, F64, Char16, GUID, enum, HRESULT | Supported | Supported | Supported |
 | HSTRING; owned nullable interface/object references | Supported | Supported | Supported |
 | Validated POD structs (any size, nested, HFA, or padded) in vectors and maps | Supported | Supported | Supported |
-| Structs recursively containing HSTRING or COM references | Rejected | Rejected | Rejected |
+| Validated non-POD structs recursively containing `HSTRING` and/or COM references | Supported | Supported | Supported |
+| Empty structs, arrays/open generics, or zero-IID interface fields | Rejected | Rejected | Rejected |
 
-POD means a validated, reference-free native layout with checked natural field
-offsets, size, and alignment. Single-word scalars, `HSTRING`, COM references,
-and target-compatible single-word non-HFA POD structs use the word fast path;
-top-level `f32`/`f64`/`GUID`, x86 `i64`/`u64`, ARM64 HFAs, and multi-word or
-indirect POD structs use contiguous `Layout`-aligned storage and cached libffi
-by-value vtable closures (see
+Single-word scalars, `HSTRING`, COM references, and target-compatible
+single-word non-HFA POD structs use the word fast path; top-level
+`f32`/`f64`/`GUID`, x86 `i64`/`u64`, ARM64 HFAs, multi-word or indirect POD
+structs, and all non-POD structs use contiguous `Layout`-aligned storage and
+cached libffi by-value vtable closures (see
 [WinRT dynamic collection producers](../../docs/architecture/winrt-collections.md)).
 
 Structs and typed enums require exact type identity, not a matching byte size
@@ -533,7 +533,8 @@ or shape. Scalars require the matching value variant, except U16 inputs for
 Char16, I32 inputs for signed enum/HRESULT, U32 inputs for unsigned enum, and
 range-checked I32 inputs for I8/U8/Char16. For example, `from_i32(255)` is
 accepted for U8; `from_i32(257)` raises instead of wrapping. Reference inputs
-are retained and queried for the declared IID; an incompatible interface raises, while
+(and non-null COM fields inside structs) are retained and queried for the
+declared IID; an incompatible interface raises, while
 `DynWinRTValue.null_value()` remains a null reference.
 
 WinRT enums preserve their metadata-declared `Int32` or `UInt32` backing type.
@@ -545,11 +546,13 @@ through `0xffffffff`. Unsigned enum arrays and struct fields use the U32
 accessors, and their generic interface IIDs include the `u4` signature.
 Update the runtime and regenerate wrappers together.
 
-For POD structs and floating scalars, vector `IndexOf` and map key operations
+For structs and floating scalars, vector `IndexOf` and map key operations
 compare metadata-declared leaves by value, including nested fields, and ignore
-padding. Floating values use numerical equality: `+0` and `-0` match, while NaN
-does not match even the same NaN bits. This also applies to collection views; a
-NaN-containing key is not found by lookup. Stored bits are not normalized.
+padding. `HSTRING` fields compare by string content, COM reference fields
+compare by pointer identity, and floating values use numerical equality: `+0`
+and `-0` match, while NaN does not match even the same NaN bits. This also
+applies to collection views; a NaN-containing key is not found by lookup.
+Stored bits are not normalized.
 Map construction uses the same comparison as `Insert`: the last value for an
 equal key wins, retaining the first key's bits and iteration position.
 
@@ -562,8 +565,7 @@ The metadata-free `create_value_vector` retains packed-byte equality, including
 padding, rather than metadata-directed field equality.
 Unsupported layouts raise
 `RuntimeError`; HRESULT-backed type, range, or QueryInterface failures raise
-`OSError`. Support for structs recursively containing `HSTRING` or COM references
-is tracked in [microsoft/dynwinrt#161](https://github.com/microsoft/dynwinrt/issues/161).
+`OSError`.
 
 ## Raw object projection
 

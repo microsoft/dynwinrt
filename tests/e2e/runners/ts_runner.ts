@@ -785,7 +785,7 @@ async function runCheck(
         DynWinRtType,
         DynWinRtValue,
         WinGuid,
-      } = require(JS_BINDING_DIR);
+      } = runtime;
       const geoType = DynWinRtType.structType(
         "Windows.Devices.Geolocation.BasicGeoposition",
         [DynWinRtType.f64(), DynWinRtType.f64(), DynWinRtType.f64()],
@@ -873,6 +873,45 @@ async function runCheck(
             .invoke(typedVec, [DynWinRtValue.u32(1)])
             .toF64(),
           3.5,
+        );
+
+        // Non-POD struct collections: SortEntry (HSTRING + bool) with content equality
+        const sortType = DynWinRtType.structType(
+          "Windows.Storage.Search.SortEntry",
+          [DynWinRtType.hstring(), DynWinRtType.boolType()],
+        );
+        const se1 = DynWinRtStruct.create(sortType);
+        se1.setHstring(0, "System.ItemName");
+        se1.setU8(1, 1);
+        const se2 = DynWinRtStruct.create(sortType);
+        se2.setHstring(0, "System.ItemName");
+        se2.setU8(1, 1);
+        const sortMap = DynWinRtValue.createMap(
+          [se1.toValue()],
+          [DynWinRtValue.i32(77)],
+          sortType,
+          DynWinRtType.i32(),
+        );
+        owned.push(sortMap);
+        const sortMapIid = DynWinRtType.parameterized(
+          WinGuid.parse("3c2925fe-8519-45c1-aa79-197b6718c1c1"),
+          [sortType, DynWinRtType.i32()],
+        ).iid();
+        const sortMapIface = DynWinRtType.registerInterface(
+          `E2E.SortMap.${sortMapIid.toString()}`,
+          sortMapIid,
+        ).addMethod(
+          "Lookup",
+          new DynWinRtMethodSig().addIn(sortType).addOut(DynWinRtType.i32()),
+        );
+        const typedSortMap = sortMap.cast(sortMapIid);
+        owned.push(typedSortMap);
+        assert.equal(
+          sortMapIface
+            .method(6)
+            .invoke(typedSortMap, [se2.toValue()])
+            .toNumber(),
+          77,
         );
         cr.pass = true;
       } finally {

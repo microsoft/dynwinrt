@@ -8,16 +8,16 @@ _None currently. Reserved for issues that make v0.1 unshippable (crash on happy 
 
 ## P1 — Correctness / quality (near-term)
 
-- [ ] **Complete native struct collection producers**
+- [x] **Complete native struct collection producers**
       ([#161](https://github.com/microsoft/dynwinrt/issues/161)). Typed vector and
-      map factories (`create_vector_from_values` / `create_map_from_values`) now
-      support all scalars (including `f32`, `f64`, `GUID`, and x86 `i64`/`u64`),
-      `HSTRING`, COM references, and validated POD structs of any size across
-      x64, ARM64, and i686 using `ElementSpec`, contiguous aligned storage, and
-      cached `native_callback` closures (see
+      map factories (`create_vector_from_values` / `create_map_from_values`)
+      support all WinRT scalars (including `f32`, `f64`, `GUID`, and x86
+      `i686` `i64`/`u64`), `HSTRING`, COM references, and validated POD and
+      non-POD structs recursively containing `HSTRING` and/or COM references
+      across x64, ARM64, and i686 using `ElementSpec`, contiguous aligned
+      storage, field-aware duplication/release with rollback, and cached
+      `native_callback` closures (see
       [WinRT dynamic collection producers](../architecture/winrt-collections.md)).
-      Remaining work: non-POD structs recursively containing `HSTRING` and/or
-      COM references.
 
 - [x] **WinRT collection bulk element layout**. `IVector`, live and snapshot
       `IVectorView`, and `IIterator.GetMany` use the native element stride, not

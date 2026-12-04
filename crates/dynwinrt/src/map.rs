@@ -631,10 +631,12 @@ pub unsafe fn create_map(entries: Vec<(IUnknown, IUnknown)>, iids: MapIids) -> I
 ///
 /// Keys and values must use the same metadata table. Supports all WinRT scalar
 /// types (including `f32`, `f64`, `GUID`, and x86 `i64`/`u64`), `HSTRING`,
-/// COM references, and validated POD structs of any size across x64, ARM64, and
-/// i686. Reference values are queried for the declared interface.
-/// Admitted struct keys compare their fields by value, ignoring padding.
-/// Floating values use numerical equality: signed zeros match, but NaNs do not.
+/// COM references, and validated structs of any size (both POD and non-POD
+/// recursively containing `HSTRING` and/or COM references) across x64, ARM64,
+/// and i686. Reference values and COM struct fields are queried for the
+/// declared interface. Admitted struct keys compare their fields by value,
+/// ignoring padding (`HSTRING` by content, COM fields by pointer identity,
+/// floating values numerically where signed zeros match and NaNs do not).
 /// Duplicate keys use the same equality as `Insert`: the last value wins while
 /// retaining the first key and its position. Every input pair is validated.
 pub fn create_map_from_values(

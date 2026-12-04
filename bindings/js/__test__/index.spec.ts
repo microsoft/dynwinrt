@@ -2018,23 +2018,90 @@ function collectionProducerRoundTrips(elementType: DynWinRtType, item: DynWinRtV
   }
 }
 
-test('collection producers reject recursively owned structs even when empty', (t) => {
+test('collection producers support recursively owned non-POD structs and reject invalid ones', (t) => {
   const referenceType = DynWinRtType.parameterized(WinGuid.parse('61c17706-2d65-11e0-9ae8-d48564015472'), [
     DynWinRtType.u32(),
   ])
-  for (const [name, fieldType] of [
-    ['String', DynWinRtType.hstring()],
-    ['Reference', referenceType],
-  ] as const) {
-    const inner = DynWinRtType.structType(`CollectionBoundary.Owned${name}`, [fieldType])
-    const outer = DynWinRtType.structType(`CollectionBoundary.NestedOwned${name}`, [inner])
-    for (const type of [inner, outer]) {
-      for (const items of [[], [DynWinRtStruct.create(type).toValue()]]) {
-        for (const producer of collectionProducerCases(type, items)) {
-          t.throws(producer.create, undefined, producer.name)
-        }
-      }
+  const referenceIface = DynWinRtType.registerInterface(
+    'CollectionBoundary.NonPodReference',
+    referenceType.iid(),
+  ).addMethod('get_Value', new DynWinRtMethodSig().addOut(DynWinRtType.u32()))
+
+  // Direct and nested HSTRING structs + HSTRING content equality in map lookup
+  const strInner = DynWinRtType.structType('CollectionBoundary.OwnedString', [
+    DynWinRtType.hstring(),
+    DynWinRtType.boolType(),
+  ])
+  const strOuter = DynWinRtType.structType('CollectionBoundary.NestedOwnedString', [
+    DynWinRtType.u8(),
+    strInner,
+  ])
+  const innerVal = DynWinRtStruct.create(strInner)
+  innerVal.setHstring(0, 'owned \u03bb')
+  innerVal.setU8(1, 1)
+  const outerVal = DynWinRtStruct.create(strOuter)
+  outerVal.setU8(0, 7)
+  outerVal.setStruct(1, innerVal)
+  const [fromStrVec, fromStrMap, strKeyLookup] = collectionProducerRoundTrips(strOuter, outerVal.toValue())
+  t.is(fromStrVec.asStruct().getStruct(1).getHstring(0), 'owned \u03bb')
+  t.is(fromStrMap.asStruct().getStruct(1).getHstring(0), 'owned \u03bb')
+  t.is(strKeyLookup.toNumber(), 0)
+  fromStrVec.release()
+  fromStrMap.release()
+  strKeyLookup.release()
+
+  // Direct and nested COM-reference structs (both non-null and null fields), surviving source release
+  const refInner = DynWinRtType.structType('CollectionBoundary.OwnedReference', [
+    DynWinRtType.hstring(),
+    referenceType,
+  ])
+  const refOuter = DynWinRtType.structType('CollectionBoundary.NestedOwnedReference', [refInner])
+  const boxed = DynWinRtValue.boxReference(DynWinRtValue.u32(42), DynWinRtType.u32())
+  const populatedInner = DynWinRtStruct.create(refInner)
+  populatedInner.setHstring(0, 'ref-item')
+  populatedInner.setObject(1, boxed)
+  const populatedOuter = DynWinRtStruct.create(refOuter)
+  populatedOuter.setStruct(0, populatedInner)
+  const nullOuter = DynWinRtStruct.create(refOuter)
+
+  const vector = DynWinRtValue.createVector([populatedOuter.toValue(), nullOuter.toValue()], refOuter)
+  const mapping = DynWinRtValue.createMap(
+    [DynWinRtValue.i32(0), DynWinRtValue.i32(1)],
+    [populatedOuter.toValue(), nullOuter.toValue()],
+    DynWinRtType.i32(),
+    refOuter,
+  )
+  boxed.release()
+  try {
+    const vectorReader = collectionVectorReader(refOuter)
+    const mapReader = collectionMapReader(DynWinRtType.i32(), refOuter)
+    for (const output of [
+      invokeCollectionReader(vectorReader, vector, 6, [DynWinRtValue.u32(0)]),
+      invokeCollectionReader(mapReader, mapping, 6, [DynWinRtValue.i32(0)]),
+    ]) {
+      const readInner = output.asStruct().getStruct(0)
+      t.is(readInner.getHstring(0), 'ref-item')
+      const obj = readInner.getObject(1)
+      const typed = obj.cast(referenceType.iid())
+      t.is(referenceIface.method(6).invoke(typed, []).toNumber(), 42)
+      typed.release()
+      obj.release()
+      output.release()
     }
+    const nullOut = invokeCollectionReader(vectorReader, vector, 6, [DynWinRtValue.u32(1)])
+    t.true(nullOut.asStruct().getStruct(0).getObject(1).isNull())
+    nullOut.release()
+  } finally {
+    vector.release()
+    mapping.release()
+  }
+
+  // Zero-IID interface field inside a struct is still rejected even when empty
+  const zeroIidStruct = DynWinRtType.structType('CollectionBoundary.ZeroIidField', [
+    DynWinRtType.interface(WinGuid.parse('00000000-0000-0000-0000-000000000000')),
+  ])
+  for (const producer of collectionProducerCases(zeroIidStruct, [])) {
+    t.throws(producer.create, undefined, producer.name)
   }
 })
 

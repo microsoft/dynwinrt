@@ -17,9 +17,80 @@ use std::sync::Arc;
 use libffi::middle::Type;
 use windows_core::{GUID, HRESULT, HSTRING, IUnknown, Interface};
 
-use crate::com_helpers::{E_OUTOFMEMORY, com_to_usize, com_usize_addref_out, com_usize_release};
+use crate::com_helpers::{
+    E_OUTOFMEMORY, E_POINTER, com_to_usize, com_usize_addref_out, com_usize_release,
+};
 use crate::native_callback::CallbackAbiType;
 use crate::{Error, Result, TypeHandle, TypeKind, ValueTypeData, WinRTValue};
+
+windows_link::link!(
+    "api-ms-win-core-winrt-string-l1-1-0.dll" "system"
+    fn WindowsDuplicateString(string: *mut c_void, new_string: *mut *mut c_void) -> HRESULT
+);
+windows_link::link!(
+    "api-ms-win-core-winrt-string-l1-1-0.dll" "system"
+    fn WindowsDeleteString(string: *mut c_void) -> HRESULT
+);
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_HSTRING_DUPLICATE_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct ScopedHStringDuplicateFault;
+
+#[cfg(test)]
+impl ScopedHStringDuplicateFault {
+    pub(crate) fn fail_after(successful_calls: usize) -> Self {
+        FAIL_HSTRING_DUPLICATE_AFTER.set(Some(successful_calls));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedHStringDuplicateFault {
+    fn drop(&mut self) {
+        FAIL_HSTRING_DUPLICATE_AFTER.set(None);
+    }
+}
+
+#[cfg(test)]
+fn should_fail_hstring_duplicate_for_test() -> bool {
+    FAIL_HSTRING_DUPLICATE_AFTER.with(|cell| match cell.get() {
+        Some(0) => {
+            cell.set(None);
+            true
+        }
+        Some(remaining) => {
+            cell.set(Some(remaining - 1));
+            false
+        }
+        None => false,
+    })
+}
+
+unsafe fn duplicate_hstring_checked(raw: *mut c_void) -> std::result::Result<*mut c_void, HRESULT> {
+    if raw.is_null() {
+        return Ok(std::ptr::null_mut());
+    }
+    #[cfg(test)]
+    if should_fail_hstring_duplicate_for_test() {
+        return Err(E_OUTOFMEMORY);
+    }
+    let mut duplicated = std::ptr::null_mut();
+    let hr = WindowsDuplicateString(raw, &mut duplicated);
+    if hr.is_err() {
+        return Err(hr);
+    }
+    Ok(duplicated)
+}
+
+unsafe fn delete_hstring_raw(raw: *mut c_void) {
+    if !raw.is_null() {
+        let _ = WindowsDeleteString(raw);
+    }
+}
 
 // ======================================================================
 // Target ABI classification
@@ -115,17 +186,13 @@ pub(crate) enum ElementAbi {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OwnedFieldKind {
-    #[allow(dead_code)]
     HString,
-    #[allow(dead_code)]
     ComPointer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OwnedFieldOp {
-    #[allow(dead_code)]
     pub(crate) offset: usize,
-    #[allow(dead_code)]
     pub(crate) kind: OwnedFieldKind,
 }
 
@@ -138,6 +205,8 @@ pub(crate) enum EqFieldKind {
     F32,
     F64,
     Guid,
+    HString,
+    ComPointer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,7 +222,7 @@ impl EqFieldOp {
         out
     }
 
-    fn equal(&self, left: &[u8], right: &[u8]) -> bool {
+    unsafe fn equal(&self, left: &[u8], right: &[u8]) -> bool {
         match self.kind {
             EqFieldKind::U8 => left[self.offset] == right[self.offset],
             EqFieldKind::U16 => {
@@ -173,6 +242,37 @@ impl EqFieldOp {
             }
             EqFieldKind::Guid => {
                 left[self.offset..self.offset + 16] == right[self.offset..self.offset + 16]
+            }
+            EqFieldKind::HString => {
+                let left_raw = left
+                    .as_ptr()
+                    .add(self.offset)
+                    .cast::<*mut c_void>()
+                    .read_unaligned();
+                let right_raw = right
+                    .as_ptr()
+                    .add(self.offset)
+                    .cast::<*mut c_void>()
+                    .read_unaligned();
+                if left_raw == right_raw {
+                    return true;
+                }
+                let left_h: &HSTRING = &*(&left_raw as *const *mut c_void as *const HSTRING);
+                let right_h: &HSTRING = &*(&right_raw as *const *mut c_void as *const HSTRING);
+                left_h == right_h
+            }
+            EqFieldKind::ComPointer => {
+                let left_raw = left
+                    .as_ptr()
+                    .add(self.offset)
+                    .cast::<*mut c_void>()
+                    .read_unaligned();
+                let right_raw = right
+                    .as_ptr()
+                    .add(self.offset)
+                    .cast::<*mut c_void>()
+                    .read_unaligned();
+                left_raw == right_raw
             }
         }
     }
@@ -287,13 +387,56 @@ impl ElementSpec {
         src: *const u8,
         dst: *mut u8,
     ) -> std::result::Result<(), HRESULT> {
-        debug_assert!(self.is_pod(), "Commit 1 ElementSpec handles POD slots only");
-        std::ptr::copy_nonoverlapping(src, dst, self.layout.size());
+        let size = self.layout.size();
+        std::ptr::copy_nonoverlapping(src, dst, size);
+        if self.owned_fields.is_empty() {
+            return Ok(());
+        }
+        for (index, op) in self.owned_fields.iter().enumerate() {
+            let slot = dst.add(op.offset).cast::<*mut c_void>();
+            let raw = slot.read_unaligned();
+            if raw.is_null() {
+                continue;
+            }
+            match op.kind {
+                OwnedFieldKind::HString => match duplicate_hstring_checked(raw) {
+                    Ok(duplicated) => slot.write_unaligned(duplicated),
+                    Err(hr) => {
+                        for prev in self.owned_fields[..index].iter().rev() {
+                            self.release_owned_field(dst.add(prev.offset), prev.kind);
+                        }
+                        std::ptr::write_bytes(dst, 0, size);
+                        return Err(hr);
+                    }
+                },
+                OwnedFieldKind::ComPointer => {
+                    if let Some(borrowed) = IUnknown::from_raw_borrowed(&raw) {
+                        let cloned = borrowed.clone();
+                        slot.write_unaligned(cloned.into_raw());
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
-    pub(crate) unsafe fn release_slot(&self, _slot: *const u8) {
-        debug_assert!(self.is_pod(), "Commit 1 ElementSpec handles POD slots only");
+    pub(crate) unsafe fn release_slot(&self, slot: *const u8) {
+        for op in self.owned_fields.iter().rev() {
+            self.release_owned_field(slot.add(op.offset), op.kind);
+        }
+    }
+
+    unsafe fn release_owned_field(&self, field_ptr: *const u8, kind: OwnedFieldKind) {
+        let raw = field_ptr.cast::<*mut c_void>().read_unaligned();
+        if raw.is_null() {
+            return;
+        }
+        match kind {
+            OwnedFieldKind::HString => delete_hstring_raw(raw),
+            OwnedFieldKind::ComPointer => {
+                drop(IUnknown::from_raw(raw));
+            }
+        }
     }
 
     pub(crate) unsafe fn words_equal(&self, left: usize, right: usize) -> bool {
@@ -414,13 +557,14 @@ fn normalize_value_word(value: usize, elem_size: usize) -> usize {
 // ======================================================================
 
 #[derive(Clone, Copy)]
-struct PodLayout {
+struct StructLayout {
     size: usize,
     align: usize,
     homogeneous: Option<(TypeKind, usize)>,
+    has_owned_fields: bool,
 }
 
-fn pod_layout(typ: &TypeHandle, depth: usize) -> Result<PodLayout> {
+fn struct_layout(typ: &TypeHandle, depth: usize) -> Result<StructLayout> {
     let unsupported = || Error::UnsupportedCollectionElement(typ.kind());
     if depth > 64 {
         return Err(unsupported());
@@ -430,13 +574,37 @@ fn pod_layout(typ: &TypeHandle, depth: usize) -> Result<PodLayout> {
         if align == 0 || !align.is_power_of_two() || size % align != 0 {
             return Err(unsupported());
         }
-        return Ok(PodLayout {
+        return Ok(StructLayout {
             size,
             align,
             homogeneous: match typ.kind() {
                 TypeKind::F32 | TypeKind::F64 => Some((typ.kind(), 1)),
                 _ => None,
             },
+            has_owned_fields: false,
+        });
+    }
+    if typ.kind() == TypeKind::HString {
+        return Ok(StructLayout {
+            size: size_of::<*mut c_void>(),
+            align: align_of::<*mut c_void>(),
+            homogeneous: None,
+            has_owned_fields: true,
+        });
+    }
+    if typ.kind().is_com_pointer() {
+        if typ.kind() != TypeKind::Object
+            && typ
+                .iid()
+                .is_none_or(|iid| iid == windows_core::GUID::zeroed())
+        {
+            return Err(unsupported());
+        }
+        return Ok(StructLayout {
+            size: size_of::<*mut c_void>(),
+            align: align_of::<*mut c_void>(),
+            homogeneous: None,
+            has_owned_fields: true,
         });
     }
     if !matches!(typ.kind(), TypeKind::Struct(_)) || typ.field_count() == 0 {
@@ -445,8 +613,9 @@ fn pod_layout(typ: &TypeHandle, depth: usize) -> Result<PodLayout> {
     let mut end = 0usize;
     let mut align = 1usize;
     let mut homogeneous = None;
+    let mut has_owned_fields = false;
     for index in 0..typ.field_count() {
-        let field = pod_layout(&typ.field_type(index), depth + 1)?;
+        let field = struct_layout(&typ.field_type(index), depth + 1)?;
         let offset = end
             .checked_next_multiple_of(field.align)
             .ok_or_else(unsupported)?;
@@ -455,6 +624,7 @@ fn pod_layout(typ: &TypeHandle, depth: usize) -> Result<PodLayout> {
         }
         end = offset.checked_add(field.size).ok_or_else(unsupported)?;
         align = align.max(field.align);
+        has_owned_fields |= field.has_owned_fields;
         homogeneous = if index == 0 {
             field.homogeneous
         } else {
@@ -472,26 +642,39 @@ fn pod_layout(typ: &TypeHandle, depth: usize) -> Result<PodLayout> {
     if size == 0 || size != typ.size_of() || align != typ.align_of() {
         return Err(unsupported());
     }
-    let homogeneous = homogeneous.filter(|(kind, count)| {
-        (1..=4).contains(count)
-            && kind
-                .primitive_size()
-                .and_then(|width| width.checked_mul(*count))
-                == Some(size)
-    });
-    Ok(PodLayout {
+    let homogeneous =
+        (!has_owned_fields)
+            .then_some(homogeneous)
+            .flatten()
+            .filter(|(kind, count)| {
+                (1..=4).contains(count)
+                    && kind
+                        .primitive_size()
+                        .and_then(|width| width.checked_mul(*count))
+                        == Some(size)
+            });
+    Ok(StructLayout {
         size,
         align,
         homogeneous,
+        has_owned_fields,
     })
 }
 
-fn collect_pod_eq_fields(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ComFieldValidation {
+    offset: usize,
+    expected_iid: GUID,
+}
+
+fn collect_struct_ops(
     typ: &TypeHandle,
     offset: usize,
     size: usize,
     depth: usize,
-    fields: &mut Vec<EqFieldOp>,
+    eq_fields: &mut Vec<EqFieldOp>,
+    owned_fields: &mut Vec<OwnedFieldOp>,
+    com_validations: &mut Vec<ComFieldValidation>,
 ) -> Result<()> {
     let unsupported = || Error::UnsupportedCollectionElement(typ.kind());
     if depth > 64
@@ -510,12 +693,14 @@ fn collect_pod_eq_fields(
                 let field_offset = offset
                     .checked_add(typ.field_offset(index))
                     .ok_or_else(unsupported)?;
-                collect_pod_eq_fields(
+                collect_struct_ops(
                     &typ.field_type(index),
                     field_offset,
                     size,
                     depth + 1,
-                    fields,
+                    eq_fields,
+                    owned_fields,
+                    com_validations,
                 )?;
             }
             return Ok(());
@@ -527,12 +712,37 @@ fn collect_pod_eq_fields(
         TypeKind::F32 => EqFieldKind::F32,
         TypeKind::F64 => EqFieldKind::F64,
         TypeKind::Guid => EqFieldKind::Guid,
+        TypeKind::HString => {
+            owned_fields.push(OwnedFieldOp {
+                offset,
+                kind: OwnedFieldKind::HString,
+            });
+            EqFieldKind::HString
+        }
+        kind if kind.is_com_pointer() => {
+            let expected_iid = if kind == TypeKind::Object {
+                windows_core::IInspectable::IID
+            } else {
+                typ.iid()
+                    .filter(|iid| *iid != GUID::zeroed())
+                    .ok_or_else(unsupported)?
+            };
+            owned_fields.push(OwnedFieldOp {
+                offset,
+                kind: OwnedFieldKind::ComPointer,
+            });
+            com_validations.push(ComFieldValidation {
+                offset,
+                expected_iid,
+            });
+            EqFieldKind::ComPointer
+        }
         _ => return Err(unsupported()),
     };
-    if fields.len() >= size {
+    if eq_fields.len() >= size {
         return Err(unsupported());
     }
-    fields.push(EqFieldOp { offset, kind });
+    eq_fields.push(EqFieldOp { offset, kind });
     Ok(())
 }
 
@@ -565,6 +775,7 @@ pub(crate) struct ElementPlan {
     typ: TypeHandle,
     spec: ElementSpec,
     arg_abi: LibffiElementAbi,
+    com_validations: Vec<ComFieldValidation>,
 }
 
 impl ElementPlan {
@@ -579,97 +790,124 @@ impl ElementPlan {
         }
         let closed_signature = typ.table().try_closed_signature_string_kind(typ.kind())?;
 
-        let (layout, use_libffi, word_kind, eq_fields) = match typ.kind() {
-            TypeKind::Bool
-            | TypeKind::I8
-            | TypeKind::U8
-            | TypeKind::I16
-            | TypeKind::U16
-            | TypeKind::Char16
-            | TypeKind::I32
-            | TypeKind::U32
-            | TypeKind::I64
-            | TypeKind::U64
-            | TypeKind::Enum(_)
-            | TypeKind::HResult => {
-                let size = typ.size_of();
-                let align = typ.align_of();
-                let layout = Layout::from_size_align(size, align).map_err(|_| unsupported())?;
-                if size <= target.word_size() {
-                    (layout, false, Some(WordKind::Value), Vec::new())
-                } else {
-                    let eq = vec![EqFieldOp {
+        let (layout, use_libffi, word_kind, eq_fields, owned_fields, com_validations) =
+            match typ.kind() {
+                TypeKind::Bool
+                | TypeKind::I8
+                | TypeKind::U8
+                | TypeKind::I16
+                | TypeKind::U16
+                | TypeKind::Char16
+                | TypeKind::I32
+                | TypeKind::U32
+                | TypeKind::I64
+                | TypeKind::U64
+                | TypeKind::Enum(_)
+                | TypeKind::HResult => {
+                    let size = typ.size_of();
+                    let align = typ.align_of();
+                    let layout = Layout::from_size_align(size, align).map_err(|_| unsupported())?;
+                    if size <= target.word_size() {
+                        (
+                            layout,
+                            false,
+                            Some(WordKind::Value),
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                        )
+                    } else {
+                        let eq = vec![EqFieldOp {
+                            offset: 0,
+                            kind: EqFieldKind::U64,
+                        }];
+                        (layout, true, None, eq, Vec::new(), Vec::new())
+                    }
+                }
+                TypeKind::F32 => (
+                    Layout::new::<f32>(),
+                    true,
+                    None,
+                    vec![EqFieldOp {
                         offset: 0,
-                        kind: EqFieldKind::U64,
-                    }];
-                    (layout, true, None, eq)
-                }
-            }
-            TypeKind::F32 => (
-                Layout::new::<f32>(),
-                true,
-                None,
-                vec![EqFieldOp {
-                    offset: 0,
-                    kind: EqFieldKind::F32,
-                }],
-            ),
-            TypeKind::F64 => (
-                Layout::new::<f64>(),
-                true,
-                None,
-                vec![EqFieldOp {
-                    offset: 0,
-                    kind: EqFieldKind::F64,
-                }],
-            ),
-            TypeKind::Guid => (
-                Layout::new::<GUID>(),
-                true,
-                None,
-                vec![EqFieldOp {
-                    offset: 0,
-                    kind: EqFieldKind::Guid,
-                }],
-            ),
-            TypeKind::HString => (
-                Layout::new::<*mut c_void>(),
-                false,
-                Some(WordKind::HString),
-                Vec::new(),
-            ),
-            kind if kind.is_com_pointer() => {
-                if kind != TypeKind::Object
-                    && typ
-                        .iid()
-                        .is_none_or(|iid| iid == windows_core::GUID::zeroed())
-                {
-                    return Err(unsupported());
-                }
-                (
+                        kind: EqFieldKind::F32,
+                    }],
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                TypeKind::F64 => (
+                    Layout::new::<f64>(),
+                    true,
+                    None,
+                    vec![EqFieldOp {
+                        offset: 0,
+                        kind: EqFieldKind::F64,
+                    }],
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                TypeKind::Guid => (
+                    Layout::new::<GUID>(),
+                    true,
+                    None,
+                    vec![EqFieldOp {
+                        offset: 0,
+                        kind: EqFieldKind::Guid,
+                    }],
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                TypeKind::HString => (
                     Layout::new::<*mut c_void>(),
                     false,
-                    Some(WordKind::Object),
+                    Some(WordKind::HString),
                     Vec::new(),
-                )
-            }
-            TypeKind::Struct(_) => {
-                let pod = pod_layout(typ, 0).map_err(|_| unsupported())?;
-                let layout =
-                    Layout::from_size_align(pod.size, pod.align).map_err(|_| unsupported())?;
-                let mut eq = Vec::new();
-                collect_pod_eq_fields(typ, 0, pod.size, 0, &mut eq).map_err(|_| unsupported())?;
-                let abi = aggregate_abi(target, pod.size, pod.homogeneous.is_some());
-                match abi {
-                    ArgumentAbi::DirectWord => (layout, false, Some(WordKind::Value), eq),
-                    ArgumentAbi::IndirectPointer
-                    | ArgumentAbi::MultipleWords
-                    | ArgumentAbi::FloatingAggregate => (layout, true, None, eq),
-                    ArgumentAbi::Unsupported => return Err(unsupported()),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                kind if kind.is_com_pointer() => {
+                    if kind != TypeKind::Object
+                        && typ
+                            .iid()
+                            .is_none_or(|iid| iid == windows_core::GUID::zeroed())
+                    {
+                        return Err(unsupported());
+                    }
+                    (
+                        Layout::new::<*mut c_void>(),
+                        false,
+                        Some(WordKind::Object),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    )
                 }
-            }
-            _ => return Err(unsupported()),
-        };
+                TypeKind::Struct(_) => {
+                    let info = struct_layout(typ, 0).map_err(|_| unsupported())?;
+                    let layout = Layout::from_size_align(info.size, info.align)
+                        .map_err(|_| unsupported())?;
+                    let mut eq = Vec::new();
+                    let mut owned = Vec::new();
+                    let mut com_checks = Vec::new();
+                    collect_struct_ops(typ, 0, info.size, 0, &mut eq, &mut owned, &mut com_checks)
+                        .map_err(|_| unsupported())?;
+                    let use_libffi = if !owned.is_empty() {
+                        // All non-POD structs use LibffiByValue + AlignedElementBuffer.
+                        true
+                    } else {
+                        match aggregate_abi(target, info.size, info.homogeneous.is_some()) {
+                            ArgumentAbi::DirectWord => false,
+                            ArgumentAbi::IndirectPointer
+                            | ArgumentAbi::MultipleWords
+                            | ArgumentAbi::FloatingAggregate => true,
+                            ArgumentAbi::Unsupported => return Err(unsupported()),
+                        }
+                    };
+                    let word_kind = (!use_libffi).then_some(WordKind::Value);
+                    (layout, use_libffi, word_kind, eq, owned, com_checks)
+                }
+                _ => return Err(unsupported()),
+            };
 
         let arg_abi = build_libffi_abi(typ, closed_signature, layout.size());
         let abi = if use_libffi {
@@ -681,13 +919,14 @@ impl ElementPlan {
         let spec = ElementSpec {
             layout,
             abi,
-            owned_fields: Arc::from([]),
+            owned_fields: Arc::from(owned_fields),
             eq_fields: Arc::from(eq_fields),
         };
         Ok(Self {
             typ: typ.clone(),
             spec,
             arg_abi,
+            com_validations,
         })
     }
 
@@ -741,7 +980,22 @@ impl ElementPlan {
                 ));
             }
             if self.spec.is_libffi() {
-                return Ok(ValidatedInput::BorrowedStruct(data));
+                if self.com_validations.is_empty() {
+                    return Ok(ValidatedInput::BorrowedStruct(data));
+                }
+                let has_non_null_com = self.com_validations.iter().any(|check| unsafe {
+                    !data
+                        .as_ptr()
+                        .add(check.offset)
+                        .cast::<*mut c_void>()
+                        .read_unaligned()
+                        .is_null()
+                });
+                if !has_non_null_com {
+                    return Ok(ValidatedInput::BorrowedStruct(data));
+                }
+                let staged = self.stage_validated_com_struct(data)?;
+                return Ok(ValidatedInput::OwnedStruct(staged));
             }
             let mut word = 0usize;
             unsafe {
@@ -815,6 +1069,66 @@ impl ElementPlan {
             self.spec.element_size(),
         )))
     }
+
+    fn stage_validated_com_struct(&self, data: &ValueTypeData) -> Result<AlignedElementBuffer> {
+        let mut staged = AlignedElementBuffer::with_capacity(self.spec.clone(), 1)
+            .map_err(|hr| Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
+        let size = self.spec.element_size();
+        let dst = staged.ptr.as_ptr();
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), dst, size);
+            for (index, op) in self.spec.owned_fields.iter().enumerate() {
+                let slot = dst.add(op.offset).cast::<*mut c_void>();
+                let raw = slot.read_unaligned();
+                if raw.is_null() {
+                    continue;
+                }
+                let step_result: std::result::Result<(), HRESULT> = match op.kind {
+                    OwnedFieldKind::HString => match duplicate_hstring_checked(raw) {
+                        Ok(duplicated) => {
+                            slot.write_unaligned(duplicated);
+                            Ok(())
+                        }
+                        Err(hr) => Err(hr),
+                    },
+                    OwnedFieldKind::ComPointer => {
+                        let expected_iid = self
+                            .com_validations
+                            .iter()
+                            .find(|check| check.offset == op.offset)
+                            .expect("every COM field has a validation entry")
+                            .expected_iid;
+                        let Some(borrowed) = IUnknown::from_raw_borrowed(&raw) else {
+                            continue;
+                        };
+                        let mut queried = std::ptr::null_mut();
+                        let hr = borrowed.query(&expected_iid, &mut queried);
+                        if hr.is_err() {
+                            if !queried.is_null() {
+                                drop(IUnknown::from_raw(queried));
+                            }
+                            Err(hr)
+                        } else if queried.is_null() {
+                            Err(E_POINTER)
+                        } else {
+                            slot.write_unaligned(queried);
+                            Ok(())
+                        }
+                    }
+                };
+                if let Err(hr) = step_result {
+                    for prev in self.spec.owned_fields[..index].iter().rev() {
+                        self.spec
+                            .release_owned_field(dst.add(prev.offset), prev.kind);
+                    }
+                    std::ptr::write_bytes(dst, 0, size);
+                    return Err(Error::WindowsError(windows_core::Error::from_hresult(hr)));
+                }
+            }
+        }
+        staged.len = 1;
+        Ok(staged)
+    }
 }
 
 pub(crate) enum ValidatedInput<'a> {
@@ -823,6 +1137,7 @@ pub(crate) enum ValidatedInput<'a> {
     Object(Option<IUnknown>),
     InlineBytes { bytes: [u8; 16], len: usize },
     BorrowedStruct(&'a ValueTypeData),
+    OwnedStruct(AlignedElementBuffer),
 }
 
 impl ValidatedInput<'_> {
@@ -837,6 +1152,7 @@ impl ValidatedInput<'_> {
             }
             Self::InlineBytes { bytes, .. } => BorrowedItem::Bytes(bytes.as_ptr()),
             Self::BorrowedStruct(data) => BorrowedItem::Bytes(data.as_ptr()),
+            Self::OwnedStruct(buf) => BorrowedItem::Bytes(buf.ptr.as_ptr()),
         }
     }
 
@@ -848,7 +1164,7 @@ impl ValidatedInput<'_> {
                 raw as usize
             }
             Self::Object(object) => object.map_or(0, |obj| obj.into_raw() as usize),
-            Self::InlineBytes { .. } | Self::BorrowedStruct(_) => {
+            Self::InlineBytes { .. } | Self::BorrowedStruct(_) | Self::OwnedStruct(_) => {
                 unreachable!("into_raw_word called on byte-backed validated input")
             }
         }
@@ -861,6 +1177,7 @@ impl ValidatedInput<'_> {
                 bytes.as_ptr()
             }
             Self::BorrowedStruct(data) => data.as_ptr(),
+            Self::OwnedStruct(buf) => buf.ptr.as_ptr(),
             Self::Word(_) | Self::HString(_) | Self::Object(_) => {
                 unreachable!("as_byte_ptr called on word-backed validated input")
             }
@@ -1051,18 +1368,45 @@ impl AlignedElementBuffer {
         Ok(OwnedElement::Aligned(staged))
     }
 
+    pub(crate) unsafe fn push_owned_slot(
+        &mut self,
+        mut staged: Self,
+    ) -> std::result::Result<(), HRESULT> {
+        debug_assert_eq!(staged.len, 1);
+        self.reserve_one()?;
+        let stride = self.stride();
+        std::ptr::copy_nonoverlapping(staged.ptr.as_ptr(), self.slot_mut_ptr(self.len), stride);
+        staged.len = 0;
+        self.len += 1;
+        Ok(())
+    }
+
+    pub(crate) unsafe fn replace_with_owned_slot(
+        &mut self,
+        index: usize,
+        staged: Self,
+    ) -> OwnedElement {
+        debug_assert!(index < self.len);
+        debug_assert_eq!(staged.len, 1);
+        let stride = self.stride();
+        std::ptr::swap_nonoverlapping(self.slot_mut_ptr(index), staged.ptr.as_ptr(), stride);
+        OwnedElement::Aligned(staged)
+    }
+
     pub(crate) unsafe fn remove(&mut self, index: usize) -> OwnedElement {
         debug_assert!(index < self.len);
         let stride = self.stride();
         let shifted = self.len - index - 1;
         let removed = if self.spec.is_pod() {
             OwnedElement::None
-        } else {
-            let mut single = Self::with_capacity(self.spec.clone(), 1)
-                .expect("single-element removal staging buffer");
+        } else if let Ok(mut single) = Self::with_capacity(self.spec.clone(), 1) {
             std::ptr::copy_nonoverlapping(self.slot_ptr(index), single.ptr.as_ptr(), stride);
             single.len = 1;
             OwnedElement::Aligned(single)
+        } else {
+            // OOM fallback: release in-place instead of panicking across FFI.
+            self.spec.release_slot(self.slot_ptr(index));
+            OwnedElement::None
         };
         if shifted > 0 {
             let dst = self.ptr.as_ptr().add(index * stride);
@@ -1296,12 +1640,15 @@ impl ElementStorage {
         &mut self,
         input: ValidatedInput<'_>,
     ) -> std::result::Result<(), HRESULT> {
-        match self {
-            Self::Words { items, .. } => {
+        match (self, input) {
+            (Self::Words { items, .. }, input) => {
                 items.push(input.into_raw_word());
                 Ok(())
             }
-            Self::Aligned(buf) => unsafe { buf.push_from_abi(input.as_byte_ptr()) },
+            (Self::Aligned(buf), ValidatedInput::OwnedStruct(staged)) => unsafe {
+                buf.push_owned_slot(staged)
+            },
+            (Self::Aligned(buf), input) => unsafe { buf.push_from_abi(input.as_byte_ptr()) },
         }
     }
 
@@ -1310,15 +1657,20 @@ impl ElementStorage {
         index: usize,
         input: ValidatedInput<'_>,
     ) -> std::result::Result<OwnedElement, HRESULT> {
-        match self {
-            Self::Words { items, spec } => {
+        match (self, input) {
+            (Self::Words { items, spec }, input) => {
                 let old = std::mem::replace(&mut items[index], input.into_raw_word());
                 Ok(OwnedElement::Word {
                     raw: old,
                     spec: spec.clone(),
                 })
             }
-            Self::Aligned(buf) => unsafe { buf.replace_from_abi(index, input.as_byte_ptr()) },
+            (Self::Aligned(buf), ValidatedInput::OwnedStruct(staged)) => {
+                Ok(unsafe { buf.replace_with_owned_slot(index, staged) })
+            }
+            (Self::Aligned(buf), input) => unsafe {
+                buf.replace_from_abi(index, input.as_byte_ptr())
+            },
         }
     }
 
@@ -1842,7 +2194,7 @@ mod tests {
                     std::slice::from_ref(&inner),
                 );
                 for typ in [inner, nested] {
-                    let layout = pod_layout(&typ, 0).unwrap();
+                    let layout = struct_layout(&typ, 0).unwrap();
                     assert_eq!(layout.homogeneous.is_some(), count <= 4);
                     let arm = ElementPlan::for_target(&typ, CollectionTarget::Arm64).unwrap();
                     assert!(arm.spec().is_libffi());
@@ -1850,7 +2202,7 @@ mod tests {
             }
         }
         let mixed = table.struct_type("Test.Mixed", &[table.f32_type(), table.i32_type()]);
-        assert!(pod_layout(&mixed, 0).unwrap().homogeneous.is_none());
+        assert!(struct_layout(&mixed, 0).unwrap().homogeneous.is_none());
         assert!(
             !ElementPlan::for_target(&mixed, CollectionTarget::Arm64)
                 .unwrap()
@@ -1860,12 +2212,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_recursive_ownership_and_incomplete_element_kinds() {
+    fn admits_non_pod_structs_and_rejects_incomplete_or_zero_iid_fields() {
         let table = MetadataTable::new();
-        for (index, field) in [
-            table.hstring(),
-            table.object(),
-            table.interface(windows_core::GUID::zeroed()),
+        for (index, (field, expected_kind)) in [
+            (table.hstring(), OwnedFieldKind::HString),
+            (table.object(), OwnedFieldKind::ComPointer),
+            (
+                table.interface(windows::Foundation::IStringable::IID),
+                OwnedFieldKind::ComPointer,
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -1873,17 +2228,26 @@ mod tests {
             let direct = table.struct_type(&format!("Test.Owned{index}"), &[field]);
             let nested = table.struct_type(
                 &format!("Test.NestedOwned{index}"),
-                std::slice::from_ref(&direct),
+                &[table.u8_type(), direct.clone()],
             );
-            for typ in [direct, nested] {
+            for (typ, expected_offset) in [(direct, 0usize), (nested, size_of::<*mut c_void>())] {
                 for target in [
                     CollectionTarget::X86,
                     CollectionTarget::X64,
                     CollectionTarget::Arm64,
                 ] {
-                    assert!(ElementPlan::for_target(&typ, target).is_err());
+                    let plan = ElementPlan::for_target(&typ, target).unwrap();
+                    assert!(plan.spec().is_libffi());
+                    assert!(!plan.spec().is_pod());
+                    assert_eq!(
+                        plan.spec().owned_fields.as_ref(),
+                        &[OwnedFieldOp {
+                            offset: expected_offset,
+                            kind: expected_kind,
+                        }]
+                    );
                 }
-                assert!(create_vector_from_values(&[], &typ, table.vector_iids(&typ)).is_err());
+                assert!(create_vector_from_values(&[], &typ, table.vector_iids(&typ)).is_ok());
                 assert!(
                     create_map_from_values(
                         &[],
@@ -1891,7 +2255,7 @@ mod tests {
                         &table.i32_type(),
                         table.map_iids(&typ, &table.i32_type())
                     )
-                    .is_err()
+                    .is_ok()
                 );
                 assert!(
                     create_map_from_values(
@@ -1900,9 +2264,25 @@ mod tests {
                         &typ,
                         table.map_iids(&table.i32_type(), &typ)
                     )
-                    .is_err()
+                    .is_ok()
                 );
             }
+        }
+        // Zero-IID interface field inside a struct must still be rejected.
+        let zero_iface = table.struct_type(
+            "Test.ZeroIid",
+            &[table.interface(windows_core::GUID::zeroed())],
+        );
+        let nested_zero = table.struct_type("Test.NestedZeroIid", &[zero_iface.clone()]);
+        for typ in [zero_iface, nested_zero] {
+            for target in [
+                CollectionTarget::X86,
+                CollectionTarget::X64,
+                CollectionTarget::Arm64,
+            ] {
+                assert!(ElementPlan::for_target(&typ, target).is_err());
+            }
+            assert!(create_vector_from_values(&[], &typ, table.vector_iids(&typ)).is_err());
         }
         assert!(ElementPlan::new(&table.struct_type("Test.Empty", &[])).is_err());
         for kind in [
@@ -1915,6 +2295,11 @@ mod tests {
             assert!(ElementPlan::new(&table.make(kind)).is_err());
         }
         assert!(ElementPlan::new(&table.array(&table.i32_type())).is_err());
+        let with_array_iunk = table.struct_type(
+            "Test.WithArrayOfIUnknown",
+            &[table.make(TypeKind::ArrayOfIUnknown)],
+        );
+        assert!(ElementPlan::new(&with_array_iunk).is_err());
     }
 
     #[test]

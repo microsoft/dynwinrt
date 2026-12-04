@@ -28,6 +28,8 @@ import {
     DeviceClass,
     DeviceInformation,
     FileOpenPicker,
+    GeoboundingBox,
+    Geopath,
     GuidHelper,
     HttpClient,
     HttpCompletionOption,
@@ -39,6 +41,7 @@ import {
     IStringable,
     IWwwFormUrlDecoderEntry,
     InMemoryRandomAccessStream,
+    InkStrokeBuilder,
     Language,
     MemoryBuffer,
     NodeType,
@@ -61,6 +64,9 @@ import {
     unpackRect,
     unpackSize,
 } from '../e2e_generated/ts/index.js';
+import type {
+    BasicGeoposition,
+} from '../e2e_generated/ts/windows/devices/geolocation/Geopath.js';
 import type {
     HttpProgress,
 } from '../e2e_generated/ts/windows/web/http/HttpClient.js';
@@ -390,6 +396,21 @@ function checkXmlAndLifetimeScope(doc: XmlDocument, settings: XmlLoadSettings, r
     void [tag, disposed];
 }
 
+function checkStructCollectionInputs(): void {
+    const builder: InkStrokeBuilder = new InkStrokeBuilder();
+    const stroke = builder.createStroke([{ x: 1.0, y: 2.0 }]);
+    const positions: BasicGeoposition[] = [{ latitude: 10, longitude: 20, altitude: 30 }];
+    const path: Geopath = Geopath.create(positions);
+    const bounds: GeoboundingBox | null = GeoboundingBox.tryCompute(positions);
+
+    // @ts-expect-error BasicGeoposition requires latitude, longitude, and altitude.
+    Geopath.create([{ latitude: 10 }]);
+    // @ts-expect-error InkStrokeBuilder.createStroke requires Point items, not strings.
+    builder.createStroke(['bad']);
+
+    void [stroke, path, bounds];
+}
+
 void [
     checkRuntimeDeclarations,
     checkClassesAndConstructors,
@@ -400,4 +421,5 @@ void [
     checkDelegates,
     checkAsyncOperations,
     checkXmlAndLifetimeScope,
+    checkStructCollectionInputs,
 ];

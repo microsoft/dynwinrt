@@ -27,20 +27,31 @@ separated into three layers:
        `HRESULT`, `HSTRING`, COM references, and target-verified single-word
        non-HFA POD structs; or `LibffiByValue` for top-level `f32`/`f64`/`GUID`,
        x86 `i64`/`u64`, ARM64 HFAs, multi-word/odd-size/indirect POD structs,
-     - `owned_fields: Arc<[OwnedFieldOp]>` (flat offset table for recursive owned
-       fields; empty for POD types),
+       and all non-POD structs recursively containing `HSTRING` and/or COM
+       references,
+     - `owned_fields: Arc<[OwnedFieldOp]>` (flat offset table for recursive
+       `HSTRING` and COM reference fields; empty for POD types),
      - `eq_fields: Arc<[EqFieldOp]>` (flat leaf comparison table ignoring
-       internal/tail padding, using numerical equality for `f32`/`f64` where
-       `+0.0 == -0.0` and `NaN != NaN` without normalizing stored bits).
+       internal/tail padding, using `HSTRING` content equality, COM pointer
+       identity equality, integer/enum/GUID byte equality, and numerical
+       equality for `f32`/`f64` where `+0.0 == -0.0` and `NaN != NaN` without
+       normalizing stored bits).
 
 2. **Contiguous aligned storage (`AlignedElementBuffer` and `ElementStorage`)**
    - `WordFastPath` elements stay on the zero-overhead `Vec<usize>` fast path.
-   - `LibffiByValue` elements are stored in a single contiguous `Layout`-aligned
-     byte buffer (`AlignedElementBuffer`, stride = `layout.size()`).
+   - `LibffiByValue` elements (both POD and non-POD structs) are stored in a
+     single contiguous `Layout`-aligned byte buffer (`AlignedElementBuffer`,
+     stride = `layout.size()`).
    - Creating an N-element vector performs one allocation; creating an N-entry
      map uses parallel `keys` and `values` buffers (one allocation per side).
    - POD snapshots (`GetView`/`First`) and bulk operations (`GetMany`/`ReplaceAll`)
-     use single contiguous copies at native element stride.
+     use single contiguous copies at native element stride. Non-POD structs
+     perform field-aware `WindowsDuplicateString`/`WindowsDeleteString` and COM
+     `AddRef`/`Release` across every read, write, snapshot, iterator, bulk, and
+     `Drop` path with partial-failure rollback and zeroing of failed outputs.
+   - Input validation (`ElementPlan`) validates exact `TypeHandle` identity and
+     runs `QueryInterface` on non-null COM fields inside structs so stored
+     pointers always match their declared interface IIDs.
    - Displaced and removed elements are extracted into RAII `OwnedElement`
      handles and released outside the collection mutex. `Mutex<ElementStorage>`
      drops its inner storage unconditionally even if the mutex was poisoned.

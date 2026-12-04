@@ -791,26 +791,102 @@ def _collection_producer_round_trips(element_type, item, lookup_key=None):
         value_map.release()
 
 
-def test_collection_producers_reject_recursively_owned_structs_even_when_empty():
+def test_collection_producers_support_recursively_owned_non_pod_structs():
+    ro_initialize(1)
     reference_type = DynWinRTType.parameterized(
         WinGUID.parse("61c17706-2d65-11e0-9ae8-d48564015472"),
         [DynWinRTType.u32_type()],
     )
-    for name, field_type in [
-        ("String", DynWinRTType.hstring()),
-        ("Reference", reference_type),
-    ]:
-        inner = DynWinRTType.struct_type(
-            f"CollectionBoundary.Owned{name}", [field_type]
+    reference_iface = DynWinRTType.register_interface(
+        "CollectionBoundary.NonPodReference", reference_type.iid()
+    ).add_method("get_Value", DynWinRTMethodSig().add_out(DynWinRTType.u32_type()))
+
+    # Direct and nested HSTRING structs + content equality in map lookup
+    str_inner = DynWinRTType.struct_type(
+        "CollectionBoundary.OwnedString",
+        [DynWinRTType.hstring(), DynWinRTType.bool_type()],
+    )
+    str_outer = DynWinRTType.struct_type(
+        "CollectionBoundary.NestedOwnedString",
+        [DynWinRTType.u8_type(), str_inner],
+    )
+    inner_val = DynWinRTStruct.create(str_inner)
+    inner_val.set_hstring(0, "owned \u03bb")
+    inner_val.set_u8(1, 1)
+    outer_val = DynWinRTStruct.create(str_outer)
+    outer_val.set_u8(0, 7)
+    outer_val.set_struct(1, inner_val)
+    from_str_vec, from_str_map, str_key_lookup = _collection_producer_round_trips(
+        str_outer, outer_val.to_value()
+    )
+    assert from_str_vec.as_struct().get_struct(1).get_hstring(0) == "owned \u03bb"
+    assert from_str_map.as_struct().get_struct(1).get_hstring(0) == "owned \u03bb"
+    assert str_key_lookup.to_number() == 0
+
+    # Nested COM-reference struct (non-null and null fields), surviving source release
+    ref_inner = DynWinRTType.struct_type(
+        "CollectionBoundary.OwnedReference",
+        [DynWinRTType.hstring(), reference_type],
+    )
+    ref_outer = DynWinRTType.struct_type(
+        "CollectionBoundary.NestedOwnedReference", [ref_inner]
+    )
+    boxed = DynWinRTValue.box_reference(
+        DynWinRTValue.from_u32(42), DynWinRTType.u32_type()
+    )
+    populated_inner = DynWinRTStruct.create(ref_inner)
+    populated_inner.set_hstring(0, "ref-item")
+    populated_inner.set_object(1, boxed)
+    populated_outer = DynWinRTStruct.create(ref_outer)
+    populated_outer.set_struct(0, populated_inner)
+    null_outer = DynWinRTStruct.create(ref_outer)
+
+    vector = DynWinRTValue.create_vector(
+        [populated_outer.to_value(), null_outer.to_value()], ref_outer
+    )
+    mapping = DynWinRTValue.create_map(
+        [DynWinRTValue.from_i32(0), DynWinRTValue.from_i32(1)],
+        [populated_outer.to_value(), null_outer.to_value()],
+        DynWinRTType.i32_type(),
+        ref_outer,
+    )
+    boxed.release()
+    try:
+        vector_reader = _collection_vector_reader(ref_outer)
+        map_reader = _collection_map_reader(DynWinRTType.i32_type(), ref_outer)
+        for output in [
+            _invoke_collection_reader(
+                vector_reader, vector, 6, [DynWinRTValue.from_u32(0)]
+            ),
+            _invoke_collection_reader(
+                map_reader, mapping, 6, [DynWinRTValue.from_i32(0)]
+            ),
+        ]:
+            read_inner = output.as_struct().get_struct(0)
+            assert read_inner.get_hstring(0) == "ref-item"
+            obj = read_inner.get_object(1)
+            typed = obj.cast(reference_type.iid())
+            assert reference_iface.method(6).invoke(typed, []).to_number() == 42
+            typed.release()
+            obj.release()
+            output.release()
+        null_out = _invoke_collection_reader(
+            vector_reader, vector, 6, [DynWinRTValue.from_u32(1)]
         )
-        outer = DynWinRTType.struct_type(
-            f"CollectionBoundary.NestedOwned{name}", [inner]
-        )
-        for typ in [inner, outer]:
-            for items in [[], [DynWinRTStruct.create(typ).to_value()]]:
-                for create in _collection_producer_cases(typ, items):
-                    with pytest.raises(RuntimeError):
-                        create()
+        assert null_out.as_struct().get_struct(0).get_object(1).is_null()
+        null_out.release()
+    finally:
+        vector.release()
+        mapping.release()
+
+    # Zero-IID interface field inside a struct is still rejected even when empty
+    zero_iid_struct = DynWinRTType.struct_type(
+        "CollectionBoundary.ZeroIidField",
+        [DynWinRTType.interface(WinGUID.parse("00000000-0000-0000-0000-000000000000"))],
+    )
+    for create in _collection_producer_cases(zero_iid_struct, []):
+        with pytest.raises(RuntimeError):
+            create()
 
 
 def test_collection_producers_require_exact_struct_and_enum_identities():
@@ -1020,8 +1096,8 @@ def test_collection_producers_support_floating_scalars_and_guids():
         (
             DynWinRTType.guid_type(),
             DynWinRTValue.from_guid(WinGUID.parse(guid_str)),
-            lambda v: str(v.to_guid()).lower(),
-            guid_str,
+            lambda v: str(v.to_guid()),
+            str(WinGUID.parse(guid_str)),
         ),
     ]
     for typ, value, reader, expected in cases:

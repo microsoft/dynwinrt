@@ -335,39 +335,45 @@ test('collection-valued map inputs preserve plain and managed nulls without weak
   assert.equal(map.size, 6)
   assert.equal(map.lookup('native-null'), null)
   assert.equal(map.lookup('alias-null'), null)
-  if (process.arch === 'ia32') {
-    assert.throws(() => map.insert('empty', []), /struct|ABI/i)
-  } else {
-    map.insert('empty', [])
-    const empty = keep(map.lookup('empty'))
-    assert.notEqual(empty, null)
-    assert.equal(empty.size, 0)
-  }
+  map.insert('empty', [])
+  const empty = keep(map.lookup('empty'))
+  assert.notEqual(empty, null)
+  assert.equal(empty.size, 0)
 })
 
-test('nested collection arguments use supported small-struct packing', (t) => {
+test('nested collection arguments pack structs across all architectures', (t) => {
   const keep = own(t)
   const Map = collection('IMap_String_WindowsFoundationCollectionsIVectorView_WindowsDataTextTextSegment_')
   const segments = [
     { startPosition: 1, length: 2 },
     { startPosition: 5, length: 3 },
   ]
-  if (process.arch === 'ia32') {
-    assert.throws(() => Map.create(['ranges'], [segments]), /struct|ABI/i)
-  } else {
-    const map = keep(Map.create(['ranges'], [segments]))
-    const view = keep(map.lookup('ranges'))
-    assert.deepEqual(view.toArray(), segments)
-    const copied = keep(Map.create(['ranges'], [view]))
-    assert.deepEqual(keep(copied.lookup('ranges')).toArray(), segments)
-  }
+  const map = keep(Map.create(['ranges'], [segments]))
+  const view = keep(map.lookup('ranges'))
+  assert.deepEqual(view.toArray(), segments)
+  const copied = keep(Map.create(['ranges'], [view]))
+  assert.deepEqual(keep(copied.lookup('ranges')).toArray(), segments)
 })
 
-test('generated factories keep rejecting unsupported owned structs', () => {
+test('generated factories support owned non-POD structs with HSTRING content equality', (t) => {
+  const keep = own(t)
   const Vector = collection('IVector_WindowsStorageSearchSortEntry_')
-  assert.throws(() => Vector.create([]), /struct|ownership|HSTRING/i)
-  assert.throws(
-    () => Vector.create([{ propertyName: 'System.ItemNameDisplay', ascendingOrder: true }]),
-    /struct|ownership|HSTRING/i,
-  )
+  const empty = keep(Vector.create([]))
+  assert.equal(empty.size, 0)
+  const first = { propertyName: 'System.ItemNameDisplay', ascendingOrder: true }
+  const second = { propertyName: 'System.Size', ascendingOrder: false }
+  const vector = keep(Vector.create([first]))
+  const snapshot = keep(vector.getView())
+  assert.equal(vector.size, 1)
+  assert.deepEqual(vector.getAt(0), first)
+  assert.equal(vector.indexOf({ propertyName: 'System.ItemNameDisplay', ascendingOrder: true }), 0)
+  assert.equal(vector.indexOf({ propertyName: 'System.ItemNameDisplay', ascendingOrder: false }), -1)
+  vector.append(second)
+  assert.deepEqual(vector.toArray(), [first, second])
+  assert.deepEqual(snapshot.toArray(), [first])
+  vector.setAt(0, second)
+  assert.deepEqual(vector.getAt(0), second)
+  vector.clear()
+  assert.equal(vector.size, 0)
+  assert.deepEqual(snapshot.toArray(), [first])
 })

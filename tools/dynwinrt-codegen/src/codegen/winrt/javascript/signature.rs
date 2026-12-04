@@ -589,6 +589,7 @@ fn vector_item_wrap_expr(
         TypeMeta::U64 => format!("DynWinRtValue.u64({})", var),
         TypeMeta::F32 => format!("DynWinRtValue.f32({})", var),
         TypeMeta::F64 => format!("DynWinRtValue.f64({})", var),
+        TypeMeta::Guid => format!("DynWinRtValue.guid(WinGuid.parse({}))", var),
         TypeMeta::RuntimeClass { .. } => runtime_class_wrap_expr(context, var, elem),
         typ if CollectionInput::from_type(typ).is_some() => {
             let iid = format!("{}.iid()", ts_dynwinrt_type(context, typ));
@@ -892,4 +893,38 @@ pub(crate) fn generate_interface_registration(
     out.push_str("    }\n");
     out.push_str("});\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vector_item_wrap_handles_guid_floats_and_structs() {
+        let context = JavaScriptProjectionContext::default();
+        assert_eq!(
+            vector_item_wrap_expr(&context, "_k", &TypeMeta::Guid),
+            "DynWinRtValue.guid(WinGuid.parse(_k))"
+        );
+        assert_eq!(
+            vector_item_wrap_expr(&context, "_i", &TypeMeta::F32),
+            "DynWinRtValue.f32(_i)"
+        );
+        assert_eq!(
+            vector_item_wrap_expr(&context, "_i", &TypeMeta::F64),
+            "DynWinRtValue.f64(_i)"
+        );
+        assert_eq!(
+            vector_item_wrap_expr(
+                &context,
+                "_i",
+                &TypeMeta::Struct {
+                    namespace: "Windows.Storage.Search".into(),
+                    name: "SortEntry".into(),
+                    fields: vec![],
+                }
+            ),
+            "_packSortEntry(_i).toValue()"
+        );
+    }
 }

@@ -3956,6 +3956,45 @@ async def run_check(
                     .to_f64()
                     == 3.5
                 )
+
+                # Non-POD struct collections: SortEntry (HSTRING + bool) & HttpProgress (nullable IReference<u64>)
+                sort_type = DynWinRTType.struct_type(
+                    'Windows.Storage.Search.SortEntry',
+                    [DynWinRTType.hstring(), DynWinRTType.bool_type()],
+                )
+                se1 = DynWinRTStruct.create(sort_type)
+                se1.set_hstring(0, 'System.ItemName')
+                se1.set_u8(1, 1)
+                se2 = DynWinRTStruct.create(sort_type)
+                se2.set_hstring(0, 'System.ItemName')
+                se2.set_u8(1, 1)
+                sort_map = DynWinRTValue.create_map(
+                    [se1.to_value()],
+                    [DynWinRTValue.from_i32(77)],
+                    sort_type,
+                    DynWinRTType.i32_type(),
+                )
+                owned.append(sort_map)
+                sort_map_iid = DynWinRTType.parameterized(
+                    WinGUID.parse('3c2925fe-8519-45c1-aa79-197b6718c1c1'),
+                    [sort_type, DynWinRTType.i32_type()],
+                ).iid()
+                sort_map_iface = DynWinRTType.register_interface(
+                    f'E2E.SortMap.{sort_map_iid}', sort_map_iid
+                ).add_method(
+                    'Lookup',
+                    DynWinRTMethodSig()
+                    .add_in(sort_type)
+                    .add_out(DynWinRTType.i32_type()),
+                )
+                typed_sort_map = sort_map.cast(sort_map_iid)
+                owned.append(typed_sort_map)
+                assert (
+                    sort_map_iface.method(6)
+                    .invoke(typed_sort_map, [se2.to_value()])
+                    .to_number()
+                    == 77
+                )
                 cr['pass'] = True
             finally:
                 for value in reversed(owned):
