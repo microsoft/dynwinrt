@@ -16,7 +16,7 @@ than forcing every change through recent bug patterns.
 
 | Changed area | Read before reviewing |
 | --- | --- |
-| Classic COM (`crates/dynwinrt/src/com*.rs`, `bindings/js/src/com*.rs`, `tools/dynwinrt-codegen/src/codegen/com/`) | [`classic-com-abi`](../classic-com-abi/SKILL.md) & [`classic-com-support.md`](../../../docs/architecture/classic-com-support.md) |
+| Classic COM (`crates/dynwinrt/src/com*.rs`, `bindings/js/src/com*.rs`, `tools/dynwinrt-codegen/src/codegen/com/`) | [`classic-com-abi`](../classic-com-abi/SKILL.md), [`classic-com-support.md`](../../../docs/architecture/classic-com-support.md), [`classic-com-raw-unsafe.md`](../../../docs/architecture/classic-com-raw-unsafe.md) & [`classic-com-contract-evidence-registry.md`](../../../docs/architecture/classic-com-contract-evidence-registry.md) |
 | Flat Win32 (`crates/dynwinrt/src/win32*.rs`, `bindings/js/src/win32*.rs`, `tools/dynwinrt-codegen/src/codegen/win32/`) | [`flat-win32-contracts.md`](../../../docs/architecture/flat-win32-contracts.md) |
 | WinRT interface implementations & delegates (`winrt_implementation/`, `delegate*.rs`, `native_callback.rs`) | [`winrt-interface-implementations.md`](../../../docs/architecture/winrt-interface-implementations.md) |
 | JS N-API internals & lazy system helpers (`bindings/js/src/`, `crates/dynwinrt/src/system_helpers.rs`) | [`javascript-binding-internals.md`](../../../docs/architecture/javascript-binding-internals.md) & [`lazy-system-helpers.md`](../../../docs/architecture/lazy-system-helpers.md) |
@@ -34,7 +34,12 @@ than forcing every change through recent bug patterns.
 4. **Inspect unmodified callers and sibling sites** whenever a contract changes
    (for example, overloaded constructors, standalone setters, collection helpers,
    `project_class` vs `project_interface`, and JS vs Python parity).
-5. **Challenge design soundness before details** and inspect CI status down to
+5. **Audit re-reviews and rebases as fresh risk surfaces:** Review fix-up
+   commits on subsequent rounds with full rigor (fixes often introduce new
+   concurrency or ownership bugs), and when a PR rebases across concurrent
+   `main` changes, inspect the intersection of their invariants (e.g., GIL
+   detachment × buffer protocol, implicit MTA × async drain).
+6. **Challenge design soundness before details** and inspect CI status down to
    individual failing steps so infrastructure/artifact flakes are separated from
    real regressions.
 
@@ -90,18 +95,20 @@ than forcing every change through recent bug patterns.
   `GetResults()`, `SetCompleted`, and `Cancel()`—run on the owning apartment
   thread across all async shapes (`IAsyncAction`, `IAsyncOperation<T>`,
   `*WithProgress`) and both WinUI and non-WinUI STAs.
-- **Implicit MTA, dynamic STA transitions & `depth == 0` defaults:** When
-  implicit MTA makes `managed_apartment_depth() == 0` the default, audit every
-  `managed_apartment_depth() > 0` gate (such as `callback_native_argument` and
-  tracking fast paths) so zero-boilerplate and external-apartment callers do not
-  silently lose non-agile owner checks (`owner = None`) or post-finalization
-  quarantine. Verify apartment-ownership tokens (`NativeOwner`) distinguish
-  actual OS apartment kind (`CoGetApartmentType` STA vs MTA) in addition to
-  managed STA epochs so external `CoInitializeEx(STA)` / `CoUninitialize()`
-  transitions cannot alias `sta_epoch == 0` across MTA↔STA boundaries. Never
-  guard cross-runtime async completion shutdown with an unlocked boolean check
-  (such as `python_callback_available()` outside the callback gate), which
-  introduces a TOCTOU race with `atexit` / `Py_FinalizeEx`.
+- **Apartment identity, implicit MTA & shutdown gates:** With implicit MTA
+  leaving `managed_apartment_depth() == 0` by default, audit `depth > 0` gates
+  (e.g., `callback_native_argument`, tracking fast paths) so zero-boilerplate
+  and external-apartment callers keep non-agile owner checks (`owner = None`)
+  and post-finalization quarantine. Ownership tokens (e.g., `NativeOwner`) must
+  combine thread, OS apartment category (`CoGetApartmentType` STA vs MTA), and
+  managed STA epoch so external `CoInitializeEx(STA)` / `CoUninitialize()`
+  transitions cannot alias `sta_epoch == 0` across MTA↔STA boundaries; when
+  upgrading from a single key (`ThreadId`) to a composite token, verify every
+  filter, equality check, and drain path compares the full token rather than
+  downgrading to a single field (such as `.thread()`). Never guard cross-runtime
+  async completion shutdown with an unlocked boolean check (e.g.,
+  `python_callback_available()` outside the callback gate), which races with
+  `atexit` / `Py_FinalizeEx`.
 - **Cooperative cancellation & teardown drain:** `IAsyncInfo::Cancel()` is
   asynchronous. Confirm cancellation synchronously disables progress callbacks,
   awaits native terminal completion (with an escape hatch for hung providers),
@@ -116,22 +123,19 @@ than forcing every change through recent bug patterns.
   reentrant calls from callbacks into `wait()`, `close()`, or shutdown gates for
   self-wait deadlocks.
 - **Python GIL detachment & TOCTOU safety:** Before releasing the GIL
-  (`py.detach` / `detach_native`), drop all `PyRef`/`PyRefMut` borrows (or use
-  `#[pyclass(frozen)]`) and never keep borrowed slices/pointers into mutable
-  Python buffers (`bytearray` / `memoryview`) across a detached call; after
-  re-acquiring the GIL, re-check lifecycle and shutdown gates (such as
-  `ensure_python_callbacks_open()` or execution state) that could change while
-  detached. Never replace an exclusive `&mut self` borrow across `Python::detach`
-  with an unguarded `try_borrow()` clone -> detach -> `try_borrow_mut()`
-  whole-object `replace` + `drop(old)`: another thread can mutate the object
-  (including inserting a non-agile COM reference or toggling agility) while
-  detached, causing silent lost updates and dropping the foreign thread's
-  non-agile COM object on the wrong apartment thread; use an explicit in-flight
-  mutation lease (blocking concurrent mutations/releases while detached, like
-  `DynWinRTImplementation::with_native`) or equivalent generation/ownership
-  re-validation before commit. When auditing GIL-deadlock freedom, check indirect
-  COM `QueryInterface` / `IAgileObject` callers (collection, array, and struct
-  element coercion/probing) as well as direct method invocation.
+  (`py.detach` / `detach_native`), drop `PyRef`/`PyRefMut` borrows (or use
+  `#[pyclass(frozen)]`) and never retain slices/pointers into mutable Python
+  buffers (`bytearray` / `memoryview`); after re-acquiring the GIL, re-check
+  lifecycle and shutdown gates (e.g., `ensure_python_callbacks_open()`,
+  execution state) that may have changed while detached. Never replace an
+  exclusive `&mut self` across `Python::detach` with an unguarded
+  `try_borrow()` clone -> detach -> `try_borrow_mut()` whole-object `replace` +
+  `drop(old)`—concurrent mutations can lose updates or drop a foreign thread's
+  non-agile COM object on the wrong apartment; hold an explicit in-flight
+  mutation lease (e.g., `DynWinRTImplementation::with_native`) or re-validate
+  generation/ownership before commit. Audit indirect COM `QueryInterface` /
+  `IAgileObject` callers (collection, array, and struct coercion/probing) as
+  well as direct method calls for GIL deadlocks.
 - **Host↔Rust GC cycles & post-apartment drops:** Trace host↔Rust retention
   cycles (e.g., Python exception `__traceback__` -> frame locals -> `#[pyclass]`
   `Arc` -> `Py<PyAny>` without `__traverse__`/`__clear__`), which leak COM
