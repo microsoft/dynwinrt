@@ -1395,3 +1395,224 @@ def test_wait_terminal_huge_timeout_on_pending_op_does_not_panic():
         assert not ctx.closed_while_active
 
 
+@requires_test_hooks
+def test_os_error_and_builtin_subclass_replay_preserves_type_args_and_no_leaks():
+    """Repeated awaits replay exact OSError/subclass types, .args, .winerror, and leak no refs."""
+    with RoApartment():
+        async def run():
+            # (a) WinRT HRESULT OSError (4-tuple args when filename2 is None)
+            with _TestSlowCancelResource() as ctx:
+                raw, probe = ctx.start_operation(
+                    mode="error",
+                    agile=True,
+                    progress_interval_ms=1,
+                    initial_progress=1,
+                    error_hresult=-2147024891,  # E_ACCESSDENIED -> PermissionError
+                )
+                op = _DynWinRTAsyncWithProgress(
+                    raw, lambda v: v.to_string(), lambda v: v.to_string()
+                )
+                raw.release()
+                del raw
+                op_ref = weakref.ref(op)
+
+                with pytest.raises(PermissionError) as first:
+                    await op
+                with pytest.raises(PermissionError) as second:
+                    await op
+
+                assert type(first.value) is PermissionError
+                assert type(second.value) is PermissionError
+                assert first.value is not second.value
+                assert second.value.winerror == -2147024891
+                assert second.value.errno == first.value.errno
+                assert second.value.strerror == first.value.strerror
+                assert second.value.filename is None
+                assert second.value.filename2 is None
+                assert len(second.value.args) == 4
+                assert second.value.args == first.value.args
+
+                del first, second, op
+                assert probe.wait_worker_exit(5000)
+                gc.collect()
+                assert op_ref() is None
+                assert probe.com_destroyed
+
+            # (b)-(d) Single-arg OSError, built-in subclasses, and structured subclasses
+            converter_cases = [
+                (
+                    lambda: OSError("custom message"),
+                    OSError,
+                    ("custom message",),
+                    None,
+                    None,
+                    None,
+                ),
+                (
+                    lambda: TimeoutError("converter timed out"),
+                    TimeoutError,
+                    ("converter timed out",),
+                    None,
+                    None,
+                    None,
+                ),
+                (
+                    lambda: FileNotFoundError("missing.txt"),
+                    FileNotFoundError,
+                    ("missing.txt",),
+                    None,
+                    None,
+                    None,
+                ),
+                (
+                    lambda: PermissionError("denied"),
+                    PermissionError,
+                    ("denied",),
+                    None,
+                    None,
+                    None,
+                ),
+                (
+                    lambda: FileNotFoundError(2, "no file", "a.txt"),
+                    FileNotFoundError,
+                    (2, "no file"),
+                    2,
+                    "no file",
+                    "a.txt",
+                ),
+                (
+                    lambda: FileNotFoundError(999, "weird", "a.txt"),
+                    FileNotFoundError,
+                    (999, "weird"),
+                    999,
+                    "weird",
+                    "a.txt",
+                ),
+            ]
+            for make_exc, expected_cls, expected_args, expected_errno, expected_strerror, expected_filename in converter_cases:
+                with _TestSlowCancelResource() as ctx:
+                    raw, probe = ctx.start_operation(
+                        mode="complete",
+                        agile=True,
+                        progress_interval_ms=1,
+                        initial_progress=1,
+                        result_text="ok",
+                    )
+                    calls = 0
+
+                    def failing_converter(_v, factory=make_exc):
+                        nonlocal calls
+                        calls += 1
+                        raise factory()
+
+                    op = _DynWinRTAsyncWithProgress(
+                        raw, failing_converter, lambda v: v.to_string()
+                    )
+                    raw.release()
+                    del raw
+                    op_ref = weakref.ref(op)
+
+                    with pytest.raises(expected_cls) as first:
+                        await op
+                    with pytest.raises(expected_cls) as second:
+                        await op
+
+                    assert calls == 1
+                    assert type(first.value) is expected_cls
+                    assert type(second.value) is expected_cls
+                    assert first.value is not second.value
+                    assert second.value.args == expected_args
+                    assert second.value.errno == expected_errno
+                    assert second.value.strerror == expected_strerror
+                    assert second.value.filename == expected_filename
+                    assert second.value.filename2 is None
+                    assert getattr(second.value, "winerror", None) is None
+
+                    del first, second, op
+                    assert probe.wait_worker_exit(5000)
+                    gc.collect()
+                    assert op_ref() is None
+                    assert probe.com_destroyed
+
+        asyncio.run(run())
+
+
+@requires_test_hooks
+def test_cross_thread_agile_await_and_unstarted_driver_close_cleanly():
+    """Agile op created on Thread 1 can have __await__() called and be awaited on Thread 2 inside Thread 2's RoApartment + scope."""
+    result = _run_child("""
+        import asyncio
+        import threading
+        from dynwinrt import RoApartment, projected_lifetime_scope
+        from dynwinrt.dynwinrt import _DynWinRTAsyncWithProgress, _TestSlowCancelResource
+
+        with RoApartment():
+            ctx1 = _TestSlowCancelResource()
+            raw1, probe1 = ctx1.start_operation(
+                mode="complete",
+                agile=True,
+                progress_interval_ms=2,
+                initial_progress=2,
+                result_text="cross-thread-awaited",
+            )
+            op1 = _DynWinRTAsyncWithProgress(
+                raw1, lambda v: v.to_string(), lambda v: v.to_string()
+            )
+            raw1.release()
+
+            ctx2 = _TestSlowCancelResource()
+            raw2, probe2 = ctx2.start_operation(
+                mode="complete",
+                agile=True,
+                progress_interval_ms=1,
+                initial_progress=1,
+                result_text="cross-thread-unstarted",
+            )
+            assert probe2.wait_worker_exit(5000)
+            op2 = _DynWinRTAsyncWithProgress(
+                raw2, lambda v: v.to_string(), lambda v: v.to_string()
+            )
+            raw2.release()
+
+            worker_errors = []
+            worker_result = []
+
+            def worker():
+                try:
+                    with RoApartment(), projected_lifetime_scope() as scope:
+                        async def run_on_worker():
+                            # 1. Full await of Thread 1's agile op on Thread 2
+                            value = await op1
+                            worker_result.append(value)
+
+                            # 2. Unstarted __await__() driver tracked by Thread 2's scope/apartment
+                            unstarted = op2.__await__()
+                            # Let call_soon settle terminal_future on Thread 2's loop
+                            await asyncio.sleep(0)
+                            return unstarted
+
+                        unstarted_coro = asyncio.run(run_on_worker())
+                    assert scope.disposed
+                    unstarted_coro.close()
+                except BaseException as exc:
+                    worker_errors.append(exc)
+
+            t = threading.Thread(target=worker)
+            t.start()
+            t.join(timeout=15)
+            assert not t.is_alive(), "worker thread timed out"
+            assert not worker_errors, f"worker raised: {worker_errors!r}"
+            assert worker_result == ["cross-thread-awaited"]
+
+            assert probe1.wait_worker_exit(5000)
+            ctx1.close()
+            ctx2.close()
+            assert not ctx1.closed_while_active
+            assert not ctx2.closed_while_active
+
+        print("cross-thread-agile-driver-ok", flush=True)
+    """)
+    assert "cross-thread-agile-driver-ok" in result.stdout
+
+
+

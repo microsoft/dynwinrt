@@ -753,11 +753,18 @@ def _dynwinrt_cache_exception(exc):
     cls = type(exc)
     if isinstance(exc, OSError) and cls.__module__ == 'builtins':
         winerror = getattr(exc, 'winerror', None)
-        errno = 0 if winerror is not None else exc.errno
-        return [
-            'os_error',
-            (errno, exc.strerror, exc.filename, winerror, exc.filename2),
-        ]
+        if (
+            winerror is not None
+            or exc.errno is not None
+            or exc.strerror is not None
+            or exc.filename is not None
+            or exc.filename2 is not None
+        ):
+            errno = 0 if winerror is not None else exc.errno
+            return [
+                'os_error',
+                (cls, errno, exc.strerror, exc.filename, winerror, exc.filename2),
+            ]
     args = exc.args
     try:
         probe = cls(*args)
@@ -774,16 +781,16 @@ def _dynwinrt_replay_result(result_box):
     if kind == 'cancelled':
         raise _asyncio.CancelledError()
     if kind == 'os_error':
-        errno, strerror, filename, winerror, filename2 = payload
+        cls, errno, strerror, filename, winerror, filename2 = payload
         if winerror is not None:
-            raise OSError(errno, strerror, filename, winerror, filename2)
+            if filename2 is not None:
+                raise cls(errno, strerror, filename, winerror, filename2)
+            raise cls(errno, strerror, filename, winerror)
         if filename2 is not None:
-            raise OSError(errno, strerror, filename, None, filename2)
+            raise cls(errno, strerror, filename, None, filename2)
         if filename is not None:
-            raise OSError(errno, strerror, filename)
-        if errno is not None or strerror is not None:
-            raise OSError(errno, strerror)
-        raise OSError()
+            raise cls(errno, strerror, filename)
+        raise cls(errno, strerror)
     if kind == 'exc_args':
         cls, args = payload
         raise cls(*args)

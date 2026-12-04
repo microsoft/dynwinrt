@@ -1773,11 +1773,16 @@ impl AsyncOperation {
 
     fn await_coroutine<'py>(self: &Arc<Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let (terminal_future, result_box) = self.ensure_awaiting_state(py)?;
+        let owner_thread = if self.shared.is_agile() {
+            current_native_owner_thread(true)
+        } else {
+            Some(self.shared.owner_thread)
+        };
         let driver = Py::new(
             py,
             DynWinRTAsyncDriver {
                 operation: Mutex::new(Some(self.clone())),
-                owner_thread: Some(self.shared.owner_thread),
+                owner_thread,
                 release_any_thread: self.shared.is_agile(),
             },
         )?;
