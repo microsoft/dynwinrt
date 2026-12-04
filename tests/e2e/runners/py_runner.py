@@ -3773,12 +3773,42 @@ async def run_check(
                 cr['pass'] = True
 
         elif kind == 'pod_point_input':
+            from datetime import datetime, timedelta, timezone
+
             from dynwinrt import release_projected
 
             point_type = generated_type(pkg_name, 'Point')
+            ink_point_type = generated_type(pkg_name, 'InkPoint')
+            matrix_type = generated_type(pkg_name, 'Matrix3x2')
+            standalone_stroke3 = generated_type(pkg_name, 'IInkStroke3')
+            standalone_builder3 = generated_type(pkg_name, 'IInkStrokeBuilder3')
+            builder_impl = importlib.import_module(
+                implementation_module_name(pkg_name, namespace, 'InkStrokeBuilder')
+            )
+            stroke_impl = importlib.import_module(
+                implementation_module_name(pkg_name, namespace, 'InkStroke')
+            )
+            ink_point_impl = importlib.import_module(
+                implementation_module_name(pkg_name, namespace, 'InkPoint')
+            )
+
             points = [point_type(x=1.25, y=2.5), point_type(x=3.5, y=4.75)]
+            identity = matrix_type(
+                m11=1.0, m12=0.0, m21=0.0, m22=1.0, m31=0.0, m32=0.0
+            )
+            shifted = matrix_type(
+                m11=1.0, m12=0.0, m21=0.0, m22=1.0, m31=2.0, m32=3.0
+            )
+            assert identity == matrix_type(m11=1.0, m22=1.0)
+            assert identity != shifted
+            assert 'Matrix3x2(' in repr(shifted)
+
+            started = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+            duration = timedelta(milliseconds=250)
             owned = []
             try:
+                builder_ctor = cls()
+                owned.append(builder_ctor)
                 stroke = obj.create_stroke(points)
                 assert stroke is not None
                 owned.append(stroke)
@@ -3788,6 +3818,126 @@ async def run_check(
                 output = list(view)
                 owned.extend(output)
                 assert [point.position for point in output] == points
+                assert len(view) == 2
+                first_pt = view[0]
+                assert first_pt is not None
+                owned.append(first_pt)
+                assert first_pt.position == points[0]
+                assert view.get_many(0, output) == output
+
+                # InkStroke core properties, mutation, cloning, and rendering segments
+                rect = stroke.bounding_rect
+                assert rect.width >= 0.0 and rect.height >= 0.0
+                assert stroke.selected is False
+                stroke.selected = True
+                assert stroke.selected is True
+                stroke.selected = False
+                assert isinstance(stroke.recognized, bool)
+                assert stroke.point_transform == identity
+                stroke.point_transform = shifted
+                assert stroke.point_transform == shifted
+                cloned = stroke.clone()
+                assert cloned is not None
+                owned.append(cloned)
+                assert cloned.point_transform == shifted
+                segments_view = stroke.get_rendering_segments()
+                assert segments_view is not None
+                owned.append(segments_view)
+                segments = list(segments_view)
+                owned.extend(segments)
+                assert len(segments) >= 1
+                seg0 = segments[0]
+                assert seg0 is not None
+                _ = (
+                    seg0.position,
+                    seg0.bezier_control_point1,
+                    seg0.bezier_control_point2,
+                    seg0.pressure,
+                    seg0.tilt_x,
+                    seg0.tilt_y,
+                    seg0.twist,
+                )
+
+                # InkPoint constructors & properties (IInkPoint + IInkPoint2)
+                ip0 = ink_point_type(points[0], 0.5)
+                ip1 = ink_point_type(points[1], 0.75, 10.0, -5.0, 123456)
+                owned.extend([ip0, ip1])
+                assert ip0.position == points[0]
+                assert abs(ip0.pressure - 0.5) < 1e-5
+                assert ip1.position == points[1]
+                assert abs(ip1.pressure - 0.75) < 1e-5
+                assert abs(ip1.tilt_x - 10.0) < 1e-5
+                assert abs(ip1.tilt_y - (-5.0)) < 1e-5
+                assert ip1.timestamp == 123456
+                ip1_v2 = ip1.as_interface(ink_point_impl.IInkPoint2)
+                owned.append(ip1_v2)
+                assert abs(ip1_v2.tilt_x - 10.0) < 1e-5
+                assert abs(ip1_v2.tilt_y - (-5.0)) < 1e-5
+                assert ip1_v2.timestamp == 123456
+                ip1_v2_from = ink_point_impl.IInkPoint2.from_value(ip1._obj)
+                owned.append(ip1_v2_from)
+                assert ip1_v2_from.timestamp == 123456
+
+                # CreateStrokeFromInkPoints (2-arg and 4-arg overloads + interface views)
+                stroke2 = obj.create_stroke_from_ink_points([ip0, ip1], identity)
+                assert stroke2 is not None
+                owned.append(stroke2)
+                stroke3 = obj.create_stroke_from_ink_points(
+                    [ip0, ip1], identity, started, duration
+                )
+                assert stroke3 is not None
+                owned.append(stroke3)
+                assert stroke3.id >= 0
+                assert stroke3.pointer_id >= 0
+                assert stroke3.stroke_started_time == started
+                assert stroke3.stroke_duration == duration
+                stroke3.stroke_started_time = None
+                assert stroke3.stroke_started_time is None
+                stroke3.stroke_started_time = started
+                assert stroke3.stroke_started_time == started
+                stroke3.stroke_duration = None
+                assert stroke3.stroke_duration is None
+                stroke3.stroke_duration = duration
+                assert stroke3.stroke_duration == duration
+
+                # Embedded & standalone builder/stroke interface views
+                b2 = obj.as_interface(builder_impl.IInkStrokeBuilder2)
+                b3_emb = obj.as_interface(builder_impl.IInkStrokeBuilder3)
+                b3_std = obj.as_interface(standalone_builder3)
+                b3_std_from = standalone_builder3.from_value(obj._obj)
+                owned.extend([b2, b3_emb, b3_std, b3_std_from])
+                for candidate_stroke in (
+                    b2.create_stroke_from_ink_points([ip0, ip1], identity),
+                    b3_emb.create_stroke_from_ink_points(
+                        [ip0, ip1], identity, started, duration
+                    ),
+                    b3_std.create_stroke_from_ink_points(
+                        [ip0, ip1], identity, started, duration
+                    ),
+                ):
+                    assert candidate_stroke is not None
+                    owned.append(candidate_stroke)
+
+                s2_view = stroke3.as_interface(stroke_impl.IInkStroke2)
+                s3_emb = stroke3.as_interface(stroke_impl.IInkStroke3)
+                s4_view = stroke3.as_interface(stroke_impl.IInkStroke4)
+                s3_std = stroke3.as_interface(standalone_stroke3)
+                s3_std_from = standalone_stroke3.from_value(stroke3._obj)
+                owned.extend([s2_view, s3_emb, s4_view, s3_std, s3_std_from])
+                s2_view.point_transform = shifted
+                assert s2_view.point_transform == shifted
+                s2_pts = s2_view.get_ink_points()
+                assert s2_pts is not None
+                owned.append(s2_pts)
+                assert len(s2_pts) == 2
+                assert s4_view.pointer_id == stroke3.pointer_id
+                for s3 in (s3_emb, s3_std, s3_std_from):
+                    assert s3.id == stroke3.id
+                    assert s3.stroke_started_time == started
+                    assert s3.stroke_duration == duration
+                    s3.stroke_started_time = started
+                    s3.stroke_duration = duration
+
                 cr['pass'] = True
             finally:
                 for value in reversed(owned):
@@ -3801,6 +3951,8 @@ async def run_check(
                 position_type(latitude=10, longitude=20, altitude=30),
                 position_type(latitude=11, longitude=21, altitude=40),
             ]
+            assert positions[0] != positions[1]
+            assert 'BasicGeoposition(' in repr(positions[0])
             box_type = generated_type(pkg_name, 'GeoboundingBox')
             altitude_type = generated_type(pkg_name, 'AltitudeReferenceSystem')
             shape_type = generated_type(pkg_name, 'GeoshapeType')
@@ -3810,13 +3962,18 @@ async def run_check(
                 cls.create_with_altitude_reference,
                 cls.create_with_altitude_reference_and_spatial_reference,
             ]
+            box_factories = [
+                box_type.create,
+                box_type.create_with_altitude_reference,
+                box_type.create_with_altitude_reference_and_spatial_reference,
+            ]
             computations = [
                 box_type.try_compute,
                 box_type.try_compute_with_altitude_reference,
                 box_type.try_compute_with_altitude_reference_and_spatial_reference,
             ]
-            for factory, compute, args in zip(
-                factories, computations, [(), (reference,), (reference, 4326)]
+            for factory, box_factory, compute, args in zip(
+                factories, box_factories, computations, [(), (reference,), (reference, 4326)]
             ):
                 owned = []
                 try:
@@ -3826,6 +3983,8 @@ async def run_check(
                     assert view is not None
                     owned.append(view)
                     assert list(view) == positions
+                    assert len(view) == 2
+                    assert view[0] == positions[0]
                     assert view.get_many(1, positions) == positions[1:]
                     assert view.index_of(positions[1]) == (1, True)
                     constructed = cls(positions, *args)
@@ -3842,6 +4001,10 @@ async def run_check(
                     bounds = compute(positions, *args)
                     assert bounds is not None
                     owned.append(bounds)
+                    overloaded_bounds = box_type.try_compute(positions, *args)
+                    assert overloaded_bounds is not None
+                    owned.append(overloaded_bounds)
+                    assert overloaded_bounds.northwest_corner == bounds.northwest_corner
                     assert bounds.northwest_corner == position_type(
                         latitude=11, longitude=20, altitude=40
                     )
@@ -3854,14 +4017,20 @@ async def run_check(
                         bounds.northwest_corner, bounds.southeast_corner, *args
                     )
                     owned.append(rebuilt)
+                    rebuilt_factory = box_factory(
+                        bounds.northwest_corner, bounds.southeast_corner, *args
+                    )
+                    owned.append(rebuilt_factory)
                     assert rebuilt.northwest_corner == bounds.northwest_corner
                     assert rebuilt.southeast_corner == bounds.southeast_corner
                     assert rebuilt.center == bounds.center
-                    for candidate in (bounds, rebuilt):
+                    assert rebuilt_factory.center == bounds.center
+                    for candidate in (bounds, rebuilt, rebuilt_factory):
                         assert candidate.geoshape_type == shape_type.GeoboundingBox
                         assert candidate.spatial_reference_id == 4326
                         assert candidate.altitude_reference_system == expected_altitude
                     assert compute([], *args) is None
+                    assert box_type.try_compute([], *args) is None
                 finally:
                     for value in reversed(owned):
                         release_projected(value)
