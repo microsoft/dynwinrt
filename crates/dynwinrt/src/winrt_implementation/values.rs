@@ -303,7 +303,9 @@ impl ValuePlan {
                 "Nonempty WinRT input array has a null data pointer",
             ));
         }
-        if crate::array::is_strictly_blittable(&self.typ) {
+        if crate::array::is_strictly_blittable(&self.typ)
+            && (self.typ.kind() == TypeKind::Bool || !crate::array::contains_bool(&self.typ))
+        {
             let array = unsafe {
                 ArrayData::from_blittable_abi_copy(
                     self.typ.clone(),
@@ -366,6 +368,7 @@ impl ValuePlan {
         };
         if self.iid.is_none()
             && crate::array::is_strictly_blittable(&self.typ)
+            && (self.typ.kind() == TypeKind::Bool || !crate::array::contains_bool(&self.typ))
             && let Some(raw_bytes) = array.as_raw_bytes()
         {
             debug_assert_eq!(raw_bytes.len(), bytes);

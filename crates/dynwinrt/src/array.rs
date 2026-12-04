@@ -118,6 +118,17 @@ unsafe impl RawArrayBacking for AlignedRawBuffer {
     }
 }
 
+/// True when `element_type` is `Bool` or a struct containing a `Bool` field
+/// (recursively). Such types require canonical 0/1 byte normalization.
+pub(crate) fn contains_bool(element_type: &TypeHandle) -> bool {
+    match element_type.kind() {
+        TypeKind::Bool => true,
+        TypeKind::Struct(_) => (0..element_type.field_count())
+            .any(|index| contains_bool(&element_type.field_type(index))),
+        _ => false,
+    }
+}
+
 /// True when `element_type` has a self-contained, drop-free, COM-free ABI layout
 /// that can be stored directly as contiguous raw bytes.
 pub(crate) fn is_strictly_blittable(element_type: &TypeHandle) -> bool {
@@ -388,13 +399,14 @@ impl ArrayData {
     /// Create an ArrayData backed by an immutable external raw byte owner
     /// (for example, an immutable Python `bytes` object).
     ///
-    /// Rejects non-blittable types, `Bool` (which requires normalized 0/1 bytes),
-    /// misaligned pointers, and byte lengths not divisible by `element_size`.
+    /// Rejects non-blittable types, `Bool` and structs containing `Bool` fields
+    /// (which require normalized 0/1 bytes), misaligned pointers, and byte
+    /// lengths not divisible by `element_size`.
     pub fn from_raw_backing(
         element_type: TypeHandle,
         backing: Arc<dyn RawArrayBacking>,
     ) -> crate::result::Result<Self> {
-        if !is_strictly_blittable(&element_type) || element_type.kind() == TypeKind::Bool {
+        if !is_strictly_blittable(&element_type) || contains_bool(&element_type) {
             return Err(crate::result::Error::WindowsError(
                 windows_core::Error::new(
                     windows_core::HRESULT(0x80070057u32 as i32),
@@ -605,6 +617,7 @@ impl ArrayData {
         len: usize,
     ) -> crate::result::Result<Self> {
         debug_assert!(is_strictly_blittable(&element_type));
+        debug_assert!(element_type.kind() == TypeKind::Bool || !contains_bool(&element_type));
         if len == 0 {
             return Ok(Self::empty(element_type));
         }
@@ -1528,6 +1541,46 @@ mod tests {
             align: 4,
         });
         assert!(ArrayData::from_raw_backing(table.u32_type(), bad_len).is_err());
+
+        // Reject structs containing Bool fields (directly or nested), while
+        // allowing strictly-blittable non-bool POD structs.
+        let bool_struct = table.struct_type(
+            "Tests.BoolFieldStruct",
+            &[table.i32_type(), table.bool_type()],
+        );
+        let nested_bool_struct =
+            table.struct_type("Tests.NestedBoolStruct", &[bool_struct.clone()]);
+        assert!(contains_bool(&bool_struct));
+        assert!(contains_bool(&nested_bool_struct));
+        let bool_struct_backing: Arc<dyn RawArrayBacking> =
+            Arc::new(AlignedRawBuffer::alloc_copied(
+                &vec![2u8; bool_struct.size_of()],
+                bool_struct.align_of(),
+            )?);
+        assert!(ArrayData::from_raw_backing(bool_struct, bool_struct_backing).is_err());
+        let nested_backing: Arc<dyn RawArrayBacking> = Arc::new(AlignedRawBuffer::alloc_copied(
+            &vec![2u8; nested_bool_struct.size_of()],
+            nested_bool_struct.align_of(),
+        )?);
+        assert!(ArrayData::from_raw_backing(nested_bool_struct, nested_backing).is_err());
+
+        let pod_struct =
+            table.struct_type("Tests.PodI32F32", &[table.i32_type(), table.f32_type()]);
+        assert!(!contains_bool(&pod_struct));
+        let mut pod_bytes = Vec::with_capacity(8);
+        pod_bytes.extend_from_slice(&42i32.to_ne_bytes());
+        pod_bytes.extend_from_slice(&3.5f32.to_ne_bytes());
+        let pod_backing: Arc<dyn RawArrayBacking> = Arc::new(AlignedRawBuffer::alloc_copied(
+            &pod_bytes,
+            pod_struct.align_of(),
+        )?);
+        let pod_array = ArrayData::from_raw_backing(pod_struct, pod_backing)?;
+        assert_eq!(pod_array.len(), 1);
+        let WinRTValue::Struct(elem) = pod_array.get(0) else {
+            panic!("expected Struct element");
+        };
+        assert_eq!(elem.get_field::<i32>(0), 42);
+        assert_eq!(elem.get_field::<f32>(1), 3.5);
         Ok(())
     }
 
