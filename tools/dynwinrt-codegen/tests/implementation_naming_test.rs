@@ -361,15 +361,7 @@ fn typecheck_js(output: &Path) {
         return;
     };
     let mut options = support::StrictTscOptions::default();
-    let types_dir = root()
-        .join("bindings")
-        .join("js")
-        .join("node_modules")
-        .join("@types");
-    if types_dir.is_dir() {
-        options.types = vec!["node"];
-        options.type_roots = Some(types_dir);
-    }
+    support::configure_node_types(&mut options, output, &root().join("bindings").join("js"));
     support::run_strict_tsc_with_options(&tsc, output, &options);
 }
 

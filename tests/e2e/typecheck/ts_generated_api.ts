@@ -35,6 +35,7 @@ import {
     IClosable,
     IMemoryBufferReference,
     IReference_UInt32,
+    IReference_UInt64,
     IStringable,
     IWwwFormUrlDecoderEntry,
     InMemoryRandomAccessStream,
@@ -354,7 +355,7 @@ async function checkAsyncOperations(
     const body: string = await httpOp
         .progress((progress: HttpProgress) => {
             const received: bigint = progress.bytesReceived;
-            const total: bigint | null | unknown = progress.totalBytesToReceive;
+            const total: bigint | null | IReference_UInt64 = progress.totalBytesToReceive;
             void [received, total];
         })
         .toPromise();

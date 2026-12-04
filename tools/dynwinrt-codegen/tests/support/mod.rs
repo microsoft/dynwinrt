@@ -62,21 +62,25 @@ pub fn require_win32_metadata() -> bool {
 }
 
 pub fn resolve_windows_winmd() -> Option<PathBuf> {
-    let windows_winmd = std::env::var_os("DYNWINRT_WINDOWS_WINMD")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_WINDOWS_WINMD));
-    if windows_winmd.is_file() {
-        return Some(windows_winmd);
+    if let Some(configured) = std::env::var_os("DYNWINRT_WINDOWS_WINMD") {
+        let path = PathBuf::from(configured);
+        assert!(
+            path.is_file(),
+            "Configured DYNWINRT_WINDOWS_WINMD does not exist: {}",
+            path.display()
+        );
+        return Some(path);
+    }
+    let default = PathBuf::from(DEFAULT_WINDOWS_WINMD);
+    if default.is_file() {
+        return Some(default);
     }
     assert!(
         !require_tsc(),
         "DYNWINRT_REQUIRE_TSC=1 but Windows metadata is missing at {}",
-        windows_winmd.display()
+        default.display()
     );
-    eprintln!(
-        "Skipping: Windows.winmd not found at {}",
-        windows_winmd.display()
-    );
+    eprintln!("Skipping: Windows.winmd not found at {}", default.display());
     None
 }
 
@@ -223,7 +227,25 @@ pub fn run_strict_tsc_with_options(tsc: &Path, dir: &Path, options: &StrictTscOp
     );
 }
 
-fn write_node_globals_stub(output: &Path) {
+/// Configure Node type declarations for a built JS runtime package, falling
+/// back to a local `globals.d.ts` stub when `node_modules/@types` is absent.
+pub fn configure_node_types(
+    options: &mut StrictTscOptions<'_>,
+    dir: &Path,
+    runtime_root: &Path,
+) -> bool {
+    let types_dir = runtime_root.join("node_modules").join("@types");
+    if types_dir.is_dir() {
+        options.types = vec!["node"];
+        options.type_roots = Some(types_dir);
+        true
+    } else {
+        write_node_globals_stub(dir);
+        false
+    }
+}
+
+pub fn write_node_globals_stub(output: &Path) {
     fs::write(
         output.join("globals.d.ts"),
         r#"declare class Buffer extends Uint8Array {

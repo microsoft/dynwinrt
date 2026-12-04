@@ -639,20 +639,24 @@ exact<Equal<ReturnType<Iterator{suffix}['next']>, IteratorResult<Pair{suffix}>>>
         include: vec!["generated/**/*.d.ts", "valid.ts"],
         ..Default::default()
     };
-    if let Some(runtime) = &native_runtime {
-        positive_options.types = vec!["node"];
-        positive_options.type_roots = Some(runtime.join("node_modules/@types"));
+    let has_node_types = if let Some(runtime) = &native_runtime {
+        let has_types = support::configure_node_types(&mut positive_options, &directory, runtime);
+        if !has_types {
+            positive_options.include.insert(0, "globals.d.ts");
+        }
+        has_types
     } else {
         positive_options.include.insert(0, "globals.d.ts");
-    }
+        false
+    };
     support::run_strict_tsc_with_options(&tsc, &directory, &positive_options);
 
     let mut negative_cmd = Command::new("node");
     negative_cmd.arg(&tsc);
-    if let Some(runtime) = &native_runtime {
+    if has_node_types {
         negative_cmd
             .arg("--typeRoots")
-            .arg(runtime.join("node_modules/@types"));
+            .arg(native_runtime.as_ref().unwrap().join("node_modules/@types"));
     }
     negative_cmd.args([
         "--noEmit",
@@ -668,7 +672,7 @@ exact<Equal<ReturnType<Iterator{suffix}['next']>, IteratorResult<Pair{suffix}>>>
         "--pretty",
         "false",
     ]);
-    if native_runtime.is_none() {
+    if !has_node_types {
         negative_cmd.arg("globals.d.ts");
     }
     let negative = negative_cmd

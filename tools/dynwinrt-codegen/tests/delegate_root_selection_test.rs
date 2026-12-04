@@ -1475,8 +1475,7 @@ fn check_typescript(runtime: &Path, dir: &Path, has_built_runtime: bool) {
     };
     let mut options = support::StrictTscOptions::default();
     if has_built_runtime {
-        options.types = vec!["node"];
-        options.type_roots = Some(runtime.join("node_modules").join("@types"));
+        support::configure_node_types(&mut options, dir, runtime);
     }
     support::run_strict_tsc_with_options(&tsc, dir, &options);
 }
