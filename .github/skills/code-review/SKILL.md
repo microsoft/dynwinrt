@@ -121,8 +121,16 @@ than forcing every change through recent bug patterns.
   Python buffers (`bytearray` / `memoryview`) across a detached call; after
   re-acquiring the GIL, re-check lifecycle and shutdown gates (such as
   `ensure_python_callbacks_open()` or execution state) that could change while
-  detached. When auditing GIL-deadlock freedom, check indirect COM
-  `QueryInterface` / `IAgileObject` callers (collection, array, and struct
+  detached. Never replace an exclusive `&mut self` borrow across `Python::detach`
+  with an unguarded `try_borrow()` clone -> detach -> `try_borrow_mut()`
+  whole-object `replace` + `drop(old)`: another thread can mutate the object
+  (including inserting a non-agile COM reference or toggling agility) while
+  detached, causing silent lost updates and dropping the foreign thread's
+  non-agile COM object on the wrong apartment thread; use an explicit in-flight
+  mutation lease (blocking concurrent mutations/releases while detached, like
+  `DynWinRTImplementation::with_native`) or equivalent generation/ownership
+  re-validation before commit. When auditing GIL-deadlock freedom, check indirect
+  COM `QueryInterface` / `IAgileObject` callers (collection, array, and struct
   element coercion/probing) as well as direct method invocation.
 - **Host↔Rust GC cycles & post-apartment drops:** Trace host↔Rust retention
   cycles (e.g., Python exception `__traceback__` -> frame locals -> `#[pyclass]`
