@@ -104,10 +104,13 @@ IID, parameter metadata, and generated `NameCreate(callback)` /
 `NameFromValue(value)` helpers come from the same metadata pipeline used for
 automatic dependencies, supporting complete `Invoke` signatures (arbitrary
 parameter counts, GUIDs, structs, returns, explicit outputs, and pass/fill/receive
-arrays). Ordinary methods still return raw delegate values; wrap them explicitly
-with `NameFromValue(raw)` when you want a callable view. Open generic delegate
-definitions are not supported as explicit roots; closed instantiations continue
-to be resolved as dependencies.
+arrays). Forward methods, properties, out parameters, arrays, collections, and
+async results return projected callable views (`NameCallable`) directly when the
+delegate contract is supported (retaining `._obj` and integrating with lifetime
+scopes), while `NameCreate` / `NameFromValue` remain available for explicit
+raw-value interop. Unknown or unsupported delegates fail closed to raw values.
+Open generic delegate definitions are not supported as explicit roots; closed
+instantiations continue to be resolved as dependencies.
 
 Load emitted metadata and reference metadata from list files:
 

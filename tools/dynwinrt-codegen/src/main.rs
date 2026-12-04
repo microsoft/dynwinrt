@@ -4008,6 +4008,61 @@ function castProjectedValueBorrowed(value, iid, typeName) {\n\
   return trackProjectedValue(value.cast(iid), typeName);\n\
 }\n\
 const castProjectedValue = castProjectedValueOwned;\n\
+function projectOwnedDelegate(value, fromValue) {\n\
+  if (value.isNull()) return null;\n\
+  let projected;\n\
+  try { projected = fromValue(value); }\n\
+  catch (error) {\n\
+    try { value.release(); } catch {}\n\
+    throw error;\n\
+  }\n\
+  try { value.release(); }\n\
+  catch (error) {\n\
+    if (projected !== null) {\n\
+      try { releaseProjected(projected); } catch {}\n\
+    }\n\
+    throw error;\n\
+  }\n\
+  return projected;\n\
+}\n\
+function projectOwnedDelegateArray(arrayValue, fromValue, limit) {\n\
+  let values;\n\
+  try {\n\
+    values = typeof arrayValue.arrayValues === 'function'\n\
+      ? arrayValue.arrayValues()\n\
+      : arrayValue.asArray().toValues();\n\
+  } catch (error) {\n\
+    try { arrayValue.release(); } catch {}\n\
+    throw error;\n\
+  }\n\
+  try { arrayValue.release(); }\n\
+  catch (error) {\n\
+    for (const value of values) {\n\
+      try { value.release(); } catch {}\n\
+    }\n\
+    throw error;\n\
+  }\n\
+  const count = limit === undefined ? values.length : Math.min(values.length, Math.max(0, limit));\n\
+  const results = [];\n\
+  for (let i = 0; i < count; i++) {\n\
+    try { results.push(projectOwnedDelegate(values[i], fromValue)); }\n\
+    catch (error) {\n\
+      for (let j = i + 1; j < values.length; j++) {\n\
+        try { values[j].release(); } catch {}\n\
+      }\n\
+      for (const item of results) {\n\
+        if (item !== null) {\n\
+          try { releaseProjected(item); } catch {}\n\
+        }\n\
+      }\n\
+      throw error;\n\
+    }\n\
+  }\n\
+  for (let j = count; j < values.length; j++) {\n\
+    try { values[j].release(); } catch {}\n\
+  }\n\
+  return results;\n\
+}\n\
 function projectAs(value, type) {\n\
   const source = isObjectLike(value) && '_obj' in value ? value._obj : value;\n\
   if (!isObjectLike(source)) throw new TypeError('projectAs requires a projected value or wrapper.');\n\
@@ -4070,6 +4125,8 @@ exports.withoutProjectedLifetimeScope = withoutProjectedLifetimeScope;\n\
 exports.castProjectedValue = castProjectedValue;\n\
 exports.castProjectedValueOwned = castProjectedValueOwned;\n\
 exports.castProjectedValueBorrowed = castProjectedValueBorrowed;\n\
+exports.projectOwnedDelegate = projectOwnedDelegate;\n\
+exports.projectOwnedDelegateArray = projectOwnedDelegateArray;\n\
 exports.projectAs = projectAs;\n\
 exports.releaseProjected = releaseProjected;\n\
 exports.createProjectedLifetimeScope = createProjectedLifetimeScope;\n";
@@ -4078,6 +4135,8 @@ export declare function withoutProjectedLifetimeScope<T>(fn: () => T): T;\n\
 export declare function castProjectedValue<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
 export declare function castProjectedValueOwned<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
 export declare function castProjectedValueBorrowed<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
+export declare function projectOwnedDelegate<T extends object>(value: unknown, fromValue: (value: any) => T | null): T | null;\n\
+export declare function projectOwnedDelegateArray<T extends object>(arrayValue: unknown, fromValue: (value: any) => T | null, limit?: number): Array<T | null>;\n\
 export interface ProjectedType<T extends object> {\n\
   readonly prototype: T;\n\
 }\n\
@@ -4208,6 +4267,7 @@ fn generate_py_files(
             .chain(all_interfaces)
             .chain(shared_interfaces),
     );
+    configured.register_callable_delegates(all_interfaces.iter().chain(shared_interfaces));
     let context = &configured;
     let current_identities = current
         .iter()

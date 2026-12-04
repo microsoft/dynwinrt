@@ -951,15 +951,20 @@ continue to accept their existing keyword arguments.
 Regenerate wrappers with the matching runtime to use return values, explicit
 outputs, pass/fill/receive arrays, GUIDs, and signatures with more than two
 parameters. Generated `NameCreate(callback)` returns an owned native
-`DynWinRTValue`; `NameFromValue(value)` borrows that value and returns an
-independently retained callable, or `None` for native null. Ordinary method
-results, properties, and out parameters still return `DynWinRTValue | None`,
-including delegate elements in arrays and async results. Use `NameFromValue(raw)`
-when you want to call a non-null result; `raw.release()` does not invalidate
-that callable. Use `projected_lifetime_scope()` or `release_projected()` to
-release its independent reference. Reverse interface handlers still receive
-callable views. Creating a callback that needs the newer ABI checks for
-`create_with_signature` at use time, not when importing unrelated generated types.
+`DynWinRTValue`; `NameFromValue(value)` borrows a raw `DynWinRTValue` and
+returns an independently retained callable, or `None` for native null. Forward
+WinRT methods, properties, out parameters, arrays, generic collections, and
+async operations return projected callables (`NameCallable | None`) directly
+when the delegate contract is supported, consuming the temporary raw handle and
+preserving `._obj` so passing the callable back to WinRT keeps native COM
+identity. Unknown or unsupported delegate contracts fail closed to raw
+`DynWinRTValue | None`. `NameFromValue(raw)` remains available for borrowing a
+raw `DynWinRTValue` explicitly without consuming `raw` (`raw.release()` does
+not invalidate the returned callable). Use `projected_lifetime_scope()` or
+`release_projected()` to release projected delegate callables deterministically.
+Reverse interface handlers continue to receive callable views. Creating a
+callback that needs the newer ABI checks for `create_with_signature` at use
+time, not when importing unrelated generated types.
 
 Callbacks with one output return that value. Multiple outputs use the generated
 named-result dict contract: explicit outputs first, then `result` for the
@@ -987,13 +992,17 @@ The native object is agile: callbacks may run synchronously on another native
 thread with the GIL acquired. This does not make apartment-bound callback
 arguments agile. Subinterpreter callbacks are unsupported.
 
-Both delegate factories reject coroutine functions and async generators.
-Returning an unawaited coroutine from a normal callback also fails the native
-call and closes the coroutine. Already-scheduled tasks remain allowed only for
-input-only void notifications. Full-signature callbacks must return
-synchronously; existing native async values may be passed through, but Python
-coroutines are not converted into native WinRT async objects. Callback failures
-use `sys.unraisablehook` and the existing failing HRESULT.
+`DynWinRtDelegate.create_with_signature` and output-bearing generated delegates
+reject coroutine functions (`async def`), async generators, and callable objects
+with `async def __call__`. Returning an unawaited coroutine or awaitable from a
+full-signature callback also fails the native call and closes the coroutine.
+`DynWinRtDelegate.create` and input-only void notification delegates (`on_*`,
+`subscribe_*`, and void `NameCreate`) preserve legacy behavior for
+`subscribe_*` / `AsyncEventScope` compatibility, and already-scheduled tasks
+remain allowed on input-only void notifications. Full-signature callbacks must
+return synchronously; existing native async values may be passed through, but
+Python coroutines are not converted into native WinRT async objects. Callback
+failures use `sys.unraisablehook` and the existing failing HRESULT.
 
 ### Implementation lifetime and callback failures
 

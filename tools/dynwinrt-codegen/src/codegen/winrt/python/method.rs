@@ -20,7 +20,7 @@ use super::nullability::AnnotationSurface;
 use super::signature::{
     LegacyPreservationPredicate, py_convert_return, py_has_permissive_guard,
     py_interface_cast_guard, py_type_guard, py_wrap_arg, py_wrap_async,
-    py_wrap_async_with_converters, py_wrap_collection_input_for_receiver,
+    py_wrap_collection_input_for_receiver,
 };
 use super::type_helpers::{
     method_pydoc, py_factory_return_type, py_method_abi_output_count, py_method_outputs,
@@ -29,22 +29,7 @@ use super::type_helpers::{
 };
 
 fn is_delegate_type(typ: &TypeMeta, context: &PythonProjectionContext) -> bool {
-    context.is_delegate_type(typ)
-}
-
-fn delegate_value_converter(typ: &TypeMeta, context: &PythonProjectionContext) -> Option<String> {
-    if is_delegate_type(typ, context) {
-        return Some("lambda value: None if value.is_null() else value".into());
-    }
-    if let TypeMeta::Array(inner) = typ
-        && is_delegate_type(inner, context)
-    {
-        return Some(
-            "lambda value: [None if item.is_null() else item for item in value.as_array().to_values()]"
-                .into(),
-        );
-    }
-    None
+    context.is_known_delegate(typ)
 }
 
 pub(crate) fn py_wrap_method_arg(
@@ -330,39 +315,6 @@ fn emit_dispatch_candidate(
 }
 
 fn convert_method_output(expr: &str, typ: &TypeMeta, context: &PythonProjectionContext) -> String {
-    if let Some(converter) = delegate_value_converter(typ, context) {
-        return format!("({converter})({expr})");
-    }
-    match typ {
-        TypeMeta::AsyncOperation(result) => {
-            return py_wrap_async_with_converters(
-                expr,
-                typ,
-                delegate_value_converter(result, context),
-                None,
-                context,
-            );
-        }
-        TypeMeta::AsyncActionWithProgress(progress) => {
-            return py_wrap_async_with_converters(
-                expr,
-                typ,
-                None,
-                delegate_value_converter(progress, context),
-                context,
-            );
-        }
-        TypeMeta::AsyncOperationWithProgress(result, progress) => {
-            return py_wrap_async_with_converters(
-                expr,
-                typ,
-                delegate_value_converter(result, context),
-                delegate_value_converter(progress, context),
-                context,
-            );
-        }
-        _ => {}
-    }
     py_convert_return(expr, Some(typ), typ.is_async(), context)
 }
 
@@ -410,17 +362,30 @@ fn emit_method_result(
     let converted = outputs
         .iter()
         .map(|(index, typ)| {
-            let converted = convert_method_output(&format!("_results[{}]", index), typ, context);
             if fill_array_uses_retval_count(method)
                 && fill_array_output_index(method) == Some(*index)
             {
-                format!(
-                    "{}[:_results[{}].to_number()]",
-                    converted,
-                    py_method_abi_output_count(method) - 1
-                )
+                let count_index = py_method_abi_output_count(method) - 1;
+                if let TypeMeta::Array(inner) = typ
+                    && context.is_callable_delegate(inner)
+                {
+                    let identity = context.identity_for_type(inner);
+                    return format!(
+                        "_dynwinrt_wrap_delegates('{}', '{}', _results[{}].as_array().to_values(), _results[{}].to_number())",
+                        context.implementation_module(&identity),
+                        context.delegate_helper_for_identity(
+                            &identity,
+                            "delegate-wrap",
+                            "FromValue"
+                        ),
+                        index,
+                        count_index
+                    );
+                }
+                let converted = convert_method_output(&format!("_results[{}]", index), typ, context);
+                format!("{}[:_results[{}].to_number()]", converted, count_index)
             } else {
-                converted
+                convert_method_output(&format!("_results[{}]", index), typ, context)
             }
         })
         .collect::<Vec<_>>();

@@ -580,6 +580,7 @@ pub struct PythonProjectionContext {
     module_argument_iids: HashMap<String, String>,
     // Shared by module contexts, which clone the projection state.
     delegate_invokes: Arc<HashMap<PythonTypeIdentity, MethodMeta>>,
+    callable_delegates: Arc<HashSet<PythonTypeIdentity>>,
 }
 
 impl PythonProjectionContext {
@@ -707,6 +708,7 @@ impl PythonProjectionContext {
             module_support_symbols: HashMap::new(),
             module_argument_iids: HashMap::new(),
             delegate_invokes: Arc::default(),
+            callable_delegates: Arc::default(),
         })
     }
 
@@ -1212,9 +1214,57 @@ impl PythonProjectionContext {
         }
     }
 
+    /// Record which delegates in `interfaces` have a complete, supported
+    /// callable projection (`NameFromValue` / `NameCallable`).
+    pub fn register_callable_delegates<'a>(
+        &mut self,
+        interfaces: impl IntoIterator<Item = &'a InterfaceMeta>,
+    ) {
+        let supported = interfaces
+            .into_iter()
+            .filter(|iface| iface.is_delegate())
+            .filter_map(|iface| {
+                let mut projected = iface.clone();
+                projected.name = self.projected_name_for_interface(iface);
+                super::implementation::project_delegate(self, &projected)
+                    .supported
+                    .then(|| self.normalize_identity(&iface.type_identity()))
+            })
+            .collect::<Vec<_>>();
+        let callable = Arc::make_mut(&mut self.callable_delegates);
+        callable.extend(supported);
+    }
+
+    /// Record callable delegate identities explicitly (for synthetic unit tests
+    /// that do not supply standalone delegate `InterfaceMeta` definitions).
+    pub fn register_callable_delegate_identities(
+        &mut self,
+        identities: impl IntoIterator<Item = PythonTypeIdentity>,
+    ) {
+        let normalized = identities
+            .into_iter()
+            .map(|identity| self.normalize_identity(&identity))
+            .collect::<Vec<_>>();
+        Arc::make_mut(&mut self.callable_delegates).extend(normalized);
+    }
+
     /// The `Invoke` signature of a registered delegate type.
     pub(crate) fn delegate_invoke(&self, typ: &TypeMeta) -> Option<&MethodMeta> {
         self.delegate_invokes.get(&self.identity_for_type(typ))
+    }
+
+    pub(crate) fn is_known_delegate(&self, typ: &TypeMeta) -> bool {
+        self.is_delegate_type(typ) && self.is_known_type(typ)
+    }
+
+    pub(crate) fn is_callable_delegate_identity(&self, identity: &PythonTypeIdentity) -> bool {
+        let identity = self.normalize_identity(identity);
+        self.contains_identity(&identity) && self.callable_delegates.contains(&identity)
+    }
+
+    pub(crate) fn is_callable_delegate(&self, typ: &TypeMeta) -> bool {
+        self.is_delegate_type(typ)
+            && self.is_callable_delegate_identity(&self.identity_for_type(typ))
     }
 
     pub(crate) fn delegate_helper_name(&self, typ: &TypeMeta, key: &str, suffix: &str) -> String {

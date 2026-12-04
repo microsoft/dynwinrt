@@ -72,12 +72,74 @@ fn render_esm(file: &ProjectedFile) -> String {
     }
     out.push('\n');
 
+    // Render the body first so we only import owned-delegate lifetime helpers
+    // when referenced, keeping non-delegate modules unchanged.
+    let mut body = String::new();
+
+    // IID consts
+    for iid in &file.iid_consts {
+        let prefix = if iid.exported {
+            "export const"
+        } else {
+            "const"
+        };
+        body.push_str(&format!("{} {} = {};\n", prefix, iid.name, iid.rhs_expr));
+    }
+    if !file.iid_consts.is_empty() {
+        body.push('\n');
+    }
+
+    // Interface registrations
+    for reg in &file.registrations {
+        body.push_str(reg);
+        body.push('\n');
+    }
+
+    // Activation factory (if needed)
+    if file.needs_activation_factory {
+        body.push_str("const _IActivationFactory = DynWinRtType.registerInterface('IActivationFactory', WinGuid.parse('00000035-0000-0000-c000-000000000046'))\n    .addMethod('ActivateInstance', new DynWinRtMethodSig().addOut(DynWinRtType.object()));\n");
+        body.push_str("let __activateInstance;\nconst __get_ActivateInstance = () => (__activateInstance ??= _IActivationFactory.method(6));\n");
+        body.push('\n');
+    }
+
+    // Struct helpers — deduplicate by name
+    let mut seen_structs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for s in &file.structs {
+        if seen_structs.insert(s.name.clone()) {
+            render_struct_js(&mut body, s);
+            body.push('\n');
+        }
+    }
+
+    // Classes
+    for class in &file.classes {
+        render_class_js(&mut body, class);
+
+        // Required interface inline wrappers
+        for ri in &class.required_ifaces {
+            body.push('\n');
+            render_required_iface_js(&mut body, ri);
+        }
+    }
+
+    // Standalone interfaces
+    for iface in &file.ifaces {
+        render_iface_js(&mut body, iface, file);
+    }
+
+    // Enums
+    for en in &file.enums {
+        render_enum_js(&mut body, en);
+    }
+
+    let mut lifetime = Vec::new();
     if !file.classes.is_empty() {
-        out.push_str(
-            "import { castProjectedValueBorrowed, castProjectedValueOwned, trackProjectedValue } from './lifetime.js';\n\n",
-        );
+        lifetime.extend([
+            "castProjectedValueBorrowed",
+            "castProjectedValueOwned",
+            "trackProjectedValue",
+        ]);
     } else {
-        let mut lifetime = Vec::new();
         for symbol in ["trackProjectedValue", "withoutProjectedLifetimeScope"] {
             if file
                 .ifaces
@@ -87,69 +149,19 @@ fn render_esm(file: &ProjectedFile) -> String {
                 lifetime.push(symbol);
             }
         }
-        if !lifetime.is_empty() {
-            out.push_str(&format!(
-                "import {{ {} }} from './lifetime.js';\n\n",
-                lifetime.join(", ")
-            ));
+    }
+    for symbol in ["projectOwnedDelegate", "projectOwnedDelegateArray"] {
+        if body.contains(&ref_marker(symbol)) && !lifetime.contains(&symbol) {
+            lifetime.push(symbol);
         }
     }
-
-    // IID consts
-    for iid in &file.iid_consts {
-        let prefix = if iid.exported {
-            "export const"
-        } else {
-            "const"
-        };
-        out.push_str(&format!("{} {} = {};\n", prefix, iid.name, iid.rhs_expr));
+    if !lifetime.is_empty() {
+        out.push_str(&format!(
+            "import {{ {} }} from './lifetime.js';\n\n",
+            lifetime.join(", ")
+        ));
     }
-    if !file.iid_consts.is_empty() {
-        out.push('\n');
-    }
-
-    // Interface registrations
-    for reg in &file.registrations {
-        out.push_str(reg);
-        out.push('\n');
-    }
-
-    // Activation factory (if needed)
-    if file.needs_activation_factory {
-        out.push_str("const _IActivationFactory = DynWinRtType.registerInterface('IActivationFactory', WinGuid.parse('00000035-0000-0000-c000-000000000046'))\n    .addMethod('ActivateInstance', new DynWinRtMethodSig().addOut(DynWinRtType.object()));\n");
-        out.push_str("let __activateInstance;\nconst __get_ActivateInstance = () => (__activateInstance ??= _IActivationFactory.method(6));\n");
-        out.push('\n');
-    }
-
-    // Struct helpers — deduplicate by name
-    let mut seen_structs: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for s in &file.structs {
-        if seen_structs.insert(s.name.clone()) {
-            render_struct_js(&mut out, s);
-            out.push('\n');
-        }
-    }
-
-    // Classes
-    for class in &file.classes {
-        render_class_js(&mut out, class);
-
-        // Required interface inline wrappers
-        for ri in &class.required_ifaces {
-            out.push('\n');
-            render_required_iface_js(&mut out, ri);
-        }
-    }
-
-    // Standalone interfaces
-    for iface in &file.ifaces {
-        render_iface_js(&mut out, iface, file);
-    }
-
-    // Enums
-    for en in &file.enums {
-        render_enum_js(&mut out, en);
-    }
+    out.push_str(&body);
 
     // Inject _unwrap if used
     if file.needs_unwrap_helper {

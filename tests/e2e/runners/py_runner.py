@@ -3875,6 +3875,8 @@ async def run_check(
                 'def _dynwinrt_delegate(',
                 'def _dynwinrt_delegate_create(',
                 'def _dynwinrt_delegate_from_value(',
+                'def _dynwinrt_delegate_from_native(',
+                'def _dynwinrt_wrap_delegates(',
                 'def _dynwinrt_wrap_values(',
             )
             for module_path in module_paths:
@@ -4041,6 +4043,12 @@ async def run_check(
                 return cr
             except TypeError:
                 pass
+            try:
+                delegate_helper(lambda *_args: None, None, None)
+                cr['error'] = 'shared runtime accepted incomplete event delegate metadata'
+                return cr
+            except TypeError:
+                pass
             callback_value = delegate_helper(
                 lambda *_args: None,
                 delegate_iid,
@@ -4064,6 +4072,130 @@ async def run_check(
                 return cr
             callable_delegate._obj.release()
             created_delegate.release()
+
+            delegate_rel_module = delegate_module.__name__.removeprefix(f'{pkg_name}.')
+            from_native_name = f'{delegate_name}FromValue'
+            from_native_helper = runtime_module._dynwinrt_delegate_from_native
+            wrap_delegates_helper = runtime_module._dynwinrt_wrap_delegates
+            if from_native_helper(delegate_rel_module, from_native_name, raw) is not None:
+                cr['error'] = '_dynwinrt_delegate_from_native did not return None for null'
+                return cr
+            released_delegate = dw.DynWinRTValue.null_value()
+            released_delegate.release()
+            try:
+                from_native_helper(delegate_rel_module, from_native_name, released_delegate)
+                cr['error'] = '_dynwinrt_delegate_from_native accepted a released value'
+                return cr
+            except RuntimeError:
+                pass
+            owned_raw = create_delegate(lambda s, a: invoked.append(('owned', s, a)))
+            owned_callable = from_native_helper(
+                delegate_rel_module, from_native_name, owned_raw
+            )
+            if owned_callable is None or not owned_raw.is_released():
+                cr['error'] = '_dynwinrt_delegate_from_native did not transfer ownership'
+                return cr
+            owned_callable(None, None)
+            dw.release_projected(owned_callable)
+
+            batch_raw_live = create_delegate(lambda s, a: invoked.append(('batch', s, a)))
+            batch_wrapped = wrap_delegates_helper(
+                delegate_rel_module,
+                from_native_name,
+                [dw.DynWinRTValue.null_value(), batch_raw_live],
+            )
+            if (
+                len(batch_wrapped) != 2
+                or batch_wrapped[0] is not None
+                or batch_wrapped[1] is None
+                or not batch_raw_live.is_released()
+            ):
+                cr['error'] = '_dynwinrt_wrap_delegates failed without limit'
+                return cr
+            batch_wrapped[1](None, None)
+            dw.release_projected(batch_wrapped[1])
+
+            lim_first = create_delegate(lambda s, a: invoked.append(('limit', s, a)))
+            lim_trailing = create_delegate(lambda s, a: invoked.append(('dropped', s, a)))
+            lim_wrapped = wrap_delegates_helper(
+                delegate_rel_module,
+                from_native_name,
+                [lim_first, lim_trailing],
+                1,
+            )
+            if (
+                len(lim_wrapped) != 1
+                or lim_wrapped[0] is None
+                or not lim_first.is_released()
+                or not lim_trailing.is_released()
+            ):
+                cr['error'] = '_dynwinrt_wrap_delegates failed with limit'
+                return cr
+            dw.release_projected(lim_wrapped[0])
+
+            rb_first = create_delegate(lambda s, a: None)
+            rb_third = create_delegate(lambda s, a: None)
+
+            class _BoomRollbackValue:
+                def __init__(self, inner, *, boom_self=False, boom_projected=False):
+                    self._inner = inner
+                    self._boom_self = boom_self
+                    self._boom_projected = boom_projected
+                    self.called = False
+
+                def is_released(self):
+                    return False
+
+                def is_null(self):
+                    return False
+
+                def cast(self, iid):
+                    native = self._inner.cast(iid)
+                    if not self._boom_projected:
+                        return native
+
+                    class _BoomNative:
+                        def __init__(self_inner):
+                            self_inner._boomed = False
+
+                        def is_released(self_inner):
+                            return native.is_released()
+
+                        def release(self_inner):
+                            if not self_inner._boomed:
+                                self_inner._boomed = True
+                                native.release()
+                                raise RuntimeError('projected cleanup boom')
+
+                    return _BoomNative()
+
+                def release(self):
+                    self.called = True
+                    self._inner.release()
+                    if self._boom_self:
+                        raise RuntimeError('remaining cleanup boom')
+
+            rb_boom_first = _BoomRollbackValue(
+                create_delegate(lambda s, a: None), boom_projected=True
+            )
+            rb_boom_rem = _BoomRollbackValue(
+                create_delegate(lambda s, a: None), boom_self=True
+            )
+            try:
+                wrap_delegates_helper(
+                    delegate_rel_module,
+                    from_native_name,
+                    [rb_first, rb_boom_first, released_delegate, rb_boom_rem, rb_third],
+                )
+                cr['error'] = '_dynwinrt_wrap_delegates accepted a released element'
+                return cr
+            except RuntimeError as error:
+                if 'released' not in str(error):
+                    cr['error'] = f'rollback masked original error: {error}'
+                    return cr
+            if not rb_first.is_released() or not rb_third.is_released() or not rb_boom_rem.called:
+                cr['error'] = '_dynwinrt_wrap_delegates did not roll back remaining elements'
+                return cr
             counters['delegate'] = 1
 
             wrapped = runtime_module._dynwinrt_wrap_values(

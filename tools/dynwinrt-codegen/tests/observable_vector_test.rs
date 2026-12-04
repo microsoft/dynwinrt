@@ -173,7 +173,11 @@ fn observable_vector_projects_python_mutable_sequence_and_typed_events() {
         "{pyi}"
     );
     assert!(pyi.contains("def as_vector(self) -> 'IVector_Object': ..."));
-    for signature in common::event_stub_signatures("vector_changed", callback) {
+    for signature in common::event_stub_signatures_with_callable(
+        "vector_changed",
+        callback,
+        Some("VectorChangedEventHandler_ObjectCallable"),
+    ) {
         assert!(pyi.contains(&signature), "{signature}\n{pyi}");
     }
 }

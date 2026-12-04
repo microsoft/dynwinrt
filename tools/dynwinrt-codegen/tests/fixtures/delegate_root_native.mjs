@@ -63,10 +63,12 @@ try {
   } finally {
     work.release();
   }
-  const completion = generated.AsyncActionCompletedHandlerCreate(() => {});
+  let completionCalls = 0;
+  const completion = generated.AsyncActionCompletedHandlerCreate(() => { completionCalls++; });
   let setterCalls = 0;
+  let lastSet = null;
   const action = generated.IAsyncAction.implement({
-    setCompleted(value) { assert.equal(value, null); setterCalls++; },
+    setCompleted(value) { lastSet = value; setterCalls++; },
     getCompleted() { return completion; },
     getResults() {},
   }, generated.IAsyncInfo.implementation({
@@ -75,10 +77,19 @@ try {
   try {
     action.value.completed = null;
     assert.equal(setterCalls, 1);
-    const raw = action.value.completed;
-    assert.ok(raw instanceof runtime.DynWinRtValue);
-    raw.release();
+    assert.equal(lastSet, null);
+    const completed = action.value.completed;
+    assert.equal(typeof completed, "function");
+    assert.equal(completed._obj.asRaw(), completion.asRaw());
+    completed(action.value, 1);
+    assert.equal(completionCalls, 1);
+    action.value.completed = completed;
+    assert.equal(setterCalls, 2);
+    assert.equal(lastSet._obj.asRaw(), completion.asRaw());
+    generated.releaseProjected(completed);
+    assert.ok(completed._obj.isNull());
   } finally {
+    if (lastSet) generated.releaseProjected(lastSet);
     action.dispose();
     completion.release();
   }

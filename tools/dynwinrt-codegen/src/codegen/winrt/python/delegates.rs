@@ -39,7 +39,7 @@ pub(crate) fn delegate_abi(
     typ: &TypeMeta,
     context: &PythonProjectionContext,
 ) -> Option<DelegateAbi> {
-    if !context.is_delegate_type(typ) {
+    if !context.is_known_delegate(typ) {
         return None;
     }
     let identity = context.identity_for_type(typ);
@@ -114,6 +114,11 @@ pub(super) fn py_delegate_argument(
     if context.is_delegate_type(typ) {
         return format!("(lambda value: None if value.is_null() else value)({expr})");
     }
+    if let TypeMeta::Array(inner) = typ
+        && context.is_delegate_type(inner)
+    {
+        return format!("[None if v.is_null() else v for v in {expr}.as_array().to_values()]");
+    }
     py_convert_return(expr, Some(typ), false, context)
 }
 
@@ -167,7 +172,9 @@ pub(crate) fn py_delegate_constructor_param_type(
 
 fn accepted_delegate_callable_type(typ: &TypeMeta, context: &PythonProjectionContext) -> String {
     let callback = py_delegate_callable_type(typ, context);
-    if context.delegate_has_outputs(&context.identity_for_type(typ)) {
+    if context.delegate_has_outputs(&context.identity_for_type(typ))
+        || context.is_callable_delegate(typ)
+    {
         let view = context.delegate_helper_name(typ, "delegate-callable", "Callable");
         format!("{callback} | {view}")
     } else {
@@ -239,12 +246,7 @@ pub(crate) fn py_event_handler_arg(
     context: &PythonProjectionContext,
 ) -> String {
     typ.and_then(|typ| py_delegate_input_arg(name, typ, context))
-        .unwrap_or_else(|| {
-            format!(
-                "_dynwinrt_delegate({name}, DynWinRTType.object().iid(), \
-                 [DynWinRTType.object(), DynWinRTType.object()])"
-            )
-        })
+        .unwrap_or_else(|| format!("_dynwinrt_delegate({name}, None, None)"))
 }
 
 /// Reject native delegates in `once_<event>`, which must wrap a Python
@@ -502,8 +504,7 @@ mod tests {
         assert!(py_delegate_input_arg("handler", &unknown, &context).is_none());
         assert_eq!(
             py_event_handler_arg("callback", Some(&unknown), &context),
-            "_dynwinrt_delegate(callback, DynWinRTType.object().iid(), \
-             [DynWinRTType.object(), DynWinRTType.object()])"
+            "_dynwinrt_delegate(callback, None, None)"
         );
     }
 

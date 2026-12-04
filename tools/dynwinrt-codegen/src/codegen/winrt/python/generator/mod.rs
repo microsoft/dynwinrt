@@ -119,6 +119,61 @@ from ._runtime import (
     )
 }
 
+fn delegate_output_import<'a>(
+    context: &PythonProjectionContext,
+    methods: impl IntoIterator<Item = &'a MethodMeta>,
+) -> String {
+    fn visit(
+        typ: &TypeMeta,
+        context: &PythonProjectionContext,
+        single: &mut bool,
+        array: &mut bool,
+    ) {
+        if context.is_callable_delegate(typ) {
+            *single = true;
+            return;
+        }
+        match typ {
+            TypeMeta::Array(inner) if context.is_callable_delegate(inner) => {
+                *array = true;
+            }
+            TypeMeta::AsyncOperation(inner) | TypeMeta::AsyncActionWithProgress(inner) => {
+                visit(inner, context, single, array);
+            }
+            TypeMeta::AsyncOperationWithProgress(result, progress) => {
+                visit(result, context, single, array);
+                visit(progress, context, single, array);
+            }
+            _ => {}
+        }
+    }
+
+    let mut single = false;
+    let mut array = false;
+    for method in methods {
+        for parameter in &method.params {
+            if parameter.direction != ParamDirection::In {
+                visit(&parameter.typ, context, &mut single, &mut array);
+            }
+        }
+        if let Some(return_type) = &method.return_type {
+            visit(return_type, context, &mut single, &mut array);
+        }
+    }
+    let mut symbols = Vec::new();
+    if single {
+        symbols.push("_dynwinrt_delegate_from_native");
+    }
+    if array {
+        symbols.push("_dynwinrt_wrap_delegates");
+    }
+    if symbols.is_empty() {
+        String::new()
+    } else {
+        format!("from ._runtime import {}\n", symbols.join(", "))
+    }
+}
+
 fn collection_item_import<'a>(
     context: &PythonProjectionContext,
     methods: impl IntoIterator<Item = &'a MethodMeta>,
@@ -250,18 +305,62 @@ def _dynwinrt_delegate_from_value(value, iid, signature, method_cache, arity, pa
     if value.is_null():
         return None
     native = value.cast(iid)
-    method = method_cache[0]
-    if method is None:
-        from dynwinrt import DynWinRTDelegateMethod
-        method = DynWinRTDelegateMethod.create(iid, signature)
-        method_cache[0] = method
-    def callback(*args):
-        if len(args) != arity:
-            raise TypeError('delegate argument count mismatch')
-        result = method.invoke(native, pack_inputs(args))
-        return unpack_result(result)
-    callback._obj = native
-    return callback
+    try:
+        method = method_cache[0]
+        if method is None:
+            from dynwinrt import DynWinRTDelegateMethod
+            method = DynWinRTDelegateMethod.create(iid, signature)
+            method_cache[0] = method
+        def callback(*args):
+            if len(args) != arity:
+                raise TypeError('delegate argument count mismatch')
+            result = method.invoke(native, pack_inputs(args))
+            return unpack_result(result)
+        callback._obj = native
+        return _dynwinrt_track_projected(callback)
+    except BaseException:
+        native.release()
+        raise
+
+
+def _dynwinrt_delegate_from_native(module, name, value):
+    if value.is_released():
+        raise RuntimeError('WinRT delegate value has been released')
+    if value.is_null():
+        return None
+    try:
+        return _dynwinrt_symbol(module, name)(value)
+    finally:
+        value.release()
+
+
+def _dynwinrt_wrap_delegates(module, name, values, limit=None):
+    count = len(values) if limit is None else min(len(values), max(0, limit))
+    results = []
+    for index, value in enumerate(values[:count]):
+        try:
+            results.append(_dynwinrt_delegate_from_native(module, name, value))
+        except BaseException:
+            for remaining in values[index + 1:]:
+                if not remaining.is_released():
+                    try:
+                        remaining.release()
+                    except Exception:
+                        pass
+            for item in results:
+                if item is not None and not item._obj.is_released():
+                    try:
+                        item._obj.release()
+                    except Exception:
+                        pass
+            raise
+    for remaining in values[count:]:
+        if not remaining.is_released():
+            try:
+                remaining.release()
+            except Exception:
+                pass
+    return results
 
 
 def _dynwinrt_delegate(value, iid, parameter_types, project=None, *, needs_signature=False):
@@ -272,6 +371,8 @@ def _dynwinrt_delegate(value, iid, parameter_types, project=None, *, needs_signa
         return raw
     if not callable(value):
         raise TypeError('delegate value must be callable or a DynWinRTValue')
+    if iid is None or parameter_types is None:
+        raise TypeError('Event delegate metadata is incomplete; provide the defining WinMD reference')
     _dynwinrt_check_delegate_callable(value, needs_signature=needs_signature)
     if project is not None:
         value = _dynwinrt_project_callback(value, project)

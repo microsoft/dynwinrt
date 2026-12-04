@@ -1358,6 +1358,15 @@ pub(crate) fn py_convert_return(
             context.struct_symbol(typ, PythonSymbol::PrivateUnpack),
             expr
         ),
+        Some(typ) if context.is_callable_delegate(typ) => {
+            let identity = context.identity_for_type(typ);
+            format!(
+                "_dynwinrt_delegate_from_native('{}', '{}', {})",
+                context.implementation_module(&identity),
+                context.delegate_helper_for_identity(&identity, "delegate-wrap", "FromValue"),
+                expr
+            )
+        }
         Some(typ) if context.is_delegate_type(typ) => {
             format!(
                 "(lambda value: None if value.is_null() else value)({})",
@@ -1463,6 +1472,15 @@ pub(crate) fn py_convert_array_return(
     context: &PythonProjectionContext,
 ) -> String {
     match inner {
+        typ if context.is_callable_delegate(typ) => {
+            let identity = context.identity_for_type(typ);
+            format!(
+                "_dynwinrt_wrap_delegates('{}', '{}', {}.to_values())",
+                context.implementation_module(&identity),
+                context.delegate_helper_for_identity(&identity, "delegate-wrap", "FromValue"),
+                arr_expr
+            )
+        }
         typ if matches!(typ, TypeMeta::Object | TypeMeta::Delegate { .. })
             || context.is_delegate_type(typ) =>
         {

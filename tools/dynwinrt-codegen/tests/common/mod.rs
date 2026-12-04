@@ -90,12 +90,24 @@ pub fn event_signatures(event: &str, _callback: &str) -> [String; 3] {
 
 /// Stub declarations matching [`event_signatures`].
 pub fn event_stub_signatures(event: &str, callback: &str) -> [String; 3] {
+    event_stub_signatures_with_callable(event, callback, None)
+}
+
+pub fn event_stub_signatures_with_callable(
+    event: &str,
+    callback: &str,
+    callable: Option<&str>,
+) -> [String; 3] {
+    let accepted = match callable {
+        Some(view) => format!("{callback} | {view}"),
+        None => callback.to_string(),
+    };
     [
         format!(
-            "def on_{event}(self, callback: {callback} | 'DynWinRTValue | DynWinRtDelegate') -> 'DynWinRTValue'"
+            "def on_{event}(self, callback: {accepted} | 'DynWinRTValue | DynWinRtDelegate') -> 'DynWinRTValue'"
         ),
         format!(
-            "def subscribe_{event}(self, callback: {callback} | 'DynWinRTValue | DynWinRtDelegate') -> Callable[[], None]: ..."
+            "def subscribe_{event}(self, callback: {accepted} | 'DynWinRTValue | DynWinRtDelegate') -> Callable[[], None]: ..."
         ),
         format!("def once_{event}(self, callback: {callback}) -> Callable[[], None]: ..."),
     ]
@@ -258,13 +270,27 @@ fn context(
         collect_methods(&interface.methods, known, delegates, &mut identities);
         collect_delegate_invokes(interface, known, delegates, &mut identities);
     }
-    let mut context = PythonProjectionContext::new(identities, packaged).unwrap();
+    let mut context = PythonProjectionContext::new(identities.clone(), packaged).unwrap();
     context.register_delegate_invokes(
         classes
             .iter()
             .flat_map(|class| class.all_interfaces())
             .chain(interfaces.iter().copied()),
     );
+    context.register_callable_delegates(interfaces.iter().copied());
+    let explicit_delegates = interfaces
+        .iter()
+        .filter(|interface| interface.is_delegate())
+        .map(|interface| context.normalize_identity(&interface.type_identity()))
+        .collect::<HashSet<_>>();
+    let synthetic_delegates = identities
+        .into_iter()
+        .filter(|identity| {
+            identity.kind() == Some(TypeIdentityKind::Delegate)
+                && !explicit_delegates.contains(&context.normalize_identity(identity))
+        })
+        .collect::<Vec<_>>();
+    context.register_callable_delegate_identities(synthetic_delegates);
     context
 }
 

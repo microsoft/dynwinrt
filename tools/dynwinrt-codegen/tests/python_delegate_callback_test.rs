@@ -245,7 +245,7 @@ fn nested_delegate_callback_argument_preserves_native_null() {
     assert_eq!(
         signature,
         "    def set_handler(self, handler: Callable[[DynWinRTValue | None], object] | \
-         'DynWinRTValue | DynWinRtDelegate') -> None: ..."
+         OuterHandlerCallable | 'DynWinRTValue | DynWinRtDelegate') -> None: ..."
     );
     assert!(
         !stub.contains("from .audit__inner_handler import IID_InnerHandler, InnerHandler"),
@@ -544,7 +544,7 @@ fn bespoke_event_delegates_are_typed_and_projected() {
     let pyi = output.read(&module, "pyi");
     assert!(
         pyi.contains(&format!(
-            "def subscribe_completed(self, callback: {callback} | 'DynWinRTValue | DynWinRtDelegate') -> Callable[[], None]: ..."
+            "def subscribe_completed(self, callback: {callback} | BackgroundTaskCompletedEventHandlerCallable | 'DynWinRTValue | DynWinRtDelegate') -> Callable[[], None]: ..."
         )),
         "{pyi}"
     );
@@ -580,6 +580,7 @@ fn runtime_delegate_annotations_resolve_and_stubs_remain_precise() {
         property_stub.contains(
             "def on_map_changed(self, callback: Callable[['IObservableMap_String_Object', \
              'IMapChangedEventArgs_String'], object] | \
+             MapChangedEventHandler_String_ObjectCallable | \
              'DynWinRTValue | DynWinRtDelegate') -> 'DynWinRTValue': ..."
         ),
         "{property_stub}"
@@ -588,6 +589,7 @@ fn runtime_delegate_annotations_resolve_and_stubs_remain_precise() {
         bespoke_stub.contains(
             "def on_completed(self, callback: Callable[['BackgroundTaskRegistration', \
              'BackgroundTaskCompletedEventArgs'], object] | \
+             BackgroundTaskCompletedEventHandlerCallable | \
              'DynWinRTValue | DynWinRtDelegate') -> 'DynWinRTValue': ..."
         ),
         "{bespoke_stub}"
@@ -736,8 +738,7 @@ fn static_events_callback_parameters_and_setters_project_callables() {
         "{thread_pool}"
     );
     let thread_pool_stub = output.read("windows__system__threading__thread_pool", "pyi");
-    let work_item_callback =
-        "Callable[[DynWinRTValue], object] | 'DynWinRTValue | DynWinRtDelegate'";
+    let work_item_callback = "Callable[[DynWinRTValue], object] | WorkItemHandlerCallable | 'DynWinRTValue | DynWinRtDelegate'";
     for signature in [
         format!("def run_async(handler: {work_item_callback}) -> WinRTCoroutine[None]: ..."),
         format!(
@@ -753,8 +754,7 @@ fn static_events_callback_parameters_and_setters_project_callables() {
     assert!(!thread_pool_stub.contains("@overload"));
 
     let timer_callback = "Callable[..., object] | DynWinRTValue | DynWinRtDelegate";
-    let timer_stub_callback =
-        "Callable[['ThreadPoolTimer'], object] | 'DynWinRTValue | DynWinRtDelegate'";
+    let timer_stub_callback = "Callable[['ThreadPoolTimer'], object] | TimerElapsedHandlerCallable | 'DynWinRTValue | DynWinRtDelegate'";
     let timer = output.read("windows__system__threading__thread_pool_timer", "py");
     assert!(
         timer.contains(&format!(
@@ -785,11 +785,12 @@ fn static_events_callback_parameters_and_setters_project_callables() {
     );
 
     let command_callback = "Callable[..., object] | DynWinRTValue | DynWinRtDelegate";
-    let command_stub_callback =
-        "Callable[['IUICommand'], object] | 'DynWinRTValue | DynWinRtDelegate'";
+    let command_stub_callback = "Callable[['IUICommand'], object] | UICommandInvokedHandlerCallable | 'DynWinRTValue | DynWinRtDelegate'";
     let command = output.read("windows__ui__popups__ui_command", "py");
     assert!(
-        command.contains(&format!("def invoked(self, value: {command_callback}):")),
+        command.contains(&format!("def invoked(self, value: {command_callback}):"))
+            && command.contains("def invoked(self) -> UICommandInvokedHandlerCallable | None:")
+            && command.contains("_dynwinrt_delegate_from_native('windows__ui__popups__ui_command_invoked_handler', 'UICommandInvokedHandlerFromValue',"),
         "{command}"
     );
     assert!(
@@ -802,9 +803,10 @@ fn static_events_callback_parameters_and_setters_project_callables() {
     );
     let command_stub = output.read("windows__ui__popups__ui_command", "pyi");
     assert!(
-        command_stub.contains(&format!(
-            "def invoked(self, value: {command_stub_callback}) -> None"
-        )),
+        command_stub.contains("def invoked(self) -> UICommandInvokedHandlerCallable | None")
+            && command_stub.contains(&format!(
+                "def invoked(self, value: {command_stub_callback}) -> None"
+            )),
         "{command_stub}"
     );
 
@@ -814,13 +816,13 @@ fn static_events_callback_parameters_and_setters_project_callables() {
     );
     assert!(
         work_item_stub.contains(
-            "def __init__(self, handler: Callable[[DynWinRTValue], object] | 'DynWinRtDelegate') -> None: ..."
+            "def __init__(self, handler: Callable[[DynWinRTValue], object] | WorkItemHandlerCallable | 'DynWinRtDelegate') -> None: ..."
         ),
         "{work_item_stub}"
     );
     assert!(
         !work_item_stub.contains(
-            "def __init__(self, handler: Callable[[DynWinRTValue], object] | 'DynWinRTValue"
+            "def __init__(self, handler: Callable[[DynWinRTValue], object] | WorkItemHandlerCallable | 'DynWinRTValue"
         ),
         "{work_item_stub}"
     );

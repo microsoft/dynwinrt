@@ -219,15 +219,19 @@ and pins the native object until an invocation finishes. Existing scalar
 notification fast paths remain; extended signatures use cached libffi closures.
 There is no global two-parameter limit.
 
-Generated delegate factories and explicit `NameFromValue` views share the validated
+Generated delegate factories and `NameFromValue` views share the validated
 reverse-call projection: named multi-output results, capacity inputs for fill
 arrays, and explicit native ownership. Python result delegates are agile
 callbacks with interpreter/GIL guards. Node result delegates are owner-thread
 only, while input-only notification delegates preserve queued foreign-thread
 delivery. Neither language implicitly implements native async interfaces from
-coroutines or promises. Ordinary forward methods and properties return owned
-raw delegate values (or language null); they do not opt the caller into a
-callable projection. Reverse interface handlers keep their callable arguments.
+coroutines or promises. Forward methods, properties, out parameters, arrays,
+generic collections, and async results project supported delegate outputs into
+callable views directly (consuming the temporary raw handle, tracking the view
+in the active projected lifetime scope, and preserving `._obj` COM identity);
+unknown or unsupported delegate contracts fail closed to raw native values (or
+language null). `NameFromValue` remains available for borrowing raw handles
+explicitly. Reverse interface handlers keep their callable arguments.
 The JS bridge borrows managed references for marshalling. The native forward
 plan queries the required IID for a call-local pin; the reverse plan queries
 it when preparing an owned output. Neither direction needs a second,

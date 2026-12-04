@@ -167,10 +167,57 @@ pub(crate) fn collect_runtime_delegate_names(
             if parameter.direction != ParamDirection::In {
                 continue;
             }
-            if context.is_delegate_type(&parameter.typ) {
+            if context.is_known_delegate(&parameter.typ) {
                 result.insert(context.identity_for_type(&parameter.typ));
             }
         }
+    }
+    result
+}
+
+pub(crate) fn collect_callable_delegate_names(
+    methods: &[crate::meta::MethodMeta],
+    generic_args: &[crate::types::TypeMeta],
+    context: &PythonProjectionContext,
+) -> std::collections::HashSet<PythonTypeIdentity> {
+    fn collect(
+        typ: &crate::types::TypeMeta,
+        context: &PythonProjectionContext,
+        result: &mut std::collections::HashSet<PythonTypeIdentity>,
+    ) {
+        use crate::types::TypeMeta;
+        if context.is_callable_delegate(typ) {
+            result.insert(context.identity_for_type(typ));
+            return;
+        }
+        match typ {
+            TypeMeta::Array(inner)
+            | TypeMeta::AsyncOperation(inner)
+            | TypeMeta::AsyncActionWithProgress(inner) => collect(inner, context, result),
+            TypeMeta::AsyncOperationWithProgress(result_type, progress) => {
+                collect(result_type, context, result);
+                collect(progress, context, result);
+            }
+            TypeMeta::Parameterized { args, .. } => {
+                for argument in args {
+                    collect(argument, context, result);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut result = std::collections::HashSet::new();
+    for method in methods {
+        for parameter in &method.params {
+            collect(&parameter.typ, context, &mut result);
+        }
+        if let Some(return_type) = &method.return_type {
+            collect(return_type, context, &mut result);
+        }
+    }
+    for argument in generic_args {
+        collect(argument, context, &mut result);
     }
     result
 }

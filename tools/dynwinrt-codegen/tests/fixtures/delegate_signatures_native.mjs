@@ -29,13 +29,14 @@ const noticeIid = runtime.DynWinRtType.parameterized(runtime.WinGuid.parse('5d51
 const noticeOwner = runtime.DynWinRtDelegate.create(noticeIid, [stringType], () => {});
 const notice = noticeOwner.toValue();
 noticeOwner.release();
+let hostValue = stored;
 const owner = generated.IHost.implement({
     useValue(handler) {
         const result = handler(1, 2, 3);
         assert.deepEqual(result, { text: '1/2/3', result: 6 });
         return result.result;
     },
-    getValue() { return stored; },
+    getValue() { return hostValue; },
     useArrays(handler) {
         const result = handler([2, 4], 3);
         assert.deepEqual(result, { filled: [6, 7, 8], received: [9, 10], result: true });
@@ -44,22 +45,159 @@ const owner = generated.IHost.implement({
     useBytes(handler) { handler(Uint8Array.from([1, 255])); },
     useNested(handler) { handler(stored); },
     useBatch(handler) { handler([notice, null]); },
+    getBatch() { return [stored, null]; },
 });
 let returned;
 try {
     assert.equal(owner.value.useValue(valueHandler), 6);
-    const raw = owner.value.getValue();
-    assert.ok(raw instanceof runtime.DynWinRtValue);
-    returned = generated.ValueHandlerFromValue(raw);
-    raw.release();
+    // Forward method returns a projected callable directly, retaining _obj identity.
+    returned = owner.value.getValue();
+    assert.equal(typeof returned, 'function');
+    assert.equal(returned._obj.asRaw(), stored.asRaw());
     assert.deepEqual(returned(4, 5, 6), { text: '4/5/6', result: 15 });
+    assert.equal(owner.value.useValue(returned), 6);
+    generated.releaseProjected(returned);
+    assert.ok(returned._obj.isNull());
+    returned = undefined;
+
+    // Null forward delegate return projects to null cleanly.
+    hostValue = null;
+    assert.equal(owner.value.getValue(), null);
+    hostValue = stored;
+
+    // Forward array of delegates returns projected callables tracked by active scope,
+    // extracting elements via arrayValues() and deterministically releasing the outer array DynWinRtValue.
+    const batchScope = generated.createProjectedLifetimeScope();
+    let batchArrayValuesCalls = 0;
+    let batchAsArrayCalls = 0;
+    const origArrayValues = runtime.DynWinRtValue.prototype.arrayValues;
+    const origAsArray = runtime.DynWinRtValue.prototype.asArray;
+    const origRelease = runtime.DynWinRtValue.prototype.release;
+    const releasedArrays = [];
+    runtime.DynWinRtValue.prototype.arrayValues = function () {
+        batchArrayValuesCalls++;
+        releasedArrays.push(this);
+        return origArrayValues.call(this);
+    };
+    runtime.DynWinRtValue.prototype.asArray = function () {
+        batchAsArrayCalls++;
+        return origAsArray.call(this);
+    };
+    let batchResult;
+    try {
+        batchResult = owner.value.getBatch();
+    } finally {
+        runtime.DynWinRtValue.prototype.arrayValues = origArrayValues;
+        runtime.DynWinRtValue.prototype.asArray = origAsArray;
+        runtime.DynWinRtValue.prototype.release = origRelease;
+    }
+    const [batchFirst, batchEmpty] = batchResult;
+    assert.equal(batchArrayValuesCalls, 1);
+    assert.equal(batchAsArrayCalls, 0);
+    assert.equal(releasedArrays.length, 1);
+    assert.ok(releasedArrays[0].isNull(), 'outer array DynWinRtValue must be deterministically released');
+    assert.equal(typeof batchFirst, 'function');
+    assert.equal(batchEmpty, null);
+    assert.deepEqual(batchFirst(4, 5, 6), { text: '4/5/6', result: 15 });
+    batchScope.dispose();
+    assert.ok(batchFirst._obj.isNull());
+    assert.ok(!stored.isNull());
+
+    // Array rollback via projectOwnedDelegateArray releases the outer array container,
+    // remaining raw elements, and prior projected handles.
+    const lifetime = require(path.join(process.argv[3], 'lifetime.js'));
+    const rollbackScope = generated.createProjectedLifetimeScope();
+    let releasedCount = 0;
+    let outerReleased = 0;
+    let firstProjectedNative;
+    const makeFake = (shouldFail, trackCast = false) => ({
+        isNull() { return false; },
+        cast(iid) {
+            if (shouldFail) throw new Error('element 1 failed');
+            const cast = stored.cast(iid);
+            if (trackCast) firstProjectedNative = cast;
+            return cast;
+        },
+        release() { releasedCount++; },
+    });
+    const fakes = [makeFake(false, true), makeFake(true), makeFake(false)];
+    const fakeArray = {
+        arrayValues() { return fakes; },
+        release() { outerReleased++; },
+    };
+    assert.throws(
+        () => lifetime.projectOwnedDelegateArray(fakeArray, generated.ValueHandlerFromValue),
+        /element 1 failed/,
+    );
+    assert.equal(outerReleased, 1);
+    assert.equal(releasedCount, 3);
+    assert.ok(firstProjectedNative.isNull(), 'already-projected element 0 must be released on rollback');
+
+    // Fallback asArray().toValues() path and extraction-failure path also deterministically release outer array.
+    let fallbackOuterReleased = 0;
+    let fallbackElemReleased = 0;
+    const fallbackArray = {
+        asArray() {
+            return {
+                toValues() {
+                    return [{
+                        isNull() { return false; },
+                        cast(iid) { return stored.cast(iid); },
+                        release() { fallbackElemReleased++; },
+                    }];
+                },
+            };
+        },
+        release() { fallbackOuterReleased++; },
+    };
+    const [fallbackItem] = lifetime.projectOwnedDelegateArray(fallbackArray, generated.ValueHandlerFromValue);
+    assert.equal(fallbackOuterReleased, 1);
+    assert.equal(fallbackElemReleased, 1);
+    assert.equal(typeof fallbackItem, 'function');
+    generated.releaseProjected(fallbackItem);
+
+    let extractFailOuterReleased = 0;
+    assert.throws(
+        () => lifetime.projectOwnedDelegateArray(
+            {
+                arrayValues() { throw new Error('extract failed'); },
+                release() { extractFailOuterReleased++; },
+            },
+            generated.ValueHandlerFromValue,
+        ),
+        /extract failed/,
+    );
+    assert.equal(extractFailOuterReleased, 1);
+    rollbackScope.dispose();
+
+    // Void notification delegate with struct-containing-delegate-field delivers callable field (Item 6).
+    const holderSeen = [];
+    const voidHolder = generated.VoidDelegateHolderCreate(({ handler }) => {
+        try {
+            holderSeen.push(handler ? handler(1, 2, 3).result : null);
+        } finally {
+            if (handler) generated.releaseProjected(handler);
+        }
+    });
+    const callVoidHolder = generated.VoidDelegateHolderFromValue(voidHolder);
+    try {
+        callVoidHolder({ handler: stored });
+        callVoidHolder({ handler: null });
+    } finally {
+        generated.releaseProjected(callVoidHolder);
+        voidHolder.release();
+    }
+    assert.deepEqual(holderSeen, [6, null]);
+
     assert.equal(owner.value.useArrays(arrayHandler), true);
-    assert.equal(callbacks, 3);
+    assert.equal(callbacks, 6);
 
     const scope = generated.createProjectedLifetimeScope();
     const scoped = generated.ValueHandlerFromValue(stored);
+    const scopedForward = owner.value.getValue();
     scope.dispose();
     assert.ok(scoped._obj.isNull());
+    assert.ok(scopedForward._obj.isNull());
     assert.ok(!stored.isNull());
     assert.equal(owner.value.useValue(stored), 6);
 
