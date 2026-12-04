@@ -4,7 +4,6 @@
 use crate::meta::{ClassMeta, InterfaceMeta, MethodMeta};
 use crate::types::TypeMeta;
 
-use crate::codegen::winrt::extensions::winui::{self, WinUiCallBehavior};
 use crate::codegen::winrt::shared::imports::{
     fill_array_output_index, fill_array_uses_retval_count, get_in_params,
 };
@@ -323,14 +322,9 @@ fn method_call_expr(
     method: &MethodMeta,
     obj_expr: &str,
     args_expr: &str,
-    context: &PythonProjectionContext,
 ) -> String {
     let invoke = if py_method_abi_output_count(method) > 1 {
         "invoke_all"
-    } else if winui::call_behavior(&context.registration_call_name(iface_var), &method.name)
-        == WinUiCallBehavior::BlockingReentrant
-    {
-        "invoke_detached"
     } else {
         "invoke"
     };
@@ -442,7 +436,6 @@ fn generate_factory_method_invoke_named(
         method,
         &format!("{}._get_f_{iface_symbol}()", context.class_name(class)),
         &args_expr,
-        context,
     );
     let result_expr = if py_method_abi_output_count(method) > 1 {
         out.push_str(&format!("        _results = {}\n", call_expr));
@@ -518,7 +511,6 @@ fn generate_static_method_invoke_named(
             method,
             &statics_call,
             "",
-            context,
         );
         emit_method_result(&mut out, &call_expr, method, context);
     } else {
@@ -542,7 +534,6 @@ fn generate_static_method_invoke_named(
             method,
             &statics_call,
             &args_expr,
-            context,
         );
         emit_method_result(&mut out, &call_expr, method, context);
     }
@@ -927,7 +918,7 @@ pub(crate) fn generate_method_body(
         out.push_str("    @_property\n");
         out.push_str(&format!("    def {}(self) -> {}:\n", prop_name, py_return));
         out.push_str(&method_pydoc(method, &in_params));
-        let call_expr = method_call_expr(iface_var, method, obj_expr, "", context);
+        let call_expr = method_call_expr(iface_var, method, obj_expr, "");
         emit_method_result(&mut out, &call_expr, method, context);
     } else if method.is_property_setter {
         let prop_name = to_snake_case(method.name.strip_prefix("put_").unwrap_or(&method.name));
@@ -981,7 +972,7 @@ pub(crate) fn generate_method_body(
         out.push_str(&method_pydoc(method, &in_params));
 
         let args_expr = py_build_method_args_expr(method, context, Some(obj_expr), input_contract);
-        let call_expr = method_call_expr(iface_var, method, obj_expr, &args_expr, context);
+        let call_expr = method_call_expr(iface_var, method, obj_expr, &args_expr);
         emit_method_result(&mut out, &call_expr, method, context);
     }
 

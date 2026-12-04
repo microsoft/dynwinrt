@@ -11,10 +11,10 @@ use crate::errors::{
     map_dynwinrt_error, map_dynwinrt_error_with_context, map_windows_error_with_context,
 };
 use crate::runtime::{
-    DynWinRTValue, callback_native_argument, current_native_owner_thread,
-    ensure_native_owner_thread, ensure_python_callbacks_open, log_unsafe_native_owner_drop,
-    must_quarantine_owner, native_value_is_agile, track_native_owner, tracked_native_value,
-    with_python_callback, wrap_python_callback_context,
+    DetachedValue, DynWinRTValue, callback_native_argument, current_native_owner_thread,
+    detach_native, ensure_native_owner_thread, ensure_python_callbacks_open,
+    log_unsafe_native_owner_drop, must_quarantine_owner, native_value_is_agile_core,
+    track_native_owner, tracked_detached_value, with_python_callback, wrap_python_callback_context,
 };
 use dynwinrt::AsyncStatus;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -541,7 +541,7 @@ pub(crate) struct SharedAsyncState {
 }
 
 impl SharedAsyncState {
-    pub(crate) fn new(info: &dynwinrt::AsyncInfo) -> Self {
+    pub(crate) fn with_agility(is_agile: bool) -> Self {
         // Strictly monotonic one-way gate: starts open and is only ever
         // cleared on cancellation, terminal completion, or shutdown.
         let progress_active = Arc::new(AtomicBool::new(true));
@@ -555,9 +555,13 @@ impl SharedAsyncState {
             progress_in_flight: Arc::new(InFlightCounter::new()),
             scope_ids: Arc::new(Mutex::new(Vec::new())),
             raw_progress: Mutex::new(None),
-            is_agile: info.is_agile(),
+            is_agile,
             owner_thread: thread::current().id(),
         }
+    }
+
+    pub(crate) fn new(info: &dynwinrt::AsyncInfo) -> Self {
+        Self::with_agility(info.is_agile())
     }
 
     pub(crate) fn register_scope_id(&self, scope_id: u64) {
@@ -598,51 +602,84 @@ impl SharedAsyncState {
 
     pub(crate) fn ensure_completion(
         &self,
+        py: Python<'_>,
         info: &dynwinrt::AsyncInfo,
     ) -> PyResult<dynwinrt::AsyncCompletion> {
+        enum AttachError {
+            Poisoned,
+            Reentrant,
+            Native(dynwinrt::Error),
+        }
+
         let current = thread::current().id();
         {
-            let mut slot = self
+            let slot = self
                 .completion
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("async completion state lock was poisoned"))?;
-            loop {
-                match &*slot {
-                    CompletionSlot::Ready(existing) => return Ok(existing.clone()),
-                    CompletionSlot::Attaching(tid) if *tid == current => {
-                        return Err(PyRuntimeError::new_err(
-                            "reentrant WinRT async completion registration on the same thread is not supported",
-                        ));
-                    }
-                    CompletionSlot::Attaching(_) => {
-                        slot = self.completion_cv.wait(slot).map_err(|_| {
-                            PyRuntimeError::new_err("async completion state lock was poisoned")
-                        })?;
-                    }
-                    CompletionSlot::Empty => {
-                        *slot = CompletionSlot::Attaching(current);
-                        break;
-                    }
+            match &*slot {
+                CompletionSlot::Ready(existing) => return Ok(existing.clone()),
+                CompletionSlot::Attaching(tid) if *tid == current => {
+                    return Err(PyRuntimeError::new_err(
+                        "reentrant WinRT async completion registration on the same thread is not supported",
+                    ));
                 }
+                CompletionSlot::Empty | CompletionSlot::Attaching(_) => {}
             }
         }
 
-        // COM Status() / SetCompleted() runs with `self.completion` unlocked.
-        let mut guard = CompletionAttachGuard {
-            state: self,
-            committed: false,
-        };
-        let completion = dynwinrt::AsyncCompletion::attach(info).map_err(map_dynwinrt_error)?;
-        {
-            let mut slot = self
-                .completion
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("async completion state lock was poisoned"))?;
-            *slot = CompletionSlot::Ready(completion.clone());
-            guard.committed = true;
-            self.completion_cv.notify_all();
-        }
-        Ok(completion)
+        // Detach the Python GIL around BOTH the single-flight Condvar wait and
+        // COM Status() / SetCompleted() so a concurrent waiter never blocks on
+        // the Condvar while holding the GIL and a cross-thread native callback
+        // inside attach() cannot deadlock.
+        detach_native(py, info, move |info| {
+            {
+                let mut slot = self.completion.lock().map_err(|_| AttachError::Poisoned)?;
+                loop {
+                    match &*slot {
+                        CompletionSlot::Ready(existing) => return Ok(existing.clone()),
+                        CompletionSlot::Attaching(tid) if *tid == current => {
+                            return Err(AttachError::Reentrant);
+                        }
+                        CompletionSlot::Attaching(_) => {
+                            slot = self
+                                .completion_cv
+                                .wait(slot)
+                                .map_err(|_| AttachError::Poisoned)?;
+                        }
+                        CompletionSlot::Empty => {
+                            *slot = CompletionSlot::Attaching(current);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // COM Status() / SetCompleted() runs with `self.completion` unlocked
+            // and the GIL released on the caller's native OS thread.
+            let mut guard = CompletionAttachGuard {
+                state: self,
+                committed: false,
+            };
+            let completion =
+                dynwinrt::AsyncCompletion::attach(info).map_err(AttachError::Native)?;
+            {
+                let mut slot = self.completion.lock().map_err(|_| AttachError::Poisoned)?;
+                *slot = CompletionSlot::Ready(completion.clone());
+                guard.committed = true;
+                self.completion_cv.notify_all();
+            }
+            Ok(completion)
+        })
+        .map_err(|error| match error {
+            AttachError::Poisoned => {
+                PyRuntimeError::new_err("async completion state lock was poisoned")
+            }
+            AttachError::Reentrant => PyRuntimeError::new_err(
+                "reentrant WinRT async completion registration on the same thread is not supported",
+            ),
+            AttachError::Native(error) => map_dynwinrt_error(error),
+        })
     }
 
     /// Clear only the raw `DynWinRTValue.on_progress` dispatcher without
@@ -662,13 +699,17 @@ impl SharedAsyncState {
 
     /// Synchronously deactivate progress, attach completion & register in
     /// `PENDING_CANCELLED_OPS` if still `Started`, and call `IAsyncInfo::Cancel()`.
-    pub(crate) fn request_cancel(&self, info: &dynwinrt::AsyncInfo) -> PyResult<()> {
+    pub(crate) fn request_cancel(
+        &self,
+        py: Python<'_>,
+        info: &dynwinrt::AsyncInfo,
+    ) -> PyResult<()> {
         self.cancel_requested.store(true, Ordering::Release);
         self.deactivate_progress();
 
         // Attach single-shot completion before Cancel() so terminal notification
         // cannot be missed by a fast-canceling worker.
-        if let Ok(completion) = self.ensure_completion(info) {
+        if let Ok(completion) = self.ensure_completion(py, info) {
             if !completion.is_completed() || !self.progress_in_flight.is_idle() {
                 register_pending_cancelled(PendingCancelledEntry {
                     completion,
@@ -680,11 +721,11 @@ impl SharedAsyncState {
             }
         }
 
-        info.cancel()
+        detach_native(py, info, |info| info.cancel())
             .map_err(|error| map_dynwinrt_error_with_context(error, "Cancel failed"))
     }
 
-    pub(crate) fn is_settled(&self, info: &dynwinrt::AsyncInfo) -> PyResult<bool> {
+    pub(crate) fn is_settled(&self, py: Python<'_>, info: &dynwinrt::AsyncInfo) -> PyResult<bool> {
         if !self.progress_in_flight.is_idle() {
             return Ok(false);
         }
@@ -701,7 +742,7 @@ impl SharedAsyncState {
         if let Some(completion) = completion {
             Ok(completion.is_completed())
         } else {
-            info.is_terminal().map_err(map_dynwinrt_error)
+            detach_native(py, info, |info| info.is_terminal()).map_err(map_dynwinrt_error)
         }
     }
 
@@ -718,10 +759,13 @@ impl SharedAsyncState {
             .progress_type()
             .ok_or_else(|| PyRuntimeError::new_err("on_progress: not a WithProgress async type"))?;
         ensure_progress_type_supported(&progress_type)?;
-        if !self.progress_active.load(Ordering::Acquire)
-            || self.cancel_requested()
-            || !info.is_started().map_err(map_dynwinrt_error)?
-        {
+        if !self.progress_active.load(Ordering::Acquire) || self.cancel_requested() {
+            return Ok(());
+        }
+        let started =
+            detach_native(py, info, |info| info.is_started()).map_err(map_dynwinrt_error)?;
+        ensure_python_callbacks_open()?;
+        if !started || !self.progress_active.load(Ordering::Acquire) || self.cancel_requested() {
             return Ok(());
         }
         let handler_iid = info.progress_handler_iid().ok_or_else(|| {
@@ -778,12 +822,27 @@ impl SharedAsyncState {
                         "on_progress: failed to create progress handler",
                     )
                 })?;
-        match info.set_progress_handler(&handler) {
+        let set_result = detach_native(py, (info, &handler), |(info, handler)| {
+            info.set_progress_handler(handler)
+        });
+        match set_result {
             Ok(()) => {
+                if let Err(error) = ensure_python_callbacks_open() {
+                    dispatcher.active.store(false, Ordering::Release);
+                    return Err(error);
+                }
                 self.progress_registered.store(true, Ordering::Release);
+                if !self.progress_active.load(Ordering::Acquire) || self.cancel_requested() {
+                    dispatcher.active.store(false, Ordering::Release);
+                    return Ok(());
+                }
                 let mut slot = self.raw_progress.lock().map_err(|_| {
                     PyRuntimeError::new_err("raw progress dispatcher lock was poisoned")
                 })?;
+                if !self.progress_active.load(Ordering::Acquire) || self.cancel_requested() {
+                    dispatcher.active.store(false, Ordering::Release);
+                    return Ok(());
+                }
                 if let Some(previous) = slot.replace(dispatcher) {
                     previous.active.store(false, Ordering::Release);
                 }
@@ -792,9 +851,13 @@ impl SharedAsyncState {
             Err(error) => {
                 dispatcher.active.store(false, Ordering::Release);
                 drop(dispatcher);
-                finish_progress_registration(Err(error), || {
-                    info.is_started().map_err(map_dynwinrt_error)
-                })
+                let result = finish_progress_registration(Err(error), || {
+                    detach_native(py, info, |info| info.is_started()).map_err(map_dynwinrt_error)
+                });
+                match result {
+                    Ok(()) => ensure_python_callbacks_open(),
+                    Err(err) => Err(err),
+                }
             }
         }
     }
@@ -806,9 +869,19 @@ impl SharedAsyncState {
         has_active_projected_progress: bool,
         target: ReleaseTarget,
     ) -> PyResult<()> {
-        if self.is_settled(info)? {
+        if self.is_settled(py, info)? {
             return Ok(());
         }
+        self.check_release_safe_unsettled(py, info, has_active_projected_progress, target)
+    }
+
+    fn check_release_safe_unsettled(
+        &self,
+        py: Python<'_>,
+        info: &dynwinrt::AsyncInfo,
+        has_active_projected_progress: bool,
+        target: ReleaseTarget,
+    ) -> PyResult<()> {
         let subject = target.subject();
         if self.progress_in_flight.is_held_by_current_thread() {
             return Err(PyRuntimeError::new_err(format!(
@@ -827,7 +900,7 @@ impl SharedAsyncState {
                     "cannot close {subject} while a cancelled WinRT async operation is still winding down on a running asyncio event loop; await cancellation completion and retry"
                 )));
             }
-            let completion = self.ensure_completion(info)?;
+            let completion = self.ensure_completion(py, info)?;
             let deadline = Instant::now().checked_add(DEFAULT_CANCEL_DRAIN_TIMEOUT);
             let settled = py.detach(|| {
                 if !completion.is_completed() {
@@ -889,7 +962,7 @@ impl SharedAsyncState {
                 "wait_terminal() cannot be called reentrantly from inside the same WinRT operation's progress callback",
             ));
         }
-        if self.is_settled(info)? {
+        if self.is_settled(py, info)? {
             self.deactivate_progress();
             prune_settled_cancelled();
             return Ok(true);
@@ -904,7 +977,7 @@ impl SharedAsyncState {
                 "wait_terminal() cannot block a started WinRT operation on an STA thread; use 'await' instead",
             ));
         }
-        let completion = self.ensure_completion(info)?;
+        let completion = self.ensure_completion(py, info)?;
         let deadline = duration.and_then(|d| Instant::now().checked_add(d));
         let settled = py.detach(|| {
             if !completion.is_completed() {
@@ -1023,14 +1096,14 @@ pub(crate) fn wait_for_async(
     value: &dynwinrt::WinRTValue,
     shared: Option<&Arc<SharedAsyncState>>,
     py: Python<'_>,
-) -> PyResult<dynwinrt::WinRTValue> {
+) -> PyResult<DetachedValue> {
     let info = ensure_async(value)?;
     if shared.is_some_and(|s| s.progress_in_flight.is_held_by_current_thread()) {
         return Err(PyRuntimeError::new_err(
             "wait() cannot be called reentrantly from inside the same WinRT operation's progress callback",
         ));
     }
-    let status = info.status().map_err(map_dynwinrt_error)?;
+    let status = detach_native(py, info, |info| info.status()).map_err(map_dynwinrt_error)?;
     if status == AsyncStatus::Started {
         if has_running_event_loop(py)? {
             return Err(PyRuntimeError::new_err(
@@ -1043,8 +1116,9 @@ pub(crate) fn wait_for_async(
             ));
         }
         let completion = match shared {
-            Some(shared) => shared.ensure_completion(info)?,
-            None => dynwinrt::AsyncCompletion::attach(info).map_err(map_dynwinrt_error)?,
+            Some(shared) => shared.ensure_completion(py, info)?,
+            None => detach_native(py, info, dynwinrt::AsyncCompletion::attach)
+                .map_err(map_dynwinrt_error)?,
         };
         let final_status = py.detach(|| {
             let s = completion.wait_terminal();
@@ -1071,7 +1145,11 @@ pub(crate) fn wait_for_async(
         }
     }
 
-    dynwinrt::get_async_results(value).map_err(map_dynwinrt_error)
+    detach_native(py, value, |value| {
+        let result = dynwinrt::get_async_results(value)?;
+        DetachedValue::resolve(result)
+    })
+    .map_err(map_dynwinrt_error)
 }
 
 enum ExecutionState {
@@ -1469,16 +1547,17 @@ impl ProgressDispatcher {
             return Ok(());
         }
 
-        if thread::current().id() != self.owner_thread
-            && value.contains_com_references()
-            && !native_value_is_agile(&value)?
-        {
-            return Err(PyRuntimeError::new_err(
-                "non-agile WinRT progress arguments cannot cross an apartment thread",
-            ));
-        }
         let raw = if thread::current().id() == self.owner_thread {
             callback_native_argument(py, value)?
+        } else if value.contains_com_references() {
+            let is_agile = detach_native(py, &value, native_value_is_agile_core)
+                .map_err(map_dynwinrt_error)?;
+            if !is_agile {
+                return Err(PyRuntimeError::new_err(
+                    "non-agile WinRT progress arguments cannot cross an apartment thread",
+                ));
+            }
+            Py::new(py, DynWinRTValue::new_with_known_agility(value, true))?
         } else {
             Py::new(py, DynWinRTValue::new(value))?
         };
@@ -1502,14 +1581,22 @@ impl ProgressDispatcher {
 }
 
 impl AsyncOperation {
-    fn new(value: &DynWinRTValue, converter: Py<PyAny>) -> PyResult<Self> {
-        let info = ensure_async(&value.0)?;
-        let shared = value
-            .4
-            .clone()
-            .unwrap_or_else(|| Arc::new(SharedAsyncState::new(info)));
+    fn new(
+        py: Python<'_>,
+        value: dynwinrt::WinRTValue,
+        shared: Option<Arc<SharedAsyncState>>,
+        converter: Py<PyAny>,
+    ) -> PyResult<Self> {
+        let info = ensure_async(&value)?;
+        let shared = match shared {
+            Some(shared) => shared,
+            None => {
+                let is_agile = detach_native(py, info, |info| info.is_agile());
+                Arc::new(SharedAsyncState::with_agility(is_agile))
+            }
+        };
         Ok(Self {
-            value: value.0.clone(),
+            value,
             shared,
             converter,
             state: Mutex::new(ExecutionState::Idle),
@@ -1557,7 +1644,7 @@ impl AsyncOperation {
 
     fn begin_cancel(&self, py: Python<'_>) -> PyResult<()> {
         let progress_result = self.clear_progress_dispatcher(py);
-        let cancel_result = self.shared.request_cancel(self.async_info()?);
+        let cancel_result = self.shared.request_cancel(py, self.async_info()?);
         finish_with_cleanup(py, cancel_result, progress_result)
     }
 
@@ -1634,7 +1721,7 @@ impl AsyncOperation {
         }
     }
 
-    fn ensure_release_safe(&self, py: Python<'_>, target: ReleaseTarget) -> PyResult<()> {
+    fn check_execution_state(&self, py: Python<'_>, target: ReleaseTarget) -> PyResult<()> {
         let subject = target.subject();
         let terminal_future = {
             let state = self.lock_state()?;
@@ -1663,10 +1750,22 @@ impl AsyncOperation {
                 "cannot close {subject} while a WinRT async future is pending; await or explicitly cancel it, then retry on the owner thread"
             )));
         }
-        let has_projected_progress = self.lock_progress_dispatcher()?.is_some();
+        Ok(())
+    }
+
+    fn ensure_release_safe(&self, py: Python<'_>, target: ReleaseTarget) -> PyResult<()> {
+        self.check_execution_state(py, target)?;
         let info = self.async_info()?;
+        if self.shared.is_settled(py, info)? {
+            // Re-check execution state after detaching the GIL in case a
+            // concurrent wait() or await started while is_terminal() ran.
+            self.check_execution_state(py, target)?;
+            return Ok(());
+        }
+        let has_projected_progress = self.lock_progress_dispatcher()?.is_some();
         self.shared
-            .check_release_safe(py, info, has_projected_progress, target)
+            .check_release_safe_unsettled(py, info, has_projected_progress, target)?;
+        self.check_execution_state(py, target)
     }
 
     fn ensure_awaiting_state<'py>(
@@ -1712,7 +1811,8 @@ impl AsyncOperation {
         let terminal_future = loop_.call_method0("create_future")?;
         let result_box = PyList::empty(py).into_any();
         let info = self.async_info()?;
-        let completion = self.shared.ensure_completion(info)?;
+        let completion = self.shared.ensure_completion(py, info)?;
+        ensure_python_callbacks_open()?;
 
         let settle_terminal = py
             .import("dynwinrt.dynwinrt")?
@@ -1820,7 +1920,7 @@ impl AsyncOperation {
         }
         let cleanup_result = self.clear_progress_dispatcher(py);
         let value = finish_with_cleanup(py, result, cleanup_result)?;
-        let raw = tracked_native_value(py, value)?;
+        let raw = tracked_detached_value(py, value)?;
         self.converter.call1(py, (raw,))
     }
 
@@ -1837,13 +1937,16 @@ impl AsyncOperation {
         if status == AsyncStatus::Canceled.0 {
             return Err(map_dynwinrt_error(dynwinrt::Error::Canceled));
         }
-        dynwinrt::get_async_results(&self.value)
-            .map_err(map_dynwinrt_error)
-            .and_then(|value| tracked_native_value(py, value))
+        let value = detach_native(py, &self.value, |value| {
+            let result = dynwinrt::get_async_results(value)?;
+            DetachedValue::resolve(result)
+        })
+        .map_err(map_dynwinrt_error)?;
+        tracked_detached_value(py, value)
     }
 }
 
-#[pyclass(name = "_DynWinRTAsyncDriver", weakref)]
+#[pyclass(frozen, name = "_DynWinRTAsyncDriver", weakref)]
 pub(crate) struct DynWinRTAsyncDriver {
     operation: Mutex<Option<Arc<AsyncOperation>>>,
     owner_thread: Option<ThreadId>,
@@ -1974,9 +2077,9 @@ pub(crate) fn finish_progress_registration(
     }
 }
 
-#[pyclass(name = "_DynWinRTAsync", weakref)]
+#[pyclass(frozen, name = "_DynWinRTAsync", weakref)]
 pub struct DynWinRTAsync {
-    operation: Option<Arc<AsyncOperation>>,
+    operation: Mutex<Option<Arc<AsyncOperation>>>,
     coroutine: CoroutineProtocol,
     owner_thread: Option<ThreadId>,
     release_any_thread: bool,
@@ -1984,14 +2087,14 @@ pub struct DynWinRTAsync {
 
 impl Drop for DynWinRTAsync {
     fn drop(&mut self) {
+        let op = self.operation.get_mut().ok().and_then(|slot| slot.take());
         let safe_foreign = self.release_any_thread
             && self.coroutine.can_drop_on_foreign_thread()
-            && self
-                .operation
+            && op
                 .as_ref()
                 .is_none_or(|operation| operation.can_drop_on_foreign_thread());
         if must_quarantine_owner(self.owner_thread, safe_foreign) {
-            std::mem::forget(self.operation.take());
+            std::mem::forget(op);
             std::mem::forget(std::mem::replace(
                 &mut self.coroutine,
                 CoroutineProtocol::new(),
@@ -2002,20 +2105,33 @@ impl Drop for DynWinRTAsync {
 }
 
 impl DynWinRTAsync {
-    fn operation(&self) -> PyResult<&Arc<AsyncOperation>> {
+    fn operation_opt(&self) -> PyResult<Option<Arc<AsyncOperation>>> {
         self.operation
-            .as_ref()
+            .lock()
+            .map(|slot| slot.clone())
+            .map_err(|_| PyRuntimeError::new_err("async operation slot lock was poisoned"))
+    }
+
+    fn take_operation(&self) -> PyResult<Option<Arc<AsyncOperation>>> {
+        self.operation
+            .lock()
+            .map(|mut slot| slot.take())
+            .map_err(|_| PyRuntimeError::new_err("async operation slot lock was poisoned"))
+    }
+
+    fn operation(&self) -> PyResult<Arc<AsyncOperation>> {
+        self.operation_opt()?
             .ok_or_else(|| PyRuntimeError::new_err("the WinRT async operation has been released"))
     }
 
-    fn release_owner(&mut self, py: Python<'_>, target: ReleaseTarget) -> PyResult<()> {
-        if let Some(operation) = &self.operation {
+    fn release_owner(&self, py: Python<'_>, target: ReleaseTarget) -> PyResult<()> {
+        if let Some(operation) = self.operation_opt()? {
             ensure_native_owner_thread(self.owner_thread, false, "_DynWinRTAsync")?;
             operation.ensure_release_safe(py, target)?;
             let _ = operation.clear_completion_dispatcher();
             let _ = operation.clear_progress_dispatcher(py);
         }
-        drop(self.operation.take());
+        drop(self.take_operation()?);
         Ok(())
     }
 }
@@ -2025,15 +2141,20 @@ impl DynWinRTAsync {
     #[new]
     fn new(
         py: Python<'_>,
-        value: &DynWinRTValue,
+        value: &Bound<'_, DynWinRTValue>,
         result_converter: Py<PyAny>,
     ) -> PyResult<Py<Self>> {
-        let operation = Arc::new(AsyncOperation::new(value, result_converter)?);
+        let (native, shared) = {
+            let value = value.try_borrow()?;
+            ensure_async(&value.0)?;
+            (value.0.clone(), value.4.clone())
+        };
+        let operation = Arc::new(AsyncOperation::new(py, native, shared, result_converter)?);
         let release_any_thread = operation.shared.is_agile();
         let output = Py::new(
             py,
             Self {
-                operation: Some(operation),
+                operation: Mutex::new(Some(operation)),
                 coroutine: CoroutineProtocol::new(),
                 owner_thread: current_native_owner_thread(true),
                 release_any_thread,
@@ -2050,7 +2171,8 @@ impl DynWinRTAsync {
     }
 
     fn send(&self, py: Python<'_>, value: Py<PyAny>) -> PyResult<Py<PyAny>> {
-        self.coroutine.send(self.operation.as_ref(), py, value)
+        let operation = self.operation_opt()?;
+        self.coroutine.send(operation.as_ref(), py, value)
     }
 
     #[pyo3(signature = (typ, value=None, traceback=None))]
@@ -2061,12 +2183,14 @@ impl DynWinRTAsync {
         value: Option<Py<PyAny>>,
         traceback: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
+        let operation = self.operation_opt()?;
         self.coroutine
-            .throw(self.operation.as_ref(), py, typ, value, traceback)
+            .throw(operation.as_ref(), py, typ, value, traceback)
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {
-        self.coroutine.close(self.operation()?, py)
+        let operation = self.operation()?;
+        self.coroutine.close(&operation, py)
     }
 
     fn wait(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -2082,23 +2206,24 @@ impl DynWinRTAsync {
         self.operation()?.begin_cancel(py)
     }
 
-    fn release(&mut self, py: Python<'_>) -> PyResult<()> {
+    fn release(&self, py: Python<'_>) -> PyResult<()> {
         ensure_native_owner_thread(self.owner_thread, false, "_DynWinRTAsync")?;
-        if let Some(operation) = &self.operation {
+        if let Some(operation) = self.operation_opt()? {
             operation.stop(py)?;
         }
-        self.operation = None;
+        drop(self.take_operation()?);
         Ok(())
     }
 
-    fn _register_lifetime_scope(&self, scope_id: u64) {
-        if let Some(operation) = &self.operation {
+    fn _register_lifetime_scope(&self, scope_id: u64) -> PyResult<()> {
+        if let Some(operation) = self.operation_opt()? {
             operation.shared.register_scope_id(scope_id);
         }
+        Ok(())
     }
 
     fn _check_apartment_release(&self, py: Python<'_>) -> PyResult<()> {
-        if let Some(operation) = &self.operation {
+        if let Some(operation) = self.operation_opt()? {
             ensure_native_owner_thread(self.owner_thread, false, "_DynWinRTAsync")?;
             operation.ensure_release_safe(py, ReleaseTarget::Apartment)?;
         }
@@ -2106,18 +2231,18 @@ impl DynWinRTAsync {
     }
 
     fn _check_scope_release(&self, py: Python<'_>) -> PyResult<()> {
-        if let Some(operation) = &self.operation {
+        if let Some(operation) = self.operation_opt()? {
             ensure_native_owner_thread(self.owner_thread, false, "_DynWinRTAsync")?;
             operation.ensure_release_safe(py, ReleaseTarget::Scope)?;
         }
         Ok(())
     }
 
-    fn _release_apartment_owner(&mut self, py: Python<'_>) -> PyResult<()> {
+    fn _release_apartment_owner(&self, py: Python<'_>) -> PyResult<()> {
         self.release_owner(py, ReleaseTarget::Apartment)
     }
 
-    fn _release_scope_owner(&mut self, py: Python<'_>) -> PyResult<()> {
+    fn _release_scope_owner(&self, py: Python<'_>) -> PyResult<()> {
         self.release_owner(py, ReleaseTarget::Scope)
     }
 
@@ -2126,9 +2251,9 @@ impl DynWinRTAsync {
     }
 }
 
-#[pyclass(name = "_DynWinRTAsyncWithProgress", weakref)]
+#[pyclass(frozen, name = "_DynWinRTAsyncWithProgress", weakref)]
 pub struct DynWinRTAsyncWithProgress {
-    operation: Option<Arc<AsyncOperation>>,
+    operation: Mutex<Option<Arc<AsyncOperation>>>,
     coroutine: CoroutineProtocol,
     progress_converter: Option<Py<PyAny>>,
     owner_thread: Option<ThreadId>,
@@ -2137,14 +2262,14 @@ pub struct DynWinRTAsyncWithProgress {
 
 impl Drop for DynWinRTAsyncWithProgress {
     fn drop(&mut self) {
+        let op = self.operation.get_mut().ok().and_then(|slot| slot.take());
         let safe_foreign = self.release_any_thread
             && self.coroutine.can_drop_on_foreign_thread()
-            && self
-                .operation
+            && op
                 .as_ref()
                 .is_none_or(|operation| operation.can_drop_on_foreign_thread());
         if must_quarantine_owner(self.owner_thread, safe_foreign) {
-            std::mem::forget(self.operation.take());
+            std::mem::forget(op);
             std::mem::forget(self.progress_converter.take());
             std::mem::forget(std::mem::replace(
                 &mut self.coroutine,
@@ -2156,20 +2281,33 @@ impl Drop for DynWinRTAsyncWithProgress {
 }
 
 impl DynWinRTAsyncWithProgress {
-    fn operation(&self) -> PyResult<&Arc<AsyncOperation>> {
+    fn operation_opt(&self) -> PyResult<Option<Arc<AsyncOperation>>> {
         self.operation
-            .as_ref()
+            .lock()
+            .map(|slot| slot.clone())
+            .map_err(|_| PyRuntimeError::new_err("async operation slot lock was poisoned"))
+    }
+
+    fn take_operation(&self) -> PyResult<Option<Arc<AsyncOperation>>> {
+        self.operation
+            .lock()
+            .map(|mut slot| slot.take())
+            .map_err(|_| PyRuntimeError::new_err("async operation slot lock was poisoned"))
+    }
+
+    fn operation(&self) -> PyResult<Arc<AsyncOperation>> {
+        self.operation_opt()?
             .ok_or_else(|| PyRuntimeError::new_err("the WinRT async operation has been released"))
     }
 
-    fn release_owner(&mut self, py: Python<'_>, target: ReleaseTarget) -> PyResult<()> {
-        if let Some(operation) = &self.operation {
+    fn release_owner(&self, py: Python<'_>, target: ReleaseTarget) -> PyResult<()> {
+        if let Some(operation) = self.operation_opt()? {
             ensure_native_owner_thread(self.owner_thread, false, "_DynWinRTAsyncWithProgress")?;
             operation.ensure_release_safe(py, target)?;
             let _ = operation.clear_completion_dispatcher();
             let _ = operation.clear_progress_dispatcher(py);
         }
-        drop(self.operation.take());
+        drop(self.take_operation()?);
         Ok(())
     }
 }
@@ -2179,25 +2317,26 @@ impl DynWinRTAsyncWithProgress {
     #[new]
     fn new(
         py: Python<'_>,
-        value: &DynWinRTValue,
+        value: &Bound<'_, DynWinRTValue>,
         result_converter: Py<PyAny>,
         progress_converter: Py<PyAny>,
     ) -> PyResult<Py<Self>> {
-        let operation = Arc::new(AsyncOperation::new(value, result_converter)?);
-        let has_progress = match &operation.value {
-            dynwinrt::WinRTValue::Async(info) => info.progress_type().is_some(),
-            _ => false,
+        let (native, shared) = {
+            let value = value.try_borrow()?;
+            let info = ensure_async(&value.0)?;
+            if info.progress_type().is_none() {
+                return Err(PyRuntimeError::new_err(
+                    "value is not a WinRT async operation with progress",
+                ));
+            }
+            (value.0.clone(), value.4.clone())
         };
-        if !has_progress {
-            return Err(PyRuntimeError::new_err(
-                "value is not a WinRT async operation with progress",
-            ));
-        }
+        let operation = Arc::new(AsyncOperation::new(py, native, shared, result_converter)?);
         let release_any_thread = operation.shared.is_agile();
         let output = Py::new(
             py,
             Self {
-                operation: Some(operation),
+                operation: Mutex::new(Some(operation)),
                 coroutine: CoroutineProtocol::new(),
                 progress_converter: Some(progress_converter),
                 owner_thread: current_native_owner_thread(true),
@@ -2215,7 +2354,8 @@ impl DynWinRTAsyncWithProgress {
     }
 
     fn send(&self, py: Python<'_>, value: Py<PyAny>) -> PyResult<Py<PyAny>> {
-        self.coroutine.send(self.operation.as_ref(), py, value)
+        let operation = self.operation_opt()?;
+        self.coroutine.send(operation.as_ref(), py, value)
     }
 
     #[pyo3(signature = (typ, value=None, traceback=None))]
@@ -2226,12 +2366,14 @@ impl DynWinRTAsyncWithProgress {
         value: Option<Py<PyAny>>,
         traceback: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
+        let operation = self.operation_opt()?;
         self.coroutine
-            .throw(self.operation.as_ref(), py, typ, value, traceback)
+            .throw(operation.as_ref(), py, typ, value, traceback)
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {
-        self.coroutine.close(self.operation()?, py)
+        let operation = self.operation()?;
+        self.coroutine.close(&operation, py)
     }
 
     fn wait(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -2247,23 +2389,24 @@ impl DynWinRTAsyncWithProgress {
         self.operation()?.begin_cancel(py)
     }
 
-    fn release(&mut self, py: Python<'_>) -> PyResult<()> {
+    fn release(&self, py: Python<'_>) -> PyResult<()> {
         ensure_native_owner_thread(self.owner_thread, false, "_DynWinRTAsyncWithProgress")?;
-        if let Some(operation) = &self.operation {
+        if let Some(operation) = self.operation_opt()? {
             operation.stop(py)?;
         }
-        self.operation = None;
+        drop(self.take_operation()?);
         Ok(())
     }
 
-    fn _register_lifetime_scope(&self, scope_id: u64) {
-        if let Some(operation) = &self.operation {
+    fn _register_lifetime_scope(&self, scope_id: u64) -> PyResult<()> {
+        if let Some(operation) = self.operation_opt()? {
             operation.shared.register_scope_id(scope_id);
         }
+        Ok(())
     }
 
     fn _check_apartment_release(&self, py: Python<'_>) -> PyResult<()> {
-        if let Some(operation) = &self.operation {
+        if let Some(operation) = self.operation_opt()? {
             ensure_native_owner_thread(self.owner_thread, false, "_DynWinRTAsyncWithProgress")?;
             operation.ensure_release_safe(py, ReleaseTarget::Apartment)?;
         }
@@ -2271,18 +2414,18 @@ impl DynWinRTAsyncWithProgress {
     }
 
     fn _check_scope_release(&self, py: Python<'_>) -> PyResult<()> {
-        if let Some(operation) = &self.operation {
+        if let Some(operation) = self.operation_opt()? {
             ensure_native_owner_thread(self.owner_thread, false, "_DynWinRTAsyncWithProgress")?;
             operation.ensure_release_safe(py, ReleaseTarget::Scope)?;
         }
         Ok(())
     }
 
-    fn _release_apartment_owner(&mut self, py: Python<'_>) -> PyResult<()> {
+    fn _release_apartment_owner(&self, py: Python<'_>) -> PyResult<()> {
         self.release_owner(py, ReleaseTarget::Apartment)
     }
 
-    fn _release_scope_owner(&mut self, py: Python<'_>) -> PyResult<()> {
+    fn _release_scope_owner(&self, py: Python<'_>) -> PyResult<()> {
         self.release_owner(py, ReleaseTarget::Scope)
     }
 
@@ -2300,7 +2443,16 @@ impl DynWinRTAsyncWithProgress {
         let info = operation.async_info()?;
         if !operation.shared.progress_active.load(Ordering::Acquire)
             || operation.shared.cancel_requested()
-            || !info.is_started().map_err(map_dynwinrt_error)?
+        {
+            // Fast or already-cancelled operations cannot deliver future progress.
+            return Ok(());
+        }
+        let started =
+            detach_native(py, info, |info| info.is_started()).map_err(map_dynwinrt_error)?;
+        ensure_python_callbacks_open()?;
+        if !started
+            || !operation.shared.progress_active.load(Ordering::Acquire)
+            || operation.shared.cancel_requested()
         {
             // Fast or already-cancelled operations cannot deliver future progress.
             return Ok(());
@@ -2380,18 +2532,33 @@ impl DynWinRTAsyncWithProgress {
                         "failed to create WinRT progress handler",
                     )
                 })?;
-        match info.set_progress_handler(&handler) {
+        let set_result = detach_native(py, (info, &handler), |(info, handler)| {
+            info.set_progress_handler(handler)
+        });
+        match set_result {
             Ok(()) => {
+                if let Err(error) = ensure_python_callbacks_open() {
+                    return finish_with_cleanup(py, Err(error), dispatcher.deactivate(py));
+                }
                 operation
                     .shared
                     .progress_registered
                     .store(true, Ordering::Release);
+                if !operation.shared.progress_active.load(Ordering::Acquire)
+                    || operation.shared.cancel_requested()
+                {
+                    return dispatcher.deactivate(py);
+                }
                 operation.set_progress_dispatcher(py, dispatcher)
             }
             Err(error) => {
                 let registration_result = finish_progress_registration(Err(error), || {
-                    info.is_started().map_err(map_dynwinrt_error)
+                    detach_native(py, info, |info| info.is_started()).map_err(map_dynwinrt_error)
                 });
+                let registration_result = match registration_result {
+                    Ok(()) => ensure_python_callbacks_open(),
+                    Err(err) => Err(err),
+                };
                 finish_with_cleanup(py, registration_result, dispatcher.deactivate(py))
             }
         }
@@ -2506,12 +2673,13 @@ mod tests {
             info: native_operation.cast().unwrap(),
             async_type: dynwinrt::MetadataTable::new().async_action(),
         }));
-        let converter = Python::attach(|py| {
-            py.eval(c"lambda value: value", None, None)
+        let op = Python::attach(|py| {
+            let converter = py
+                .eval(c"lambda value: value", None, None)
                 .unwrap()
-                .unbind()
+                .unbind();
+            AsyncOperation::new(py, value.0.clone(), value.4.clone(), converter).unwrap()
         });
-        let op = AsyncOperation::new(&value, converter).unwrap();
         let held_guard = op.shared.progress_in_flight.enter();
         let started = Instant::now();
         Python::attach(|py| {
@@ -2526,6 +2694,636 @@ mod tests {
         assert!(!op.shared.progress_in_flight.is_idle());
         drop(held_guard);
         assert!(op.shared.progress_in_flight.is_idle());
+    }
+
+    #[test]
+    fn ensure_completion_detaches_gil_around_attach_and_condvar_wait() {
+        use std::ffi::c_void;
+        use std::sync::atomic::AtomicU32;
+        use windows::core::{GUID, HRESULT, IInspectable, IUnknown, Interface};
+
+        const IID_IASYNC_INFO: GUID = GUID::from_u128(0x00000036_0000_0000_c000_000000000046);
+
+        #[repr(C)]
+        struct ProbeAsyncActionVtbl {
+            // IUnknown (0..3) + IInspectable (3..6)
+            qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+            get_iids: unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut GUID) -> HRESULT,
+            get_runtime_class_name:
+                unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+            get_trust_level: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+            // IAsyncInfo (6..11) — used when QI'd as IAsyncInfo
+            get_id: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+            get_status: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+            get_error_code: unsafe extern "system" fn(*mut c_void, *mut HRESULT) -> HRESULT,
+            cancel: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+            close: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+        }
+
+        #[repr(C)]
+        struct ProbeAsyncInfo {
+            vtable: *const ProbeAsyncActionVtbl,
+            refs: AtomicU32,
+            status_entered: Arc<std::sync::Barrier>,
+            allow_finish: Arc<std::sync::Barrier>,
+            observed_gil: Arc<Mutex<Vec<(i32, ThreadId)>>>,
+        }
+
+        impl ProbeAsyncInfo {
+            const VTBL: ProbeAsyncActionVtbl = ProbeAsyncActionVtbl {
+                qi: Self::qi,
+                add_ref: Self::add_ref,
+                release: Self::release,
+                get_iids: Self::stub_iids,
+                get_runtime_class_name: Self::stub_name,
+                get_trust_level: Self::stub_trust,
+                get_id: Self::get_id,
+                get_status: Self::get_status,
+                get_error_code: Self::get_error_code,
+                cancel: Self::cancel,
+                close: Self::close,
+            };
+
+            fn new(
+                status_entered: Arc<std::sync::Barrier>,
+                allow_finish: Arc<std::sync::Barrier>,
+                observed_gil: Arc<Mutex<Vec<(i32, ThreadId)>>>,
+            ) -> IUnknown {
+                let obj = Box::new(Self {
+                    vtable: &Self::VTBL,
+                    refs: AtomicU32::new(1),
+                    status_entered,
+                    allow_finish,
+                    observed_gil,
+                });
+                unsafe { IUnknown::from_raw(Box::into_raw(obj).cast()) }
+            }
+
+            unsafe extern "system" fn qi(
+                this: *mut c_void,
+                iid: *const GUID,
+                out: *mut *mut c_void,
+            ) -> HRESULT {
+                unsafe { *out = std::ptr::null_mut() };
+                let requested = unsafe { *iid };
+                if requested == IUnknown::IID
+                    || requested == IInspectable::IID
+                    || requested == IID_IASYNC_INFO
+                    || requested == windows::core::imp::IAgileObject::IID
+                {
+                    unsafe { *out = this };
+                    unsafe { Self::add_ref(this) };
+                    HRESULT(0)
+                } else {
+                    windows::Win32::Foundation::E_NOINTERFACE
+                }
+            }
+
+            unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+                let me = unsafe { &*this.cast::<Self>() };
+                me.refs.fetch_add(1, Ordering::SeqCst) + 1
+            }
+
+            unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+                let me = unsafe { &*this.cast::<Self>() };
+                let remaining = me.refs.fetch_sub(1, Ordering::SeqCst) - 1;
+                if remaining == 0 {
+                    unsafe { drop(Box::from_raw(this.cast::<Self>())) };
+                }
+                remaining
+            }
+
+            unsafe extern "system" fn stub_iids(
+                _: *mut c_void,
+                _: *mut u32,
+                _: *mut *mut GUID,
+            ) -> HRESULT {
+                HRESULT(0x80004001u32 as i32)
+            }
+
+            unsafe extern "system" fn stub_name(_: *mut c_void, _: *mut *mut c_void) -> HRESULT {
+                HRESULT(0x80004001u32 as i32)
+            }
+
+            unsafe extern "system" fn stub_trust(_: *mut c_void, _: *mut i32) -> HRESULT {
+                HRESULT(0x80004001u32 as i32)
+            }
+
+            unsafe extern "system" fn get_id(_: *mut c_void, id: *mut u32) -> HRESULT {
+                unsafe { *id = 1 };
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn get_status(this: *mut c_void, status: *mut i32) -> HRESULT {
+                let me = unsafe { &*this.cast::<Self>() };
+                let gil = unsafe { pyo3::ffi::PyGILState_Check() };
+                me.observed_gil
+                    .lock()
+                    .unwrap()
+                    .push((gil, thread::current().id()));
+                me.status_entered.wait();
+                // Wait until Thread B is waiting on completion_cv AND Thread C
+                // has successfully acquired the Python GIL!
+                me.allow_finish.wait();
+                unsafe { *status = AsyncStatus::Completed.0 };
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn get_error_code(
+                _: *mut c_void,
+                code: *mut HRESULT,
+            ) -> HRESULT {
+                unsafe { *code = HRESULT(0) };
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn cancel(this: *mut c_void) -> HRESULT {
+                let me = unsafe { &*this.cast::<Self>() };
+                let gil = unsafe { pyo3::ffi::PyGILState_Check() };
+                me.observed_gil
+                    .lock()
+                    .unwrap()
+                    .push((gil, thread::current().id()));
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn close(_: *mut c_void) -> HRESULT {
+                HRESULT(0)
+            }
+        }
+
+        Python::initialize();
+        let status_entered = Arc::new(Barrier::new(2));
+        let allow_finish = Arc::new(Barrier::new(2));
+        let observed_gil = Arc::new(Mutex::new(Vec::new()));
+        let probe = ProbeAsyncInfo::new(
+            status_entered.clone(),
+            allow_finish.clone(),
+            observed_gil.clone(),
+        );
+        let async_type = dynwinrt::MetadataTable::new().async_action();
+        let val_a = dynwinrt::WinRTValue::Async(dynwinrt::AsyncInfo {
+            info: probe.cast().unwrap(),
+            async_type: async_type.clone(),
+        });
+        let val_b = dynwinrt::WinRTValue::Async(dynwinrt::AsyncInfo {
+            info: probe.cast().unwrap(),
+            async_type: async_type.clone(),
+        });
+        let info_cancel = dynwinrt::AsyncInfo {
+            info: probe.cast().unwrap(),
+            async_type,
+        };
+        let shared = Arc::new(SharedAsyncState::with_agility(true));
+
+        let shared_a = shared.clone();
+        let thread_a = thread::spawn(move || {
+            let dynwinrt::WinRTValue::Async(info_a) = val_a else {
+                unreachable!()
+            };
+            let tid = thread::current().id();
+            Python::attach(|py| {
+                let completion = shared_a.ensure_completion(py, &info_a).unwrap();
+                assert!(completion.is_completed());
+            });
+            tid
+        });
+
+        // Wait until Thread A is inside ProbeAsyncInfo::get_status (slot == Attaching).
+        status_entered.wait();
+
+        // Thread B concurrently calls ensure_completion while slot == Attaching,
+        // so it must wait on completion_cv WITHOUT holding the GIL.
+        let shared_b = shared.clone();
+        let b_started = Arc::new(AtomicBool::new(false));
+        let b_started_clone = b_started.clone();
+        let thread_b = thread::spawn(move || {
+            let dynwinrt::WinRTValue::Async(info_b) = val_b else {
+                unreachable!()
+            };
+            Python::attach(|py| {
+                b_started_clone.store(true, Ordering::Release);
+                let completion = shared_b.ensure_completion(py, &info_b).unwrap();
+                assert!(completion.is_completed());
+            });
+        });
+
+        while !b_started.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        // Give Thread B time to enter completion_cv.wait().
+        thread::sleep(Duration::from_millis(30));
+
+        // Thread C must be able to acquire the GIL immediately while Thread A
+        // is inside attach() and Thread B is blocked on completion_cv.wait().
+        let (gil_tx, gil_rx) = std::sync::mpsc::channel();
+        let thread_c = thread::spawn(move || {
+            Python::attach(|_py| {
+                let _ = gil_tx.send(());
+            });
+        });
+        gil_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("GIL+Condvar deadlock: Thread C could not acquire GIL while Thread B waited on completion_cv");
+        thread_c.join().unwrap();
+
+        allow_finish.wait();
+        let tid_a = thread_a.join().unwrap();
+        thread_b.join().unwrap();
+
+        // Also verify request_cancel() detaches the GIL on the caller's thread.
+        let cancel_tid = thread::current().id();
+        Python::attach(|py| {
+            shared.request_cancel(py, &info_cancel).unwrap();
+        });
+
+        let recorded = observed_gil.lock().unwrap();
+        assert_eq!(recorded.as_slice(), &[(0, tid_a), (0, cancel_tid)]);
+    }
+
+    #[test]
+    fn shutdown_during_detached_registration_fails_closed() {
+        use std::ffi::c_void;
+        use std::sync::atomic::AtomicU32;
+        use windows::core::{GUID, HRESULT, IInspectable, IUnknown, Interface};
+
+        const ENV_MODE: &str = "DYNWINRT_ASYNC_SHUTDOWN_TOCTOU_MODE";
+        const IID_IASYNC_INFO: GUID = GUID::from_u128(0x00000036_0000_0000_c000_000000000046);
+
+        let Ok(mode) = std::env::var(ENV_MODE) else {
+            for mode in ["awaiting", "raw_progress", "projected_progress"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "async_runtime::tests::shutdown_during_detached_registration_fails_closed",
+                        "--nocapture",
+                    ])
+                    .env(ENV_MODE, mode)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "mode={mode}\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(
+                    String::from_utf8_lossy(&output.stdout)
+                        .contains(&format!("shutdown-toctou-ok:{mode}"))
+                );
+            }
+            return;
+        };
+
+        #[repr(C)]
+        struct InfoVtbl {
+            qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+            get_iids: unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut GUID) -> HRESULT,
+            get_runtime_class_name:
+                unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+            get_trust_level: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+            get_id: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+            get_status: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+            get_error_code: unsafe extern "system" fn(*mut c_void, *mut HRESULT) -> HRESULT,
+            cancel: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+            close: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+        }
+
+        #[repr(C)]
+        struct ConcreteVtbl {
+            qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+            get_iids: unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut GUID) -> HRESULT,
+            get_runtime_class_name:
+                unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+            get_trust_level: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+            put_progress: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+            get_progress: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+            put_completed: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+            get_completed: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+            get_results: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+        }
+
+        #[repr(C)]
+        struct ShutdownProbe {
+            info_vtable: *const InfoVtbl,
+            concrete_vtable: *const ConcreteVtbl,
+            refs: AtomicU32,
+            concrete_iid: GUID,
+            pause_on_status: AtomicBool,
+            pause_on_put_progress: AtomicBool,
+            entered: Arc<Barrier>,
+            resume: Arc<Barrier>,
+        }
+
+        impl ShutdownProbe {
+            const INFO_VTBL: InfoVtbl = InfoVtbl {
+                qi: Self::info_qi,
+                add_ref: Self::info_add_ref,
+                release: Self::info_release,
+                get_iids: Self::stub_iids,
+                get_runtime_class_name: Self::stub_name,
+                get_trust_level: Self::stub_trust,
+                get_id: Self::get_id,
+                get_status: Self::get_status,
+                get_error_code: Self::get_error_code,
+                cancel: Self::cancel,
+                close: Self::close,
+            };
+
+            const CONCRETE_VTBL: ConcreteVtbl = ConcreteVtbl {
+                qi: Self::concrete_qi,
+                add_ref: Self::concrete_add_ref,
+                release: Self::concrete_release,
+                get_iids: Self::stub_iids,
+                get_runtime_class_name: Self::stub_name,
+                get_trust_level: Self::stub_trust,
+                put_progress: Self::put_progress,
+                get_progress: Self::stub_get_handler,
+                put_completed: Self::put_completed,
+                get_completed: Self::stub_get_handler,
+                get_results: Self::get_results,
+            };
+
+            fn new(
+                concrete_iid: GUID,
+                pause_on_status: bool,
+                pause_on_put_progress: bool,
+                entered: Arc<Barrier>,
+                resume: Arc<Barrier>,
+            ) -> IUnknown {
+                let obj = Box::new(Self {
+                    info_vtable: &Self::INFO_VTBL,
+                    concrete_vtable: &Self::CONCRETE_VTBL,
+                    refs: AtomicU32::new(1),
+                    concrete_iid,
+                    pause_on_status: AtomicBool::new(pause_on_status),
+                    pause_on_put_progress: AtomicBool::new(pause_on_put_progress),
+                    entered,
+                    resume,
+                });
+                unsafe { IUnknown::from_raw(Box::into_raw(obj).cast()) }
+            }
+
+            unsafe fn from_concrete(this: *mut c_void) -> *mut Self {
+                unsafe {
+                    this.cast::<u8>()
+                        .sub(std::mem::offset_of!(Self, concrete_vtable))
+                        .cast::<Self>()
+                }
+            }
+
+            unsafe extern "system" fn info_qi(
+                this: *mut c_void,
+                iid: *const GUID,
+                out: *mut *mut c_void,
+            ) -> HRESULT {
+                let me = unsafe { &*this.cast::<Self>() };
+                unsafe { *out = std::ptr::null_mut() };
+                let requested = unsafe { *iid };
+                if requested == IUnknown::IID
+                    || requested == IInspectable::IID
+                    || requested == IID_IASYNC_INFO
+                    || requested == windows::core::imp::IAgileObject::IID
+                {
+                    unsafe { *out = this };
+                    unsafe { Self::info_add_ref(this) };
+                    HRESULT(0)
+                } else if requested == me.concrete_iid {
+                    unsafe {
+                        *out = std::ptr::addr_of!(me.concrete_vtable) as *mut c_void;
+                        Self::info_add_ref(this);
+                    }
+                    HRESULT(0)
+                } else {
+                    windows::Win32::Foundation::E_NOINTERFACE
+                }
+            }
+
+            unsafe extern "system" fn concrete_qi(
+                this: *mut c_void,
+                iid: *const GUID,
+                out: *mut *mut c_void,
+            ) -> HRESULT {
+                unsafe { Self::info_qi(Self::from_concrete(this).cast(), iid, out) }
+            }
+
+            unsafe extern "system" fn info_add_ref(this: *mut c_void) -> u32 {
+                let me = unsafe { &*this.cast::<Self>() };
+                me.refs.fetch_add(1, Ordering::SeqCst) + 1
+            }
+
+            unsafe extern "system" fn concrete_add_ref(this: *mut c_void) -> u32 {
+                unsafe { Self::info_add_ref(Self::from_concrete(this).cast()) }
+            }
+
+            unsafe extern "system" fn info_release(this: *mut c_void) -> u32 {
+                let me = unsafe { &*this.cast::<Self>() };
+                let remaining = me.refs.fetch_sub(1, Ordering::SeqCst) - 1;
+                if remaining == 0 {
+                    unsafe { drop(Box::from_raw(this.cast::<Self>())) };
+                }
+                remaining
+            }
+
+            unsafe extern "system" fn concrete_release(this: *mut c_void) -> u32 {
+                unsafe { Self::info_release(Self::from_concrete(this).cast()) }
+            }
+
+            unsafe extern "system" fn stub_iids(
+                _: *mut c_void,
+                _: *mut u32,
+                _: *mut *mut GUID,
+            ) -> HRESULT {
+                HRESULT(0x80004001u32 as i32)
+            }
+
+            unsafe extern "system" fn stub_name(_: *mut c_void, _: *mut *mut c_void) -> HRESULT {
+                HRESULT(0x80004001u32 as i32)
+            }
+
+            unsafe extern "system" fn stub_trust(_: *mut c_void, _: *mut i32) -> HRESULT {
+                HRESULT(0x80004001u32 as i32)
+            }
+
+            unsafe extern "system" fn stub_get_handler(
+                _: *mut c_void,
+                out: *mut *mut c_void,
+            ) -> HRESULT {
+                unsafe { *out = std::ptr::null_mut() };
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn get_id(_: *mut c_void, id: *mut u32) -> HRESULT {
+                unsafe { *id = 1 };
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn get_status(this: *mut c_void, status: *mut i32) -> HRESULT {
+                let me = unsafe { &*this.cast::<Self>() };
+                if me.pause_on_status.swap(false, Ordering::SeqCst) {
+                    me.entered.wait();
+                    me.resume.wait();
+                }
+                unsafe { *status = AsyncStatus::Started.0 };
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn get_error_code(
+                _: *mut c_void,
+                code: *mut HRESULT,
+            ) -> HRESULT {
+                unsafe { *code = HRESULT(0) };
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn cancel(_: *mut c_void) -> HRESULT {
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn close(_: *mut c_void) -> HRESULT {
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn put_progress(
+                this: *mut c_void,
+                _handler: *mut c_void,
+            ) -> HRESULT {
+                let me = unsafe { &*Self::from_concrete(this) };
+                if me.pause_on_put_progress.swap(false, Ordering::SeqCst) {
+                    me.entered.wait();
+                    me.resume.wait();
+                }
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn put_completed(_: *mut c_void, _: *mut c_void) -> HRESULT {
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn get_results(_: *mut c_void) -> HRESULT {
+                HRESULT(0)
+            }
+        }
+
+        Python::initialize();
+        Python::attach(|py| {
+            crate::runtime::tests::initialize_embedded_binding(py);
+            let table = dynwinrt::MetadataTable::new();
+            let async_type = table.async_action_with_progress(&table.u32_type());
+            let concrete_iid = async_type.iid().unwrap();
+            let entered = Arc::new(Barrier::new(2));
+            let resume = Arc::new(Barrier::new(2));
+            let probe = ShutdownProbe::new(
+                concrete_iid,
+                mode == "awaiting",
+                mode != "awaiting",
+                entered.clone(),
+                resume.clone(),
+            );
+            let info = dynwinrt::AsyncInfo {
+                info: probe.cast().unwrap(),
+                async_type,
+            };
+
+            let shutdown_entered = entered.clone();
+            let shutdown_resume = resume.clone();
+            let shutdown_thread = thread::spawn(move || {
+                shutdown_entered.wait();
+                Python::attach(|py| {
+                    crate::runtime::shutdown_python_callbacks(py).unwrap();
+                });
+                shutdown_resume.wait();
+            });
+
+            let asyncio = py.import("asyncio").unwrap();
+            let loop_ = asyncio.call_method0("new_event_loop").unwrap();
+            let events = py.import("asyncio.events").unwrap();
+            events.call_method1("_set_running_loop", (&loop_,)).unwrap();
+
+            let err = match mode.as_str() {
+                "awaiting" => {
+                    let converter = py
+                        .eval(c"lambda value: value", None, None)
+                        .unwrap()
+                        .unbind();
+                    let shared = Arc::new(SharedAsyncState::with_agility(true));
+                    let op = Arc::new(
+                        AsyncOperation::new(
+                            py,
+                            dynwinrt::WinRTValue::Async(info),
+                            Some(shared),
+                            converter,
+                        )
+                        .unwrap(),
+                    );
+                    let err = op.ensure_awaiting_state(py).unwrap_err();
+                    assert!(
+                        matches!(*op.state.lock().unwrap(), ExecutionState::Idle),
+                        "StartAwaitingGuard must roll ExecutionState back to Idle"
+                    );
+                    assert!(op.completion_dispatcher.lock().unwrap().is_none());
+                    err
+                }
+                "raw_progress" => {
+                    let callback = py.eval(c"lambda value: None", None, None).unwrap().unbind();
+                    let shared = SharedAsyncState::with_agility(true);
+                    let err = shared
+                        .register_raw_progress(py, &info, callback)
+                        .unwrap_err();
+                    assert!(shared.raw_progress.lock().unwrap().is_none());
+                    assert!(!shared.progress_registered());
+                    err
+                }
+                "projected_progress" => {
+                    let converter = py
+                        .eval(c"lambda value: value", None, None)
+                        .unwrap()
+                        .unbind();
+                    let callback = py.eval(c"lambda value: None", None, None).unwrap().unbind();
+                    let shared = Arc::new(SharedAsyncState::with_agility(true));
+                    let op = Arc::new(
+                        AsyncOperation::new(
+                            py,
+                            dynwinrt::WinRTValue::Async(info),
+                            Some(shared),
+                            converter.clone_ref(py),
+                        )
+                        .unwrap(),
+                    );
+                    let wrapper = DynWinRTAsyncWithProgress {
+                        operation: Mutex::new(Some(op.clone())),
+                        coroutine: CoroutineProtocol::new(),
+                        progress_converter: Some(converter),
+                        owner_thread: current_native_owner_thread(true),
+                        release_any_thread: true,
+                    };
+                    let err = wrapper.progress(py, callback).unwrap_err();
+                    assert!(op.progress_dispatcher.lock().unwrap().is_none());
+                    assert!(!op.shared.progress_registered());
+                    err
+                }
+                other => panic!("unexpected mode: {other}"),
+            };
+
+            events
+                .call_method1("_set_running_loop", (py.None(),))
+                .unwrap();
+            loop_.call_method0("close").unwrap();
+            shutdown_thread.join().unwrap();
+
+            assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
+            assert!(
+                err.to_string().contains("shut down"),
+                "expected shutdown RuntimeError, got: {err}"
+            );
+            println!("shutdown-toctou-ok:{mode}");
+        });
     }
 
     #[test]
@@ -2562,15 +3360,16 @@ mod tests {
             info: native_operation.cast().unwrap(),
             async_type: dynwinrt::MetadataTable::new().async_action(),
         }));
-        let converter = Python::attach(|py| {
-            py.eval(c"lambda value: value", None, None)
+        let shared = Python::attach(|py| {
+            let converter = py
+                .eval(c"lambda value: value", None, None)
                 .unwrap()
-                .unbind()
+                .unbind();
+            Arc::new(AsyncOperation::new(py, value.0.clone(), value.4.clone(), converter).unwrap())
         });
-        let shared = Arc::new(AsyncOperation::new(&value, converter).unwrap());
         let observed = Arc::downgrade(&shared);
         let owner = DynWinRTAsync {
-            operation: Some(shared),
+            operation: Mutex::new(Some(shared)),
             coroutine: CoroutineProtocol::new(),
             owner_thread: Some(thread::current().id()),
             release_any_thread: true,

@@ -130,8 +130,8 @@ def check_projection(g):
     assert [name for name, _ in methods] == [name for _, name in METHODS]
     for name, slot, invoke in (
         ("enqueue_event_loop_exit", 6, "invoke"),
-        ("_run_event_loop_8", 8, "invoke_detached"),
-        ("_run_event_loop_9", 9, "invoke_detached"),
+        ("_run_event_loop_8", 8, "invoke"),
+        ("_run_event_loop_9", 9, "invoke"),
     ):
         assert f".method({slot}).{invoke}(" in inspect.getsource(getattr(interface, name))
     overload = inspect.getsource(interface.run_event_loop)

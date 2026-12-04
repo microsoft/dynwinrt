@@ -184,7 +184,11 @@ impl TestSlowCancelResource {
                 result_text: result_text.to_string(),
             },
         );
-        let raw = crate::runtime::tracked_native_value(py, op.value)?;
+        let raw_value = crate::runtime::detach_native(py, op.value, |value| {
+            crate::runtime::DetachedValue::resolve(value)
+        })
+        .map_err(crate::errors::map_dynwinrt_error)?;
+        let raw = crate::runtime::tracked_detached_value(py, raw_value)?;
         let probe = Py::new(py, TestSlowCancelOpProbe { state: op.state })?;
         Ok((raw, probe))
     }

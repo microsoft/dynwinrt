@@ -1243,10 +1243,18 @@ only after every corresponding native control has left the XAML tree.
 Registration does not make the class globally activatable through
 `RoActivateInstance`.
 
-Generated `Application.start()` and `DispatcherQueue.run_event_loop()` calls
-stay on the caller's native thread but release the Python GIL while WinUI pumps
-messages. WinRT callbacks reacquire the GIL, and worker threads can use
+Synchronous WinRT calls — including generated methods, property getters/setters,
+`DynWinRTMethodHandle` entry points, `DynWinRTDelegateMethod.invoke()`,
+QueryInterface (`cast()`), activation factories, `IBuffer` copies, and
+`unbox_object()`/`to_winrt_object()` — stay on the caller's native OS thread
+while releasing the Python GIL. Other Python threads can run concurrently
+during blocking or compute-heavy WinRT calls, and WinRT callbacks (same-thread
+or cross-thread) reacquire the GIL safely without deadlocking. Generated
+`Application.start()` and `DispatcherQueue.run_event_loop()` calls use this
+same path while WinUI pumps messages, and worker threads can use
 `DispatcherQueue.try_enqueue()` to return to the UI thread.
+`DynWinRTMethodHandle.invoke_detached()` remains available as a
+backward-compatible alias for `invoke()`.
 
 Use a projection lifetime scope for deterministic early cleanup inside the COM
 apartment:

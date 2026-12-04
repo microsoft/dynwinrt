@@ -576,8 +576,12 @@ fn winui_application_projects_fluent_bootstrap_helpers() {
     assert!(py.contains("def create_with_metadata_provider("));
     assert!(py.contains("def create(on_launched: Callable[[], object] | None = None)"));
     assert!(
-        py.contains(".invoke_detached(Application._get_s_IApplicationStatics()"),
-        "Python Application.Start must release the GIL:\n{py}"
+        py.contains(".invoke(Application._get_s_IApplicationStatics()"),
+        "Python Application.Start should use unified GIL-releasing invoke():\n{py}"
+    );
+    assert!(
+        !py.contains(".invoke_detached("),
+        "Python codegen should not emit legacy invoke_detached() special cases:\n{py}"
     );
     assert!(py.contains("_app = Application.get_current()"));
     assert!(!py.contains("_app = Application.current"));

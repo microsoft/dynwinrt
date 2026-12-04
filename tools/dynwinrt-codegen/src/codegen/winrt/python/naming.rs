@@ -1139,20 +1139,6 @@ impl PythonProjectionContext {
         )
     }
 
-    pub(crate) fn registration_call_name(&self, variable: &str) -> String {
-        self.module_symbols
-            .iter()
-            .find(|((_, role), name)| *role == PythonSymbol::Registration && *name == variable)
-            .map_or_else(
-                || variable.trim_start_matches('_').to_string(),
-                |((identity, _), _)| {
-                    self.unaliased_reference_name(identity)
-                        .trim_start_matches('_')
-                        .to_string()
-                },
-            )
-    }
-
     pub fn configure_implementation_helpers(
         &mut self,
         owners: impl IntoIterator<Item = (PythonTypeIdentity, Vec<ImplementationHelper>)>,
@@ -2063,7 +2049,7 @@ mod tests {
     }
 
     #[test]
-    fn registration_aliases_keep_independent_type_and_call_behavior_names() {
+    fn registration_aliases_keep_independent_type_names() {
         let interface = InterfaceMeta {
             namespace: "Audit".into(),
             name: "IApplicationStatics".into(),
@@ -2081,14 +2067,6 @@ mod tests {
         let registration = module.registration_symbol(&interface);
         assert_ne!(registration, "_IApplicationStatics");
         assert_eq!(module.reference_name_for_type(&typ), "_IApplicationStatics");
-        assert_eq!(
-            module.registration_call_name(&registration),
-            "IApplicationStatics"
-        );
-        assert_eq!(
-            module.registration_call_name(&registration),
-            context.registration_call_name("_IApplicationStatics"),
-        );
     }
 
     #[test]
