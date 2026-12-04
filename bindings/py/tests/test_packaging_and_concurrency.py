@@ -10,6 +10,7 @@ import importlib.abc
 import importlib.machinery
 import importlib.metadata
 import importlib.util
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -96,8 +97,10 @@ def test_frozen_in_memory_loader_imports_dynwinrt_without_disk_py(tmp_path):
         )
         assert native_mod.DynWinRTImplementationHandle is dynwinrt.DynWinRTImplementationHandle
     """)
+    env = {**os.environ, "COVERAGE_PROCESS_START": ""}
     result = subprocess.run(
         [sys.executable, "-I", "-c", script, str(runtime), str(source_holder)],
+        env=env,
         capture_output=True,
         text=True,
         timeout=60,
@@ -125,8 +128,10 @@ def test_missing_implementation_module_raises_clear_import_error(tmp_path):
         else:
             raise AssertionError("expected ImportError when _implementation is missing")
     """)
+    env = {**os.environ, "COVERAGE_PROCESS_START": ""}
     result = subprocess.run(
         [sys.executable, "-I", "-c", script, str(runtime)],
+        env=env,
         capture_output=True,
         text=True,
         timeout=60,
