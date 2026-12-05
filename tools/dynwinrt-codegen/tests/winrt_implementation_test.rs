@@ -792,7 +792,7 @@ fn implementation_python_projection_validates_handlers_results_arrays_and_dispat
         assert!(source.contains("def __call__(self, /) -> str: ..."));
     }
     let test = r#"
-import sys, json, types, typing, datetime, uuid, weakref, ast, math
+import sys, json, types, typing, datetime, uuid, weakref, ast, math, threading
 payload = json.load(sys.stdin)
 source = payload['code']
 # Projection-only doubles, not native ABI fixtures.
@@ -900,7 +900,7 @@ for name, value in dict(
     DynWinRTValue=Value, DynWinRTArray=Array, WinGUID=types.SimpleNamespace(parse=lambda value: value),
     DynWinRTInterfacePlan=Plan, DynWinRTImplementationMethod=Method,
     DynWinRTImplementation=Implementation, DynWinRTImplementationDescriptor=Descriptor,
-    _property=property, _weakref_ref=weakref.ref, UUID=uuid.UUID,
+    _property=property, _weakref_ref=weakref.ref, _threading_lock=threading.Lock, UUID=uuid.UUID,
     _math_isfinite=math.isfinite,
     datetime=datetime.datetime, timedelta=datetime.timedelta,
     _dynwinrt_projected_from_native=from_native,

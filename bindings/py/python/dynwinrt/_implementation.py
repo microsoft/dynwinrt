@@ -4,6 +4,7 @@
 # Loaded into the native module's globals to preserve public type identity.
 
 import inspect as _implementation_inspect
+import threading as _implementation_threading
 from typing import Generic as _ImplementationGeneric, TypeVar as _ImplementationTypeVar
 
 _ImplementationValue = _ImplementationTypeVar("_ImplementationValue", covariant=True)
@@ -105,6 +106,8 @@ class DynWinRTImplementationHandle(_ImplementationGeneric[_ImplementationValue])
         self._value = None
         self._released = False
         self._projecting = False
+        self._projecting_thread = None
+        self._condition = _implementation_threading.Condition(_implementation_threading.Lock())
 
     @staticmethod
     def _create(interface, handlers, additional, interfaces):
@@ -132,36 +135,70 @@ class DynWinRTImplementationHandle(_ImplementationGeneric[_ImplementationValue])
 
     @property
     def value(self):
-        if self._released or self._owner.is_closed:
-            raise RuntimeError("WinRT implementation handle is closed or released")
-        if self._value is None:
-            if self._projecting:
-                raise RuntimeError("WinRT implementation primary view creation is reentrant")
-            self._projecting = True
-            try:
-                value = self._projector(self._owner)
+        current_thread = _implementation_threading.get_ident()
+        with self._condition:
+            while True:
                 if self._released or self._owner.is_closed:
-                    release_projected(value)
-                    raise RuntimeError("WinRT implementation was released during primary view creation")
-                self._value = value
-            except BaseException:
+                    raise RuntimeError("WinRT implementation handle is closed or released")
+                if self._value is not None:
+                    return self._value
+                if self._projecting:
+                    if self._projecting_thread == current_thread:
+                        raise RuntimeError("WinRT implementation primary view creation is reentrant")
+                    self._condition.wait()
+                    continue
+                self._projecting = True
+                self._projecting_thread = current_thread
+                break
+        value = None
+        should_dispose = False
+        try:
+            value = self._projector(self._owner)
+            with self._condition:
+                if self._released or self._owner.is_closed:
+                    should_dispose = True
+                else:
+                    self._value = value
+                    self._projecting = False
+                    self._projecting_thread = None
+                    self._condition.notify_all()
+                    return value
+        except BaseException:
+            try:
                 self.dispose()
-                raise
             finally:
-                self._projecting = False
-        return self._value
+                with self._condition:
+                    self._projecting = False
+                    self._projecting_thread = None
+                    self._condition.notify_all()
+            raise
+        if should_dispose:
+            try:
+                release_projected(value)
+            finally:
+                try:
+                    self.dispose()
+                finally:
+                    with self._condition:
+                        self._projecting = False
+                        self._projecting_thread = None
+                        self._condition.notify_all()
+            raise RuntimeError("WinRT implementation was released during primary view creation")
 
     def to_value(self):
-        if self._released:
-            raise RuntimeError("WinRT implementation handle is released")
+        with self._condition:
+            if self._released:
+                raise RuntimeError("WinRT implementation handle is released")
         return self._owner.to_value()
 
     def release(self):
-        if self._released:
-            return
-        value = self._value
-        self._released = True
-        self._value = None
+        with self._condition:
+            if self._released:
+                return
+            value = self._value
+            self._released = True
+            self._value = None
+            self._condition.notify_all()
         try:
             if value is not None:
                 release_projected(value)
@@ -170,6 +207,8 @@ class DynWinRTImplementationHandle(_ImplementationGeneric[_ImplementationValue])
 
     def disconnect(self):
         self._owner.disconnect()
+        with self._condition:
+            self._condition.notify_all()
 
     def dispose(self):
         self.disconnect()
@@ -183,8 +222,9 @@ class DynWinRTImplementationHandle(_ImplementationGeneric[_ImplementationValue])
         return self._owner.take_error()
 
     def __enter__(self):
-        if self._released or self.is_closed:
-            raise RuntimeError("WinRT implementation handle is closed or released")
+        with self._condition:
+            if self._released or self.is_closed:
+                raise RuntimeError("WinRT implementation handle is closed or released")
         return self
 
     def __exit__(self, _exc_type, _exc_value, _traceback):

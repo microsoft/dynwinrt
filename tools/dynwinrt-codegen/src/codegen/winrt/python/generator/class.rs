@@ -271,6 +271,16 @@ pub fn generate_class<'a>(
             bases.join(", ")
         ));
     }
+    if context.emit_runtime_xml_docs() {
+        let doc = crate::codegen::winrt::shared::docs::DocText {
+            summary: class.doc.as_deref(),
+            deprecated: class.deprecated.as_deref(),
+            ..Default::default()
+        };
+        body.push_str(&crate::codegen::winrt::python::docs::format_pydoc(
+            &doc, "    ",
+        ));
+    }
     if projectable {
         body.push_str("    _dynwinrt_runtime_class_type = True\n");
     } else if native_projectable {
@@ -327,8 +337,10 @@ pub fn generate_class<'a>(
         body.push_str(
             "    @staticmethod\n\
              \x20   def from_bytes(data: bytes | bytearray | memoryview) -> 'Buffer':\n\
+             \x20       \"\"\"Create an owned IBuffer by copying bytes, bytearray, or memoryview data.\"\"\"\n\
              \x20       return Buffer._from_native(DynWinRTValue.from_bytes(data))\n\n\
              \x20   def to_bytes(self) -> bytes:\n\
+             \x20       \"\"\"Copy the initialized IBuffer data into a new bytes object.\"\"\"\n\
              \x20       return self._obj.to_bytes()\n\n",
         );
     }
@@ -458,6 +470,10 @@ pub fn generate_class<'a>(
                 context.class_name(class)
             ));
             body.push_str(&format!(
+                "        \"\"\"Create a new `{}` instance. Alias for `create_instance()`.\"\"\"\n",
+                context.class_name(class)
+            ));
+            body.push_str(&format!(
                 "        return {}.create_instance()\n",
                 context.class_name(class)
             ));
@@ -495,6 +511,11 @@ pub fn generate_class<'a>(
             "    def create_with_metadata_provider(metadata_provider: '{metadata_provider}', on_launched: Callable[[], object] | None = None) -> '{}':\n",
             context.class_name(class),
         ));
+        body.push_str(
+            "        \"\"\"Compose a WinUI `Application` that exposes the supplied XAML metadata provider.\n\
+             `on_launched` is invoked from `Application.OnLaunched`, when XAML resources\n\
+             and windows can be initialized.\"\"\"\n",
+        );
         body.push_str("        _launched = None\n");
         body.push_str("        if on_launched is not None:\n");
         body.push_str(&format!(
@@ -512,6 +533,10 @@ pub fn generate_class<'a>(
             "    def create(on_launched: Callable[[], object] | None = None) -> '{}':\n",
             context.class_name(class)
         ));
+        body.push_str(
+            "        \"\"\"Compose a WinUI `Application`, install WinUI's default Fluent resources,\n\
+             and optionally configure unpackaged resource resolution before running `on_launched`.\"\"\"\n",
+        );
         body.push_str(&format!(
             "        _provider = _dynwinrt_symbol('{metadata_module}', '{metadata_provider}').create()\n",
         ));
@@ -1406,7 +1431,7 @@ fn generate_python_constructor(
             })
             .collect::<Vec<_>>();
         emit_dispatch(&mut out, "            ", &dispatch, None, context);
-        out.push_str("        return object.__new__(cls)\n\n");
+        out.push_str("        return super().__new__(cls)\n\n");
     }
 
     if has_public_composition || json_contract.is_some() {
@@ -1450,6 +1475,10 @@ fn generate_python_constructor(
         out.push_str(
             "    def register_xaml_runtime_class(cls, runtime_class_name: str, control_type: type):\n",
         );
+        out.push_str(&format!(
+            "        \"\"\"Register a Python `{}` subclass for process-local XAML markup activation.\"\"\"\n",
+            context.class_name(class)
+        ));
         out.push_str(&format!(
             "        if not isinstance(control_type, type) or control_type is {} or not issubclass(control_type, {}):\n",
             context.class_name(class), context.class_name(class)

@@ -164,11 +164,12 @@ fn filtered_runtime_imports(
     imports::format_filtered_from_import("._runtime", &candidates, used)
 }
 
-const RUNTIME_SUPPORT_BODY: &str = "\
+const RUNTIME_SUPPORT_BODY_TOP: &str = "\
 from builtins import property as _property
 from functools import lru_cache
 from importlib import import_module
 from math import isfinite as _math_isfinite
+from threading import Lock as _threading_lock
 from collections.abc import (
     Callable, Iterable, Iterator, Mapping, MutableMapping, MutableSequence, Sequence,
 )
@@ -177,6 +178,22 @@ from typing import TYPE_CHECKING, Protocol, Self, TypeVar, overload
 from uuid import UUID
 from weakref import ref as _weakref_ref
 import dynwinrt as _dynwinrt_pkg
+";
+
+const RUNTIME_SUPPORT_BODY: &str = "\
+def _check_runtime_contract():
+    require = getattr(_dynwinrt_pkg, '_require_runtime_contract', None)
+    if not callable(require):
+        raise RuntimeError(
+            'Incompatible dynwinrt runtime: missing runtime ABI contract support '
+            f'(generated bindings require ABI >={_RUNTIME_ABI_MIN},<{_RUNTIME_ABI_MAX_EXCLUSIVE}). '
+            \"Upgrade 'dynwinrt' or regenerate bindings with a matching 'dynwinrt-codegen'.\"
+        )
+    require(_RUNTIME_ABI_MIN, _RUNTIME_ABI_MAX_EXCLUSIVE, _REQUIRED_RUNTIME_CAPABILITIES)
+
+
+_check_runtime_contract()
+
 from dynwinrt import (
     DynWinRTType, DynWinRTMethodSig, DynWinRTValue, DynWinRTArray,
     DynWinRTStruct, DynWinRtDelegate, DynWinRTOverrideInterface, WinGUID,
@@ -192,26 +209,6 @@ from dynwinrt.dynwinrt import (
     _dynwinrt_wrap_delegate_callback, _active_projected_lifetime_scope,
 )
 
-_REQUIRED_RUNTIME_CAPABILITIES = (
-    'winrt-core',
-    'projected-lifetime-scope',
-    'try-query-interface',
-)
-
-
-def _check_runtime_contract():
-    require = getattr(_dynwinrt_pkg, '_require_runtime_contract', None)
-    if not callable(require):
-        raise RuntimeError(
-            'Incompatible dynwinrt runtime: missing runtime ABI contract support '
-            f'(generated bindings require ABI >={_RUNTIME_ABI_MIN},<{_RUNTIME_ABI_MAX_EXCLUSIVE}). '
-            \"Upgrade 'dynwinrt' or regenerate bindings with a matching 'dynwinrt-codegen'.\"
-        )
-    require(_RUNTIME_ABI_MIN, _RUNTIME_ABI_MAX_EXCLUSIVE, _REQUIRED_RUNTIME_CAPABILITIES)
-
-
-_check_runtime_contract()
-
 
 @lru_cache(maxsize=None)
 def _dynwinrt_symbol(module, name):
@@ -219,19 +216,25 @@ def _dynwinrt_symbol(module, name):
 
 
 _IActivationFactory = None
+_IActivationFactory_lock = _threading_lock()
 
 
 def _dynwinrt_activation_factory():
     global _IActivationFactory
-    if _IActivationFactory is None:
-        _IActivationFactory = DynWinRTType.register_interface(
-            'IActivationFactory',
-            WinGUID.parse('00000035-0000-0000-c000-000000000046'),
-        ).add_method(
-            'ActivateInstance',
-            DynWinRTMethodSig().add_out(DynWinRTType.object()),
-        )
-    return _IActivationFactory
+    cached = _IActivationFactory
+    if cached is None:
+        with _IActivationFactory_lock:
+            cached = _IActivationFactory
+            if cached is None:
+                cached = DynWinRTType.register_interface(
+                    'IActivationFactory',
+                    WinGUID.parse('00000035-0000-0000-c000-000000000046'),
+                ).add_method(
+                    'ActivateInstance',
+                    DynWinRTMethodSig().add_out(DynWinRTType.object()),
+                )
+                _IActivationFactory = cached
+    return cached
 
 
 def _dynwinrt_ctor_error(name, expected, args, kwargs):
@@ -340,6 +343,9 @@ def _dynwinrt_delegate_create_with_signature(callback, iid, signature, project_i
     return _dynwinrt_delegate_create(callback, iid, build_owner, needs_signature=needs_signature, require_sync=True)
 
 
+_dynwinrt_delegate_method_lock = _threading_lock()
+
+
 def _dynwinrt_delegate_from_value(value, iid, signature, method_cache, arity, pack_inputs, unpack_result):
     if value.is_released():
         raise RuntimeError('WinRT delegate value has been released')
@@ -349,9 +355,12 @@ def _dynwinrt_delegate_from_value(value, iid, signature, method_cache, arity, pa
     try:
         method = method_cache[0]
         if method is None:
-            from dynwinrt import DynWinRTDelegateMethod
-            method = DynWinRTDelegateMethod.create(iid, signature)
-            method_cache[0] = method
+            with _dynwinrt_delegate_method_lock:
+                method = method_cache[0]
+                if method is None:
+                    from dynwinrt import DynWinRTDelegateMethod
+                    method = DynWinRTDelegateMethod.create(iid, signature)
+                    method_cache[0] = method
         def callback(*args):
             if len(args) != arity:
                 raise TypeError('delegate argument count mismatch')
@@ -435,15 +444,18 @@ def _dynwinrt_project_callback(callback, project):
 
 def _dynwinrt_subscribe_event(on_fn, off_fn, callback):
     _token = on_fn(callback)
+    _lock = _threading_lock()
     _active = [True]
     def _unsubscribe():
-        if not _active[0]:
-            return
-        _active[0] = False
+        with _lock:
+            if not _active[0]:
+                return
+            _active[0] = False
         try:
             off_fn(_token)
         except Exception:
-            _active[0] = True
+            with _lock:
+                _active[0] = True
             raise
     return _unsubscribe
 
@@ -454,18 +466,22 @@ def _dynwinrt_once_event(subscribe_fn, callback, event_name):
             f'once_{event_name} requires a Python callable; '
             f'use on_{event_name} or subscribe_{event_name} for native delegates'
         )
+    _lock = _threading_lock()
     _state = [True, None]
     def _once(*args, **kwargs):
-        if not _state[0]:
-            return None
-        _state[0] = False
-        _unsub = _state[1]
+        with _lock:
+            if not _state[0]:
+                return None
+            _state[0] = False
+            _unsub = _state[1]
         if _unsub is not None:
             _unsub()
         return callback(*args, **kwargs)
     _unsubscribe = subscribe_fn(_once)
-    _state[1] = _unsubscribe
-    if not _state[0]:
+    with _lock:
+        _state[1] = _unsubscribe
+        _fired = not _state[0]
+    if _fired:
         _unsubscribe()
     return _unsubscribe
 
@@ -528,7 +544,7 @@ class _ProjectedBase:
     def __new__(cls, *args, **kwargs):
         if len(args) == 1 and not kwargs and isinstance(args[0], DynWinRTValue):
             return _dynwinrt_projected_from_native(cls, args[0], '_set_native')
-        return object.__new__(cls)
+        return super().__new__(cls)
 
     def _set_native(self, obj: DynWinRTValue):
         iid = self._dynwinrt_default_iid
@@ -571,19 +587,27 @@ class _InterfaceBase:
             return _dynwinrt_projected_from_native(
                 cls, args[0], '_set_native', release_redundant=False
             )
-        return object.__new__(cls)
+        return super().__new__(cls)
 
-    def _set_native(self, obj: DynWinRTValue, *, cache=True, _iid=None):
+    def _set_native(self, obj: DynWinRTValue, *, cache=True, _iid=None, _extra_native=None):
         iid = self._dynwinrt_interface_iid if _iid is None else _iid
         if iid is None:
             raise TypeError('Cannot construct an interface without an IID')
-        self._obj = obj.cast(iid)
-        if self._dynwinrt_closable:
-            self._closed = False
-        self._dynwinrt_native_ready = True
-        _dynwinrt_track_projected(self, self._dynwinrt_full_name)
-        if cache:
-            _dynwinrt_cache_projected(self)
+        native = obj.cast(iid)
+        try:
+            self._obj = native
+            if _extra_native is not None:
+                for attr, extra in _extra_native:
+                    setattr(self, attr, extra)
+            if self._dynwinrt_closable:
+                self._closed = False
+            self._dynwinrt_native_ready = True
+            _dynwinrt_track_projected(self, self._dynwinrt_full_name)
+            if cache:
+                _dynwinrt_cache_projected(self)
+        except BaseException:
+            native.release()
+            raise
 
     def __init__(self, obj: DynWinRTValue):
         if getattr(self, '_dynwinrt_native_ready', False):
@@ -630,6 +654,7 @@ class _ImplementableInterfaceBase(_InterfaceBase):
 
     @classmethod
     def from_implementation(cls, owner):
+        \"\"\"Query an independently owned view, tracked by the current lifetime scope.\"\"\"
         if not isinstance(owner, (DynWinRTImplementation, DynWinRTImplementationHandle)):
             raise TypeError('from_implementation requires a DynWinRTImplementation controller or handle')
         value = owner.to_value()
@@ -656,24 +681,25 @@ fn as_interface_method(context: &PythonProjectionContext) -> String {
 }
 
 pub fn generate_runtime_support_module() -> String {
+    let required_caps = crate::codegen::package::PYTHON_REQUIRED_RUNTIME_CAPABILITIES
+        .iter()
+        .map(|cap| format!("    '{cap}',\n"))
+        .collect::<String>();
     let abi_constants = format!(
-        "_RUNTIME_ABI_MIN = {}\n_RUNTIME_ABI_MAX_EXCLUSIVE = {}\n",
+        "_RUNTIME_ABI_MIN = {}\n\
+         _RUNTIME_ABI_MAX_EXCLUSIVE = {}\n\
+         _REQUIRED_RUNTIME_CAPABILITIES = (\n\
+         {required_caps})\n\n",
         crate::codegen::package::PYTHON_RUNTIME_ABI_VERSION,
         crate::codegen::package::PYTHON_RUNTIME_ABI_MAX_EXCLUSIVE,
     );
     format!(
-        "{HEADER}{FUTURE_ANNOTATIONS}{abi_constants}{RUNTIME_SUPPORT_BODY}{}{}{}{RUNTIME_BASE_CLASSES}",
+        "{HEADER}{FUTURE_ANNOTATIONS}{RUNTIME_SUPPORT_BODY_TOP}\n{abi_constants}{RUNTIME_SUPPORT_BODY}{}{}{}{RUNTIME_BASE_CLASSES}",
         super::shared::NATIVE_OBJECT_PROTOCOL,
         super::shared::MAPPING_INPUT_PROTOCOL,
         super::implementation::HELPERS
     )
 }
-
-#[allow(dead_code)]
-const ASYNC_IMPORT_LINE: &str = "\
-from dynwinrt import WinRTCoroutine, WinRTCoroutineWithProgress
-from dynwinrt.dynwinrt import _DynWinRTAsync, _DynWinRTAsyncWithProgress
-";
 
 fn generate_instance_compatibility_aliases<'a>(
     plan: &ScopePlan<'a>,

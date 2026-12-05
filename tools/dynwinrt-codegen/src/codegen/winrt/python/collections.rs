@@ -303,48 +303,6 @@ pub(crate) fn is_mapping_input(kind: CollectionKind, args: &[TypeMeta]) -> bool 
         ))
 }
 
-/// Keep helper-only imports out of unrelated collection and value projections.
-#[allow(dead_code)]
-pub(super) fn protocol_helper_imports<'a>(
-    interfaces: impl IntoIterator<Item = &'a InterfaceMeta>,
-    context: &PythonProjectionContext,
-    surface: AnnotationSurface,
-) -> String {
-    let mut sequence = false;
-    let mut mapping = false;
-    for iface in interfaces {
-        match (
-            projected_interface_kind(iface),
-            iface.generic_args.as_slice(),
-        ) {
-            (Some(CollectionKind::MutableSequence), [_]) => sequence = true,
-            (Some(CollectionKind::MutableMapping), [_, _]) => mapping = true,
-            _ => {}
-        }
-    }
-    let mut names = Vec::new();
-    if surface == AnnotationSurface::Runtime {
-        if sequence {
-            names.push("Self".to_string());
-        }
-        if mapping {
-            names.extend(["TypeVar".to_string(), "overload".to_string()]);
-        }
-    }
-    if mapping {
-        names.push(context.support_symbol_import(PythonSupportSymbol::MappingInput));
-    }
-    if names.is_empty() {
-        String::new()
-    } else {
-        let support = match surface {
-            AnnotationSurface::Runtime => "_runtime",
-            AnnotationSurface::Stub => "_typing",
-        };
-        format!("from .{support} import {}\n", names.join(", "))
-    }
-}
-
 /// Module scope lets type checkers bind defaults and get_type_hints resolve them.
 pub(super) fn protocol_helper_typevars(
     helpers: &CollectionHelperPlan,

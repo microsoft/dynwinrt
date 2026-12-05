@@ -26,7 +26,6 @@ use super::nullability::{
 /// names (matching the generated signature). Returns an empty string when no
 /// doc fields are populated, preserving byte-identity for metadata without
 /// sibling .xml files.
-#[allow(dead_code)]
 pub(super) fn method_pydoc(method: &MethodMeta, in_params: &[&crate::meta::ParamMeta]) -> String {
     method_pydoc_with_indent(method, in_params, "        ")
 }

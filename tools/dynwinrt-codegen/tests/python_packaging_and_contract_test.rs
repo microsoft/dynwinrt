@@ -261,7 +261,18 @@ with zipfile.ZipFile(wheel) as zf:
     assert "uri_pkg/__init__.py" in names
     assert "uri_pkg/py.typed" in names
     assert "uri_pkg/windows/foundation/uri.pyi" in names
+    assert "uri_pkg/_pyinstaller/__init__.py" in names
+    assert "uri_pkg/_pyinstaller/hook-uri_pkg.py" in names
     assert not any(n.startswith(("src/", "_dynwinrt_build")) for n in names), names
+    for info in zf.infolist():
+        assert info.external_attr == (0o100644 << 16), (info.filename, oct(info.external_attr >> 16))
+    uri_info = zf.getinfo("uri_pkg/windows__foundation__uri.py")
+    assert uri_info.compress_type == zipfile.ZIP_DEFLATED, uri_info.compress_type
+    assert uri_info.compress_size < uri_info.file_size, (uri_info.compress_size, uri_info.file_size)
+    metadata = zf.read(next(n for n in names if n.endswith(".dist-info/METADATA"))).decode("utf-8")
+    assert "Requires-Python: >=3.11,<3.16" in metadata, metadata
+    ep = zf.read(next(n for n in names if n.endswith(".dist-info/entry_points.txt"))).decode("utf-8")
+    assert "[pyinstaller40]" in ep and "hook-dirs = uri_pkg._pyinstaller:get_hook_dirs" in ep, ep
     record_name = next(n for n in names if n.endswith(".dist-info/RECORD"))
     rows = list(csv.reader(io.StringIO(zf.read(record_name).decode("utf-8"))))
     recorded = {}
@@ -467,6 +478,9 @@ with zipfile.ZipFile(pathlib.Path(sys.argv[1])) as zf:
     assert "Tag: py3-none-win_arm64" in wheel_meta, wheel_meta
     ep = zf.read(next(n for n in names if n.endswith(".dist-info/entry_points.txt"))).decode("utf-8")
     assert "[dynwinrt.winappsdk]" in ep and "configuration = sdk_pkg._winappsdk:get_config" in ep, ep
+    assert "[pyinstaller40]" in ep and "hook-dirs = sdk_pkg._pyinstaller:get_hook_dirs" in ep, ep
+    assert "sdk_pkg/_pyinstaller/__init__.py" in names
+    assert "sdk_pkg/_pyinstaller/hook-sdk_pkg.py" in names
     assert "sdk_pkg/_winappsdk.json" in names
     assert "sdk_pkg/_native/winappsdk/x64/Microsoft.WindowsAppRuntime.Bootstrap.dll" in names
     assert "sdk_pkg/_native/winappsdk/arm64/Microsoft.WindowsAppRuntime.Bootstrap.dll" in names
@@ -544,7 +558,8 @@ missing_cap = types.ModuleType("dynwinrt")
 def _missing_require(min_abi, max_abi_exclusive, caps=()):
     assert min_abi == 1 and max_abi_exclusive == 2
     assert "winrt-core" in caps and "try-query-interface" in caps
-    raise RuntimeError("Incompatible dynwinrt runtime: missing required capabilities try-query-interface")
+    assert "interface-implementations" in caps, caps
+    raise RuntimeError("Incompatible dynwinrt runtime: missing required capabilities interface-implementations")
 missing_cap._require_runtime_contract = _missing_require
 sys.modules["dynwinrt"] = missing_cap
 try:
@@ -553,17 +568,575 @@ except RuntimeError as exc:
     assert "missing required capabilities" in str(exc), exc
 else:
     raise AssertionError("expected RuntimeError for missing capability")
+sys.modules.pop("contract_pkg", None)
+
+# 4. Direct import of _runtime or a flat module against an older dynwinrt
+# lacking DynWinRTImplementationHandle/dynwinrt.dynwinrt raises the friendly
+# RuntimeError (NOT ImportError) because _check_runtime_contract runs first.
+old_runtime = types.ModuleType("dynwinrt")
+sys.modules["dynwinrt"] = old_runtime
+sys.modules.pop("dynwinrt.dynwinrt", None)
+# Provide a stub parent package so importing contract_pkg._runtime directly
+# bypasses contract_pkg/__init__.py and exercises _runtime.py itself.
+stub_pkg = types.ModuleType("contract_pkg")
+stub_pkg.__path__ = [str(pathlib.Path(src) / "contract_pkg")]
+sys.modules["contract_pkg"] = stub_pkg
+for submodule in ("contract_pkg._runtime", "contract_pkg.windows__foundation__uri"):
+    sys.modules.pop("contract_pkg._runtime", None)
+    sys.modules.pop(submodule, None)
+    try:
+        importlib.import_module(submodule)
+    except RuntimeError as exc:
+        assert "missing runtime ABI contract support" in str(exc), (submodule, exc)
+    else:
+        raise AssertionError(f"expected RuntimeError importing {submodule}")
 
 print("contract-enforcement-ok")
 "#;
+    let probe = format!("import pathlib\n{probe}");
     let check = Command::new(&python)
-        .args(["-I", "-c", probe])
+        .args(["-I", "-c", &probe])
         .arg(project.join("src"))
         .output()
         .unwrap();
     succeeded(&check);
     assert!(
         String::from_utf8_lossy(&check.stdout).contains("contract-enforcement-ok"),
+        "{}",
+        String::from_utf8_lossy(&check.stdout)
+    );
+}
+
+#[test]
+fn emit_wheel_cleans_stale_wheels_handles_long_paths_and_refuses_symlinks() {
+    let fixture = Fixture::new("wheel-hardening");
+    let winmd = fixture.0.join("Fixture.winmd");
+    synthetic_winmd(&winmd);
+    let dll_dir = fixture.0.join("dlls/x64");
+    fs::create_dir_all(&dll_dir).unwrap();
+    fs::write(dll_dir.join(DLL), pe(0x8664)).unwrap();
+
+    // 1. Stale wheel cleanup when switching pure py3-none-any -> platform-tagged wheel,
+    //    preserving unrelated files in dist/.
+    let project = fixture.0.join("stale_pkg");
+    succeeded(
+        &Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&winmd)
+            .args([
+                "--namespace",
+                "Contoso.Packaging",
+                "--lang",
+                "py",
+                "--emit-wheel",
+                "--output",
+            ])
+            .arg(&project)
+            .output()
+            .unwrap(),
+    );
+    let pure_wheels: Vec<_> = fs::read_dir(project.join("dist"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(pure_wheels.len(), 1);
+    assert!(pure_wheels[0].ends_with("-py3-none-any.whl"));
+
+    // Place an unrelated file in dist/ — it must NOT be removed.
+    let unrelated = project.join("dist/other_pkg-1.0.0-py3-none-any.whl");
+    fs::write(&unrelated, b"keep-me").unwrap();
+
+    succeeded(
+        &Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&winmd)
+            .args([
+                "--namespace",
+                "Contoso.Packaging",
+                "--lang",
+                "py",
+                "--emit-wheel",
+                "--winappsdk-version",
+                "2.5",
+                "--winappsdk-bootstrap-path",
+            ])
+            .arg(dll_dir.join(DLL))
+            .arg("--output")
+            .arg(&project)
+            .output()
+            .unwrap(),
+    );
+    let after_wheels: Vec<_> = fs::read_dir(project.join("dist"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !after_wheels
+            .iter()
+            .any(|n| n.ends_with("stale_pkg-0.1.0-py3-none-any.whl")),
+        "stale pure wheel must be removed: {after_wheels:?}"
+    );
+    assert!(
+        after_wheels
+            .iter()
+            .any(|n| n.ends_with("-py3-none-win_amd64.whl")),
+        "new platform wheel must exist: {after_wheels:?}"
+    );
+    assert_eq!(fs::read(&unrelated).unwrap(), b"keep-me");
+
+    // 2. Refuse linked/junction dist/ directory.
+    let linked_project = fixture.0.join("linked_pkg");
+    let external_target = fixture.0.join("external_dist");
+    fs::create_dir_all(&linked_project).unwrap();
+    fs::create_dir_all(&external_target).unwrap();
+    let junction_status = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(linked_project.join("dist"))
+        .arg(&external_target)
+        .output()
+        .unwrap();
+    if junction_status.status.success() {
+        let err = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&winmd)
+            .args([
+                "--namespace",
+                "Contoso.Packaging",
+                "--lang",
+                "py",
+                "--emit-wheel",
+                "--output",
+            ])
+            .arg(&linked_project)
+            .output()
+            .unwrap();
+        assert!(!err.status.success(), "must refuse junction dist/");
+        assert!(
+            fs::read_dir(&external_target).unwrap().next().is_none(),
+            "must not write wheel through junction"
+        );
+    }
+
+    // 3. Emit wheel cleanly into a Windows long path (> 240 chars to files inside project).
+    let deep = fixture
+        .0
+        .join("segment_one_long_directory_name_aaaa")
+        .join("segment_two_long_directory_name_bbbb")
+        .join("segment_three_long_directory_name_cccc")
+        .join("segment_four_long_directory_name_dddd")
+        .join("long_pkg");
+    let deep_out = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(&winmd)
+        .args([
+            "--namespace",
+            "Contoso.Packaging",
+            "--lang",
+            "py",
+            "--emit-wheel",
+            "--output",
+        ])
+        .arg(&deep)
+        .output()
+        .unwrap();
+    succeeded(&deep_out);
+    let deep_wheel_dir = PathBuf::from(format!(r"\\?\{}", deep.join("dist").display()));
+    assert!(
+        fs::read_dir(&deep_wheel_dir).unwrap().any(|e| e
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "whl")),
+        "expected wheel in long-path dist directory"
+    );
+}
+
+#[test]
+fn legacy_setuptools_layout_files_are_cleaned_up_while_user_files_stay() {
+    let fixture = Fixture::new("legacy-cleanup");
+    let winmd = fixture.0.join("Fixture.winmd");
+    synthetic_winmd(&winmd);
+    let project = fixture.0.join("upgrade_pkg");
+
+    succeeded(
+        &Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&winmd)
+            .args([
+                "--namespace",
+                "Contoso.Packaging",
+                "--lang",
+                "py",
+                "--output",
+            ])
+            .arg(&project)
+            .output()
+            .unwrap(),
+    );
+
+    // Simulate legacy generated setuptools files recorded in .dynwinrt-generated-files.
+    fs::write(
+        project.join("setup.cfg"),
+        "# Generated by dynwinrt-codegen — do not edit\n[build]\nbuild_base = .b/old\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("MANIFEST.in"),
+        "# Generated by dynwinrt-codegen — do not edit\ninclude src/_dynwinrt_build/wheel.py\n",
+    )
+    .unwrap();
+    fs::create_dir_all(project.join("src/_dynwinrt_build")).unwrap();
+    fs::write(
+        project.join("src/_dynwinrt_build/wheel.py"),
+        "# Generated by dynwinrt-codegen — do not edit\nclass BootstrapWheel: pass\n",
+    )
+    .unwrap();
+    let inventory_path = project.join(".dynwinrt-generated-files");
+    let mut inv = fs::read_to_string(&inventory_path).unwrap();
+    inv.push_str("setup.cfg\nMANIFEST.in\nsrc/_dynwinrt_build/wheel.py\n");
+    fs::write(&inventory_path, inv).unwrap();
+
+    // Regenerate — all legacy generated files and empty src/_dynwinrt_build must be removed.
+    succeeded(
+        &Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&winmd)
+            .args([
+                "--namespace",
+                "Contoso.Packaging",
+                "--lang",
+                "py",
+                "--output",
+            ])
+            .arg(&project)
+            .output()
+            .unwrap(),
+    );
+    assert!(!project.join("setup.cfg").exists());
+    assert!(!project.join("MANIFEST.in").exists());
+    assert!(!project.join("src/_dynwinrt_build/wheel.py").exists());
+    assert!(!project.join("src/_dynwinrt_build").exists());
+
+    // User-authored setup.cfg (not in inventory / no generated header) must NOT be touched.
+    fs::write(
+        project.join("setup.cfg"),
+        "[flake8]\nmax-line-length = 120\n",
+    )
+    .unwrap();
+    succeeded(
+        &Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&winmd)
+            .args([
+                "--namespace",
+                "Contoso.Packaging",
+                "--lang",
+                "py",
+                "--output",
+            ])
+            .arg(&project)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("setup.cfg")).unwrap(),
+        "[flake8]\nmax-line-length = 120\n"
+    );
+}
+
+#[test]
+fn flat_class_stubs_explicitly_reexport_shared_interfaces_and_iids_for_strict_checkers() {
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    let fixture = Fixture::new("flat-reexport");
+    let project = fixture.0.join("reexport_pkg");
+    succeeded(
+        &Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&winmd)
+            .args([
+                "--class-name",
+                "Windows.Foundation.Uri,Windows.Storage.StorageFolder",
+                "--lang",
+                "py",
+                "--output",
+            ])
+            .arg(&project)
+            .output()
+            .unwrap(),
+    );
+
+    let consumer_src = "from dynwinrt import WinGUID\n\
+         from reexport_pkg.windows__foundation__uri import (\n\
+             IID_IStringable,\n\
+             IStringable,\n\
+             IID_IUriRuntimeClassWithAbsoluteCanonicalUri,\n\
+             IUriRuntimeClassWithAbsoluteCanonicalUri,\n\
+             Uri,\n\
+         )\n\
+         from reexport_pkg.windows__storage__storage_folder import (\n\
+             IID_IStorageItem,\n\
+             IStorageItem,\n\
+             StorageFolder,\n\
+         )\n\
+         \n\
+         _g1: WinGUID = IID_IStringable\n\
+         _g2: WinGUID = IID_IUriRuntimeClassWithAbsoluteCanonicalUri\n\
+         _g3: WinGUID = IID_IStorageItem\n\
+         def check(u: Uri, s: IStringable, c: IUriRuntimeClassWithAbsoluteCanonicalUri, f: StorageFolder, item: IStorageItem) -> tuple[str, str, str]:\n\
+         \x20   return (s.to_string(), c.display_iri, item.name)\n";
+    let consumer = fixture.0.join("consumer.py");
+    fs::write(&consumer, consumer_src).unwrap();
+    let python = common::resolve_python();
+    if common::resolve_mypy().is_some() {
+        let output = Command::new(&python)
+            .args([
+                "-B",
+                "-m",
+                "mypy",
+                "--strict",
+                "--no-incremental",
+                "--no-pretty",
+                "--show-error-codes",
+                "--cache-dir",
+                ".mypy_cache",
+                "consumer.py",
+            ])
+            .current_dir(&fixture.0)
+            .env_remove("PYTHONPATH")
+            .env(
+                "MYPYPATH",
+                common::python_fixture_mypy_path(&fixture.0, true),
+            )
+            .output()
+            .unwrap();
+        succeeded(&output);
+    }
+    if let Some(pyright) = common::resolve_pyright() {
+        fs::write(
+            fixture.0.join("pyright_consumer.py"),
+            format!("# pyright: strict\n{consumer_src}"),
+        )
+        .unwrap();
+        common::python_fixture_pyright_config(&fixture.0);
+        let output = Command::new(pyright)
+            .args(["--pythonpath"])
+            .arg(&python)
+            .arg("pyright_consumer.py")
+            .current_dir(&fixture.0)
+            .env_remove("PYTHONPATH")
+            .output()
+            .unwrap();
+        succeeded(&output);
+    }
+}
+
+#[test]
+fn docstrings_cooperative_super_new_and_observable_tracking_work_at_runtime() {
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    let python = common::resolve_python();
+    let fixture = Fixture::new("ergonomics");
+    let default_pkg = fixture.0.join("default_pkg");
+    let no_pyi_pkg = fixture.0.join("no_pyi_pkg");
+
+    // 1. Default (--lang py): handwritten docstrings preserved in .py.
+    succeeded(
+        &Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&winmd)
+            .args([
+                "--class-name",
+                "Windows.Foundation.Uri,Windows.Storage.Streams.Buffer,Windows.Foundation.Collections.StringMap",
+                "--lang",
+                "py",
+                "--output",
+            ])
+            .arg(&default_pkg)
+            .output()
+            .unwrap(),
+    );
+
+    // 2. --no-pyi emits XML docstrings into .py (test with synthetic winmd + sibling .xml).
+    let doc_winmd = fixture.0.join("DocTest.winmd");
+    synthetic_winmd(&doc_winmd);
+    fs::write(
+        fixture.0.join("DocTest.xml"),
+        "<?xml version=\"1.0\"?>\n\
+         <doc><members>\n\
+         <member name=\"T:Contoso.Packaging.Mode\"><summary>Packaging speed mode.</summary></member>\n\
+         <member name=\"F:Contoso.Packaging.Mode.Fast\"><summary>Fast packaging mode.</summary></member>\n\
+         </members></doc>\n",
+    )
+    .unwrap();
+    let with_pyi_doc = fixture.0.join("doc_with_pyi");
+    succeeded(
+        &Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&doc_winmd)
+            .args([
+                "--namespace",
+                "Contoso.Packaging",
+                "--lang",
+                "py",
+                "--output",
+            ])
+            .arg(&with_pyi_doc)
+            .output()
+            .unwrap(),
+    );
+    let with_pyi_py =
+        fs::read_to_string(with_pyi_doc.join("src/doc_with_pyi/contoso__packaging__mode.py"))
+            .unwrap();
+    let with_pyi_pyi =
+        fs::read_to_string(with_pyi_doc.join("src/doc_with_pyi/contoso__packaging__mode.pyi"))
+            .unwrap();
+    assert!(
+        !with_pyi_py.contains("Packaging speed mode."),
+        "{with_pyi_py}"
+    );
+    assert!(
+        with_pyi_pyi.contains("Packaging speed mode."),
+        "{with_pyi_pyi}"
+    );
+
+    succeeded(
+        &Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&doc_winmd)
+            .args([
+                "--namespace",
+                "Contoso.Packaging",
+                "--lang",
+                "py",
+                "--no-pyi",
+                "--output",
+            ])
+            .arg(&no_pyi_pkg)
+            .output()
+            .unwrap(),
+    );
+    let no_pyi_py =
+        fs::read_to_string(no_pyi_pkg.join("src/no_pyi_pkg/contoso__packaging__mode.py")).unwrap();
+    assert!(no_pyi_py.contains("Packaging speed mode."), "{no_pyi_py}");
+    assert!(no_pyi_py.contains("Fast packaging mode."), "{no_pyi_py}");
+
+    // 3. Runtime checks: handwritten docstrings, cooperative super().__new__,
+    //    and _observable_obj tracking + leak cleanup in _InterfaceBase._set_native.
+    let probe = r#"
+import inspect, sys
+sys.path.insert(0, sys.argv[1])
+from default_pkg.windows.storage.streams import Buffer, IBuffer
+from default_pkg.windows.foundation import Uri, IStringable
+from default_pkg.windows.foundation.collections import IObservableMap_String_String
+from default_pkg import _runtime
+
+# Handwritten docstrings preserved at runtime.
+assert "bytes, bytearray, or memoryview" in (inspect.getdoc(Buffer.from_bytes) or "")
+assert "new bytes object" in (inspect.getdoc(Buffer.to_bytes) or "")
+assert "bytes, bytearray, or memoryview" in (inspect.getdoc(IBuffer.from_bytes) or "")
+assert "new bytes object" in (inspect.getdoc(IBuffer.to_bytes) or "")
+assert "lifetime scope" in (inspect.getdoc(IStringable.from_implementation) or "")
+
+# Cooperative multiple inheritance via super().__new__(cls).
+mixin_new_called = []
+class MyMixin:
+    def __new__(cls, *args, **kwargs):
+        mixin_new_called.append(cls.__name__)
+        return super().__new__(cls)
+
+class MyUri(Uri, MyMixin):
+    def __init__(self):
+        pass
+
+_u = MyUri()
+assert mixin_new_called == ["MyUri"], mixin_new_called
+
+class MyStringable(IStringable, MyMixin):
+    def __init__(self):
+        pass
+
+_s = MyStringable()
+assert mixin_new_called == ["MyUri", "MyStringable"], mixin_new_called
+
+# Observable interface _set_native tracks _observable_obj BEFORE tracking/caching
+# and releases _observable_obj if companion _set_native fails.
+class FakeNative:
+    def __init__(self, fail_second=False):
+        self.casts = 0
+        self.fail_second = fail_second
+        self.released = False
+        self.children = []
+    def cast(self, iid):
+        self.casts += 1
+        if self.fail_second and self.casts == 2:
+            raise RuntimeError("companion cast failed")
+        child = FakeNative()
+        self.children.append(child)
+        return child
+    def release(self):
+        self.released = True
+
+seen_attrs = []
+orig_track = _runtime._dynwinrt_track_projected
+orig_cache = _runtime._dynwinrt_cache_projected
+try:
+    def spy_track(obj, name=None):
+        seen_attrs.append((hasattr(obj, "_obj"), hasattr(obj, "_observable_obj")))
+        return obj
+    _runtime._dynwinrt_track_projected = spy_track
+    _runtime._dynwinrt_cache_projected = lambda obj: None
+
+    ok_native = FakeNative()
+    inst = object.__new__(IObservableMap_String_String)
+    inst._set_native(ok_native)
+    assert seen_attrs == [(True, True)], seen_attrs
+    assert inst._observable_obj is ok_native.children[0]
+    assert inst._obj is ok_native.children[1]
+    assert not ok_native.children[0].released
+
+    # Failure during companion cast must release _observable_obj (no leak).
+    bad_native = FakeNative(fail_second=True)
+    bad_inst = object.__new__(IObservableMap_String_String)
+    try:
+        bad_inst._set_native(bad_native)
+    except RuntimeError as exc:
+        assert "companion cast failed" in str(exc)
+    else:
+        raise AssertionError("expected RuntimeError")
+    assert len(bad_native.children) == 1
+    assert bad_native.children[0].released, "_observable_obj leaked on companion cast failure"
+
+    # Failure inside _dynwinrt_track_projected must release BOTH _obj and _observable_obj.
+    def fail_track(obj, name=None):
+        raise RuntimeError("track failed")
+    _runtime._dynwinrt_track_projected = fail_track
+    track_native = FakeNative()
+    track_inst = object.__new__(IObservableMap_String_String)
+    try:
+        track_inst._set_native(track_native)
+    except RuntimeError as exc:
+        assert "track failed" in str(exc)
+    else:
+        raise AssertionError("expected RuntimeError")
+    assert track_native.children[0].released, "_observable_obj leaked on track failure"
+    assert track_native.children[1].released, "_obj leaked on track failure"
+finally:
+    _runtime._dynwinrt_track_projected = orig_track
+    _runtime._dynwinrt_cache_projected = orig_cache
+
+print("ergonomics-and-observable-ok")
+"#;
+    let check = Command::new(&python)
+        .args(["-I", "-c", probe])
+        .arg(default_pkg.join("src"))
+        .output()
+        .unwrap();
+    succeeded(&check);
+    assert!(
+        String::from_utf8_lossy(&check.stdout).contains("ergonomics-and-observable-ok"),
         "{}",
         String::from_utf8_lossy(&check.stdout)
     );

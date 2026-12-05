@@ -16,9 +16,10 @@ from packaging.version import Version
 
 
 ROOT = Path(__file__).resolve().parents[3]
-RUNTIME_REQUIRES = ">=3.11,<3.15"
-CODEGEN_REQUIRES = ">=3.8,<3.15"
-RUNTIME_MINORS = tuple(f"3.{minor}" for minor in range(11, 15))
+RUNTIME_REQUIRES = ">=3.11,<3.16"
+CODEGEN_REQUIRES = ">=3.8"
+RUNTIME_MINORS = tuple(f"3.{minor}" for minor in range(11, 16))
+FREE_THREADED_MINORS = ("3.14", "3.15")
 PLATFORM_TAGS = ("win_amd64", "win_arm64")
 README_SPECS = {
     "dynwinrt": {"file": "README.md", "content-type": "text/markdown"},
@@ -84,7 +85,7 @@ def verify_source(tag: str | None, release_version: str | None) -> None:
     generated_manifest = (
         ROOT / "tools" / "dynwinrt-codegen" / "src" / "codegen" / "package.rs"
     ).read_text(encoding="utf-8")
-    assert f'requires-python = \\"{RUNTIME_REQUIRES}\\"' in generated_manifest
+    assert f'PYTHON_REQUIRES_PYTHON: &str = "{RUNTIME_REQUIRES}"' in generated_manifest
     assert 'requires = []' in generated_manifest
     assert 'build-backend = \\"_dynwinrt_build\\"' in generated_manifest
     assert 'backend-path = [\\".\\"]' in generated_manifest
@@ -92,7 +93,7 @@ def verify_source(tag: str | None, release_version: str | None) -> None:
     assert "pub fn python_runtime_dependency_spec(" in generated_manifest
 
     pyo3 = runtime_manifest["dependencies"]["pyo3"]
-    assert Version(str(pyo3)) >= Version("0.29.0")
+    assert Version(str(pyo3)) >= Version("0.30.1")
 
     raw_version = runtime_cargo["version"]
     version = Version(raw_version)
@@ -108,9 +109,10 @@ def verify_source(tag: str | None, release_version: str | None) -> None:
             f"Tag {tag!r} does not exactly match Cargo version {raw_version!r}"
         )
 
+    free_threaded = ",".join(f"{minor}t" for minor in FREE_THREADED_MINORS)
     print(
         f"source metadata OK: version={version}, "
-        f"runtime CPython={','.join(RUNTIME_MINORS)}, "
+        f"runtime CPython={','.join(RUNTIME_MINORS)},{free_threaded}, "
         f"runtime requires-python={RUNTIME_REQUIRES}, "
         f"codegen requires-python={CODEGEN_REQUIRES}"
     )
@@ -159,6 +161,25 @@ def verify_wheel(args: argparse.Namespace) -> None:
         if args.package == "dynwinrt":
             assert "dynwinrt/auto_init.py" in names, "Missing opt-in Bootstrap module"
             assert "dynwinrt/_contract.py" in names, "Missing runtime ABI contract module"
+            assert "dynwinrt/_pyinstaller/__init__.py" in names, (
+                "Missing PyInstaller hook discovery module"
+            )
+            assert "dynwinrt/_pyinstaller/hook-dynwinrt.py" in names, (
+                "Missing PyInstaller hook for dynwinrt"
+            )
+            entry_points_files = [
+                name for name in names if name.endswith(".dist-info/entry_points.txt")
+            ]
+            assert len(entry_points_files) == 1, (
+                f"Expected one entry_points.txt file, found {entry_points_files}"
+            )
+            entry_points_text = archive.read(entry_points_files[0]).decode("utf-8")
+            assert "[pyinstaller40]" in entry_points_text, (
+                "Missing [pyinstaller40] entry point group"
+            )
+            assert "dynwinrt._pyinstaller:get_hook_dirs" in entry_points_text, (
+                "Missing PyInstaller hook-dirs entry point"
+            )
             assert any(name.endswith(".pyd") for name in names)
             assert any(name.endswith("/py.typed") for name in names)
             assert any(name.endswith(".pyi") for name in names)
@@ -191,6 +212,18 @@ def release_wheels(version: str) -> list[tuple[str, str, str, str, str]]:
                     "dynwinrt",
                     python_tag,
                     python_tag,
+                    platform_tag,
+                )
+            )
+        for minor in FREE_THREADED_MINORS:
+            python_tag = f"cp{minor.replace('.', '')}"
+            abi_tag = f"{python_tag}t"
+            wheels.append(
+                (
+                    f"dynwinrt-{normalized_version}-{python_tag}-{abi_tag}-{platform_tag}.whl",
+                    "dynwinrt",
+                    python_tag,
+                    abi_tag,
                     platform_tag,
                 )
             )

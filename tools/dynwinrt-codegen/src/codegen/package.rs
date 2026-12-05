@@ -16,8 +16,15 @@ pub struct BindingsPackageManifestInput<'a> {
     pub winrt_subpath_names: &'a BTreeSet<String>,
 }
 
+pub const PYTHON_REQUIRES_PYTHON: &str = ">=3.11,<3.16";
 pub const PYTHON_RUNTIME_ABI_VERSION: u32 = 1;
 pub const PYTHON_RUNTIME_ABI_MAX_EXCLUSIVE: u32 = PYTHON_RUNTIME_ABI_VERSION + 1;
+pub const PYTHON_REQUIRED_RUNTIME_CAPABILITIES: &[&str] = &[
+    "winrt-core",
+    "projected-lifetime-scope",
+    "interface-implementations",
+    "try-query-interface",
+];
 
 pub struct PythonPackageManifestInput<'a> {
     pub distribution_name: &'a str,
@@ -25,6 +32,131 @@ pub struct PythonPackageManifestInput<'a> {
     pub package_version: &'a str,
     pub runtime_version: &'a str,
     pub namespace_packages: &'a [String],
+}
+
+/// Shared distribution metadata used by both `pyproject.toml` generation
+/// (`_dynwinrt_build.py`) and direct wheel emission (`--emit-wheel`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PythonDistributionMetadata {
+    pub distribution_name: String,
+    pub import_name: String,
+    pub package_version: String,
+    pub requires_python: &'static str,
+    pub runtime_dependency: String,
+    pub platform_tags: Vec<String>,
+    /// Sorted `(group, key, value)` entry points.
+    pub entry_points: Vec<(String, String, String)>,
+}
+
+impl PythonDistributionMetadata {
+    pub fn new(
+        input: &PythonPackageManifestInput<'_>,
+        winappsdk: bool,
+        platform_tags: &[String],
+    ) -> Self {
+        let mut entry_points = Vec::new();
+        if winappsdk {
+            entry_points.push((
+                "dynwinrt.winappsdk".to_string(),
+                "configuration".to_string(),
+                format!("{}._winappsdk:get_config", input.import_name),
+            ));
+        }
+        entry_points.push((
+            "pyinstaller40".to_string(),
+            "hook-dirs".to_string(),
+            format!("{}._pyinstaller:get_hook_dirs", input.import_name),
+        ));
+        entry_points.sort();
+        Self {
+            distribution_name: input.distribution_name.to_string(),
+            import_name: input.import_name.to_string(),
+            package_version: input.package_version.to_string(),
+            requires_python: PYTHON_REQUIRES_PYTHON,
+            runtime_dependency: python_runtime_dependency_spec(input.runtime_version),
+            platform_tags: platform_tags.to_vec(),
+            entry_points,
+        }
+    }
+
+    pub fn render_entry_points_txt(&self) -> String {
+        let mut by_group: std::collections::BTreeMap<&str, Vec<(&str, &str)>> =
+            std::collections::BTreeMap::new();
+        for (group, key, value) in &self.entry_points {
+            by_group
+                .entry(group.as_str())
+                .or_default()
+                .push((key.as_str(), value.as_str()));
+        }
+        let mut lines = Vec::new();
+        for (group, entries) in by_group {
+            lines.push(format!("[{group}]"));
+            for (key, value) in entries {
+                lines.push(format!("{key} = {value}"));
+            }
+            lines.push(String::new());
+        }
+        lines.join("\n")
+    }
+
+    pub fn render_pyproject(&self) -> String {
+        let mut by_group: std::collections::BTreeMap<&str, Vec<(&str, &str)>> =
+            std::collections::BTreeMap::new();
+        for (group, key, value) in &self.entry_points {
+            by_group
+                .entry(group.as_str())
+                .or_default()
+                .push((key.as_str(), value.as_str()));
+        }
+        let mut entry_points = String::new();
+        for (group, entries) in by_group {
+            let section = if group.contains('.') {
+                format!("[project.entry-points.\"{group}\"]")
+            } else {
+                format!("[project.entry-points.{group}]")
+            };
+            entry_points.push_str(&section);
+            entry_points.push('\n');
+            for (key, value) in entries {
+                entry_points.push_str(&format!("{key} = \"{value}\"\n"));
+            }
+            entry_points.push('\n');
+        }
+        let platform_line = if self.platform_tags.is_empty() {
+            String::new()
+        } else {
+            let quoted = self
+                .platform_tags
+                .iter()
+                .map(|tag| format!("\"{tag}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("platform-tags = [{quoted}]\n")
+        };
+        format!(
+            "[build-system]\n\
+             requires = []\n\
+             build-backend = \"_dynwinrt_build\"\n\
+             backend-path = [\".\"]\n\
+             \n\
+             [project]\n\
+             name = \"{distribution_name}\"\n\
+             version = \"{package_version}\"\n\
+             requires-python = \"{requires_python}\"\n\
+             dependencies = [\"{runtime_dep}\"]\n\
+             \n\
+             {entry_points}\
+             [tool.dynwinrt]\n\
+             import-name = \"{import_name}\"\n\
+             package-dir = \"src\"\n\
+             {platform_line}",
+            distribution_name = self.distribution_name,
+            package_version = self.package_version,
+            requires_python = self.requires_python,
+            runtime_dep = self.runtime_dependency,
+            import_name = self.import_name,
+        )
+    }
 }
 
 /// Compute a PEP 440 compatible runtime version range (`dynwinrt>={floor},<{next_breaking}`).
@@ -86,47 +218,7 @@ pub fn render_python_pyproject_with_platforms(
     winappsdk: bool,
     platform_tags: &[String],
 ) -> String {
-    let runtime_dep = python_runtime_dependency_spec(input.runtime_version);
-    let entry_points = if winappsdk {
-        format!(
-            "[project.entry-points.\"dynwinrt.winappsdk\"]\n\
-             configuration = \"{}._winappsdk:get_config\"\n\n",
-            input.import_name
-        )
-    } else {
-        String::new()
-    };
-    let platform_line = if platform_tags.is_empty() {
-        String::new()
-    } else {
-        let quoted = platform_tags
-            .iter()
-            .map(|tag| format!("\"{tag}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("platform-tags = [{quoted}]\n")
-    };
-    format!(
-        "[build-system]\n\
-         requires = []\n\
-         build-backend = \"_dynwinrt_build\"\n\
-         backend-path = [\".\"]\n\
-         \n\
-         [project]\n\
-         name = \"{distribution_name}\"\n\
-         version = \"{package_version}\"\n\
-         requires-python = \">=3.11,<3.15\"\n\
-         dependencies = [\"{runtime_dep}\"]\n\
-         \n\
-         {entry_points}\
-         [tool.dynwinrt]\n\
-         import-name = \"{import_name}\"\n\
-         package-dir = \"src\"\n\
-         {platform_line}",
-        distribution_name = input.distribution_name,
-        import_name = input.import_name,
-        package_version = input.package_version,
-    )
+    PythonDistributionMetadata::new(input, winappsdk, platform_tags).render_pyproject()
 }
 
 pub fn render_python_build_backend() -> String {
@@ -199,7 +291,7 @@ def _load_config() -> dict[str, Any]:
         "name": name,
         "dist": _normalize_dist(name),
         "version": version,
-        "requires_python": str(project.get("requires-python", ">=3.11,<3.15")),
+        "requires_python": str(project.get("requires-python", ">=3.11,<3.16")),
         "dependencies": [str(dep) for dep in project.get("dependencies", ())],
         "entry_points": dict(project.get("entry-points", {})),
         "import_name": import_name,
@@ -278,7 +370,7 @@ def _write_wheel(wheel_path: Path, cfg: dict[str, Any], payload: list[tuple[str,
         def add_bytes(arcname: str, data: bytes) -> None:
             info = zipfile.ZipInfo(arcname, date_time=_FIXED_TIME)
             info.compress_type = zipfile.ZIP_DEFLATED
-            info.external_attr = 0o644 << 16
+            info.external_attr = 0o100644 << 16
             zf.writestr(info, data)
             digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
             records.append((arcname, f"sha256={digest}", str(len(data))))
@@ -293,7 +385,7 @@ def _write_wheel(wheel_path: Path, cfg: dict[str, Any], payload: list[tuple[str,
         writer.writerow((f"{dist_info}/RECORD", "", ""))
         info = zipfile.ZipInfo(f"{dist_info}/RECORD", date_time=_FIXED_TIME)
         info.compress_type = zipfile.ZIP_DEFLATED
-        info.external_attr = 0o644 << 16
+        info.external_attr = 0o100644 << 16
         zf.writestr(info, buf.getvalue().encode("utf-8"))
 
 
@@ -628,15 +720,21 @@ mod tests {
             import_name: "contoso_winrt",
             package_version: "1.2.3",
             runtime_version: "0.4.5",
-            namespace_packages: &["windows".into(), "windows.foundation".into()],
+            namespace_packages: &[
+                "_pyinstaller".into(),
+                "windows".into(),
+                "windows.foundation".into(),
+            ],
         });
 
         assert!(out.contains("requires = []"));
         assert!(out.contains("build-backend = \"_dynwinrt_build\""));
         assert!(out.contains("backend-path = [\".\"]"));
         assert!(out.contains("name = \"contoso-winrt\""));
-        assert!(out.contains("requires-python = \">=3.11,<3.15\""));
+        assert!(out.contains("requires-python = \">=3.11,<3.16\""));
         assert!(out.contains("dependencies = [\"dynwinrt>=0.4.5,<0.5.0\"]"));
+        assert!(out.contains("[project.entry-points.pyinstaller40]"));
+        assert!(out.contains("hook-dirs = \"contoso_winrt._pyinstaller:get_hook_dirs\""));
         assert!(out.contains("import-name = \"contoso_winrt\""));
         assert!(out.contains("package-dir = \"src\""));
         assert!(!out.contains("setuptools"));
@@ -655,6 +753,7 @@ mod tests {
         );
         assert!(winappsdk.contains("dependencies = [\"dynwinrt>=1.2.3,<2.0.0\"]"));
         assert!(winappsdk.contains("[project.entry-points.\"dynwinrt.winappsdk\"]"));
+        assert!(winappsdk.contains("[project.entry-points.pyinstaller40]"));
         assert!(winappsdk.contains("platform-tags = [\"win_amd64\", \"win_arm64\"]"));
     }
 

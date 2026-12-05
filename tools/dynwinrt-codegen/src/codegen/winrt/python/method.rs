@@ -22,8 +22,9 @@ use super::signature::{
     py_wrap_collection_input_for_receiver,
 };
 use super::type_helpers::{
-    py_factory_return_type, py_method_abi_output_count, py_method_outputs, py_method_return_type,
-    py_property_type, py_runtime_method_param_list, py_runtime_method_param_list_for_receiver,
+    method_pydoc, py_factory_return_type, py_method_abi_output_count, py_method_outputs,
+    py_method_return_type, py_property_type, py_runtime_method_param_list,
+    py_runtime_method_param_list_for_receiver,
 };
 
 fn is_delegate_type(typ: &TypeMeta, context: &PythonProjectionContext) -> bool {
@@ -398,6 +399,7 @@ fn generate_factory_method_invoke_named(
     context: &PythonProjectionContext,
     name_override: Option<&str>,
 ) -> String {
+    let in_params = get_in_params(method);
     let py_params = py_runtime_method_param_list(method, context);
 
     let return_py_type = py_factory_return_type(
@@ -423,6 +425,9 @@ fn generate_factory_method_invoke_named(
             "    def {}({}) -> {}:\n",
             method_name, py_params, return_py_type
         ));
+    }
+    if context.emit_runtime_xml_docs() {
+        out.push_str(&method_pydoc(method, &in_params));
     }
 
     let args_expr =
@@ -502,6 +507,9 @@ fn generate_static_method_invoke_named(
             "    def get_{}(cls) -> {}:\n",
             prop_name, py_return
         ));
+        if context.emit_runtime_xml_docs() {
+            out.push_str(&method_pydoc(method, &in_params));
+        }
         let call_expr = method_call_expr(
             &context.registration_symbol(iface),
             method,
@@ -521,6 +529,9 @@ fn generate_static_method_invoke_named(
                 "    def {}({}) -> {}:\n",
                 method_name, py_params, py_return
             ));
+        }
+        if context.emit_runtime_xml_docs() {
+            out.push_str(&method_pydoc(method, &in_params));
         }
         let args_expr =
             py_build_method_args_expr(method, context, None, CollectionInputContract::General);
@@ -606,6 +617,10 @@ pub(crate) fn generate_instance_method_group<'a>(
     }
 
     out.push_str(&format!("    def {public_name}(self, *args, **kwargs):\n"));
+    if context.emit_runtime_xml_docs() {
+        let public_params = get_in_params(group.candidates[0].method);
+        out.push_str(&method_pydoc(group.candidates[0].method, &public_params));
+    }
     let candidates = overloads
         .iter()
         .zip(&group.candidates)
@@ -748,6 +763,10 @@ pub(crate) fn generate_static_method_group<'a>(
 
     out.push_str("    @staticmethod\n");
     out.push_str(&format!("    def {public_name}(*args, **kwargs):\n"));
+    if context.emit_runtime_xml_docs() {
+        let public_params = get_in_params(group.candidates[0].method);
+        out.push_str(&method_pydoc(group.candidates[0].method, &public_params));
+    }
     let candidates = overloads
         .iter()
         .zip(&group.candidates)
@@ -822,6 +841,9 @@ pub(crate) fn generate_method_body(
             "    def on_{}(self, callback: {}):\n",
             event_name, input_signature,
         ));
+        if context.emit_runtime_xml_docs() {
+            out.push_str(&method_pydoc(method, &in_params));
+        }
         out.push_str(&format!(
             "        return {}.method({}).invoke({}, [{}])\n",
             iface_var,
@@ -862,6 +884,9 @@ pub(crate) fn generate_method_body(
             "    def off_{}(self, token: 'DynWinRTValue'):\n",
             event_name
         ));
+        if context.emit_runtime_xml_docs() {
+            out.push_str(&method_pydoc(method, &in_params));
+        }
         out.push_str(&format!(
             "        {}.method({}).invoke({}, [token])\n",
             iface_var, method.vtable_index, obj_expr
@@ -876,6 +901,9 @@ pub(crate) fn generate_method_body(
             .unwrap_or_else(|| "None".to_string());
         out.push_str("    @_property\n");
         out.push_str(&format!("    def {}(self) -> {}:\n", prop_name, py_return));
+        if context.emit_runtime_xml_docs() {
+            out.push_str(&method_pydoc(method, &in_params));
+        }
         let call_expr = method_call_expr(iface_var, method, obj_expr, "");
         emit_method_result(&mut out, &call_expr, method, context);
     } else if method.is_property_setter {
@@ -902,6 +930,9 @@ pub(crate) fn generate_method_body(
                 prop_name, param_type
             ));
         }
+        if context.emit_runtime_xml_docs() {
+            out.push_str(&method_pydoc(method, &in_params));
+        }
         let arg = in_params
             .first()
             .map(|p| py_wrap_method_arg("value", &p.typ, context))
@@ -926,6 +957,9 @@ pub(crate) fn generate_method_body(
             "    def {}({}) -> {}:\n",
             method_name, self_and_params, py_return
         ));
+        if context.emit_runtime_xml_docs() {
+            out.push_str(&method_pydoc(method, &in_params));
+        }
 
         let args_expr = py_build_method_args_expr(method, context, Some(obj_expr), input_contract);
         let call_expr = method_call_expr(iface_var, method, obj_expr, &args_expr);
@@ -1450,11 +1484,13 @@ print(Runner().run(DynWinRtDelegate()))
         );
         let runtime = super::super::generator::generate_runtime_support_module();
         assert!(runtime.contains("if not _active[0]:"));
-        assert!(runtime.contains("except Exception:\n            _active[0] = True"));
+        assert!(runtime.contains(
+            "except Exception:\n            with _lock:\n                _active[0] = True"
+        ));
         assert!(runtime.contains("f'once_{event_name} requires a Python callable; '"));
         assert!(runtime.contains("if not _state[0]:"));
         assert!(runtime.contains("_state[0] = False"));
-        assert!(runtime.contains("if not _state[0]:\n        _unsubscribe()"));
+        assert!(runtime.contains("if _fired:\n        _unsubscribe()"));
     }
 
     #[test]

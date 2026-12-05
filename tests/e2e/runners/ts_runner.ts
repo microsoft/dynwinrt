@@ -708,6 +708,215 @@ async function runCheck(
         obj.setToNow();
         cr.pass = true;
       }
+    } else if (kind === "pod_point_input") {
+      const mod = generatedRoot(generatedDir);
+      const points = [
+        { x: 1.25, y: 2.5 },
+        { x: 3.5, y: 4.75 },
+      ];
+      const owned: any[] = [];
+      try {
+        const stroke = obj.createStroke(points);
+        assert.ok(stroke);
+        owned.push(stroke);
+        const view = stroke.getInkPoints();
+        assert.ok(view);
+        owned.push(view);
+        const output = view.toArray();
+        owned.push(...output);
+        assert.deepEqual(
+          output.map((point: any) => point.position),
+          points,
+        );
+        cr.pass = true;
+      } finally {
+        for (const value of owned.reverse()) mod.releaseProjected(value);
+      }
+    } else if (kind === "pod_geoposition_input") {
+      const mod = generatedRoot(generatedDir);
+      const positions = [
+        { latitude: 10, longitude: 20, altitude: 30 },
+        { latitude: 11, longitude: 21, altitude: 40 },
+      ];
+      const reference = mod.AltitudeReferenceSystem.Ellipsoid;
+      for (const args of [[], [reference], [reference, 4326]]) {
+        const owned: any[] = [];
+        try {
+          const path =
+            args.length === 0
+              ? cls.create(positions)
+              : args.length === 1
+                ? cls.createWithAltitudeReference(positions, ...args)
+                : cls.createWithAltitudeReferenceAndSpatialReference(
+                    positions,
+                    ...args,
+                  );
+          owned.push(path);
+          const view = path.positions;
+          assert.ok(view);
+          owned.push(view);
+          assert.deepEqual(view.toArray(), positions);
+          assert.equal(view.indexOf(positions[1]), 1);
+          const bounds = mod.GeoboundingBox.tryCompute(positions, ...args);
+          assert.ok(bounds);
+          owned.push(bounds);
+          assert.deepEqual(bounds.northwestCorner, {
+            latitude: 11,
+            longitude: 20,
+            altitude: 40,
+          });
+          assert.deepEqual(bounds.southeastCorner, {
+            latitude: 10,
+            longitude: 21,
+            altitude: 30,
+          });
+          assert.equal(bounds.minAltitude, 30);
+          assert.equal(bounds.maxAltitude, 40);
+          assert.equal(mod.GeoboundingBox.tryCompute([], ...args), null);
+        } finally {
+          for (const value of owned.reverse()) mod.releaseProjected(value);
+        }
+      }
+      cr.pass = true;
+    } else if (kind === "scalar_and_struct_collections") {
+      const {
+        DynWinRtMethodSig,
+        DynWinRtStruct,
+        DynWinRtType,
+        DynWinRtValue,
+        WinGuid,
+      } = runtime;
+      const geoType = DynWinRtType.structType(
+        "Windows.Devices.Geolocation.BasicGeoposition",
+        [DynWinRtType.f64(), DynWinRtType.f64(), DynWinRtType.f64()],
+      );
+      const pos = DynWinRtStruct.create(geoType);
+      pos.setF64(0, 47.64);
+      pos.setF64(1, -122.13);
+      pos.setF64(2, 50.0);
+      const guidVal = DynWinRtValue.guid(
+        WinGuid.parse("9e365e57-48b2-4160-956f-c7385120bbfc"),
+      );
+      const owned: any[] = [];
+      try {
+        const m = DynWinRtValue.createMap(
+          [guidVal],
+          [pos.toValue()],
+          DynWinRtType.guidType(),
+          geoType,
+        );
+        owned.push(m);
+        const mapIid = DynWinRtType.parameterized(
+          WinGuid.parse("3c2925fe-8519-45c1-aa79-197b6718c1c1"),
+          [DynWinRtType.guidType(), geoType],
+        ).iid();
+        const mapIface = DynWinRtType.registerInterface(
+          `E2E.GuidGeoMap.${mapIid.toString()}`,
+          mapIid,
+        ).addMethod(
+          "Lookup",
+          new DynWinRtMethodSig()
+            .addIn(DynWinRtType.guidType())
+            .addOut(geoType),
+        );
+        const typedMap = m.cast(mapIid);
+        owned.push(typedMap);
+        const looked = mapIface.method(6).invoke(typedMap, [guidVal]);
+        owned.push(looked);
+        assert.equal(looked.asStruct().getF64(0), 47.64);
+        assert.equal(looked.asStruct().getF64(2), 50.0);
+
+        const fv = DynWinRtValue.createVector(
+          [DynWinRtValue.f64(-0.0), DynWinRtValue.f64(3.5)],
+          DynWinRtType.f64(),
+        );
+        owned.push(fv);
+        const vecIid = DynWinRtType.parameterized(
+          WinGuid.parse("913337e9-11a1-4345-a3a2-4e7f956e222d"),
+          [DynWinRtType.f64()],
+        ).iid();
+        const vecIface = DynWinRtType.registerInterface(
+          `E2E.F64Vec.${vecIid.toString()}`,
+          vecIid,
+        )
+          .addMethod(
+            "GetAt",
+            new DynWinRtMethodSig()
+              .addIn(DynWinRtType.u32())
+              .addOut(DynWinRtType.f64()),
+          )
+          .addMethod(
+            "get_Size",
+            new DynWinRtMethodSig().addOut(DynWinRtType.u32()),
+          )
+          .addMethod(
+            "GetView",
+            new DynWinRtMethodSig().addOut(DynWinRtType.object()),
+          )
+          .addMethod(
+            "IndexOf",
+            new DynWinRtMethodSig()
+              .addIn(DynWinRtType.f64())
+              .addOut(DynWinRtType.u32())
+              .addOut(DynWinRtType.boolType()),
+          );
+        const typedVec = fv.cast(vecIid);
+        owned.push(typedVec);
+        const [idxOut, foundOut] = vecIface
+          .method(9)
+          .invokeAll(typedVec, [DynWinRtValue.f64(0.0)]);
+        assert.equal(foundOut.toBool(), true);
+        assert.equal(idxOut.toNumber(), 0);
+        assert.equal(
+          vecIface
+            .method(6)
+            .invoke(typedVec, [DynWinRtValue.u32(1)])
+            .toF64(),
+          3.5,
+        );
+
+        // Non-POD struct collections: SortEntry (HSTRING + bool) with content equality
+        const sortType = DynWinRtType.structType(
+          "Windows.Storage.Search.SortEntry",
+          [DynWinRtType.hstring(), DynWinRtType.boolType()],
+        );
+        const se1 = DynWinRtStruct.create(sortType);
+        se1.setHstring(0, "System.ItemName");
+        se1.setU8(1, 1);
+        const se2 = DynWinRtStruct.create(sortType);
+        se2.setHstring(0, "System.ItemName");
+        se2.setU8(1, 1);
+        const sortMap = DynWinRtValue.createMap(
+          [se1.toValue()],
+          [DynWinRtValue.i32(77)],
+          sortType,
+          DynWinRtType.i32(),
+        );
+        owned.push(sortMap);
+        const sortMapIid = DynWinRtType.parameterized(
+          WinGuid.parse("3c2925fe-8519-45c1-aa79-197b6718c1c1"),
+          [sortType, DynWinRtType.i32()],
+        ).iid();
+        const sortMapIface = DynWinRtType.registerInterface(
+          `E2E.SortMap.${sortMapIid.toString()}`,
+          sortMapIid,
+        ).addMethod(
+          "Lookup",
+          new DynWinRtMethodSig().addIn(sortType).addOut(DynWinRtType.i32()),
+        );
+        const typedSortMap = sortMap.cast(sortMapIid);
+        owned.push(typedSortMap);
+        assert.equal(
+          sortMapIface
+            .method(6)
+            .invoke(typedSortMap, [se2.toValue()])
+            .toNumber(),
+          77,
+        );
+        cr.pass = true;
+      } finally {
+        for (const value of owned.reverse()) value.release();
+      }
     } else if (kind === "nested_struct_runtime") {
       const mod = generatedRoot(generatedDir);
       const DirectXPixelFormat = await importClass(

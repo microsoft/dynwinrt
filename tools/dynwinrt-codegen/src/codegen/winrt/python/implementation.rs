@@ -18,19 +18,12 @@ use super::naming::{PythonProjectionContext, to_snake_case};
 use super::native_types::{FoundationType, foundation_type};
 use super::signature::{py_convert_return, py_dynwinrt_type, py_runtime_type_symbol};
 
-#[allow(dead_code)]
-pub(super) const IMPORTS: &str = "\
-from typing import Protocol, TypedDict
-from dynwinrt import (
-    DynWinRTInterfacePlan, DynWinRTImplementationMethod,
-    DynWinRTImplementation, DynWinRTImplementationDescriptor,
-    DynWinRTImplementationHandle,
-)
-";
-
 pub(super) const HELPERS: &str = r#"
 import inspect as _implementation_inspect
 from collections.abc import Sequence as _ImplementationSequence
+from threading import Lock as _ImplementationLock
+
+_implementation_plan_lock = _ImplementationLock()
 
 _IMPL_INT_BOUNDS = {
     'i8': (-128, 127),
@@ -163,16 +156,19 @@ def _implementation_make_descriptor(spec, plan_box, handlers):
         raise TypeError('this interface requires WinRT delegate invocation support in the runtime')
     plan = plan_box[0]
     if plan is None:
-        plan = DynWinRTInterfacePlan.create(
-            name,
-            DynWinRTType.interface(WinGUID.parse(iid_str)),
-            [
-                DynWinRTImplementationMethod(abi_name, slot, sig_fn())
-                for slot, abi_name, _, _, sig_fn, _ in method_specs
-            ],
-            req_iids(),
-        )
-        plan_box[0] = plan
+        with _implementation_plan_lock:
+            plan = plan_box[0]
+            if plan is None:
+                plan = DynWinRTInterfacePlan.create(
+                    name,
+                    DynWinRTType.interface(WinGUID.parse(iid_str)),
+                    [
+                        DynWinRTImplementationMethod(abi_name, slot, sig_fn())
+                        for slot, abi_name, _, _, sig_fn, _ in method_specs
+                    ],
+                    req_iids(),
+                )
+                plan_box[0] = plan
     def dispatch(vtable_index, args):
         if not isinstance(args, list):
             raise TypeError('implementation arguments must be a list')

@@ -107,7 +107,7 @@ class DataWriter(_RuntimeClassBase):
             _bound = _dynwinrt_bind_overload(('output_stream',), args, kwargs)
             if _bound is not None and (isinstance(_bound[0], _dynwinrt_symbol('windows__storage__streams__i_output_stream', 'IOutputStream')) or _dynwinrt_can_cast(_bound[0], IID_ARG_Windows_Storage_Streams_IOutputStream)):
                 return cls.create_data_writer(_bound[0])
-        return object.__new__(cls)
+        return super().__new__(cls)
 
     def __init__(self, *args, **kwargs):
         if getattr(self, '_dynwinrt_native_ready', False):

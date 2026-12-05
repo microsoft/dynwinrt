@@ -950,6 +950,35 @@ pub fn generate_class_stub<'a>(
         relative_imports.push(format!("from .{module} import {callable}  # noqa: F401\n"));
     }
 
+    // Shared required interfaces are explicitly re-exported (PEP 484 `as`
+    // syntax) together with their `IID_*` constants so flat class `.pyi`
+    // surfaces match `.py` even when the same interface also appears in
+    // `class_type_imports` (e.g. `StorageFolder` / `IStorageItem`).
+    let mut shared_required_identities = HashSet::new();
+    for req_iface in &class.required_interfaces {
+        if req_iface.generic_piid.is_none()
+            && !req_iface.iid.is_empty()
+            && shared_iids.contains(&req_iface.iid)
+            && context.is_known_type(&TypeMeta::Interface {
+                namespace: req_iface.namespace.clone(),
+                name: req_iface.name.clone(),
+                iid: req_iface.iid.clone(),
+            })
+        {
+            let identity = context.normalize_identity(&req_iface.type_identity());
+            if shared_required_identities.insert(identity) {
+                shared_required_imports.push(super::naming::format_py_interface_reexport(
+                    context,
+                    &req_iface.namespace,
+                    &req_iface.name,
+                ));
+                let symbol = interface_symbol(context, req_iface);
+                imported_names.insert(symbol.clone());
+                imported_names.insert(format!("IID_{symbol}"));
+            }
+        }
+    }
+
     let imports =
         crate::codegen::winrt::shared::imports::collect_class_type_imports_by_identity(class);
     let mut sorted_imports: Vec<_> = imports.iter().collect();
@@ -966,18 +995,27 @@ pub fn generate_class_stub<'a>(
             r.namespace.clone(),
             r.name.clone(),
         ));
-        if context.is_known_ref(r) && !delegate_names.contains(&identity) {
-            relative_imports.push(format_py_type_import(
-                context,
-                &r.namespace,
-                &r.name,
-                r.kind,
-            ));
-            let reference_name = context.reference_name(&identity);
-            imported_names.insert(reference_name.clone());
+        if context.is_known_ref(r)
+            && !delegate_names.contains(&identity)
+            && !shared_required_identities.contains(&identity)
+        {
             if r.kind == TypeKind::Interface {
-                imported_names.insert(format!("IID_{reference_name}"));
+                let module = context.implementation_module(&identity);
+                let type_import =
+                    context.symbol_import(&identity, super::naming::PythonSymbol::Type);
+                relative_imports.push(format!(
+                    "from .{module} import {type_import}  # noqa: F401\n"
+                ));
+            } else {
+                relative_imports.push(format_py_type_import(
+                    context,
+                    &r.namespace,
+                    &r.name,
+                    r.kind,
+                ));
             }
+            let reference_name = context.reference_name(&identity);
+            imported_names.insert(reference_name);
         }
     }
     let base_identity = class
@@ -997,23 +1035,6 @@ pub fn generate_class_stub<'a>(
             ));
             context.symbol_reference(&identity, super::naming::PythonSymbol::Identity)
         });
-    for req_iface in &class.required_interfaces {
-        let symbol = interface_symbol(context, req_iface);
-        if req_iface.generic_piid.is_none()
-            && !req_iface.iid.is_empty()
-            && shared_iids.contains(&req_iface.iid)
-            && !imported_names.contains(&symbol)
-        {
-            shared_required_imports.push(format_py_type_import(
-                context,
-                &req_iface.namespace,
-                &req_iface.name,
-                TypeKind::Interface,
-            ));
-            imported_names.insert(symbol.clone());
-            imported_names.insert(format!("IID_{symbol}"));
-        }
-    }
     if let Some(bootstrap) = winui_bootstrap {
         let metadata_provider = bootstrap.spec.metadata_provider;
         relative_imports.push(format!(
@@ -1836,39 +1857,6 @@ fn composable_has_public_shape(method: &MethodMeta, in_params: &[&crate::meta::P
             && param.name.to_ascii_lowercase().contains("inner")
     });
     is_outer_name && matches!(outer.typ, TypeMeta::Object) && has_inner_output
-}
-
-#[allow(dead_code)]
-fn has_constructor_stub_overload(class: &ClassMeta) -> bool {
-    class
-        .constructors
-        .iter()
-        .any(|constructor| match constructor.kind {
-            crate::meta::ConstructorKind::DefaultActivation => true,
-            crate::meta::ConstructorKind::FactoryActivation
-            | crate::meta::ConstructorKind::PublicComposition => {
-                let Some(factory_ref) = constructor.factory_interface.as_ref() else {
-                    return false;
-                };
-                let Some(factory) = class.factory_interfaces.iter().find(|interface| {
-                    interface.namespace == factory_ref.namespace
-                        && interface.name == factory_ref.name
-                }) else {
-                    return false;
-                };
-                factory.methods.iter().any(|method| {
-                    if !constructor_method_returns_class(method, class) {
-                        return false;
-                    }
-                    constructor.kind == crate::meta::ConstructorKind::FactoryActivation
-                        || composable_has_public_shape(
-                            method,
-                            &crate::codegen::winrt::shared::imports::get_in_params(method),
-                        )
-                })
-            }
-            crate::meta::ConstructorKind::ProtectedComposition => false,
-        })
 }
 
 /// Keep one declaration per distinct full Python signature. When parameter

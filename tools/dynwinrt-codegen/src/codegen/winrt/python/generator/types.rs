@@ -20,10 +20,14 @@ use crate::types::{TypeIdentity, TypeIdentityKind};
 
 /// Generate a Python file for a single enum.
 pub fn generate_enum(context: &PythonProjectionContext, en: &TypeMeta) -> Option<String> {
-    let (members, is_flags) = match en {
+    let (members, is_flags, enum_doc, enum_dep) = match en {
         TypeMeta::Enum {
-            members, is_flags, ..
-        } => (members, *is_flags),
+            members,
+            is_flags,
+            doc,
+            deprecated,
+            ..
+        } => (members, *is_flags, doc.as_deref(), deprecated.as_deref()),
         _ => return None,
     };
     let name = context.projected_name_for_type(en);
@@ -33,8 +37,21 @@ pub fn generate_enum(context: &PythonProjectionContext, en: &TypeMeta) -> Option
     let enum_base = if is_flags { "IntFlag" } else { "IntEnum" };
     out.push_str(&format!("from enum import {enum_base}\n\n\n"));
     out.push_str(&format!("class {}({enum_base}):\n", name));
+    let type_ds = if context.emit_runtime_xml_docs() {
+        let type_doc = crate::codegen::winrt::shared::docs::DocText {
+            summary: enum_doc,
+            deprecated: enum_dep,
+            ..Default::default()
+        };
+        crate::codegen::winrt::python::docs::format_pydoc(&type_doc, "    ")
+    } else {
+        String::new()
+    };
+    out.push_str(&type_ds);
     if members.is_empty() {
-        out.push_str("    pass\n");
+        if type_ds.is_empty() {
+            out.push_str("    pass\n");
+        }
     } else {
         for member in members {
             let member_name = if is_py_reserved(&member.name) {
@@ -42,6 +59,16 @@ pub fn generate_enum(context: &PythonProjectionContext, en: &TypeMeta) -> Option
             } else {
                 member.name.clone()
             };
+            if context.emit_runtime_xml_docs()
+                && let Some(d) = member.doc.as_deref()
+            {
+                for line in d.lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        out.push_str(&format!("    # {trimmed}\n"));
+                    }
+                }
+            }
             out.push_str(&format!(
                 "    {} = {}\n",
                 member_name,
@@ -143,6 +170,16 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
     } else {
         body.push_str(&format!("\nclass {}({iface_base}):\n", iface.name));
     }
+    if context.emit_runtime_xml_docs() {
+        let doc = crate::codegen::winrt::shared::docs::DocText {
+            summary: iface.doc.as_deref(),
+            deprecated: iface.deprecated.as_deref(),
+            ..Default::default()
+        };
+        body.push_str(&crate::codegen::winrt::python::docs::format_pydoc(
+            &doc, "    ",
+        ));
+    }
     body.push_str("    _dynwinrt_interface_type = True\n");
     body.push_str(&format!(
         "    _dynwinrt_full_name = '{}.{}'\n",
@@ -202,9 +239,18 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
             iface.name
         ));
         body.push_str(&format!(
-            "        _companion = {companion_expr}\n\
-             \x20       _companion._set_native(self, obj, cache=cache, _iid=_companion._dynwinrt_interface_iid)\n\
-             \x20       self._observable_obj = _observable_obj\n\n"
+            "        try:\n\
+             \x20           _companion = {companion_expr}\n\
+             \x20           _companion._set_native(\n\
+             \x20               self,\n\
+             \x20               obj,\n\
+             \x20               cache=cache,\n\
+             \x20               _iid=_companion._dynwinrt_interface_iid,\n\
+             \x20               _extra_native=(('_observable_obj', _observable_obj),),\n\
+             \x20           )\n\
+             \x20       except BaseException:\n\
+             \x20           _observable_obj.release()\n\
+             \x20           raise\n\n"
         ));
     }
 
@@ -306,8 +352,10 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
         body.push_str(
             "    @staticmethod\n\
              \x20   def from_bytes(data: bytes | bytearray | memoryview) -> 'IBuffer':\n\
+             \x20       \"\"\"Create an owned IBuffer by copying bytes, bytearray, or memoryview data.\"\"\"\n\
              \x20       return IBuffer._from_native(DynWinRTValue.from_bytes(data))\n\n\
              \x20   def to_bytes(self) -> bytes:\n\
+             \x20       \"\"\"Copy the initialized IBuffer data into a new bytes object.\"\"\"\n\
              \x20       return self._obj.to_bytes()\n\n",
         );
     }
@@ -855,15 +903,16 @@ mod tests {
             "_dynwinrt_projected_from_native(\n                cls, args[0], '_set_native', release_redundant=False"
         ));
         let initializer = runtime
-            .split("def _set_native(self, obj: DynWinRTValue, *, cache=True, _iid=None):\n")
+            .split("def _set_native(self, obj: DynWinRTValue, *, cache=True, _iid=None, _extra_native=None):\n")
             .nth(1)
             .unwrap()
             .split("    def __init__")
             .next()
             .unwrap();
-        let cast = initializer.find("self._obj = obj.cast(iid)").unwrap();
+        let cast = initializer.find("native = obj.cast(iid)").unwrap();
         let cache = initializer.find("_dynwinrt_cache_projected(self)").unwrap();
         assert!(cast < cache, "{initializer}");
+        assert!(initializer.contains("self._obj = native"), "{initializer}");
         assert!(!initializer.contains("self._obj = obj\n"), "{initializer}");
     }
 

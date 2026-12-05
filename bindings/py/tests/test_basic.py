@@ -791,26 +791,102 @@ def _collection_producer_round_trips(element_type, item, lookup_key=None):
         value_map.release()
 
 
-def test_collection_producers_reject_recursively_owned_structs_even_when_empty():
+def test_collection_producers_support_recursively_owned_non_pod_structs():
+    ro_initialize(1)
     reference_type = DynWinRTType.parameterized(
         WinGUID.parse("61c17706-2d65-11e0-9ae8-d48564015472"),
         [DynWinRTType.u32_type()],
     )
-    for name, field_type in [
-        ("String", DynWinRTType.hstring()),
-        ("Reference", reference_type),
-    ]:
-        inner = DynWinRTType.struct_type(
-            f"CollectionBoundary.Owned{name}", [field_type]
+    reference_iface = DynWinRTType.register_interface(
+        "CollectionBoundary.NonPodReference", reference_type.iid()
+    ).add_method("get_Value", DynWinRTMethodSig().add_out(DynWinRTType.u32_type()))
+
+    # Direct and nested HSTRING structs + content equality in map lookup
+    str_inner = DynWinRTType.struct_type(
+        "CollectionBoundary.OwnedString",
+        [DynWinRTType.hstring(), DynWinRTType.bool_type()],
+    )
+    str_outer = DynWinRTType.struct_type(
+        "CollectionBoundary.NestedOwnedString",
+        [DynWinRTType.u8_type(), str_inner],
+    )
+    inner_val = DynWinRTStruct.create(str_inner)
+    inner_val.set_hstring(0, "owned \u03bb")
+    inner_val.set_u8(1, 1)
+    outer_val = DynWinRTStruct.create(str_outer)
+    outer_val.set_u8(0, 7)
+    outer_val.set_struct(1, inner_val)
+    from_str_vec, from_str_map, str_key_lookup = _collection_producer_round_trips(
+        str_outer, outer_val.to_value()
+    )
+    assert from_str_vec.as_struct().get_struct(1).get_hstring(0) == "owned \u03bb"
+    assert from_str_map.as_struct().get_struct(1).get_hstring(0) == "owned \u03bb"
+    assert str_key_lookup.to_number() == 0
+
+    # Nested COM-reference struct (non-null and null fields), surviving source release
+    ref_inner = DynWinRTType.struct_type(
+        "CollectionBoundary.OwnedReference",
+        [DynWinRTType.hstring(), reference_type],
+    )
+    ref_outer = DynWinRTType.struct_type(
+        "CollectionBoundary.NestedOwnedReference", [ref_inner]
+    )
+    boxed = DynWinRTValue.box_reference(
+        DynWinRTValue.from_u32(42), DynWinRTType.u32_type()
+    )
+    populated_inner = DynWinRTStruct.create(ref_inner)
+    populated_inner.set_hstring(0, "ref-item")
+    populated_inner.set_object(1, boxed)
+    populated_outer = DynWinRTStruct.create(ref_outer)
+    populated_outer.set_struct(0, populated_inner)
+    null_outer = DynWinRTStruct.create(ref_outer)
+
+    vector = DynWinRTValue.create_vector(
+        [populated_outer.to_value(), null_outer.to_value()], ref_outer
+    )
+    mapping = DynWinRTValue.create_map(
+        [DynWinRTValue.from_i32(0), DynWinRTValue.from_i32(1)],
+        [populated_outer.to_value(), null_outer.to_value()],
+        DynWinRTType.i32_type(),
+        ref_outer,
+    )
+    boxed.release()
+    try:
+        vector_reader = _collection_vector_reader(ref_outer)
+        map_reader = _collection_map_reader(DynWinRTType.i32_type(), ref_outer)
+        for output in [
+            _invoke_collection_reader(
+                vector_reader, vector, 6, [DynWinRTValue.from_u32(0)]
+            ),
+            _invoke_collection_reader(
+                map_reader, mapping, 6, [DynWinRTValue.from_i32(0)]
+            ),
+        ]:
+            read_inner = output.as_struct().get_struct(0)
+            assert read_inner.get_hstring(0) == "ref-item"
+            obj = read_inner.get_object(1)
+            typed = obj.cast(reference_type.iid())
+            assert reference_iface.method(6).invoke(typed, []).to_number() == 42
+            typed.release()
+            obj.release()
+            output.release()
+        null_out = _invoke_collection_reader(
+            vector_reader, vector, 6, [DynWinRTValue.from_u32(1)]
         )
-        outer = DynWinRTType.struct_type(
-            f"CollectionBoundary.NestedOwned{name}", [inner]
-        )
-        for typ in [inner, outer]:
-            for items in [[], [DynWinRTStruct.create(typ).to_value()]]:
-                for create in _collection_producer_cases(typ, items):
-                    with pytest.raises(RuntimeError):
-                        create()
+        assert null_out.as_struct().get_struct(0).get_object(1).is_null()
+        null_out.release()
+    finally:
+        vector.release()
+        mapping.release()
+
+    # Zero-IID interface field inside a struct is still rejected even when empty
+    zero_iid_struct = DynWinRTType.struct_type(
+        "CollectionBoundary.ZeroIidField",
+        [DynWinRTType.interface(WinGUID.parse("00000000-0000-0000-0000-000000000000"))],
+    )
+    for create in _collection_producer_cases(zero_iid_struct, []):
+        with pytest.raises(RuntimeError):
+            create()
 
 
 def test_collection_producers_require_exact_struct_and_enum_identities():
@@ -952,107 +1028,95 @@ def test_collection_producers_retain_direct_strings_and_nullable_references_with
         incompatible.release()
 
 
-def test_collection_producers_enforce_architecture_specific_small_pod_boundary():
-    is_x86 = sys.maxsize == 2**31 - 1
-    is_arm64 = sysconfig.get_platform() == "win-arm64"
+def test_collection_producers_support_small_pod_structs_across_vectors_and_maps():
     cases = [
-        ("CollectionBoundary.Byte", [DynWinRTType.u8_type()], 1, False,
+        ("CollectionBoundary.Byte", [DynWinRTType.u8_type()],
          "set_u8", "get_u8", 0, 201),
-        ("CollectionBoundary.Short", [DynWinRTType.i16_type()], 2, False,
+        ("CollectionBoundary.Short", [DynWinRTType.i16_type()],
          "set_i16", "get_i16", 0, -1234),
-        ("CollectionBoundary.Int", [DynWinRTType.i32_type()], 4, False,
+        ("CollectionBoundary.Int", [DynWinRTType.i32_type()],
          "set_i32", "get_i32", 0, 123456),
-        ("Windows.Graphics.PointInt32", [DynWinRTType.i32_type()] * 2, 8, False,
+        ("Windows.Graphics.PointInt32", [DynWinRTType.i32_type()] * 2,
          "set_i32", "get_i32", 1, -42),
-        *[(f"Windows.Foundation.{name}", [DynWinRTType.f32_type()] * 2, 8, True,
+        *[(f"Windows.Foundation.{name}", [DynWinRTType.f32_type()] * 2,
            "set_f32", "get_f32", 1, 2.5) for name in ["Point", "Size"]],
     ]
-    for name, fields, size, hfa, setter, getter, index, expected in cases:
+    for name, fields, setter, getter, index, expected in cases:
         typ = DynWinRTType.struct_type(name, fields)
         value = DynWinRTStruct.create(typ)
         getattr(value, setter)(index, expected)
-        supported = not ((is_x86 and size > 4) or (is_arm64 and hfa))
         for create in _collection_producer_cases(typ, []):
-            if supported:
-                assert not create().is_null()
-            else:
-                with pytest.raises(RuntimeError):
-                    create()
-        if supported:
-            from_vector, from_map, key_lookup = _collection_producer_round_trips(
-                typ, value.to_value()
-            )
-            assert getattr(from_vector.as_struct(), getter)(index) == expected
-            assert getattr(from_map.as_struct(), getter)(index) == expected
-            assert key_lookup.to_number() == 0
-        else:
-            for create in _collection_producer_cases(typ, [value.to_value()]):
-                with pytest.raises(RuntimeError):
-                    create()
+            col = create()
+            assert not col.is_null()
+            col.release()
+        from_vector, from_map, key_lookup = _collection_producer_round_trips(
+            typ, value.to_value()
+        )
+        assert getattr(from_vector.as_struct(), getter)(index) == expected
+        assert getattr(from_map.as_struct(), getter)(index) == expected
+        assert key_lookup.to_number() == 0
 
 
-def test_collection_producers_restrict_large_pod_to_abi_compatible_empty_vectors():
-    is_x86 = sys.maxsize == 2**31 - 1
-    is_arm64 = sysconfig.get_platform() == "win-arm64"
+def test_collection_producers_support_large_pod_structs_across_vectors_and_maps():
     cases = [
-        ("Windows.Graphics.RectInt32", [DynWinRTType.i32_type()] * 4, False, 16),
-        ("Windows.Foundation.Rect", [DynWinRTType.f32_type()] * 4, True, 16),
+        ("Windows.Graphics.RectInt32", [DynWinRTType.i32_type()] * 4,
+         "set_i32", "get_i32", 3, 40),
+        ("Windows.Foundation.Rect", [DynWinRTType.f32_type()] * 4,
+         "set_f32", "get_f32", 3, 9.25),
         ("Windows.Devices.Geolocation.BasicGeoposition",
-         [DynWinRTType.f64_type()] * 3, True, 24),
+         [DynWinRTType.f64_type()] * 3, "set_f64", "get_f64", 2, 123.5),
         ("Windows.UI.Input.ManipulationDelta", [
             DynWinRTType.struct_type(
                 "Windows.Foundation.Point", [DynWinRTType.f32_type()] * 2
             ),
             DynWinRTType.f32_type(), DynWinRTType.f32_type(), DynWinRTType.f32_type(),
-        ], False, 20),
+        ], "set_f32", "get_f32", 3, -3.5),
     ]
-    for name, fields, hfa, size in cases:
+    for name, fields, setter, getter, index, expected in cases:
         typ = DynWinRTType.struct_type(name, fields)
-        empty_supported = not is_x86 and (not is_arm64 or (size > 16 and not hfa))
-        if empty_supported:
-            vector = DynWinRTValue.create_vector([], typ)
-            assert _invoke_collection_reader(
-                _collection_vector_reader(typ), vector, 7, []
-            ).to_number() == 0
-            vector.release()
-        else:
-            with pytest.raises(RuntimeError):
-                DynWinRTValue.create_vector([], typ)
-        for create in _collection_producer_cases(typ, [])[1:]:
-            with pytest.raises(RuntimeError):
-                create()
-        for create in _collection_producer_cases(typ, [DynWinRTStruct.create(typ).to_value()]):
-            with pytest.raises(RuntimeError):
-                create()
+        for create in _collection_producer_cases(typ, []):
+            col = create()
+            assert not col.is_null()
+            col.release()
+        item = DynWinRTStruct.create(typ)
+        getattr(item, setter)(index, expected)
+        from_vector, from_map, key_lookup = _collection_producer_round_trips(
+            typ, item.to_value()
+        )
+        assert getattr(from_vector.as_struct(), getter)(index) == expected
+        assert getattr(from_map.as_struct(), getter)(index) == expected
+        assert key_lookup.to_number() == 0
 
 
-def test_collection_producers_reject_floating_scalars_and_guids_even_when_empty():
+def test_collection_producers_support_floating_scalars_and_guids():
+    guid_str = "9e365e57-48b2-4160-956f-c7385120bbfc"
     cases = [
-        (DynWinRTType.f32_type(), DynWinRTValue.from_f32(1.5)),
-        (DynWinRTType.f64_type(), DynWinRTValue.from_f64(1.5)),
-        (DynWinRTType.guid_type(), DynWinRTValue.from_guid(
-            WinGUID.parse("9e365e57-48b2-4160-956f-c7385120bbfc")
-        )),
+        (DynWinRTType.f32_type(), DynWinRTValue.from_f32(1.5), lambda v: v.to_f64(), 1.5),
+        (DynWinRTType.f64_type(), DynWinRTValue.from_f64(-2.25), lambda v: v.to_f64(), -2.25),
+        (
+            DynWinRTType.guid_type(),
+            DynWinRTValue.from_guid(WinGUID.parse(guid_str)),
+            lambda v: str(v.to_guid()),
+            str(WinGUID.parse(guid_str)),
+        ),
     ]
-    for typ, value in cases:
-        for items in [[], [value]]:
-            for create in _collection_producer_cases(typ, items):
-                with pytest.raises(RuntimeError):
-                    create()
+    for typ, value, reader, expected in cases:
+        for create in _collection_producer_cases(typ, []):
+            col = create()
+            assert not col.is_null()
+            col.release()
+        from_vector, from_map, key_lookup = _collection_producer_round_trips(typ, value)
+        assert reader(from_vector) == expected
+        assert reader(from_map) == expected
+        assert key_lookup.to_number() == 0
 
 
-def test_collection_producers_reject_64_bit_scalars_on_i686_even_when_empty():
+def test_collection_producers_support_64_bit_scalars_on_all_architectures():
     for typ, value in [
         (DynWinRTType.i64_type(), DynWinRTValue.from_i64(-123)),
         (DynWinRTType.u64_type(), DynWinRTValue.from_u64(123)),
     ]:
-        if sys.maxsize == 2**31 - 1:
-            for items in [[], [value]]:
-                for create in _collection_producer_cases(typ, items):
-                    with pytest.raises(RuntimeError):
-                        create()
-        else:
-            from_vector, from_map, key_lookup = _collection_producer_round_trips(typ, value)
-            assert from_vector.to_int() == value.to_int()
-            assert from_map.to_int() == value.to_int()
-            assert key_lookup.to_number() == 0
+        from_vector, from_map, key_lookup = _collection_producer_round_trips(typ, value)
+        assert from_vector.to_int() == value.to_int()
+        assert from_map.to_int() == value.to_int()
+        assert key_lookup.to_number() == 0

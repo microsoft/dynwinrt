@@ -235,13 +235,13 @@ fn observable_map_projects_python_mutable_mapping_and_typed_events() {
         .expect("observable IID validation");
     let companion = py
         .find(&format!(
-            "_companion = {map_base}\n        _companion._set_native(self, obj, cache=cache, _iid=_companion._dynwinrt_interface_iid)"
+            "_companion = {map_base}\n            _companion._set_native(\n                self,\n                obj,\n                cache=cache,\n                _iid=_companion._dynwinrt_interface_iid,\n                _extra_native=(('_observable_obj', _observable_obj),),\n            )"
         ))
         .expect("mutable map companion");
-    let saved = py
-        .find("self._observable_obj = _observable_obj")
-        .expect("validated observable pointer");
-    assert!(observable_cast < companion && companion < saved, "{py}");
+    let cleanup = py
+        .find("except BaseException:\n            _observable_obj.release()")
+        .expect("observable pointer leak cleanup");
+    assert!(observable_cast < companion && companion < cleanup, "{py}");
     assert!(
         py.contains(
             "_dynwinrt_map_dispatch = (_dynwinrt_symbol('i_map_string_object', 'IID_IMap_String_Object'), '_obj')"

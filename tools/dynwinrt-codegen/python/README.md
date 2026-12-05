@@ -77,6 +77,7 @@ results from generated factories and methods (for example,
 | `--emit-wheel` | Also emit a ready-to-install PEP 427 `.whl` archive under `<output>/dist/` directly without invoking a Python build frontend (`--lang py`). |
 | `--winappsdk-version MAJOR.MINOR` | Stable SDK product version, such as `2.5`, not a NuGet servicing version. Requires `--winappsdk-bootstrap-path`. |
 | `--winappsdk-bootstrap-path PATH` | Bootstrap DLL file or recursively searched directory; repeat for multiple inputs. Requires `--winappsdk-version`. |
+| `--native-dll-path PATH` | Third-party WinRT component DLL file or recursively searched directory to bundle in generated Python packages; repeat for multiple inputs. Architecture (x64/arm64) comes from each PE header. |
 
 Use `--lang py` for every Python generation command. Run
 `dynwinrt-codegen generate --help` for the complete command reference.
@@ -115,19 +116,45 @@ call **`dynwinrt.init_winappsdk()`** without passing a project root, version, pa
 or environment variable, even before importing the generated projection.
 Initialization remains an explicit application action.
 
-Normal wheel installs and `pip install -e` work independently of the runtime
-working directory. A generated source folder added only to `sys.path`, without
-installing its distribution metadata, is not automatically discovered; the
-runtime's explicit version/path API remains available. Moving an editable source
-tree requires reinstalling it. Zip imports and frozen-app resource extraction
-are not supported by this configuration provider.
+Normal wheel installs, `pip install -e`, and PyInstaller frozen applications
+work independently of the runtime working directory. A generated source folder
+added only to `sys.path`, without installing its distribution metadata, is not
+automatically discovered; the runtime's explicit version/path API remains
+available. Moving an editable source tree requires reinstalling it. Generated
+packages publish a `pyinstaller40` `hook-dirs` entry point so PyInstaller
+collects lazy submodules, package metadata, and bundled `_native/` DLLs with
+`sys._MEIPASS` resolution and SHA-256 verification.
 
 The generated wheel is Windows/platform-specific, with a compressed
 `py3-none-win_amd64.win_arm64` tag when both DLLs are present. The bundled
 zero-dependency `_dynwinrt_build.py` PEP 517 backend supplies the platform tag
 from `[tool.dynwinrt]` in `pyproject.toml` and is retained in sdists, not
-installed as runtime code. Compatible `dynwinrt` CPython 3.11-3.14 wheels are
-still required.
+installed as runtime code. Compatible `dynwinrt` CPython 3.11–3.15 (including
+free-threaded 3.14t/3.15t) wheels are still required.
+
+### Bundling third-party component DLLs
+
+Pass `--native-dll-path` (repeatable) to bundle third-party WinRT component DLLs
+and their sibling dependencies inside a generated Python package:
+
+```powershell
+dynwinrt-codegen generate `
+  --winmd .\Contoso.Widgets.winmd `
+  --lang py --output .\contoso_bindings `
+  --native-dll-path .\bin\x64\Contoso.Widgets.dll `
+  --native-dll-path .\bin\arm64\Contoso.Widgets.dll
+python -m pip install .\contoso_bindings
+```
+
+Each DLL's architecture (`x64` or `arm64`) is read from its PE header and placed
+under `_native/components/<arch>/` alongside `_native_dlls.json` (SHA-256
+digests) and `_native_dlls.py`. Importing the generated package validates the
+runtime ABI contract first, performs synchronous SHA-256 verification of the
+current architecture's bundled DLLs, and calls
+`dynwinrt.add_component_dll_directory()` automatically (repeated calls to
+`register_native_dlls()` return the cached `Path`). When combined with
+`--winappsdk-bootstrap-path`, the wheel platform tag in `[tool.dynwinrt]` (and
+`--emit-wheel`) uses the architectures supported by both bundles.
 
 `MAJOR.MINOR` identifies the stable product, not a NuGet patch version or the
 DLL's FileVersion. Metadata/configuration presence does not prove that an
@@ -184,10 +211,11 @@ The output is an installable Python package. Its generated `pyproject.toml` uses
 a self-contained zero-dependency stdlib PEP 517 / PEP 660 build backend
 (`_dynwinrt_build.py`, `requires = []`), declares a compatible `dynwinrt` ABI
 version range (for example `dynwinrt>=0.1.0,<0.2.0`), and requires CPython
-3.11–3.14. At import time, the generated package validates the installed runtime
-against `dynwinrt._require_runtime_contract(...)` so incompatible ABI or
-capability mismatches fail fast. `.pyi` files (with XML docstrings) and a
-`py.typed` marker are emitted by default.
+3.11–3.15 (including free-threaded 3.14t/3.15t). At import time, the generated
+package validates the installed runtime against
+`dynwinrt._require_runtime_contract(...)` so incompatible ABI or capability
+mismatches fail fast. `.pyi` files (with XML docstrings) and a `py.typed` marker
+are emitted by default.
 
 `--output` is the **installable project root**, not the import package directory:
 
@@ -356,9 +384,9 @@ closed identity, even when their local projection names differ.
 ## Platform and limitations
 
 - The standalone generator has `py3-none-win_amd64` and
-  `py3-none-win_arm64` wheels for Python 3.8–3.14.
-- Generated bindings and the `dynwinrt` runtime require CPython 3.11–3.14 on
-  Windows x64 or ARM64.
+  `py3-none-win_arm64` wheels for Python 3.8+.
+- Generated bindings and the `dynwinrt` runtime require CPython 3.11–3.15
+  (including free-threaded 3.14t and 3.15t) on Windows x64 or ARM64.
 - Python generation currently supports WinRT metadata. Classic COM and flat
   Win32 DLL-export generation from `Windows.Win32.winmd` are available only
   for JavaScript and TypeScript.
@@ -375,7 +403,7 @@ shortened long modules must migrate; no unsafe long-filename shims are emitted.
 ### Windows path length
 
 The relative stem budget allows up to 60 UTF-16 code units for `.pyi` source paths
-and reserves space for optimized CPython 3.11–3.14 `__pycache__` filenames and
+and reserves space for optimized CPython 3.11–3.15 `__pycache__` filenames and
 their atomic-write temporary suffixes. For example, it fits the legacy 259-unit
 limit with a 130-unit site-packages prefix and a 16-unit package name, including
 a maximum-width 64-bit temporary identifier. Deep metadata namespaces may exceed this

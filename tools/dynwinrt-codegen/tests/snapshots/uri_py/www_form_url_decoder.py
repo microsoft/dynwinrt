@@ -50,7 +50,7 @@ class WwwFormUrlDecoder(_WinRTSequenceMixin, _RuntimeClassBase):
             _bound = _dynwinrt_bind_overload(('query',), args, kwargs)
             if _bound is not None and isinstance(_bound[0], str):
                 return cls.create_www_form_url_decoder(_bound[0])
-        return object.__new__(cls)
+        return super().__new__(cls)
 
     def __init__(self, *args, **kwargs):
         if getattr(self, '_dynwinrt_native_ready', False):

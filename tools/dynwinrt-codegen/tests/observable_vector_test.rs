@@ -120,12 +120,12 @@ fn observable_vector_projects_python_mutable_sequence_and_typed_events() {
         .find("_observable_obj = obj.cast(IID_IObservableVector_Object)")
         .expect("observable IID validation");
     let companion = py
-        .find("_companion = _dynwinrt_symbol('i_vector_object', 'IVector_Object')\n        _companion._set_native(self, obj, cache=cache, _iid=_companion._dynwinrt_interface_iid)")
+        .find("_companion = _dynwinrt_symbol('i_vector_object', 'IVector_Object')\n            _companion._set_native(\n                self,\n                obj,\n                cache=cache,\n                _iid=_companion._dynwinrt_interface_iid,\n                _extra_native=(('_observable_obj', _observable_obj),),\n            )")
         .expect("mutable vector companion");
-    let saved = py
-        .find("self._observable_obj = _observable_obj")
-        .expect("validated observable pointer");
-    assert!(observable_cast < companion && companion < saved, "{py}");
+    let cleanup = py
+        .find("except BaseException:\n            _observable_obj.release()")
+        .expect("observable pointer leak cleanup");
+    assert!(observable_cast < companion && companion < cleanup, "{py}");
     let create_signature = "def create(items: Iterable[DynWinRTValue | _DynWinRTObject | None]) -> 'IObservableVector_Object':";
     assert!(py.contains(create_signature), "{py}");
     assert!(

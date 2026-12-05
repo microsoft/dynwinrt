@@ -10,6 +10,7 @@ from importlib.metadata import entry_points
 import os
 from pathlib import Path
 import re
+import sys
 import sysconfig
 
 from dynwinrt import WinAppSDKContext
@@ -122,6 +123,19 @@ def _resource_path(config: _Configuration) -> str:
             "Install or generate bindings for the running interpreter architecture."
         )
     path = config.root / "_native" / "winappsdk" / architecture / _DLL
+    if not path.is_file():
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass is not None:
+            frozen_path = (
+                Path(meipass)
+                / config.root.name
+                / "_native"
+                / "winappsdk"
+                / architecture
+                / _DLL
+            )
+            if frozen_path.is_file():
+                path = frozen_path
     try:
         data = path.read_bytes()
     except FileNotFoundError as error:

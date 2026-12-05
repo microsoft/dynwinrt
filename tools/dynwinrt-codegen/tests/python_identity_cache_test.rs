@@ -159,7 +159,9 @@ fn interface_generation_uses_projected_identity_cache() {
     );
     let runtime = dynwinrt_codegen::codegen::python::generate_runtime_support_module();
     assert!(
-        runtime.contains("def _set_native(self, obj: DynWinRTValue, *, cache=True, _iid=None):"),
+        runtime.contains(
+            "def _set_native(self, obj: DynWinRTValue, *, cache=True, _iid=None, _extra_native=None):"
+        ),
         "missing native initializer:\n{runtime}"
     );
     assert!(
@@ -171,7 +173,8 @@ fn interface_generation_uses_projected_identity_cache() {
         "from_value should reuse the cached wrapper path:\n{runtime}"
     );
     assert!(
-        runtime.contains("self._obj = obj.cast(iid)")
+        runtime.contains("native = obj.cast(iid)")
+            && runtime.contains("self._obj = native")
             && runtime.contains("release_redundant=False"),
         "direct interface projection must validate IID without consuming its source:\n{runtime}"
     );

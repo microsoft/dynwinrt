@@ -1371,7 +1371,7 @@ with RoApartment(1), projected_lifetime_scope():
     value = to_winrt_object("raw value")
     identities = key.identity_raw(), value.identity_raw()
     native = DynWinRTValue.create_map([key], [value], DynWinRTType.object(), DynWinRTType.object())
-    assert native._try_query_interface(WinGUID.parse("94ea2b94-e9cc-49e0-c0ff-ee64ca8f5b90"))
+    assert not native._try_query_interface(WinGUID.parse("94ea2b94-e9cc-49e0-c0ff-ee64ca8f5b90"))
     resources = ResourceDictionary._from_native(native.cast(WinGUID.parse("00000000-0000-0000-c000-000000000046")))
     carrier = SimpleNamespace(_obj=key)
     for source_key in (key, carrier):
@@ -1464,10 +1464,15 @@ with RoApartment(1), projected_lifetime_scope():
     failures = []
     def foreign():
         try:
-            with RoApartment(1):
+            with RoApartment(1), projected_lifetime_scope():
+                foreign_native = DynWinRTValue.create_map([], [], DynWinRTType.object(), DynWinRTType.object())
+                foreign_resources = ResourceDictionary._from_native(
+                    foreign_native.cast(WinGUID.parse("00000000-0000-0000-c000-000000000046"))
+                )
+                assert not foreign_resources.has_key("ok")
                 for source_key in (guarded, SimpleNamespace(_obj=guarded)):
                     try:
-                        resources.lookup(source_key)
+                        foreign_resources.lookup(source_key)
                     except RuntimeError as error:
                         assert "owning COM apartment thread" in str(error), error
                     else:

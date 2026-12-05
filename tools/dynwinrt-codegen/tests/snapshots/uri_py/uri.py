@@ -69,7 +69,7 @@ class Uri(_RuntimeClassBase):
             _bound = _dynwinrt_bind_overload(('base_uri', 'relative_uri',), args, kwargs)
             if _bound is not None and isinstance(_bound[0], str) and isinstance(_bound[1], str):
                 return cls.create_with_relative_uri(_bound[0], _bound[1])
-        return object.__new__(cls)
+        return super().__new__(cls)
 
     def __init__(self, *args, **kwargs):
         if getattr(self, '_dynwinrt_native_ready', False):

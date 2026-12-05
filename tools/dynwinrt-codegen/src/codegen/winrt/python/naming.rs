@@ -88,7 +88,6 @@ pub(crate) enum PythonSymbol {
     PrivateUnpack,
     PrivateTypeConstant,
     Registration,
-    ActivationFactoryRegistration,
 }
 
 impl PythonSymbol {
@@ -104,15 +103,11 @@ impl PythonSymbol {
             Self::PrivateUnpack => format!("_unpack_{}", to_snake_case(name)),
             Self::PrivateTypeConstant => format!("_{name}_TYPE"),
             Self::Registration => format!("_{name}"),
-            Self::ActivationFactoryRegistration => "_IActivationFactory".into(),
         }
     }
 
     fn is_registration(self) -> bool {
-        matches!(
-            self,
-            Self::Registration | Self::ActivationFactoryRegistration
-        )
+        matches!(self, Self::Registration)
     }
 }
 
@@ -171,6 +166,20 @@ pub(super) fn format_py_type_import(
         TypeKind::Enum => type_import,
     };
     format!("from .{module} import {names}  # noqa: F401\n")
+}
+
+pub(super) fn format_py_interface_reexport(
+    context: &PythonProjectionContext,
+    namespace: &str,
+    name: &str,
+) -> String {
+    let identity = TypeIdentity::named(TypeIdentityKind::Interface, namespace, name);
+    let module = context.implementation_module(&identity);
+    let declared_name = context.projected_name(&identity);
+    let reference_name = context.reference_name(&identity);
+    format!(
+        "from .{module} import IID_{declared_name} as IID_{reference_name}, {declared_name} as {reference_name}  # noqa: F401\n"
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -589,6 +598,7 @@ fn public_module_name_with_hash_input(
 #[derive(Clone, Debug, Default)]
 pub struct PythonProjectionContext {
     packaged: bool,
+    emit_runtime_xml_docs: bool,
     projections: HashMap<PythonTypeIdentity, PythonProjection>,
     aliases: HashMap<PythonTypeIdentity, PythonTypeIdentity>,
     compatibility_counts: HashMap<String, usize>,
@@ -718,6 +728,7 @@ impl PythonProjectionContext {
 
         Ok(Self {
             packaged,
+            emit_runtime_xml_docs: false,
             projections,
             aliases,
             compatibility_counts,
@@ -1154,12 +1165,12 @@ impl PythonProjectionContext {
         self.symbol_reference(&interface.type_identity(), PythonSymbol::Registration)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn activation_factory_symbol(&self, class: &crate::meta::ClassMeta) -> String {
-        self.symbol_reference(
-            &TypeIdentity::named(TypeIdentityKind::Class, &class.namespace, &class.name),
-            PythonSymbol::ActivationFactoryRegistration,
-        )
+    pub fn set_emit_runtime_xml_docs(&mut self, emit: bool) {
+        self.emit_runtime_xml_docs = emit;
+    }
+
+    pub fn emit_runtime_xml_docs(&self) -> bool {
+        self.emit_runtime_xml_docs
     }
 
     pub fn configure_implementation_helpers(

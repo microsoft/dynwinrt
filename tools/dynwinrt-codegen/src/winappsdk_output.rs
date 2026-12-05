@@ -498,7 +498,13 @@ fn read_manifest(output: &Path) -> Result<Option<Manifest>, String> {
             "Unsupported Windows App SDK bundle manifest",
         ));
     }
-    let allowed = allowed_files(output, &manifest.language, config)?;
+    let mut allowed = allowed_files(output, &manifest.language, config)?;
+    if manifest.language == "py" {
+        // Tolerate legacy setuptools build-hook files recorded by older manifests
+        // so regeneration cleanly removes them when rewriting the bundle.
+        allowed.insert("MANIFEST.in".into());
+        allowed.insert("src/_dynwinrt_build/wheel.py".into());
+    }
     let mapped = |path: &str| resource_path(output, &manifest.language, path);
     if manifest
         .files
@@ -794,6 +800,10 @@ pub(crate) fn owns(output: &Path, relative: &Path) -> Result<bool, String> {
 }
 
 impl Bundle {
+    pub(crate) fn architectures(&self) -> BTreeSet<String> {
+        self.manifest.configuration.dlls.keys().cloned().collect()
+    }
+
     pub(crate) fn write(mut self, output: &Path, pyi: bool) -> Result<(), String> {
         self.contents.insert(
             CONFIG.into(),
@@ -873,6 +883,13 @@ impl Bundle {
                 }
             }
         }
+        let legacy_build_dir = output.join("src").join("_dynwinrt_build");
+        if let Ok(meta) = fs::symlink_metadata(&legacy_build_dir)
+            && !super::is_link_or_reparse_point(&meta)
+            && meta.is_dir()
+        {
+            let _ = fs::remove_dir(&legacy_build_dir);
+        }
         for (relative, bytes) in &self.contents {
             let path = output.join(relative);
             super::ensure_safe_generated_destination(output, &path)?;
@@ -907,9 +924,16 @@ fn python_provider() -> String {
         "{}\
          \"\"\"Generated SDK configuration; importing this module does not initialize anything.\"\"\"\n\
          import json\n\
-         from pathlib import Path\n\n\
+         from pathlib import Path\n\
+         import sys\n\n\
          def get_config() -> tuple[str, dict[str, object]]:\n\
          \x20   root = Path(__file__).resolve().parent\n\
+         \x20   if not (root / '{CONFIG}').is_file():\n\
+         \x20       meipass = getattr(sys, '_MEIPASS', None)\n\
+         \x20       if meipass is not None:\n\
+         \x20           candidate = Path(meipass) / (__package__ or root.name)\n\
+         \x20           if (candidate / '{CONFIG}').is_file():\n\
+         \x20               root = candidate\n\
          \x20   return str(root), json.loads((root / '{CONFIG}').read_text(encoding='utf-8'))\n",
         super::GENERATED_PYTHON_HEADER
     )
