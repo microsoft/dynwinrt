@@ -178,6 +178,106 @@ pub fn python_runtime_dependency_spec(runtime_version: &str) -> String {
     }
 }
 
+/// Normalize a PEP 440 / Cargo SemVer version string into its canonical PEP 440
+/// wheel version tag, matching `packaging.version.Version` used by
+/// `eng/release/python/prepare_python_release.py`. Fails closed if the input is
+/// not a valid PEP 440 version.
+pub fn normalize_pep440_version(version: &str) -> Result<String, String> {
+    static PEP440_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)^v?(?:(?P<epoch>[0-9]+)!)?(?P<release>[0-9]+(?:\.[0-9]+)*)(?:[-_.]?(?P<pre_l>alpha|a|beta|b|preview|pre|c|rc)[-_.]?(?P<pre_n>[0-9]+)?)?(?:(?:-(?P<post_n1>[0-9]+))|(?:[-_.]?(?P<post_l>post|rev|r)[-_.]?(?P<post_n2>[0-9]+)?))?(?:[-_.]?(?P<dev_l>dev)[-_.]?(?P<dev_n>[0-9]+)?)?(?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?$",
+        )
+        .expect("valid PEP 440 regex")
+    });
+
+    fn trim_numeric(s: &str) -> String {
+        let trimmed = s.trim_start_matches('0');
+        if trimmed.is_empty() {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    let trimmed = version.trim();
+    let Some(caps) = PEP440_RE.captures(trimmed) else {
+        return Err(format!(
+            "Invalid PEP 440 version for wheel emission: {version:?}"
+        ));
+    };
+    let mut out = String::new();
+    if let Some(epoch) = caps.name("epoch") {
+        let e = trim_numeric(epoch.as_str());
+        if e != "0" {
+            out.push_str(&e);
+            out.push('!');
+        }
+    }
+    let release = caps["release"]
+        .split('.')
+        .map(trim_numeric)
+        .collect::<Vec<_>>()
+        .join(".");
+    out.push_str(&release);
+
+    if let Some(pre_l) = caps.name("pre_l") {
+        let tag = match pre_l.as_str().to_ascii_lowercase().as_str() {
+            "alpha" | "a" => "a",
+            "beta" | "b" => "b",
+            "preview" | "pre" | "c" | "rc" => "rc",
+            _ => unreachable!(),
+        };
+        let num = caps
+            .name("pre_n")
+            .map_or_else(|| "0".to_string(), |m| trim_numeric(m.as_str()));
+        out.push_str(tag);
+        out.push_str(&num);
+    }
+
+    if let Some(post_n1) = caps.name("post_n1") {
+        out.push_str(".post");
+        out.push_str(&trim_numeric(post_n1.as_str()));
+    } else if caps.name("post_l").is_some() {
+        let num = caps
+            .name("post_n2")
+            .map_or_else(|| "0".to_string(), |m| trim_numeric(m.as_str()));
+        out.push_str(".post");
+        out.push_str(&num);
+    }
+
+    if caps.name("dev_l").is_some() {
+        let num = caps
+            .name("dev_n")
+            .map_or_else(|| "0".to_string(), |m| trim_numeric(m.as_str()));
+        out.push_str(".dev");
+        out.push_str(&num);
+    }
+
+    if let Some(local) = caps.name("local") {
+        out.push('+');
+        let normalized_local = local
+            .as_str()
+            .split(['-', '_', '.'])
+            .map(|seg| {
+                if seg.bytes().all(|b| b.is_ascii_digit()) {
+                    trim_numeric(seg)
+                } else {
+                    seg.to_ascii_lowercase()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(".");
+        out.push_str(&normalized_local);
+    }
+
+    if out.contains('-') {
+        return Err(format!(
+            "Invalid PEP 440 wheel version segment: {version:?}"
+        ));
+    }
+    Ok(out)
+}
+
 /// Preserve the existing WinRT-only renderer API and byte-for-byte output.
 pub fn render_package_json(input: &PackageManifestInput<'_>) -> String {
     render_bindings_package_json(&BindingsPackageManifestInput {
@@ -235,6 +335,7 @@ import io
 import os
 from pathlib import Path
 import re
+import stat
 import tarfile
 import tomllib
 from typing import Any
@@ -242,25 +343,50 @@ import zipfile
 
 
 _FIXED_TIME = (2020, 1, 1, 0, 0, 0)
-_PRERELEASE_RE = re.compile(
-    r"^(\d+(?:\.\d+)*)-(alpha|beta|preview|pre|rc)\.(\d+)$", re.IGNORECASE
+_PEP440_RE = re.compile(
+    r"^v?"
+    r"(?:(?P<epoch>[0-9]+)!)?"
+    r"(?P<release>[0-9]+(?:\.[0-9]+)*)"
+    r"(?:[-_.]?(?P<pre_l>alpha|a|beta|b|preview|pre|c|rc)[-_.]?(?P<pre_n>[0-9]+)?)?"
+    r"(?:(?:-(?P<post_n1>[0-9]+))|(?:[-_.]?(?P<post_l>post|rev|r)[-_.]?(?P<post_n2>[0-9]+)?))?"
+    r"(?:[-_.]?(?P<dev_l>dev)[-_.]?(?P<dev_n>[0-9]+)?)?"
+    r"(?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?$",
+    re.IGNORECASE,
 )
-_PRERELEASE_MAP = {
+_PRE_MAP = {
     "alpha": "a",
+    "a": "a",
     "beta": "b",
+    "b": "b",
     "preview": "rc",
     "pre": "rc",
+    "c": "rc",
     "rc": "rc",
 }
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
 
 
 def _fs_path(path: Path | str) -> str:
-    text = os.path.abspath(os.fspath(path))
-    if os.name == "nt" and len(text) >= 248 and not text.startswith("\\\\?\\"):
+    text = os.fspath(path)
+    if os.name == "nt" and text.startswith("\\\\?\\"):
+        return text
+    text = os.path.abspath(text)
+    if os.name == "nt" and len(text) >= 240:
         if text.startswith("\\\\"):
             return "\\\\?\\UNC\\" + text[2:]
         return "\\\\?\\" + text
     return text
+
+
+def _lstat_no_link(path: Path | str, role: str) -> os.stat_result:
+    st = os.lstat(_fs_path(path))
+    is_link = stat.S_ISLNK(st.st_mode)
+    if os.name == "nt":
+        attrs = getattr(st, "st_file_attributes", 0)
+        is_link = is_link or bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+    if is_link:
+        raise ValueError(f"Refusing to package linked {role}: {path}")
+    return st
 
 
 def _normalize_dist(name: str) -> str:
@@ -268,16 +394,48 @@ def _normalize_dist(name: str) -> str:
 
 
 def _normalize_version(version: str) -> str:
-    match = _PRERELEASE_RE.match(version)
-    if match:
-        base, kind, number = match.groups()
-        return f"{base}{_PRERELEASE_MAP[kind.lower()]}{number}"
-    return version
+    match = _PEP440_RE.match(version.strip())
+    if not match:
+        raise ValueError(f"Invalid PEP 440 version for wheel emission: {version!r}")
+    parts: list[str] = []
+    epoch = match.group("epoch")
+    if epoch is not None and int(epoch) != 0:
+        parts.append(f"{int(epoch)}!")
+    parts.append(".".join(str(int(seg)) for seg in match.group("release").split(".")))
+    pre_l = match.group("pre_l")
+    if pre_l is not None:
+        pre_n = match.group("pre_n")
+        parts.append(f"{_PRE_MAP[pre_l.lower()]}{int(pre_n) if pre_n is not None else 0}")
+    post_n1 = match.group("post_n1")
+    post_l = match.group("post_l")
+    if post_n1 is not None:
+        parts.append(f".post{int(post_n1)}")
+    elif post_l is not None:
+        post_n2 = match.group("post_n2")
+        parts.append(f".post{int(post_n2) if post_n2 is not None else 0}")
+    if match.group("dev_l") is not None:
+        dev_n = match.group("dev_n")
+        parts.append(f".dev{int(dev_n) if dev_n is not None else 0}")
+    local = match.group("local")
+    if local is not None:
+        local_segs = [
+            str(int(seg)) if seg.isdigit() else seg.lower()
+            for seg in re.split(r"[-_.]", local)
+        ]
+        parts.append("+" + ".".join(local_segs))
+    result = "".join(parts)
+    if "-" in result:
+        raise ValueError(f"Invalid PEP 440 wheel version segment: {version!r}")
+    return result
 
 
 def _load_config() -> dict[str, Any]:
     root = Path.cwd().resolve()
-    with open(_fs_path(root / "pyproject.toml"), "rb") as stream:
+    manifest_path = root / "pyproject.toml"
+    manifest_st = _lstat_no_link(manifest_path, "manifest")
+    if not stat.S_ISREG(manifest_st.st_mode):
+        raise ValueError(f"Refusing to read non-regular manifest: {manifest_path}")
+    with open(_fs_path(manifest_path), "rb") as stream:
         data = tomllib.load(stream)
     project = data["project"]
     tool = data.get("tool", {}).get("dynwinrt", {})
@@ -346,16 +504,39 @@ def _dist_info_files(cfg: dict[str, Any]) -> dict[str, bytes]:
 
 
 def _iter_package_files(cfg: dict[str, Any]) -> list[tuple[str, str]]:
-    pkg_dir = cfg["root"] / cfg["package_dir"] / cfg["import_name"]
+    pkg_parent = cfg["root"] / cfg["package_dir"]
+    parent_st = _lstat_no_link(pkg_parent, "package directory")
+    if not stat.S_ISDIR(parent_st.st_mode):
+        raise NotADirectoryError(f"Package directory is not a directory: {pkg_parent}")
+    pkg_dir = pkg_parent / cfg["import_name"]
+    pkg_st = _lstat_no_link(pkg_dir, "package directory")
+    if not stat.S_ISDIR(pkg_st.st_mode):
+        raise NotADirectoryError(f"Package source directory is not a directory: {pkg_dir}")
     pkg_fs = _fs_path(pkg_dir)
+
+    def _raise_walk_error(err: OSError) -> None:
+        raise err
+
     entries: list[tuple[str, str]] = []
-    for dirpath, dirnames, filenames in os.walk(pkg_fs):
-        dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+    for dirpath, dirnames, filenames in os.walk(
+        pkg_fs, followlinks=False, onerror=_raise_walk_error
+    ):
+        kept_dirs: list[str] = []
+        for dirname in sorted(dirnames):
+            if dirname == "__pycache__":
+                continue
+            child_dir = _fs_path(os.path.join(dirpath, dirname))
+            _lstat_no_link(child_dir, "directory")
+            kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
         rel_dir = os.path.relpath(dirpath, pkg_fs)
         for filename in sorted(filenames):
             if filename.endswith((".pyc", ".pyo")):
                 continue
-            full = os.path.join(dirpath, filename)
+            full = _fs_path(os.path.join(dirpath, filename))
+            file_st = _lstat_no_link(full, "file")
+            if not stat.S_ISREG(file_st.st_mode):
+                raise ValueError(f"Refusing to package non-regular entry: {full}")
             rel = filename if rel_dir == "." else f"{rel_dir}/{filename}"
             arc = f"{cfg['import_name']}/{rel.replace(os.sep, '/')}"
             entries.append((arc, full))
@@ -439,9 +620,17 @@ def build_editable(
     metadata_directory: str | None = None,
 ) -> str:
     cfg = _load_config()
+    pkg_parent = cfg["root"] / cfg["package_dir"]
+    parent_st = _lstat_no_link(pkg_parent, "package directory")
+    if not stat.S_ISDIR(parent_st.st_mode):
+        raise NotADirectoryError(f"Package directory is not a directory: {pkg_parent}")
+    pkg_dir = pkg_parent / cfg["import_name"]
+    pkg_st = _lstat_no_link(pkg_dir, "package directory")
+    if not stat.S_ISDIR(pkg_st.st_mode):
+        raise NotADirectoryError(f"Package source directory is not a directory: {pkg_dir}")
     _, _, tag = _wheel_tags(cfg)
     filename = f"{cfg['dist']}-{cfg['version']}-{tag}.whl"
-    src_dir = (cfg["root"] / cfg["package_dir"]).resolve()
+    src_dir = pkg_parent.resolve()
     pth = f"{src_dir}\n".encode("utf-8")
     _write_wheel(Path(wheel_directory) / filename, cfg, [(f"{cfg['import_name']}.pth", pth)])
     return filename
@@ -458,7 +647,11 @@ def build_sdist(
         ("PKG-INFO", _dist_info_files(cfg)["METADATA"]),
     ]
     for root_file in ("pyproject.toml", "_dynwinrt_build.py"):
-        with open(_fs_path(cfg["root"] / root_file), "rb") as stream:
+        root_path = cfg["root"] / root_file
+        root_st = _lstat_no_link(root_path, "file")
+        if not stat.S_ISREG(root_st.st_mode):
+            raise ValueError(f"Refusing to package non-regular entry: {root_path}")
+        with open(_fs_path(root_path), "rb") as stream:
             members.append((root_file, stream.read()))
     for arcname, full in _iter_package_files(cfg):
         with open(full, "rb") as stream:
@@ -775,6 +968,51 @@ mod tests {
             python_runtime_dependency_spec("1.4.2"),
             "dynwinrt>=1.4.2,<2.0.0"
         );
+    }
+
+    #[test]
+    fn pep440_version_normalization_matches_release_rules_and_fails_closed() {
+        for (input, expected) in [
+            ("0.1.0", "0.1.0"),
+            ("1.2.3", "1.2.3"),
+            ("0.1.0-alpha.1", "0.1.0a1"),
+            ("0.1.0-a.1", "0.1.0a1"),
+            ("0.1.0-alpha1", "0.1.0a1"),
+            ("0.1.0-beta.2", "0.1.0b2"),
+            ("0.1.0-rc.2", "0.1.0rc2"),
+            ("0.1.0-pre.3", "0.1.0rc3"),
+            ("0.1.0-preview.24", "0.1.0rc24"),
+            ("0.1.0-dev.1", "0.1.0.dev1"),
+            ("0.1.0-dev1", "0.1.0.dev1"),
+            ("0.1.0-post.5", "0.1.0.post5"),
+            ("0.1.0-1", "0.1.0.post1"),
+            ("0.1.0a1", "0.1.0a1"),
+            ("0.1.0b2", "0.1.0b2"),
+            ("0.1.0rc3", "0.1.0rc3"),
+            ("0.1.0.dev4", "0.1.0.dev4"),
+            ("0.1.0.post5", "0.1.0.post5"),
+            ("0.1.0-alpha.1.dev.2", "0.1.0a1.dev2"),
+            ("0.1.0-rc.1.post.2", "0.1.0rc1.post2"),
+            ("0.1.0+build-1", "0.1.0+build.1"),
+        ] {
+            assert_eq!(
+                normalize_pep440_version(input).unwrap(),
+                expected,
+                "version {input}"
+            );
+        }
+        for invalid in [
+            "0.1.0-foo.1",
+            "0.1.0-snapshot",
+            "0.1.0-rc.1-extra",
+            "not-a-version",
+            "",
+        ] {
+            assert!(
+                normalize_pep440_version(invalid).is_err(),
+                "expected error for invalid PEP 440 version {invalid:?}"
+            );
+        }
     }
 
     #[test]

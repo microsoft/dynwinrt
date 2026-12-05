@@ -1358,17 +1358,47 @@ fn run() -> Result<(), String> {
             if lang == "py" && !dry_run {
                 write_python_pyinstaller_hooks(output_dir, final_output_dir)?;
                 write_python_package_manifest(output_dir, final_output_dir)?;
-                write_python_generator_metadata(output_dir)?;
-                let files = write_python_generated_inventory(output_dir, pyi)?;
-                python_output_paths::warn(final_output_dir, &files)?;
+                let previous_emitted_wheel = read_python_emitted_wheel(output_dir)?;
+                let mut recorded_emitted_wheel = previous_emitted_wheel.clone();
                 if emit_wheel {
                     let metadata = python_distribution_metadata(output_dir, final_output_dir)?;
-                    let staged_wheel = python_wheel::emit_wheel(output_dir, &metadata)?;
+                    if let Some(transaction) = output_transaction.as_ref() {
+                        let src_key = com::windows_relative_path_key("src")?;
+                        let pkg_key = com::windows_relative_path_key(&format!(
+                            "src/{}",
+                            metadata.import_name
+                        ))?;
+                        let dist_key = com::windows_relative_path_key("dist")?;
+                        for link in transaction.retained_links() {
+                            if link.windows_key == src_key
+                                || link.windows_key == pkg_key
+                                || link.windows_key.starts_with(&format!("{pkg_key}/"))
+                                || link.windows_key == dist_key
+                                || link.windows_key.starts_with(&format!("{dist_key}/"))
+                            {
+                                return Err(format!(
+                                    "Refusing to emit wheel with linked entry '{}' under packaged source or dist directory",
+                                    link.display_path
+                                ));
+                            }
+                        }
+                    }
+                    let staged_wheel = python_wheel::emit_wheel(
+                        output_dir,
+                        &metadata,
+                        previous_emitted_wheel.as_deref(),
+                    )?;
+                    if let Some(name) = staged_wheel.file_name().and_then(|n| n.to_str()) {
+                        recorded_emitted_wheel = Some(name.to_string());
+                    }
                     let relative = staged_wheel
                         .strip_prefix(output_dir)
                         .unwrap_or(&staged_wheel);
                     emitted_wheel = Some(final_output_dir.join(relative));
                 }
+                write_python_generator_metadata(output_dir, recorded_emitted_wheel)?;
+                let files = write_python_generated_inventory(output_dir, pyi)?;
+                python_output_paths::warn(final_output_dir, &files)?;
             }
             if let Some(transaction) = output_transaction.take() {
                 transaction.commit()?;
@@ -6368,6 +6398,10 @@ impl OutputTransaction {
         &self.stage_dir
     }
 
+    fn retained_links(&self) -> &[RetainedLink] {
+        &self.retained_links
+    }
+
     fn commit(mut self) -> Result<(), String> {
         validate_transaction_owner(&self.stage_dir, &self.nonce)?;
         validate_retained_links(&self.stage_dir, &self.retained_links)?;
@@ -7175,6 +7209,7 @@ fn python_distribution_metadata(
 
 fn cleanup_legacy_python_packaging_files(output_dir: &Path) -> Result<(), String> {
     let legacy_paths = ["setup.cfg", "MANIFEST.in", "src/_dynwinrt_build/wheel.py"];
+    let mut removed_legacy_wheel_hook = false;
     for rel in legacy_paths {
         let rel_path = Path::new(rel);
         let full = output_dir.join(rel_path);
@@ -7199,14 +7234,19 @@ fn cleanup_legacy_python_packaging_files(output_dir: &Path) -> Result<(), String
                     full.display()
                 )
             })?;
+            if rel == "src/_dynwinrt_build/wheel.py" {
+                removed_legacy_wheel_hook = true;
+            }
         }
     }
-    let legacy_build_dir = output_dir.join("src").join("_dynwinrt_build");
-    if let Ok(meta) = fs::symlink_metadata(&legacy_build_dir)
-        && !is_link_or_reparse_point(&meta)
-        && meta.is_dir()
-    {
-        let _ = fs::remove_dir(&legacy_build_dir);
+    if removed_legacy_wheel_hook {
+        let legacy_build_dir = output_dir.join("src").join("_dynwinrt_build");
+        if let Ok(meta) = fs::symlink_metadata(&legacy_build_dir)
+            && !is_link_or_reparse_point(&meta)
+            && meta.is_dir()
+        {
+            let _ = fs::remove_dir(&legacy_build_dir);
+        }
     }
     Ok(())
 }
@@ -7243,6 +7283,8 @@ struct PythonGeneratorMetadata {
     generator_version: String,
     #[serde(default)]
     layout: Option<PythonPackageLayout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    emitted_wheel: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -7490,17 +7532,50 @@ fn validate_python_generator_version_against(
     Ok(())
 }
 
-fn write_python_generator_metadata(output_dir: &Path) -> Result<(), String> {
-    write_python_layout_metadata(&python_output_layout(output_dir)?)
+fn read_python_emitted_wheel(output_dir: &Path) -> Result<Option<String>, String> {
+    let path = output_dir.join(PYTHON_GENERATOR_METADATA);
+    match fs::read_to_string(&path) {
+        Ok(content) => {
+            let metadata: PythonGeneratorMetadata = serde_json::from_str(&content)
+                .map_err(|error| format!("Invalid {}: {error}", path.display()))?;
+            if let Some(ref name) = metadata.emitted_wheel
+                && !python_wheel::is_safe_wheel_filename(name)
+            {
+                return Err(python_regeneration_error(
+                    output_dir,
+                    &format!("Invalid recorded emitted_wheel filename {name:?}"),
+                ));
+            }
+            Ok(metadata.emitted_wheel)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("Failed to read {}: {error}", path.display())),
+    }
+}
+
+fn write_python_generator_metadata(
+    output_dir: &Path,
+    emitted_wheel: Option<String>,
+) -> Result<(), String> {
+    write_python_layout_metadata_with_wheel(&python_output_layout(output_dir)?, emitted_wheel)
 }
 
 fn write_python_layout_metadata(layout: &PythonOutputLayout) -> Result<(), String> {
+    let preserved_wheel = read_python_emitted_wheel(&layout.project_root)?;
+    write_python_layout_metadata_with_wheel(layout, preserved_wheel)
+}
+
+fn write_python_layout_metadata_with_wheel(
+    layout: &PythonOutputLayout,
+    emitted_wheel: Option<String>,
+) -> Result<(), String> {
     let metadata = PythonGeneratorMetadata {
         generator_version: env!("CARGO_PKG_VERSION").into(),
         layout: Some(PythonPackageLayout {
             version: 1,
             import_name: layout.import_name.clone(),
         }),
+        emitted_wheel,
     };
     let content = serde_json::to_string_pretty(&metadata)
         .map_err(|error| format!("Failed to serialize Python generator metadata: {error}"))?;

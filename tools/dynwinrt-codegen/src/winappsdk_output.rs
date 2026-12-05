@@ -873,22 +873,29 @@ impl Bundle {
                 Err(error) => return Err(format!("Cannot inspect {}: {error}", path.display())),
             }
         }
+        let mut removed_legacy_wheel_hook = false;
         for relative in self.manifest.files.keys() {
             if !self.contents.contains_key(relative) {
                 let path = output.join(relative);
                 match fs::remove_file(&path) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if relative == "src/_dynwinrt_build/wheel.py" {
+                            removed_legacy_wheel_hook = true;
+                        }
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(format!("Cannot remove {}: {error}", path.display())),
                 }
             }
         }
-        let legacy_build_dir = output.join("src").join("_dynwinrt_build");
-        if let Ok(meta) = fs::symlink_metadata(&legacy_build_dir)
-            && !super::is_link_or_reparse_point(&meta)
-            && meta.is_dir()
-        {
-            let _ = fs::remove_dir(&legacy_build_dir);
+        if removed_legacy_wheel_hook {
+            let legacy_build_dir = output.join("src").join("_dynwinrt_build");
+            if let Ok(meta) = fs::symlink_metadata(&legacy_build_dir)
+                && !super::is_link_or_reparse_point(&meta)
+                && meta.is_dir()
+            {
+                let _ = fs::remove_dir(&legacy_build_dir);
+            }
         }
         for (relative, bytes) in &self.contents {
             let path = output.join(relative);

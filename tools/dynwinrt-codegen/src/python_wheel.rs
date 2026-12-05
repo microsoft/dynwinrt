@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use miniz_oxide::deflate::compress_to_vec;
 use sha2::{Digest, Sha256};
 
-use dynwinrt_codegen::codegen::package::PythonDistributionMetadata;
+use dynwinrt_codegen::codegen::package::{PythonDistributionMetadata, normalize_pep440_version};
 
 #[cfg(windows)]
 fn fs_path(path: &Path) -> PathBuf {
@@ -33,13 +33,25 @@ fn fs_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+pub(crate) fn is_safe_wheel_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', ':', '\0'])
+        && name.ends_with(".whl")
+}
+
 /// Write `{dist}-{version}-{tag}.whl` into `<project_root>/dist/` and return its path.
+/// If `previous_emitted_wheel` is supplied and differs from the newly emitted wheel name,
+/// removes only that previously generator-owned wheel file without touching arbitrary
+/// user or other-version wheels in `dist/`.
 pub(crate) fn emit_wheel(
     project_root: &Path,
     metadata: &PythonDistributionMetadata,
+    previous_emitted_wheel: Option<&str>,
 ) -> Result<PathBuf, String> {
     let dist = normalize_dist_name(&metadata.distribution_name);
-    let version = normalize_pep440_version(&metadata.package_version);
+    let version = normalize_pep440_version(&metadata.package_version)?;
     let (pure, wheel_tags, file_tag) = if metadata.platform_tags.is_empty() {
         (
             true,
@@ -168,41 +180,42 @@ pub(crate) fn emit_wheel(
             .map_err(|error| format!("Failed to create {}: {error}", dist_dir.display()))?;
     }
 
-    // Remove stale wheels for this distribution (for example when switching between
-    // pure py3-none-any and platform-tagged wheels) without touching unrelated files.
-    let stale_prefix = format!("{dist}-");
-    let mut existing = fs::read_dir(&dist_dir_fs)
-        .map_err(|error| format!("Failed to read {}: {error}", dist_dir.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("Failed to read entry in {}: {error}", dist_dir.display()))?;
-    existing.sort_by_key(|entry| entry.file_name());
-    for entry in existing {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.starts_with(&stale_prefix)
-            && name_str.ends_with(".whl")
-            && name_str != wheel_name
-        {
-            let entry_path = entry.path();
-            let entry_meta = fs::symlink_metadata(&entry_path).map_err(|error| {
-                format!(
-                    "Failed to inspect stale wheel {}: {error}",
-                    entry_path.display()
-                )
-            })?;
-            if super::is_link_or_reparse_point(&entry_meta) {
-                return Err(format!(
-                    "Refusing to remove linked wheel entry '{}'",
-                    entry_path.display()
-                ));
+    // Remove only the previously recorded generator-owned wheel (for example when
+    // switching between pure py3-none-any and platform-tagged wheels), never arbitrary
+    // user or other-release wheels placed under dist/.
+    if let Some(prev_name) = previous_emitted_wheel
+        && prev_name != wheel_name
+    {
+        if !is_safe_wheel_filename(prev_name) {
+            return Err(format!(
+                "Invalid recorded emitted_wheel filename {prev_name:?}"
+            ));
+        }
+        let prev_path = dist_dir.join(prev_name);
+        let prev_path_fs = fs_path(&prev_path);
+        match fs::symlink_metadata(&prev_path_fs) {
+            Ok(prev_meta) => {
+                if super::is_link_or_reparse_point(&prev_meta) {
+                    return Err(format!(
+                        "Refusing to remove linked wheel entry '{}'",
+                        prev_path.display()
+                    ));
+                }
+                if prev_meta.is_file() {
+                    fs::remove_file(&prev_path_fs).map_err(|error| {
+                        format!(
+                            "Failed to remove previously emitted wheel {}: {error}",
+                            prev_path.display()
+                        )
+                    })?;
+                }
             }
-            if entry_meta.is_file() {
-                fs::remove_file(&entry_path).map_err(|error| {
-                    format!(
-                        "Failed to remove stale wheel {}: {error}",
-                        entry_path.display()
-                    )
-                })?;
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "Failed to inspect previously emitted wheel {}: {error}",
+                    prev_path.display()
+                ));
             }
         }
     }
@@ -278,25 +291,6 @@ fn normalize_dist_name(name: &str) -> String {
         }
     }
     out
-}
-
-fn normalize_pep440_version(version: &str) -> String {
-    if let Some((base, pre)) = version.split_once('-')
-        && let Some((kind, number)) = pre.split_once('.')
-        && !number.is_empty()
-        && number.bytes().all(|b| b.is_ascii_digit())
-    {
-        let mapped = match kind.to_ascii_lowercase().as_str() {
-            "alpha" => Some("a"),
-            "beta" => Some("b"),
-            "preview" | "pre" | "rc" => Some("rc"),
-            _ => None,
-        };
-        if let Some(tag) = mapped {
-            return format!("{base}{tag}{number}");
-        }
-    }
-    version.to_string()
 }
 
 fn csv_escape_arcname(name: &str) -> String {
@@ -429,4 +423,115 @@ fn build_zip(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
     out.extend_from_slice(&0_u16.to_le_bytes()); // comment len
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dynwinrt_codegen::codegen::package::PythonPackageManifestInput;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_project(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dynwinrt-wheel-{tag}-{}-{}",
+            std::process::id(),
+            NEXT_TEST.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src/demo_pkg")).unwrap();
+        fs::write(dir.join("src/demo_pkg/__init__.py"), "# demo\n").unwrap();
+        dir
+    }
+
+    fn demo_metadata(version: &str) -> PythonDistributionMetadata {
+        PythonDistributionMetadata::new(
+            &PythonPackageManifestInput {
+                distribution_name: "demo-pkg",
+                import_name: "demo_pkg",
+                package_version: version,
+                runtime_version: "0.1.0",
+                namespace_packages: &[],
+            },
+            false,
+            &[],
+        )
+    }
+
+    #[test]
+    fn emit_wheel_rejects_invalid_pep440_versions_and_normalizes_prerelease_tags() {
+        let root = temp_project("ver");
+        let bad = emit_wheel(&root, &demo_metadata("0.1.0-foo.1"), None);
+        assert!(bad.is_err(), "expected error for invalid PEP 440 version");
+        assert!(
+            bad.unwrap_err().contains("Invalid PEP 440 version"),
+            "expected clear PEP 440 error"
+        );
+
+        let dev_whl = emit_wheel(&root, &demo_metadata("0.1.0-dev.1"), None).unwrap();
+        assert_eq!(
+            dev_whl.file_name().unwrap().to_string_lossy(),
+            "demo_pkg-0.1.0.dev1-py3-none-any.whl"
+        );
+
+        let post_whl = emit_wheel(
+            &root,
+            &demo_metadata("0.1.0-1"),
+            Some("demo_pkg-0.1.0.dev1-py3-none-any.whl"),
+        )
+        .unwrap();
+        assert_eq!(
+            post_whl.file_name().unwrap().to_string_lossy(),
+            "demo_pkg-0.1.0.post1-py3-none-any.whl"
+        );
+        assert!(!dev_whl.exists(), "previous owned wheel should be removed");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn emit_wheel_refuses_linked_entries_inside_package_source_nontransactional() {
+        let root = temp_project("link");
+        let outside_dir = std::env::temp_dir().join(format!(
+            "dynwinrt-wheel-outside-{}-{}",
+            std::process::id(),
+            NEXT_TEST.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&outside_dir);
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("secret.py");
+        fs::write(&outside_file, "SECRET = 1\n").unwrap();
+
+        let file_link = root.join("src").join("demo_pkg").join("linked_file.py");
+        if std::os::windows::fs::symlink_file(&outside_file, &file_link).is_ok() {
+            let err = emit_wheel(&root, &demo_metadata("0.1.0"), None).unwrap_err();
+            assert!(
+                err.contains("Refusing to package linked entry"),
+                "unexpected error: {err}"
+            );
+            fs::remove_file(&file_link).unwrap();
+        }
+
+        let dir_link = root.join("src").join("demo_pkg").join("linked_sub");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&dir_link)
+            .arg(&outside_dir)
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let err = emit_wheel(&root, &demo_metadata("0.1.0"), None).unwrap_err();
+        assert!(
+            err.contains("Refusing to package linked entry"),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_dir(&dir_link);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside_dir);
+    }
 }

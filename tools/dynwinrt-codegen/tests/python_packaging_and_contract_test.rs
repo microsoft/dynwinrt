@@ -642,9 +642,21 @@ fn emit_wheel_cleans_stale_wheels_handles_long_paths_and_refuses_symlinks() {
     assert_eq!(pure_wheels.len(), 1);
     assert!(pure_wheels[0].ends_with("-py3-none-any.whl"));
 
-    // Place an unrelated file in dist/ — it must NOT be removed.
+    // Place both an unrelated distribution wheel AND an unowned same-distribution wheel
+    // in dist/ — neither may be removed because stale cleanup is ownership-based.
     let unrelated = project.join("dist/other_pkg-1.0.0-py3-none-any.whl");
+    let unowned_same_dist = project.join("dist/stale_pkg-9.9.9-py3-none-any.whl");
     fs::write(&unrelated, b"keep-me").unwrap();
+    fs::write(&unowned_same_dist, b"keep-same-dist-user-wheel").unwrap();
+
+    let gen_meta_before: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(project.join(".dynwinrt-generator.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        gen_meta_before["emitted_wheel"],
+        "stale_pkg-0.1.0-py3-none-any.whl"
+    );
 
     succeeded(
         &Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
@@ -674,7 +686,7 @@ fn emit_wheel_cleans_stale_wheels_handles_long_paths_and_refuses_symlinks() {
         !after_wheels
             .iter()
             .any(|n| n.ends_with("stale_pkg-0.1.0-py3-none-any.whl")),
-        "stale pure wheel must be removed: {after_wheels:?}"
+        "previously emitted pure wheel must be removed: {after_wheels:?}"
     );
     assert!(
         after_wheels
@@ -683,6 +695,18 @@ fn emit_wheel_cleans_stale_wheels_handles_long_paths_and_refuses_symlinks() {
         "new platform wheel must exist: {after_wheels:?}"
     );
     assert_eq!(fs::read(&unrelated).unwrap(), b"keep-me");
+    assert_eq!(
+        fs::read(&unowned_same_dist).unwrap(),
+        b"keep-same-dist-user-wheel"
+    );
+    let gen_meta_after: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(project.join(".dynwinrt-generator.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        gen_meta_after["emitted_wheel"],
+        "stale_pkg-0.1.0-py3-none-win_amd64.whl"
+    );
 
     // 2. Refuse linked/junction dist/ directory.
     let linked_project = fixture.0.join("linked_pkg");
@@ -817,12 +841,14 @@ fn legacy_setuptools_layout_files_are_cleaned_up_while_user_files_stay() {
     assert!(!project.join("src/_dynwinrt_build/wheel.py").exists());
     assert!(!project.join("src/_dynwinrt_build").exists());
 
-    // User-authored setup.cfg (not in inventory / no generated header) must NOT be touched.
+    // User-authored setup.cfg (not in inventory / no generated header) and an
+    // unrelated empty src/_dynwinrt_build directory must NOT be touched.
     fs::write(
         project.join("setup.cfg"),
         "[flake8]\nmax-line-length = 120\n",
     )
     .unwrap();
+    fs::create_dir_all(project.join("src/_dynwinrt_build")).unwrap();
     succeeded(
         &Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
             .args(["generate", "--winmd"])
@@ -842,6 +868,191 @@ fn legacy_setuptools_layout_files_are_cleaned_up_while_user_files_stay() {
         fs::read_to_string(project.join("setup.cfg")).unwrap(),
         "[flake8]\nmax-line-length = 120\n"
     );
+    assert!(
+        project.join("src/_dynwinrt_build").is_dir(),
+        "unrelated empty src/_dynwinrt_build directory must not be removed"
+    );
+}
+
+#[test]
+fn build_backend_and_transactional_emit_wheel_reject_links_missing_source_and_bad_versions() {
+    let fixture = Fixture::new("backend-hardening");
+    let winmd = fixture.0.join("Fixture.winmd");
+    synthetic_winmd(&winmd);
+    let project = fixture.0.join("hardened_pkg");
+    let python = common::resolve_python();
+
+    succeeded(
+        &Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&winmd)
+            .args([
+                "--namespace",
+                "Contoso.Packaging",
+                "--lang",
+                "py",
+                "--output",
+            ])
+            .arg(&project)
+            .output()
+            .unwrap(),
+    );
+
+    // 1. Python _dynwinrt_build._normalize_version matches PEP 440 / prepare_python_release.py
+    //    and fails closed on unsupported hyphenated strings.
+    let ver_probe = r#"
+import sys
+sys.path.insert(0, sys.argv[1])
+import _dynwinrt_build as backend
+
+cases = [
+    ("0.1.0", "0.1.0"),
+    ("0.1.0-alpha.1", "0.1.0a1"),
+    ("0.1.0-beta.2", "0.1.0b2"),
+    ("0.1.0-rc.2", "0.1.0rc2"),
+    ("0.1.0-pre.3", "0.1.0rc3"),
+    ("0.1.0-preview.24", "0.1.0rc24"),
+    ("0.1.0-dev.1", "0.1.0.dev1"),
+    ("0.1.0-post.5", "0.1.0.post5"),
+    ("0.1.0-1", "0.1.0.post1"),
+    ("0.1.0a1", "0.1.0a1"),
+    ("0.1.0+build-1", "0.1.0+build.1"),
+]
+for raw, expected in cases:
+    assert backend._normalize_version(raw) == expected, (raw, backend._normalize_version(raw), expected)
+
+for bad in ("0.1.0-foo.1", "0.1.0-snapshot", "0.1.0-rc.1-extra", "not-a-version", ""):
+    try:
+        backend._normalize_version(bad)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"expected ValueError for {bad!r}")
+print("py-pep440-ok")
+"#;
+    let ver_out = Command::new(&python)
+        .args(["-I", "-c", ver_probe])
+        .arg(&project)
+        .output()
+        .unwrap();
+    succeeded(&ver_out);
+    assert!(String::from_utf8_lossy(&ver_out.stdout).contains("py-pep440-ok"));
+
+    // 2. Symlink / junction inside src/<import_name>/ is rejected by BOTH:
+    //    (a) _dynwinrt_build.py (build_wheel & build_sdist)
+    //    (b) CLI --emit-wheel running inside OutputTransaction (via retained_links check).
+    let outside = fixture.0.join("outside_secret");
+    fs::create_dir_all(&outside).unwrap();
+    let outside_file = outside.join("secret.py");
+    fs::write(&outside_file, "SECRET = 1\n").unwrap();
+
+    let file_link = project
+        .join("src")
+        .join("hardened_pkg")
+        .join("linked_secret.py");
+    let has_file_symlink = std::os::windows::fs::symlink_file(&outside_file, &file_link).is_ok();
+    let dir_link = project.join("src").join("hardened_pkg").join("linked_dir");
+    if !has_file_symlink {
+        let status = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&dir_link)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+    }
+
+    let backend_link_probe = r#"
+import os, pathlib, sys
+project = pathlib.Path(sys.argv[1])
+out_dir = pathlib.Path(sys.argv[2])
+out_dir.mkdir(parents=True, exist_ok=True)
+os.chdir(project)
+sys.path.insert(0, str(project))
+import _dynwinrt_build as backend
+for fn in (backend.build_wheel, backend.build_sdist):
+    try:
+        fn(str(out_dir))
+    except ValueError as exc:
+        assert "Refusing to package linked" in str(exc), (fn.__name__, exc)
+    else:
+        raise AssertionError(f"expected ValueError from {fn.__name__}")
+print("backend-link-rejected")
+"#;
+    let link_check = Command::new(&python)
+        .args(["-I", "-c", backend_link_probe])
+        .arg(&project)
+        .arg(fixture.0.join("link_out"))
+        .output()
+        .unwrap();
+    succeeded(&link_check);
+    assert!(String::from_utf8_lossy(&link_check.stdout).contains("backend-link-rejected"));
+
+    // Transactional CLI --emit-wheel must ALSO refuse the link inside src/hardened_pkg/.
+    let tx_err = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(&winmd)
+        .args([
+            "--namespace",
+            "Contoso.Packaging",
+            "--lang",
+            "py",
+            "--emit-wheel",
+            "--output",
+        ])
+        .arg(&project)
+        .output()
+        .unwrap();
+    assert!(
+        !tx_err.status.success(),
+        "transactional --emit-wheel must fail closed on linked entry inside src/<pkg>"
+    );
+    let tx_stderr = String::from_utf8_lossy(&tx_err.stderr);
+    assert!(
+        tx_stderr.contains("Refusing to emit wheel with linked entry"),
+        "{tx_stderr}"
+    );
+    assert!(!project.join("dist").exists());
+
+    if has_file_symlink {
+        fs::remove_file(&file_link).unwrap();
+    } else {
+        fs::remove_dir(&dir_link).unwrap();
+    }
+
+    // 3. Missing src/<import_name> causes _dynwinrt_build.py build_wheel/build_sdist/build_editable
+    //    to fail closed rather than silently emitting a .dist-info-only wheel.
+    fs::remove_dir_all(project.join("src/hardened_pkg")).unwrap();
+    let missing_probe = r#"
+import os, pathlib, sys
+project = pathlib.Path(sys.argv[1])
+out_dir = pathlib.Path(sys.argv[2])
+out_dir.mkdir(parents=True, exist_ok=True)
+os.chdir(project)
+sys.path.insert(0, str(project))
+import _dynwinrt_build as backend
+for fn in (backend.build_wheel, backend.build_sdist, backend.build_editable):
+    try:
+        fn(str(out_dir))
+    except FileNotFoundError:
+        pass
+    else:
+        raise AssertionError(f"expected FileNotFoundError from {fn.__name__}")
+assert list(out_dir.iterdir()) == []
+print("missing-src-failed-closed")
+"#;
+    let missing_check = Command::new(&python)
+        .args(["-I", "-c", missing_probe])
+        .arg(&project)
+        .arg(fixture.0.join("missing_out"))
+        .output()
+        .unwrap();
+    succeeded(&missing_check);
+    assert!(String::from_utf8_lossy(&missing_check.stdout).contains("missing-src-failed-closed"));
 }
 
 #[test]
