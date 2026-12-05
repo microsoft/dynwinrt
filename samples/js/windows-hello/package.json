@@ -7,12 +7,13 @@
   "scripts": {
     "generate": "powershell -NoProfile -ExecutionPolicy Bypass -File ./generate.ps1",
     "check": "node check.js",
-    "start": "electron ."
+    "start": "electron .",
+    "postinstall": "install-electron"
   },
   "dependencies": {
     "@microsoft/dynwinrt": "file:../../../bindings/js"
   },
   "devDependencies": {
-    "electron": "^41.10.6"
+    "electron": "^45.5.0"
   }
 }
