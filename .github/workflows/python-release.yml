@@ -43,7 +43,7 @@ jobs:
       python_version: ${{ steps.version.outputs.python_version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - name: Validate release metadata and tag
@@ -92,13 +92,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { python: '3.11', tag: cp311 }
-          - { python: '3.12', tag: cp312 }
-          - { python: '3.13', tag: cp313 }
-          - { python: '3.14', tag: cp314 }
+          - { python: '3.11', python_tag: cp311, abi_tag: cp311 }
+          - { python: '3.12', python_tag: cp312, abi_tag: cp312 }
+          - { python: '3.13', python_tag: cp313, abi_tag: cp313 }
+          - { python: '3.14', python_tag: cp314, abi_tag: cp314 }
+          - { python: '3.14t', python_tag: cp314, abi_tag: cp314t }
+          - { python: '3.15', python_tag: cp315, abi_tag: cp315 }
+          - { python: '3.15t', python_tag: cp315, abi_tag: cp315t }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
           architecture: x64
@@ -108,7 +111,8 @@ jobs:
         env:
           VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          python -c "import platform, sys; assert platform.machine().lower() in ('amd64', 'x86_64'); assert f'{sys.version_info.major}.{sys.version_info.minor}' == '${{ matrix.python }}'"
+          python -c "import platform, sys, sysconfig; expected = '${{ matrix.python }}'; ft = expected.endswith('t'); minor = expected[:-1] if ft else expected; assert platform.machine().lower() in ('amd64', 'x86_64'); assert f'{sys.version_info.major}.{sys.version_info.minor}' == minor; assert bool(sysconfig.get_config_var('Py_GIL_DISABLED')) == ft; assert (not ft) or (sys._is_gil_enabled() is False)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install "maturin>=1.11,<2" "packaging>=24,<27" --quiet
           python eng\release\python\prepare_python_release.py --version $env:VERSION
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -126,12 +130,12 @@ jobs:
             --wheel $wheel[0].FullName `
             --package dynwinrt `
             --version $env:VERSION `
-            --python-tag '${{ matrix.tag }}' `
-            --abi-tag '${{ matrix.tag }}' `
+            --python-tag '${{ matrix.python_tag }}' `
+            --abi-tag '${{ matrix.abi_tag }}' `
             --platform-tag win_amd64
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: python-runtime-${{ matrix.tag }}-x64
+          name: python-runtime-${{ matrix.abi_tag }}-x64
           path: artifacts\runtime\*.whl
           if-no-files-found: error
 
@@ -143,13 +147,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { python: '3.11', tag: cp311 }
-          - { python: '3.12', tag: cp312 }
-          - { python: '3.13', tag: cp313 }
-          - { python: '3.14', tag: cp314 }
+          - { python: '3.11', python_tag: cp311, abi_tag: cp311 }
+          - { python: '3.12', python_tag: cp312, abi_tag: cp312 }
+          - { python: '3.13', python_tag: cp313, abi_tag: cp313 }
+          - { python: '3.14', python_tag: cp314, abi_tag: cp314 }
+          - { python: '3.14t', python_tag: cp314, abi_tag: cp314t }
+          - { python: '3.15', python_tag: cp315, abi_tag: cp315 }
+          - { python: '3.15t', python_tag: cp315, abi_tag: cp315t }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
           architecture: arm64
@@ -159,7 +166,8 @@ jobs:
         env:
           VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          python -c "import platform, struct, sys; assert platform.machine().lower() in ('arm64', 'aarch64'); assert struct.calcsize('P') == 8; assert f'{sys.version_info.major}.{sys.version_info.minor}' == '${{ matrix.python }}'"
+          python -c "import platform, struct, sys, sysconfig; expected = '${{ matrix.python }}'; ft = expected.endswith('t'); minor = expected[:-1] if ft else expected; assert platform.machine().lower() in ('arm64', 'aarch64'); assert struct.calcsize('P') == 8; assert f'{sys.version_info.major}.{sys.version_info.minor}' == minor; assert bool(sysconfig.get_config_var('Py_GIL_DISABLED')) == ft; assert (not ft) or (sys._is_gil_enabled() is False)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install "maturin>=1.11,<2" "packaging>=24,<27" --quiet
           python eng\release\python\prepare_python_release.py --version $env:VERSION
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -177,12 +185,12 @@ jobs:
             --wheel $wheel[0].FullName `
             --package dynwinrt `
             --version $env:VERSION `
-            --python-tag '${{ matrix.tag }}' `
-            --abi-tag '${{ matrix.tag }}' `
+            --python-tag '${{ matrix.python_tag }}' `
+            --abi-tag '${{ matrix.abi_tag }}' `
             --platform-tag win_arm64
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: python-runtime-${{ matrix.tag }}-arm64
+          name: python-runtime-${{ matrix.abi_tag }}-arm64
           path: artifacts\runtime\*.whl
           if-no-files-found: error
 
@@ -191,7 +199,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.8'
           architecture: x64
@@ -232,7 +240,7 @@ jobs:
     runs-on: windows-11-vs2026-arm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
           architecture: arm64
@@ -273,7 +281,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.8'
           architecture: x64
@@ -299,7 +307,7 @@ jobs:
     runs-on: windows-11-vs2026-arm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
           architecture: arm64
@@ -322,19 +330,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { python: '3.11', tag: cp311 }
-          - { python: '3.12', tag: cp312 }
-          - { python: '3.13', tag: cp313 }
-          - { python: '3.14', tag: cp314 }
+          - { python: '3.11', python_tag: cp311, abi_tag: cp311 }
+          - { python: '3.12', python_tag: cp312, abi_tag: cp312 }
+          - { python: '3.13', python_tag: cp313, abi_tag: cp313 }
+          - { python: '3.14', python_tag: cp314, abi_tag: cp314 }
+          - { python: '3.14t', python_tag: cp314, abi_tag: cp314t }
+          - { python: '3.15', python_tag: cp315, abi_tag: cp315 }
+          - { python: '3.15t', python_tag: cp315, abi_tag: cp315t }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
           architecture: x64
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: python-runtime-${{ matrix.tag }}-x64
+          name: python-runtime-${{ matrix.abi_tag }}-x64
           path: artifacts\runtime
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -361,19 +372,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { python: '3.11', tag: cp311 }
-          - { python: '3.12', tag: cp312 }
-          - { python: '3.13', tag: cp313 }
-          - { python: '3.14', tag: cp314 }
+          - { python: '3.11', python_tag: cp311, abi_tag: cp311 }
+          - { python: '3.12', python_tag: cp312, abi_tag: cp312 }
+          - { python: '3.13', python_tag: cp313, abi_tag: cp313 }
+          - { python: '3.14', python_tag: cp314, abi_tag: cp314 }
+          - { python: '3.14t', python_tag: cp314, abi_tag: cp314t }
+          - { python: '3.15', python_tag: cp315, abi_tag: cp315 }
+          - { python: '3.15t', python_tag: cp315, abi_tag: cp315t }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
           architecture: arm64
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: python-runtime-${{ matrix.tag }}-arm64
+          name: python-runtime-${{ matrix.abi_tag }}-arm64
           path: artifacts\runtime
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -402,6 +416,10 @@ jobs:
       - consume-runtime-arm64
     runs-on: windows-latest
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: python-runtime-*
@@ -415,14 +433,12 @@ jobs:
       - name: Require the complete tested release set
         shell: pwsh
         run: |
-          $runtime = @(Get-ChildItem dist\runtime\*.whl)
-          $codegen = @(Get-ChildItem dist\codegen\*.whl)
-          if ($runtime.Count -ne 8) { throw "Expected 8 runtime wheels, found $($runtime.Count)" }
-          if ($codegen.Count -ne 2) { throw "Expected 2 codegen wheels, found $($codegen.Count)" }
-          $all = @($runtime + $codegen)
-          if (($all.Name | Sort-Object -Unique).Count -ne 10) {
-            throw 'Release wheel filenames are not unique'
-          }
+          python -m pip install "packaging>=24,<27" --quiet
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python eng\release\python\verify_python_release.py release-set `
+            --directory dist `
+            --version '${{ needs.validate.outputs.version }}'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: python-release-${{ needs.validate.outputs.version }}

@@ -200,6 +200,7 @@ const RUNTIME_SUPPORT_BODY: &str = "\
 from builtins import property as _property
 from functools import lru_cache
 from importlib import import_module
+from threading import Lock as _threading_lock
 from collections.abc import (
     Callable, Iterable, Iterator, Mapping, MutableMapping, MutableSequence, Sequence,
 )
@@ -299,6 +300,9 @@ def _dynwinrt_delegate_create_with_signature(callback, iid, signature, project_i
     return _dynwinrt_delegate_create(callback, iid, build_owner, needs_signature=needs_signature, require_sync=True)
 
 
+_dynwinrt_delegate_method_lock = _threading_lock()
+
+
 def _dynwinrt_delegate_from_value(value, iid, signature, method_cache, arity, pack_inputs, unpack_result):
     if value.is_released():
         raise RuntimeError('WinRT delegate value has been released')
@@ -308,9 +312,12 @@ def _dynwinrt_delegate_from_value(value, iid, signature, method_cache, arity, pa
     try:
         method = method_cache[0]
         if method is None:
-            from dynwinrt import DynWinRTDelegateMethod
-            method = DynWinRTDelegateMethod.create(iid, signature)
-            method_cache[0] = method
+            with _dynwinrt_delegate_method_lock:
+                method = method_cache[0]
+                if method is None:
+                    from dynwinrt import DynWinRTDelegateMethod
+                    method = DynWinRTDelegateMethod.create(iid, signature)
+                    method_cache[0] = method
         def callback(*args):
             if len(args) != arity:
                 raise TypeError('delegate argument count mismatch')

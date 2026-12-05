@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+mod native_dll_output;
 mod python_output_paths;
 mod win32_census;
 mod win32_output;
@@ -210,6 +211,11 @@ enum Commands {
             requires = "winappsdk_version"
         )]
         winappsdk_bootstrap_path: Vec<String>,
+
+        /// Third-party WinRT component DLL file or directory to bundle in generated Python
+        /// packages; repeat for multiple inputs. Architecture (x64/arm64) comes from each PE.
+        #[arg(long = "native-dll-path", value_name = "PATH", num_args = 1)]
+        native_dll_path: Vec<String>,
     },
 }
 
@@ -413,15 +419,20 @@ fn run() -> Result<(), String> {
             no_pyi,
             winappsdk_version,
             winappsdk_bootstrap_path,
+            native_dll_path,
         } => {
             if lang != "py" && (pyi || no_pyi) {
                 return Err("--pyi and --no-pyi require --lang py".into());
+            }
+            if lang != "py" && !native_dll_path.is_empty() {
+                return Err("--native-dll-path requires --lang py".into());
             }
             let pyi = lang == "py" && !no_pyi;
             let bootstrap_inputs = winappsdk_output::parse_inputs(
                 winappsdk_version.as_deref(),
                 &winappsdk_bootstrap_path,
             )?;
+            let native_dll_inputs = native_dll_output::parse_inputs(&native_dll_path)?;
             // Collect winmd paths from --folder and/or --winmd
             let mut winmd_parts: Vec<String> = Vec::new();
 
@@ -576,6 +587,28 @@ fn run() -> Result<(), String> {
                 },
                 bootstrap_inputs,
             )?;
+            let native_dlls = if lang == "py" {
+                native_dll_output::prepare(output_dir, native_dll_inputs, bootstrap.is_none())?
+            } else {
+                None
+            };
+            let effective_wheel_arches = match (&bootstrap, &native_dlls) {
+                (Some(bootstrap_bundle), Some(native_bundle)) => {
+                    let intersection: BTreeSet<String> = bootstrap_bundle
+                        .architectures()
+                        .intersection(&native_bundle.architectures())
+                        .cloned()
+                        .collect();
+                    if intersection.is_empty() {
+                        return Err(
+                            "Windows App SDK Bootstrap DLLs and --native-dll-path DLLs share no common target architecture (x64/arm64). Supply matching architectures for both bundles."
+                                .into(),
+                        );
+                    }
+                    Some(intersection)
+                }
+                _ => None,
+            };
             if lang == "js" {
                 project::set_import_name(&import_name);
             }
@@ -1311,10 +1344,21 @@ fn run() -> Result<(), String> {
                 }
             }
 
-            if !dry_run && let Some(bootstrap) = bootstrap {
-                bootstrap.write(output_dir, pyi)?;
+            if !dry_run {
+                let owns_wheel_hook = bootstrap.is_none();
+                if let Some(bootstrap) = bootstrap {
+                    bootstrap.write_with_wheel_architectures(
+                        output_dir,
+                        pyi,
+                        effective_wheel_arches.as_ref(),
+                    )?;
+                }
+                if let Some(native_dlls) = native_dlls {
+                    native_dlls.write(output_dir, pyi, owns_wheel_hook)?;
+                }
             }
             if lang == "py" && !dry_run {
+                write_python_pyinstaller_hooks(output_dir, final_output_dir)?;
                 write_python_package_manifest(output_dir, final_output_dir)?;
                 write_python_generator_metadata(output_dir)?;
                 let files = write_python_generated_inventory(output_dir, pyi)?;
@@ -6944,6 +6988,95 @@ fn remove_path_no_follow(path: &Path) -> std::io::Result<()> {
     }
 }
 
+fn write_python_pyinstaller_hooks(
+    output_dir: &Path,
+    final_output_dir: &Path,
+) -> Result<(), String> {
+    let layout = PythonOutputLayout::new(output_dir, final_output_dir)?;
+    let package_root = layout.package_root();
+    if !package_root.is_dir() {
+        return Ok(());
+    }
+    let import_name = &layout.import_name;
+    let distribution_name = import_name.replace('_', "-");
+    let hook_dir = package_root.join("_pyinstaller");
+    ensure_safe_generated_parent(output_dir, &hook_dir.join("__init__.py"))?;
+    let expected_hook = format!("hook-{import_name}.py");
+    if hook_dir.is_dir() {
+        for entry in fs::read_dir(&hook_dir)
+            .map_err(|error| format!("Failed to read {}: {error}", hook_dir.display()))?
+        {
+            let entry =
+                entry.map_err(|error| format!("Failed to read hook directory entry: {error}"))?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("hook-") && name.ends_with(".py") && name != expected_hook {
+                let path = entry.path();
+                if path.is_file()
+                    && fs::read_to_string(&path)
+                        .map(|content| content.starts_with(GENERATED_PYTHON_HEADER))
+                        .unwrap_or(false)
+                {
+                    fs::remove_file(&path).map_err(|error| {
+                        format!("Failed to remove stale hook {}: {error}", path.display())
+                    })?;
+                }
+            }
+        }
+    }
+    let init_content = format!(
+        "{GENERATED_PYTHON_HEADER}\
+from __future__ import annotations\n\
+\n\
+from pathlib import Path\n\
+\n\
+__all__ = [\"get_hook_dirs\"]\n\
+\n\
+\n\
+def get_hook_dirs() -> list[str]:\n\
+\x20   return [str(Path(__file__).resolve().parent)]\n"
+    );
+    let hook_content = format!(
+        "{GENERATED_PYTHON_HEADER}\
+from __future__ import annotations\n\
+\n\
+from importlib import import_module as _import_module\n\
+from typing import Any\n\
+\n\
+\n\
+def _collect() -> tuple[list[str], list[tuple[str, str]]]:\n\
+\x20   try:\n\
+\x20       hooks: Any = _import_module(\"PyInstaller.utils.hooks\")\n\
+\x20   except ModuleNotFoundError as exc:\n\
+\x20       if exc.name not in (\"PyInstaller\", \"PyInstaller.utils\", \"PyInstaller.utils.hooks\"):\n\
+\x20           raise\n\
+\x20       return [], []\n\
+\x20   hidden: list[str] = list(\n\
+\x20       hooks.collect_submodules(\n\
+\x20           \"{import_name}\",\n\
+\x20           filter=lambda name: name != \"{import_name}._pyinstaller\"\n\
+\x20           and not name.startswith(\"{import_name}._pyinstaller.\"),\n\
+\x20       )\n\
+\x20   )\n\
+\x20   collected_datas: list[tuple[str, str]] = list(\n\
+\x20       hooks.copy_metadata(\"{distribution_name}\")\n\
+\x20   )\n\
+\x20   collected_datas.extend(\n\
+\x20       hooks.collect_data_files(\n\
+\x20           \"{import_name}\",\n\
+\x20           includes=[\"_winappsdk.json\", \"_native_dlls.json\", \"_native/**/*\"],\n\
+\x20       )\n\
+\x20   )\n\
+\x20   return hidden, collected_datas\n\
+\n\
+\n\
+hiddenimports, datas = _collect()\n"
+    );
+    write_file(&hook_dir.join("__init__.py"), &init_content)?;
+    write_file(&hook_dir.join(&expected_hook), &hook_content)?;
+    Ok(())
+}
+
 fn write_python_package_manifest(output_dir: &Path, final_output_dir: &Path) -> Result<(), String> {
     let manifest_path = output_dir.join("pyproject.toml");
     let setup_path = output_dir.join("setup.cfg");
@@ -6967,7 +7100,7 @@ fn write_python_package_manifest(output_dir: &Path, final_output_dir: &Path) -> 
     } else {
         Vec::new()
     };
-    let manifest = package::render_python_pyproject_with_winappsdk(
+    let manifest = package::render_python_pyproject_with_bundles(
         &package::PythonPackageManifestInput {
             distribution_name: &distribution_name,
             import_name: &import_name,
@@ -6975,7 +7108,10 @@ fn write_python_package_manifest(output_dir: &Path, final_output_dir: &Path) -> 
             runtime_version: version,
             namespace_packages: &namespace_packages,
         },
-        output_dir.join(winappsdk_output::MANIFEST).is_file(),
+        package::PythonPackageBundleOptions {
+            winappsdk: output_dir.join(winappsdk_output::MANIFEST).is_file(),
+            native_dlls: output_dir.join(native_dll_output::MANIFEST).is_file(),
+        },
     );
     let build_cache_key = python_build_cache_key(output_dir, &import_name)?;
     let setup = package::render_python_setup_cfg(&build_cache_key);
@@ -7005,13 +7141,15 @@ fn python_build_cache_key(output_dir: &Path, import_name: &str) -> Result<String
             hash = hash.wrapping_mul(0x100000001b3);
         }
     }
-    let bundle_manifest = output_dir.join(winappsdk_output::MANIFEST);
-    if bundle_manifest.is_file() {
-        for byte in fs::read(&bundle_manifest)
-            .map_err(|error| format!("Failed to read {}: {error}", bundle_manifest.display()))?
-        {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x100000001b3);
+    for manifest_name in [winappsdk_output::MANIFEST, native_dll_output::MANIFEST] {
+        let bundle_manifest = output_dir.join(manifest_name);
+        if bundle_manifest.is_file() {
+            for byte in fs::read(&bundle_manifest)
+                .map_err(|error| format!("Failed to read {}: {error}", bundle_manifest.display()))?
+            {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
         }
     }
     Ok(format!("{hash:016x}"))
@@ -7106,7 +7244,8 @@ fn prepare_python_output_layout(output_dir: &Path, final_output: &Path) -> Resul
         let previous = python_output_layout(output_dir)?;
         if previous.import_name != layout.import_name {
             // Validate retained resources before relocating their ownership records.
-            winappsdk_output::prepare(output_dir, "py", "dynwinrt", None)?;
+            let existing_winappsdk = winappsdk_output::prepare(output_dir, "py", "dynwinrt", None)?;
+            native_dll_output::prepare(output_dir, None, existing_winappsdk.is_none())?;
             let inventory = output_dir.join(PYTHON_GENERATED_INVENTORY);
             let content = fs::read_to_string(&inventory)
                 .map_err(|error| format!("Failed to read {}: {error}", inventory.display()))?;
@@ -7139,6 +7278,7 @@ fn prepare_python_output_layout(output_dir: &Path, final_output: &Path) -> Resul
                     .map_err(|error| format!("Failed to relocate {}: {error}", source.display()))?;
             }
             winappsdk_output::relocate_python_package(output_dir, &previous, &layout)?;
+            native_dll_output::relocate_python_package(output_dir, &previous, &layout)?;
             write_file(
                 &inventory,
                 &format!(
@@ -7524,6 +7664,7 @@ fn collect_generated_python_files(
         &mut files,
     )?;
     files.extend(winappsdk_output::owned_files(output_dir)?);
+    files.extend(native_dll_output::owned_files(output_dir)?);
     files.sort();
     files.dedup();
     Ok(files)
@@ -7557,7 +7698,9 @@ fn is_generator_owned_python_source_file(
     if !path.is_file() {
         return Ok(false);
     }
-    if winappsdk_output::owns(output_dir, relative)? {
+    if winappsdk_output::owns(output_dir, relative)?
+        || native_dll_output::owns(output_dir, relative)?
+    {
         return Ok(true);
     }
     let package_prefix = python_output_layout(output_dir)?.package_prefix();
@@ -7671,6 +7814,7 @@ fn print_capabilities() {
         "lang.js",
         "lang.py",
         "python.winappsdk-bootstrap-config",
+        "python.native-dll-bundle",
         "javascript.winappsdk-bootstrap-config",
         "input.winmd",
         "input.ref",

@@ -13,9 +13,10 @@ mod values;
 #[cfg(feature = "test-hooks")]
 mod winui_test_hooks;
 
-#[pymodule]
+#[pymodule(gil_used = false)]
 mod dynwinrt {
     use pyo3::prelude::*;
+    use windows::core::Interface;
 
     #[pymodule_init]
     pub(super) fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -34,10 +35,9 @@ from collections.abc import (
     ValuesView as _ValuesView,
 )
 from datetime import datetime as _datetime, timedelta as _timedelta, timezone as _timezone
-from itertools import count as _count
 from contextvars import ContextVar as _ContextVar, copy_context as _copy_context
 from operator import index as _index
-from threading import current_thread as _thread_current_thread, get_ident as _thread_get_ident, local as _thread_local
+from threading import current_thread as _thread_current_thread, local as _thread_local
 from types import TracebackType as _TracebackType
 from typing import Any as _Any, Awaitable as _Awaitable, Callable as _Callable
 from typing import Protocol as _Protocol, TypeVar as _TypeVar
@@ -79,9 +79,15 @@ _active_projected_lifetime_scope = _ContextVar(
     'dynwinrt_active_projected_lifetime_scope',
     default=None,
 )
-_projected_wrapper_cache = _WeakValueDictionary()
-_projected_scope_serial = _count(1)
+_projected_wrapper_caches = _thread_local()
 _apartment_owned_values = _thread_local()
+
+def _dynwinrt_projected_wrapper_cache():
+    cache = getattr(_projected_wrapper_caches, 'cache', None)
+    if cache is None:
+        cache = _WeakValueDictionary()
+        _projected_wrapper_caches.cache = cache
+    return cache
 
 def _dynwinrt_apartment_registry():
     registry = getattr(_apartment_owned_values, 'registry', None)
@@ -145,7 +151,7 @@ def _dynwinrt_projection_scope_token():
         return None
     token = getattr(scope, '_projection_cache_token', None)
     if token is None:
-        token = next(_projected_scope_serial)
+        token = _dynwinrt_next_scope_serial()
         scope._projection_cache_token = token
     return token
 
@@ -157,7 +163,6 @@ def _dynwinrt_projected_cache_key(wrapper_type, native):
     except RuntimeError:
         return None
     return (
-        _thread_get_ident(),
         _dynwinrt_projection_scope_token(),
         wrapper_type,
         identity,
@@ -183,12 +188,13 @@ def _dynwinrt_release_redundant_native(native, wrapper):
 
 def _dynwinrt_cache_projected(value):
     wrapper_type = type(value)
+    cache = _dynwinrt_projected_wrapper_cache()
     for native in _dynwinrt_projected_native_values(value):
         key = _dynwinrt_projected_cache_key(wrapper_type, native)
         if key is None:
             continue
         try:
-            _projected_wrapper_cache[key] = value
+            cache[key] = value
         except TypeError:
             pass
     return value
@@ -197,20 +203,21 @@ def _dynwinrt_projected_from_native(
     wrapper_type, native, initializer_name, *, release_redundant=True
 ):
     key = _dynwinrt_projected_cache_key(wrapper_type, native)
+    cache = _dynwinrt_projected_wrapper_cache() if key is not None else None
     if key is not None:
-        cached = _projected_wrapper_cache.get(key)
+        cached = cache.get(key)
         if cached is not None:
             if _dynwinrt_projected_wrapper_is_live(cached):
                 # A direct interface constructor borrows its source.
                 if release_redundant:
                     _dynwinrt_release_redundant_native(native, cached)
                 return cached
-            _projected_wrapper_cache.pop(key, None)
+            cache.pop(key, None)
     wrapper = object.__new__(wrapper_type)
     getattr(wrapper_type, initializer_name)(wrapper, native)
     if key is not None:
         try:
-            _projected_wrapper_cache[key] = wrapper
+            cache[key] = wrapper
         except TypeError:
             pass
     return wrapper
@@ -226,7 +233,7 @@ class ProjectedLifetimeScope:
         self._disposed = False
         self._retry_pending = False
         self._projection_cache_token = None
-        self._scope_id = next(_projected_scope_serial)
+        self._scope_id = _dynwinrt_next_scope_serial()
 
     @property
     def disposed(self):
@@ -551,7 +558,6 @@ def _dynwinrt_preflight_non_null_collection(self, values):
     return items
 
 _dynwinrt_no_collection_identity = object()
-_dynwinrt_collection_iunknown = None
 
 def _dynwinrt_collection_identity(value):
     if value is None:
@@ -559,11 +565,6 @@ def _dynwinrt_collection_identity(value):
     native = getattr(value, '_obj', value)
     if not isinstance(native, DynWinRTValue):
         return _dynwinrt_no_collection_identity
-    global _dynwinrt_collection_iunknown
-    if _dynwinrt_collection_iunknown is None:
-        _dynwinrt_collection_iunknown = WinGUID.parse(
-            '00000000-0000-0000-c000-000000000046'
-        )
     # The probe checks lifetime/thread access even for scalar and null carriers.
     if native._try_query_interface(_dynwinrt_collection_iunknown):
         identity = native.cast(_dynwinrt_collection_iunknown)
@@ -916,8 +917,16 @@ _Coroutine.register(_DynWinRTAsyncWithProgress)
         for (name, apartment_type) in super::runtime::APARTMENT_TYPE_CONSTANTS {
             m.add(name, apartment_type.0)?;
         }
+        m.add(
+            "_dynwinrt_collection_iunknown",
+            super::runtime::WinGUID(windows::core::IUnknown::IID),
+        )?;
 
         // Functions
+        m.add_function(wrap_pyfunction!(
+            super::runtime::add_component_dll_directory,
+            m
+        )?)?;
         m.add_function(wrap_pyfunction!(super::runtime::init_winappsdk, m)?)?;
         m.add_function(wrap_pyfunction!(super::runtime::ro_initialize, m)?)?;
         m.add_function(wrap_pyfunction!(super::runtime::ro_uninitialize, m)?)?;
@@ -942,6 +951,10 @@ _Coroutine.register(_DynWinRTAsyncWithProgress)
             .call_method1("register", (m.getattr("_dynwinrt_close_callback_gate")?,))?;
         m.add_function(wrap_pyfunction!(
             super::runtime::_managed_apartment_depth,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::runtime::_dynwinrt_next_scope_serial,
             m
         )?)?;
         m.add_function(wrap_pyfunction!(

@@ -247,7 +247,7 @@ print(package)
                 if frontend == "uv-sync":
                     (case / "pyproject.toml").write_text(
                         '[project]\nname = "consumer"\nversion = "0.0.0"\n'
-                        'requires-python = ">=3.11,<3.15"\ndependencies = ["sdk-bindings", "dynwinrt"]\n'
+                        'requires-python = ">=3.11,<3.16"\ndependencies = ["sdk-bindings", "dynwinrt"]\n'
                         '[tool.uv.sources]\n'
                         f'sdk-bindings = {{ path = {json.dumps(project.as_posix())}, editable = true }}\n'
                         f'dynwinrt = {{ path = {json.dumps(runtime.as_posix())} }}\n',
@@ -258,7 +258,7 @@ print(package)
                 elif frontend.startswith("poetry"):
                     (case / "pyproject.toml").write_text(
                         '[tool.poetry]\nname = "consumer"\nversion = "0.0.0"\npackage-mode = false\n'
-                        '[tool.poetry.dependencies]\npython = ">=3.11,<3.15"\n'
+                        '[tool.poetry.dependencies]\npython = ">=3.11,<3.16"\n'
                         f'sdk-bindings = {{ path = {json.dumps(project.as_posix())}, develop = {str(editable).lower()} }}\n'
                         f'dynwinrt = {{ path = {json.dumps(runtime.as_posix())} }}\n'
                         + (f'[[tool.poetry.source]]\nname = "test-mirror"\nurl = {json.dumps(args.index_url)}\npriority = "primary"\n'

@@ -4,6 +4,8 @@
 use std::{env, fs, io::ErrorKind, path::PathBuf};
 
 fn main() {
+    pyo3_build_config::use_pyo3_cfgs();
+
     // Mixed maturin packages do not copy the root native stub automatically.
     // Keep it authoritative and preserve the wheel's existing root stub shape.
     println!("cargo:rerun-if-changed=dynwinrt.pyi");
