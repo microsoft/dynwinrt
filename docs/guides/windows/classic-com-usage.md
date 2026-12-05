@@ -597,6 +597,8 @@ The generated implementation boundary is:
 - static thunks for common signatures and dynamic libffi closures for the
   remaining validated signatures;
 - synchronous handlers on the creating thread only; Promises are unsupported;
+- cleanup TSFNs are unref'd and do not keep an otherwise idle Node.js event
+  loop alive; explicit `release()` remains deterministic early release;
 - a wrong-thread HRESULT method returns `RPC_E_WRONG_THREAD` without entering
   JS; direct-return methods return a zero value and `void` methods do nothing.
 

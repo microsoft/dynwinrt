@@ -174,11 +174,13 @@ fn create_com_object_value(
   let raw_callback = napi::JsValue::raw(&callback);
   let (callback_ref, async_context, finalizer) =
     super::create_direct_callback_resources(env, raw_callback, b"dynwinrt.comSink")?;
+  // COM sinks dispatch synchronously on the creating thread and never queue onto
+  // this TSFN; keep it unref'd so cleanup/lifecycle tracking does not block exit.
   let tsfn = super::managed_tsfn::ManagedTsfn::create(
     env,
     raw_callback,
     1,
-    false,
+    true,
     |(), _env| Ok(Vec::new()),
     Some(finalizer),
   )?;

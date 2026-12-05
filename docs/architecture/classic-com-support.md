@@ -1872,8 +1872,9 @@ Additional regression tests cover:
   windows-rs is not a production dispatch backend and does not replace
   semantic validation;
 - rejection of duplicate ownership through exported pointer bits;
-- generated COM sink Worker teardown, wrong-thread late invocation,
-  JavaScript exception-to-HRESULT behavior, and callback-resource cleanup;
+- generated COM sink natural process/Worker exit (unref'd cleanup TSFNs),
+  Worker teardown, wrong-thread late invocation, JavaScript
+  exception-to-HRESULT behavior, and callback-resource cleanup;
 - detached TypedArray backing storage;
 - BSTR exact-length allocation, replacement, null/failure cleanup, and
   `CoTaskMem` cleanup;
