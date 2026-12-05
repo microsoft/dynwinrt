@@ -31,12 +31,19 @@ from dynwinrt.values import (
 from python_bindings.windows.gaming.input import Gamepad
 from python_bindings.windows.application_model.contacts import ContactDate
 from python_bindings.windows.devices.enumeration import DeviceInformation
+from python_bindings.windows.devices.geolocation import (
+    BasicGeoposition,
+    GeoboundingBox,
+    Geopath,
+)
 from python_bindings.windows.data.xml.dom import XmlDocument, XmlLoadSettings
 from python_bindings.windows.foundation import (
     IReference_UInt32,
     IWwwFormUrlDecoderEntry,
+    Point,
     Uri,
 )
+from python_bindings.windows.ui.input.inking import InkStrokeBuilder
 from python_bindings.windows.foundation.collections import (
     CollectionChange,
     IMapChangedEventArgs_String,
@@ -417,3 +424,15 @@ def check_native_delegate_inputs(
     )
     static_token = Gamepad.add_gamepad_added(native)
     Gamepad.remove_gamepad_added(static_token)
+
+
+def check_struct_collection_inputs() -> None:
+    builder: InkStrokeBuilder = InkStrokeBuilder()
+    stroke = builder.create_stroke([Point(x=1.0, y=2.0)])
+    positions: List[BasicGeoposition] = [
+        BasicGeoposition(latitude=10.0, longitude=20.0, altitude=30.0)
+    ]
+    path: Geopath = Geopath.create(positions)
+    bounds: GeoboundingBox | None = GeoboundingBox.try_compute(positions)
+    Geopath.create(["not-a-position"])  # type: ignore[list-item]
+    _: Tuple[object, Geopath, GeoboundingBox | None] = (stroke, path, bounds)

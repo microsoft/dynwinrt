@@ -4,7 +4,7 @@
 use super::*;
 use crate::{MetadataTable, TypeHandle, TypeKind, WinRTValue};
 use windows_collections::IVector;
-use windows_core::IInspectable;
+use windows_core::{HSTRING, IInspectable};
 
 fn query(object: &IUnknown, iid: &GUID) -> IUnknown {
     let mut pointer = std::ptr::null_mut();
@@ -80,10 +80,32 @@ fn check_value_bulk(element: TypeHandle, items: Vec<Vec<u8>>) {
                 TypeKind::U64 => {
                     WinRTValue::U64(u64::from_ne_bytes(bytes.as_slice().try_into().unwrap()))
                 }
+                TypeKind::F32 => {
+                    WinRTValue::F32(f32::from_ne_bytes(bytes.as_slice().try_into().unwrap()))
+                }
+                TypeKind::F64 => {
+                    WinRTValue::F64(f64::from_ne_bytes(bytes.as_slice().try_into().unwrap()))
+                }
+                TypeKind::Guid => {
+                    let mut guid = GUID::zeroed();
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            std::ptr::from_mut(&mut guid).cast::<u8>(),
+                            16,
+                        );
+                    }
+                    WinRTValue::Guid(guid)
+                }
                 TypeKind::Struct(_) => {
                     let mut data = element.default_value();
-                    data.set_field(0, bytes[0]);
-                    data.set_field(1, bytes[1]);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            data.as_mut_ptr(),
+                            bytes.len(),
+                        );
+                    }
                     WinRTValue::Struct(data)
                 }
                 kind => panic!("unexpected bulk test type: {kind:?}"),
@@ -207,14 +229,58 @@ fn value_bulk_operations_use_element_size() {
         table.struct_type("Regression.Pair", &[table.u8_type(), table.u8_type()]),
         vec![vec![1, 2], vec![3, 4], vec![5, 6]],
     );
+    check_value_bulk(
+        table.struct_type("Regression.Odd3", &vec![table.u8_type(); 3]),
+        vec![vec![1, 2, 3], vec![4, 5, 6], vec![7, 8, 9]],
+    );
     check_value_bulk(table.u32_type(), i32_values);
-    #[cfg(target_pointer_width = "64")]
     for element in [table.i64_type(), table.u64_type()] {
         let values = [1i64, 0x1234_5678_9abc_def, -7]
             .map(|value| value.to_ne_bytes().to_vec())
             .to_vec();
         check_value_bulk(element, values);
     }
+    check_value_bulk(
+        table.f32_type(),
+        [1.25f32, -2.5, 42.0]
+            .map(|v| v.to_ne_bytes().to_vec())
+            .to_vec(),
+    );
+    check_value_bulk(
+        table.f64_type(),
+        [1.25f64, -2.5, 1e100]
+            .map(|v| v.to_ne_bytes().to_vec())
+            .to_vec(),
+    );
+    let guids = [
+        GUID::from_u128(0x11111111_2222_3333_4444_555555555555),
+        GUID::from_u128(0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee),
+        GUID::from_u128(0x01234567_89ab_cdef_0123_456789abcdef),
+    ];
+    check_value_bulk(
+        table.guid_type(),
+        guids
+            .iter()
+            .map(|g| unsafe {
+                std::slice::from_raw_parts(std::ptr::from_ref(g).cast::<u8>(), 16).to_vec()
+            })
+            .collect(),
+    );
+    let rect_int = table.struct_type("Windows.Graphics.RectInt32", &vec![table.i32_type(); 4]);
+    let rect_bytes = [[1i32, 2, 3, 4], [5, 6, 7, 8], [-9, 10, 11, 12]]
+        .iter()
+        .map(|fields| fields.iter().flat_map(|v| v.to_ne_bytes()).collect())
+        .collect();
+    check_value_bulk(rect_int, rect_bytes);
+    let position = table.struct_type(
+        "Windows.Devices.Geolocation.BasicGeoposition",
+        &vec![table.f64_type(); 3],
+    );
+    let pos_bytes = [[1.0f64, 2.0, 3.0], [4.0, 5.0, 6.0], [-7.5, 8.25, 9.5]]
+        .iter()
+        .map(|fields| fields.iter().flat_map(|v| v.to_ne_bytes()).collect())
+        .collect();
+    check_value_bulk(position, pos_bytes);
 }
 
 #[test]

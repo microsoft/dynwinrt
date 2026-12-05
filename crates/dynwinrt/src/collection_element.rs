@@ -1,56 +1,103 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![allow(unsafe_op_in_unsafe_fn)]
+//! Compiled element descriptors and contiguous aligned storage for WinRT collections.
+//!
+//! `ElementSpec` is compiled once from a `TypeHandle` and retains no
+//! `Arc<MetadataTable>`. `ElementStorage` keeps the `Vec<usize>` fast path for
+//! single-word ABI elements and uses a single contiguous `Layout`-aligned byte
+//! buffer (`AlignedElementBuffer`) for all `LibffiByValue` elements.
+
+use core::ffi::c_void;
+use std::alloc::Layout;
+use std::ptr::NonNull;
 use std::sync::Arc;
-use windows_core::{HSTRING, IUnknown, Interface};
 
-use crate::{Error, Result, TypeHandle, TypeKind, WinRTValue};
+use libffi::middle::Type;
+use windows_core::{GUID, HRESULT, HSTRING, IUnknown, Interface};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CollectionStorage {
-    Word(usize),
-    HString,
-    Object,
-    EmptyOnly(usize),
+use crate::com_helpers::{
+    E_OUTOFMEMORY, E_POINTER, com_to_usize, com_usize_addref_out, com_usize_release,
+};
+use crate::native_callback::CallbackAbiType;
+use crate::{Error, Result, TypeHandle, TypeKind, ValueTypeData, WinRTValue};
+
+windows_link::link!(
+    "api-ms-win-core-winrt-string-l1-1-0.dll" "system"
+    fn WindowsDuplicateString(string: *mut c_void, new_string: *mut *mut c_void) -> HRESULT
+);
+windows_link::link!(
+    "api-ms-win-core-winrt-string-l1-1-0.dll" "system"
+    fn WindowsDeleteString(string: *mut c_void) -> HRESULT
+);
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_HSTRING_DUPLICATE_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-impl CollectionStorage {
-    pub(crate) fn is_value_type(self) -> bool {
-        matches!(self, Self::Word(_) | Self::EmptyOnly(_))
-    }
+#[cfg(test)]
+pub(crate) struct ScopedHStringDuplicateFault;
 
-    pub(crate) fn is_hstring(self) -> bool {
-        self == Self::HString
+#[cfg(test)]
+impl ScopedHStringDuplicateFault {
+    pub(crate) fn fail_after(successful_calls: usize) -> Self {
+        FAIL_HSTRING_DUPLICATE_AFTER.set(Some(successful_calls));
+        Self
     }
+}
 
-    pub(crate) fn is_empty_only(self) -> bool {
-        matches!(self, Self::EmptyOnly(_))
+#[cfg(test)]
+impl Drop for ScopedHStringDuplicateFault {
+    fn drop(&mut self) {
+        FAIL_HSTRING_DUPLICATE_AFTER.set(None);
     }
+}
 
-    pub(crate) fn element_size(self) -> usize {
-        match self {
-            Self::Word(size) | Self::EmptyOnly(size) => size,
-            Self::HString | Self::Object => size_of::<usize>(),
+#[cfg(test)]
+fn should_fail_hstring_duplicate_for_test() -> bool {
+    FAIL_HSTRING_DUPLICATE_AFTER.with(|cell| match cell.get() {
+        Some(0) => {
+            cell.set(None);
+            true
         }
-    }
+        Some(remaining) => {
+            cell.set(Some(remaining - 1));
+            false
+        }
+        None => false,
+    })
+}
 
-    pub(crate) fn array_stride(self) -> usize {
-        self.element_size()
+unsafe fn duplicate_hstring_checked(raw: *mut c_void) -> std::result::Result<*mut c_void, HRESULT> {
+    if raw.is_null() {
+        return Ok(std::ptr::null_mut());
     }
+    #[cfg(test)]
+    if should_fail_hstring_duplicate_for_test() {
+        return Err(E_OUTOFMEMORY);
+    }
+    let mut duplicated = std::ptr::null_mut();
+    let hr = WindowsDuplicateString(raw, &mut duplicated);
+    if hr.is_err() {
+        return Err(hr);
+    }
+    Ok(duplicated)
+}
 
-    pub(crate) fn raw_value(size: usize, empty: bool) -> Self {
-        assert!(
-            size > 0,
-            "create_value_vector: element size must be nonzero"
-        );
-        // The unsafe byte constructor's caller must exclude floating aggregates.
-        aggregate_storage(CollectionTarget::current(), size, false, empty)
-            .expect("create_value_vector: element size has no supported collection ABI")
+unsafe fn delete_hstring_raw(raw: *mut c_void) {
+    if !raw.is_null() {
+        let _ = WindowsDeleteString(raw);
     }
 }
 
+// ======================================================================
+// Target ABI classification
+// ======================================================================
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CollectionTarget {
+pub(crate) enum CollectionTarget {
     X86,
     X64,
     Arm64,
@@ -58,7 +105,7 @@ enum CollectionTarget {
 }
 
 impl CollectionTarget {
-    fn current() -> Self {
+    pub(crate) fn current() -> Self {
         match std::env::consts::ARCH {
             "x86" => Self::X86,
             "x86_64" => Self::X64,
@@ -67,7 +114,7 @@ impl CollectionTarget {
         }
     }
 
-    fn word_size(self) -> usize {
+    pub(crate) fn word_size(self) -> usize {
         match self {
             Self::X86 => 4,
             Self::X64 | Self::Arm64 => 8,
@@ -103,51 +150,530 @@ fn aggregate_abi(target: CollectionTarget, size: usize, hfa: bool) -> ArgumentAb
     }
 }
 
-fn aggregate_storage(
-    target: CollectionTarget,
-    size: usize,
-    hfa: bool,
-    allow_empty: bool,
-) -> Option<CollectionStorage> {
-    match aggregate_abi(target, size, hfa) {
-        ArgumentAbi::DirectWord => Some(CollectionStorage::Word(size)),
-        ArgumentAbi::IndirectPointer if allow_empty && size > target.word_size() => {
-            Some(CollectionStorage::EmptyOnly(size))
-        }
-        _ => None,
+// ======================================================================
+// Layer 1: ElementSpec (metadata-compiled, holds no Arc<MetadataTable>)
+// ======================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WordKind {
+    Value,
+    HString,
+    Object,
+    EmptyOnly,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LibffiElementAbi {
+    pub(crate) callback_abi: CallbackAbiType,
+    pub(crate) libffi_type: Type,
+}
+
+// Safety: `libffi::middle::Type` graphs are immutable after construction.
+unsafe impl Send for LibffiElementAbi {}
+unsafe impl Sync for LibffiElementAbi {}
+
+impl LibffiElementAbi {
+    pub(crate) fn as_callback_pair(&self) -> (CallbackAbiType, Type) {
+        (self.callback_abi.clone(), self.libffi_type.clone())
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum ElementAbi {
+    WordFastPath(WordKind),
+    LibffiByValue(Arc<LibffiElementAbi>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnedFieldKind {
+    HString,
+    ComPointer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OwnedFieldOp {
+    pub(crate) offset: usize,
+    pub(crate) kind: OwnedFieldKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EqFieldKind {
+    U8,
+    U16,
+    U32,
+    U64,
+    F32,
+    F64,
+    Guid,
+    HString,
+    ComPointer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EqFieldOp {
+    pub(crate) offset: usize,
+    pub(crate) kind: EqFieldKind,
+}
+
+impl EqFieldOp {
+    fn read<const N: usize>(&self, bytes: &[u8]) -> [u8; N] {
+        let mut out = [0u8; N];
+        out.copy_from_slice(&bytes[self.offset..self.offset + N]);
+        out
+    }
+
+    unsafe fn equal(&self, left: &[u8], right: &[u8]) -> bool {
+        match self.kind {
+            EqFieldKind::U8 => left[self.offset] == right[self.offset],
+            EqFieldKind::U16 => {
+                u16::from_ne_bytes(self.read(left)) == u16::from_ne_bytes(self.read(right))
+            }
+            EqFieldKind::U32 => {
+                u32::from_ne_bytes(self.read(left)) == u32::from_ne_bytes(self.read(right))
+            }
+            EqFieldKind::U64 => {
+                u64::from_ne_bytes(self.read(left)) == u64::from_ne_bytes(self.read(right))
+            }
+            EqFieldKind::F32 => {
+                f32::from_ne_bytes(self.read(left)) == f32::from_ne_bytes(self.read(right))
+            }
+            EqFieldKind::F64 => {
+                f64::from_ne_bytes(self.read(left)) == f64::from_ne_bytes(self.read(right))
+            }
+            EqFieldKind::Guid => {
+                left[self.offset..self.offset + 16] == right[self.offset..self.offset + 16]
+            }
+            EqFieldKind::HString => {
+                let left_raw = left
+                    .as_ptr()
+                    .add(self.offset)
+                    .cast::<*mut c_void>()
+                    .read_unaligned();
+                let right_raw = right
+                    .as_ptr()
+                    .add(self.offset)
+                    .cast::<*mut c_void>()
+                    .read_unaligned();
+                if left_raw == right_raw {
+                    return true;
+                }
+                let left_h: &HSTRING = &*(&left_raw as *const *mut c_void as *const HSTRING);
+                let right_h: &HSTRING = &*(&right_raw as *const *mut c_void as *const HSTRING);
+                left_h == right_h
+            }
+            EqFieldKind::ComPointer => {
+                let left_raw = left
+                    .as_ptr()
+                    .add(self.offset)
+                    .cast::<*mut c_void>()
+                    .read_unaligned();
+                let right_raw = right
+                    .as_ptr()
+                    .add(self.offset)
+                    .cast::<*mut c_void>()
+                    .read_unaligned();
+                left_raw == right_raw
+            }
+        }
+    }
+}
+
+/// Immutable, metadata-compiled descriptor for one collection element type.
+///
+/// Holds no `Arc<MetadataTable>`, allowing collections, snapshots, and iterators
+/// to outlive the `MetadataTable` that produced them.
+#[derive(Clone, Debug)]
+pub(crate) struct ElementSpec {
+    layout: Layout,
+    abi: ElementAbi,
+    owned_fields: Arc<[OwnedFieldOp]>,
+    eq_fields: Arc<[EqFieldOp]>,
+}
+
+impl ElementSpec {
+    pub(crate) fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    pub(crate) fn element_size(&self) -> usize {
+        self.layout.size()
+    }
+
+    pub(crate) fn is_libffi(&self) -> bool {
+        matches!(self.abi, ElementAbi::LibffiByValue(_))
+    }
+
+    pub(crate) fn libffi_abi(&self) -> Option<&LibffiElementAbi> {
+        match &self.abi {
+            ElementAbi::LibffiByValue(abi) => Some(abi),
+            ElementAbi::WordFastPath(_) => None,
+        }
+    }
+
+    pub(crate) fn word_kind(&self) -> Option<WordKind> {
+        match self.abi {
+            ElementAbi::WordFastPath(kind) => Some(kind),
+            ElementAbi::LibffiByValue(_) => None,
+        }
+    }
+
+    pub(crate) fn is_hstring(&self) -> bool {
+        self.word_kind() == Some(WordKind::HString)
+    }
+
+    pub(crate) fn is_object(&self) -> bool {
+        self.word_kind() == Some(WordKind::Object)
+    }
+
+    pub(crate) fn is_empty_only(&self) -> bool {
+        self.word_kind() == Some(WordKind::EmptyOnly)
+    }
+
+    pub(crate) fn is_pod(&self) -> bool {
+        self.owned_fields.is_empty()
+    }
+
+    pub(crate) fn contains_com_references(&self) -> bool {
+        self.is_object()
+            || self
+                .owned_fields
+                .iter()
+                .any(|op| op.kind == OwnedFieldKind::ComPointer)
+    }
+
+    /// Descriptor for metadata-free `unsafe create_vector` and `unsafe create_map`.
+    pub(crate) fn raw_object() -> Self {
+        Self {
+            layout: Layout::new::<*mut c_void>(),
+            abi: ElementAbi::WordFastPath(WordKind::Object),
+            owned_fields: Arc::from([]),
+            eq_fields: Arc::from([]),
+        }
+    }
+
+    /// Descriptor for metadata-free `unsafe create_value_vector`.
+    /// Preserves the exact documented size/empty limits and packed-byte equality.
+    pub(crate) fn raw_value(size: usize, empty: bool) -> Self {
+        assert!(
+            size > 0,
+            "create_value_vector: element size must be nonzero"
+        );
+        let target = CollectionTarget::current();
+        let kind = match aggregate_abi(target, size, false) {
+            ArgumentAbi::DirectWord => WordKind::Value,
+            ArgumentAbi::IndirectPointer if empty && size > target.word_size() => {
+                WordKind::EmptyOnly
+            }
+            _ => panic!("create_value_vector: element size has no supported collection ABI"),
+        };
+        Self {
+            layout: Layout::from_size_align(size, 1).expect("valid raw value size"),
+            abi: ElementAbi::WordFastPath(kind),
+            owned_fields: Arc::from([]),
+            eq_fields: Arc::from([]),
+        }
+    }
+
+    pub(crate) unsafe fn borrow_from_libffi(&self, ptr: *const c_void) -> BorrowedItem {
+        if self.is_libffi() {
+            BorrowedItem::Bytes(ptr.cast::<u8>())
+        } else {
+            let mut word = 0usize;
+            let size = self.layout.size();
+            debug_assert!(size <= size_of::<usize>());
+            std::ptr::copy_nonoverlapping(
+                ptr.cast::<u8>(),
+                (&mut word as *mut usize).cast::<u8>(),
+                size,
+            );
+            BorrowedItem::Word(word)
+        }
+    }
+
+    /// Copy `count` contiguous native slots from `src` to `dst`, duplicating
+    /// all HSTRING fields across all slots before AddRef'ing any COM fields.
+    /// On failure, rolls back all duplicated HSTRINGs and zeroes `dst` without
+    /// ever invoking COM `AddRef` or `Release`.
+    pub(crate) unsafe fn clone_abi_slice(
+        &self,
+        src: *const u8,
+        dst: *mut u8,
+        count: usize,
+    ) -> std::result::Result<(), HRESULT> {
+        if count == 0 {
+            return Ok(());
+        }
+        let stride = self.layout.size();
+        let total_bytes = count.checked_mul(stride).ok_or(E_OUTOFMEMORY)?;
+        std::ptr::copy_nonoverlapping(src, dst, total_bytes);
+        if self.owned_fields.is_empty() {
+            return Ok(());
+        }
+        // Phase 1: duplicate all HSTRING fields across all `count` slots first.
+        // If any duplication fails, roll back only HSTRINGs (WindowsDeleteString
+        // never invokes user COM Release) and zero `dst`.
+        for slot_idx in 0..count {
+            let slot_base = dst.add(slot_idx * stride);
+            for (op_idx, op) in self.owned_fields.iter().enumerate() {
+                if op.kind != OwnedFieldKind::HString {
+                    continue;
+                }
+                let field = slot_base.add(op.offset).cast::<*mut c_void>();
+                let raw = field.read_unaligned();
+                if raw.is_null() {
+                    continue;
+                }
+                match duplicate_hstring_checked(raw) {
+                    Ok(duplicated) => field.write_unaligned(duplicated),
+                    Err(hr) => {
+                        for prev in self.owned_fields[..op_idx].iter().rev() {
+                            if prev.kind == OwnedFieldKind::HString {
+                                self.release_owned_field(slot_base.add(prev.offset), prev.kind);
+                            }
+                        }
+                        for prev_slot in (0..slot_idx).rev() {
+                            let prev_base = dst.add(prev_slot * stride);
+                            for prev in self.owned_fields.iter().rev() {
+                                if prev.kind == OwnedFieldKind::HString {
+                                    self.release_owned_field(prev_base.add(prev.offset), prev.kind);
+                                }
+                            }
+                        }
+                        std::ptr::write_bytes(dst, 0, total_bytes);
+                        return Err(hr);
+                    }
+                }
+            }
+        }
+        // Phase 2: all fallible HSTRING duplications succeeded; AddRef COM fields.
+        for slot_idx in 0..count {
+            let slot_base = dst.add(slot_idx * stride);
+            for op in self.owned_fields.iter() {
+                if op.kind != OwnedFieldKind::ComPointer {
+                    continue;
+                }
+                let field = slot_base.add(op.offset).cast::<*mut c_void>();
+                let raw = field.read_unaligned();
+                if let Some(borrowed) = IUnknown::from_raw_borrowed(&raw) {
+                    let cloned = borrowed.clone();
+                    field.write_unaligned(cloned.into_raw());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) unsafe fn clone_abi_to_slot(
+        &self,
+        src: *const u8,
+        dst: *mut u8,
+    ) -> std::result::Result<(), HRESULT> {
+        self.clone_abi_slice(src, dst, 1)
+    }
+
+    pub(crate) unsafe fn release_slot(&self, slot: *const u8) {
+        for op in self.owned_fields.iter().rev() {
+            self.release_owned_field(slot.add(op.offset), op.kind);
+        }
+    }
+
+    unsafe fn release_owned_field(&self, field_ptr: *const u8, kind: OwnedFieldKind) {
+        let raw = field_ptr.cast::<*mut c_void>().read_unaligned();
+        if raw.is_null() {
+            return;
+        }
+        match kind {
+            OwnedFieldKind::HString => delete_hstring_raw(raw),
+            OwnedFieldKind::ComPointer => {
+                drop(IUnknown::from_raw(raw));
+            }
+        }
+    }
+
+    pub(crate) unsafe fn words_equal(&self, left: usize, right: usize) -> bool {
+        if !self.eq_fields.is_empty() {
+            let left_bytes = left.to_ne_bytes();
+            let right_bytes = right.to_ne_bytes();
+            return self
+                .eq_fields
+                .iter()
+                .all(|field| field.equal(&left_bytes, &right_bytes));
+        }
+        match self.word_kind() {
+            Some(WordKind::HString) => {
+                if left == 0 || right == 0 {
+                    return left == right;
+                }
+                let left_ptr = left as *mut c_void;
+                let right_ptr = right as *mut c_void;
+                let left: &HSTRING = &*(&left_ptr as *const *mut c_void as *const HSTRING);
+                let right: &HSTRING = &*(&right_ptr as *const *mut c_void as *const HSTRING);
+                left == right
+            }
+            Some(WordKind::Value | WordKind::EmptyOnly) => {
+                normalize_value_word(left, self.layout.size())
+                    == normalize_value_word(right, self.layout.size())
+            }
+            Some(WordKind::Object) => left == right,
+            None => unreachable!("words_equal called on LibffiByValue spec"),
+        }
+    }
+
+    pub(crate) unsafe fn bytes_equal(&self, left: &[u8], right: &[u8]) -> bool {
+        debug_assert_eq!(left.len(), self.layout.size());
+        debug_assert_eq!(right.len(), self.layout.size());
+        debug_assert!(!self.eq_fields.is_empty());
+        self.eq_fields.iter().all(|field| field.equal(left, right))
+    }
+
+    pub(crate) unsafe fn write_word_out(
+        &self,
+        raw: usize,
+        dst: *mut u8,
+    ) -> std::result::Result<(), HRESULT> {
+        match self.word_kind() {
+            Some(WordKind::HString) => match duplicate_hstring_checked(raw as *mut c_void) {
+                Ok(duplicated) => {
+                    dst.cast::<*mut c_void>().write_unaligned(duplicated);
+                    Ok(())
+                }
+                Err(hr) => {
+                    dst.cast::<*mut c_void>()
+                        .write_unaligned(std::ptr::null_mut());
+                    Err(hr)
+                }
+            },
+            Some(WordKind::Object) => {
+                dst.cast::<*mut c_void>()
+                    .write_unaligned(com_usize_addref_out(raw));
+                Ok(())
+            }
+            Some(WordKind::Value) => {
+                std::ptr::copy_nonoverlapping(
+                    (&raw as *const usize).cast::<u8>(),
+                    dst,
+                    self.layout.size(),
+                );
+                Ok(())
+            }
+            Some(WordKind::EmptyOnly) | None => {
+                unreachable!("write_word_out called on non-word storage");
+            }
+        }
+    }
+
+    pub(crate) unsafe fn clone_word(&self, raw: usize) -> std::result::Result<usize, HRESULT> {
+        match self.word_kind() {
+            Some(WordKind::HString) => {
+                duplicate_hstring_checked(raw as *mut c_void).map(|ptr| ptr as usize)
+            }
+            Some(WordKind::Object) => Ok(com_to_usize(raw as *mut c_void)),
+            Some(WordKind::Value | WordKind::EmptyOnly) => Ok(raw),
+            None => unreachable!("clone_word called on LibffiByValue spec"),
+        }
+    }
+
+    pub(crate) unsafe fn store_abi_word(&self, raw: usize) -> std::result::Result<usize, HRESULT> {
+        match self.word_kind() {
+            Some(WordKind::HString) => {
+                duplicate_hstring_checked(raw as *mut c_void).map(|ptr| ptr as usize)
+            }
+            Some(WordKind::Object) => Ok(com_to_usize(raw as *mut c_void)),
+            Some(WordKind::Value) => Ok(normalize_value_word(raw, self.layout.size())),
+            Some(WordKind::EmptyOnly) | None => {
+                unreachable!("store_abi_word called on non-word storage");
+            }
+        }
+    }
+
+    pub(crate) unsafe fn release_word(&self, raw: usize) {
+        match self.word_kind() {
+            Some(WordKind::HString) => delete_hstring_raw(raw as *mut c_void),
+            Some(WordKind::Object) => com_usize_release(raw),
+            Some(WordKind::Value | WordKind::EmptyOnly) => {}
+            None => unreachable!("release_word called on LibffiByValue spec"),
+        }
+    }
+}
+
+pub(crate) fn vec_with_capacity<T>(cap: usize) -> std::result::Result<Vec<T>, HRESULT> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(cap).map_err(|_| E_OUTOFMEMORY)?;
+    Ok(vec)
+}
+
+fn normalize_value_word(value: usize, elem_size: usize) -> usize {
+    if elem_size == 0 || elem_size >= size_of::<usize>() {
+        value
+    } else {
+        value & ((1usize << (elem_size * 8)) - 1)
+    }
+}
+
+// ======================================================================
+// Metadata compilation -> ElementPlan
+// ======================================================================
+
 #[derive(Clone, Copy)]
-struct PodLayout {
+struct StructLayout {
     size: usize,
     align: usize,
     homogeneous: Option<(TypeKind, usize)>,
+    has_owned_fields: bool,
 }
 
-fn pod_layout(typ: &TypeHandle, depth: usize) -> Result<PodLayout> {
+fn struct_layout(typ: &TypeHandle, depth: usize) -> Result<StructLayout> {
     let unsupported = || Error::UnsupportedCollectionElement(typ.kind());
     if depth > 64 {
         return Err(unsupported());
     }
     if let Some(size) = typ.kind().primitive_size() {
-        return Ok(PodLayout {
+        let align = typ.align_of();
+        if align == 0 || !align.is_power_of_two() || size % align != 0 {
+            return Err(unsupported());
+        }
+        return Ok(StructLayout {
             size,
-            align: typ.align_of(),
+            align,
             homogeneous: match typ.kind() {
                 TypeKind::F32 | TypeKind::F64 => Some((typ.kind(), 1)),
                 _ => None,
             },
+            has_owned_fields: false,
+        });
+    }
+    if typ.kind() == TypeKind::HString {
+        return Ok(StructLayout {
+            size: size_of::<*mut c_void>(),
+            align: align_of::<*mut c_void>(),
+            homogeneous: None,
+            has_owned_fields: true,
+        });
+    }
+    if typ.kind().is_com_pointer() {
+        if typ.kind() != TypeKind::Object
+            && typ
+                .iid()
+                .is_none_or(|iid| iid == windows_core::GUID::zeroed())
+        {
+            return Err(unsupported());
+        }
+        return Ok(StructLayout {
+            size: size_of::<*mut c_void>(),
+            align: align_of::<*mut c_void>(),
+            homogeneous: None,
+            has_owned_fields: true,
         });
     }
     if !matches!(typ.kind(), TypeKind::Struct(_)) || typ.field_count() == 0 {
         return Err(unsupported());
     }
     let mut end = 0usize;
-    let mut align = 1;
+    let mut align = 1usize;
     let mut homogeneous = None;
+    let mut has_owned_fields = false;
     for index in 0..typ.field_count() {
-        let field = pod_layout(&typ.field_type(index), depth + 1)?;
+        let field = struct_layout(&typ.field_type(index), depth + 1)?;
         let offset = end
             .checked_next_multiple_of(field.align)
             .ok_or_else(unsupported)?;
@@ -156,6 +682,7 @@ fn pod_layout(typ: &TypeHandle, depth: usize) -> Result<PodLayout> {
         }
         end = offset.checked_add(field.size).ok_or_else(unsupported)?;
         align = align.max(field.align);
+        has_owned_fields |= field.has_owned_fields;
         homogeneous = if index == 0 {
             field.homogeneous
         } else {
@@ -173,213 +700,308 @@ fn pod_layout(typ: &TypeHandle, depth: usize) -> Result<PodLayout> {
     if size == 0 || size != typ.size_of() || align != typ.align_of() {
         return Err(unsupported());
     }
-    let homogeneous = homogeneous.filter(|(kind, count)| {
-        (1..=4).contains(count)
-            && kind
-                .primitive_size()
-                .and_then(|width| width.checked_mul(*count))
-                == Some(size)
-    });
-    Ok(PodLayout {
+    let homogeneous =
+        (!has_owned_fields)
+            .then_some(homogeneous)
+            .flatten()
+            .filter(|(kind, count)| {
+                (1..=4).contains(count)
+                    && kind
+                        .primitive_size()
+                        .and_then(|width| width.checked_mul(*count))
+                        == Some(size)
+            });
+    Ok(StructLayout {
         size,
         align,
         homogeneous,
+        has_owned_fields,
     })
 }
 
-#[derive(Clone)]
-pub(crate) enum CollectionEquality {
-    Storage,
-    Struct(Arc<[StructEqualityField]>),
-}
-
-pub(crate) struct StructEqualityField {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ComFieldValidation {
     offset: usize,
-    kind: ScalarEqualityKind,
+    expected_iid: GUID,
 }
 
-enum ScalarEqualityKind {
-    U8,
-    U16,
-    U32,
-    U64,
-    F32,
-    F64,
-}
-
-impl StructEqualityField {
-    fn read<const N: usize>(&self, word: &[u8]) -> [u8; N] {
-        let mut bytes = [0; N];
-        bytes.copy_from_slice(&word[self.offset..self.offset + N]);
-        bytes
+fn collect_struct_ops(
+    typ: &TypeHandle,
+    offset: usize,
+    size: usize,
+    depth: usize,
+    eq_fields: &mut Vec<EqFieldOp>,
+    owned_fields: &mut Vec<OwnedFieldOp>,
+    com_validations: &mut Vec<ComFieldValidation>,
+) -> Result<()> {
+    let unsupported = || Error::UnsupportedCollectionElement(typ.kind());
+    if depth > 64
+        || offset
+            .checked_add(typ.size_of())
+            .is_none_or(|end| end > size)
+    {
+        return Err(unsupported());
     }
-
-    fn equal(&self, left: &[u8], right: &[u8]) -> bool {
-        match self.kind {
-            ScalarEqualityKind::U8 => left[self.offset] == right[self.offset],
-            ScalarEqualityKind::U16 => {
-                u16::from_ne_bytes(self.read(left)) == u16::from_ne_bytes(self.read(right))
+    let kind = match typ.kind() {
+        TypeKind::Struct(_) => {
+            if typ.field_count() == 0 {
+                return Err(unsupported());
             }
-            ScalarEqualityKind::U32 => {
-                u32::from_ne_bytes(self.read(left)) == u32::from_ne_bytes(self.read(right))
+            for index in 0..typ.field_count() {
+                let field_offset = offset
+                    .checked_add(typ.field_offset(index))
+                    .ok_or_else(unsupported)?;
+                collect_struct_ops(
+                    &typ.field_type(index),
+                    field_offset,
+                    size,
+                    depth + 1,
+                    eq_fields,
+                    owned_fields,
+                    com_validations,
+                )?;
             }
-            ScalarEqualityKind::U64 => {
-                u64::from_ne_bytes(self.read(left)) == u64::from_ne_bytes(self.read(right))
-            }
-            ScalarEqualityKind::F32 => {
-                f32::from_ne_bytes(self.read(left)) == f32::from_ne_bytes(self.read(right))
-            }
-            ScalarEqualityKind::F64 => {
-                f64::from_ne_bytes(self.read(left)) == f64::from_ne_bytes(self.read(right))
-            }
+            return Ok(());
         }
+        TypeKind::Bool | TypeKind::I8 | TypeKind::U8 => EqFieldKind::U8,
+        TypeKind::I16 | TypeKind::U16 | TypeKind::Char16 => EqFieldKind::U16,
+        TypeKind::I32 | TypeKind::U32 | TypeKind::Enum(_) | TypeKind::HResult => EqFieldKind::U32,
+        TypeKind::I64 | TypeKind::U64 => EqFieldKind::U64,
+        TypeKind::F32 => EqFieldKind::F32,
+        TypeKind::F64 => EqFieldKind::F64,
+        TypeKind::Guid => EqFieldKind::Guid,
+        TypeKind::HString => {
+            owned_fields.push(OwnedFieldOp {
+                offset,
+                kind: OwnedFieldKind::HString,
+            });
+            EqFieldKind::HString
+        }
+        kind if kind.is_com_pointer() => {
+            let expected_iid = if kind == TypeKind::Object {
+                windows_core::IInspectable::IID
+            } else {
+                typ.iid()
+                    .filter(|iid| *iid != GUID::zeroed())
+                    .ok_or_else(unsupported)?
+            };
+            owned_fields.push(OwnedFieldOp {
+                offset,
+                kind: OwnedFieldKind::ComPointer,
+            });
+            com_validations.push(ComFieldValidation {
+                offset,
+                expected_iid,
+            });
+            EqFieldKind::ComPointer
+        }
+        _ => return Err(unsupported()),
+    };
+    if eq_fields.len() >= size {
+        return Err(unsupported());
+    }
+    eq_fields.push(EqFieldOp { offset, kind });
+    Ok(())
+}
+
+fn build_libffi_abi(typ: &TypeHandle, closed_signature: String, size: usize) -> LibffiElementAbi {
+    let callback_abi = match typ.underlying_kind() {
+        TypeKind::I8 => CallbackAbiType::I8,
+        TypeKind::Bool | TypeKind::U8 => CallbackAbiType::U8,
+        TypeKind::I16 => CallbackAbiType::I16,
+        TypeKind::U16 | TypeKind::Char16 => CallbackAbiType::U16,
+        TypeKind::I32 | TypeKind::HResult => CallbackAbiType::I32,
+        TypeKind::U32 => CallbackAbiType::U32,
+        TypeKind::I64 => CallbackAbiType::I64,
+        TypeKind::U64 => CallbackAbiType::U64,
+        TypeKind::F32 => CallbackAbiType::F32,
+        TypeKind::F64 => CallbackAbiType::F64,
+        TypeKind::Guid => CallbackAbiType::Guid,
+        TypeKind::Struct(_) => CallbackAbiType::NativeStruct(closed_signature, size),
+        _ => CallbackAbiType::Pointer,
+    };
+    LibffiElementAbi {
+        callback_abi,
+        libffi_type: typ.libffi_type(),
     }
 }
 
-impl CollectionEquality {
-    fn for_struct(typ: &TypeHandle, size: usize) -> Result<Self> {
-        let mut fields = Vec::with_capacity(size);
-        Self::collect_fields(typ, 0, size, 0, &mut fields)?;
-        Ok(Self::Struct(fields.into()))
-    }
-
-    fn collect_fields(
-        typ: &TypeHandle,
-        offset: usize,
-        size: usize,
-        depth: usize,
-        fields: &mut Vec<StructEqualityField>,
-    ) -> Result<()> {
-        let unsupported = || Error::UnsupportedCollectionElement(typ.kind());
-        if depth > 64
-            || offset
-                .checked_add(typ.size_of())
-                .is_none_or(|end| end > size)
-        {
-            return Err(unsupported());
-        }
-        let kind = match typ.kind() {
-            TypeKind::Struct(_) => {
-                if typ.field_count() == 0 {
-                    return Err(unsupported());
-                }
-                for index in 0..typ.field_count() {
-                    let field_offset = offset
-                        .checked_add(typ.field_offset(index))
-                        .ok_or_else(unsupported)?;
-                    Self::collect_fields(
-                        &typ.field_type(index),
-                        field_offset,
-                        size,
-                        depth + 1,
-                        fields,
-                    )?;
-                }
-                return Ok(());
-            }
-            TypeKind::Bool | TypeKind::I8 | TypeKind::U8 => ScalarEqualityKind::U8,
-            TypeKind::I16 | TypeKind::U16 | TypeKind::Char16 => ScalarEqualityKind::U16,
-            TypeKind::I32 | TypeKind::U32 | TypeKind::Enum(_) | TypeKind::HResult => {
-                ScalarEqualityKind::U32
-            }
-            TypeKind::I64 | TypeKind::U64 => ScalarEqualityKind::U64,
-            TypeKind::F32 => ScalarEqualityKind::F32,
-            TypeKind::F64 => ScalarEqualityKind::F64,
-            _ => return Err(unsupported()),
-        };
-        if fields.len() >= size {
-            return Err(unsupported());
-        }
-        fields.push(StructEqualityField { offset, kind });
-        Ok(())
-    }
-
-    pub(crate) fn struct_words_equal(&self, left: usize, right: usize) -> Option<bool> {
-        let Self::Struct(fields) = self else {
-            return None;
-        };
-        let left = left.to_ne_bytes();
-        let right = right.to_ne_bytes();
-        Some(fields.iter().all(|field| field.equal(&left, &right)))
-    }
-}
-
-pub(crate) struct CollectionElementPlan {
+/// Construction-time planner that binds a `TypeHandle` to its compiled
+/// `ElementSpec` and validates Rust/JS/Python `WinRTValue` inputs before
+/// publication. Dropped as soon as collection construction finishes.
+pub(crate) struct ElementPlan {
     typ: TypeHandle,
-    pub(crate) storage: CollectionStorage,
-    pub(crate) equality: CollectionEquality,
+    spec: ElementSpec,
+    arg_abi: LibffiElementAbi,
+    com_validations: Vec<ComFieldValidation>,
 }
 
-impl CollectionElementPlan {
-    pub(crate) fn new(typ: &TypeHandle, allow_empty: bool) -> Result<Self> {
-        Self::for_target(typ, allow_empty, CollectionTarget::current())
+impl ElementPlan {
+    pub(crate) fn new(typ: &TypeHandle) -> Result<Self> {
+        Self::for_target(typ, CollectionTarget::current())
     }
 
-    fn for_target(typ: &TypeHandle, allow_empty: bool, target: CollectionTarget) -> Result<Self> {
+    pub(crate) fn for_target(typ: &TypeHandle, target: CollectionTarget) -> Result<Self> {
         let unsupported = || Error::UnsupportedCollectionElement(typ.kind());
-        let storage = match typ.kind() {
-            TypeKind::Bool
-            | TypeKind::I8
-            | TypeKind::U8
-            | TypeKind::I16
-            | TypeKind::U16
-            | TypeKind::Char16
-            | TypeKind::I32
-            | TypeKind::U32
-            | TypeKind::I64
-            | TypeKind::U64
-            | TypeKind::Enum(_)
-            | TypeKind::HResult => {
-                let size = typ.size_of();
-                if size > target.word_size() {
-                    return Err(unsupported());
-                }
-                CollectionStorage::Word(size)
-            }
-            TypeKind::Struct(_) => {
-                let layout = pod_layout(typ, 0).map_err(|_| unsupported())?;
-                aggregate_storage(
-                    target,
-                    layout.size,
-                    layout.homogeneous.is_some(),
-                    allow_empty,
-                )
-                .ok_or_else(unsupported)?
-            }
-            TypeKind::HString => CollectionStorage::HString,
-            kind if kind.is_com_pointer() => CollectionStorage::Object,
-            _ => return Err(unsupported()),
-        };
-        typ.table().try_closed_signature_string_kind(typ.kind())?;
-        if storage == CollectionStorage::Object
-            && typ.kind() != TypeKind::Object
-            && typ
-                .iid()
-                .is_none_or(|iid| iid == windows_core::GUID::zeroed())
-        {
+        if target == CollectionTarget::Unsupported {
             return Err(unsupported());
         }
-        let equality = match (typ.kind(), storage) {
-            // Layout and argument admission precede compilation; only scalar leaves survive.
-            (TypeKind::Struct(_), CollectionStorage::Word(size)) => {
-                CollectionEquality::for_struct(typ, size).map_err(|_| unsupported())?
-            }
-            _ => CollectionEquality::Storage,
+        let closed_signature = typ.table().try_closed_signature_string_kind(typ.kind())?;
+
+        let (layout, use_libffi, word_kind, eq_fields, owned_fields, com_validations) =
+            match typ.kind() {
+                TypeKind::Bool
+                | TypeKind::I8
+                | TypeKind::U8
+                | TypeKind::I16
+                | TypeKind::U16
+                | TypeKind::Char16
+                | TypeKind::I32
+                | TypeKind::U32
+                | TypeKind::I64
+                | TypeKind::U64
+                | TypeKind::Enum(_)
+                | TypeKind::HResult => {
+                    let size = typ.size_of();
+                    let align = typ.align_of();
+                    let layout = Layout::from_size_align(size, align).map_err(|_| unsupported())?;
+                    if size <= target.word_size() {
+                        (
+                            layout,
+                            false,
+                            Some(WordKind::Value),
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                        )
+                    } else {
+                        let eq = vec![EqFieldOp {
+                            offset: 0,
+                            kind: EqFieldKind::U64,
+                        }];
+                        (layout, true, None, eq, Vec::new(), Vec::new())
+                    }
+                }
+                TypeKind::F32 => (
+                    Layout::new::<f32>(),
+                    true,
+                    None,
+                    vec![EqFieldOp {
+                        offset: 0,
+                        kind: EqFieldKind::F32,
+                    }],
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                TypeKind::F64 => (
+                    Layout::new::<f64>(),
+                    true,
+                    None,
+                    vec![EqFieldOp {
+                        offset: 0,
+                        kind: EqFieldKind::F64,
+                    }],
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                TypeKind::Guid => (
+                    Layout::new::<GUID>(),
+                    true,
+                    None,
+                    vec![EqFieldOp {
+                        offset: 0,
+                        kind: EqFieldKind::Guid,
+                    }],
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                TypeKind::HString => (
+                    Layout::new::<*mut c_void>(),
+                    false,
+                    Some(WordKind::HString),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                kind if kind.is_com_pointer() => {
+                    if kind != TypeKind::Object
+                        && typ
+                            .iid()
+                            .is_none_or(|iid| iid == windows_core::GUID::zeroed())
+                    {
+                        return Err(unsupported());
+                    }
+                    (
+                        Layout::new::<*mut c_void>(),
+                        false,
+                        Some(WordKind::Object),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                }
+                TypeKind::Struct(_) => {
+                    let info = struct_layout(typ, 0).map_err(|_| unsupported())?;
+                    let layout = Layout::from_size_align(info.size, info.align)
+                        .map_err(|_| unsupported())?;
+                    let mut eq = Vec::new();
+                    let mut owned = Vec::new();
+                    let mut com_checks = Vec::new();
+                    collect_struct_ops(typ, 0, info.size, 0, &mut eq, &mut owned, &mut com_checks)
+                        .map_err(|_| unsupported())?;
+                    let use_libffi = if !owned.is_empty() {
+                        // All non-POD structs use LibffiByValue + AlignedElementBuffer.
+                        true
+                    } else {
+                        match aggregate_abi(target, info.size, info.homogeneous.is_some()) {
+                            ArgumentAbi::DirectWord => false,
+                            ArgumentAbi::IndirectPointer
+                            | ArgumentAbi::MultipleWords
+                            | ArgumentAbi::FloatingAggregate => true,
+                            ArgumentAbi::Unsupported => return Err(unsupported()),
+                        }
+                    };
+                    let word_kind = (!use_libffi).then_some(WordKind::Value);
+                    (layout, use_libffi, word_kind, eq, owned, com_checks)
+                }
+                _ => return Err(unsupported()),
+            };
+
+        let arg_abi = build_libffi_abi(typ, closed_signature, layout.size());
+        let abi = if use_libffi {
+            ElementAbi::LibffiByValue(Arc::new(arg_abi.clone()))
+        } else {
+            ElementAbi::WordFastPath(word_kind.expect("word fast path requires WordKind"))
+        };
+
+        let spec = ElementSpec {
+            layout,
+            abi,
+            owned_fields: Arc::from(owned_fields),
+            eq_fields: Arc::from(eq_fields),
         };
         Ok(Self {
             typ: typ.clone(),
-            storage,
-            equality,
+            spec,
+            arg_abi,
+            com_validations,
         })
     }
 
-    pub(crate) fn prepare(&self, item: &WinRTValue) -> Result<PreparedCollectionItem> {
-        if self.storage.is_empty_only() {
-            return Err(Error::UnsupportedCollectionElement(self.typ.kind()));
-        }
-        if self.storage == CollectionStorage::Object {
+    pub(crate) fn spec(&self) -> &ElementSpec {
+        &self.spec
+    }
+
+    pub(crate) fn arg_abi(&self) -> &LibffiElementAbi {
+        &self.arg_abi
+    }
+
+    /// Validate a caller-supplied `WinRTValue` without allocating per-element
+    /// heap storage.
+    pub(crate) fn validate_input<'a>(&self, item: &'a WinRTValue) -> Result<ValidatedInput<'a>> {
+        if self.spec.is_object() {
             if item.is_null_object() {
-                return Ok(PreparedCollectionItem::Object(None));
+                return Ok(ValidatedInput::Object(None));
             }
             let Some(WinRTValue::Object(object)) =
                 crate::native_call::coerce_input_object(&self.typ, item)?
@@ -388,17 +1010,101 @@ impl CollectionElementPlan {
                     "an object implementing the declared interface",
                 ));
             };
-            return Ok(PreparedCollectionItem::Object(Some(object)));
+            return Ok(ValidatedInput::Object(Some(object)));
         }
-        if self.storage == CollectionStorage::HString && !matches!(item, WinRTValue::HString(_)) {
-            return Err(Error::InvalidCollectionValue("HSTRING"));
+        if self.spec.is_hstring() {
+            let WinRTValue::HString(value) = item else {
+                return Err(Error::InvalidCollectionValue("HSTRING"));
+            };
+            return Ok(ValidatedInput::HString(value.clone()));
         }
+
         let coerced = crate::native_call::coerce_scalar_input(&self.typ, item)?;
-        let item = coerced.as_ref().unwrap_or(item);
-        if let WinRTValue::HString(value) = item {
-            return Ok(PreparedCollectionItem::HString(value.clone()));
+        let effective = coerced.as_ref().unwrap_or(item);
+
+        if matches!(self.typ.kind(), TypeKind::Struct(_)) {
+            let WinRTValue::Struct(data) = item else {
+                return Err(Error::InvalidCollectionValue(
+                    "the exact declared struct layout",
+                ));
+            };
+            let actual = data.type_handle();
+            if actual != &self.typ
+                || actual.size_of() != self.spec.element_size()
+                || actual.align_of() != self.spec.layout().align()
+            {
+                return Err(Error::InvalidCollectionValue(
+                    "the exact declared struct layout",
+                ));
+            }
+            if self.spec.is_libffi() {
+                if self.com_validations.is_empty() {
+                    return Ok(ValidatedInput::BorrowedStruct(data));
+                }
+                let has_non_null_com = self.com_validations.iter().any(|check| unsafe {
+                    !data
+                        .as_ptr()
+                        .add(check.offset)
+                        .cast::<*mut c_void>()
+                        .read_unaligned()
+                        .is_null()
+                });
+                if !has_non_null_com {
+                    return Ok(ValidatedInput::BorrowedStruct(data));
+                }
+                let staged = self.stage_validated_com_struct(data)?;
+                return Ok(ValidatedInput::OwnedStruct(staged));
+            }
+            let mut word = 0usize;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    (&mut word as *mut usize).cast::<u8>(),
+                    self.spec.element_size(),
+                );
+            }
+            return Ok(ValidatedInput::Word(word));
         }
-        let word = match item {
+
+        if self.spec.is_libffi() {
+            let mut bytes = [0u8; 16];
+            let len = match (self.typ.kind(), effective) {
+                (TypeKind::F32, WinRTValue::F32(value)) => {
+                    bytes[..4].copy_from_slice(&value.to_ne_bytes());
+                    4
+                }
+                (TypeKind::F64, WinRTValue::F64(value)) => {
+                    bytes[..8].copy_from_slice(&value.to_ne_bytes());
+                    8
+                }
+                (TypeKind::I64, WinRTValue::I64(value)) => {
+                    bytes[..8].copy_from_slice(&value.to_ne_bytes());
+                    8
+                }
+                (TypeKind::U64, WinRTValue::U64(value)) => {
+                    bytes[..8].copy_from_slice(&value.to_ne_bytes());
+                    8
+                }
+                (TypeKind::Guid, WinRTValue::Guid(value)) => {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            std::ptr::from_ref(value).cast::<u8>(),
+                            bytes.as_mut_ptr(),
+                            16,
+                        );
+                    }
+                    16
+                }
+                _ => {
+                    return Err(Error::InvalidCollectionValue(
+                        "the declared collection element type",
+                    ));
+                }
+            };
+            return Ok(ValidatedInput::InlineBytes { bytes, len });
+        }
+
+        let word = match effective {
             WinRTValue::Bool(value) => usize::from(*value),
             WinRTValue::I8(value) => *value as usize,
             WinRTValue::U8(value) => *value as usize,
@@ -410,63 +1116,971 @@ impl CollectionElementPlan {
             WinRTValue::U64(value) => *value as usize,
             WinRTValue::Enum { value, .. } => *value as usize,
             WinRTValue::HResult(value) => value.0 as usize,
-            WinRTValue::Struct(data) => {
-                let actual = data.type_handle();
-                if actual != &self.typ
-                    || actual.size_of() != self.storage.element_size()
-                    || actual.align_of() != self.typ.align_of()
-                {
-                    return Err(Error::InvalidCollectionValue(
-                        "the exact declared struct layout",
-                    ));
-                }
-                let mut word = 0usize;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        data.as_ptr(),
-                        (&mut word as *mut usize).cast::<u8>(),
-                        self.storage.element_size(),
-                    );
-                }
-                word
-            }
             _ => {
                 return Err(Error::InvalidCollectionValue(
                     "the declared collection element type",
                 ));
             }
         };
-        Ok(PreparedCollectionItem::Word(word))
+        Ok(ValidatedInput::Word(normalize_value_word(
+            word,
+            self.spec.element_size(),
+        )))
+    }
+
+    fn stage_validated_com_struct(&self, data: &ValueTypeData) -> Result<AlignedElementBuffer> {
+        let mut staged = AlignedElementBuffer::with_capacity(self.spec.clone(), 1)
+            .map_err(|hr| Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
+        let size = self.spec.element_size();
+        let dst = staged.ptr.as_ptr();
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), dst, size);
+            for (index, op) in self.spec.owned_fields.iter().enumerate() {
+                let slot = dst.add(op.offset).cast::<*mut c_void>();
+                let raw = slot.read_unaligned();
+                if raw.is_null() {
+                    continue;
+                }
+                let step_result: std::result::Result<(), HRESULT> = match op.kind {
+                    OwnedFieldKind::HString => match duplicate_hstring_checked(raw) {
+                        Ok(duplicated) => {
+                            slot.write_unaligned(duplicated);
+                            Ok(())
+                        }
+                        Err(hr) => Err(hr),
+                    },
+                    OwnedFieldKind::ComPointer => {
+                        let expected_iid = self
+                            .com_validations
+                            .iter()
+                            .find(|check| check.offset == op.offset)
+                            .expect("every COM field has a validation entry")
+                            .expected_iid;
+                        let Some(borrowed) = IUnknown::from_raw_borrowed(&raw) else {
+                            continue;
+                        };
+                        let mut queried = std::ptr::null_mut();
+                        let hr = borrowed.query(&expected_iid, &mut queried);
+                        if hr.is_err() {
+                            if !queried.is_null() {
+                                drop(IUnknown::from_raw(queried));
+                            }
+                            Err(hr)
+                        } else if queried.is_null() {
+                            Err(E_POINTER)
+                        } else {
+                            slot.write_unaligned(queried);
+                            Ok(())
+                        }
+                    }
+                };
+                if let Err(hr) = step_result {
+                    for prev in self.spec.owned_fields[..index].iter().rev() {
+                        self.spec
+                            .release_owned_field(dst.add(prev.offset), prev.kind);
+                    }
+                    std::ptr::write_bytes(dst, 0, size);
+                    return Err(Error::WindowsError(windows_core::Error::from_hresult(hr)));
+                }
+            }
+        }
+        staged.len = 1;
+        Ok(staged)
     }
 }
 
-pub(crate) enum PreparedCollectionItem {
+pub(crate) enum ValidatedInput<'a> {
     Word(usize),
     HString(HSTRING),
     Object(Option<IUnknown>),
+    InlineBytes { bytes: [u8; 16], len: usize },
+    BorrowedStruct(&'a ValueTypeData),
+    OwnedStruct(AlignedElementBuffer),
 }
 
-impl PreparedCollectionItem {
-    /// Borrow the ABI word without transferring ownership.
-    pub(crate) fn as_raw(&self) -> usize {
+impl ValidatedInput<'_> {
+    pub(crate) fn as_borrowed(&self) -> BorrowedItem {
         match self {
-            Self::Word(word) => *word,
-            Self::HString(value) => unsafe { std::mem::transmute_copy::<HSTRING, usize>(value) },
-            Self::Object(object) => object.as_ref().map_or(0, |object| object.as_raw() as usize),
+            Self::Word(word) => BorrowedItem::Word(*word),
+            Self::HString(value) => {
+                BorrowedItem::Word(unsafe { std::mem::transmute_copy::<HSTRING, usize>(value) })
+            }
+            Self::Object(object) => {
+                BorrowedItem::Word(object.as_ref().map_or(0, |obj| obj.as_raw() as usize))
+            }
+            Self::InlineBytes { bytes, .. } => BorrowedItem::Bytes(bytes.as_ptr()),
+            Self::BorrowedStruct(data) => BorrowedItem::Bytes(data.as_ptr()),
+            Self::OwnedStruct(buf) => BorrowedItem::Bytes(buf.ptr.as_ptr()),
         }
     }
 
-    pub(crate) fn into_raw(self) -> usize {
+    fn into_raw_word(self) -> usize {
         match self {
             Self::Word(word) => word,
             Self::HString(value) => {
-                let raw: *mut core::ffi::c_void = unsafe { std::mem::transmute(value) };
+                let raw: *mut c_void = unsafe { std::mem::transmute(value) };
                 raw as usize
             }
-            Self::Object(object) => object.map_or(0, |object| object.into_raw() as usize),
+            Self::Object(object) => object.map_or(0, |obj| obj.into_raw() as usize),
+            Self::InlineBytes { .. } | Self::BorrowedStruct(_) | Self::OwnedStruct(_) => {
+                unreachable!("into_raw_word called on byte-backed validated input")
+            }
+        }
+    }
+
+    fn as_byte_ptr(&self) -> *const u8 {
+        match self {
+            Self::InlineBytes { bytes, len } => {
+                debug_assert!(*len > 0);
+                bytes.as_ptr()
+            }
+            Self::BorrowedStruct(data) => data.as_ptr(),
+            Self::OwnedStruct(buf) => buf.ptr.as_ptr(),
+            Self::Word(_) | Self::HString(_) | Self::Object(_) => {
+                unreachable!("as_byte_ptr called on word-backed validated input")
+            }
         }
     }
 }
+
+#[derive(Clone, Copy)]
+pub(crate) enum BorrowedItem {
+    Word(usize),
+    Bytes(*const u8),
+}
+
+// ======================================================================
+// Layer 2: Contiguous Aligned Storage (AlignedElementBuffer & ElementStorage)
+// ======================================================================
+
+/// Single contiguous `Layout`-aligned byte buffer storing `LibffiByValue` elements.
+///
+/// Stride equals `spec.layout().size()`, which is guaranteed to be a nonzero
+/// multiple of `spec.layout().align()`.
+pub(crate) struct AlignedElementBuffer {
+    ptr: NonNull<u8>,
+    len: usize,
+    cap: usize,
+    spec: ElementSpec,
+}
+
+// Safety: Owns native ABI element storage matching WinRT's agile collection contract.
+unsafe impl Send for AlignedElementBuffer {}
+unsafe impl Sync for AlignedElementBuffer {}
+
+impl AlignedElementBuffer {
+    pub(crate) fn new(spec: ElementSpec) -> Self {
+        let align = spec.layout().align().max(1);
+        debug_assert!(spec.layout().size() > 0);
+        debug_assert_eq!(spec.layout().size() % align, 0);
+        let ptr =
+            NonNull::new(std::ptr::without_provenance_mut(align)).expect("alignment is non-zero");
+        Self {
+            ptr,
+            len: 0,
+            cap: 0,
+            spec,
+        }
+    }
+
+    pub(crate) fn with_capacity(
+        spec: ElementSpec,
+        cap: usize,
+    ) -> std::result::Result<Self, HRESULT> {
+        if cap == 0 {
+            return Ok(Self::new(spec));
+        }
+        let alloc_layout = Self::allocation_layout(&spec, cap)?;
+        let raw = unsafe { std::alloc::alloc(alloc_layout) };
+        let Some(ptr) = NonNull::new(raw) else {
+            return Err(E_OUTOFMEMORY);
+        };
+        Ok(Self {
+            ptr,
+            len: 0,
+            cap,
+            spec,
+        })
+    }
+
+    fn allocation_layout(spec: &ElementSpec, cap: usize) -> std::result::Result<Layout, HRESULT> {
+        let stride = spec.layout().size();
+        let align = spec.layout().align();
+        let bytes = cap.checked_mul(stride).ok_or(E_OUTOFMEMORY)?;
+        if bytes > isize::MAX as usize {
+            return Err(E_OUTOFMEMORY);
+        }
+        Layout::from_size_align(bytes, align).map_err(|_| E_OUTOFMEMORY)
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn stride(&self) -> usize {
+        self.spec.layout().size()
+    }
+
+    #[inline]
+    unsafe fn slot_ptr(&self, index: usize) -> *const u8 {
+        debug_assert!(index < self.len);
+        self.ptr.as_ptr().add(index * self.stride())
+    }
+
+    #[inline]
+    unsafe fn slot_mut_ptr(&mut self, index: usize) -> *mut u8 {
+        debug_assert!(index < self.cap);
+        self.ptr.as_ptr().add(index * self.stride())
+    }
+
+    #[inline]
+    unsafe fn as_slice(&self, index: usize) -> &[u8] {
+        std::slice::from_raw_parts(self.slot_ptr(index), self.stride())
+    }
+
+    fn reserve_one(&mut self) -> std::result::Result<(), HRESULT> {
+        if self.len < self.cap {
+            return Ok(());
+        }
+        let new_cap = if self.cap == 0 {
+            4
+        } else {
+            self.cap.checked_mul(2).ok_or(E_OUTOFMEMORY)?
+        };
+        let new_layout = Self::allocation_layout(&self.spec, new_cap)?;
+        let raw = if self.cap == 0 {
+            unsafe { std::alloc::alloc(new_layout) }
+        } else {
+            let old_layout = Self::allocation_layout(&self.spec, self.cap)?;
+            unsafe { std::alloc::realloc(self.ptr.as_ptr(), old_layout, new_layout.size()) }
+        };
+        let Some(ptr) = NonNull::new(raw) else {
+            return Err(E_OUTOFMEMORY);
+        };
+        self.ptr = ptr;
+        self.cap = new_cap;
+        Ok(())
+    }
+
+    pub(crate) unsafe fn push_from_abi(
+        &mut self,
+        src: *const u8,
+    ) -> std::result::Result<(), HRESULT> {
+        self.reserve_one()?;
+        let dst = self.slot_mut_ptr(self.len);
+        self.spec.clone_abi_to_slot(src, dst)?;
+        self.len += 1;
+        Ok(())
+    }
+
+    pub(crate) unsafe fn push_reserved_bytes(&mut self, src: *const u8) {
+        debug_assert!(self.len < self.cap);
+        debug_assert!(self.spec.is_pod());
+        std::ptr::copy_nonoverlapping(src, self.slot_mut_ptr(self.len), self.stride());
+        self.len += 1;
+    }
+
+    pub(crate) unsafe fn insert_reserved_bytes(&mut self, index: usize, src: *const u8) {
+        debug_assert!(index <= self.len);
+        debug_assert!(self.len < self.cap);
+        debug_assert!(self.spec.is_pod());
+        let stride = self.stride();
+        let shifted = self.len - index;
+        if shifted > 0 {
+            let from = self.ptr.as_ptr().add(index * stride);
+            let to = from.add(stride);
+            std::ptr::copy(from, to, shifted * stride);
+        }
+        std::ptr::copy_nonoverlapping(src, self.slot_mut_ptr(index), stride);
+        self.len += 1;
+    }
+
+    pub(crate) unsafe fn replace_bytes(&mut self, index: usize, src: *const u8) {
+        debug_assert!(index < self.len);
+        debug_assert!(self.spec.is_pod());
+        std::ptr::copy_nonoverlapping(src, self.slot_mut_ptr(index), self.stride());
+    }
+
+    pub(crate) unsafe fn replace_from_abi(
+        &mut self,
+        index: usize,
+        src: *const u8,
+    ) -> std::result::Result<OwnedElement, HRESULT> {
+        debug_assert!(index < self.len);
+        let stride = self.stride();
+        if self.spec.is_pod() {
+            std::ptr::copy_nonoverlapping(src, self.slot_mut_ptr(index), stride);
+            return Ok(OwnedElement::None);
+        }
+        let mut staged = Self::with_capacity(self.spec.clone(), 1)?;
+        staged.push_from_abi(src)?;
+        let slot = self.slot_mut_ptr(index);
+        std::ptr::swap_nonoverlapping(slot, staged.ptr.as_ptr(), stride);
+        Ok(OwnedElement::Aligned(staged))
+    }
+
+    pub(crate) unsafe fn push_owned_slot(
+        &mut self,
+        staged: Self,
+    ) -> std::result::Result<(), (HRESULT, Self)> {
+        if let Err(hr) = self.reserve_one() {
+            return Err((hr, staged));
+        }
+        self.push_reserved_owned_slot(staged);
+        Ok(())
+    }
+
+    pub(crate) unsafe fn push_reserved_owned_slot(&mut self, mut staged: Self) {
+        debug_assert_eq!(staged.len, 1);
+        debug_assert!(self.len < self.cap);
+        let stride = self.stride();
+        std::ptr::copy_nonoverlapping(staged.ptr.as_ptr(), self.slot_mut_ptr(self.len), stride);
+        staged.len = 0;
+        self.len += 1;
+    }
+
+    pub(crate) unsafe fn insert_reserved_owned_slot(&mut self, index: usize, mut staged: Self) {
+        debug_assert!(index <= self.len);
+        debug_assert_eq!(staged.len, 1);
+        debug_assert!(self.len < self.cap);
+        let stride = self.stride();
+        let shifted = self.len - index;
+        if shifted > 0 {
+            let from = self.ptr.as_ptr().add(index * stride);
+            let to = from.add(stride);
+            std::ptr::copy(from, to, shifted * stride);
+        }
+        std::ptr::copy_nonoverlapping(staged.ptr.as_ptr(), self.slot_mut_ptr(index), stride);
+        staged.len = 0;
+        self.len += 1;
+    }
+
+    pub(crate) unsafe fn replace_with_owned_slot(
+        &mut self,
+        index: usize,
+        staged: Self,
+    ) -> OwnedElement {
+        debug_assert!(index < self.len);
+        debug_assert_eq!(staged.len, 1);
+        let stride = self.stride();
+        std::ptr::swap_nonoverlapping(self.slot_mut_ptr(index), staged.ptr.as_ptr(), stride);
+        OwnedElement::Aligned(staged)
+    }
+
+    pub(crate) unsafe fn remove_with_slot(
+        &mut self,
+        index: usize,
+        slot: Option<Self>,
+    ) -> OwnedElement {
+        debug_assert!(index < self.len);
+        let stride = self.stride();
+        let shifted = self.len - index - 1;
+        let removed = if self.spec.is_pod() {
+            OwnedElement::None
+        } else {
+            let mut single = slot.expect("non-POD removal requires a pre-allocated slot");
+            debug_assert!(single.cap >= 1 && single.len == 0);
+            std::ptr::copy_nonoverlapping(self.slot_ptr(index), single.ptr.as_ptr(), stride);
+            single.len = 1;
+            OwnedElement::Aligned(single)
+        };
+        if shifted > 0 {
+            let dst = self.ptr.as_ptr().add(index * stride);
+            let src = dst.add(stride);
+            std::ptr::copy(src, dst, shifted * stride);
+        }
+        self.len -= 1;
+        removed
+    }
+
+    pub(crate) unsafe fn try_pop_owned(&mut self) -> std::result::Result<OwnedElement, HRESULT> {
+        debug_assert!(self.len > 0);
+        let mut single = Self::with_capacity(self.spec.clone(), 1)?;
+        let last = self.len - 1;
+        std::ptr::copy_nonoverlapping(self.slot_ptr(last), single.ptr.as_ptr(), self.stride());
+        single.len = 1;
+        self.len = last;
+        Ok(OwnedElement::Aligned(single))
+    }
+
+    pub(crate) unsafe fn clone_element(
+        &self,
+        index: usize,
+    ) -> std::result::Result<OwnedElement, HRESULT> {
+        debug_assert!(index < self.len);
+        let mut single = Self::with_capacity(self.spec.clone(), 1)?;
+        single.push_from_abi(self.slot_ptr(index))?;
+        Ok(OwnedElement::Aligned(single))
+    }
+
+    pub(crate) fn try_clone(&self) -> std::result::Result<Self, HRESULT> {
+        let mut copy = Self::with_capacity(self.spec.clone(), self.len)?;
+        if self.len == 0 {
+            return Ok(copy);
+        }
+        // Two-phase clone_abi_slice duplicates all HSTRINGs before AddRef'ing any
+        // COM fields, so failure leaves `copy.len == 0` with zero COM Releases.
+        unsafe {
+            self.spec
+                .clone_abi_slice(self.ptr.as_ptr(), copy.ptr.as_ptr(), self.len)?;
+        }
+        copy.len = self.len;
+        Ok(copy)
+    }
+
+    pub(crate) unsafe fn from_abi_array(
+        spec: ElementSpec,
+        count: usize,
+        src: *const u8,
+    ) -> std::result::Result<Self, HRESULT> {
+        let mut buf = Self::with_capacity(spec, count)?;
+        if count == 0 {
+            return Ok(buf);
+        }
+        buf.spec.clone_abi_slice(src, buf.ptr.as_ptr(), count)?;
+        buf.len = count;
+        Ok(buf)
+    }
+
+    pub(crate) unsafe fn write_out(
+        &self,
+        index: usize,
+        dst: *mut u8,
+    ) -> std::result::Result<(), HRESULT> {
+        debug_assert!(index < self.len);
+        self.spec.clone_abi_to_slot(self.slot_ptr(index), dst)
+    }
+
+    pub(crate) unsafe fn write_many_out(
+        &self,
+        start: usize,
+        count: usize,
+        dst: *mut u8,
+    ) -> std::result::Result<(), HRESULT> {
+        if count == 0 {
+            return Ok(());
+        }
+        self.spec.clone_abi_slice(self.slot_ptr(start), dst, count)
+    }
+
+    pub(crate) unsafe fn position(&self, needle: *const u8) -> Option<usize> {
+        let needle_slice = std::slice::from_raw_parts(needle, self.stride());
+        for i in 0..self.len {
+            if self.spec.bytes_equal(self.as_slice(i), needle_slice) {
+                return Some(i);
+            }
+        }
+        None
+    }
+}
+
+impl Drop for AlignedElementBuffer {
+    fn drop(&mut self) {
+        if !self.spec.is_pod() {
+            for i in 0..self.len {
+                unsafe { self.spec.release_slot(self.slot_ptr(i)) };
+            }
+        }
+        if self.cap > 0 {
+            let layout = Self::allocation_layout(&self.spec, self.cap)
+                .expect("allocated buffer layout is valid");
+            unsafe { std::alloc::dealloc(self.ptr.as_ptr(), layout) };
+        }
+    }
+}
+
+pub(crate) struct OwnedWord {
+    raw: usize,
+    spec: ElementSpec,
+}
+
+impl OwnedWord {
+    fn new(raw: usize, spec: ElementSpec) -> Self {
+        Self { raw, spec }
+    }
+
+    fn into_raw(mut self) -> usize {
+        std::mem::replace(&mut self.raw, 0)
+    }
+}
+
+impl Drop for OwnedWord {
+    fn drop(&mut self) {
+        if self.raw != 0 {
+            unsafe { self.spec.release_word(self.raw) };
+            self.raw = 0;
+        }
+    }
+}
+
+/// Owned single-element storage for `IKeyValuePair<K,V>` and lock-free release
+/// of removed/displaced items.
+pub(crate) enum OwnedElement {
+    None,
+    Word(OwnedWord),
+    Aligned(AlignedElementBuffer),
+}
+
+impl OwnedElement {
+    pub(crate) fn word(raw: usize, spec: ElementSpec) -> Self {
+        Self::Word(OwnedWord::new(raw, spec))
+    }
+
+    pub(crate) unsafe fn from_abi(
+        spec: &ElementSpec,
+        item: BorrowedItem,
+    ) -> std::result::Result<Self, HRESULT> {
+        match (spec.is_libffi(), item) {
+            (false, BorrowedItem::Word(word)) => {
+                Ok(Self::word(spec.store_abi_word(word)?, spec.clone()))
+            }
+            (true, BorrowedItem::Bytes(ptr)) => {
+                let mut single = AlignedElementBuffer::with_capacity(spec.clone(), 1)?;
+                single.push_from_abi(ptr)?;
+                Ok(Self::Aligned(single))
+            }
+            _ => unreachable!("mismatched BorrowedItem for OwnedElement::from_abi"),
+        }
+    }
+
+    pub(crate) fn contains_com_references(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Word(word) => word.spec.contains_com_references(),
+            Self::Aligned(buf) => buf.spec.contains_com_references(),
+        }
+    }
+
+    pub(crate) unsafe fn write_out(&self, dst: *mut u8) -> std::result::Result<(), HRESULT> {
+        match self {
+            Self::None => unreachable!("write_out called on empty OwnedElement"),
+            Self::Word(word) => word.spec.write_word_out(word.raw, dst),
+            Self::Aligned(buf) => buf.write_out(0, dst),
+        }
+    }
+}
+
+/// Pre-staged element prepared outside any collection mutex so all fallible
+/// HSTRING duplication and COM AddRef/rollback happen lock-free.
+pub(crate) enum StagedElement {
+    PodBytes(*const u8),
+    Owned(OwnedElement),
+}
+
+impl StagedElement {
+    pub(crate) unsafe fn stage(
+        spec: &ElementSpec,
+        item: BorrowedItem,
+    ) -> std::result::Result<Self, HRESULT> {
+        if spec.is_libffi() && spec.is_pod() {
+            let BorrowedItem::Bytes(ptr) = item else {
+                unreachable!("mismatched BorrowedItem for POD aligned element");
+            };
+            return Ok(Self::PodBytes(ptr));
+        }
+        Ok(Self::Owned(OwnedElement::from_abi(spec, item)?))
+    }
+}
+
+/// Pre-allocated single-element removal slot prepared outside any collection
+/// mutex so removing a non-POD aligned element under lock is infallible.
+pub(crate) struct RemovalSlot(Option<AlignedElementBuffer>);
+
+impl RemovalSlot {
+    pub(crate) fn prepare(spec: &ElementSpec) -> std::result::Result<Self, HRESULT> {
+        if spec.is_libffi() && !spec.is_pod() {
+            Ok(Self(Some(AlignedElementBuffer::with_capacity(
+                spec.clone(),
+                1,
+            )?)))
+        } else {
+            Ok(Self(None))
+        }
+    }
+}
+
+/// Unified collection storage: `Vec<usize>` fast path for `WordFastPath`
+/// elements and contiguous `AlignedElementBuffer` for `LibffiByValue` elements.
+pub(crate) enum ElementStorage {
+    Words {
+        items: Vec<usize>,
+        spec: ElementSpec,
+    },
+    Aligned(AlignedElementBuffer),
+}
+
+impl ElementStorage {
+    pub(crate) fn with_capacity(
+        spec: ElementSpec,
+        cap: usize,
+    ) -> std::result::Result<Self, HRESULT> {
+        if spec.is_libffi() {
+            Ok(Self::Aligned(AlignedElementBuffer::with_capacity(
+                spec, cap,
+            )?))
+        } else {
+            Ok(Self::Words {
+                items: vec_with_capacity(cap)?,
+                spec,
+            })
+        }
+    }
+
+    pub(crate) fn from_raw_words(items: Vec<usize>, spec: ElementSpec) -> Self {
+        debug_assert!(!spec.is_libffi());
+        Self::Words { items, spec }
+    }
+
+    pub(crate) fn from_objects(objects: Vec<IUnknown>) -> Self {
+        let items = objects
+            .into_iter()
+            .map(|obj| obj.into_raw() as usize)
+            .collect();
+        Self::Words {
+            items,
+            spec: ElementSpec::raw_object(),
+        }
+    }
+
+    pub(crate) fn try_from_objects(objects: Vec<IUnknown>) -> std::result::Result<Self, HRESULT> {
+        let mut items = vec_with_capacity(objects.len())?;
+        for obj in objects {
+            items.push(obj.into_raw() as usize);
+        }
+        Ok(Self::Words {
+            items,
+            spec: ElementSpec::raw_object(),
+        })
+    }
+
+    pub(crate) fn spec(&self) -> &ElementSpec {
+        match self {
+            Self::Words { spec, .. } => spec,
+            Self::Aligned(buf) => &buf.spec,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Words { items, .. } => items.len(),
+            Self::Aligned(buf) => buf.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn reserve_one(&mut self) -> std::result::Result<(), HRESULT> {
+        match self {
+            Self::Words { items, .. } => items.try_reserve(1).map_err(|_| E_OUTOFMEMORY),
+            Self::Aligned(buf) => buf.reserve_one(),
+        }
+    }
+
+    pub(crate) fn push_validated(
+        &mut self,
+        input: ValidatedInput<'_>,
+    ) -> std::result::Result<(), HRESULT> {
+        match (self, input) {
+            (Self::Words { items, .. }, input) => {
+                items.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+                items.push(input.into_raw_word());
+                Ok(())
+            }
+            (Self::Aligned(buf), ValidatedInput::OwnedStruct(staged)) => unsafe {
+                buf.push_owned_slot(staged).map_err(|(hr, _)| hr)
+            },
+            (Self::Aligned(buf), input) => unsafe { buf.push_from_abi(input.as_byte_ptr()) },
+        }
+    }
+
+    pub(crate) fn replace_from_validated(
+        &mut self,
+        index: usize,
+        input: ValidatedInput<'_>,
+    ) -> std::result::Result<OwnedElement, HRESULT> {
+        match (self, input) {
+            (Self::Words { items, spec }, input) => {
+                let old = std::mem::replace(&mut items[index], input.into_raw_word());
+                Ok(OwnedElement::word(old, spec.clone()))
+            }
+            (Self::Aligned(buf), ValidatedInput::OwnedStruct(staged)) => {
+                Ok(unsafe { buf.replace_with_owned_slot(index, staged) })
+            }
+            (Self::Aligned(buf), input) => unsafe {
+                buf.replace_from_abi(index, input.as_byte_ptr())
+            },
+        }
+    }
+
+    /// Move a pre-staged element into the back of `self`. Caller must have
+    /// already succeeded on [`Self::reserve_one`].
+    pub(crate) unsafe fn push_staged_reserved(&mut self, staged: StagedElement) {
+        match (self, staged) {
+            (Self::Words { items, .. }, StagedElement::Owned(OwnedElement::Word(word))) => {
+                items.push(word.into_raw());
+            }
+            (Self::Aligned(buf), StagedElement::PodBytes(ptr)) => {
+                buf.push_reserved_bytes(ptr);
+            }
+            (Self::Aligned(buf), StagedElement::Owned(OwnedElement::Aligned(single))) => {
+                buf.push_reserved_owned_slot(single);
+            }
+            _ => unreachable!("mismatched StagedElement for push_staged_reserved"),
+        }
+    }
+
+    /// Move a pre-staged element at `index`. Caller must have already checked
+    /// `index <= self.len()` and succeeded on [`Self::reserve_one`].
+    pub(crate) unsafe fn insert_staged_reserved(&mut self, index: usize, staged: StagedElement) {
+        match (self, staged) {
+            (Self::Words { items, .. }, StagedElement::Owned(OwnedElement::Word(word))) => {
+                items.insert(index, word.into_raw());
+            }
+            (Self::Aligned(buf), StagedElement::PodBytes(ptr)) => {
+                buf.insert_reserved_bytes(index, ptr);
+            }
+            (Self::Aligned(buf), StagedElement::Owned(OwnedElement::Aligned(single))) => {
+                buf.insert_reserved_owned_slot(index, single);
+            }
+            _ => unreachable!("mismatched StagedElement for insert_staged_reserved"),
+        }
+    }
+
+    /// Swap a pre-staged element into `index` without allocating and return the
+    /// displaced element so the caller can drop it after releasing any mutex.
+    pub(crate) unsafe fn replace_staged_infallible(
+        &mut self,
+        index: usize,
+        staged: StagedElement,
+    ) -> OwnedElement {
+        match (self, staged) {
+            (Self::Words { items, spec }, StagedElement::Owned(OwnedElement::Word(word))) => {
+                let old = std::mem::replace(&mut items[index], word.into_raw());
+                OwnedElement::word(old, spec.clone())
+            }
+            (Self::Aligned(buf), StagedElement::PodBytes(ptr)) => {
+                buf.replace_bytes(index, ptr);
+                OwnedElement::None
+            }
+            (Self::Aligned(buf), StagedElement::Owned(OwnedElement::Aligned(single))) => {
+                buf.replace_with_owned_slot(index, single)
+            }
+            _ => unreachable!("mismatched StagedElement for replace_staged_infallible"),
+        }
+    }
+
+    pub(crate) fn remove_with_slot(&mut self, index: usize, slot: RemovalSlot) -> OwnedElement {
+        match self {
+            Self::Words { items, spec } => {
+                let raw = items.remove(index);
+                OwnedElement::word(raw, spec.clone())
+            }
+            Self::Aligned(buf) => unsafe { buf.remove_with_slot(index, slot.0) },
+        }
+    }
+
+    pub(crate) fn pop_with_slot(&mut self, slot: RemovalSlot) -> Option<OwnedElement> {
+        if self.is_empty() {
+            None
+        } else {
+            Some(self.remove_with_slot(self.len() - 1, slot))
+        }
+    }
+
+    pub(crate) fn try_pop_owned(&mut self) -> std::result::Result<OwnedElement, HRESULT> {
+        debug_assert!(!self.is_empty());
+        match self {
+            Self::Words { items, spec } => {
+                let raw = items.pop().expect("non-empty word storage");
+                Ok(OwnedElement::word(raw, spec.clone()))
+            }
+            Self::Aligned(buf) => unsafe { buf.try_pop_owned() },
+        }
+    }
+
+    pub(crate) fn take_all(&mut self) -> Self {
+        let spec = self.spec().clone();
+        let replacement = if spec.is_libffi() {
+            Self::Aligned(AlignedElementBuffer::new(spec))
+        } else {
+            Self::Words {
+                items: Vec::new(),
+                spec,
+            }
+        };
+        std::mem::replace(self, replacement)
+    }
+
+    /// Clone all stored elements. Never invokes `IUnknown::Release()` on
+    /// failure, making it safe to call while holding a collection mutex.
+    pub(crate) fn try_clone(&self) -> std::result::Result<Self, HRESULT> {
+        match self {
+            Self::Words { items, spec } => {
+                let mut cloned = Self::Words {
+                    items: vec_with_capacity(items.len())?,
+                    spec: spec.clone(),
+                };
+                for &raw in items {
+                    let copied = unsafe { spec.clone_word(raw)? };
+                    if let Self::Words { items: dst, .. } = &mut cloned {
+                        dst.push(copied);
+                    }
+                }
+                Ok(cloned)
+            }
+            Self::Aligned(buf) => Ok(Self::Aligned(buf.try_clone()?)),
+        }
+    }
+
+    pub(crate) fn clone_element(&self, index: usize) -> std::result::Result<OwnedElement, HRESULT> {
+        match self {
+            Self::Words { items, spec } => Ok(OwnedElement::word(
+                unsafe { spec.clone_word(items[index])? },
+                spec.clone(),
+            )),
+            Self::Aligned(buf) => unsafe { buf.clone_element(index) },
+        }
+    }
+
+    pub(crate) unsafe fn from_abi_array(
+        spec: ElementSpec,
+        count: usize,
+        src: *const u8,
+    ) -> std::result::Result<Self, HRESULT> {
+        if spec.is_libffi() {
+            return Ok(Self::Aligned(AlignedElementBuffer::from_abi_array(
+                spec, count, src,
+            )?));
+        }
+        let stride = spec.element_size();
+        let mut storage = Self::Words {
+            items: vec_with_capacity(count)?,
+            spec: spec.clone(),
+        };
+        for i in 0..count {
+            let slot = src.add(i * stride);
+            let raw = match spec.word_kind() {
+                Some(WordKind::Value) => {
+                    let mut word = 0usize;
+                    std::ptr::copy_nonoverlapping(
+                        slot,
+                        (&mut word as *mut usize).cast::<u8>(),
+                        stride,
+                    );
+                    word
+                }
+                Some(WordKind::HString | WordKind::Object) => {
+                    slot.cast::<*mut c_void>().read_unaligned() as usize
+                }
+                Some(WordKind::EmptyOnly) | None => {
+                    unreachable!("from_abi_array called on EmptyOnly storage")
+                }
+            };
+            let stored = spec.store_abi_word(raw)?;
+            if let Self::Words { items, .. } = &mut storage {
+                items.push(stored);
+            }
+        }
+        Ok(storage)
+    }
+
+    pub(crate) unsafe fn write_out(
+        &self,
+        index: usize,
+        dst: *mut u8,
+    ) -> std::result::Result<(), HRESULT> {
+        match self {
+            Self::Words { items, spec } => spec.write_word_out(items[index], dst),
+            Self::Aligned(buf) => buf.write_out(index, dst),
+        }
+    }
+
+    pub(crate) unsafe fn write_many_out(
+        &self,
+        start: usize,
+        count: usize,
+        dst: *mut u8,
+    ) -> std::result::Result<(), HRESULT> {
+        match self {
+            Self::Words { items, spec } => {
+                if count == 0 {
+                    return Ok(());
+                }
+                let stride = spec.element_size();
+                for (offset, &raw) in items[start..start + count].iter().enumerate() {
+                    if let Err(hr) = spec.write_word_out(raw, dst.add(offset * stride)) {
+                        for prev in (0..offset).rev() {
+                            if spec.is_hstring() {
+                                let prev_raw = dst
+                                    .add(prev * stride)
+                                    .cast::<*mut c_void>()
+                                    .read_unaligned();
+                                delete_hstring_raw(prev_raw);
+                            }
+                        }
+                        std::ptr::write_bytes(dst, 0, count * stride);
+                        return Err(hr);
+                    }
+                }
+                Ok(())
+            }
+            Self::Aligned(buf) => buf.write_many_out(start, count, dst),
+        }
+    }
+
+    pub(crate) unsafe fn position(&self, needle: BorrowedItem) -> Option<usize> {
+        match (self, needle) {
+            (Self::Words { items, spec }, BorrowedItem::Word(word)) => items
+                .iter()
+                .position(|&stored| spec.words_equal(stored, word)),
+            (Self::Aligned(buf), BorrowedItem::Bytes(ptr)) => buf.position(ptr),
+            _ => unreachable!("mismatched BorrowedItem for ElementStorage::position"),
+        }
+    }
+
+    pub(crate) unsafe fn find_map_key(&self, needle: BorrowedItem) -> Option<usize> {
+        if let (Self::Words { items, spec }, BorrowedItem::Word(word)) = (self, needle)
+            && spec.is_object()
+            && let Some(search) = boxed_hstring(word)
+        {
+            return items
+                .iter()
+                .position(|&stored| boxed_hstring(stored).is_some_and(|value| value == search));
+        }
+        self.position(needle)
+    }
+}
+
+impl Drop for ElementStorage {
+    fn drop(&mut self) {
+        if let Self::Words { items, spec } = self {
+            for &raw in items.iter() {
+                unsafe { spec.release_word(raw) };
+            }
+            items.clear();
+        }
+    }
+}
+
+unsafe fn boxed_hstring(raw: usize) -> Option<HSTRING> {
+    if raw == 0 {
+        return None;
+    }
+    let ptr = raw as *mut c_void;
+    let object = IUnknown::from_raw_borrowed(&ptr)?;
+    let value: windows::Foundation::IPropertyValue = object.cast().ok()?;
+    value.GetString().ok()
+}
+
+// ======================================================================
+// Unit tests
+// ======================================================================
 
 #[cfg(test)]
 mod tests {
@@ -480,13 +2094,36 @@ mod tests {
     }
 
     fn assert_fields_equal(typ: &TypeHandle, left: &[u8], right: &[u8], expected: bool) {
-        let plan = CollectionElementPlan::new(typ, false).unwrap();
+        let plan = ElementPlan::new(typ).unwrap();
         assert_eq!(left.len(), typ.size_of());
         assert_eq!(right.len(), typ.size_of());
-        assert_eq!(
-            plan.equality.struct_words_equal(word(left), word(right)),
-            Some(expected)
-        );
+        let actual = unsafe {
+            if plan.spec().is_libffi() {
+                plan.spec().bytes_equal(left, right)
+            } else {
+                plan.spec().words_equal(word(left), word(right))
+            }
+        };
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn element_spec_is_send_sync_and_releases_metadata_table() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ElementSpec>();
+        assert_send_sync::<AlignedElementBuffer>();
+        assert_send_sync::<ElementStorage>();
+        assert_send_sync::<OwnedElement>();
+
+        let (spec, weak) = {
+            let table = MetadataTable::new();
+            let typ = table.struct_type("Test.Detached", &[table.f64_type(), table.guid_type()]);
+            let plan = ElementPlan::new(&typ).unwrap();
+            (plan.spec().clone(), Arc::downgrade(&table))
+        };
+        assert!(weak.upgrade().is_none());
+        assert!(spec.is_libffi());
+        assert_eq!(spec.element_size(), 24);
     }
 
     #[test]
@@ -513,177 +2150,219 @@ mod tests {
             assert_fields_equal(&nested, &left, &right, true);
             assert_fields_equal(&nested, &left, &changed, false);
             if size_of::<usize>() > left.len() {
-                let plan = CollectionElementPlan::new(&nested, false).unwrap();
+                let plan = ElementPlan::new(&nested).unwrap();
                 let mut high_bits = [0xff; size_of::<usize>()];
                 high_bits[..right.len()].copy_from_slice(&right);
-                assert_eq!(
-                    plan.equality
-                        .struct_words_equal(word(&left), usize::from_ne_bytes(high_bits)),
-                    Some(true)
-                );
+                assert!(unsafe {
+                    plan.spec()
+                        .words_equal(word(&left), usize::from_ne_bytes(high_bits))
+                });
             }
         }
-        #[cfg(target_pointer_width = "64")]
-        {
-            let inner = table.struct_type("Test.OffsetInner", &[table.u16_type(), table.u8_type()]);
-            let outer = table.struct_type(
-                "Test.OffsetOuter",
-                &[table.u8_type(), inner, table.u8_type()],
-            );
-            let left = [1, 0, 2, 3, 4, 0, 5, 0];
-            let right = [1, 0xff, 2, 3, 4, 0xff, 5, 0xff];
-            assert_fields_equal(&outer, &left, &right, true);
-            for offset in [0, 2, 3, 4, 6] {
-                let mut changed = right;
-                changed[offset] ^= 1;
-                assert_fields_equal(&outer, &left, &changed, false);
-            }
+        let inner = table.struct_type("Test.OffsetInner", &[table.u16_type(), table.u8_type()]);
+        let outer = table.struct_type(
+            "Test.OffsetOuter",
+            &[table.u8_type(), inner, table.u8_type()],
+        );
+        let left = [1, 0, 2, 3, 4, 0, 5, 0];
+        let right = [1, 0xff, 2, 3, 4, 0xff, 5, 0xff];
+        assert_fields_equal(&outer, &left, &right, true);
+        for offset in [0, 2, 3, 4, 6] {
+            let mut changed = right;
+            changed[offset] ^= 1;
+            assert_fields_equal(&outer, &left, &changed, false);
         }
+        let large = table.struct_type(
+            "Test.LargePadding",
+            &[table.u8_type(), table.f64_type(), table.u8_type()],
+        );
+        assert_eq!(large.size_of(), 24);
+        let mut a = [0u8; 24];
+        let mut b = [0xffu8; 24];
+        a[0] = 0x42;
+        b[0] = 0x42;
+        a[8..16].copy_from_slice(&0.0f64.to_ne_bytes());
+        b[8..16].copy_from_slice(&(-0.0f64).to_ne_bytes());
+        a[16] = 0x99;
+        b[16] = 0x99;
+        assert_fields_equal(&large, &a, &b, true);
+        b[16] = 0x98;
+        assert_fields_equal(&large, &a, &b, false);
     }
 
     #[test]
-    fn struct_equality_uses_floating_leaf_values_without_normalizing_bits() {
+    fn struct_and_scalar_equality_use_floating_leaf_values_without_normalizing_bits() {
         let table = MetadataTable::new();
         let inner = table.struct_type("Test.InnerFloat", &[table.f32_type()]);
         let typ = table.struct_type("Test.NestedFloat", &[inner]);
-        // Exercise the descriptor independently of ARM64's HFA admission rejection.
-        let plan = CollectionElementPlan::for_target(&typ, false, CollectionTarget::X64).unwrap();
-        let nan = f32::from_bits(0x7fc0_0001);
-        for (left, right, expected) in [
-            (0.0f32, -0.0f32, true),
-            (-0.0, 0.0, true),
-            (2.0, 2.0, true),
-            (2.0, 3.0, false),
-            (f32::INFINITY, f32::INFINITY, true),
-            (nan, nan, false),
-            (nan, f32::from_bits(0x7fc0_0002), false),
+        for target in [
+            CollectionTarget::X86,
+            CollectionTarget::X64,
+            CollectionTarget::Arm64,
         ] {
-            assert_eq!(
-                plan.equality
-                    .struct_words_equal(word(&left.to_ne_bytes()), word(&right.to_ne_bytes())),
-                Some(expected)
-            );
-        }
-        #[cfg(target_pointer_width = "64")]
-        {
-            let typ = table.struct_type("Test.Double", &[table.f64_type()]);
-            let plan =
-                CollectionElementPlan::for_target(&typ, false, CollectionTarget::X64).unwrap();
-            let nan = f64::from_bits(0x7ff8_0000_0000_0001);
+            let plan = ElementPlan::for_target(&typ, target).unwrap();
+            let nan = f32::from_bits(0x7fc0_0001);
             for (left, right, expected) in [
-                (0.0f64, -0.0f64, true),
+                (0.0f32, -0.0f32, true),
+                (-0.0, 0.0, true),
                 (2.0, 2.0, true),
                 (2.0, 3.0, false),
+                (f32::INFINITY, f32::INFINITY, true),
                 (nan, nan, false),
-                (nan, f64::from_bits(0x7ff8_0000_0000_0002), false),
+                (nan, f32::from_bits(0x7fc0_0002), false),
             ] {
-                assert_eq!(
-                    plan.equality
-                        .struct_words_equal(word(&left.to_ne_bytes()), word(&right.to_ne_bytes())),
-                    Some(expected)
-                );
+                let actual = unsafe {
+                    if plan.spec().is_libffi() {
+                        plan.spec()
+                            .bytes_equal(&left.to_ne_bytes(), &right.to_ne_bytes())
+                    } else {
+                        plan.spec()
+                            .words_equal(word(&left.to_ne_bytes()), word(&right.to_ne_bytes()))
+                    }
+                };
+                assert_eq!(actual, expected);
             }
         }
+        let f32_plan = ElementPlan::new(&table.f32_type()).unwrap();
+        assert!(f32_plan.spec().is_libffi());
+        assert!(unsafe {
+            f32_plan
+                .spec()
+                .bytes_equal(&0.0f32.to_ne_bytes(), &(-0.0f32).to_ne_bytes())
+        });
+        assert!(!unsafe {
+            f32_plan
+                .spec()
+                .bytes_equal(&f32::NAN.to_ne_bytes(), &f32::NAN.to_ne_bytes())
+        });
+
+        let f64_plan = ElementPlan::new(&table.f64_type()).unwrap();
+        assert!(f64_plan.spec().is_libffi());
+        assert!(unsafe {
+            f64_plan
+                .spec()
+                .bytes_equal(&0.0f64.to_ne_bytes(), &(-0.0f64).to_ne_bytes())
+        });
+        assert!(!unsafe {
+            f64_plan
+                .spec()
+                .bytes_equal(&f64::NAN.to_ne_bytes(), &f64::NAN.to_ne_bytes())
+        });
     }
 
     #[test]
-    fn struct_equality_preserves_scalar_widths_and_nonstruct_plans() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<CollectionEquality>();
+    fn target_abi_classification_selects_word_fast_path_or_libffi() {
         let table = MetadataTable::new();
-        for field in [
-            table.bool_type(),
-            table.i8_type(),
-            table.u8_type(),
-            table.i16_type(),
-            table.u16_type(),
-            table.char16_type(),
-            table.i32_type(),
-            table.u32_type(),
-            table.hresult(),
-            table.enum_type("Test.FieldEnum", vec![]),
-            table.i64_type(),
-            table.u64_type(),
-        ] {
-            if field.size_of() > size_of::<usize>() {
-                continue;
-            }
-            let typ = table.struct_type(
-                &format!("Test.Scalar{field:?}"),
-                std::slice::from_ref(&field),
-            );
-            let zero = vec![0; typ.size_of()];
-            let mut one = zero.clone();
-            one[0] = 1;
-            assert_fields_equal(&typ, &zero, &zero, true);
-            assert_fields_equal(&typ, &zero, &one, false);
-            assert_fields_equal(&typ, &one, &one, true);
-            assert!(matches!(
-                CollectionElementPlan::new(&field, false).unwrap().equality,
-                CollectionEquality::Storage
-            ));
-        }
-        for typ in [table.hstring(), table.object()] {
-            assert!(matches!(
-                CollectionElementPlan::new(&typ, false).unwrap().equality,
-                CollectionEquality::Storage
-            ));
-        }
-    }
-
-    #[test]
-    fn target_argument_classification_and_empty_policy() {
-        use ArgumentAbi::*;
-        use CollectionTarget::*;
-        for size in [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 24, 32] {
-            assert_eq!(
-                aggregate_abi(X86, size, false),
-                if size <= 4 { DirectWord } else { MultipleWords }
-            );
-            assert_eq!(
-                aggregate_abi(X64, size, true),
-                if matches!(size, 1 | 2 | 4 | 8) {
-                    DirectWord
-                } else {
-                    IndirectPointer
-                }
-            );
-            assert_eq!(aggregate_abi(Arm64, size, true), FloatingAggregate);
-            assert_eq!(
-                aggregate_abi(Arm64, size, false),
-                if size <= 8 {
-                    DirectWord
-                } else if size <= 16 {
-                    MultipleWords
-                } else {
-                    IndirectPointer
-                }
-            );
-            assert_eq!(
-                aggregate_storage(X86, size, false, true).is_some(),
-                size <= 4
-            );
-            assert_eq!(
-                aggregate_storage(X64, size, false, true).is_some(),
-                matches!(size, 1 | 2 | 4 | 8) || size > 8
-            );
-            assert_eq!(
-                aggregate_storage(Arm64, size, false, true).is_some(),
-                size <= 8 || size > 16
-            );
-            assert!(aggregate_storage(Arm64, size, true, true).is_none());
-            for target in [X86, X64, Arm64] {
-                assert_eq!(
-                    aggregate_storage(target, size, false, false).is_some(),
-                    aggregate_abi(target, size, false) == DirectWord
-                );
+        for typ in [table.f32_type(), table.f64_type(), table.guid_type()] {
+            for target in [
+                CollectionTarget::X86,
+                CollectionTarget::X64,
+                CollectionTarget::Arm64,
+            ] {
+                let plan = ElementPlan::for_target(&typ, target).unwrap();
+                assert!(plan.spec().is_libffi());
             }
         }
-        assert_eq!(aggregate_abi(Arm64, 0, false), ArgumentAbi::Unsupported);
-        assert_eq!(
-            aggregate_abi(CollectionTarget::Unsupported, 8, false),
-            ArgumentAbi::Unsupported
+        for typ in [table.i64_type(), table.u64_type()] {
+            assert!(
+                ElementPlan::for_target(&typ, CollectionTarget::X86)
+                    .unwrap()
+                    .spec()
+                    .is_libffi()
+            );
+            assert!(
+                !ElementPlan::for_target(&typ, CollectionTarget::X64)
+                    .unwrap()
+                    .spec()
+                    .is_libffi()
+            );
+            assert!(
+                !ElementPlan::for_target(&typ, CollectionTarget::Arm64)
+                    .unwrap()
+                    .spec()
+                    .is_libffi()
+            );
+        }
+        let point = table.struct_type(
+            "Windows.Foundation.Point",
+            &[table.f32_type(), table.f32_type()],
         );
+        assert!(
+            ElementPlan::for_target(&point, CollectionTarget::X86)
+                .unwrap()
+                .spec()
+                .is_libffi()
+        );
+        assert!(
+            !ElementPlan::for_target(&point, CollectionTarget::X64)
+                .unwrap()
+                .spec()
+                .is_libffi()
+        );
+        assert!(
+            ElementPlan::for_target(&point, CollectionTarget::Arm64)
+                .unwrap()
+                .spec()
+                .is_libffi()
+        );
+
+        let point_int = table.struct_type(
+            "Windows.Graphics.PointInt32",
+            &[table.i32_type(), table.i32_type()],
+        );
+        assert!(
+            ElementPlan::for_target(&point_int, CollectionTarget::X86)
+                .unwrap()
+                .spec()
+                .is_libffi()
+        );
+        assert!(
+            !ElementPlan::for_target(&point_int, CollectionTarget::X64)
+                .unwrap()
+                .spec()
+                .is_libffi()
+        );
+        assert!(
+            !ElementPlan::for_target(&point_int, CollectionTarget::Arm64)
+                .unwrap()
+                .spec()
+                .is_libffi()
+        );
+
+        let odd3 = table.struct_type("Test.Odd3", &vec![table.u8_type(); 3]);
+        assert!(
+            !ElementPlan::for_target(&odd3, CollectionTarget::X86)
+                .unwrap()
+                .spec()
+                .is_libffi()
+        );
+        assert!(
+            ElementPlan::for_target(&odd3, CollectionTarget::X64)
+                .unwrap()
+                .spec()
+                .is_libffi()
+        );
+        assert!(
+            !ElementPlan::for_target(&odd3, CollectionTarget::Arm64)
+                .unwrap()
+                .spec()
+                .is_libffi()
+        );
+
+        let rect = table.struct_type("Windows.Foundation.Rect", &vec![table.f32_type(); 4]);
+        for target in [
+            CollectionTarget::X86,
+            CollectionTarget::X64,
+            CollectionTarget::Arm64,
+        ] {
+            assert!(
+                ElementPlan::for_target(&rect, target)
+                    .unwrap()
+                    .spec()
+                    .is_libffi()
+            );
+        }
+        assert!(ElementPlan::for_target(&rect, CollectionTarget::Unsupported).is_err());
     }
 
     #[test]
@@ -700,31 +2379,33 @@ mod tests {
                     std::slice::from_ref(&inner),
                 );
                 for typ in [inner, nested] {
-                    let layout = pod_layout(&typ, 0).unwrap();
+                    let layout = struct_layout(&typ, 0).unwrap();
                     assert_eq!(layout.homogeneous.is_some(), count <= 4);
-                    let arm =
-                        CollectionElementPlan::for_target(&typ, true, CollectionTarget::Arm64);
-                    assert_eq!(arm.is_ok(), count == 5);
+                    let arm = ElementPlan::for_target(&typ, CollectionTarget::Arm64).unwrap();
+                    assert!(arm.spec().is_libffi());
                 }
             }
         }
         let mixed = table.struct_type("Test.Mixed", &[table.f32_type(), table.i32_type()]);
-        assert!(pod_layout(&mixed, 0).unwrap().homogeneous.is_none());
-        assert_eq!(
-            CollectionElementPlan::for_target(&mixed, false, CollectionTarget::Arm64)
+        assert!(struct_layout(&mixed, 0).unwrap().homogeneous.is_none());
+        assert!(
+            !ElementPlan::for_target(&mixed, CollectionTarget::Arm64)
                 .unwrap()
-                .storage,
-            CollectionStorage::Word(8)
+                .spec()
+                .is_libffi()
         );
     }
 
     #[test]
-    fn rejects_recursive_ownership_and_incomplete_element_kinds() {
+    fn admits_non_pod_structs_and_rejects_incomplete_or_zero_iid_fields() {
         let table = MetadataTable::new();
-        for (index, field) in [
-            table.hstring(),
-            table.object(),
-            table.interface(windows_core::GUID::zeroed()),
+        for (index, (field, expected_kind)) in [
+            (table.hstring(), OwnedFieldKind::HString),
+            (table.object(), OwnedFieldKind::ComPointer),
+            (
+                table.interface(windows::Foundation::IStringable::IID),
+                OwnedFieldKind::ComPointer,
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -732,17 +2413,26 @@ mod tests {
             let direct = table.struct_type(&format!("Test.Owned{index}"), &[field]);
             let nested = table.struct_type(
                 &format!("Test.NestedOwned{index}"),
-                std::slice::from_ref(&direct),
+                &[table.u8_type(), direct.clone()],
             );
-            for typ in [direct, nested] {
+            for (typ, expected_offset) in [(direct, 0usize), (nested, size_of::<*mut c_void>())] {
                 for target in [
                     CollectionTarget::X86,
                     CollectionTarget::X64,
                     CollectionTarget::Arm64,
                 ] {
-                    assert!(CollectionElementPlan::for_target(&typ, true, target).is_err());
+                    let plan = ElementPlan::for_target(&typ, target).unwrap();
+                    assert!(plan.spec().is_libffi());
+                    assert!(!plan.spec().is_pod());
+                    assert_eq!(
+                        plan.spec().owned_fields.as_ref(),
+                        &[OwnedFieldOp {
+                            offset: expected_offset,
+                            kind: expected_kind,
+                        }]
+                    );
                 }
-                assert!(create_vector_from_values(&[], &typ, table.vector_iids(&typ)).is_err());
+                assert!(create_vector_from_values(&[], &typ, table.vector_iids(&typ)).is_ok());
                 assert!(
                     create_map_from_values(
                         &[],
@@ -750,7 +2440,7 @@ mod tests {
                         &table.i32_type(),
                         table.map_iids(&typ, &table.i32_type())
                     )
-                    .is_err()
+                    .is_ok()
                 );
                 assert!(
                     create_map_from_values(
@@ -759,18 +2449,27 @@ mod tests {
                         &typ,
                         table.map_iids(&table.i32_type(), &typ)
                     )
-                    .is_err()
+                    .is_ok()
                 );
             }
         }
-        for typ in [
-            table.f32_type(),
-            table.f64_type(),
-            table.guid_type(),
-            table.struct_type("Test.Empty", &[]),
-        ] {
-            assert!(CollectionElementPlan::new(&typ, true).is_err());
+        // Zero-IID interface field inside a struct must still be rejected.
+        let zero_iface = table.struct_type(
+            "Test.ZeroIid",
+            &[table.interface(windows_core::GUID::zeroed())],
+        );
+        let nested_zero = table.struct_type("Test.NestedZeroIid", &[zero_iface.clone()]);
+        for typ in [zero_iface, nested_zero] {
+            for target in [
+                CollectionTarget::X86,
+                CollectionTarget::X64,
+                CollectionTarget::Arm64,
+            ] {
+                assert!(ElementPlan::for_target(&typ, target).is_err());
+            }
+            assert!(create_vector_from_values(&[], &typ, table.vector_iids(&typ)).is_err());
         }
+        assert!(ElementPlan::new(&table.struct_type("Test.Empty", &[])).is_err());
         for kind in [
             TypeKind::ArrayOfIUnknown,
             TypeKind::Generic {
@@ -778,15 +2477,21 @@ mod tests {
                 arity: 1,
             },
         ] {
-            assert!(CollectionElementPlan::new(&table.make(kind), true).is_err());
+            assert!(ElementPlan::new(&table.make(kind)).is_err());
         }
+        assert!(ElementPlan::new(&table.array(&table.i32_type())).is_err());
+        let with_array_iunk = table.struct_type(
+            "Test.WithArrayOfIUnknown",
+            &[table.make(TypeKind::ArrayOfIUnknown)],
+        );
+        assert!(ElementPlan::new(&with_array_iunk).is_err());
     }
 
     #[test]
     fn exact_struct_identity_precedes_byte_copy() {
         let table = MetadataTable::new();
         let expected = table.struct_type("Test.Expected", &[table.u16_type(), table.u16_type()]);
-        let plan = CollectionElementPlan::new(&expected, false).unwrap();
+        let plan = ElementPlan::new(&expected).unwrap();
         let other_table = MetadataTable::new();
         for actual in [
             table.struct_type("Test.Other", &[table.u16_type(), table.u16_type()]),
@@ -797,7 +2502,7 @@ mod tests {
             ),
         ] {
             let value = WinRTValue::Struct(actual.default_value());
-            assert!(plan.prepare(&value).is_err());
+            assert!(plan.validate_input(&value).is_err());
             assert!(
                 create_vector_from_values(
                     std::slice::from_ref(&value),
@@ -816,15 +2521,15 @@ mod tests {
                 .is_err()
             );
         }
-        assert!(plan.prepare(&WinRTValue::I32(0)).is_err());
+        assert!(plan.validate_input(&WinRTValue::I32(0)).is_err());
         assert!(
-            plan.prepare(&WinRTValue::Struct(expected.default_value()))
+            plan.validate_input(&WinRTValue::Struct(expected.default_value()))
                 .is_ok()
         );
         assert!(
-            CollectionElementPlan::new(&table.i32_type(), false)
+            ElementPlan::new(&table.i32_type())
                 .unwrap()
-                .prepare(&WinRTValue::Struct(expected.default_value()))
+                .validate_input(&WinRTValue::Struct(expected.default_value()))
                 .is_err()
         );
     }
@@ -837,44 +2542,44 @@ mod tests {
             (table.u8_type(), 255, 257),
             (table.char16_type(), 65535, 65536),
         ] {
-            let plan = CollectionElementPlan::new(&typ, false).unwrap();
-            assert!(plan.prepare(&WinRTValue::I32(good)).is_ok());
-            assert!(plan.prepare(&WinRTValue::I32(bad)).is_err());
+            let plan = ElementPlan::new(&typ).unwrap();
+            assert!(plan.validate_input(&WinRTValue::I32(good)).is_ok());
+            assert!(plan.validate_input(&WinRTValue::I32(bad)).is_err());
             if typ.kind() != TypeKind::I8 {
-                assert!(plan.prepare(&WinRTValue::I32(-1)).is_err());
+                assert!(plan.validate_input(&WinRTValue::I32(-1)).is_err());
             }
         }
         assert!(
-            CollectionElementPlan::new(&table.char16_type(), false)
+            ElementPlan::new(&table.char16_type())
                 .unwrap()
-                .prepare(&WinRTValue::U16(65))
+                .validate_input(&WinRTValue::U16(65))
                 .is_ok()
         );
         assert!(
-            CollectionElementPlan::new(&table.u16_type(), false)
+            ElementPlan::new(&table.u16_type())
                 .unwrap()
-                .prepare(&WinRTValue::I32(1))
+                .validate_input(&WinRTValue::I32(1))
                 .is_err()
         );
         assert!(
-            CollectionElementPlan::new(&table.bool_type(), false)
+            ElementPlan::new(&table.bool_type())
                 .unwrap()
-                .prepare(&WinRTValue::I32(1))
+                .validate_input(&WinRTValue::I32(1))
                 .is_err()
         );
         let expected = table.enum_type("Test.Enum", vec![]);
         let other = table.enum_type("Test.OtherEnum", vec![]);
-        let plan = CollectionElementPlan::new(&expected, false).unwrap();
-        assert!(plan.prepare(&WinRTValue::I32(i32::MAX)).is_ok());
+        let plan = ElementPlan::new(&expected).unwrap();
+        assert!(plan.validate_input(&WinRTValue::I32(i32::MAX)).is_ok());
         assert!(
-            plan.prepare(&WinRTValue::Enum {
+            plan.validate_input(&WinRTValue::Enum {
                 value: 7,
                 type_handle: expected
             })
             .is_ok()
         );
         assert!(
-            plan.prepare(&WinRTValue::Enum {
+            plan.validate_input(&WinRTValue::Enum {
                 value: 7,
                 type_handle: other
             })
