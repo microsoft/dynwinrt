@@ -32,9 +32,19 @@ static OTHER_FAILURE: AtomicUsize = AtomicUsize::new(0);
 
 static HELD_STRONG: Mutex<Option<ManagedTsfn<TestPayload>>> = Mutex::new(None);
 static HELD_WEAK: Mutex<Option<ManagedTsfn<TestPayload>>> = Mutex::new(None);
+struct SendableIUnknown(IUnknown);
+unsafe impl Send for SendableIUnknown {}
+unsafe impl Sync for SendableIUnknown {}
+
+impl SendableIUnknown {
+  fn as_raw(&self) -> *mut c_void {
+    self.0.as_raw()
+  }
+}
+
 static RETAINED_DELEGATE: AtomicUsize = AtomicUsize::new(0);
 static RETAINED_COM_SINK: AtomicUsize = AtomicUsize::new(0);
-static RETAINED_ELEMENT_FACTORY: AtomicUsize = AtomicUsize::new(0);
+static RETAINED_ELEMENT_FACTORY: Mutex<Option<SendableIUnknown>> = Mutex::new(None);
 static DELEGATE_STRESS_DONE: AtomicUsize = AtomicUsize::new(0);
 static DELEGATE_STRESS_SUCCEEDED: AtomicUsize = AtomicUsize::new(0);
 static DELEGATE_STRESS_FAILED: AtomicUsize = AtomicUsize::new(0);
@@ -700,6 +710,16 @@ pub fn tsfn_test_release_call_pause() {
   managed_tsfn::test_release_call_pause();
 }
 
+fn clone_retained_element_factory() -> napi::Result<SendableIUnknown> {
+  let guard = RETAINED_ELEMENT_FACTORY
+    .lock()
+    .map_err(|_| napi::Error::from_reason("Element factory test lock is poisoned"))?;
+  let factory = guard.as_ref().ok_or_else(|| {
+    napi::Error::from_reason("No element factory is retained by the TSFN test harness")
+  })?;
+  Ok(SendableIUnknown(factory.0.clone()))
+}
+
 #[napi]
 pub fn tsfn_test_retain_element_factory(factory: &DynWinRtElementFactory) -> napi::Result<()> {
   let value = factory.to_value();
@@ -707,11 +727,11 @@ pub fn tsfn_test_retain_element_factory(factory: &DynWinRtElementFactory) -> nap
     .checked_winrt_value()?
     .as_object()
     .ok_or_else(|| napi::Error::from_reason("Element factory value is not a COM object"))?;
-  let raw = object.into_raw() as usize;
-  let previous = RETAINED_ELEMENT_FACTORY.swap(raw, Ordering::SeqCst);
-  if previous != 0 {
-    unsafe { drop(IUnknown::from_raw(previous as *mut c_void)) };
-  }
+  let previous = RETAINED_ELEMENT_FACTORY
+    .lock()
+    .map_err(|_| napi::Error::from_reason("Element factory test lock is poisoned"))?
+    .replace(SendableIUnknown(object));
+  drop(previous);
   Ok(())
 }
 
@@ -744,27 +764,21 @@ pub fn tsfn_test_invoke_retained_element_factory_get(
   arg: &DynWinRTValue,
   foreign_thread: Option<bool>,
 ) -> napi::Result<i32> {
-  let factory_raw = RETAINED_ELEMENT_FACTORY.load(Ordering::SeqCst);
-  if factory_raw == 0 {
-    return Err(napi::Error::from_reason(
-      "No element factory is retained by the TSFN test harness",
-    ));
-  }
-  let arg_object = arg
-    .checked_winrt_value()?
-    .as_object()
-    .ok_or_else(|| napi::Error::from_reason("Element factory test arg must be an Object"))?;
-  let arg_raw = arg_object.as_raw() as usize;
+  let factory = clone_retained_element_factory()?;
+  let arg_object = SendableIUnknown(
+    arg
+      .checked_winrt_value()?
+      .as_object()
+      .ok_or_else(|| napi::Error::from_reason("Element factory test arg must be an Object"))?,
+  );
   if foreign_thread.unwrap_or(false) {
-    let hr = thread::spawn(move || unsafe {
-      invoke_element_factory_get(factory_raw as *mut c_void, arg_raw as *mut c_void)
+    thread::spawn(move || unsafe {
+      invoke_element_factory_get(factory.as_raw(), arg_object.as_raw())
     })
     .join()
-    .map_err(|_| napi::Error::from_reason("Element factory test thread panicked"))?;
-    drop(arg_object);
-    Ok(hr)
+    .map_err(|_| napi::Error::from_reason("Element factory test thread panicked"))
   } else {
-    Ok(unsafe { invoke_element_factory_get(factory_raw as *mut c_void, arg_raw as *mut c_void) })
+    Ok(unsafe { invoke_element_factory_get(factory.as_raw(), arg_object.as_raw()) })
   }
 }
 
@@ -773,29 +787,21 @@ pub fn tsfn_test_invoke_retained_element_factory_recycle(
   arg: &DynWinRTValue,
   foreign_thread: Option<bool>,
 ) -> napi::Result<i32> {
-  let factory_raw = RETAINED_ELEMENT_FACTORY.load(Ordering::SeqCst);
-  if factory_raw == 0 {
-    return Err(napi::Error::from_reason(
-      "No element factory is retained by the TSFN test harness",
-    ));
-  }
-  let arg_object = arg
-    .checked_winrt_value()?
-    .as_object()
-    .ok_or_else(|| napi::Error::from_reason("Element factory test arg must be an Object"))?;
-  let arg_raw = arg_object.as_raw() as usize;
+  let factory = clone_retained_element_factory()?;
+  let arg_object = SendableIUnknown(
+    arg
+      .checked_winrt_value()?
+      .as_object()
+      .ok_or_else(|| napi::Error::from_reason("Element factory test arg must be an Object"))?,
+  );
   if foreign_thread.unwrap_or(false) {
-    let hr = thread::spawn(move || unsafe {
-      invoke_element_factory_recycle(factory_raw as *mut c_void, arg_raw as *mut c_void)
+    thread::spawn(move || unsafe {
+      invoke_element_factory_recycle(factory.as_raw(), arg_object.as_raw())
     })
     .join()
-    .map_err(|_| napi::Error::from_reason("Element factory test thread panicked"))?;
-    drop(arg_object);
-    Ok(hr)
+    .map_err(|_| napi::Error::from_reason("Element factory test thread panicked"))
   } else {
-    Ok(unsafe {
-      invoke_element_factory_recycle(factory_raw as *mut c_void, arg_raw as *mut c_void)
-    })
+    Ok(unsafe { invoke_element_factory_recycle(factory.as_raw(), arg_object.as_raw()) })
   }
 }
 
@@ -803,16 +809,19 @@ pub fn tsfn_test_invoke_retained_element_factory_recycle(
 pub fn tsfn_test_release_retained_element_factory(
   foreign_thread: Option<bool>,
 ) -> napi::Result<()> {
-  let raw = RETAINED_ELEMENT_FACTORY.swap(0, Ordering::SeqCst);
-  if raw == 0 {
+  let previous = RETAINED_ELEMENT_FACTORY
+    .lock()
+    .map_err(|_| napi::Error::from_reason("Element factory test lock is poisoned"))?
+    .take();
+  let Some(previous) = previous else {
     return Ok(());
-  }
+  };
   if foreign_thread.unwrap_or(false) {
-    thread::spawn(move || unsafe { drop(IUnknown::from_raw(raw as *mut c_void)) })
+    thread::spawn(move || drop(previous))
       .join()
       .map_err(|_| napi::Error::from_reason("Element factory release thread panicked"))?;
   } else {
-    unsafe { drop(IUnknown::from_raw(raw as *mut c_void)) };
+    drop(previous);
   }
   Ok(())
 }

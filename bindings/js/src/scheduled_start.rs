@@ -124,7 +124,8 @@ fn uv_functions() -> napi::Result<&'static UvFunctions> {
 }
 
 struct StartPromise {
-  deferred: napi::sys::napi_deferred,
+  resolve_ref: napi::sys::napi_ref,
+  reject_ref: napi::sys::napi_ref,
   async_context: napi::sys::napi_async_context,
   resource_ref: napi::sys::napi_ref,
 }
@@ -209,21 +210,198 @@ fn cleanup_env_scheduled_starts(env_key: usize) {
   }
 }
 
+struct ResolverCapture {
+  active: bool,
+  resolve_ref: napi::sys::napi_ref,
+  reject_ref: napi::sys::napi_ref,
+}
+
+unsafe extern "C" fn capture_promise_resolvers(
+  env: napi::sys::napi_env,
+  info: napi::sys::napi_callback_info,
+) -> napi::sys::napi_value {
+  let mut argc = 2usize;
+  let mut argv = [std::ptr::null_mut(); 2];
+  let mut data = std::ptr::null_mut();
+  let status = unsafe {
+    napi::sys::napi_get_cb_info(
+      env,
+      info,
+      &mut argc,
+      argv.as_mut_ptr(),
+      std::ptr::null_mut(),
+      &mut data,
+    )
+  };
+  if status == napi::sys::Status::napi_ok && argc >= 2 && !data.is_null() {
+    let capture = unsafe { &mut *data.cast::<ResolverCapture>() };
+    if capture.active {
+      // Create persistent napi_refs while argv[0]/argv[1] are still alive in
+      // this callback's HandleScope.
+      capture.active = false;
+      let mut resolve_type = napi::sys::ValueType::napi_undefined;
+      let mut reject_type = napi::sys::ValueType::napi_undefined;
+      let types_ok = unsafe {
+        napi::sys::napi_typeof(env, argv[0], &mut resolve_type) == napi::sys::Status::napi_ok
+          && napi::sys::napi_typeof(env, argv[1], &mut reject_type) == napi::sys::Status::napi_ok
+          && resolve_type == napi::sys::ValueType::napi_function
+          && reject_type == napi::sys::ValueType::napi_function
+      };
+      if types_ok {
+        let mut resolve_ref = std::ptr::null_mut();
+        let mut reject_ref = std::ptr::null_mut();
+        if unsafe { napi::sys::napi_create_reference(env, argv[0], 1, &mut resolve_ref) }
+          == napi::sys::Status::napi_ok
+        {
+          if unsafe { napi::sys::napi_create_reference(env, argv[1], 1, &mut reject_ref) }
+            == napi::sys::Status::napi_ok
+          {
+            capture.resolve_ref = resolve_ref;
+            capture.reject_ref = reject_ref;
+          } else {
+            unsafe {
+              let _ = napi::sys::napi_delete_reference(env, resolve_ref);
+            }
+          }
+        }
+      }
+    }
+  }
+  let mut undefined = std::ptr::null_mut();
+  let _ = unsafe { napi::sys::napi_get_undefined(env, &mut undefined) };
+  undefined
+}
+
+unsafe extern "C" fn finalize_resolver_capture(
+  env: napi::sys::napi_env,
+  finalize_data: *mut std::ffi::c_void,
+  _finalize_hint: *mut std::ffi::c_void,
+) {
+  if !finalize_data.is_null() {
+    let capture = unsafe { Box::from_raw(finalize_data.cast::<ResolverCapture>()) };
+    if !env.is_null() {
+      unsafe {
+        if !capture.resolve_ref.is_null() {
+          let _ = napi::sys::napi_delete_reference(env, capture.resolve_ref);
+        }
+        if !capture.reject_ref.is_null() {
+          let _ = napi::sys::napi_delete_reference(env, capture.reject_ref);
+        }
+      }
+    }
+  }
+}
+
 fn create_start_promise(
   env: napi::sys::napi_env,
 ) -> napi::Result<(napi::sys::napi_value, StartPromise)> {
-  let mut deferred = std::ptr::null_mut();
-  let mut promise = std::ptr::null_mut();
-  let promise_status = unsafe { napi::sys::napi_create_promise(env, &mut deferred, &mut promise) };
-  if promise_status != napi::sys::Status::napi_ok {
+  // Construct a normal JS Promise and hold resolve/reject via napi_ref rather
+  // than napi_create_promise's napi_deferred, so env_cleanup_hook can delete
+  // every reference cleanly without leaking an unresolved napi_deferred.
+  let mut global = std::ptr::null_mut();
+  let global_status = unsafe { napi::sys::napi_get_global(env, &mut global) };
+  if global_status != napi::sys::Status::napi_ok {
     return Err(napi::Error::from_reason(format!(
-      "Failed to create scheduled WinUI Start Promise: {promise_status:?}"
+      "Failed to access global object for scheduled WinUI Start Promise: {global_status:?}"
     )));
+  }
+
+  let mut promise_ctor = std::ptr::null_mut();
+  let ctor_status = unsafe {
+    napi::sys::napi_get_named_property(env, global, c"Promise".as_ptr(), &mut promise_ctor)
+  };
+  if ctor_status != napi::sys::Status::napi_ok {
+    return Err(napi::Error::from_reason(format!(
+      "Failed to access Promise constructor for scheduled WinUI Start: {ctor_status:?}"
+    )));
+  }
+
+  let capture_ptr = Box::into_raw(Box::new(ResolverCapture {
+    active: true,
+    resolve_ref: std::ptr::null_mut(),
+    reject_ref: std::ptr::null_mut(),
+  }));
+
+  let mut executor = std::ptr::null_mut();
+  let exec_name = b"dynwinrtStartPromiseExecutor";
+  let exec_status = unsafe {
+    napi::sys::napi_create_function(
+      env,
+      exec_name.as_ptr().cast(),
+      exec_name.len() as isize,
+      Some(capture_promise_resolvers),
+      capture_ptr.cast(),
+      &mut executor,
+    )
+  };
+  if exec_status != napi::sys::Status::napi_ok {
+    drop(unsafe { Box::from_raw(capture_ptr) });
+    return Err(napi::Error::from_reason(format!(
+      "Failed to create scheduled WinUI Start Promise executor: {exec_status:?}"
+    )));
+  }
+
+  let finalizer_status = unsafe {
+    napi::sys::napi_add_finalizer(
+      env,
+      executor,
+      capture_ptr.cast(),
+      Some(finalize_resolver_capture),
+      std::ptr::null_mut(),
+      std::ptr::null_mut(),
+    )
+  };
+  if finalizer_status != napi::sys::Status::napi_ok {
+    drop(unsafe { Box::from_raw(capture_ptr) });
+    return Err(napi::Error::from_reason(format!(
+      "Failed to attach scheduled WinUI Start executor finalizer: {finalizer_status:?}"
+    )));
+  }
+
+  let mut promise = std::ptr::null_mut();
+  let new_status =
+    unsafe { napi::sys::napi_new_instance(env, promise_ctor, 1, &executor, &mut promise) };
+  let (resolve_ref, reject_ref) = unsafe {
+    let capture = &mut *capture_ptr;
+    capture.active = false;
+    let resolve_ref = std::mem::replace(&mut capture.resolve_ref, std::ptr::null_mut());
+    let reject_ref = std::mem::replace(&mut capture.reject_ref, std::ptr::null_mut());
+    (resolve_ref, reject_ref)
+  };
+  if new_status != napi::sys::Status::napi_ok {
+    unsafe {
+      if !resolve_ref.is_null() {
+        let _ = napi::sys::napi_delete_reference(env, resolve_ref);
+      }
+      if !reject_ref.is_null() {
+        let _ = napi::sys::napi_delete_reference(env, reject_ref);
+      }
+    }
+    return Err(napi::Error::from_reason(format!(
+      "Failed to create scheduled WinUI Start Promise: {new_status:?}"
+    )));
+  }
+  if resolve_ref.is_null() || reject_ref.is_null() {
+    unsafe {
+      if !resolve_ref.is_null() {
+        let _ = napi::sys::napi_delete_reference(env, resolve_ref);
+      }
+      if !reject_ref.is_null() {
+        let _ = napi::sys::napi_delete_reference(env, reject_ref);
+      }
+    }
+    return Err(napi::Error::from_reason(
+      "Promise constructor did not provide resolve/reject callbacks for scheduled WinUI Start",
+    ));
   }
 
   let mut resource = std::ptr::null_mut();
   let resource_status = unsafe { napi::sys::napi_create_object(env, &mut resource) };
   if resource_status != napi::sys::Status::napi_ok {
+    unsafe {
+      napi::sys::napi_delete_reference(env, resolve_ref);
+      napi::sys::napi_delete_reference(env, reject_ref);
+    }
     return Err(napi::Error::from_reason(format!(
       "Failed to create scheduled WinUI Start resource: {resource_status:?}"
     )));
@@ -232,6 +410,10 @@ fn create_start_promise(
   let reference_status =
     unsafe { napi::sys::napi_create_reference(env, resource, 1, &mut resource_ref) };
   if reference_status != napi::sys::Status::napi_ok {
+    unsafe {
+      napi::sys::napi_delete_reference(env, resolve_ref);
+      napi::sys::napi_delete_reference(env, reject_ref);
+    }
     return Err(napi::Error::from_reason(format!(
       "Failed to retain scheduled WinUI Start resource: {reference_status:?}"
     )));
@@ -249,6 +431,8 @@ fn create_start_promise(
   };
   if name_status != napi::sys::Status::napi_ok {
     unsafe {
+      napi::sys::napi_delete_reference(env, resolve_ref);
+      napi::sys::napi_delete_reference(env, reject_ref);
       napi::sys::napi_delete_reference(env, resource_ref);
     }
     return Err(napi::Error::from_reason(format!(
@@ -261,6 +445,8 @@ fn create_start_promise(
     unsafe { napi::sys::napi_async_init(env, resource, resource_name, &mut async_context) };
   if async_status != napi::sys::Status::napi_ok {
     unsafe {
+      napi::sys::napi_delete_reference(env, resolve_ref);
+      napi::sys::napi_delete_reference(env, reject_ref);
       napi::sys::napi_delete_reference(env, resource_ref);
     }
     return Err(napi::Error::from_reason(format!(
@@ -271,7 +457,8 @@ fn create_start_promise(
   Ok((
     promise,
     StartPromise {
-      deferred,
+      resolve_ref,
+      reject_ref,
       async_context,
       resource_ref,
     },
@@ -281,6 +468,8 @@ fn create_start_promise(
 fn cleanup_start_promise(env: napi::sys::napi_env, promise: &StartPromise) {
   unsafe {
     let _ = napi::sys::napi_async_destroy(env, promise.async_context);
+    let _ = napi::sys::napi_delete_reference(env, promise.resolve_ref);
+    let _ = napi::sys::napi_delete_reference(env, promise.reject_ref);
     let _ = napi::sys::napi_delete_reference(env, promise.resource_ref);
   }
 }
@@ -298,68 +487,79 @@ fn settle_start_promise(
     return;
   }
 
-  let mut resource = std::ptr::null_mut();
-  let resource_status =
-    unsafe { napi::sys::napi_get_reference_value(env, promise.resource_ref, &mut resource) };
-  let mut callback_scope = std::ptr::null_mut();
-  let scope_status = if resource_status == napi::sys::Status::napi_ok {
-    unsafe {
-      napi::sys::napi_open_callback_scope(env, resource, promise.async_context, &mut callback_scope)
-    }
+  let mut receiver = std::ptr::null_mut();
+  let receiver_status = unsafe { napi::sys::napi_get_global(env, &mut receiver) };
+  if receiver_status != napi::sys::Status::napi_ok {
+    eprintln!("[dynwinrt] scheduled WinUI Start receiver lookup failed: {receiver_status:?}");
   } else {
-    resource_status
-  };
-
-  let settlement = if scope_status == napi::sys::Status::napi_ok {
-    result
-  } else {
-    Err(format!(
-      "Failed to open scheduled WinUI Start callback scope: {scope_status:?}"
-    ))
-  };
-  match settlement {
-    Ok(()) => {
-      let mut undefined = std::ptr::null_mut();
-      let value_status = unsafe { napi::sys::napi_get_undefined(env, &mut undefined) };
-      let settle_status = if value_status == napi::sys::Status::napi_ok {
-        unsafe { napi::sys::napi_resolve_deferred(env, promise.deferred, undefined) }
-      } else {
-        value_status
-      };
-      if settle_status != napi::sys::Status::napi_ok {
-        eprintln!("[dynwinrt] scheduled WinUI Start resolution failed: {settle_status:?}");
+    match result {
+      Ok(()) => {
+        let mut resolve = std::ptr::null_mut();
+        let ref_status =
+          unsafe { napi::sys::napi_get_reference_value(env, promise.resolve_ref, &mut resolve) };
+        let mut ignored = std::ptr::null_mut();
+        let settle_status = if ref_status == napi::sys::Status::napi_ok {
+          unsafe {
+            napi::sys::napi_make_callback(
+              env,
+              promise.async_context,
+              receiver,
+              resolve,
+              0,
+              std::ptr::null(),
+              &mut ignored,
+            )
+          }
+        } else {
+          ref_status
+        };
+        if settle_status != napi::sys::Status::napi_ok {
+          eprintln!("[dynwinrt] scheduled WinUI Start resolution failed: {settle_status:?}");
+        }
       }
-    }
-    Err(reason) => {
-      let mut message = std::ptr::null_mut();
-      let mut error = std::ptr::null_mut();
-      let message_status = unsafe {
-        napi::sys::napi_create_string_utf8(
-          env,
-          reason.as_ptr().cast(),
-          reason.len() as isize,
-          &mut message,
-        )
-      };
-      let error_status = if message_status == napi::sys::Status::napi_ok {
-        unsafe { napi::sys::napi_create_error(env, std::ptr::null_mut(), message, &mut error) }
-      } else {
-        message_status
-      };
-      let settle_status = if error_status == napi::sys::Status::napi_ok {
-        unsafe { napi::sys::napi_reject_deferred(env, promise.deferred, error) }
-      } else {
-        error_status
-      };
-      if settle_status != napi::sys::Status::napi_ok {
-        eprintln!("[dynwinrt] scheduled WinUI Start rejection failed: {settle_status:?}");
+      Err(reason) => {
+        let mut reject = std::ptr::null_mut();
+        let ref_status =
+          unsafe { napi::sys::napi_get_reference_value(env, promise.reject_ref, &mut reject) };
+        let mut message = std::ptr::null_mut();
+        let mut error = std::ptr::null_mut();
+        let message_status = if ref_status == napi::sys::Status::napi_ok {
+          unsafe {
+            napi::sys::napi_create_string_utf8(
+              env,
+              reason.as_ptr().cast(),
+              reason.len() as isize,
+              &mut message,
+            )
+          }
+        } else {
+          ref_status
+        };
+        let error_status = if message_status == napi::sys::Status::napi_ok {
+          unsafe { napi::sys::napi_create_error(env, std::ptr::null_mut(), message, &mut error) }
+        } else {
+          message_status
+        };
+        let mut ignored = std::ptr::null_mut();
+        let settle_status = if error_status == napi::sys::Status::napi_ok {
+          unsafe {
+            napi::sys::napi_make_callback(
+              env,
+              promise.async_context,
+              receiver,
+              reject,
+              1,
+              &error,
+              &mut ignored,
+            )
+          }
+        } else {
+          error_status
+        };
+        if settle_status != napi::sys::Status::napi_ok {
+          eprintln!("[dynwinrt] scheduled WinUI Start rejection failed: {settle_status:?}");
+        }
       }
-    }
-  }
-  if scope_status == napi::sys::Status::napi_ok {
-    let close_status = unsafe { napi::sys::napi_close_callback_scope(env, callback_scope) };
-    if close_status != napi::sys::Status::napi_ok {
-      eprintln!("[dynwinrt] scheduled WinUI Start callback scope close failed: {close_status:?}");
     }
   }
 
@@ -370,7 +570,7 @@ fn settle_start_promise(
   }
 }
 
-fn env_can_run_scheduled_start(env: napi::sys::napi_env, promise: &StartPromise) -> bool {
+fn env_can_run_scheduled_start(env: napi::sys::napi_env) -> bool {
   if !REGISTERED_ENVS.with(|envs| envs.borrow().contains(&(env as usize))) {
     return false;
   }
@@ -388,24 +588,31 @@ fn env_can_run_scheduled_start(env: napi::sys::napi_env, promise: &StartPromise)
     {
       return false;
     }
-    let mut resource = std::ptr::null_mut();
-    if unsafe { napi::sys::napi_get_reference_value(env, promise.resource_ref, &mut resource) }
-      != napi::sys::Status::napi_ok
-      || resource.is_null()
+    // Probe NAPI_PREAMBLE (can_call_into_js()) on an unexposed fresh local
+    // object via napi_has_own_property so we never walk prototypes or touch
+    // objects visible to user code / async_hooks.
+    let mut probe = std::ptr::null_mut();
+    if unsafe { napi::sys::napi_create_object(env, &mut probe) } != napi::sys::Status::napi_ok {
+      return false;
+    }
+    let mut key = std::ptr::null_mut();
+    let key_bytes = b"p";
+    if unsafe {
+      napi::sys::napi_create_string_utf8(
+        env,
+        key_bytes.as_ptr().cast(),
+        key_bytes.len() as isize,
+        &mut key,
+      )
+    } != napi::sys::Status::napi_ok
     {
       return false;
     }
-    // N-API property checks run NAPI_PREAMBLE, which checks V8/Node
-    // can_call_into_js() and fails closed when worker.terminate() is stopping
-    // execution before env_cleanup_hook runs.
-    let mut has_property = false;
-    unsafe {
-      napi::sys::napi_has_named_property(
-        env,
-        resource,
-        c"__dynwinrt_env_alive".as_ptr(),
-        &mut has_property,
-      ) == napi::sys::Status::napi_ok
+    let mut has_own = false;
+    match unsafe { napi::sys::napi_has_own_property(env, probe, key, &mut has_own) } {
+      napi::sys::Status::napi_ok => true,
+      napi::sys::Status::napi_pending_exception | napi::sys::Status::napi_closing => false,
+      _ => false,
     }
   })();
   let _ = unsafe { napi::sys::napi_close_handle_scope(env, handle_scope) };
@@ -435,7 +642,7 @@ unsafe extern "C" fn run_scheduled_start(handle: *mut UvAsyncHandle) {
       return;
     };
 
-    if !env_can_run_scheduled_start(invocation.env, &invocation.promise) {
+    if !env_can_run_scheduled_start(invocation.env) {
       cleanup_start_promise(invocation.env, &invocation.promise);
       let _ = async_promise::unregister_winui_dispatcher_queue(Env::from_raw(invocation.env));
       return;

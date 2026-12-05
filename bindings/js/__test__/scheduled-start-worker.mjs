@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import assert from 'node:assert/strict'
+import asyncHooks, { AsyncLocalStorage } from 'node:async_hooks'
 import { createRequire } from 'node:module'
 import { parentPort, workerData } from 'node:worker_threads'
 
@@ -28,7 +29,42 @@ const created = uriFactoryType
 const uri = created.cast(uriIid)
 
 if (workerData.mode === 'complete') {
-  await uriType.method(6).invokeScheduled(uri, [])
+  const storage = new AsyncLocalStorage()
+  // Attach a throwing Proxy prototype to the async_hooks resource so any
+  // liveness probe touching resource or prototypes would fail and hang.
+  const hook = asyncHooks.createHook({
+    init(_asyncId, type, _triggerAsyncId, resource) {
+      if (type === 'dynwinrt.winuiApplicationStart' && resource && typeof resource === 'object') {
+        Object.setPrototypeOf(
+          resource,
+          new Proxy(
+            {},
+            {
+              has() {
+                throw new Error('unexpected prototype probe on async_hooks resource')
+              },
+            },
+          ),
+        )
+      }
+    },
+  })
+  hook.enable()
+  try {
+    const observed = await storage.run('scheduled-als-token', async () => {
+      const resolved = await uriType.method(6).invokeScheduled(uri, [])
+      assert.equal(resolved, undefined)
+      return storage.getStore()
+    })
+    assert.equal(observed, 'scheduled-als-token')
+    // Also verify rejection settlement path cleans up cleanly.
+    await assert.rejects(
+      uriType.method(6).invokeScheduled(DynWinRtValue.nullValue(), []),
+      /Scheduled WinUI Start requires an Object target/,
+    )
+  } finally {
+    hook.disable()
+  }
   uri.release()
   created.release()
   factory.release()

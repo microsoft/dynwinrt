@@ -2651,7 +2651,7 @@ test('strict numeric validation, float toNumber(), setI64 number support, and ca
   t.throws(() => double.toBool(), { message: /Cannot convert.*to number/ })
 
   // MethodHandle fast-path numeric validation rejects invalid inputs before dispatch.
-  const dummyIid = WinGuid.parse('44a9796f-723e-4fdf-a218-033e75b0c084')
+  const dummyIid = WinGuid.parse('d9b4f2a1-7e3c-4a81-9f25-0c6b3d8e1a42')
   const method = DynWinRtType.registerInterface('INumericValidationMethodTest', dummyIid)
     .addMethod('M', new DynWinRtMethodSig().addIn(DynWinRtType.i32()))
     .method(6)
