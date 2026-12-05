@@ -899,9 +899,19 @@ fn build_backend_and_transactional_emit_wheel_reject_links_missing_source_and_ba
     );
 
     // 1. Python _dynwinrt_build._normalize_version matches PEP 440 / prepare_python_release.py
-    //    and fails closed on unsupported hyphenated strings.
+    //    and fails closed on unsupported hyphenated strings; canonical Requires-Dist specs
+    //    parse cleanly with packaging.requirements.Requirement.
+    let specs_json = serde_json::to_string(&[
+        dynwinrt_codegen::codegen::package::python_runtime_dependency_spec("0.1.0"),
+        dynwinrt_codegen::codegen::package::python_runtime_dependency_spec("0.1.0-alpha.1"),
+        dynwinrt_codegen::codegen::package::python_runtime_dependency_spec("0.1.0-dev.1"),
+        dynwinrt_codegen::codegen::package::python_runtime_dependency_spec("0.1.0+build-1"),
+        dynwinrt_codegen::codegen::package::python_runtime_dependency_spec("1.4.2+local.1"),
+    ])
+    .unwrap();
     let ver_probe = r#"
-import sys
+import json, sys
+from packaging.requirements import Requirement
 sys.path.insert(0, sys.argv[1])
 import _dynwinrt_build as backend
 
@@ -928,11 +938,17 @@ for bad in ("0.1.0-foo.1", "0.1.0-snapshot", "0.1.0-rc.1-extra", "not-a-version"
         pass
     else:
         raise AssertionError(f"expected ValueError for {bad!r}")
+
+for spec in json.loads(sys.argv[2]):
+    req = Requirement(spec)
+    assert req.name == "dynwinrt", spec
+    assert "+" not in spec, spec
 print("py-pep440-ok")
 "#;
     let ver_out = Command::new(&python)
         .args(["-I", "-c", ver_probe])
         .arg(&project)
+        .arg(&specs_json)
         .output()
         .unwrap();
     succeeded(&ver_out);
@@ -1024,9 +1040,9 @@ print("backend-link-rejected")
         fs::remove_dir(&dir_link).unwrap();
     }
 
-    // 3. Missing src/<import_name> causes _dynwinrt_build.py build_wheel/build_sdist/build_editable
-    //    to fail closed rather than silently emitting a .dist-info-only wheel.
-    fs::remove_dir_all(project.join("src/hardened_pkg")).unwrap();
+    // 3. Emptied src/<import_name> (missing __init__.py) and completely missing
+    //    src/<import_name> both cause _dynwinrt_build.py build_wheel/build_sdist/
+    //    build_editable to fail closed rather than emitting a .dist-info-only wheel.
     let missing_probe = r#"
 import os, pathlib, sys
 project = pathlib.Path(sys.argv[1])
@@ -1045,6 +1061,21 @@ for fn in (backend.build_wheel, backend.build_sdist, backend.build_editable):
 assert list(out_dir.iterdir()) == []
 print("missing-src-failed-closed")
 "#;
+
+    // 3a. Emptied package directory (exists, but __init__.py removed).
+    fs::remove_dir_all(project.join("src/hardened_pkg")).unwrap();
+    fs::create_dir_all(project.join("src/hardened_pkg")).unwrap();
+    let empty_check = Command::new(&python)
+        .args(["-I", "-c", missing_probe])
+        .arg(&project)
+        .arg(fixture.0.join("empty_out"))
+        .output()
+        .unwrap();
+    succeeded(&empty_check);
+    assert!(String::from_utf8_lossy(&empty_check.stdout).contains("missing-src-failed-closed"));
+
+    // 3b. Completely missing package directory.
+    fs::remove_dir_all(project.join("src/hardened_pkg")).unwrap();
     let missing_check = Command::new(&python)
         .args(["-I", "-c", missing_probe])
         .arg(&project)

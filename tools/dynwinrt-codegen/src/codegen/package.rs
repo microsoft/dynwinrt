@@ -161,20 +161,27 @@ impl PythonDistributionMetadata {
 
 /// Compute a PEP 440 compatible runtime version range (`dynwinrt>={floor},<{next_breaking}`).
 ///
+/// Normalizes Cargo SemVer / PEP 440 inputs to their canonical public PEP 440
+/// version (stripping any `+local` segment forbidden by ordered `>=` specifiers).
 /// Pre-1.0 versions (`0.x.y`) treat minor bumps as breaking (`<0.{x+1}.0`);
 /// 1.0+ versions treat major bumps as breaking (`<{major+1}.0.0`).
 pub fn python_runtime_dependency_spec(runtime_version: &str) -> String {
-    let core = runtime_version
+    let normalized = normalize_pep440_version(runtime_version);
+    let public_floor = normalized
+        .as_deref()
+        .map(|v| v.split_once('+').map_or(v, |(public, _)| public))
+        .unwrap_or(runtime_version);
+    let core = public_floor
         .split(['-', '+', 'a', 'b', 'r', 'p', 'd'])
         .next()
-        .unwrap_or(runtime_version);
+        .unwrap_or(public_floor);
     let mut parts = core.split('.');
     let major = parts.next().and_then(|part| part.parse::<u64>().ok());
     let minor = parts.next().and_then(|part| part.parse::<u64>().ok());
     match (major, minor) {
-        (Some(0), Some(minor)) => format!("dynwinrt>={runtime_version},<0.{}.0", minor + 1),
-        (Some(major), Some(_)) => format!("dynwinrt>={runtime_version},<{}.0.0", major + 1),
-        _ => format!("dynwinrt=={runtime_version}"),
+        (Some(0), Some(minor)) => format!("dynwinrt>={public_floor},<0.{}.0", minor + 1),
+        (Some(major), Some(_)) => format!("dynwinrt>={public_floor},<{}.0.0", major + 1),
+        _ => format!("dynwinrt=={public_floor}"),
     }
 }
 
@@ -366,12 +373,12 @@ _PRE_MAP = {
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
 
 
-def _fs_path(path: Path | str) -> str:
+def _fs_path(path: Path | str, *, always_extended: bool = False) -> str:
     text = os.fspath(path)
     if os.name == "nt" and text.startswith("\\\\?\\"):
         return text
     text = os.path.abspath(text)
-    if os.name == "nt" and len(text) >= 240:
+    if os.name == "nt" and (always_extended or len(text) >= 240):
         if text.startswith("\\\\"):
             return "\\\\?\\UNC\\" + text[2:]
         return "\\\\?\\" + text
@@ -503,7 +510,7 @@ def _dist_info_files(cfg: dict[str, Any]) -> dict[str, bytes]:
     return files
 
 
-def _iter_package_files(cfg: dict[str, Any]) -> list[tuple[str, str]]:
+def _validate_package_dir(cfg: dict[str, Any]) -> tuple[Path, Path]:
     pkg_parent = cfg["root"] / cfg["package_dir"]
     parent_st = _lstat_no_link(pkg_parent, "package directory")
     if not stat.S_ISDIR(parent_st.st_mode):
@@ -512,7 +519,16 @@ def _iter_package_files(cfg: dict[str, Any]) -> list[tuple[str, str]]:
     pkg_st = _lstat_no_link(pkg_dir, "package directory")
     if not stat.S_ISDIR(pkg_st.st_mode):
         raise NotADirectoryError(f"Package source directory is not a directory: {pkg_dir}")
-    pkg_fs = _fs_path(pkg_dir)
+    init_py = pkg_dir / "__init__.py"
+    init_st = _lstat_no_link(init_py, "package entrypoint")
+    if not stat.S_ISREG(init_st.st_mode):
+        raise ValueError(f"Package entrypoint is not a regular file: {init_py}")
+    return pkg_parent, pkg_dir
+
+
+def _iter_package_files(cfg: dict[str, Any]) -> list[tuple[str, str]]:
+    _, pkg_dir = _validate_package_dir(cfg)
+    pkg_fs = _fs_path(pkg_dir, always_extended=True)
 
     def _raise_walk_error(err: OSError) -> None:
         raise err
@@ -620,14 +636,7 @@ def build_editable(
     metadata_directory: str | None = None,
 ) -> str:
     cfg = _load_config()
-    pkg_parent = cfg["root"] / cfg["package_dir"]
-    parent_st = _lstat_no_link(pkg_parent, "package directory")
-    if not stat.S_ISDIR(parent_st.st_mode):
-        raise NotADirectoryError(f"Package directory is not a directory: {pkg_parent}")
-    pkg_dir = pkg_parent / cfg["import_name"]
-    pkg_st = _lstat_no_link(pkg_dir, "package directory")
-    if not stat.S_ISDIR(pkg_st.st_mode):
-        raise NotADirectoryError(f"Package source directory is not a directory: {pkg_dir}")
+    pkg_parent, _ = _validate_package_dir(cfg)
     _, _, tag = _wheel_tags(cfg)
     filename = f"{cfg['dist']}-{cfg['version']}-{tag}.whl"
     src_dir = pkg_parent.resolve()
@@ -957,15 +966,35 @@ mod tests {
             "dynwinrt>=0.1.0,<0.2.0"
         );
         assert_eq!(
+            python_runtime_dependency_spec("0.1.0-alpha.1"),
+            "dynwinrt>=0.1.0a1,<0.2.0"
+        );
+        assert_eq!(
             python_runtime_dependency_spec("0.1.0-rc.24"),
-            "dynwinrt>=0.1.0-rc.24,<0.2.0"
+            "dynwinrt>=0.1.0rc24,<0.2.0"
         );
         assert_eq!(
             python_runtime_dependency_spec("0.1.0rc24"),
             "dynwinrt>=0.1.0rc24,<0.2.0"
         );
         assert_eq!(
+            python_runtime_dependency_spec("0.1.0-dev.1"),
+            "dynwinrt>=0.1.0.dev1,<0.2.0"
+        );
+        assert_eq!(
+            python_runtime_dependency_spec("0.1.0+build-1"),
+            "dynwinrt>=0.1.0,<0.2.0"
+        );
+        assert_eq!(
+            python_runtime_dependency_spec("0.1.0-alpha.2+local.9"),
+            "dynwinrt>=0.1.0a2,<0.2.0"
+        );
+        assert_eq!(
             python_runtime_dependency_spec("1.4.2"),
+            "dynwinrt>=1.4.2,<2.0.0"
+        );
+        assert_eq!(
+            python_runtime_dependency_spec("1.4.2+local.1"),
             "dynwinrt>=1.4.2,<2.0.0"
         );
     }
