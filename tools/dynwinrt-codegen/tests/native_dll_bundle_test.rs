@@ -268,6 +268,12 @@ fn native_dll_bundle_packages_dlls_hashes_autoregistration_and_pyinstaller_hooks
         fs::read_to_string(fixture.output.join("src/_dynwinrt_build/wheel.py")).unwrap();
     assert!(wheel_hook.contains("'py3', 'none', 'win_amd64.win_arm64'"));
 
+    let registrar_pyi = fs::read_to_string(pkg.join("_native_dlls.pyi")).unwrap();
+    assert!(registrar_pyi.contains("def register_native_dlls() -> Path: ..."));
+    let registrar_py = fs::read_to_string(pkg.join("_native_dlls.py")).unwrap();
+    assert!(registrar_py.contains("def register_native_dlls() -> Path:"));
+    assert!(registrar_py.contains("_registered_dir: Path | None = None"));
+
     // Incremental pass without --native-dll-path preserves bundle byte-for-byte.
     let before = files(&fixture.output);
     succeeded(
@@ -411,4 +417,153 @@ fn native_dll_bundle_and_pyinstaller_hook_survive_project_rename() {
     let manifest = fs::read_to_string(fixture.output.join(MANIFEST)).unwrap();
     assert!(!manifest.contains("src/contoso_bindings/"));
     assert!(manifest.contains("src/renamed_package/"));
+}
+
+#[test]
+fn incremental_handoff_between_native_dll_and_winappsdk_preserves_wheel_hook_ownership() {
+    // (a) --native-dll-path (x64+arm64) -> incremental --winappsdk-* (x64) -> third incremental run.
+    let fixture_a = Fixture::new();
+    succeeded(
+        fixture_a
+            .command("py")
+            .arg("--native-dll-path")
+            .arg(fixture_a.root.join("dlls"))
+            .output()
+            .unwrap(),
+    );
+    let native_manifest_initial: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture_a.output.join(MANIFEST)).unwrap()).unwrap();
+    assert!(
+        native_manifest_initial["files"]
+            .get("src/_dynwinrt_build/wheel.py")
+            .is_some()
+    );
+    assert!(
+        native_manifest_initial["files"]
+            .get("MANIFEST.in")
+            .is_some()
+    );
+
+    succeeded(
+        fixture_a
+            .command("py")
+            .args([
+                "--class-name",
+                "Widget",
+                "--winappsdk-version",
+                "2.5",
+                "--winappsdk-bootstrap-path",
+            ])
+            .arg(fixture_a.bootstrap_dll("x64"))
+            .output()
+            .unwrap(),
+    );
+    let wheel_a =
+        fs::read_to_string(fixture_a.output.join("src/_dynwinrt_build/wheel.py")).unwrap();
+    assert!(wheel_a.contains("'py3', 'none', 'win_amd64'"));
+    assert!(!wheel_a.contains("win_arm64"));
+    assert!(fixture_a.output.join("MANIFEST.in").is_file());
+
+    let native_manifest_after: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture_a.output.join(MANIFEST)).unwrap()).unwrap();
+    assert!(
+        native_manifest_after["files"]
+            .get("src/_dynwinrt_build/wheel.py")
+            .is_none(),
+        "native manifest must relinquish wheel.py ownership after winappsdk takeover"
+    );
+    assert!(
+        native_manifest_after["files"].get("MANIFEST.in").is_none(),
+        "native manifest must relinquish MANIFEST.in ownership after winappsdk takeover"
+    );
+    let winappsdk_manifest_after: serde_json::Value = serde_json::from_slice(
+        &fs::read(fixture_a.output.join(".dynwinrt-winappsdk.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        winappsdk_manifest_after["files"]
+            .get("src/_dynwinrt_build/wheel.py")
+            .is_some()
+    );
+    assert!(
+        winappsdk_manifest_after["files"]
+            .get("MANIFEST.in")
+            .is_some()
+    );
+
+    let before_third_a = files(&fixture_a.output);
+    succeeded(
+        fixture_a
+            .command("py")
+            .args(["--class-name", "Widget"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(files(&fixture_a.output), before_third_a);
+
+    // (b) --winappsdk-* (x64+arm64) -> incremental --native-dll-path (arm64) -> third incremental run.
+    let fixture_b = Fixture::new();
+    succeeded(
+        fixture_b
+            .command("py")
+            .args(["--winappsdk-version", "2.5", "--winappsdk-bootstrap-path"])
+            .arg(fixture_b.bootstrap_dll("x64"))
+            .arg("--winappsdk-bootstrap-path")
+            .arg(fixture_b.bootstrap_dll("arm64"))
+            .output()
+            .unwrap(),
+    );
+    succeeded(
+        fixture_b
+            .command("py")
+            .args(["--class-name", "Widget", "--native-dll-path"])
+            .arg(fixture_b.dll("arm64", "Contoso.ComponentTest.dll"))
+            .output()
+            .unwrap(),
+    );
+    let wheel_b =
+        fs::read_to_string(fixture_b.output.join("src/_dynwinrt_build/wheel.py")).unwrap();
+    assert!(wheel_b.contains("'py3', 'none', 'win_arm64'"));
+    assert!(!wheel_b.contains("win_amd64"));
+    let native_manifest_b: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture_b.output.join(MANIFEST)).unwrap()).unwrap();
+    assert!(
+        native_manifest_b["files"]
+            .get("src/_dynwinrt_build/wheel.py")
+            .is_none()
+    );
+    assert!(native_manifest_b["files"].get("MANIFEST.in").is_none());
+
+    let before_third_b = files(&fixture_b.output);
+    succeeded(
+        fixture_b
+            .command("py")
+            .args(["--class-name", "Widget"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(files(&fixture_b.output), before_third_b);
+
+    // Tampering with native-owned wheel.py before incremental winappsdk takeover must fail closed.
+    let fixture_c = Fixture::new();
+    succeeded(
+        fixture_c
+            .command("py")
+            .arg("--native-dll-path")
+            .arg(fixture_c.dll("x64", "Contoso.ComponentTest.dll"))
+            .output()
+            .unwrap(),
+    );
+    fs::write(
+        fixture_c.output.join("src/_dynwinrt_build/wheel.py"),
+        "# user modified\n",
+    )
+    .unwrap();
+    fixture_c.refused_unchanged(
+        fixture_c
+            .command("py")
+            .args(["--winappsdk-version", "2.5", "--winappsdk-bootstrap-path"])
+            .arg(fixture_c.bootstrap_dll("x64")),
+        "was modified",
+    );
 }

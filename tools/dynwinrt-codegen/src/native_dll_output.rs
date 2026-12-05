@@ -616,6 +616,10 @@ pub(crate) fn owns(output: &Path, relative: &Path) -> Result<bool, String> {
     Ok(owned_files(output)?.iter().any(|path| path == relative))
 }
 
+pub(crate) fn owned_file_digest(output: &Path, relative: &str) -> Result<Option<String>, String> {
+    Ok(read_manifest(output)?.and_then(|manifest| manifest.files.get(relative).cloned()))
+}
+
 impl Bundle {
     pub(crate) fn architectures(&self) -> BTreeSet<String> {
         self.manifest.configuration.dlls.keys().cloned().collect()
@@ -657,7 +661,7 @@ impl Bundle {
             self.contents.insert(
                 "_native_dlls.pyi".into(),
                 format!(
-                    "{}from pathlib import Path\n\ndef register_native_dlls() -> Path | None: ...\n",
+                    "{}from pathlib import Path\n\ndef register_native_dlls() -> Path: ...\n",
                     super::GENERATED_PYTHON_HEADER
                 )
                 .into_bytes(),
@@ -668,6 +672,18 @@ impl Bundle {
             .into_iter()
             .map(|(relative, bytes)| Ok((resource_path(output, &relative)?, bytes)))
             .collect::<Result<_, String>>()?;
+
+        // When winappsdk_output has taken over the shared wheel hook and
+        // MANIFEST.in, relinquish ownership in this manifest without removing
+        // the newly written files on disk.
+        if !owns_wheel_hook {
+            self.manifest
+                .files
+                .remove(&resource_path(output, WHEEL_HOOK)?);
+            self.manifest
+                .files
+                .remove(&resource_path(output, "MANIFEST.in")?);
+        }
 
         for relative in allowed_files(output, &self.manifest.configuration, owns_wheel_hook)? {
             inspect_owned_path(output, &relative)?;
@@ -764,7 +780,7 @@ import threading
 
 import dynwinrt
 
-_registered = False
+_registered_dir: Path | None = None
 _register_lock = threading.Lock()
 
 
@@ -780,13 +796,15 @@ def _package_root() -> Path:
     return root
 
 
-def register_native_dlls() -> Path | None:
-    global _registered
-    if _registered:
-        return None
+def register_native_dlls() -> Path:
+    global _registered_dir
+    cached = _registered_dir
+    if cached is not None:
+        return cached
     with _register_lock:
-        if _registered:
-            return None
+        cached = _registered_dir
+        if cached is not None:
+            return cached
         root = _package_root()
         config_path = root / '{CONFIG}'
         config = json.loads(config_path.read_text(encoding='utf-8'))
@@ -821,7 +839,7 @@ def register_native_dlls() -> Path | None:
                     'Reinstall the complete generated bindings package.'
                 )
         dynwinrt.add_component_dll_directory(dll_dir)
-        _registered = True
+        _registered_dir = dll_dir
         return dll_dir
 ",
         super::GENERATED_PYTHON_HEADER

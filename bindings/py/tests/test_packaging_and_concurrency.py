@@ -17,6 +17,8 @@ import subprocess
 import sys
 import sysconfig
 import textwrap
+import threading
+import time
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -24,6 +26,11 @@ import pytest
 import dynwinrt
 from dynwinrt import (
     DynWinRTArray,
+    DynWinRTImplementation,
+    DynWinRTImplementationHandle,
+    DynWinRTImplementationMethod,
+    DynWinRTInterfacePlan,
+    DynWinRTMethodSig,
     DynWinRTStruct,
     DynWinRTType,
     DynWinRTValue,
@@ -230,6 +237,10 @@ def test_winappsdk_resolves_meipass_and_verifies_sha256(monkeypatch, tmp_path):
 
 
 def test_add_component_dll_directory_validation_and_idempotency(tmp_path):
+    assert add_component_dll_directory.__doc__ is not None
+    assert "process-wide" in add_component_dll_directory.__doc__
+    assert "irreversible" in add_component_dll_directory.__doc__
+
     with pytest.raises(TypeError):
         add_component_dll_directory(123)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
@@ -335,3 +346,63 @@ def test_multithreaded_winrt_and_container_concurrency():
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         assert list(pool.map(worker, range(4))) == [0, 1, 2, 3]
+
+
+def test_implementation_handle_concurrent_value_waits_cleanly_and_preserves_reentrancy():
+    """Concurrent .value reads across threads share one initialization without racing,
+    while same-thread reentrant .value access still raises RuntimeError."""
+    iid = WinGUID.parse("30d5a829-7fa4-4026-83bb-d75bae4ea99e")
+    sig = DynWinRTMethodSig()
+    iface_type = DynWinRTType.register_interface("Windows.Foundation.IClosable", iid).add_method(
+        "Close", sig
+    )
+    plan = DynWinRTInterfacePlan.create(
+        "Windows.Foundation.IClosable",
+        iface_type,
+        [DynWinRTImplementationMethod("Close", 6, sig)],
+    )
+
+    with RoApartment(1):
+        owner = DynWinRTImplementation.create([plan], lambda *_: [])
+        projector_calls = 0
+        entered = threading.Event()
+        release_projector = threading.Event()
+        sentinel_view = SimpleNamespace(release=lambda: None)
+
+        def slow_projector(_owner):
+            nonlocal projector_calls
+            projector_calls += 1
+            entered.set()
+            assert release_projector.wait(5), "test did not release projector"
+            return sentinel_view
+
+        handle = DynWinRTImplementationHandle(owner, slow_projector)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                first = pool.submit(lambda: handle.value)
+                assert entered.wait(5), "first thread did not enter projector"
+                # Spawn concurrent readers while the first thread is inside slow_projector.
+                waiters = [pool.submit(lambda: handle.value) for _ in range(3)]
+                time.sleep(0.05)
+                release_projector.set()
+                results = [first.result(timeout=5), *(f.result(timeout=5) for f in waiters)]
+
+            assert projector_calls == 1
+            assert all(view is sentinel_view for view in results)
+            assert not handle.is_closed
+        finally:
+            handle.dispose()
+
+        # Same-thread reentrant .value access still fails closed with reentrancy error.
+        reentrant_owner = DynWinRTImplementation.create([plan], lambda *_: [])
+        reentrant_handle = None
+
+        def reentrant_projector(_owner):
+            return reentrant_handle.value
+
+        reentrant_handle = DynWinRTImplementationHandle(reentrant_owner, reentrant_projector)
+        with pytest.raises(RuntimeError, match="reentrant"):
+            _ = reentrant_handle.value
+        assert reentrant_owner.is_closed
+        assert not reentrant_handle._projecting
+

@@ -244,7 +244,7 @@ immutable backing for `bytes` and contiguous raw storage for scalar arrays); GUI
 
 Generated `Windows.Storage.Streams.Buffer` and `IBuffer` projections provide both
 copied byte conversion and the Python Buffer Protocol (`memoryview(buf)` across
-Python 3.11–3.14):
+Python 3.11–3.15):
 
 ```python
 winrt_buffer = IBuffer.from_bytes(bytearray(b"\x00\x01\xff"))
@@ -1504,16 +1504,19 @@ import dynwinrt
 dynwinrt.add_component_dll_directory(r"C:\path\to\components\x64")
 ```
 
-Registered directories must exist on disk (missing or non-directory paths raise
-`FileNotFoundError`, `NotADirectoryError`, or `ValueError`). During regfree
-`DllGetActivationFactory` fallback, registered directories are probed in
-registration order using `LoadLibraryExW` with
+Registered directories must exist on disk (invalid, missing, non-directory, or
+inaccessible paths raise `ValueError`, `FileNotFoundError`,
+`NotADirectoryError`, or `PermissionError`). Registration is process-wide and
+irreversible (unlike `os.add_dll_directory()`, which returns a removable
+cookie). During regfree `DllGetActivationFactory` fallback, registered
+directories are probed in registration order using `LoadLibraryExW` with
 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` before
 falling back to standard `LoadLibraryW`, and are registered with
 `AddDllDirectory` without modifying default `LoadLibraryW` search order.
-Generated packages built with `dynwinrt-codegen --native-dll-path` verify
-bundled DLL SHA-256 digests and call `add_component_dll_directory()`
-automatically on package import.
+Generated packages built with `dynwinrt-codegen --native-dll-path` perform
+synchronous SHA-256 verification of the current architecture's bundled DLLs and
+call `add_component_dll_directory()` automatically on package import (repeated
+calls to `register_native_dlls()` return the cached `Path`).
 
 ## Release process
 

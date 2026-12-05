@@ -741,6 +741,17 @@ pub(crate) fn prepare(
     // Keep every currently-owned helper in the reservation set, including optional stubs.
     let reservations = allowed_files(output, language, &bundle.manifest.configuration)?;
     let prior = read_manifest(output)?;
+    let mut handed_off = BTreeMap::new();
+    let wheel_hook_paths: BTreeSet<String> = if language == "py" {
+        [
+            resource_path(output, language, WHEEL_HOOK)?,
+            resource_path(output, language, "MANIFEST.in")?,
+        ]
+        .into_iter()
+        .collect()
+    } else {
+        BTreeSet::new()
+    };
     for relative in reservations {
         inspect_owned_path(output, &relative)?;
         if super::path_entry_exists(&output.join(&relative))
@@ -748,12 +759,26 @@ pub(crate) fn prepare(
                 .as_ref()
                 .is_some_and(|manifest| manifest.files.contains_key(&relative))
         {
+            if wheel_hook_paths.contains(&relative)
+                && let Some(expected_hash) =
+                    super::native_dll_output::owned_file_digest(output, &relative)?
+            {
+                let bytes = read_input(&output.join(&relative), MAX_DLL_SIZE)?;
+                if digest(&bytes) != expected_hash {
+                    return Err(regeneration_error(format!(
+                        "Native component DLL wheel hook `{relative}` was modified before Windows App SDK takeover"
+                    )));
+                }
+                handed_off.insert(relative, expected_hash);
+                continue;
+            }
             return Err(format!(
                 "Refusing to overwrite non-generated Windows App SDK resource `{relative}`"
             ));
         }
     }
     bundle.manifest.files = prior.map(|manifest| manifest.files).unwrap_or_default();
+    bundle.manifest.files.extend(handed_off);
     bundle
         .contents
         .insert(NOTICE.into(), NOTICE_TEXT.as_bytes().to_vec());

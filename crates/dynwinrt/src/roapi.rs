@@ -3,11 +3,12 @@
 
 use std::io::ErrorKind;
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, RwLock};
 
 use windows::Win32::Foundation::{
-    ERROR_DIRECTORY, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, FreeLibrary, HMODULE,
+    ERROR_ACCESS_DENIED, ERROR_DIRECTORY, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND,
+    FreeLibrary, HMODULE,
 };
 use windows::Win32::System::LibraryLoader::{
     AddDllDirectory, GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
@@ -31,6 +32,51 @@ fn normalize_component_dir(canonical: PathBuf) -> PathBuf {
         return PathBuf::from(stripped);
     }
     canonical
+}
+
+fn io_error_to_windows_error(error: &std::io::Error, context: String) -> Error {
+    let code = match error.raw_os_error() {
+        Some(raw) if raw > 0 => HRESULT::from_win32(raw as u32),
+        _ if error.kind() == ErrorKind::PermissionDenied => {
+            HRESULT::from_win32(ERROR_ACCESS_DENIED.0)
+        }
+        _ => HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0),
+    };
+    Error::new(code, context)
+}
+
+fn is_safe_dll_filename(dll_name: &str) -> bool {
+    if dll_name.is_empty()
+        || dll_name.starts_with('.')
+        || dll_name.contains(['/', '\\', ':', '\0'])
+        || dll_name.contains("..")
+    {
+        return false;
+    }
+    let mut components = Path::new(dll_name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+fn fallback_dll_names(class_name: &str) -> Vec<String> {
+    if class_name.contains(['/', '\\', ':', '\0']) || class_name.contains("..") {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    let mut path = class_name.to_string();
+    while let Some(pos) = path.rfind('.') {
+        path.truncate(pos);
+        if path.is_empty() {
+            continue;
+        }
+        let dll_name = format!("{path}.dll");
+        if is_safe_dll_filename(&dll_name) {
+            names.push(dll_name);
+        }
+    }
+    names
 }
 
 /// Register a directory to search when resolving regfree WinRT component DLLs
@@ -58,14 +104,14 @@ pub fn add_component_dll_directory(path: impl AsRef<Path>) -> windows_core::Resu
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Err(Error::new(
-                HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0),
+            return Err(io_error_to_windows_error(
+                &error,
                 format!("Component DLL directory does not exist: {}", path.display()),
             ));
         }
         Err(error) => {
-            return Err(Error::new(
-                HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0),
+            return Err(io_error_to_windows_error(
+                &error,
                 format!(
                     "Cannot inspect component DLL directory {}: {error}",
                     path.display()
@@ -81,8 +127,8 @@ pub fn add_component_dll_directory(path: impl AsRef<Path>) -> windows_core::Resu
     }
 
     let canonical = std::fs::canonicalize(path).map_err(|error| {
-        Error::new(
-            HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0),
+        io_error_to_windows_error(
+            &error,
             format!(
                 "Cannot resolve component DLL directory {}: {error}",
                 path.display()
@@ -104,7 +150,10 @@ pub fn add_component_dll_directory(path: impl AsRef<Path>) -> windows_core::Resu
     // Register with Windows user DLL directories so transitive dependencies
     // across registered component directories resolve under
     // LOAD_LIBRARY_SEARCH_DEFAULT_DIRS without altering plain LoadLibraryW.
-    let _ = unsafe { AddDllDirectory(PCWSTR(wide.as_ptr())) };
+    let cookie = unsafe { AddDllDirectory(PCWSTR(wide.as_ptr())) };
+    if cookie.is_null() {
+        return Err(Error::from_thread());
+    }
 
     dirs.push((key, normalized));
     Ok(())
@@ -252,13 +301,13 @@ fn dll_get_activation_factory_fallback(
     class_name: &HSTRING,
     modules: Option<&'static WinUiProcessModules>,
 ) -> crate::result::Result<Option<WinRTValue>> {
+    let dll_names = fallback_dll_names(&class_name.to_string());
+    if dll_names.is_empty() {
+        return Ok(None);
+    }
     let search_dirs = component_dll_directories();
-    let mut path = class_name.to_string();
 
-    while let Some(pos) = path.rfind('.') {
-        path.truncate(pos);
-        let dll_name = format!("{path}.dll");
-
+    for dll_name in dll_names {
         // Probe explicitly registered component DLL directories first so
         // package-bundled component DLLs and their sibling dependencies load
         // deterministically via LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR.
@@ -416,5 +465,73 @@ mod tests {
 
         // Cleanup directory (leave registry entry harmlessly inert for non-existent path).
         let _ = std::fs::remove_dir_all(&unique);
+    }
+
+    #[test]
+    fn fallback_dll_names_rejects_path_traversal_and_absolute_paths() {
+        use super::*;
+
+        assert_eq!(
+            fallback_dll_names("Contoso.Widgets.Button"),
+            vec!["Contoso.Widgets.dll", "Contoso.dll"]
+        );
+        assert_eq!(fallback_dll_names("NoDotClass"), Vec::<String>::new());
+
+        for malicious in [
+            r"C:\Windows\System32\kernel32.Foo",
+            r"..\..\evil.Bar",
+            r"..\outside.Foo",
+            "foo/bar.Baz",
+            r"foo.bar\..\baz.Qux",
+            ".Hidden.Foo",
+            ".Foo",
+            "A..B.Foo",
+            "A\0B.Foo",
+            "C:evil.Foo",
+        ] {
+            assert!(
+                fallback_dll_names(malicious).is_empty(),
+                "expected no fallback DLL candidates for {malicious:?}"
+            );
+            assert!(
+                dll_get_activation_factory_fallback(&HSTRING::from(malicious), None)
+                    .unwrap()
+                    .is_none(),
+                "fallback must not resolve {malicious:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn io_error_to_windows_error_preserves_os_error_codes() {
+        use super::*;
+        use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+
+        let access_denied = io_error_to_windows_error(
+            &std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED.0 as i32),
+            "access denied".into(),
+        );
+        assert_eq!(
+            access_denied.code(),
+            HRESULT::from_win32(ERROR_ACCESS_DENIED.0)
+        );
+
+        let file_not_found = io_error_to_windows_error(
+            &std::io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND.0 as i32),
+            "file not found".into(),
+        );
+        assert_eq!(
+            file_not_found.code(),
+            HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)
+        );
+
+        let synthetic_perm = io_error_to_windows_error(
+            &std::io::Error::new(ErrorKind::PermissionDenied, "denied"),
+            "denied".into(),
+        );
+        assert_eq!(
+            synthetic_perm.code(),
+            HRESULT::from_win32(ERROR_ACCESS_DENIED.0)
+        );
     }
 }

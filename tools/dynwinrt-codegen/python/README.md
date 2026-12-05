@@ -146,9 +146,10 @@ python -m pip install .\contoso_bindings
 
 Each DLL's architecture (`x64` or `arm64`) is read from its PE header and placed
 under `_native/components/<arch>/` alongside `_native_dlls.json` (SHA-256
-digests) and `_native_dlls.py`. Importing the generated package verifies the
-digests for the running interpreter's architecture and calls
-`dynwinrt.add_component_dll_directory()` automatically. When combined with
+digests) and `_native_dlls.py`. Importing the generated package performs
+synchronous SHA-256 verification of the current architecture's bundled DLLs and
+calls `dynwinrt.add_component_dll_directory()` automatically (repeated calls to
+`register_native_dlls()` return the cached `Path`). When combined with
 `--winappsdk-bootstrap-path`, the wheel platform tag uses the architectures
 supported by both bundles.
 
@@ -369,9 +370,9 @@ closed identity, even when their local projection names differ.
 ## Platform and limitations
 
 - The standalone generator has `py3-none-win_amd64` and
-  `py3-none-win_arm64` wheels for Python 3.8–3.14.
-- Generated bindings and the `dynwinrt` runtime require CPython 3.11–3.14 on
-  Windows x64 or ARM64.
+  `py3-none-win_arm64` wheels for Python 3.8+.
+- Generated bindings and the `dynwinrt` runtime require CPython 3.11–3.15
+  (including free-threaded 3.14t and 3.15t) on Windows x64 or ARM64.
 - Python generation currently supports WinRT metadata. Classic COM and flat
   Win32 DLL-export generation from `Windows.Win32.winmd` are available only
   for JavaScript and TypeScript.
@@ -388,7 +389,7 @@ shortened long modules must migrate; no unsafe long-filename shims are emitted.
 ### Windows path length
 
 The relative stem budget allows up to 60 UTF-16 code units for `.pyi` source paths
-and reserves space for optimized CPython 3.11–3.14 `__pycache__` filenames and
+and reserves space for optimized CPython 3.11–3.15 `__pycache__` filenames and
 their atomic-write temporary suffixes. For example, it fits the legacy 259-unit
 limit with a 130-unit site-packages prefix and a 16-unit package name, including
 a maximum-width 64-bit temporary identifier. Deep metadata namespaces may exceed this

@@ -1171,6 +1171,11 @@ impl RoApartment {
     }
 }
 
+/// Register a directory to search for regfree WinRT component DLLs during
+/// activation fallback (`DllGetActivationFactory`).
+///
+/// Registration is process-wide and irreversible (unlike `os.add_dll_directory()`,
+/// which returns a removable cookie). Duplicate directories are ignored.
 #[pyfunction]
 pub fn add_component_dll_directory(py: Python<'_>, path: &Bound<'_, PyAny>) -> PyResult<()> {
     let path_obj = py.import("os")?.call_method1("fspath", (path,))?;
@@ -1179,15 +1184,23 @@ pub fn add_component_dll_directory(py: Python<'_>, path: &Bound<'_, PyAny>) -> P
     })?;
     dynwinrt::add_component_dll_directory(&path_str).map_err(|error| {
         use windows::Win32::Foundation::{
-            ERROR_DIRECTORY, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND,
+            ERROR_ACCESS_DENIED, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME,
+            ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND,
         };
         use windows::core::HRESULT;
-        if error.code() == HRESULT::from_win32(ERROR_INVALID_PARAMETER.0) {
+        let code = error.code();
+        if code == HRESULT::from_win32(ERROR_INVALID_PARAMETER.0)
+            || code == HRESULT::from_win32(ERROR_INVALID_NAME.0)
+        {
             pyo3::exceptions::PyValueError::new_err(error.message())
-        } else if error.code() == HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0) {
+        } else if code == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)
+            || code == HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0)
+        {
             pyo3::exceptions::PyFileNotFoundError::new_err(error.message())
-        } else if error.code() == HRESULT::from_win32(ERROR_DIRECTORY.0) {
+        } else if code == HRESULT::from_win32(ERROR_DIRECTORY.0) {
             pyo3::exceptions::PyNotADirectoryError::new_err(error.message())
+        } else if code == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) {
+            pyo3::exceptions::PyPermissionError::new_err(error.message())
         } else {
             map_windows_error(error)
         }
@@ -2474,12 +2487,9 @@ unsafe impl dynwinrt::RawArrayBacking for PyBytesBacking {
     }
 }
 
-fn with_1d_byte_buffer<R>(
-    data: &Bound<'_, PyAny>,
-    consume: impl FnOnce(&[u8]) -> PyResult<R>,
-) -> PyResult<R> {
+fn snapshot_1d_byte_buffer(data: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     if let Ok(bytes) = data.cast::<PyBytes>() {
-        return consume(bytes.as_bytes());
+        return Ok(bytes.as_bytes().to_vec());
     }
     let py = data.py();
     match PyBuffer::<u8>::get(data) {
@@ -2492,8 +2502,7 @@ fn with_1d_byte_buffer<R>(
             // Always snapshot mutable Python buffers via PyBuffer::to_vec rather
             // than forming a `&[u8]` slice directly over memory another thread
             // could mutate concurrently under free-threaded Python.
-            let bytes = buf.to_vec(py)?;
-            consume(&bytes)
+            buf.to_vec(py)
         }
         Err(err)
             if err.is_instance_of::<PyTypeError>(py) || err.is_instance_of::<PyBufferError>(py) =>
@@ -2518,9 +2527,8 @@ fn u8_array_from_bytes_like(data: &Bound<'_, PyAny>) -> PyResult<dynwinrt::Array
         )
         .map_err(map_dynwinrt_error);
     }
-    with_1d_byte_buffer(data, |slice| {
-        dynwinrt::ArrayData::from_u8_slice(TABLE.u8_type(), slice).map_err(map_dynwinrt_error)
-    })
+    let bytes = snapshot_1d_byte_buffer(data)?;
+    dynwinrt::ArrayData::from_u8_slice(TABLE.u8_type(), &bytes).map_err(map_dynwinrt_error)
 }
 
 #[pyfunction]
@@ -3308,10 +3316,10 @@ impl DynWinRTValue {
             drop(backed);
             return tracked_detached_value(py, value);
         }
-        // Snapshot mutable buffers (`bytearray` / `memoryview`) into an owned Vec
-        // while holding the GIL so another Python thread cannot mutate or resize
+        // Snapshot mutable buffers (`bytearray` / `memoryview`) once into an owned
+        // Vec while attached to Python so another thread cannot mutate or resize
         // the buffer while `copy_to_ibuffer` runs detached.
-        let bytes = with_1d_byte_buffer(data, |slice| Ok(slice.to_vec()))?;
+        let bytes = snapshot_1d_byte_buffer(data)?;
         let value = detach_native(py, (), move |_| {
             let value = dynwinrt::copy_to_ibuffer(&bytes)?;
             DetachedValue::resolve(value)

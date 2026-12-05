@@ -32,7 +32,7 @@ cargo test -p dynwinrt
 # dynwinrt-codegen unit, integration, and snapshot tests
 cargo test -p dynwinrt-codegen
 
-# Python binding (requires CPython 3.11-3.14 and maturin)
+# Python binding (requires CPython 3.11-3.15 and maturin)
 cd bindings/py
 python -m venv .venv && .venv/Scripts/Activate.ps1
 pip install pytest maturin
