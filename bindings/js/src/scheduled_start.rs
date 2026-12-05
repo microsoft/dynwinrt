@@ -394,6 +394,17 @@ fn create_start_promise(
       "Promise constructor did not provide resolve/reject callbacks for scheduled WinUI Start",
     ));
   }
+  let mut is_promise = false;
+  let is_promise_status = unsafe { napi::sys::napi_is_promise(env, promise, &mut is_promise) };
+  if is_promise_status != napi::sys::Status::napi_ok || !is_promise {
+    unsafe {
+      let _ = napi::sys::napi_delete_reference(env, resolve_ref);
+      let _ = napi::sys::napi_delete_reference(env, reject_ref);
+    }
+    return Err(napi::Error::from_reason(
+      "Promise constructor did not return a native Promise for scheduled WinUI Start",
+    ));
+  }
 
   let mut resource = std::ptr::null_mut();
   let resource_status = unsafe { napi::sys::napi_create_object(env, &mut resource) };

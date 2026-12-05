@@ -30,10 +30,18 @@ const uri = created.cast(uriIid)
 
 if (workerData.mode === 'complete') {
   const storage = new AsyncLocalStorage()
+  let trackingScheduledPromise = false
+  let scheduledPromiseId = null
+  let promiseResolveStore
   // Attach a throwing Proxy prototype to the async_hooks resource so any
-  // liveness probe touching resource or prototypes would fail and hang.
+  // liveness probe touching resource or prototypes would fail and hang,
+  // and observe AsyncLocalStorage directly inside promiseResolve to verify
+  // napi_make_callback propagates async context on settlement.
   const hook = asyncHooks.createHook({
-    init(_asyncId, type, _triggerAsyncId, resource) {
+    init(asyncId, type, _triggerAsyncId, resource) {
+      if (type === 'PROMISE' && trackingScheduledPromise && scheduledPromiseId === null) {
+        scheduledPromiseId = asyncId
+      }
       if (type === 'dynwinrt.winuiApplicationStart' && resource && typeof resource === 'object') {
         Object.setPrototypeOf(
           resource,
@@ -48,15 +56,45 @@ if (workerData.mode === 'complete') {
         )
       }
     },
+    promiseResolve(asyncId) {
+      if (asyncId === scheduledPromiseId) {
+        promiseResolveStore = storage.getStore()
+      }
+    },
   })
   hook.enable()
   try {
     const observed = await storage.run('scheduled-als-token', async () => {
-      const resolved = await uriType.method(6).invokeScheduled(uri, [])
+      trackingScheduledPromise = true
+      let scheduledPromise
+      try {
+        scheduledPromise = uriType.method(6).invokeScheduled(uri, [])
+      } finally {
+        trackingScheduledPromise = false
+      }
+      const resolved = await scheduledPromise
       assert.equal(resolved, undefined)
       return storage.getStore()
     })
     assert.equal(observed, 'scheduled-als-token')
+    assert.notEqual(scheduledPromiseId, null)
+    assert.equal(promiseResolveStore, 'scheduled-als-token')
+
+    // Reject a tampered globalThis.Promise that does not return a native Promise.
+    const OriginalPromise = globalThis.Promise
+    globalThis.Promise = function FakePromise(executor) {
+      executor(
+        () => {},
+        () => {},
+      )
+      return { then() {} }
+    }
+    try {
+      assert.throws(() => uriType.method(6).invokeScheduled(uri, []), /did not return a native Promise/)
+    } finally {
+      globalThis.Promise = OriginalPromise
+    }
+
     // Also verify rejection settlement path cleans up cleanly.
     await assert.rejects(
       uriType.method(6).invokeScheduled(DynWinRtValue.nullValue(), []),

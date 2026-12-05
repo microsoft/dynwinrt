@@ -759,24 +759,45 @@ unsafe fn invoke_element_factory_recycle(factory_raw: *mut c_void, arg_raw: *mut
   unsafe { recycle_element(factory_raw, arg_raw) }.0
 }
 
+fn ensure_agile_object(object: &IUnknown) -> napi::Result<()> {
+  let mut agile = std::ptr::null_mut();
+  unsafe { object.query(&windows::core::imp::IAgileObject::IID, &mut agile) }
+    .ok()
+    .map_err(|error| {
+      napi::Error::from_reason(format!(
+        "Foreign-thread element factory test arg must implement IAgileObject: {}",
+        error.message()
+      ))
+    })?;
+  if agile.is_null() {
+    return Err(napi::Error::from_reason(
+      "Foreign-thread element factory test arg returned a null IAgileObject pointer",
+    ));
+  }
+  drop(unsafe { IUnknown::from_raw(agile) });
+  Ok(())
+}
+
 #[napi]
 pub fn tsfn_test_invoke_retained_element_factory_get(
   arg: &DynWinRTValue,
   foreign_thread: Option<bool>,
 ) -> napi::Result<i32> {
   let factory = clone_retained_element_factory()?;
-  let arg_object = SendableIUnknown(
-    arg
-      .checked_winrt_value()?
-      .as_object()
-      .ok_or_else(|| napi::Error::from_reason("Element factory test arg must be an Object"))?,
-  );
+  let arg_object = arg
+    .checked_winrt_value()?
+    .as_object()
+    .ok_or_else(|| napi::Error::from_reason("Element factory test arg must be an Object"))?;
   if foreign_thread.unwrap_or(false) {
-    thread::spawn(move || unsafe {
-      invoke_element_factory_get(factory.as_raw(), arg_object.as_raw())
+    ensure_agile_object(&arg_object)?;
+    let arg_raw = arg_object.as_raw() as usize;
+    let hr = thread::spawn(move || unsafe {
+      invoke_element_factory_get(factory.as_raw(), arg_raw as *mut c_void)
     })
     .join()
-    .map_err(|_| napi::Error::from_reason("Element factory test thread panicked"))
+    .map_err(|_| napi::Error::from_reason("Element factory test thread panicked"))?;
+    drop(arg_object);
+    Ok(hr)
   } else {
     Ok(unsafe { invoke_element_factory_get(factory.as_raw(), arg_object.as_raw()) })
   }
@@ -788,18 +809,20 @@ pub fn tsfn_test_invoke_retained_element_factory_recycle(
   foreign_thread: Option<bool>,
 ) -> napi::Result<i32> {
   let factory = clone_retained_element_factory()?;
-  let arg_object = SendableIUnknown(
-    arg
-      .checked_winrt_value()?
-      .as_object()
-      .ok_or_else(|| napi::Error::from_reason("Element factory test arg must be an Object"))?,
-  );
+  let arg_object = arg
+    .checked_winrt_value()?
+    .as_object()
+    .ok_or_else(|| napi::Error::from_reason("Element factory test arg must be an Object"))?;
   if foreign_thread.unwrap_or(false) {
-    thread::spawn(move || unsafe {
-      invoke_element_factory_recycle(factory.as_raw(), arg_object.as_raw())
+    ensure_agile_object(&arg_object)?;
+    let arg_raw = arg_object.as_raw() as usize;
+    let hr = thread::spawn(move || unsafe {
+      invoke_element_factory_recycle(factory.as_raw(), arg_raw as *mut c_void)
     })
     .join()
-    .map_err(|_| napi::Error::from_reason("Element factory test thread panicked"))
+    .map_err(|_| napi::Error::from_reason("Element factory test thread panicked"))?;
+    drop(arg_object);
+    Ok(hr)
   } else {
     Ok(unsafe { invoke_element_factory_recycle(factory.as_raw(), arg_object.as_raw()) })
   }
