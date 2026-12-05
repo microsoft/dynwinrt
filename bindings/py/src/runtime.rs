@@ -3917,14 +3917,25 @@ impl DynWinRTValue {
     /// COM QueryInterface — cast to a different interface.
     fn cast(slf: &Bound<'_, Self>, iid: &WinGUID) -> PyResult<Py<DynWinRTValue>> {
         let py = slf.py();
-        let (receiver, release_any_thread) = {
+        let (receiver, has_owner, release_any_thread) = {
             let borrowed = slf.try_borrow()?;
-            (borrowed.pin_com_receiver("cast()")?, borrowed.3)
+            (
+                borrowed.pin_com_receiver("cast()")?,
+                borrowed.2.is_some(),
+                borrowed.3,
+            )
         };
         let iid = iid.0;
         let value = detach_native(py, &receiver, move |receiver| {
             let casted = receiver.query(&iid)?;
-            DetachedValue::resolve_with_policy(casted, release_any_thread)
+            if has_owner {
+                Ok(DetachedValue::with_known_agility(
+                    casted,
+                    release_any_thread,
+                ))
+            } else {
+                DetachedValue::resolve_with_policy(casted, release_any_thread)
+            }
         })
         .map_err(map_dynwinrt_error)?;
         tracked_detached_value(py, value)
@@ -7748,6 +7759,222 @@ pub(crate) mod tests {
         assert_eq!(counts.wrong_thread_releases.load(Ordering::SeqCst), 0);
         Python::attach(|py| value.borrow_mut(py).release().unwrap());
         drop((value, element_type, key_type, source));
+    }
+
+    #[test]
+    fn empty_mutable_collections_stay_non_agile_and_block_foreign_thread_access_and_release() {
+        Python::initialize();
+        let (
+            vec_val,
+            pod_vec_val,
+            map_val,
+            agile_map_val,
+            vec_cast,
+            map_cast,
+            vec_view,
+            map_view,
+            vec_iter,
+            map_iter,
+            managed_non_agile_cast,
+        ) = Python::attach(|py| {
+            let i32_type = DynWinRTType(TABLE.i32_type());
+            let obj_type = DynWinRTType(TABLE.object());
+            let key_type = DynWinRTType(TABLE.hstring());
+
+            let vec_val = DynWinRTValue::create_vector(py, Vec::new(), &obj_type).unwrap();
+            let pod_vec_val = DynWinRTValue::create_vector(py, Vec::new(), &i32_type).unwrap();
+            let map_val =
+                DynWinRTValue::create_map(py, Vec::new(), Vec::new(), &key_type, &obj_type)
+                    .unwrap();
+            let agile_map_val =
+                DynWinRTValue::create_map(py, Vec::new(), Vec::new(), &key_type, &i32_type)
+                    .unwrap();
+
+            assert!(!vec_val.borrow(py).3);
+            assert!(!pod_vec_val.borrow(py).3);
+            assert!(!map_val.borrow(py).3);
+            assert!(agile_map_val.borrow(py).3);
+
+            // cast() on non-agile collections stays non-agile.
+            let vec_iids = TABLE.vector_iids(&obj_type.0);
+            let map_iids = TABLE.map_iids(&key_type.0, &obj_type.0);
+            let vec_cast =
+                DynWinRTValue::cast(vec_val.bind(py), &WinGUID(vec_iids.vector)).unwrap();
+            let map_cast = DynWinRTValue::cast(map_val.bind(py), &WinGUID(map_iids.map)).unwrap();
+            assert!(!vec_cast.borrow(py).3);
+            assert!(!map_cast.borrow(py).3);
+
+            // Register local vtable signatures for GetView() and First().
+            let local_table = dynwinrt::MetadataTable::new();
+            let get_view_vec = local_table
+                .register_interface("Tests.IVectorGetView", vec_iids.vector)
+                .add_method("GetAt", dynwinrt::MethodSignature::new(&local_table)) // 6
+                .add_method("get_Size", dynwinrt::MethodSignature::new(&local_table)) // 7
+                .add_method(
+                    "GetView",
+                    dynwinrt::MethodSignature::new(&local_table).add_out(local_table.object()),
+                ); // 8
+            let first_iface = local_table
+                .register_interface("Tests.IIterableFirst", vec_iids.iterable)
+                .add_method(
+                    "First",
+                    dynwinrt::MethodSignature::new(&local_table).add_out(local_table.object()),
+                ); // 6
+            let get_view_map = local_table
+                .register_interface("Tests.IMapGetView", map_iids.map)
+                .add_method("Lookup", dynwinrt::MethodSignature::new(&local_table)) // 6
+                .add_method("get_Size", dynwinrt::MethodSignature::new(&local_table)) // 7
+                .add_method("HasKey", dynwinrt::MethodSignature::new(&local_table)) // 8
+                .add_method(
+                    "GetView",
+                    dynwinrt::MethodSignature::new(&local_table).add_out(local_table.object()),
+                ); // 9
+
+            // GetView() and First() on COM-bearing collections stay non-agile, while
+            // snapshots/iterators of pure non-COM vectors are agile.
+            let vec_view = DynWinRTMethodHandle(get_view_vec.method(8).unwrap())
+                .invoke(py, vec_cast.bind(py), Vec::new())
+                .unwrap();
+            let vec_iter = DynWinRTMethodHandle(first_iface.method(6).unwrap())
+                .invoke(py, vec_val.bind(py), Vec::new())
+                .unwrap();
+            assert!(!vec_view.borrow(py).3);
+            assert!(!vec_iter.borrow(py).3);
+
+            let pod_vec_iids = TABLE.vector_iids(&i32_type.0);
+            let pod_vec_cast =
+                DynWinRTValue::cast(pod_vec_val.bind(py), &WinGUID(pod_vec_iids.vector)).unwrap();
+            let pod_vec_view = DynWinRTMethodHandle(get_view_vec.method(8).unwrap())
+                .invoke(py, pod_vec_cast.bind(py), Vec::new())
+                .unwrap();
+            let pod_vec_iter = DynWinRTMethodHandle(first_iface.method(6).unwrap())
+                .invoke(py, pod_vec_val.bind(py), Vec::new())
+                .unwrap();
+            assert!(pod_vec_view.borrow(py).3);
+            assert!(pod_vec_iter.borrow(py).3);
+            pod_vec_view.borrow_mut(py).release().unwrap();
+            pod_vec_iter.borrow_mut(py).release().unwrap();
+            pod_vec_cast.borrow_mut(py).release().unwrap();
+
+            let map_view = DynWinRTMethodHandle(get_view_map.method(9).unwrap())
+                .invoke(py, map_cast.bind(py), Vec::new())
+                .unwrap();
+            let map_iter = DynWinRTMethodHandle(first_iface.method(6).unwrap())
+                .invoke(py, map_val.bind(py), Vec::new())
+                .unwrap();
+            assert!(!map_view.borrow(py).3);
+            assert!(!map_iter.borrow(py).3);
+
+            // cast() on ANY managed non-agile handle must NEVER upgrade agility to true,
+            // even if the underlying COM object implements IAgileObject.
+            let agile_raw = agile_map_val.borrow(py).0.clone();
+            let managed_non_agile =
+                Py::new(py, DynWinRTValue::new_managed(agile_raw, false)).unwrap();
+            assert!(managed_non_agile.borrow(py).2.is_some());
+            assert!(!managed_non_agile.borrow(py).3);
+            let managed_non_agile_cast =
+                DynWinRTValue::cast(managed_non_agile.bind(py), &WinGUID(IUnknown::IID)).unwrap();
+            assert!(!managed_non_agile_cast.borrow(py).3);
+            managed_non_agile.borrow_mut(py).release().unwrap();
+
+            (
+                vec_val,
+                pod_vec_val,
+                map_val,
+                agile_map_val,
+                vec_cast,
+                map_cast,
+                vec_view,
+                map_view,
+                vec_iter,
+                map_iter,
+                managed_non_agile_cast,
+            )
+        });
+        let (
+            vec_val,
+            pod_vec_val,
+            map_val,
+            agile_map_val,
+            vec_cast,
+            map_cast,
+            vec_view,
+            map_view,
+            vec_iter,
+            map_iter,
+            managed_non_agile_cast,
+        ) = std::thread::spawn(move || {
+            Python::attach(|py| {
+                for container in [
+                    &vec_val,
+                    &pod_vec_val,
+                    &map_val,
+                    &vec_cast,
+                    &map_cast,
+                    &vec_view,
+                    &map_view,
+                    &vec_iter,
+                    &map_iter,
+                    &managed_non_agile_cast,
+                ] {
+                    let access_err = container
+                        .borrow(py)
+                        .check_input("foreign access", InputSlot::Argument(0))
+                        .unwrap_err();
+                    assert!(access_err.is_instance_of::<PyRuntimeError>(py));
+                    assert!(
+                        access_err
+                            .to_string()
+                            .contains("owning COM apartment thread")
+                    );
+
+                    let release_err = container.borrow_mut(py).release().unwrap_err();
+                    assert!(release_err.is_instance_of::<PyRuntimeError>(py));
+                    assert!(
+                        release_err
+                            .to_string()
+                            .contains("owning COM apartment thread")
+                    );
+                }
+                // Pure non-COM map allows foreign-thread access.
+                agile_map_val
+                    .borrow(py)
+                    .check_input("foreign access", InputSlot::Argument(0))
+                    .unwrap();
+            });
+            (
+                vec_val,
+                pod_vec_val,
+                map_val,
+                agile_map_val,
+                vec_cast,
+                map_cast,
+                vec_view,
+                map_view,
+                vec_iter,
+                map_iter,
+                managed_non_agile_cast,
+            )
+        })
+        .join()
+        .unwrap();
+        Python::attach(|py| {
+            for container in [
+                &vec_val,
+                &pod_vec_val,
+                &map_val,
+                &agile_map_val,
+                &vec_cast,
+                &map_cast,
+                &vec_view,
+                &map_view,
+                &vec_iter,
+                &map_iter,
+                &managed_non_agile_cast,
+            ] {
+                container.borrow_mut(py).release().unwrap();
+            }
+        });
     }
 
     #[test]

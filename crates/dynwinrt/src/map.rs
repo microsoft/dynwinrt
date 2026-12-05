@@ -8,19 +8,18 @@
 //! allowing JS callers to construct maps and pass them to WinRT APIs.
 
 use core::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use windows_core::{GUID, HRESULT, IUnknown, Interface};
 
 use crate::collection_element::{
-    CollectionElementPlan, CollectionEquality, CollectionStorage, PreparedCollectionItem,
+    BorrowedItem, ElementPlan, ElementSpec, ElementStorage, OwnedElement, RemovalSlot,
+    StagedElement, vec_with_capacity,
 };
-use crate::com_helpers::{E_BOUNDS, E_FAIL, IInspectableVtbl, S_OK};
+use crate::collection_vtables::MapVtables;
+use crate::com_helpers::{E_BOUNDS, E_FAIL, E_POINTER, IInspectableVtbl, S_OK};
 #[allow(unused_imports)]
 use crate::com_helpers::{dual_vtable_com, inspectable_stubs, lock_or, single_vtable_com};
 use crate::vector::SingleThreadedIterator;
-use crate::vector::{
-    clone_stored_item, release_stored_item, store_abi_item, stored_items_equal, write_item_out,
-};
 
 // ======================================================================
 // IIDs
@@ -47,82 +46,120 @@ struct IterableVtbl {
     first: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
 }
 
-/// IMap<K,V> vtable: IInspectable + 7 methods
+/// IMap<K,V> vtable: IInspectable + 7 methods.
+///
+/// By-value slots are typed for the word/reference fast path. When `K` and/or
+/// `V` uses `LibffiByValue`, `MapVtables` replaces only the slots that accept
+/// those by-value arguments with cached libffi closures.
 #[repr(C)]
-struct MapVtbl {
-    base: IInspectableVtbl,
-    lookup: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT,
-    get_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
-    has_key: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut bool) -> HRESULT,
-    get_view: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
-    insert: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *mut bool) -> HRESULT,
-    remove: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
-    clear: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+pub(crate) struct MapVtbl {
+    pub(crate) base: IInspectableVtbl,
+    pub(crate) lookup:
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT,
+    pub(crate) get_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+    pub(crate) has_key: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut bool) -> HRESULT,
+    pub(crate) get_view: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    pub(crate) insert:
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *mut bool) -> HRESULT,
+    pub(crate) remove: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+    pub(crate) clear: unsafe extern "system" fn(*mut c_void) -> HRESULT,
 }
 
-/// IMapView<K,V> vtable: IInspectable + 4 methods
+/// IMapView<K,V> vtable: IInspectable + 4 methods.
 #[repr(C)]
-struct MapViewVtbl {
-    base: IInspectableVtbl,
-    lookup: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT,
-    get_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
-    has_key: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut bool) -> HRESULT,
-    split: unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut *mut c_void) -> HRESULT,
+pub(crate) struct MapViewVtbl {
+    pub(crate) base: IInspectableVtbl,
+    pub(crate) lookup:
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT,
+    pub(crate) get_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+    pub(crate) has_key: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut bool) -> HRESULT,
+    pub(crate) split:
+        unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut *mut c_void) -> HRESULT,
 }
 
 /// IKeyValuePair<K,V> vtable: IInspectable + 2 methods
 #[repr(C)]
-struct KeyValuePairVtbl {
-    base: IInspectableVtbl,
-    get_key: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
-    get_value: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+pub(crate) struct KeyValuePairVtbl {
+    pub(crate) base: IInspectableVtbl,
+    pub(crate) get_key: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    pub(crate) get_value: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
 }
 
 // ======================================================================
-// Key comparison helper
+// Parallel contiguous key/value storage
 // ======================================================================
 
-unsafe fn find_key_index(
-    entries: &[(usize, usize)],
-    key: *mut c_void,
-    storage: CollectionStorage,
-    equality: &CollectionEquality,
-) -> Option<usize> {
-    find_key_position(
-        entries.iter().map(|(key, _)| *key),
-        key as usize,
-        storage,
-        equality,
-    )
+struct MapEntries {
+    keys: ElementStorage,
+    values: ElementStorage,
 }
 
-unsafe fn find_key_position(
-    mut keys: impl Iterator<Item = usize>,
-    key: usize,
-    storage: CollectionStorage,
-    equality: &CollectionEquality,
-) -> Option<usize> {
-    if !storage.is_hstring()
-        && !storage.is_value_type()
-        && let Some(search) = boxed_hstring(key)
-    {
-        return keys.position(|stored| boxed_hstring(stored).is_some_and(|value| value == search));
+impl MapEntries {
+    #[inline]
+    fn len(&self) -> usize {
+        debug_assert_eq!(self.keys.len(), self.values.len());
+        self.keys.len()
     }
-    keys.position(|stored| stored_items_equal(storage, equality, stored, key))
-}
 
-unsafe fn boxed_hstring(raw: usize) -> Option<windows_core::HSTRING> {
-    if raw == 0 {
-        return None;
+    /// Clone keys and values while holding `me.entries` mutex. If cloning values
+    /// fails after cloning keys succeeded, returns `Some(cloned_keys)` so the
+    /// caller can drop it after releasing the mutex.
+    fn try_clone_locked(&self) -> std::result::Result<Self, (HRESULT, Option<ElementStorage>)> {
+        let keys = self.keys.try_clone().map_err(|hr| (hr, None))?;
+        match self.values.try_clone() {
+            Ok(values) => Ok(Self { keys, values }),
+            Err(hr) => Err((hr, Some(keys))),
+        }
     }
-    let ptr = raw as *mut c_void;
-    let object = IUnknown::from_raw_borrowed(&ptr)?;
-    let value: windows::Foundation::IPropertyValue = object.cast().ok()?;
-    value.GetString().ok()
-}
 
-const fn object_storage() -> CollectionStorage {
-    CollectionStorage::Object
+    fn take_all(&mut self) -> Self {
+        Self {
+            keys: self.keys.take_all(),
+            values: self.values.take_all(),
+        }
+    }
+
+    fn is_agile(&self) -> bool {
+        !self.keys.spec().contains_com_references() && !self.values.spec().contains_com_references()
+    }
+
+    fn into_iterator(mut self, iids: &MapIids) -> std::result::Result<IUnknown, HRESULT> {
+        let len = self.len();
+        let agile = self.is_agile();
+        let mut pairs = vec_with_capacity(len)?;
+        while self.len() > 0 {
+            let key = self.keys.try_pop_owned()?;
+            let value = match self.values.try_pop_owned() {
+                Ok(v) => v,
+                Err(hr) => {
+                    drop(key);
+                    return Err(hr);
+                }
+            };
+            pairs.push(SingleThreadedKeyValuePair::create(key, value, iids.kvp));
+        }
+        pairs.reverse();
+        Ok(SingleThreadedIterator::create(
+            ElementStorage::try_from_objects(pairs)?,
+            iids.iterator,
+            agile,
+        ))
+    }
+
+    fn create_iterator(&self, iids: &MapIids) -> std::result::Result<IUnknown, HRESULT> {
+        let agile = self.is_agile();
+        let mut pairs = vec_with_capacity(self.len())?;
+        for index in 0..self.len() {
+            let key = self.keys.clone_element(index)?;
+            let value = self.values.clone_element(index)?;
+            pairs.push(SingleThreadedKeyValuePair::create(key, value, iids.kvp));
+        }
+        Ok(SingleThreadedIterator::create(
+            ElementStorage::try_from_objects(pairs)?,
+            iids.iterator,
+            agile,
+        ))
+    }
 }
 
 // ======================================================================
@@ -130,15 +167,15 @@ const fn object_storage() -> CollectionStorage {
 // ======================================================================
 
 #[repr(C)]
-struct SingleThreadedMap {
+pub(crate) struct SingleThreadedMap {
     vtable_iterable: *const IterableVtbl,
     vtable_map: *const MapVtbl,
     ref_count: windows_core::imp::RefCount,
-    entries: Mutex<Vec<(usize, usize)>>,
-    key_storage: CollectionStorage,
-    value_storage: CollectionStorage,
-    key_equality: CollectionEquality,
+    entries: Mutex<MapEntries>,
+    key_spec: ElementSpec,
+    value_spec: ElementSpec,
     iids: MapIids,
+    vtables: Option<Arc<MapVtables>>,
 }
 
 unsafe impl Send for SingleThreadedMap {}
@@ -159,7 +196,7 @@ impl SingleThreadedMap {
         first: Self::first,
     };
 
-    const MAP_VTBL: MapVtbl = MapVtbl {
+    pub(crate) const MAP_VTBL: MapVtbl = MapVtbl {
         base: IInspectableVtbl {
             base: windows_core::IUnknown_Vtbl {
                 QueryInterface: Self::qi_map,
@@ -179,28 +216,44 @@ impl SingleThreadedMap {
         clear: Self::clear,
     };
 
-    dual_vtable_com!(iterable, map, map);
+    dual_vtable_com!(
+        iterable,
+        map,
+        map,
+        agile: |me: &Self| !me.key_spec.contains_com_references()
+            && !me.value_spec.contains_com_references()
+    );
     inspectable_stubs!(iterable, map);
+
+    // Keep the owner alive across the entire mutation, including releasing
+    // displaced, removed, or cleared COM elements.
+    unsafe fn retain_mutation(this: *mut c_void) -> Option<IUnknown> {
+        IUnknown::from_raw_borrowed(&this).map(Clone::clone)
+    }
 
     // -- IIterable<IKeyValuePair<K,V>> --
 
     unsafe extern "system" fn first(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_iterable_ptr(this);
-        let entries = lock_or!(me.entries, E_FAIL);
-        let kvp_items: Vec<usize> = entries
-            .iter()
-            .map(|(k, v)| {
-                SingleThreadedKeyValuePair::create(
-                    clone_stored_item(me.key_storage, *k),
-                    clone_stored_item(me.value_storage, *v),
-                    me.key_storage,
-                    me.value_storage,
-                    me.iids.kvp,
-                )
-                .into_raw() as usize
-            })
-            .collect();
-        let iter = SingleThreadedIterator::create(kvp_items, object_storage(), me.iids.iterator);
+        let (snapshot, partial) = {
+            let entries = lock_or!(me.entries, E_FAIL);
+            match entries.try_clone_locked() {
+                Ok(snapshot) => (Ok(snapshot), None),
+                Err((hr, partial)) => (Err(hr), partial),
+            }
+        };
+        drop(partial);
+        let snapshot = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(hr) => return hr,
+        };
+        let iter = match snapshot.into_iterator(&me.iids) {
+            Ok(iter) => iter,
+            Err(hr) => return hr,
+        };
         *result = iter.into_raw();
         S_OK
     }
@@ -212,18 +265,32 @@ impl SingleThreadedMap {
         key: *mut c_void,
         result: *mut *mut c_void,
     ) -> HRESULT {
+        Self::lookup_impl(this, BorrowedItem::Word(key as usize), result)
+    }
+
+    pub(crate) unsafe fn lookup_impl(
+        this: *mut c_void,
+        key: BorrowedItem,
+        result: *mut *mut c_void,
+    ) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_map_ptr(this);
         let entries = lock_or!(me.entries, E_FAIL);
-        match find_key_index(&entries, key, me.key_storage, &me.key_equality) {
-            Some(i) => {
-                write_item_out(me.value_storage, entries[i].1, result);
-                S_OK
-            }
+        match entries.keys.find_map_key(key) {
+            Some(i) => match entries.values.write_out(i, result.cast::<u8>()) {
+                Ok(()) => S_OK,
+                Err(hr) => hr,
+            },
             None => E_BOUNDS,
         }
     }
 
     unsafe extern "system" fn get_size(this: *mut c_void, result: *mut u32) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_map_ptr(this);
         *result = lock_or!(me.entries, E_FAIL).len() as u32;
         S_OK
@@ -234,30 +301,41 @@ impl SingleThreadedMap {
         key: *mut c_void,
         result: *mut bool,
     ) -> HRESULT {
+        Self::has_key_impl(this, BorrowedItem::Word(key as usize), result)
+    }
+
+    pub(crate) unsafe fn has_key_impl(
+        this: *mut c_void,
+        key: BorrowedItem,
+        result: *mut bool,
+    ) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_map_ptr(this);
         let entries = lock_or!(me.entries, E_FAIL);
-        *result = find_key_index(&entries, key, me.key_storage, &me.key_equality).is_some();
+        *result = entries.keys.find_map_key(key).is_some();
         S_OK
     }
 
     unsafe extern "system" fn get_view(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_map_ptr(this);
-        let snapshot = lock_or!(me.entries, E_FAIL)
-            .iter()
-            .map(|(key, value)| {
-                (
-                    clone_stored_item(me.key_storage, *key),
-                    clone_stored_item(me.value_storage, *value),
-                )
-            })
-            .collect();
-        let view = SingleThreadedMapView::create(
-            snapshot,
-            me.key_storage,
-            me.value_storage,
-            me.key_equality.clone(),
-            me.iids.clone(),
-        );
+        let (snapshot, partial) = {
+            let entries = lock_or!(me.entries, E_FAIL);
+            match entries.try_clone_locked() {
+                Ok(snapshot) => (Ok(snapshot), None),
+                Err((hr, partial)) => (Err(hr), partial),
+            }
+        };
+        drop(partial);
+        let snapshot = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(hr) => return hr,
+        };
+        let view = SingleThreadedMapView::create(snapshot, me.iids.clone(), me.vtables.clone());
         // WinRT ABI: get_view must return an IMapView pointer (second vtable),
         // not the identity/IIterable pointer (first vtable).
         let identity = view.into_raw();
@@ -271,78 +349,134 @@ impl SingleThreadedMap {
         value: *mut c_void,
         replaced: *mut bool,
     ) -> HRESULT {
+        Self::insert_impl(
+            this,
+            BorrowedItem::Word(key as usize),
+            BorrowedItem::Word(value as usize),
+            replaced,
+        )
+    }
+
+    pub(crate) unsafe fn insert_from_libffi(
+        this: *mut c_void,
+        key_ptr: *const c_void,
+        value_ptr: *const c_void,
+        replaced: *mut bool,
+    ) -> HRESULT {
         let me = Self::from_map_ptr(this);
-        let mut entries = lock_or!(me.entries, E_FAIL);
-        match find_key_index(&entries, key, me.key_storage, &me.key_equality) {
-            Some(i) => {
-                let old_value = entries[i].1;
-                entries[i].1 = store_abi_item(me.value_storage, value);
-                release_stored_item(me.value_storage, old_value);
-                *replaced = true;
-            }
-            None => {
-                entries.push((
-                    store_abi_item(me.key_storage, key),
-                    store_abi_item(me.value_storage, value),
-                ));
-                *replaced = false;
-            }
+        let key = me.key_spec.borrow_from_libffi(key_ptr);
+        let value = me.value_spec.borrow_from_libffi(value_ptr);
+        Self::insert_impl(this, key, value, replaced)
+    }
+
+    unsafe fn insert_impl(
+        this: *mut c_void,
+        key: BorrowedItem,
+        value: BorrowedItem,
+        replaced: *mut bool,
+    ) -> HRESULT {
+        if replaced.is_null() {
+            return E_POINTER;
         }
-        S_OK
+        let Some(_keep_alive) = Self::retain_mutation(this) else {
+            return E_POINTER;
+        };
+        let me = Self::from_map_ptr(this);
+        let staged_key = match StagedElement::stage(&me.key_spec, key) {
+            Ok(staged) => staged,
+            Err(hr) => return hr,
+        };
+        let staged_value = match StagedElement::stage(&me.value_spec, value) {
+            Ok(staged) => staged,
+            Err(hr) => {
+                drop(staged_key);
+                return hr;
+            }
+        };
+        let (hr, unused_key, unused_value, displaced) = {
+            let mut entries = lock_or!(me.entries, E_FAIL);
+            match entries.keys.find_map_key(key) {
+                Some(i) => {
+                    let old_value = entries.values.replace_staged_infallible(i, staged_value);
+                    *replaced = true;
+                    (S_OK, Some(staged_key), None, Some(old_value))
+                }
+                None => {
+                    if let Err(hr) = entries.keys.reserve_one() {
+                        (hr, Some(staged_key), Some(staged_value), None)
+                    } else if let Err(hr) = entries.values.reserve_one() {
+                        (hr, Some(staged_key), Some(staged_value), None)
+                    } else {
+                        entries.keys.push_staged_reserved(staged_key);
+                        entries.values.push_staged_reserved(staged_value);
+                        *replaced = false;
+                        (S_OK, None, None, None)
+                    }
+                }
+            }
+        };
+        drop((unused_key, unused_value, displaced));
+        hr
     }
 
     unsafe extern "system" fn remove(this: *mut c_void, key: *mut c_void) -> HRESULT {
+        Self::remove_impl(this, BorrowedItem::Word(key as usize))
+    }
+
+    pub(crate) unsafe fn remove_impl(this: *mut c_void, key: BorrowedItem) -> HRESULT {
+        let Some(_keep_alive) = Self::retain_mutation(this) else {
+            return E_POINTER;
+        };
         let me = Self::from_map_ptr(this);
-        let mut entries = lock_or!(me.entries, E_FAIL);
-        match find_key_index(&entries, key, me.key_storage, &me.key_equality) {
-            Some(i) => {
-                let (key, value) = entries.remove(i);
-                release_stored_item(me.key_storage, key);
-                release_stored_item(me.value_storage, value);
-                S_OK
+        let key_slot = match RemovalSlot::prepare(&me.key_spec) {
+            Ok(slot) => slot,
+            Err(hr) => return hr,
+        };
+        let value_slot = match RemovalSlot::prepare(&me.value_spec) {
+            Ok(slot) => slot,
+            Err(hr) => return hr,
+        };
+        let (hr, removed) = {
+            let mut entries = lock_or!(me.entries, E_FAIL);
+            match entries.keys.find_map_key(key) {
+                Some(i) => {
+                    let removed_key = entries.keys.remove_with_slot(i, key_slot);
+                    let removed_value = entries.values.remove_with_slot(i, value_slot);
+                    (S_OK, Some((removed_key, removed_value)))
+                }
+                None => (E_BOUNDS, None),
             }
-            None => E_BOUNDS,
-        }
+        };
+        drop(removed);
+        hr
     }
 
     unsafe extern "system" fn clear(this: *mut c_void) -> HRESULT {
+        let Some(_keep_alive) = Self::retain_mutation(this) else {
+            return E_POINTER;
+        };
         let me = Self::from_map_ptr(this);
-        let entries: Vec<_> = lock_or!(me.entries, E_FAIL).drain(..).collect();
-        for (key, value) in entries {
-            release_stored_item(me.key_storage, key);
-            release_stored_item(me.value_storage, value);
-        }
+        let old = { lock_or!(me.entries, E_FAIL).take_all() };
+        drop(old);
         S_OK
     }
 }
 
-impl Drop for SingleThreadedMap {
-    fn drop(&mut self) {
-        if let Ok(entries) = self.entries.lock() {
-            for &(key, value) in entries.iter() {
-                unsafe {
-                    release_stored_item(self.key_storage, key);
-                    release_stored_item(self.value_storage, value);
-                }
-            }
-        }
-    }
-}
+// `Mutex<MapEntries>` drops both `ElementStorage` instances unconditionally,
+// including if the mutex was poisoned.
 
 // ======================================================================
 // SingleThreadedMapView
 // ======================================================================
 
 #[repr(C)]
-struct SingleThreadedMapView {
+pub(crate) struct SingleThreadedMapView {
     vtable_iterable: *const IterableVtbl,
     vtable_view: *const MapViewVtbl,
     ref_count: windows_core::imp::RefCount,
-    entries: Vec<(usize, usize)>,
-    key_storage: CollectionStorage,
-    value_storage: CollectionStorage,
-    key_equality: CollectionEquality,
+    entries: MapEntries,
     iids: MapIids,
+    vtables: Option<Arc<MapVtables>>,
 }
 
 unsafe impl Send for SingleThreadedMapView {}
@@ -363,7 +497,7 @@ impl SingleThreadedMapView {
         first: Self::first,
     };
 
-    const VIEW_VTBL: MapViewVtbl = MapViewVtbl {
+    pub(crate) const VIEW_VTBL: MapViewVtbl = MapViewVtbl {
         base: IInspectableVtbl {
             base: windows_core::IUnknown_Vtbl {
                 QueryInterface: Self::qi_view,
@@ -380,48 +514,39 @@ impl SingleThreadedMapView {
         split: Self::split,
     };
 
-    fn create(
-        entries: Vec<(usize, usize)>,
-        key_storage: CollectionStorage,
-        value_storage: CollectionStorage,
-        key_equality: CollectionEquality,
-        iids: MapIids,
-    ) -> IUnknown {
+    fn create(entries: MapEntries, iids: MapIids, vtables: Option<Arc<MapVtables>>) -> IUnknown {
         let view = Box::new(Self {
             vtable_iterable: &Self::ITERABLE_VTBL,
-            vtable_view: &Self::VIEW_VTBL,
+            vtable_view: vtables
+                .as_ref()
+                .map_or(&Self::VIEW_VTBL, |tables| &tables.view),
             ref_count: windows_core::imp::RefCount::new(1),
             entries,
-            key_storage,
-            value_storage,
-            key_equality,
             iids,
+            vtables,
         });
         unsafe { IUnknown::from_raw(Box::into_raw(view) as *mut c_void) }
     }
 
-    dual_vtable_com!(iterable, view, map_view);
+    dual_vtable_com!(
+        iterable,
+        view,
+        map_view,
+        agile: |me: &Self| me.entries.is_agile()
+    );
     inspectable_stubs!(iterable, view);
 
     // -- IIterable --
 
     unsafe extern "system" fn first(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_iterable_ptr(this);
-        let kvp_items: Vec<usize> = me
-            .entries
-            .iter()
-            .map(|(k, v)| {
-                SingleThreadedKeyValuePair::create(
-                    clone_stored_item(me.key_storage, *k),
-                    clone_stored_item(me.value_storage, *v),
-                    me.key_storage,
-                    me.value_storage,
-                    me.iids.kvp,
-                )
-                .into_raw() as usize
-            })
-            .collect();
-        let iter = SingleThreadedIterator::create(kvp_items, object_storage(), me.iids.iterator);
+        let iter = match me.entries.create_iterator(&me.iids) {
+            Ok(iter) => iter,
+            Err(hr) => return hr,
+        };
         *result = iter.into_raw();
         S_OK
     }
@@ -433,17 +558,31 @@ impl SingleThreadedMapView {
         key: *mut c_void,
         result: *mut *mut c_void,
     ) -> HRESULT {
+        Self::lookup_impl(this, BorrowedItem::Word(key as usize), result)
+    }
+
+    pub(crate) unsafe fn lookup_impl(
+        this: *mut c_void,
+        key: BorrowedItem,
+        result: *mut *mut c_void,
+    ) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_view_ptr(this);
-        match find_key_index(&me.entries, key, me.key_storage, &me.key_equality) {
-            Some(i) => {
-                write_item_out(me.value_storage, me.entries[i].1, result);
-                S_OK
-            }
+        match me.entries.keys.find_map_key(key) {
+            Some(i) => match me.entries.values.write_out(i, result.cast::<u8>()) {
+                Ok(()) => S_OK,
+                Err(hr) => hr,
+            },
             None => E_BOUNDS,
         }
     }
 
     unsafe extern "system" fn get_size(this: *mut c_void, result: *mut u32) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_view_ptr(this);
         *result = me.entries.len() as u32;
         S_OK
@@ -454,8 +593,19 @@ impl SingleThreadedMapView {
         key: *mut c_void,
         result: *mut bool,
     ) -> HRESULT {
+        Self::has_key_impl(this, BorrowedItem::Word(key as usize), result)
+    }
+
+    pub(crate) unsafe fn has_key_impl(
+        this: *mut c_void,
+        key: BorrowedItem,
+        result: *mut bool,
+    ) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_view_ptr(this);
-        *result = find_key_index(&me.entries, key, me.key_storage, &me.key_equality).is_some();
+        *result = me.entries.keys.find_map_key(key).is_some();
         S_OK
     }
 
@@ -464,23 +614,13 @@ impl SingleThreadedMapView {
         first: *mut *mut c_void,
         second: *mut *mut c_void,
     ) -> HRESULT {
+        if first.is_null() || second.is_null() {
+            return E_POINTER;
+        }
         // Split is optional; return empty halves
-        unsafe {
-            *first = std::ptr::null_mut();
-            *second = std::ptr::null_mut();
-        }
+        *first = std::ptr::null_mut();
+        *second = std::ptr::null_mut();
         S_OK
-    }
-}
-
-impl Drop for SingleThreadedMapView {
-    fn drop(&mut self) {
-        for &(key, value) in &self.entries {
-            unsafe {
-                release_stored_item(self.key_storage, key);
-                release_stored_item(self.value_storage, value);
-            }
-        }
     }
 }
 
@@ -492,11 +632,10 @@ impl Drop for SingleThreadedMapView {
 struct SingleThreadedKeyValuePair {
     vtable: *const KeyValuePairVtbl,
     ref_count: windows_core::imp::RefCount,
-    key: usize,
-    value: usize,
-    key_storage: CollectionStorage,
-    value_storage: CollectionStorage,
+    key: OwnedElement,
+    value: OwnedElement,
     iid_kvp: GUID,
+    agile: bool,
 }
 
 unsafe impl Send for SingleThreadedKeyValuePair {}
@@ -518,46 +657,41 @@ impl SingleThreadedKeyValuePair {
         get_value: Self::get_value,
     };
 
-    fn create(
-        key: usize,
-        value: usize,
-        key_storage: CollectionStorage,
-        value_storage: CollectionStorage,
-        iid_kvp: GUID,
-    ) -> IUnknown {
+    fn create(key: OwnedElement, value: OwnedElement, iid_kvp: GUID) -> IUnknown {
+        let agile = !key.contains_com_references() && !value.contains_com_references();
         let kvp = Box::new(Self {
             vtable: &Self::VTBL,
             ref_count: windows_core::imp::RefCount::new(1),
             key,
             value,
-            key_storage,
-            value_storage,
             iid_kvp,
+            agile,
         });
         unsafe { IUnknown::from_raw(Box::into_raw(kvp) as *mut c_void) }
     }
 
-    single_vtable_com!(|me: &Self| me.iid_kvp);
+    single_vtable_com!(|me: &Self| me.iid_kvp, agile: |me: &Self| me.agile);
     inspectable_stubs!(stub);
 
     unsafe extern "system" fn get_key(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = &*(this as *const Self);
-        write_item_out(me.key_storage, me.key, result);
-        S_OK
+        match me.key.write_out(result.cast::<u8>()) {
+            Ok(()) => S_OK,
+            Err(hr) => hr,
+        }
     }
 
     unsafe extern "system" fn get_value(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
+        if result.is_null() {
+            return E_POINTER;
+        }
         let me = &*(this as *const Self);
-        write_item_out(me.value_storage, me.value, result);
-        S_OK
-    }
-}
-
-impl Drop for SingleThreadedKeyValuePair {
-    fn drop(&mut self) {
-        unsafe {
-            release_stored_item(self.key_storage, self.key);
-            release_stored_item(self.value_storage, self.value);
+        match me.value.write_out(result.cast::<u8>()) {
+            Ok(()) => S_OK,
+            Err(hr) => hr,
         }
     }
 }
@@ -580,20 +714,30 @@ impl Drop for SingleThreadedKeyValuePair {
 /// Each key/value pointer must already be adjusted to its declared element
 /// interface (IInspectable for Object). Owned references are transferred.
 pub unsafe fn create_map(entries: Vec<(IUnknown, IUnknown)>, iids: MapIids) -> IUnknown {
-    let entries = entries
-        .into_iter()
-        .map(|(key, value)| (key.into_raw() as usize, value.into_raw() as usize))
-        .collect();
-    let storage = CollectionStorage::Object;
-    new_map(entries, storage, storage, CollectionEquality::Storage, iids)
+    let mut keys = Vec::with_capacity(entries.len());
+    let mut values = Vec::with_capacity(entries.len());
+    for (key, value) in entries {
+        keys.push(key);
+        values.push(value);
+    }
+    let spec = ElementSpec::raw_object();
+    let entries = MapEntries {
+        keys: ElementStorage::from_objects(keys),
+        values: ElementStorage::from_objects(values),
+    };
+    new_map(entries, spec.clone(), spec, iids, None)
 }
 
 /// Create a checked map, validating element types, layouts, ownership and all IIDs.
 ///
-/// Keys and values must use the same metadata table. Large values are unsupported
-/// even in an empty map; reference values are queried for the declared interface.
-/// Admitted struct keys compare their fields by value, ignoring padding.
-/// Floating fields use numerical equality: signed zeros match, but NaNs do not.
+/// Keys and values must use the same metadata table. Supports all WinRT scalar
+/// types (including `f32`, `f64`, `GUID`, and x86 `i64`/`u64`), `HSTRING`,
+/// COM references, and validated structs of any size (both POD and non-POD
+/// recursively containing `HSTRING` and/or COM references) across x64, ARM64,
+/// and i686. Reference values and COM struct fields are queried for the
+/// declared interface. Admitted struct keys compare their fields by value,
+/// ignoring padding (`HSTRING` by content, COM fields by pointer identity,
+/// floating values numerically where signed zeros match and NaNs do not).
 /// Duplicate keys use the same equality as `Insert`: the last value wins while
 /// retaining the first key and its position. Every input pair is validated.
 pub fn create_map_from_values(
@@ -602,8 +746,8 @@ pub fn create_map_from_values(
     value_type: &crate::TypeHandle,
     iids: MapIids,
 ) -> crate::Result<IUnknown> {
-    let key_plan = CollectionElementPlan::new(key_type, false)?;
-    let value_plan = CollectionElementPlan::new(value_type, false)?;
+    let key_plan = ElementPlan::new(key_type)?;
+    let value_plan = ElementPlan::new(value_type)?;
     if !std::sync::Arc::ptr_eq(key_type.table(), value_type.table()) {
         return Err(crate::Error::InvalidCollectionValue(
             "map key and value types from the same metadata table",
@@ -614,59 +758,56 @@ pub fn create_map_from_values(
             "collection IIDs matching the declared key and value types",
         ));
     }
-    let prepared = entries
-        .iter()
-        .map(|(key, value)| -> crate::Result<_> {
-            Ok((key_plan.prepare(key)?, value_plan.prepare(value)?))
-        })
-        .collect::<crate::Result<Vec<_>>>()?;
-    let mut unique: Vec<(PreparedCollectionItem, PreparedCollectionItem)> =
-        Vec::with_capacity(prepared.len());
-    for (key, value) in prepared {
-        let index = unsafe {
-            find_key_position(
-                unique.iter().map(|(key, _)| key.as_raw()),
-                key.as_raw(),
-                key_plan.storage,
-                &key_plan.equality,
-            )
-        };
-        if let Some(index) = index {
-            unique[index].1 = value;
+    let vtables = MapVtables::for_plans(&key_plan, &value_plan)?;
+
+    let mut keys = ElementStorage::with_capacity(key_plan.spec().clone(), entries.len())
+        .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
+    let mut values = ElementStorage::with_capacity(value_plan.spec().clone(), entries.len())
+        .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
+    for (key, value) in entries {
+        let key_input = key_plan.validate_input(key)?;
+        let value_input = value_plan.validate_input(value)?;
+        if let Some(index) = unsafe { keys.find_map_key(key_input.as_borrowed()) } {
+            let _displaced = values
+                .replace_from_validated(index, value_input)
+                .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
         } else {
-            unique.push((key, value));
+            keys.push_validated(key_input)
+                .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
+            values
+                .push_validated(value_input)
+                .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
         }
     }
     crate::apartment::ensure_winrt_apartment()?;
-    let entries = unique
-        .into_iter()
-        .map(|(key, value)| (key.into_raw(), value.into_raw()))
-        .collect();
+
     Ok(new_map(
-        entries,
-        key_plan.storage,
-        value_plan.storage,
-        key_plan.equality,
+        MapEntries { keys, values },
+        key_plan.spec().clone(),
+        value_plan.spec().clone(),
         iids,
+        vtables,
     ))
 }
 
 fn new_map(
-    entries: Vec<(usize, usize)>,
-    key_storage: CollectionStorage,
-    value_storage: CollectionStorage,
-    key_equality: CollectionEquality,
+    entries: MapEntries,
+    key_spec: ElementSpec,
+    value_spec: ElementSpec,
     iids: MapIids,
+    vtables: Option<Arc<MapVtables>>,
 ) -> IUnknown {
     let map = Box::new(SingleThreadedMap {
         vtable_iterable: &SingleThreadedMap::ITERABLE_VTBL,
-        vtable_map: &SingleThreadedMap::MAP_VTBL,
+        vtable_map: vtables
+            .as_ref()
+            .map_or(&SingleThreadedMap::MAP_VTBL, |tables| &tables.map),
         ref_count: windows_core::imp::RefCount::new(1),
         entries: Mutex::new(entries),
-        key_storage,
-        value_storage,
-        key_equality,
+        key_spec,
+        value_spec,
         iids,
+        vtables,
     });
     unsafe { IUnknown::from_raw(Box::into_raw(map) as *mut c_void) }
 }
@@ -737,22 +878,12 @@ mod tests {
             windows::Foundation::PropertyValue::CreateString(windows_core::h!("same")).unwrap();
         let stored: IUnknown = first.cast().unwrap();
         let search: IUnknown = second.cast().unwrap();
-        let stored_raw = stored.into_raw() as usize;
-        let entries = vec![(stored_raw, 0)];
+        let keys = ElementStorage::from_objects(vec![stored]);
 
         assert_eq!(
-            unsafe {
-                find_key_index(
-                    &entries,
-                    search.as_raw(),
-                    object_storage(),
-                    &CollectionEquality::Storage,
-                )
-            },
+            unsafe { keys.find_map_key(BorrowedItem::Word(search.as_raw() as usize)) },
             Some(0)
         );
-
-        unsafe { release_stored_item(object_storage(), stored_raw) };
     }
 
     #[test]
@@ -761,8 +892,8 @@ mod tests {
 
         let table = MetadataTable::new();
         let iids = table.map_iids(&table.hstring(), &table.object());
-        let key_storage = CollectionStorage::HString;
-        let value_storage = CollectionStorage::Object;
+        let key_spec = ElementPlan::new(&table.hstring()).unwrap().spec().clone();
+        let value_spec = ElementPlan::new(&table.object()).unwrap().spec().clone();
 
         let uri =
             windows::Foundation::Uri::CreateUri(windows_core::h!("https://example.com")).unwrap();
@@ -771,10 +902,8 @@ mod tests {
         let val: IUnknown = uri.cast().unwrap();
 
         let kvp = SingleThreadedKeyValuePair::create(
-            key_raw as usize,
-            val.into_raw() as usize,
-            key_storage,
-            value_storage,
+            OwnedElement::word(key_raw as usize, key_spec),
+            OwnedElement::word(val.into_raw() as usize, value_spec),
             iids.kvp,
         );
 

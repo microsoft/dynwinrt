@@ -41,7 +41,7 @@ function point(x, y) {
   return value.toValue()
 }
 
-test('checked Point map keys compare fields numerically', { skip: process.arch !== 'x64' }, (t) => {
+test('checked Point map keys compare fields numerically on every target', (t) => {
   const keep = own(t)
   for (const [stored, query, equal] of [
     [[+0, 1], [-0, 1], true],
@@ -65,17 +65,5 @@ test('checked Point map keys compare fields numerically', { skip: process.arch !
     }
     assert.ok(Object.is(source.asStruct().getF32(0), stored[0]))
     assert.ok(Object.is(source.asStruct().getF32(1), stored[1]))
-  }
-})
-
-test('Point collection admission is unchanged on non-x64 targets', { skip: process.arch === 'x64' }, (t) => {
-  const keep = own(t)
-  const source = keep(point(0, 1))
-  const value = keep(DynWinRtValue.i32(7))
-  for (const items of [[], [source]]) {
-    assert.throws(() => DynWinRtValue.createVector(items, pointType))
-    assert.throws(() =>
-      DynWinRtValue.createMap(items, items.map(() => value), pointType, DynWinRtType.i32()),
-    )
   }
 })

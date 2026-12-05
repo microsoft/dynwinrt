@@ -253,14 +253,22 @@ impl DynWinRTValue {
     element_type: &DynWinRTType,
   ) -> napi::Result<DynWinRTValue> {
     let iids = TABLE.vector_iids(&element_type.0);
-    let wrt_items: Vec<dynwinrt::WinRTValue> = items.iter().map(|i| i.winrt().clone()).collect();
+    let mut wrt_items = Vec::with_capacity(items.len());
+    for item in &items {
+      wrt_items.push(item.checked_winrt_value()?.clone());
+    }
+    let inherited = com_input::InputBindings::inherit(&items);
     let vector = dynwinrt::vector::create_vector_from_values(&wrt_items, &element_type.0, iids)
       .map_err(|error| napi::Error::from_reason(error.message()))?;
-    Ok(DynWinRTValue::new(dynwinrt::WinRTValue::Object(vector)))
+    let mut result = DynWinRTValue::new(dynwinrt::WinRTValue::Object(vector));
+    if result.input_bindings().is_some() {
+      result.set_input_bindings(Some(inherited));
+    }
+    Ok(result)
   }
 
   /// Create an IMap<K,V> from parallel key/value arrays.
-  /// Keys and values must be Object values (e.g. PropertyValue-boxed strings/ints).
+  /// Keys and values must match the declared key_type and value_type.
   #[napi]
   pub fn create_map(
     keys: Vec<&DynWinRTValue>,
@@ -274,14 +282,24 @@ impl DynWinRTValue {
       ));
     }
     let iids = TABLE.map_iids(&key_type.0, &value_type.0);
-    let entries: Vec<(dynwinrt::WinRTValue, dynwinrt::WinRTValue)> = keys
-      .iter()
-      .zip(values.iter())
-      .map(|(key, value)| (key.winrt().clone(), value.winrt().clone()))
-      .collect();
+    let mut all_inputs = Vec::with_capacity(keys.len() + values.len());
+    let mut entries = Vec::with_capacity(keys.len());
+    for (key, value) in keys.iter().zip(values.iter()) {
+      all_inputs.push(*key);
+      all_inputs.push(*value);
+      entries.push((
+        key.checked_winrt_value()?.clone(),
+        value.checked_winrt_value()?.clone(),
+      ));
+    }
+    let inherited = com_input::InputBindings::inherit(&all_inputs);
     let map = dynwinrt::map::create_map_from_values(&entries, &key_type.0, &value_type.0, iids)
       .map_err(|error| napi::Error::from_reason(error.message()))?;
-    Ok(DynWinRTValue::new(dynwinrt::WinRTValue::Object(map)))
+    let mut result = DynWinRTValue::new(dynwinrt::WinRTValue::Object(map));
+    if result.input_bindings().is_some() {
+      result.set_input_bindings(Some(inherited));
+    }
+    Ok(result)
   }
 
   #[napi]

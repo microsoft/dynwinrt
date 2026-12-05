@@ -31,6 +31,7 @@ pub(crate) const E_NOINTERFACE: HRESULT = HRESULT(0x80004002u32 as i32);
 pub(crate) const E_NOTIMPL: HRESULT = HRESULT(0x80004001u32 as i32);
 pub(crate) const E_FAIL: HRESULT = HRESULT(0x80004005u32 as i32);
 pub(crate) const E_POINTER: HRESULT = HRESULT(0x80004003u32 as i32);
+pub(crate) const E_OUTOFMEMORY: HRESULT = HRESULT(0x8007000Eu32 as i32);
 pub(crate) const S_OK: HRESULT = HRESULT(0);
 
 // ======================================================================
@@ -81,6 +82,9 @@ macro_rules! inspectable_stubs {
                     count: *mut u32,
                     iids: *mut *mut ::windows_core::GUID,
                 ) -> ::windows_core::HRESULT {
+                    if count.is_null() || iids.is_null() {
+                        return $crate::com_helpers::E_POINTER;
+                    }
                     *count = 0;
                     *iids = ::std::ptr::null_mut();
                     $crate::com_helpers::S_OK
@@ -90,6 +94,9 @@ macro_rules! inspectable_stubs {
                     _this: *mut ::core::ffi::c_void,
                     name: *mut *mut ::core::ffi::c_void,
                 ) -> ::windows_core::HRESULT {
+                    if name.is_null() {
+                        return $crate::com_helpers::E_POINTER;
+                    }
                     *name = ::std::ptr::null_mut();
                     $crate::com_helpers::S_OK
                 }
@@ -98,6 +105,9 @@ macro_rules! inspectable_stubs {
                     _this: *mut ::core::ffi::c_void,
                     level: *mut i32,
                 ) -> ::windows_core::HRESULT {
+                    if level.is_null() {
+                        return $crate::com_helpers::E_POINTER;
+                    }
                     *level = 0; // BaseTrust
                     $crate::com_helpers::S_OK
                 }
@@ -112,6 +122,20 @@ macro_rules! inspectable_stubs {
 macro_rules! quad_vtable_com {
     ($first_suffix:ident, $second_suffix:ident, $third_suffix:ident, $fourth_suffix:ident,
      $second_iid_field:ident, $third_iid_field:ident, $fourth_iid_field:ident) => {
+        quad_vtable_com!(
+            $first_suffix,
+            $second_suffix,
+            $third_suffix,
+            $fourth_suffix,
+            $second_iid_field,
+            $third_iid_field,
+            $fourth_iid_field,
+            agile: |_me: &Self| true
+        );
+    };
+    ($first_suffix:ident, $second_suffix:ident, $third_suffix:ident, $fourth_suffix:ident,
+     $second_iid_field:ident, $third_iid_field:ident, $fourth_iid_field:ident,
+     agile: $agile_expr:expr) => {
         paste::paste! {
             /// Recover &Self from the first (iterable) vtable pointer.
             unsafe fn [<from_ $first_suffix _ptr>](this: *mut ::core::ffi::c_void) -> &'static Self {
@@ -250,9 +274,10 @@ macro_rules! quad_vtable_com {
                     return ::windows_core::HRESULT(-2147467261); // E_INVALIDARG
                 }
                 let iid = &*iid;
+                let is_agile = ($agile_expr)(me);
                 if *iid == ::windows_core::IUnknown::IID
                     || *iid == ::windows_core::IInspectable::IID
-                    || *iid == ::windows_core::imp::IAgileObject::IID
+                    || (*iid == ::windows_core::imp::IAgileObject::IID && is_agile)
                     || *iid == me.iids.iterable
                 {
                     *ppv = identity;
@@ -270,7 +295,7 @@ macro_rules! quad_vtable_com {
                     *ppv = (identity as *const *const ::core::ffi::c_void).add(3) as *mut ::core::ffi::c_void;
                     me.ref_count.add_ref();
                     $crate::com_helpers::S_OK
-                } else if *iid == ::windows_core::imp::IMarshal::IID {
+                } else if *iid == ::windows_core::imp::IMarshal::IID && is_agile {
                     me.ref_count.add_ref();
                     ::windows_core::imp::marshaler(
                         ::core::mem::transmute(identity),
@@ -297,6 +322,14 @@ macro_rules! quad_vtable_com {
 /// $second_iid_field: the field on `self.iids` checked for the second interface (e.g. vector, vector_view).
 macro_rules! dual_vtable_com {
     ($first_suffix:ident, $second_suffix:ident, $second_iid_field:ident) => {
+        dual_vtable_com!(
+            $first_suffix,
+            $second_suffix,
+            $second_iid_field,
+            agile: |_me: &Self| true
+        );
+    };
+    ($first_suffix:ident, $second_suffix:ident, $second_iid_field:ident, agile: $agile_expr:expr) => {
         paste::paste! {
             /// Recover &Self from the first (iterable) vtable pointer.
             unsafe fn [<from_ $first_suffix _ptr>](this: *mut ::core::ffi::c_void) -> &'static Self {
@@ -374,9 +407,10 @@ macro_rules! dual_vtable_com {
                     return ::windows_core::HRESULT(-2147467261); // E_INVALIDARG
                 }
                 let iid = &*iid;
+                let is_agile = ($agile_expr)(me);
                 if *iid == ::windows_core::IUnknown::IID
                     || *iid == ::windows_core::IInspectable::IID
-                    || *iid == ::windows_core::imp::IAgileObject::IID
+                    || (*iid == ::windows_core::imp::IAgileObject::IID && is_agile)
                     || *iid == me.iids.iterable
                 {
                     *ppv = identity;
@@ -387,7 +421,7 @@ macro_rules! dual_vtable_com {
                     *ppv = (identity as *const *const ::core::ffi::c_void).add(1) as *mut ::core::ffi::c_void;
                     me.ref_count.add_ref();
                     $crate::com_helpers::S_OK
-                } else if *iid == ::windows_core::imp::IMarshal::IID {
+                } else if *iid == ::windows_core::imp::IMarshal::IID && is_agile {
                     me.ref_count.add_ref();
                     ::windows_core::imp::marshaler(
                         ::core::mem::transmute(identity),
@@ -403,10 +437,13 @@ macro_rules! dual_vtable_com {
 }
 
 /// Generate single-vtable COM boilerplate (qi, add_ref, release) for structs
-/// with one vtable pointer. The QI checks IUnknown, IInspectable, IAgileObject,
-/// $iid_expr, and IMarshal.
+/// with one vtable pointer. The QI checks IUnknown, IInspectable, $iid_expr,
+/// and (when agile) IAgileObject and IMarshal.
 macro_rules! single_vtable_com {
     ($iid_expr:expr) => {
+        single_vtable_com!($iid_expr, agile: |_me: &Self| true);
+    };
+    ($iid_expr:expr, agile: $agile_expr:expr) => {
         unsafe extern "system" fn qi(
             this: *mut ::core::ffi::c_void,
             iid: *const ::windows_core::GUID,
@@ -417,15 +454,16 @@ macro_rules! single_vtable_com {
             }
             let iid = &*iid;
             let me = &*(this as *const Self);
+            let is_agile = ($agile_expr)(me);
             if *iid == ::windows_core::IUnknown::IID
                 || *iid == ::windows_core::IInspectable::IID
-                || *iid == ::windows_core::imp::IAgileObject::IID
+                || (*iid == ::windows_core::imp::IAgileObject::IID && is_agile)
                 || *iid == $iid_expr(me)
             {
                 *ppv = this;
                 me.ref_count.add_ref();
                 $crate::com_helpers::S_OK
-            } else if *iid == ::windows_core::imp::IMarshal::IID {
+            } else if *iid == ::windows_core::imp::IMarshal::IID && is_agile {
                 me.ref_count.add_ref();
                 ::windows_core::imp::marshaler(::core::mem::transmute(this), ppv)
             } else {

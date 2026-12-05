@@ -3772,6 +3772,403 @@ async def run_check(
             else:
                 cr['pass'] = True
 
+        elif kind == 'pod_point_input':
+            from datetime import datetime, timedelta, timezone
+
+            from dynwinrt import release_projected
+
+            point_type = generated_type(pkg_name, 'Point')
+            ink_point_type = generated_type(pkg_name, 'InkPoint')
+            matrix_type = generated_type(pkg_name, 'Matrix3x2')
+            standalone_stroke3 = generated_type(pkg_name, 'IInkStroke3')
+            standalone_builder3 = generated_type(pkg_name, 'IInkStrokeBuilder3')
+            builder_impl = importlib.import_module(
+                implementation_module_name(pkg_name, namespace, 'InkStrokeBuilder')
+            )
+            stroke_impl = importlib.import_module(
+                implementation_module_name(pkg_name, namespace, 'InkStroke')
+            )
+            ink_point_impl = importlib.import_module(
+                implementation_module_name(pkg_name, namespace, 'InkPoint')
+            )
+
+            points = [point_type(x=1.25, y=2.5), point_type(x=3.5, y=4.75)]
+            identity = matrix_type(
+                m11=1.0, m12=0.0, m21=0.0, m22=1.0, m31=0.0, m32=0.0
+            )
+            shifted = matrix_type(
+                m11=1.0, m12=0.0, m21=0.0, m22=1.0, m31=2.0, m32=3.0
+            )
+            assert identity == matrix_type(m11=1.0, m22=1.0)
+            assert identity != shifted
+            assert 'Matrix3x2(' in repr(shifted)
+
+            started = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+            duration = timedelta(milliseconds=250)
+            owned = []
+            try:
+                builder_ctor = cls()
+                owned.append(builder_ctor)
+                stroke = obj.create_stroke(points)
+                assert stroke is not None
+                owned.append(stroke)
+                view = stroke.get_ink_points()
+                assert view is not None
+                owned.append(view)
+                output = list(view)
+                owned.extend(output)
+                assert [point.position for point in output] == points
+                assert len(view) == 2
+                first_pt = view[0]
+                assert first_pt is not None
+                owned.append(first_pt)
+                assert first_pt.position == points[0]
+                assert view.get_many(0, output) == output
+
+                # InkStroke core properties, mutation, cloning, and rendering segments
+                rect = stroke.bounding_rect
+                assert rect.width >= 0.0 and rect.height >= 0.0
+                assert stroke.selected is False
+                stroke.selected = True
+                assert stroke.selected is True
+                stroke.selected = False
+                assert isinstance(stroke.recognized, bool)
+                assert stroke.point_transform == identity
+                stroke.point_transform = shifted
+                assert stroke.point_transform == shifted
+                cloned = stroke.clone()
+                assert cloned is not None
+                owned.append(cloned)
+                assert cloned.point_transform == shifted
+                segments_view = stroke.get_rendering_segments()
+                assert segments_view is not None
+                owned.append(segments_view)
+                segments = list(segments_view)
+                owned.extend(segments)
+                assert len(segments) >= 1
+                seg0 = segments[0]
+                assert seg0 is not None
+                _ = (
+                    seg0.position,
+                    seg0.bezier_control_point1,
+                    seg0.bezier_control_point2,
+                    seg0.pressure,
+                    seg0.tilt_x,
+                    seg0.tilt_y,
+                    seg0.twist,
+                )
+
+                # InkPoint constructors & properties (IInkPoint + IInkPoint2)
+                ip0 = ink_point_type(points[0], 0.5)
+                ip1 = ink_point_type(points[1], 0.75, 10.0, -5.0, 123456)
+                owned.extend([ip0, ip1])
+                assert ip0.position == points[0]
+                assert abs(ip0.pressure - 0.5) < 1e-5
+                assert ip1.position == points[1]
+                assert abs(ip1.pressure - 0.75) < 1e-5
+                assert abs(ip1.tilt_x - 10.0) < 1e-5
+                assert abs(ip1.tilt_y - (-5.0)) < 1e-5
+                assert ip1.timestamp == 123456
+                ip1_v2 = ip1.as_interface(ink_point_impl.IInkPoint2)
+                owned.append(ip1_v2)
+                assert abs(ip1_v2.tilt_x - 10.0) < 1e-5
+                assert abs(ip1_v2.tilt_y - (-5.0)) < 1e-5
+                assert ip1_v2.timestamp == 123456
+                ip1_v2_from = ink_point_impl.IInkPoint2.from_value(ip1._obj)
+                owned.append(ip1_v2_from)
+                assert ip1_v2_from.timestamp == 123456
+
+                # CreateStrokeFromInkPoints (2-arg and 4-arg overloads + interface views)
+                stroke2 = obj.create_stroke_from_ink_points([ip0, ip1], identity)
+                assert stroke2 is not None
+                owned.append(stroke2)
+                stroke3 = obj.create_stroke_from_ink_points(
+                    [ip0, ip1], identity, started, duration
+                )
+                assert stroke3 is not None
+                owned.append(stroke3)
+                assert stroke3.id >= 0
+                assert stroke3.pointer_id >= 0
+                assert stroke3.stroke_started_time == started
+                assert stroke3.stroke_duration == duration
+                stroke3.stroke_started_time = None
+                assert stroke3.stroke_started_time is None
+                stroke3.stroke_started_time = started
+                assert stroke3.stroke_started_time == started
+                stroke3.stroke_duration = None
+                assert stroke3.stroke_duration is None
+                stroke3.stroke_duration = duration
+                assert stroke3.stroke_duration == duration
+
+                # Embedded & standalone builder/stroke interface views
+                b2 = obj.as_interface(builder_impl.IInkStrokeBuilder2)
+                b3_emb = obj.as_interface(builder_impl.IInkStrokeBuilder3)
+                b3_std = obj.as_interface(standalone_builder3)
+                b3_std_from = standalone_builder3.from_value(obj._obj)
+                owned.extend([b2, b3_emb, b3_std, b3_std_from])
+                for candidate_stroke in (
+                    b2.create_stroke_from_ink_points([ip0, ip1], identity),
+                    b3_emb.create_stroke_from_ink_points(
+                        [ip0, ip1], identity, started, duration
+                    ),
+                    b3_std.create_stroke_from_ink_points(
+                        [ip0, ip1], identity, started, duration
+                    ),
+                ):
+                    assert candidate_stroke is not None
+                    owned.append(candidate_stroke)
+
+                s2_view = stroke3.as_interface(stroke_impl.IInkStroke2)
+                s3_emb = stroke3.as_interface(stroke_impl.IInkStroke3)
+                s4_view = stroke3.as_interface(stroke_impl.IInkStroke4)
+                s3_std = stroke3.as_interface(standalone_stroke3)
+                s3_std_from = standalone_stroke3.from_value(stroke3._obj)
+                owned.extend([s2_view, s3_emb, s4_view, s3_std, s3_std_from])
+                s2_view.point_transform = shifted
+                assert s2_view.point_transform == shifted
+                s2_pts = s2_view.get_ink_points()
+                assert s2_pts is not None
+                owned.append(s2_pts)
+                assert len(s2_pts) == 2
+                assert s4_view.pointer_id == stroke3.pointer_id
+                for s3 in (s3_emb, s3_std, s3_std_from):
+                    assert s3.id == stroke3.id
+                    assert s3.stroke_started_time == started
+                    assert s3.stroke_duration == duration
+                    s3.stroke_started_time = started
+                    s3.stroke_duration = duration
+
+                cr['pass'] = True
+            finally:
+                for value in reversed(owned):
+                    release_projected(value)
+
+        elif kind == 'pod_geoposition_input':
+            from dynwinrt import release_projected
+
+            position_type = generated_type(pkg_name, 'BasicGeoposition')
+            positions = [
+                position_type(latitude=10, longitude=20, altitude=30),
+                position_type(latitude=11, longitude=21, altitude=40),
+            ]
+            assert positions[0] != positions[1]
+            assert 'BasicGeoposition(' in repr(positions[0])
+            box_type = generated_type(pkg_name, 'GeoboundingBox')
+            altitude_type = generated_type(pkg_name, 'AltitudeReferenceSystem')
+            shape_type = generated_type(pkg_name, 'GeoshapeType')
+            reference = altitude_type.Ellipsoid
+            factories = [
+                cls.create,
+                cls.create_with_altitude_reference,
+                cls.create_with_altitude_reference_and_spatial_reference,
+            ]
+            box_factories = [
+                box_type.create,
+                box_type.create_with_altitude_reference,
+                box_type.create_with_altitude_reference_and_spatial_reference,
+            ]
+            computations = [
+                box_type.try_compute,
+                box_type.try_compute_with_altitude_reference,
+                box_type.try_compute_with_altitude_reference_and_spatial_reference,
+            ]
+            for factory, box_factory, compute, args in zip(
+                factories, box_factories, computations, [(), (reference,), (reference, 4326)]
+            ):
+                owned = []
+                try:
+                    path = factory(positions, *args)
+                    owned.append(path)
+                    view = path.positions
+                    assert view is not None
+                    owned.append(view)
+                    assert list(view) == positions
+                    assert len(view) == 2
+                    assert view[0] == positions[0]
+                    assert view.get_many(1, positions) == positions[1:]
+                    assert view.index_of(positions[1]) == (1, True)
+                    constructed = cls(positions, *args)
+                    owned.append(constructed)
+                    constructed_view = constructed.positions
+                    assert constructed_view is not None
+                    owned.append(constructed_view)
+                    assert list(constructed_view) == positions
+                    expected_altitude = reference if args else altitude_type.Terrain
+                    for candidate in (path, constructed):
+                        assert candidate.geoshape_type == shape_type.Geopath
+                        assert candidate.spatial_reference_id == 4326
+                        assert candidate.altitude_reference_system == expected_altitude
+                    bounds = compute(positions, *args)
+                    assert bounds is not None
+                    owned.append(bounds)
+                    overloaded_bounds = box_type.try_compute(positions, *args)
+                    assert overloaded_bounds is not None
+                    owned.append(overloaded_bounds)
+                    assert overloaded_bounds.northwest_corner == bounds.northwest_corner
+                    assert bounds.northwest_corner == position_type(
+                        latitude=11, longitude=20, altitude=40
+                    )
+                    assert bounds.southeast_corner == position_type(
+                        latitude=10, longitude=21, altitude=30
+                    )
+                    assert bounds.min_altitude == 30
+                    assert bounds.max_altitude == 40
+                    rebuilt = box_type(
+                        bounds.northwest_corner, bounds.southeast_corner, *args
+                    )
+                    owned.append(rebuilt)
+                    rebuilt_factory = box_factory(
+                        bounds.northwest_corner, bounds.southeast_corner, *args
+                    )
+                    owned.append(rebuilt_factory)
+                    assert rebuilt.northwest_corner == bounds.northwest_corner
+                    assert rebuilt.southeast_corner == bounds.southeast_corner
+                    assert rebuilt.center == bounds.center
+                    assert rebuilt_factory.center == bounds.center
+                    for candidate in (bounds, rebuilt, rebuilt_factory):
+                        assert candidate.geoshape_type == shape_type.GeoboundingBox
+                        assert candidate.spatial_reference_id == 4326
+                        assert candidate.altitude_reference_system == expected_altitude
+                    assert compute([], *args) is None
+                    assert box_type.try_compute([], *args) is None
+                finally:
+                    for value in reversed(owned):
+                        release_projected(value)
+            cr['pass'] = True
+
+        elif kind == 'scalar_and_struct_collections':
+            from dynwinrt import (
+                DynWinRTMethodSig,
+                DynWinRTStruct,
+                DynWinRTType,
+                DynWinRTValue,
+                WinGUID,
+            )
+
+            geo_type = DynWinRTType.struct_type(
+                'Windows.Devices.Geolocation.BasicGeoposition',
+                [DynWinRTType.f64_type()] * 3,
+            )
+            pos = DynWinRTStruct.create(geo_type)
+            pos.set_f64(0, 47.64)
+            pos.set_f64(1, -122.13)
+            pos.set_f64(2, 50.0)
+            guid_val = DynWinRTValue.from_guid(
+                WinGUID.parse('9e365e57-48b2-4160-956f-c7385120bbfc')
+            )
+            owned = []
+            try:
+                # Map<GUID, BasicGeoposition> + Vector<f64>
+                m = DynWinRTValue.create_map(
+                    [guid_val],
+                    [pos.to_value()],
+                    DynWinRTType.guid_type(),
+                    geo_type,
+                )
+                owned.append(m)
+                map_iid = DynWinRTType.parameterized(
+                    WinGUID.parse('3c2925fe-8519-45c1-aa79-197b6718c1c1'),
+                    [DynWinRTType.guid_type(), geo_type],
+                ).iid()
+                map_iface = DynWinRTType.register_interface(
+                    f'E2E.GuidGeoMap.{map_iid}', map_iid
+                ).add_method(
+                    'Lookup',
+                    DynWinRTMethodSig()
+                    .add_in(DynWinRTType.guid_type())
+                    .add_out(geo_type),
+                )
+                typed_map = m.cast(map_iid)
+                owned.append(typed_map)
+                looked = map_iface.method(6).invoke(typed_map, [guid_val])
+                owned.append(looked)
+                assert looked.as_struct().get_f64(0) == 47.64
+                assert looked.as_struct().get_f64(2) == 50.0
+
+                fv = DynWinRTValue.create_vector(
+                    [DynWinRTValue.from_f64(-0.0), DynWinRTValue.from_f64(3.5)],
+                    DynWinRTType.f64_type(),
+                )
+                owned.append(fv)
+                vec_iid = DynWinRTType.parameterized(
+                    WinGUID.parse('913337e9-11a1-4345-a3a2-4e7f956e222d'),
+                    [DynWinRTType.f64_type()],
+                ).iid()
+                vec_iface = (
+                    DynWinRTType.register_interface(f'E2E.F64Vec.{vec_iid}', vec_iid)
+                    .add_method(
+                        'GetAt',
+                        DynWinRTMethodSig()
+                        .add_in(DynWinRTType.u32_type())
+                        .add_out(DynWinRTType.f64_type()),
+                    )
+                    .add_method('get_Size', DynWinRTMethodSig().add_out(DynWinRTType.u32_type()))
+                    .add_method('GetView', DynWinRTMethodSig().add_out(DynWinRTType.object()))
+                    .add_method(
+                        'IndexOf',
+                        DynWinRTMethodSig()
+                        .add_in(DynWinRTType.f64_type())
+                        .add_out(DynWinRTType.u32_type())
+                        .add_out(DynWinRTType.bool_type()),
+                    )
+                )
+                typed_vec = fv.cast(vec_iid)
+                owned.append(typed_vec)
+                idx_out, found_out = vec_iface.method(9).invoke_all(
+                    typed_vec, [DynWinRTValue.from_f64(0.0)]
+                )
+                assert found_out.to_bool() is True
+                assert idx_out.to_number() == 0
+                assert (
+                    vec_iface.method(6)
+                    .invoke(typed_vec, [DynWinRTValue.from_u32(1)])
+                    .to_f64()
+                    == 3.5
+                )
+
+                # Non-POD struct collections: SortEntry (HSTRING + bool) & HttpProgress (nullable IReference<u64>)
+                sort_type = DynWinRTType.struct_type(
+                    'Windows.Storage.Search.SortEntry',
+                    [DynWinRTType.hstring(), DynWinRTType.bool_type()],
+                )
+                se1 = DynWinRTStruct.create(sort_type)
+                se1.set_hstring(0, 'System.ItemName')
+                se1.set_u8(1, 1)
+                se2 = DynWinRTStruct.create(sort_type)
+                se2.set_hstring(0, 'System.ItemName')
+                se2.set_u8(1, 1)
+                sort_map = DynWinRTValue.create_map(
+                    [se1.to_value()],
+                    [DynWinRTValue.from_i32(77)],
+                    sort_type,
+                    DynWinRTType.i32_type(),
+                )
+                owned.append(sort_map)
+                sort_map_iid = DynWinRTType.parameterized(
+                    WinGUID.parse('3c2925fe-8519-45c1-aa79-197b6718c1c1'),
+                    [sort_type, DynWinRTType.i32_type()],
+                ).iid()
+                sort_map_iface = DynWinRTType.register_interface(
+                    f'E2E.SortMap.{sort_map_iid}', sort_map_iid
+                ).add_method(
+                    'Lookup',
+                    DynWinRTMethodSig()
+                    .add_in(sort_type)
+                    .add_out(DynWinRTType.i32_type()),
+                )
+                typed_sort_map = sort_map.cast(sort_map_iid)
+                owned.append(typed_sort_map)
+                assert (
+                    sort_map_iface.method(6)
+                    .invoke(typed_sort_map, [se2.to_value()])
+                    .to_number()
+                    == 77
+                )
+                cr['pass'] = True
+            finally:
+                for value in reversed(owned):
+                    value.release()
+
         elif kind == 'nested_struct_runtime':
             from typing import get_type_hints
 
