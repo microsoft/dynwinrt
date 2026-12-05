@@ -787,7 +787,7 @@ fn implementation_python_projection_validates_handlers_results_arrays_and_dispat
         assert!(source.contains("def __call__(self, /) -> str: ..."));
     }
     let test = r#"
-import sys, json, types, typing, datetime, uuid, weakref, ast
+import sys, json, types, typing, datetime, uuid, weakref, ast, threading
 payload = json.load(sys.stdin)
 source = payload['code']
 # Projection-only doubles, not native ABI fixtures.
@@ -893,7 +893,7 @@ def from_native(cls, obj, setter, *, release_redundant=True):
 for name, value in dict(
     TYPE_CHECKING=False, Callable=typing.Callable, DynWinRTType=Type, DynWinRTMethodSig=Signature,
     DynWinRTValue=Value, DynWinRTArray=Array, WinGUID=types.SimpleNamespace(parse=lambda value: value),
-    _property=property, _weakref_ref=weakref.ref, UUID=uuid.UUID,
+    _property=property, _weakref_ref=weakref.ref, _threading_lock=threading.Lock, UUID=uuid.UUID,
     datetime=datetime.datetime, timedelta=datetime.timedelta,
     _dynwinrt_projected_from_native=from_native,
     _dynwinrt_track_projected=lambda value, *args: value,

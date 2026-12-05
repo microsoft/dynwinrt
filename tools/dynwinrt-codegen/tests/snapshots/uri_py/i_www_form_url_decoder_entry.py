@@ -36,18 +36,15 @@ class IWwwFormUrlDecoderEntryHandlers(Protocol):
 from ._runtime import (
     _implementation_check, _implementation_field, _implementation_array,
     _implementation_reference, _implementation_sync, _implementation_handler,
+    _implementation_once,
 )
 
-_implementation_plan = None
-
+@_implementation_once
 def _get_implementation_plan():
-    global _implementation_plan
-    if _implementation_plan is None:
-        _implementation_plan = DynWinRTInterfacePlan.create("Windows.Foundation.IWwwFormUrlDecoderEntry", DynWinRTType.interface(WinGUID.parse("125e7431-f678-4e8e-b670-20a9b06c512d")), [
-            DynWinRTImplementationMethod("get_Name", 6, DynWinRTMethodSig().add_out(DynWinRTType.hstring())),
-            DynWinRTImplementationMethod("get_Value", 7, DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
-        ], [])
-    return _implementation_plan
+    return DynWinRTInterfacePlan.create("Windows.Foundation.IWwwFormUrlDecoderEntry", DynWinRTType.interface(WinGUID.parse("125e7431-f678-4e8e-b670-20a9b06c512d")), [
+        DynWinRTImplementationMethod("get_Name", 6, DynWinRTMethodSig().add_out(DynWinRTType.hstring())),
+        DynWinRTImplementationMethod("get_Value", 7, DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
+    ], [])
 
 
 class IWwwFormUrlDecoderEntry:

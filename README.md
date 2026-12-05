@@ -52,7 +52,7 @@ coverage and limitations.
 ### Requirements
 
 - **Windows 10 or 11, x64 or ARM64.** Available APIs depend on your Windows version.
-- **Node.js 18+** for JavaScript/TypeScript, or **CPython 3.11-3.14** for Python.
+- **Node.js 18+** for JavaScript/TypeScript, or **CPython 3.11–3.15** (including free-threaded 3.14t/3.15t) for Python.
 - **Windows SDK metadata** for the examples below. Codegen auto-detects an
   installed Windows SDK; use `--winmd` to supply metadata explicitly.
 

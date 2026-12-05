@@ -537,26 +537,73 @@ pub(crate) fn init(module: &Bound<'_, PyModule>) -> PyResult<()> {
         (runtime.bind(module.py()).getattr("shutdown")?,),
     )?;
     module.add("_dynwinrt_implementation_runtime", runtime)?;
-    // Load from the installed package, not an embedded string or a build-time
-    // path. Keep native globals (including __name__) for API/identity compatibility.
-    let source_path = module
-        .getattr("__spec__")?
-        .getattr("origin")?
-        .extract::<PathBuf>()?
-        .with_file_name("_implementation.py");
-    let source_path = module
-        .py()
-        .import("os")?
-        .call_method1("fspath", (source_path,))?;
-    let loader = module
-        .py()
-        .import("importlib.machinery")?
-        .getattr("SourceFileLoader")?
-        .call1(("dynwinrt._implementation", source_path))?;
-    let source = loader.call_method1("get_code", ("dynwinrt._implementation",))?;
-    module
-        .py()
-        .import("builtins")?
+    // Load `dynwinrt._implementation` via the import machinery's spec/loader
+    // protocol (supporting ordinary installs, editable installs, and frozen
+    // archives such as PyInstaller PYZ where no disk `.py` file exists).
+    // Keep native globals (including __name__) for API/identity compatibility.
+    let py = module.py();
+    let sys = py.import("sys")?;
+    let parent = sys.getattr("modules")?.call_method1("get", ("dynwinrt",))?;
+    let parent_has_spec =
+        !parent.is_none() && parent.getattr("__spec__").is_ok_and(|spec| !spec.is_none());
+
+    let spec = if parent_has_spec {
+        py.import("importlib.util")?
+            .call_method1("find_spec", ("dynwinrt._implementation",))?
+    } else {
+        let search_paths = if !parent.is_none()
+            && let Ok(parent_path) = parent.getattr("__path__")
+            && !parent_path.is_none()
+        {
+            Some(parent_path)
+        } else if let Ok(module_spec) = module.getattr("__spec__")
+            && !module_spec.is_none()
+            && let Ok(origin) = module_spec.getattr("origin")
+            && let Ok(origin_path) = origin.extract::<PathBuf>()
+            && let Some(parent_dir) = origin_path.parent()
+        {
+            Some(PyList::new(py, [parent_dir.to_string_lossy().as_ref()])?.into_any())
+        } else {
+            None
+        };
+        let meta_path = sys.getattr("meta_path")?;
+        let mut found = py.None().into_bound(py);
+        for finder in meta_path.try_iter()? {
+            let finder = finder?;
+            let Ok(find_spec) = finder.getattr("find_spec") else {
+                continue;
+            };
+            let candidate = find_spec.call1(("dynwinrt._implementation", &search_paths))?;
+            if !candidate.is_none() {
+                found = candidate;
+                break;
+            }
+        }
+        found
+    };
+    if spec.is_none() {
+        return Err(pyo3::exceptions::PyImportError::new_err(
+            "Could not find module spec for 'dynwinrt._implementation'",
+        ));
+    }
+    let loader = spec.getattr("loader")?;
+    if loader.is_none() {
+        return Err(pyo3::exceptions::PyImportError::new_err(
+            "Module spec for 'dynwinrt._implementation' has no loader",
+        ));
+    }
+    let get_code = loader.getattr("get_code").map_err(|_| {
+        pyo3::exceptions::PyImportError::new_err(
+            "Loader for 'dynwinrt._implementation' does not implement get_code()",
+        )
+    })?;
+    let source = get_code.call1(("dynwinrt._implementation",))?;
+    if source.is_none() {
+        return Err(pyo3::exceptions::PyImportError::new_err(
+            "Loader returned no code object for 'dynwinrt._implementation'",
+        ));
+    }
+    py.import("builtins")?
         .call_method1("exec", (source, module.dict()))?;
     Ok(())
 }

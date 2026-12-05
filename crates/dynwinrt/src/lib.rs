@@ -70,7 +70,9 @@ pub use crate::property_value::{
 };
 pub use crate::reference::box_ireference;
 pub use crate::result::{Error, Result};
-pub use crate::roapi::ro_get_activation_factory_2;
+pub use crate::roapi::{
+    add_component_dll_directory, component_dll_directories, ro_get_activation_factory_2,
+};
 pub use crate::signature::{InterfaceSignature, MethodSignature};
 pub use crate::value::{ArrayOfIUnknownData, AsyncInfo, WinRTValue};
 pub use crate::winapp::{

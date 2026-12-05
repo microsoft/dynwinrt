@@ -7,7 +7,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, ThreadId},
     time::Instant,
@@ -133,8 +133,21 @@ fn wait_callbacks_idle_until(deadline: Option<Instant>, max_self_active: usize) 
     }
 }
 
+fn python_is_finalizing() -> bool {
+    #[cfg(Py_3_13)]
+    {
+        unsafe { pyo3::ffi::Py_IsFinalizing() != 0 }
+    }
+    #[cfg(not(Py_3_13))]
+    {
+        false
+    }
+}
+
 pub(crate) fn python_callback_available() -> bool {
-    !PYTHON_SHUTTING_DOWN.load(Ordering::Acquire) && unsafe { pyo3::ffi::Py_IsInitialized() != 0 }
+    !PYTHON_SHUTTING_DOWN.load(Ordering::Acquire)
+        && unsafe { pyo3::ffi::Py_IsInitialized() != 0 }
+        && !python_is_finalizing()
 }
 
 pub(crate) fn ensure_python_callbacks_open() -> PyResult<()> {
@@ -523,7 +536,7 @@ fn check_reentrant_uninitialize(operation: &str) -> PyResult<()> {
     Ok(())
 }
 
-#[pyclass]
+#[pyclass(frozen)]
 pub struct WinAppSDKContext(pub(crate) dynwinrt::WinAppSdkContext);
 
 #[pymethods]
@@ -702,7 +715,8 @@ pub(crate) fn ensure_native_owner_thread(
 }
 
 pub(crate) fn python_gil_usable() -> bool {
-    (unsafe { pyo3::ffi::Py_IsInitialized() != 0 && pyo3::ffi::PyGILState_Check() != 0 })
+    !python_is_finalizing()
+        && unsafe { pyo3::ffi::Py_IsInitialized() != 0 && pyo3::ffi::PyGILState_Check() != 0 }
         && Python::try_attach(|_| ()).is_some()
 }
 
@@ -1155,6 +1169,42 @@ impl RoApartment {
             self.apartment_type, self.active
         ))
     }
+}
+
+/// Register a directory to search for regfree WinRT component DLLs during
+/// activation fallback (`DllGetActivationFactory`).
+///
+/// Registration is process-wide and irreversible (unlike `os.add_dll_directory()`,
+/// which returns a removable cookie). Duplicate directories are ignored.
+#[pyfunction]
+pub fn add_component_dll_directory(py: Python<'_>, path: &Bound<'_, PyAny>) -> PyResult<()> {
+    let path_obj = py.import("os")?.call_method1("fspath", (path,))?;
+    let path_str: String = path_obj.extract().map_err(|_| {
+        PyTypeError::new_err("add_component_dll_directory() path must be a str or os.PathLike[str]")
+    })?;
+    dynwinrt::add_component_dll_directory(&path_str).map_err(|error| {
+        use windows::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME,
+            ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND,
+        };
+        use windows::core::HRESULT;
+        let code = error.code();
+        if code == HRESULT::from_win32(ERROR_INVALID_PARAMETER.0)
+            || code == HRESULT::from_win32(ERROR_INVALID_NAME.0)
+        {
+            pyo3::exceptions::PyValueError::new_err(error.message())
+        } else if code == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)
+            || code == HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0)
+        {
+            pyo3::exceptions::PyFileNotFoundError::new_err(error.message())
+        } else if code == HRESULT::from_win32(ERROR_DIRECTORY.0) {
+            pyo3::exceptions::PyNotADirectoryError::new_err(error.message())
+        } else if code == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) {
+            pyo3::exceptions::PyPermissionError::new_err(error.message())
+        } else {
+            map_windows_error(error)
+        }
+    })
 }
 
 #[pyfunction]
@@ -1919,7 +1969,7 @@ impl DetachedValue {
 #[pyclass(frozen)]
 pub struct DynWinRTMethodHandle(dynwinrt::MethodHandle);
 
-#[pyclass]
+#[pyclass(frozen)]
 pub struct DynWinRTOverrideInterface {
     iid: GUID,
     methods: Vec<dynwinrt::LocalOverrideAbi>,
@@ -2397,7 +2447,7 @@ impl DynWinRTMethodHandle {
 // DynWinRTValue — main value container
 // ======================================================================
 
-#[pyclass(weakref, skip_from_py_object)]
+#[pyclass(weakref)]
 pub struct DynWinRTValue(
     pub(crate) dynwinrt::WinRTValue,
     Lifecycle,
@@ -2437,12 +2487,9 @@ unsafe impl dynwinrt::RawArrayBacking for PyBytesBacking {
     }
 }
 
-fn with_1d_byte_buffer<R>(
-    data: &Bound<'_, PyAny>,
-    consume: impl FnOnce(&[u8]) -> PyResult<R>,
-) -> PyResult<R> {
+fn snapshot_1d_byte_buffer(data: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     if let Ok(bytes) = data.cast::<PyBytes>() {
-        return consume(bytes.as_bytes());
+        return Ok(bytes.as_bytes().to_vec());
     }
     let py = data.py();
     match PyBuffer::<u8>::get(data) {
@@ -2452,18 +2499,10 @@ fn with_1d_byte_buffer<R>(
                     "from_bytes: expected bytes, bytearray, or a 1D 1-byte buffer such as memoryview",
                 ));
             }
-            if buf.is_c_contiguous() {
-                let len = buf.len_bytes();
-                let slice = if len == 0 {
-                    &[]
-                } else {
-                    unsafe { std::slice::from_raw_parts(buf.buf_ptr().cast::<u8>(), len) }
-                };
-                consume(slice)
-            } else {
-                let bytes = buf.to_vec(py)?;
-                consume(&bytes)
-            }
+            // Always snapshot mutable Python buffers via PyBuffer::to_vec rather
+            // than forming a `&[u8]` slice directly over memory another thread
+            // could mutate concurrently under free-threaded Python.
+            buf.to_vec(py)
         }
         Err(err)
             if err.is_instance_of::<PyTypeError>(py) || err.is_instance_of::<PyBufferError>(py) =>
@@ -2488,9 +2527,8 @@ fn u8_array_from_bytes_like(data: &Bound<'_, PyAny>) -> PyResult<dynwinrt::Array
         )
         .map_err(map_dynwinrt_error);
     }
-    with_1d_byte_buffer(data, |slice| {
-        dynwinrt::ArrayData::from_u8_slice(TABLE.u8_type(), slice).map_err(map_dynwinrt_error)
-    })
+    let bytes = snapshot_1d_byte_buffer(data)?;
+    dynwinrt::ArrayData::from_u8_slice(TABLE.u8_type(), &bytes).map_err(map_dynwinrt_error)
 }
 
 #[pyfunction]
@@ -2682,7 +2720,7 @@ unsafe extern "C" fn buffer_base_releasebuffer(
 /// Create the internal `_DynWinRTBufferBase` mixin type using `PyType_FromSpec`
 /// with `basicsize = 0` so subclasses (`Buffer`, `IBuffer`, and user subclasses)
 /// keep `object`'s exact C layout and `object.__new__` compatibility while
-/// exposing C-level `bf_getbuffer`/`bf_releasebuffer` on Python 3.11–3.14.
+/// exposing C-level `bf_getbuffer`/`bf_releasebuffer` on Python 3.11–3.15.
 pub(crate) fn create_buffer_base_type(py: Python<'_>) -> PyResult<Py<PyAny>> {
     let mut slots = [
         pyo3::ffi::PyType_Slot {
@@ -2713,7 +2751,7 @@ pub(crate) fn create_buffer_base_type(py: Python<'_>) -> PyResult<Py<PyAny>> {
 }
 
 /// Internal buffer exporter backing `DynWinRTValue.as_memoryview()`.
-#[pyclass(name = "_DynWinRTIBufferExport")]
+#[pyclass(frozen, name = "_DynWinRTIBufferExport")]
 pub struct DynWinRTIBufferExport(Py<DynWinRTValue>);
 
 #[pymethods]
@@ -2729,7 +2767,7 @@ impl DynWinRTIBufferExport {
                 (*view).internal = std::ptr::null_mut();
             }
         }
-        let owner = slf.borrow().0.clone_ref(slf.py());
+        let owner = slf.get().0.clone_ref(slf.py());
         unsafe { export_ibuffer_to_py_buffer(slf.as_ptr(), owner.bind(slf.py()), view, flags) }
     }
 
@@ -2762,6 +2800,12 @@ static REQUIRE_SYNC_DELEGATE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static VALIDATE_DELEGATE_OUTPUTS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static ACTIVE_PROJECTED_SCOPES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+static NEXT_PROJECTED_SCOPE_SERIAL: AtomicU64 = AtomicU64::new(1);
+
+#[pyfunction]
+pub(crate) fn _dynwinrt_next_scope_serial() -> u64 {
+    NEXT_PROJECTED_SCOPE_SERIAL.fetch_add(1, Ordering::Relaxed)
+}
 
 #[pyfunction]
 pub(crate) fn _dynwinrt_scope_entered() {
@@ -3272,10 +3316,10 @@ impl DynWinRTValue {
             drop(backed);
             return tracked_detached_value(py, value);
         }
-        // Snapshot mutable buffers (`bytearray` / `memoryview`) into an owned Vec
-        // while holding the GIL so another Python thread cannot mutate or resize
+        // Snapshot mutable buffers (`bytearray` / `memoryview`) once into an owned
+        // Vec while attached to Python so another thread cannot mutate or resize
         // the buffer while `copy_to_ibuffer` runs detached.
-        let bytes = with_1d_byte_buffer(data, |slice| Ok(slice.to_vec()))?;
+        let bytes = snapshot_1d_byte_buffer(data)?;
         let value = detach_native(py, (), move |_| {
             let value = dynwinrt::copy_to_ibuffer(&bytes)?;
             DetachedValue::resolve(value)
@@ -3901,7 +3945,7 @@ impl DynWinRTValue {
     }
 
     fn as_raw(&self) -> PyResult<i64> {
-        Ok(self.receiver("as_raw()")?.as_raw() as i64)
+        Ok(self.receiver("as_raw()")?.as_raw() as usize as i64)
     }
 
     fn identity_raw(slf: &Bound<'_, Self>) -> PyResult<i64> {
@@ -3909,7 +3953,7 @@ impl DynWinRTValue {
         detach_native(slf.py(), &receiver, |receiver| {
             receiver
                 .cast::<IUnknown>()
-                .map(|identity| identity.as_raw() as i64)
+                .map(|identity| identity.as_raw() as usize as i64)
         })
         .map_err(map_windows_error)
     }

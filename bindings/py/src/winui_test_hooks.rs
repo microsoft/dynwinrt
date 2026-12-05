@@ -76,7 +76,7 @@ pub(crate) fn _test_winui_with_mta_runtime(
 // Synthetic slow-canceling async + IClosable COM fixture hooks
 // ======================================================================
 
-#[pyclass(name = "_TestSlowCancelResource")]
+#[pyclass(frozen, name = "_TestSlowCancelResource")]
 pub(crate) struct TestSlowCancelResource {
     inner: dynwinrt::async_test_fixture::SlowCancelResource,
 }
@@ -194,7 +194,7 @@ impl TestSlowCancelResource {
     }
 }
 
-#[pyclass(name = "_TestSlowCancelOpProbe")]
+#[pyclass(frozen, name = "_TestSlowCancelOpProbe")]
 pub(crate) struct TestSlowCancelOpProbe {
     state: std::sync::Arc<dynwinrt::async_test_fixture::SlowCancelOpState>,
 }

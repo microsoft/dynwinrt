@@ -29,7 +29,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $venvPython -m pip install --disable-pip-version-check "pytest>=8.3.5" --quiet
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $venvPython -m pytest (Join-Path $repoRoot 'bindings\py\tests\test_async_event_scope.py') `
-    (Join-Path $repoRoot 'bindings\py\tests\test_winappsdk.py') -q
+    (Join-Path $repoRoot 'bindings\py\tests\test_winappsdk.py') `
+    (Join-Path $repoRoot 'bindings\py\tests\test_packaging_and_concurrency.py') -q
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $native = @(Get-ChildItem (Join-Path $root 'venv\Lib\site-packages\dynwinrt') -Filter *.pyd -File)
@@ -54,22 +55,47 @@ New-Item $generatedInstall -ItemType Directory -Force | Out-Null
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $test = @'
+import asyncio
+import concurrent.futures
 import importlib.metadata
 import pathlib
 import platform
 import sys
+import sysconfig
 
-expected_arch, expected_minor, expected_version = sys.argv[1:4]
+expected_arch, expected_spec, expected_version = sys.argv[1:4]
+expected_free_threaded = expected_spec.endswith("t")
+expected_minor = expected_spec[:-1] if expected_free_threaded else expected_spec
+
 assert platform.machine().lower() in (
     ("amd64", "x86_64") if expected_arch == "x64" else ("arm64", "aarch64")
 )
 assert f"{sys.version_info.major}.{sys.version_info.minor}" == expected_minor
+assert bool(sysconfig.get_config_var("Py_GIL_DISABLED")) == expected_free_threaded
 assert importlib.metadata.version("dynwinrt") == expected_version
 assert importlib.metadata.version("dynwinrt-codegen") == expected_version
 
 import dynwinrt
-from dynwinrt import RoApartment, projected_lifetime_scope
-from generated_uri import Uri
+from dynwinrt import (
+    DynWinRTStruct,
+    DynWinRTType,
+    DynWinRTValue,
+    RoApartment,
+    projected_lifetime_scope,
+    to_winrt_object,
+    unbox_object,
+)
+from dynwinrt._pyinstaller import get_hook_dirs as runtime_hook_dirs
+from generated_uri import PropertySet, StorageFolder, Uri
+from generated_uri._pyinstaller import get_hook_dirs as generated_hook_dirs
+
+if expected_free_threaded:
+    assert sys._is_gil_enabled() is False, (
+        "importing dynwinrt or generated bindings unexpectedly re-enabled the GIL"
+    )
+
+assert any((pathlib.Path(d) / "hook-dynwinrt.py").is_file() for d in runtime_hook_dirs())
+assert any((pathlib.Path(d) / "hook-generated_uri.py").is_file() for d in generated_hook_dirs())
 
 assert ".python-release" in str(pathlib.Path(dynwinrt.__file__).resolve())
 with RoApartment(1), projected_lifetime_scope():
@@ -77,6 +103,52 @@ with RoApartment(1), projected_lifetime_scope():
     assert uri.host == "example.com"
     assert uri.scheme_name == "https"
     assert uri.port == 443
+
+struct_type = DynWinRTType.struct_type(
+    "Tests.ConcurrentPoint", [DynWinRTType.f64_type(), DynWinRTType.f64_type()]
+)
+temp_folder = str(pathlib.Path.cwd())
+
+
+def worker(worker_id: int) -> int:
+    with RoApartment(1), projected_lifetime_scope():
+        for i in range(12):
+            u = Uri(f"https://worker-{worker_id}.example.com/{i}")
+            assert u.host == f"worker-{worker_id}.example.com"
+            ps = PropertySet()
+            ps[f"k{i}"] = to_winrt_object(worker_id * 100 + i)
+            assert unbox_object(ps[f"k{i}"]) == worker_id * 100 + i
+
+            buf = DynWinRTValue.from_bytes(bytes([worker_id & 0xFF, i & 0xFF, 0x5A]))
+            mv = buf.as_memoryview()
+            try:
+                assert mv[0] == (worker_id & 0xFF)
+                mv[2] = (worker_id + i) & 0xFF
+            finally:
+                mv.release()
+            assert buf.to_bytes()[2] == ((worker_id + i) & 0xFF)
+
+            st = DynWinRTStruct.create(struct_type)
+            st.set_f64(0, float(worker_id))
+            st.set_f64(1, float(i))
+            assert st.get_f64(0) == float(worker_id)
+            assert st.get_f64(1) == float(i)
+
+        async def check_async() -> str:
+            folder = await StorageFolder.get_folder_from_path_async(temp_folder)
+            return folder.path
+
+        resolved = asyncio.run(check_async())
+        assert pathlib.Path(resolved).resolve() == pathlib.Path(temp_folder).resolve()
+    return worker_id
+
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+    results = list(pool.map(worker, range(4)))
+assert results == [0, 1, 2, 3]
+if expected_free_threaded:
+    assert sys._is_gil_enabled() is False
+
 print("isolated runtime consumer OK")
 '@
 
