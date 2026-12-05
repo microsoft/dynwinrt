@@ -30,7 +30,11 @@ mod tests {
     }
 
     fn ts_struct_field_type(typ: &TypeMeta) -> String {
-        crate::codegen::winrt::javascript::structs::ts_struct_field_type(js_context(), typ)
+        crate::codegen::winrt::javascript::structs::ts_struct_field_type(
+            js_context(),
+            typ,
+            &HashSet::new(),
+        )
     }
 
     fn struct_field_getter(typ: &TypeMeta, index: usize) -> String {
@@ -333,16 +337,14 @@ mod tests {
             piid: "913337e9-11a1-4345-a3a2-4e7f956e222d".into(),
             args: vec![geometry.clone()],
         };
-        assert!(wrap_arg("values", &vector).contains(&format!(
-            "map(_i => {})",
+        let expected_item = format!(
+            "(_i == null ? DynWinRtValue.nullValue() : {})",
             expected_cast.replace("_unwrap(value)", "_unwrap(_i)")
-        )));
+        );
+        assert!(wrap_arg("values", &vector).contains(&format!("map(_i => {expected_item})")));
 
         let array = TypeMeta::Array(Box::new(geometry));
-        assert!(wrap_arg("values", &array).contains(&format!(
-            "map(_i => {})",
-            expected_cast.replace("_unwrap(value)", "_unwrap(_i)")
-        )));
+        assert!(wrap_arg("values", &array).contains(&format!("map(_i => {expected_item})")));
     }
 
     #[test]

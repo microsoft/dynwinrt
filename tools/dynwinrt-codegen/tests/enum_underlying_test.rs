@@ -434,7 +434,13 @@ const runtime = {{
   }} }}
 }};
 const exports = {{}};
-vm.runInNewContext({}, {{ exports, require() {{ return runtime; }} }});
+const lifetime = {{
+  trackProjectedValue: value => value,
+  castProjectedValueBorrowed: (value, iid) => value.cast(iid),
+  castProjectedValueOwned: (value, iid) => {{ const p = value.cast(iid); if (p !== value) value.release(); return p; }},
+  releaseProjected: wrapper => wrapper._obj.release(),
+}};
+vm.runInNewContext({}, {{ exports, require(id) {{ return id === './lifetime.js' ? lifetime : runtime; }} }});
 const obj = new exports[{}]({{}});
 for (const value of [1, -2147483647, 2147483649, -1]) {{
   obj.take(value, value, value);

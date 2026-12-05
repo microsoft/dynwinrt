@@ -1,0 +1,2195 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Focused regression tests for JS/TS WinRT codegen P0 fixes:
+//! - B03: `[Flags]` enum `.d.ts` bitwise usability & struct enum field typing
+//! - B10: Static property setters & static events
+//! - D02: `onceXxx` synchronous-trigger TDZ safety & `offXxx` dual compatibility
+//! - B11: Overload dispatch shadowing, cross-interface arities/cleanup, `Uint8Array`/`BigInt`
+//! - B20: Nullable `RuntimeClass` elements in `vector_item_wrap_expr`
+//! - C09: `IMap` / `IMapView` iteration protocol, `delete(): boolean`, `set(): this`
+//! - E13: Standalone interface `ProjectedLifetimeScope` tracking & temporary handle cleanup
+
+mod support;
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use dynwinrt_codegen::codegen::projected::{
+    AsyncKind, JsArgumentKind, ProjectedClass, ProjectedFile, ProjectedIidConst, ProjectedImport,
+    ProjectedMember, ProjectedMethod, ProjectedParam, ProjectedRequiredIface,
+    RequiredIfaceDisposition,
+};
+use dynwinrt_codegen::codegen::{project, render_dts, render_js};
+use dynwinrt_codegen::meta::{
+    ClassMeta, InterfaceMeta, MethodMeta, PIID_IOBSERVABLE_VECTOR, PIID_IVECTOR, ParamDirection,
+    ParamMeta,
+};
+use dynwinrt_codegen::types::{EnumMember, FieldMeta, TypeMeta};
+
+const PIID_IMAP: &str = "3c2925fe-8519-45c1-aa79-197b6718c1c1";
+const PIID_IITERABLE: &str = "faa585ea-6214-4217-afda-7f46de5869b3";
+const PIID_IITERATOR: &str = "6a79e863-4300-459a-9966-cbb660963ee1";
+const PIID_IKVP: &str = "02b51929-c1c4-4a7e-8940-0312b5c18500";
+const ISTRINGABLE_IID: &str = "96369f54-8eb6-48f0-abce-c1b211e627c3";
+const ICLOSABLE_IID: &str = "30d5a829-7fa4-4026-83bb-d75bae4ea99e";
+
+fn run_node(source: &str) {
+    let mut child = Command::new("node")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Node.js is required for JS codegen regression tests");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(source.as_bytes())
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "Node script failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr),
+    );
+}
+
+fn param(name: &str, typ: TypeMeta) -> ParamMeta {
+    ParamMeta {
+        name: name.into(),
+        typ,
+        direction: ParamDirection::In,
+    }
+}
+
+fn event_handler_delegate(name: &str, iid: &str, arg_type: TypeMeta) -> InterfaceMeta {
+    InterfaceMeta {
+        namespace: "Tests".into(),
+        name: name.into(),
+        iid: iid.into(),
+        methods: vec![
+            MethodMeta {
+                name: ".ctor".into(),
+                raw_name: ".ctor".into(),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "Invoke".into(),
+                raw_name: "Invoke".into(),
+                vtable_index: 3,
+                params: vec![param("sender", TypeMeta::Object), param("args", arg_type)],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }
+}
+
+// ============================================================================
+// B03: [Flags] enum .d.ts bitwise usability & struct enum field types
+// ============================================================================
+
+#[test]
+fn b03_flags_enums_allow_bitwise_ops_and_struct_fields_preserve_enum_types() {
+    let Some(tsc) = support::resolve_tsc() else {
+        return;
+    };
+
+    let flags_enum = TypeMeta::Enum {
+        namespace: "Tests".into(),
+        name: "AccessFlags".into(),
+        underlying: Box::new(TypeMeta::U32),
+        members: vec![
+            EnumMember {
+                name: "None".into(),
+                value: 0,
+                doc: None,
+            },
+            EnumMember {
+                name: "Read".into(),
+                value: 1,
+                doc: None,
+            },
+            EnumMember {
+                name: "Write".into(),
+                value: 2,
+                doc: None,
+            },
+        ],
+        is_flags: true,
+        doc: None,
+        deprecated: None,
+    };
+    let closed_enum = TypeMeta::Enum {
+        namespace: "Tests".into(),
+        name: "StatusKind".into(),
+        underlying: Box::new(TypeMeta::I32),
+        members: vec![
+            EnumMember {
+                name: "Idle".into(),
+                value: 0,
+                doc: None,
+            },
+            EnumMember {
+                name: "Busy".into(),
+                value: 1,
+                doc: None,
+            },
+        ],
+        is_flags: false,
+        doc: None,
+        deprecated: None,
+    };
+    let record = TypeMeta::Struct {
+        namespace: "Tests".into(),
+        name: "AuditRecord".into(),
+        fields: vec![
+            FieldMeta {
+                name: "Flags".into(),
+                typ: flags_enum.clone(),
+            },
+            FieldMeta {
+                name: "Status".into(),
+                typ: closed_enum.clone(),
+            },
+        ],
+    };
+    let probe = InterfaceMeta {
+        namespace: "Tests".into(),
+        name: "IAuditProbe".into(),
+        iid: "11111111-2222-3333-4444-555555555551".into(),
+        methods: vec![MethodMeta {
+            name: "Submit".into(),
+            raw_name: "Submit".into(),
+            vtable_index: 6,
+            params: vec![param("record", record.clone())],
+            return_type: Some(record),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let known = HashSet::from([
+        "AccessFlags".into(),
+        "StatusKind".into(),
+        "IAuditProbe".into(),
+    ]);
+    let flags_dts = render_dts::render(&project::project_enum(&flags_enum).unwrap());
+    let closed_dts = render_dts::render(&project::project_enum(&closed_enum).unwrap());
+    let probe_dts = render_dts::render(&project::project_interface(
+        &Default::default(),
+        &probe,
+        &known,
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+
+    assert!(
+        flags_dts.contains(
+            "export type AccessFlags = (typeof AccessFlags)[keyof typeof AccessFlags] | (number & {});"
+        ),
+        "{flags_dts}"
+    );
+    assert!(
+        closed_dts
+            .contains("export type StatusKind = (typeof StatusKind)[keyof typeof StatusKind];"),
+        "{closed_dts}"
+    );
+    assert!(probe_dts.contains("flags: AccessFlags;"), "{probe_dts}");
+    assert!(probe_dts.contains("status: StatusKind;"), "{probe_dts}");
+
+    // Unknown enum fallback in struct field must degrade cleanly to number instead of dangling ref.
+    let partial_dts = render_dts::render(&project::project_interface(
+        &Default::default(),
+        &probe,
+        &HashSet::from(["IAuditProbe".into()]),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    assert!(partial_dts.contains("flags: number;"), "{partial_dts}");
+    assert!(partial_dts.contains("status: number;"), "{partial_dts}");
+
+    let tmp = support::TempDir::new("b03-flags-struct-enums");
+    fs::write(tmp.path().join("AccessFlags.d.ts"), &flags_dts).unwrap();
+    fs::write(tmp.path().join("StatusKind.d.ts"), &closed_dts).unwrap();
+    fs::write(tmp.path().join("IAuditProbe.d.ts"), &probe_dts).unwrap();
+    fs::write(
+        tmp.path().join("consumer.ts"),
+        r#"import { AccessFlags } from './AccessFlags.js';
+import { StatusKind } from './StatusKind.js';
+import { IAuditProbe, AuditRecord } from './IAuditProbe.js';
+
+declare const probe: IAuditProbe;
+const combined: AccessFlags = AccessFlags.Read | AccessFlags.Write;
+const masked: AccessFlags = combined & ~AccessFlags.Read;
+const record: AuditRecord = { flags: combined, status: StatusKind.Busy };
+const out: AuditRecord = probe.submit(record);
+const status: StatusKind = out.status;
+const flags: AccessFlags = out.flags;
+
+// @ts-expect-error Flags enum rejects strings.
+const badFlags: AccessFlags = 'Read';
+// @ts-expect-error Flags enum rejects null.
+const nullFlags: AccessFlags = null;
+// @ts-expect-error Closed non-flags enum still rejects arbitrary numbers.
+const badStatus: StatusKind = 999;
+// @ts-expect-error Struct closed enum field rejects arbitrary numbers.
+const badRecord: AuditRecord = { flags: masked, status: 999 };
+
+void [status, flags, badFlags, nullFlags, badStatus, badRecord];
+"#,
+    )
+    .unwrap();
+    support::write_winrt_runtime_stub(tmp.path());
+    support::run_strict_tsc(&tsc, tmp.path());
+}
+
+// ============================================================================
+// B10 & D02: Static property setters/events, onceXxx TDZ safety, offXxx contract
+// ============================================================================
+
+#[test]
+fn b10_d02_static_properties_events_once_sync_trigger_and_off_contract() {
+    let delegate = event_handler_delegate(
+        "NoticeHandler",
+        "aaaa1111-2222-3333-4444-555555555555",
+        TypeMeta::String,
+    );
+    let delegate_typ = TypeMeta::Delegate {
+        namespace: "Tests".into(),
+        name: "NoticeHandler".into(),
+        iid: delegate.iid.clone(),
+    };
+    let class = ClassMeta {
+        namespace: "Tests".into(),
+        name: "GlobalHub".into(),
+        full_name: "Tests.GlobalHub".into(),
+        default_interface: Some(InterfaceMeta {
+            namespace: "Tests".into(),
+            name: "IGlobalHub".into(),
+            iid: "bbbb1111-2222-3333-4444-555555555555".into(),
+            methods: vec![
+                MethodMeta {
+                    name: "add_LocalNotice".into(),
+                    raw_name: "add_LocalNotice".into(),
+                    vtable_index: 6,
+                    params: vec![param("handler", delegate_typ.clone())],
+                    return_type: Some(TypeMeta::I64),
+                    is_event_add: true,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "remove_LocalNotice".into(),
+                    raw_name: "remove_LocalNotice".into(),
+                    vtable_index: 7,
+                    params: vec![param("token", TypeMeta::I64)],
+                    is_event_remove: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }),
+        static_interfaces: vec![InterfaceMeta {
+            namespace: "Tests".into(),
+            name: "IGlobalHubStatics".into(),
+            iid: "cccc1111-2222-3333-4444-555555555555".into(),
+            methods: vec![
+                MethodMeta {
+                    name: "get_Mode".into(),
+                    raw_name: "get_Mode".into(),
+                    vtable_index: 6,
+                    return_type: Some(TypeMeta::I32),
+                    is_property_getter: true,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "put_Mode".into(),
+                    raw_name: "put_Mode".into(),
+                    vtable_index: 7,
+                    params: vec![param("value", TypeMeta::I32)],
+                    is_property_setter: true,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "put_Secret".into(),
+                    raw_name: "put_Secret".into(),
+                    vtable_index: 8,
+                    params: vec![param("value", TypeMeta::String)],
+                    is_property_setter: true,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "add_Changed".into(),
+                    raw_name: "add_Changed".into(),
+                    vtable_index: 9,
+                    params: vec![param("handler", delegate_typ)],
+                    return_type: Some(TypeMeta::I64),
+                    is_event_add: true,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "remove_Changed".into(),
+                    raw_name: "remove_Changed".into(),
+                    vtable_index: 10,
+                    params: vec![param("token", TypeMeta::I64)],
+                    is_event_remove: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        required_interfaces: vec![InterfaceMeta {
+            namespace: "Tests".into(),
+            name: "IGlobalHubMode".into(),
+            iid: "dddd1111-2222-3333-4444-555555555555".into(),
+            methods: vec![MethodMeta {
+                name: "get_Mode".into(),
+                raw_name: "get_Mode".into(),
+                vtable_index: 6,
+                return_type: Some(TypeMeta::String),
+                is_property_getter: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let known = HashSet::from(["GlobalHub".into(), "NoticeHandler".into()]);
+    let delegate_names = HashSet::from(["NoticeHandler".into()]);
+    let (delegate_sigs, delegate_refs) = project::build_delegate_signatures(
+        &Default::default(),
+        std::slice::from_ref(&delegate),
+        &delegate_names,
+        &known,
+    );
+    let projected_class = project::project_class(
+        &Default::default(),
+        &class,
+        &known,
+        &delegate_names,
+        &HashSet::new(),
+        &delegate_sigs,
+        &delegate_refs,
+    );
+    let projected_delegate = project::project_delegate(
+        &Default::default(),
+        &delegate,
+        &known,
+        &delegate_sigs,
+        &delegate_refs,
+    );
+    let class_js = render_js::render(&projected_class);
+    let class_dts = render_dts::render(&projected_class);
+    let delegate_dts = render_dts::render(&projected_delegate);
+
+    // No raw static putMode/addChanged/removeChanged methods, and no duplicate off* methods!
+    assert!(!class_js.contains("static putMode("), "{class_js}");
+    assert!(!class_js.contains("static putSecret("), "{class_js}");
+    assert!(!class_js.contains("static addChanged("), "{class_js}");
+    assert!(!class_js.contains("static removeChanged("), "{class_js}");
+    assert_eq!(
+        class_js.matches("static offChanged(").count(),
+        1,
+        "{class_js}"
+    );
+    assert_eq!(class_js.matches("offLocalNotice(").count(), 1, "{class_js}");
+    assert!(
+        class_dts.contains("static get mode(): number;"),
+        "{class_dts}"
+    );
+    assert!(
+        class_dts.contains("static set mode(value: number);"),
+        "{class_dts}"
+    );
+    assert!(
+        class_dts.contains("static set secret(value: string);"),
+        "{class_dts}"
+    );
+    assert!(class_dts.contains("get mode(): string;"), "{class_dts}");
+    assert!(class_dts.contains("static onChanged("), "{class_dts}");
+    assert!(class_dts.contains("static onceChanged("), "{class_dts}");
+    assert!(
+        class_dts.contains("static offChanged(token: (() => void) | DynWinRtValue): void;"),
+        "{class_dts}"
+    );
+
+    // Execute generated JS in Node to verify static setters, static/instance events,
+    // synchronous-trigger TDZ safety in once*, and off* dual compatibility.
+    run_node(&format!(
+        r#"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+
+let staticMode = 1;
+let staticSecret = '';
+let nextToken = 100;
+const removedTokens = [];
+const activeHandlers = new Map();
+let fireSyncCount = 0;
+
+const sig = {{ addIn() {{ return this; }}, addOut() {{ return this; }} }};
+const makeIface = (name) => ({{
+  addMethod() {{ return this; }},
+  method(slot) {{
+    if (name === 'IGlobalHubStatics' && slot === 6) {{
+      return {{ getI32() {{ return staticMode; }}, invoke() {{ return {{ toNumber: () => staticMode }}; }} }};
+    }}
+    if (name === 'IGlobalHubStatics' && slot === 7) {{
+      return {{ setI32(_obj, v) {{ staticMode = v; }}, invoke(_obj, [v]) {{ staticMode = v; }} }};
+    }}
+    if (name === 'IGlobalHubStatics' && slot === 8) {{
+      return {{ setHstring(_obj, v) {{ staticSecret = v; }}, invoke(_obj, [v]) {{ staticSecret = v; }} }};
+    }}
+    if ((name === 'IGlobalHubStatics' && slot === 9) || (name === 'IGlobalHub' && slot === 6)) {{
+      return {{
+        invoke(_obj, [handler]) {{
+          const id = nextToken++;
+          const tok = {{ id, released: 0, release() {{ this.released++; }} }};
+          activeHandlers.set(id, handler.cb);
+          for (let i = 0; i < fireSyncCount; i++) handler.cb(null, 'sync-' + i);
+          return tok;
+        }},
+      }};
+    }}
+    if ((name === 'IGlobalHubStatics' && slot === 10) || (name === 'IGlobalHub' && slot === 7)) {{
+      return {{
+        invoke(_obj, [tok]) {{
+          removedTokens.push(tok.id);
+          activeHandlers.delete(tok.id);
+        }},
+      }};
+    }}
+    if (name === 'IGlobalHubMode' && slot === 6) {{
+      return {{ getString() {{ return 'instance-mode'; }} }};
+    }}
+    throw new Error('unexpected ' + name + ':' + slot);
+  }},
+}});
+
+const runtime = {{
+  WinGuid: {{ parse: v => v }},
+  DynWinRtType: {{
+    i32() {{}}, i64() {{}}, hstring() {{}}, object() {{}}, delegate() {{}},
+    registerInterface(name) {{ return makeIface(name); }},
+  }},
+  DynWinRtMethodSig: function() {{ return sig; }},
+  DynWinRtValue: {{
+    i32: v => v, i64: v => v, hstring: v => v,
+    activationFactory: () => ({{ cast: () => ({{}}) }}),
+  }},
+}};
+const delegateMod = {{
+  NoticeHandlerCreate(cb) {{
+    return {{ cb, released: 0, release() {{ this.released++; }} }};
+  }},
+}};
+const lifetime = {{
+  trackProjectedValue: v => v,
+  castProjectedValueBorrowed: (v, iid) => v.cast(iid),
+  castProjectedValueOwned: (v, iid) => v.cast(iid),
+  releaseProjected: w => w._obj.release(),
+}};
+
+const exports = {{}};
+vm.runInNewContext({}, {{
+  exports,
+  require(id) {{
+    if (id === '@microsoft/dynwinrt') return runtime;
+    if (id === './NoticeHandler.js') return delegateMod;
+    if (id === './lifetime.js') return lifetime;
+    throw new Error('unexpected require: ' + id);
+  }},
+}});
+
+const {{ GlobalHub }} = exports;
+
+// Static property getter/setter & write-only setter
+assert.equal(GlobalHub.mode, 1);
+GlobalHub.mode = 42;
+assert.equal(GlobalHub.mode, 42);
+GlobalHub.secret = 'top-secret';
+assert.equal(staticSecret, 'top-secret');
+
+// Instance property with same name on required interface does not collide with static property
+let castReleases = 0;
+const hub = Object.assign(Object.create(GlobalHub.prototype), {{
+  _obj: {{ cast: () => ({{ release() {{ castReleases++; }} }}) }},
+}});
+assert.equal(hub.mode, 'instance-mode');
+assert.equal(castReleases, 1);
+
+// D02: onceChanged firing synchronously TWICE inside add_Changed (no TDZ crash, fires once, unsubscribes immediately)
+fireSyncCount = 2;
+const seenSync = [];
+const syncCancel = GlobalHub.onceChanged((_s, msg) => seenSync.push(msg));
+assert.deepEqual(seenSync, ['sync-0'], 'once callback must fire exactly once even under synchronous re-entrancy');
+assert.deepEqual(removedTokens, [100], 'once must unsubscribe immediately after add returns');
+syncCancel();
+assert.deepEqual(removedTokens, [100], 'repeated cancel must be idempotent');
+
+// D02: onceLocalNotice cancelled before firing never invokes callback on late delivery
+fireSyncCount = 0;
+const lateCalls = [];
+const cancelEarly = hub.onceLocalNotice((_s, msg) => lateCalls.push(msg));
+const savedCb = activeHandlers.get(101);
+hub.offLocalNotice(cancelEarly);
+assert.deepEqual(removedTokens, [100, 101]);
+savedCb(null, 'late');
+assert.deepEqual(lateCalls, [], 'cancelled once handler must ignore late events');
+
+// D02: offChanged accepts both onChanged handle AND raw token, and rejects raw listener callbacks
+const unsub = GlobalHub.onChanged(() => assert.fail('listener must never be invoked by offChanged'));
+GlobalHub.offChanged(unsub);
+assert.deepEqual(removedTokens, [100, 101, 102]);
+GlobalHub.offChanged(unsub); // idempotent
+assert.deepEqual(removedTokens, [100, 101, 102]);
+
+let listenerInvoked = false;
+const rawListener = () => {{ listenerInvoked = true; }};
+assert.throws(
+  () => GlobalHub.offChanged(rawListener),
+  {{ name: 'TypeError', message: /expects the unsubscribe function/ }},
+);
+assert.equal(listenerInvoked, false, 'offChanged must not invoke an arbitrary callback function');
+
+// Raw token remains accepted
+GlobalHub.offChanged({{ id: 999 }});
+assert.deepEqual(removedTokens, [100, 101, 102, 999]);
+"#,
+        serde_json::to_string(&class_js).unwrap(),
+    ));
+
+    // Verify strict TypeScript compilation
+    if let Some(tsc) = support::resolve_tsc() {
+        let tmp = support::TempDir::new("b10-d02-static-events");
+        fs::write(tmp.path().join("GlobalHub.d.ts"), &class_dts).unwrap();
+        fs::write(tmp.path().join("NoticeHandler.d.ts"), &delegate_dts).unwrap();
+        fs::write(
+            tmp.path().join("consumer.ts"),
+            r#"import { DynWinRtValue } from '@microsoft/dynwinrt';
+import { GlobalHub } from './GlobalHub.js';
+
+declare const hub: GlobalHub;
+declare const rawToken: DynWinRtValue;
+
+const m: number = GlobalHub.mode;
+GlobalHub.mode = 5;
+GlobalHub.secret = 'abc';
+const instMode: string = hub.mode;
+
+const unsub1: () => void = GlobalHub.onChanged((_s, a) => { const s: string = a; void s; });
+const unsub2: () => void = GlobalHub.onceChanged((_s, a) => { const s: string = a; void s; });
+GlobalHub.offChanged(unsub1);
+GlobalHub.offChanged(unsub2);
+GlobalHub.offChanged(rawToken);
+
+// @ts-expect-error Static mode setter rejects string.
+GlobalHub.mode = 'bad';
+// @ts-expect-error offChanged rejects numbers.
+GlobalHub.offChanged(42);
+// @ts-expect-error Write-only static secret setter rejects numbers.
+GlobalHub.secret = 123;
+
+void [m, instMode];
+"#,
+        )
+        .unwrap();
+        support::write_winrt_runtime_stub(tmp.path());
+        support::run_strict_tsc(&tsc, tmp.path());
+    }
+}
+
+// ============================================================================
+// B11: Overload dispatch (no shadowing, cross-interface, Uint8Array, BigInt)
+// ============================================================================
+
+#[test]
+fn b11_overload_dispatch_handles_classes_structs_uint8array_bigint_and_cross_interface() {
+    let file_class = TypeMeta::RuntimeClass {
+        namespace: "Tests".into(),
+        name: "AlphaItem".into(),
+        default_interface: None,
+    };
+    let folder_class = TypeMeta::RuntimeClass {
+        namespace: "Tests".into(),
+        name: "BetaItem".into(),
+        default_interface: None,
+    };
+    let point_struct = TypeMeta::Struct {
+        namespace: "Tests".into(),
+        name: "Pt".into(),
+        fields: vec![
+            FieldMeta {
+                name: "X".into(),
+                typ: TypeMeta::F32,
+            },
+            FieldMeta {
+                name: "Y".into(),
+                typ: TypeMeta::F32,
+            },
+        ],
+    };
+    let size_struct = TypeMeta::Struct {
+        namespace: "Tests".into(),
+        name: "Sz".into(),
+        fields: vec![
+            FieldMeta {
+                name: "Width".into(),
+                typ: TypeMeta::F32,
+            },
+            FieldMeta {
+                name: "Height".into(),
+                typ: TypeMeta::F32,
+            },
+        ],
+    };
+
+    let dispatcher_class = ClassMeta {
+        namespace: "Tests".into(),
+        name: "Dispatcher".into(),
+        full_name: "Tests.Dispatcher".into(),
+        default_interface: Some(InterfaceMeta {
+            namespace: "Tests".into(),
+            name: "IDispatcher".into(),
+            iid: "1111aaaa-2222-3333-4444-555555555555".into(),
+            methods: vec![
+                // Same-arity NamedObject vs NamedObject
+                MethodMeta {
+                    name: "Process".into(),
+                    raw_name: "ProcessAlpha".into(),
+                    vtable_index: 6,
+                    params: vec![param("item", file_class.clone())],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Process".into(),
+                    raw_name: "ProcessBeta".into(),
+                    vtable_index: 7,
+                    params: vec![param("item", folder_class.clone())],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                // Same-arity ByteArray vs NamedObject
+                MethodMeta {
+                    name: "Send".into(),
+                    raw_name: "SendItem".into(),
+                    vtable_index: 8,
+                    params: vec![param("item", file_class.clone())],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Send".into(),
+                    raw_name: "SendBytes".into(),
+                    vtable_index: 9,
+                    params: vec![param("bytes", TypeMeta::Array(Box::new(TypeMeta::U8)))],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                // Same-arity BigInt (u64) vs String (safe JS numbers must route to u64!)
+                MethodMeta {
+                    name: "Find".into(),
+                    raw_name: "FindByName".into(),
+                    vtable_index: 10,
+                    params: vec![param("name", TypeMeta::String)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Find".into(),
+                    raw_name: "FindById".into(),
+                    vtable_index: 11,
+                    params: vec![param("id", TypeMeta::U64)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                // Same-arity Struct vs Struct
+                MethodMeta {
+                    name: "Measure".into(),
+                    raw_name: "MeasurePt".into(),
+                    vtable_index: 12,
+                    params: vec![param("pt", point_struct)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Measure".into(),
+                    raw_name: "MeasureSz".into(),
+                    vtable_index: 13,
+                    params: vec![param("sz", size_struct)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                // Same-name instance vs static method must stay separate
+                MethodMeta {
+                    name: "Ping".into(),
+                    raw_name: "Ping".into(),
+                    vtable_index: 14,
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }),
+        static_interfaces: vec![InterfaceMeta {
+            namespace: "Tests".into(),
+            name: "IDispatcherStatics".into(),
+            iid: "2222aaaa-2222-3333-4444-555555555555".into(),
+            methods: vec![MethodMeta {
+                name: "Ping".into(),
+                raw_name: "Ping".into(),
+                vtable_index: 6,
+                return_type: Some(TypeMeta::I32),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let known = HashSet::from(["Dispatcher".into(), "AlphaItem".into(), "BetaItem".into()]);
+    let projected = project::project_class(
+        &Default::default(),
+        &dispatcher_class,
+        &known,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    let js = render_js::render(&projected);
+    assert!(
+        !js.contains("typeof args[0] !== 'string'"),
+        "must not emit bogus fallback shadowing:\n{js}"
+    );
+
+    // Also test unflattened cross-interface overloads (<, ==, > arities) via ProjectedFile directly!
+    let make_method =
+        |name: &str, params: Vec<(&str, &str, JsArgumentKind)>, slot: usize| -> ProjectedMethod {
+            ProjectedMethod {
+                name: name.into(),
+                doc: None,
+                params: params
+                    .iter()
+                    .map(|(p, t, _)| ProjectedParam {
+                        name: (*p).into(),
+                        ts_type: (*t).into(),
+                        optional: false,
+                        delegate_wrap: None,
+                    })
+                    .collect(),
+                argument_kinds: params.into_iter().map(|(_, _, k)| Some(k)).collect(),
+                return_type: "number".into(),
+                async_kind: AsyncKind::None,
+                is_static: false,
+                invoke_expr: String::new(),
+                sync_return_expr: Some(format!("{slot}")),
+                async_convert_v: None,
+                progress_convert: None,
+                is_void: false,
+                array_return_expr: None,
+                delegate_wraps: vec![],
+                js_only: false,
+                overload_of: None,
+                target_cast_iid: None,
+            }
+        };
+
+    let cross_file = ProjectedFile {
+        name: "CrossHost".into(),
+        flags_helper: String::new(),
+        imports: vec![ProjectedImport {
+            symbols: vec!["WinGuid".into()],
+            from: "@microsoft/dynwinrt".into(),
+            runtime_only: false,
+            dts_only: false,
+            is_runtime_package: true,
+        }],
+        iid_consts: vec![ProjectedIidConst {
+            name: "IID_ICross2".into(),
+            rhs_expr: "WinGuid.parse('3333aaaa-2222-3333-4444-555555555555')".into(),
+            ts_type: "WinGuid".into(),
+            exported: false,
+        }],
+        registrations: vec![],
+        structs: vec![],
+        classes: vec![ProjectedClass {
+            name: "CrossHost".into(),
+            doc: None,
+            members: vec![ProjectedMember::Method(make_method(
+                "run",
+                vec![
+                    ("a", "string", JsArgumentKind::String),
+                    ("b", "number", JsArgumentKind::Number),
+                ],
+                200,
+            ))],
+            required_ifaces: vec![ProjectedRequiredIface {
+                name: "ICross2".into(),
+                iid: "3333aaaa-2222-3333-4444-555555555555".into(),
+                disposition: RequiredIfaceDisposition::InlineWrapper,
+                members: vec![
+                    // Fewer args (< main_required)
+                    ProjectedMember::Method(make_method(
+                        "run",
+                        vec![("a", "string", JsArgumentKind::String)],
+                        100,
+                    )),
+                    // Same arity (== main_required), different type
+                    ProjectedMember::Method(make_method(
+                        "run",
+                        vec![
+                            ("a", "number", JsArgumentKind::Number),
+                            ("b", "number", JsArgumentKind::Number),
+                        ],
+                        201,
+                    )),
+                    // More args (> main_required)
+                    ProjectedMember::Method(make_method(
+                        "run",
+                        vec![
+                            ("a", "string", JsArgumentKind::String),
+                            ("b", "number", JsArgumentKind::Number),
+                            ("c", "boolean", JsArgumentKind::Boolean),
+                        ],
+                        300,
+                    )),
+                ],
+                registration: None,
+                has_static_from: true,
+                has_parameterized_cast: false,
+            }],
+            static_cache_fields: vec![],
+            static_accessors: vec![],
+        }],
+        enums: vec![],
+        ifaces: vec![],
+        delegates: vec![],
+        needs_unwrap_helper: false,
+        needs_activation_factory: false,
+    };
+    let cross_js = render_js::render(&cross_file);
+
+    run_node(&format!(
+        r#"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+
+class AlphaItem {{ constructor() {{ this._obj = {{ kind: 'alpha' }}; }} }}
+class BetaItem {{ constructor() {{ this._obj = {{ kind: 'beta' }}; }} }}
+class DynWinRtArray {{
+  static fromUint8Array(b) {{ return {{ toValue: () => ({{ kind: 'u8arr', b }}) }}; }}
+  static fromU8Values(a) {{ return {{ toValue: () => ({{ kind: 'u8vec', a }}) }}; }}
+}}
+const sig = {{ addIn() {{ return this; }}, addOut() {{ return this; }} }};
+const runtime = {{
+  WinGuid: {{ parse: v => v }},
+  DynWinRtType: {{
+    i32() {{}}, u8() {{}}, u64() {{}}, f32() {{}}, hstring() {{}}, object() {{}}, arrayType() {{}},
+    structType() {{}}, runtimeClass() {{}},
+    registerInterface(name) {{
+      return {{
+        addMethod() {{ return this; }},
+        method(slot) {{
+          return {{
+            invoke() {{ return {{ toNumber: () => (name === 'IDispatcherStatics' ? 1000 + slot : slot) }}; }},
+          }};
+        }},
+      }};
+    }},
+  }},
+  DynWinRtMethodSig: function() {{ return sig; }},
+  DynWinRtArray,
+  DynWinRtStruct: {{
+    create() {{
+      return {{ setF32() {{}}, toValue: () => ({{}}), release() {{}} }};
+    }},
+  }},
+  DynWinRtValue: {{
+    hstring: v => v, u64: v => v, nullValue: () => null,
+    activationFactory: () => ({{ cast: () => ({{}}) }}),
+  }},
+}};
+let viewReleases = 0;
+const lifetime = {{
+  trackProjectedValue: v => v,
+  castProjectedValueBorrowed: (v, iid) => v.cast(iid),
+  castProjectedValueOwned: (v, iid) => v.cast(iid),
+  releaseProjected(w) {{ w._obj.release(); }},
+}};
+
+const mod = {{}};
+vm.runInNewContext({}, {{
+  exports: mod,
+  Uint8Array,
+  Buffer,
+  require(id) {{
+    if (id === '@microsoft/dynwinrt') return runtime;
+    if (id === './AlphaItem.js') return {{ AlphaItem }};
+    if (id === './BetaItem.js') return {{ BetaItem }};
+    if (id === './lifetime.js') return lifetime;
+    throw new Error('unexpected require: ' + id);
+  }},
+}});
+
+const d = Object.assign(Object.create(mod.Dispatcher.prototype), {{ _obj: {{}} }});
+assert.equal(d.process(new AlphaItem()), 6);
+assert.equal(d.process(new BetaItem()), 7);
+assert.equal(d.send(new AlphaItem()), 8);
+assert.equal(d.send(new Uint8Array([1, 2, 3])), 9);
+assert.equal(d.send(Buffer.from([4, 5])), 9);
+assert.equal(d.send([6, 7]), 9);
+assert.equal(d.find('hello'), 10);
+assert.equal(d.find(42n), 11);
+assert.equal(d.find(42), 11, 'safe JS integer must route to u64 overload when no number peer competes');
+assert.equal(d.measure({{ x: 1, y: 2 }}), 12);
+assert.equal(d.measure({{ width: 3, height: 4 }}), 13);
+assert.equal(d.ping(), 14);
+assert.equal(mod.Dispatcher.ping(), 1006);
+
+const crossMod = {{}};
+vm.runInNewContext({}, {{
+  exports: crossMod,
+  AbortSignal,
+  require(id) {{
+    if (id === '@microsoft/dynwinrt') return runtime;
+    if (id === './lifetime.js') return lifetime;
+    throw new Error('unexpected require: ' + id);
+  }},
+}});
+let crossCasts = 0;
+const host = Object.assign(Object.create(crossMod.CrossHost.prototype), {{
+  _obj: {{
+    cast() {{
+      crossCasts++;
+      return {{ release() {{ viewReleases++; }} }};
+    }},
+  }},
+}});
+// Cross-interface overloads with <, ==, and > arities all dispatch and release their temporary views
+assert.equal(host.run('only-one'), 100);
+assert.equal(host.run('two', 2), 200);
+assert.equal(host.run(1, 2), 201);
+assert.equal(host.run('three', 2, true), 300);
+assert.equal(crossCasts, 3);
+assert.equal(viewReleases, 3, 'every temporary cross-interface view must be released');
+"#,
+        serde_json::to_string(&js).unwrap(),
+        serde_json::to_string(&cross_js).unwrap(),
+    ));
+}
+
+// ============================================================================
+// B20: Nullable RuntimeClass elements in vector_item_wrap_expr
+// ============================================================================
+
+#[test]
+fn b20_nullable_runtime_class_elements_in_vectors_maps_and_pass_arrays() {
+    let uri_type = TypeMeta::RuntimeClass {
+        namespace: "Windows.Foundation".into(),
+        name: "Uri".into(),
+        default_interface: Some(Box::new(TypeMeta::Interface {
+            namespace: "Windows.Foundation".into(),
+            name: "IUriRuntimeClass".into(),
+            iid: "9e365e57-48b2-4160-956f-c7385120bbfc".into(),
+        })),
+    };
+    let vec_type = TypeMeta::Parameterized {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IVector`1".into(),
+        piid: PIID_IVECTOR.into(),
+        args: vec![uri_type.clone()],
+    };
+    let map_type = TypeMeta::Parameterized {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IMap`2".into(),
+        piid: PIID_IMAP.into(),
+        args: vec![TypeMeta::String, uri_type.clone()],
+    };
+    let arr_type = TypeMeta::Array(Box::new(uri_type.clone()));
+
+    let probe = InterfaceMeta {
+        namespace: "Tests".into(),
+        name: "INullableUriConsumer".into(),
+        iid: "55551111-2222-3333-4444-555555555555".into(),
+        methods: vec![
+            MethodMeta {
+                name: "TakeVector".into(),
+                raw_name: "TakeVector".into(),
+                vtable_index: 6,
+                params: vec![param("items", vec_type)],
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "TakeMap".into(),
+                raw_name: "TakeMap".into(),
+                vtable_index: 7,
+                params: vec![param("items", map_type)],
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "TakeArray".into(),
+                raw_name: "TakeArray".into(),
+                vtable_index: 8,
+                params: vec![param("items", arr_type)],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let js = render_js::render(&project::project_interface(
+        &Default::default(),
+        &probe,
+        &HashSet::from(["Uri".into(), "INullableUriConsumer".into()]),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+
+    run_node(&format!(
+        r#"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+
+class DynWinRtValue {{
+  constructor(tag) {{ this.tag = tag; }}
+  isNull() {{ return this.tag === 'null'; }}
+  cast(iid) {{ return new DynWinRtValue('cast:' + this.tag + ':' + iid); }}
+  release() {{}}
+  static nullValue() {{ return new DynWinRtValue('null'); }}
+  static hstring(s) {{ return new DynWinRtValue('str:' + s); }}
+  static createVector(items) {{ return {{ cast: () => ({{ kind: 'vec', items }}) }}; }}
+  static createMap(keys, values) {{
+    return {{ cast: () => ({{ kind: 'map', keys, values }}), release() {{}} }};
+  }}
+}}
+const DynWinRtArray = {{
+  fromObjectValues(items) {{ return {{ toValue: () => ({{ kind: 'arr', items }}) }}; }},
+}};
+const seen = [];
+const sig = {{ addIn() {{ return this; }}, addOut() {{ return this; }} }};
+const runtime = {{
+  WinGuid: {{ parse: v => v }},
+  DynWinRtType: {{
+    hstring() {{}}, interface() {{}}, runtimeClass() {{}}, arrayType() {{}},
+    parameterized() {{ return {{ iid: () => 'piid' }}; }},
+    registerInterface() {{
+      return {{
+        addMethod() {{ return this; }},
+        method(slot) {{ return {{ invoke(_obj, [arg]) {{ seen.push([slot, arg]); }} }}; }},
+      }};
+    }},
+  }},
+  DynWinRtMethodSig: function() {{ return sig; }},
+  DynWinRtValue,
+  DynWinRtArray,
+}};
+const lifetime = {{
+  trackProjectedValue: v => v,
+  castProjectedValueBorrowed: (v, iid) => v.cast(iid),
+}};
+const mod = {{}};
+vm.runInNewContext({}, {{
+  exports: mod,
+  Map,
+  require(id) {{
+    if (id === '@microsoft/dynwinrt') return runtime;
+    if (id === './lifetime.js') return lifetime;
+    return {{}};
+  }},
+}});
+
+const consumer = new mod.INullableUriConsumer({{}});
+const uri = {{ _obj: new DynWinRtValue('uri') }};
+consumer.takeVector([uri, null]);
+consumer.takeMap(new Map([['a', uri], ['b', null]]));
+consumer.takeArray([uri, null]);
+
+assert.equal(seen[0][1].items[0].tag, 'cast:uri:9e365e57-48b2-4160-956f-c7385120bbfc');
+assert.equal(seen[0][1].items[1].tag, 'null');
+assert.equal(seen[1][1].values[0].tag, 'cast:uri:9e365e57-48b2-4160-956f-c7385120bbfc');
+assert.equal(seen[1][1].values[1].tag, 'null');
+assert.equal(seen[2][1].items[0].tag, 'cast:uri:9e365e57-48b2-4160-956f-c7385120bbfc');
+assert.equal(seen[2][1].items[1].tag, 'null');
+"#,
+        serde_json::to_string(&js).unwrap(),
+    ));
+}
+
+// ============================================================================
+// C09: IMap / IMapView iteration protocol, delete(): boolean, set(): this
+// ============================================================================
+
+#[test]
+fn c09_map_iteration_protocol_handle_cleanup_delete_and_set() {
+    let map_iface = InterfaceMeta {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IMap_String_Int32".into(),
+        iid: PIID_IMAP.into(),
+        generic_piid: Some(PIID_IMAP.into()),
+        generic_args: vec![TypeMeta::String, TypeMeta::I32],
+        methods: vec![
+            MethodMeta {
+                name: "Lookup".into(),
+                raw_name: "Lookup".into(),
+                vtable_index: 6,
+                params: vec![param("key", TypeMeta::String)],
+                return_type: Some(TypeMeta::I32),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "get_Size".into(),
+                raw_name: "get_Size".into(),
+                vtable_index: 7,
+                return_type: Some(TypeMeta::U32),
+                is_property_getter: true,
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "HasKey".into(),
+                raw_name: "HasKey".into(),
+                vtable_index: 8,
+                params: vec![param("key", TypeMeta::String)],
+                return_type: Some(TypeMeta::Bool),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "Insert".into(),
+                raw_name: "Insert".into(),
+                vtable_index: 10,
+                params: vec![
+                    param("key", TypeMeta::String),
+                    param("value", TypeMeta::I32),
+                ],
+                return_type: Some(TypeMeta::Bool),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "Remove".into(),
+                raw_name: "Remove".into(),
+                vtable_index: 11,
+                params: vec![param("key", TypeMeta::String)],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    // Also test a class where IIterable appears BEFORE IMap in required_interfaces!
+    let kvp_type = TypeMeta::Parameterized {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IKeyValuePair`2".into(),
+        piid: PIID_IKVP.into(),
+        args: vec![TypeMeta::String, TypeMeta::I32],
+    };
+    let iterable_iface = InterfaceMeta {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IIterable_Kvp".into(),
+        iid: PIID_IITERABLE.into(),
+        generic_piid: Some(PIID_IITERABLE.into()),
+        generic_args: vec![kvp_type.clone()],
+        methods: vec![MethodMeta {
+            name: "First".into(),
+            raw_name: "First".into(),
+            vtable_index: 6,
+            return_type: Some(TypeMeta::Parameterized {
+                namespace: "Windows.Foundation.Collections".into(),
+                name: "IIterator`1".into(),
+                piid: PIID_IITERATOR.into(),
+                args: vec![kvp_type],
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let map_class = ClassMeta {
+        namespace: "Tests".into(),
+        name: "ScoreMap".into(),
+        full_name: "Tests.ScoreMap".into(),
+        default_interface: Some(InterfaceMeta {
+            namespace: "Tests".into(),
+            name: "IScoreMap".into(),
+            iid: "66661111-2222-3333-4444-555555555555".into(),
+            ..Default::default()
+        }),
+        required_interfaces: vec![iterable_iface, map_iface.clone()],
+        ..Default::default()
+    };
+
+    let map_proj = project::project_interface(
+        &Default::default(),
+        &map_iface,
+        &HashSet::from(["IMap_String_Int32".into()]),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    let map_js = render_js::render(&map_proj);
+    let map_dts = render_dts::render(&map_proj);
+
+    let class_proj = project::project_class(
+        &Default::default(),
+        &map_class,
+        &HashSet::from(["ScoreMap".into()]),
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    let class_js = render_js::render(&class_proj);
+    let class_dts = render_dts::render(&class_proj);
+
+    assert!(
+        map_dts.contains("delete(key: string): boolean;"),
+        "{map_dts}"
+    );
+    assert!(
+        map_dts.contains("set(key: string, value: number): this;"),
+        "{map_dts}"
+    );
+    assert!(
+        map_dts.contains("[Symbol.iterator](): IterableIterator<[string, number]>;"),
+        "{map_dts}"
+    );
+    assert!(
+        class_dts.contains("[Symbol.iterator](): IterableIterator<[string, number]>;"),
+        "Map [Symbol.iterator] must supersede IIterable even when IIterable comes first:\n{class_dts}"
+    );
+
+    run_node(&format!(
+        r#"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+
+function makeRuntime() {{
+  const data = new Map([['a', 1], ['b', 2], ['c', 3]]);
+  const stats = {{ srcCasts: 0, srcReleases: 0, itCreated: 0, itReleases: 0, pairCreated: 0, pairReleases: 0, keyReads: 0, valReads: 0, removes: 0 }};
+  const sig = {{ addIn() {{ return this; }}, addOut() {{ return this; }}, addOutFill() {{ return this; }} }};
+  const runtime = {{
+    WinGuid: {{ parse: v => v }},
+    DynWinRtType: {{
+      hstring() {{ return 'hstring'; }},
+      i32() {{ return 'i32'; }},
+      u32() {{ return 'u32'; }},
+      boolType() {{ return 'bool'; }},
+      arrayType(t) {{ return ['arr', t]; }},
+      parameterized(piid, args) {{ return {{ piid, args, iid: () => piid }}; }},
+      registerInterface(name) {{
+        return {{
+          addMethod() {{ return this; }},
+          method(slot) {{
+            if (name === 'IIterable' && slot === 6) {{
+              return {{
+                invoke() {{
+                  stats.itCreated++;
+                  const entries = [...data.entries()];
+                  return {{
+                    entries,
+                    idx: 0,
+                    isNull: () => false,
+                    release() {{ stats.itReleases++; }},
+                  }};
+                }},
+              }};
+            }}
+            if (name === 'IIterator') {{
+              if (slot === 7) return {{ invoke(it) {{ return {{ toBool: () => it.idx < it.entries.length }}; }} }};
+              if (slot === 6) return {{
+                invoke(it) {{
+                  stats.pairCreated++;
+                  const [k, v] = it.entries[it.idx];
+                  return {{ k, v, isNull: () => false, release() {{ stats.pairReleases++; }} }};
+                }},
+              }};
+              if (slot === 8) return {{ invoke(it) {{ it.idx++; return {{ toBool: () => it.idx < it.entries.length }}; }} }};
+            }}
+            if (name === 'IKeyValuePair') {{
+              if (slot === 6) return {{ invoke(pair) {{ stats.keyReads++; return {{ toString: () => pair.k }}; }} }};
+              if (slot === 7) return {{ invoke(pair) {{ stats.valReads++; return {{ toNumber: () => pair.v }}; }} }};
+            }}
+            if (name === 'IMap_String_Int32') {{
+              if (slot === 6) return {{ invoke(_obj, [k]) {{ return {{ toNumber: () => data.get(k) }}; }} }};
+              if (slot === 7) return {{ invoke() {{ return {{ toNumber: () => data.size }}; }} }};
+              if (slot === 8) return {{ invoke(_obj, [k]) {{ return {{ toBool: () => data.has(k) }}; }} }};
+              if (slot === 10) return {{ invoke(_obj, [k, v]) {{ const existed = data.has(k); data.set(k, v); return {{ toBool: () => existed }}; }} }};
+              if (slot === 11) return {{
+                invoke(_obj, [k]) {{
+                  stats.removes++;
+                  if (!data.has(k)) throw new Error('E_BOUNDS');
+                  data.delete(k);
+                }},
+              }};
+            }}
+            throw new Error('unexpected ' + name + ':' + slot);
+          }},
+        }};
+      }},
+    }},
+    DynWinRtMethodSig: function() {{ return sig; }},
+    DynWinRtValue: {{ hstring: s => s, i32: n => n }},
+  }};
+  const lifetime = {{
+    trackProjectedValue: v => v,
+    castProjectedValueBorrowed: (v, iid) => v.cast(iid),
+    castProjectedValueOwned: (v, iid) => v.cast(iid),
+  }};
+  const makeObj = () => ({{
+    cast() {{
+      stats.srcCasts++;
+      return {{
+        cast() {{
+          stats.srcCasts++;
+          return {{ release() {{ stats.srcReleases++; }} }};
+        }},
+        release() {{ stats.srcReleases++; }},
+      }};
+    }},
+    release() {{}},
+  }});
+  return {{ runtime, lifetime, stats, makeObj }};
+}}
+
+for (const [label, source, exportName, isClass] of [
+  ['IMap', {}, 'IMap_String_Int32', false],
+  ['ScoreMap', {}, 'ScoreMap', true],
+]) {{
+  const {{ runtime, lifetime, stats, makeObj }} = makeRuntime();
+  const mod = {{}};
+  new Function('exports', 'require', source)(mod, (id) => {{
+    if (id === '@microsoft/dynwinrt') return runtime;
+    if (id === './lifetime.js') return lifetime;
+    return {{}};
+  }});
+  const map = isClass
+    ? Object.assign(Object.create(mod[exportName].prototype), {{ _obj: makeObj() }})
+    : new mod[exportName](makeObj());
+
+  // Full iteration: Symbol.iterator, entries, keys, values, forEach
+  assert.deepEqual([...map], [['a', 1], ['b', 2], ['c', 3]], label);
+  assert.deepEqual([...map.entries()], [['a', 1], ['b', 2], ['c', 3]], label);
+
+  const valReadsBeforeKeys = stats.valReads;
+  assert.deepEqual([...map.keys()], ['a', 'b', 'c'], label);
+  assert.equal(stats.valReads, valReadsBeforeKeys, label + ': keys() must not read values');
+
+  const keyReadsBeforeVals = stats.keyReads;
+  assert.deepEqual([...map.values()], [1, 2, 3], label);
+  assert.equal(stats.keyReads, keyReadsBeforeVals, label + ': values() must not read keys');
+
+  const seen = [];
+  const ctx = {{ tag: 'ctx' }};
+  map.forEach(function(value, key, m) {{
+    assert.equal(this, ctx);
+    assert.equal(m, map);
+    seen.push([key, value]);
+  }}, ctx);
+  assert.deepEqual(seen, [['a', 1], ['b', 2], ['c', 3]], label);
+
+  // Early break releases every handle deterministically
+  for (const [k] of map) {{
+    assert.equal(k, 'a');
+    break;
+  }}
+
+  // delete() returns boolean without throwing on missing key
+  assert.equal(map.delete('missing'), false, label);
+  assert.equal(stats.removes, 0, label + ': delete(missing) must not call Remove');
+  assert.equal(map.delete('b'), true, label);
+  assert.equal(map.delete('b'), false, label);
+
+  // set() returns this for chaining
+  assert.equal(map.set('d', 4).set('e', 5), map, label);
+  assert.equal(map.get('d'), 4, label);
+  assert.equal(map.get('e'), 5, label);
+
+  // Release the wrapper itself before checking zero leaked handles
+  if (!isClass) map._obj.release();
+  assert.equal(stats.srcReleases, stats.srcCasts, label + ': leaked cast handle');
+  assert.equal(stats.itReleases, stats.itCreated, label + ': leaked iterator handle');
+  assert.equal(stats.pairReleases, stats.pairCreated, label + ': leaked pair handle');
+}}
+"#,
+        serde_json::to_string(&map_js).unwrap(),
+        serde_json::to_string(&class_js).unwrap(),
+    ));
+
+    if let Some(tsc) = support::resolve_tsc() {
+        let tmp = support::TempDir::new("c09-map-types");
+        fs::write(tmp.path().join("IMap_String_Int32.d.ts"), &map_dts).unwrap();
+        fs::write(tmp.path().join("ScoreMap.d.ts"), &class_dts).unwrap();
+        fs::write(
+            tmp.path().join("IKeyValuePair_String_Int32.d.ts"),
+            "export declare class IKeyValuePair_String_Int32 { readonly key: string; readonly value: number; }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("IIterator_WindowsFoundationCollectionsIKeyValuePair_String_Int32_g18a7653b50bac168.d.ts"),
+            "import { IKeyValuePair_String_Int32 } from './IKeyValuePair_String_Int32.js';\n\
+             export declare class IIterator_WindowsFoundationCollectionsIKeyValuePair_String_Int32_g18a7653b50bac168 {\n\
+             [Symbol.iterator](): IterableIterator<IKeyValuePair_String_Int32>;\n\
+             }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("consumer.ts"),
+            r#"import { IMap_String_Int32 } from './IMap_String_Int32.js';
+import { ScoreMap } from './ScoreMap.js';
+
+declare const map: IMap_String_Int32;
+declare const scoreMap: ScoreMap;
+
+for (const [k, v] of map) {
+    const key: string = k;
+    const val: number = v;
+    void [key, val];
+}
+for (const [k, v] of scoreMap) {
+    const key: string = k;
+    const val: number = v;
+    void [key, val];
+}
+const keys: IterableIterator<string> = map.keys();
+const vals: IterableIterator<number> = map.values();
+const entries: IterableIterator<[string, number]> = map.entries();
+map.forEach((v: number, k: string, m: IMap_String_Int32) => { void [v, k, m]; });
+const deleted: boolean = map.delete('a');
+const chained: IMap_String_Int32 = map.set('x', 1).set('y', 2);
+
+// @ts-expect-error delete() returns boolean, not void-only / string.
+const wrongDeleted: string = map.delete('a');
+// @ts-expect-error forEach passes (value, key), not (key, value).
+map.forEach((k: string, v: number) => { void [k, v]; });
+
+void [keys, vals, entries, deleted, chained, wrongDeleted];
+"#,
+        )
+        .unwrap();
+        support::write_winrt_runtime_stub(tmp.path());
+        support::run_strict_tsc(&tsc, tmp.path());
+    }
+}
+
+// ============================================================================
+// E13: Standalone interface scope tracking & temporary handle cleanup
+// ============================================================================
+
+#[test]
+fn e13_standalone_interfaces_async_op_structs_and_collections_release_handles() {
+    let inner_struct = TypeMeta::Struct {
+        namespace: "Tests".into(),
+        name: "Inner".into(),
+        fields: vec![FieldMeta {
+            name: "N".into(),
+            typ: TypeMeta::I32,
+        }],
+    };
+    let outer_struct = TypeMeta::Struct {
+        namespace: "Tests".into(),
+        name: "Outer".into(),
+        fields: vec![FieldMeta {
+            name: "Child".into(),
+            typ: inner_struct,
+        }],
+    };
+
+    let stringable = InterfaceMeta {
+        namespace: "Windows.Foundation".into(),
+        name: "IStringable".into(),
+        iid: ISTRINGABLE_IID.into(),
+        methods: vec![MethodMeta {
+            name: "ToString".into(),
+            raw_name: "ToString".into(),
+            vtable_index: 6,
+            return_type: Some(TypeMeta::String),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let closable = InterfaceMeta {
+        namespace: "Windows.Foundation".into(),
+        name: "IClosable".into(),
+        iid: ICLOSABLE_IID.into(),
+        methods: vec![MethodMeta {
+            name: "Close".into(),
+            raw_name: "Close".into(),
+            vtable_index: 6,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let iterator_iface = InterfaceMeta {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IIterator_String".into(),
+        iid: PIID_IITERATOR.into(),
+        generic_piid: Some(PIID_IITERATOR.into()),
+        generic_args: vec![TypeMeta::String],
+        methods: vec![MethodMeta {
+            name: "get_HasCurrent".into(),
+            raw_name: "get_HasCurrent".into(),
+            vtable_index: 7,
+            return_type: Some(TypeMeta::Bool),
+            is_property_getter: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let obs_vec_iface = InterfaceMeta {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IObservableVector_String".into(),
+        iid: PIID_IOBSERVABLE_VECTOR.into(),
+        generic_piid: Some(PIID_IOBSERVABLE_VECTOR.into()),
+        generic_args: vec![TypeMeta::String],
+        methods: vec![
+            MethodMeta {
+                name: "add_VectorChanged".into(),
+                raw_name: "add_VectorChanged".into(),
+                vtable_index: 6,
+                params: vec![param("handler", TypeMeta::Object)],
+                return_type: Some(TypeMeta::I64),
+                is_event_add: true,
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "remove_VectorChanged".into(),
+                raw_name: "remove_VectorChanged".into(),
+                vtable_index: 7,
+                params: vec![param("token", TypeMeta::I64)],
+                is_event_remove: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let vec_iface = InterfaceMeta {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IVector_String".into(),
+        iid: PIID_IVECTOR.into(),
+        generic_piid: Some(PIID_IVECTOR.into()),
+        generic_args: vec![TypeMeta::String],
+        methods: vec![],
+        ..Default::default()
+    };
+    let host_class = ClassMeta {
+        namespace: "Tests".into(),
+        name: "ResourceHost".into(),
+        full_name: "Tests.ResourceHost".into(),
+        default_interface: Some(InterfaceMeta {
+            namespace: "Tests".into(),
+            name: "IResourceHost".into(),
+            iid: "77771111-2222-3333-4444-555555555555".into(),
+            methods: vec![
+                MethodMeta {
+                    name: "RunAsync".into(),
+                    raw_name: "RunAsync".into(),
+                    vtable_index: 6,
+                    return_type: Some(TypeMeta::AsyncOperation(Box::new(TypeMeta::I32))),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "EchoOuter".into(),
+                    raw_name: "EchoOuter".into(),
+                    vtable_index: 7,
+                    params: vec![param("value", outer_struct.clone())],
+                    return_type: Some(outer_struct),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }),
+        required_interfaces: vec![stringable.clone(), closable.clone()],
+        ..Default::default()
+    };
+
+    let known = HashSet::from([
+        "ResourceHost".into(),
+        "IStringable".into(),
+        "IClosable".into(),
+        "IIterator_String".into(),
+        "IObservableVector_String".into(),
+        "IVector_String".into(),
+    ]);
+    let shared = HashSet::from([ISTRINGABLE_IID.into(), ICLOSABLE_IID.into()]);
+
+    let stringable_js = render_js::render(&project::project_interface(
+        &Default::default(),
+        &stringable,
+        &known,
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    let closable_js = render_js::render(&project::project_interface(
+        &Default::default(),
+        &closable,
+        &known,
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    let iter_js = render_js::render(&project::project_interface(
+        &Default::default(),
+        &iterator_iface,
+        &known,
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    let vec_js = render_js::render(&project::project_interface(
+        &Default::default(),
+        &vec_iface,
+        &known,
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    let obs_vec_js = render_js::render(&project::project_interface(
+        &Default::default(),
+        &obs_vec_iface,
+        &known,
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    let host_js = render_js::render(&project::project_class(
+        &Default::default(),
+        &host_class,
+        &known,
+        &HashSet::new(),
+        &shared,
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+
+    // Generate the real lifetime.js using dynwinrt-codegen if Windows.winmd exists,
+    // otherwise construct an equivalent scope test harness.
+    let tmp = support::TempDir::new("e13-lifetime");
+    fs::write(tmp.path().join("IStringable.js"), &stringable_js).unwrap();
+    fs::write(tmp.path().join("IClosable.js"), &closable_js).unwrap();
+    fs::write(tmp.path().join("IIterator_String.js"), &iter_js).unwrap();
+    fs::write(tmp.path().join("IVector_String.js"), &vec_js).unwrap();
+    fs::write(tmp.path().join("IObservableVector_String.js"), &obs_vec_js).unwrap();
+    fs::write(tmp.path().join("ResourceHost.js"), &host_js).unwrap();
+
+    // Generate real lifetime.js from a real codegen run when Windows.winmd is present;
+    // keep this test self-contained by writing the canonical lifetime helper if needed.
+    if let Some(winmd) = support::resolve_windows_winmd() {
+        let lifetime_dir = support::TempDir::new("e13-lifetime-src");
+        let status = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args([
+                "generate",
+                "--namespace",
+                "Windows.Foundation",
+                "--class-name",
+                "Uri",
+                "--output",
+            ])
+            .arg(lifetime_dir.path())
+            .arg("--winmd")
+            .arg(winmd)
+            .status()
+            .expect("spawn dynwinrt-codegen");
+        assert!(status.success());
+        fs::copy(
+            lifetime_dir.path().join("lifetime.js"),
+            tmp.path().join("lifetime.js"),
+        )
+        .unwrap();
+    } else {
+        return;
+    }
+
+    let runtime_dir = tmp
+        .path()
+        .join("node_modules")
+        .join("@microsoft")
+        .join("dynwinrt");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    fs::write(
+        runtime_dir.join("index.js"),
+        r#"
+const stats = {
+  valueCreated: 0,
+  valueReleased: 0,
+  structCreated: 0,
+  structReleased: 0,
+  opReleased: 0,
+  opShouldReject: false,
+};
+class Handle {
+  constructor(tag) {
+    this.tag = tag;
+    this.released = 0;
+    stats.valueCreated++;
+  }
+  cast(iid) { return new Handle('cast:' + iid); }
+  release() {
+    if (this.released === 0) stats.valueReleased++;
+    this.released++;
+  }
+  toString() { return 'host-string'; }
+  toNumber() { return 77; }
+  asStruct() { return new StructHandle('unpacked'); }
+}
+class StructHandle {
+  constructor(tag) {
+    this.tag = tag;
+    this.released = 0;
+    this.child = null;
+    stats.structCreated++;
+  }
+  setI32(idx, val) {
+    if (val === -999) throw new RangeError('boom');
+    this.n = val;
+  }
+  getI32() { return this.n ?? 12; }
+  setStruct(_idx, s) { this.child = s; }
+  getStruct() { return new StructHandle('nested'); }
+  toValue() { return new Handle('struct-val'); }
+  release() {
+    if (this.released === 0) stats.structReleased++;
+    this.released++;
+  }
+}
+const sig = { addIn() { return this; }, addOut() { return this; } };
+module.exports = {
+  stats,
+  Handle,
+  StructHandle,
+  WinGuid: { parse: v => v },
+  DynWinRtType: {
+    i32() {}, boolType() {}, hstring() {}, iAsyncOperation() {},
+    structType() {}, parameterized(piid) { return { iid: () => piid }; },
+    registerInterface(name) {
+      return {
+        addMethod() { return this; },
+        method(slot) {
+          if (name === 'IResourceHost' && slot === 6) {
+            return {
+              invoke() {
+                return {
+                  cancel() {},
+                  toPromise() {
+                    return stats.opShouldReject
+                      ? Promise.reject(new Error('async failed'))
+                      : Promise.resolve({ toNumber: () => 99 });
+                  },
+                  release() { stats.opReleased++; },
+                };
+              },
+            };
+          }
+          if (name === 'IStringable' && slot === 6) {
+            return { invoke() { return { toString: () => 'ok-str' }; } };
+          }
+          if (name === 'IClosable' && slot === 6) {
+            return { invoke() {} };
+          }
+          return { invoke() { return new Handle('ret'); } };
+        },
+      };
+    },
+  },
+  DynWinRtMethodSig: function() { return sig; },
+  DynWinRtStruct: { create: () => new StructHandle('created') },
+  DynWinRtValue: {
+    hstring: s => new Handle('str:' + s),
+    createVector: () => new Handle('raw-vec'),
+  },
+};
+"#,
+    )
+    .unwrap();
+
+    let script = r#"
+const assert = require('node:assert/strict');
+const { stats, Handle } = require('@microsoft/dynwinrt');
+const { createProjectedLifetimeScope } = require('./lifetime.js');
+const { IStringable } = require('./IStringable.js');
+const { IIterator_String } = require('./IIterator_String.js');
+const { IVector_String } = require('./IVector_String.js');
+const { IObservableVector_String } = require('./IObservableVector_String.js');
+const { ResourceHost, unpackOuter, packOuter } = require('./ResourceHost.js');
+
+(async () => {
+  // 1. Standalone non-parameterized & parameterized interfaces tracked by ProjectedLifetimeScope
+  const scope = createProjectedLifetimeScope();
+  const borrowedSource = new Handle('borrowed');
+  const ownedSource = new Handle('owned');
+  const ownedIterSource = new Handle('owned-iter');
+
+  const s1 = IStringable.from(borrowedSource);
+  const s2 = new IStringable(ownedSource);
+  const itFrom = IIterator_String.from(borrowedSource);
+  const itNew = new IIterator_String(ownedIterSource);
+  assert.equal(borrowedSource.released, 0, 'from() must borrow caller handle');
+  assert.equal(ownedIterSource.released, 1, 'parameterized constructor must consume pre-cast owned handle');
+
+  // wrapper.as(IStringable) tracked by scope
+  const host = Object.assign(Object.create(ResourceHost.prototype), { _obj: borrowedSource });
+  const asStringable = host.as(IStringable);
+
+  // toString() and close() release their temporary views immediately
+  assert.equal(host.toString(), 'ok-str');
+  host.close();
+
+  // IVector.create and IObservableVector.create release temporary items and intermediate handles
+  const vec = IVector_String.create(['a', 'b']);
+  const obsVec = IObservableVector_String.create(['c']);
+  const asVec = obsVec.asVector();
+  assert.equal(obsVec._obj.released, 0, 'asVector() must borrow, not release observable handle');
+
+  scope.dispose();
+  assert.equal(s1._obj.released, 1, 'IStringable.from view released on scope.dispose');
+  assert.equal(s2._obj.released, 1, 'new IStringable view released on scope.dispose');
+  assert.equal(itFrom._obj.released, 1, 'IIterator.from view released on scope.dispose');
+  assert.equal(itNew._obj.released, 1, 'new IIterator view released on scope.dispose');
+  assert.equal(asStringable._obj.released, 1, 'wrapper.as() view released on scope.dispose');
+  assert.equal(vec._obj.released, 1, 'IVector.create released on scope.dispose');
+  assert.equal(obsVec._obj.released, 1, 'IObservableVector.create vector released on scope.dispose');
+  assert.equal(asVec._obj.released, 1, 'asVector() released on scope.dispose');
+  assert.equal(borrowedSource.released, 0, 'borrowed source remains unconsumed');
+  borrowedSource.release();
+  assert.equal(stats.valueReleased, stats.valueCreated, 'every native handle accounted for');
+
+  // 2. emit_abortable_async_body releases _op on both resolve and reject
+  assert.equal(await host.runAsync(), 99);
+  assert.equal(stats.opReleased, 1);
+  stats.opShouldReject = true;
+  await assert.rejects(() => host.runAsync(), /async failed/);
+  assert.equal(stats.opReleased, 2);
+
+  // 3. unpackOuter / packOuter deterministically release temporary & nested structs
+  const rawOuter = new Handle('outer');
+  const unpacked = unpackOuter(rawOuter);
+  assert.deepEqual(unpacked, { child: { n: 12 } });
+  rawOuter.release();
+  const packed = packOuter({ child: { n: 5 } });
+  packed.release();
+  assert.throws(() => packOuter({ child: { n: -999 } }), /boom/);
+  assert.equal(stats.structReleased, stats.structCreated, 'every temporary and failed DynWinRtStruct must be released');
+  assert.equal(stats.valueReleased, stats.valueCreated, 'every temporary nested struct value must be released');
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+    let output = Command::new("node")
+        .args(["-e", script])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run e13 node script");
+    assert!(
+        output.status.success(),
+        "E13 node script failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+fn review_regressions_handle_scope_isolation_qi_overloads_and_multi_param_struct_guards() {
+    // 1. DynWinRtImplementationHandle.value must NOT be prematurely released by an inner ProjectedLifetimeScope,
+    //    while explicit IFoo.fromImplementation(handle) MUST be tracked and released by the scope.
+    let stringable = InterfaceMeta {
+        namespace: "Windows.Foundation".into(),
+        name: "IStringable".into(),
+        iid: ISTRINGABLE_IID.into(),
+        methods: vec![MethodMeta {
+            name: "ToString".into(),
+            raw_name: "ToString".into(),
+            vtable_index: 6,
+            return_type: Some(TypeMeta::String),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let stringable_js = render_js::render(&project::project_interface(
+        &Default::default(),
+        &stringable,
+        &HashSet::from(["IStringable".into()]),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    assert!(
+        stringable_js.contains(
+            "(__get_withoutProjectedLifetimeScope())(() => this.fromImplementation(owner))"
+        ),
+        "{stringable_js}"
+    );
+
+    // 2. Two-pass QI probe for implementing WinRT objects, 3-way multi-param overload dispatch,
+    //    current==None multi-peer negation, and Struct vs Struct + Wrapper _obj exclusion.
+    let ifile = TypeMeta::Interface {
+        namespace: "Tests".into(),
+        name: "IFile".into(),
+        iid: "11110000-0000-0000-0000-000000000001".into(),
+    };
+    let istream = TypeMeta::Interface {
+        namespace: "Tests".into(),
+        name: "IStream".into(),
+        iid: "11110000-0000-0000-0000-000000000002".into(),
+    };
+    let pt = TypeMeta::Struct {
+        namespace: "Tests".into(),
+        name: "Pt".into(),
+        fields: vec![
+            FieldMeta {
+                name: "X".into(),
+                typ: TypeMeta::F32,
+            },
+            FieldMeta {
+                name: "Y".into(),
+                typ: TypeMeta::F32,
+            },
+        ],
+    };
+    let sz = TypeMeta::Struct {
+        namespace: "Tests".into(),
+        name: "Sz".into(),
+        fields: vec![
+            FieldMeta {
+                name: "Width".into(),
+                typ: TypeMeta::F32,
+            },
+            FieldMeta {
+                name: "Height".into(),
+                typ: TypeMeta::F32,
+            },
+        ],
+    };
+    let class = ClassMeta {
+        namespace: "Tests".into(),
+        name: "Router".into(),
+        full_name: "Tests.Router".into(),
+        default_interface: Some(InterfaceMeta {
+            namespace: "Tests".into(),
+            name: "IRouter".into(),
+            iid: "22220000-0000-0000-0000-000000000001".into(),
+            methods: vec![
+                // QI two-pass: IFile vs IStream vs Object
+                MethodMeta {
+                    name: "Open".into(),
+                    raw_name: "OpenObject".into(),
+                    vtable_index: 6,
+                    params: vec![param("target", TypeMeta::Object)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Open".into(),
+                    raw_name: "OpenFile".into(),
+                    vtable_index: 7,
+                    params: vec![param("target", ifile.clone())],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Open".into(),
+                    raw_name: "OpenStream".into(),
+                    vtable_index: 8,
+                    params: vec![param("target", istream.clone())],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                // 3-way multi-param: (Number, Array) vs (IFile, Number) vs (Object, Array)
+                MethodMeta {
+                    name: "Combine".into(),
+                    raw_name: "CombineNumArr".into(),
+                    vtable_index: 9,
+                    params: vec![
+                        param("a", TypeMeta::I32),
+                        param("b", TypeMeta::Array(Box::new(TypeMeta::I32))),
+                    ],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Combine".into(),
+                    raw_name: "CombineFileNum".into(),
+                    vtable_index: 10,
+                    params: vec![param("a", ifile.clone()), param("b", TypeMeta::I32)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Combine".into(),
+                    raw_name: "CombineObjArr".into(),
+                    vtable_index: 11,
+                    params: vec![
+                        param("a", TypeMeta::Object),
+                        param("b", TypeMeta::Array(Box::new(TypeMeta::I32))),
+                    ],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                // Struct vs Struct + Object wrapper with matching width/height getters
+                MethodMeta {
+                    name: "Layout".into(),
+                    raw_name: "LayoutObj".into(),
+                    vtable_index: 12,
+                    params: vec![param("target", TypeMeta::Object)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Layout".into(),
+                    raw_name: "LayoutPt".into(),
+                    vtable_index: 13,
+                    params: vec![param("target", pt)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Layout".into(),
+                    raw_name: "LayoutSz".into(),
+                    vtable_index: 14,
+                    params: vec![param("target", sz)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                // current == None (AsyncAction) + ByteArray vs (String, Number) vs (Number, Number)
+                MethodMeta {
+                    name: "Pipe".into(),
+                    raw_name: "PipeNum".into(),
+                    vtable_index: 15,
+                    params: vec![param("a", TypeMeta::I32), param("b", TypeMeta::I32)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Pipe".into(),
+                    raw_name: "PipeStr".into(),
+                    vtable_index: 16,
+                    params: vec![param("a", TypeMeta::String), param("b", TypeMeta::I32)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Pipe".into(),
+                    raw_name: "PipeAsync".into(),
+                    vtable_index: 17,
+                    params: vec![
+                        param("a", TypeMeta::AsyncAction),
+                        param("b", TypeMeta::Array(Box::new(TypeMeta::U8))),
+                    ],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let router_js = render_js::render(&project::project_class(
+        &Default::default(),
+        &class,
+        &HashSet::from(["Router".into(), "IFile".into(), "IStream".into()]),
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+
+    run_node(&format!(
+        r#"
+const assert = require('node:assert/strict');
+class IFile {{ constructor(o) {{ this._obj = o; }} }}
+class IStream {{ constructor(o) {{ this._obj = o; }} }}
+class DynWinRtArray {{
+  static fromI32Values(v) {{ return {{ toValue: () => v }}; }}
+  static fromUint8Array(v) {{ return {{ toValue: () => v }}; }}
+  static fromU8Values(v) {{ return {{ toValue: () => v }}; }}
+}}
+let probeCasts = 0, probeReleases = 0;
+function makeNative(iids) {{
+  return {{
+    isNull: () => false,
+    cast(iid) {{
+      if (!iids.includes(iid)) throw new Error('E_NOINTERFACE');
+      probeCasts++;
+      return {{ release() {{ probeReleases++; }} }};
+    }},
+  }};
+}}
+const sig = {{ addIn() {{ return this; }}, addOut() {{ return this; }} }};
+const runtime = {{
+  WinGuid: {{ parse: v => v }},
+  DynWinRtType: {{
+    i32() {{}}, u8() {{}}, f32() {{}}, hstring() {{}}, object() {{}}, interface() {{}},
+    arrayType() {{}}, structType() {{}}, iAsyncAction() {{}},
+    registerInterface() {{
+      return {{
+        addMethod() {{ return this; }},
+        method(slot) {{ return {{ invoke() {{ return {{ toNumber: () => slot }}; }} }}; }},
+      }};
+    }},
+  }},
+  DynWinRtMethodSig: function() {{ return sig; }},
+  DynWinRtArray,
+  DynWinRtStruct: {{ create: () => ({{ setF32() {{}}, toValue: () => ({{}}), release() {{}} }}) }},
+  DynWinRtValue: {{ i32: v => v, hstring: v => v, nullValue: () => null }},
+}};
+const lifetime = {{
+  trackProjectedValue: v => v,
+  castProjectedValueBorrowed: (v, iid) => v.cast(iid),
+  castProjectedValueOwned: (v, iid) => v.cast(iid),
+}};
+const mod = {{}};
+new Function('exports', 'require', {})(mod, (id) => {{
+  if (id === '@microsoft/dynwinrt') return runtime;
+  if (id === './IFile.js') return {{ IFile }};
+  if (id === './IStream.js') return {{ IStream }};
+  if (id === './lifetime.js') return lifetime;
+  throw new Error('unexpected require: ' + id);
+}});
+
+const r = Object.assign(Object.create(mod.Router.prototype), {{ _obj: {{}} }});
+
+// Two-pass QI dispatch: StorageFile (does NOT instanceof IFile) still routes to OpenFile via _canCast!
+const storageFile = {{ _obj: makeNative(['11110000-0000-0000-0000-000000000001']) }};
+const memStream = {{ _obj: makeNative(['11110000-0000-0000-0000-000000000002']) }};
+const plainObj = {{ _obj: makeNative([]) }};
+assert.equal(r.open(new IFile(makeNative([]))), 7, 'exact instanceof IFile hits Pass 1');
+assert.equal(r.open(new IStream(makeNative([]))), 8, 'exact instanceof IStream hits Pass 1');
+assert.equal(probeCasts, 0, 'exact instanceof must not invoke QI');
+assert.equal(r.open(storageFile), 7, 'implementing class must route to IFile via Pass 2 QI');
+assert.equal(r.open(memStream), 8, 'implementing class must route to IStream via Pass 2 QI');
+assert.equal(r.open(plainObj), 6, 'non-implementing object falls through to Object');
+assert.equal(probeReleases, probeCasts, 'every QI probe handle must be released immediately');
+
+// 3-way multi-param: Combine(Object, Array) is NOT dropped!
+assert.equal(r.combine(1, [2, 3]), 9);
+assert.equal(r.combine(storageFile, 5), 10);
+assert.equal(r.combine(plainObj, [2, 3]), 11);
+
+// Struct vs Struct + WinRT wrapper with width/height getters on prototype
+class FrameworkElement {{
+  constructor() {{ this._obj = makeNative([]); }}
+  get width() {{ return 100; }}
+  get height() {{ return 50; }}
+}}
+assert.equal(r.layout(new FrameworkElement()), 12, 'wrapper with width/height getters must NOT match Sz struct');
+assert.equal(r.layout({{ x: 1, y: 2 }}), 13);
+assert.equal(r.layout({{ width: 10, height: 20 }}), 14);
+
+// current==None multi-peer negation: Pipe(42, 99) must NOT be stolen by PipeAsync(None, ByteArray)!
+assert.equal(r.pipe(42, 99), 15);
+assert.equal(r.pipe('hi', 99), 16);
+assert.equal(r.pipe({{ asyncOp: true }}, new Uint8Array([1, 2])), 17);
+"#,
+        serde_json::to_string(&router_js).unwrap(),
+    ));
+}

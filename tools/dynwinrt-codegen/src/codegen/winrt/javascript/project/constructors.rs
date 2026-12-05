@@ -399,7 +399,14 @@ fn js_type_condition(index: usize, typ: &TypeMeta) -> Option<String> {
         TypeMeta::RuntimeClass { name, .. } => {
             Some(format!("{} instanceof {}", arg, ref_marker(name)))
         }
-        TypeMeta::Array(_) => Some(format!("Array.isArray({})", arg)),
+        TypeMeta::Array(inner) if matches!(inner.as_ref(), TypeMeta::U8) => Some(format!(
+            "({0} instanceof Uint8Array || Array.isArray({0}) || {0} instanceof DynWinRtArray)",
+            arg
+        )),
+        TypeMeta::Array(_) => Some(format!(
+            "(Array.isArray({0}) || {0} instanceof DynWinRtArray)",
+            arg
+        )),
         TypeMeta::Delegate { .. } => Some(format!("typeof {} === 'function'", arg)),
         TypeMeta::Object
         | TypeMeta::Interface { .. }

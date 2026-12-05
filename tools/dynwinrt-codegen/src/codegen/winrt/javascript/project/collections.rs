@@ -84,6 +84,7 @@ fn ts_array_from_items(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn project_collection_helpers(
     context: &JavaScriptProjectionContext,
     iface: &InterfaceMeta,
@@ -92,8 +93,11 @@ pub(super) fn project_collection_helpers(
     delegate_sigs: &HashMap<String, String>,
     members: &mut Vec<ProjectedMember>,
     imports: &mut Vec<ProjectedImport>,
-    object_expr: &str,
+    registrations: &mut Vec<String>,
+    target: InvokeTarget<'_>,
 ) {
+    let object_expr = target.obj_expr();
+    let target_cast_iid = target.cast_iid();
     let Some(piid) = iface.generic_piid.as_deref() else {
         return;
     };
@@ -208,7 +212,9 @@ pub(super) fn project_collection_helpers(
                     array_return_expr: None,
                     delegate_wraps: vec![],
                     progress_convert: None,
-                    js_only: false, overload_of: None,
+                    js_only: false,
+                    overload_of: None,
+                    target_cast_iid: target_cast_iid.clone(),
                 }));
             }
 
@@ -275,6 +281,7 @@ pub(super) fn project_collection_helpers(
                         progress_convert: None,
                         js_only: false,
                         overload_of: None,
+                        target_cast_iid: target_cast_iid.clone(),
                     }));
                 }
             }
@@ -322,6 +329,7 @@ pub(super) fn project_collection_helpers(
                             progress_convert: None,
                             js_only: false,
                             overload_of: None,
+                            target_cast_iid: target_cast_iid.clone(),
                         }));
                     }
                 }
@@ -376,6 +384,14 @@ pub(super) fn project_collection_helpers(
                 delegate_names,
                 delegate_sigs,
             );
+            let key_read_ts = methods::projected_ts_return_type(
+                context,
+                Some(&iface.generic_args[0]),
+                false,
+                known_types,
+                delegate_names,
+                delegate_sigs,
+            );
             let val_ts = methods::projected_ts_return_type(
                 context,
                 Some(&iface.generic_args[1]),
@@ -395,6 +411,11 @@ pub(super) fn project_collection_helpers(
                 "unknown".to_string()
             } else {
                 key_ts
+            };
+            let key_read_ts = if key_read_ts == "DynWinRtValue" {
+                "unknown".to_string()
+            } else {
+                key_read_ts
             };
             let val_ts = if val_ts == "DynWinRtValue" {
                 "unknown".to_string()
@@ -436,7 +457,7 @@ pub(super) fn project_collection_helpers(
                 members.push(ProjectedMember::Method(ProjectedMethod {
                     name: "get".into(),
                     doc: Some(DocInfo {
-                        summary: Some(format!("Get the value for `key`. Alias for `lookup()`.")),
+                        summary: Some("Get the value for `key`. Alias for `lookup()`.".into()),
                         deprecated: None,
                         returns: None,
                         params: vec![],
@@ -463,6 +484,7 @@ pub(super) fn project_collection_helpers(
                     progress_convert: None,
                     js_only: false,
                     overload_of: None,
+                    target_cast_iid: target_cast_iid.clone(),
                 }));
             }
             // has(key) — alias for hasKey
@@ -506,9 +528,10 @@ pub(super) fn project_collection_helpers(
                     progress_convert: None,
                     js_only: false,
                     overload_of: None,
+                    target_cast_iid: target_cast_iid.clone(),
                 }));
             }
-            // set(key, value) — alias for insert (IMap only)
+            // set(key, value) — alias for insert (IMap only), returning `this` like JS Map.prototype.set
             if piid == PIID_IMAP {
                 if let Some(insert_idx) = iface
                     .methods
@@ -521,7 +544,7 @@ pub(super) fn project_collection_helpers(
                     members.push(ProjectedMember::Method(ProjectedMethod {
                         name: "set".into(),
                         doc: Some(DocInfo {
-                            summary: Some("Set a key-value pair. Alias for `insert()`.".into()),
+                            summary: Some("Set a key-value pair and return `this`. Alias for `insert()`.".into()),
                             deprecated: None, returns: None, params: vec![],
                         }),
                         params: vec![
@@ -529,26 +552,35 @@ pub(super) fn project_collection_helpers(
                             ProjectedParam { name: "value".into(), ts_type: val_input_ts.clone(), optional: false, delegate_wrap: None },
                         ],
                         argument_kinds: vec![],
-                        return_type: "void".into(),
+                        return_type: "this".into(),
                         async_kind: AsyncKind::None, is_static: false,
-                        invoke_expr: format!("{iface_var}.method({insert_idx}).invoke({object_expr}, [{key_wrap}, {val_wrap}])"),
-                        sync_return_expr: None,
-                        async_convert_v: None, is_void: true, array_return_expr: None,
+                        invoke_expr: String::new(),
+                        sync_return_expr: Some(format!(
+                            "({iface_var}.method({insert_idx}).invoke({object_expr}, [{key_wrap}, {val_wrap}]), this)"
+                        )),
+                        async_convert_v: None, is_void: false, array_return_expr: None,
                         delegate_wraps: vec![], progress_convert: None, js_only: false, overload_of: None,
+                        target_cast_iid: target_cast_iid.clone(),
                     }));
                 }
-                // delete(key) — alias for remove
-                if let Some(remove_idx) = iface
-                    .methods
-                    .iter()
-                    .find(|m| m.name == "Remove")
-                    .map(|m| m.vtable_index)
-                {
+                // delete(key) — JS Map.prototype.delete contract: returns false if absent instead of throwing E_BOUNDS
+                if let (Some(remove_idx), Some(has_idx)) = (
+                    iface
+                        .methods
+                        .iter()
+                        .find(|m| m.name == "Remove")
+                        .map(|m| m.vtable_index),
+                    iface
+                        .methods
+                        .iter()
+                        .find(|m| m.name == "HasKey")
+                        .map(|m| m.vtable_index),
+                ) {
                     let key_wrap = wrap_arg(context, "key", &iface.generic_args[0]);
                     members.push(ProjectedMember::Method(ProjectedMethod {
                         name: "delete".into(),
                         doc: Some(DocInfo {
-                            summary: Some("Remove entry by key. Alias for `remove()`.".into()),
+                            summary: Some("Remove entry by key. Returns `true` if the entry existed and was removed, or `false` if not found.".into()),
                             deprecated: None,
                             returns: None,
                             params: vec![],
@@ -560,24 +592,114 @@ pub(super) fn project_collection_helpers(
                             delegate_wrap: None,
                         }],
                         argument_kinds: vec![],
-                        return_type: "void".into(),
+                        return_type: "boolean".into(),
                         async_kind: AsyncKind::None,
                         is_static: false,
-                        invoke_expr: format!(
-                            "{iface_var}.method({remove_idx}).invoke({object_expr}, [{key_wrap}])"
-                        ),
-                        sync_return_expr: None,
+                        invoke_expr: String::new(),
+                        sync_return_expr: Some(format!(
+                            "(() => {{ const _key = {key_wrap}; if (!{iface_var}.method({has_idx}).invoke({object_expr}, [_key]).toBool()) return false; {iface_var}.method({remove_idx}).invoke({object_expr}, [_key]); return true; }})()"
+                        )),
                         async_convert_v: None,
-                        is_void: true,
+                        is_void: false,
                         array_return_expr: None,
                         delegate_wraps: vec![],
                         progress_convert: None,
                         js_only: false,
                         overload_of: None,
+                        target_cast_iid: target_cast_iid.clone(),
                     }));
                 }
             }
-            // forEach — iterate over entries
+
+            // JS Map iteration protocol: [Symbol.iterator], entries, keys, values, forEach
+            let iter_helper = format!("_getIter_{}", iface.name);
+            let helper_sig = format!("function {iter_helper}()");
+            if !registrations.iter().any(|r| r.contains(&helper_sig)) {
+                let key_abi = ts_dynwinrt_type(context, &iface.generic_args[0]);
+                let val_abi = ts_dynwinrt_type(context, &iface.generic_args[1]);
+                let cache_var = format!("_{}_iterCache", iface.name);
+                registrations.push(format!(
+                    "let {cache_var};\n\
+                     function {iter_helper}() {{\n\
+                     \x20   if (!{cache_var}) {{\n\
+                     \x20       const _kvpType = DynWinRtType.parameterized(WinGuid.parse('02b51929-c1c4-4a7e-8940-0312b5c18500'), [{key_abi}, {val_abi}]);\n\
+                     \x20       const _iterType = DynWinRtType.parameterized(WinGuid.parse('6a79e863-4300-459a-9966-cbb660963ee1'), [_kvpType]);\n\
+                     \x20       const _iterableType = DynWinRtType.parameterized(WinGuid.parse('faa585ea-6214-4217-afda-7f46de5869b3'), [_kvpType]);\n\
+                     \x20       const _iterableIid = _iterableType.iid();\n\
+                     \x20       const _kvp = DynWinRtType.registerInterface('IKeyValuePair', _kvpType.iid())\n\
+                     \x20           .addMethod('get_Key', new DynWinRtMethodSig().addOut({key_abi}))\n\
+                     \x20           .addMethod('get_Value', new DynWinRtMethodSig().addOut({val_abi}));\n\
+                     \x20       const _iterator = DynWinRtType.registerInterface('IIterator', _iterType.iid())\n\
+                     \x20           .addMethod('get_Current', new DynWinRtMethodSig().addOut(_kvpType))\n\
+                     \x20           .addMethod('get_HasCurrent', new DynWinRtMethodSig().addOut(DynWinRtType.boolType()))\n\
+                     \x20           .addMethod('MoveNext', new DynWinRtMethodSig().addOut(DynWinRtType.boolType()))\n\
+                     \x20           .addMethod('GetMany', new DynWinRtMethodSig().addOutFill(DynWinRtType.arrayType(_kvpType)).addOut(DynWinRtType.u32()));\n\
+                     \x20       const _iterable = DynWinRtType.registerInterface('IIterable', _iterableIid)\n\
+                     \x20           .addMethod('First', new DynWinRtMethodSig().addOut(_iterType));\n\
+                     \x20       {cache_var} = {{ _iterableIid, _iterable, _iterator, _kvp }};\n\
+                     \x20   }}\n\
+                     \x20   return {cache_var};\n\
+                     }}\n"
+                ));
+            }
+            let key_convert = methods::convert_projected_return(
+                context,
+                "_kvp.method(6).invoke(_pair, [])",
+                Some(&iface.generic_args[0]),
+                known_types,
+                delegate_names,
+                delegate_sigs,
+            );
+            let value_convert = methods::convert_projected_return(
+                context,
+                "_kvp.method(7).invoke(_pair, [])",
+                Some(&iface.generic_args[1]),
+                known_types,
+                delegate_names,
+                delegate_sigs,
+            );
+            members.push(ProjectedMember::Symbol(ProjectedSymbol {
+                kind: SymbolKind::MapEntries {
+                    key_type: key_read_ts.clone(),
+                    value_type: val_ts.clone(),
+                    iter_helper: iter_helper.clone(),
+                    key_convert: key_convert.clone(),
+                    value_convert: value_convert.clone(),
+                },
+                doc: Some(
+                    "Return an iterator of `[key, value]` pairs for each entry in the map.".into(),
+                ),
+            }));
+            members.push(ProjectedMember::Symbol(ProjectedSymbol {
+                kind: SymbolKind::MapKeys {
+                    key_type: key_read_ts.clone(),
+                    iter_helper: iter_helper.clone(),
+                    key_convert,
+                },
+                doc: Some("Return an iterator of keys for each entry in the map.".into()),
+            }));
+            members.push(ProjectedMember::Symbol(ProjectedSymbol {
+                kind: SymbolKind::MapValues {
+                    value_type: val_ts.clone(),
+                    iter_helper,
+                    value_convert,
+                },
+                doc: Some("Return an iterator of values for each entry in the map.".into()),
+            }));
+            members.push(ProjectedMember::Symbol(ProjectedSymbol {
+                kind: SymbolKind::MapForEach {
+                    key_type: key_read_ts.clone(),
+                    value_type: val_ts.clone(),
+                },
+                doc: Some("Execute `callbackfn` once for each key/value pair in the map.".into()),
+            }));
+            members.push(ProjectedMember::Symbol(ProjectedSymbol {
+                kind: SymbolKind::MapIterator {
+                    key_type: key_read_ts,
+                    value_type: val_ts,
+                },
+                doc: None,
+            }));
             members.push(ProjectedMember::Symbol(ProjectedSymbol {
                 kind: SymbolKind::CollectionLength,
                 doc: Some("Number of entries. Alias for `size`.".into()),
@@ -629,8 +751,8 @@ pub(super) fn project_collection_create(
             is_static: true,
             invoke_expr: String::new(),
             sync_return_expr: Some(format!(
-                "new {}(DynWinRtValue.createVector(items.map(i => {item_wrap}), {}))",
-                iface.name, elem_type
+                "(() => {{ const _items = items.map(i => {item_wrap}); try {{ return new {name}(DynWinRtValue.createVector(_items, {elem_type})); }} finally {{ for (let _j = 0; _j < _items.length; _j++) {{ const _raw = items[_j]; if (_items[_j] !== _raw && _items[_j] !== _raw?._obj) _items[_j].release(); }} }} }})()",
+                name = iface.name,
             )),
             async_convert_v: None,
             is_void: false,
@@ -639,6 +761,7 @@ pub(super) fn project_collection_create(
             progress_convert: None,
             js_only: false,
             overload_of: None,
+            target_cast_iid: None,
         }));
     } else if piid == PIID_IOBSERVABLE_VECTOR && iface.generic_args.len() == 1 {
         let elem_type = ts_dynwinrt_type(context, &iface.generic_args[0]);
@@ -680,7 +803,7 @@ pub(super) fn project_collection_create(
             is_static: false,
             invoke_expr: String::new(),
             sync_return_expr: Some(format!(
-                "new {vector}(this._obj)",
+                "{vector}.from(this._obj)",
                 vector = ref_marker(&vector_name),
             )),
             async_convert_v: None,
@@ -690,7 +813,9 @@ pub(super) fn project_collection_create(
             progress_convert: None,
             js_only: false,
             overload_of: None,
+            target_cast_iid: None,
         }));
+        let release = ref_marker("releaseProjected");
         members.push(ProjectedMember::Method(ProjectedMethod {
             name: "create".into(),
             doc: Some(DocInfo {
@@ -717,7 +842,7 @@ pub(super) fn project_collection_create(
             is_static: true,
             invoke_expr: String::new(),
             sync_return_expr: Some(format!(
-                "(() => {{ const value = DynWinRtValue.createVector(items.map(i => {item_wrap}), {elem_type}); const observable = new {observable}(value); const vector = new {vector}(value); Object.defineProperties(vector, {{ asVector: {{ value: observable.asVector.bind(observable) }}, onVectorChanged: {{ value: observable.onVectorChanged.bind(observable) }}, onceVectorChanged: {{ value: observable.onceVectorChanged.bind(observable) }}, offVectorChanged: {{ value: observable.offVectorChanged.bind(observable) }} }}); return vector; }})()",
+                "(() => {{ const _items = items.map(i => {item_wrap}); let value, observable; try {{ value = DynWinRtValue.createVector(_items, {elem_type}); observable = {observable}.from(value); const vector = {vector}.from(value); Object.defineProperties(vector, {{ asVector: {{ value: observable.asVector.bind(observable) }}, onVectorChanged: {{ value: observable.onVectorChanged.bind(observable) }}, onceVectorChanged: {{ value: observable.onceVectorChanged.bind(observable) }}, offVectorChanged: {{ value: observable.offVectorChanged.bind(observable) }} }}); return vector; }} catch (_e) {{ if (observable) {release}(observable); throw _e; }} finally {{ value?.release(); for (let _j = 0; _j < _items.length; _j++) {{ const _raw = items[_j]; if (_items[_j] !== _raw && _items[_j] !== _raw?._obj) _items[_j].release(); }} }} }})()",
                 observable = iface.name,
                 vector = ref_marker(&vector_name),
             )),
@@ -728,6 +853,7 @@ pub(super) fn project_collection_create(
             progress_convert: None,
             js_only: false,
             overload_of: None,
+            target_cast_iid: None,
         }));
     } else if piid == PIID_IMAP && iface.generic_args.len() == 2 {
         let key_type = ts_dynwinrt_type(context, &iface.generic_args[0]);
@@ -774,8 +900,8 @@ pub(super) fn project_collection_create(
             is_static: true,
             invoke_expr: String::new(),
             sync_return_expr: Some(format!(
-                "new {}(DynWinRtValue.createMap(keys.map(k => {key_wrap}), values.map(v => {val_wrap}), {}, {}))",
-                iface.name, key_type, val_type
+                "(() => {{ const _keys = keys.map(k => {key_wrap}); let _values = []; try {{ _values = values.map(v => {val_wrap}); return new {name}(DynWinRtValue.createMap(_keys, _values, {key_type}, {val_type})); }} finally {{ for (let _j = 0; _j < _keys.length; _j++) {{ const _raw = keys[_j]; if (_keys[_j] !== _raw && _keys[_j] !== _raw?._obj) _keys[_j].release(); }} for (let _j = 0; _j < _values.length; _j++) {{ const _raw = values[_j]; if (_values[_j] !== _raw && _values[_j] !== _raw?._obj) _values[_j].release(); }} }} }})()",
+                name = iface.name,
             )),
             async_convert_v: None,
             is_void: false,
@@ -783,6 +909,7 @@ pub(super) fn project_collection_create(
             delegate_wraps: vec![],
             progress_convert: None,
             js_only: false, overload_of: None,
+            target_cast_iid: None,
         }));
     }
 }

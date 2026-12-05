@@ -159,7 +159,10 @@ fn synthetic_ireference_point_field_uses_native_optional_projection() {
         "{dts}"
     );
     assert!(
-        js.contains("value.isNull() ? null") && js.contains(".value)(s.getObject(0))"),
+        js.contains("if (value.isNull()) return null;")
+            && js.contains("return _ref.value;")
+            && js.contains("(__get_releaseProjected())(_ref)")
+            && js.contains("(s.getObject(0))"),
         "{js}"
     );
     assert!(
@@ -439,8 +442,10 @@ fn sdk_http_progress_ireference_u64_fields_are_native_optional_values() {
         "{dts}"
     );
     assert!(
-        js.contains(".value)(s.getObject(2))")
-            && js.contains(".value)(s.getObject(4))")
+        js.contains("(s.getObject(2))")
+            && js.contains("(s.getObject(4))")
+            && js.contains("return _ref.value;")
+            && js.contains("(__get_releaseProjected())(_ref)")
             && js.contains(
                 "DynWinRtValue.boxReference(DynWinRtValue.u64(value), DynWinRtType.u64())"
             ),

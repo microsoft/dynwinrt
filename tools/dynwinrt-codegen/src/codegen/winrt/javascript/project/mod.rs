@@ -197,6 +197,30 @@ fn collect_used_generics_from_class(
 use super::JavaScriptProjectionContext;
 use super::structs::{struct_field_getter, struct_field_setter, ts_struct_field_type};
 
+#[derive(Clone, Copy)]
+pub(super) enum InvokeTarget<'a> {
+    /// Borrowed or cached target expression that must not be released.
+    Borrowed(&'a str),
+    /// Temporary `this._obj.cast(IID_...)` target released in `finally`.
+    TemporaryCast { iid_const: &'a str },
+}
+
+impl<'a> InvokeTarget<'a> {
+    pub(super) fn obj_expr(self) -> &'a str {
+        match self {
+            Self::Borrowed(expr) => expr,
+            Self::TemporaryCast { .. } => "__target",
+        }
+    }
+
+    pub(super) fn cast_iid(self) -> Option<String> {
+        match self {
+            Self::Borrowed(_) => None,
+            Self::TemporaryCast { iid_const } => Some(iid_const.to_string()),
+        }
+    }
+}
+
 use collections::{
     project_collection_create, project_collection_helpers, should_skip_raw_collection_method,
 };
@@ -215,7 +239,7 @@ const PIID_IMAP_VIEW: &str = "e480ce40-a338-4ada-adcf-272272e48cb9";
 const ICLOSABLE_IID: &str = "30d5a829-7fa4-4026-83bb-d75bae4ea99e";
 const ISTRINGABLE_IID: &str = "96369f54-8eb6-48f0-abce-c1b211e627c3";
 
-fn project_ibuffer_members(projected_name: &str, from_native: &str) -> [ProjectedMember; 2] {
+fn project_ibuffer_members(projected_name: &str, from_buffer_expr: &str) -> [ProjectedMember; 2] {
     let from_buffer = ProjectedMember::Method(ProjectedMethod {
         name: "fromBuffer".into(),
         doc: Some(DocInfo {
@@ -232,12 +256,12 @@ fn project_ibuffer_members(projected_name: &str, from_native: &str) -> [Projecte
             optional: false,
             delegate_wrap: None,
         }],
-        argument_kinds: vec![Some(JsArgumentKind::Object)],
+        argument_kinds: vec![Some(JsArgumentKind::ByteArray)],
         return_type: projected_name.into(),
         async_kind: AsyncKind::None,
         is_static: true,
         invoke_expr: String::new(),
-        sync_return_expr: Some(format!("{from_native}(DynWinRtValue.fromBuffer(data))")),
+        sync_return_expr: Some(from_buffer_expr.into()),
         async_convert_v: None,
         progress_convert: None,
         is_void: false,
@@ -245,6 +269,7 @@ fn project_ibuffer_members(projected_name: &str, from_native: &str) -> [Projecte
         delegate_wraps: vec![],
         js_only: false,
         overload_of: None,
+        target_cast_iid: None,
     });
     let to_buffer = ProjectedMember::Method(ProjectedMethod {
         name: "toBuffer".into(),
@@ -270,6 +295,7 @@ fn project_ibuffer_members(projected_name: &str, from_native: &str) -> [Projecte
         delegate_wraps: vec![],
         js_only: false,
         overload_of: None,
+        target_cast_iid: None,
     });
     [from_buffer, to_buffer]
 }
@@ -800,7 +826,7 @@ pub fn project_class(
         push_registration(&mut registrations, &mut emitted_reg_vars, iface);
     }
     // Struct helpers
-    let structs = project_struct_helpers(context, &used_structs);
+    let structs = project_struct_helpers(context, &used_structs, known_types);
 
     // Build class members
     let mut members = Vec::new();
@@ -859,6 +885,7 @@ pub fn project_class(
         delegate_wraps: vec![],
         js_only: true,
         overload_of: None,
+        target_cast_iid: None,
     }));
     members.push(ProjectedMember::Method(ProjectedMethod {
         name: "_fromNativeBorrowed".into(),
@@ -885,12 +912,13 @@ pub fn project_class(
         delegate_wraps: vec![],
         js_only: true,
         overload_of: None,
+        target_cast_iid: None,
     }));
 
     if crate::codegen::winrt::is_buffer_class(&class.namespace, &class.name) {
         members.extend(project_ibuffer_members(
             &class.name,
-            &format!("{}._fromNative", class.name),
+            &format!("{}._fromNative(DynWinRtValue.fromBuffer(data))", class.name),
         ));
     }
 
@@ -923,7 +951,9 @@ pub fn project_class(
             array_return_expr: None,
             delegate_wraps: vec![],
             progress_convert: None,
-            js_only: false, overload_of: None,
+            js_only: false,
+            overload_of: None,
+            target_cast_iid: None,
         }));
     }
 
@@ -1020,7 +1050,7 @@ pub fn project_class(
             is_static: true,
             invoke_expr: String::new(),
             sync_return_expr: Some(format!(
-                "(() => {{ const _launched = onLaunched == null ? null : DynWinRtDelegate.create(WinGuid.parse('{callback_iid}'), [{callback_types}], onLaunched).toValue(); return {class_name}._fromNative(DynWinRtValue.createXamlApplication(_unwrap(metadataProvider), _launched)); }})()",
+                "(() => {{ let _launchedOwner, _launched = null; try {{ if (onLaunched != null) {{ _launchedOwner = DynWinRtDelegate.create(WinGuid.parse('{callback_iid}'), [{callback_types}], onLaunched); _launched = _launchedOwner.toValue(); }} return {class_name}._fromNative(DynWinRtValue.createXamlApplication(_unwrap(metadataProvider), _launched)); }} finally {{ _launched?.release(); _launchedOwner?.release(); }} }})()",
                 callback_iid = spec.launched_callback_iid,
                 callback_types = launched_callback_types,
                 class_name = class.name,
@@ -1032,7 +1062,9 @@ pub fn project_class(
             delegate_wraps: vec![],
             js_only: false,
             overload_of: None,
+            target_cast_iid: None,
         }));
+        let release = ref_marker("releaseProjected");
         members.push(ProjectedMember::Method(ProjectedMethod {
             name: "create".into(),
             doc: Some(DocInfo {
@@ -1060,7 +1092,7 @@ pub fn project_class(
             is_static: true,
             invoke_expr: String::new(),
             sync_return_expr: Some(format!(
-                "(() => {{ const _provider = (__get_{provider}()).create(); let _resourcesInitialized = false; const _launched = DynWinRtDelegate.create(WinGuid.parse('{callback_iid}'), [{callback_types}], () => {{ const _app = {class_name}.current; if (_app === null) throw new Error('WinUI Application.Current is unavailable during OnLaunched'); if (!_resourcesInitialized) {{ _app.resources.mergedDictionaries.append((__get_{resources}()).create()); _resourcesInitialized = true; }} onLaunched?.(); }}); const _app = {class_name}._fromNative(DynWinRtValue.createXamlApplication(_unwrap(_provider), _launched.toValue())); {unpackaged_resource_setup} return _app; }})()",
+                "(() => {{ const _provider = (__get_{provider}()).create(); let _resourcesInitialized = false; let _launchedOwner, _launchedValue; try {{ _launchedOwner = DynWinRtDelegate.create(WinGuid.parse('{callback_iid}'), [{callback_types}], () => {{ const _app = {class_name}.current; if (_app === null) throw new Error('WinUI Application.Current is unavailable during OnLaunched'); if (!_resourcesInitialized) {{ _app.resources.mergedDictionaries.append((__get_{resources}()).create()); _resourcesInitialized = true; }} onLaunched?.(); }}); _launchedValue = _launchedOwner.toValue(); const _app = {class_name}._fromNative(DynWinRtValue.createXamlApplication(_unwrap(_provider), _launchedValue)); {unpackaged_resource_setup} return _app; }} finally {{ _launchedValue?.release(); _launchedOwner?.release(); {release}(_provider); }} }})()",
                 callback_iid = spec.launched_callback_iid,
                 callback_types = launched_callback_types,
                 provider = spec.metadata_provider.name,
@@ -1074,13 +1106,14 @@ pub fn project_class(
             delegate_wraps: vec![],
             js_only: false,
             overload_of: None,
+            target_cast_iid: None,
         }));
     }
 
     // Static methods
     for iface in &class.static_interfaces {
         for method in &iface.methods {
-            let projected = project_static_method(
+            let Some(projected) = project_static_method(
                 context,
                 class,
                 iface,
@@ -1088,7 +1121,9 @@ pub fn project_class(
                 known_types,
                 &delegate_names,
                 delegate_sigs,
-            );
+            ) else {
+                continue;
+            };
             if winui::is_application(class) && method.name == "Start" {
                 if let ProjectedMember::Method(projected_method) = &projected {
                     let mut scheduled = projected_method.clone();
@@ -1125,7 +1160,7 @@ pub fn project_class(
             if let Some(m) = project_instance_method(
                 context,
                 &iface_var,
-                "this._obj",
+                InvokeTarget::Borrowed("this._obj"),
                 method,
                 known_types,
                 &delegate_names,
@@ -1143,7 +1178,8 @@ pub fn project_class(
             delegate_sigs,
             &mut members,
             &mut imports,
-            "this._obj",
+            &mut registrations,
+            InvokeTarget::Borrowed("this._obj"),
         );
     }
 
@@ -1225,14 +1261,22 @@ pub fn project_class(
 
     // Required interface inline wrappers
     let mut required_ifaces = Vec::new();
-    // Non-method members reserve their plain names. Methods are deduplicated
-    // by signature so overloads contributed by required interfaces survive.
+    // Non-method instance members reserve their plain names. Static members live
+    // on the constructor and do not collide with flattened instance members.
+    // Methods are deduplicated by signature so overloads contributed by required
+    // interfaces survive.
     let mut main_member_names: HashSet<String> = members
         .iter()
         .filter_map(|m| match m {
             ProjectedMember::Method(_) => None,
-            ProjectedMember::Property(pp) => Some(pp.name.clone()),
-            ProjectedMember::Event(pe) => Some(pe.subscribe_name.clone()),
+            ProjectedMember::Property(pp) if !pp.is_static => Some(pp.name.clone()),
+            ProjectedMember::Event(pe) if !pe.is_static => {
+                if !pe.subscribe_name.is_empty() {
+                    Some(pe.subscribe_name.clone())
+                } else {
+                    Some(pe.unsubscribe_name.clone())
+                }
+            }
             ProjectedMember::Symbol(ps) => Some(symbol_dedup_key(&ps.kind)),
             ProjectedMember::Close { .. } => Some("close".into()),
             ProjectedMember::AsCast => Some("as".into()),
@@ -1241,7 +1285,8 @@ pub fn project_class(
         .collect();
     let method_signature = |method: &ProjectedMethod| {
         format!(
-            "{}({})",
+            "{}:{}({})",
+            method.is_static,
             method.name,
             method
                 .params
@@ -1268,10 +1313,11 @@ pub fn project_class(
         let is_imported = imported_names.contains(&req_iface.name);
 
         let reg_var = format!("_{}", req_iface.name);
+        let iid_const = format!("IID_{}", req_iface.name);
+        let temp_target = InvokeTarget::TemporaryCast {
+            iid_const: &iid_const,
+        };
         let mut ri_members = Vec::new();
-        // Use cast expression for the flattened methods so the COM pointer
-        // targets the correct interface vtable.
-        let cast_obj = format!("this._obj.cast(IID_{})", req_iface.name);
         for method in &req_iface.methods {
             if should_skip_raw_collection_method(req_iface, &method.name) {
                 continue;
@@ -1279,7 +1325,7 @@ pub fn project_class(
             if let Some(m) = project_instance_method(
                 context,
                 &reg_var,
-                &cast_obj,
+                temp_target,
                 method,
                 known_types,
                 &delegate_names,
@@ -1297,7 +1343,8 @@ pub fn project_class(
             delegate_sigs,
             &mut ri_members,
             &mut imports,
-            &cast_obj,
+            &mut registrations,
+            temp_target,
         );
 
         // Also build members with this._obj for the standalone interface class
@@ -1311,7 +1358,7 @@ pub fn project_class(
                 if let Some(m) = project_instance_method(
                     context,
                     &reg_var,
-                    "this._obj",
+                    InvokeTarget::Borrowed("this._obj"),
                     method,
                     known_types,
                     &delegate_names,
@@ -1329,7 +1376,8 @@ pub fn project_class(
                 delegate_sigs,
                 &mut ri_own_members,
                 &mut imports,
-                "this._obj",
+                &mut registrations,
+                InvokeTarget::Borrowed("this._obj"),
             );
         }
 
@@ -1347,7 +1395,13 @@ pub fn project_class(
             let name = match member {
                 ProjectedMember::Method(pm) => pm.name.clone(),
                 ProjectedMember::Property(pp) => pp.name.clone(),
-                ProjectedMember::Event(pe) => pe.subscribe_name.clone(),
+                ProjectedMember::Event(pe) => {
+                    if !pe.subscribe_name.is_empty() {
+                        pe.subscribe_name.clone()
+                    } else {
+                        pe.unsubscribe_name.clone()
+                    }
+                }
                 ProjectedMember::Symbol(ps) => symbol_dedup_key(&ps.kind),
                 ProjectedMember::Close { .. } => "close".into(),
                 ProjectedMember::AsCast => "as".into(),
@@ -1358,6 +1412,28 @@ pub fn project_class(
                     continue;
                 }
                 if main_method_signatures.insert(method_signature(pm)) {
+                    members.push(member.clone());
+                }
+            } else if matches!(
+                member,
+                ProjectedMember::Symbol(ProjectedSymbol {
+                    kind: SymbolKind::MapIterator { .. },
+                    ..
+                })
+            ) {
+                // Map `[Symbol.iterator]()` yielding `[key, value]` tuples always
+                // supersedes `IIterable`'s generic `IKeyValuePair` iterator.
+                if let Some(existing) = members.iter_mut().find(|m| {
+                    matches!(
+                        m,
+                        ProjectedMember::Symbol(ProjectedSymbol {
+                            kind: SymbolKind::Iterator { .. },
+                            ..
+                        })
+                    )
+                }) {
+                    *existing = member.clone();
+                } else if main_member_names.insert(name) {
                     members.push(member.clone());
                 }
             } else if main_member_names.insert(name) {
@@ -1650,14 +1726,14 @@ pub fn project_interface(
     }
 
     // Registration
-    let registrations = vec![generate_interface_registration(
+    let mut registrations = vec![generate_interface_registration(
         context,
         iface,
         &format!("_{}", iface.name),
     )];
 
     // Struct helpers
-    let structs = project_struct_helpers(context, &used_structs);
+    let structs = project_struct_helpers(context, &used_structs, known_types);
 
     // Members
     let iface_var = format!("_{}", iface.name);
@@ -1669,7 +1745,7 @@ pub fn project_interface(
         if let Some(m) = project_instance_method(
             context,
             &iface_var,
-            "this._obj",
+            InvokeTarget::Borrowed("this._obj"),
             method,
             known_types,
             &delegate_names,
@@ -1689,7 +1765,8 @@ pub fn project_interface(
         delegate_sigs,
         &mut members,
         &mut imports,
-        "this._obj",
+        &mut registrations,
+        InvokeTarget::Borrowed("this._obj"),
     );
 
     // Static create() for IVector / IMap
@@ -1704,9 +1781,13 @@ pub fn project_interface(
     );
 
     if crate::codegen::winrt::is_ibuffer_interface(&iface.namespace, &iface.name, &iface.iid) {
+        let caster = ref_marker("castProjectedValueOwned");
         members.extend(project_ibuffer_members(
             &iface.name,
-            &format!("{}.from", iface.name),
+            &format!(
+                "Object.assign(Object.create({0}.prototype), {{ _obj: {caster}(DynWinRtValue.fromBuffer(data), IID_{0}, '{0}') }})",
+                iface.name
+            ),
         ));
     }
 
@@ -1761,6 +1842,7 @@ pub fn project_interface(
             progress_convert: None,
             js_only: false,
             overload_of: None,
+            target_cast_iid: None,
         }));
     }
 
@@ -1803,7 +1885,7 @@ pub fn project_interface(
             name: iface.name.clone(),
             doc,
             iid_const: None, // already in file-level iid_consts
-            has_static_from: !iface.iid.is_empty(),
+            has_static_from: !iface.iid.is_empty() || iface.generic_piid.is_some(),
             has_parameterized_cast,
             members,
             is_delegate: false,
@@ -1817,14 +1899,21 @@ pub fn project_interface(
 
 /// Project an enum into a ProjectedFile.
 pub fn project_enum(en: &TypeMeta) -> Option<ProjectedFile> {
-    let (name, members_meta, enum_doc, enum_dep) = match en {
+    let (name, members_meta, is_flags, enum_doc, enum_dep) = match en {
         TypeMeta::Enum {
             name,
             members,
+            is_flags,
             doc,
             deprecated,
             ..
-        } => (name, members, doc.as_deref(), deprecated.as_deref()),
+        } => (
+            name,
+            members,
+            *is_flags,
+            doc.as_deref(),
+            deprecated.as_deref(),
+        ),
         _ => return None,
     };
 
@@ -1849,6 +1938,7 @@ pub fn project_enum(en: &TypeMeta) -> Option<ProjectedFile> {
         classes: vec![],
         enums: vec![ProjectedEnum {
             name: name.clone(),
+            is_flags,
             doc,
             members,
         }],
@@ -2011,7 +2101,7 @@ fn project_delegate_with_names(
         imports,
         iid_consts: vec![],
         registrations: vec![],
-        structs: project_struct_helpers(context, &used_structs),
+        structs: project_struct_helpers(context, &used_structs, known_types),
         classes: vec![],
         enums: vec![],
         ifaces: vec![],
@@ -2052,6 +2142,11 @@ pub fn symbol_dedup_key(kind: &SymbolKind) -> String {
         SymbolKind::CollectionAt { .. } => "at".into(),
         SymbolKind::CollectionToArray { .. } => "toArray".into(),
         SymbolKind::IteratorNext { .. } => "next".into(),
+        SymbolKind::MapIterator { .. } => "Symbol::iterator".into(),
+        SymbolKind::MapEntries { .. } => "entries".into(),
+        SymbolKind::MapKeys { .. } => "keys".into(),
+        SymbolKind::MapValues { .. } => "values".into(),
+        SymbolKind::MapForEach { .. } => "forEach".into(),
     }
 }
 

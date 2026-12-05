@@ -13,6 +13,7 @@ use crate::codegen::winrt::javascript::JavaScriptProjectionContext;
 pub(super) fn project_struct_helpers(
     context: &JavaScriptProjectionContext,
     used_structs: &[TypeMeta],
+    known_types: &HashSet<String>,
 ) -> Vec<ProjectedStruct> {
     used_structs
         .iter()
@@ -41,7 +42,7 @@ pub(super) fn project_struct_helpers(
                 .map(|f| {
                     (
                         to_camel_case(&f.name),
-                        ts_struct_field_type(context, &f.typ),
+                        ts_struct_field_type(context, &f.typ, known_types),
                     )
                 })
                 .collect();
@@ -60,24 +61,37 @@ pub(super) fn project_struct_helpers(
                     .collect();
                 vec![
                     "const s = v.asStruct();".into(),
-                    format!("return {{ {} }};", field_exprs.join(", ")),
+                    "try {".into(),
+                    format!("    return {{ {} }};", field_exprs.join(", ")),
+                    "} finally {".into(),
+                    "    s.release();".into(),
+                    "}".into(),
                 ]
             };
 
             let pack_body = {
-                let mut lines = vec![format!("const s = DynWinRtStruct.create({}_Type);", name)];
+                let mut lines = vec![
+                    format!("const s = DynWinRtStruct.create({}_Type);", name),
+                    "try {".into(),
+                ];
                 for (i, f) in fields.iter().enumerate() {
-                    lines.push(format!(
-                        "{};",
-                        struct_field_setter(
-                            context,
-                            &f.typ,
-                            i,
-                            &format!("v.{}", to_camel_case(&f.name)),
-                        )
-                    ));
+                    let stmt = struct_field_setter(
+                        context,
+                        &f.typ,
+                        i,
+                        &format!("v.{}", to_camel_case(&f.name)),
+                    );
+                    if stmt.starts_with('{') {
+                        lines.push(format!("    {stmt}"));
+                    } else {
+                        lines.push(format!("    {stmt};"));
+                    }
                 }
-                lines.push("return s;".into());
+                lines.push("    return s;".into());
+                lines.push("} catch (_e) {".into());
+                lines.push("    s.release();".into());
+                lines.push("    throw _e;".into());
+                lines.push("}".into());
                 lines
             };
 

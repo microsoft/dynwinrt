@@ -257,14 +257,20 @@ pub(crate) fn build_args_expr(
         .join(", ")
 }
 
-pub(crate) fn js_argument_kind(typ: &TypeMeta) -> Option<JsArgumentKind> {
+pub(crate) fn js_argument_kind(
+    context: &JavaScriptProjectionContext,
+    typ: &TypeMeta,
+    known_types: &HashSet<String>,
+    delegate_names: &HashSet<String>,
+) -> Option<JsArgumentKind> {
     if let Some(inner) = ireference_inner_type(typ) {
-        return js_argument_kind(inner);
+        return js_argument_kind(context, inner, known_types, delegate_names);
     }
     match typ {
         TypeMeta::String | TypeMeta::Guid => Some(JsArgumentKind::String),
         TypeMeta::Bool => Some(JsArgumentKind::Boolean),
-        TypeMeta::I64 | TypeMeta::U64 => Some(JsArgumentKind::BigInt),
+        TypeMeta::I64 => Some(JsArgumentKind::BigInt { unsigned: false }),
+        TypeMeta::U64 => Some(JsArgumentKind::BigInt { unsigned: true }),
         TypeMeta::I8
         | TypeMeta::U8
         | TypeMeta::I16
@@ -275,13 +281,65 @@ pub(crate) fn js_argument_kind(typ: &TypeMeta) -> Option<JsArgumentKind> {
         | TypeMeta::F64
         | TypeMeta::Char16
         | TypeMeta::Enum { .. } => Some(JsArgumentKind::Number),
+        TypeMeta::Struct { name, .. } if name == "HResult" => Some(JsArgumentKind::Number),
+        TypeMeta::Array(inner) if matches!(inner.as_ref(), TypeMeta::U8) => {
+            Some(JsArgumentKind::ByteArray)
+        }
         TypeMeta::Array(_) => Some(JsArgumentKind::Array),
-        TypeMeta::Object
-        | TypeMeta::Interface { .. }
-        | TypeMeta::RuntimeClass { .. }
-        | TypeMeta::Delegate { .. }
-        | TypeMeta::Parameterized { .. }
-        | TypeMeta::Struct { .. } => Some(JsArgumentKind::Object),
+        TypeMeta::Delegate { .. } => Some(JsArgumentKind::Delegate),
+        TypeMeta::RuntimeClass { name, .. } => {
+            if known_types.contains(name) && !delegate_names.contains(name) {
+                let iid_expr = runtime_class_iid_const(context, typ).map(|(c, _)| c);
+                Some(JsArgumentKind::NamedObject {
+                    name: name.clone(),
+                    iid_expr,
+                })
+            } else {
+                Some(JsArgumentKind::Object)
+            }
+        }
+        TypeMeta::Interface { name, iid, .. } => {
+            if delegate_names.contains(name) {
+                Some(JsArgumentKind::Delegate)
+            } else if known_types.contains(name) {
+                let iid_expr = (!iid.is_empty()).then(|| format!("WinGuid.parse('{iid}')"));
+                Some(JsArgumentKind::NamedObject {
+                    name: name.clone(),
+                    iid_expr,
+                })
+            } else {
+                Some(JsArgumentKind::Object)
+            }
+        }
+        TypeMeta::Parameterized {
+            namespace,
+            name,
+            piid,
+            args,
+        } => {
+            let concrete = context.projected_parameterized_name(namespace, name, piid, args);
+            if delegate_names.contains(&concrete) {
+                return Some(JsArgumentKind::Delegate);
+            }
+            let wrapper = known_types.contains(&concrete).then_some(concrete);
+            let iid_expr =
+                (!piid.is_empty()).then(|| format!("{}.iid()", ts_dynwinrt_type(context, typ)));
+            match CollectionInput::from_type(typ) {
+                Some(CollectionInput::Vector(_)) => {
+                    Some(JsArgumentKind::Vector { wrapper, iid_expr })
+                }
+                Some(CollectionInput::Map(_, _) | CollectionInput::MapView(_, _)) => {
+                    Some(JsArgumentKind::Map { wrapper, iid_expr })
+                }
+                None => wrapper
+                    .map(|name| JsArgumentKind::NamedObject { name, iid_expr })
+                    .or(Some(JsArgumentKind::Object)),
+            }
+        }
+        TypeMeta::Struct { fields, .. } => Some(JsArgumentKind::Struct(
+            fields.iter().map(|f| to_camel_case(&f.name)).collect(),
+        )),
+        TypeMeta::Object => Some(JsArgumentKind::Object),
         TypeMeta::AsyncAction
         | TypeMeta::AsyncActionWithProgress(_)
         | TypeMeta::AsyncOperation(_)
@@ -377,13 +435,7 @@ pub(crate) fn wrap_arg(
         TypeMeta::F32 => format!("DynWinRtValue.f32({})", name),
         TypeMeta::F64 => format!("DynWinRtValue.f64({})", name),
         TypeMeta::Guid => format!("DynWinRtValue.guid(WinGuid.parse({}))", name),
-        TypeMeta::RuntimeClass { .. } => {
-            let value = runtime_class_wrap_expr(context, name, typ);
-            format!(
-                "({0} == null ? DynWinRtValue.nullValue() : {1})",
-                name, value
-            )
-        }
+        TypeMeta::RuntimeClass { .. } => runtime_class_wrap_expr(context, name, typ),
         TypeMeta::Object | TypeMeta::Interface { .. } | TypeMeta::Delegate { .. } => {
             format!(
                 "({0} == null ? DynWinRtValue.nullValue() : _unwrap({0}))",
@@ -429,12 +481,15 @@ pub(crate) fn wrap_arg(
                         let source = ref_marker(
                             &context.projected_parameterized_name(&namespace, &name, &piid, &args),
                         );
+                        let release = ref_marker("releaseProjected");
                         // GetView owns a separate snapshot; QI cannot manufacture that identity.
                         format!(
-                            "((value) => {{ let map; try {{ map = new {source}(value); return map.getView()._obj; }} finally {{ map?._obj.release(); value.release(); }} }})({map})"
+                            "((value) => {{ let map; try {{ map = {source}.from(value); return map.getView()._obj; }} finally {{ if (map) {release}(map); value.release(); }} }})({map})"
                         )
                     } else {
-                        format!("{map}.cast({target_iid_expr})")
+                        format!(
+                            "((value) => {{ try {{ return value.cast({target_iid_expr}); }} finally {{ value.release(); }} }})({map})"
+                        )
                     };
                     format!(
                         "({name} === null ? DynWinRtValue.nullValue() : {name} instanceof Map ? {collection} : {reference})"
@@ -550,9 +605,10 @@ fn runtime_class_wrap_expr(
     name: &str,
     typ: &TypeMeta,
 ) -> String {
-    runtime_class_iid_const(context, typ)
+    let value = runtime_class_iid_const(context, typ)
         .map(|(iid, _)| nullable_reference_cast_expr(name, &iid))
-        .unwrap_or_else(|| format!("_unwrap({})", name))
+        .unwrap_or_else(|| format!("_unwrap({})", name));
+    format!("({name} == null ? DynWinRtValue.nullValue() : {value})")
 }
 
 /// Generate the JS expression to wrap a single element for createVector/createMap.
@@ -686,9 +742,9 @@ fn unwrap_nullable_return(expr: &str) -> String {
 }
 
 fn unwrap_nullable_reference_return(expr: &str, wrapper: &str) -> String {
+    let release = ref_marker("releaseProjected");
     format!(
-        "((v) => v.isNull() ? null : new {}(v).value)({})",
-        wrapper, expr
+        "((v) => {{ if (v.isNull()) return null; const _ref = new {wrapper}(v); try {{ return _ref.value; }} finally {{ {release}(_ref); }} }})({expr})"
     )
 }
 

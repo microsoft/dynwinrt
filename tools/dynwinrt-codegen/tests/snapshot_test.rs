@@ -867,8 +867,8 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
     );
     let uri_code = render_js::render(&uri_projected);
     assert!(
-        uri_code.contains("toString() {\n        return IStringable.from(this._obj).toString();"),
-        "Expected auto-generated toString() in Uri.js (IStringable path)"
+        uri_code.contains("toString() {\n        const _v = IStringable.from(this._obj);\n        try {\n            return _v.toString();\n        } finally {\n            (__get_releaseProjected())(_v);\n        }\n    }"),
+        "Expected auto-generated toString() with deterministic release in Uri.js:\n{uri_code}"
     );
     assert!(
         uri_code.contains("[Symbol.toPrimitive](_hint)"),

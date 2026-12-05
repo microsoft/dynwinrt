@@ -4,6 +4,10 @@ require('./../IWwwFormUrlDecoderEntry.js');
 let __m____IWwwFormUrlDecoderEntry_9aa9ab9b;
 const __load____IWwwFormUrlDecoderEntry_9aa9ab9b = () => (__m____IWwwFormUrlDecoderEntry_9aa9ab9b ??= require('./../IWwwFormUrlDecoderEntry.js'));
 const __get_IWwwFormUrlDecoderEntry = () => __load____IWwwFormUrlDecoderEntry_9aa9ab9b().IWwwFormUrlDecoderEntry;
+let __m_lifetime;
+const __load_lifetime = () => (__m_lifetime ??= require('../../../lifetime.js'));
+const __get_castProjectedValueBorrowed = () => __load_lifetime().castProjectedValueBorrowed;
+const __get_castProjectedValueOwned = () => __load_lifetime().castProjectedValueOwned;
 
 const _unwrap = (x) => x?._obj ?? x;
 
@@ -28,11 +32,11 @@ class IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce {
     _obj;
 
     constructor(obj) {
-        this._obj = obj.cast(IID_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce);
+        this._obj = (__get_castProjectedValueOwned())(obj, IID_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce, 'IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce');
     }
 
     static from(obj) {
-        return new IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce(obj.cast(IID_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce));
+        return Object.assign(Object.create(IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce.prototype), { _obj: (__get_castProjectedValueBorrowed())(obj, IID_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce, 'IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce') });
     }
 
     static implementation() { throw new TypeError("Windows.Foundation.Collections.IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce cannot be implemented: generic interface implementations are not supported"); }

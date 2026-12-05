@@ -56,10 +56,17 @@ vm.runInNewContext(generatedSource, {
     return {};
   },
 });
+let probeCasts = 0;
+let probeCastReleases = 0;
 const probe = Object.create(generated.ProgressProbe.prototype);
 probe._obj = {
   cast() {
-    return this;
+    probeCasts++;
+    return {
+      release() {
+        probeCastReleases++;
+      },
+    };
   },
 };
 
@@ -214,6 +221,8 @@ async function main() {
     assert.equal(invocations, beforeAbort, 'pre-aborted signals must not invoke native code');
     assert.deepEqual(aborted.counts(), [0, 0]);
   }
+  assert.ok(probeCasts > 0, 'cross-interface progress calls must cast to required interface');
+  assert.equal(probeCastReleases, probeCasts, 'every temporary cross-interface cast must be released');
 }
 
 const timeout = setTimeout(() => {

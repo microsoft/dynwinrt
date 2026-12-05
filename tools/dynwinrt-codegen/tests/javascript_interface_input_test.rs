@@ -88,22 +88,10 @@ fn class_keeps_interface_names_without_changing_existing_overloads() {
         let class = reader();
         let projected = project_reader(&class, imported);
         let members = &projected.classes[0].members;
-        for (alias, canonical, slot, interface, object) in [
-            ("readShort", "read", 6, "_IReader", "this._obj"),
-            (
-                "writeShort",
-                "write",
-                6,
-                "_IExtra",
-                "this._obj.cast(IID_IExtra)",
-            ),
-            (
-                "fetch2",
-                "fetch",
-                7,
-                "_IExtra",
-                "this._obj.cast(IID_IExtra)",
-            ),
+        for (alias, canonical, slot, interface, expected_cast_iid) in [
+            ("readShort", "read", 6, "_IReader", None),
+            ("writeShort", "write", 6, "_IExtra", Some("IID_IExtra")),
+            ("fetch2", "fetch", 7, "_IExtra", Some("IID_IExtra")),
         ] {
             let find = |name: &str| {
                 members
@@ -130,7 +118,7 @@ fn class_keeps_interface_names_without_changing_existing_overloads() {
             );
             assert_eq!(alias_method.return_type, canonical_method.return_type);
             assert_eq!(alias_method.overload_of, None);
-            assert!(alias_method.invoke_expr.contains(object));
+            assert_eq!(alias_method.target_cast_iid.as_deref(), expected_cast_iid);
         }
 
         let declarations = render_dts::render(&projected);
@@ -244,7 +232,10 @@ fn interface_aliases_execute_the_original_slots_and_qi_views() {
     }
     fs::write(
         output.join("lifetime.js"),
-        "exports.trackProjectedValue = value => value;\n",
+        "exports.trackProjectedValue = value => value;\n\
+         exports.castProjectedValueBorrowed = (value, iid) => value.cast(iid);\n\
+         exports.castProjectedValueOwned = (value, iid) => { const p = value.cast(iid); if (p !== value) value.release(); return p; };\n\
+         exports.releaseProjected = wrapper => wrapper._obj.release();\n",
     )
     .unwrap();
     let runtime = output
@@ -290,7 +281,7 @@ const { IExtra } = require('./IExtra.js');
 const { calls } = require('@microsoft/dynwinrt');
 const readerIid = '11111111-1111-1111-1111-111111111111';
 const extraIid = '22222222-2222-2222-2222-222222222222';
-const obj = { view: readerIid, cast(iid) { return { view: iid }; } };
+const obj = { view: readerIid, casts: 0, releases: 0, cast(iid) { this.casts++; return { view: iid, release: () => { this.releases++; } }; } };
 const reader = Object.assign(Object.create(Reader.prototype), { _obj: obj });
 assert.equal(reader.readShort(10), 6);
 assert.equal(reader.read(10), 6);
@@ -300,6 +291,8 @@ assert.equal(reader.write(30), 6);
 assert.equal(reader.fetch2(40), 7);
 assert.equal(reader.fetch(40), 7);
 assert.equal(reader.fetch(), 8);
+assert.equal(obj.casts, 4, 'flattened required-interface calls cast once each');
+assert.equal(obj.releases, 4, 'flattened required-interface calls release every temporary cast');
 assert.equal(IReader.from(obj).readShort(50), 6);
 assert.equal(IExtra.from(obj).writeShort(60), 6);
 assert.equal(IExtra.from(obj).fetch2(70), 7);

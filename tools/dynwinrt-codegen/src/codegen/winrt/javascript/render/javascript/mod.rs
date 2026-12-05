@@ -15,9 +15,8 @@ use crate::codegen::winrt::javascript::signature::ref_marker;
 
 use commonjs::convert_to_cjs_with_lazy;
 use helpers::{
-    emit_abortable_async_body, emit_delegate_releases, emit_delegate_wraps,
-    emit_with_progress_body, inject_unsigned_flags, inject_unwrap, render_jsdoc,
-    render_overload_dispatcher_js, render_same_class_overload_js,
+    emit_method_body, inject_can_cast, inject_unsigned_flags, inject_unwrap, render_jsdoc,
+    render_overload_dispatcher_js, render_same_class_overload_with_extras_js,
 };
 
 /// Render a projected file as CJS with lazy sibling requires.
@@ -139,18 +138,16 @@ fn render_esm(file: &ProjectedFile) -> String {
             "castProjectedValueOwned",
             "trackProjectedValue",
         ]);
-    } else {
-        for symbol in ["trackProjectedValue", "withoutProjectedLifetimeScope"] {
-            if file
-                .ifaces
-                .iter()
-                .any(|i| uses_lifetime_symbol(&i.implementation, symbol))
-            {
-                lifetime.push(symbol);
-            }
-        }
     }
-    for symbol in ["projectOwnedDelegate", "projectOwnedDelegateArray"] {
+    for symbol in [
+        "castProjectedValueBorrowed",
+        "castProjectedValueOwned",
+        "trackProjectedValue",
+        "withoutProjectedLifetimeScope",
+        "releaseProjected",
+        "projectOwnedDelegate",
+        "projectOwnedDelegateArray",
+    ] {
         if body.contains(&ref_marker(symbol)) && !lifetime.contains(&symbol) {
             lifetime.push(symbol);
         }
@@ -163,21 +160,14 @@ fn render_esm(file: &ProjectedFile) -> String {
     }
     out.push_str(&body);
 
-    // Inject _unwrap if used
+    // Inject _unwrap / _canCast if used
     if file.needs_unwrap_helper {
         out = inject_unwrap(out);
     }
+    out = inject_can_cast(out);
     out = inject_unsigned_flags(out, &file.flags_helper);
 
     out
-}
-
-fn uses_lifetime_symbol(
-    projection: &crate::codegen::winrt::shared::implementation::ImplementationProjection,
-    symbol: &str,
-) -> bool {
-    let marker = ref_marker(symbol);
-    projection.support_code.contains(&marker) || projection.factory_body.contains(&marker)
 }
 
 fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
@@ -201,37 +191,46 @@ fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
             ));
         }
     }
-    if file.delegates.iter().any(|d| d.projection.supported) {
-        let mut lifetime = vec!["castProjectedValueBorrowed"];
-        for symbol in ["trackProjectedValue", "withoutProjectedLifetimeScope"] {
-            if file
-                .delegates
-                .iter()
-                .any(|d| uses_lifetime_symbol(&d.projection, symbol))
-            {
-                lifetime.push(symbol);
-            }
+    let mut body = String::new();
+    for structure in &file.structs {
+        render_struct_js(&mut body, structure);
+    }
+    for d in &file.delegates {
+        body.push_str(&format!("export const IID_{} = {};\n", d.name, d.iid_rhs));
+        if d.has_param_types {
+            body.push_str(&format!(
+                "export const {}_PARAM_TYPES = {};\n",
+                d.name, d.param_types_expr
+            ));
         }
+        body.push_str(&d.projection.support_code);
+        body.push_str(&d.projection.factory_body);
+    }
+    let mut lifetime = Vec::new();
+    if file.delegates.iter().any(|d| d.projection.supported) {
+        lifetime.push("castProjectedValueBorrowed");
+    }
+    for symbol in [
+        "castProjectedValueBorrowed",
+        "castProjectedValueOwned",
+        "trackProjectedValue",
+        "withoutProjectedLifetimeScope",
+        "releaseProjected",
+        "projectOwnedDelegate",
+        "projectOwnedDelegateArray",
+    ] {
+        if body.contains(&ref_marker(symbol)) && !lifetime.contains(&symbol) {
+            lifetime.push(symbol);
+        }
+    }
+    if !lifetime.is_empty() {
         out.push_str(&format!(
             "import {{ {} }} from './lifetime.js';\n",
             lifetime.join(", ")
         ));
     }
     out.push('\n');
-    for structure in &file.structs {
-        render_struct_js(out, structure);
-    }
-    for d in &file.delegates {
-        out.push_str(&format!("export const IID_{} = {};\n", d.name, d.iid_rhs));
-        if d.has_param_types {
-            out.push_str(&format!(
-                "export const {}_PARAM_TYPES = {};\n",
-                d.name, d.param_types_expr
-            ));
-        }
-        out.push_str(&d.projection.support_code);
-        out.push_str(&d.projection.factory_body);
-    }
+    out.push_str(&body);
 }
 
 fn render_struct_js(out: &mut String, s: &ProjectedStruct) {
@@ -275,33 +274,64 @@ fn render_class_js(out: &mut String, class: &ProjectedClass) {
         out.push_str(&format!("    {}\n", accessor));
     }
 
-    // Collect member names from main class for overload detection.
+    // Collect member names from main class for overload detection (static vs instance separately).
     // Include Symbol names (toString, etc.) to prevent duplicates from required interfaces.
-    let main_methods: std::collections::HashMap<String, usize> = class
+    let method_sig_key = |method: &ProjectedMethod| {
+        format!(
+            "{}|{}|{}",
+            method.is_static,
+            method.name,
+            method
+                .params
+                .iter()
+                .map(|p| format!("{}:{}:{}", p.name, p.ts_type, p.optional))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    };
+    let main_methods: std::collections::HashSet<(bool, String)> = class
         .members
         .iter()
         .filter_map(|m| match m {
-            ProjectedMember::Method(method) => Some((method.name.clone(), method.params.len())),
+            ProjectedMember::Method(method) => Some((method.is_static, method.name.clone())),
             ProjectedMember::Symbol(s) => Some((
+                false,
                 crate::codegen::winrt::javascript::project::symbol_dedup_key(&s.kind),
-                0,
             )),
-            ProjectedMember::Close { .. } => Some(("close".into(), 0)),
-            ProjectedMember::AsCast => Some(("as".into(), 0)),
-            ProjectedMember::Property(p) => Some((p.name.clone(), 0)),
+            ProjectedMember::Close { .. } => Some((false, "close".into())),
+            ProjectedMember::AsCast => Some((false, "as".into())),
+            ProjectedMember::Property(p) => Some((p.is_static, p.name.clone())),
             _ => None,
+        })
+        .collect();
+    let main_method_sigs: std::collections::HashSet<String> = class
+        .members
+        .iter()
+        .filter_map(|m| {
+            if let ProjectedMember::Method(method) = m {
+                Some(method_sig_key(method))
+            } else {
+                None
+            }
         })
         .collect();
 
     // Collect overloads from required interfaces that share a name with a main class method
-    let mut overloaded_methods: std::collections::HashMap<String, Vec<(&ProjectedMethod, &str)>> =
-        std::collections::HashMap::new();
+    // and were not already flattened into class.members.
+    let mut overloaded_methods: std::collections::HashMap<
+        (bool, String),
+        Vec<(&ProjectedMethod, &str)>,
+    > = std::collections::HashMap::new();
     for ri in &class.required_ifaces {
         for member in &ri.members {
             if let ProjectedMember::Method(method) = member {
-                if main_methods.contains_key(&method.name) && !method.js_only {
+                let key = (method.is_static, method.name.clone());
+                if main_methods.contains(&key)
+                    && !method.js_only
+                    && !main_method_sigs.contains(&method_sig_key(method))
+                {
                     overloaded_methods
-                        .entry(method.name.clone())
+                        .entry(key)
                         .or_default()
                         .push((method, &ri.name));
                 }
@@ -309,59 +339,79 @@ fn render_class_js(out: &mut String, class: &ProjectedClass) {
         }
     }
 
-    // Members — handle same-name overloads (from OverloadAttribute merging)
     out.push('\n');
-    let mut emitted_names: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // Group same-name methods within class.members
-    let mut same_class_groups: std::collections::HashMap<String, Vec<usize>> =
+    render_members_with_overloads_js(out, &class.members, &class.name, &overloaded_methods, false);
+    out.push_str("}\n");
+}
+
+fn render_members_with_overloads_js(
+    out: &mut String,
+    members: &[ProjectedMember],
+    class_name: &str,
+    overloaded_methods: &std::collections::HashMap<(bool, String), Vec<(&ProjectedMethod, &str)>>,
+    blank_line_between: bool,
+) {
+    let mut emitted_names: std::collections::HashSet<(bool, String)> =
+        std::collections::HashSet::new();
+    let mut same_class_groups: std::collections::HashMap<(bool, String), Vec<usize>> =
         std::collections::HashMap::new();
-    for (i, member) in class.members.iter().enumerate() {
+    for (i, member) in members.iter().enumerate() {
         if let ProjectedMember::Method(method) = member {
             if !method.js_only {
                 same_class_groups
-                    .entry(method.name.clone())
+                    .entry((method.is_static, method.name.clone()))
                     .or_default()
                     .push(i);
             }
         }
     }
 
-    for (i, member) in class.members.iter().enumerate() {
+    for (i, member) in members.iter().enumerate() {
         if let ProjectedMember::Method(method) = member {
-            // Skip if already emitted as part of a group
-            if !emitted_names.insert(method.name.clone()) {
+            let method_key = (method.is_static, method.name.clone());
+            if !emitted_names.insert(method_key.clone()) {
                 continue;
             }
+            if blank_line_between {
+                out.push('\n');
+            }
 
-            // Check for same-class overloads first (OverloadAttribute / numeric suffix merge)
-            let group = same_class_groups.get(&method.name);
-            if let Some(indices) = group {
+            if let Some(indices) = same_class_groups.get(&method_key) {
                 if indices.len() > 1 {
                     let others: Vec<&ProjectedMethod> = indices
                         .iter()
                         .filter(|&&j| j != i)
                         .filter_map(|&j| {
-                            if let ProjectedMember::Method(m) = &class.members[j] {
+                            if let ProjectedMember::Method(m) = &members[j] {
                                 Some(m)
                             } else {
                                 None
                             }
                         })
                         .collect();
-                    render_same_class_overload_js(out, method, &others);
+                    let extras = overloaded_methods
+                        .get(&method_key)
+                        .map(|v| v.as_slice())
+                        .unwrap_or(&[]);
+                    render_same_class_overload_with_extras_js(
+                        out, method, &others, extras, class_name,
+                    );
                     continue;
                 }
             }
 
-            // Check for cross-interface overloads
-            if let Some(overloads) = overloaded_methods.get(&method.name) {
-                render_overload_dispatcher_js(out, method, overloads, &class.name);
+            if let Some(overloads) = overloaded_methods.get(&method_key) {
+                render_overload_dispatcher_js(out, method, overloads, class_name);
                 continue;
             }
+            render_member_js(out, member, class_name);
+            continue;
         }
-        render_member_js(out, member, &class.name);
+        if blank_line_between {
+            out.push('\n');
+        }
+        render_member_js(out, member, class_name);
     }
-    out.push_str("}\n");
 }
 
 fn render_iface_js(out: &mut String, iface: &ProjectedIface, _file: &ProjectedFile) {
@@ -373,61 +423,65 @@ fn render_iface_js(out: &mut String, iface: &ProjectedIface, _file: &ProjectedFi
     out.push_str(&format!("export class {} {{\n", iface.name));
     out.push_str("    _obj;\n\n");
 
-    // Constructor
+    // Constructor — track owned interface views in ProjectedLifetimeScope
     if iface.has_parameterized_cast {
+        let caster = ref_marker("castProjectedValueOwned");
         out.push_str("    constructor(obj) {\n");
         out.push_str(&format!(
-            "        this._obj = obj.cast(IID_{});\n",
+            "        this._obj = {caster}(obj, IID_{0}, '{0}');\n",
             iface.name
         ));
         out.push_str("    }\n");
     } else {
+        let tracker = ref_marker("trackProjectedValue");
         out.push_str("    constructor(obj) {\n");
-        out.push_str("        this._obj = obj;\n");
+        out.push_str(&format!(
+            "        this._obj = {tracker}(obj, '{}');\n",
+            iface.name
+        ));
         out.push_str("    }\n");
     }
 
-    // static from()
+    // static from() — borrow caller's handle via castProjectedValueBorrowed (single cast, scope-tracked)
     if iface.has_static_from {
+        let caster = ref_marker("castProjectedValueBorrowed");
         out.push('\n');
         out.push_str(&format!(
-            "    static from(obj) {{\n        return new {}(obj.cast(IID_{}));\n    }}\n",
-            iface.name, iface.name
+            "    static from(obj) {{\n        return Object.assign(Object.create({0}.prototype), {{ _obj: {caster}(obj, IID_{0}, '{0}') }});\n    }}\n",
+            iface.name
         ));
     }
     out.push('\n');
     out.push_str(&iface.implementation.factory_body);
 
-    // Members
-    for member in &iface.members {
-        out.push('\n');
-        render_member_js(out, member, &iface.name);
-    }
-
-    // IID const exported at file level, not within the class — handled in render()
-    // so we just need the file.iid_consts to contain it
+    // Members (including same-name overload dispatch on standalone interfaces)
+    let no_extras = std::collections::HashMap::new();
+    render_members_with_overloads_js(out, &iface.members, &iface.name, &no_extras, true);
 
     out.push_str("}\n");
 }
 
 fn render_required_iface_js(out: &mut String, ri: &ProjectedRequiredIface) {
+    let tracker = ref_marker("trackProjectedValue");
+    let caster = ref_marker("castProjectedValueBorrowed");
     out.push_str(&format!("export class {} {{\n", ri.name));
     out.push_str("    _obj;\n\n");
     out.push_str("    constructor(obj) {\n");
-    out.push_str("        this._obj = obj;\n");
+    out.push_str(&format!(
+        "        this._obj = {tracker}(obj, '{}');\n",
+        ri.name
+    ));
     out.push_str("    }\n\n");
     out.push_str(&format!(
-        "    static from(obj) {{\n        return new {}(obj.cast(IID_{}));\n    }}\n",
-        ri.name, ri.name
+        "    static from(obj) {{\n        return Object.assign(Object.create({0}.prototype), {{ _obj: {caster}(obj, IID_{0}, '{0}') }});\n    }}\n",
+        ri.name
     ));
-    for member in &ri.members {
-        out.push('\n');
-        render_member_js(out, member, &ri.name);
-    }
+    let no_extras = std::collections::HashMap::new();
+    render_members_with_overloads_js(out, &ri.members, &ri.name, &no_extras, true);
     out.push_str("}\n");
 }
 
-fn render_member_js(out: &mut String, member: &ProjectedMember, _class_name: &str) {
+fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str) {
     match member {
         ProjectedMember::Constructor(ctor) => {
             let params_str = if ctor.overloads.is_empty() {
@@ -448,12 +502,26 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, _class_name: &st
             let static_kw = if prop.is_static { "static " } else { "" };
             if !prop.getter_expr.is_empty() {
                 out.push_str(&format!("    {}get {}() {{\n", static_kw, prop.name));
-                out.push_str(&format!("        return {};\n", prop.getter_expr));
+                if let Some(ref iid) = prop.getter_cast_iid {
+                    out.push_str(&format!(
+                        "        const __target = this._obj.cast({iid});\n        try {{\n            return {};\n        }} finally {{\n            __target.release();\n        }}\n",
+                        prop.getter_expr
+                    ));
+                } else {
+                    out.push_str(&format!("        return {};\n", prop.getter_expr));
+                }
                 out.push_str("    }\n");
             }
             if let Some(ref setter) = prop.setter_line {
                 out.push_str(&format!("    {}set {}(value) {{\n", static_kw, prop.name));
-                out.push_str(&format!("        {}\n", setter));
+                if let Some(ref iid) = prop.setter_cast_iid {
+                    out.push_str(&format!(
+                        "        const __target = this._obj.cast({iid});\n        try {{\n            {}\n        }} finally {{\n            __target.release();\n        }}\n",
+                        setter
+                    ));
+                } else {
+                    out.push_str(&format!("        {}\n", setter));
+                }
                 out.push_str("    }\n");
             }
         }
@@ -476,99 +544,107 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, _class_name: &st
                 "    {}{}{}({}) {{\n",
                 static_kw, async_kw, method.name, params_str
             ));
-
-            emit_delegate_wraps(out, method);
-
-            match &method.async_kind {
-                AsyncKind::None => {
-                    if let Some(ref arr_expr) = method.array_return_expr {
-                        out.push_str(&format!("        return {};\n", arr_expr));
-                    } else if method.is_void {
-                        out.push_str(&format!("        {};\n", method.invoke_expr));
-                    } else if let Some(ref ret) = method.sync_return_expr {
-                        out.push_str(&format!("        return {};\n", ret));
-                    }
-                }
-                AsyncKind::Action => {
-                    emit_abortable_async_body(out, &method.invoke_expr, "", true);
-                }
-                AsyncKind::Operation(_) => {
-                    let convert = method.async_convert_v.as_deref().unwrap_or("_v");
-                    emit_abortable_async_body(out, &method.invoke_expr, convert, false);
-                }
-                AsyncKind::ActionWithProgress(_) => {
-                    let convert = method.async_convert_v.as_deref().unwrap_or("undefined");
-                    emit_with_progress_body(
-                        out,
-                        &method.invoke_expr,
-                        convert,
-                        true,
-                        method.progress_convert.as_deref(),
-                    );
-                }
-                AsyncKind::OperationWithProgress(_, _) => {
-                    let convert = method.async_convert_v.as_deref().unwrap_or("_v");
-                    emit_with_progress_body(
-                        out,
-                        &method.invoke_expr,
-                        convert,
-                        false,
-                        method.progress_convert.as_deref(),
-                    );
-                }
-            }
-            emit_delegate_releases(out, method);
+            emit_method_body(out, method);
             out.push_str("    }\n");
         }
         ProjectedMember::Event(event) => {
+            let static_kw = if event.is_static { "static " } else { "" };
+            let receiver = if event.is_static { class_name } else { "this" };
+            let emit_remove_call =
+                |out: &mut String, indent: &str, idx: usize, token_expr: &str| {
+                    if let Some(ref iid) = event.cast_iid {
+                        out.push_str(&format!(
+                            "{indent}const __target = this._obj.cast({iid});\n\
+                         {indent}try {{\n\
+                         {indent}    {}.method({idx}).invoke(__target, [{token_expr}]);\n\
+                         {indent}}} finally {{\n\
+                         {indent}    __target.release();\n\
+                         {indent}}}\n",
+                            event.remove_iface_var
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "{indent}{}.method({idx}).invoke({}, [{token_expr}]);\n",
+                            event.remove_iface_var, event.remove_obj_expr
+                        ));
+                    }
+                };
             // Subscribe (onX)
             if !event.subscribe_name.is_empty() {
                 if let Some(ref doc) = event.doc {
                     out.push_str(&render_jsdoc(doc, "    "));
                 }
-                out.push_str(&format!("    {}(callback) {{\n", event.subscribe_name));
+                out.push_str(&format!(
+                    "    {}{}(callback) {{\n",
+                    static_kw, event.subscribe_name
+                ));
                 out.push_str("        let __token;\n");
                 if let Some(ref create) = event.delegate_create {
-                    let add = format!(
-                        "__token = {}.method({}).invoke({}, [__handlerValue]);",
-                        event.add_iface_var, event.add_vtable_index, event.add_obj_expr
-                    );
                     if let Some(legacy) = &event.legacy_callback {
                         let name = &legacy.delegate_name;
                         out.push_str("        let __handlerValue;\n        if (typeof callback === 'function' && !(callback._obj instanceof DynWinRtValue)) {\n");
                         if let Some(guard) = &legacy.runtime_guard {
                             out.push_str(&format!("            {guard}\n"));
                         }
-                        out.push_str(&format!("            const owner = DynWinRtDelegate.create(IID_{name}, {name}_PARAM_TYPES, {});\n            try {{ __handlerValue = owner.toValue(); }} finally {{ owner.release(); }}\n        }} else {{\n            __handlerValue = {create}(callback);\n        }}\n", legacy.callback));
+                        out.push_str(&format!(
+                            "            const owner = DynWinRtDelegate.create(IID_{name}, {name}_PARAM_TYPES, {});\n            try {{ __handlerValue = owner.toValue(); }} finally {{ owner.release(); }}\n        }} else {{\n            __handlerValue = {create}(callback);\n        }}\n",
+                            legacy.callback
+                        ));
                     } else {
                         out.push_str(&format!(
                             "        const __handlerValue = {create}(callback);\n"
                         ));
                     }
-                    out.push_str(&format!("        try {{\n            {add}\n        }} finally {{\n            __handlerValue.release();\n        }}\n"));
+                    out.push_str("        try {\n");
+                    if let Some(ref iid) = event.cast_iid {
+                        out.push_str(&format!(
+                            "            const __target = this._obj.cast({iid});\n\
+                             \x20           try {{\n\
+                             \x20               __token = {}.method({}).invoke(__target, [__handlerValue]);\n\
+                             \x20           }} finally {{\n\
+                             \x20               __target.release();\n\
+                             \x20           }}\n",
+                            event.add_iface_var, event.add_vtable_index
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "            __token = {}.method({}).invoke({}, [__handlerValue]);\n",
+                            event.add_iface_var, event.add_vtable_index, event.add_obj_expr
+                        ));
+                    }
+                    out.push_str(
+                        "        } finally {\n            __handlerValue.release();\n        }\n",
+                    );
                 } else {
                     out.push_str(
                         "        throw new TypeError('Event delegate metadata is incomplete; provide the defining WinMD reference');\n"
                     );
                 }
+                out.push_str("        let __unsubscribed = false;\n");
+                out.push_str("        const __unsub = () => {\n");
+                out.push_str("            if (__unsubscribed) return;\n");
+                out.push_str("            __unsubscribed = true;\n");
+                out.push_str("            try {\n");
                 if let Some(idx) = event.remove_vtable_index {
-                    out.push_str(&format!(
-                        "        return () => {{ {}.method({}).invoke({}, [__token]); }};\n",
-                        event.remove_iface_var, idx, event.remove_obj_expr
-                    ));
+                    emit_remove_call(out, "                ", idx, "__token");
                 } else {
                     let cap = event
                         .subscribe_name
                         .strip_prefix("on")
                         .unwrap_or(&event.subscribe_name);
-                    out.push_str(&format!(
-                        "        return () => {{ this.off{}(__token); }};\n",
-                        cap
-                    ));
+                    out.push_str(&format!("                {receiver}.off{cap}(__token);\n"));
                 }
+                out.push_str("            } finally {\n");
+                out.push_str("                if (typeof __token?.release === 'function') __token.release();\n");
+                out.push_str("            }\n");
+                out.push_str("        };\n");
+                out.push_str(
+                    "        __unsub[Symbol.for('dynwinrt.eventUnsubscribe')] = __unsub;\n",
+                );
+                out.push_str("        return __unsub;\n");
                 out.push_str("    }\n");
 
-                // onceXxx — subscribe and auto-unsubscribe after first call
+                // onceXxx — subscribe and auto-unsubscribe after first call (TDZ-safe on synchronous trigger)
                 let once_name = format!(
                     "once{}",
                     event
@@ -576,45 +652,77 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, _class_name: &st
                         .strip_prefix("on")
                         .unwrap_or(&event.subscribe_name)
                 );
-                out.push_str(&format!("    {}(callback) {{\n", once_name));
-                out.push_str(&format!("        const unsub = this.{}((...args) => {{ unsub(); return callback(...args); }});\n", event.subscribe_name));
-                out.push_str("        return unsub;\n");
+                out.push_str(&format!("    {}{}(callback) {{\n", static_kw, once_name));
+                out.push_str("        let unsub;\n");
+                out.push_str("        let fired = false;\n");
+                out.push_str(&format!(
+                    "        unsub = {receiver}.{}((...args) => {{\n",
+                    event.subscribe_name
+                ));
+                out.push_str("            if (fired) return;\n");
+                out.push_str("            fired = true;\n");
+                out.push_str("            if (unsub) unsub();\n");
+                out.push_str("            return callback(...args);\n");
+                out.push_str("        });\n");
+                out.push_str("        if (fired) unsub();\n");
+                out.push_str("        const cancel = () => {\n");
+                out.push_str("            fired = true;\n");
+                out.push_str("            unsub();\n");
+                out.push_str("        };\n");
+                out.push_str("        cancel[Symbol.for('dynwinrt.eventUnsubscribe')] = cancel;\n");
+                out.push_str("        return cancel;\n");
                 out.push_str("    }\n");
 
-                // offXxx — token-based unsubscribe. DTS advertises this even
-                // when the event has both add and remove; keep JS in sync so
-                // consumers who saved the raw token can call off explicitly.
+                // offXxx — accepts either the unsubscribe function returned by onXxx/onceXxx or a raw DynWinRtValue token.
                 if let Some(idx) = event.remove_vtable_index {
                     let event_name = event
                         .subscribe_name
                         .strip_prefix("on")
                         .unwrap_or(&event.subscribe_name);
                     let off_name = format!("off{}", event_name);
-                    out.push_str(&format!("    {}(token) {{\n", off_name));
+                    out.push_str(&format!("    {}{}(token) {{\n", static_kw, off_name));
+                    out.push_str("        if (typeof token === 'function') {\n");
+                    out.push_str("            const unsub = token[Symbol.for('dynwinrt.eventUnsubscribe')];\n");
+                    out.push_str(
+                        "            if (typeof unsub === 'function') { unsub(); return; }\n",
+                    );
                     out.push_str(&format!(
-                        "        {}.method({}).invoke({}, [token]);\n",
-                        event.remove_iface_var, idx, event.remove_obj_expr
+                        "            throw new TypeError('{off_name} expects the unsubscribe function returned by {}/{once_name} or a raw DynWinRtValue registration token');\n",
+                        event.subscribe_name
                     ));
+                    out.push_str("        }\n");
+                    emit_remove_call(out, "        ", idx, "token");
                     out.push_str("    }\n");
                 }
             }
-            // Unsubscribe (offX) — standalone event remove
+            // Unsubscribe (offX) — standalone event remove (only when no matching add_X on same interface)
             if event.subscribe_name.is_empty() && !event.unsubscribe_name.is_empty() {
-                out.push_str(&format!("    {}(token) {{\n", event.unsubscribe_name));
+                let off_name = &event.unsubscribe_name;
+                out.push_str(&format!("    {}{}(token) {{\n", static_kw, off_name));
+                out.push_str("        if (typeof token === 'function') {\n");
+                out.push_str(
+                    "            const unsub = token[Symbol.for('dynwinrt.eventUnsubscribe')];\n",
+                );
+                out.push_str("            if (typeof unsub === 'function') { unsub(); return; }\n");
                 out.push_str(&format!(
-                    "        {}.method({}).invoke({}, [token]);\n",
-                    event.remove_iface_var,
-                    event.remove_vtable_index.unwrap_or(0),
-                    event.remove_obj_expr
+                    "            throw new TypeError('{off_name} expects an event unsubscribe function or a raw DynWinRtValue registration token');\n"
                 ));
+                out.push_str("        }\n");
+                emit_remove_call(
+                    out,
+                    "        ",
+                    event.remove_vtable_index.unwrap_or(0),
+                    "token",
+                );
                 out.push_str("    }\n");
             }
         }
         ProjectedMember::Symbol(symbol) => {
             match &symbol.kind {
                 SymbolKind::ToString { iface_name } => {
+                    let release = ref_marker("releaseProjected");
                     out.push_str(&format!(
-                        "    toString() {{\n        return {}.from(this._obj).toString();\n    }}\n",
+                        "    toString() {{\n        const _v = {}.from(this._obj);\n        try {{\n            return _v.toString();\n        }} finally {{\n            {release}(_v);\n        }}\n    }}\n",
                         ref_marker(iface_name)
                     ));
                 }
@@ -687,6 +795,137 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, _class_name: &st
                     out.push_str("        return { value, done: false };\n");
                     out.push_str("    }\n");
                 }
+                SymbolKind::MapIterator { .. } => {
+                    out.push_str("    [Symbol.iterator]() { return this.entries(); }\n");
+                }
+                SymbolKind::MapEntries {
+                    iter_helper,
+                    key_convert,
+                    value_convert,
+                    ..
+                } => {
+                    if let Some(ref doc) = symbol.doc {
+                        out.push_str(&format!("    /** {} */\n", doc));
+                    }
+                    out.push_str(&format!(
+                        "    *entries() {{\n\
+                         \x20       const {{ _iterableIid, _iterable, _iterator, _kvp }} = {iter_helper}();\n\
+                         \x20       const _src = this._obj.cast(_iterableIid);\n\
+                         \x20       let _it;\n\
+                         \x20       try {{\n\
+                         \x20           _it = _iterable.method(6).invoke(_src, []);\n\
+                         \x20       }} finally {{\n\
+                         \x20           _src.release();\n\
+                         \x20       }}\n\
+                         \x20       if (_it.isNull()) return;\n\
+                         \x20       try {{\n\
+                         \x20           while (_iterator.method(7).invoke(_it, []).toBool()) {{\n\
+                         \x20               const _pair = _iterator.method(6).invoke(_it, []);\n\
+                         \x20               let _k, _v;\n\
+                         \x20               try {{\n\
+                         \x20                   if (_pair.isNull()) break;\n\
+                         \x20                   _k = {key_convert};\n\
+                         \x20                   _v = {value_convert};\n\
+                         \x20               }} finally {{\n\
+                         \x20                   _pair.release();\n\
+                         \x20               }}\n\
+                         \x20               yield [_k, _v];\n\
+                         \x20               if (!_iterator.method(8).invoke(_it, []).toBool()) break;\n\
+                         \x20           }}\n\
+                         \x20       }} finally {{\n\
+                         \x20           _it.release();\n\
+                         \x20       }}\n\
+                         \x20   }}\n"
+                    ));
+                }
+                SymbolKind::MapKeys {
+                    iter_helper,
+                    key_convert,
+                    ..
+                } => {
+                    if let Some(ref doc) = symbol.doc {
+                        out.push_str(&format!("    /** {} */\n", doc));
+                    }
+                    out.push_str(&format!(
+                        "    *keys() {{\n\
+                         \x20       const {{ _iterableIid, _iterable, _iterator, _kvp }} = {iter_helper}();\n\
+                         \x20       const _src = this._obj.cast(_iterableIid);\n\
+                         \x20       let _it;\n\
+                         \x20       try {{\n\
+                         \x20           _it = _iterable.method(6).invoke(_src, []);\n\
+                         \x20       }} finally {{\n\
+                         \x20           _src.release();\n\
+                         \x20       }}\n\
+                         \x20       if (_it.isNull()) return;\n\
+                         \x20       try {{\n\
+                         \x20           while (_iterator.method(7).invoke(_it, []).toBool()) {{\n\
+                         \x20               const _pair = _iterator.method(6).invoke(_it, []);\n\
+                         \x20               let _k;\n\
+                         \x20               try {{\n\
+                         \x20                   if (_pair.isNull()) break;\n\
+                         \x20                   _k = {key_convert};\n\
+                         \x20               }} finally {{\n\
+                         \x20                   _pair.release();\n\
+                         \x20               }}\n\
+                         \x20               yield _k;\n\
+                         \x20               if (!_iterator.method(8).invoke(_it, []).toBool()) break;\n\
+                         \x20           }}\n\
+                         \x20       }} finally {{\n\
+                         \x20           _it.release();\n\
+                         \x20       }}\n\
+                         \x20   }}\n"
+                    ));
+                }
+                SymbolKind::MapValues {
+                    iter_helper,
+                    value_convert,
+                    ..
+                } => {
+                    if let Some(ref doc) = symbol.doc {
+                        out.push_str(&format!("    /** {} */\n", doc));
+                    }
+                    out.push_str(&format!(
+                        "    *values() {{\n\
+                         \x20       const {{ _iterableIid, _iterable, _iterator, _kvp }} = {iter_helper}();\n\
+                         \x20       const _src = this._obj.cast(_iterableIid);\n\
+                         \x20       let _it;\n\
+                         \x20       try {{\n\
+                         \x20           _it = _iterable.method(6).invoke(_src, []);\n\
+                         \x20       }} finally {{\n\
+                         \x20           _src.release();\n\
+                         \x20       }}\n\
+                         \x20       if (_it.isNull()) return;\n\
+                         \x20       try {{\n\
+                         \x20           while (_iterator.method(7).invoke(_it, []).toBool()) {{\n\
+                         \x20               const _pair = _iterator.method(6).invoke(_it, []);\n\
+                         \x20               let _v;\n\
+                         \x20               try {{\n\
+                         \x20                   if (_pair.isNull()) break;\n\
+                         \x20                   _v = {value_convert};\n\
+                         \x20               }} finally {{\n\
+                         \x20                   _pair.release();\n\
+                         \x20               }}\n\
+                         \x20               yield _v;\n\
+                         \x20               if (!_iterator.method(8).invoke(_it, []).toBool()) break;\n\
+                         \x20           }}\n\
+                         \x20       }} finally {{\n\
+                         \x20           _it.release();\n\
+                         \x20       }}\n\
+                         \x20   }}\n"
+                    ));
+                }
+                SymbolKind::MapForEach { .. } => {
+                    if let Some(ref doc) = symbol.doc {
+                        out.push_str(&format!("    /** {} */\n", doc));
+                    }
+                    out.push_str(
+                        "    forEach(callbackfn, thisArg) {\n\
+                         \x20       for (const [key, value] of this.entries()) {\n\
+                         \x20           callbackfn.call(thisArg, value, key, this);\n\
+                         \x20       }\n\
+                         \x20   }\n",
+                    );
+                }
             }
         }
         ProjectedMember::AsCast => {
@@ -695,12 +934,11 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, _class_name: &st
             out.push_str("    }\n");
         }
         ProjectedMember::Close { interface_name } => {
-            out.push_str("    close() {\n");
+            let release = ref_marker("releaseProjected");
             out.push_str(&format!(
-                "        {}.from(this._obj).close();\n",
+                "    close() {{\n        const _v = {}.from(this._obj);\n        try {{\n            _v.close();\n        }} finally {{\n            {release}(_v);\n        }}\n    }}\n",
                 ref_marker(interface_name)
             ));
-            out.push_str("    }\n");
         }
     }
 }

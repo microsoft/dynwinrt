@@ -542,17 +542,54 @@ async function runCheck(
       const setKey = (check as any).set_key;
       if (setKey !== undefined) {
         const setValue = (check as any).set_value;
-        mapping.set(setKey, setValue);
+        if (mapping.set(setKey, setValue) !== mapping) {
+          cr.error = "mapping set() did not return this for chaining";
+          return cr;
+        }
         if (!mapping.has(setKey) || mapping.get(setKey) !== setValue) {
           cr.error = "mapping set/get/has did not round-trip";
           return cr;
         }
-        const view = mapping.getView();
-        if (!view.has(setKey) || view.get(setKey) !== setValue) {
-          cr.error = "mapping view did not preserve the new entry";
+        const entries = [...mapping];
+        const mapEntries = [...mapping.entries()];
+        const keys = [...mapping.keys()];
+        const vals = [...mapping.values()];
+        const forEachEntries: Array<[any, any]> = [];
+        mapping.forEach((v: any, k: any, m: any) => {
+          if (m !== mapping) throw new Error("mapping forEach passed wrong map");
+          forEachEntries.push([k, v]);
+        });
+        if (
+          !entries.some(([k, v]) => k === setKey && v === setValue) ||
+          entries.length !== mapEntries.length ||
+          !keys.includes(setKey) ||
+          !vals.includes(setValue) ||
+          forEachEntries.length !== entries.length
+        ) {
+          cr.error = "mapping iteration protocol (entries/keys/values/forEach) failed";
           return cr;
         }
-        mapping.delete(setKey);
+        const view = mapping.getView();
+        if (
+          !view.has(setKey) ||
+          view.get(setKey) !== setValue ||
+          ![...view].some(([k, v]) => k === setKey && v === setValue)
+        ) {
+          cr.error = "mapping view did not preserve or iterate the new entry";
+          return cr;
+        }
+        if (mapping.delete("__dynwinrt_missing_key__") !== false) {
+          cr.error = "mapping delete(missing) must return false";
+          return cr;
+        }
+        if (mapping.delete(setKey) !== true) {
+          cr.error = "mapping delete(existing) must return true";
+          return cr;
+        }
+        if (mapping.delete(setKey) !== false) {
+          cr.error = "mapping delete(already-removed) must return false";
+          return cr;
+        }
         if (mapping.has(setKey) || mapping.get(setKey) !== undefined) {
           cr.error = "mapping delete did not remove the entry";
           return cr;
@@ -571,7 +608,10 @@ async function runCheck(
         cr.error = "first ValueSet insert reported replacement";
         return cr;
       }
-      obj.set("second", second);
+      if (obj.set("second", second) !== obj) {
+        cr.error = "ValueSet set() did not return this";
+        return cr;
+      }
       if (
         obj.length !== 2 ||
         !obj.has("first") ||
@@ -581,12 +621,35 @@ async function runCheck(
         cr.error = "ValueSet insertion or lookup failed";
         return cr;
       }
-      const view = obj.getView();
-      if (view.length !== 2 || !view.has("first") || !view.has("second")) {
-        cr.error = "ValueSet view did not preserve entries";
+      const iteratedKeys = [...obj].map(([k]) => k).sort();
+      const directKeys = [...obj.keys()].sort();
+      const directVals = [...obj.values()];
+      if (
+        iteratedKeys.join(",") !== "first,second" ||
+        directKeys.join(",") !== "first,second" ||
+        directVals.length !== 2
+      ) {
+        cr.error = `ValueSet iteration failed: ${JSON.stringify(iteratedKeys)}`;
         return cr;
       }
-      obj.delete("first");
+      const view = obj.getView();
+      if (
+        view.length !== 2 ||
+        !view.has("first") ||
+        !view.has("second") ||
+        [...view.keys()].sort().join(",") !== "first,second"
+      ) {
+        cr.error = "ValueSet view did not preserve or iterate entries";
+        return cr;
+      }
+      if (obj.delete("missing") !== false) {
+        cr.error = "ValueSet delete(missing) must return false";
+        return cr;
+      }
+      if (obj.delete("first") !== true) {
+        cr.error = "ValueSet delete(first) must return true";
+        return cr;
+      }
       if (obj.has("first") || obj.length !== 1) {
         cr.error = "ValueSet deletion failed";
         return cr;
