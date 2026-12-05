@@ -61,6 +61,20 @@ than forcing every change through recent bug patterns.
 - **Backward compatibility & public surface:** Check for unintended breaking
   changes to public runtime APIs, subpath exports, generated module layouts, or
   error semantics.
+- **Consumer ergonomics & idiomatic host style (advisory trade-off check):**
+  Evaluate new or changed public APIs, generated projections, and samples from
+  an end-user perspective—not as a rigid blocker when ABI safety requires
+  explicitness, but as a deliberate design trade-off. Prefer low-boilerplate
+  defaults (e.g., implicit MTA, opt-in scopes, actionable errors) and idiomatic
+  host conventions: Pythonic style in Python (`snake_case`, native
+  `list`/`dict`/`bytes`/`UUID`/`datetime`/`None`, standard protocols such as
+  `Sequence`/`MutableMapping`/`Awaitable`/`with` context managers and the
+  buffer protocol, clean `.pyi` typing) and idiomatic JS/TS in Node
+  (`camelCase`, `Promise`, `Buffer`/`Uint8Array`, plain arrays/`Map`/object
+  literals, `using`/`Symbol.dispose`). Surface avoidable caller friction or
+  un-Pythonic/un-idiomatic APIs as **Low** (or **Medium** when ergonomics
+  create common caller footguns), clearly distinguished from blocking
+  safety/correctness defects.
 
 ### 2. `unsafe` Rust, FFI memory safety & cross-arch ABI (`x64` / `i686` / `arm64`)
 - **FFI panic & unwind safety:** Never panic or unwind across `extern "system"`
@@ -94,21 +108,25 @@ than forcing every change through recent bug patterns.
 - **Owner-thread invariants:** Non-agile COM/WinRT calls and releases—including
   `GetResults()`, `SetCompleted`, and `Cancel()`—run on the owning apartment
   thread across all async shapes (`IAsyncAction`, `IAsyncOperation<T>`,
-  `*WithProgress`) and both WinUI and non-WinUI STAs.
+  `*WithProgress`) and both WinUI and non-WinUI STAs. When a binding
+  intentionally downgrades a handle to non-agile (e.g., a mutable collection
+  whose underlying COM wrapper answers `QI(IAgileObject)`), verify derived
+  views (`cast()` / `QI` / `GetView` / `First`) cannot silently re-upgrade
+  agility back to `true` via a fresh `IAgileObject` probe.
 - **Apartment identity, implicit MTA & shutdown gates:** With implicit MTA
   leaving `managed_apartment_depth() == 0` by default, audit `depth > 0` gates
   (e.g., `callback_native_argument`, tracking fast paths) so zero-boilerplate
   and external-apartment callers never fall back to `owner = None` or lose
-  non-agile owner checks and post-finalization quarantine. Ownership tokens (e.g., `NativeOwner`) must
-  combine thread, OS apartment category (`CoGetApartmentType` STA vs MTA), and
-  managed STA epoch so external `CoInitializeEx(STA)` / `CoUninitialize()`
-  transitions cannot alias `sta_epoch == 0` across MTA↔STA boundaries; when
-  upgrading from a single key (`ThreadId`) to a composite token, verify every
-  filter, equality check, and drain path compares the full token rather than
-  downgrading to a single field (such as `.thread()`). Never guard cross-runtime
-  async completion shutdown with an unlocked boolean check (e.g.,
-  `python_callback_available()` outside the callback gate), which races with
-  `atexit` / `Py_FinalizeEx`.
+  non-agile owner checks and post-finalization quarantine. Ownership tokens
+  (e.g., `NativeOwner`) must combine thread, OS apartment category
+  (`CoGetApartmentType` STA vs MTA), and managed STA epoch so external
+  `CoInitializeEx(STA)` / `CoUninitialize()` transitions cannot alias
+  `sta_epoch == 0` across MTA↔STA boundaries; when upgrading from a single key
+  (`ThreadId`) to a composite token, verify every filter, equality check, and
+  drain path compares the full token rather than downgrading to a single field
+  (such as `.thread()`). Never guard cross-runtime async completion shutdown
+  with an unlocked boolean check (e.g., `python_callback_available()` outside
+  the callback gate), which races with `atexit` / `Py_FinalizeEx`.
 - **Cooperative cancellation & teardown drain:** `IAsyncInfo::Cancel()` is
   asynchronous. Confirm cancellation synchronously disables progress callbacks,
   awaits native terminal completion (with an escape hatch for hung providers),
@@ -245,7 +263,10 @@ than forcing every change through recent bug patterns.
 
 ## Reporting format
 
-- Group findings by severity (**High**, **Medium**, **Low**); skip trivial style nits.
+- Group findings by severity (**High**, **Medium**, **Low**); skip trivial
+  formatting nits, and place non-blocking consumer-ergonomics or idiomatic
+  Python/JS API suggestions under **Low** (or **Medium** if they invite common
+  caller footguns).
 - For each finding, cite exact `path:line`, explain the concrete failure mechanism
   or invariant violation, and recommend a clean design-level fix.
 - Report CI status accurately down to failing steps (separating infrastructure
