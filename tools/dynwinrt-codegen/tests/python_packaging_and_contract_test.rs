@@ -911,7 +911,10 @@ fn build_backend_and_transactional_emit_wheel_reject_links_missing_source_and_ba
     .unwrap();
     let ver_probe = r#"
 import json, sys
-from packaging.requirements import Requirement
+try:
+    from packaging.requirements import Requirement
+except ModuleNotFoundError:
+    from pip._vendor.packaging.requirements import Requirement
 sys.path.insert(0, sys.argv[1])
 import _dynwinrt_build as backend
 
@@ -1267,8 +1270,90 @@ fn docstrings_cooperative_super_new_and_observable_tracking_work_at_runtime() {
 
     // 3. Runtime checks: handwritten docstrings, cooperative super().__new__,
     //    and _observable_obj tracking + leak cleanup in _InterfaceBase._set_native.
+    //    Inject an in-process stub dynwinrt runtime so the test runs self-contained
+    //    in bare Python without a prebuilt dynwinrt wheel.
     let probe = r#"
-import inspect, sys
+import contextvars, inspect, sys, types
+
+class _Fluent:
+    def add_method(self, *args, **kwargs):
+        return self
+    def add_in(self, *args, **kwargs):
+        return self
+    def add_out(self, *args, **kwargs):
+        return self
+    def add_out_fill(self, *args, **kwargs):
+        return self
+    def iid(self):
+        return "00000000-0000-0000-0000-000000000000"
+
+class _TypeMeta(type):
+    def __getattr__(cls, name):
+        return lambda *args, **kwargs: _Fluent()
+
+class _StubType(metaclass=_TypeMeta):
+    pass
+
+class _StubValue:
+    pass
+
+class _StubBufferBase:
+    pass
+
+stub_dynwinrt = types.ModuleType("dynwinrt")
+stub_dynwinrt._require_runtime_contract = lambda min_abi, max_abi, caps=(): None
+stub_dynwinrt.WinGUID = types.SimpleNamespace(parse=lambda value: value)
+stub_dynwinrt.DynWinRTType = _StubType
+stub_dynwinrt.DynWinRTMethodSig = lambda *args, **kwargs: _Fluent()
+stub_dynwinrt.DynWinRTValue = _StubValue
+stub_dynwinrt.DynWinRTArray = type("DynWinRTArray", (), {})
+stub_dynwinrt.DynWinRTStruct = type("DynWinRTStruct", (), {})
+stub_dynwinrt.DynWinRtDelegate = type("DynWinRtDelegate", (), {})
+stub_dynwinrt.DynWinRTOverrideInterface = type("DynWinRTOverrideInterface", (), {})
+stub_dynwinrt.DynWinRTInterfacePlan = type("DynWinRTInterfacePlan", (), {})
+stub_dynwinrt.DynWinRTImplementationMethod = type("DynWinRTImplementationMethod", (), {})
+stub_dynwinrt.DynWinRTImplementation = type("DynWinRTImplementation", (), {})
+stub_dynwinrt.DynWinRTImplementationDescriptor = type("DynWinRTImplementationDescriptor", (), {})
+stub_dynwinrt.DynWinRTImplementationHandle = type("DynWinRTImplementationHandle", (), {})
+stub_dynwinrt.WinRTCoroutine = type("WinRTCoroutine", (), {"__class_getitem__": classmethod(lambda cls, item: cls)})
+stub_dynwinrt.WinRTCoroutineWithProgress = type("WinRTCoroutineWithProgress", (), {"__class_getitem__": classmethod(lambda cls, item: cls)})
+
+stub_native = types.ModuleType("dynwinrt.dynwinrt")
+stub_native._DynWinRTBufferBase = _StubBufferBase
+stub_native._DynWinRTAsync = type("_DynWinRTAsync", (), {})
+stub_native._DynWinRTAsyncWithProgress = type("_DynWinRTAsyncWithProgress", (), {})
+for _mixin in (
+    "_WinRTMutableMappingMixin",
+    "_WinRTMappingMixin",
+    "_WinRTMutableSequenceMixin",
+    "_WinRTSequenceMixin",
+    "_WinRTIterableMixin",
+    "_WinRTIteratorMixin",
+):
+    setattr(stub_native, _mixin, type(_mixin, (), {}))
+stub_native._active_projected_lifetime_scope = contextvars.ContextVar("scope", default=None)
+for _helper in (
+    "_dynwinrt_array",
+    "_dynwinrt_bind_overload",
+    "_dynwinrt_datetime_to_ticks",
+    "_dynwinrt_guid",
+    "_dynwinrt_map",
+    "_dynwinrt_new_vector",
+    "_dynwinrt_ticks_to_datetime",
+    "_dynwinrt_ticks_to_timedelta",
+    "_dynwinrt_timedelta_to_ticks",
+    "_dynwinrt_cache_projected",
+    "_dynwinrt_projected_from_native",
+    "_dynwinrt_track_projected",
+    "_dynwinrt_uuid",
+    "_dynwinrt_vector",
+    "_dynwinrt_wrap_delegate_callback",
+):
+    setattr(stub_native, _helper, lambda *args, **kwargs: None)
+stub_dynwinrt.dynwinrt = stub_native
+sys.modules["dynwinrt"] = stub_dynwinrt
+sys.modules["dynwinrt.dynwinrt"] = stub_native
+
 sys.path.insert(0, sys.argv[1])
 from default_pkg.windows.storage.streams import Buffer, IBuffer
 from default_pkg.windows.foundation import Uri, IStringable
@@ -1296,12 +1381,19 @@ class MyUri(Uri, MyMixin):
 _u = MyUri()
 assert mixin_new_called == ["MyUri"], mixin_new_called
 
+class MyBuffer(Buffer, MyMixin):
+    def __init__(self):
+        pass
+
+_b = MyBuffer()
+assert mixin_new_called == ["MyUri", "MyBuffer"], mixin_new_called
+
 class MyStringable(IStringable, MyMixin):
     def __init__(self):
         pass
 
 _s = MyStringable()
-assert mixin_new_called == ["MyUri", "MyStringable"], mixin_new_called
+assert mixin_new_called == ["MyUri", "MyBuffer", "MyStringable"], mixin_new_called
 
 # Observable interface _set_native tracks _observable_obj BEFORE tracking/caching
 # and releases _observable_obj if companion _set_native fails.
@@ -1321,20 +1413,24 @@ class FakeNative:
     def release(self):
         self.released = True
 
-seen_attrs = []
+seen_track_attrs = []
+seen_cache_attrs = []
 orig_track = _runtime._dynwinrt_track_projected
 orig_cache = _runtime._dynwinrt_cache_projected
 try:
     def spy_track(obj, name=None):
-        seen_attrs.append((hasattr(obj, "_obj"), hasattr(obj, "_observable_obj")))
+        seen_track_attrs.append((hasattr(obj, "_obj"), hasattr(obj, "_observable_obj")))
         return obj
+    def spy_cache(obj):
+        seen_cache_attrs.append((hasattr(obj, "_obj"), hasattr(obj, "_observable_obj")))
     _runtime._dynwinrt_track_projected = spy_track
-    _runtime._dynwinrt_cache_projected = lambda obj: None
+    _runtime._dynwinrt_cache_projected = spy_cache
 
     ok_native = FakeNative()
     inst = object.__new__(IObservableMap_String_String)
     inst._set_native(ok_native)
-    assert seen_attrs == [(True, True)], seen_attrs
+    assert seen_track_attrs == [(True, True)], seen_track_attrs
+    assert seen_cache_attrs == [(True, True)], seen_cache_attrs
     assert inst._observable_obj is ok_native.children[0]
     assert inst._obj is ok_native.children[1]
     assert not ok_native.children[0].released
