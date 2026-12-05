@@ -17,6 +17,6 @@
   },
   "devDependencies": {
     "@microsoft/winappcli": "^0.5.0",
-    "electron": "^43.3.0"
+    "electron": "^45.5.0"
   }
 }
