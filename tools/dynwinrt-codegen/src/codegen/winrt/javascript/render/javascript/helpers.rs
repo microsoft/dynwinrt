@@ -566,6 +566,19 @@ impl<'a> DispatchCandidate<'a> {
     }
 }
 
+fn is_lossy_distinction(current: Option<&JsArgumentKind>, peer: Option<&JsArgumentKind>) -> bool {
+    matches!(
+        (current, peer),
+        (
+            Some(JsArgumentKind::ByteArray),
+            Some(JsArgumentKind::Array | JsArgumentKind::Vector { .. })
+        ) | (
+            Some(JsArgumentKind::BigInt { .. }),
+            Some(JsArgumentKind::Number)
+        )
+    )
+}
+
 fn same_arity_condition(
     candidate: &DispatchCandidate<'_>,
     peers: &[&DispatchCandidate<'_>],
@@ -577,55 +590,68 @@ fn same_arity_condition(
     let mut unresolved: Vec<&DispatchCandidate<'_>> = peers.to_vec();
     let mut clauses = Vec::new();
     let mut used_qi_probe = false;
-    for param_index in 0..candidate.required_count {
-        if unresolved.is_empty() {
-            break;
-        }
-        let current = candidate.kind_at(param_index);
-        let distinguished: Vec<&DispatchCandidate<'_>> = unresolved
-            .iter()
-            .copied()
-            .filter(|peer| kind_distinguishes(current, peer.kind_at(param_index)))
-            .collect();
-        if distinguished.is_empty() {
-            continue;
-        }
-        let peer_kinds: Vec<Option<&JsArgumentKind>> = distinguished
-            .iter()
-            .map(|peer| peer.kind_at(param_index))
-            .collect();
-        if let Some(kind) = current {
-            let Some(cond) =
-                argument_kind_condition(param_index, kind, &peer_kinds, allow_qi_probe)
-            else {
-                continue;
+
+    // Pass 1: resolve peers using lossless parameter distinctions first so that
+    // narrowing checks (e.g., `ByteArray` -> `Uint8Array` vs `Array`, or `BigInt` ->
+    // `typeof === 'bigint'` vs `Number`) do not reject valid inputs (`number[]` for
+    // `Byte[]`, safe integer for `i64`/`u64`) when another parameter position already
+    // distinguishes the overloads.
+    // Pass 2: fall back to narrowing tie-breakers only for peers still unresolved.
+    for allow_lossy in [false, true] {
+        for param_index in 0..candidate.required_count {
+            if unresolved.is_empty() {
+                break;
+            }
+            let current = candidate.kind_at(param_index);
+            let matches_pass = |peer_kind: Option<&JsArgumentKind>| {
+                kind_distinguishes(current, peer_kind)
+                    && (allow_lossy || !is_lossy_distinction(current, peer_kind))
             };
-            if allow_qi_probe
-                && kind_qi_iid(Some(kind)).is_some()
-                && peer_kinds.iter().any(|peer| is_object_like_kind(*peer))
-            {
-                used_qi_probe = true;
-            }
-            clauses.push(cond);
-            unresolved.retain(|peer| !kind_distinguishes(current, peer.kind_at(param_index)));
-        } else {
-            let mut negated_kinds: Vec<&JsArgumentKind> = Vec::new();
-            for peer_kind in peer_kinds.iter().flatten().copied() {
-                if !negated_kinds.contains(&peer_kind)
-                    && let Some(cond) =
-                        argument_kind_condition(param_index, peer_kind, &[None], false)
-                {
-                    clauses.push(format!("!({cond})"));
-                    negated_kinds.push(peer_kind);
-                }
-            }
-            if negated_kinds.is_empty() {
+            let distinguished: Vec<&DispatchCandidate<'_>> = unresolved
+                .iter()
+                .copied()
+                .filter(|peer| matches_pass(peer.kind_at(param_index)))
+                .collect();
+            if distinguished.is_empty() {
                 continue;
             }
-            unresolved.retain(|peer| {
-                peer.kind_at(param_index)
-                    .is_none_or(|kind| !negated_kinds.contains(&kind))
-            });
+            let peer_kinds: Vec<Option<&JsArgumentKind>> = distinguished
+                .iter()
+                .map(|peer| peer.kind_at(param_index))
+                .collect();
+            if let Some(kind) = current {
+                let Some(cond) =
+                    argument_kind_condition(param_index, kind, &peer_kinds, allow_qi_probe)
+                else {
+                    continue;
+                };
+                if allow_qi_probe
+                    && kind_qi_iid(Some(kind)).is_some()
+                    && peer_kinds.iter().any(|peer| is_object_like_kind(*peer))
+                {
+                    used_qi_probe = true;
+                }
+                clauses.push(cond);
+                unresolved.retain(|peer| !matches_pass(peer.kind_at(param_index)));
+            } else {
+                let mut negated_kinds: Vec<&JsArgumentKind> = Vec::new();
+                for peer_kind in peer_kinds.iter().flatten().copied() {
+                    if !negated_kinds.contains(&peer_kind)
+                        && let Some(cond) =
+                            argument_kind_condition(param_index, peer_kind, &[None], false)
+                    {
+                        clauses.push(format!("!({cond})"));
+                        negated_kinds.push(peer_kind);
+                    }
+                }
+                if negated_kinds.is_empty() {
+                    continue;
+                }
+                unresolved.retain(|peer| {
+                    peer.kind_at(param_index)
+                        .is_none_or(|kind| !negated_kinds.contains(&kind))
+                });
+            }
         }
     }
     if unresolved.is_empty() {

@@ -621,9 +621,10 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                     );
                 }
                 out.push_str("        let __unsubscribed = false;\n");
+                out.push_str("        let __unsubscribing = false;\n");
                 out.push_str("        const __unsub = () => {\n");
-                out.push_str("            if (__unsubscribed) return;\n");
-                out.push_str("            __unsubscribed = true;\n");
+                out.push_str("            if (__unsubscribed || __unsubscribing) return;\n");
+                out.push_str("            __unsubscribing = true;\n");
                 out.push_str("            try {\n");
                 if let Some(idx) = event.remove_vtable_index {
                     emit_remove_call(out, "                ", idx, "__token");
@@ -634,8 +635,12 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                         .unwrap_or(&event.subscribe_name);
                     out.push_str(&format!("                {receiver}.off{cap}(__token);\n"));
                 }
+                out.push_str("                __unsubscribed = true;\n");
+                out.push_str(
+                    "                if (typeof __token?.release === 'function') __token.release();\n",
+                );
                 out.push_str("            } finally {\n");
-                out.push_str("                if (typeof __token?.release === 'function') __token.release();\n");
+                out.push_str("                __unsubscribing = false;\n");
                 out.push_str("            }\n");
                 out.push_str("        };\n");
                 out.push_str(

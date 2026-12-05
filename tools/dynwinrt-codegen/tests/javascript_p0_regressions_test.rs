@@ -2193,3 +2193,383 @@ assert.equal(r.pipe({{ asyncOp: true }}, new Uint8Array([1, 2])), 17);
         serde_json::to_string(&router_js).unwrap(),
     ));
 }
+
+#[test]
+fn review_round2_byte_array_multi_param_create_rollback_and_remove_retry() {
+    // 1. Multi-param ByteArray overload: pick(Byte[], number) vs pick(Int32[], string)
+    let picker_class = ClassMeta {
+        namespace: "Tests".into(),
+        name: "Picker".into(),
+        full_name: "Tests.Picker".into(),
+        default_interface: Some(InterfaceMeta {
+            namespace: "Tests".into(),
+            name: "IPicker".into(),
+            iid: "33330000-0000-0000-0000-000000000001".into(),
+            methods: vec![
+                MethodMeta {
+                    name: "Pick".into(),
+                    raw_name: "PickInts".into(),
+                    vtable_index: 6,
+                    params: vec![
+                        param("items", TypeMeta::Array(Box::new(TypeMeta::I32))),
+                        param("label", TypeMeta::String),
+                    ],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Pick".into(),
+                    raw_name: "PickBytes".into(),
+                    vtable_index: 7,
+                    params: vec![
+                        param("items", TypeMeta::Array(Box::new(TypeMeta::U8))),
+                        param("count", TypeMeta::I32),
+                    ],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let picker_js = render_js::render(&project::project_class(
+        &Default::default(),
+        &picker_class,
+        &HashSet::from(["Picker".into()]),
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+
+    // 2. Partial failure during IVector.create / IObservableVector.create / IMap.create
+    let uri_type = TypeMeta::RuntimeClass {
+        namespace: "Windows.Foundation".into(),
+        name: "Uri".into(),
+        default_interface: Some(Box::new(TypeMeta::Interface {
+            namespace: "Windows.Foundation".into(),
+            name: "IUriRuntimeClass".into(),
+            iid: "9e365e57-48b2-4160-956f-c7385120bbfc".into(),
+        })),
+    };
+    let vec_uri = InterfaceMeta {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IVector_Uri".into(),
+        iid: PIID_IVECTOR.into(),
+        generic_piid: Some(PIID_IVECTOR.into()),
+        generic_args: vec![uri_type.clone()],
+        methods: vec![MethodMeta {
+            name: "Append".into(),
+            raw_name: "Append".into(),
+            vtable_index: 6,
+            params: vec![param("value", uri_type.clone())],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let obs_vec_uri = InterfaceMeta {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IObservableVector_Uri".into(),
+        iid: PIID_IOBSERVABLE_VECTOR.into(),
+        generic_piid: Some(PIID_IOBSERVABLE_VECTOR.into()),
+        generic_args: vec![uri_type.clone()],
+        methods: vec![
+            MethodMeta {
+                name: "Append".into(),
+                raw_name: "Append".into(),
+                vtable_index: 6,
+                params: vec![param("value", uri_type.clone())],
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "add_VectorChanged".into(),
+                raw_name: "add_VectorChanged".into(),
+                vtable_index: 7,
+                params: vec![param("handler", TypeMeta::Object)],
+                return_type: Some(TypeMeta::I64),
+                is_event_add: true,
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "remove_VectorChanged".into(),
+                raw_name: "remove_VectorChanged".into(),
+                vtable_index: 8,
+                params: vec![param("token", TypeMeta::I64)],
+                is_event_remove: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let map_str_uri = InterfaceMeta {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IMap_String_Uri".into(),
+        iid: PIID_IMAP.into(),
+        generic_piid: Some(PIID_IMAP.into()),
+        generic_args: vec![TypeMeta::String, uri_type.clone()],
+        methods: vec![MethodMeta {
+            name: "Insert".into(),
+            raw_name: "Insert".into(),
+            vtable_index: 6,
+            params: vec![param("key", TypeMeta::String), param("value", uri_type)],
+            return_type: Some(TypeMeta::Bool),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let known = HashSet::from([
+        "Uri".into(),
+        "IVector_Uri".into(),
+        "IObservableVector_Uri".into(),
+        "IMap_String_Uri".into(),
+    ]);
+    let vec_uri_js = render_js::render(&project::project_interface(
+        &Default::default(),
+        &vec_uri,
+        &known,
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    let obs_vec_uri_js = render_js::render(&project::project_interface(
+        &Default::default(),
+        &obs_vec_uri,
+        &known,
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    let map_str_uri_js = render_js::render(&project::project_interface(
+        &Default::default(),
+        &map_str_uri,
+        &known,
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+
+    // 3. Failing first remove must not mark __unsubscribed or release __token
+    let delegate = event_handler_delegate(
+        "RetryHandler",
+        "44440000-0000-0000-0000-000000000001",
+        TypeMeta::I32,
+    );
+    let delegate_typ = TypeMeta::Delegate {
+        namespace: "Tests".into(),
+        name: "RetryHandler".into(),
+        iid: delegate.iid.clone(),
+    };
+    let retry_iface = InterfaceMeta {
+        namespace: "Tests".into(),
+        name: "IRetrySource".into(),
+        iid: "44440000-0000-0000-0000-000000000002".into(),
+        methods: vec![
+            MethodMeta {
+                name: "add_Tick".into(),
+                raw_name: "add_Tick".into(),
+                vtable_index: 6,
+                params: vec![param("handler", delegate_typ)],
+                return_type: Some(TypeMeta::I64),
+                is_event_add: true,
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "remove_Tick".into(),
+                raw_name: "remove_Tick".into(),
+                vtable_index: 7,
+                params: vec![param("token", TypeMeta::I64)],
+                is_event_remove: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let del_names = HashSet::from(["RetryHandler".into()]);
+    let del_known = HashSet::from(["IRetrySource".into(), "RetryHandler".into()]);
+    let (del_sigs, del_refs) = project::build_delegate_signatures(
+        &Default::default(),
+        std::slice::from_ref(&delegate),
+        &del_names,
+        &del_known,
+    );
+    let retry_js = render_js::render(&project::project_interface(
+        &Default::default(),
+        &retry_iface,
+        &del_known,
+        &del_names,
+        &del_sigs,
+        &del_refs,
+    ));
+
+    run_node(&format!(
+        r#"
+const assert = require('node:assert/strict');
+
+// --- 1. Multi-param ByteArray overload matching ---
+class DynWinRtArray {{
+  static fromU8Values(v) {{ return {{ toValue: () => ({{ kind: 'u8', v }}) }}; }}
+  static fromUint8Array(v) {{ return {{ toValue: () => ({{ kind: 'u8', v }}) }}; }}
+  static fromI32Values(v) {{ return {{ toValue: () => ({{ kind: 'i32', v }}) }}; }}
+}}
+const sig = {{ addIn() {{ return this; }}, addOut() {{ return this; }} }};
+const pickerRuntime = {{
+  WinGuid: {{ parse: v => v }},
+  DynWinRtType: {{
+    u8() {{}}, i32() {{}}, hstring() {{}}, arrayType() {{}},
+    registerInterface() {{
+      return {{
+        addMethod() {{ return this; }},
+        method(slot) {{ return {{ invoke() {{ return {{ toNumber: () => slot }}; }} }}; }},
+      }};
+    }},
+  }},
+  DynWinRtMethodSig: function() {{ return sig; }},
+  DynWinRtArray,
+  DynWinRtValue: {{ i32: v => v, hstring: v => v }},
+}};
+const lifetime = {{
+  trackProjectedValue: v => v,
+  castProjectedValueBorrowed: (v, iid) => v.cast(iid),
+  castProjectedValueOwned: (v, iid) => {{ const p = v.cast(iid); if (p !== v) v.release(); return p; }},
+  releaseProjected: w => w._obj.release(),
+}};
+const pickerMod = {{}};
+new Function('exports', 'require', {})(pickerMod, (id) =>
+  id === '@microsoft/dynwinrt' ? pickerRuntime : lifetime
+);
+const picker = Object.assign(Object.create(pickerMod.Picker.prototype), {{ _obj: {{}} }});
+assert.equal(picker.pick([1], 2), 7, 'pick([1], 2) must route to Byte[] overload');
+assert.equal(picker.pick(new Uint8Array([1]), 2), 7, 'pick(Uint8Array, 2) must route to Byte[] overload');
+assert.equal(picker.pick([1], 'label'), 6, 'pick([1], string) must route to Int32[] overload');
+
+// --- 2. Partial failure during .create() releases already-wrapped owned handles ---
+let ownedCreated = 0, ownedReleased = 0;
+class MockValue {{
+  constructor(tag, owned = false) {{
+    this.tag = tag;
+    this.owned = owned;
+    this.released = 0;
+    if (owned) ownedCreated++;
+  }}
+  isNull() {{ return false; }}
+  cast(iid) {{
+    if (this.tag === 'bad') throw new Error('E_NOINTERFACE');
+    return new MockValue('cast:' + this.tag + ':' + iid, true);
+  }}
+  release() {{
+    this.released++;
+    if (this.owned && this.released === 1) ownedReleased++;
+  }}
+  static hstring(s) {{ return new MockValue('str:' + s, true); }}
+  static nullValue() {{ return new MockValue('null', true); }}
+  static createVector() {{ throw new Error('should not reach createVector on item wrap failure'); }}
+  static createMap() {{ throw new Error('should not reach createMap on item wrap failure'); }}
+}}
+const collRuntime = {{
+  WinGuid: {{ parse: v => v }},
+  DynWinRtType: {{
+    hstring() {{}}, interface() {{}}, runtimeClass() {{}}, boolType() {{}}, object() {{}}, i64() {{}},
+    parameterized(piid) {{ return {{ iid: () => piid }}; }},
+    registerInterface() {{ return {{ addMethod() {{ return this; }}, method() {{ return {{ invoke() {{}} }}; }} }}; }},
+  }},
+  DynWinRtMethodSig: function() {{ return sig; }},
+  DynWinRtValue: MockValue,
+}};
+const vecMod = {{}}, obsVecMod = {{}}, mapMod = {{}};
+new Function('exports', 'require', {})(vecMod, (id) =>
+  id === '@microsoft/dynwinrt' ? collRuntime : lifetime
+);
+new Function('exports', 'require', {})(obsVecMod, (id) =>
+  id === '@microsoft/dynwinrt' ? collRuntime : id === './IVector_Uri.js' ? vecMod : lifetime
+);
+new Function('exports', 'require', {})(mapMod, (id) =>
+  id === '@microsoft/dynwinrt' ? collRuntime : lifetime
+);
+
+const goodObj = new MockValue('good', false);
+const badObj = new MockValue('bad', false);
+const goodUri = {{ _obj: goodObj }};
+const badUri = {{ _obj: badObj }};
+
+assert.throws(() => vecMod.IVector_Uri.create([goodUri, badUri]), /E_NOINTERFACE/);
+assert.equal(ownedCreated, 1);
+assert.equal(ownedReleased, 1, 'IVector.create must release element 0 cast handle when element 1 throws');
+assert.equal(goodObj.released, 0, 'borrowed caller handle must not be released');
+
+assert.throws(() => obsVecMod.IObservableVector_Uri.create([goodUri, badUri]), /E_NOINTERFACE/);
+assert.equal(ownedCreated, 2);
+assert.equal(ownedReleased, 2, 'IObservableVector.create must release element 0 cast handle when element 1 throws');
+assert.equal(goodObj.released, 0);
+
+assert.throws(() => mapMod.IMap_String_Uri.create(['k0', 'k1'], [goodUri, badUri]), /E_NOINTERFACE/);
+assert.equal(ownedCreated, 5, '2 key hstrings + 1 value cast handle created before failure');
+assert.equal(ownedReleased, 5, 'IMap.create must release all wrapped keys and prior values on partial failure');
+assert.equal(goodObj.released, 0);
+
+// --- 3. Failing first remove must allow retry and retain __token until remove succeeds ---
+let removeCalls = 0;
+let failNextRemove = true;
+let tokenObj;
+const retryRuntime = {{
+  WinGuid: {{ parse: v => v }},
+  DynWinRtType: {{
+    i64() {{}}, delegate() {{}},
+    registerInterface() {{
+      return {{
+        addMethod() {{ return this; }},
+        method(slot) {{
+          if (slot === 6) {{
+            return {{
+              invoke() {{
+                tokenObj = {{ released: 0, release() {{ this.released++; }} }};
+                return tokenObj;
+              }},
+            }};
+          }}
+          if (slot === 7) {{
+            return {{
+              invoke(_obj, [tok]) {{
+                removeCalls++;
+                assert.equal(tok, tokenObj);
+                assert.equal(tok.released, 0, 'token must still be alive when remove is retried');
+                if (failNextRemove) {{
+                  failNextRemove = false;
+                  throw new Error('RPC_E_WRONG_THREAD');
+                }}
+              }},
+            }};
+          }}
+          throw new Error('unexpected slot ' + slot);
+        }},
+      }};
+    }},
+  }},
+  DynWinRtMethodSig: function() {{ return sig; }},
+  DynWinRtValue: {{}},
+}};
+const retryMod = {{}};
+new Function('exports', 'require', {})(retryMod, (id) => {{
+  if (id === '@microsoft/dynwinrt') return retryRuntime;
+  if (id === './RetryHandler.js') return {{ RetryHandlerCreate: () => ({{ release() {{}} }}) }};
+  return lifetime;
+}});
+const src = new retryMod.IRetrySource({{}});
+const unsub = src.onTick(() => {{}});
+assert.throws(() => unsub(), /RPC_E_WRONG_THREAD/);
+assert.equal(removeCalls, 1);
+assert.equal(tokenObj.released, 0, 'failed remove must not release __token');
+unsub();
+assert.equal(removeCalls, 2, 'retry after failed remove must invoke native remove again');
+assert.equal(tokenObj.released, 1, 'successful remove must release __token once');
+unsub();
+assert.equal(removeCalls, 2, 'subsequent calls after successful remove must be idempotent');
+assert.equal(tokenObj.released, 1);
+"#,
+        serde_json::to_string(&picker_js).unwrap(),
+        serde_json::to_string(&vec_uri_js).unwrap(),
+        serde_json::to_string(&obs_vec_uri_js).unwrap(),
+        serde_json::to_string(&map_str_uri_js).unwrap(),
+        serde_json::to_string(&retry_js).unwrap(),
+    ));
+}

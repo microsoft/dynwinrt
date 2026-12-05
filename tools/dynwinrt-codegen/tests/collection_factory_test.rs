@@ -71,16 +71,16 @@ fn collection_factories_wrap_declared_scalar_types_in_every_role() {
         for piid in [VECTOR, OBSERVABLE_VECTOR] {
             let (js, _) = project_factory(piid, vec![typ.clone()]);
             assert!(
-                js.contains(&format!("items.map(i => DynWinRtValue.{constructor}(i))")),
+                js.contains(&format!("_items.push(DynWinRtValue.{constructor}(i))")),
                 "{typ:?}: {js}"
             );
         }
         let (js, _) = project_factory(MAP, vec![typ.clone(), TypeMeta::String]);
-        assert!(js.contains(&format!("keys.map(k => DynWinRtValue.{constructor}(k))")));
-        assert!(js.contains("values.map(v => DynWinRtValue.hstring(v))"));
+        assert!(js.contains(&format!("_keys.push(DynWinRtValue.{constructor}(k))")));
+        assert!(js.contains("_values.push(DynWinRtValue.hstring(v))"));
         let (js, _) = project_factory(MAP, vec![TypeMeta::String, typ]);
-        assert!(js.contains("keys.map(k => DynWinRtValue.hstring(k))"));
-        assert!(js.contains(&format!("values.map(v => DynWinRtValue.{constructor}(v))")));
+        assert!(js.contains("_keys.push(DynWinRtValue.hstring(k))"));
+        assert!(js.contains(&format!("_values.push(DynWinRtValue.{constructor}(v))")));
     }
 }
 
@@ -99,13 +99,9 @@ fn collection_factories_preserve_projected_references_and_struct_packing() {
     };
     for typ in [TypeMeta::Object, interface] {
         let (js, _) = project_factory(VECTOR, vec![typ.clone()]);
-        assert!(
-            js.contains("items.map(i => (i == null ? DynWinRtValue.nullValue() : _unwrap(i)))")
-        );
+        assert!(js.contains("_items.push((i == null ? DynWinRtValue.nullValue() : _unwrap(i)))"));
         let (js, _) = project_factory(MAP, vec![TypeMeta::String, typ]);
-        assert!(
-            js.contains("values.map(v => (v == null ? DynWinRtValue.nullValue() : _unwrap(v)))")
-        );
+        assert!(js.contains("_values.push((v == null ? DynWinRtValue.nullValue() : _unwrap(v)))"));
     }
     for (piid, args) in [
         (VECTOR, vec![reference.clone()]),
@@ -159,18 +155,12 @@ fn collection_factories_preserve_projected_references_and_struct_packing() {
     ] {
         for piid in [VECTOR, OBSERVABLE_VECTOR] {
             let (js, _) = project_factory(piid, vec![typ.clone()]);
-            assert!(
-                js.contains(&format!("items.map(i => {expression})")),
-                "{js}"
-            );
+            assert!(js.contains(&format!("_items.push({expression})")), "{js}");
         }
         let (js, _) = project_factory(MAP, vec![typ.clone(), typ]);
+        assert!(js.contains(&format!("_keys.push({})", expression.replace("(i)", "(k)"))));
         assert!(js.contains(&format!(
-            "keys.map(k => {})",
-            expression.replace("(i)", "(k)")
-        )));
-        assert!(js.contains(&format!(
-            "values.map(v => {})",
+            "_values.push({})",
             expression.replace("(i)", "(v)")
         )));
     }
