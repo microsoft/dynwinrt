@@ -59,6 +59,7 @@ __all__ = [
     "release_projected",
     "unbox_object",
     "to_winrt_object",
+    "add_component_dll_directory",
     "init_winappsdk",
     "ro_initialize",
     "ro_uninitialize",
@@ -732,6 +733,8 @@ class DynWinRtElementFactory:
     def release(self) -> None: ...
     def __repr__(self) -> str: ...
 
+
+def add_component_dll_directory(path: str | PathLike[str]) -> None: ...
 
 @overload
 def init_winappsdk(*, bootstrap_dll_path: str | PathLike[str] | None = ...) -> WinAppSDKContext: ...

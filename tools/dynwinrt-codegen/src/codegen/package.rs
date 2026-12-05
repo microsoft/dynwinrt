@@ -48,14 +48,34 @@ pub fn render_bindings_package_json_with_win32(
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PythonPackageBundleOptions {
+    pub winappsdk: bool,
+    pub native_dlls: bool,
+}
+
 pub fn render_python_pyproject(input: &PythonPackageManifestInput<'_>) -> String {
-    render_python_pyproject_with_winappsdk(input, false)
+    render_python_pyproject_with_bundles(input, PythonPackageBundleOptions::default())
 }
 
 pub fn render_python_pyproject_with_winappsdk(
     input: &PythonPackageManifestInput<'_>,
     winappsdk: bool,
 ) -> String {
+    render_python_pyproject_with_bundles(
+        input,
+        PythonPackageBundleOptions {
+            winappsdk,
+            native_dlls: false,
+        },
+    )
+}
+
+pub fn render_python_pyproject_with_bundles(
+    input: &PythonPackageManifestInput<'_>,
+    bundles: PythonPackageBundleOptions,
+) -> String {
+    let has_native_wheel = bundles.winappsdk || bundles.native_dlls;
     let mut packages = vec![format!("\"{}\"", input.import_name)];
     packages.extend(
         input
@@ -63,42 +83,54 @@ pub fn render_python_pyproject_with_winappsdk(
             .iter()
             .map(|namespace| format!("\"{}.{}\"", input.import_name, namespace)),
     );
-    let resources = if winappsdk {
-        ", \"_winappsdk.json\", \"_native/winappsdk/*/*.dll\", \"_native/winappsdk/*.txt\""
-    } else {
-        ""
-    };
+    let mut resources = String::new();
+    if bundles.winappsdk {
+        resources.push_str(
+            ", \"_winappsdk.json\", \"_native/winappsdk/*/*.dll\", \"_native/winappsdk/*.txt\"",
+        );
+    }
+    if bundles.native_dlls {
+        resources.push_str(", \"_native_dlls.json\", \"_native/components/*/*.dll\"");
+    }
     let mut package_data = vec![format!(
         "\"{}\" = [\"py.typed\", \"*.pyi\"{resources}]",
         input.import_name
     )];
-    package_data.extend(
-        input
-            .namespace_packages
-            .iter()
-            .map(|namespace| format!("\"{}.{}\" = [\"*.pyi\"]", input.import_name, namespace)),
-    );
-    let build_requirements = if winappsdk {
+    package_data.extend(input.namespace_packages.iter().map(|namespace| {
+        if namespace == "_pyinstaller" {
+            format!(
+                "\"{}.{}\" = [\"*.pyi\", \"hook-*.py\"]",
+                input.import_name, namespace
+            )
+        } else {
+            format!("\"{}.{}\" = [\"*.pyi\"]", input.import_name, namespace)
+        }
+    }));
+    let build_requirements = if has_native_wheel {
         "\"setuptools>=68\", \"wheel>=0.43\""
     } else {
         "\"setuptools>=68\""
     };
-    let entry_points = if winappsdk {
-        format!(
+    let mut entry_points = String::new();
+    if bundles.winappsdk {
+        entry_points.push_str(&format!(
             "[project.entry-points.\"dynwinrt.winappsdk\"]\n\
              configuration = \"{}._winappsdk:get_config\"\n\n",
             input.import_name
-        )
-    } else {
-        String::new()
-    };
-    let build_commands = if winappsdk {
+        ));
+    }
+    entry_points.push_str(&format!(
+        "[project.entry-points.pyinstaller40]\n\
+         hook-dirs = \"{}._pyinstaller:get_hook_dirs\"\n\n",
+        input.import_name
+    ));
+    let build_commands = if has_native_wheel {
         "[tool.setuptools.cmdclass]\n\
          bdist_wheel = \"_dynwinrt_build.wheel.BootstrapWheel\"\n\n"
     } else {
         ""
     };
-    let explicit_package_data = if winappsdk {
+    let explicit_package_data = if has_native_wheel {
         "include-package-data = false\n"
     } else {
         ""
@@ -111,7 +143,7 @@ pub fn render_python_pyproject_with_winappsdk(
          [project]\n\
          name = \"{distribution_name}\"\n\
          version = \"{package_version}\"\n\
-         requires-python = \">=3.11,<3.15\"\n\
+         requires-python = \">=3.11,<3.16\"\n\
          dependencies = [\"dynwinrt=={runtime_version}\"]\n\
          \n\
          {entry_points}\
@@ -384,21 +416,51 @@ mod tests {
             import_name: "contoso_winrt",
             package_version: "1.2.3",
             runtime_version: "0.4.5",
-            namespace_packages: &["windows".into(), "windows.foundation".into()],
+            namespace_packages: &[
+                "_pyinstaller".into(),
+                "windows".into(),
+                "windows.foundation".into(),
+            ],
         });
 
         assert!(out.contains("name = \"contoso-winrt\""));
-        assert!(out.contains("requires-python = \">=3.11,<3.15\""));
+        assert!(out.contains("requires-python = \">=3.11,<3.16\""));
         assert!(out.contains(
-            "packages = [\"contoso_winrt\", \"contoso_winrt.windows\", \
-             \"contoso_winrt.windows.foundation\"]"
+            "packages = [\"contoso_winrt\", \"contoso_winrt._pyinstaller\", \
+             \"contoso_winrt.windows\", \"contoso_winrt.windows.foundation\"]"
         ));
         assert!(out.contains("dependencies = [\"dynwinrt==0.4.5\"]"));
+        assert!(out.contains("[project.entry-points.pyinstaller40]"));
+        assert!(out.contains("hook-dirs = \"contoso_winrt._pyinstaller:get_hook_dirs\""));
         assert!(out.contains("package-dir = { \"\" = \"src\" }"));
         assert!(out.contains("\"contoso_winrt\" = [\"py.typed\", \"*.pyi\"]"));
+        assert!(out.contains("\"contoso_winrt._pyinstaller\" = [\"*.pyi\", \"hook-*.py\"]"));
         assert!(out.contains("\"contoso_winrt.windows\" = [\"*.pyi\"]"));
         assert!(out.contains("\"contoso_winrt.windows.foundation\" = [\"*.pyi\"]"));
         assert!(!out.contains("**/*.pyi"));
+    }
+
+    #[test]
+    fn python_manifest_bundles_native_component_dlls() {
+        let out = render_python_pyproject_with_bundles(
+            &PythonPackageManifestInput {
+                distribution_name: "contoso-winrt",
+                import_name: "contoso_winrt",
+                package_version: "1.2.3",
+                runtime_version: "0.4.5",
+                namespace_packages: &["_pyinstaller".into()],
+            },
+            PythonPackageBundleOptions {
+                winappsdk: false,
+                native_dlls: true,
+            },
+        );
+
+        assert!(out.contains("\"wheel>=0.43\""));
+        assert!(out.contains("include-package-data = false"));
+        assert!(out.contains("bdist_wheel = \"_dynwinrt_build.wheel.BootstrapWheel\""));
+        assert!(out.contains("\"_native_dlls.json\", \"_native/components/*/*.dll\""));
+        assert!(!out.contains("_winappsdk.json"));
     }
 
     #[test]
