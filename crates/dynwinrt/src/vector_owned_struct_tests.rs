@@ -1382,3 +1382,1043 @@ fn map_insert_rollback_drops_key_outside_entries_lock() {
     let _ = unsafe { IUnknown::from_raw(map_ptr) };
     drop(map_obj);
 }
+
+#[test]
+fn collection_com_agility_matches_element_and_observability_truthfulness() {
+    crate::test_apartment::initialize_mta();
+    let table = MetadataTable::new();
+
+    unsafe fn assert_agile(obj: &IUnknown, expected: bool, label: &str) {
+        let mut agile_ptr = std::ptr::null_mut();
+        let hr_agile = unsafe { obj.query(&windows_core::imp::IAgileObject::IID, &mut agile_ptr) };
+        let mut marshal_ptr = std::ptr::null_mut();
+        let hr_marshal = unsafe { obj.query(&windows_core::imp::IMarshal::IID, &mut marshal_ptr) };
+        if expected {
+            assert_eq!(hr_agile, S_OK, "{label}: expected IAgileObject S_OK");
+            assert!(
+                !agile_ptr.is_null(),
+                "{label}: expected non-null IAgileObject"
+            );
+            let _ = unsafe { IUnknown::from_raw(agile_ptr) };
+            assert_eq!(hr_marshal, S_OK, "{label}: expected IMarshal S_OK");
+            assert!(
+                !marshal_ptr.is_null(),
+                "{label}: expected non-null IMarshal"
+            );
+            let _ = unsafe { IUnknown::from_raw(marshal_ptr) };
+        } else {
+            assert_eq!(
+                hr_agile,
+                crate::com_helpers::E_NOINTERFACE,
+                "{label}: expected IAgileObject E_NOINTERFACE"
+            );
+            assert!(agile_ptr.is_null(), "{label}: expected null IAgileObject");
+            assert_eq!(
+                hr_marshal,
+                crate::com_helpers::E_NOINTERFACE,
+                "{label}: expected IMarshal E_NOINTERFACE"
+            );
+            assert!(marshal_ptr.is_null(), "{label}: expected null IMarshal");
+        }
+    }
+
+    let i32_t = table.i32_type();
+    let hstr_t = table.hstring();
+    let point_t = table.struct_type(
+        "Windows.Foundation.Point",
+        &[table.f32_type(), table.f32_type()],
+    );
+    let sort_t = sort_entry_type(&table);
+    let stringable_t = table.interface(IStringable::IID);
+    let nested_t = nested_owned_type(&table);
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let probe = new_probe("agile-probe", &drops);
+    let probe_unk: IUnknown = probe.cast().unwrap();
+    let nested_val = make_nested_value(&nested_t, 1.0, 1, "a", Some(&probe), "b", None);
+    let mut point_val = point_t.default_value();
+    point_val.set_field(0, 1.5f32);
+    point_val.set_field(1, 2.5f32);
+    let sort_val = sort_entry_value(&sort_t, "System.Title", true);
+
+    // 1. Vectors: SingleThreadedVector (and live IVectorView) is ALWAYS non-agile.
+    //    Snapshots (GetView) and Iterators (First) are agile iff !contains_com_references().
+    let vector_cases: Vec<(&str, crate::TypeHandle, WinRTValue, bool)> = vec![
+        ("i32", i32_t.clone(), WinRTValue::I32(42), true),
+        (
+            "Point",
+            point_t.clone(),
+            WinRTValue::Struct(point_val.clone()),
+            true,
+        ),
+        ("SortEntry", sort_t.clone(), sort_val.clone(), true),
+        (
+            "IStringable",
+            stringable_t.clone(),
+            WinRTValue::Object(probe_unk.clone()),
+            false,
+        ),
+        (
+            "NestedOwnedOuter",
+            nested_t.clone(),
+            nested_val.clone(),
+            false,
+        ),
+    ];
+    for (name, elem_t, item, snapshot_agile) in vector_cases {
+        let iids = table.vector_iids(&elem_t);
+        let vec_obj = create_vector_from_values(&[item], &elem_t, iids.clone()).unwrap();
+        unsafe { assert_agile(&vec_obj, false, &format!("IVector<{name}>")) };
+
+        // Live IVectorView QI shares identity with SingleThreadedVector -> non-agile.
+        let mut live_view = std::ptr::null_mut();
+        unsafe { vec_obj.query(&iids.vector_view, &mut live_view) }
+            .ok()
+            .unwrap();
+        let live_view = unsafe { IUnknown::from_raw(live_view) };
+        unsafe { assert_agile(&live_view, false, &format!("live IVectorView<{name}>")) };
+
+        // Snapshot GetView -> agile iff !contains_com_references().
+        let mut vec_ptr = std::ptr::null_mut();
+        unsafe { vec_obj.query(&iids.vector, &mut vec_ptr) }
+            .ok()
+            .unwrap();
+        let vtbl = unsafe { &**(vec_ptr as *const *const VectorVtbl) };
+        let mut snap_view_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (vtbl.get_view)(vec_ptr, &mut snap_view_ptr) },
+            S_OK
+        );
+        let snap_view = unsafe { IUnknown::from_raw(snap_view_ptr) };
+        unsafe {
+            assert_agile(
+                &snap_view,
+                snapshot_agile,
+                &format!("snapshot IVectorView<{name}>"),
+            );
+        }
+
+        // Iterator First() on vector -> agile iff !contains_com_references().
+        let mut iter_iface = std::ptr::null_mut();
+        unsafe { vec_obj.query(&iids.iterable, &mut iter_iface) }
+            .ok()
+            .unwrap();
+        let iter_vtbl = unsafe { &**(iter_iface as *const *const IterableVtbl) };
+        let mut iter_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (iter_vtbl.first)(iter_iface, &mut iter_ptr) },
+            S_OK
+        );
+        let iter = unsafe { IUnknown::from_raw(iter_ptr) };
+        unsafe {
+            assert_agile(&iter, snapshot_agile, &format!("IIterator<{name}>"));
+        }
+
+        // Iterator First() on snapshot VectorView -> same agility.
+        let mut view_iter_iface = std::ptr::null_mut();
+        unsafe { snap_view.query(&iids.iterable, &mut view_iter_iface) }
+            .ok()
+            .unwrap();
+        let view_iter_vtbl = unsafe { &**(view_iter_iface as *const *const IterableVtbl) };
+        let mut view_iter_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (view_iter_vtbl.first)(view_iter_iface, &mut view_iter_ptr) },
+            S_OK
+        );
+        let view_iter = unsafe { IUnknown::from_raw(view_iter_ptr) };
+        unsafe {
+            assert_agile(
+                &view_iter,
+                snapshot_agile,
+                &format!("snapshot IIterator<{name}>"),
+            );
+        }
+
+        let _ = unsafe { IUnknown::from_raw(view_iter_iface) };
+        let _ = unsafe { IUnknown::from_raw(iter_iface) };
+        let _ = unsafe { IUnknown::from_raw(vec_ptr) };
+    }
+
+    // 2. Maps: Map, MapView, Iterator, and KeyValuePair are agile iff neither K nor V
+    //    can hold COM references.
+    let map_cases: Vec<(
+        &str,
+        crate::TypeHandle,
+        crate::TypeHandle,
+        WinRTValue,
+        WinRTValue,
+        bool,
+    )> = vec![
+        (
+            "HSTRING->i32",
+            hstr_t.clone(),
+            i32_t.clone(),
+            WinRTValue::HString(HSTRING::from("k")),
+            WinRTValue::I32(7),
+            true,
+        ),
+        (
+            "HSTRING->Point",
+            hstr_t.clone(),
+            point_t.clone(),
+            WinRTValue::HString(HSTRING::from("p")),
+            WinRTValue::Struct(point_val),
+            true,
+        ),
+        (
+            "HSTRING->SortEntry",
+            hstr_t.clone(),
+            sort_t.clone(),
+            WinRTValue::HString(HSTRING::from("s")),
+            sort_val,
+            true,
+        ),
+        (
+            "HSTRING->IStringable",
+            hstr_t.clone(),
+            stringable_t.clone(),
+            WinRTValue::HString(HSTRING::from("o")),
+            WinRTValue::Object(probe_unk.clone()),
+            false,
+        ),
+        (
+            "IStringable->i32",
+            stringable_t.clone(),
+            i32_t.clone(),
+            WinRTValue::Object(probe_unk.clone()),
+            WinRTValue::I32(9),
+            false,
+        ),
+        (
+            "HSTRING->NestedOwnedOuter",
+            hstr_t.clone(),
+            nested_t.clone(),
+            WinRTValue::HString(HSTRING::from("n")),
+            nested_val.clone(),
+            false,
+        ),
+        (
+            "NestedOwnedOuter->i32",
+            nested_t.clone(),
+            i32_t.clone(),
+            nested_val,
+            WinRTValue::I32(11),
+            false,
+        ),
+    ];
+
+    for (name, key_t, val_t, key, val, expected_agile) in map_cases {
+        let iids = table.map_iids(&key_t, &val_t);
+        let map_obj = create_map_from_values(&[(key, val)], &key_t, &val_t, iids.clone()).unwrap();
+        unsafe { assert_agile(&map_obj, expected_agile, &format!("IMap<{name}>")) };
+
+        let mut map_ptr = std::ptr::null_mut();
+        unsafe { map_obj.query(&iids.map, &mut map_ptr) }
+            .ok()
+            .unwrap();
+        let map_vtbl = unsafe { &**(map_ptr as *const *const crate::map::MapVtbl) };
+
+        let mut view_ptr = std::ptr::null_mut();
+        assert_eq!(unsafe { (map_vtbl.get_view)(map_ptr, &mut view_ptr) }, S_OK);
+        let view = unsafe { IUnknown::from_raw(view_ptr) };
+        unsafe { assert_agile(&view, expected_agile, &format!("IMapView<{name}>")) };
+
+        let mut iter_iface = std::ptr::null_mut();
+        unsafe { map_obj.query(&iids.iterable, &mut iter_iface) }
+            .ok()
+            .unwrap();
+        let iter_vtbl = unsafe { &**(iter_iface as *const *const IterableVtbl) };
+        let mut iter_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (iter_vtbl.first)(iter_iface, &mut iter_ptr) },
+            S_OK
+        );
+        let iter = unsafe { IUnknown::from_raw(iter_ptr) };
+        unsafe { assert_agile(&iter, expected_agile, &format!("Map IIterator<{name}>")) };
+
+        // Extract IKeyValuePair via Iterator::Current and verify its agility too.
+        let it_vtbl = unsafe { &**(iter.as_raw() as *const *const IteratorVtbl) };
+        let mut kvp_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (it_vtbl.get_current)(iter.as_raw(), &mut kvp_ptr) },
+            S_OK
+        );
+        let kvp = unsafe { IUnknown::from_raw(kvp_ptr) };
+        unsafe { assert_agile(&kvp, expected_agile, &format!("IKeyValuePair<{name}>")) };
+
+        let _ = unsafe { IUnknown::from_raw(iter_iface) };
+        let _ = unsafe { IUnknown::from_raw(map_ptr) };
+    }
+
+    drop(probe_unk);
+    drop(probe);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[repr(C)]
+struct ComThenHString {
+    obj: *mut c_void,
+    text: HSTRING,
+}
+
+#[repr(C)]
+struct CallbackHookVtbl {
+    base: crate::com_helpers::IInspectableVtbl,
+    to_string: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct CallbackHook {
+    vtable: *const CallbackHookVtbl,
+    refs: std::sync::atomic::AtomicU32,
+    on_release: Box<dyn Fn(u32) + Send + Sync>,
+}
+
+impl CallbackHook {
+    const VTBL: CallbackHookVtbl = CallbackHookVtbl {
+        base: crate::com_helpers::IInspectableVtbl {
+            base: windows_core::IUnknown_Vtbl {
+                QueryInterface: Self::qi,
+                AddRef: Self::add_ref,
+                Release: Self::release,
+            },
+            get_iids: Self::stub_iids,
+            get_runtime_class_name: Self::stub_name,
+            get_trust_level: Self::stub_trust,
+        },
+        to_string: Self::to_string,
+    };
+
+    fn create(on_release: impl Fn(u32) + Send + Sync + 'static) -> IUnknown {
+        let raw = Box::into_raw(Box::new(Self {
+            vtable: &Self::VTBL,
+            refs: std::sync::atomic::AtomicU32::new(1),
+            on_release: Box::new(on_release),
+        })) as *mut c_void;
+        unsafe { IUnknown::from_raw(raw) }
+    }
+
+    unsafe extern "system" fn qi(
+        this: *mut c_void,
+        iid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        let me = unsafe { &*(this as *const Self) };
+        let iid = unsafe { &*iid };
+        if *iid == IUnknown::IID || *iid == IStringable::IID {
+            me.refs.fetch_add(1, Ordering::Relaxed);
+            unsafe { *ppv = this };
+            S_OK
+        } else {
+            unsafe { *ppv = std::ptr::null_mut() };
+            crate::com_helpers::E_NOINTERFACE
+        }
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        let me = unsafe { &*(this as *const Self) };
+        me.refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        let me = unsafe { &*(this as *const Self) };
+        let remaining = me.refs.fetch_sub(1, Ordering::Release) - 1;
+        (me.on_release)(remaining);
+        if remaining == 0 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            unsafe { drop(Box::from_raw(this as *mut Self)) };
+        }
+        remaining
+    }
+
+    unsafe extern "system" fn stub_iids(_: *mut c_void, c: *mut u32, p: *mut *mut GUID) -> HRESULT {
+        unsafe {
+            *c = 0;
+            *p = std::ptr::null_mut();
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn stub_name(_: *mut c_void, n: *mut *mut c_void) -> HRESULT {
+        unsafe { *n = std::ptr::null_mut() };
+        S_OK
+    }
+
+    unsafe extern "system" fn stub_trust(_: *mut c_void, l: *mut i32) -> HRESULT {
+        unsafe { *l = 0 };
+        S_OK
+    }
+
+    unsafe extern "system" fn to_string(_: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+        unsafe { *out = std::ptr::null_mut() };
+        S_OK
+    }
+}
+
+fn com_then_hstring_type(table: &Arc<MetadataTable>) -> crate::TypeHandle {
+    table.struct_type(
+        "DynWinRT.Tests.ComThenHString",
+        &[table.interface(IStringable::IID), table.hstring()],
+    )
+}
+
+fn make_com_then_hstring_value(typ: &crate::TypeHandle, obj: &IUnknown, text: &str) -> WinRTValue {
+    let mut data = typ.default_value();
+    data.set_field_object(0, Some(obj)).unwrap();
+    data.set_field_hstring(1, HSTRING::from(text)).unwrap();
+    WinRTValue::Struct(data)
+}
+
+#[test]
+fn reentrant_release_never_deadlocks_across_vector_and_map_operations_and_rollbacks() {
+    use std::mem::ManuallyDrop;
+
+    let table = MetadataTable::new();
+    let struct_t = com_then_hstring_type(&table);
+    let iface_t = table.interface(IStringable::IID);
+    let v_iids = table.vector_iids(&struct_t);
+    let m_iids = table.map_iids(&iface_t, &struct_t);
+
+    // ---- 1. IVector<ComThenHString> ----
+    let vec_obj = create_vector_from_values(&[], &struct_t, v_iids.clone()).unwrap();
+    let mut vec_ptr = std::ptr::null_mut();
+    unsafe { vec_obj.query(&v_iids.vector, &mut vec_ptr) }
+        .ok()
+        .unwrap();
+    let vec_vtbl = unsafe { &**(vec_ptr as *const *const VectorVtbl) };
+
+    let vec_ptr_addr = vec_ptr as usize;
+    let vec_reentered = Arc::new(AtomicUsize::new(0));
+    let vec_reentered_cb = vec_reentered.clone();
+    let vec_hook = CallbackHook::create(move |_remaining| {
+        let p = vec_ptr_addr as *mut c_void;
+        let vt = unsafe { &**(p as *const *const VectorVtbl) };
+        let mut sz = u32::MAX;
+        assert_eq!(unsafe { (vt.get_size)(p, &mut sz) }, S_OK);
+        vec_reentered_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    type VecAppendFn =
+        unsafe extern "system" fn(*mut c_void, ManuallyDrop<ComThenHString>) -> HRESULT;
+    type VecSetAtFn =
+        unsafe extern "system" fn(*mut c_void, u32, ManuallyDrop<ComThenHString>) -> HRESULT;
+    type VecInsertAtFn =
+        unsafe extern "system" fn(*mut c_void, u32, ManuallyDrop<ComThenHString>) -> HRESULT;
+    type VecGetAtFn = unsafe extern "system" fn(*mut c_void, u32, *mut ComThenHString) -> HRESULT;
+    type VecGetManyFn =
+        unsafe extern "system" fn(*mut c_void, u32, u32, *mut ComThenHString, *mut u32) -> HRESULT;
+    let append: VecAppendFn = unsafe { std::mem::transmute(vec_vtbl.append) };
+    let set_at: VecSetAtFn = unsafe { std::mem::transmute(vec_vtbl.set_at) };
+    let insert_at: VecInsertAtFn = unsafe { std::mem::transmute(vec_vtbl.insert_at) };
+    let get_at: VecGetAtFn = unsafe { std::mem::transmute(vec_vtbl.get_at) };
+    let get_many: VecGetManyFn = unsafe { std::mem::transmute(vec_vtbl.get_many) };
+
+    let make_abi = |text: &str| {
+        ManuallyDrop::new(ComThenHString {
+            obj: vec_hook.as_raw(),
+            text: HSTRING::from(text),
+        })
+    };
+
+    // Populate 2 items cleanly.
+    let item0 = make_abi("first");
+    let item1 = make_abi("second");
+    assert_eq!(unsafe { append(vec_ptr, std::ptr::read(&item0)) }, S_OK);
+    assert_eq!(unsafe { append(vec_ptr, std::ptr::read(&item1)) }, S_OK);
+
+    // Fault-injected failure rollbacks across Append, SetAt, InsertAt, GetAt, GetMany, GetView, First:
+    // ComPointer is field 0 and HString is field 1.
+    {
+        let _fault = ScopedHStringDuplicateFault::fail_after(0);
+        assert_eq!(
+            unsafe { append(vec_ptr, std::ptr::read(&item0)) },
+            E_OUTOFMEMORY
+        );
+    }
+    {
+        let _fault = ScopedHStringDuplicateFault::fail_after(0);
+        assert_eq!(
+            unsafe { set_at(vec_ptr, 0, std::ptr::read(&item1)) },
+            E_OUTOFMEMORY
+        );
+    }
+    {
+        let _fault = ScopedHStringDuplicateFault::fail_after(0);
+        assert_eq!(
+            unsafe { insert_at(vec_ptr, 0, std::ptr::read(&item1)) },
+            E_OUTOFMEMORY
+        );
+    }
+    {
+        let _fault = ScopedHStringDuplicateFault::fail_after(0);
+        let mut out = std::mem::MaybeUninit::<ComThenHString>::new(ComThenHString {
+            obj: 0xdeadusize as *mut c_void,
+            text: HSTRING::new(),
+        });
+        assert_eq!(
+            unsafe { get_at(vec_ptr, 0, out.as_mut_ptr()) },
+            E_OUTOFMEMORY
+        );
+        let zeroed = unsafe { out.assume_init() };
+        assert!(zeroed.obj.is_null());
+        assert!(zeroed.text.is_empty());
+    }
+    {
+        let _fault = ScopedHStringDuplicateFault::fail_after(1);
+        let mut out: [ComThenHString; 2] = [
+            ComThenHString {
+                obj: 0xdeadusize as *mut c_void,
+                text: HSTRING::new(),
+            },
+            ComThenHString {
+                obj: 0xbeefusize as *mut c_void,
+                text: HSTRING::new(),
+            },
+        ];
+        let mut actual = 99u32;
+        assert_eq!(
+            unsafe { get_many(vec_ptr, 0, 2, out.as_mut_ptr(), &mut actual) },
+            E_OUTOFMEMORY
+        );
+        assert_eq!(actual, 0);
+        assert!(out[0].obj.is_null() && out[0].text.is_empty());
+        assert!(out[1].obj.is_null() && out[1].text.is_empty());
+    }
+    {
+        let _fault = ScopedHStringDuplicateFault::fail_after(1);
+        let mut view_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (vec_vtbl.get_view)(vec_ptr, &mut view_ptr) },
+            E_OUTOFMEMORY
+        );
+        assert!(view_ptr.is_null());
+    }
+    {
+        let mut iter_iface = std::ptr::null_mut();
+        unsafe { vec_obj.query(&v_iids.iterable, &mut iter_iface) }
+            .ok()
+            .unwrap();
+        let iter_vtbl = unsafe { &**(iter_iface as *const *const IterableVtbl) };
+        let _fault = ScopedHStringDuplicateFault::fail_after(1);
+        let mut iter_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (iter_vtbl.first)(iter_iface, &mut iter_ptr) },
+            E_OUTOFMEMORY
+        );
+        assert!(iter_ptr.is_null());
+        let _ = unsafe { IUnknown::from_raw(iter_iface) };
+    }
+
+    // Out-of-bounds SetAt/InsertAt stage outside lock and drop unused staged element outside lock.
+    let before = vec_reentered.load(Ordering::SeqCst);
+    assert_eq!(
+        unsafe { set_at(vec_ptr, 99, std::ptr::read(&item0)) },
+        E_BOUNDS
+    );
+    assert_eq!(
+        unsafe { insert_at(vec_ptr, 99, std::ptr::read(&item0)) },
+        E_BOUNDS
+    );
+    assert_eq!(vec_reentered.load(Ordering::SeqCst), before + 2);
+
+    // Mutators that drop displaced/removed/cleared elements must release outside lock.
+    let before = vec_reentered.load(Ordering::SeqCst);
+    assert_eq!(unsafe { set_at(vec_ptr, 0, std::ptr::read(&item1)) }, S_OK);
+    assert_eq!(unsafe { (vec_vtbl.remove_at)(vec_ptr, 0) }, S_OK);
+    assert_eq!(unsafe { append(vec_ptr, std::ptr::read(&item0)) }, S_OK);
+    assert_eq!(unsafe { (vec_vtbl.remove_at_end)(vec_ptr) }, S_OK);
+    assert_eq!(unsafe { (vec_vtbl.clear)(vec_ptr) }, S_OK);
+    assert_eq!(vec_reentered.load(Ordering::SeqCst), before + 4);
+
+    // Cleanly drop borrowed item0/item1 HSTRINGs (obj field is borrowed from vec_hook).
+    drop(ManuallyDrop::into_inner(item0).text);
+    drop(ManuallyDrop::into_inner(item1).text);
+    drop(vec_hook);
+    let _ = unsafe { IUnknown::from_raw(vec_ptr) };
+    drop(vec_obj);
+
+    // ---- 2. IMap<IStringable, ComThenHString> ----
+    let map_obj = create_map_from_values(&[], &iface_t, &struct_t, m_iids.clone()).unwrap();
+    let mut map_ptr = std::ptr::null_mut();
+    unsafe { map_obj.query(&m_iids.map, &mut map_ptr) }
+        .ok()
+        .unwrap();
+    let map_vtbl = unsafe { &**(map_ptr as *const *const crate::map::MapVtbl) };
+
+    let map_ptr_addr = map_ptr as usize;
+    let map_reentered = Arc::new(AtomicUsize::new(0));
+    let map_reentered_cb = map_reentered.clone();
+    let map_key_hook = CallbackHook::create(move |_remaining| {
+        let p = map_ptr_addr as *mut c_void;
+        let vt = unsafe { &**(p as *const *const crate::map::MapVtbl) };
+        let mut sz = u32::MAX;
+        assert_eq!(unsafe { (vt.get_size)(p, &mut sz) }, S_OK);
+        map_reentered_cb.fetch_add(1, Ordering::SeqCst);
+    });
+    let map_reentered_cb2 = map_reentered.clone();
+    let map_val_hook = CallbackHook::create(move |_remaining| {
+        let p = map_ptr_addr as *mut c_void;
+        let vt = unsafe { &**(p as *const *const crate::map::MapVtbl) };
+        let mut sz = u32::MAX;
+        assert_eq!(unsafe { (vt.get_size)(p, &mut sz) }, S_OK);
+        map_reentered_cb2.fetch_add(1, Ordering::SeqCst);
+    });
+
+    type MapInsertFn = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        ManuallyDrop<ComThenHString>,
+        *mut bool,
+    ) -> HRESULT;
+    type MapLookupFn =
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut ComThenHString) -> HRESULT;
+    let map_insert: MapInsertFn = unsafe { std::mem::transmute(map_vtbl.insert) };
+    let map_lookup: MapLookupFn = unsafe { std::mem::transmute(map_vtbl.lookup) };
+
+    let val_abi = ManuallyDrop::new(ComThenHString {
+        obj: map_val_hook.as_raw(),
+        text: HSTRING::from("val"),
+    });
+
+    // Populate 1 entry cleanly.
+    let mut replaced = true;
+    assert_eq!(
+        unsafe {
+            map_insert(
+                map_ptr,
+                map_key_hook.as_raw(),
+                std::ptr::read(&val_abi),
+                &mut replaced,
+            )
+        },
+        S_OK
+    );
+    assert!(!replaced);
+
+    // Lookup HSTRING failure rollback: no deadlock, output zeroed.
+    {
+        let _fault = ScopedHStringDuplicateFault::fail_after(0);
+        let mut out = std::mem::MaybeUninit::<ComThenHString>::new(ComThenHString {
+            obj: 0xdeadusize as *mut c_void,
+            text: HSTRING::new(),
+        });
+        assert_eq!(
+            unsafe { map_lookup(map_ptr, map_key_hook.as_raw(), out.as_mut_ptr()) },
+            E_OUTOFMEMORY
+        );
+        let zeroed = unsafe { out.assume_init() };
+        assert!(zeroed.obj.is_null() && zeroed.text.is_empty());
+    }
+
+    // GetView & First failure AFTER keys.try_clone() AddRef'd map_key_hook:
+    // dropping cloned_keys MUST occur outside me.entries lock so map_key_hook
+    // re-enters IMap::Size() without deadlocking.
+    {
+        let before = map_reentered.load(Ordering::SeqCst);
+        let _fault = ScopedHStringDuplicateFault::fail_after(0);
+        let mut view_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (map_vtbl.get_view)(map_ptr, &mut view_ptr) },
+            E_OUTOFMEMORY
+        );
+        assert!(view_ptr.is_null());
+        assert_eq!(map_reentered.load(Ordering::SeqCst), before + 1);
+    }
+    {
+        let mut iter_iface = std::ptr::null_mut();
+        unsafe { map_obj.query(&m_iids.iterable, &mut iter_iface) }
+            .ok()
+            .unwrap();
+        let iter_vtbl = unsafe { &**(iter_iface as *const *const IterableVtbl) };
+        let before = map_reentered.load(Ordering::SeqCst);
+        let _fault = ScopedHStringDuplicateFault::fail_after(0);
+        let mut iter_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (iter_vtbl.first)(iter_iface, &mut iter_ptr) },
+            E_OUTOFMEMORY
+        );
+        assert!(iter_ptr.is_null());
+        assert_eq!(map_reentered.load(Ordering::SeqCst), before + 1);
+        let _ = unsafe { IUnknown::from_raw(iter_iface) };
+    }
+
+    // Insert failure rollback drops staged key outside lock.
+    {
+        let before = map_reentered.load(Ordering::SeqCst);
+        let _fault = ScopedHStringDuplicateFault::fail_after(0);
+        let mut rep = false;
+        assert_eq!(
+            unsafe {
+                map_insert(
+                    map_ptr,
+                    map_key_hook.as_raw(),
+                    std::ptr::read(&val_abi),
+                    &mut rep,
+                )
+            },
+            E_OUTOFMEMORY
+        );
+        assert_eq!(map_reentered.load(Ordering::SeqCst), before + 1);
+    }
+
+    // Replace existing key drops both displaced value and unused staged key outside lock.
+    {
+        let before = map_reentered.load(Ordering::SeqCst);
+        let mut rep = false;
+        assert_eq!(
+            unsafe {
+                map_insert(
+                    map_ptr,
+                    map_key_hook.as_raw(),
+                    std::ptr::read(&val_abi),
+                    &mut rep,
+                )
+            },
+            S_OK
+        );
+        assert!(rep);
+        assert_eq!(map_reentered.load(Ordering::SeqCst), before + 2);
+    }
+
+    // Remove drops key and value outside lock.
+    {
+        let before = map_reentered.load(Ordering::SeqCst);
+        assert_eq!(
+            unsafe { (map_vtbl.remove)(map_ptr, map_key_hook.as_raw()) },
+            S_OK
+        );
+        assert_eq!(map_reentered.load(Ordering::SeqCst), before + 2);
+    }
+
+    // Re-insert and Clear drops key and value outside lock.
+    {
+        let mut rep = false;
+        assert_eq!(
+            unsafe {
+                map_insert(
+                    map_ptr,
+                    map_key_hook.as_raw(),
+                    std::ptr::read(&val_abi),
+                    &mut rep,
+                )
+            },
+            S_OK
+        );
+        let before = map_reentered.load(Ordering::SeqCst);
+        assert_eq!(unsafe { (map_vtbl.clear)(map_ptr) }, S_OK);
+        assert_eq!(map_reentered.load(Ordering::SeqCst), before + 2);
+    }
+
+    drop(ManuallyDrop::into_inner(val_abi).text);
+    drop(map_key_hook);
+    drop(map_val_hook);
+    let _ = unsafe { IUnknown::from_raw(map_ptr) };
+    drop(map_obj);
+}
+
+#[test]
+fn map_retains_owner_across_final_release_during_insert_remove_and_clear() {
+    let table = MetadataTable::new();
+    let key_t = table.hstring();
+    let val_t = com_then_hstring_type(&table);
+    let iids = table.map_iids(&key_t, &val_t);
+
+    for op in 0..3 {
+        let holder: Arc<StdMutex<Option<(usize, usize)>>> = Arc::new(StdMutex::new(None));
+        let holder_cb = holder.clone();
+        let triggered = Arc::new(AtomicUsize::new(0));
+        let triggered_cb = triggered.clone();
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let armed_cb = armed.clone();
+
+        let hook = CallbackHook::create(move |_remaining| {
+            if armed_cb.swap(false, Ordering::SeqCst) {
+                triggered_cb.fetch_add(1, Ordering::SeqCst);
+                if let Some((a, b)) = holder_cb.lock().unwrap().take() {
+                    unsafe {
+                        drop(IUnknown::from_raw(a as *mut c_void));
+                        drop(IUnknown::from_raw(b as *mut c_void));
+                    }
+                }
+            }
+        });
+
+        let init_val = make_com_then_hstring_value(&val_t, &hook, "keep-alive");
+        let map_obj = create_map_from_values(
+            &[(WinRTValue::HString(HSTRING::from("k")), init_val)],
+            &key_t,
+            &val_t,
+            iids.clone(),
+        )
+        .unwrap();
+        let mut map_ptr = std::ptr::null_mut();
+        unsafe { map_obj.query(&iids.map, &mut map_ptr) }
+            .ok()
+            .unwrap();
+        let map_vtbl = unsafe { &**(map_ptr as *const *const crate::map::MapVtbl) };
+
+        let raw_map = map_ptr;
+        *holder.lock().unwrap() = Some((map_obj.into_raw() as usize, map_ptr as usize));
+        armed.store(true, Ordering::SeqCst);
+
+        let key = HSTRING::from("k");
+        let key_raw: *mut c_void = unsafe { std::mem::transmute_copy(&key) };
+        match op {
+            0 => {
+                // Insert replacing existing value -> displaced hook drops last external refs.
+                type MapInsertFn = unsafe extern "system" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    std::mem::ManuallyDrop<ComThenHString>,
+                    *mut bool,
+                ) -> HRESULT;
+                let map_insert: MapInsertFn = unsafe { std::mem::transmute(map_vtbl.insert) };
+                let replacement = std::mem::ManuallyDrop::new(ComThenHString {
+                    obj: std::ptr::null_mut(),
+                    text: HSTRING::from("new"),
+                });
+                let mut replaced = false;
+                assert_eq!(
+                    unsafe {
+                        map_insert(
+                            raw_map,
+                            key_raw,
+                            std::ptr::read(&replacement),
+                            &mut replaced,
+                        )
+                    },
+                    S_OK
+                );
+                assert!(replaced);
+                drop(std::mem::ManuallyDrop::into_inner(replacement).text);
+            }
+            1 => {
+                assert_eq!(unsafe { (map_vtbl.remove)(raw_map, key_raw) }, S_OK);
+            }
+            2 => {
+                assert_eq!(unsafe { (map_vtbl.clear)(raw_map) }, S_OK);
+            }
+            _ => unreachable!(),
+        }
+        drop(key);
+        drop(hook);
+        assert_eq!(triggered.load(Ordering::SeqCst), 1);
+        assert!(holder.lock().unwrap().is_none());
+    }
+}
+
+#[test]
+fn word_fast_path_hstring_collections_fail_closed_with_rollback_and_zeroing() {
+    let table = MetadataTable::new();
+    let hstr_t = table.hstring();
+    let v_iids = table.vector_iids(&hstr_t);
+    let m_iids = table.map_iids(&hstr_t, &hstr_t);
+
+    let vec_obj = create_vector_from_values(
+        &[
+            WinRTValue::HString(HSTRING::from("alpha")),
+            WinRTValue::HString(HSTRING::from("beta")),
+        ],
+        &hstr_t,
+        v_iids.clone(),
+    )
+    .unwrap();
+    let mut vec_ptr = std::ptr::null_mut();
+    unsafe { vec_obj.query(&v_iids.vector, &mut vec_ptr) }
+        .ok()
+        .unwrap();
+    let vtbl = unsafe { &**(vec_ptr as *const *const VectorVtbl) };
+
+    let gamma = HSTRING::from("gamma");
+    let gamma_raw: *mut c_void = unsafe { std::mem::transmute_copy(&gamma) };
+
+    // GetAt failure zeroes output pointer and returns E_OUTOFMEMORY without panicking.
+    {
+        let _fault = ScopedHStringDuplicateFault::fail_after(0);
+        let mut out = 0xdeadusize as *mut c_void;
+        assert_eq!(
+            unsafe { (vtbl.get_at)(vec_ptr, 0, &mut out) },
+            E_OUTOFMEMORY
+        );
+        assert!(out.is_null());
+    }
+
+    // GetMany partial failure rolls back earlier HSTRINGs and zeroes entire output slice.
+    {
+        let _fault = ScopedHStringDuplicateFault::fail_after(1);
+        let mut out = [0xdeadusize as *mut c_void, 0xbeefusize as *mut c_void];
+        let mut actual = 99u32;
+        assert_eq!(
+            unsafe { (vtbl.get_many)(vec_ptr, 0, 2, out.as_mut_ptr(), &mut actual) },
+            E_OUTOFMEMORY
+        );
+        assert_eq!(actual, 0);
+        assert!(out[0].is_null() && out[1].is_null());
+    }
+
+    // GetView & First partial failures return E_OUTOFMEMORY with null out pointers.
+    {
+        let _fault = ScopedHStringDuplicateFault::fail_after(1);
+        let mut view_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (vtbl.get_view)(vec_ptr, &mut view_ptr) },
+            E_OUTOFMEMORY
+        );
+        assert!(view_ptr.is_null());
+    }
+    {
+        let mut iter_iface = std::ptr::null_mut();
+        unsafe { vec_obj.query(&v_iids.iterable, &mut iter_iface) }
+            .ok()
+            .unwrap();
+        let iter_vtbl = unsafe { &**(iter_iface as *const *const IterableVtbl) };
+        let _fault = ScopedHStringDuplicateFault::fail_after(1);
+        let mut iter_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (iter_vtbl.first)(iter_iface, &mut iter_ptr) },
+            E_OUTOFMEMORY
+        );
+        assert!(iter_ptr.is_null());
+        let _ = unsafe { IUnknown::from_raw(iter_iface) };
+    }
+
+    // Append / InsertAt / SetAt / ReplaceAll failures leave vector intact.
+    {
+        let _fault = ScopedHStringDuplicateFault::fail_after(0);
+        assert_eq!(unsafe { (vtbl.append)(vec_ptr, gamma_raw) }, E_OUTOFMEMORY);
+    }
+    {
+        let _fault = ScopedHStringDuplicateFault::fail_after(0);
+        assert_eq!(
+            unsafe { (vtbl.insert_at)(vec_ptr, 0, gamma_raw) },
+            E_OUTOFMEMORY
+        );
+    }
+    {
+        let _fault = ScopedHStringDuplicateFault::fail_after(0);
+        assert_eq!(
+            unsafe { (vtbl.set_at)(vec_ptr, 0, gamma_raw) },
+            E_OUTOFMEMORY
+        );
+    }
+    {
+        let _fault = ScopedHStringDuplicateFault::fail_after(1);
+        let batch = [gamma_raw, gamma_raw];
+        assert_eq!(
+            unsafe { (vtbl.replace_all)(vec_ptr, 2, batch.as_ptr()) },
+            E_OUTOFMEMORY
+        );
+    }
+
+    // Verify original vector elements are completely unchanged.
+    let mut size = 0u32;
+    assert_eq!(unsafe { (vtbl.get_size)(vec_ptr, &mut size) }, S_OK);
+    assert_eq!(size, 2);
+    let mut out0 = std::ptr::null_mut();
+    assert_eq!(unsafe { (vtbl.get_at)(vec_ptr, 0, &mut out0) }, S_OK);
+    let s0: HSTRING = unsafe { std::mem::transmute(out0) };
+    assert_eq!(s0.to_string(), "alpha");
+
+    // IMap<HSTRING, HSTRING>: Lookup / Insert / GetView / First / KVP fail closed.
+    let map_obj = create_map_from_values(
+        &[(
+            WinRTValue::HString(HSTRING::from("k1")),
+            WinRTValue::HString(HSTRING::from("v1")),
+        )],
+        &hstr_t,
+        &hstr_t,
+        m_iids.clone(),
+    )
+    .unwrap();
+    let mut map_ptr = std::ptr::null_mut();
+    unsafe { map_obj.query(&m_iids.map, &mut map_ptr) }
+        .ok()
+        .unwrap();
+    let map_vtbl = unsafe { &**(map_ptr as *const *const crate::map::MapVtbl) };
+
+    let k1 = HSTRING::from("k1");
+    let k1_raw: *mut c_void = unsafe { std::mem::transmute_copy(&k1) };
+    {
+        let _fault = ScopedHStringDuplicateFault::fail_after(0);
+        let mut out = 0xdeadusize as *mut c_void;
+        assert_eq!(
+            unsafe { (map_vtbl.lookup)(map_ptr, k1_raw, &mut out) },
+            E_OUTOFMEMORY
+        );
+        assert!(out.is_null());
+    }
+    {
+        let _fault = ScopedHStringDuplicateFault::fail_after(1);
+        let mut replaced = true;
+        assert_eq!(
+            unsafe { (map_vtbl.insert)(map_ptr, gamma_raw, gamma_raw, &mut replaced) },
+            E_OUTOFMEMORY
+        );
+    }
+    {
+        let _fault = ScopedHStringDuplicateFault::fail_after(1);
+        let mut mv_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (map_vtbl.get_view)(map_ptr, &mut mv_ptr) },
+            E_OUTOFMEMORY
+        );
+        assert!(mv_ptr.is_null());
+    }
+    {
+        let mut iter_iface = std::ptr::null_mut();
+        unsafe { map_obj.query(&m_iids.iterable, &mut iter_iface) }
+            .ok()
+            .unwrap();
+        let iter_vtbl = unsafe { &**(iter_iface as *const *const IterableVtbl) };
+        let _fault = ScopedHStringDuplicateFault::fail_after(1);
+        let mut iter_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (iter_vtbl.first)(iter_iface, &mut iter_ptr) },
+            E_OUTOFMEMORY
+        );
+        assert!(iter_ptr.is_null());
+        drop(_fault);
+
+        // Obtain a valid KVP and fail closed on Key / Value out-getters.
+        assert_eq!(
+            unsafe { (iter_vtbl.first)(iter_iface, &mut iter_ptr) },
+            S_OK
+        );
+        let iter = unsafe { IUnknown::from_raw(iter_ptr) };
+        let it_vtbl = unsafe { &**(iter.as_raw() as *const *const IteratorVtbl) };
+        let mut kvp_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (it_vtbl.get_current)(iter.as_raw(), &mut kvp_ptr) },
+            S_OK
+        );
+        let kvp = unsafe { IUnknown::from_raw(kvp_ptr) };
+        let kvp_vtbl = unsafe { &**(kvp.as_raw() as *const *const crate::map::KeyValuePairVtbl) };
+        {
+            let _fault = ScopedHStringDuplicateFault::fail_after(0);
+            let mut key_out = 0xdeadusize as *mut c_void;
+            assert_eq!(
+                unsafe { (kvp_vtbl.get_key)(kvp.as_raw(), &mut key_out) },
+                E_OUTOFMEMORY
+            );
+            assert!(key_out.is_null());
+        }
+        {
+            let _fault = ScopedHStringDuplicateFault::fail_after(0);
+            let mut val_out = 0xdeadusize as *mut c_void;
+            assert_eq!(
+                unsafe { (kvp_vtbl.get_value)(kvp.as_raw(), &mut val_out) },
+                E_OUTOFMEMORY
+            );
+            assert!(val_out.is_null());
+        }
+        let _ = unsafe { IUnknown::from_raw(iter_iface) };
+    }
+    let mut map_size = 0u32;
+    assert_eq!(unsafe { (map_vtbl.get_size)(map_ptr, &mut map_size) }, S_OK);
+    assert_eq!(map_size, 1);
+
+    drop(k1);
+    drop(gamma);
+    let _ = unsafe { IUnknown::from_raw(map_ptr) };
+    let _ = unsafe { IUnknown::from_raw(vec_ptr) };
+}

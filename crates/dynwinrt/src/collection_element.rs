@@ -333,6 +333,14 @@ impl ElementSpec {
         self.owned_fields.is_empty()
     }
 
+    pub(crate) fn contains_com_references(&self) -> bool {
+        self.is_object()
+            || self
+                .owned_fields
+                .iter()
+                .any(|op| op.kind == OwnedFieldKind::ComPointer)
+    }
+
     /// Descriptor for metadata-free `unsafe create_vector` and `unsafe create_map`.
     pub(crate) fn raw_object() -> Self {
         Self {
@@ -382,42 +390,85 @@ impl ElementSpec {
         }
     }
 
+    /// Copy `count` contiguous native slots from `src` to `dst`, duplicating
+    /// all HSTRING fields across all slots before AddRef'ing any COM fields.
+    /// On failure, rolls back all duplicated HSTRINGs and zeroes `dst` without
+    /// ever invoking COM `AddRef` or `Release`.
+    pub(crate) unsafe fn clone_abi_slice(
+        &self,
+        src: *const u8,
+        dst: *mut u8,
+        count: usize,
+    ) -> std::result::Result<(), HRESULT> {
+        if count == 0 {
+            return Ok(());
+        }
+        let stride = self.layout.size();
+        let total_bytes = count.checked_mul(stride).ok_or(E_OUTOFMEMORY)?;
+        std::ptr::copy_nonoverlapping(src, dst, total_bytes);
+        if self.owned_fields.is_empty() {
+            return Ok(());
+        }
+        // Phase 1: duplicate all HSTRING fields across all `count` slots first.
+        // If any duplication fails, roll back only HSTRINGs (WindowsDeleteString
+        // never invokes user COM Release) and zero `dst`.
+        for slot_idx in 0..count {
+            let slot_base = dst.add(slot_idx * stride);
+            for (op_idx, op) in self.owned_fields.iter().enumerate() {
+                if op.kind != OwnedFieldKind::HString {
+                    continue;
+                }
+                let field = slot_base.add(op.offset).cast::<*mut c_void>();
+                let raw = field.read_unaligned();
+                if raw.is_null() {
+                    continue;
+                }
+                match duplicate_hstring_checked(raw) {
+                    Ok(duplicated) => field.write_unaligned(duplicated),
+                    Err(hr) => {
+                        for prev in self.owned_fields[..op_idx].iter().rev() {
+                            if prev.kind == OwnedFieldKind::HString {
+                                self.release_owned_field(slot_base.add(prev.offset), prev.kind);
+                            }
+                        }
+                        for prev_slot in (0..slot_idx).rev() {
+                            let prev_base = dst.add(prev_slot * stride);
+                            for prev in self.owned_fields.iter().rev() {
+                                if prev.kind == OwnedFieldKind::HString {
+                                    self.release_owned_field(prev_base.add(prev.offset), prev.kind);
+                                }
+                            }
+                        }
+                        std::ptr::write_bytes(dst, 0, total_bytes);
+                        return Err(hr);
+                    }
+                }
+            }
+        }
+        // Phase 2: all fallible HSTRING duplications succeeded; AddRef COM fields.
+        for slot_idx in 0..count {
+            let slot_base = dst.add(slot_idx * stride);
+            for op in self.owned_fields.iter() {
+                if op.kind != OwnedFieldKind::ComPointer {
+                    continue;
+                }
+                let field = slot_base.add(op.offset).cast::<*mut c_void>();
+                let raw = field.read_unaligned();
+                if let Some(borrowed) = IUnknown::from_raw_borrowed(&raw) {
+                    let cloned = borrowed.clone();
+                    field.write_unaligned(cloned.into_raw());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) unsafe fn clone_abi_to_slot(
         &self,
         src: *const u8,
         dst: *mut u8,
     ) -> std::result::Result<(), HRESULT> {
-        let size = self.layout.size();
-        std::ptr::copy_nonoverlapping(src, dst, size);
-        if self.owned_fields.is_empty() {
-            return Ok(());
-        }
-        for (index, op) in self.owned_fields.iter().enumerate() {
-            let slot = dst.add(op.offset).cast::<*mut c_void>();
-            let raw = slot.read_unaligned();
-            if raw.is_null() {
-                continue;
-            }
-            match op.kind {
-                OwnedFieldKind::HString => match duplicate_hstring_checked(raw) {
-                    Ok(duplicated) => slot.write_unaligned(duplicated),
-                    Err(hr) => {
-                        for prev in self.owned_fields[..index].iter().rev() {
-                            self.release_owned_field(dst.add(prev.offset), prev.kind);
-                        }
-                        std::ptr::write_bytes(dst, 0, size);
-                        return Err(hr);
-                    }
-                },
-                OwnedFieldKind::ComPointer => {
-                    if let Some(borrowed) = IUnknown::from_raw_borrowed(&raw) {
-                        let cloned = borrowed.clone();
-                        slot.write_unaligned(cloned.into_raw());
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.clone_abi_slice(src, dst, 1)
     }
 
     pub(crate) unsafe fn release_slot(&self, slot: *const u8) {
@@ -475,15 +526,27 @@ impl ElementSpec {
         self.eq_fields.iter().all(|field| field.equal(left, right))
     }
 
-    pub(crate) unsafe fn write_word_out(&self, raw: usize, dst: *mut u8) {
+    pub(crate) unsafe fn write_word_out(
+        &self,
+        raw: usize,
+        dst: *mut u8,
+    ) -> std::result::Result<(), HRESULT> {
         match self.word_kind() {
-            Some(WordKind::HString) => {
-                dst.cast::<*mut c_void>()
-                    .write_unaligned(clone_hstring_raw(raw) as *mut c_void);
-            }
+            Some(WordKind::HString) => match duplicate_hstring_checked(raw as *mut c_void) {
+                Ok(duplicated) => {
+                    dst.cast::<*mut c_void>().write_unaligned(duplicated);
+                    Ok(())
+                }
+                Err(hr) => {
+                    dst.cast::<*mut c_void>()
+                        .write_unaligned(std::ptr::null_mut());
+                    Err(hr)
+                }
+            },
             Some(WordKind::Object) => {
                 dst.cast::<*mut c_void>()
                     .write_unaligned(com_usize_addref_out(raw));
+                Ok(())
             }
             Some(WordKind::Value) => {
                 std::ptr::copy_nonoverlapping(
@@ -491,6 +554,7 @@ impl ElementSpec {
                     dst,
                     self.layout.size(),
                 );
+                Ok(())
             }
             Some(WordKind::EmptyOnly) | None => {
                 unreachable!("write_word_out called on non-word storage");
@@ -498,20 +562,24 @@ impl ElementSpec {
         }
     }
 
-    pub(crate) unsafe fn clone_word(&self, raw: usize) -> usize {
+    pub(crate) unsafe fn clone_word(&self, raw: usize) -> std::result::Result<usize, HRESULT> {
         match self.word_kind() {
-            Some(WordKind::HString) => clone_hstring_raw(raw),
-            Some(WordKind::Object) => com_to_usize(raw as *mut c_void),
-            Some(WordKind::Value | WordKind::EmptyOnly) => raw,
+            Some(WordKind::HString) => {
+                duplicate_hstring_checked(raw as *mut c_void).map(|ptr| ptr as usize)
+            }
+            Some(WordKind::Object) => Ok(com_to_usize(raw as *mut c_void)),
+            Some(WordKind::Value | WordKind::EmptyOnly) => Ok(raw),
             None => unreachable!("clone_word called on LibffiByValue spec"),
         }
     }
 
-    pub(crate) unsafe fn store_abi_word(&self, raw: usize) -> usize {
+    pub(crate) unsafe fn store_abi_word(&self, raw: usize) -> std::result::Result<usize, HRESULT> {
         match self.word_kind() {
-            Some(WordKind::HString) => clone_hstring_raw(raw),
-            Some(WordKind::Object) => com_to_usize(raw as *mut c_void),
-            Some(WordKind::Value) => normalize_value_word(raw, self.layout.size()),
+            Some(WordKind::HString) => {
+                duplicate_hstring_checked(raw as *mut c_void).map(|ptr| ptr as usize)
+            }
+            Some(WordKind::Object) => Ok(com_to_usize(raw as *mut c_void)),
+            Some(WordKind::Value) => Ok(normalize_value_word(raw, self.layout.size())),
             Some(WordKind::EmptyOnly) | None => {
                 unreachable!("store_abi_word called on non-word storage");
             }
@@ -520,7 +588,7 @@ impl ElementSpec {
 
     pub(crate) unsafe fn release_word(&self, raw: usize) {
         match self.word_kind() {
-            Some(WordKind::HString) => release_hstring_raw(raw),
+            Some(WordKind::HString) => delete_hstring_raw(raw as *mut c_void),
             Some(WordKind::Object) => com_usize_release(raw),
             Some(WordKind::Value | WordKind::EmptyOnly) => {}
             None => unreachable!("release_word called on LibffiByValue spec"),
@@ -528,20 +596,10 @@ impl ElementSpec {
     }
 }
 
-unsafe fn clone_hstring_raw(raw: usize) -> usize {
-    if raw == 0 {
-        return 0;
-    }
-    let raw_ptr = raw as *mut c_void;
-    let value: &HSTRING = &*(&raw_ptr as *const *mut c_void as *const HSTRING);
-    let cloned: *mut c_void = std::mem::transmute(value.clone());
-    cloned as usize
-}
-
-unsafe fn release_hstring_raw(raw: usize) {
-    if raw != 0 {
-        let _value: HSTRING = std::mem::transmute(raw as *mut c_void);
-    }
+pub(crate) fn vec_with_capacity<T>(cap: usize) -> std::result::Result<Vec<T>, HRESULT> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(cap).map_err(|_| E_OUTOFMEMORY)?;
+    Ok(vec)
 }
 
 fn normalize_value_word(value: usize, elem_size: usize) -> usize {
@@ -1317,37 +1375,32 @@ impl AlignedElementBuffer {
         Ok(())
     }
 
-    pub(crate) unsafe fn insert_from_abi(
-        &mut self,
-        index: usize,
-        src: *const u8,
-    ) -> std::result::Result<(), HRESULT> {
+    pub(crate) unsafe fn push_reserved_bytes(&mut self, src: *const u8) {
+        debug_assert!(self.len < self.cap);
+        debug_assert!(self.spec.is_pod());
+        std::ptr::copy_nonoverlapping(src, self.slot_mut_ptr(self.len), self.stride());
+        self.len += 1;
+    }
+
+    pub(crate) unsafe fn insert_reserved_bytes(&mut self, index: usize, src: *const u8) {
         debug_assert!(index <= self.len);
-        self.reserve_one()?;
+        debug_assert!(self.len < self.cap);
+        debug_assert!(self.spec.is_pod());
         let stride = self.stride();
         let shifted = self.len - index;
-        if self.spec.is_pod() {
-            if shifted > 0 {
-                let from = self.ptr.as_ptr().add(index * stride);
-                let to = from.add(stride);
-                std::ptr::copy(from, to, shifted * stride);
-            }
-            let dst = self.slot_mut_ptr(index);
-            self.spec.clone_abi_to_slot(src, dst)?;
-            self.len += 1;
-            return Ok(());
-        }
-        let mut staged = Self::with_capacity(self.spec.clone(), 1)?;
-        staged.push_from_abi(src)?;
         if shifted > 0 {
             let from = self.ptr.as_ptr().add(index * stride);
             let to = from.add(stride);
             std::ptr::copy(from, to, shifted * stride);
         }
-        std::ptr::copy_nonoverlapping(staged.ptr.as_ptr(), self.slot_mut_ptr(index), stride);
-        staged.len = 0;
+        std::ptr::copy_nonoverlapping(src, self.slot_mut_ptr(index), stride);
         self.len += 1;
-        Ok(())
+    }
+
+    pub(crate) unsafe fn replace_bytes(&mut self, index: usize, src: *const u8) {
+        debug_assert!(index < self.len);
+        debug_assert!(self.spec.is_pod());
+        std::ptr::copy_nonoverlapping(src, self.slot_mut_ptr(index), self.stride());
     }
 
     pub(crate) unsafe fn replace_from_abi(
@@ -1370,15 +1423,38 @@ impl AlignedElementBuffer {
 
     pub(crate) unsafe fn push_owned_slot(
         &mut self,
-        mut staged: Self,
-    ) -> std::result::Result<(), HRESULT> {
+        staged: Self,
+    ) -> std::result::Result<(), (HRESULT, Self)> {
+        if let Err(hr) = self.reserve_one() {
+            return Err((hr, staged));
+        }
+        self.push_reserved_owned_slot(staged);
+        Ok(())
+    }
+
+    pub(crate) unsafe fn push_reserved_owned_slot(&mut self, mut staged: Self) {
         debug_assert_eq!(staged.len, 1);
-        self.reserve_one()?;
+        debug_assert!(self.len < self.cap);
         let stride = self.stride();
         std::ptr::copy_nonoverlapping(staged.ptr.as_ptr(), self.slot_mut_ptr(self.len), stride);
         staged.len = 0;
         self.len += 1;
-        Ok(())
+    }
+
+    pub(crate) unsafe fn insert_reserved_owned_slot(&mut self, index: usize, mut staged: Self) {
+        debug_assert!(index <= self.len);
+        debug_assert_eq!(staged.len, 1);
+        debug_assert!(self.len < self.cap);
+        let stride = self.stride();
+        let shifted = self.len - index;
+        if shifted > 0 {
+            let from = self.ptr.as_ptr().add(index * stride);
+            let to = from.add(stride);
+            std::ptr::copy(from, to, shifted * stride);
+        }
+        std::ptr::copy_nonoverlapping(staged.ptr.as_ptr(), self.slot_mut_ptr(index), stride);
+        staged.len = 0;
+        self.len += 1;
     }
 
     pub(crate) unsafe fn replace_with_owned_slot(
@@ -1393,20 +1469,22 @@ impl AlignedElementBuffer {
         OwnedElement::Aligned(staged)
     }
 
-    pub(crate) unsafe fn remove(&mut self, index: usize) -> OwnedElement {
+    pub(crate) unsafe fn remove_with_slot(
+        &mut self,
+        index: usize,
+        slot: Option<Self>,
+    ) -> OwnedElement {
         debug_assert!(index < self.len);
         let stride = self.stride();
         let shifted = self.len - index - 1;
         let removed = if self.spec.is_pod() {
             OwnedElement::None
-        } else if let Ok(mut single) = Self::with_capacity(self.spec.clone(), 1) {
+        } else {
+            let mut single = slot.expect("non-POD removal requires a pre-allocated slot");
+            debug_assert!(single.cap >= 1 && single.len == 0);
             std::ptr::copy_nonoverlapping(self.slot_ptr(index), single.ptr.as_ptr(), stride);
             single.len = 1;
             OwnedElement::Aligned(single)
-        } else {
-            // OOM fallback: release in-place instead of panicking across FFI.
-            self.spec.release_slot(self.slot_ptr(index));
-            OwnedElement::None
         };
         if shifted > 0 {
             let dst = self.ptr.as_ptr().add(index * stride);
@@ -1415,6 +1493,16 @@ impl AlignedElementBuffer {
         }
         self.len -= 1;
         removed
+    }
+
+    pub(crate) unsafe fn try_pop_owned(&mut self) -> std::result::Result<OwnedElement, HRESULT> {
+        debug_assert!(self.len > 0);
+        let mut single = Self::with_capacity(self.spec.clone(), 1)?;
+        let last = self.len - 1;
+        std::ptr::copy_nonoverlapping(self.slot_ptr(last), single.ptr.as_ptr(), self.stride());
+        single.len = 1;
+        self.len = last;
+        Ok(OwnedElement::Aligned(single))
     }
 
     pub(crate) unsafe fn clone_element(
@@ -1432,25 +1520,13 @@ impl AlignedElementBuffer {
         if self.len == 0 {
             return Ok(copy);
         }
-        let stride = self.stride();
-        if self.spec.is_pod() {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    self.ptr.as_ptr(),
-                    copy.ptr.as_ptr(),
-                    self.len * stride,
-                );
-            }
-            copy.len = self.len;
-            return Ok(copy);
+        // Two-phase clone_abi_slice duplicates all HSTRINGs before AddRef'ing any
+        // COM fields, so failure leaves `copy.len == 0` with zero COM Releases.
+        unsafe {
+            self.spec
+                .clone_abi_slice(self.ptr.as_ptr(), copy.ptr.as_ptr(), self.len)?;
         }
-        for i in 0..self.len {
-            unsafe {
-                self.spec
-                    .clone_abi_to_slot(self.slot_ptr(i), copy.slot_mut_ptr(i))?;
-            }
-            copy.len = i + 1;
-        }
+        copy.len = self.len;
         Ok(copy)
     }
 
@@ -1463,17 +1539,8 @@ impl AlignedElementBuffer {
         if count == 0 {
             return Ok(buf);
         }
-        let stride = buf.stride();
-        if buf.spec.is_pod() {
-            std::ptr::copy_nonoverlapping(src, buf.ptr.as_ptr(), count * stride);
-            buf.len = count;
-            return Ok(buf);
-        }
-        for i in 0..count {
-            let dst = buf.slot_mut_ptr(i);
-            buf.spec.clone_abi_to_slot(src.add(i * stride), dst)?;
-            buf.len = i + 1;
-        }
+        buf.spec.clone_abi_slice(src, buf.ptr.as_ptr(), count)?;
+        buf.len = count;
         Ok(buf)
     }
 
@@ -1495,26 +1562,7 @@ impl AlignedElementBuffer {
         if count == 0 {
             return Ok(());
         }
-        let stride = self.stride();
-        if self.spec.is_pod() {
-            std::ptr::copy_nonoverlapping(self.slot_ptr(start), dst, count * stride);
-            return Ok(());
-        }
-        for i in 0..count {
-            let slot_dst = dst.add(i * stride);
-            if let Err(hr) = self
-                .spec
-                .clone_abi_to_slot(self.slot_ptr(start + i), slot_dst)
-            {
-                for j in 0..i {
-                    let prev = dst.add(j * stride);
-                    self.spec.release_slot(prev);
-                    std::ptr::write_bytes(prev, 0, stride);
-                }
-                return Err(hr);
-            }
-        }
-        Ok(())
+        self.spec.clone_abi_slice(self.slot_ptr(start), dst, count)
     }
 
     pub(crate) unsafe fn position(&self, needle: *const u8) -> Option<usize> {
@@ -1543,32 +1591,112 @@ impl Drop for AlignedElementBuffer {
     }
 }
 
+pub(crate) struct OwnedWord {
+    raw: usize,
+    spec: ElementSpec,
+}
+
+impl OwnedWord {
+    fn new(raw: usize, spec: ElementSpec) -> Self {
+        Self { raw, spec }
+    }
+
+    fn into_raw(mut self) -> usize {
+        std::mem::replace(&mut self.raw, 0)
+    }
+}
+
+impl Drop for OwnedWord {
+    fn drop(&mut self) {
+        if self.raw != 0 {
+            unsafe { self.spec.release_word(self.raw) };
+            self.raw = 0;
+        }
+    }
+}
+
 /// Owned single-element storage for `IKeyValuePair<K,V>` and lock-free release
 /// of removed/displaced items.
 pub(crate) enum OwnedElement {
     None,
-    Word { raw: usize, spec: ElementSpec },
+    Word(OwnedWord),
     Aligned(AlignedElementBuffer),
 }
 
 impl OwnedElement {
+    pub(crate) fn word(raw: usize, spec: ElementSpec) -> Self {
+        Self::Word(OwnedWord::new(raw, spec))
+    }
+
+    pub(crate) unsafe fn from_abi(
+        spec: &ElementSpec,
+        item: BorrowedItem,
+    ) -> std::result::Result<Self, HRESULT> {
+        match (spec.is_libffi(), item) {
+            (false, BorrowedItem::Word(word)) => {
+                Ok(Self::word(spec.store_abi_word(word)?, spec.clone()))
+            }
+            (true, BorrowedItem::Bytes(ptr)) => {
+                let mut single = AlignedElementBuffer::with_capacity(spec.clone(), 1)?;
+                single.push_from_abi(ptr)?;
+                Ok(Self::Aligned(single))
+            }
+            _ => unreachable!("mismatched BorrowedItem for OwnedElement::from_abi"),
+        }
+    }
+
+    pub(crate) fn contains_com_references(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Word(word) => word.spec.contains_com_references(),
+            Self::Aligned(buf) => buf.spec.contains_com_references(),
+        }
+    }
+
     pub(crate) unsafe fn write_out(&self, dst: *mut u8) -> std::result::Result<(), HRESULT> {
         match self {
             Self::None => unreachable!("write_out called on empty OwnedElement"),
-            Self::Word { raw, spec } => {
-                spec.write_word_out(*raw, dst);
-                Ok(())
-            }
+            Self::Word(word) => word.spec.write_word_out(word.raw, dst),
             Self::Aligned(buf) => buf.write_out(0, dst),
         }
     }
 }
 
-impl Drop for OwnedElement {
-    fn drop(&mut self) {
-        if let Self::Word { raw, spec } = self {
-            unsafe { spec.release_word(*raw) };
-            *raw = 0;
+/// Pre-staged element prepared outside any collection mutex so all fallible
+/// HSTRING duplication and COM AddRef/rollback happen lock-free.
+pub(crate) enum StagedElement {
+    PodBytes(*const u8),
+    Owned(OwnedElement),
+}
+
+impl StagedElement {
+    pub(crate) unsafe fn stage(
+        spec: &ElementSpec,
+        item: BorrowedItem,
+    ) -> std::result::Result<Self, HRESULT> {
+        if spec.is_libffi() && spec.is_pod() {
+            let BorrowedItem::Bytes(ptr) = item else {
+                unreachable!("mismatched BorrowedItem for POD aligned element");
+            };
+            return Ok(Self::PodBytes(ptr));
+        }
+        Ok(Self::Owned(OwnedElement::from_abi(spec, item)?))
+    }
+}
+
+/// Pre-allocated single-element removal slot prepared outside any collection
+/// mutex so removing a non-POD aligned element under lock is infallible.
+pub(crate) struct RemovalSlot(Option<AlignedElementBuffer>);
+
+impl RemovalSlot {
+    pub(crate) fn prepare(spec: &ElementSpec) -> std::result::Result<Self, HRESULT> {
+        if spec.is_libffi() && !spec.is_pod() {
+            Ok(Self(Some(AlignedElementBuffer::with_capacity(
+                spec.clone(),
+                1,
+            )?)))
+        } else {
+            Ok(Self(None))
         }
     }
 }
@@ -1594,7 +1722,7 @@ impl ElementStorage {
             )?))
         } else {
             Ok(Self::Words {
-                items: Vec::with_capacity(cap),
+                items: vec_with_capacity(cap)?,
                 spec,
             })
         }
@@ -1614,6 +1742,17 @@ impl ElementStorage {
             items,
             spec: ElementSpec::raw_object(),
         }
+    }
+
+    pub(crate) fn try_from_objects(objects: Vec<IUnknown>) -> std::result::Result<Self, HRESULT> {
+        let mut items = vec_with_capacity(objects.len())?;
+        for obj in objects {
+            items.push(obj.into_raw() as usize);
+        }
+        Ok(Self::Words {
+            items,
+            spec: ElementSpec::raw_object(),
+        })
     }
 
     pub(crate) fn spec(&self) -> &ElementSpec {
@@ -1636,17 +1775,25 @@ impl ElementStorage {
         self.len() == 0
     }
 
+    pub(crate) fn reserve_one(&mut self) -> std::result::Result<(), HRESULT> {
+        match self {
+            Self::Words { items, .. } => items.try_reserve(1).map_err(|_| E_OUTOFMEMORY),
+            Self::Aligned(buf) => buf.reserve_one(),
+        }
+    }
+
     pub(crate) fn push_validated(
         &mut self,
         input: ValidatedInput<'_>,
     ) -> std::result::Result<(), HRESULT> {
         match (self, input) {
             (Self::Words { items, .. }, input) => {
+                items.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
                 items.push(input.into_raw_word());
                 Ok(())
             }
             (Self::Aligned(buf), ValidatedInput::OwnedStruct(staged)) => unsafe {
-                buf.push_owned_slot(staged)
+                buf.push_owned_slot(staged).map_err(|(hr, _)| hr)
             },
             (Self::Aligned(buf), input) => unsafe { buf.push_from_abi(input.as_byte_ptr()) },
         }
@@ -1660,10 +1807,7 @@ impl ElementStorage {
         match (self, input) {
             (Self::Words { items, spec }, input) => {
                 let old = std::mem::replace(&mut items[index], input.into_raw_word());
-                Ok(OwnedElement::Word {
-                    raw: old,
-                    spec: spec.clone(),
-                })
+                Ok(OwnedElement::word(old, spec.clone()))
             }
             (Self::Aligned(buf), ValidatedInput::OwnedStruct(staged)) => {
                 Ok(unsafe { buf.replace_with_owned_slot(index, staged) })
@@ -1674,71 +1818,89 @@ impl ElementStorage {
         }
     }
 
-    pub(crate) unsafe fn push_from_abi(
-        &mut self,
-        item: BorrowedItem,
-    ) -> std::result::Result<(), HRESULT> {
-        match (self, item) {
-            (Self::Words { items, spec }, BorrowedItem::Word(word)) => {
-                items.push(spec.store_abi_word(word));
-                Ok(())
+    /// Move a pre-staged element into the back of `self`. Caller must have
+    /// already succeeded on [`Self::reserve_one`].
+    pub(crate) unsafe fn push_staged_reserved(&mut self, staged: StagedElement) {
+        match (self, staged) {
+            (Self::Words { items, .. }, StagedElement::Owned(OwnedElement::Word(word))) => {
+                items.push(word.into_raw());
             }
-            (Self::Aligned(buf), BorrowedItem::Bytes(ptr)) => buf.push_from_abi(ptr),
-            _ => unreachable!("mismatched BorrowedItem for ElementStorage"),
+            (Self::Aligned(buf), StagedElement::PodBytes(ptr)) => {
+                buf.push_reserved_bytes(ptr);
+            }
+            (Self::Aligned(buf), StagedElement::Owned(OwnedElement::Aligned(single))) => {
+                buf.push_reserved_owned_slot(single);
+            }
+            _ => unreachable!("mismatched StagedElement for push_staged_reserved"),
         }
     }
 
-    pub(crate) unsafe fn insert_from_abi(
+    /// Move a pre-staged element at `index`. Caller must have already checked
+    /// `index <= self.len()` and succeeded on [`Self::reserve_one`].
+    pub(crate) unsafe fn insert_staged_reserved(&mut self, index: usize, staged: StagedElement) {
+        match (self, staged) {
+            (Self::Words { items, .. }, StagedElement::Owned(OwnedElement::Word(word))) => {
+                items.insert(index, word.into_raw());
+            }
+            (Self::Aligned(buf), StagedElement::PodBytes(ptr)) => {
+                buf.insert_reserved_bytes(index, ptr);
+            }
+            (Self::Aligned(buf), StagedElement::Owned(OwnedElement::Aligned(single))) => {
+                buf.insert_reserved_owned_slot(index, single);
+            }
+            _ => unreachable!("mismatched StagedElement for insert_staged_reserved"),
+        }
+    }
+
+    /// Swap a pre-staged element into `index` without allocating and return the
+    /// displaced element so the caller can drop it after releasing any mutex.
+    pub(crate) unsafe fn replace_staged_infallible(
         &mut self,
         index: usize,
-        item: BorrowedItem,
-    ) -> std::result::Result<(), HRESULT> {
-        match (self, item) {
-            (Self::Words { items, spec }, BorrowedItem::Word(word)) => {
-                items.insert(index, spec.store_abi_word(word));
-                Ok(())
+        staged: StagedElement,
+    ) -> OwnedElement {
+        match (self, staged) {
+            (Self::Words { items, spec }, StagedElement::Owned(OwnedElement::Word(word))) => {
+                let old = std::mem::replace(&mut items[index], word.into_raw());
+                OwnedElement::word(old, spec.clone())
             }
-            (Self::Aligned(buf), BorrowedItem::Bytes(ptr)) => buf.insert_from_abi(index, ptr),
-            _ => unreachable!("mismatched BorrowedItem for ElementStorage"),
+            (Self::Aligned(buf), StagedElement::PodBytes(ptr)) => {
+                buf.replace_bytes(index, ptr);
+                OwnedElement::None
+            }
+            (Self::Aligned(buf), StagedElement::Owned(OwnedElement::Aligned(single))) => {
+                buf.replace_with_owned_slot(index, single)
+            }
+            _ => unreachable!("mismatched StagedElement for replace_staged_infallible"),
         }
     }
 
-    pub(crate) unsafe fn replace_from_abi(
-        &mut self,
-        index: usize,
-        item: BorrowedItem,
-    ) -> std::result::Result<OwnedElement, HRESULT> {
-        match (self, item) {
-            (Self::Words { items, spec }, BorrowedItem::Word(word)) => {
-                let old = std::mem::replace(&mut items[index], spec.store_abi_word(word));
-                Ok(OwnedElement::Word {
-                    raw: old,
-                    spec: spec.clone(),
-                })
-            }
-            (Self::Aligned(buf), BorrowedItem::Bytes(ptr)) => buf.replace_from_abi(index, ptr),
-            _ => unreachable!("mismatched BorrowedItem for ElementStorage"),
-        }
-    }
-
-    pub(crate) fn remove(&mut self, index: usize) -> OwnedElement {
+    pub(crate) fn remove_with_slot(&mut self, index: usize, slot: RemovalSlot) -> OwnedElement {
         match self {
             Self::Words { items, spec } => {
                 let raw = items.remove(index);
-                OwnedElement::Word {
-                    raw,
-                    spec: spec.clone(),
-                }
+                OwnedElement::word(raw, spec.clone())
             }
-            Self::Aligned(buf) => unsafe { buf.remove(index) },
+            Self::Aligned(buf) => unsafe { buf.remove_with_slot(index, slot.0) },
         }
     }
 
-    pub(crate) fn pop(&mut self) -> Option<OwnedElement> {
+    pub(crate) fn pop_with_slot(&mut self, slot: RemovalSlot) -> Option<OwnedElement> {
         if self.is_empty() {
             None
         } else {
-            Some(self.remove(self.len() - 1))
+            Some(self.remove_with_slot(self.len() - 1, slot))
+        }
+    }
+
+    pub(crate) fn try_pop_owned(&mut self) -> std::result::Result<OwnedElement, HRESULT> {
+        debug_assert!(!self.is_empty());
+        match self {
+            Self::Words { items, spec } => {
+                let raw = items.pop().expect("non-empty word storage");
+                Ok(OwnedElement::word(raw, spec.clone()))
+            }
+            Self::Aligned(buf) => unsafe { buf.try_pop_owned() },
         }
     }
 
@@ -1755,17 +1917,22 @@ impl ElementStorage {
         std::mem::replace(self, replacement)
     }
 
+    /// Clone all stored elements. Never invokes `IUnknown::Release()` on
+    /// failure, making it safe to call while holding a collection mutex.
     pub(crate) fn try_clone(&self) -> std::result::Result<Self, HRESULT> {
         match self {
             Self::Words { items, spec } => {
-                let cloned = items
-                    .iter()
-                    .map(|&raw| unsafe { spec.clone_word(raw) })
-                    .collect();
-                Ok(Self::Words {
-                    items: cloned,
+                let mut cloned = Self::Words {
+                    items: vec_with_capacity(items.len())?,
                     spec: spec.clone(),
-                })
+                };
+                for &raw in items {
+                    let copied = unsafe { spec.clone_word(raw)? };
+                    if let Self::Words { items: dst, .. } = &mut cloned {
+                        dst.push(copied);
+                    }
+                }
+                Ok(cloned)
             }
             Self::Aligned(buf) => Ok(Self::Aligned(buf.try_clone()?)),
         }
@@ -1773,10 +1940,10 @@ impl ElementStorage {
 
     pub(crate) fn clone_element(&self, index: usize) -> std::result::Result<OwnedElement, HRESULT> {
         match self {
-            Self::Words { items, spec } => Ok(OwnedElement::Word {
-                raw: unsafe { spec.clone_word(items[index]) },
-                spec: spec.clone(),
-            }),
+            Self::Words { items, spec } => Ok(OwnedElement::word(
+                unsafe { spec.clone_word(items[index])? },
+                spec.clone(),
+            )),
             Self::Aligned(buf) => unsafe { buf.clone_element(index) },
         }
     }
@@ -1792,7 +1959,10 @@ impl ElementStorage {
             )?));
         }
         let stride = spec.element_size();
-        let mut items = Vec::with_capacity(count);
+        let mut storage = Self::Words {
+            items: vec_with_capacity(count)?,
+            spec: spec.clone(),
+        };
         for i in 0..count {
             let slot = src.add(i * stride);
             let raw = match spec.word_kind() {
@@ -1812,9 +1982,12 @@ impl ElementStorage {
                     unreachable!("from_abi_array called on EmptyOnly storage")
                 }
             };
-            items.push(spec.store_abi_word(raw));
+            let stored = spec.store_abi_word(raw)?;
+            if let Self::Words { items, .. } = &mut storage {
+                items.push(stored);
+            }
         }
-        Ok(Self::Words { items, spec })
+        Ok(storage)
     }
 
     pub(crate) unsafe fn write_out(
@@ -1823,10 +1996,7 @@ impl ElementStorage {
         dst: *mut u8,
     ) -> std::result::Result<(), HRESULT> {
         match self {
-            Self::Words { items, spec } => {
-                spec.write_word_out(items[index], dst);
-                Ok(())
-            }
+            Self::Words { items, spec } => spec.write_word_out(items[index], dst),
             Self::Aligned(buf) => buf.write_out(index, dst),
         }
     }
@@ -1839,9 +2009,24 @@ impl ElementStorage {
     ) -> std::result::Result<(), HRESULT> {
         match self {
             Self::Words { items, spec } => {
+                if count == 0 {
+                    return Ok(());
+                }
                 let stride = spec.element_size();
                 for (offset, &raw) in items[start..start + count].iter().enumerate() {
-                    spec.write_word_out(raw, dst.add(offset * stride));
+                    if let Err(hr) = spec.write_word_out(raw, dst.add(offset * stride)) {
+                        for prev in (0..offset).rev() {
+                            if spec.is_hstring() {
+                                let prev_raw = dst
+                                    .add(prev * stride)
+                                    .cast::<*mut c_void>()
+                                    .read_unaligned();
+                                delete_hstring_raw(prev_raw);
+                            }
+                        }
+                        std::ptr::write_bytes(dst, 0, count * stride);
+                        return Err(hr);
+                    }
                 }
                 Ok(())
             }

@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 use windows_core::{GUID, HRESULT, IUnknown, Interface};
 
 use crate::collection_element::{
-    BorrowedItem, ElementPlan, ElementSpec, ElementStorage, OwnedElement,
+    BorrowedItem, ElementPlan, ElementSpec, ElementStorage, OwnedElement, RemovalSlot,
+    StagedElement, vec_with_capacity,
 };
 use crate::collection_vtables::MapVtables;
 use crate::com_helpers::{E_BOUNDS, E_FAIL, E_POINTER, IInspectableVtbl, S_OK};
@@ -78,10 +79,10 @@ pub(crate) struct MapViewVtbl {
 
 /// IKeyValuePair<K,V> vtable: IInspectable + 2 methods
 #[repr(C)]
-struct KeyValuePairVtbl {
-    base: IInspectableVtbl,
-    get_key: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
-    get_value: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+pub(crate) struct KeyValuePairVtbl {
+    pub(crate) base: IInspectableVtbl,
+    pub(crate) get_key: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    pub(crate) get_value: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
 }
 
 // ======================================================================
@@ -100,10 +101,15 @@ impl MapEntries {
         self.keys.len()
     }
 
-    fn try_clone(&self) -> std::result::Result<Self, HRESULT> {
-        let keys = self.keys.try_clone()?;
-        let values = self.values.try_clone()?;
-        Ok(Self { keys, values })
+    /// Clone keys and values while holding `me.entries` mutex. If cloning values
+    /// fails after cloning keys succeeded, returns `Some(cloned_keys)` so the
+    /// caller can drop it after releasing the mutex.
+    fn try_clone_locked(&self) -> std::result::Result<Self, (HRESULT, Option<ElementStorage>)> {
+        let keys = self.keys.try_clone().map_err(|hr| (hr, None))?;
+        match self.values.try_clone() {
+            Ok(values) => Ok(Self { keys, values }),
+            Err(hr) => Err((hr, Some(keys))),
+        }
     }
 
     fn take_all(&mut self) -> Self {
@@ -113,16 +119,45 @@ impl MapEntries {
         }
     }
 
+    fn is_agile(&self) -> bool {
+        !self.keys.spec().contains_com_references() && !self.values.spec().contains_com_references()
+    }
+
+    fn into_iterator(mut self, iids: &MapIids) -> std::result::Result<IUnknown, HRESULT> {
+        let len = self.len();
+        let agile = self.is_agile();
+        let mut pairs = vec_with_capacity(len)?;
+        while self.len() > 0 {
+            let key = self.keys.try_pop_owned()?;
+            let value = match self.values.try_pop_owned() {
+                Ok(v) => v,
+                Err(hr) => {
+                    drop(key);
+                    return Err(hr);
+                }
+            };
+            pairs.push(SingleThreadedKeyValuePair::create(key, value, iids.kvp));
+        }
+        pairs.reverse();
+        Ok(SingleThreadedIterator::create(
+            ElementStorage::try_from_objects(pairs)?,
+            iids.iterator,
+            agile,
+        ))
+    }
+
     fn create_iterator(&self, iids: &MapIids) -> std::result::Result<IUnknown, HRESULT> {
-        let mut pairs = Vec::with_capacity(self.len());
+        let agile = self.is_agile();
+        let mut pairs = vec_with_capacity(self.len())?;
         for index in 0..self.len() {
             let key = self.keys.clone_element(index)?;
             let value = self.values.clone_element(index)?;
             pairs.push(SingleThreadedKeyValuePair::create(key, value, iids.kvp));
         }
         Ok(SingleThreadedIterator::create(
-            ElementStorage::from_objects(pairs),
+            ElementStorage::try_from_objects(pairs)?,
             iids.iterator,
+            agile,
         ))
     }
 }
@@ -181,8 +216,20 @@ impl SingleThreadedMap {
         clear: Self::clear,
     };
 
-    dual_vtable_com!(iterable, map, map);
+    dual_vtable_com!(
+        iterable,
+        map,
+        map,
+        agile: |me: &Self| !me.key_spec.contains_com_references()
+            && !me.value_spec.contains_com_references()
+    );
     inspectable_stubs!(iterable, map);
+
+    // Keep the owner alive across the entire mutation, including releasing
+    // displaced, removed, or cleared COM elements.
+    unsafe fn retain_mutation(this: *mut c_void) -> Option<IUnknown> {
+        IUnknown::from_raw_borrowed(&this).map(Clone::clone)
+    }
 
     // -- IIterable<IKeyValuePair<K,V>> --
 
@@ -191,8 +238,19 @@ impl SingleThreadedMap {
             return E_POINTER;
         }
         let me = Self::from_iterable_ptr(this);
-        let entries = lock_or!(me.entries, E_FAIL);
-        let iter = match entries.create_iterator(&me.iids) {
+        let (snapshot, partial) = {
+            let entries = lock_or!(me.entries, E_FAIL);
+            match entries.try_clone_locked() {
+                Ok(snapshot) => (Ok(snapshot), None),
+                Err((hr, partial)) => (Err(hr), partial),
+            }
+        };
+        drop(partial);
+        let snapshot = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(hr) => return hr,
+        };
+        let iter = match snapshot.into_iterator(&me.iids) {
             Ok(iter) => iter,
             Err(hr) => return hr,
         };
@@ -265,7 +323,15 @@ impl SingleThreadedMap {
             return E_POINTER;
         }
         let me = Self::from_map_ptr(this);
-        let snapshot = match lock_or!(me.entries, E_FAIL).try_clone() {
+        let (snapshot, partial) = {
+            let entries = lock_or!(me.entries, E_FAIL);
+            match entries.try_clone_locked() {
+                Ok(snapshot) => (Ok(snapshot), None),
+                Err((hr, partial)) => (Err(hr), partial),
+            }
+        };
+        drop(partial);
+        let snapshot = match snapshot {
             Ok(snapshot) => snapshot,
             Err(hr) => return hr,
         };
@@ -312,33 +378,44 @@ impl SingleThreadedMap {
         if replaced.is_null() {
             return E_POINTER;
         }
+        let Some(_keep_alive) = Self::retain_mutation(this) else {
+            return E_POINTER;
+        };
         let me = Self::from_map_ptr(this);
-        let (hr, displaced) = {
+        let staged_key = match StagedElement::stage(&me.key_spec, key) {
+            Ok(staged) => staged,
+            Err(hr) => return hr,
+        };
+        let staged_value = match StagedElement::stage(&me.value_spec, value) {
+            Ok(staged) => staged,
+            Err(hr) => {
+                drop(staged_key);
+                return hr;
+            }
+        };
+        let (hr, unused_key, unused_value, displaced) = {
             let mut entries = lock_or!(me.entries, E_FAIL);
             match entries.keys.find_map_key(key) {
-                Some(i) => match entries.values.replace_from_abi(i, value) {
-                    Ok(old) => {
-                        *replaced = true;
-                        (S_OK, Some(old))
-                    }
-                    Err(hr) => (hr, None),
-                },
+                Some(i) => {
+                    let old_value = entries.values.replace_staged_infallible(i, staged_value);
+                    *replaced = true;
+                    (S_OK, Some(staged_key), None, Some(old_value))
+                }
                 None => {
-                    if let Err(hr) = entries.keys.push_from_abi(key) {
-                        (hr, None)
-                    } else if let Err(hr) = entries.values.push_from_abi(value) {
-                        // Move the rolled-back key out of the lock guard so any COM
-                        // Release() runs after `me.entries` is unlocked.
-                        let rolled_back_key = entries.keys.pop();
-                        (hr, rolled_back_key)
+                    if let Err(hr) = entries.keys.reserve_one() {
+                        (hr, Some(staged_key), Some(staged_value), None)
+                    } else if let Err(hr) = entries.values.reserve_one() {
+                        (hr, Some(staged_key), Some(staged_value), None)
                     } else {
+                        entries.keys.push_staged_reserved(staged_key);
+                        entries.values.push_staged_reserved(staged_value);
                         *replaced = false;
-                        (S_OK, None)
+                        (S_OK, None, None, None)
                     }
                 }
             }
         };
-        drop(displaced);
+        drop((unused_key, unused_value, displaced));
         hr
     }
 
@@ -347,25 +424,39 @@ impl SingleThreadedMap {
     }
 
     pub(crate) unsafe fn remove_impl(this: *mut c_void, key: BorrowedItem) -> HRESULT {
+        let Some(_keep_alive) = Self::retain_mutation(this) else {
+            return E_POINTER;
+        };
         let me = Self::from_map_ptr(this);
-        let removed = {
+        let key_slot = match RemovalSlot::prepare(&me.key_spec) {
+            Ok(slot) => slot,
+            Err(hr) => return hr,
+        };
+        let value_slot = match RemovalSlot::prepare(&me.value_spec) {
+            Ok(slot) => slot,
+            Err(hr) => return hr,
+        };
+        let (hr, removed) = {
             let mut entries = lock_or!(me.entries, E_FAIL);
             match entries.keys.find_map_key(key) {
                 Some(i) => {
-                    let removed_key = entries.keys.remove(i);
-                    let removed_value = entries.values.remove(i);
-                    (removed_key, removed_value)
+                    let removed_key = entries.keys.remove_with_slot(i, key_slot);
+                    let removed_value = entries.values.remove_with_slot(i, value_slot);
+                    (S_OK, Some((removed_key, removed_value)))
                 }
-                None => return E_BOUNDS,
+                None => (E_BOUNDS, None),
             }
         };
         drop(removed);
-        S_OK
+        hr
     }
 
     unsafe extern "system" fn clear(this: *mut c_void) -> HRESULT {
+        let Some(_keep_alive) = Self::retain_mutation(this) else {
+            return E_POINTER;
+        };
         let me = Self::from_map_ptr(this);
-        let old = lock_or!(me.entries, E_FAIL).take_all();
+        let old = { lock_or!(me.entries, E_FAIL).take_all() };
         drop(old);
         S_OK
     }
@@ -437,7 +528,12 @@ impl SingleThreadedMapView {
         unsafe { IUnknown::from_raw(Box::into_raw(view) as *mut c_void) }
     }
 
-    dual_vtable_com!(iterable, view, map_view);
+    dual_vtable_com!(
+        iterable,
+        view,
+        map_view,
+        agile: |me: &Self| me.entries.is_agile()
+    );
     inspectable_stubs!(iterable, view);
 
     // -- IIterable --
@@ -539,6 +635,7 @@ struct SingleThreadedKeyValuePair {
     key: OwnedElement,
     value: OwnedElement,
     iid_kvp: GUID,
+    agile: bool,
 }
 
 unsafe impl Send for SingleThreadedKeyValuePair {}
@@ -561,17 +658,19 @@ impl SingleThreadedKeyValuePair {
     };
 
     fn create(key: OwnedElement, value: OwnedElement, iid_kvp: GUID) -> IUnknown {
+        let agile = !key.contains_com_references() && !value.contains_com_references();
         let kvp = Box::new(Self {
             vtable: &Self::VTBL,
             ref_count: windows_core::imp::RefCount::new(1),
             key,
             value,
             iid_kvp,
+            agile,
         });
         unsafe { IUnknown::from_raw(Box::into_raw(kvp) as *mut c_void) }
     }
 
-    single_vtable_com!(|me: &Self| me.iid_kvp);
+    single_vtable_com!(|me: &Self| me.iid_kvp, agile: |me: &Self| me.agile);
     inspectable_stubs!(stub);
 
     unsafe extern "system" fn get_key(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
@@ -675,12 +774,9 @@ pub fn create_map_from_values(
         } else {
             keys.push_validated(key_input)
                 .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
-            if let Err(hr) = values.push_validated(value_input) {
-                let _ = keys.pop();
-                return Err(crate::Error::WindowsError(
-                    windows_core::Error::from_hresult(hr),
-                ));
-            }
+            values
+                .push_validated(value_input)
+                .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
         }
     }
     crate::apartment::ensure_winrt_apartment()?;
@@ -806,14 +902,8 @@ mod tests {
         let val: IUnknown = uri.cast().unwrap();
 
         let kvp = SingleThreadedKeyValuePair::create(
-            OwnedElement::Word {
-                raw: key_raw as usize,
-                spec: key_spec,
-            },
-            OwnedElement::Word {
-                raw: val.into_raw() as usize,
-                spec: value_spec,
-            },
+            OwnedElement::word(key_raw as usize, key_spec),
+            OwnedElement::word(val.into_raw() as usize, value_spec),
             iids.kvp,
         );
 

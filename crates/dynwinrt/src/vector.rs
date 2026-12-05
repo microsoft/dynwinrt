@@ -15,7 +15,9 @@ use std::sync::{
 };
 use windows_core::{GUID, HRESULT, IUnknown, Interface};
 
-use crate::collection_element::{BorrowedItem, ElementPlan, ElementSpec, ElementStorage};
+use crate::collection_element::{
+    BorrowedItem, ElementPlan, ElementSpec, ElementStorage, RemovalSlot, StagedElement,
+};
 use crate::collection_vtables::VectorVtables;
 use crate::com_helpers::{E_BOUNDS, E_FAIL, E_NOTIMPL, E_POINTER, IInspectableVtbl, S_OK};
 #[allow(unused_imports)]
@@ -283,6 +285,8 @@ impl SingleThreadedVector {
         remove_vector_changed: Self::remove_vector_changed,
     };
 
+    // Mutable observable vectors can store arbitrary non-agile items or
+    // VectorChanged handlers, so never advertise IAgileObject or FTM IMarshal.
     quad_vtable_com!(
         iterable,
         vector,
@@ -290,7 +294,8 @@ impl SingleThreadedVector {
         observable,
         vector,
         vector_view,
-        observable_vector
+        observable_vector,
+        agile: |_me: &Self| false
     );
     inspectable_stubs!(iterable, vector, view, observable);
 
@@ -303,12 +308,18 @@ impl SingleThreadedVector {
             return E_POINTER;
         }
         let me = Self::from_iterable_ptr(this);
-        let items = lock_or!(me.items, E_FAIL);
-        let snapshot = match items.try_clone() {
-            Ok(snapshot) => snapshot,
-            Err(hr) => return hr,
+        let snapshot = {
+            let items = lock_or!(me.items, E_FAIL);
+            match items.try_clone() {
+                Ok(snapshot) => snapshot,
+                Err(hr) => return hr,
+            }
         };
-        let iter = SingleThreadedIterator::create(snapshot, me.iids.iterator);
+        let iter = SingleThreadedIterator::create(
+            snapshot,
+            me.iids.iterator,
+            !me.spec.contains_com_references(),
+        );
         *result = iter.into_raw();
         S_OK
     }
@@ -371,14 +382,16 @@ impl SingleThreadedVector {
             None => return E_POINTER,
         };
         let next = me.next_token.fetch_add(1, Ordering::Relaxed);
-        lock_or!(me.handlers, E_FAIL).insert(next, borrowed.clone());
+        let prev = { lock_or!(me.handlers, E_FAIL).insert(next, borrowed.clone()) };
+        drop(prev);
         *token = next;
         S_OK
     }
 
     unsafe extern "system" fn remove_vector_changed(this: *mut c_void, token: i64) -> HRESULT {
         let me = Self::from_observable_ptr(this);
-        lock_or!(me.handlers, E_FAIL).remove(&token);
+        let removed = { lock_or!(me.handlers, E_FAIL).remove(&token) };
+        drop(removed);
         S_OK
     }
 
@@ -419,10 +432,12 @@ impl SingleThreadedVector {
             return E_POINTER;
         }
         let me = Self::from_vector_ptr(this);
-        let items = lock_or!(me.items, E_FAIL);
-        let snapshot = match items.try_clone() {
-            Ok(snapshot) => snapshot,
-            Err(hr) => return hr,
+        let snapshot = {
+            let items = lock_or!(me.items, E_FAIL);
+            match items.try_clone() {
+                Ok(snapshot) => snapshot,
+                Err(hr) => return hr,
+            }
         };
         let view = SingleThreadedVectorView::create(
             snapshot,
@@ -480,20 +495,31 @@ impl SingleThreadedVector {
             return E_POINTER;
         };
         let me = Self::from_vector_ptr(this);
-        let displaced = {
+        if me.spec.is_empty_only() {
+            let items = lock_or!(me.items, E_FAIL);
+            return if (index as usize) >= items.len() {
+                E_BOUNDS
+            } else {
+                E_NOTIMPL
+            };
+        }
+        let staged = match StagedElement::stage(&me.spec, item) {
+            Ok(staged) => staged,
+            Err(hr) => return hr,
+        };
+        let (hr, unused, displaced) = {
             let mut items = lock_or!(me.items, E_FAIL);
             if (index as usize) >= items.len() {
-                return E_BOUNDS;
-            }
-            if me.spec.is_empty_only() {
-                return E_NOTIMPL;
-            }
-            match items.replace_from_abi(index as usize, item) {
-                Ok(old) => old,
-                Err(hr) => return hr,
+                (E_BOUNDS, Some(staged), None)
+            } else {
+                let old = items.replace_staged_infallible(index as usize, staged);
+                (S_OK, None, Some(old))
             }
         };
-        drop(displaced);
+        drop((unused, displaced));
+        if hr.is_err() {
+            return hr;
+        }
         me.notify_changed(COLLECTION_CHANGE_ITEM_CHANGED, index)
     }
 
@@ -514,17 +540,32 @@ impl SingleThreadedVector {
             return E_POINTER;
         };
         let me = Self::from_vector_ptr(this);
-        {
+        if me.spec.is_empty_only() {
+            let items = lock_or!(me.items, E_FAIL);
+            return if (index as usize) > items.len() {
+                E_BOUNDS
+            } else {
+                E_NOTIMPL
+            };
+        }
+        let staged = match StagedElement::stage(&me.spec, item) {
+            Ok(staged) => staged,
+            Err(hr) => return hr,
+        };
+        let (hr, unused) = {
             let mut items = lock_or!(me.items, E_FAIL);
             if (index as usize) > items.len() {
-                return E_BOUNDS;
+                (E_BOUNDS, Some(staged))
+            } else if let Err(hr) = items.reserve_one() {
+                (hr, Some(staged))
+            } else {
+                items.insert_staged_reserved(index as usize, staged);
+                (S_OK, None)
             }
-            if me.spec.is_empty_only() {
-                return E_NOTIMPL;
-            }
-            if let Err(hr) = items.insert_from_abi(index as usize, item) {
-                return hr;
-            }
+        };
+        drop(unused);
+        if hr.is_err() {
+            return hr;
         }
         me.notify_changed(COLLECTION_CHANGE_ITEM_INSERTED, index)
     }
@@ -534,14 +575,22 @@ impl SingleThreadedVector {
             return E_POINTER;
         };
         let me = Self::from_vector_ptr(this);
-        let removed = {
+        let slot = match RemovalSlot::prepare(&me.spec) {
+            Ok(slot) => slot,
+            Err(hr) => return hr,
+        };
+        let (hr, removed) = {
             let mut items = lock_or!(me.items, E_FAIL);
             if (index as usize) >= items.len() {
-                return E_BOUNDS;
+                (E_BOUNDS, None)
+            } else {
+                (S_OK, Some(items.remove_with_slot(index as usize, slot)))
             }
-            items.remove(index as usize)
         };
         drop(removed);
+        if hr.is_err() {
+            return hr;
+        }
         me.notify_changed(COLLECTION_CHANGE_ITEM_REMOVED, index)
     }
 
@@ -557,13 +606,24 @@ impl SingleThreadedVector {
         if me.spec.is_empty_only() {
             return E_NOTIMPL;
         }
-        let index = {
+        let staged = match StagedElement::stage(&me.spec, item) {
+            Ok(staged) => staged,
+            Err(hr) => return hr,
+        };
+        let (result, unused) = {
             let mut items = lock_or!(me.items, E_FAIL);
-            let index = items.len() as u32;
-            if let Err(hr) = items.push_from_abi(item) {
-                return hr;
+            if let Err(hr) = items.reserve_one() {
+                (Err(hr), Some(staged))
+            } else {
+                let index = items.len() as u32;
+                items.push_staged_reserved(staged);
+                (Ok(index), None)
             }
-            index
+        };
+        drop(unused);
+        let index = match result {
+            Ok(index) => index,
+            Err(hr) => return hr,
         };
         me.notify_changed(COLLECTION_CHANGE_ITEM_INSERTED, index)
     }
@@ -573,18 +633,25 @@ impl SingleThreadedVector {
             return E_POINTER;
         };
         let me = Self::from_vector_ptr(this);
-        let (removed, index) = {
+        let slot = match RemovalSlot::prepare(&me.spec) {
+            Ok(slot) => slot,
+            Err(hr) => return hr,
+        };
+        let (result, removed) = {
             let mut items = lock_or!(me.items, E_FAIL);
             if items.is_empty() {
-                return E_BOUNDS;
+                (Err(E_BOUNDS), None)
+            } else {
+                let index = (items.len() - 1) as u32;
+                let removed = items.pop_with_slot(slot);
+                (Ok(index), removed)
             }
-            let index = (items.len() - 1) as u32;
-            let Some(removed) = items.pop() else {
-                return E_BOUNDS;
-            };
-            (removed, index)
         };
         drop(removed);
+        let index = match result {
+            Ok(index) => index,
+            Err(hr) => return hr,
+        };
         me.notify_changed(COLLECTION_CHANGE_ITEM_REMOVED, index)
     }
 
@@ -831,7 +898,12 @@ impl SingleThreadedVectorView {
         unsafe { IUnknown::from_raw(Box::into_raw(view) as *mut c_void) }
     }
 
-    dual_vtable_com!(iterable, view, vector_view);
+    dual_vtable_com!(
+        iterable,
+        view,
+        vector_view,
+        agile: |me: &Self| !me.spec.contains_com_references()
+    );
     inspectable_stubs!(stub, stub2);
 
     // -- IIterable<T> --
@@ -845,7 +917,11 @@ impl SingleThreadedVectorView {
             Ok(snapshot) => snapshot,
             Err(hr) => return hr,
         };
-        let iter = SingleThreadedIterator::create(snapshot, me.iids.iterator);
+        let iter = SingleThreadedIterator::create(
+            snapshot,
+            me.iids.iterator,
+            !me.spec.contains_com_references(),
+        );
         *result = iter.into_raw();
         S_OK
     }
@@ -952,6 +1028,7 @@ pub(crate) struct SingleThreadedIterator {
     items: ElementStorage,
     cursor: Mutex<usize>,
     iid_iterator: GUID,
+    agile: bool,
 }
 
 unsafe impl Send for SingleThreadedIterator {}
@@ -975,18 +1052,19 @@ impl SingleThreadedIterator {
         get_many: Self::get_many,
     };
 
-    pub(crate) fn create(items: ElementStorage, iid_iterator: GUID) -> IUnknown {
+    pub(crate) fn create(items: ElementStorage, iid_iterator: GUID, agile: bool) -> IUnknown {
         let iter = Box::new(Self {
             vtable: &Self::VTBL,
             ref_count: windows_core::imp::RefCount::new(1),
             items,
             cursor: Mutex::new(0),
             iid_iterator,
+            agile,
         });
         unsafe { IUnknown::from_raw(Box::into_raw(iter) as *mut c_void) }
     }
 
-    single_vtable_com!(|me: &Self| me.iid_iterator);
+    single_vtable_com!(|me: &Self| me.iid_iterator, agile: |me: &Self| me.agile);
     inspectable_stubs!(stub);
 
     unsafe extern "system" fn get_current(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
