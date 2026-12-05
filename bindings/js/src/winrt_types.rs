@@ -260,6 +260,23 @@ impl DynWinRTType {
   }
 }
 
+pub(crate) fn format_guid(guid: &windows::core::GUID) -> String {
+  format!(
+    "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+    guid.data1,
+    guid.data2,
+    guid.data3,
+    guid.data4[0],
+    guid.data4[1],
+    guid.data4[2],
+    guid.data4[3],
+    guid.data4[4],
+    guid.data4[5],
+    guid.data4[6],
+    guid.data4[7],
+  )
+}
+
 native_class! {
   #[derive(Debug, Clone, Copy)]
   pub struct WinGUID(pub(crate) windows::core::GUID);
@@ -276,6 +293,6 @@ impl WinGUID {
 
   #[napi]
   pub fn to_string(&self) -> String {
-    format!("{:?}", self.0)
+    format_guid(&self.0)
   }
 }

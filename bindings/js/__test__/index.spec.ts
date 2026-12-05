@@ -19,6 +19,8 @@ import {
   getComputerName,
   getWindowsDirectory,
   hasPackageIdentity,
+  rawGetI32,
+  rawGetString,
   roInitialize,
   unboxObject,
 } from '../dist/winrt.js'
@@ -1431,7 +1433,7 @@ test('explicitly unbox WinRT property values without changing raw objects', (t) 
     ['CreateBoolean', new DynWinRtMethodSig().addIn(DynWinRtType.boolType()).addOut(objectType)],
     ['CreateString', new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(objectType)],
     ['CreateInspectable', new DynWinRtMethodSig().addIn(objectType).addOut(objectType)],
-    ['SkippedCreateGuid', new DynWinRtMethodSig()],
+    ['CreateGuid', new DynWinRtMethodSig().addIn(DynWinRtType.guidType()).addOut(objectType)],
     [
       'CreateDateTime',
       new DynWinRtMethodSig()
@@ -1465,6 +1467,8 @@ test('explicitly unbox WinRT property values without changing raw objects', (t) 
   const boxedString = staticsType.methodByName('CreateString').invoke(factory, [DynWinRtValue.hstring('BLE Device')])
   const boxedInt64 = staticsType.methodByName('CreateInt64').invoke(factory, [DynWinRtValue.i64(-(2n ** 63n))])
   const boxedChar = staticsType.methodByName('CreateChar16').invoke(factory, [DynWinRtValue.u16(0xd800)])
+  const sampleGuid = WinGuid.parse('9E365E57-48B2-4160-956F-C7385120BBFC')
+  const boxedGuid = staticsType.methodByName('CreateGuid').invoke(factory, [DynWinRtValue.guid(sampleGuid)])
   const boxedBytes = staticsType
     .methodByName('CreateUInt8Array')
     .invoke(factory, [DynWinRtArray.fromU8Values([0, 1, 127, 255]).toValue()])
@@ -1478,6 +1482,7 @@ test('explicitly unbox WinRT property values without changing raw objects', (t) 
   t.is(unboxObject(boxedString), 'BLE Device')
   t.is(unboxObject(boxedInt64), -(2n ** 63n))
   t.is((unboxObject(boxedChar) as string).charCodeAt(0), 0xd800)
+  t.is(unboxObject(boxedGuid), '9e365e57-48b2-4160-956f-c7385120bbfc')
   t.deepEqual([...(unboxObject(boxedBytes) as Uint8Array)], [0, 1, 127, 255])
   t.deepEqual(unboxObject(boxedInts), [-1, 0, 42])
   t.deepEqual(
@@ -1851,9 +1856,9 @@ test('struct field access rejects invalid indexes, types, ranges, and identities
   t.throws(() => scalar.getI32(2 ** 32), { message: /u32 range/ })
   t.throws(() => scalar.getI32(1.9), { message: /integer in the u32 range/ })
   t.throws(() => scalar.getU64(0), { message: /expected u64/ })
-  t.throws(() => scalar.setU8(1, 256), { message: /outside the u8 range/ })
-  t.throws(() => scalar.setU8(1, 2 ** 32), { message: /u32 range/ })
-  t.throws(() => scalar.setU8(1, 1.9), { message: /integer in the u32 range/ })
+  t.throws(() => scalar.setU8(1, 256), { message: /integer in the u8 range/ })
+  t.throws(() => scalar.setU8(1, 2 ** 32), { message: /integer in the u8 range/ })
+  t.throws(() => scalar.setU8(1, 1.9), { message: /integer in the u8 range/ })
   t.throws(() => scalar.setI32(0, 2 ** 32), { message: /i32 range/ })
 
   const innerAType = DynWinRtType.structType('DynWinRT.Tests.InnerA', [DynWinRtType.i32()])
@@ -2480,4 +2485,213 @@ test('struct progress callbacks retain nested interface values', async (t) => {
   t.false(timedOut, 'struct progress child timed out')
   t.is(code, 0, stderr)
   t.regex(stdout, /struct-progress-ok/)
+})
+
+test('scheduled WinUI starts complete and tear down pending uv_async handles on worker termination', async (t) => {
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./scheduled-start-worker-child.mjs', import.meta.url))], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  })
+
+  let stdout = ''
+  let stderr = ''
+  child.stdout.setEncoding('utf8')
+  child.stderr.setEncoding('utf8')
+  child.stdout.on('data', (chunk) => {
+    stdout += chunk
+  })
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk
+  })
+
+  let timedOut = false
+  const timeout = setTimeout(() => {
+    timedOut = true
+    child.kill()
+  }, 15_000)
+  t.teardown(() => {
+    clearTimeout(timeout)
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill()
+    }
+  })
+
+  const code = await new Promise<number | null>((resolve, reject) => {
+    child.once('error', reject)
+    child.once('close', resolve)
+  })
+  clearTimeout(timeout)
+
+  t.false(timedOut, 'scheduled start worker child timed out')
+  t.is(code, 0, stderr)
+  t.is(stderr, '')
+  t.regex(stdout, /scheduled-start-worker-ok/)
+})
+
+test('WinRT entrypoints reject Classic COM payloads instead of treating them as null', (t) => {
+  roInitialize(1)
+  const factoryIid = WinGuid.parse('44a9796f-723e-4fdf-a218-033e75b0c084')
+  const uriFactoryType = DynWinRtType.registerInterface('IUriFactoryComRejectionTest', factoryIid).addMethod(
+    'CreateUri',
+    new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.object()),
+  )
+  const method = uriFactoryType.method(6)
+  const activation = DynWinRtValue.activationFactory('Windows.Foundation.Uri')
+  const uriFactory = activation.cast(factoryIid)
+  const sidecars = [
+    DynCom.bstr('classic-com-bstr'),
+    DynCom.variant(DynComVariant.i32(7)),
+    DynCom.buffer(Uint8Array.from([1, 2, 3])),
+  ]
+  t.teardown(() => {
+    for (const sidecar of sidecars) sidecar.release()
+    uriFactory.release()
+    activation.release()
+  })
+
+  for (const sidecar of sidecars) {
+    t.false(sidecar.isNull())
+    t.throws(() => unboxObject(sidecar), { message: /Classic COM payload/ })
+    t.throws(() => DynWinRtValue.boxReference(sidecar, DynWinRtType.hstring()), { message: /Classic COM payload/ })
+    t.throws(() => DynWinRtValue.createXamlApplication(sidecar), { message: /Classic COM payload/ })
+    t.throws(() => DynWinRtValue.createXamlApplication(uriFactory, sidecar), { message: /Classic COM payload/ })
+    t.throws(() => sidecar.toBuffer(), { message: /Classic COM payload/ })
+    t.throws(() => sidecar.toPromise(), { message: /Classic COM payload/ })
+    t.throws(() => sidecar.cancel(), { message: /Classic COM payload/ })
+    t.throws(() => sidecar.onProgress(() => {}), { message: /Classic COM payload/ })
+    t.throws(() => sidecar.cast(factoryIid), { message: /Classic COM payload/ })
+    t.throws(() => sidecar.toNumber(), { message: /Classic COM payload/ })
+    t.throws(() => sidecar.toBool(), { message: /Classic COM payload/ })
+    t.throws(() => sidecar.toI64(), { message: /Classic COM payload/ })
+    t.throws(() => sidecar.toI64Bigint(), { message: /Classic COM payload/ })
+    t.throws(() => sidecar.toU64Bigint(), { message: /Classic COM payload/ })
+    t.throws(() => sidecar.toF64(), { message: /Classic COM payload/ })
+    t.throws(() => sidecar.toGuid(), { message: /Classic COM payload/ })
+    t.throws(() => sidecar.asRaw(), { message: /Classic COM payload/ })
+    t.throws(() => sidecar.identityRaw(), { message: /Classic COM payload/ })
+    t.throws(() => sidecar.asArray(), { message: /Classic COM payload/ })
+    t.throws(() => sidecar.asStruct(), { message: /Classic COM payload/ })
+    t.throws(() => sidecar.getEnumInt(), { message: /Classic COM payload/ })
+    t.throws(() => sidecar.getEnumName(), { message: /Classic COM payload/ })
+
+    t.throws(() => method.invoke(sidecar, []), { message: /Classic COM payload/ })
+    t.throws(() => method.invoke(uriFactory, [sidecar]), { message: /Classic COM payload/ })
+    t.throws(() => method.invokeAll(sidecar, []), { message: /Classic COM payload/ })
+    t.throws(() => method.invokeAll(uriFactory, [sidecar]), { message: /Classic COM payload/ })
+    t.throws(() => method.invokeScheduled(sidecar, []), { message: /Classic COM payload/ })
+    t.throws(() => method.invokeScheduled(uriFactory, [sidecar]), { message: /Classic COM payload/ })
+    t.throws(() => method.getString(sidecar), { message: /Classic COM payload/ })
+    t.throws(() => method.getI32(sidecar), { message: /Classic COM payload/ })
+    t.throws(() => method.getBool(sidecar), { message: /Classic COM payload/ })
+    t.throws(() => method.getObj(sidecar), { message: /Classic COM payload/ })
+    t.throws(() => method.setHstring(sidecar, 'x'), { message: /Classic COM payload/ })
+    t.throws(() => method.setBool(sidecar, true), { message: /Classic COM payload/ })
+    t.throws(() => method.setI32(sidecar, 1), { message: /Classic COM payload/ })
+    t.throws(() => method.setU32(sidecar, 1), { message: /Classic COM payload/ })
+    t.throws(() => method.setF32(sidecar, 1.5), { message: /Classic COM payload/ })
+    t.throws(() => method.setF64(sidecar, 1.5), { message: /Classic COM payload/ })
+    t.throws(() => method.invokeHstring(sidecar, 'x'), { message: /Classic COM payload/ })
+    t.throws(() => method.invokeI32(sidecar, 1), { message: /Classic COM payload/ })
+    t.throws(() => rawGetString(method, sidecar), { message: /Classic COM payload/ })
+    t.throws(() => rawGetI32(method, sidecar), { message: /Classic COM payload/ })
+  }
+})
+
+test('strict numeric validation, float toNumber(), setI64 number support, and canonical GUID casing', (t) => {
+  roInitialize(1)
+  // Value factories
+  t.is(DynWinRtValue.i8Value(-128).toNumber(), -128)
+  t.is(DynWinRtValue.i8Value(-0).toNumber(), 0)
+  t.is(DynWinRtValue.i8Value(127).toNumber(), 127)
+  t.is(DynWinRtValue.u8Value(0).toNumber(), 0)
+  t.is(DynWinRtValue.u8Value(255).toNumber(), 255)
+  t.is(DynWinRtValue.i16(-32768).toNumber(), -32768)
+  t.is(DynWinRtValue.i16(32767).toNumber(), 32767)
+  t.is(DynWinRtValue.u16(0).toNumber(), 0)
+  t.is(DynWinRtValue.u16(65535).toNumber(), 65535)
+  t.is(DynWinRtValue.i32(-2147483648).toNumber(), -2147483648)
+  t.is(DynWinRtValue.i32(2147483647).toNumber(), 2147483647)
+
+  for (const invalid of [-129, 128, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    t.throws(() => DynWinRtValue.i8Value(invalid), { message: /i8 range/ })
+    t.throws(() => DynWinRtArray.fromI8Values([0, invalid]), { message: /i8 range/ })
+  }
+  for (const invalid of [-1, 256, 0.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    t.throws(() => DynWinRtValue.u8Value(invalid), { message: /u8 range/ })
+    t.throws(() => DynWinRtArray.fromU8Values([0, invalid]), { message: /u8 range/ })
+  }
+  for (const invalid of [-32769, 32768, 1.25, Number.NaN, Number.NEGATIVE_INFINITY]) {
+    t.throws(() => DynWinRtValue.i16(invalid), { message: /i16 range/ })
+    t.throws(() => DynWinRtArray.fromI16Values([0, invalid]), { message: /i16 range/ })
+  }
+  for (const invalid of [-1, 65536, 1.25, Number.NaN, Number.POSITIVE_INFINITY]) {
+    t.throws(() => DynWinRtValue.u16(invalid), { message: /u16 range/ })
+    t.throws(() => DynWinRtArray.fromU16Values([0, invalid]), { message: /u16 range/ })
+  }
+  for (const invalid of [-2147483649, 2147483648, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    t.throws(() => DynWinRtValue.i32(invalid), { message: /i32 range/ })
+    t.throws(() => DynWinRtArray.fromI32Values([0, invalid]), { message: /i32 range/ })
+  }
+  for (const overflow of [3.5e38, -3.5e38, Number.MAX_VALUE, -Number.MAX_VALUE]) {
+    t.throws(() => DynWinRtValue.f32(overflow), { message: /f32 range/ })
+    t.throws(() => DynWinRtArray.fromF32Values([1.5, overflow]), { message: /f32 range/ })
+  }
+
+  // Float toNumber() works; toI64()/toBool() reject floats instead of silently truncating.
+  const single = DynWinRtValue.f32(1.5)
+  const double = DynWinRtValue.f64(-2.25)
+  t.is(single.toNumber(), 1.5)
+  t.is(double.toNumber(), -2.25)
+  t.true(Number.isNaN(DynWinRtValue.f32(Number.NaN).toNumber()))
+  t.is(DynWinRtValue.f32(Number.POSITIVE_INFINITY).toNumber(), Number.POSITIVE_INFINITY)
+  t.is(DynWinRtValue.f64(Number.NEGATIVE_INFINITY).toNumber(), Number.NEGATIVE_INFINITY)
+  t.throws(() => single.toI64(), { message: /Cannot convert.*to number/ })
+  t.throws(() => double.toI64(), { message: /Cannot convert.*to number/ })
+  t.throws(() => single.toBool(), { message: /Cannot convert.*to number/ })
+  t.throws(() => double.toBool(), { message: /Cannot convert.*to number/ })
+
+  // MethodHandle fast-path numeric validation rejects invalid inputs before dispatch.
+  const dummyIid = WinGuid.parse('44a9796f-723e-4fdf-a218-033e75b0c084')
+  const method = DynWinRtType.registerInterface('INumericValidationMethodTest', dummyIid)
+    .addMethod('M', new DynWinRtMethodSig().addIn(DynWinRtType.i32()))
+    .method(6)
+  const target = DynWinRtValue.nullValue()
+  for (const invalid of [1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 31, -2147483649]) {
+    t.throws(() => method.setI32(target, invalid), { message: /i32 range/ })
+    t.throws(() => method.invokeI32(target, invalid), { message: /i32 range/ })
+  }
+  for (const overflow of [3.5e38, -3.5e38]) {
+    t.throws(() => method.setF32(target, overflow), { message: /f32 range/ })
+  }
+
+  // DynWinRtStruct.setI64 accepts safe JS numbers as well as bigint, matching setU64 & DynWinRtValue.i64.
+  const structType = DynWinRtType.structType('DynWinRT.Tests.NumericContractsStruct', [
+    DynWinRtType.i64(),
+    DynWinRtType.guidType(),
+  ])
+  const record = DynWinRtStruct.create(structType)
+  record.setI64(0, 42)
+  t.is(record.getI64(0), 42n)
+  record.setI64(0, -Number.MAX_SAFE_INTEGER)
+  t.is(record.getI64(0), -9_007_199_254_740_991n)
+  record.setI64(0, -0)
+  t.is(record.getI64(0), 0n)
+  record.setI64(0, -(2n ** 63n))
+  t.is(record.getI64(0), -(2n ** 63n))
+  for (const invalid of [1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+    t.throws(() => record.setI64(0, invalid), { message: /safe integer/ })
+  }
+  t.throws(() => {
+    // @ts-expect-error setI64 accepts bigint | number, never string
+    record.setI64(0, '42')
+  })
+
+  // Canonical lowercase RFC 4122 GUID string formatting across WinGuid, DynWinRtValue, and struct fields.
+  const upper = '9E365E57-48B2-4160-956F-C7385120BBFC'
+  const expectedLower = '9e365e57-48b2-4160-956f-c7385120bbfc'
+  const parsed = WinGuid.parse(upper)
+  record.setGuid(1, parsed)
+  t.is(parsed.toString(), expectedLower)
+  t.is(DynWinRtValue.guid(parsed).toString(), expectedLower)
+  t.is(record.getGuid(1).toString(), expectedLower)
 })

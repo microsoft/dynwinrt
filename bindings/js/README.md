@@ -562,12 +562,17 @@ const instanceId = unboxObject(raw)
 
 The helper borrows its argument. It maps supported numeric, Boolean, string,
 character, GUID, and corresponding array property types to JavaScript values;
-`Int64` and `UInt64` use `bigint`, GUIDs use strings, and `UInt8Array` uses
-`Uint8Array`. `null` stays `null`. If the object does not implement
-`IPropertyValue`, the exact same JavaScript object is returned, so identity and
-later projection remain intact. Unsupported property types (including
-`DateTime`, `TimeSpan`, geometry, inspectable, and other types) and native getter
-failures throw.
+`Int64` and `UInt64` use `bigint`, GUIDs use canonical lowercase RFC 4122
+strings (matching `WinGuid.toString()` and `DynWinRtValue.toString()`), `Char16`
+and `Char16Array` use 1-code-unit UTF-16 strings (preserving `Char16` vs
+`UInt16` distinction and unpaired surrogates, whereas typed WinRT APIs project
+`Char16` as range-checked `0..=65535` UTF-16 code-unit numbers), and
+`UInt8Array` uses `Uint8Array`. `null` stays `null`. Passing a Classic COM
+payload fails closed rather than returning `null`. If a WinRT object does not
+implement `IPropertyValue`, the exact same JavaScript object is returned, so
+identity and later projection remain intact. Unsupported property types
+(including `DateTime`, `TimeSpan`, geometry, inspectable, and other types) and
+native getter failures throw.
 
 Generated WinUI `IElementFactory` bindings expose `IElementFactory.create()`.
 It creates a synchronous, UI-thread factory backed by JavaScript

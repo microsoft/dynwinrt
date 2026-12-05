@@ -256,12 +256,24 @@ impl<T: Send + 'static> ManagedTsfn<T> {
     dispatch: Dispatch<T>,
     finalizer: Option<Box<TsfnFinalizer>>,
   ) -> napi::Result<Self> {
-    let lifecycle = TsfnLifecycle::get_or_create(Env::from_raw(env))?;
+    let lifecycle = match TsfnLifecycle::get_or_create(Env::from_raw(env)) {
+      Ok(lifecycle) => lifecycle,
+      Err(error) => {
+        if let Some(finalizer) = finalizer {
+          finalizer(env);
+        }
+        return Err(error);
+      }
+    };
     let open = lifecycle
       .open
       .read()
       .unwrap_or_else(|error| error.into_inner());
     if !*open {
+      drop(open);
+      if let Some(finalizer) = finalizer {
+        finalizer(env);
+      }
       return Err(napi::Error::from_reason(
         "Cannot create a TSFN while the Node environment is closing",
       ));

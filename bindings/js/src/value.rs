@@ -81,6 +81,32 @@ impl DynWinRTValue {
     }
     Ok(self.winrt())
   }
+
+  fn checked_int_value(&self) -> napi::Result<i64> {
+    Ok(match self.checked_winrt_value()? {
+      dynwinrt::WinRTValue::Bool(b) => i64::from(*b),
+      dynwinrt::WinRTValue::I8(i) => i64::from(*i),
+      dynwinrt::WinRTValue::U8(i) => i64::from(*i),
+      dynwinrt::WinRTValue::I16(i) => i64::from(*i),
+      dynwinrt::WinRTValue::U16(i) => i64::from(*i),
+      dynwinrt::WinRTValue::I32(i) => i64::from(*i),
+      dynwinrt::WinRTValue::U32(i) => i64::from(*i),
+      dynwinrt::WinRTValue::HResult(hr) => i64::from(hr.0),
+      dynwinrt::WinRTValue::Enum { value, type_handle } => {
+        if type_handle.underlying_kind() == dynwinrt::TypeKind::U32 {
+          i64::from(*value as u32)
+        } else {
+          i64::from(*value)
+        }
+      }
+      other => {
+        return Err(napi::Error::from_reason(format!(
+          "Cannot convert {:?} to number",
+          other.get_type_kind(),
+        )));
+      }
+    })
+  }
 }
 
 #[napi]
@@ -115,12 +141,15 @@ impl DynWinRTValue {
     metadata_provider: &DynWinRTValue,
     launched_callback: Option<&DynWinRTValue>,
   ) -> napi::Result<DynWinRTValue> {
-    let provider = metadata_provider.winrt().as_object().ok_or_else(|| {
-      napi::Error::from_reason("createXamlApplication: metadataProvider must be an Object")
-    })?;
+    let provider = metadata_provider
+      .checked_winrt_value()?
+      .as_object()
+      .ok_or_else(|| {
+        napi::Error::from_reason("createXamlApplication: metadataProvider must be an Object")
+      })?;
     let callback = launched_callback
       .map(|value| {
-        value.winrt().as_object().ok_or_else(|| {
+        value.checked_winrt_value()?.as_object().ok_or_else(|| {
           napi::Error::from_reason("createXamlApplication: launchedCallback must be an Object")
         })
       })
@@ -137,24 +166,34 @@ impl DynWinRTValue {
     DynWinRTValue::new(dynwinrt::WinRTValue::Bool(value))
   }
   #[napi]
-  pub fn i8_value(value: i32) -> DynWinRTValue {
-    DynWinRTValue::new(dynwinrt::WinRTValue::I8(value as i8))
+  pub fn i8_value(value: f64) -> napi::Result<DynWinRTValue> {
+    Ok(DynWinRTValue::new(dynwinrt::WinRTValue::I8(js_i8(
+      value, "i8Value",
+    )?)))
   }
   #[napi]
-  pub fn u8_value(value: u32) -> DynWinRTValue {
-    DynWinRTValue::new(dynwinrt::WinRTValue::U8(value as u8))
+  pub fn u8_value(value: f64) -> napi::Result<DynWinRTValue> {
+    Ok(DynWinRTValue::new(dynwinrt::WinRTValue::U8(js_u8(
+      value, "u8Value",
+    )?)))
   }
   #[napi]
-  pub fn i16(value: i32) -> DynWinRTValue {
-    DynWinRTValue::new(dynwinrt::WinRTValue::I16(value as i16))
+  pub fn i16(value: f64) -> napi::Result<DynWinRTValue> {
+    Ok(DynWinRTValue::new(dynwinrt::WinRTValue::I16(js_i16(
+      value, "i16",
+    )?)))
   }
   #[napi]
-  pub fn u16(value: u32) -> DynWinRTValue {
-    DynWinRTValue::new(dynwinrt::WinRTValue::U16(value as u16))
+  pub fn u16(value: f64) -> napi::Result<DynWinRTValue> {
+    Ok(DynWinRTValue::new(dynwinrt::WinRTValue::U16(js_u16(
+      value, "u16",
+    )?)))
   }
   #[napi]
-  pub fn i32(value: i32) -> DynWinRTValue {
-    DynWinRTValue::new(dynwinrt::WinRTValue::I32(value))
+  pub fn i32(value: f64) -> napi::Result<DynWinRTValue> {
+    Ok(DynWinRTValue::new(dynwinrt::WinRTValue::I32(js_i32(
+      value, "i32",
+    )?)))
   }
   /// Create a semantic HRESULT value from a signed 32-bit status code.
   #[napi]
@@ -185,8 +224,10 @@ impl DynWinRTValue {
     Ok(DynWinRTValue::new(dynwinrt::WinRTValue::U64(value)))
   }
   #[napi]
-  pub fn f32(value: f64) -> DynWinRTValue {
-    DynWinRTValue::new(dynwinrt::WinRTValue::F32(value as f32))
+  pub fn f32(value: f64) -> napi::Result<DynWinRTValue> {
+    Ok(DynWinRTValue::new(dynwinrt::WinRTValue::F32(js_f32(
+      value, "f32",
+    )?)))
   }
   #[napi]
   pub fn f64(value: f64) -> DynWinRTValue {
@@ -212,24 +253,29 @@ impl DynWinRTValue {
     value: &DynWinRTValue,
     value_type: &DynWinRTType,
   ) -> napi::Result<DynWinRTValue> {
-    dynwinrt::box_ireference(value.winrt().clone(), value_type.0.clone())
+    dynwinrt::box_ireference(value.checked_winrt_value()?.clone(), value_type.0.clone())
       .map(DynWinRTValue::new)
       .map_err(|e| napi::Error::from_reason(e.message()))
   }
 
   /// Get the signed or unsigned numeric value of an enum. Returns None if not an enum.
   #[napi]
-  pub fn get_enum_int(&self) -> Option<f64> {
-    self.winrt.as_enum_number().map(|value| value as f64)
+  pub fn get_enum_int(&self) -> napi::Result<Option<f64>> {
+    Ok(
+      self
+        .checked_winrt_value()?
+        .as_enum_number()
+        .map(|value| value as f64),
+    )
   }
 
   /// Get the member name of an enum value. Returns None if not an enum or no matching member.
   #[napi]
-  pub fn get_enum_name(&self) -> Option<String> {
-    match &self.winrt {
+  pub fn get_enum_name(&self) -> napi::Result<Option<String>> {
+    Ok(match self.checked_winrt_value()? {
       dynwinrt::WinRTValue::Enum { value, type_handle } => type_handle.enum_member_name(*value),
       _ => None,
-    }
+    })
   }
 
   #[napi]
@@ -304,8 +350,8 @@ impl DynWinRTValue {
 
   #[napi]
   pub fn to_promise<'env>(&self, env: Env) -> napi::Result<PromiseRaw<'env, DynWinRTValue>> {
-    let operation = match &self.winrt {
-      dynwinrt::WinRTValue::Async(_) => self.winrt.clone(),
+    let operation = match self.checked_winrt_value()? {
+      value @ dynwinrt::WinRTValue::Async(_) => value.clone(),
       _ => return Err(napi::Error::from_reason("toPromise: not an async value")),
     };
     async_promise::to_promise(env, operation, self.async_progress_active.clone())
@@ -317,7 +363,7 @@ impl DynWinRTValue {
   /// Throws if this value is not an async operation.
   #[napi]
   pub fn cancel(&self) -> napi::Result<()> {
-    let async_info = match &self.winrt {
+    let async_info = match self.checked_winrt_value()? {
       dynwinrt::WinRTValue::Async(a) => a,
       _ => return Err(napi::Error::from_reason("cancel: not an async value")),
     };
@@ -335,7 +381,7 @@ impl DynWinRTValue {
     #[napi(ts_arg_type = "(progress: DynWinRtValue) => void")]
     callback: napi::bindgen_prelude::Function<'static, DynWinRTValue, ()>,
   ) -> napi::Result<()> {
-    let async_info = match &self.winrt {
+    let async_info = match self.checked_winrt_value()? {
       dynwinrt::WinRTValue::Async(a) => a,
       _ => return Err(napi::Error::from_reason("onProgress: not an async value")),
     };
@@ -430,20 +476,7 @@ impl DynWinRTValue {
       dynwinrt::WinRTValue::HString(s) => s.to_string(),
       dynwinrt::WinRTValue::I32(i) => i.to_string(),
       dynwinrt::WinRTValue::I64(i) => i.to_string(),
-      dynwinrt::WinRTValue::Guid(g) => format!(
-        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        g.data1,
-        g.data2,
-        g.data3,
-        g.data4[0],
-        g.data4[1],
-        g.data4[2],
-        g.data4[3],
-        g.data4[4],
-        g.data4[5],
-        g.data4[6],
-        g.data4[7]
-      ),
+      dynwinrt::WinRTValue::Guid(g) => crate::winrt_types::format_guid(g),
       dynwinrt::WinRTValue::Object(o) => format!("Object: {:?}", o),
       _ => "Unsupported type".to_string(),
     }
@@ -451,9 +484,8 @@ impl DynWinRTValue {
 
   #[napi]
   pub fn cast(&self, iid: &WinGUID) -> napi::Result<DynWinRTValue> {
-    self.ensure_existing_com_apartment()?;
     let result = self
-      .winrt
+      .checked_winrt_value()?
       .cast(&iid.0)
       .map_err(|e| napi::Error::from_reason(format!("QueryInterface failed: {}", e.message())))?;
     let mut result = DynWinRTValue::new(result);
@@ -478,60 +510,36 @@ impl DynWinRTValue {
 
   #[napi]
   pub fn to_number(&self) -> napi::Result<f64> {
-    Ok(match &self.winrt {
-      dynwinrt::WinRTValue::Bool(b) => {
-        if *b {
-          1.0
-        } else {
-          0.0
-        }
-      }
-      dynwinrt::WinRTValue::I8(i) => f64::from(*i),
-      dynwinrt::WinRTValue::U8(i) => f64::from(*i),
-      dynwinrt::WinRTValue::I16(i) => f64::from(*i),
-      dynwinrt::WinRTValue::U16(i) => f64::from(*i),
-      dynwinrt::WinRTValue::I32(i) => f64::from(*i),
-      dynwinrt::WinRTValue::U32(i) => f64::from(*i),
-      dynwinrt::WinRTValue::HResult(hr) => f64::from(hr.0),
-      dynwinrt::WinRTValue::Enum { value, type_handle } => {
-        if type_handle.underlying_kind() == dynwinrt::TypeKind::U32 {
-          f64::from(*value as u32)
-        } else {
-          f64::from(*value)
-        }
-      }
-      _ => {
-        return Err(napi::Error::from_reason(format!(
-          "Cannot convert {:?} to number",
-          self.winrt.get_type_kind(),
-        )));
-      }
-    })
+    match self.checked_winrt_value()? {
+      dynwinrt::WinRTValue::F32(f) => Ok(f64::from(*f)),
+      dynwinrt::WinRTValue::F64(f) => Ok(*f),
+      _ => self.checked_int_value().map(|value| value as f64),
+    }
   }
 
   #[napi]
   pub fn to_bool(&self) -> napi::Result<bool> {
-    match &self.winrt {
+    match self.checked_winrt_value()? {
       dynwinrt::WinRTValue::Bool(b) => Ok(*b),
-      _ => self.to_number().map(|value| value != 0.0),
+      _ => self.checked_int_value().map(|value| value != 0),
     }
   }
 
   #[napi]
   pub fn to_i64(&self) -> napi::Result<i64> {
-    let value = match &self.winrt {
+    let value = match self.checked_winrt_value()? {
       dynwinrt::WinRTValue::I64(i) => *i,
       dynwinrt::WinRTValue::U64(i) => i64::try_from(*i).map_err(|_| {
         napi::Error::from_reason("Cannot convert u64 value greater than i64::MAX to i64")
       })?,
-      _ => self.to_number().map(|value| value as i64)?,
+      _ => self.checked_int_value()?,
     };
     js_safe_i64(value, "toI64")
   }
 
   #[napi]
   pub fn to_i64_bigint(&self) -> napi::Result<BigInt> {
-    match &self.winrt {
+    match self.checked_winrt_value()? {
       dynwinrt::WinRTValue::I64(value) => Ok(BigInt::from(*value)),
       _ => Err(napi::Error::from_reason(
         "toI64Bigint requires a signed 64-bit value",
@@ -541,7 +549,7 @@ impl DynWinRTValue {
 
   #[napi]
   pub fn to_u64_bigint(&self) -> napi::Result<BigInt> {
-    match &self.winrt {
+    match self.checked_winrt_value()? {
       dynwinrt::WinRTValue::U64(value) => Ok(BigInt::from(*value)),
       _ => Err(napi::Error::from_reason(
         "toU64Bigint requires an unsigned 64-bit value",
@@ -551,16 +559,12 @@ impl DynWinRTValue {
 
   #[napi]
   pub fn to_f64(&self) -> napi::Result<f64> {
-    match &self.winrt {
-      dynwinrt::WinRTValue::F64(f) => Ok(*f),
-      dynwinrt::WinRTValue::F32(f) => Ok(*f as f64),
-      _ => self.to_number(),
-    }
+    self.to_number()
   }
 
   #[napi]
   pub fn to_guid(&self) -> napi::Result<WinGUID> {
-    match &self.winrt {
+    match self.checked_winrt_value()? {
       dynwinrt::WinRTValue::Guid(g) => Ok(WinGUID(*g)),
       _ => Err(napi::Error::from_reason("Value is not a GUID")),
     }
@@ -569,7 +573,7 @@ impl DynWinRTValue {
   /// Copy the initialized bytes from a WinRT IBuffer into a Node.js Buffer.
   #[napi]
   pub fn to_buffer(&self) -> napi::Result<napi::bindgen_prelude::Buffer> {
-    dynwinrt::copy_from_ibuffer(&self.winrt)
+    dynwinrt::copy_from_ibuffer(self.checked_winrt_value()?)
       .map(Into::into)
       .map_err(|error| napi::Error::from_reason(error.message()))
   }
@@ -581,7 +585,7 @@ impl DynWinRTValue {
 
   #[napi]
   pub fn as_raw(&self) -> napi::Result<i64> {
-    match &self.winrt {
+    match self.checked_winrt_value()? {
       dynwinrt::WinRTValue::Object(o) => Ok(o.as_raw() as i64),
       _ => Err(napi::Error::from_reason(
         "Cannot get raw pointer from non-object",
@@ -591,7 +595,7 @@ impl DynWinRTValue {
 
   #[napi]
   pub fn identity_raw(&self) -> napi::Result<i64> {
-    match &self.winrt {
+    match self.checked_winrt_value()? {
       dynwinrt::WinRTValue::Object(object) => object
         .cast::<IUnknown>()
         .map(|identity| identity.as_raw() as i64)
@@ -622,8 +626,7 @@ impl DynWinRTValue {
 
   #[napi]
   pub fn as_array(&self) -> napi::Result<DynWinRTArray> {
-    self.ensure_existing_com_apartment()?;
-    match &self.winrt {
+    match self.checked_winrt_value()? {
       dynwinrt::WinRTValue::Array(data) => Ok(DynWinRTArray(
         data.clone(),
         self
@@ -641,8 +644,7 @@ impl DynWinRTValue {
 
   #[napi]
   pub fn as_struct(&self) -> napi::Result<DynWinRTStruct> {
-    self.ensure_existing_com_apartment()?;
-    match &self.winrt {
+    match self.checked_winrt_value()? {
       dynwinrt::WinRTValue::Struct(data) => Ok(DynWinRTStruct::from_data(
         data.clone(),
         self.input_bindings(),

@@ -20,7 +20,7 @@ use windows::core::{IUnknown, Interface};
 
 use crate::{
   managed_tsfn::{self, ManagedTsfn},
-  DynWinRTValue, DynWinRtDelegate,
+  DynWinRTValue, DynWinRtDelegate, DynWinRtElementFactory,
 };
 
 static PRODUCED: AtomicUsize = AtomicUsize::new(0);
@@ -34,6 +34,7 @@ static HELD_STRONG: Mutex<Option<ManagedTsfn<TestPayload>>> = Mutex::new(None);
 static HELD_WEAK: Mutex<Option<ManagedTsfn<TestPayload>>> = Mutex::new(None);
 static RETAINED_DELEGATE: AtomicUsize = AtomicUsize::new(0);
 static RETAINED_COM_SINK: AtomicUsize = AtomicUsize::new(0);
+static RETAINED_ELEMENT_FACTORY: AtomicUsize = AtomicUsize::new(0);
 static DELEGATE_STRESS_DONE: AtomicUsize = AtomicUsize::new(0);
 static DELEGATE_STRESS_SUCCEEDED: AtomicUsize = AtomicUsize::new(0);
 static DELEGATE_STRESS_FAILED: AtomicUsize = AtomicUsize::new(0);
@@ -697,6 +698,130 @@ pub fn tsfn_test_cleanup_acquired() -> bool {
 #[napi]
 pub fn tsfn_test_release_call_pause() {
   managed_tsfn::test_release_call_pause();
+}
+
+#[napi]
+pub fn tsfn_test_retain_element_factory(factory: &DynWinRtElementFactory) -> napi::Result<()> {
+  let value = factory.to_value();
+  let object = value
+    .checked_winrt_value()?
+    .as_object()
+    .ok_or_else(|| napi::Error::from_reason("Element factory value is not a COM object"))?;
+  let raw = object.into_raw() as usize;
+  let previous = RETAINED_ELEMENT_FACTORY.swap(raw, Ordering::SeqCst);
+  if previous != 0 {
+    unsafe { drop(IUnknown::from_raw(previous as *mut c_void)) };
+  }
+  Ok(())
+}
+
+unsafe fn invoke_element_factory_get(factory_raw: *mut c_void, arg_raw: *mut c_void) -> i32 {
+  let vtable = unsafe { *(factory_raw as *const *const *const c_void) };
+  let get_element: unsafe extern "system" fn(
+    *mut c_void,
+    *mut c_void,
+    *mut *mut c_void,
+  ) -> windows::core::HRESULT = unsafe { std::mem::transmute(*vtable.add(6)) };
+  let mut result = std::ptr::null_mut();
+  let hr = unsafe { get_element(factory_raw, arg_raw, &mut result) };
+  if !result.is_null() {
+    unsafe { drop(IUnknown::from_raw(result)) };
+  }
+  hr.0
+}
+
+unsafe fn invoke_element_factory_recycle(factory_raw: *mut c_void, arg_raw: *mut c_void) -> i32 {
+  let vtable = unsafe { *(factory_raw as *const *const *const c_void) };
+  let recycle_element: unsafe extern "system" fn(
+    *mut c_void,
+    *mut c_void,
+  ) -> windows::core::HRESULT = unsafe { std::mem::transmute(*vtable.add(7)) };
+  unsafe { recycle_element(factory_raw, arg_raw) }.0
+}
+
+#[napi]
+pub fn tsfn_test_invoke_retained_element_factory_get(
+  arg: &DynWinRTValue,
+  foreign_thread: Option<bool>,
+) -> napi::Result<i32> {
+  let factory_raw = RETAINED_ELEMENT_FACTORY.load(Ordering::SeqCst);
+  if factory_raw == 0 {
+    return Err(napi::Error::from_reason(
+      "No element factory is retained by the TSFN test harness",
+    ));
+  }
+  let arg_object = arg
+    .checked_winrt_value()?
+    .as_object()
+    .ok_or_else(|| napi::Error::from_reason("Element factory test arg must be an Object"))?;
+  let arg_raw = arg_object.as_raw() as usize;
+  if foreign_thread.unwrap_or(false) {
+    let hr = thread::spawn(move || unsafe {
+      invoke_element_factory_get(factory_raw as *mut c_void, arg_raw as *mut c_void)
+    })
+    .join()
+    .map_err(|_| napi::Error::from_reason("Element factory test thread panicked"))?;
+    drop(arg_object);
+    Ok(hr)
+  } else {
+    Ok(unsafe { invoke_element_factory_get(factory_raw as *mut c_void, arg_raw as *mut c_void) })
+  }
+}
+
+#[napi]
+pub fn tsfn_test_invoke_retained_element_factory_recycle(
+  arg: &DynWinRTValue,
+  foreign_thread: Option<bool>,
+) -> napi::Result<i32> {
+  let factory_raw = RETAINED_ELEMENT_FACTORY.load(Ordering::SeqCst);
+  if factory_raw == 0 {
+    return Err(napi::Error::from_reason(
+      "No element factory is retained by the TSFN test harness",
+    ));
+  }
+  let arg_object = arg
+    .checked_winrt_value()?
+    .as_object()
+    .ok_or_else(|| napi::Error::from_reason("Element factory test arg must be an Object"))?;
+  let arg_raw = arg_object.as_raw() as usize;
+  if foreign_thread.unwrap_or(false) {
+    let hr = thread::spawn(move || unsafe {
+      invoke_element_factory_recycle(factory_raw as *mut c_void, arg_raw as *mut c_void)
+    })
+    .join()
+    .map_err(|_| napi::Error::from_reason("Element factory test thread panicked"))?;
+    drop(arg_object);
+    Ok(hr)
+  } else {
+    Ok(unsafe {
+      invoke_element_factory_recycle(factory_raw as *mut c_void, arg_raw as *mut c_void)
+    })
+  }
+}
+
+#[napi]
+pub fn tsfn_test_release_retained_element_factory(
+  foreign_thread: Option<bool>,
+) -> napi::Result<()> {
+  let raw = RETAINED_ELEMENT_FACTORY.swap(0, Ordering::SeqCst);
+  if raw == 0 {
+    return Ok(());
+  }
+  if foreign_thread.unwrap_or(false) {
+    thread::spawn(move || unsafe { drop(IUnknown::from_raw(raw as *mut c_void)) })
+      .join()
+      .map_err(|_| napi::Error::from_reason("Element factory release thread panicked"))?;
+  } else {
+    unsafe { drop(IUnknown::from_raw(raw as *mut c_void)) };
+  }
+  Ok(())
+}
+
+#[napi]
+pub fn tsfn_test_finalized_element_factory_count() -> u32 {
+  crate::winrt_element_factory::FINALIZED_ELEMENT_FACTORIES
+    .load(Ordering::Relaxed)
+    .min(u64::from(u32::MAX)) as u32
 }
 
 #[napi]
