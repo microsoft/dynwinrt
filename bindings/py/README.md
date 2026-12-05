@@ -515,26 +515,26 @@ sequences/mappings, not to consuming collections returned by Windows.
 
 | Element / key / value | x64 | ARM64 | i686 |
 |---|---|---|---|
-| Boolean, integers, Char16, enum, HRESULT | Supported | Supported | Up to 4 bytes; I64/U64 rejected |
+| Boolean, integers (including I64/U64), F32, F64, Char16, GUID, enum, HRESULT | Supported | Supported | Supported |
 | HSTRING; owned nullable interface/object references | Supported | Supported | Supported |
-| POD structs in populated vectors or maps | Sizes 1, 2, 4, 8 | Up to 8 bytes, non-HFA only | Up to 4 bytes |
-| Additional POD structs in **empty vectors only** | Larger than 8 bytes | Larger than 16 bytes, non-HFA only | None |
-| Top-level F32/F64/GUID; structs recursively containing HSTRING or references | Rejected, even empty | Rejected, even empty | Rejected, even empty |
+| Validated POD structs (any size, nested, HFA, or padded) in vectors and maps | Supported | Supported | Supported |
+| Validated non-POD structs recursively containing `HSTRING` and/or COM references | Supported | Supported | Supported |
+| Empty structs, arrays/open generics, or zero-IID interface fields | Rejected | Rejected | Rejected |
 
-POD means a validated, reference-free native layout. HFA means an aggregate of
-one to four same-width floating-point values, including nested aggregates.
-Thus `Point`/`Size` work on x64 but are rejected on ARM64 even when empty;
-`PointInt32` works on x64 and ARM64. ARM64 also rejects empty `RectInt32`,
-`Rect`, and `BasicGeoposition` vectors. `ManipulationDelta` (20 bytes, five floats,
-non-HFA) supports empty
-vectors on x64 and ARM64. Large map keys/values are rejected even for empty maps.
+Single-word scalars, `HSTRING`, COM references, and target-compatible
+single-word non-HFA POD structs use the word fast path; top-level
+`f32`/`f64`/`GUID`, x86 `i64`/`u64`, ARM64 HFAs, multi-word or indirect POD
+structs, and all non-POD structs use contiguous `Layout`-aligned storage and
+cached libffi by-value vtable closures (see
+[WinRT dynamic collection producers](../../docs/architecture/winrt-collections.md)).
 
 Structs and typed enums require exact type identity, not a matching byte size
 or shape. Scalars require the matching value variant, except U16 inputs for
 Char16, I32 inputs for signed enum/HRESULT, U32 inputs for unsigned enum, and
 range-checked I32 inputs for I8/U8/Char16. For example, `from_i32(255)` is
 accepted for U8; `from_i32(257)` raises instead of wrapping. Reference inputs
-are retained and queried for the declared IID; an incompatible interface raises, while
+(and non-null COM fields inside structs) are retained and queried for the
+declared IID; an incompatible interface raises, while
 `DynWinRTValue.null_value()` remains a null reference.
 
 WinRT enums preserve their metadata-declared `Int32` or `UInt32` backing type.
@@ -546,14 +546,15 @@ through `0xffffffff`. Unsigned enum arrays and struct fields use the U32
 accessors, and their generic interface IIDs include the `u4` signature.
 Update the runtime and regenerate wrappers together.
 
-For admitted POD structs, vector `IndexOf` and map key operations compare
-metadata-declared fields by value, including nested fields, and ignore padding.
-Floating fields use numerical equality: `+0` and `-0` match, while NaN does not
-match even the same NaN bits. This also applies to collection views; a
-NaN-containing struct map key is not found by lookup. Stored field bits are
-not normalized.
+For structs and floating scalars, vector `IndexOf` and map key operations
+compare metadata-declared leaves by value, including nested fields, and ignore
+padding. `HSTRING` fields compare by string content, COM reference fields
+compare by pointer identity, and floating values use numerical equality: `+0`
+and `-0` match, while NaN does not match even the same NaN bits. This also
+applies to collection views; a NaN-containing key is not found by lookup.
+Stored bits are not normalized.
 Map construction uses the same comparison as `Insert`: the last value for an
-equal key wins, retaining the first key's field bits and iteration position.
+equal key wins, retaining the first key's bits and iteration position.
 
 The Python helpers use validated typed core factories. Rust callers can use
 the safe `create_vector_from_values` / `create_map_from_values` factories for
@@ -564,8 +565,7 @@ The metadata-free `create_value_vector` retains packed-byte equality, including
 padding, rather than metadata-directed field equality.
 Unsupported layouts raise
 `RuntimeError`; HRESULT-backed type, range, or QueryInterface failures raise
-`OSError`. Complete native struct collection support is tracked in
-[microsoft/dynwinrt#161](https://github.com/microsoft/dynwinrt/issues/161).
+`OSError`.
 
 ## Raw object projection
 

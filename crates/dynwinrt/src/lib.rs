@@ -7,6 +7,7 @@ mod abi;
 mod apartment;
 mod call;
 mod collection_element;
+mod collection_vtables;
 pub mod com;
 mod composition;
 mod ibuffer;

@@ -6,8 +6,9 @@ use crate::{MetadataTable, TypeHandle, WinRTValue};
 use windows::Devices::Geolocation::BasicGeoposition;
 use windows::Foundation::{Point, Rect, Size};
 use windows::Graphics::{PointInt32, RectInt32};
-use windows::UI::Input::ManipulationDelta;
-use windows_collections::{IVector, IVectorView};
+use windows::UI::Input::{ManipulationDelta, ManipulationVelocities};
+use windows_collections::{IMap, IVector, IVectorView};
+use windows_core::HSTRING;
 
 macro_rules! exercise_vector {
     ($native:ty, $element:expr, $item:expr, $values:expr) => {{
@@ -46,22 +47,87 @@ macro_rules! exercise_vector {
     }};
 }
 
-macro_rules! exercise_empty {
+macro_rules! exercise_map {
+    ($k_native:ty, $v_native:ty, $k_type:expr, $v_type:expr, $init_k:expr, $init_v:expr, $keys:expr, $vals:expr) => {{
+        let k_type = $k_type;
+        let v_type = $v_type;
+        assert_eq!(k_type.size_of(), size_of::<$k_native>());
+        assert_eq!(v_type.size_of(), size_of::<$v_native>());
+        let keys: [$k_native; 3] = $keys;
+        let vals: [$v_native; 3] = $vals;
+        let object = crate::map::create_map_from_values(
+            &[($init_k, $init_v)],
+            &k_type,
+            &v_type,
+            k_type.table().map_iids(&k_type, &v_type),
+        )
+        .unwrap();
+        let map: IMap<$k_native, $v_native> = object.cast().unwrap();
+        assert_eq!(map.Size().unwrap(), 1);
+        assert!(map.HasKey(keys[0]).unwrap());
+        assert!(!map.HasKey(keys[1]).unwrap());
+        assert_eq!(map.Lookup(keys[0]).unwrap(), vals[0]);
+        assert_eq!(map.Lookup(keys[1]).unwrap_err().code(), E_BOUNDS);
+
+        let initial_snapshot = map.GetView().unwrap();
+        assert!(!map.Insert(keys[1], vals[1]).unwrap());
+        assert_eq!(map.Size().unwrap(), 2);
+        assert!(map.Insert(keys[0], vals[2]).unwrap());
+        assert_eq!(map.Size().unwrap(), 2);
+        assert_eq!(map.Lookup(keys[0]).unwrap(), vals[2]);
+        assert_eq!(map.Lookup(keys[1]).unwrap(), vals[1]);
+
+        // Snapshot remains isolated from later mutations.
+        assert_eq!(initial_snapshot.Size().unwrap(), 1);
+        assert_eq!(initial_snapshot.Lookup(keys[0]).unwrap(), vals[0]);
+        assert!(!initial_snapshot.HasKey(keys[1]).unwrap());
+
+        // Iteration yields IKeyValuePair<K, V> with exact keys & values in insertion order.
+        let iterator = map.First().unwrap();
+        assert!(iterator.HasCurrent().unwrap());
+        let p0 = iterator.Current().unwrap();
+        assert_eq!(p0.Key().unwrap(), keys[0]);
+        assert_eq!(p0.Value().unwrap(), vals[2]);
+        assert!(iterator.MoveNext().unwrap());
+        let p1 = iterator.Current().unwrap();
+        assert_eq!(p1.Key().unwrap(), keys[1]);
+        assert_eq!(p1.Value().unwrap(), vals[1]);
+        assert!(!iterator.MoveNext().unwrap());
+
+        let snapshot2 = map.GetView().unwrap();
+        map.Remove(keys[0]).unwrap();
+        assert!(!map.HasKey(keys[0]).unwrap());
+        assert_eq!(map.Remove(keys[0]).unwrap_err().code(), E_BOUNDS);
+        assert_eq!(map.Size().unwrap(), 1);
+        assert_eq!(map.Lookup(keys[1]).unwrap(), vals[1]);
+        map.Clear().unwrap();
+        assert_eq!(map.Size().unwrap(), 0);
+        drop(map);
+        drop(object);
+
+        assert_eq!(snapshot2.Size().unwrap(), 2);
+        assert!(snapshot2.HasKey(keys[0]).unwrap());
+        assert_eq!(snapshot2.Lookup(keys[0]).unwrap(), vals[2]);
+        assert_eq!(snapshot2.Lookup(keys[1]).unwrap(), vals[1]);
+        let (mut first_half, mut second_half) = (None, None);
+        snapshot2.Split(&mut first_half, &mut second_half).unwrap();
+        assert!(first_half.is_none());
+        assert!(second_half.is_none());
+    }};
+}
+
+macro_rules! exercise_empty_raw {
     ($native:ty, $element:expr, $value:expr, $supported:expr) => {{
         let element = $element;
         assert_eq!(element.size_of(), size_of::<$native>());
-        let result =
-            create_vector_from_values(&[], &element, element.table().vector_iids(&element));
-        assert!(
-            create_vector_from_values(
-                &[WinRTValue::Struct(element.default_value())],
-                &element,
-                element.table().vector_iids(&element),
-            )
-            .is_err()
-        );
         if $supported {
-            let object = result.unwrap();
+            let object = unsafe {
+                create_value_vector(
+                    Vec::new(),
+                    element.size_of(),
+                    element.table().vector_iids(&element),
+                )
+            };
             let vector: IVector<$native> = object.cast().unwrap();
             let live: IVectorView<$native> = object.cast().unwrap();
             let snapshot = vector.GetView().unwrap();
@@ -100,10 +166,14 @@ macro_rules! exercise_empty {
             assert_eq!(iterator.Current().unwrap_err().code(), E_BOUNDS);
             vector.Clear().unwrap();
         } else {
-            assert!(matches!(
-                result,
-                Err(crate::Error::UnsupportedCollectionElement(_))
-            ));
+            let result = std::panic::catch_unwind(|| unsafe {
+                create_value_vector(
+                    Vec::new(),
+                    element.size_of(),
+                    element.table().vector_iids(&element),
+                )
+            });
+            assert!(result.is_err());
         }
     }};
 }
@@ -141,24 +211,36 @@ fn typed_scalar_and_enum_vector_operations() {
         WinRTValue::U32(u32::MAX),
         [u32::MAX, 7, 1]
     );
-    if cfg!(target_pointer_width = "64") {
-        exercise_vector!(
-            i64,
-            table.i64_type(),
-            WinRTValue::I64(i64::MIN),
-            [i64::MIN, i64::MAX, -1]
-        );
-        exercise_vector!(
-            u64,
-            table.u64_type(),
-            WinRTValue::U64(u64::MAX),
-            [u64::MAX, 7, 1]
-        );
-    } else {
-        for element in [table.i64_type(), table.u64_type()] {
-            assert!(create_vector_from_values(&[], &element, table.vector_iids(&element)).is_err());
-        }
-    }
+    // i64/u64 work across all targets (WordFastPath on 64-bit, LibffiByValue on i686).
+    exercise_vector!(
+        i64,
+        table.i64_type(),
+        WinRTValue::I64(i64::MIN),
+        [i64::MIN, i64::MAX, -1]
+    );
+    exercise_vector!(
+        u64,
+        table.u64_type(),
+        WinRTValue::U64(u64::MAX),
+        [u64::MAX, 7, 1]
+    );
+    // Top-level f32, f64, GUID work across all targets via LibffiByValue.
+    exercise_vector!(
+        f32,
+        table.f32_type(),
+        WinRTValue::F32(1.25),
+        [1.25, -2.5, 42.0]
+    );
+    exercise_vector!(
+        f64,
+        table.f64_type(),
+        WinRTValue::F64(1.25),
+        [1.25, -2.5, 1e100]
+    );
+    let g1 = GUID::from_u128(0x11111111_2222_3333_4444_555555555555);
+    let g2 = GUID::from_u128(0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee);
+    let g3 = GUID::from_u128(0x01234567_89ab_cdef_0123_456789abcdef);
+    exercise_vector!(GUID, table.guid_type(), WinRTValue::Guid(g1), [g1, g2, g3]);
     use windows_future::AsyncStatus;
     exercise_vector!(
         AsyncStatus,
@@ -169,7 +251,91 @@ fn typed_scalar_and_enum_vector_operations() {
 }
 
 #[test]
-fn typed_point_size_and_integer_pair_boundaries() {
+fn typed_floating_scalars_enforce_signed_zero_and_nan_equality() {
+    let table = MetadataTable::new();
+    // f32 vector & map
+    let f32_t = table.f32_type();
+    let v_obj = create_vector_from_values(
+        &[WinRTValue::F32(0.0), WinRTValue::F32(f32::NAN)],
+        &f32_t,
+        table.vector_iids(&f32_t),
+    )
+    .unwrap();
+    let v: IVector<f32> = v_obj.cast().unwrap();
+    let mut idx = u32::MAX;
+    assert!(v.IndexOf(-0.0f32, &mut idx).unwrap());
+    assert_eq!(idx, 0);
+    assert!(!v.IndexOf(f32::NAN, &mut idx).unwrap());
+    assert_eq!(v.GetAt(0).unwrap().to_bits(), 0.0f32.to_bits());
+
+    let m_obj = crate::map::create_map_from_values(
+        &[
+            (WinRTValue::F32(0.0), WinRTValue::I32(1)),
+            (WinRTValue::F32(-0.0), WinRTValue::I32(2)),
+            (WinRTValue::F32(f32::NAN), WinRTValue::I32(3)),
+        ],
+        &f32_t,
+        &table.i32_type(),
+        table.map_iids(&f32_t, &table.i32_type()),
+    )
+    .unwrap();
+    let m: IMap<f32, i32> = m_obj.cast().unwrap();
+    assert_eq!(m.Size().unwrap(), 2);
+    assert_eq!(m.Lookup(-0.0f32).unwrap(), 2);
+    assert_eq!(m.Lookup(0.0f32).unwrap(), 2);
+    assert!(!m.HasKey(f32::NAN).unwrap());
+    assert_eq!(
+        m.First()
+            .unwrap()
+            .Current()
+            .unwrap()
+            .Key()
+            .unwrap()
+            .to_bits(),
+        0.0f32.to_bits()
+    );
+
+    // f64 vector & map
+    let f64_t = table.f64_type();
+    let v_obj = create_vector_from_values(
+        &[WinRTValue::F64(-0.0), WinRTValue::F64(f64::NAN)],
+        &f64_t,
+        table.vector_iids(&f64_t),
+    )
+    .unwrap();
+    let v: IVector<f64> = v_obj.cast().unwrap();
+    assert!(v.IndexOf(0.0f64, &mut idx).unwrap());
+    assert_eq!(idx, 0);
+    assert!(!v.IndexOf(f64::NAN, &mut idx).unwrap());
+    assert_eq!(v.GetAt(0).unwrap().to_bits(), (-0.0f64).to_bits());
+
+    let m_obj = crate::map::create_map_from_values(
+        &[
+            (WinRTValue::F64(-0.0), WinRTValue::I32(10)),
+            (WinRTValue::F64(0.0), WinRTValue::I32(20)),
+        ],
+        &f64_t,
+        &table.i32_type(),
+        table.map_iids(&f64_t, &table.i32_type()),
+    )
+    .unwrap();
+    let m: IMap<f64, i32> = m_obj.cast().unwrap();
+    assert_eq!(m.Size().unwrap(), 1);
+    assert_eq!(m.Lookup(0.0f64).unwrap(), 20);
+    assert_eq!(
+        m.First()
+            .unwrap()
+            .Current()
+            .unwrap()
+            .Key()
+            .unwrap()
+            .to_bits(),
+        (-0.0f64).to_bits()
+    );
+}
+
+#[test]
+fn typed_point_size_and_integer_pair_work_on_every_target() {
     let table = MetadataTable::new();
     let color = table.struct_type("Windows.UI.Color", &vec![table.u8_type(); 4]);
     let mut data = color.default_value();
@@ -213,70 +379,53 @@ fn typed_point_size_and_integer_pair_boundaries() {
         "Windows.Graphics.PointInt32",
         &[table.i32_type(), table.i32_type()],
     );
-    for element in [&point, &size] {
-        let mut data = element.default_value();
-        data.set_field(0, 1.0f32);
-        data.set_field(1, 2.0f32);
-        let item = WinRTValue::Struct(data);
-        if cfg!(target_arch = "x86_64") {
-            if element == &point {
-                exercise_vector!(
-                    Point,
-                    element.clone(),
-                    item,
-                    [
-                        Point { X: 1.0, Y: 2.0 },
-                        Point { X: 3.0, Y: 4.0 },
-                        Point { X: 5.0, Y: 6.0 }
-                    ]
-                );
-            } else {
-                exercise_vector!(
-                    Size,
-                    element.clone(),
-                    item,
-                    [
-                        Size {
-                            Width: 1.0,
-                            Height: 2.0
-                        },
-                        Size {
-                            Width: 3.0,
-                            Height: 4.0
-                        },
-                        Size {
-                            Width: 5.0,
-                            Height: 6.0
-                        }
-                    ]
-                );
+    let mut p_data = point.default_value();
+    p_data.set_field(0, 1.0f32);
+    p_data.set_field(1, 2.0f32);
+    exercise_vector!(
+        Point,
+        point.clone(),
+        WinRTValue::Struct(p_data),
+        [
+            Point { X: 1.0, Y: 2.0 },
+            Point { X: 3.0, Y: 4.0 },
+            Point { X: 5.0, Y: 6.0 }
+        ]
+    );
+    let mut s_data = size.default_value();
+    s_data.set_field(0, 1.0f32);
+    s_data.set_field(1, 2.0f32);
+    exercise_vector!(
+        Size,
+        size.clone(),
+        WinRTValue::Struct(s_data),
+        [
+            Size {
+                Width: 1.0,
+                Height: 2.0
+            },
+            Size {
+                Width: 3.0,
+                Height: 4.0
+            },
+            Size {
+                Width: 5.0,
+                Height: 6.0
             }
-        } else {
-            for values in [vec![], vec![item]] {
-                assert!(
-                    create_vector_from_values(&values, element, table.vector_iids(element))
-                        .is_err()
-                );
-            }
-        }
-    }
-    if cfg!(target_pointer_width = "64") {
-        exercise_vector!(
-            PointInt32,
-            point_int.clone(),
-            pair(&point_int, 1, 2),
-            [
-                PointInt32 { X: 1, Y: 2 },
-                PointInt32 { X: 3, Y: 4 },
-                PointInt32 { X: 5, Y: 6 }
-            ]
-        );
-    } else {
-        assert!(create_vector_from_values(&[], &point_int, table.vector_iids(&point_int)).is_err());
-    }
+        ]
+    );
+    exercise_vector!(
+        PointInt32,
+        point_int.clone(),
+        pair(&point_int, 1, 2),
+        [
+            PointInt32 { X: 1, Y: 2 },
+            PointInt32 { X: 3, Y: 4 },
+            PointInt32 { X: 5, Y: 6 }
+        ]
+    );
 }
 
-#[cfg(target_arch = "x86_64")]
 fn point_value(typ: &TypeHandle, point: Point) -> WinRTValue {
     let mut value = typ.default_value();
     value.set_field(0, point.X);
@@ -284,7 +433,6 @@ fn point_value(typ: &TypeHandle, point: Point) -> WinRTValue {
     WinRTValue::Struct(value)
 }
 
-#[cfg(target_arch = "x86_64")]
 #[test]
 fn struct_equality_point_signed_zero_matches_all_views() {
     let table = MetadataTable::new();
@@ -322,7 +470,6 @@ fn struct_equality_point_signed_zero_matches_all_views() {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 #[test]
 fn struct_equality_point_nan_never_matches_even_identical_bits() {
     let table = MetadataTable::new();
@@ -370,7 +517,6 @@ fn struct_equality_point_nan_never_matches_even_identical_bits() {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 #[test]
 fn struct_equality_survives_mutation_snapshots_and_metadata_drop() {
     let (object, weak) = {
@@ -416,7 +562,6 @@ fn struct_equality_survives_mutation_snapshots_and_metadata_drop() {
     assert_eq!(snapshot.GetAt(0).unwrap().X.to_bits(), 0);
 }
 
-#[cfg(target_arch = "x86_64")]
 #[test]
 fn struct_equality_point_map_duplicate_constructor_agrees_with_mutators_and_snapshot() {
     use windows_collections::IMap;
@@ -491,7 +636,6 @@ fn struct_equality_point_map_duplicate_constructor_agrees_with_mutators_and_snap
     assert_eq!(snapshot.Lookup(different).unwrap(), 11);
 }
 
-#[cfg(target_arch = "x86_64")]
 #[test]
 fn struct_equality_point_nan_map_key_is_not_found() {
     use windows_collections::IMap;
@@ -554,10 +698,373 @@ fn struct_equality_raw_constructor_preserves_packed_byte_comparison() {
 }
 
 #[test]
-fn typed_empty_only_uses_indirect_argument_abi() {
+fn typed_large_and_nested_pod_vectors_and_maps_work_on_every_target() {
     let table = MetadataTable::new();
     let rect_int = table.struct_type("Windows.Graphics.RectInt32", &vec![table.i32_type(); 4]);
-    exercise_empty!(
+    let mut ri = rect_int.default_value();
+    ri.set_field(0, 1i32);
+    ri.set_field(1, 2i32);
+    ri.set_field(2, 3i32);
+    ri.set_field(3, 4i32);
+    let ri_vals = [
+        RectInt32 {
+            X: 1,
+            Y: 2,
+            Width: 3,
+            Height: 4,
+        },
+        RectInt32 {
+            X: 5,
+            Y: 6,
+            Width: 7,
+            Height: 8,
+        },
+        RectInt32 {
+            X: -9,
+            Y: 10,
+            Width: 11,
+            Height: 12,
+        },
+    ];
+    exercise_vector!(
+        RectInt32,
+        rect_int.clone(),
+        WinRTValue::Struct(ri.clone()),
+        ri_vals
+    );
+    exercise_map!(
+        RectInt32,
+        i32,
+        rect_int.clone(),
+        table.i32_type(),
+        WinRTValue::Struct(ri.clone()),
+        WinRTValue::I32(100),
+        ri_vals,
+        [100, 200, 300]
+    );
+    exercise_map!(
+        i32,
+        RectInt32,
+        table.i32_type(),
+        rect_int.clone(),
+        WinRTValue::I32(1),
+        WinRTValue::Struct(ri),
+        [1, 2, 3],
+        ri_vals
+    );
+
+    let rect = table.struct_type("Windows.Foundation.Rect", &vec![table.f32_type(); 4]);
+    let mut r = rect.default_value();
+    r.set_field(0, 1.0f32);
+    r.set_field(1, 2.0f32);
+    r.set_field(2, 3.0f32);
+    r.set_field(3, 4.0f32);
+    let r_vals = [
+        Rect {
+            X: 1.0,
+            Y: 2.0,
+            Width: 3.0,
+            Height: 4.0,
+        },
+        Rect {
+            X: 5.5,
+            Y: 6.5,
+            Width: 7.5,
+            Height: 8.5,
+        },
+        Rect {
+            X: -1.0,
+            Y: 0.0,
+            Width: 10.0,
+            Height: 20.0,
+        },
+    ];
+    exercise_vector!(Rect, rect.clone(), WinRTValue::Struct(r.clone()), r_vals);
+    exercise_map!(
+        Rect,
+        i32,
+        rect.clone(),
+        table.i32_type(),
+        WinRTValue::Struct(r.clone()),
+        WinRTValue::I32(10),
+        r_vals,
+        [10, 20, 30]
+    );
+
+    let position = table.struct_type(
+        "Windows.Devices.Geolocation.BasicGeoposition",
+        &vec![table.f64_type(); 3],
+    );
+    let mut pos = position.default_value();
+    pos.set_field(0, 1.25f64);
+    pos.set_field(1, -2.5f64);
+    pos.set_field(2, 300.0f64);
+    let pos_vals = [
+        BasicGeoposition {
+            Latitude: 1.25,
+            Longitude: -2.5,
+            Altitude: 300.0,
+        },
+        BasicGeoposition {
+            Latitude: 47.64,
+            Longitude: -122.13,
+            Altitude: 50.0,
+        },
+        BasicGeoposition {
+            Latitude: -33.86,
+            Longitude: 151.21,
+            Altitude: 0.0,
+        },
+    ];
+    exercise_vector!(
+        BasicGeoposition,
+        position.clone(),
+        WinRTValue::Struct(pos.clone()),
+        pos_vals
+    );
+    exercise_map!(
+        BasicGeoposition,
+        Rect,
+        position.clone(),
+        rect.clone(),
+        WinRTValue::Struct(pos.clone()),
+        WinRTValue::Struct(r.clone()),
+        pos_vals,
+        r_vals
+    );
+    exercise_map!(
+        i32,
+        BasicGeoposition,
+        table.i32_type(),
+        position.clone(),
+        WinRTValue::I32(7),
+        WinRTValue::Struct(pos),
+        [7, 8, 9],
+        pos_vals
+    );
+
+    let point = table.struct_type(
+        "Windows.Foundation.Point",
+        &[table.f32_type(), table.f32_type()],
+    );
+    let delta = table.struct_type(
+        "Windows.UI.Input.ManipulationDelta",
+        &[
+            point.clone(),
+            table.f32_type(),
+            table.f32_type(),
+            table.f32_type(),
+        ],
+    );
+    let mut d = delta.default_value();
+    let mut dp = point.default_value();
+    dp.set_field(0, 1.0f32);
+    dp.set_field(1, 2.0f32);
+    d.set_field_struct(0, &dp);
+    d.set_field(1, 3.0f32);
+    d.set_field(2, 4.0f32);
+    d.set_field(3, 5.0f32);
+    let d_vals = [
+        ManipulationDelta {
+            Translation: Point { X: 1.0, Y: 2.0 },
+            Scale: 3.0,
+            Rotation: 4.0,
+            Expansion: 5.0,
+        },
+        ManipulationDelta {
+            Translation: Point { X: -1.5, Y: 2.5 },
+            Scale: 1.25,
+            Rotation: 90.0,
+            Expansion: -0.5,
+        },
+        ManipulationDelta {
+            Translation: Point { X: 0.0, Y: 0.0 },
+            Scale: 1.0,
+            Rotation: 0.0,
+            Expansion: 0.0,
+        },
+    ];
+    exercise_vector!(
+        ManipulationDelta,
+        delta.clone(),
+        WinRTValue::Struct(d.clone()),
+        d_vals
+    );
+    exercise_map!(
+        ManipulationDelta,
+        Rect,
+        delta,
+        rect,
+        WinRTValue::Struct(d),
+        WinRTValue::Struct(r),
+        d_vals,
+        r_vals
+    );
+
+    // Nested 4-float HFA (ManipulationVelocities: Point + f32 + f32 = 16 bytes)
+    let velocities = table.struct_type(
+        "Windows.UI.Input.ManipulationVelocities",
+        &[point.clone(), table.f32_type(), table.f32_type()],
+    );
+    let mut vel = velocities.default_value();
+    vel.set_field_struct(0, &dp);
+    vel.set_field(1, 7.5f32);
+    vel.set_field(2, -3.25f32);
+    let vel_vals = [
+        ManipulationVelocities {
+            Linear: Point { X: 1.0, Y: 2.0 },
+            Angular: 7.5,
+            Expansion: -3.25,
+        },
+        ManipulationVelocities {
+            Linear: Point { X: 3.0, Y: 4.0 },
+            Angular: -1.0,
+            Expansion: 0.5,
+        },
+        ManipulationVelocities {
+            Linear: Point { X: 0.0, Y: 0.0 },
+            Angular: 0.0,
+            Expansion: 0.0,
+        },
+    ];
+    exercise_vector!(
+        ManipulationVelocities,
+        velocities.clone(),
+        WinRTValue::Struct(vel.clone()),
+        vel_vals
+    );
+    exercise_map!(
+        ManipulationVelocities,
+        i32,
+        velocities,
+        table.i32_type(),
+        WinRTValue::Struct(vel),
+        WinRTValue::I32(11),
+        vel_vals,
+        [11, 22, 33]
+    );
+}
+
+#[test]
+fn typed_scalar_and_guid_maps_work_across_word_and_libffi_combinations() {
+    let table = MetadataTable::new();
+    let g1 = GUID::from_u128(0x11111111_2222_3333_4444_555555555555);
+    let g2 = GUID::from_u128(0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee);
+    let g3 = GUID::from_u128(0x01234567_89ab_cdef_0123_456789abcdef);
+
+    // Word key x Libffi value (only IMap::Insert uses libffi closure)
+    exercise_map!(
+        i32,
+        GUID,
+        table.i32_type(),
+        table.guid_type(),
+        WinRTValue::I32(1),
+        WinRTValue::Guid(g1),
+        [1, 2, 3],
+        [g1, g2, g3]
+    );
+    exercise_map!(
+        i32,
+        f32,
+        table.i32_type(),
+        table.f32_type(),
+        WinRTValue::I32(1),
+        WinRTValue::F32(1.5),
+        [1, 2, 3],
+        [1.5, -2.5, 3.75]
+    );
+    exercise_map!(
+        i32,
+        f64,
+        table.i32_type(),
+        table.f64_type(),
+        WinRTValue::I32(1),
+        WinRTValue::F64(1.5),
+        [1, 2, 3],
+        [1.5, -2.5, 1e40]
+    );
+    // i64/u64: Word on 64-bit, Libffi on i686!
+    exercise_map!(
+        i32,
+        i64,
+        table.i32_type(),
+        table.i64_type(),
+        WinRTValue::I32(1),
+        WinRTValue::I64(i64::MIN),
+        [1, 2, 3],
+        [i64::MIN, 0, i64::MAX]
+    );
+    exercise_map!(
+        i64,
+        i32,
+        table.i64_type(),
+        table.i32_type(),
+        WinRTValue::I64(i64::MIN),
+        WinRTValue::I32(1),
+        [i64::MIN, 42, i64::MAX],
+        [1, 2, 3]
+    );
+    exercise_map!(
+        u64,
+        i32,
+        table.u64_type(),
+        table.i32_type(),
+        WinRTValue::U64(u64::MAX),
+        WinRTValue::I32(1),
+        [u64::MAX, 42, 0],
+        [1, 2, 3]
+    );
+
+    // Libffi key x Word value
+    exercise_map!(
+        GUID,
+        i32,
+        table.guid_type(),
+        table.i32_type(),
+        WinRTValue::Guid(g1),
+        WinRTValue::I32(10),
+        [g1, g2, g3],
+        [10, 20, 30]
+    );
+    exercise_map!(
+        f32,
+        i32,
+        table.f32_type(),
+        table.i32_type(),
+        WinRTValue::F32(1.25),
+        WinRTValue::I32(10),
+        [1.25, -2.5, 9.0],
+        [10, 20, 30]
+    );
+    exercise_map!(
+        f64,
+        i32,
+        table.f64_type(),
+        table.i32_type(),
+        WinRTValue::F64(1.25),
+        WinRTValue::I32(10),
+        [1.25, -2.5, 9.0],
+        [10, 20, 30]
+    );
+
+    // Libffi key x Libffi value
+    exercise_map!(
+        GUID,
+        f64,
+        table.guid_type(),
+        table.f64_type(),
+        WinRTValue::Guid(g1),
+        WinRTValue::F64(1.5),
+        [g1, g2, g3],
+        [1.5, -2.5, 3.25]
+    );
+}
+
+#[test]
+fn raw_value_vector_empty_only_preserves_legacy_indirect_contract() {
+    let table = MetadataTable::new();
+    let rect_int = table.struct_type("Windows.Graphics.RectInt32", &vec![table.i32_type(); 4]);
+    exercise_empty_raw!(
         RectInt32,
         rect_int,
         RectInt32 {
@@ -565,32 +1072,6 @@ fn typed_empty_only_uses_indirect_argument_abi() {
             Y: 2,
             Width: 3,
             Height: 4
-        },
-        cfg!(target_arch = "x86_64")
-    );
-    let rect = table.struct_type("Windows.Foundation.Rect", &vec![table.f32_type(); 4]);
-    exercise_empty!(
-        Rect,
-        rect,
-        Rect {
-            X: 1.0,
-            Y: 2.0,
-            Width: 3.0,
-            Height: 4.0
-        },
-        cfg!(target_arch = "x86_64")
-    );
-    let position = table.struct_type(
-        "Windows.Devices.Geolocation.BasicGeoposition",
-        &vec![table.f64_type(); 3],
-    );
-    exercise_empty!(
-        BasicGeoposition,
-        position,
-        BasicGeoposition {
-            Latitude: 1.0,
-            Longitude: 2.0,
-            Altitude: 3.0
         },
         cfg!(target_arch = "x86_64")
     );
@@ -602,7 +1083,7 @@ fn typed_empty_only_uses_indirect_argument_abi() {
         "Windows.UI.Input.ManipulationDelta",
         &[point, table.f32_type(), table.f32_type(), table.f32_type()],
     );
-    exercise_empty!(
+    exercise_empty_raw!(
         ManipulationDelta,
         delta,
         ManipulationDelta {
@@ -613,6 +1094,227 @@ fn typed_empty_only_uses_indirect_argument_abi() {
         },
         cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
     );
+}
+
+#[test]
+fn observable_libffi_vector_retains_owner_across_final_release_in_callback() {
+    use std::sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    crate::test_apartment::initialize_mta();
+    let table = MetadataTable::new();
+    let position = table.struct_type(
+        "Windows.Devices.Geolocation.BasicGeoposition",
+        &vec![table.f64_type(); 3],
+    );
+    let iids = table.vector_iids(&position);
+    let p1 = BasicGeoposition {
+        Latitude: 1.0,
+        Longitude: 2.0,
+        Altitude: 3.0,
+    };
+    let p2 = BasicGeoposition {
+        Latitude: 4.0,
+        Longitude: 5.0,
+        Altitude: 6.0,
+    };
+
+    // Test every mutating entrypoint releasing the last caller reference inside VectorChanged.
+    for op in 0..7 {
+        let mut init = position.default_value();
+        init.set_field(0, p1.Latitude);
+        init.set_field(1, p1.Longitude);
+        init.set_field(2, p1.Altitude);
+        let obj = create_vector_from_values(&[WinRTValue::Struct(init)], &position, iids.clone())
+            .unwrap();
+        let vector: IVector<BasicGeoposition> = obj.cast().unwrap();
+        let raw_vec = vector.as_raw();
+        let mut obs_ptr = std::ptr::null_mut();
+        unsafe {
+            obj.query(&iids.observable_vector, &mut obs_ptr)
+                .ok()
+                .unwrap();
+        }
+        let obs = unsafe { IUnknown::from_raw(obs_ptr) };
+
+        let holder: Arc<StdMutex<Option<(usize, usize)>>> = Arc::new(StdMutex::new(Some((
+            obj.into_raw() as usize,
+            vector.into_raw() as usize,
+        ))));
+        let callback_holder = holder.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback_calls = calls.clone();
+        let handler = crate::delegate::create_delegate(
+            iids.vector_changed_handler,
+            vec![
+                table.object(),
+                table.interface(IID_IVECTOR_CHANGED_EVENT_ARGS),
+            ],
+            Box::new(move |_args| {
+                callback_calls.fetch_add(1, Ordering::SeqCst);
+                // Drop the caller's remaining strong references while inside VectorChanged.
+                if let Some((a, b)) = callback_holder.lock().unwrap().take() {
+                    unsafe {
+                        drop(IUnknown::from_raw(a as *mut c_void));
+                        drop(IUnknown::from_raw(b as *mut c_void));
+                    }
+                }
+                S_OK
+            }),
+        );
+        let obs_vtbl = unsafe { *(obs.as_raw() as *const *const ObservableVectorVtbl) };
+        let mut token = 0i64;
+        assert_eq!(
+            unsafe { ((*obs_vtbl).add_vector_changed)(obs.as_raw(), handler.as_raw(), &mut token) },
+            S_OK
+        );
+        drop(obs);
+
+        // Execute mutation using a raw pointer so `holder` owns the last COM refs.
+        let vec_ref: &IVector<BasicGeoposition> = unsafe { std::mem::transmute(&raw_vec) };
+        match op {
+            0 => vec_ref.Append(p2).unwrap(),
+            1 => vec_ref.SetAt(0, p2).unwrap(),
+            2 => vec_ref.InsertAt(0, p2).unwrap(),
+            3 => vec_ref.RemoveAt(0).unwrap(),
+            4 => vec_ref.RemoveAtEnd().unwrap(),
+            5 => vec_ref.Clear().unwrap(),
+            6 => vec_ref.ReplaceAll(&[p2]).unwrap(),
+            _ => unreachable!(),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(holder.lock().unwrap().is_none());
+    }
+}
+
+#[test]
+fn collection_entrypoints_reject_null_out_pointers_with_e_pointer() {
+    let table = MetadataTable::new();
+    let i32_t = table.i32_type();
+    let v_iids = table.vector_iids(&i32_t);
+    let v_obj = create_vector_from_values(&[WinRTValue::I32(1)], &i32_t, v_iids.clone()).unwrap();
+    let mut vec_ptr = std::ptr::null_mut();
+    unsafe { v_obj.query(&v_iids.vector, &mut vec_ptr) }
+        .ok()
+        .unwrap();
+    let vec_vtbl = unsafe { &**(vec_ptr as *const *const VectorVtbl) };
+    let mut u32_out = 0u32;
+    let mut bool_out = false;
+    assert_eq!(
+        unsafe { (vec_vtbl.get_at)(vec_ptr, 0, std::ptr::null_mut()) },
+        E_POINTER
+    );
+    assert_eq!(
+        unsafe { (vec_vtbl.get_size)(vec_ptr, std::ptr::null_mut()) },
+        E_POINTER
+    );
+    assert_eq!(
+        unsafe { (vec_vtbl.get_view)(vec_ptr, std::ptr::null_mut()) },
+        E_POINTER
+    );
+    assert_eq!(
+        unsafe {
+            (vec_vtbl.index_of)(
+                vec_ptr,
+                1 as *mut c_void,
+                std::ptr::null_mut(),
+                &mut bool_out,
+            )
+        },
+        E_POINTER
+    );
+    assert_eq!(
+        unsafe {
+            (vec_vtbl.index_of)(
+                vec_ptr,
+                1 as *mut c_void,
+                &mut u32_out,
+                std::ptr::null_mut(),
+            )
+        },
+        E_POINTER
+    );
+    assert_eq!(
+        unsafe { (vec_vtbl.get_many)(vec_ptr, 0, 1, std::ptr::null_mut(), &mut u32_out) },
+        E_POINTER
+    );
+    assert_eq!(
+        unsafe { (vec_vtbl.get_many)(vec_ptr, 0, 0, std::ptr::null_mut(), std::ptr::null_mut()) },
+        E_POINTER
+    );
+    assert_eq!(
+        unsafe { (vec_vtbl.replace_all)(vec_ptr, 1, std::ptr::null()) },
+        E_POINTER
+    );
+    let _ = unsafe { IUnknown::from_raw(vec_ptr) };
+
+    let m_iids = table.map_iids(&i32_t, &i32_t);
+    let m_obj = crate::map::create_map_from_values(
+        &[(WinRTValue::I32(1), WinRTValue::I32(2))],
+        &i32_t,
+        &i32_t,
+        m_iids.clone(),
+    )
+    .unwrap();
+    let mut map_ptr = std::ptr::null_mut();
+    unsafe { m_obj.query(&m_iids.map, &mut map_ptr) }
+        .ok()
+        .unwrap();
+    let map_vtbl = unsafe { &**(map_ptr as *const *const crate::map::MapVtbl) };
+    assert_eq!(
+        unsafe { (map_vtbl.lookup)(map_ptr, 1 as *mut c_void, std::ptr::null_mut()) },
+        E_POINTER
+    );
+    assert_eq!(
+        unsafe { (map_vtbl.get_size)(map_ptr, std::ptr::null_mut()) },
+        E_POINTER
+    );
+    assert_eq!(
+        unsafe { (map_vtbl.has_key)(map_ptr, 1 as *mut c_void, std::ptr::null_mut()) },
+        E_POINTER
+    );
+    assert_eq!(
+        unsafe { (map_vtbl.get_view)(map_ptr, std::ptr::null_mut()) },
+        E_POINTER
+    );
+    assert_eq!(
+        unsafe {
+            (map_vtbl.insert)(
+                map_ptr,
+                1 as *mut c_void,
+                2 as *mut c_void,
+                std::ptr::null_mut(),
+            )
+        },
+        E_POINTER
+    );
+    let _ = unsafe { IUnknown::from_raw(map_ptr) };
+}
+
+#[test]
+fn poisoned_mutex_drop_still_releases_contained_elements() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use windows::Foundation::IStringable;
+
+    let table = MetadataTable::new();
+    let typ = table.interface(IStringable::IID);
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let input = tracked_value(&dropped);
+    let v_obj = create_vector_from_values(&[input], &typ, table.vector_iids(&typ)).unwrap();
+    // Poison SingleThreadedVector.items directly, then drop and verify cleanup runs.
+    let raw = v_obj.as_raw() as *const SingleThreadedVector;
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = unsafe { (*raw).items.lock().unwrap() };
+        panic!("intentional poison");
+    }));
+    assert!(unsafe { (*raw).items.is_poisoned() });
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+    drop(v_obj);
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -645,9 +1347,9 @@ fn raw_byte_constructor_checks_lengths_and_target_sizes() {
         assert!(result.is_err());
     }
 
-    assert!(std::panic::catch_unwind(|| CollectionStorage::raw_value(0, true)).is_err());
+    assert!(std::panic::catch_unwind(|| ElementSpec::raw_value(0, true)).is_err());
     if cfg!(any(target_arch = "x86", target_arch = "aarch64")) {
-        assert!(std::panic::catch_unwind(|| CollectionStorage::raw_value(16, true)).is_err());
+        assert!(std::panic::catch_unwind(|| ElementSpec::raw_value(16, true)).is_err());
     }
 }
 
@@ -869,24 +1571,11 @@ fn typed_maps_preserve_hstring_and_interface_outputs() {
 
 #[test]
 fn typed_maps_handle_struct_keys_and_values() {
-    use windows_collections::IMap;
     let table = MetadataTable::new();
     let point = table.struct_type(
         "Windows.Graphics.PointInt32",
         &[table.i32_type(), table.i32_type()],
     );
-    if cfg!(target_arch = "x86") {
-        for (key, value) in [
-            (&point, table.i32_type()),
-            (&table.i32_type(), point.clone()),
-        ] {
-            assert!(
-                crate::map::create_map_from_values(&[], key, &value, table.map_iids(key, &value))
-                    .is_err()
-            );
-        }
-        return;
-    }
     let object = crate::map::create_map_from_values(
         &[(WinRTValue::I32(7), pair(&point, 1, 2))],
         &table.i32_type(),
@@ -922,7 +1611,7 @@ fn typed_maps_handle_struct_keys_and_values() {
 }
 
 #[test]
-fn maps_reject_unsupported_shapes_iid_sets_and_cross_table_handles() {
+fn maps_support_all_pod_shapes_and_reject_invalid_iids_and_cross_table_handles() {
     let table = MetadataTable::new();
     let scalar = table.i32_type();
     let point = table.struct_type(
@@ -931,16 +1620,12 @@ fn maps_reject_unsupported_shapes_iid_sets_and_cross_table_handles() {
     );
     let large = table.struct_type("Windows.Graphics.RectInt32", &vec![scalar.clone(); 4]);
     let odd = table.struct_type("Test.Odd", &vec![table.u8_type(); 3]);
-    for (element, supported) in [
-        (point, cfg!(target_arch = "x86_64")),
-        (large, false),
-        (odd, cfg!(not(target_arch = "x86_64"))),
-    ] {
+    let with_guid = table.struct_type("Test.WithGuid", &[table.guid_type(), table.u8_type()]);
+    for element in [point, large, odd, with_guid] {
         for (key, value) in [(&element, &scalar), (&scalar, &element)] {
-            assert_eq!(
+            assert!(
                 crate::map::create_map_from_values(&[], key, value, table.map_iids(key, value))
-                    .is_ok(),
-                supported
+                    .is_ok()
             );
         }
     }
