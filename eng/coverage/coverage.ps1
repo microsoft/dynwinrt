@@ -16,9 +16,12 @@ param(
     [ValidateSet("All", "RustCore", "RustCodegenLib", "RustCodegenTests", "Python", "JavaScript", "Report")]
     [string]$Phase = "All",
     [string[]]$CollectorInputs = @(),
+    [ValidateSet("RustCore", "RustCodegenLib", "RustCodegenTests", "Python", "JavaScript")]
+    [string[]]$RequiredPhases = @(),
     [switch]$ValidateOnly,
     [switch]$SkipE2E,
-    [switch]$SkipCom
+    [switch]$SkipCom,
+    [switch]$RequireCom
 )
 
 $ErrorActionPreference = "Stop"
@@ -49,6 +52,8 @@ $jsComReport = Join-Path $jsReport "generated-classic-com"
 $jsTemp = Join-Path $output "raw\javascript"
 $rustRaw = Join-Path $output "raw\rust"
 $objectsRaw = Join-Path $output "raw\objects"
+$collectorManifestName = "collector-manifest.json"
+$validCollectorPhases = @("RustCore", "RustCodegenLib", "RustCodegenTests", "Python", "JavaScript")
 $pythonConfig = Join-Path $PSScriptRoot "python-coveragerc"
 $repositoryArtifactRoot = Join-Path $root "artifacts"
 $outputMarker = Join-Path $output ".dynwinrt-coverage-output"
@@ -438,8 +443,11 @@ function Get-CargoCompiledArtifacts {
 
 function Export-CollectorRustData {
     param(
+        [Parameter(Mandatory = $true)]
+        [string]$PhaseName,
         [string]$ProfileDirectory,
         [string[]]$ObjectPaths,
+        [bool]$ComCollected = $false,
         [switch]$ArchiveObjects
     )
 
@@ -487,6 +495,79 @@ function Export-CollectorRustData {
             Copy-Item -LiteralPath $objectPath -Destination $objectsRaw -Force
         }
     }
+
+    $manifest = [ordered]@{
+        schema = 1
+        phase = $PhaseName
+        target = $script:cargoTarget
+        skipE2E = [bool]$SkipE2E
+        skipCom = [bool]$SkipCom
+        comCollected = [bool]$ComCollected
+        profrawCount = $profiles.Count
+        objectCount = $resolvedObjects.Count
+    }
+    $manifest | ConvertTo-Json -Depth 4 |
+        Set-Content -LiteralPath (Join-Path $output $collectorManifestName) -Encoding utf8
+}
+
+function Resolve-ReportCollectorInputs {
+    param(
+        [string[]]$Inputs,
+        [string]$OutputPath
+    )
+
+    if (-not $Inputs -or $Inputs.Count -eq 0) {
+        throw "-Phase Report requires one or more -CollectorInputs directories"
+    }
+    $resolved = [System.Collections.Generic.List[string]]::new()
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($inputPath in $Inputs) {
+        if ([string]::IsNullOrWhiteSpace($inputPath)) {
+            throw "Collector input directory cannot be empty"
+        }
+        if (-not (Test-Path -LiteralPath $inputPath -PathType Container)) {
+            throw "Collector input directory does not exist: $inputPath"
+        }
+        $fullInput = Get-NormalizedPath (Resolve-Path -LiteralPath $inputPath).Path
+        if ((Test-PathContains $OutputPath $fullInput) -or (Test-PathContains $fullInput $OutputPath)) {
+            throw "Collector input directory cannot overlap OutputDirectory: $fullInput"
+        }
+        if (-not $seen.Add($fullInput)) {
+            throw "Duplicate collector input directory: $fullInput"
+        }
+        $resolved.Add($fullInput)
+    }
+    return @($resolved)
+}
+
+function Read-CollectorManifest {
+    param([string]$InputDirectory)
+
+    $manifestPath = Join-Path $InputDirectory $collectorManifestName
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        throw "Collector input is missing ${collectorManifestName}: $InputDirectory"
+    }
+    try {
+        $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw "Collector manifest is not valid JSON ($manifestPath): $($_.Exception.Message)"
+    }
+    if ($null -eq $manifest -or [int]$manifest.schema -ne 1) {
+        throw "Unsupported collector manifest schema in $manifestPath"
+    }
+    if ([string]::IsNullOrWhiteSpace($manifest.phase) -or ($manifest.phase -notin $validCollectorPhases)) {
+        throw "Invalid collector phase '$($manifest.phase)' in $manifestPath"
+    }
+    if ([string]::IsNullOrWhiteSpace($manifest.target)) {
+        throw "Missing collector target in $manifestPath"
+    }
+    if ([int]$manifest.profrawCount -lt 1) {
+        throw "Collector '$($manifest.phase)' manifest recorded zero .profraw files ($manifestPath)"
+    }
+    if ([int]$manifest.objectCount -lt 1) {
+        throw "Collector '$($manifest.phase)' manifest recorded zero instrumented binaries ($manifestPath)"
+    }
+    return $manifest
 }
 
 function Invoke-RustCoverageReports {
@@ -698,6 +779,17 @@ $scriptError = $null
 $objectExtractRoot = $null
 try {
     Set-Location $root
+    if ($RequireCom -and ($SkipCom -or $SkipE2E)) {
+        throw "-RequireCom cannot be combined with -SkipCom or -SkipE2E"
+    }
+    if ($Phase -in @("All", "JavaScript") -and $RequireCom -and -not $Win32Winmd) {
+        throw "-RequireCom requires -Win32Winmd or DYNWINRT_WIN32_WINMD"
+    }
+    $resolvedCollectorInputs = @()
+    if ($Phase -eq "Report") {
+        $resolvedCollectorInputs = @(Resolve-ReportCollectorInputs -Inputs $CollectorInputs -OutputPath $output)
+    }
+
     if ($Phase -in @("All", "Python", "JavaScript") -and -not $SkipE2E) {
         $e2eGeneratedByCoverage = $true
         if (Test-Path -LiteralPath $e2eGenerated) {
@@ -737,7 +829,8 @@ try {
         $pythonReport,
         $jsReport,
         (Join-Path $output "raw"),
-        (Join-Path $output "summary.md")
+        (Join-Path $output "summary.md"),
+        (Join-Path $output $collectorManifestName)
     )) {
         if (Test-Path -LiteralPath $ownedOutput) {
             Assert-NoReparsePointTree $ownedOutput
@@ -939,7 +1032,7 @@ try {
             } finally {
                 try {
                     $objects = Get-CargoCompiledArtifacts -CargoArguments $cargoTestArgs
-                    Export-CollectorRustData -ProfileDirectory $profileDirectory -ObjectPaths $objects
+                    Export-CollectorRustData -PhaseName "RustCore" -ProfileDirectory $profileDirectory -ObjectPaths $objects
                 } catch {
                     if (-not $pipelineError) { $pipelineError = $_ }
                     else { Write-Warning "RustCore artifact export also failed: $($_.Exception.Message)" }
@@ -969,7 +1062,7 @@ try {
             } finally {
                 try {
                     $objects = Get-CargoCompiledArtifacts -CargoArguments $cargoTestArgs
-                    Export-CollectorRustData -ProfileDirectory $profileDirectory -ObjectPaths $objects
+                    Export-CollectorRustData -PhaseName "RustCodegenLib" -ProfileDirectory $profileDirectory -ObjectPaths $objects
                 } catch {
                     if (-not $pipelineError) { $pipelineError = $_ }
                     else { Write-Warning "RustCodegenLib artifact export also failed: $($_.Exception.Message)" }
@@ -1010,7 +1103,7 @@ try {
             } finally {
                 try {
                     $objects = Get-CargoCompiledArtifacts -CargoArguments $cargoBuildArgs -IntegrationTestsOnly
-                    Export-CollectorRustData -ProfileDirectory $profileDirectory -ObjectPaths $objects -ArchiveObjects
+                    Export-CollectorRustData -PhaseName "RustCodegenTests" -ProfileDirectory $profileDirectory -ObjectPaths $objects -ArchiveObjects
                 } catch {
                     if (-not $pipelineError) { $pipelineError = $_ }
                     else { Write-Warning "RustCodegenTests artifact export also failed: $($_.Exception.Message)" }
@@ -1115,7 +1208,7 @@ try {
                     if (-not $SkipE2E -or (Test-Path -LiteralPath $coverageCodegen -PathType Leaf)) {
                         $objects += $coverageCodegen
                     }
-                    Export-CollectorRustData -ProfileDirectory $profileDirectory -ObjectPaths $objects
+                    Export-CollectorRustData -PhaseName "Python" -ProfileDirectory $profileDirectory -ObjectPaths $objects
                 } catch {
                     if (-not $pipelineError) { $pipelineError = $_ }
                     else { Write-Warning "Python native coverage export also failed: $($_.Exception.Message)" }
@@ -1218,7 +1311,8 @@ try {
                     if (-not $SkipE2E -or (Test-Path -LiteralPath $coverageCodegen -PathType Leaf)) {
                         $objects += $coverageCodegen
                     }
-                    Export-CollectorRustData -ProfileDirectory $profileDirectory -ObjectPaths $objects
+                    $comCollected = $comCoverageExpected -and (Test-Path -LiteralPath (Join-Path $jsComReport "coverage-summary.json") -PathType Leaf)
+                    Export-CollectorRustData -PhaseName "JavaScript" -ProfileDirectory $profileDirectory -ObjectPaths $objects -ComCollected:$comCollected
                 } catch {
                     if (-not $pipelineError) { $pipelineError = $_ }
                     else { Write-Warning "JavaScript native coverage export also failed: $($_.Exception.Message)" }
@@ -1227,47 +1321,68 @@ try {
         }
 
         "Report" {
-            if ($CollectorInputs.Count -eq 0) {
-                throw "-Phase Report requires one or more -CollectorInputs directories"
-            }
             $winrtCoverageExpected = -not $SkipE2E
-            $comCoverageExpected = -not $SkipE2E -and -not $SkipCom
-            $profileDirectory = Initialize-LlvmCovEnvironment -ProfilePrefix "report"
-            # cargo-llvm-cov 0.8.7 discovers workspace .exe/.dll objects by walking
-            # <llvm-cov-target>/<triple>/coverage; stage each collector into its own
-            # deps/<index> slot so identically named binaries (e.g. dynwinrt-codegen.exe)
-            # never collide while preserving Cargo target stems.
-            $profileDirBase = Join-Path $profileDirectory "$($script:cargoTarget)\coverage"
-            $objectExtractRoot = Join-Path $profileDirBase "deps"
-            if (Test-Path -LiteralPath $objectExtractRoot) {
-                Remove-Item -LiteralPath $objectExtractRoot -Recurse -Force
-            }
-            New-LiteralDirectory @($profileDirectory, $profileDirBase, $objectExtractRoot)
-            Get-ChildItem -LiteralPath $profileDirectory -Filter "*.profraw" -File -ErrorAction SilentlyContinue |
-                Remove-Item -Force
-            Get-ChildItem -LiteralPath $profileDirectory -Filter "*.profdata" -File -ErrorAction SilentlyContinue |
-                Remove-Item -Force
+            $comCoverageExpected = [bool]$RequireCom
+            # Isolate llvm-cov report staging under $scratchRoot so Report never mutates
+            # or scans the caller's workspace target/ directory.
+            $reportLlvmCovTarget = Join-Path $scratchRoot "llvm-cov-target"
+            $reportProfileBase = Join-Path $reportLlvmCovTarget "$($script:cargoTarget)\coverage"
+            $objectExtractRoot = Join-Path $reportProfileBase "deps"
+            New-LiteralDirectory @($reportLlvmCovTarget, $reportProfileBase, $objectExtractRoot)
+            $env:CARGO_LLVM_COV_TARGET_DIR = $reportLlvmCovTarget
+            Remove-Item Env:CARGO_LLVM_COV_BUILD_DIR -ErrorAction SilentlyContinue
 
             $collectorIndex = 0
             $collectedObjects = [System.Collections.Generic.List[string]]::new()
+            $stagedProfrawCount = 0
+            $seenPhases = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            $collectorErrors = [System.Collections.Generic.List[string]]::new()
+            $jsManifest = $null
             try {
-                foreach ($inputPath in $CollectorInputs) {
-                    if (-not (Test-Path -LiteralPath $inputPath -PathType Container)) {
-                        throw "Collector input directory does not exist: $inputPath"
+                foreach ($resolvedInput in $resolvedCollectorInputs) {
+                    $manifest = $null
+                    try {
+                        $manifest = Read-CollectorManifest -InputDirectory $resolvedInput
+                    } catch {
+                        $collectorErrors.Add($_.Exception.Message)
                     }
-                    $resolvedInput = (Resolve-Path -LiteralPath $inputPath).Path
 
-                    $inputProfrawDir = Join-Path $resolvedInput "raw\rust"
-                    if (Test-Path -LiteralPath $inputProfrawDir -PathType Container) {
-                        $profraws = @(Get-ChildItem -LiteralPath $inputProfrawDir -Filter "*.profraw" -File)
-                        foreach ($profraw in $profraws) {
-                            $targetName = "c$collectorIndex-$($profraw.Name)"
-                            Copy-Item -LiteralPath $profraw.FullName -Destination (Join-Path $profileDirectory $targetName) -Force
-                            Copy-Item -LiteralPath $profraw.FullName -Destination (Join-Path $rustRaw $targetName) -Force
+                    $phaseLabel = if ($manifest) { $manifest.phase } else { Split-Path -Leaf $resolvedInput }
+                    if ($manifest) {
+                        if (-not $seenPhases.Add($manifest.phase)) {
+                            $collectorErrors.Add("Duplicate coverage collector phase: $($manifest.phase)")
+                        }
+                        if ($manifest.target -cne $script:cargoTarget) {
+                            $collectorErrors.Add("Collector '$($manifest.phase)' target '$($manifest.target)' does not match expected target '$($script:cargoTarget)'")
+                        }
+                        if ([bool]$manifest.skipE2E -ne [bool]$SkipE2E) {
+                            $collectorErrors.Add("Collector '$($manifest.phase)' skipE2E=$([bool]$manifest.skipE2E) does not match Report skipE2E=$([bool]$SkipE2E)")
+                        }
+                        if ($manifest.phase -eq "JavaScript") {
+                            $jsManifest = $manifest
                         }
                     }
 
+                    $inputProfrawDir = Join-Path $resolvedInput "raw\rust"
+                    $profraws = if (Test-Path -LiteralPath $inputProfrawDir -PathType Container) {
+                        @(Get-ChildItem -LiteralPath $inputProfrawDir -Filter "*.profraw" -File)
+                    } else {
+                        @()
+                    }
+                    if ($profraws.Count -eq 0) {
+                        $collectorErrors.Add("Collector '$phaseLabel' is missing Rust .profraw files: $resolvedInput")
+                    } elseif ($manifest -and $profraws.Count -ne [int]$manifest.profrawCount) {
+                        $collectorErrors.Add("Collector '$phaseLabel' expected $($manifest.profrawCount) .profraw file(s), found $($profraws.Count)")
+                    }
+                    foreach ($profraw in $profraws) {
+                        $targetName = "c$collectorIndex-$($profraw.Name)"
+                        Copy-Item -LiteralPath $profraw.FullName -Destination (Join-Path $reportLlvmCovTarget $targetName) -Force
+                        Copy-Item -LiteralPath $profraw.FullName -Destination (Join-Path $rustRaw $targetName) -Force
+                        $stagedProfrawCount++
+                    }
+
                     $inputObjectsDir = Join-Path $resolvedInput "raw\objects"
+                    $slotObjects = [System.Collections.Generic.List[string]]::new()
                     if (Test-Path -LiteralPath $inputObjectsDir -PathType Container) {
                         $slotDir = Join-Path $objectExtractRoot "$collectorIndex"
                         New-LiteralDirectory $slotDir
@@ -1285,8 +1400,14 @@ try {
                             Copy-Item -LiteralPath $binary.FullName -Destination $slotDir -Force
                         }
                         foreach ($extracted in @(Get-ChildItem -LiteralPath $slotDir -File -Recurse | Where-Object { $_.Extension -in @(".exe", ".dll") } | Sort-Object FullName)) {
+                            $slotObjects.Add($extracted.FullName)
                             $collectedObjects.Add($extracted.FullName)
                         }
+                    }
+                    if ($slotObjects.Count -eq 0) {
+                        $collectorErrors.Add("Collector '$phaseLabel' is missing instrumented Rust binaries: $resolvedInput")
+                    } elseif ($manifest -and $slotObjects.Count -ne [int]$manifest.objectCount) {
+                        $collectorErrors.Add("Collector '$phaseLabel' expected $($manifest.objectCount) instrumented binary file(s), found $($slotObjects.Count)")
                     }
 
                     $inputPythonDir = Join-Path $resolvedInput "python"
@@ -1311,31 +1432,60 @@ try {
                     $collectorIndex++
                 }
 
-                if ($collectedObjects.Count -eq 0) {
-                    throw "No instrumented Rust coverage binaries were found in collector inputs"
+                foreach ($requiredPhase in $RequiredPhases) {
+                    if (-not $seenPhases.Contains($requiredPhase)) {
+                        $collectorErrors.Add("Missing required coverage collector phase: $requiredPhase")
+                    }
                 }
 
-                Invoke-RustCoverageReports `
-                    -ProfileDirectory $profileDirectory `
-                    -RequireWinrtImplementation:$winrtCoverageExpected
+                if ($RequireCom) {
+                    $comCoverageExpected = $true
+                    if ($jsManifest -and (-not [bool]$jsManifest.comCollected -or [bool]$jsManifest.skipCom)) {
+                        $collectorErrors.Add("JavaScript collector did not collect Classic COM coverage as required by -RequireCom")
+                    }
+                } elseif (-not $SkipE2E -and -not $SkipCom -and $jsManifest) {
+                    $comCoverageExpected = [bool]$jsManifest.comCollected
+                } else {
+                    $comCoverageExpected = $false
+                }
+
+                if ($stagedProfrawCount -gt 0 -and $collectedObjects.Count -gt 0) {
+                    if (Get-Command cargo-llvm-cov -ErrorAction SilentlyContinue) {
+                        try {
+                            Invoke-RustCoverageReports `
+                                -ProfileDirectory $reportLlvmCovTarget `
+                                -RequireWinrtImplementation:$winrtCoverageExpected
+                        } catch {
+                            $collectorErrors.Add($_.Exception.Message)
+                        }
+                    } elseif ($collectorErrors.Count -eq 0) {
+                        throw "cargo-llvm-cov 0.8.7 is required. Run: cargo install cargo-llvm-cov --version 0.8.7 --locked"
+                    }
+                } elseif ($collectorErrors.Count -eq 0) {
+                    $collectorErrors.Add("No instrumented Rust coverage data was found in collector inputs")
+                }
 
                 if (-not (Test-Path -LiteralPath (Join-Path $pythonReport "coverage.json") -PathType Leaf)) {
-                    throw "Missing Python aggregate coverage summary from collector inputs"
+                    $collectorErrors.Add("Missing Python aggregate coverage summary from collector inputs")
                 }
                 if ($winrtCoverageExpected) {
                     foreach ($requiredPythonLayer in @($pythonRuntimeReport, $pythonWinrtReport, $pythonImplementationReport)) {
                         if (-not (Test-Path -LiteralPath (Join-Path $requiredPythonLayer "coverage.json") -PathType Leaf)) {
-                            throw "Missing Python coverage layer summary: $requiredPythonLayer"
+                            $collectorErrors.Add("Missing Python coverage layer summary: $requiredPythonLayer")
                         }
                     }
                 }
                 if (-not (Test-Path -LiteralPath (Join-Path $jsReport "coverage-summary.json") -PathType Leaf)) {
-                    throw "Missing JavaScript aggregate coverage summary from collector inputs"
+                    $collectorErrors.Add("Missing JavaScript aggregate coverage summary from collector inputs")
                 }
                 foreach ($requiredJsLayer in @(Get-JavaScriptCoverageLayers)) {
                     if (-not (Test-Path -LiteralPath (Join-Path $requiredJsLayer.Path "coverage-summary.json") -PathType Leaf)) {
-                        throw "Missing JavaScript coverage layer summary: $($requiredJsLayer.Name)"
+                        $collectorErrors.Add("Missing JavaScript coverage layer summary: $($requiredJsLayer.Name)")
                     }
+                }
+
+                if ($collectorErrors.Count -gt 0) {
+                    throw ($collectorErrors -join "; ")
                 }
             } catch {
                 $pipelineError = $_

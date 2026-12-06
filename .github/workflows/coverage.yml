@@ -24,11 +24,10 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
 
 concurrency:
   group: coverage-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   coverage-rust-core:
@@ -310,7 +309,8 @@ jobs:
         run: |
           .\eng\coverage\coverage.ps1 `
             -Phase JavaScript `
-            -Win32Winmd $env:DYNWINRT_WIN32_WINMD
+            -Win32Winmd $env:DYNWINRT_WIN32_WINMD `
+            -RequireCom
       - name: Upload JavaScript coverage data
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -322,6 +322,9 @@ jobs:
 
   coverage:
     if: ${{ always() }}
+    permissions:
+      contents: read
+      pull-requests: write
     needs:
       - coverage-rust-core
       - coverage-rust-codegen-lib
@@ -369,7 +372,9 @@ jobs:
             }
             .\eng\coverage\coverage.ps1 `
               -Phase Report `
-              -CollectorInputs $inputs
+              -CollectorInputs $inputs `
+              -RequiredPhases RustCore,RustCodegenLib,RustCodegenTests,Python,JavaScript `
+              -RequireCom
           } catch {
             $mergeError = $_
           }

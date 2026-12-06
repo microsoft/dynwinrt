@@ -490,6 +490,14 @@ class WorkflowTests(unittest.TestCase):
         coverage = yaml.safe_load(
             (ROOT / ".github/workflows/coverage.yml").read_text(encoding="utf-8")
         )
+        self.assertEqual(coverage["permissions"], {"contents": "read"})
+        self.assertEqual(
+            coverage["concurrency"],
+            {
+                "group": "coverage-${{ github.ref }}",
+                "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+            },
+        )
         cov_jobs = coverage["jobs"]
         expected_collectors = {
             "coverage-rust-core",
@@ -501,9 +509,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(set(cov_jobs), expected_collectors | {"coverage"})
         gate = cov_jobs["coverage"]
         self.assertEqual(gate["if"], "${{ always() }}")
+        self.assertEqual(gate["permissions"], {"contents": "read", "pull-requests": "write"})
         self.assertEqual(set(gate["needs"]), expected_collectors)
         for collector in expected_collectors:
             self.assertNotIn("needs", cov_jobs[collector])
+            self.assertNotIn("permissions", cov_jobs[collector])
             uploads = [
                 step for step in cov_jobs[collector]["steps"]
                 if step.get("uses", "").startswith("actions/upload-artifact@")
@@ -511,11 +521,18 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(len(uploads), 1)
             self.assertTrue(uploads[0]["with"]["name"].startswith("coverage-part-"))
             self.assertEqual(uploads[0]["if"], "always()")
+        js_collect_step, = [
+            step for step in cov_jobs["coverage-js"]["steps"]
+            if "-Phase JavaScript" in step.get("run", "")
+        ]
+        self.assertIn("-RequireCom", js_collect_step["run"])
         merge_step, = [
             step for step in gate["steps"]
             if step.get("id") == "coverage"
         ]
         self.assertIn("-Phase Report", merge_step["run"])
+        self.assertIn("-RequiredPhases RustCore,RustCodegenLib,RustCodegenTests,Python,JavaScript", merge_step["run"])
+        self.assertIn("-RequireCom", merge_step["run"])
         self.assertIn("COLLECTOR_NEEDS", merge_step["env"])
         final_uploads = [
             step for step in gate["steps"]
