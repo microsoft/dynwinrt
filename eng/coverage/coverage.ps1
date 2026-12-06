@@ -13,6 +13,9 @@ param(
     [double]$MinPythonLineCoverage = 70,
     [ValidateRange(0, 100)]
     [double]$MinJavaScriptLineCoverage = 18,
+    [ValidateSet("All", "RustCore", "RustCodegenLib", "RustCodegenTests", "Python", "JavaScript", "Report")]
+    [string]$Phase = "All",
+    [string[]]$CollectorInputs = @(),
     [switch]$ValidateOnly,
     [switch]$SkipE2E,
     [switch]$SkipCom
@@ -45,6 +48,7 @@ $jsImplementationReport = Join-Path $jsReport "generated-implementations"
 $jsComReport = Join-Path $jsReport "generated-classic-com"
 $jsTemp = Join-Path $output "raw\javascript"
 $rustRaw = Join-Path $output "raw\rust"
+$objectsRaw = Join-Path $output "raw\objects"
 $pythonConfig = Join-Path $PSScriptRoot "python-coveragerc"
 $repositoryArtifactRoot = Join-Path $root "artifacts"
 $outputMarker = Join-Path $output ".dynwinrt-coverage-output"
@@ -349,78 +353,252 @@ function Get-JavaScriptCoverageLayers {
     }
 }
 
+function Resolve-CargoTarget {
+    if ($CargoTarget) {
+        return $CargoTarget
+    }
+    $hostLine = & rustc -vV | Where-Object { $_ -like "host:*" }
+    if (-not $hostLine) { throw "Could not determine the Rust host target" }
+    return ($hostLine -split ":", 2)[1].Trim()
+}
+
+function Initialize-LlvmCovEnvironment {
+    param([string]$ProfilePrefix = "")
+
+    if (-not (Get-Command cargo-llvm-cov -ErrorAction SilentlyContinue)) {
+        throw "cargo-llvm-cov 0.8.7 is required. Run: cargo install cargo-llvm-cov --version 0.8.7 --locked"
+    }
+    $env:CARGO_INCREMENTAL = "0"
+    $env:LLVM_PROFILE_FILE_NAME = if ($ProfilePrefix) {
+        "dynwinrt-$ProfilePrefix-%p-%m.profraw"
+    } else {
+        "dynwinrt-%p-%m.profraw"
+    }
+    $coverageEnvironment = (
+        & cargo llvm-cov show-env --pwsh --target $script:cargoTarget | Out-String
+    )
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo llvm-cov show-env failed"
+    }
+    Invoke-Expression $coverageEnvironment
+    return (Split-Path -Parent $env:LLVM_PROFILE_FILE)
+}
+
+function Get-CargoCompiledArtifacts {
+    param([string[]]$CargoArguments)
+
+    $lines = & cargo @CargoArguments --no-run --message-format=json
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo $($CargoArguments -join ' ') --no-run --message-format=json failed with exit code $LASTEXITCODE"
+    }
+    $paths = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($line in $lines) {
+        if (-not $line -or -not $line.StartsWith("{")) {
+            continue
+        }
+        try {
+            $message = $line | ConvertFrom-Json -ErrorAction Stop
+        } catch {
+            continue
+        }
+        if ($message.reason -ne "compiler-artifact") {
+            continue
+        }
+        if (
+            $message.target -and (
+                ($message.target.kind -contains "custom-build") -or
+                ($message.target.kind -contains "proc-macro")
+            )
+        ) {
+            continue
+        }
+        if (-not $message.manifest_path -or -not (Test-PathContains $root $message.manifest_path)) {
+            continue
+        }
+        if ($message.executable -and (Test-Path -LiteralPath $message.executable -PathType Leaf)) {
+            [void]$paths.Add((Resolve-Path -LiteralPath $message.executable).Path)
+        }
+    }
+    $result = @($paths | Sort-Object)
+    if ($result.Count -eq 0) {
+        throw "No instrumented Cargo binary artifacts were discovered for: cargo $($CargoArguments -join ' ')"
+    }
+    return $result
+}
+
+function Export-CollectorRustData {
+    param(
+        [string]$ProfileDirectory,
+        [string[]]$ObjectPaths,
+        [switch]$ArchiveObjects
+    )
+
+    $profiles = @(
+        Get-ChildItem -LiteralPath $ProfileDirectory -Filter "*.profraw" -File -ErrorAction SilentlyContinue
+    )
+    if ($profiles.Count -eq 0) {
+        throw "No Rust .profraw files were produced in $ProfileDirectory"
+    }
+    New-LiteralDirectory @($rustRaw, $objectsRaw)
+    Copy-Item -LiteralPath $profiles.FullName -Destination $rustRaw -Force
+
+    $resolvedObjects = @(
+        foreach ($objectPath in $ObjectPaths) {
+            if (-not (Test-Path -LiteralPath $objectPath -PathType Leaf)) {
+                throw "Missing instrumented coverage object binary: $objectPath"
+            }
+            (Resolve-Path -LiteralPath $objectPath).Path
+        }
+    ) | Select-Object -Unique
+    if ($resolvedObjects.Count -eq 0) {
+        throw "No instrumented coverage object binaries were exported"
+    }
+
+    if ($ArchiveObjects) {
+        $stageDir = Join-Path $scratchRoot "objects-stage"
+        New-LiteralDirectory $stageDir
+        foreach ($objectPath in $resolvedObjects) {
+            Copy-Item -LiteralPath $objectPath -Destination $stageDir -Force
+        }
+        $tarVersion = (& tar --version 2>&1 | Out-String)
+        if ($tarVersion -match "zstd") {
+            $archivePath = Join-Path $objectsRaw "objects.tar.zst"
+            Invoke-Step "Archive instrumented coverage binaries (zstd)" {
+                & tar --zstd -cf $archivePath -C $stageDir .
+            }
+        } else {
+            $archivePath = Join-Path $objectsRaw "objects.tar.gz"
+            Invoke-Step "Archive instrumented coverage binaries (gzip)" {
+                & tar -czf $archivePath -C $stageDir .
+            }
+        }
+    } else {
+        foreach ($objectPath in $resolvedObjects) {
+            Copy-Item -LiteralPath $objectPath -Destination $objectsRaw -Force
+        }
+    }
+}
+
+function Invoke-RustCoverageReports {
+    param(
+        [string]$ProfileDirectory,
+        [string[]]$ExtraObjects = @(),
+        [switch]$RequireWinrtImplementation
+    )
+
+    $profiles = @(
+        Get-ChildItem -LiteralPath $ProfileDirectory -Filter "*.profraw" -File -ErrorAction SilentlyContinue
+    )
+    if ($profiles.Count -eq 0) {
+        throw "No Rust .profraw files were produced"
+    }
+    New-LiteralDirectory @($rustReport, $rustRaw)
+    foreach ($profile in $profiles) {
+        $destination = Join-Path $rustRaw $profile.Name
+        if (-not (Get-NormalizedPath $profile.FullName).Equals(
+            (Get-NormalizedPath $destination),
+            [StringComparison]::OrdinalIgnoreCase
+        )) {
+            Copy-Item -LiteralPath $profile.FullName -Destination $destination -Force
+        }
+    }
+
+    $objectArgs = @()
+    foreach ($objectPath in $ExtraObjects) {
+        $objectArgs += @("--object", $objectPath)
+    }
+
+    Invoke-Step "Rust HTML coverage report" {
+        & cargo llvm-cov report --profile coverage --target $script:cargoTarget --failure-mode any `
+            @objectArgs --html --output-dir $rustReport
+    }
+    Invoke-Step "Rust LCOV coverage report" {
+        & cargo llvm-cov report --profile coverage --target $script:cargoTarget --failure-mode any `
+            @objectArgs --lcov --output-path (Join-Path $rustReport "lcov.info")
+    }
+    Invoke-Step "Rust Cobertura coverage report" {
+        & cargo llvm-cov report --profile coverage --target $script:cargoTarget --failure-mode any `
+            @objectArgs --cobertura --output-path (Join-Path $rustReport "cobertura.xml")
+    }
+    Invoke-Step "Rust JSON coverage summary" {
+        & cargo llvm-cov report --profile coverage --target $script:cargoTarget --failure-mode any `
+            @objectArgs --json --summary-only --output-path (Join-Path $rustReport "summary.json")
+    }
+
+    $lcov = Get-Content -LiteralPath (Join-Path $rustReport "lcov.info") -Raw
+    Assert-NativeSourceCoverage -Lcov $lcov -RequireWinrtImplementation:$RequireWinrtImplementation
+}
+
+function Invoke-PythonCoverageReports {
+    $pythonData = @(Get-ChildItem -LiteralPath $pythonReport -Filter ".coverage.*" -File -ErrorAction SilentlyContinue)
+    if ($pythonData.Count -eq 0) {
+        throw "No Python coverage data was produced"
+    }
+    $pythonReportArgs = @(
+        "--root", $root,
+        "--output", $pythonReport,
+        "--config", $pythonConfig
+    )
+    if ($winrtCoverageExpected) {
+        $pythonReportArgs += "--require-generated"
+    }
+    Invoke-Step "Python aggregate and per-family coverage reports" {
+        & $script:pythonExe (Join-Path $PSScriptRoot "python_coverage.py") @pythonReportArgs
+    }
+}
+
+function Invoke-JavaScriptCoverageReports {
+    $jsData = @(Get-ChildItem -LiteralPath $jsTemp -Filter "*.json" -File -ErrorAction SilentlyContinue)
+    if ($jsData.Count -eq 0) {
+        throw "No V8 coverage data was produced"
+    }
+    $layers = @(Get-JavaScriptCoverageLayers)
+    $aggregateIncludes = @($layers | ForEach-Object { $_.Includes })
+
+    Write-JavaScriptCoverageReport `
+        -Name "JavaScript aggregate" `
+        -ReportDirectory $jsReport `
+        -Includes $aggregateIncludes `
+        -RequiredSourcePattern "bindings[\\/]js[\\/]dist[\\/]index\.js"
+    foreach ($layer in $layers) {
+        Write-JavaScriptCoverageReport `
+            -Name $layer.Name `
+            -ReportDirectory $layer.Path `
+            -Includes $layer.Includes `
+            -RequiredSourcePattern $layer.RequiredSourcePattern
+    }
+}
+
+function Initialize-IsolatedPython {
+    param([string[]]$Packages)
+
+    $basePython = Resolve-Python
+    New-LiteralDirectory $scratchRoot
+    Invoke-Step "Create isolated Python coverage environment" {
+        & $basePython -m venv $pythonEnvironment
+    }
+    $script:pythonExe = (Resolve-Path -LiteralPath (Join-Path $pythonEnvironment "Scripts\python.exe")).Path
+    $env:VIRTUAL_ENV = $pythonEnvironment
+    $env:PATH = "$(Join-Path $pythonEnvironment 'Scripts');$env:PATH"
+
+    Invoke-Step "Upgrade isolated Python pip" {
+        & $script:pythonExe -m pip install "pip>=25.1,<27" --quiet
+    }
+    Invoke-Step "Install Python coverage dependencies" {
+        & $script:pythonExe -m pip install @Packages --quiet
+    }
+}
+
 function Write-Reports {
     Stop-PythonCoverage
     Remove-Item Env:NODE_V8_COVERAGE -ErrorAction SilentlyContinue
 
     $profileDirectory = Split-Path -Parent $env:LLVM_PROFILE_FILE
-    $profiles = @(
-        Get-ChildItem -LiteralPath $profileDirectory -Filter "*.profraw" -File -ErrorAction SilentlyContinue
-    )
-    if ($profiles.Count -gt 0) {
-        New-LiteralDirectory @($rustReport, $rustRaw)
-        Copy-Item -LiteralPath $profiles.FullName -Destination $rustRaw -Force
-
-        Invoke-Step "Rust HTML coverage report" {
-            & cargo llvm-cov report --profile coverage --target $script:cargoTarget --failure-mode any `
-                --html --output-dir $rustReport
-        }
-        Invoke-Step "Rust LCOV coverage report" {
-            & cargo llvm-cov report --profile coverage --target $script:cargoTarget --failure-mode any `
-                --lcov --output-path (Join-Path $rustReport "lcov.info")
-        }
-        Invoke-Step "Rust Cobertura coverage report" {
-            & cargo llvm-cov report --profile coverage --target $script:cargoTarget --failure-mode any `
-                --cobertura --output-path (Join-Path $rustReport "cobertura.xml")
-        }
-        Invoke-Step "Rust JSON coverage summary" {
-            & cargo llvm-cov report --profile coverage --target $script:cargoTarget --failure-mode any `
-                --json --summary-only --output-path (Join-Path $rustReport "summary.json")
-        }
-
-        $lcov = Get-Content -LiteralPath (Join-Path $rustReport "lcov.info") -Raw
-        Assert-NativeSourceCoverage -Lcov $lcov -RequireWinrtImplementation:$winrtCoverageExpected
-    } else {
-        throw "No Rust .profraw files were produced"
-    }
-
-    $pythonData = @(Get-ChildItem -LiteralPath $pythonReport -Filter ".coverage.*" -File -ErrorAction SilentlyContinue)
-    if ($pythonData.Count -gt 0) {
-        $pythonReportArgs = @(
-            "--root", $root,
-            "--output", $pythonReport,
-            "--config", $pythonConfig
-        )
-        if ($winrtCoverageExpected) {
-            $pythonReportArgs += "--require-generated"
-        }
-        Invoke-Step "Python aggregate and per-family coverage reports" {
-            & $script:pythonExe (Join-Path $PSScriptRoot "python_coverage.py") @pythonReportArgs
-        }
-    } else {
-        throw "No Python coverage data was produced"
-    }
-
-    $jsData = @(Get-ChildItem -LiteralPath $jsTemp -Filter "*.json" -File -ErrorAction SilentlyContinue)
-    if ($jsData.Count -gt 0) {
-        $layers = @(Get-JavaScriptCoverageLayers)
-        $aggregateIncludes = @($layers | ForEach-Object { $_.Includes })
-
-        Write-JavaScriptCoverageReport `
-            -Name "JavaScript aggregate" `
-            -ReportDirectory $jsReport `
-            -Includes $aggregateIncludes `
-            -RequiredSourcePattern "bindings[\\/]js[\\/]dist[\\/]index\.js"
-        foreach ($layer in $layers) {
-            Write-JavaScriptCoverageReport `
-                -Name $layer.Name `
-                -ReportDirectory $layer.Path `
-                -Includes $layer.Includes `
-                -RequiredSourcePattern $layer.RequiredSourcePattern
-        }
-    } else {
-        throw "No V8 coverage data was produced"
-    }
+    Invoke-RustCoverageReports `
+        -ProfileDirectory $profileDirectory `
+        -RequireWinrtImplementation:$winrtCoverageExpected
+    Invoke-PythonCoverageReports
+    Invoke-JavaScriptCoverageReports
 }
 
 function Get-CoverageSummaryMarkdown {
@@ -513,9 +691,10 @@ if ($ValidateOnly) {
 }
 
 $scriptError = $null
+$objectExtractRoot = $null
 try {
     Set-Location $root
-    if (-not $SkipE2E) {
+    if ($Phase -in @("All", "Python", "JavaScript") -and -not $SkipE2E) {
         $e2eGeneratedByCoverage = $true
         if (Test-Path -LiteralPath $e2eGenerated) {
             Remove-Item -LiteralPath $e2eGenerated -Recurse -Force
@@ -561,190 +740,581 @@ try {
             Remove-Item -LiteralPath $ownedOutput -Recurse -Force
         }
     }
-    New-LiteralDirectory @($rustReport, $rustRaw, $pythonReport, $jsTemp)
-    $env:LLVM_PROFILE_FILE = Join-Path $rustRaw "dynwinrt-%p-%m.profraw"
+    New-LiteralDirectory @($rustReport, $rustRaw, $pythonReport, $jsTemp, $scratchRoot)
 
-    $basePython = Resolve-Python
-    New-LiteralDirectory $scratchRoot
-    Invoke-Step "Create isolated Python coverage environment" {
-        & $basePython -m venv $pythonEnvironment
-    }
-    $script:pythonExe = (Resolve-Path -LiteralPath (Join-Path $pythonEnvironment "Scripts\python.exe")).Path
-    $env:VIRTUAL_ENV = $pythonEnvironment
-    $env:PATH = "$(Join-Path $pythonEnvironment 'Scripts');$env:PATH"
-    $script:cargoTarget = if ($CargoTarget) {
-        $CargoTarget
-    } else {
-        $hostLine = & rustc -vV | Where-Object { $_ -like "host:*" }
-        if (-not $hostLine) { throw "Could not determine the Rust host target" }
-        ($hostLine -split ":", 2)[1].Trim()
+    $script:cargoTarget = Resolve-CargoTarget
+    if ($Win32Winmd) {
+        $resolvedWinmd = (Resolve-Path -LiteralPath $Win32Winmd).Path
+        $env:DYNWINRT_WIN32_WINMD = $resolvedWinmd
+        $env:DYNWINRT_REQUIRE_WIN32_METADATA = "1"
     }
 
-    try {
-        if (-not (Get-Command cargo-llvm-cov -ErrorAction SilentlyContinue)) {
-            throw "cargo-llvm-cov 0.8.7 is required. Run: cargo install cargo-llvm-cov --version 0.8.7 --locked"
-        }
-        if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-            throw "Node.js is required"
-        }
-
-        Invoke-Step "Upgrade isolated Python pip" {
-            & $script:pythonExe -m pip install "pip>=25.1,<27" --quiet
-        }
-        Invoke-Step "Install Python coverage dependencies" {
-            & $script:pythonExe -m pip install `
-                "coverage[toml]>=7.15,<8" `
-                "maturin>=1.11,<2" `
-                "mypy>=1.13,<2" `
-                "pytest>=8.3.5" `
-                --quiet
-        }
-        Invoke-Step "Python coverage report regression tests" {
-            & $script:pythonExe -m unittest discover -s eng\coverage -p test_python_coverage.py
-        }
-        Invoke-Step "Install JavaScript dependencies" {
-            Push-Location (Join-Path $root "bindings\js")
+    switch ($Phase) {
+        "All" {
+            $env:LLVM_PROFILE_FILE = Join-Path $rustRaw "dynwinrt-%p-%m.profraw"
+            Initialize-IsolatedPython -Packages @(
+                "coverage[toml]>=7.15,<8",
+                "maturin>=1.11,<2",
+                "mypy>=1.13,<2",
+                "pytest>=8.3.5"
+            )
             try {
-                & npm ci --no-audit --no-fund
-            } finally {
-                Pop-Location
-            }
-        }
-
-        if ($Win32Winmd) {
-            $resolvedWinmd = (Resolve-Path -LiteralPath $Win32Winmd).Path
-            $env:DYNWINRT_WIN32_WINMD = $resolvedWinmd
-            $env:DYNWINRT_REQUIRE_WIN32_METADATA = "1"
-        }
-
-        $env:CARGO_INCREMENTAL = "0"
-        $env:LLVM_PROFILE_FILE_NAME = "dynwinrt-%p-%m.profraw"
-        $coverageEnvironment = (
-            & cargo llvm-cov show-env --pwsh --target $script:cargoTarget | Out-String
-        )
-        if ($LASTEXITCODE -ne 0) {
-            throw "cargo llvm-cov show-env failed"
-        }
-        Invoke-Expression $coverageEnvironment
-
-        Invoke-Step "Clean previous Rust coverage data" {
-            & cargo llvm-cov clean --workspace
-        }
-        Invoke-Step "Rust workspace tests" {
-            & cargo test `
-                -p dynwinrt-com-contracts `
-                -p dynwinrt-win32-contracts `
-                -p dynwinrt `
-                -p dynwinrt-codegen `
-                -p dynwinrt-py `
-                -p jswinrt_rs `
-                --profile coverage `
-                --target $script:cargoTarget
-        }
-        Invoke-Step "Build instrumented Python binding" {
-            Push-Location (Join-Path $root "bindings\py")
-            try {
-                & $script:pythonExe -m maturin develop --profile coverage `
-                    --target $script:cargoTarget
-            } finally {
-                Pop-Location
-            }
-        }
-        Invoke-Step "Build instrumented JavaScript binding" {
-            Prepare-JavaScriptOutput
-            Push-Location (Join-Path $root "bindings\js")
-            try {
-                $napi = Join-Path $root "bindings\js\node_modules\.bin\napi.cmd"
-                if (-not (Test-Path -LiteralPath $napi)) {
-                    throw "NAPI CLI is missing: $napi"
+                if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+                    throw "Node.js is required"
                 }
-                & $napi build --no-const-enum --profile coverage --platform `
-                    --target $script:cargoTarget -o dist
-                if ($LASTEXITCODE -ne 0) { return }
-                & npm run build:entrypoints --silent
+                Invoke-Step "Python coverage report regression tests" {
+                    & $script:pythonExe -m unittest discover -s eng\coverage -p test_python_coverage.py
+                }
+                Invoke-Step "Install JavaScript dependencies" {
+                    Push-Location (Join-Path $root "bindings\js")
+                    try {
+                        & npm ci --no-audit --no-fund
+                    } finally {
+                        Pop-Location
+                    }
+                }
+
+                $null = Initialize-LlvmCovEnvironment
+                Invoke-Step "Clean previous Rust coverage data" {
+                    & cargo llvm-cov clean --workspace
+                }
+                Invoke-Step "Rust workspace tests" {
+                    & cargo test `
+                        -p dynwinrt-com-contracts `
+                        -p dynwinrt-win32-contracts `
+                        -p dynwinrt `
+                        -p dynwinrt-codegen `
+                        -p dynwinrt-py `
+                        -p jswinrt_rs `
+                        --profile coverage `
+                        --target $script:cargoTarget
+                }
+                Invoke-Step "Build instrumented Python binding" {
+                    Push-Location (Join-Path $root "bindings\py")
+                    try {
+                        & $script:pythonExe -m maturin develop --profile coverage `
+                            --target $script:cargoTarget
+                    } finally {
+                        Pop-Location
+                    }
+                }
+                Invoke-Step "Build instrumented JavaScript binding" {
+                    Prepare-JavaScriptOutput
+                    Push-Location (Join-Path $root "bindings\js")
+                    try {
+                        $napi = Join-Path $root "bindings\js\node_modules\.bin\napi.cmd"
+                        if (-not (Test-Path -LiteralPath $napi)) {
+                            throw "NAPI CLI is missing: $napi"
+                        }
+                        & $napi build --no-const-enum --profile coverage --platform `
+                            --target $script:cargoTarget -o dist
+                        if ($LASTEXITCODE -ne 0) { return }
+                        & npm run build:entrypoints --silent
+                    } finally {
+                        Pop-Location
+                    }
+                }
+
+                $env:COVERAGE_FILE = Join-Path $pythonReport ".coverage"
+                & $script:pythonExe -m coverage erase
+                if ($LASTEXITCODE -ne 0) {
+                    throw "coverage erase failed"
+                }
+                $env:COVERAGE_PROCESS_START = $pythonConfig
+                $sitePackages = (
+                    & $script:pythonExe -c "import sysconfig; print(sysconfig.get_path('purelib'))"
+                ).Trim()
+                $pythonStartup = Join-Path $sitePackages "dynwinrt_coverage.pth"
+                Set-Content -LiteralPath $pythonStartup -Value "import coverage; coverage.process_startup()" -Encoding ascii
+
+                $env:NODE_V8_COVERAGE = $jsTemp
+
+                Invoke-Step "Python binding tests" {
+                    & $script:pythonExe -m pytest bindings\py\tests -q
+                }
+                Invoke-Step "Python stubtest" {
+                    & $script:pythonExe bindings\py\tests\run_stubtest.py dynwinrt `
+                        --allowlist bindings\py\stubtest_allowlist.txt `
+                        --ignore-disjoint-bases
+                }
+                Invoke-Step "JavaScript binding tests" {
+                    Push-Location (Join-Path $root "bindings\js")
+                    try {
+                        & npm test -- --no-color
+                    } finally {
+                        Pop-Location
+                    }
+                }
+
+                if (-not $SkipE2E) {
+                    $winrtCoverageExpected = $true
+                    $languages = @("py", "ts")
+                    if (-not $SkipCom -and $env:DYNWINRT_WIN32_WINMD) {
+                        $languages += "com"
+                        $comCoverageExpected = $true
+                    }
+                    $coverageCodegen = Join-Path $env:CARGO_TARGET_DIR "$($script:cargoTarget)\coverage\dynwinrt-codegen.exe"
+                    if (-not (Test-Path -LiteralPath $coverageCodegen -PathType Leaf)) {
+                        Invoke-Step "Build instrumented codegen CLI" {
+                            & cargo build -p dynwinrt-codegen --profile coverage --target $script:cargoTarget
+                        }
+                    }
+                    Invoke-Step "Cross-language E2E tests" {
+                        & (Join-Path $root "tests\e2e\e2e_test.ps1") `
+                            -SkipBuild `
+                            -KeepGenerated `
+                            -Codegen $coverageCodegen `
+                            -CargoProfile coverage `
+                            -CargoTarget $script:cargoTarget `
+                            -Python $script:pythonExe `
+                            -Suite all `
+                            -Lang $languages
+                    }
+                }
+            } catch {
+                $pipelineError = $_
+                Write-Warning "Coverage test pipeline failed: $($_.Exception.Message)"
             } finally {
-                Pop-Location
+                try {
+                    Write-Reports
+                } catch {
+                    if (-not $pipelineError) {
+                        $pipelineError = $_
+                    } else {
+                        Write-Warning "Coverage report generation also failed: $($_.Exception.Message)"
+                    }
+                }
+                try {
+                    Stop-PythonCoverage
+                } catch {
+                    if (-not $pipelineError) {
+                        $pipelineError = $_
+                    } else {
+                        Write-Warning "Coverage cleanup also failed: $($_.Exception.Message)"
+                    }
+                }
+                try {
+                    Write-CoverageSummary
+                } catch {
+                    if (-not $pipelineError) {
+                        $pipelineError = $_
+                    } else {
+                        Write-Warning "Coverage summary generation also failed: $($_.Exception.Message)"
+                    }
+                }
             }
         }
 
-        $env:COVERAGE_FILE = Join-Path $pythonReport ".coverage"
-        & $script:pythonExe -m coverage erase
-        if ($LASTEXITCODE -ne 0) {
-            throw "coverage erase failed"
-        }
-        $env:COVERAGE_PROCESS_START = $pythonConfig
-        $sitePackages = (
-            & $script:pythonExe -c "import sysconfig; print(sysconfig.get_path('purelib'))"
-        ).Trim()
-        $pythonStartup = Join-Path $sitePackages "dynwinrt_coverage.pth"
-        Set-Content -LiteralPath $pythonStartup -Value "import coverage; coverage.process_startup()" -Encoding ascii
-
-        $env:NODE_V8_COVERAGE = $jsTemp
-
-        Invoke-Step "Python binding tests" {
-            & $script:pythonExe -m pytest bindings\py\tests -q
-        }
-        Invoke-Step "Python stubtest" {
-            & $script:pythonExe bindings\py\tests\run_stubtest.py dynwinrt `
-                --allowlist bindings\py\stubtest_allowlist.txt `
-                --ignore-disjoint-bases
-        }
-        Invoke-Step "JavaScript binding tests" {
-            Push-Location (Join-Path $root "bindings\js")
+        "RustCore" {
+            $profileDirectory = Initialize-LlvmCovEnvironment -ProfilePrefix "rust-core"
+            $cargoTestArgs = @(
+                "test",
+                "-p", "dynwinrt-com-contracts",
+                "-p", "dynwinrt-win32-contracts",
+                "-p", "dynwinrt",
+                "-p", "dynwinrt-py",
+                "-p", "jswinrt_rs",
+                "--profile", "coverage",
+                "--target", $script:cargoTarget
+            )
             try {
-                & npm test -- --no-color
+                Invoke-Step "Clean previous Rust coverage data" {
+                    & cargo llvm-cov clean --workspace
+                }
+                Invoke-Step "Rust core and native binding tests" {
+                    & cargo @cargoTestArgs
+                }
+            } catch {
+                $pipelineError = $_
+                Write-Warning "RustCore coverage collector failed: $($_.Exception.Message)"
             } finally {
-                Pop-Location
+                try {
+                    $objects = Get-CargoCompiledArtifacts -CargoArguments $cargoTestArgs
+                    Export-CollectorRustData -ProfileDirectory $profileDirectory -ObjectPaths $objects
+                } catch {
+                    if (-not $pipelineError) { $pipelineError = $_ }
+                    else { Write-Warning "RustCore artifact export also failed: $($_.Exception.Message)" }
+                }
             }
         }
 
-        if (-not $SkipE2E) {
-            $winrtCoverageExpected = $true
-            $languages = @("py", "ts")
-            if (-not $SkipCom -and $env:DYNWINRT_WIN32_WINMD) {
-                $languages += "com"
-                $comCoverageExpected = $true
-            }
-            Invoke-Step "Cross-language E2E tests" {
-                & (Join-Path $root "tests\e2e\e2e_test.ps1") `
-                    -SkipBuild `
-                    -KeepGenerated `
-                    -CargoProfile coverage `
-                    -CargoTarget $script:cargoTarget `
-                    -Python $script:pythonExe `
-                    -Suite all `
-                    -Lang $languages
+        "RustCodegenLib" {
+            $profileDirectory = Initialize-LlvmCovEnvironment -ProfilePrefix "rust-codegen-lib"
+            $cargoTestArgs = @(
+                "test",
+                "-p", "dynwinrt-codegen",
+                "--lib", "--bins",
+                "--profile", "coverage",
+                "--target", $script:cargoTarget
+            )
+            try {
+                Invoke-Step "Clean previous Rust coverage data" {
+                    & cargo llvm-cov clean --workspace
+                }
+                Invoke-Step "Rust codegen unit tests (--lib --bins)" {
+                    & cargo @cargoTestArgs
+                }
+            } catch {
+                $pipelineError = $_
+                Write-Warning "RustCodegenLib coverage collector failed: $($_.Exception.Message)"
+            } finally {
+                try {
+                    $objects = Get-CargoCompiledArtifacts -CargoArguments $cargoTestArgs
+                    Export-CollectorRustData -ProfileDirectory $profileDirectory -ObjectPaths $objects
+                } catch {
+                    if (-not $pipelineError) { $pipelineError = $_ }
+                    else { Write-Warning "RustCodegenLib artifact export also failed: $($_.Exception.Message)" }
+                }
             }
         }
-    } catch {
-        $pipelineError = $_
-        Write-Warning "Coverage test pipeline failed: $($_.Exception.Message)"
-    } finally {
-        try {
-            Write-Reports
-        } catch {
-            if (-not $pipelineError) {
+
+        "RustCodegenTests" {
+            Initialize-IsolatedPython -Packages @("mypy>=1.13,<2")
+            $env:DYNWINRT_TEST_PYTHON = $script:pythonExe
+            $profileDirectory = Initialize-LlvmCovEnvironment -ProfilePrefix "rust-codegen-tests"
+            $cargoBuildArgs = @(
+                "test",
+                "-p", "dynwinrt-codegen",
+                "--tests",
+                "--profile", "coverage",
+                "--target", $script:cargoTarget
+            )
+            try {
+                if (-not (Get-Command cargo-nextest -ErrorAction SilentlyContinue)) {
+                    throw "cargo-nextest is required for RustCodegenTests coverage phase"
+                }
+                Invoke-Step "Clean previous Rust coverage data" {
+                    & cargo llvm-cov clean --workspace
+                }
+                Invoke-Step "Rust codegen integration tests (nextest)" {
+                    & cargo nextest run `
+                        --no-fail-fast `
+                        --cargo-profile coverage `
+                        --target $script:cargoTarget `
+                        -p dynwinrt-codegen `
+                        --tests
+                }
+            } catch {
                 $pipelineError = $_
-            } else {
-                Write-Warning "Coverage report generation also failed: $($_.Exception.Message)"
+                Write-Warning "RustCodegenTests coverage collector failed: $($_.Exception.Message)"
+            } finally {
+                try {
+                    $objects = Get-CargoCompiledArtifacts -CargoArguments $cargoBuildArgs
+                    Export-CollectorRustData -ProfileDirectory $profileDirectory -ObjectPaths $objects -ArchiveObjects
+                } catch {
+                    if (-not $pipelineError) { $pipelineError = $_ }
+                    else { Write-Warning "RustCodegenTests artifact export also failed: $($_.Exception.Message)" }
+                }
             }
         }
-        try {
-            Stop-PythonCoverage
-        } catch {
-            if (-not $pipelineError) {
+
+        "Python" {
+            Initialize-IsolatedPython -Packages @(
+                "coverage[toml]>=7.15,<8",
+                "maturin>=1.11,<2",
+                "mypy>=1.13,<2",
+                "pytest>=8.3.5"
+            )
+            $profileDirectory = Initialize-LlvmCovEnvironment -ProfilePrefix "python"
+            $coverageCodegen = Join-Path $env:CARGO_TARGET_DIR "$($script:cargoTarget)\coverage\dynwinrt-codegen.exe"
+            $pyDll = Join-Path $env:CARGO_TARGET_DIR "$($script:cargoTarget)\coverage\dynwinrt.dll"
+            try {
+                Invoke-Step "Python coverage report regression tests" {
+                    & $script:pythonExe -m unittest discover -s eng\coverage -p test_python_coverage.py
+                }
+                Invoke-Step "Clean previous Rust coverage data" {
+                    & cargo llvm-cov clean --workspace
+                }
+                Invoke-Step "Build instrumented codegen CLI" {
+                    & cargo build -p dynwinrt-codegen --profile coverage --target $script:cargoTarget
+                }
+                Invoke-Step "Build instrumented Python binding" {
+                    Push-Location (Join-Path $root "bindings\py")
+                    try {
+                        & $script:pythonExe -m maturin develop --profile coverage `
+                            --target $script:cargoTarget
+                    } finally {
+                        Pop-Location
+                    }
+                }
+
+                $env:COVERAGE_FILE = Join-Path $pythonReport ".coverage"
+                & $script:pythonExe -m coverage erase
+                if ($LASTEXITCODE -ne 0) { throw "coverage erase failed" }
+                $env:COVERAGE_PROCESS_START = $pythonConfig
+                $sitePackages = (
+                    & $script:pythonExe -c "import sysconfig; print(sysconfig.get_path('purelib'))"
+                ).Trim()
+                $pythonStartup = Join-Path $sitePackages "dynwinrt_coverage.pth"
+                Set-Content -LiteralPath $pythonStartup -Value "import coverage; coverage.process_startup()" -Encoding ascii
+
+                Invoke-Step "Python binding tests" {
+                    & $script:pythonExe -m pytest bindings\py\tests -q
+                }
+                Invoke-Step "Python stubtest" {
+                    & $script:pythonExe bindings\py\tests\run_stubtest.py dynwinrt `
+                        --allowlist bindings\py\stubtest_allowlist.txt `
+                        --ignore-disjoint-bases
+                }
+                if (-not $SkipE2E) {
+                    $winrtCoverageExpected = $true
+                    Invoke-Step "Python WinRT E2E tests" {
+                        & (Join-Path $root "tests\e2e\e2e_test.ps1") `
+                            -SkipBuild `
+                            -KeepGenerated `
+                            -Codegen $coverageCodegen `
+                            -CargoProfile coverage `
+                            -CargoTarget $script:cargoTarget `
+                            -Python $script:pythonExe `
+                            -Suite all `
+                            -Lang @("py")
+                    }
+                }
+            } catch {
                 $pipelineError = $_
-            } else {
-                Write-Warning "Coverage cleanup also failed: $($_.Exception.Message)"
+                Write-Warning "Python coverage collector failed: $($_.Exception.Message)"
+            } finally {
+                try {
+                    Stop-PythonCoverage
+                } catch {
+                    if (-not $pipelineError) { $pipelineError = $_ }
+                }
+                try {
+                    Invoke-PythonCoverageReports
+                } catch {
+                    if (-not $pipelineError) { $pipelineError = $_ }
+                    else { Write-Warning "Python report generation also failed: $($_.Exception.Message)" }
+                }
+                try {
+                    $resolvedPyBinary = if (Test-Path -LiteralPath $pyDll -PathType Leaf) {
+                        $pyDll
+                    } elseif ($sitePackages) {
+                        @(Get-ChildItem -LiteralPath (Join-Path $sitePackages "dynwinrt") -Filter "*.pyd" -File -ErrorAction SilentlyContinue |
+                            Select-Object -First 1 -ExpandProperty FullName)[0]
+                    } else {
+                        $null
+                    }
+                    $objects = @()
+                    if ($resolvedPyBinary) { $objects += $resolvedPyBinary }
+                    if (-not $SkipE2E -or (Test-Path -LiteralPath $coverageCodegen -PathType Leaf)) {
+                        $objects += $coverageCodegen
+                    }
+                    Export-CollectorRustData -ProfileDirectory $profileDirectory -ObjectPaths $objects
+                } catch {
+                    if (-not $pipelineError) { $pipelineError = $_ }
+                    else { Write-Warning "Python native coverage export also failed: $($_.Exception.Message)" }
+                }
             }
         }
-        try {
-            Write-CoverageSummary
-        } catch {
-            if (-not $pipelineError) {
+
+        "JavaScript" {
+            $profileDirectory = Initialize-LlvmCovEnvironment -ProfilePrefix "javascript"
+            $coverageCodegen = Join-Path $env:CARGO_TARGET_DIR "$($script:cargoTarget)\coverage\dynwinrt-codegen.exe"
+            $jsDll = Join-Path $env:CARGO_TARGET_DIR "$($script:cargoTarget)\coverage\jswinrt_rs.dll"
+            try {
+                if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+                    throw "Node.js is required"
+                }
+                Invoke-Step "Install JavaScript dependencies" {
+                    Push-Location (Join-Path $root "bindings\js")
+                    try {
+                        & npm ci --no-audit --no-fund
+                    } finally {
+                        Pop-Location
+                    }
+                }
+                Invoke-Step "Clean previous Rust coverage data" {
+                    & cargo llvm-cov clean --workspace
+                }
+                Invoke-Step "Build instrumented codegen CLI" {
+                    & cargo build -p dynwinrt-codegen --profile coverage --target $script:cargoTarget
+                }
+                Invoke-Step "Build instrumented JavaScript binding" {
+                    Prepare-JavaScriptOutput
+                    Push-Location (Join-Path $root "bindings\js")
+                    try {
+                        $napi = Join-Path $root "bindings\js\node_modules\.bin\napi.cmd"
+                        if (-not (Test-Path -LiteralPath $napi)) {
+                            throw "NAPI CLI is missing: $napi"
+                        }
+                        & $napi build --no-const-enum --profile coverage --platform `
+                            --target $script:cargoTarget -o dist
+                        if ($LASTEXITCODE -ne 0) { return }
+                        & npm run build:entrypoints --silent
+                    } finally {
+                        Pop-Location
+                    }
+                }
+
+                $env:NODE_V8_COVERAGE = $jsTemp
+                Invoke-Step "JavaScript binding tests" {
+                    Push-Location (Join-Path $root "bindings\js")
+                    try {
+                        & npm test -- --no-color
+                    } finally {
+                        Pop-Location
+                    }
+                }
+                if (-not $SkipE2E) {
+                    $winrtCoverageExpected = $true
+                    $languages = @("ts")
+                    if (-not $SkipCom -and $env:DYNWINRT_WIN32_WINMD) {
+                        $languages += "com"
+                        $comCoverageExpected = $true
+                    }
+                    Invoke-Step "JavaScript and Classic COM E2E tests" {
+                        & (Join-Path $root "tests\e2e\e2e_test.ps1") `
+                            -SkipBuild `
+                            -KeepGenerated `
+                            -Codegen $coverageCodegen `
+                            -CargoProfile coverage `
+                            -CargoTarget $script:cargoTarget `
+                            -Suite all `
+                            -Lang $languages
+                    }
+                }
+            } catch {
                 $pipelineError = $_
-            } else {
-                Write-Warning "Coverage summary generation also failed: $($_.Exception.Message)"
+                Write-Warning "JavaScript coverage collector failed: $($_.Exception.Message)"
+            } finally {
+                Remove-Item Env:NODE_V8_COVERAGE -ErrorAction SilentlyContinue
+                try {
+                    Invoke-JavaScriptCoverageReports
+                } catch {
+                    if (-not $pipelineError) { $pipelineError = $_ }
+                    else { Write-Warning "JavaScript report generation also failed: $($_.Exception.Message)" }
+                }
+                try {
+                    $objects = @($jsDll)
+                    if (-not $SkipE2E -or (Test-Path -LiteralPath $coverageCodegen -PathType Leaf)) {
+                        $objects += $coverageCodegen
+                    }
+                    Export-CollectorRustData -ProfileDirectory $profileDirectory -ObjectPaths $objects
+                } catch {
+                    if (-not $pipelineError) { $pipelineError = $_ }
+                    else { Write-Warning "JavaScript native coverage export also failed: $($_.Exception.Message)" }
+                }
+            }
+        }
+
+        "Report" {
+            if ($CollectorInputs.Count -eq 0) {
+                throw "-Phase Report requires one or more -CollectorInputs directories"
+            }
+            $winrtCoverageExpected = -not $SkipE2E
+            $comCoverageExpected = -not $SkipE2E -and -not $SkipCom
+            $profileDirectory = Initialize-LlvmCovEnvironment -ProfilePrefix "report"
+            $profileDirBase = Join-Path $env:CARGO_TARGET_DIR "$($script:cargoTarget)\coverage"
+            New-LiteralDirectory @($profileDirectory, $profileDirBase)
+            Get-ChildItem -LiteralPath $profileDirectory -Filter "*.profraw" -File -ErrorAction SilentlyContinue |
+                Remove-Item -Force
+            Get-ChildItem -LiteralPath $profileDirectory -Filter "*.profdata" -File -ErrorAction SilentlyContinue |
+                Remove-Item -Force
+
+            $extractParent = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $scratchRoot }
+            $objectExtractRoot = Join-Path $extractParent "cov-obj-$PID-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+            New-LiteralDirectory $objectExtractRoot
+
+            $collectorIndex = 0
+            $collectedObjects = [System.Collections.Generic.List[string]]::new()
+            try {
+                foreach ($inputPath in $CollectorInputs) {
+                    if (-not (Test-Path -LiteralPath $inputPath -PathType Container)) {
+                        throw "Collector input directory does not exist: $inputPath"
+                    }
+                    $resolvedInput = (Resolve-Path -LiteralPath $inputPath).Path
+
+                    $inputProfrawDir = Join-Path $resolvedInput "raw\rust"
+                    if (Test-Path -LiteralPath $inputProfrawDir -PathType Container) {
+                        $profraws = @(Get-ChildItem -LiteralPath $inputProfrawDir -Filter "*.profraw" -File)
+                        foreach ($profraw in $profraws) {
+                            $targetName = "c$collectorIndex-$($profraw.Name)"
+                            Copy-Item -LiteralPath $profraw.FullName -Destination (Join-Path $profileDirectory $targetName) -Force
+                            Copy-Item -LiteralPath $profraw.FullName -Destination (Join-Path $rustRaw $targetName) -Force
+                        }
+                    }
+
+                    $inputObjectsDir = Join-Path $resolvedInput "raw\objects"
+                    if (Test-Path -LiteralPath $inputObjectsDir -PathType Container) {
+                        $slotDir = Join-Path $objectExtractRoot "$collectorIndex"
+                        New-LiteralDirectory $slotDir
+                        foreach ($archive in @(Get-ChildItem -LiteralPath $inputObjectsDir -Filter "*.tar.zst" -File)) {
+                            Invoke-Step "Extract coverage binaries from $($archive.Name)" {
+                                & tar --zstd -xf $archive.FullName -C $slotDir
+                            }
+                        }
+                        foreach ($archive in @(Get-ChildItem -LiteralPath $inputObjectsDir -Filter "*.tar.gz" -File)) {
+                            Invoke-Step "Extract coverage binaries from $($archive.Name)" {
+                                & tar -xzf $archive.FullName -C $slotDir
+                            }
+                        }
+                        foreach ($binary in @(Get-ChildItem -LiteralPath $inputObjectsDir -File | Where-Object { $_.Extension -in @(".exe", ".dll", ".pyd", ".node") })) {
+                            Copy-Item -LiteralPath $binary.FullName -Destination $slotDir -Force
+                        }
+                        foreach ($extracted in @(Get-ChildItem -LiteralPath $slotDir -File -Recurse | Where-Object { $_.Extension -in @(".exe", ".dll", ".pyd", ".node") } | Sort-Object FullName)) {
+                            $collectedObjects.Add($extracted.FullName)
+                        }
+                    }
+
+                    $inputPythonDir = Join-Path $resolvedInput "python"
+                    if (Test-Path -LiteralPath (Join-Path $inputPythonDir "coverage.json") -PathType Leaf) {
+                        Copy-Item -Path (Join-Path $inputPythonDir "*") -Destination $pythonReport -Recurse -Force
+                    }
+
+                    $inputJsDir = Join-Path $resolvedInput "javascript"
+                    if (Test-Path -LiteralPath (Join-Path $inputJsDir "coverage-summary.json") -PathType Leaf) {
+                        New-LiteralDirectory $jsReport
+                        Copy-Item -Path (Join-Path $inputJsDir "*") -Destination $jsReport -Recurse -Force
+                    }
+
+                    $inputJsRawDir = Join-Path $resolvedInput "raw\javascript"
+                    if (Test-Path -LiteralPath $inputJsRawDir -PathType Container) {
+                        $jsRawFiles = @(Get-ChildItem -LiteralPath $inputJsRawDir -File)
+                        if ($jsRawFiles.Count -gt 0) {
+                            Copy-Item -LiteralPath $jsRawFiles.FullName -Destination $jsTemp -Force
+                        }
+                    }
+
+                    $collectorIndex++
+                }
+
+                if ($collectedObjects.Count -eq 0) {
+                    throw "No instrumented Rust coverage binaries were found in collector inputs"
+                }
+
+                Invoke-RustCoverageReports `
+                    -ProfileDirectory $profileDirectory `
+                    -ExtraObjects @($collectedObjects) `
+                    -RequireWinrtImplementation:$winrtCoverageExpected
+
+                if (-not (Test-Path -LiteralPath (Join-Path $pythonReport "coverage.json") -PathType Leaf)) {
+                    throw "Missing Python aggregate coverage summary from collector inputs"
+                }
+                if ($winrtCoverageExpected) {
+                    foreach ($requiredPythonLayer in @($pythonRuntimeReport, $pythonWinrtReport, $pythonImplementationReport)) {
+                        if (-not (Test-Path -LiteralPath (Join-Path $requiredPythonLayer "coverage.json") -PathType Leaf)) {
+                            throw "Missing Python coverage layer summary: $requiredPythonLayer"
+                        }
+                    }
+                }
+                if (-not (Test-Path -LiteralPath (Join-Path $jsReport "coverage-summary.json") -PathType Leaf)) {
+                    throw "Missing JavaScript aggregate coverage summary from collector inputs"
+                }
+                foreach ($requiredJsLayer in @(Get-JavaScriptCoverageLayers)) {
+                    if (-not (Test-Path -LiteralPath (Join-Path $requiredJsLayer.Path "coverage-summary.json") -PathType Leaf)) {
+                        throw "Missing JavaScript coverage layer summary: $($requiredJsLayer.Name)"
+                    }
+                }
+            } catch {
+                $pipelineError = $_
+                Write-Warning "Coverage report merge failed: $($_.Exception.Message)"
+            } finally {
+                try {
+                    Write-CoverageSummary
+                } catch {
+                    if (-not $pipelineError) { $pipelineError = $_ }
+                    else { Write-Warning "Coverage summary generation also failed: $($_.Exception.Message)" }
+                }
             }
         }
     }
@@ -753,19 +1323,23 @@ try {
         throw $pipelineError
     }
 
-    Write-Host "`nCoverage reports:" -ForegroundColor Green
-    Write-Host "  Rust:       $(Join-Path $rustReport 'html\index.html')"
-    if (Test-Path -LiteralPath (Join-Path $pythonReport "html\index.html")) {
-        Write-Host "  Python:     $(Join-Path $pythonReport 'html\index.html')"
-    }
-    Write-Host "  JavaScript: $(Join-Path $jsReport 'index.html')"
-    Write-Host "    Runtime:  $(Join-Path $jsRuntimeReport 'index.html')"
-    if ($winrtCoverageExpected) {
-        Write-Host "    WinRT:    $(Join-Path $jsWinrtReport 'index.html')"
-        Write-Host "    Impl:     $(Join-Path $jsImplementationReport 'index.html')"
-    }
-    if ($comCoverageExpected) {
-        Write-Host "    COM:      $(Join-Path $jsComReport 'index.html')"
+    if ($Phase -in @("All", "Report")) {
+        Write-Host "`nCoverage reports:" -ForegroundColor Green
+        Write-Host "  Rust:       $(Join-Path $rustReport 'html\index.html')"
+        if (Test-Path -LiteralPath (Join-Path $pythonReport "html\index.html")) {
+            Write-Host "  Python:     $(Join-Path $pythonReport 'html\index.html')"
+        }
+        Write-Host "  JavaScript: $(Join-Path $jsReport 'index.html')"
+        Write-Host "    Runtime:  $(Join-Path $jsRuntimeReport 'index.html')"
+        if ($winrtCoverageExpected) {
+            Write-Host "    WinRT:    $(Join-Path $jsWinrtReport 'index.html')"
+            Write-Host "    Impl:     $(Join-Path $jsImplementationReport 'index.html')"
+        }
+        if ($comCoverageExpected) {
+            Write-Host "    COM:      $(Join-Path $jsComReport 'index.html')"
+        }
+    } else {
+        Write-Host "`nCoverage collector phase '$Phase' completed: $output" -ForegroundColor Green
     }
 } catch {
     $scriptError = $_
@@ -782,6 +1356,9 @@ try {
     try {
         if ($e2eGeneratedByCoverage -and (Test-Path -LiteralPath $e2eGenerated)) {
             Remove-Item -LiteralPath $e2eGenerated -Recurse -Force
+        }
+        if ($objectExtractRoot -and (Test-Path -LiteralPath $objectExtractRoot)) {
+            Remove-Item -LiteralPath $objectExtractRoot -Recurse -Force
         }
         if (Test-Path -LiteralPath $scratchRoot) {
             Remove-Item -LiteralPath $scratchRoot -Recurse -Force

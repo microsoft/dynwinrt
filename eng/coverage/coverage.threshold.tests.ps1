@@ -228,4 +228,16 @@ try {
     Remove-Item -LiteralPath $output -Recurse -Force
 }
 
+Write-Host "Validating Report phase fail-closed guards..."
+$reportOutput = Join-Path ([IO.Path]::GetTempPath()) "dynwinrt-report-phase-test-$([guid]::NewGuid().ToString('N'))"
+try {
+    Assert-ExpectedFailure {
+        & $coverageScript -OutputDirectory $reportOutput -Phase Report
+    } "-Phase Report requires one or more -CollectorInputs directories"
+} finally {
+    if (Test-Path -LiteralPath $reportOutput) {
+        Remove-Item -LiteralPath $reportOutput -Recurse -Force
+    }
+}
+
 Write-Host "Coverage threshold validation passed."
