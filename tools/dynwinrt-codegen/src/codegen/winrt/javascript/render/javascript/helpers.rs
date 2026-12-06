@@ -629,13 +629,9 @@ fn is_lossy_distinction(current: Option<&JsArgumentKind>, peer: Option<&JsArgume
             other => other,
         }
     }
-    if matches!(
-        (current, peer),
-        (
-            Some(JsArgumentKind::Reference { .. }),
-            Some(JsArgumentKind::Reference { .. })
-        )
-    ) && !kind_distinguishes(unwrap_ref(current), unwrap_ref(peer))
+    if (matches!(current, Some(JsArgumentKind::Reference { .. }))
+        || matches!(peer, Some(JsArgumentKind::Reference { .. })))
+        && !kind_distinguishes(unwrap_ref(current), unwrap_ref(peer))
     {
         return true;
     }

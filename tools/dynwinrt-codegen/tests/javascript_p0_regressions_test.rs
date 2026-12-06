@@ -3392,7 +3392,7 @@ fn review_round5_mapview_scope_gating_broad_reference_constraints_and_iref_same_
                     name: "PickRef".into(),
                     raw_name: "PickRefI32".into(),
                     vtable_index: 10,
-                    params: vec![param("value", iref_i32)],
+                    params: vec![param("value", iref_i32.clone())],
                     return_type: Some(TypeMeta::I32),
                     ..Default::default()
                 },
@@ -3401,6 +3401,26 @@ fn review_round5_mapview_scope_gating_broad_reference_constraints_and_iref_same_
                     raw_name: "PickRefU32".into(),
                     vtable_index: 11,
                     params: vec![param("value", iref_u32)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                // (4) One-sided Reference overlap: (number, string) vs (IReference<Int32>, boolean)
+                MethodMeta {
+                    name: "PairNum".into(),
+                    raw_name: "PairNumStr".into(),
+                    vtable_index: 12,
+                    params: vec![
+                        param("count", TypeMeta::I32),
+                        param("label", TypeMeta::String),
+                    ],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "PairNum".into(),
+                    raw_name: "PairRefBool".into(),
+                    vtable_index: 13,
+                    params: vec![param("count", iref_i32), param("enabled", TypeMeta::Bool)],
                     return_type: Some(TypeMeta::I32),
                     ..Default::default()
                 },
@@ -3570,6 +3590,11 @@ assert.equal(disp.pickRef(new IReference_UInt32(new MockVal('u32', [IREF_U32_IID
 assert.equal(disp.pickRef(new IReference_Int32(new MockVal('i32', [IREF_I32_IID]))), 10, 'IReference_Int32 wrapper hits slot 10');
 assert.equal(disp.pickRef(new MockVal('rawU32', [IREF_U32_IID])), 11, 'raw DynWinRtValue with IReference<UInt32> IID hits Pass 2 slot 11');
 assert.equal(disp.pickRef(42), 10, 'raw scalar falls through cleanly to primary slot 10');
+
+// (4) One-sided Reference overlap: (number, string) vs (IReference<Int32>, boolean)
+assert.equal(disp.pairNum(42, 'hi'), 12, 'pairNum(42, string) must hit (number, string) slot 12');
+assert.equal(disp.pairNum(42, true), 13, 'pairNum(42, true) must hit (IReference<Int32>, boolean) slot 13');
+assert.equal(disp.pairNum(null, true), 13, 'pairNum(null, true) must hit (IReference<Int32>, boolean) slot 13');
 "#,
         serde_json::to_string(&class_js).unwrap(),
         serde_json::to_string(&vec_map_view_js).unwrap(),
