@@ -302,7 +302,8 @@ than forcing every change through recent bug patterns.
   callback inference, null-safe `wrap_arg` / element wrapping (`Parameterized` /
   `Delegate` / `Object`), and exact `.d.ts` / `.pyi` and `dts_only` /
   `TYPE_CHECKING` import parity with runtime values—no missing symbols, unused
-  runtime `require()`s, or circular top-level imports.
+  runtime `require()`s, or circular top-level imports (including
+  eager-destructured `IID_*` / `*_PARAM_TYPES` cycles).
 
 ### 6. Packaging, native imports, `test-hooks` isolation & security
 - **Binary & import-table hygiene:** Production `.node` and `.pyd` artifacts
@@ -334,7 +335,13 @@ than forcing every change through recent bug patterns.
   types exercised by the change, inspect the actual generated
   `.js`/`.d.ts`/`.py`/`.pyi` files for correctness, imports, ergonomics, and
   backward compatibility, and run targeted typecheck (`tsc --strict`,
-  `mypy --strict`, `pyright`) or runtime smoke checks when feasible.
+  `mypy --strict`, `pyright`) or runtime smoke checks when feasible. When
+  locally inspecting generated CommonJS JS bindings, also smoke-load
+  (`require()`) generated modules in Node (especially newly flattened standalone
+  interfaces and event-bearing delegate pairs) and watch for
+  circular-dependency warnings or top-level eager-destructured `IID_*` /
+  `*_PARAM_TYPES` evaluating to `undefined` depending on module load order
+  (e.g., unused `IID_*` imports causing eager bare `require()` cycles).
 - **Fail-closed test gates & environment portability:** When adding or
   tightening `DYNWINRT_REQUIRE_*` gates, tool/metadata resolvers, or E2E
   scripts, verify: (a) explicitly configured tool or metadata paths
