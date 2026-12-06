@@ -79,10 +79,17 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
   }\n\
   const op = startOp();\n\
   const onAbort = signal ? () => { try { op.cancel(); } catch {} } : undefined;\n\
-  if (onAbort) { signal.addEventListener('abort', onAbort, { once: true }); if (signal.aborted) onAbort(); }\n\
-  const promise = op.toPromise()\n\
-    .then(convertResult ? (v) => convertResult(v) : () => undefined, (e) => { if (signal?.aborted) throw signal.reason; throw e; })\n\
-    .finally(() => { if (onAbort) signal.removeEventListener('abort', onAbort); });\n\
+  let promise;\n\
+  try {\n\
+    if (onAbort) { signal.addEventListener('abort', onAbort, { once: true }); if (signal.aborted) onAbort(); }\n\
+    promise = op.toPromise()\n\
+      .then(convertResult ? (v) => convertResult(v) : () => undefined, (e) => { if (signal?.aborted) throw signal.reason; throw e; })\n\
+      .finally(() => { if (onAbort) signal.removeEventListener('abort', onAbort); });\n\
+  } catch (error) {\n\
+    if (onAbort) { try { signal.removeEventListener('abort', onAbort); } catch {} }\n\
+    if (typeof op?.release === 'function') { try { op.release(); } catch {} }\n\
+    throw error;\n\
+  }\n\
   return Object.assign(promise, {\n\
     progress(cb) { op.onProgress(convertProgress ? (p) => cb(convertProgress(p)) : cb); return this; },\n\
     toPromise() { return promise; },\n\
@@ -90,7 +97,7 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
   });\n\
 }\n\
 const eventUnsubscribeSymbol = Symbol.for('dynwinrt.eventUnsubscribe');\n\
-function createEventUnsubscribe(removeFn, token) {\n\
+function createEventUnsubscribe(removeFn, token, target, eventName) {\n\
   let unsubscribed = false, unsubscribing = false;\n\
   const unsub = () => {\n\
     if (unsubscribed || unsubscribing) return;\n\
@@ -101,10 +108,10 @@ function createEventUnsubscribe(removeFn, token) {\n\
       if (typeof token?.release === 'function') token.release();\n\
     } finally { unsubscribing = false; }\n\
   };\n\
-  unsub[eventUnsubscribeSymbol] = unsub;\n\
+  unsub[eventUnsubscribeSymbol] = { unsub, target, eventName };\n\
   return unsub;\n\
 }\n\
-function createOnceEvent(subscribeFn, callback) {\n\
+function createOnceEvent(subscribeFn, callback, target, eventName) {\n\
   let unsub, fired = false;\n\
   unsub = subscribeFn((...args) => {\n\
     if (fired) return;\n\
@@ -114,13 +121,20 @@ function createOnceEvent(subscribeFn, callback) {\n\
   });\n\
   if (fired) unsub();\n\
   const cancel = () => { fired = true; unsub(); };\n\
-  cancel[eventUnsubscribeSymbol] = cancel;\n\
+  cancel[eventUnsubscribeSymbol] = { unsub: cancel, target, eventName };\n\
   return cancel;\n\
 }\n\
-function removeEventToken(token, removeFn, errorMessage) {\n\
+function removeEventToken(token, removeFn, errorMessage, target, eventName) {\n\
   if (typeof token === 'function') {\n\
-    const unsub = token[eventUnsubscribeSymbol];\n\
-    if (typeof unsub === 'function') { unsub(); return; }\n\
+    const entry = token[eventUnsubscribeSymbol];\n\
+    if (typeof entry === 'function') { entry(); return; }\n\
+    if (entry && typeof entry.unsub === 'function') {\n\
+      if ((entry.target !== undefined && entry.target !== target) || (entry.eventName !== undefined && entry.eventName !== eventName)) {\n\
+        throw new TypeError(errorMessage);\n\
+      }\n\
+      entry.unsub();\n\
+      return;\n\
+    }\n\
     throw new TypeError(errorMessage);\n\
   }\n\
   removeFn(token);\n\

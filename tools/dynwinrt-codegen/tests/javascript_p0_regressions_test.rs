@@ -2778,3 +2778,526 @@ assert.equal(valsReleased, valsCreated, 'every struct value, raw vec, and view m
         serde_json::to_string(&vec_struct_js).unwrap(),
     ));
 }
+
+#[test]
+fn external_review_fixes_three_pass_overloads_ireference_mapview_scope_events_and_progress() {
+    let storage_file_iid = "fa3f6186-4214-428c-a64c-14c9ac7315ea";
+    let storage_item_iid = "4207a996-ca2f-42f7-bde8-8b10457a7f30";
+    let stream_iid = "905a0fe1-bc53-11df-8c49-001e4fc686da";
+    let alpha_iid = "33330000-0000-0000-0000-000000000001";
+    let iref_piid = "61c17706-2d65-11e0-9ae8-d48564015472";
+    let map_view_piid = "e480ce40-a338-4ada-adcf-272272e48cb9";
+
+    let storage_file_ty = TypeMeta::RuntimeClass {
+        namespace: "Test.Review4".into(),
+        name: "StorageFile".into(),
+        default_interface: Some(Box::new(TypeMeta::Interface {
+            namespace: "Test.Review4".into(),
+            name: "IStorageFile".into(),
+            iid: storage_file_iid.into(),
+        })),
+    };
+    let istorage_file_ty = TypeMeta::Interface {
+        namespace: "Test.Review4".into(),
+        name: "IStorageFile".into(),
+        iid: storage_file_iid.into(),
+    };
+    let istorage_item_ty = TypeMeta::Interface {
+        namespace: "Test.Review4".into(),
+        name: "IStorageItem".into(),
+        iid: storage_item_iid.into(),
+    };
+    let istream_ty = TypeMeta::Interface {
+        namespace: "Test.Review4".into(),
+        name: "IRandomAccessStream".into(),
+        iid: stream_iid.into(),
+    };
+    let alpha_ty = TypeMeta::RuntimeClass {
+        namespace: "Test.Review4".into(),
+        name: "AlphaItem".into(),
+        default_interface: Some(Box::new(TypeMeta::Interface {
+            namespace: "Test.Review4".into(),
+            name: "IAlphaItem".into(),
+            iid: alpha_iid.into(),
+        })),
+    };
+    let iref_i32_ty = TypeMeta::Parameterized {
+        namespace: "Windows.Foundation".into(),
+        name: "IReference`1".into(),
+        piid: iref_piid.into(),
+        args: vec![TypeMeta::I32],
+    };
+    let event_handler_ty = TypeMeta::Interface {
+        namespace: "Test.Review4".into(),
+        name: "PingHandler".into(),
+        iid: "44440000-0000-0000-0000-000000000001".into(),
+    };
+
+    // 1 + 2 + 4 + 5: Class combining:
+    // - (1a) foo(StorageFile) (original_index=0 -> last_idx) vs foo(IStorageItem) (original_index=1)
+    // - (1b) load(IStorageFile) vs load(IRandomAccessStream) vs load(string)
+    // - (2a) pickStr(string) (original_index=0 -> last_idx) vs pickStr(IReference<Int32>) (original_index=1)
+    // - (2b) pickObj(IReference<Int32>) vs pickObj(AlphaItem)
+    // - (4)  dedup(value: string) on default iface vs dedup(item: string) on required iface
+    // - (5)  onAlpha/onceAlpha/offAlpha and onBeta/onceBeta/offBeta events
+    let class = ClassMeta {
+        namespace: "Test.Review4".into(),
+        name: "OverloadAndEventHost".into(),
+        full_name: "Test.Review4.OverloadAndEventHost".into(),
+        default_interface: Some(InterfaceMeta {
+            namespace: "Test.Review4".into(),
+            name: "IOverloadAndEventHost".into(),
+            iid: "44440000-0000-0000-0000-000000000002".into(),
+            methods: vec![
+                // (1a) StorageFile is original_index 0 (sorted to last_idx), IStorageItem is index 1
+                MethodMeta {
+                    name: "Foo".into(),
+                    raw_name: "FooFile".into(),
+                    vtable_index: 6,
+                    params: vec![param("file", storage_file_ty.clone())],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Foo".into(),
+                    raw_name: "FooItem".into(),
+                    vtable_index: 7,
+                    params: vec![param("item", istorage_item_ty.clone())],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                // (1b) load(IStorageFile) vs load(IRandomAccessStream) vs load(string)
+                MethodMeta {
+                    name: "Load".into(),
+                    raw_name: "LoadString".into(),
+                    vtable_index: 8,
+                    params: vec![param("path", TypeMeta::String)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Load".into(),
+                    raw_name: "LoadStream".into(),
+                    vtable_index: 9,
+                    params: vec![param("stream", istream_ty.clone())],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Load".into(),
+                    raw_name: "LoadFile".into(),
+                    vtable_index: 10,
+                    params: vec![param("file", istorage_file_ty.clone())],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                // (2a) pickStr(string) (primary/fallthrough) vs pickStr(IReference<Int32>)
+                MethodMeta {
+                    name: "PickStr".into(),
+                    raw_name: "PickStrString".into(),
+                    vtable_index: 11,
+                    params: vec![param("text", TypeMeta::String)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "PickStr".into(),
+                    raw_name: "PickStrRef".into(),
+                    vtable_index: 12,
+                    params: vec![param("count", iref_i32_ty.clone())],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                // (2b) pickObj(IReference<Int32>) vs pickObj(AlphaItem)
+                MethodMeta {
+                    name: "PickObj".into(),
+                    raw_name: "PickObjRef".into(),
+                    vtable_index: 13,
+                    params: vec![param("count", iref_i32_ty.clone())],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "PickObj".into(),
+                    raw_name: "PickObjAlpha".into(),
+                    vtable_index: 14,
+                    params: vec![param("alpha", alpha_ty.clone())],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                // (2c) pickTri(string) vs pickTri(IReference<Int32>) vs pickTri(AlphaItem)
+                MethodMeta {
+                    name: "PickTri".into(),
+                    raw_name: "PickTriStr".into(),
+                    vtable_index: 20,
+                    params: vec![param("text", TypeMeta::String)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "PickTri".into(),
+                    raw_name: "PickTriRef".into(),
+                    vtable_index: 21,
+                    params: vec![param("count", iref_i32_ty.clone())],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "PickTri".into(),
+                    raw_name: "PickTriAlpha".into(),
+                    vtable_index: 22,
+                    params: vec![param("alpha", alpha_ty.clone())],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                // (4) Dedup check: same type signature with different param name on required iface
+                MethodMeta {
+                    name: "Dedup".into(),
+                    raw_name: "Dedup".into(),
+                    vtable_index: 15,
+                    params: vec![param("value", TypeMeta::String)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                // (5) Two distinct events on same class to test cross-event & cross-instance guards
+                MethodMeta {
+                    name: "add_Alpha".into(),
+                    raw_name: "add_Alpha".into(),
+                    vtable_index: 16,
+                    params: vec![param("handler", event_handler_ty.clone())],
+                    return_type: Some(TypeMeta::I64),
+                    is_event_add: true,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "remove_Alpha".into(),
+                    raw_name: "remove_Alpha".into(),
+                    vtable_index: 17,
+                    params: vec![param("token", TypeMeta::I64)],
+                    is_event_remove: true,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "add_Beta".into(),
+                    raw_name: "add_Beta".into(),
+                    vtable_index: 18,
+                    params: vec![param("handler", event_handler_ty.clone())],
+                    return_type: Some(TypeMeta::I64),
+                    is_event_add: true,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "remove_Beta".into(),
+                    raw_name: "remove_Beta".into(),
+                    vtable_index: 19,
+                    params: vec![param("token", TypeMeta::I64)],
+                    is_event_remove: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }),
+        required_interfaces: vec![InterfaceMeta {
+            namespace: "Test.Review4".into(),
+            name: "IOverloadAndEventHost2".into(),
+            iid: "44440000-0000-0000-0000-000000000003".into(),
+            methods: vec![MethodMeta {
+                name: "Dedup".into(),
+                raw_name: "Dedup".into(),
+                vtable_index: 6,
+                params: vec![param("item", TypeMeta::String)],
+                return_type: Some(TypeMeta::I32),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let known: HashSet<String> = [
+        "StorageFile",
+        "IStorageFile",
+        "IStorageItem",
+        "IRandomAccessStream",
+        "AlphaItem",
+        "IReference_Int32",
+        "PingHandler",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let delegates: HashSet<String> = ["PingHandler"].into_iter().map(String::from).collect();
+    let delegate_sigs: HashMap<String, String> = [("PingHandler".into(), "() => void".into())]
+        .into_iter()
+        .collect();
+
+    let host_proj = project::project_class(
+        &Default::default(),
+        &class,
+        &known,
+        &delegates,
+        &HashSet::new(),
+        &delegate_sigs,
+        &HashMap::new(),
+    );
+    let host_js = render_js::render(&host_proj);
+    let host_dts = render_dts::render(&host_proj);
+
+    // (4) Identical signature differing only in param name must NOT emit duplicate overloads on the class
+    let class_dts_section = host_dts
+        .split("export declare class IOverloadAndEventHost2")
+        .next()
+        .unwrap();
+    assert_eq!(
+        class_dts_section.matches("dedup(").count(),
+        1,
+        "dedup(value: string) and dedup(item: string) must deduplicate in .d.ts:\n{class_dts_section}"
+    );
+    assert!(
+        !host_js.contains("_dedup_"),
+        "dedup(value: string) and dedup(item: string) must not generate an overload dispatcher:\n{host_js}"
+    );
+
+    // (3) IVector<IMapView<String, Int32>>.create([new Map(...)]) inside createProjectedLifetimeScope()
+    let map_view_ty = TypeMeta::Parameterized {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IMapView`2".into(),
+        piid: map_view_piid.into(),
+        args: vec![TypeMeta::String, TypeMeta::I32],
+    };
+    let vec_map_view_iface = InterfaceMeta {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IVector_IMapView_String_Int32".into(),
+        iid: PIID_IVECTOR.into(),
+        methods: vec![MethodMeta {
+            name: "get_Size".into(),
+            raw_name: "get_Size".into(),
+            vtable_index: 7,
+            params: vec![],
+            return_type: Some(TypeMeta::U32),
+            is_property_getter: true,
+            ..Default::default()
+        }],
+        generic_piid: Some(PIID_IVECTOR.into()),
+        generic_args: vec![map_view_ty],
+        ..Default::default()
+    };
+    let vec_map_view_known: HashSet<String> = ["IMap_String_Int32", "IMapView_String_Int32"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let vec_map_view_proj = project::project_interface(
+        &Default::default(),
+        &vec_map_view_iface,
+        &vec_map_view_known,
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    let vec_map_view_js = render_js::render(&vec_map_view_proj);
+
+    run_node(&format!(
+        r#"
+const assert = require('node:assert/strict');
+const lifetime = __realLifetime;
+
+// --- Fixtures for (1a), (1b), (2a), (2b), (5) ---
+class DynWinRtValue {{
+  constructor(iids = []) {{ this.iids = new Set(iids); this.released = 0; }}
+  isNull() {{ return false; }}
+  cast(iid) {{
+    if (!this.iids.has(iid)) throw new Error('E_NOINTERFACE:' + iid);
+    return new DynWinRtValue([iid]);
+  }}
+  release() {{ this.released++; }}
+  static hstring(v) {{ return new DynWinRtValue([]); }}
+  static i32(v) {{ return new DynWinRtValue([]); }}
+  static nullValue() {{ return new DynWinRtValue([]); }}
+  static boxReference(p) {{ return p; }}
+}}
+class StorageFile {{ constructor(obj) {{ this._obj = obj; }} }}
+class IStorageFile {{ constructor(obj) {{ this._obj = obj; }} }}
+class IStorageItem {{ constructor(obj) {{ this._obj = obj; }} }}
+class IRandomAccessStream {{ constructor(obj) {{ this._obj = obj; }} }}
+class AlphaItem {{ constructor(obj) {{ this._obj = obj; }} }}
+class IReference_Int32 {{ constructor(obj) {{ this._obj = obj; }} }}
+
+const STORAGE_FILE_IID = '{storage_file_iid}';
+const STORAGE_ITEM_IID = '{storage_item_iid}';
+const STREAM_IID = '{stream_iid}';
+const ALPHA_IID = '{alpha_iid}';
+const IREF_I32_IID = 'param:{iref_piid}:i32';
+
+const removedAlpha = [];
+const removedBeta = [];
+let nextToken = 500;
+const sig = {{ addIn() {{ return this; }}, addOut() {{ return this; }} }};
+const hostRuntime = {{
+  WinGuid: {{ parse: v => v }},
+  DynWinRtType: {{
+    i32: () => 'i32', i64: () => 'i64', hstring: () => 'hstring',
+    interface: iid => iid,
+    runtimeClass: (_n, d) => d,
+    parameterized: (piid, args) => ({{ iid: () => 'param:' + piid + ':' + args.join(',') }}),
+    registerInterface() {{
+      return {{
+        addMethod() {{ return this; }},
+        method(slot) {{
+          if (slot === 16 || slot === 18) {{
+            return {{ invoke() {{ const id = nextToken++; return {{ id, released: 0, release() {{ this.released++; }} }}; }} }};
+          }}
+          if (slot === 17) return {{ invoke(_o, [t]) {{ removedAlpha.push(t.id ?? t); }} }};
+          if (slot === 19) return {{ invoke(_o, [t]) {{ removedBeta.push(t.id ?? t); }} }};
+          return {{ invoke() {{ return {{ toNumber: () => slot }}; }} }};
+        }},
+      }};
+    }},
+  }},
+  DynWinRtMethodSig: function() {{ return sig; }},
+  DynWinRtValue,
+}};
+
+const hostMod = {{}};
+new Function('exports', 'require', {})(hostMod, (id) => {{
+  if (id === '@microsoft/dynwinrt') return hostRuntime;
+  if (id === './lifetime.js') return lifetime;
+  if (id === './StorageFile.js') return {{ StorageFile }};
+  if (id === './IStorageFile.js') return {{ IStorageFile, IID_IStorageFile: STORAGE_FILE_IID }};
+  if (id === './IStorageItem.js') return {{ IStorageItem, IID_IStorageItem: STORAGE_ITEM_IID }};
+  if (id === './IRandomAccessStream.js') return {{ IRandomAccessStream, IID_IRandomAccessStream: STREAM_IID }};
+  if (id === './AlphaItem.js') return {{ AlphaItem }};
+  if (id === './IReference_Int32.js') return {{ IReference_Int32 }};
+  if (id === './PingHandler.js') return {{ PingHandlerCreate: () => ({{ release() {{}} }}) }};
+  throw new Error('unexpected require: ' + id);
+}});
+
+const host1 = Object.assign(Object.create(hostMod.OverloadAndEventHost.prototype), {{ _obj: {{}} }});
+const host2 = Object.assign(Object.create(hostMod.OverloadAndEventHost.prototype), {{ _obj: {{}} }});
+
+// (1a) foo(StorageFile) vs foo(IStorageItem) — exact StorageFile must NOT be hijacked by Pass 2 IStorageItem QI!
+const realFile = new StorageFile(new DynWinRtValue([STORAGE_FILE_IID, STORAGE_ITEM_IID]));
+const itemOnlyImpl = {{ _obj: new DynWinRtValue([STORAGE_ITEM_IID]) }};
+assert.equal(host1.foo(realFile), 6, 'exact StorageFile must hit Pass 1 StorageFile overload (slot 6)');
+assert.equal(host1.foo(new IStorageItem(new DynWinRtValue([STORAGE_ITEM_IID]))), 7, 'exact IStorageItem must hit slot 7');
+assert.equal(host1.foo(itemOnlyImpl), 7, 'IStorageItem-only impl must hit Pass 2 QI slot 7');
+
+// (1b) load(IStorageFile) vs load(IRandomAccessStream) vs load(string)
+const fileImpl = {{ _obj: new DynWinRtValue([STORAGE_FILE_IID]) }};
+const streamImpl = {{ _obj: new DynWinRtValue([STREAM_IID]) }};
+assert.equal(host1.load(new IStorageFile(new DynWinRtValue([STORAGE_FILE_IID]))), 10, 'exact IStorageFile');
+assert.equal(host1.load(new IRandomAccessStream(new DynWinRtValue([STREAM_IID]))), 9, 'exact IRandomAccessStream');
+assert.equal(host1.load('hello.txt'), 8, 'string hits Pass 1 slot 8');
+assert.equal(host1.load(fileImpl), 10, 'IStorageFile impl must reach Pass 2 QI slot 10 instead of broad stream fallback');
+assert.equal(host1.load(streamImpl), 9, 'IRandomAccessStream impl must reach Pass 2 QI slot 9');
+
+// (2a) pickStr(string) vs pickStr(IReference<Int32>)
+assert.equal(host1.pickStr('hello'), 11, 'string hits slot 11');
+assert.equal(host1.pickStr(42), 12, 'number hits IReference<Int32> slot 12');
+assert.equal(host1.pickStr(null), 12, 'null hits IReference<Int32> slot 12');
+assert.equal(host1.pickStr(new IReference_Int32(new DynWinRtValue([IREF_I32_IID]))), 12, 'IReference wrapper hits slot 12');
+assert.equal(host1.pickStr(new DynWinRtValue([IREF_I32_IID])), 12, 'raw DynWinRtValue hits slot 12');
+
+// (2b) pickObj(IReference<Int32>) vs pickObj(AlphaItem)
+assert.equal(host1.pickObj(42), 13, 'number hits IReference<Int32> slot 13');
+assert.equal(host1.pickObj(null), 13, 'null hits IReference<Int32> slot 13');
+assert.equal(host1.pickObj(new IReference_Int32(new DynWinRtValue([IREF_I32_IID]))), 13, 'IReference wrapper hits slot 13');
+assert.equal(host1.pickObj(new AlphaItem(new DynWinRtValue([ALPHA_IID]))), 14, 'AlphaItem hits slot 14');
+assert.equal(host1.pickObj({{ _obj: new DynWinRtValue([ALPHA_IID]) }}), 14, 'AlphaItem QI impl hits slot 14');
+
+// (2c) pickTri(string) vs pickTri(IReference<Int32>) vs pickTri(AlphaItem) — verifies IReference Pass 2 QI + Pass 3 null
+assert.equal(host1.pickTri('text'), 20, 'string hits Pass 1 slot 20');
+assert.equal(host1.pickTri(42), 21, 'number hits Pass 1 IReference<Int32> slot 21');
+assert.equal(host1.pickTri(new IReference_Int32(new DynWinRtValue([IREF_I32_IID]))), 21, 'wrapper hits Pass 1 slot 21');
+assert.equal(host1.pickTri(new DynWinRtValue([IREF_I32_IID])), 21, 'raw DynWinRtValue hits Pass 2 IReference<Int32> QI slot 21');
+assert.equal(host1.pickTri(null), 21, 'null hits Pass 3 IReference<Int32> slot 21 instead of string');
+assert.equal(host1.pickTri(new AlphaItem(new DynWinRtValue([ALPHA_IID]))), 22, 'AlphaItem hits Pass 1 slot 22');
+assert.equal(host1.pickTri({{ _obj: new DynWinRtValue([ALPHA_IID]) }}), 22, 'AlphaItem QI impl hits Pass 2 slot 22');
+
+// (5) Event handle mismatch guard: wrong event or wrong instance must throw TypeError without unsubscribing
+const unsubAlpha1 = host1.onAlpha(() => {{}});
+const onceAlpha1 = host1.onceAlpha(() => {{}});
+assert.throws(() => host1.offBeta(unsubAlpha1), TypeError, 'offBeta must reject onAlpha handle');
+assert.throws(() => host1.offBeta(onceAlpha1), TypeError, 'offBeta must reject onceAlpha handle');
+assert.throws(() => host2.offAlpha(unsubAlpha1), TypeError, 'host2.offAlpha must reject host1.onAlpha handle');
+assert.deepEqual(removedAlpha, [], 'mismatched off calls must not remove Alpha');
+assert.deepEqual(removedBeta, [], 'mismatched off calls must not remove Beta');
+host1.offAlpha(unsubAlpha1);
+host1.offAlpha(onceAlpha1);
+host1.offBeta(999);
+assert.deepEqual(removedAlpha, [500, 501]);
+assert.deepEqual(removedBeta, [999]);
+
+// (3) MapView auto-wrap inside ProjectedLifetimeScope must not leave stale tracked handles
+let mapViewObjs = [];
+class ScopeTrackedValue {{
+  constructor(tag) {{ this.tag = tag; this.releases = 0; }}
+  isNull() {{ return false; }}
+  cast(iid) {{ return new ScopeTrackedValue('cast:' + this.tag + ':' + iid); }}
+  release() {{ this.releases++; }}
+  static hstring(v) {{ return new ScopeTrackedValue('str:' + v); }}
+  static i32(v) {{ return new ScopeTrackedValue('i32:' + v); }}
+  static nullValue() {{ return new ScopeTrackedValue('null'); }}
+  static createMap() {{ return new ScopeTrackedValue('rawMap'); }}
+  static createVector() {{ return new ScopeTrackedValue('rawVec'); }}
+}}
+const IMap_String_Int32 = {{
+  from(raw) {{
+    return {{
+      _obj: lifetime.castProjectedValueBorrowed(raw, 'IID_IMap', 'IMap_String_Int32'),
+      getView() {{
+        const viewObj = lifetime.trackProjectedValue(new ScopeTrackedValue('mapView'), 'IMapView_String_Int32');
+        mapViewObjs.push(viewObj);
+        return {{ _obj: viewObj }};
+      }},
+    }};
+  }},
+}};
+const vecRuntime = {{
+  WinGuid: {{ parse: v => v }},
+  DynWinRtType: {{
+    hstring: () => 'hstring', i32: () => 'i32', u32: () => 'u32',
+    parameterized: (piid, args) => ({{ iid: () => 'param:' + piid + ':' + args.join(',') }}),
+    registerInterface: () => ({{ addMethod() {{ return this; }}, method: () => ({{ invoke: () => ({{ toNumber: () => 0 }}) }}) }}),
+  }},
+  DynWinRtMethodSig: function() {{ return sig; }},
+  DynWinRtValue: ScopeTrackedValue,
+}};
+const vecMod = {{}};
+new Function('exports', 'require', {})(vecMod, (id) => {{
+  if (id === '@microsoft/dynwinrt') return vecRuntime;
+  if (id === './lifetime.js') return lifetime;
+  if (id === './IMap_String_Int32.js') return {{ IMap_String_Int32 }};
+  throw new Error('unexpected require: ' + id);
+}});
+
+const scope = lifetime.createProjectedLifetimeScope();
+const vec = vecMod.IVector_IMapView_String_Int32.create([new Map([['a', 1]])]);
+assert.equal(mapViewObjs.length, 1);
+assert.equal(mapViewObjs[0].releases, 1, 'temporary MapView snapshot released in create() finally');
+scope.dispose();
+assert.equal(mapViewObjs[0].releases, 1, 'MapView snapshot must NOT be tracked or double-released by scope.dispose()');
+assert.equal(vec._obj.releases, 1, 'returned vector view is released once by scope.dispose()');
+
+// (6) createProgressAsync synchronous setup error must remove abort listener and release op
+let listenerAdded = 0, listenerRemoved = 0, opReleased = 0;
+const fakeSignal = {{
+  aborted: false,
+  addEventListener(_e, _fn) {{ listenerAdded++; }},
+  removeEventListener(_e, _fn) {{ listenerRemoved++; }},
+}};
+assert.throws(() => lifetime.createProgressAsync(
+  fakeSignal,
+  () => ({{
+    cancel() {{}},
+    release() {{ opReleased++; }},
+    toPromise() {{ throw new Error('sync setup failure'); }},
+  }}),
+), /sync setup failure/);
+assert.equal(listenerAdded, 1);
+assert.equal(listenerRemoved, 1, 'abort listener must be removed on sync setup throw');
+assert.equal(opReleased, 1, 'op must be released on sync setup throw');
+"#,
+        serde_json::to_string(&host_js).unwrap(),
+        serde_json::to_string(&vec_map_view_js).unwrap(),
+    ));
+}

@@ -1283,26 +1283,13 @@ pub fn project_class(
             _ => None,
         })
         .collect();
-    let method_signature = |method: &ProjectedMethod| {
-        format!(
-            "{}:{}({})",
-            method.is_static,
-            method.name,
-            method
-                .params
-                .iter()
-                .map(|param| format!("{}:{}:{}", param.name, param.ts_type, param.optional))
-                .collect::<Vec<_>>()
-                .join(",")
-        )
-    };
     let mut main_method_signatures = members
         .iter()
         .filter_map(|member| {
             let ProjectedMember::Method(method) = member else {
                 return None;
             };
-            Some(method_signature(method))
+            Some(method.overload_signature_key())
         })
         .collect::<HashSet<_>>();
 
@@ -1411,7 +1398,7 @@ pub fn project_class(
                 if main_member_names.contains(&name) {
                     continue;
                 }
-                if main_method_signatures.insert(method_signature(pm)) {
+                if main_method_signatures.insert(pm.overload_signature_key()) {
                     members.push(member.clone());
                 }
             } else if matches!(
@@ -1474,7 +1461,7 @@ pub fn project_class(
     for alias in interface_aliases {
         if !main_member_names.contains(&alias.name)
             && !merged_method_names.contains(&alias.name)
-            && alias_signatures.insert(method_signature(&alias))
+            && alias_signatures.insert(alias.overload_signature_key())
         {
             members.push(ProjectedMember::Method(alias));
         }

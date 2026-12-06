@@ -221,19 +221,13 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
         .collect();
 
     // Collect overloads from required interfaces that share a name with a main class method.
-    // Skip if class.members already contains the same overload (same staticness + name + param list).
+    // Skip if class.members already contains the same overload (same staticness + name + param types).
     let main_method_sigs: std::collections::HashSet<String> = class
         .members
         .iter()
         .filter_map(|m| {
             if let ProjectedMember::Method(method) = m {
-                let sig: String = method
-                    .params
-                    .iter()
-                    .map(|p| format!("{}:{}", p.name, p.ts_type))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                Some(format!("{}|{}|{}", method.is_static, method.name, sig))
+                Some(method.overload_signature_key())
             } else {
                 None
             }
@@ -245,17 +239,11 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
         for member in &ri.members {
             if let ProjectedMember::Method(method) = member {
                 let key_name = (method.is_static, method.name.clone());
-                if main_method_names.contains(&key_name) && !method.js_only {
-                    let sig: String = method
-                        .params
-                        .iter()
-                        .map(|p| format!("{}:{}", p.name, p.ts_type))
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let key = format!("{}|{}|{}", method.is_static, method.name, sig);
-                    if !main_method_sigs.contains(&key) {
-                        extra_overloads.entry(key_name).or_default().push(method);
-                    }
+                if main_method_names.contains(&key_name)
+                    && !method.js_only
+                    && !main_method_sigs.contains(&method.overload_signature_key())
+                {
+                    extra_overloads.entry(key_name).or_default().push(method);
                 }
             }
         }
@@ -266,22 +254,11 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
         std::collections::HashSet::new();
 
     for member in &class.members {
-        // Deduplicate method overloads by full signature (including staticness)
-        if let ProjectedMember::Method(method) = member {
-            let sig_key = format!(
-                "{}|{}|{}",
-                method.is_static,
-                method.name,
-                method
-                    .params
-                    .iter()
-                    .map(|p| format!("{}:{}", p.name, p.ts_type))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
-            if !emitted_method_sigs.insert(sig_key) {
-                continue; // skip duplicate
-            }
+        // Deduplicate method overloads by canonical signature (ignoring parameter names)
+        if let ProjectedMember::Method(method) = member
+            && !emitted_method_sigs.insert(method.overload_signature_key())
+        {
+            continue; // skip duplicate
         }
         render_member_dts(out, member);
         // After each main class method, emit any additional overloads from required interfaces

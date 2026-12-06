@@ -264,7 +264,27 @@ pub(crate) fn js_argument_kind(
     delegate_names: &HashSet<String>,
 ) -> Option<JsArgumentKind> {
     if let Some(inner) = ireference_inner_type(typ) {
-        return js_argument_kind(context, inner, known_types, delegate_names);
+        let inner_kind = js_argument_kind(context, inner, known_types, delegate_names)?;
+        let (wrapper, iid_expr) = match typ {
+            TypeMeta::Parameterized {
+                namespace,
+                name,
+                piid,
+                args,
+            } => {
+                let concrete = context.projected_parameterized_name(namespace, name, piid, args);
+                let wrapper = known_types.contains(&concrete).then_some(concrete);
+                let iid_expr =
+                    (!piid.is_empty()).then(|| format!("{}.iid()", ts_dynwinrt_type(context, typ)));
+                (wrapper, iid_expr)
+            }
+            _ => (None, None),
+        };
+        return Some(JsArgumentKind::Reference {
+            inner: Box::new(inner_kind),
+            wrapper,
+            iid_expr,
+        });
     }
     match typ {
         TypeMeta::String | TypeMeta::Guid => Some(JsArgumentKind::String),
@@ -541,10 +561,13 @@ fn wrap_arg_impl(
                             &context.projected_parameterized_name(&namespace, &name, &piid, &args),
                         );
                         let release = ref_marker("releaseProjected");
+                        let without_scope = ref_marker("withoutProjectedLifetimeScope");
                         // GetView owns a separate snapshot; QI cannot manufacture that identity.
+                        // Keep the temporary snapshot outside any active ProjectedLifetimeScope so
+                        // releasing it later does not leave stale entries until scope.dispose().
                         mark_owned(
                             format!(
-                                "((value) => {{ let map; try {{ map = {source}.from(value); return map.getView()._obj; }} finally {{ if (map) {release}(map); value.release(); }} }})({map})"
+                                "((value) => {{ let map; try {{ map = {source}.from(value); return {without_scope}(() => map.getView()._obj); }} finally {{ if (map) {release}(map); value.release(); }} }})({map})"
                             ),
                             own_fn,
                         )

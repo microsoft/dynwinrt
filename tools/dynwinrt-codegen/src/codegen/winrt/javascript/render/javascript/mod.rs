@@ -277,19 +277,6 @@ fn render_class_js(out: &mut String, class: &ProjectedClass) {
 
     // Collect member names from main class for overload detection (static vs instance separately).
     // Include Symbol names (toString, etc.) to prevent duplicates from required interfaces.
-    let method_sig_key = |method: &ProjectedMethod| {
-        format!(
-            "{}|{}|{}",
-            method.is_static,
-            method.name,
-            method
-                .params
-                .iter()
-                .map(|p| format!("{}:{}:{}", p.name, p.ts_type, p.optional))
-                .collect::<Vec<_>>()
-                .join(",")
-        )
-    };
     let main_methods: std::collections::HashSet<(bool, String)> = class
         .members
         .iter()
@@ -310,7 +297,7 @@ fn render_class_js(out: &mut String, class: &ProjectedClass) {
         .iter()
         .filter_map(|m| {
             if let ProjectedMember::Method(method) = m {
-                Some(method_sig_key(method))
+                Some(method.overload_signature_key())
             } else {
                 None
             }
@@ -329,7 +316,7 @@ fn render_class_js(out: &mut String, class: &ProjectedClass) {
                 let key = (method.is_static, method.name.clone());
                 if main_methods.contains(&key)
                     && !method.js_only
-                    && !main_method_sigs.contains(&method_sig_key(method))
+                    && !main_method_sigs.contains(&method.overload_signature_key())
                 {
                     overloaded_methods
                         .entry(key)
@@ -621,45 +608,35 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                         "        throw new TypeError('Event delegate metadata is incomplete; provide the defining WinMD reference');\n",
                     );
                 }
+                let event_name = event
+                    .subscribe_name
+                    .strip_prefix("on")
+                    .unwrap_or(&event.subscribe_name);
                 if let Some(idx) = event.remove_vtable_index {
                     let rem = remove_expr(idx, "t");
                     out.push_str(&format!(
-                        "        return {make_unsub}(t => {rem}, __token);\n"
+                        "        return {make_unsub}(t => {rem}, __token, {receiver}, '{event_name}');\n"
                     ));
                 } else {
-                    let cap = event
-                        .subscribe_name
-                        .strip_prefix("on")
-                        .unwrap_or(&event.subscribe_name);
                     out.push_str(&format!(
-                        "        return {make_unsub}(t => {receiver}.off{cap}(t), __token);\n"
+                        "        return {make_unsub}(t => {receiver}.off{event_name}(t), __token, {receiver}, '{event_name}');\n"
                     ));
                 }
                 out.push_str("    }\n");
 
                 // onceXxx — subscribe and auto-unsubscribe after first call (TDZ-safe on synchronous trigger)
-                let once_name = format!(
-                    "once{}",
-                    event
-                        .subscribe_name
-                        .strip_prefix("on")
-                        .unwrap_or(&event.subscribe_name)
-                );
+                let once_name = format!("once{}", event_name);
                 out.push_str(&format!(
-                    "    {}{}(callback) {{ return {make_once}(cb => {receiver}.{}(cb), callback); }}\n",
+                    "    {}{}(callback) {{ return {make_once}(cb => {receiver}.{}(cb), callback, {receiver}, '{event_name}'); }}\n",
                     static_kw, once_name, event.subscribe_name
                 ));
 
                 // offXxx — accepts either the unsubscribe function returned by onXxx/onceXxx or a raw DynWinRtValue token.
                 if let Some(idx) = event.remove_vtable_index {
-                    let event_name = event
-                        .subscribe_name
-                        .strip_prefix("on")
-                        .unwrap_or(&event.subscribe_name);
                     let off_name = format!("off{}", event_name);
                     let rem = remove_expr(idx, "t");
                     out.push_str(&format!(
-                        "    {}{}(token) {{ {remove_token}(token, t => {rem}, '{off_name} expects the unsubscribe function returned by {}/{once_name} or a raw DynWinRtValue registration token'); }}\n",
+                        "    {}{}(token) {{ {remove_token}(token, t => {rem}, '{off_name} expects the unsubscribe function returned by {}/{once_name} or a raw DynWinRtValue registration token', {receiver}, '{event_name}'); }}\n",
                         static_kw, off_name, event.subscribe_name
                     ));
                 }
@@ -667,9 +644,10 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
             // Unsubscribe (offX) — standalone event remove (only when no matching add_X on same interface)
             if event.subscribe_name.is_empty() && !event.unsubscribe_name.is_empty() {
                 let off_name = &event.unsubscribe_name;
+                let event_name = off_name.strip_prefix("off").unwrap_or(off_name);
                 let rem = remove_expr(event.remove_vtable_index.unwrap_or(0), "t");
                 out.push_str(&format!(
-                    "    {}{}(token) {{ {remove_token}(token, t => {rem}, '{off_name} expects an event unsubscribe function or a raw DynWinRtValue registration token'); }}\n",
+                    "    {}{}(token) {{ {remove_token}(token, t => {rem}, '{off_name} expects an event unsubscribe function or a raw DynWinRtValue registration token', {receiver}, '{event_name}'); }}\n",
                     static_kw, off_name
                 ));
             }

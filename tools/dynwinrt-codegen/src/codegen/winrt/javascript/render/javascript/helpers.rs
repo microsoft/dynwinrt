@@ -280,6 +280,7 @@ fn kind_specificity(kind: Option<&JsArgumentKind>) -> usize {
             | JsArgumentKind::Vector { .. }
             | JsArgumentKind::Delegate,
         ) => 30,
+        Some(JsArgumentKind::Reference { inner, .. }) => kind_specificity(Some(inner)),
         Some(
             JsArgumentKind::String
             | JsArgumentKind::Number
@@ -300,8 +301,22 @@ fn is_object_like_kind(kind: Option<&JsArgumentKind>) -> bool {
                 | JsArgumentKind::NamedObject { .. }
                 | JsArgumentKind::Map { .. }
                 | JsArgumentKind::Vector { .. }
+                | JsArgumentKind::Reference { .. }
                 | JsArgumentKind::Struct(_)
                 | JsArgumentKind::Delegate
+                | JsArgumentKind::Object
+        )
+    )
+}
+
+fn kind_accepts_null(kind: Option<&JsArgumentKind>) -> bool {
+    matches!(
+        kind,
+        None | Some(
+            JsArgumentKind::NamedObject { .. }
+                | JsArgumentKind::Map { .. }
+                | JsArgumentKind::Vector { .. }
+                | JsArgumentKind::Reference { .. }
                 | JsArgumentKind::Object
         )
     )
@@ -312,7 +327,8 @@ fn kind_qi_iid(kind: Option<&JsArgumentKind>) -> Option<&str> {
         Some(
             JsArgumentKind::NamedObject { iid_expr, .. }
             | JsArgumentKind::Map { iid_expr, .. }
-            | JsArgumentKind::Vector { iid_expr, .. },
+            | JsArgumentKind::Vector { iid_expr, .. }
+            | JsArgumentKind::Reference { iid_expr, .. },
         ) => iid_expr.as_deref(),
         _ => None,
     }
@@ -330,9 +346,13 @@ fn argument_kind_condition(
         JsArgumentKind::Number => Some(format!("typeof {arg} === 'number'")),
         JsArgumentKind::Boolean => Some(format!("typeof {arg} === 'boolean'")),
         JsArgumentKind::BigInt { unsigned } => {
-            let competes_with_number = peer_kinds
-                .iter()
-                .any(|peer| matches!(peer, Some(JsArgumentKind::Number)));
+            let competes_with_number = peer_kinds.iter().any(|peer| match peer {
+                Some(JsArgumentKind::Number) => true,
+                Some(JsArgumentKind::Reference { inner, .. }) => {
+                    matches!(inner.as_ref(), JsArgumentKind::Number)
+                }
+                _ => false,
+            });
             if competes_with_number {
                 Some(format!("typeof {arg} === 'bigint'"))
             } else if *unsigned {
@@ -418,6 +438,46 @@ fn argument_kind_condition(
                         "({arg} === null || Array.isArray({arg}) || {arg} instanceof DynWinRtValue)"
                     )),
                 }
+            }
+        }
+        JsArgumentKind::Reference {
+            inner,
+            wrapper,
+            iid_expr,
+        } => {
+            let inner_peers: Vec<Option<&JsArgumentKind>> = peer_kinds
+                .iter()
+                .map(|peer| match peer {
+                    Some(JsArgumentKind::Reference {
+                        inner: peer_inner, ..
+                    }) => Some(peer_inner.as_ref()),
+                    other => *other,
+                })
+                .collect();
+            let mut parts = Vec::new();
+            if let Some(inner_cond) =
+                argument_kind_condition(index, inner, &inner_peers, allow_qi_probe)
+            {
+                parts.push(inner_cond);
+            }
+            if !peer_kinds.iter().any(|peer| kind_accepts_null(*peer)) {
+                parts.push(format!("{arg} === null"));
+            }
+            if let Some(name) = wrapper {
+                parts.push(format!("{arg} instanceof {}", ref_marker(name)));
+            }
+            let competes_with_object = peer_kinds.iter().any(|peer| is_object_like_kind(*peer));
+            if !competes_with_object {
+                parts.push(format!("{arg} instanceof DynWinRtValue"));
+            } else if allow_qi_probe && let Some(iid) = iid_expr {
+                parts.push(format!("_canCast({arg}, {iid})"));
+            }
+            if parts.is_empty() {
+                None
+            } else if parts.len() == 1 {
+                Some(parts.pop().unwrap())
+            } else {
+                Some(format!("({})", parts.join(" || ")))
             }
         }
         JsArgumentKind::NamedObject { name, iid_expr } => {
@@ -506,6 +566,10 @@ fn kind_distinguishes(current: Option<&JsArgumentKind>, peer: Option<&JsArgument
         (None, None) => false,
         (Some(a), Some(b)) if a == b => false,
         (Some(JsArgumentKind::BigInt { .. }), Some(JsArgumentKind::BigInt { .. })) => false,
+        (
+            Some(JsArgumentKind::Reference { inner: a, .. }),
+            Some(JsArgumentKind::Reference { inner: b, .. }),
+        ) => kind_distinguishes(Some(a), Some(b)),
         (Some(JsArgumentKind::Object), other) if is_object_like_kind(other) => false,
         (Some(JsArgumentKind::Struct(fields)), Some(JsArgumentKind::Struct(other))) => {
             fields.iter().any(|field| !other.contains(field))
@@ -543,9 +607,15 @@ impl<'a> DispatchCandidate<'a> {
 }
 
 fn is_lossy_distinction(current: Option<&JsArgumentKind>, peer: Option<&JsArgumentKind>) -> bool {
+    fn unwrap_ref(k: Option<&JsArgumentKind>) -> Option<&JsArgumentKind> {
+        match k {
+            Some(JsArgumentKind::Reference { inner, .. }) => Some(inner.as_ref()),
+            other => other,
+        }
+    }
     let pair_overlaps = |a: Option<&JsArgumentKind>, b: Option<&JsArgumentKind>| {
         matches!(
-            (a, b),
+            (unwrap_ref(a), unwrap_ref(b)),
             (
                 Some(JsArgumentKind::ByteArray),
                 Some(JsArgumentKind::Array | JsArgumentKind::Vector { .. })
@@ -556,6 +626,41 @@ fn is_lossy_distinction(current: Option<&JsArgumentKind>, peer: Option<&JsArgume
         )
     };
     pair_overlaps(current, peer) || pair_overlaps(peer, current)
+}
+
+fn broad_fallback_condition(
+    candidate: &DispatchCandidate<'_>,
+    earlier_peers: &[&DispatchCandidate<'_>],
+    suffix_peers: &[&DispatchCandidate<'_>],
+    exact_cond: Option<&str>,
+) -> Option<String> {
+    let (suffix_cond, _) = same_arity_condition(candidate, suffix_peers, false)?;
+    if suffix_cond.is_empty() || exact_cond == Some(suffix_cond.as_str()) {
+        return None;
+    }
+    let mut clauses = vec![suffix_cond];
+    for param_index in 0..candidate.required_count {
+        let current = candidate.kind_at(param_index);
+        if is_object_like_kind(current) {
+            continue;
+        }
+        let conflicting: Vec<Option<&JsArgumentKind>> = earlier_peers
+            .iter()
+            .map(|peer| peer.kind_at(param_index))
+            .filter(|peer_kind| kind_distinguishes(current, *peer_kind))
+            .collect();
+        if conflicting.is_empty() {
+            continue;
+        }
+        if let Some(kind) = current
+            && let Some(cond) = argument_kind_condition(param_index, kind, &conflicting, false)
+            && !clauses.contains(&cond)
+        {
+            clauses.push(cond);
+        }
+    }
+    let combined = clauses.join(" && ");
+    (exact_cond != Some(combined.as_str())).then_some(combined)
 }
 
 fn same_arity_condition(
@@ -726,40 +831,83 @@ fn emit_unified_overload_dispatcher(
             conditions
         };
 
-        // Pass 1: exact `instanceof` / primitive / collection / struct checks.
-        // Queue candidates that also have a QueryInterface fallback for Pass 2
-        // (before the bucket's fallthrough) so implementing/derived WinRT objects
-        // and raw DynWinRtValues still match their target interface/base class.
+        // Three-phase same-arity dispatch using ALL other bucket candidates as peers:
+        // 1. Pass 1: exact `instanceof` / primitive / collection / struct checks
+        //    (including `last_idx` whenever Pass 2 QI or Pass 3 broad fallbacks exist,
+        //    so exact instances of `last_idx` are never hijacked by QI or broad checks).
+        // 2. Pass 2: QueryInterface `_canCast` checks for QI-capable candidates.
+        // 3. Pass 3: broad object fallbacks (after QI, before fallthrough) and final fallthrough.
+        let mut exact_branches: Vec<(usize, String)> = Vec::new();
         let mut qi_fallbacks: Vec<(usize, String)> = Vec::new();
+        let mut broad_fallbacks: Vec<(usize, String)> = Vec::new();
         let last_idx = bucket.len() - 1;
 
-        for idx in 0..last_idx {
-            let candidate = &bucket[idx];
-            let peers: Vec<&DispatchCandidate<'_>> = bucket[idx + 1..].iter().collect();
-
-            let Some((type_cond, _)) = same_arity_condition(candidate, &peers, false) else {
-                continue;
-            };
+        let make_cond = |type_cond: String| -> String {
             let mut conditions = build_arity_prefix(true);
             if !type_cond.is_empty() {
                 conditions.push(type_cond);
             }
-            let cond = conditions.join(" && ");
-            out.push_str(&format!("        if ({cond}) {{\n"));
-            emit_dispatch_call(out, "            ", candidate, &primary.name, class_name);
-            out.push_str("        }\n");
+            conditions.join(" && ")
+        };
 
-            if let Some((qi_cond, true)) = same_arity_condition(candidate, &peers, true) {
-                let mut qi_conditions = build_arity_prefix(true);
-                if !qi_cond.is_empty() {
-                    qi_conditions.push(qi_cond);
-                }
-                qi_fallbacks.push((idx, qi_conditions.join(" && ")));
+        for idx in 0..last_idx {
+            let candidate = &bucket[idx];
+            let all_peers: Vec<&DispatchCandidate<'_>> = bucket
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != idx)
+                .map(|(_, c)| c)
+                .collect();
+            let earlier_peers: Vec<&DispatchCandidate<'_>> = bucket[..idx].iter().collect();
+            let suffix_peers: Vec<&DispatchCandidate<'_>> = bucket[idx + 1..].iter().collect();
+
+            let exact_type_cond =
+                same_arity_condition(candidate, &all_peers, false).map(|(c, _)| c);
+            if let Some(ref type_cond) = exact_type_cond {
+                exact_branches.push((idx, make_cond(type_cond.clone())));
+            }
+
+            if let Some((qi_cond, true)) = same_arity_condition(candidate, &all_peers, true) {
+                qi_fallbacks.push((idx, make_cond(qi_cond)));
+            }
+
+            if let Some(broad_cond) = broad_fallback_condition(
+                candidate,
+                &earlier_peers,
+                &suffix_peers,
+                exact_type_cond.as_deref(),
+            ) {
+                broad_fallbacks.push((idx, make_cond(broad_cond)));
             }
         }
 
-        // Pass 2: QueryInterface probes after all exact checks fail, before bucket fallthrough.
+        // Include `last_idx` in Pass 1 whenever Pass 2 QI or Pass 3 broad fallbacks
+        // run before fallthrough, preventing QI/broad checks from hijacking exact matches.
+        if (!qi_fallbacks.is_empty() || !broad_fallbacks.is_empty()) && last_idx > 0 {
+            let last_candidate = &bucket[last_idx];
+            let last_peers: Vec<&DispatchCandidate<'_>> = bucket[..last_idx].iter().collect();
+            if let Some((last_exact, _)) = same_arity_condition(last_candidate, &last_peers, false)
+                && !last_exact.is_empty()
+            {
+                exact_branches.push((last_idx, make_cond(last_exact)));
+            }
+        }
+
+        for (idx, cond) in exact_branches {
+            let candidate = &bucket[idx];
+            out.push_str(&format!("        if ({cond}) {{\n"));
+            emit_dispatch_call(out, "            ", candidate, &primary.name, class_name);
+            out.push_str("        }\n");
+        }
+
         for (idx, cond) in qi_fallbacks {
+            let candidate = &bucket[idx];
+            out.push_str(&format!("        if ({cond}) {{\n"));
+            emit_dispatch_call(out, "            ", candidate, &primary.name, class_name);
+            out.push_str("        }\n");
+        }
+
+        for (idx, cond) in broad_fallbacks {
             let candidate = &bucket[idx];
             out.push_str(&format!("        if ({cond}) {{\n"));
             emit_dispatch_call(out, "            ", candidate, &primary.name, class_name);

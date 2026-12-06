@@ -74,6 +74,13 @@ pub enum JsArgumentKind {
         wrapper: Option<String>,
         iid_expr: Option<String>,
     },
+    /// A nullable `IReference<T>` (accepts inner `T`, `null`, its `IReference_*` wrapper,
+    /// or a QI-compatible `DynWinRtValue`).
+    Reference {
+        inner: Box<JsArgumentKind>,
+        wrapper: Option<String>,
+        iid_expr: Option<String>,
+    },
     /// A plain JS struct object with its camelCase field names.
     Struct(Vec<String>),
     /// Generic / unknown Object or external `DynWinRtValue`.
@@ -170,6 +177,20 @@ pub struct ProjectedMethod {
     pub overload_of: Option<String>,
     /// Temporary required-interface IID cast around the native invocation.
     pub target_cast_iid: Option<String>,
+}
+
+impl ProjectedMethod {
+    /// Canonical overload deduplication key ignoring parameter names so
+    /// identical signatures differing only in parameter naming do not duplicate.
+    pub fn overload_signature_key(&self) -> String {
+        let params = self
+            .params
+            .iter()
+            .map(|p| format!("{}:{}", p.ts_type, p.optional))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{}|{}|{}", self.is_static, self.name, params)
+    }
 }
 
 #[derive(Clone)]
