@@ -129,3 +129,70 @@ fn actual_delete_object_failure_preserves_generic_owner() {
   *value.winrt_mut() = dynwinrt::WinRTValue::Null;
   value.clear_pointer_provenance();
 }
+
+#[test]
+fn guid_string_formatting_is_canonical_lowercase_across_surfaces() {
+  let guid = WinGUID::parse("9E365E57-48B2-4160-956F-C7385120BBFC".to_string()).unwrap();
+  let expected = "9e365e57-48b2-4160-956f-c7385120bbfc";
+  assert_eq!(guid.to_string(), expected);
+  assert_eq!(DynWinRTValue::guid(&guid).to_string(), expected);
+  assert_eq!(crate::winrt_types::format_guid(&guid.0), expected);
+}
+
+#[test]
+fn to_number_supports_floats_without_float_truncation_in_to_i64_or_to_bool() {
+  let single = DynWinRTValue::f32(1.5).unwrap();
+  let double = DynWinRTValue::f64(-2.25);
+  assert_eq!(single.to_number().unwrap(), 1.5);
+  assert_eq!(single.to_f64().unwrap(), 1.5);
+  assert_eq!(double.to_number().unwrap(), -2.25);
+  assert_eq!(double.to_f64().unwrap(), -2.25);
+  assert!(DynWinRTValue::f32(f64::NAN)
+    .unwrap()
+    .to_number()
+    .unwrap()
+    .is_nan());
+  assert!(DynWinRTValue::f64(f64::INFINITY)
+    .to_number()
+    .unwrap()
+    .is_infinite());
+
+  for float_val in [&single, &double] {
+    assert!(float_val.to_i64().is_err());
+    assert!(float_val.to_bool().is_err());
+  }
+}
+
+#[test]
+fn checked_winrt_value_rejects_classic_com_payloads_across_value_methods() {
+  let bstr = DynWinRTValue::from_com_value(
+    dynwinrt::com::Value::Bstr(dynwinrt::com::BstrValue::new("com-only")),
+    dynwinrt::com::PointerOutputKind::None,
+  );
+  assert!(!bstr.is_null());
+  assert_eq!(bstr.to_string(), "com-only");
+  assert!(bstr.checked_winrt_value().is_err());
+  let assert_rejected = |error: Option<napi::Error>| {
+    assert!(error
+      .expect("expected Classic COM payload rejection")
+      .reason
+      .contains("Classic COM payload"));
+  };
+  assert_rejected(bstr.to_number().err());
+  assert_rejected(bstr.to_bool().err());
+  assert_rejected(bstr.to_i64().err());
+  assert_rejected(bstr.to_i64_bigint().err());
+  assert_rejected(bstr.to_u64_bigint().err());
+  assert_rejected(bstr.to_f64().err());
+  assert_rejected(bstr.to_guid().err());
+  assert_rejected(bstr.to_buffer().err());
+  assert_rejected(bstr.as_raw().err());
+  assert_rejected(bstr.identity_raw().err());
+  assert_rejected(bstr.as_array().err());
+  assert_rejected(bstr.as_struct().err());
+  assert_rejected(bstr.get_enum_int().err());
+  assert_rejected(bstr.get_enum_name().err());
+  assert_rejected(bstr.cancel().err());
+  assert_rejected(DynWinRTValue::box_reference(&bstr, &DynWinRTType::hstring()).err());
+  assert_rejected(DynWinRTValue::create_xaml_application(&bstr, None).err());
+}

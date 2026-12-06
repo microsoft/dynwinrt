@@ -128,8 +128,7 @@ impl DynWinRTStruct {
   pub fn set_i8(&mut self, index: f64, value: f64) -> napi::Result<()> {
     let index =
       self.checked_field_index(index, "setI8", "i8", |kind| kind == dynwinrt::TypeKind::I8)?;
-    let value = i8::try_from(js_i32(value, "setI8")?)
-      .map_err(|_| napi::Error::from_reason("setI8: value is outside the i8 range"))?;
+    let value = js_i8(value, "setI8")?;
     self.data_mut()?.set_field(index, value);
     Ok(())
   }
@@ -146,8 +145,7 @@ impl DynWinRTStruct {
     let index = self.checked_field_index(index, "setU8", "u8 or bool", |kind| {
       matches!(kind, dynwinrt::TypeKind::U8 | dynwinrt::TypeKind::Bool)
     })?;
-    let value = u8::try_from(js_u32(value, "setU8")?)
-      .map_err(|_| napi::Error::from_reason("setU8: value is outside the u8 range"))?;
+    let value = js_u8(value, "setU8")?;
     self.data_mut()?.set_field(index, value);
     Ok(())
   }
@@ -164,8 +162,7 @@ impl DynWinRTStruct {
     let index = self.checked_field_index(index, "setI16", "i16", |kind| {
       kind == dynwinrt::TypeKind::I16
     })?;
-    let value = i16::try_from(js_i32(value, "setI16")?)
-      .map_err(|_| napi::Error::from_reason("setI16: value is outside the i16 range"))?;
+    let value = js_i16(value, "setI16")?;
     self.data_mut()?.set_field(index, value);
     Ok(())
   }
@@ -182,8 +179,7 @@ impl DynWinRTStruct {
     let index = self.checked_field_index(index, "setU16", "u16 or char16", |kind| {
       matches!(kind, dynwinrt::TypeKind::U16 | dynwinrt::TypeKind::Char16)
     })?;
-    let value = u16::try_from(js_u32(value, "setU16")?)
-      .map_err(|_| napi::Error::from_reason("setU16: value is outside the u16 range"))?;
+    let value = js_u16(value, "setU16")?;
     self.data_mut()?.set_field(index, value);
     Ok(())
   }
@@ -232,12 +228,7 @@ impl DynWinRTStruct {
     let index = self.checked_field_index(index, "setF32", "f32", |kind| {
       kind == dynwinrt::TypeKind::F32
     })?;
-    let converted = value as f32;
-    if value.is_finite() && !converted.is_finite() {
-      return Err(napi::Error::from_reason(
-        "setF32: finite value is outside the f32 range",
-      ));
-    }
+    let converted = js_f32(value, "setF32")?;
     self.data_mut()?.set_field(index, converted);
     Ok(())
   }
@@ -266,16 +257,11 @@ impl DynWinRTStruct {
     Ok(BigInt::from(self.data()?.get_field::<i64>(index)))
   }
   #[napi]
-  pub fn set_i64(&mut self, index: f64, value: BigInt) -> napi::Result<()> {
+  pub fn set_i64(&mut self, index: f64, value: Either<BigInt, f64>) -> napi::Result<()> {
     let index = self.checked_field_index(index, "setI64", "i64", |kind| {
       kind == dynwinrt::TypeKind::I64
     })?;
-    let (n, lossless) = value.get_i64();
-    if !lossless {
-      return Err(napi::Error::from_reason(
-        "setI64: bigint value must fit in a signed 64-bit integer",
-      ));
-    }
+    let n = js_i64(value, "setI64")?;
     self.data_mut()?.set_field(index, n);
     Ok(())
   }
