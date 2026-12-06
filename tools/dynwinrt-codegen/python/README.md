@@ -264,10 +264,16 @@ and imports mirror the metadata hierarchy, while public members use Python
 snake_case naming. XML documentation found beside the input metadata is
 included when available.
 
-Generated async methods return typed awaitable objects. WinRT collections
-implement standard `collections.abc` protocols, flags use `enum.IntFlag`, and
-compatible method inputs accept native Python sequences, mappings, `bytes`,
-`bytearray`, `uuid.UUID`, `datetime.datetime`, and `datetime.timedelta`.
+Generated async methods return typed awaitable objects exposing `IAsyncInfo`
+properties (`id`, `status`, `error_code`). WinRT collections (including
+`IPropertySet`) implement standard `collections.abc` protocols, flags use
+`enum.IntFlag` with `boundary=KEEP`, generated structs support `__match_args__`
+and `__replace__`, WinMD `[DeprecatedAttribute]` emits PEP 702 `@deprecated`,
+pure-struct namespaces such as `Windows.Foundation.Numerics` can be generated
+directly with `--namespace`, and compatible method inputs accept native Python
+sequences (including `None` elements in reference `T[]` arrays), mappings,
+`bytes`, `bytearray`, `uuid.UUID`, `datetime.datetime`, and
+`datetime.timedelta`.
 
 Interface protocols describe native **instances**, including their canonical
 identity and methods, not wrapper factories. For example, `StorageFile` can be

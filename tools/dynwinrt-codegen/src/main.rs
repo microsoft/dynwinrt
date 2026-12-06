@@ -62,10 +62,11 @@ fn resolve_dependencies_for_lang(
     classes: &[meta::ClassMeta],
     interfaces: &[meta::InterfaceMeta],
     enums: &[TypeMeta],
+    structs: &[TypeMeta],
     lang: &str,
 ) -> meta::ResolvedDeps {
     if lang == "py" {
-        meta::resolve_python_dependencies(winmd, classes, interfaces, enums)
+        meta::resolve_python_dependencies_with_structs(winmd, classes, interfaces, enums, structs)
     } else {
         javascript::resolve_dependencies(winmd, classes, interfaces, enums)
     }
@@ -635,6 +636,7 @@ fn run() -> Result<(), String> {
                 let mut classes = Vec::new();
                 let mut win32_namespaces = BTreeSet::new();
                 let mut requested_winrt_interfaces = Vec::new();
+                let mut requested_winrt_structs = Vec::new();
                 let mut com_interfaces: Vec<com_metadata::ComInterfaceMeta> = Vec::new();
                 let mut com_coclasses: Vec<com_metadata::ComCoclassMeta> = Vec::new();
                 let mut native_audio_completion = false;
@@ -696,6 +698,16 @@ fn run() -> Result<(), String> {
                         requested_winrt_interfaces.push(interface);
                         continue;
                     }
+                    if let Some(structure) = meta::parse_struct(&winmd, ns, cls) {
+                        if lang != "py" {
+                            return Err(format!(
+                                "Standalone WinRT struct generation (`{ns}.{cls}`) is currently \
+                                 supported only with `--lang py`."
+                            ));
+                        }
+                        requested_winrt_structs.push(structure);
+                        continue;
+                    }
                     match meta::parse_class(&winmd, ns, cls) {
                         Some(mut c) => {
                             doc_table.apply_to_class(&mut c);
@@ -722,6 +734,7 @@ fn run() -> Result<(), String> {
                     )?;
                     if classes.is_empty()
                         && requested_winrt_interfaces.is_empty()
+                        && requested_winrt_structs.is_empty()
                         && com_interfaces.is_empty()
                         && com_coclasses.is_empty()
                         && !native_audio_completion
@@ -1034,7 +1047,10 @@ fn run() -> Result<(), String> {
                     if bootstrap.is_some() && !no_callable_errors.is_empty() {
                         return Err(no_callable_errors.join("\n"));
                     }
-                    if classes.is_empty() && requested_winrt_interfaces.is_empty() {
+                    if classes.is_empty()
+                        && requested_winrt_interfaces.is_empty()
+                        && requested_winrt_structs.is_empty()
+                    {
                         if !dry_run {
                             finalize_com_generation(output_dir)?;
                         }
@@ -1074,13 +1090,14 @@ fn run() -> Result<(), String> {
                 } else {
                     Vec::new()
                 };
-                let (_, _, _, shared_interfaces) = generate_for_types(
+                let (_, _, _, _, shared_interfaces) = generate_for_types_with_structs(
                     &winmd,
                     output_dir,
                     final_output_dir,
                     classes.clone(),
                     implicit_interfaces.clone(),
                     Vec::new(),
+                    requested_winrt_structs.clone(),
                     dry_run,
                     &lang,
                     &import_name,
@@ -1096,6 +1113,7 @@ fn run() -> Result<(), String> {
                         &classes,
                         &implicit_interfaces,
                         &[],
+                        &requested_winrt_structs,
                         &lang,
                     );
                     let mut all_classes = [classes.as_slice(), deps.classes.as_slice()].concat();
@@ -1144,11 +1162,12 @@ fn run() -> Result<(), String> {
                         _ => true,
                     });
                     if lang == "py" {
-                        write_python_package_indexes(
+                        write_python_package_indexes_with_structs(
                             output_dir,
                             &all_classes,
                             &all_interfaces,
                             &all_enums,
+                            &requested_winrt_structs,
                             &meta::ambiguous_named_type_names(&winmd),
                             pyi,
                             true,
@@ -1215,6 +1234,7 @@ fn run() -> Result<(), String> {
                 let mut selected_classes = Vec::new();
                 let mut selected_interfaces = Vec::new();
                 let mut selected_enums = Vec::new();
+                let mut selected_structs = Vec::new();
                 for ns in &namespaces {
                     if let Some(interface) =
                         com_metadata::first_classic_com_interface_in_namespace(&winmd, ns)
@@ -1230,38 +1250,51 @@ fn run() -> Result<(), String> {
                     selected_interfaces.extend(meta::parse_interfaces(&winmd, ns));
                     selected_interfaces.extend(meta::parse_delegates(&winmd, ns)?);
                     selected_enums.extend(meta::parse_enums(&winmd, ns));
+                    if lang == "py" {
+                        selected_structs.extend(meta::parse_structs(&winmd, ns));
+                    }
                 }
                 winui::add_implicit_classes(&winmd, &mut selected_classes);
                 winui::add_implicit_interfaces(&winmd, &selected_classes, &mut selected_interfaces);
-                let (total_classes, total_interfaces, total_enums, shared_interfaces) =
-                    generate_for_types(
-                        &winmd,
-                        output_dir,
-                        final_output_dir,
-                        selected_classes,
-                        selected_interfaces,
-                        selected_enums,
-                        dry_run,
-                        &lang,
-                        &import_name,
-                        pyi,
-                        &doc_table,
-                        &[],
-                    )?;
+                let (
+                    total_classes,
+                    total_interfaces,
+                    total_enums,
+                    total_structs,
+                    shared_interfaces,
+                ) = generate_for_types_with_structs(
+                    &winmd,
+                    output_dir,
+                    final_output_dir,
+                    selected_classes,
+                    selected_interfaces,
+                    selected_enums,
+                    selected_structs.clone(),
+                    dry_run,
+                    &lang,
+                    &import_name,
+                    pyi,
+                    &doc_table,
+                    &[],
+                )?;
 
                 // Generate index file combining everything
                 if !dry_run
                     && namespaces.len() >= 1
-                    && (total_classes + total_interfaces + total_enums) > 0
+                    && (total_classes + total_interfaces + total_enums + total_structs) > 0
                 {
                     let mut all_classes = Vec::new();
                     let mut all_interfaces = Vec::new();
                     let mut all_enums = Vec::new();
+                    let mut all_structs = Vec::new();
                     for ns in &namespaces {
                         all_classes.extend(meta::parse_namespace(&winmd, ns));
                         all_interfaces.extend(meta::parse_interfaces(&winmd, ns));
                         all_interfaces.extend(meta::parse_delegates(&winmd, ns)?);
                         all_enums.extend(meta::parse_enums(&winmd, ns));
+                        if lang == "py" {
+                            all_structs.extend(meta::parse_structs(&winmd, ns));
+                        }
                     }
                     winui::add_implicit_classes(&winmd, &mut all_classes);
                     winui::add_implicit_interfaces(&winmd, &all_classes, &mut all_interfaces);
@@ -1270,6 +1303,7 @@ fn run() -> Result<(), String> {
                         &all_classes,
                         &all_interfaces,
                         &all_enums,
+                        &all_structs,
                         &lang,
                     );
                     all_classes.extend(deps.classes);
@@ -1315,11 +1349,12 @@ fn run() -> Result<(), String> {
                     });
 
                     if lang == "py" {
-                        write_python_package_indexes(
+                        write_python_package_indexes_with_structs(
                             output_dir,
                             &all_classes,
                             &all_interfaces,
                             &all_enums,
+                            &all_structs,
                             &meta::ambiguous_named_type_names(&winmd),
                             pyi,
                             false,
@@ -1329,12 +1364,20 @@ fn run() -> Result<(), String> {
                 }
 
                 if dry_run {
-                    println!(
-                        "Done. {} class(es) + {} interface(s) + {} enum(s) validated (dry run)",
-                        total_classes, total_interfaces, total_enums,
-                    );
+                    if total_structs > 0 {
+                        println!(
+                            "Done. {} class(es) + {} interface(s) + {} enum(s) + {} struct(s) validated (dry run)",
+                            total_classes, total_interfaces, total_enums, total_structs,
+                        );
+                    } else {
+                        println!(
+                            "Done. {} class(es) + {} interface(s) + {} enum(s) validated (dry run)",
+                            total_classes, total_interfaces, total_enums,
+                        );
+                    }
                 } else if lang == "py" {
-                    python_namespace_summary = Some((total_classes, total_interfaces, total_enums));
+                    python_namespace_summary =
+                        Some((total_classes, total_interfaces, total_enums, total_structs));
                 } else {
                     println!(
                         "Done. {} class(es) + {} interface(s) + {} enum(s) generated in {}",
@@ -1406,11 +1449,18 @@ fn run() -> Result<(), String> {
             if let Some(wheel_path) = emitted_wheel {
                 println!("Emitted wheel {}", wheel_path.display());
             }
-            if let Some((classes, interfaces, enums)) = python_namespace_summary {
-                println!(
-                    "Done. {classes} class(es) + {interfaces} interface(s) + {enums} enum(s) generated in {}",
-                    final_output_dir.display()
-                );
+            if let Some((classes, interfaces, enums, structs)) = python_namespace_summary {
+                if structs > 0 {
+                    println!(
+                        "Done. {classes} class(es) + {interfaces} interface(s) + {enums} enum(s) + {structs} struct(s) generated in {}",
+                        final_output_dir.display()
+                    );
+                } else {
+                    println!(
+                        "Done. {classes} class(es) + {interfaces} interface(s) + {enums} enum(s) generated in {}",
+                        final_output_dir.display()
+                    );
+                }
             }
         }
     }
@@ -1419,6 +1469,7 @@ fn run() -> Result<(), String> {
 
 /// Generate files for a set of types plus their transitive dependencies.
 /// When `dry_run` is true, all parsing/resolution runs but no files are written.
+#[allow(dead_code)]
 fn generate_for_types(
     winmd: &str,
     output_dir: &Path,
@@ -1433,10 +1484,44 @@ fn generate_for_types(
     doc_table: &DocTable,
     existing_python_identities: &[python::PythonTypeIdentity],
 ) -> Result<(usize, usize, usize, Vec<meta::InterfaceMeta>), String> {
-    let deps = resolve_dependencies_for_lang(winmd, &classes, &interfaces, &enums, lang);
+    let (c, i, e, _, shared) = generate_for_types_with_structs(
+        winmd,
+        output_dir,
+        final_output_dir,
+        classes,
+        interfaces,
+        enums,
+        Vec::new(),
+        dry_run,
+        lang,
+        runtime_import_name,
+        pyi,
+        doc_table,
+        existing_python_identities,
+    )?;
+    Ok((c, i, e, shared))
+}
+
+fn generate_for_types_with_structs(
+    winmd: &str,
+    output_dir: &Path,
+    final_output_dir: &Path,
+    classes: Vec<meta::ClassMeta>,
+    interfaces: Vec<meta::InterfaceMeta>,
+    enums: Vec<TypeMeta>,
+    structs: Vec<TypeMeta>,
+    dry_run: bool,
+    lang: &str,
+    runtime_import_name: &str,
+    pyi: bool,
+    doc_table: &DocTable,
+    existing_python_identities: &[python::PythonTypeIdentity],
+) -> Result<(usize, usize, usize, usize, Vec<meta::InterfaceMeta>), String> {
+    let deps = resolve_dependencies_for_lang(winmd, &classes, &interfaces, &enums, &structs, lang);
     let mut all_classes = classes;
     let mut all_interfaces = interfaces;
     let mut all_enums = enums;
+    let all_structs = structs;
     all_classes.extend(deps.classes);
     all_interfaces.extend(deps.interfaces);
     all_enums.extend(deps.enums);
@@ -1662,16 +1747,22 @@ fn generate_for_types(
     if lang == "py" {
         let mut struct_interfaces = emittable_interfaces.clone();
         struct_interfaces.extend(shared_interfaces.iter().cloned());
-        python::validate_struct_symbol_uniqueness(&all_classes, &struct_interfaces)?;
+        python::validate_struct_symbol_uniqueness_with_explicit(
+            &all_classes,
+            &struct_interfaces,
+            &all_structs,
+        )?;
         validate_python_interface_abi_identities(&struct_interfaces)?;
     }
     for iface in &shared_interfaces {
         known_types.insert(iface.name.clone());
     }
-    if lang == "py" {
+    let resolved_python_structs = if lang == "py" {
         let mut struct_interfaces = emittable_interfaces.clone();
         struct_interfaces.extend(shared_interfaces.iter().cloned());
-        for typ in python::package_structs(&all_classes, &struct_interfaces) {
+        let resolved =
+            python::package_structs_with_explicit(&all_classes, &struct_interfaces, &all_structs);
+        for typ in &resolved {
             if let TypeMeta::Struct {
                 namespace, name, ..
             } = typ
@@ -1680,14 +1771,18 @@ fn generate_for_types(
                 known_types.insert(format!("{namespace}.{name}"));
             }
         }
-    }
+        resolved
+    } else {
+        Vec::new()
+    };
 
     let python_context = if lang == "py" {
-        Some(python_generation_context(
+        Some(python_generation_context_with_structs(
             winmd,
             &all_classes,
             &emittable_interfaces,
             &all_enums,
+            &all_structs,
             &shared_interfaces,
             existing_python_identities,
         )?)
@@ -1697,10 +1792,18 @@ fn generate_for_types(
     if dry_run && let Some(context) = python_context.as_ref() {
         let mut struct_interfaces = emittable_interfaces.clone();
         struct_interfaces.extend_from_slice(&shared_interfaces);
-        let mut implementations =
-            python_type_identities(&all_classes, &struct_interfaces, &all_enums);
-        let mut public_types =
-            python_type_identities(&all_classes, &emittable_interfaces, &all_enums);
+        let mut implementations = python_type_identities_with_structs(
+            &all_classes,
+            &struct_interfaces,
+            &all_enums,
+            &all_structs,
+        );
+        let mut public_types = python_type_identities_with_structs(
+            &all_classes,
+            &emittable_interfaces,
+            &all_enums,
+            &all_structs,
+        );
         implementations
             .retain(|identity| !python_type_shadowed_by_class(identity, &class_identities_all));
         public_types
@@ -1755,7 +1858,7 @@ fn generate_for_types(
                     }
                 }
             }
-            generate_py_files(
+            generate_py_files_with_structs(
                 python_context
                     .as_ref()
                     .expect("Python generation context must be available"),
@@ -1763,6 +1866,7 @@ fn generate_for_types(
                 &all_classes,
                 &python_interfaces,
                 &all_enums,
+                &all_structs,
                 &python_shared,
                 &shared_iids,
                 pyi,
@@ -1820,14 +1924,25 @@ fn generate_for_types(
         all_classes.len(),
         all_interfaces.len(),
         all_enums.len(),
+        resolved_python_structs.len(),
         shared_interfaces,
     ))
 }
 
+#[allow(dead_code)]
 fn python_type_identities(
     classes: &[meta::ClassMeta],
     interfaces: &[meta::InterfaceMeta],
     enums: &[TypeMeta],
+) -> Vec<python::PythonTypeIdentity> {
+    python_type_identities_with_structs(classes, interfaces, enums, &[])
+}
+
+fn python_type_identities_with_structs(
+    classes: &[meta::ClassMeta],
+    interfaces: &[meta::InterfaceMeta],
+    enums: &[TypeMeta],
+    structs: &[TypeMeta],
 ) -> Vec<python::PythonTypeIdentity> {
     let mut identities = Vec::new();
     identities.extend(classes.iter().map(|class| {
@@ -1845,13 +1960,14 @@ fn python_type_identities(
             .map(TypeMeta::type_identity),
     );
     identities.extend(
-        python::package_structs(classes, interfaces)
+        python::package_structs_with_explicit(classes, interfaces, structs)
             .iter()
             .map(TypeMeta::type_identity),
     );
     identities
 }
 
+#[allow(dead_code)]
 fn python_generation_context(
     winmd: &str,
     classes: &[meta::ClassMeta],
@@ -1860,7 +1976,27 @@ fn python_generation_context(
     supplemental_interfaces: &[meta::InterfaceMeta],
     existing_identities: &[python::PythonTypeIdentity],
 ) -> Result<python::PythonProjectionContext, String> {
-    let mut identities = python_type_identities(classes, interfaces, enums);
+    python_generation_context_with_structs(
+        winmd,
+        classes,
+        interfaces,
+        enums,
+        &[],
+        supplemental_interfaces,
+        existing_identities,
+    )
+}
+
+fn python_generation_context_with_structs(
+    winmd: &str,
+    classes: &[meta::ClassMeta],
+    interfaces: &[meta::InterfaceMeta],
+    enums: &[TypeMeta],
+    structs: &[TypeMeta],
+    supplemental_interfaces: &[meta::InterfaceMeta],
+    existing_identities: &[python::PythonTypeIdentity],
+) -> Result<python::PythonProjectionContext, String> {
+    let mut identities = python_type_identities_with_structs(classes, interfaces, enums, structs);
     identities.extend(python_type_identities(&[], supplemental_interfaces, &[]));
     identities.extend_from_slice(existing_identities);
     let class_names = classes
@@ -4315,12 +4451,37 @@ fn collect_subpath_names_from_dir(output_dir: &Path) -> Result<BTreeSet<String>,
     Ok(names)
 }
 
+#[allow(dead_code)]
 fn generate_py_files(
     context: &python::PythonProjectionContext,
     output_dir: &Path,
     all_classes: &[meta::ClassMeta],
     all_interfaces: &[meta::InterfaceMeta],
     all_enums: &[TypeMeta],
+    shared_interfaces: &[meta::InterfaceMeta],
+    shared_iids: &HashSet<String>,
+    pyi: bool,
+) -> Result<(), String> {
+    generate_py_files_with_structs(
+        context,
+        output_dir,
+        all_classes,
+        all_interfaces,
+        all_enums,
+        &[],
+        shared_interfaces,
+        shared_iids,
+        pyi,
+    )
+}
+
+fn generate_py_files_with_structs(
+    context: &python::PythonProjectionContext,
+    output_dir: &Path,
+    all_classes: &[meta::ClassMeta],
+    all_interfaces: &[meta::InterfaceMeta],
+    all_enums: &[TypeMeta],
+    all_structs: &[TypeMeta],
     shared_interfaces: &[meta::InterfaceMeta],
     shared_iids: &HashSet<String>,
     pyi: bool,
@@ -4334,7 +4495,12 @@ fn generate_py_files(
     let output_dir = package_root.as_path();
     let mut struct_interfaces = all_interfaces.to_vec();
     struct_interfaces.extend_from_slice(shared_interfaces);
-    let mut current = python_generated_types(all_classes, &struct_interfaces, all_enums);
+    let mut current = python_generated_types_with_structs(
+        all_classes,
+        &struct_interfaces,
+        all_enums,
+        all_structs,
+    );
     let public_interfaces = all_interfaces
         .iter()
         .map(meta::InterfaceMeta::type_identity)
@@ -4419,7 +4585,8 @@ fn generate_py_files(
     }
 
     let mut generated_modules = HashSet::new();
-    let structs = python::package_structs(all_classes, &struct_interfaces);
+    let structs =
+        python::package_structs_with_explicit(all_classes, &struct_interfaces, all_structs);
 
     // A runtime class owns its public identity when metadata also exposes an
     // interface or enum with the same namespace/name. Generate in precedence
@@ -4918,11 +5085,33 @@ fn write_python_package_indexes(
     pyi: bool,
     append: bool,
 ) -> Result<(), String> {
+    write_python_package_indexes_with_structs(
+        output_dir,
+        classes,
+        interfaces,
+        enums,
+        &[],
+        ambiguous_named_types,
+        pyi,
+        append,
+    )
+}
+
+fn write_python_package_indexes_with_structs(
+    output_dir: &Path,
+    classes: &[meta::ClassMeta],
+    interfaces: &[meta::InterfaceMeta],
+    enums: &[TypeMeta],
+    structs: &[TypeMeta],
+    ambiguous_named_types: &HashSet<String>,
+    pyi: bool,
+    append: bool,
+) -> Result<(), String> {
     use dynwinrt_codegen::codegen::python_stub;
 
     validate_python_interface_abi_identities(interfaces)?;
-    let current_structs = python::package_structs(classes, interfaces);
-    let current_types = python_generated_types(classes, interfaces, enums);
+    let current_structs = python::package_structs_with_explicit(classes, interfaces, structs);
+    let current_types = python_generated_types_with_structs(classes, interfaces, enums, structs);
     let mut all_types = if append {
         read_python_type_inventory(output_dir)?
     } else {
@@ -4950,7 +5139,7 @@ fn write_python_package_indexes(
                 .map_or_else(Vec::new, |item| item.helpers.clone()),
         )
     }));
-    let regenerated = python_generated_types(classes, interfaces, enums)
+    let regenerated = python_generated_types_with_structs(classes, interfaces, enums, structs)
         .into_iter()
         .map(|typ| typ.identity)
         .collect();
@@ -5643,6 +5832,15 @@ fn python_generated_types(
     interfaces: &[meta::InterfaceMeta],
     enums: &[TypeMeta],
 ) -> Vec<PythonGeneratedType> {
+    python_generated_types_with_structs(classes, interfaces, enums, &[])
+}
+
+fn python_generated_types_with_structs(
+    classes: &[meta::ClassMeta],
+    interfaces: &[meta::InterfaceMeta],
+    enums: &[TypeMeta],
+    structs: &[TypeMeta],
+) -> Vec<PythonGeneratedType> {
     let mut types = Vec::new();
     types.extend(classes.iter().map(|class| PythonGeneratedType {
         kind: "class".into(),
@@ -5675,7 +5873,7 @@ fn python_generated_types(
         })
     }));
     types.extend(
-        python::package_structs(classes, interfaces)
+        python::package_structs_with_explicit(classes, interfaces, structs)
             .into_iter()
             .map(|typ| PythonGeneratedType {
                 kind: "struct".into(),

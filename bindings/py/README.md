@@ -143,8 +143,12 @@ async with asyncio.TaskGroup() as group:
 Generated methods return `WinRTCoroutine[T]` and
 `WinRTCoroutineWithProgress[T, P]`, which retain the structural
 `WinRTAsync[T]` and `WinRTAsyncWithProgress[T, P]` contracts while also being
-typed as coroutines for `asyncio.create_task()`. The concrete runtime wrappers
-remain private.
+typed as coroutines for `asyncio.create_task()`. All async operations also expose
+the read-only `IAsyncInfo` properties `id` (`int`), `status`
+(`dynwinrt.AsyncStatus`, an `IntEnum` with `Started`, `Completed`, `Canceled`,
+and `Error`), and `error_code` (`int` signed HRESULT), releasing the GIL across
+the underlying COM calls and respecting apartment/thread affinity. The concrete
+runtime wrappers remain private.
 
 Regenerated bindings no longer block inside async methods. Existing code that
 expects an immediate result must use `await operation` or `operation.wait()`.
@@ -478,7 +482,17 @@ separate as `run_with_priority_async(handler, priority)` and
 distinct names in both generated Python and `.pyi`; passing priority or options
 to `run_async` is not supported.
 
-WinRT flags enums are projected as `enum.IntFlag`. Most overloaded methods share one
+WinRT flags enums are projected as `enum.IntFlag` with `boundary=enum.KEEP`, so
+unknown bit combinations introduced by newer Windows SDK or OS versions are
+preserved without silent masking. Generated WinRT structs define
+`__match_args__` (supporting structural pattern matching) and `__replace__`
+(supporting `copy.replace` on Python 3.13+ and direct calls on 3.11+). Members
+and types annotated with WinMD `[DeprecatedAttribute]` emit PEP 702
+`@deprecated` metadata in both `.py` and `.pyi` with zero extra runtime
+dependencies across Python 3.11–3.15. Reference-typed `T[]` array parameters
+accept `Sequence[T | None]` (including `FillArray` buffers such as
+`get_many(0, [None, None])`) and returned reference arrays preserve null slots as
+`None`. Most overloaded methods share one
 Python name with runtime type/arity dispatch and `typing.overload` declarations.
 That name is the documented (CLR) method name, so `StorageFile.CopyAsync`
 overloads are all `copy_async(...)`. The unique `[Overload]` ABI names emitted by
@@ -770,8 +784,10 @@ sender. The returned view keeps `.raw is sender`; null entries still read as
   wrappers generated without this declaration fail closed; reproject them with
   `value.as_interface(IMap_String_Object)` (or the Guid/read-only equivalent).
 - Generated `IPropertySet` wrappers, such as `ApplicationDataContainer.values`,
-  are not Python mappings. Pass
-  `container.values.as_interface(IMap_String_Object)` instead.
+  inherit `IObservableMap_String_Object` and project as Python
+  `MutableMapping[str, DynWinRTValue | None]` directly, so both mapping
+  operations and `object_value_view(container.values)` work without manual
+  reprojection.
 
 ## COM apartments and cleanup
 

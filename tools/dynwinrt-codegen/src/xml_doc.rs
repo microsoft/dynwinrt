@@ -243,7 +243,9 @@ impl DocTable {
         let iface_full = format!("{}.{}", iface.namespace, iface.name);
         if let Some(doc) = self.lookup_type(&iface_full) {
             iface.doc = doc.summary.clone();
-            iface.deprecated = doc.deprecated.clone();
+            if doc.deprecated.is_some() {
+                iface.deprecated = doc.deprecated.clone();
+            }
         }
         for m in iface.methods.iter_mut() {
             // Prefer the class-scoped key; fall back to interface-scoped.
@@ -261,7 +263,9 @@ impl DocTable {
         let full = format!("{}.{}", class.namespace, class.name);
         if let Some(doc) = self.lookup_type(&full) {
             class.doc = doc.summary.clone();
-            class.deprecated = doc.deprecated.clone();
+            if doc.deprecated.is_some() {
+                class.deprecated = doc.deprecated.clone();
+            }
         }
         if let Some(ref mut di) = class.default_interface {
             self.apply_to_interface_as(di, &class.namespace, &class.name);
@@ -284,7 +288,9 @@ impl DocTable {
         let full = format!("{}.{}", iface.namespace, iface.name);
         if let Some(doc) = self.lookup_type(&full) {
             iface.doc = doc.summary.clone();
-            iface.deprecated = doc.deprecated.clone();
+            if doc.deprecated.is_some() {
+                iface.deprecated = doc.deprecated.clone();
+            }
         }
         // Try methods with interface name first
         for m in iface.methods.iter_mut() {
@@ -298,7 +304,9 @@ impl DocTable {
                 let class_full = format!("{}.{}", iface.namespace, cn);
                 if let Some(doc) = self.lookup_type(&class_full) {
                     iface.doc = doc.summary.clone();
-                    iface.deprecated = doc.deprecated.clone();
+                    if doc.deprecated.is_some() {
+                        iface.deprecated = doc.deprecated.clone();
+                    }
                 }
             }
             for m in iface.methods.iter_mut() {
@@ -322,7 +330,9 @@ impl DocTable {
             let prop_full = format!("{}.{}.{}", ns, iface_name, prop_name);
             if let Some(doc) = self.lookup_property(&prop_full) {
                 m.doc = doc.summary.clone();
-                m.deprecated = doc.deprecated.clone();
+                if doc.deprecated.is_some() {
+                    m.deprecated = doc.deprecated.clone();
+                }
                 m.returns_doc = doc.returns.clone();
                 for (k, v) in doc.param_docs.iter() {
                     m.param_docs.insert(k.clone(), v.clone());
@@ -339,13 +349,17 @@ impl DocTable {
             let evt_full = format!("{}.{}.{}", ns, iface_name, evt_name);
             if let Some(doc) = self.lookup_event(&evt_full) {
                 m.doc = doc.summary.clone();
-                m.deprecated = doc.deprecated.clone();
+                if doc.deprecated.is_some() {
+                    m.deprecated = doc.deprecated.clone();
+                }
                 return;
             }
         }
         if let Some(doc) = self.lookup_method(&full, &m.raw_signature_key) {
             m.doc = doc.summary.clone();
-            m.deprecated = doc.deprecated.clone();
+            if doc.deprecated.is_some() {
+                m.deprecated = doc.deprecated.clone();
+            }
             m.returns_doc = doc.returns.clone();
             for (k, v) in doc.param_docs.iter() {
                 m.param_docs.insert(k.clone(), v.clone());
@@ -371,7 +385,9 @@ impl DocTable {
             let full = format!("{}.{}", namespace, name);
             if let Some(tdoc) = self.lookup_type(&full) {
                 *doc = tdoc.summary.clone();
-                *deprecated = tdoc.deprecated.clone();
+                if tdoc.deprecated.is_some() {
+                    *deprecated = tdoc.deprecated.clone();
+                }
             }
             for mem in members.iter_mut() {
                 let mfull = format!("{}.{}", full, mem.name);

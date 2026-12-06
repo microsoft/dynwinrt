@@ -13,6 +13,7 @@ import copy
 import json
 import math
 import pickle
+import sys
 from datetime import date, datetime, timedelta, timezone
 from enum import Enum, IntEnum, IntFlag, StrEnum
 from uuid import UUID
@@ -750,6 +751,18 @@ def test_geometry_values_are_immutable_float32_values():
     match values.Rect(1, 2, 3, 4):
         case values.Rect(x, y, width, height):
             assert (x, y, width, height) == (1.0, 2.0, 3.0, 4.0)
+    assert point.__replace__(y=9.0) == values.Point(0.1, 9.0)
+    assert values.Point(1, 2).__replace__(x=5) == values.Point(5.0, 2.0)
+    assert values.Size(3, 4).__replace__(height=8) == values.Size(3.0, 8.0)
+    assert values.Rect(1, 2, 3, 4).__replace__(width=10) == values.Rect(1.0, 2.0, 10.0, 4.0)
+    if sys.version_info >= (3, 13):
+        assert copy.replace(values.Point(1, 2), x=5) == values.Point(5.0, 2.0)
+        assert copy.replace(values.Size(3, 4), height=8) == values.Size(3.0, 8.0)
+        assert copy.replace(values.Rect(1, 2, 3, 4), width=10) == values.Rect(1.0, 2.0, 10.0, 4.0)
+    with pytest.raises(TypeError):
+        point.__replace__(z=1.0)
+    with pytest.raises(TypeError, match="real number"):
+        point.__replace__(x=None)
     assert values.Size(width=3).width == 3.0 and values.Size().height == 0.0
     with pytest.raises(TypeError):
         values.Point(1, 2, 3)

@@ -25,8 +25,9 @@ use crate::codegen::winrt::shared::structs::{
 };
 
 use super::collections::{
-    CollectionInputContract, CollectionKind, class_interface, interface_kind,
-    observable_vector_identity, projected_interface_kind,
+    CollectionInputContract, CollectionKind, class_interface, interface_kind, is_property_set,
+    observable_vector_identity, projected_collection_args, projected_interface_kind,
+    property_set_observable_map_identity,
 };
 use super::generator::imports::{
     collect_identifiers, filter_relative_import_lines, format_filtered_from_import,
@@ -38,7 +39,9 @@ use super::member_plan::{
 use super::naming::{PythonProjectionContext, PythonSupportSymbol, is_py_reserved, to_snake_case};
 use super::native_types::foundation_type;
 use super::nullability::{AnnotationSurface, ElementContainer};
-use super::shared::{CLOSE_STUB, CONTEXT_MANAGER_STUB, reorder_getters_before_setters};
+use super::shared::{
+    CLOSE_STUB, CONTEXT_MANAGER_STUB, py_deprecated_decorator, reorder_getters_before_setters,
+};
 use super::signature::py_dynwinrt_type;
 use super::stub_helpers::{
     emit_method_stub, emit_method_stub_named, emit_static_method_stub,
@@ -83,6 +86,10 @@ fn filtered_stub_header(
         "DynWinRtDelegate".into(),
         context.support_symbol_import(PythonSupportSymbol::ObjectInput),
         context.support_symbol_import(PythonSupportSymbol::MappingInput),
+        format!(
+            "deprecated as {}",
+            context.support_symbol_reference(PythonSupportSymbol::Deprecated)
+        ),
         "_DynWinRTProjector".into(),
         "_DynWinRTProjectableClass".into(),
         "_DynWinRTRuntimeClass".into(),
@@ -137,6 +144,7 @@ const NATIVE_OBJECT_STUB: &str = "\
 pub fn generate_typing_support_module() -> String {
     format!(
         "{HEADER}\
+import sys\n\
 from collections.abc import (\n\
     Callable as Callable, Iterable as Iterable, Iterator as Iterator,\n\
     Mapping as Mapping, MutableMapping as MutableMapping,\n\
@@ -145,6 +153,10 @@ from collections.abc import (\n\
 from datetime import datetime as datetime, timedelta as timedelta\n\
 from typing import Protocol, TypeVar, overload as overload\n\
 from uuid import UUID as UUID\n\
+if sys.version_info >= (3, 13):\n\
+\x20   from warnings import deprecated as deprecated\n\
+else:\n\
+\x20   from typing_extensions import deprecated as deprecated\n\
 from dynwinrt import (\n\
     DynWinRTType as DynWinRTType, DynWinRTValue as DynWinRTValue,\n\
     DynWinRTArray as DynWinRTArray, DynWinRTStruct as DynWinRTStruct,\n\
@@ -308,9 +320,24 @@ pub fn generate_enum_stub(context: &PythonProjectionContext, en: &TypeMeta) -> O
     let name = context.projected_name_for_type(en);
     let mut out = String::new();
     out.push_str(HEADER);
-    let enum_base = if is_flags { "IntFlag" } else { "IntEnum" };
-    out.push_str(&format!("from enum import {enum_base}\n\n\n"));
-    out.push_str(&format!("class {}({enum_base}):\n", name));
+    if is_flags {
+        out.push_str("from enum import IntFlag, KEEP\n");
+    } else {
+        out.push_str("from enum import IntEnum\n");
+    }
+    if deprecated.is_some() {
+        out.push_str(&format!(
+            "from ._typing import deprecated as {}\n",
+            context.support_symbol_reference(PythonSupportSymbol::Deprecated)
+        ));
+    }
+    out.push_str("\n\n");
+    out.push_str(&py_deprecated_decorator(context, "", deprecated, None));
+    if is_flags {
+        out.push_str(&format!("class {}(IntFlag, boundary=KEEP):\n", name));
+    } else {
+        out.push_str(&format!("class {}(IntEnum):\n", name));
+    }
     out.push_str(&super::docs::format_pydoc(
         &crate::codegen::winrt::shared::docs::DocText {
             summary: doc,
@@ -494,6 +521,10 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
     collection_identities.sort();
     collection_identities.dedup();
     let observable_vector = observable_vector_identity(iface);
+    let property_set_obs = property_set_observable_map_identity(iface);
+    let inherits_observable_map = property_set_obs
+        .as_ref()
+        .is_some_and(|identity| context.contains_identity(identity));
     for identity in &collection_identities {
         let identity = context.normalize_identity(identity);
         if identity != iface.type_identity() && !delegate_names.contains(&identity) {
@@ -507,6 +538,22 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
             };
             relative_imports.push(format!("from .{module} import {import}  # noqa: F401\n"));
         }
+    }
+    if let Some(identity) = &property_set_obs
+        && inherits_observable_map
+        && !collection_identities
+            .iter()
+            .any(|candidate| context.normalize_identity(candidate) == *identity)
+    {
+        let module = context.implementation_module(identity);
+        let name = context.projected_name(identity);
+        let reference_name = context.reference_name(identity);
+        let import = if name == reference_name {
+            name
+        } else {
+            format!("{name} as {reference_name}")
+        };
+        relative_imports.push(format!("from .{module} import {import}  # noqa: F401\n"));
     }
     if observable_vector.is_some() {
         let identity = crate::types::TypeIdentity::closed_generic(
@@ -640,10 +687,11 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
         }
     }
 
+    let collection_args = projected_collection_args(iface);
     let collection_base = collection_kind.and_then(|kind| {
         super::type_helpers::py_collection_base_type(
             kind,
-            &iface.generic_args,
+            collection_args.as_ref(),
             AnnotationSurface::Stub,
             context,
         )
@@ -652,8 +700,33 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
     out.push_str(&format!("\nclass {identity_name}(Protocol):\n"));
     out.push_str(&format!("    def {marker}(self) -> None: ...\n"));
 
+    if is_property_set(iface) {
+        let value_input = super::type_helpers::py_collection_input_type(&TypeMeta::Object, context);
+        out.push_str(&format!(
+            "\nclass {}Like({identity_name}, Protocol):\n\
+             {NATIVE_OBJECT_STUB}\
+             \x20   def __len__(self) -> int: ...\n\
+             \x20   def __iter__(self) -> Iterator[str]: ...\n\
+             \x20   def __getitem__(self, key: str) -> DynWinRTValue | None: ...\n\
+             \x20   def __setitem__(self, key: str, value: {value_input}) -> None: ...\n\
+             \x20   def __delitem__(self, key: str) -> None: ...\n\
+             \x20   def lookup(self, key: str) -> DynWinRTValue | None: ...\n\
+             \x20   @builtins.property\n\
+             \x20   def size(self) -> int: ...\n\
+             \x20   def has_key(self, key: str) -> bool: ...\n\
+             \x20   def insert(self, key: str, value: {value_input}) -> bool: ...\n\
+             \x20   def remove(self, key: str) -> None: ...\n\
+             \x20   def clear(self) -> None: ...\n",
+            iface.name
+        ));
+    }
+
     let mut bases = vec![identity_name];
-    if is_protocol {
+    if let Some(obs_identity) = &property_set_obs
+        && inherits_observable_map
+    {
+        bases.push(context.reference_name(obs_identity));
+    } else if is_protocol {
         bases.push("Protocol".into());
     } else if let Some(base) = collection_base {
         bases.push(base);
@@ -663,10 +736,15 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
     if has_factory {
         bases.push(format!("metaclass={factory_metaclass}"));
     }
+    let iface_dep = py_deprecated_decorator(context, "", iface.deprecated.as_deref(), None);
     if bases.is_empty() {
-        out.push_str(&format!("\nclass {}:\n", iface.name));
+        out.push_str(&format!("\n{iface_dep}class {}:\n", iface.name));
     } else {
-        out.push_str(&format!("\nclass {}({}):\n", iface.name, bases.join(", ")));
+        out.push_str(&format!(
+            "\n{iface_dep}class {}({}):\n",
+            iface.name,
+            bases.join(", ")
+        ));
     }
     out.push_str(&super::docs::format_pydoc(
         &crate::codegen::winrt::shared::docs::DocText {
@@ -683,13 +761,28 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
     if !is_protocol {
         out.push_str("    def __init__(self, obj: DynWinRTValue) -> None: ...\n");
     }
-    out.push_str(&collection_protocol_stubs(
-        iface,
-        &plan.collection_helpers,
-        context,
-        4,
-        CollectionInputContract::General,
-    ));
+    if !inherits_observable_map {
+        out.push_str(&collection_protocol_stubs(
+            iface,
+            &plan.collection_helpers,
+            context,
+            4,
+            CollectionInputContract::General,
+        ));
+    }
+    if is_property_set(iface) {
+        let value_input = super::type_helpers::py_collection_input_type(&TypeMeta::Object, context);
+        out.push_str(&format!(
+            "\n    def lookup(self, key: str) -> DynWinRTValue | None: ...\n\
+             \x20   @builtins.property\n\
+             \x20   def size(self) -> int: ...\n\
+             \x20   def has_key(self, key: str) -> bool: ...\n\
+             \x20   def get_view(self) -> Mapping[str, DynWinRTValue | None]: ...\n\
+             \x20   def insert(self, key: str, value: {value_input}) -> bool: ...\n\
+             \x20   def remove(self, key: str) -> None: ...\n\
+             \x20   def clear(self) -> None: ...\n"
+        ));
+    }
     if has_projection {
         out.push('\n');
         if !is_protocol {
@@ -966,12 +1059,25 @@ pub fn generate_class_stub<'a>(
             })
         {
             let identity = context.normalize_identity(&req_iface.type_identity());
-            if shared_required_identities.insert(identity) {
+            if shared_required_identities.insert(identity.clone()) {
                 shared_required_imports.push(super::naming::format_py_interface_reexport(
                     context,
                     &req_iface.namespace,
                     &req_iface.name,
                 ));
+                if req_iface.namespace == crate::meta::WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE
+                    && req_iface.name == "IPropertySet"
+                {
+                    let module = context.implementation_module(&identity);
+                    let declared = format!("{}Like", context.projected_name(&identity));
+                    let reference = format!("{}Like", context.reference_name(&identity));
+                    let like = if declared == reference {
+                        declared
+                    } else {
+                        format!("{declared} as {reference}")
+                    };
+                    relative_imports.push(format!("from .{module} import {like}  # noqa: F401\n"));
+                }
                 let symbol = interface_symbol(context, req_iface);
                 imported_names.insert(symbol.clone());
                 imported_names.insert(format!("IID_{symbol}"));
@@ -1003,8 +1109,22 @@ pub fn generate_class_stub<'a>(
                 let module = context.implementation_module(&identity);
                 let type_import =
                     context.symbol_import(&identity, super::naming::PythonSymbol::Type);
+                let like_import = if r.namespace
+                    == crate::meta::WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE
+                    && r.name == "IPropertySet"
+                {
+                    let declared = format!("{}Like", context.projected_name(&identity));
+                    let reference = format!("{}Like", context.reference_name(&identity));
+                    if declared == reference {
+                        format!(", {declared}")
+                    } else {
+                        format!(", {declared} as {reference}")
+                    }
+                } else {
+                    String::new()
+                };
                 relative_imports.push(format!(
-                    "from .{module} import {type_import}  # noqa: F401\n"
+                    "from .{module} import {type_import}{like_import}  # noqa: F401\n"
                 ));
             } else {
                 relative_imports.push(format_py_type_import(
@@ -1166,8 +1286,9 @@ pub fn generate_class_stub<'a>(
     } else if native_projectable {
         bases.push("_DynWinRTProjectableClass".into());
     }
+    let class_dep = py_deprecated_decorator(context, "", class.deprecated.as_deref(), None);
     out.push_str(&format!(
-        "\nclass {}({}):\n",
+        "\n{class_dep}class {}({}):\n",
         context.class_name(class),
         bases.join(", ")
     ));
@@ -1585,11 +1706,11 @@ fn collection_protocol_stubs(
     let Some(kind) = projected_interface_kind(iface) else {
         return String::new();
     };
+    let collection_args = projected_collection_args(iface);
     let indent = " ".repeat(indent_spaces);
     // Item positions inherit the element rule of the collection that owns them.
     let container = ElementContainer::of(kind);
-    let item_type = iface
-        .generic_args
+    let item_type = collection_args
         .first()
         .map(|typ| {
             if input_contract.is_non_null_json()
@@ -1612,8 +1733,7 @@ fn collection_protocol_stubs(
             }
         })
         .unwrap_or_else(|| "object".to_string());
-    let item_input = iface
-        .generic_args
+    let item_input = collection_args
         .first()
         .map(|typ| {
             if input_contract.is_non_null_json()
@@ -1664,8 +1784,7 @@ fn collection_protocol_stubs(
         super::collections::CollectionKind::Mapping
         | super::collections::CollectionKind::MutableMapping => {
             let key_type = item_type;
-            let value_type = iface
-                .generic_args
+            let value_type = collection_args
                 .get(1)
                 .map(|typ| {
                     if input_contract.is_non_null_json() {
@@ -1687,8 +1806,7 @@ fn collection_protocol_stubs(
                  {indent}def __eq__(self, other: object) -> bool: ...\n"
             );
             if kind == super::collections::CollectionKind::MutableMapping {
-                let value_input = iface
-                    .generic_args
+                let value_input = collection_args
                     .get(1)
                     .map(|typ| {
                         if input_contract.is_non_null_json() {

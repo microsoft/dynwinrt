@@ -384,7 +384,7 @@ fn empty_structs_emit_slots_and_value_semantics() {
 
     assert!(
         py.contains(
-            "class EmptyMarker:\n    __slots__ = ()\n\n    def __init__(self):\n        pass"
+            "class EmptyMarker:\n    __slots__ = ()\n    __match_args__ = ()\n\n    def __init__(self):\n        pass"
         ),
         "{py}"
     );
@@ -398,10 +398,16 @@ fn empty_structs_emit_slots_and_value_semantics() {
         py.contains("def __repr__(self) -> str:\n        return f'{type(self).__name__}()'"),
         "{py}"
     );
+    assert!(
+        py.contains(
+            "def __replace__(self, /, **changes: object) -> 'Self':\n        return _dynwinrt_struct_replace(self, self.__match_args__, changes)"
+        ),
+        "{py}"
+    );
 
     assert!(
         pyi.contains(
-            "class EmptyMarker:\n    __slots__ = ()\n    def __init__(self) -> None: ...\n    def __eq__(self, other: object) -> bool: ...\n    def __repr__(self) -> str: ..."
+            "class EmptyMarker:\n    __slots__ = ()\n    __match_args__ = ()\n    def __init__(self) -> None: ...\n    def __eq__(self, other: object) -> bool: ...\n    def __repr__(self) -> str: ...\n    def __replace__(self, /) -> Self: ..."
         ),
         "{pyi}"
     );

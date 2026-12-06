@@ -1650,6 +1650,141 @@ def test_cross_thread_agile_await_and_unstarted_driver_close_cleanly():
 
 
 @requires_test_hooks
+def test_async_info_properties_match_winrt_semantics_and_thread_affinity():
+    """id, status, and error_code mirror IAsyncInfo across Started, Completed, Canceled, Error, release, and non-agile threads."""
+    result = _run_child("""
+        import asyncio
+        import threading
+        from enum import IntEnum
+        import dynwinrt
+        from dynwinrt import AsyncStatus, RoApartment
+        from dynwinrt.dynwinrt import (
+            _DynWinRTAsync,
+            _DynWinRTAsyncWithProgress,
+            _TestSlowCancelResource,
+        )
+
+        assert "AsyncStatus" in dynwinrt.__all__
+        assert issubclass(AsyncStatus, IntEnum)
+        assert (
+            AsyncStatus.Started,
+            AsyncStatus.Completed,
+            AsyncStatus.Canceled,
+            AsyncStatus.Error,
+        ) == (0, 1, 2, 3)
+
+        with RoApartment():
+            ctx = _TestSlowCancelResource()
+
+            # 1. Completed operation on _DynWinRTAsyncWithProgress
+            raw_ok, probe_ok = ctx.start_operation(
+                mode="complete",
+                agile=True,
+                progress_interval_ms=2,
+                initial_progress=1,
+                result_text="done",
+            )
+            op_ok = _DynWinRTAsyncWithProgress(
+                raw_ok, lambda v: v.to_string(), lambda v: v.to_string()
+            )
+            raw_ok.release()
+            assert isinstance(op_ok.id, int) and op_ok.id >= 0
+            assert op_ok.status in (AsyncStatus.Started, AsyncStatus.Completed)
+            assert op_ok.error_code == 0
+            assert asyncio.run(asyncio.wait_for(op_ok, timeout=5.0)) == "done"
+            assert op_ok.status is AsyncStatus.Completed
+            assert op_ok.status == 1
+            assert op_ok.error_code == 0
+            op_ok.release()
+            try:
+                _ = op_ok.status
+            except RuntimeError as exc:
+                assert "released" in str(exc)
+            else:
+                raise AssertionError("expected RuntimeError after release()")
+
+            # 2. Failed operation with explicit HRESULT on _DynWinRTAsync
+            expected_hr = -2147024891  # E_ACCESSDENIED (0x80070005)
+            raw_err, probe_err = ctx.start_operation(
+                mode="error",
+                agile=True,
+                progress_interval_ms=1,
+                initial_progress=1,
+                error_hresult=expected_hr,
+            )
+            op_err = _DynWinRTAsync(raw_err, lambda v: v.to_string())
+            raw_err.release()
+            assert probe_err.wait_worker_exit(5000)
+            assert op_err.wait_terminal(5.0)
+            assert isinstance(op_err.id, int) and op_err.id >= 0
+            assert op_err.status is AsyncStatus.Error
+            assert op_err.error_code == expected_hr
+
+            # 3. Canceled operation
+            raw_can, probe_can = ctx.start_operation(
+                mode="slow_cancel",
+                agile=True,
+                progress_interval_ms=2,
+                initial_progress=1,
+                cancel_delay_ms=15,
+            )
+            op_can = _DynWinRTAsyncWithProgress(
+                raw_can, lambda v: v.to_string(), lambda v: v.to_string()
+            )
+            raw_can.release()
+            assert op_can.status is AsyncStatus.Started
+            assert op_can.error_code == 0
+            op_can.cancel()
+            assert op_can.wait_terminal(5.0)
+            assert op_can.status is AsyncStatus.Canceled
+            assert op_can.error_code == 0
+
+            # 4. Agile op can be read from a worker thread; non-agile op rejects wrong thread
+            foreign_agile = []
+            def read_agile():
+                foreign_agile.append((op_err.id, op_err.status, op_err.error_code))
+            t1 = threading.Thread(target=read_agile)
+            t1.start()
+            t1.join(timeout=5)
+            assert foreign_agile == [(op_err.id, AsyncStatus.Error, expected_hr)]
+
+            raw_sta, probe_sta = ctx.start_operation(
+                mode="complete",
+                agile=False,
+                progress_interval_ms=1,
+                initial_progress=1,
+                result_text="sta",
+            )
+            op_sta = _DynWinRTAsync(raw_sta, lambda v: v.to_string())
+            raw_sta.release()
+            assert op_sta.wait() == "sta"
+            assert op_sta.status is AsyncStatus.Completed
+            foreign_errors = []
+            def read_non_agile():
+                try:
+                    _ = op_sta.status
+                except RuntimeError as exc:
+                    foreign_errors.append(str(exc))
+            t2 = threading.Thread(target=read_non_agile)
+            t2.start()
+            t2.join(timeout=5)
+            assert foreign_errors and "owning COM apartment thread" in foreign_errors[0]
+
+            assert probe_ok.wait_worker_exit(5000)
+            assert probe_can.wait_worker_exit(5000)
+            assert probe_sta.wait_worker_exit(5000)
+            op_err.release()
+            op_can.release()
+            op_sta.release()
+            ctx.close()
+
+        print("async-info-ok", flush=True)
+    """)
+    assert "async-info-ok" in result.stdout
+
+
+
+@requires_test_hooks
 def test_implicit_mta_and_external_sta_cancelled_ops_do_not_block_same_thread_ro_apartment_sta():
     """Unsettled cancelled ops from implicit MTA or an earlier external STA must not block closing a same-thread RoApartment(STA), while ops owned by that STA still do."""
     result = _run_child("""

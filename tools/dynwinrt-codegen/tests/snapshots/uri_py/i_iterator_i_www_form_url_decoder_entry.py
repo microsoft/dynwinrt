@@ -2,8 +2,8 @@
 from __future__ import annotations
 from ._runtime import (
     Sequence, TYPE_CHECKING, WinGUID, DynWinRTType, DynWinRTMethodSig, DynWinRTArray,
-    _UnsupportedInterfaceBase, _property, _dynwinrt_array, _dynwinrt_symbol,
-    _dynwinrt_wrap_values,
+    _UnsupportedInterfaceBase, _dynwinrt_collection_item, _property, _dynwinrt_array,
+    _dynwinrt_symbol, _dynwinrt_wrap_values,
 )
 from dynwinrt.dynwinrt import _WinRTIteratorMixin
 
@@ -38,6 +38,6 @@ class IIterator_IWwwFormUrlDecoderEntry(_WinRTIteratorMixin, _UnsupportedInterfa
     def move_next(self) -> bool:
         return _IIterator_IWwwFormUrlDecoderEntry.method(8).invoke(self._obj, []).to_bool()
 
-    def get_many(self, items: DynWinRTArray | Sequence['IWwwFormUrlDecoderEntry']) -> list[IWwwFormUrlDecoderEntry | None]:
-        _results = _IIterator_IWwwFormUrlDecoderEntry.method(9).invoke_all(self._obj, [_dynwinrt_array(items, lambda item: getattr(item, '_obj', item), DynWinRTType.interface(WinGUID.parse('125e7431-f678-4e8e-b670-20a9b06c512d')), False)])
+    def get_many(self, items: DynWinRTArray | Sequence[IWwwFormUrlDecoderEntry | None]) -> list[IWwwFormUrlDecoderEntry | None]:
+        _results = _IIterator_IWwwFormUrlDecoderEntry.method(9).invoke_all(self._obj, [_dynwinrt_array(items, lambda item: _dynwinrt_collection_item(item, lambda item: getattr(item, '_obj', item), True, 'array element'), DynWinRTType.interface(WinGUID.parse('125e7431-f678-4e8e-b670-20a9b06c512d')), False)])
         return _dynwinrt_wrap_values('windows__foundation__i_www_form_url_decoder_entry', 'IWwwFormUrlDecoderEntry', _results[0].as_array().to_values())[:_results[1].to_number()]

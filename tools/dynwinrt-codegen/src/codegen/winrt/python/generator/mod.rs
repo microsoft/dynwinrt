@@ -117,6 +117,8 @@ fn filtered_runtime_imports(
         context.support_symbol_import(PythonSupportSymbol::CtorError),
         context.support_symbol_import(PythonSupportSymbol::BoxReference),
         context.support_symbol_import(PythonSupportSymbol::UnboxReference),
+        context.support_symbol_import(PythonSupportSymbol::StructReplace),
+        context.support_symbol_import(PythonSupportSymbol::Deprecated),
         context.support_symbol_import(PythonSupportSymbol::CollectionItem),
         "_property".into(),
         "_weakref_ref".into(),
@@ -166,10 +168,12 @@ fn filtered_runtime_imports(
 
 const RUNTIME_SUPPORT_BODY_TOP: &str = "\
 from builtins import property as _property
-from functools import lru_cache
+from functools import lru_cache, wraps as _functools_wraps
 from importlib import import_module
 from math import isfinite as _math_isfinite
+import sys as _sys
 from threading import Lock as _threading_lock
+import warnings as _warnings
 from collections.abc import (
     Callable, Iterable, Iterator, Mapping, MutableMapping, MutableSequence, Sequence,
 )
@@ -178,6 +182,76 @@ from typing import TYPE_CHECKING, Protocol, Self, TypeVar, overload
 from uuid import UUID
 from weakref import ref as _weakref_ref
 import dynwinrt as _dynwinrt_pkg
+if TYPE_CHECKING:
+    if _sys.version_info >= (3, 13):
+        from warnings import deprecated as _dynwinrt_deprecated
+    else:
+        from typing_extensions import deprecated as _dynwinrt_deprecated
+elif _sys.version_info >= (3, 13):
+    from warnings import deprecated as _dynwinrt_deprecated
+else:
+    class _dynwinrt_deprecated:
+        def __init__(self, message, /, *, category=DeprecationWarning, stacklevel=1):
+            if not isinstance(message, str):
+                raise TypeError(
+                    f\"Expected an object of type str for 'message', not {type(message).__name__!r}\"
+                )
+            self.message = message
+            self.category = category
+            self.stacklevel = stacklevel
+
+        def __call__(self, arg, /):
+            msg = self.message
+            category = self.category
+            stacklevel = self.stacklevel
+            if category is None:
+                arg.__deprecated__ = msg
+                return arg
+            if isinstance(arg, type):
+                original_new = arg.__new__
+
+                @_functools_wraps(original_new)
+                def __new__(cls, /, *args, **kwargs):
+                    if cls is arg:
+                        _warnings.warn(msg, category=category, stacklevel=stacklevel + 1)
+                    if original_new is not object.__new__:
+                        return original_new(cls, *args, **kwargs)
+                    if cls.__init__ is object.__init__ and (args or kwargs):
+                        raise TypeError(f'{cls.__name__}() takes no arguments')
+                    return original_new(cls)
+
+                arg.__new__ = staticmethod(__new__)
+                if '__init_subclass__' in arg.__dict__:
+                    original_init_subclass = arg.__init_subclass__
+                    if hasattr(original_init_subclass, '__func__'):
+                        original_init_subclass = original_init_subclass.__func__
+
+                    @_functools_wraps(original_init_subclass)
+                    def __init_subclass__(*args, **kwargs):
+                        _warnings.warn(msg, category=category, stacklevel=stacklevel + 1)
+                        return original_init_subclass(*args, **kwargs)
+                else:
+                    def __init_subclass__(cls, *args, **kwargs):
+                        _warnings.warn(msg, category=category, stacklevel=stacklevel + 1)
+                        return super(arg, cls).__init_subclass__(*args, **kwargs)
+
+                arg.__init_subclass__ = classmethod(__init_subclass__)
+                arg.__deprecated__ = __new__.__deprecated__ = msg
+                __init_subclass__.__deprecated__ = msg
+                return arg
+            if callable(arg):
+                @_functools_wraps(arg)
+                def wrapper(*args, **kwargs):
+                    _warnings.warn(msg, category=category, stacklevel=stacklevel + 1)
+                    return arg(*args, **kwargs)
+
+                arg.__deprecated__ = wrapper.__deprecated__ = msg
+                return wrapper
+            raise TypeError(
+                '@deprecated decorator with non-None category must be applied to '
+                f'a class or callable, not {arg!r}'
+            )
+
 ";
 
 const RUNTIME_SUPPORT_BODY: &str = "\
@@ -267,6 +341,17 @@ def _dynwinrt_unbox_reference(value):
             return None
         return value.value
     return value
+
+
+def _dynwinrt_struct_replace(instance, fields, changes):
+    for name in changes:
+        if name not in fields:
+            raise TypeError(
+                f'{type(instance).__name__}.__replace__() got an unexpected keyword argument {name!r}'
+            )
+    return type(instance)(
+        *(changes[name] if name in changes else getattr(instance, name) for name in fields)
+    )
 
 
 def _dynwinrt_wrap_values(module, name, values):
@@ -568,7 +653,7 @@ class _ProjectedBase:
 
     @classmethod
     def _from_native(cls, obj: DynWinRTValue):
-        return cls(obj)
+        return _dynwinrt_projected_from_native(cls, obj, '_set_native')
 
 
 class _RuntimeClassBase(_ProjectedBase):
@@ -616,7 +701,9 @@ class _InterfaceBase:
 
     @classmethod
     def _from_native(cls, obj: DynWinRTValue):
-        return cls(obj)
+        return _dynwinrt_projected_from_native(
+            cls, obj, '_set_native', release_redundant=False
+        )
 
     @classmethod
     def from_value(cls, obj: DynWinRTValue):
@@ -710,8 +797,30 @@ fn generate_instance_compatibility_aliases<'a>(
         .iter()
         .map(|alias| {
             alias.dispatcher.as_ref().map_or_else(
-                || format!("    {} = {}\n", alias.name, alias.target),
-                |group| generate_instance_method_group(group, &overload, context),
+                || {
+                    if alias.signatures.len() == 1
+                        && let Some(msg) = alias.signatures[0].deprecated.as_deref()
+                        && plan.is_target_suppressed_by_uniform_group(&alias.target)
+                    {
+                        let sym = context.support_symbol_reference(PythonSupportSymbol::Deprecated);
+                        let escaped =
+                            serde_json::to_string(msg).expect("serialize deprecation message");
+                        format!("    {} = {sym}({escaped})({})\n", alias.name, alias.target)
+                    } else {
+                        format!("    {} = {}\n", alias.name, alias.target)
+                    }
+                },
+                |group| {
+                    let suppress_dispatcher = group.candidates.iter().any(|c| {
+                        !c.define && !plan.is_target_suppressed_by_uniform_group(&c.attribute)
+                    });
+                    super::method::generate_instance_method_group_with_alias_mode(
+                        group,
+                        &overload,
+                        context,
+                        suppress_dispatcher,
+                    )
+                },
             )
         })
         .collect::<Vec<_>>()
@@ -727,8 +836,33 @@ fn generate_static_compatibility_aliases<'a>(
         .iter()
         .map(|alias| {
             alias.dispatcher.as_ref().map_or_else(
-                || format!("    {} = {}\n", alias.name, alias.target),
-                |group| generate_static_method_group(group, &overload, context),
+                || {
+                    if alias.signatures.len() == 1
+                        && let Some(msg) = alias.signatures[0].deprecated.as_deref()
+                        && plan.is_target_suppressed_by_uniform_group(&alias.target)
+                    {
+                        let sym = context.support_symbol_reference(PythonSupportSymbol::Deprecated);
+                        let escaped =
+                            serde_json::to_string(msg).expect("serialize deprecation message");
+                        format!(
+                            "    {} = staticmethod({sym}({escaped})({}.__func__))\n",
+                            alias.name, alias.target
+                        )
+                    } else {
+                        format!("    {} = {}\n", alias.name, alias.target)
+                    }
+                },
+                |group| {
+                    let suppress_dispatcher = group.candidates.iter().any(|c| {
+                        !c.define && !plan.is_target_suppressed_by_uniform_group(&c.attribute)
+                    });
+                    super::method::generate_static_method_group_with_alias_mode(
+                        group,
+                        &overload,
+                        context,
+                        suppress_dispatcher,
+                    )
+                },
             )
         })
         .collect::<Vec<_>>()

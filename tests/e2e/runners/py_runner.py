@@ -3601,9 +3601,17 @@ async def run_check(
                 if 'not a WinRT map with Object values' not in str(error):
                     raise
             interface = obj.as_interface(generated_type(pkg_name, 'IPropertySet'))
+            direct = v.object_value_view(interface)
+            direct['through'] = 7
+            if view['through'] != 7 or v.unbox_object(interface['through']) != 7:
+                cr['error'] = 'IPropertySet mapping/object_value_view did not reach the map'
+                return cr
+            iterable_view = obj.as_interface(
+                generated_type(pkg_name, 'IIterable_IKeyValuePair_String_Object')
+            )
             try:
-                v.object_value_view(interface)
-                cr['error'] = 'an IPropertySet wrapper was accepted'
+                v.object_value_view(iterable_view)
+                cr['error'] = 'a non-mapping IIterable wrapper was accepted'
                 return cr
             except TypeError as error:
                 if 'as_interface(IMap_String_Object)' not in str(error):
@@ -3611,9 +3619,9 @@ async def run_check(
             through = v.object_value_view(
                 interface.as_interface(generated_type(pkg_name, 'IMap_String_Object'))
             )
-            through['through'] = 7
-            if view['through'] != 7:
-                cr['error'] = 'the IPropertySet workaround did not reach the map'
+            through['through_map'] = 8
+            if view['through_map'] != 8:
+                cr['error'] = 'the IMap_String_Object projection did not reach the map'
                 return cr
 
             expected_release = f'This WinRT object {_RELEASED_REASON}'

@@ -77,8 +77,16 @@ impl AsyncInfo {
         self.async_type.progress_handler_iid()
     }
 
+    pub fn id(&self) -> result::Result<u32> {
+        self.info.Id().map_err(result::Error::WindowsError)
+    }
+
     pub fn status(&self) -> result::Result<windows_future::AsyncStatus> {
         self.info.Status().map_err(result::Error::WindowsError)
+    }
+
+    pub fn error_code(&self) -> result::Result<windows_core::HRESULT> {
+        self.info.ErrorCode().map_err(result::Error::WindowsError)
     }
 
     pub fn is_started(&self) -> result::Result<bool> {

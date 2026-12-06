@@ -25,7 +25,7 @@ of applying the WinRT mappings below to `Windows.Win32.winmd`.
 | `Guid` | `string` | `uuid.UUID` | Native 16-byte GUID layout |
 | `HRESULT` value | `number` | `int` | Method failures become language exceptions; semantic HRESULT returns remain values |
 | Enum | frozen numeric object + declaration type | `enum.IntEnum` | Unknown Python enum values remain integers |
-| Flags enum | frozen numeric object + declaration type | `enum.IntFlag` | Native storage follows metadata, normally `Int32` |
+| Flags enum | frozen numeric object + declaration type | `enum.IntFlag` (`boundary=KEEP`) | Native storage follows metadata, normally `Int32`; unknown bits preserved |
 | `DateTime` | generated struct value | `datetime.datetime` | Python values are normalized to UTC WinRT ticks |
 | `TimeSpan` | generated struct value | `datetime.timedelta` | Python converts to and from 100-nanosecond ticks |
 
