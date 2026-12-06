@@ -684,9 +684,24 @@ fn as_interface_method(context: &PythonProjectionContext) -> String {
     )
 }
 
+pub fn class_has_composable_constructor(class: &ClassMeta) -> bool {
+    super::stubs::class_has_composable_constructor(class)
+}
+
 pub fn generate_runtime_support_module() -> String {
+    generate_runtime_support_module_with_composable_overrides(false)
+}
+
+pub fn generate_runtime_support_module_with_composable_overrides(
+    require_composable_overrides: bool,
+) -> String {
     let required_caps = crate::codegen::package::PYTHON_REQUIRED_RUNTIME_CAPABILITIES
         .iter()
+        .copied()
+        .chain(
+            require_composable_overrides
+                .then_some(crate::codegen::package::PYTHON_COMPOSABLE_OVERRIDES_CAPABILITY),
+        )
         .map(|cap| format!("    '{cap}',\n"))
         .collect::<String>();
     let abi_constants = format!(

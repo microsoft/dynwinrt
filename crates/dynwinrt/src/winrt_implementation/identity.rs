@@ -7,6 +7,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     sync::{Arc, Weak},
+    thread::{self, ThreadId},
 };
 
 use windows::Win32::System::WinRT::{
@@ -14,7 +15,19 @@ use windows::Win32::System::WinRT::{
 };
 use windows_core::{GUID, HRESULT, IUnknown, Interface};
 
-use super::{E_FAIL, E_NOINTERFACE, E_POINTER, S_OK};
+use super::{E_FAIL, E_NOINTERFACE, E_POINTER, RPC_E_WRONG_THREAD, S_OK};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WeakReferencePolicy {
+    /// Exposes `IAgileObject` / `IMarshal` on `IWeakReference` and permits
+    /// cross-thread `Resolve`. Safe only when `T::query_interface` and final
+    /// `Drop` touch no apartment-bound COM state.
+    Agile,
+    /// Apartment-bound target owned by `ThreadId`: does NOT expose
+    /// `IAgileObject` / `IMarshal` on `IWeakReference`, and fails closed with
+    /// `RPC_E_WRONG_THREAD` on foreign threads before upgrading `Weak<T>`.
+    ApartmentBound(ThreadId),
+}
 
 // One native +1 is one Arc strong reference. Using Arc/Weak keeps failed weak
 // resolution on the same destruction path as ordinary Release, including a
@@ -57,13 +70,19 @@ pub(crate) unsafe extern "system" fn release<T>(this: *mut c_void) -> u32 {
 pub(crate) struct WeakSource<T: ComIdentity> {
     vtable: *const IWeakReferenceSource_Vtbl,
     pub owner: *mut T,
+    policy: WeakReferencePolicy,
 }
 
 impl<T: ComIdentity> WeakSource<T> {
     pub fn new() -> Self {
+        Self::new_with_policy(WeakReferencePolicy::Agile)
+    }
+
+    pub fn new_with_policy(policy: WeakReferencePolicy) -> Self {
         Self {
             vtable: &Self::VTABLE,
             owner: ptr::null_mut(),
+            policy,
         }
     }
 
@@ -105,10 +124,12 @@ impl<T: ComIdentity> WeakSource<T> {
         }
         unsafe { result.write(ptr::null_mut()) };
         match catch_unwind(AssertUnwindSafe(|| {
-            let owner = unsafe { borrowed::<T>(Self::owner(this)) };
+            let source = unsafe { &*this.cast::<Self>() };
+            let owner = unsafe { borrowed::<T>(source.owner.cast()) };
             let weak = Arc::new(NativeWeakReference::<T> {
                 vtable: &NativeWeakReference::<T>::VTABLE,
                 owner: Arc::downgrade(&owner),
+                policy: source.policy,
                 #[cfg(test)]
                 after_upgrade: std::sync::Mutex::new(None),
             });
@@ -124,12 +145,13 @@ impl<T: ComIdentity> WeakSource<T> {
 pub(crate) struct NativeWeakReference<T: ComIdentity> {
     vtable: *const IWeakReference_Vtbl,
     owner: Weak<T>,
+    policy: WeakReferencePolicy,
     #[cfg(test)]
     after_upgrade: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 // This separate weak-reference identity contains no apartment-bound values.
-// It only upgrades an atomic Weak and calls thread-safe owner identity methods.
+// Apartment-bound targets reject foreign threads before upgrading Weak<T>.
 unsafe impl<T: ComIdentity> Send for NativeWeakReference<T> {}
 unsafe impl<T: ComIdentity> Sync for NativeWeakReference<T> {}
 
@@ -155,19 +177,21 @@ impl<T: ComIdentity> NativeWeakReference<T> {
         if iid.is_null() {
             return E_POINTER;
         }
+        let weak = unsafe { &*this.cast::<Self>() };
         let iid = unsafe { &*iid };
+        let is_agile = weak.policy == WeakReferencePolicy::Agile;
         if *iid == IUnknown::IID
             || *iid == IWeakReference::IID
-            || *iid == windows_core::imp::IAgileObject::IID
+            || (is_agile && *iid == windows_core::imp::IAgileObject::IID)
         {
             unsafe {
                 add_ref::<Self>(this);
                 result.write(this);
             }
             S_OK
-        } else if *iid == windows_core::imp::IMarshal::IID {
-            // Encapsulated pinned windows-core helper; only this independent
-            // weak-reference object is agile, never its implemented target.
+        } else if is_agile && *iid == windows_core::imp::IMarshal::IID {
+            // Encapsulated pinned windows-core helper; only agile weak-reference
+            // objects expose FTM so apartment-bound targets are marshaled by COM.
             unsafe {
                 add_ref::<Self>(this);
                 windows_core::imp::marshaler(IUnknown::from_raw(this), result)
@@ -191,6 +215,11 @@ impl<T: ComIdentity> NativeWeakReference<T> {
         }
         catch_unwind(AssertUnwindSafe(|| {
             let weak = unsafe { &*this.cast::<Self>() };
+            if let WeakReferencePolicy::ApartmentBound(owner_thread) = weak.policy
+                && thread::current().id() != owner_thread
+            {
+                return RPC_E_WRONG_THREAD;
+            }
             let Some(owner) = weak.owner.upgrade() else {
                 return S_OK;
             };

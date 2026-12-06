@@ -1528,7 +1528,8 @@ fn generate_python_constructor(
             out.push_str(
                 "        if _composition_owner is not None:\n\
                  \x20           self._dynwinrt_composition_owner = _composition_owner\n\
-                 \x20           _composition_owner.set_expected_native_refs(2 if getattr(self, '_collection_obj', None) is not None else 1)\n",
+                 \x20           if self._obj is not obj:\n\
+                 \x20               self._obj._transfer_composition_gc(obj)\n",
             );
         }
         out.push('\n');

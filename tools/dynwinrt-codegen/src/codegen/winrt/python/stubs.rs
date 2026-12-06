@@ -1765,7 +1765,7 @@ fn collection_protocol_stubs(
     result
 }
 
-fn class_has_composable_constructor(class: &ClassMeta) -> bool {
+pub(crate) fn class_has_composable_constructor(class: &ClassMeta) -> bool {
     class.constructors.iter().any(|constructor| {
         if !matches!(
             constructor.kind,

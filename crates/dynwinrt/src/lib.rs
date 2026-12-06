@@ -50,9 +50,11 @@ mod test_apartment;
 pub use crate::apartment::ensure_winrt_apartment;
 pub use crate::array::{ArrayData, RawArrayBacking};
 pub use crate::composition::{
-    ComposedOuterController, ComposedOverrideInterface, ComposedOverridePlan,
-    WinRtOverrideCallback, compose_winrt, compose_winrt_with_overrides,
-    compose_winrt_with_overrides_and_controller, query_base_interface,
+    ComposedOuterController, ComposedOverrideInterface, ComposedOverridePlan, LocalOverrideAbi,
+    LocalOverrideInterface, LocalOverrideSizeCallback, LocalOverrideVoidCallback,
+    WinRtOverrideCallback, compose_winrt, compose_winrt_with_override_plans,
+    compose_winrt_with_override_plans_and_controller, compose_winrt_with_overrides,
+    query_base_interface,
 };
 pub use windows_future::AsyncStatus;
 

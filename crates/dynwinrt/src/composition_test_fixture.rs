@@ -42,6 +42,8 @@ pub struct ComposableFixtureMetrics {
     pub base_array_calls: AtomicUsize,
     pub base_object_calls: AtomicUsize,
     pub forward_hook: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    pub qi_hook: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    pub qi_calls: AtomicUsize,
 }
 
 impl ComposableFixtureMetrics {
@@ -264,6 +266,10 @@ impl MockComposableInner {
         }
         *result = ptr::null_mut();
         let inner = Self::from_nd(this);
+        inner.metrics.qi_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(mut hook) = inner.metrics.qi_hook.lock().unwrap().take() {
+            hook();
+        }
         if *iid == IUnknown::IID || *iid == IInspectable::IID {
             *result = this;
             inner.ref_count.add_ref();

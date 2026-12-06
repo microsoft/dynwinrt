@@ -2114,21 +2114,25 @@ impl DynWinRTOverrideInterface {
     }
 }
 
-/// Non-owning GC & lifecycle handle for a composed Python subclass with native overrides.
+/// Single-owner GC link attached to the `DynWinRTValue` holding the primary COM
+/// reference to a composed `DynamicOuter`. Because CPython tracks external
+/// Python aliases on that `DynWinRTValue` directly, the cycle `{wrapper, _obj,
+/// callback}` is only collected when BOTH external Python aliases to `_obj` AND
+/// external native COM references are gone.
+pub(crate) struct ComposedGcLink {
+    controller: dynwinrt::ComposedOuterController,
+    callbacks: Vec<Weak<crate::implementation::CallbackCell>>,
+}
+
+/// Non-owning diagnostics & disconnect handle for a composed Python subclass with native overrides.
 #[pyclass(weakref, module = "dynwinrt")]
 pub struct DynWinRTCompositionOwner {
     controller: dynwinrt::ComposedOuterController,
-    callbacks: Vec<Weak<crate::implementation::CallbackCell>>,
     interpreter: Arc<crate::implementation::InterpreterState>,
-    expected_native_refs: AtomicUsize,
 }
 
 #[pymethods]
 impl DynWinRTCompositionOwner {
-    fn set_expected_native_refs(&self, count: usize) {
-        self.expected_native_refs.store(count, Ordering::Release);
-    }
-
     fn disconnect(&self) -> PyResult<()> {
         self.controller.disconnect().map_err(map_windows_error)
     }
@@ -2145,43 +2149,6 @@ impl DynWinRTCompositionOwner {
 
     fn take_error(&self) -> Option<String> {
         self.controller.take_error()
-    }
-
-    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        if self
-            .controller
-            .has_only_refs(self.expected_native_refs.load(Ordering::Acquire))
-        {
-            for weak in &self.callbacks {
-                if let Some(cell) = weak.upgrade() {
-                    if let Ok(captured) = cell.callback_slot().try_lock() {
-                        if let Some(captured) = captured.as_ref() {
-                            visit.call(captured)?;
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn __clear__(slf: &Bound<'_, Self>) {
-        let result = (|| -> PyResult<()> {
-            let borrowed = slf.try_borrow()?;
-            if borrowed
-                .controller
-                .has_only_refs(borrowed.expected_native_refs.load(Ordering::Acquire))
-            {
-                borrowed
-                    .controller
-                    .disconnect()
-                    .map_err(map_windows_error)?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            error.write_unraisable(slf.py(), Some(slf.as_any()));
-        }
     }
 }
 
@@ -2422,7 +2389,7 @@ impl DynWinRTMethodHandle {
             &factory,
             "invoke_composed_with_overrides() factory",
             move |factory| {
-                let value = dynwinrt::compose_winrt_with_overrides(
+                let value = dynwinrt::compose_winrt_with_override_plans(
                     factory,
                     method,
                     args_slice,
@@ -2478,28 +2445,32 @@ impl DynWinRTMethodHandle {
             &factory,
             "invoke_composed_with_plan() factory",
             move |factory| {
-                let (value, controller) = dynwinrt::compose_winrt_with_overrides_and_controller(
-                    factory,
-                    method,
-                    args_slice,
-                    outer_index,
-                    inner_output_index,
-                    instance_output_index,
-                    agile,
-                    plan,
-                    callback,
-                )?;
+                let (value, controller) =
+                    dynwinrt::compose_winrt_with_override_plans_and_controller(
+                        factory,
+                        method,
+                        args_slice,
+                        outer_index,
+                        inner_output_index,
+                        instance_output_index,
+                        agile,
+                        plan,
+                        callback,
+                    )?;
                 Ok((DetachedValue::resolve(value)?, controller))
             },
         )?;
         let py_value = tracked_detached_value(py, value)?;
+        let gc_link = Arc::new(ComposedGcLink {
+            controller: controller.clone(),
+            callbacks: weak_cells,
+        });
+        py_value.borrow_mut(py).6 = Some(gc_link);
         let owner = Py::new(
             py,
             DynWinRTCompositionOwner {
                 controller,
-                callbacks: weak_cells,
                 interpreter,
-                expected_native_refs: AtomicUsize::new(1),
             },
         )?;
         Ok((py_value, Some(owner)))
@@ -2608,6 +2579,7 @@ pub struct DynWinRTValue(
     bool,
     pub(crate) Option<Arc<crate::async_runtime::SharedAsyncState>>,
     OnceLock<Arc<AtomicUsize>>,
+    Option<Arc<ComposedGcLink>>,
 );
 
 impl Clone for DynWinRTValue {
@@ -2619,6 +2591,7 @@ impl Clone for DynWinRTValue {
             self.3,
             self.4.clone(),
             OnceLock::new(),
+            None,
         )
     }
 }
@@ -3214,7 +3187,15 @@ impl DynWinRTValue {
 
     pub(crate) fn new(value: dynwinrt::WinRTValue) -> Self {
         let shared = Self::async_state_for(&value);
-        Self(value, Lifecycle::Live, None, false, shared, OnceLock::new())
+        Self(
+            value,
+            Lifecycle::Live,
+            None,
+            false,
+            shared,
+            OnceLock::new(),
+            None,
+        )
     }
 
     pub(crate) fn new_managed(value: dynwinrt::WinRTValue, release_any_thread: bool) -> Self {
@@ -3227,6 +3208,7 @@ impl DynWinRTValue {
             release_any_thread,
             shared,
             OnceLock::new(),
+            None,
         )
     }
 
@@ -4088,6 +4070,7 @@ impl DynWinRTValue {
         }
         ensure_native_owner_thread(self.2, self.3, "DynWinRTValue")?;
         self.ensure_no_active_buffer_exports()?;
+        self.6 = None;
         if let Some(shared) = self.4.take() {
             shared.clear_raw_progress();
         }
@@ -4095,6 +4078,82 @@ impl DynWinRTValue {
         self.1 = Lifecycle::Released;
         drop(value);
         Ok(())
+    }
+
+    /// Transfer single-owner composition GC tracking from `source` to `self`
+    /// when a composed wrapper replaces its temporary factory return with a
+    /// default-interface QI view.
+    fn _transfer_composition_gc(
+        slf: &Bound<'_, Self>,
+        source: &Bound<'_, DynWinRTValue>,
+    ) -> PyResult<()> {
+        if slf.as_ptr() == source.as_ptr() {
+            return Ok(());
+        }
+        let link = source.try_borrow_mut()?.6.take();
+        if let Some(link) = link {
+            slf.try_borrow_mut()?.6 = Some(link);
+        }
+        Ok(())
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Some(link) = self.6.as_ref()
+            && matches!(self.1, Lifecycle::Live)
+            && matches!(self.0, dynwinrt::WinRTValue::Object(_))
+            && link.controller.has_only_refs(1)
+        {
+            for weak in &link.callbacks {
+                if let Some(cell) = weak.upgrade()
+                    && let Ok(captured) = cell.callback_slot().try_lock()
+                    && let Some(captured) = captured.as_ref()
+                {
+                    visit.call(captured)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn __clear__(slf: &Bound<'_, Self>) {
+        let mut borrowed = match slf.try_borrow_mut() {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        let should_clear = borrowed.6.as_ref().is_some_and(|link| {
+            matches!(borrowed.1, Lifecycle::Live)
+                && matches!(borrowed.0, dynwinrt::WinRTValue::Object(_))
+                && link.controller.has_only_refs(1)
+        });
+        if !should_clear {
+            return;
+        }
+        let safe_foreign = borrowed.3
+            && borrowed
+                .4
+                .as_ref()
+                .is_none_or(|state| state.can_drop_on_foreign_thread());
+        let quarantine = must_quarantine_owner(borrowed.2, safe_foreign);
+        let link = borrowed.6.take();
+        if let Some(shared) = borrowed.4.take() {
+            if quarantine {
+                std::mem::forget(shared);
+            } else {
+                shared.clear_raw_progress();
+            }
+        }
+        let old_value = std::mem::replace(&mut borrowed.0, dynwinrt::WinRTValue::Null);
+        borrowed.1 = Lifecycle::Released;
+        drop(borrowed);
+        if let Some(link) = link {
+            let _ = link.controller.disconnect();
+        }
+        if quarantine {
+            std::mem::forget(old_value);
+            log_unsafe_native_owner_drop();
+        } else {
+            drop(old_value);
+        }
     }
 
     fn as_raw(&self) -> PyResult<i64> {

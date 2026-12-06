@@ -1494,6 +1494,21 @@ del ep
 gc.collect()
 assert ep_ref() is None
 assert fixture.inner_drops == 3
+
+# 5. External Python alias to generated subclass's `._obj` keeps overrides alive
+#    across gc.collect(), then collects cleanly once the alias drops!
+ap = BasePanel("alias")
+ap_ref = weakref.ref(ap)
+alias = ap._obj
+del ap
+gc.collect()
+assert ap_ref() is not None
+assert fixture.inner_drops == 3
+assert ap_ref().trigger_measure(Size(10.0, 20.0)).width == 15.0
+del alias
+gc.collect()
+assert ap_ref() is None
+assert fixture.inner_drops == 4
 print("GENERATED_COMPOSABLE_RUNTIME_OK")
 "#,
             root = scratch.display(),
@@ -1510,4 +1525,148 @@ print("GENERATED_COMPOSABLE_RUNTIME_OK")
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(String::from_utf8_lossy(&run.stdout).contains("GENERATED_COMPOSABLE_RUNTIME_OK"));
+}
+
+#[test]
+fn composable_overrides_capability_is_conditional_and_preserved_incrementally() {
+    use std::process::Command;
+
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    let scratch =
+        std::env::temp_dir().join(format!("dynwinrt-composable-cap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let out_dir = scratch.join("uri_only");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    // 1. Non-composable package (Windows.Foundation.Uri) must NOT require composable-overrides.
+    let gen_uri = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(&winmd)
+        .args([
+            "--namespace",
+            "Windows.Foundation",
+            "--class-name",
+            "Uri",
+            "--lang",
+            "py",
+            "--output",
+        ])
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert!(
+        gen_uri.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen_uri.stderr)
+    );
+    let pkg_dir = common::python_package_dir(&out_dir);
+    let runtime_py = std::fs::read_to_string(pkg_dir.join("_runtime.py")).unwrap();
+    let root_init = std::fs::read_to_string(pkg_dir.join("__init__.py")).unwrap();
+    assert!(
+        !runtime_py.contains("composable-overrides"),
+        "non-composable _runtime.py must not require composable-overrides:\n{runtime_py}"
+    );
+    assert!(
+        !root_init.contains("composable-overrides"),
+        "non-composable __init__.py must not require composable-overrides:\n{root_init}"
+    );
+
+    // Verify the generated Uri package imports cleanly against a baseline runtime
+    // that intentionally does NOT advertise `composable-overrides`.
+    let python_exe = common::resolve_python();
+    let probe = format!(
+        r#"import sys, types
+BASELINE = frozenset({{"winrt-core", "projected-lifetime-scope", "interface-implementations", "try-query-interface"}})
+seen_caps = []
+def _req(min_abi, max_abi, caps=()):
+    seen_caps.append(tuple(caps))
+    missing = set(caps) - BASELINE
+    if missing:
+        raise RuntimeError(f"missing: {{sorted(missing)}}")
+try:
+    import dynwinrt
+    dynwinrt._require_runtime_contract = _req
+except ModuleNotFoundError:
+    stub = types.ModuleType("dynwinrt")
+    stub._require_runtime_contract = _req
+    sys.modules["dynwinrt"] = stub
+sys.path.insert(0, r"{root}")
+import {pkg}
+assert seen_caps, "expected _check_runtime_contract() to run on import"
+assert all("composable-overrides" not in c for c in seen_caps)
+if hasattr(sys.modules["dynwinrt"], "DynWinRTType"):
+    assert hasattr({pkg}, "Uri")
+print("BASELINE_COMPAT_OK")
+"#,
+        root = pkg_dir.parent().unwrap().display(),
+        pkg = pkg_dir.file_name().unwrap().to_string_lossy(),
+    );
+    let import_check = Command::new(&python_exe)
+        .args(["-c", &probe])
+        .output()
+        .unwrap();
+    assert!(
+        import_check.status.success(),
+        "non-composable Uri package failed baseline import check:\n{}\n{}",
+        String::from_utf8_lossy(&import_check.stdout),
+        String::from_utf8_lossy(&import_check.stderr)
+    );
+
+    // 2. Incrementally add a composable class (Windows.UI.Xaml.Controls.Panel)
+    //    -> both _runtime.py and __init__.py must now require composable-overrides.
+    let gen_panel = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(&winmd)
+        .args([
+            "--namespace",
+            "Windows.UI.Xaml.Controls",
+            "--class-name",
+            "Panel",
+            "--lang",
+            "py",
+            "--output",
+        ])
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert!(
+        gen_panel.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen_panel.stderr)
+    );
+    let runtime_after_panel = std::fs::read_to_string(pkg_dir.join("_runtime.py")).unwrap();
+    let root_after_panel = std::fs::read_to_string(pkg_dir.join("__init__.py")).unwrap();
+    assert!(runtime_after_panel.contains("composable-overrides"));
+    assert!(root_after_panel.contains("composable-overrides"));
+
+    // 3. Incrementally add another non-composable class (WwwFormUrlDecoder) into
+    //    the same package -> composable-overrides must remain required!
+    let gen_www = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(&winmd)
+        .args([
+            "--namespace",
+            "Windows.Foundation",
+            "--class-name",
+            "WwwFormUrlDecoder",
+            "--lang",
+            "py",
+            "--output",
+        ])
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert!(
+        gen_www.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen_www.stderr)
+    );
+    let runtime_after_www = std::fs::read_to_string(pkg_dir.join("_runtime.py")).unwrap();
+    let root_after_www = std::fs::read_to_string(pkg_dir.join("__init__.py")).unwrap();
+    assert!(runtime_after_www.contains("composable-overrides"));
+    assert!(root_after_www.contains("composable-overrides"));
+
+    let _ = std::fs::remove_dir_all(&scratch);
 }

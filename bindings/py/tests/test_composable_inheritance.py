@@ -366,10 +366,10 @@ def _make_panel_base_class(fixture, *, protected_only: bool = True):
                 factory.release()
             self._obj = obj.cast(iid_panel)
             if self._obj is not obj:
+                self._obj._transfer_composition_gc(obj)
                 obj.release()
             if owner is not None:
                 self._dynwinrt_composition_owner = owner
-                owner.set_expected_native_refs(1)
             dynwinrt.dynwinrt._dynwinrt_track_projected(self, "Tests.ComposablePanel")
 
         @property
@@ -733,3 +733,69 @@ def test_unraisable_override_exception_propagates_hresult_and_diagnostic():
     assert isinstance(unraisable[0].exc_value, ValueError)
     assert "boom in measure_override" in str(unraisable[0].exc_value)
     assert fixture.inner_drops == 1
+
+
+def test_cast_base_rejects_identity_and_marshaling_iids():
+    fixture = _TestComposablePanelFixture(protected_only=True)
+    Panel = _make_panel_base_class(fixture, protected_only=True)
+
+    class ProbePanel(Panel):
+        def measure_override(self, available_size: Size) -> Size:
+            return super().measure_override(available_size)
+
+    forbidden_iids = [
+        "00000000-0000-0000-0000-000000000000",  # zero GUID
+        "00000000-0000-0000-C000-000000000046",  # IUnknown
+        "AF86E2E0-B12D-4C6A-9C5A-D7AA65101E90",  # IInspectable
+        "00000038-0000-0000-C000-000000000046",  # IWeakReferenceSource
+        "94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90",  # IAgileObject
+        "00000003-0000-0000-C000-000000000046",  # IMarshal
+    ]
+    with projected_lifetime_scope():
+        panel = ProbePanel("cast-base-guard")
+        for guid_str in forbidden_iids:
+            with pytest.raises(OSError) as exc_info:
+                panel._obj.cast_base(WinGUID.parse(guid_str))
+            assert exc_info.value.winerror == -2147024809  # E_INVALIDARG
+    assert fixture.inner_drops == 1
+
+
+def test_python_dynwinrt_value_alias_keeps_overrides_live_until_alias_drops():
+    fixture = _TestComposablePanelFixture(protected_only=True)
+    Panel = _make_panel_base_class(fixture, protected_only=True)
+    panel_reg = _register_fixture_interfaces()[4]
+
+    class AliasPanel(Panel):
+        def __init__(self, tag: str) -> None:
+            super().__init__(tag)
+            self.calls = 0
+
+        def measure_override(self, available_size: Size) -> Size:
+            self.calls += 1
+            base = super().measure_override(available_size)
+            return Size(base.width + 7.0, base.height + 8.0)
+
+    for iteration in range(3):
+        p = AliasPanel(f"alias-{iteration}")
+        p_ref = weakref.ref(p)
+        # External Python alias to the EXACT SAME DynWinRTValue (`p._obj`)!
+        alias = p._obj
+        del p
+        gc.collect()
+
+        # Alias must keep wrapper + overrides live (no premature disconnect, no crash!)
+        assert p_ref() is not None
+        assert fixture.inner_drops == iteration
+        assert not alias.is_null()
+        res = _unpack_size(
+            panel_reg.method(7).invoke(alias, [_pack_size(Size(10.0, 20.0))])
+        )
+        assert res == Size(12.0, 18.0)
+        assert p_ref().calls == 1
+
+        # Once the external alias drops, cyclic GC cleans up wrapper + native inner cleanly.
+        del alias
+        gc.collect()
+        assert p_ref() is None
+        assert fixture.inner_drops == iteration + 1
+

@@ -4403,9 +4403,12 @@ fn generate_py_files(
         pyi,
     )?;
 
+    let requires_composable_overrides = types.iter().any(|typ| typ.composable_overrides);
     write_file(
         &output_dir.join("_runtime.py"),
-        &python::generate_runtime_support_module(),
+        &python::generate_runtime_support_module_with_composable_overrides(
+            requires_composable_overrides,
+        ),
     )?;
     if pyi {
         write_file(
@@ -4544,6 +4547,8 @@ struct PythonGeneratedType {
     schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     implementation: Option<PythonImplementationInventory>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    composable_overrides: bool,
 }
 
 fn legacy_python_inventory_version() -> u32 {
@@ -5008,11 +5013,15 @@ fn write_python_package_indexes(
             .strip_prefix(GENERATED_PYTHON_HEADER)
             .unwrap_or_default(),
     );
-    write_python_lazy_root_index(
+    let requires_composable_overrides =
+        classes.iter().any(python::class_has_composable_constructor)
+            || all_types.iter().any(|typ| typ.composable_overrides);
+    write_python_lazy_root_index_with_composable_overrides(
         &output_dir.join("__init__.py"),
         &root_index,
         append,
         &suppressed_root_names,
+        requires_composable_overrides,
     )?;
     if pyi {
         let mut root_stub = python_stub::generate_public_index_stub(
@@ -5259,11 +5268,16 @@ fn write_python_namespace_group(
 
     let runtime_index = format!("{}{}", GENERATED_PYTHON_HEADER, runtime_exports.join("\n"));
     let suppressed_root_names = HashSet::new();
-    write_python_lazy_root_index(
+    let subpkg_composable = group
+        .classes
+        .iter()
+        .any(python::class_has_composable_constructor);
+    write_python_lazy_root_index_with_composable_overrides(
         &package_dir.join("__init__.py"),
         &runtime_index,
         append,
         &suppressed_root_names,
+        subpkg_composable,
     )?;
     if pyi {
         let stub_index = format!("{}{}", GENERATED_PYTHON_HEADER, stub_exports.join("\n"));
@@ -5405,15 +5419,38 @@ fn write_python_lazy_root_index(
     append: bool,
     suppressed_names: &HashSet<String>,
 ) -> Result<(), String> {
+    write_python_lazy_root_index_with_composable_overrides(
+        path,
+        generated,
+        append,
+        suppressed_names,
+        false,
+    )
+}
+
+fn write_python_lazy_root_index_with_composable_overrides(
+    path: &Path,
+    generated: &str,
+    append: bool,
+    suppressed_names: &HashSet<String>,
+    require_composable_overrides: bool,
+) -> Result<(), String> {
     let existing = if append && path.exists() {
         fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {}", path.display(), e))?
     } else {
         GENERATED_PYTHON_HEADER.to_string()
     };
-    let content = merge_python_lazy_root_indexes(&existing, generated, suppressed_names);
+    let content = merge_python_lazy_root_indexes_with_capabilities(
+        &existing,
+        generated,
+        suppressed_names,
+        &HashSet::new(),
+        require_composable_overrides,
+    );
     write_file(path, &content)
 }
 
+#[cfg(test)]
 fn merge_python_lazy_root_indexes(
     existing: &str,
     generated: &str,
@@ -5427,6 +5464,22 @@ fn merge_python_lazy_root_indexes_replacing(
     generated: &str,
     suppressed_names: &HashSet<String>,
     replaced_modules: &HashSet<String>,
+) -> String {
+    merge_python_lazy_root_indexes_with_capabilities(
+        existing,
+        generated,
+        suppressed_names,
+        replaced_modules,
+        false,
+    )
+}
+
+fn merge_python_lazy_root_indexes_with_capabilities(
+    existing: &str,
+    generated: &str,
+    suppressed_names: &HashSet<String>,
+    replaced_modules: &HashSet<String>,
+    require_composable_overrides: bool,
 ) -> String {
     let mut exports = BTreeMap::<String, (String, String)>::new();
     collect_python_root_exports(generated, suppressed_names, &mut exports);
@@ -5443,10 +5496,19 @@ fn merge_python_lazy_root_indexes_replacing(
         }
     }
 
+    let retain_composable = existing.contains(&format!(
+        "\"{}\"",
+        package::PYTHON_COMPOSABLE_OVERRIDES_CAPABILITY
+    ));
     let mut out = String::from(GENERATED_PYTHON_HEADER);
     out.push_str("from importlib import import_module as _import_module\n\n");
     let required_caps = package::PYTHON_REQUIRED_RUNTIME_CAPABILITIES
         .iter()
+        .copied()
+        .chain(
+            (require_composable_overrides || retain_composable)
+                .then_some(package::PYTHON_COMPOSABLE_OVERRIDES_CAPABILITY),
+        )
         .map(|cap| format!("\"{cap}\""))
         .collect::<Vec<_>>()
         .join(", ");
@@ -5648,6 +5710,7 @@ fn python_generated_types(
         kind: "class".into(),
         schema_version: 2,
         implementation: None,
+        composable_overrides: python::class_has_composable_constructor(class),
         identity: TypeIdentity::named(
             TypeIdentityKind::Class,
             class.namespace.clone(),
@@ -5658,6 +5721,7 @@ fn python_generated_types(
         kind: "interface".into(),
         identity: interface.type_identity(),
         schema_version: 2,
+        composable_overrides: false,
         implementation: python_interface_implementation_inventory(
             &python::PythonProjectionContext::default(),
             interface,
@@ -5671,6 +5735,7 @@ fn python_generated_types(
             kind: "enum".into(),
             identity: typ.type_identity(),
             schema_version: 2,
+            composable_overrides: false,
             implementation: None,
         })
     }));
@@ -5681,6 +5746,7 @@ fn python_generated_types(
                 kind: "struct".into(),
                 identity: typ.type_identity(),
                 schema_version: 2,
+                composable_overrides: false,
                 implementation: None,
             }),
     );
