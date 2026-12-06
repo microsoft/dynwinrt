@@ -422,7 +422,7 @@ pub(super) fn project_factory_method(
     );
     let mut argument_kinds = in_params
         .iter()
-        .map(|param| js_argument_kind(&param.typ))
+        .map(|param| js_argument_kind(context, &param.typ, known_types, delegate_names))
         .collect::<Vec<_>>();
     let args_expr = build_args_expr(context, &in_params);
     let out_count = method
@@ -518,6 +518,7 @@ pub(super) fn project_factory_method(
         delegate_wraps,
         js_only: false,
         overload_of,
+        target_cast_iid: None,
     })
 }
 
@@ -529,7 +530,7 @@ pub(super) fn project_static_method(
     known_types: &HashSet<String>,
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
-) -> ProjectedMember {
+) -> Option<ProjectedMember> {
     let in_params = get_in_params(method);
     let return_type_meta = method.return_type.as_ref();
     let is_with_progress = return_type_meta.is_some_and(|rt| {
@@ -570,55 +571,63 @@ pub(super) fn project_static_method(
         None
     };
 
+    let iface_var = format!("_{}", iface.name);
     let statics_call = format!("{cls}.s_{iface}()", cls = class.name, iface = iface.name);
+    let target = InvokeTarget::Borrowed(&statics_call);
+    let mut doc = build_method_doc(method, &in_params);
 
-    // Static property getter
-    if method.is_property_getter && in_params.is_empty() {
-        let prop_name = to_camel_case(method.name.strip_prefix("get_").unwrap_or(&method.name));
-        let ts_return = projected_ts_return_type(
+    // Static event add
+    if method.is_event_add {
+        return Some(project_event_add(
             context,
-            return_type_meta,
-            false,
+            &iface_var,
+            target,
+            method,
             known_types,
             delegate_names,
+            Some(iface),
             delegate_sigs,
-        );
-        let invoke_expr = format!(
-            "_{}.method({}).invoke({}, [])",
-            iface.name, method.vtable_index, statics_call
-        );
-        let converted = fast_getter_expression(
-            context,
-            &format!("_{}", iface.name),
-            method.vtable_index,
-            &statics_call,
-            return_type_meta,
-            &invoke_expr,
-            known_types,
-            delegate_names,
-            delegate_sigs,
-        )
-        .unwrap_or_else(|| {
-            convert_projected_return(
-                context,
-                &invoke_expr,
-                return_type_meta,
-                known_types,
-                delegate_names,
-                delegate_sigs,
-            )
-        });
-        let doc = build_method_doc(method, &in_params);
-        return ProjectedMember::Property(ProjectedProperty {
-            name: prop_name,
-            ts_type: ts_return,
-            setter_ts_type: None,
-            readonly: true,
-            is_static: true,
             doc,
-            getter_expr: converted,
-            setter_line: None,
-        });
+            true,
+        ));
+    }
+
+    // Static event remove
+    if method.is_event_remove {
+        return project_event_remove(&iface_var, target, method, Some(iface), doc, true);
+    }
+
+    // Static property getter (paired with setter on same static interface if present)
+    if method.is_property_getter && in_params.is_empty() {
+        return Some(project_property_getter(
+            context,
+            &iface_var,
+            target,
+            method,
+            known_types,
+            delegate_names,
+            Some(iface),
+            delegate_sigs,
+            doc,
+            true,
+        ));
+    }
+
+    // Static property setter (skipped if paired with getter above, else write-only)
+    if method.is_property_setter {
+        return project_property_setter(
+            context,
+            &iface_var,
+            target,
+            method,
+            &in_params,
+            known_types,
+            delegate_names,
+            Some(iface),
+            delegate_sigs,
+            doc,
+            true,
+        );
     }
 
     let mut ts_return = if let Some(elem) = array_out_elem {
@@ -651,7 +660,7 @@ pub(super) fn project_static_method(
     );
     let mut argument_kinds = in_params
         .iter()
-        .map(|param| js_argument_kind(&param.typ))
+        .map(|param| js_argument_kind(context, &param.typ, known_types, delegate_names))
         .collect::<Vec<_>>();
     let args_expr = build_args_expr(context, &in_params);
     let invoke = if is_multi_output {
@@ -867,7 +876,6 @@ pub(super) fn project_static_method(
         argument_kinds.push(None);
     }
 
-    let mut doc = build_method_doc(method, &in_params);
     if is_async || is_with_progress {
         if let Some(ref mut d) = doc {
             d.params.push((
@@ -886,7 +894,7 @@ pub(super) fn project_static_method(
         None
     };
 
-    ProjectedMember::Method(ProjectedMethod {
+    Some(ProjectedMember::Method(ProjectedMethod {
         name: js_name,
         doc,
         params: ts_params,
@@ -903,20 +911,22 @@ pub(super) fn project_static_method(
         delegate_wraps,
         js_only: false,
         overload_of,
-    })
+        target_cast_iid: None,
+    }))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn project_instance_method(
     context: &JavaScriptProjectionContext,
     iface_var: &str,
-    obj_expr: &str,
+    target: InvokeTarget<'_>,
     method: &MethodMeta,
     known_types: &HashSet<String>,
     delegate_type_names: &HashSet<String>,
     iface: Option<&InterfaceMeta>,
     delegate_sigs: &HashMap<String, String>,
 ) -> Option<ProjectedMember> {
-    let iface_methods = iface.map(|iface| iface.methods.as_slice());
+    let obj_expr = target.obj_expr();
     let in_params = get_in_params(method);
     let return_type_meta = method.return_type.as_ref();
     let is_with_progress = return_type_meta.is_some_and(|rt| {
@@ -933,9 +943,6 @@ pub(super) fn project_instance_method(
     });
     let has_return = method_abi_output_count(method) > 0;
 
-    let is_delegate_type =
-        |typ: Option<&TypeMeta>| is_projected_delegate_type(context, typ, delegate_type_names);
-
     let mut doc = build_method_doc(method, &in_params);
 
     // Event add
@@ -943,167 +950,53 @@ pub(super) fn project_instance_method(
         return Some(project_event_add(
             context,
             iface_var,
-            obj_expr,
+            target,
             method,
             known_types,
             delegate_type_names,
             iface,
             delegate_sigs,
             doc,
+            false,
         ));
     }
 
     // Event remove
     if method.is_event_remove {
-        let event_name = to_camel_case(method.name.strip_prefix("remove_").unwrap_or(&method.name));
-        return Some(ProjectedMember::Event(ProjectedEvent {
-            subscribe_name: String::new(),
-            unsubscribe_name: format!("off{}", capitalize(&event_name)),
-            callback_type: String::new(),
-            callable_type: None,
-            doc,
-            delegate_create: None,
-            legacy_callback: None,
-            add_iface_var: String::new(),
-            add_vtable_index: 0,
-            add_obj_expr: String::new(),
-            remove_vtable_index: Some(method.vtable_index),
-            remove_iface_var: iface_var.into(),
-            remove_obj_expr: obj_expr.into(),
-        }));
+        return project_event_remove(iface_var, target, method, iface, doc, false);
     }
 
     // Property getter
     if method.is_property_getter && in_params.is_empty() {
-        let prop_name = to_camel_case(method.name.strip_prefix("get_").unwrap_or(&method.name));
-        let ts_return = projected_ts_return_type(
-            context,
-            return_type_meta,
-            false,
-            known_types,
-            delegate_type_names,
-            delegate_sigs,
-        );
-        let invoke_expr = format!(
-            "{}.method({}).invoke({}, [])",
-            iface_var, method.vtable_index, obj_expr
-        );
-        let converted = fast_getter_expression(
+        return Some(project_property_getter(
             context,
             iface_var,
-            method.vtable_index,
-            obj_expr,
-            return_type_meta,
-            &invoke_expr,
-            known_types,
-            delegate_type_names,
-            delegate_sigs,
-        )
-        .unwrap_or_else(|| {
-            convert_projected_return(
-                context,
-                &invoke_expr,
-                return_type_meta,
-                known_types,
-                delegate_type_names,
-                delegate_sigs,
-            )
-        });
-
-        // Check if there's a corresponding setter
-        let setter = find_setter_for_property(
-            context,
+            target,
             method,
-            iface_var,
-            obj_expr,
-            iface_methods,
             known_types,
             delegate_type_names,
+            iface,
             delegate_sigs,
-        );
-        let (setter_line, setter_ts_type) = match setter {
-            Some((line, ts_type)) => (Some(line), ts_type),
-            None => (None, None),
-        };
-
-        return Some(ProjectedMember::Property(ProjectedProperty {
-            name: prop_name,
-            ts_type: ts_return,
-            setter_ts_type,
-            readonly: setter_line.is_none(),
-            is_static: false,
             doc,
-            getter_expr: converted,
-            setter_line,
-        }));
+            false,
+        ));
     }
 
     // Property setter (standalone — if paired with getter, handled above)
     if method.is_property_setter {
-        let prop_name = to_camel_case(method.name.strip_prefix("put_").unwrap_or(&method.name));
-        let param_type = if let Some(name) = in_params.first().and_then(|p| {
-            supported_delegate_name(context, &p.typ, delegate_type_names, delegate_sigs)
-        }) {
-            let callable = context.delegate_helper_name(&name, "delegate-callable", "Callable");
-            format!("{name} | Omit<{callable}, never> | DynWinRtDelegate | DynWinRtValue | null")
-        } else if in_params
-            .first()
-            .is_some_and(|p| is_delegate_type(Some(&p.typ)))
-        {
-            "DynWinRtValue | null".to_string()
-        } else {
-            in_params
-                .first()
-                .map(|p| {
-                    if CollectionInput::from_type(&p.typ).is_some() {
-                        projected_param_type_dts(
-                            context,
-                            &p.typ,
-                            known_types,
-                            delegate_type_names,
-                            delegate_sigs,
-                        )
-                    } else {
-                        ts_param_type_safe(context, &p.typ, known_types)
-                    }
-                })
-                .unwrap_or_else(|| "any".to_string())
-        };
-        let setter_line = setter_line(
+        return project_property_setter(
             context,
             iface_var,
-            method.vtable_index,
-            obj_expr,
-            in_params.first().map(|param| &param.typ),
+            target,
+            method,
+            &in_params,
+            known_types,
             delegate_type_names,
+            iface,
             delegate_sigs,
-        );
-
-        // Check if there's a corresponding getter (if so, it will add the property)
-        let getter_name = format!(
-            "get_{}",
-            method.name.strip_prefix("put_").unwrap_or(&method.name)
-        );
-        let has_getter = iface_methods.map_or(false, |methods| {
-            methods
-                .iter()
-                .any(|m| m.name == getter_name && m.is_property_getter)
-        });
-        if has_getter {
-            // The getter will create the property with this setter included — skip
-            return None;
-        }
-
-        return Some(ProjectedMember::Property(ProjectedProperty {
-            name: prop_name,
-            ts_type: param_type.clone(),
-            setter_ts_type: Some(param_type),
-            readonly: false,
-            is_static: false,
             doc,
-            getter_expr: String::new(),
-            setter_line: Some(setter_line),
-        }));
+            false,
+        );
     }
 
     // Normal method
@@ -1116,7 +1009,7 @@ pub(super) fn project_instance_method(
     );
     let mut argument_kinds = in_params
         .iter()
-        .map(|param| js_argument_kind(&param.typ))
+        .map(|param| js_argument_kind(context, &param.typ, known_types, delegate_type_names))
         .collect::<Vec<_>>();
     let array_out_elem =
         if has_array_out && (return_type_meta.is_none() || fill_array_uses_retval_count(method)) {
@@ -1423,20 +1316,228 @@ pub(super) fn project_instance_method(
         delegate_wraps,
         js_only: false,
         overload_of,
+        target_cast_iid: target.cast_iid(),
     }))
 }
 
-fn project_event_add(
+#[allow(clippy::too_many_arguments)]
+fn project_property_getter(
     context: &JavaScriptProjectionContext,
     iface_var: &str,
-    obj_expr: &str,
+    target: InvokeTarget<'_>,
     method: &MethodMeta,
     known_types: &HashSet<String>,
     delegate_type_names: &HashSet<String>,
     iface: Option<&InterfaceMeta>,
     delegate_sigs: &HashMap<String, String>,
     doc: Option<DocInfo>,
+    is_static: bool,
 ) -> ProjectedMember {
+    let obj_expr = target.obj_expr();
+    let cast_iid = target.cast_iid();
+    let return_type_meta = method.return_type.as_ref();
+    let prop_name = to_camel_case(method.name.strip_prefix("get_").unwrap_or(&method.name));
+    let ts_return = projected_ts_return_type(
+        context,
+        return_type_meta,
+        false,
+        known_types,
+        delegate_type_names,
+        delegate_sigs,
+    );
+    let invoke_expr = format!(
+        "{}.method({}).invoke({}, [])",
+        iface_var, method.vtable_index, obj_expr
+    );
+    let converted = fast_getter_expression(
+        context,
+        iface_var,
+        method.vtable_index,
+        obj_expr,
+        return_type_meta,
+        &invoke_expr,
+        known_types,
+        delegate_type_names,
+        delegate_sigs,
+    )
+    .unwrap_or_else(|| {
+        convert_projected_return(
+            context,
+            &invoke_expr,
+            return_type_meta,
+            known_types,
+            delegate_type_names,
+            delegate_sigs,
+        )
+    });
+
+    let setter = find_setter_for_property(
+        context,
+        method,
+        iface_var,
+        obj_expr,
+        iface.map(|i| i.methods.as_slice()),
+        known_types,
+        delegate_type_names,
+        delegate_sigs,
+    );
+    let (setter_line, setter_ts_type) = match setter {
+        Some((line, ts_type)) => (Some(line), ts_type),
+        None => (None, None),
+    };
+
+    ProjectedMember::Property(ProjectedProperty {
+        name: prop_name,
+        ts_type: ts_return,
+        setter_ts_type,
+        readonly: setter_line.is_none(),
+        is_static,
+        doc,
+        getter_expr: converted,
+        setter_cast_iid: setter_line.as_ref().and_then(|_| cast_iid.clone()),
+        setter_line,
+        getter_cast_iid: cast_iid,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_property_setter(
+    context: &JavaScriptProjectionContext,
+    iface_var: &str,
+    target: InvokeTarget<'_>,
+    method: &MethodMeta,
+    in_params: &[&crate::meta::ParamMeta],
+    known_types: &HashSet<String>,
+    delegate_type_names: &HashSet<String>,
+    iface: Option<&InterfaceMeta>,
+    delegate_sigs: &HashMap<String, String>,
+    doc: Option<DocInfo>,
+    is_static: bool,
+) -> Option<ProjectedMember> {
+    let getter_name = format!(
+        "get_{}",
+        method.name.strip_prefix("put_").unwrap_or(&method.name)
+    );
+    let has_getter = iface.is_some_and(|iface| {
+        iface
+            .methods
+            .iter()
+            .any(|m| m.name == getter_name && m.is_property_getter)
+    });
+    if has_getter {
+        return None;
+    }
+
+    let obj_expr = target.obj_expr();
+    let prop_name = to_camel_case(method.name.strip_prefix("put_").unwrap_or(&method.name));
+    let param_type = if let Some(name) = in_params
+        .first()
+        .and_then(|p| supported_delegate_name(context, &p.typ, delegate_type_names, delegate_sigs))
+    {
+        let callable = context.delegate_helper_name(&name, "delegate-callable", "Callable");
+        format!("{name} | Omit<{callable}, never> | DynWinRtDelegate | DynWinRtValue | null")
+    } else if in_params
+        .first()
+        .is_some_and(|p| is_projected_delegate_type(context, Some(&p.typ), delegate_type_names))
+    {
+        "DynWinRtValue | null".to_string()
+    } else {
+        in_params
+            .first()
+            .map(|p| {
+                if CollectionInput::from_type(&p.typ).is_some() {
+                    projected_param_type_dts(
+                        context,
+                        &p.typ,
+                        known_types,
+                        delegate_type_names,
+                        delegate_sigs,
+                    )
+                } else {
+                    ts_param_type_safe(context, &p.typ, known_types)
+                }
+            })
+            .unwrap_or_else(|| "any".to_string())
+    };
+    let line = setter_line(
+        context,
+        iface_var,
+        method.vtable_index,
+        obj_expr,
+        in_params.first().map(|param| &param.typ),
+        delegate_type_names,
+        delegate_sigs,
+    );
+
+    Some(ProjectedMember::Property(ProjectedProperty {
+        name: prop_name,
+        ts_type: param_type.clone(),
+        setter_ts_type: Some(param_type),
+        readonly: false,
+        is_static,
+        doc,
+        getter_expr: String::new(),
+        setter_line: Some(line),
+        getter_cast_iid: None,
+        setter_cast_iid: target.cast_iid(),
+    }))
+}
+
+fn project_event_remove(
+    iface_var: &str,
+    target: InvokeTarget<'_>,
+    method: &MethodMeta,
+    iface: Option<&InterfaceMeta>,
+    doc: Option<DocInfo>,
+    is_static: bool,
+) -> Option<ProjectedMember> {
+    let suffix = method.name.strip_prefix("remove_").unwrap_or(&method.name);
+    let add_name = format!("add_{suffix}");
+    let has_add = iface.is_some_and(|iface| {
+        iface
+            .methods
+            .iter()
+            .any(|m| m.name == add_name && m.is_event_add)
+    });
+    if has_add {
+        // Already paired with `add_{suffix}` which emits `on*`, `once*`, and `off*`.
+        return None;
+    }
+
+    let event_name = to_camel_case(suffix);
+    Some(ProjectedMember::Event(ProjectedEvent {
+        subscribe_name: String::new(),
+        unsubscribe_name: format!("off{}", capitalize(&event_name)),
+        callback_type: String::new(),
+        callable_type: None,
+        is_static,
+        doc,
+        delegate_create: None,
+        legacy_callback: None,
+        add_iface_var: String::new(),
+        add_vtable_index: 0,
+        add_obj_expr: String::new(),
+        remove_vtable_index: Some(method.vtable_index),
+        remove_iface_var: iface_var.into(),
+        remove_obj_expr: target.obj_expr().into(),
+        cast_iid: target.cast_iid(),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_event_add(
+    context: &JavaScriptProjectionContext,
+    iface_var: &str,
+    target: InvokeTarget<'_>,
+    method: &MethodMeta,
+    known_types: &HashSet<String>,
+    delegate_type_names: &HashSet<String>,
+    iface: Option<&InterfaceMeta>,
+    delegate_sigs: &HashMap<String, String>,
+    doc: Option<DocInfo>,
+    is_static: bool,
+) -> ProjectedMember {
+    let obj_expr = target.obj_expr();
     let in_params = get_in_params(method);
     let event_name = to_camel_case(method.name.strip_prefix("add_").unwrap_or(&method.name));
     let cap = capitalize(&event_name);
@@ -1566,6 +1667,7 @@ fn project_event_add(
         unsubscribe_name: format!("off{}", cap),
         callback_type,
         callable_type,
+        is_static,
         doc,
         delegate_create,
         legacy_callback,
@@ -1575,6 +1677,7 @@ fn project_event_add(
         remove_vtable_index: remove_idx,
         remove_iface_var: iface_var.into(),
         remove_obj_expr: obj_expr.into(),
+        cast_iid: target.cast_iid(),
     })
 }
 
@@ -1659,7 +1762,7 @@ mod tests {
         super::project_instance_method(
             context(),
             iface_var,
-            obj_expr,
+            InvokeTarget::Borrowed(obj_expr),
             method,
             known_types,
             delegate_type_names,
@@ -1675,7 +1778,7 @@ mod tests {
         known_types: &HashSet<String>,
         delegate_names: &HashSet<String>,
         delegate_sigs: &HashMap<String, String>,
-    ) -> ProjectedMember {
+    ) -> Option<ProjectedMember> {
         super::project_static_method(
             context(),
             class,
@@ -1741,7 +1844,8 @@ mod tests {
             &HashSet::new(),
             &HashSet::new(),
             &delegate_sigs,
-        ) else {
+        )
+        .expect("static method") else {
             panic!("expected static method");
         };
         assert_eq!(static_method.return_type, "[number[], boolean]");

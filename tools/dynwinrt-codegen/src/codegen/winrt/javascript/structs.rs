@@ -3,6 +3,8 @@
 
 //! JavaScript struct field helpers.
 
+use std::collections::HashSet;
+
 use crate::codegen::winrt::shared::imports::ireference_inner_type;
 use crate::types::TypeMeta;
 
@@ -17,6 +19,7 @@ use super::signature::{normalize_unsigned_flags, ref_marker, wrap_arg};
 pub(crate) fn ts_struct_field_type(
     context: &JavaScriptProjectionContext,
     typ: &TypeMeta,
+    known_types: &HashSet<String>,
 ) -> String {
     if let Some(inner) = ireference_inner_type(typ) {
         let TypeMeta::Parameterized {
@@ -29,24 +32,22 @@ pub(crate) fn ts_struct_field_type(
             unreachable!()
         };
         let wrapper = context.projected_parameterized_name(namespace, name, piid, args);
-        return format!("{} | null | {}", ts_ireference_inner_type(inner), wrapper);
+        return format!(
+            "{} | null | {}",
+            ts_struct_field_read_type(inner, known_types),
+            wrapper
+        );
     }
 
-    ts_struct_field_read_type(typ)
+    ts_struct_field_read_type(typ, known_types)
 }
 
-fn ts_ireference_inner_type(typ: &TypeMeta) -> String {
-    match typ {
-        TypeMeta::Enum { name, .. } => name.clone(),
-        _ => ts_struct_field_read_type(typ),
-    }
-}
-
-fn ts_struct_field_read_type(typ: &TypeMeta) -> String {
+fn ts_struct_field_read_type(typ: &TypeMeta, known_types: &HashSet<String>) -> String {
     match typ {
         TypeMeta::Bool => "boolean".to_string(),
         TypeMeta::String => "string".to_string(),
         TypeMeta::Guid => "string".to_string(),
+        TypeMeta::Enum { name, .. } if known_types.contains(name) => name.clone(),
         TypeMeta::I8
         | TypeMeta::U8
         | TypeMeta::I16
@@ -82,9 +83,9 @@ pub(crate) fn struct_field_getter(
         };
         let wrapper =
             ref_marker(&context.projected_parameterized_name(namespace, name, piid, args));
+        let release = ref_marker("releaseProjected");
         return format!(
-            "((value) => value.isNull() ? null : new {}(value).value)(s.getObject({}))",
-            wrapper, index
+            "((value) => {{ if (value.isNull()) return null; const _ref = {wrapper}._fromOwned(value); try {{ return _ref.value; }} finally {{ {release}(_ref); }} }})(s.getObject({index}))"
         );
     }
 
@@ -105,7 +106,9 @@ pub(crate) fn struct_field_getter(
         TypeMeta::Guid => format!("s.getGuid({}).toString()", index),
         TypeMeta::Struct { name, .. } if name == "HResult" => format!("s.getI32({})", index),
         TypeMeta::Struct { name, .. } => {
-            format!("_unpack{}(s.getStruct({}).toValue())", name, index)
+            format!(
+                "(() => {{ const _ns = s.getStruct({index}); try {{ const _nv = _ns.toValue(); try {{ return _unpack{name}(_nv); }} finally {{ _nv.release(); }} }} finally {{ _ns.release(); }} }})()"
+            )
         }
         _ => format!("s.getObject({})", index), // IReference<T> etc.
     }
@@ -150,7 +153,9 @@ pub(crate) fn struct_field_setter(
             format!("s.setI32({}, {})", index, value_expr)
         }
         TypeMeta::Struct { name, .. } => {
-            format!("s.setStruct({}, _pack{}({}))", index, name, value_expr)
+            format!(
+                "{{ const _ns = _pack{name}({value_expr}); try {{ s.setStruct({index}, _ns); }} finally {{ _ns.release(); }} }}"
+            )
         }
         _ => format!("s.setObject({}, {})", index, value_expr), // IReference<T> etc.
     }

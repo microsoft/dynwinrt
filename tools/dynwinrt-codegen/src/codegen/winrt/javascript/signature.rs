@@ -257,14 +257,40 @@ pub(crate) fn build_args_expr(
         .join(", ")
 }
 
-pub(crate) fn js_argument_kind(typ: &TypeMeta) -> Option<JsArgumentKind> {
+pub(crate) fn js_argument_kind(
+    context: &JavaScriptProjectionContext,
+    typ: &TypeMeta,
+    known_types: &HashSet<String>,
+    delegate_names: &HashSet<String>,
+) -> Option<JsArgumentKind> {
     if let Some(inner) = ireference_inner_type(typ) {
-        return js_argument_kind(inner);
+        let inner_kind = js_argument_kind(context, inner, known_types, delegate_names)?;
+        let (wrapper, iid_expr) = match typ {
+            TypeMeta::Parameterized {
+                namespace,
+                name,
+                piid,
+                args,
+            } => {
+                let concrete = context.projected_parameterized_name(namespace, name, piid, args);
+                let wrapper = known_types.contains(&concrete).then_some(concrete);
+                let iid_expr =
+                    (!piid.is_empty()).then(|| format!("{}.iid()", ts_dynwinrt_type(context, typ)));
+                (wrapper, iid_expr)
+            }
+            _ => (None, None),
+        };
+        return Some(JsArgumentKind::Reference {
+            inner: Box::new(inner_kind),
+            wrapper,
+            iid_expr,
+        });
     }
     match typ {
         TypeMeta::String | TypeMeta::Guid => Some(JsArgumentKind::String),
         TypeMeta::Bool => Some(JsArgumentKind::Boolean),
-        TypeMeta::I64 | TypeMeta::U64 => Some(JsArgumentKind::BigInt),
+        TypeMeta::I64 => Some(JsArgumentKind::BigInt { unsigned: false }),
+        TypeMeta::U64 => Some(JsArgumentKind::BigInt { unsigned: true }),
         TypeMeta::I8
         | TypeMeta::U8
         | TypeMeta::I16
@@ -275,13 +301,65 @@ pub(crate) fn js_argument_kind(typ: &TypeMeta) -> Option<JsArgumentKind> {
         | TypeMeta::F64
         | TypeMeta::Char16
         | TypeMeta::Enum { .. } => Some(JsArgumentKind::Number),
+        TypeMeta::Struct { name, .. } if name == "HResult" => Some(JsArgumentKind::Number),
+        TypeMeta::Array(inner) if matches!(inner.as_ref(), TypeMeta::U8) => {
+            Some(JsArgumentKind::ByteArray)
+        }
         TypeMeta::Array(_) => Some(JsArgumentKind::Array),
-        TypeMeta::Object
-        | TypeMeta::Interface { .. }
-        | TypeMeta::RuntimeClass { .. }
-        | TypeMeta::Delegate { .. }
-        | TypeMeta::Parameterized { .. }
-        | TypeMeta::Struct { .. } => Some(JsArgumentKind::Object),
+        TypeMeta::Delegate { .. } => Some(JsArgumentKind::Delegate),
+        TypeMeta::RuntimeClass { name, .. } => {
+            if known_types.contains(name) && !delegate_names.contains(name) {
+                let iid_expr = runtime_class_iid_const(context, typ).map(|(c, _)| c);
+                Some(JsArgumentKind::NamedObject {
+                    name: name.clone(),
+                    iid_expr,
+                })
+            } else {
+                Some(JsArgumentKind::Object)
+            }
+        }
+        TypeMeta::Interface { name, iid, .. } => {
+            if delegate_names.contains(name) {
+                Some(JsArgumentKind::Delegate)
+            } else if known_types.contains(name) {
+                let iid_expr = (!iid.is_empty()).then(|| format!("WinGuid.parse('{iid}')"));
+                Some(JsArgumentKind::NamedObject {
+                    name: name.clone(),
+                    iid_expr,
+                })
+            } else {
+                Some(JsArgumentKind::Object)
+            }
+        }
+        TypeMeta::Parameterized {
+            namespace,
+            name,
+            piid,
+            args,
+        } => {
+            let concrete = context.projected_parameterized_name(namespace, name, piid, args);
+            if delegate_names.contains(&concrete) {
+                return Some(JsArgumentKind::Delegate);
+            }
+            let wrapper = known_types.contains(&concrete).then_some(concrete);
+            let iid_expr =
+                (!piid.is_empty()).then(|| format!("{}.iid()", ts_dynwinrt_type(context, typ)));
+            match CollectionInput::from_type(typ) {
+                Some(CollectionInput::Vector(_)) => {
+                    Some(JsArgumentKind::Vector { wrapper, iid_expr })
+                }
+                Some(CollectionInput::Map(_, _) | CollectionInput::MapView(_, _)) => {
+                    Some(JsArgumentKind::Map { wrapper, iid_expr })
+                }
+                None => wrapper
+                    .map(|name| JsArgumentKind::NamedObject { name, iid_expr })
+                    .or(Some(JsArgumentKind::Object)),
+            }
+        }
+        TypeMeta::Struct { fields, .. } => Some(JsArgumentKind::Struct(
+            fields.iter().map(|f| to_camel_case(&f.name)).collect(),
+        )),
+        TypeMeta::Object => Some(JsArgumentKind::Object),
         TypeMeta::AsyncAction
         | TypeMeta::AsyncActionWithProgress(_)
         | TypeMeta::AsyncOperation(_)
@@ -349,46 +427,83 @@ pub(crate) fn wrap_arg(
     name: &str,
     typ: &TypeMeta,
 ) -> String {
+    wrap_arg_impl(context, name, typ, None)
+}
+
+/// Like `wrap_arg`, but wraps every newly allocated temporary `DynWinRtValue`
+/// with `{own_fn}(...)` so callers (such as collection `.create()` factories)
+/// can deterministically release owned temporaries without re-reading `_obj`
+/// getters or releasing caller-borrowed handles.
+pub(crate) fn wrap_owned_arg(
+    context: &JavaScriptProjectionContext,
+    name: &str,
+    typ: &TypeMeta,
+    own_fn: &str,
+) -> String {
+    wrap_arg_impl(context, name, typ, Some(own_fn))
+}
+
+fn mark_owned(expr: String, own_fn: Option<&str>) -> String {
+    match own_fn {
+        Some(f) => format!("{f}({expr})"),
+        None => expr,
+    }
+}
+
+fn pack_struct_to_value(struct_name: &str, value_expr: &str) -> String {
+    format!(
+        "((_s) => {{ try {{ return _s.toValue(); }} finally {{ _s.release(); }} }})(_pack{struct_name}({value_expr}))"
+    )
+}
+
+fn wrap_arg_impl(
+    context: &JavaScriptProjectionContext,
+    name: &str,
+    typ: &TypeMeta,
+    own_fn: Option<&str>,
+) -> String {
     if let Some(inner) = ireference_inner_type(typ) {
         let value_type = ts_dynwinrt_type(context, inner);
         let wrapped = wrap_reference_value(context, "value", inner);
+        let null_val = mark_owned("DynWinRtValue.nullValue()".into(), own_fn);
+        let boxed = mark_owned(
+            format!(
+                "((_p) => {{ try {{ return DynWinRtValue.boxReference(_p, {value_type}); }} finally {{ _p.release(); }} }})({wrapped})"
+            ),
+            own_fn,
+        );
         return format!(
-            "((value) => value == null ? DynWinRtValue.nullValue() : value instanceof DynWinRtValue ? value : value?._obj ?? DynWinRtValue.boxReference({}, {}))({})",
-            wrapped, value_type, name
+            "((value) => value == null ? {null_val} : value instanceof DynWinRtValue ? value : value?._obj ?? {boxed})({name})"
         );
     }
 
     match typ {
-        TypeMeta::String => format!("DynWinRtValue.hstring({})", name),
-        TypeMeta::Bool => format!("DynWinRtValue.boolValue({})", name),
-        TypeMeta::Enum { underlying, .. } => wrap_arg(
+        TypeMeta::String => mark_owned(format!("DynWinRtValue.hstring({})", name), own_fn),
+        TypeMeta::Bool => mark_owned(format!("DynWinRtValue.boolValue({})", name), own_fn),
+        TypeMeta::Enum { underlying, .. } => wrap_arg_impl(
             context,
             &normalize_unsigned_flags(context, name, typ),
             underlying,
+            own_fn,
         ),
         TypeMeta::I32 | TypeMeta::I8 | TypeMeta::U8 | TypeMeta::Char16 => {
-            format!("DynWinRtValue.i32({})", name)
+            mark_owned(format!("DynWinRtValue.i32({})", name), own_fn)
         }
-        TypeMeta::U32 => format!("DynWinRtValue.u32({})", name),
-        TypeMeta::I16 => format!("DynWinRtValue.i16({})", name),
-        TypeMeta::U16 => format!("DynWinRtValue.u16({})", name),
-        TypeMeta::I64 => format!("DynWinRtValue.i64({})", name),
-        TypeMeta::U64 => format!("DynWinRtValue.u64({})", name),
-        TypeMeta::F32 => format!("DynWinRtValue.f32({})", name),
-        TypeMeta::F64 => format!("DynWinRtValue.f64({})", name),
-        TypeMeta::Guid => format!("DynWinRtValue.guid(WinGuid.parse({}))", name),
-        TypeMeta::RuntimeClass { .. } => {
-            let value = runtime_class_wrap_expr(context, name, typ);
-            format!(
-                "({0} == null ? DynWinRtValue.nullValue() : {1})",
-                name, value
-            )
-        }
+        TypeMeta::U32 => mark_owned(format!("DynWinRtValue.u32({})", name), own_fn),
+        TypeMeta::I16 => mark_owned(format!("DynWinRtValue.i16({})", name), own_fn),
+        TypeMeta::U16 => mark_owned(format!("DynWinRtValue.u16({})", name), own_fn),
+        TypeMeta::I64 => mark_owned(format!("DynWinRtValue.i64({})", name), own_fn),
+        TypeMeta::U64 => mark_owned(format!("DynWinRtValue.u64({})", name), own_fn),
+        TypeMeta::F32 => mark_owned(format!("DynWinRtValue.f32({})", name), own_fn),
+        TypeMeta::F64 => mark_owned(format!("DynWinRtValue.f64({})", name), own_fn),
+        TypeMeta::Guid => mark_owned(
+            format!("DynWinRtValue.guid(WinGuid.parse({}))", name),
+            own_fn,
+        ),
+        TypeMeta::RuntimeClass { .. } => runtime_class_wrap_expr_impl(context, name, typ, own_fn),
         TypeMeta::Object | TypeMeta::Interface { .. } | TypeMeta::Delegate { .. } => {
-            format!(
-                "({0} == null ? DynWinRtValue.nullValue() : _unwrap({0}))",
-                name
-            )
+            let null_val = mark_owned("DynWinRtValue.nullValue()".into(), own_fn);
+            format!("({name} == null ? {null_val} : _unwrap({name}))")
         }
         TypeMeta::Parameterized { .. } => {
             // For vector-like collections, auto-wrap JS arrays at runtime.
@@ -404,9 +519,23 @@ pub(crate) fn wrap_arg(
                     let elem_type = ts_dynwinrt_type(context, elem);
                     let item_wrap = vector_item_wrap_expr(context, "_i", elem);
                     let target_iid_expr = format!("{}.iid()", ts_dynwinrt_type(context, typ));
-                    let reference = nullable_reference_cast_expr(name, &target_iid_expr);
+                    let reference =
+                        nullable_reference_cast_expr_impl(name, &target_iid_expr, own_fn);
+                    let null_val = mark_owned("DynWinRtValue.nullValue()".into(), own_fn);
+                    let vector_expr = if own_fn.is_some() {
+                        mark_owned(
+                            format!(
+                                "((value) => {{ try {{ return value.cast({target_iid_expr}); }} finally {{ value.release(); }} }})(DynWinRtValue.createVector({name}.map(_i => {item_wrap}), {elem_type}))"
+                            ),
+                            own_fn,
+                        )
+                    } else {
+                        format!(
+                            "DynWinRtValue.createVector({name}.map(_i => {item_wrap}), {elem_type}).cast({target_iid_expr})"
+                        )
+                    };
                     format!(
-                        "({name} === null ? DynWinRtValue.nullValue() : Array.isArray({name}) ? DynWinRtValue.createVector({name}.map(_i => {item_wrap}), {elem_type}).cast({target_iid_expr}) : {reference})"
+                        "({name} === null ? {null_val} : Array.isArray({name}) ? {vector_expr} : {reference})"
                     )
                 }
                 Some(CollectionInput::Map(key, value) | CollectionInput::MapView(key, value)) => {
@@ -415,7 +544,9 @@ pub(crate) fn wrap_arg(
                     let k_wrap = vector_item_wrap_expr(context, "_k", key);
                     let v_wrap = vector_item_wrap_expr(context, "_v", value);
                     let target_iid_expr = format!("{}.iid()", ts_dynwinrt_type(context, typ));
-                    let reference = nullable_reference_cast_expr(name, &target_iid_expr);
+                    let reference =
+                        nullable_reference_cast_expr_impl(name, &target_iid_expr, own_fn);
+                    let null_val = mark_owned("DynWinRtValue.nullValue()".into(), own_fn);
                     let map = format!(
                         "DynWinRtValue.createMap([...{name}.keys()].map(_k => {k_wrap}), [...{name}.values()].map(_v => {v_wrap}), {key_type}, {val_type})"
                     );
@@ -429,21 +560,40 @@ pub(crate) fn wrap_arg(
                         let source = ref_marker(
                             &context.projected_parameterized_name(&namespace, &name, &piid, &args),
                         );
+                        let release = ref_marker("releaseProjected");
                         // GetView owns a separate snapshot; QI cannot manufacture that identity.
-                        format!(
-                            "((value) => {{ let map; try {{ map = new {source}(value); return map.getView()._obj; }} finally {{ map?._obj.release(); value.release(); }} }})({map})"
+                        // When `own_fn` is present (e.g. collection `.create()`), `_owned` releases
+                        // the snapshot deterministically in `finally`, so keep it out of any active
+                        // `ProjectedLifetimeScope`. For ordinary method calls (`own_fn == None`),
+                        // leave it tracked so `scope.dispose()` releases the temporary snapshot.
+                        let get_view_expr = if own_fn.is_some() {
+                            let without_scope = ref_marker("withoutProjectedLifetimeScope");
+                            format!("{without_scope}(() => map.getView()._obj)")
+                        } else {
+                            "map.getView()._obj".to_string()
+                        };
+                        mark_owned(
+                            format!(
+                                "((value) => {{ let map; try {{ map = {source}.from(value); return {get_view_expr}; }} finally {{ if (map) {release}(map); value.release(); }} }})({map})"
+                            ),
+                            own_fn,
                         )
                     } else {
-                        format!("{map}.cast({target_iid_expr})")
+                        mark_owned(
+                            format!(
+                                "((value) => {{ try {{ return value.cast({target_iid_expr}); }} finally {{ value.release(); }} }})({map})"
+                            ),
+                            own_fn,
+                        )
                     };
                     format!(
-                        "({name} === null ? DynWinRtValue.nullValue() : {name} instanceof Map ? {collection} : {reference})"
+                        "({name} === null ? {null_val} : {name} instanceof Map ? {collection} : {reference})"
                     )
                 }
-                None => format!(
-                    "({0} == null ? DynWinRtValue.nullValue() : _unwrap({0}))",
-                    name
-                ),
+                None => {
+                    let null_val = mark_owned("DynWinRtValue.nullValue()".into(), own_fn);
+                    format!("({name} == null ? {null_val} : _unwrap({name}))")
+                }
             }
         }
         TypeMeta::Array(inner) => {
@@ -453,8 +603,11 @@ pub(crate) fn wrap_arg(
             // Special: byte[] (U8) also accepts Uint8Array — far more memory-efficient
             // than `new Array(N).fill(0)` (8 bytes/elem) for large pixel buffers.
             if matches!(inner.as_ref(), TypeMeta::U8) {
-                return format!(
-                    "({name} instanceof Uint8Array ? DynWinRtArray.fromUint8Array({name}).toValue() : Array.isArray({name}) ? DynWinRtArray.fromU8Values({name}).toValue() : {name}.toValue())"
+                return mark_owned(
+                    format!(
+                        "({name} instanceof Uint8Array ? DynWinRtArray.fromUint8Array({name}).toValue() : Array.isArray({name}) ? DynWinRtArray.fromU8Values({name}).toValue() : {name}.toValue())"
+                    ),
+                    own_fn,
                 );
             }
             let array_input = normalize_unsigned_flags_array(context, name, inner);
@@ -484,23 +637,28 @@ pub(crate) fn wrap_arg(
                     // where T is a runtime class or interface.
                     let elem_type = ts_dynwinrt_type(context, inner);
                     let item_wrap = vector_item_wrap_expr(context, "_i", inner);
-                    return format!(
-                        "(Array.isArray({name}) ? DynWinRtArray.fromObjectValues({name}.map(_i => {item_wrap}), {elem_type}).toValue() : _unwrap({name}))"
+                    let pass_array = mark_owned(
+                        format!(
+                            "DynWinRtArray.fromObjectValues({name}.map(_i => {item_wrap}), {elem_type}).toValue()"
+                        ),
+                        own_fn,
                     );
+                    return format!("(Array.isArray({name}) ? {pass_array} : _unwrap({name}))");
                 }
             };
-            format!("(Array.isArray({name}) ? {from_array_expr}.toValue() : {name}.toValue())")
+            mark_owned(
+                format!("(Array.isArray({name}) ? {from_array_expr}.toValue() : {name}.toValue())"),
+                own_fn,
+            )
         }
         TypeMeta::Struct {
             name: struct_name, ..
         } if struct_name == "HResult" => {
-            format!("DynWinRtValue.hresult({})", name)
+            mark_owned(format!("DynWinRtValue.hresult({})", name), own_fn)
         }
         TypeMeta::Struct {
             name: struct_name, ..
-        } => {
-            format!("_pack{}({}).toValue()", struct_name, name)
-        }
+        } => mark_owned(pack_struct_to_value(struct_name, name), own_fn),
         _ => name.to_string(),
     }
 }
@@ -534,14 +692,19 @@ fn wrap_reference_value(
         } if struct_name == "HResult" => format!("DynWinRtValue.hresult({})", name),
         TypeMeta::Struct {
             name: struct_name, ..
-        } => format!("_pack{}({}).toValue()", struct_name, name),
+        } => pack_struct_to_value(struct_name, name),
         _ => panic!("unsupported IReference inner type: {:?}", typ),
     }
 }
 
 fn nullable_reference_cast_expr(name: &str, iid: &str) -> String {
+    nullable_reference_cast_expr_impl(name, iid, None)
+}
+
+fn nullable_reference_cast_expr_impl(name: &str, iid: &str, own_fn: Option<&str>) -> String {
+    let cast = mark_owned(format!("value.cast({iid})"), own_fn);
     format!(
-        "((value) => value instanceof DynWinRtValue && value.isNull() ? value : value.cast({iid}))(_unwrap({name}))"
+        "((value) => value instanceof DynWinRtValue && value.isNull() ? value : {cast})(_unwrap({name}))"
     )
 }
 
@@ -550,9 +713,20 @@ fn runtime_class_wrap_expr(
     name: &str,
     typ: &TypeMeta,
 ) -> String {
-    runtime_class_iid_const(context, typ)
-        .map(|(iid, _)| nullable_reference_cast_expr(name, &iid))
-        .unwrap_or_else(|| format!("_unwrap({})", name))
+    runtime_class_wrap_expr_impl(context, name, typ, None)
+}
+
+fn runtime_class_wrap_expr_impl(
+    context: &JavaScriptProjectionContext,
+    name: &str,
+    typ: &TypeMeta,
+    own_fn: Option<&str>,
+) -> String {
+    let null_val = mark_owned("DynWinRtValue.nullValue()".into(), own_fn);
+    let value = runtime_class_iid_const(context, typ)
+        .map(|(iid, _)| nullable_reference_cast_expr_impl(name, &iid, own_fn))
+        .unwrap_or_else(|| format!("_unwrap({})", name));
+    format!("({name} == null ? {null_val} : {value})")
 }
 
 /// Generate the JS expression to wrap a single element for createVector/createMap.
@@ -569,9 +743,7 @@ fn vector_item_wrap_expr(
         TypeMeta::Struct { name, .. } if name == "HResult" => {
             format!("DynWinRtValue.hresult({})", var)
         }
-        TypeMeta::Struct { name, .. } if name != "HResult" => {
-            format!("_pack{}({}).toValue()", name, var)
-        }
+        TypeMeta::Struct { name, .. } if name != "HResult" => pack_struct_to_value(name, var),
         TypeMeta::String => format!("DynWinRtValue.hstring({})", var),
         TypeMeta::Bool => format!("DynWinRtValue.boolValue({})", var),
         TypeMeta::Enum { underlying, .. } => vector_item_wrap_expr(
@@ -681,14 +853,21 @@ fn wrap_nullable_interface_return(expr: &str, wrapper: &str) -> String {
     format!("((v) => v.isNull() ? null : new {}(v))({})", wrapper, expr)
 }
 
+fn wrap_nullable_parameterized_return(expr: &str, wrapper: &str) -> String {
+    format!(
+        "((v) => v.isNull() ? null : {}._fromOwned(v))({})",
+        wrapper, expr
+    )
+}
+
 fn unwrap_nullable_return(expr: &str) -> String {
     format!("((v) => v.isNull() ? null : v)({})", expr)
 }
 
 fn unwrap_nullable_reference_return(expr: &str, wrapper: &str) -> String {
+    let release = ref_marker("releaseProjected");
     format!(
-        "((v) => v.isNull() ? null : new {}(v).value)({})",
-        wrapper, expr
+        "((v) => {{ if (v.isNull()) return null; const _ref = {wrapper}._fromOwned(v); try {{ return _ref.value; }} finally {{ {release}(_ref); }} }})({expr})"
     )
 }
 
@@ -756,7 +935,7 @@ pub(crate) fn convert_array_return(
             if known_types.contains(&concrete) {
                 let r = resolve_type_name(&concrete, deferred);
                 format!(
-                    "{}.toValues().map(v => v.isNull() ? null : new {}(v))",
+                    "{}.toValues().map(v => v.isNull() ? null : {}._fromOwned(v))",
                     arr_expr, r
                 )
             } else {
@@ -835,7 +1014,7 @@ pub(crate) fn convert_return(
             let concrete = context.projected_parameterized_name(namespace, name, piid, args);
             if known_types.contains(&concrete) {
                 let r = resolve_type_name(&concrete, deferred);
-                wrap_nullable_interface_return(expr, &r)
+                wrap_nullable_parameterized_return(expr, &r)
             } else {
                 unwrap_nullable_return(expr)
             }
@@ -924,7 +1103,7 @@ mod tests {
                     fields: vec![],
                 }
             ),
-            "_packSortEntry(_i).toValue()"
+            "((_s) => { try { return _s.toValue(); } finally { _s.release(); } })(_packSortEntry(_i))"
         );
     }
 }

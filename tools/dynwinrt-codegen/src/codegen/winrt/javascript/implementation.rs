@@ -1584,8 +1584,9 @@ fn project_validated(
     if !plan.delegates.is_empty() {
         bindings.push("        if (typeof DynWinRtValue.prototype.invokeDelegate !== 'function') throw new TypeError('this interface requires WinRT delegate invocation support in the runtime');".into());
     }
+    let without_scope = super::signature::ref_marker("withoutProjectedLifetimeScope");
     let mut factory_body = format!(
-        "    static implementation(handlers) {{\n{}\n        const plan = __getImplementationPlan();\n        return Object.freeze({{ plan, dispatch(vtableIndex, args) {{\n            if (!Array.isArray(args)) throw new TypeError('implementation arguments must be an array');\n            switch (vtableIndex) {{\n{dispatch}                default: throw new RangeError('unknown implementation vtable slot');\n            }}\n        }} }});\n    }}\n\n    static implement(handlers, ...additional) {{\n        return DynWinRtImplementationHandle.create(this, handlers, additional, view => view._obj.release());\n    }}\n",
+        "    static implementation(handlers) {{\n{}\n        const plan = __getImplementationPlan();\n        return Object.freeze({{ plan, dispatch(vtableIndex, args) {{\n            if (!Array.isArray(args)) throw new TypeError('implementation arguments must be an array');\n            switch (vtableIndex) {{\n{dispatch}                default: throw new RangeError('unknown implementation vtable slot');\n            }}\n        }} }});\n    }}\n\n    static implement(handlers, ...additional) {{\n        return DynWinRtImplementationHandle.create({{ implementation: h => this.implementation(h), fromImplementation: owner => {without_scope}(() => this.fromImplementation(owner)) }}, handlers, additional, view => view._obj.release());\n    }}\n",
         bindings.join("\n")
     );
     factory_body.push_str(

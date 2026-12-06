@@ -27,12 +27,14 @@ import {
     DeferralCompletedHandlerFromValue,
     DeviceClass,
     DeviceInformation,
+    FileAttributes,
     FileOpenPicker,
     GeoboundingBox,
     Geopath,
     GuidHelper,
     HttpClient,
     HttpCompletionOption,
+    HttpProgressStage,
     IBuffer,
     IClosable,
     IMemoryBufferReference,
@@ -174,6 +176,8 @@ function checkStructsAndEnums(raw: DynWinRtValue): void {
     const completion: HttpCompletionOption = HttpCompletionOption.ResponseContentRead;
     const deviceClass: DeviceClass = DeviceClass.All;
     const nodeType: NodeType = NodeType.ElementNode;
+    const fileAttrs: FileAttributes = FileAttributes.ReadOnly | FileAttributes.Archive;
+    const maskedAttrs: FileAttributes = fileAttrs & ~FileAttributes.ReadOnly;
 
     // @ts-expect-error Struct packing requires all fields.
     packPoint({ x: 1.5 });
@@ -181,6 +185,8 @@ function checkStructsAndEnums(raw: DynWinRtValue): void {
     packPoint({ x: '1.5', y: 2.5 });
     // @ts-expect-error Closed enum rejects arbitrary numbers.
     const invalidDay: DayOfWeek = 999;
+    // @ts-expect-error Flags enum still rejects non-numbers.
+    const invalidAttrs: FileAttributes = 'ReadOnly';
 
     void [
         packedPoint,
@@ -197,7 +203,10 @@ function checkStructsAndEnums(raw: DynWinRtValue): void {
         completion,
         deviceClass,
         nodeType,
+        fileAttrs,
+        maskedAttrs,
         invalidDay,
+        invalidAttrs,
     ];
 }
 
@@ -235,19 +244,35 @@ function checkCollections(
 
     const notifValues = notification.values;
     if (notifValues !== null) {
-        notifValues.set('phase', 'complete');
-        const phase: string | undefined = notifValues.get('phase');
-        void phase;
+        const chainedNotif = notifValues.set('phase', 'complete');
+        const phase: string | undefined = chainedNotif.get('phase');
+        const removed: boolean = notifValues.delete('phase');
+        for (const [k, v] of notifValues) {
+            const key: string = k;
+            const val: string = v;
+            void [key, val];
+        }
+        const notifKeys: IterableIterator<string> = notifValues.keys();
+        const notifVals: IterableIterator<string> = notifValues.values();
+        const notifEntries: IterableIterator<[string, string]> = notifValues.entries();
+        notifValues.forEach((v: string, k: string) => { void [v, k]; });
+        void [phase, removed, notifKeys, notifVals, notifEntries];
     }
 
-    valueSet.set('count', 42);
-    const hasCount: boolean = valueSet.has('count');
+    const chainedSet: ValueSet = valueSet.set('count', 42);
+    const hasCount: boolean = chainedSet.has('count');
+    const deletedCount: boolean = valueSet.delete('count');
+    for (const [k, v] of valueSet) {
+        const key: string = k;
+        void [key, v];
+    }
     const unsubscribe = valueSet.onMapChanged((...args) => {
         void args;
     });
+    valueSet.offMapChanged(unsubscribe);
     unsubscribe();
 
-    void [unsafeSize, entries, hasCount];
+    void [unsafeSize, entries, hasCount, deletedCount];
 }
 
 function checkInterfacesAndBuffers(raw: DynWinRtValue): void {
@@ -273,6 +298,10 @@ function checkInterfacesAndBuffers(raw: DynWinRtValue): void {
         const cap: number = sender.capacity;
         void [cap, args];
     });
+    memRef.offClosed(stopClosed);
+    memRef.offClosed(raw);
+    // @ts-expect-error offClosed rejects arbitrary numbers.
+    memRef.offClosed(42);
     stopClosed();
     mem.close();
 
@@ -360,9 +389,10 @@ async function checkAsyncOperations(
     const httpOp = httpClient.getStringAsync(uri, signal);
     const body: string = await httpOp
         .progress((progress: HttpProgress) => {
+            const stage: HttpProgressStage = progress.stage;
             const received: bigint = progress.bytesReceived;
             const total: bigint | null | IReference_UInt64 = progress.totalBytesToReceive;
-            void [received, total];
+            void [stage, received, total];
         })
         .toPromise();
     httpOp.cancel();
