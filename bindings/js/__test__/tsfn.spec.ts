@@ -317,34 +317,69 @@ if (!hasTestHooks) {
     t.regex(stdout, /late-delegate-hr:-2147467259/)
   })
 
-  test.serial('a COM sink retained past Worker teardown rejects late invocation without crashing', async (t) => {
-    const child = spawn(
-      process.execPath,
-      [fileURLToPath(new URL('./tsfn-worker-com-sink-child.mjs', import.meta.url))],
-      {
-        env: {
-          ...process.env,
-          DYNWINRT_TEST_RUNTIME: fileURLToPath(new URL('../dist/index.js', import.meta.url)),
+  for (const mode of ['terminate', 'natural-exit'] as const) {
+    test.serial(`a COM sink retained past Worker ${mode} rejects late invocation without crashing`, async (t) => {
+      const child = spawn(
+        process.execPath,
+        [fileURLToPath(new URL('./tsfn-worker-com-sink-child.mjs', import.meta.url)), mode],
+        {
+          env: {
+            ...process.env,
+            DYNWINRT_TEST_RUNTIME: fileURLToPath(new URL('../dist/index.js', import.meta.url)),
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: 15_000,
+          windowsHide: true,
         },
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-      },
-    )
-    let stdout = ''
-    let stderr = ''
-    child.stdout.on('data', (chunk) => {
-      stdout += String(chunk)
-    })
-    child.stderr.on('data', (chunk) => {
-      stderr += String(chunk)
-    })
-    const code = await new Promise<number | null>((resolve) => {
-      child.once('close', resolve)
-    })
+      )
+      let stdout = ''
+      let stderr = ''
+      child.stdout.on('data', (chunk) => {
+        stdout += String(chunk)
+      })
+      child.stderr.on('data', (chunk) => {
+        stderr += String(chunk)
+      })
+      const code = await new Promise<number | null>((resolve) => {
+        child.once('close', resolve)
+      })
 
-    t.is(code, 0, `${stdout}\n${stderr}`)
-    t.regex(stdout, /late-com-sink-hr:-2147417842/)
-  })
+      t.is(code, 0, `${stdout}\n${stderr}`)
+      t.regex(stdout, /late-com-sink-hr:-2147417842/)
+    })
+  }
+
+  for (const mode of ['sink-js-retained', 'sink-native-retained', 'com-object-js-retained'] as const) {
+    test.serial(`live COM sink cleanup TSFN does not keep Node alive (${mode})`, async (t) => {
+      const child = spawn(
+        process.execPath,
+        [fileURLToPath(new URL('./tsfn-com-sink-natural-exit-child.mjs', import.meta.url)), mode],
+        {
+          env: {
+            ...process.env,
+            DYNWINRT_TEST_RUNTIME: fileURLToPath(new URL('../dist/index.js', import.meta.url)),
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: 15_000,
+          windowsHide: true,
+        },
+      )
+      let stdout = ''
+      let stderr = ''
+      child.stdout.on('data', (chunk) => {
+        stdout += String(chunk)
+      })
+      child.stderr.on('data', (chunk) => {
+        stderr += String(chunk)
+      })
+      const code = await new Promise<number | null>((resolve) => {
+        child.once('close', resolve)
+      })
+
+      t.is(code, 0, `${stdout}\n${stderr}`)
+      t.regex(stdout, new RegExp(`com-sink-natural-exit:${mode}`))
+    })
+  }
 
   test.serial('a thrown COM sink callback fails the call and releases callback resources', async (t) => {
     const child = spawn(
