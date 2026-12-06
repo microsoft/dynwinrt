@@ -55,6 +55,36 @@ fn diagnostics(output: &std::process::Output) -> String {
     )
 }
 
+fn stage_runtime_stubs(fixture: &Fixture) -> PathBuf {
+    let stub_root = fixture.0.join("_dynwinrt_stubs");
+    let pkg_dir = stub_root.join("dynwinrt");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    let py_dir = common::python_binding_stubs_dir();
+    let py_pkg = py_dir.join("python").join("dynwinrt");
+    for entry in fs::read_dir(&py_pkg).unwrap() {
+        let entry = entry.unwrap();
+        let src = entry.path();
+        if !src.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == "py.typed" || name_str.ends_with(".py") || name_str.ends_with(".pyi") {
+            fs::copy(&src, pkg_dir.join(&name)).unwrap();
+        }
+    }
+    fs::copy(py_dir.join("dynwinrt.pyi"), pkg_dir.join("__init__.pyi")).unwrap();
+    fs::copy(py_dir.join("dynwinrt.pyi"), pkg_dir.join("dynwinrt.pyi")).unwrap();
+    stub_root
+}
+
+fn fixture_stub_paths(fixture: &Fixture) -> Vec<PathBuf> {
+    let mut paths =
+        std::env::split_paths(&common::python_fixture_search_path(&fixture.0)).collect::<Vec<_>>();
+    paths.push(stage_runtime_stubs(fixture));
+    paths
+}
+
 fn run_mypy_and_pyright(
     fixture: &Fixture,
     packages: &[&str],
@@ -63,14 +93,16 @@ fn run_mypy_and_pyright(
 ) {
     let consumer_path = fixture.0.join("consumer.py");
     fs::write(&consumer_path, consumer).unwrap();
-    let mypy_path = common::python_fixture_mypy_path(&fixture.0, true);
+    let search_paths = fixture_stub_paths(fixture);
+    let mypy_path = std::env::join_paths(&search_paths).unwrap();
     let cache = fixture.0.join(".mypy_cache");
 
     if let Some(python) = common::resolve_mypy() {
         let mut cmd = Command::new(&python);
         cmd.args(["-m", "mypy", "--strict", "--no-incremental", "--cache-dir"])
             .arg(&cache)
-            .env("MYPYPATH", &mypy_path);
+            .env("MYPYPATH", &mypy_path)
+            .env_remove("PYTHONPATH");
         for pkg in packages {
             cmd.arg(common::python_fixture_package(&fixture.0.join(pkg)));
         }
@@ -98,9 +130,6 @@ fn run_mypy_and_pyright(
     }
 
     if let Some(pyright) = common::resolve_pyright() {
-        let mut paths = std::env::split_paths(&common::python_fixture_search_path(&fixture.0))
-            .collect::<Vec<_>>();
-        paths.push(common::python_binding_stubs_dir().join("python"));
         let mut include = vec!["consumer.py".to_string()];
         if expected_errors == 0 {
             for pkg in packages {
@@ -117,7 +146,7 @@ fn run_mypy_and_pyright(
             fixture.0.join("pyrightconfig.json"),
             serde_json::json!({
                 "include": include,
-                "extraPaths": paths,
+                "extraPaths": search_paths,
                 "reportIncompatibleMethodOverride": "error",
             })
             .to_string(),
@@ -126,6 +155,7 @@ fn run_mypy_and_pyright(
         let output = Command::new(&pyright)
             .arg("--project")
             .arg(&fixture.0)
+            .env_remove("PYTHONPATH")
             .output()
             .unwrap();
         if expected_errors == 0 {
@@ -147,12 +177,12 @@ fn run_mypy_and_pyright(
 fn run_python_script(fixture: &Fixture, script: &str) {
     let python = common::resolve_python();
     let probe = Command::new(&python)
-        .args(["-c", "import dynwinrt"])
+        .args(["-c", "from dynwinrt import AsyncStatus"])
         .output()
         .unwrap();
     if !probe.status.success() {
         eprintln!(
-            "Skipping runtime Python execution: dynwinrt not installed in {}",
+            "Skipping runtime Python execution: matching dynwinrt wheel not installed in {}",
             python.display()
         );
         return;
@@ -1117,6 +1147,7 @@ def use(w: LegacyWidget) -> tuple[int, OldMode]:
 
     // Also explicitly verify mypy --strict --python-version 3.11 accepts _typing.pyi
     if let Some(python) = common::resolve_mypy() {
+        let mypy_path = std::env::join_paths(fixture_stub_paths(&fixture)).unwrap();
         let output = Command::new(&python)
             .args([
                 "-m",
@@ -1128,10 +1159,8 @@ def use(w: LegacyWidget) -> tuple[int, OldMode]:
                 "--cache-dir",
             ])
             .arg(fixture.0.join(".mypy_311"))
-            .env(
-                "MYPYPATH",
-                common::python_fixture_mypy_path(&fixture.0, true),
-            )
+            .env("MYPYPATH", &mypy_path)
+            .env_remove("PYTHONPATH")
             .arg(&pkg)
             .output()
             .unwrap();
