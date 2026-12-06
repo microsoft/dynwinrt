@@ -107,7 +107,7 @@ fn composable_factory_returns_public_instance() {
     assert!(!dts.contains("_fromNative"));
     assert!(dts.contains("constructor();"));
     assert!(
-        dts.contains("static createInstance(outer: unknown): Widget;"),
+        dts.contains("static createInstance(outer: DynWinRtObjectInput): Widget;"),
         "factory declaration must return the runtime class:\n{dts}"
     );
 
@@ -241,7 +241,7 @@ fn composable_factory_returns_public_instance() {
     let protected_dts = render_dts::render(&projected);
     assert!(protected_js.contains("Widget cannot be constructed directly."));
     assert!(protected_dts.contains("private constructor();"));
-    assert!(protected_dts.contains("static createInstance(outer: unknown): Widget;"));
+    assert!(protected_dts.contains("static createInstance(outer: DynWinRtObjectInput): Widget;"));
 
     let protected_py = common::generate_class(
         &protected,

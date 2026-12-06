@@ -177,7 +177,7 @@ contactDate.day = "17";
     "skipLibCheck": false,
     "types": []
   },
-  "include": ["lifetime.d.ts", "using-scope.ts"]
+  "include": ["globals.d.ts", "lifetime.d.ts", "using-scope.ts"]
 }"#,
     )
     .expect("write esnext tsconfig");

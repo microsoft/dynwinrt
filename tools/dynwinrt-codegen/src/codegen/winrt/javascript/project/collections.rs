@@ -407,26 +407,6 @@ pub(super) fn project_collection_helpers(
                 delegate_names,
                 delegate_sigs,
             );
-            let key_ts = if key_ts == "DynWinRtValue" {
-                "unknown".to_string()
-            } else {
-                key_ts
-            };
-            let key_read_ts = if key_read_ts == "DynWinRtValue" {
-                "unknown".to_string()
-            } else {
-                key_read_ts
-            };
-            let val_ts = if val_ts == "DynWinRtValue" {
-                "unknown".to_string()
-            } else {
-                val_ts
-            };
-            let val_input_ts = if val_input_ts == "DynWinRtValue" {
-                "unknown".to_string()
-            } else {
-                val_input_ts
-            };
             // JS Map-like aliases
             let iface_var = format!("_{}", iface.name);
             // get(key) — alias for lookup
@@ -849,11 +829,6 @@ pub(super) fn project_collection_create(
             delegate_names,
             delegate_sigs,
         );
-        let key_ts = if key_ts == "DynWinRtValue" {
-            "unknown".to_string()
-        } else {
-            key_ts
-        };
         let val_ts = collection_input_ts(
             context,
             &iface.generic_args[1],
@@ -861,11 +836,41 @@ pub(super) fn project_collection_create(
             delegate_names,
             delegate_sigs,
         );
-        let val_ts = if val_ts == "DynWinRtValue" {
-            "unknown".to_string()
-        } else {
-            val_ts
-        };
+        members.push(ProjectedMember::Method(ProjectedMethod {
+            name: "create".into(),
+            doc: Some(DocInfo {
+                summary: Some("Create a new IMap from a JavaScript Map.".into()),
+                deprecated: None,
+                returns: None,
+                params: vec![],
+            }),
+            params: vec![ProjectedParam {
+                name: "entries".into(),
+                ts_type: format!("Map<{}, {}>", key_ts, val_ts),
+                optional: false,
+                delegate_wrap: None,
+            }],
+            argument_kinds: vec![Some(JsArgumentKind::Map {
+                wrapper: None,
+                iid_expr: None,
+            })],
+            return_type: iface.name.clone(),
+            async_kind: AsyncKind::None,
+            is_static: true,
+            invoke_expr: String::new(),
+            sync_return_expr: Some(format!(
+                "(() => {{ if (!(entries instanceof Map)) throw new TypeError('{name}.create(entries) requires a Map'); const _keys = []; const _values = []; const _owned = []; const _own = (w) => (_owned.push(w), w); try {{ for (const [k, v] of entries) {{ _keys.push({key_wrap}); _values.push({val_wrap}); }} return {name}._fromOwned(DynWinRtValue.createMap(_keys, _values, {key_type}, {val_type})); }} finally {{ for (let _j = 0; _j < _owned.length; _j++) _owned[_j].release(); }} }})()",
+                name = iface.name,
+            )),
+            async_convert_v: None,
+            is_void: false,
+            array_return_expr: None,
+            delegate_wraps: vec![],
+            progress_convert: None,
+            js_only: false,
+            overload_of: None,
+            target_cast_iid: None,
+        }));
         members.push(ProjectedMember::Method(ProjectedMethod {
             name: "create".into(),
             doc: Some(DocInfo {
@@ -876,7 +881,7 @@ pub(super) fn project_collection_create(
                 ProjectedParam { name: "keys".into(), ts_type: ts_array_type(&key_ts), optional: false, delegate_wrap: None },
                 ProjectedParam { name: "values".into(), ts_type: ts_array_type(&val_ts), optional: false, delegate_wrap: None },
             ],
-            argument_kinds: vec![],
+            argument_kinds: vec![Some(JsArgumentKind::Array), Some(JsArgumentKind::Array)],
             return_type: iface.name.clone(),
             async_kind: AsyncKind::None,
             is_static: true,
