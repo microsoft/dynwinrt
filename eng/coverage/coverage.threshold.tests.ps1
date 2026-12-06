@@ -228,4 +228,194 @@ try {
     Remove-Item -LiteralPath $output -Recurse -Force
 }
 
+Write-Host "Validating Report phase fail-closed guards..."
+$reportRoot = Join-Path ([IO.Path]::GetTempPath()) "dynwinrt-report-phase-test-$([guid]::NewGuid().ToString('N'))"
+$reportOutput = Join-Path $reportRoot "out"
+$collectorA = Join-Path $reportRoot "collector-a"
+$collectorB = Join-Path $reportRoot "collector-b"
+$collectorJsNoCom = Join-Path $reportRoot "collector-js-no-com"
+New-Item -ItemType Directory -Path $reportOutput -Force | Out-Null
+try {
+    function New-CollectorFixture {
+        param(
+            [string]$Path,
+            [string]$PhaseName,
+            [string]$Target = "x86_64-pc-windows-msvc",
+            [bool]$SkipE2EValue = $false,
+            [bool]$SkipComValue = $false,
+            [bool]$ComCollectedValue = $false,
+            [bool]$IncludeManifest = $true,
+            [bool]$IncludeProfraw = $true,
+            [bool]$IncludeObject = $true
+        )
+        if (Test-Path -LiteralPath $Path) {
+            Remove-Item -LiteralPath $Path -Recurse -Force
+        }
+        New-Item -ItemType Directory -Path $Path -Force | Out-Null
+        if ($IncludeProfraw) {
+            $profDir = Join-Path $Path "raw\rust"
+            New-Item -ItemType Directory -Path $profDir -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $profDir "sample.profraw") -Value "fixture" -Encoding ascii
+        }
+        if ($IncludeObject) {
+            $objDir = Join-Path $Path "raw\objects"
+            New-Item -ItemType Directory -Path $objDir -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $objDir "dynwinrt-fixture.exe") -Value "fixture" -Encoding ascii
+        }
+        if ($IncludeManifest) {
+            [ordered]@{
+                schema = 1
+                phase = $PhaseName
+                target = $Target
+                skipE2E = $SkipE2EValue
+                skipCom = $SkipComValue
+                comCollected = $ComCollectedValue
+                profrawCount = 1
+                objectCount = 1
+            } | ConvertTo-Json -Depth 4 |
+                Set-Content -LiteralPath (Join-Path $Path "collector-manifest.json") -Encoding utf8
+        }
+    }
+
+    # Seed managed sentinel files in $reportOutput and verify pre-validation failures never delete them.
+    Set-Content -LiteralPath (Join-Path $reportOutput ".dynwinrt-coverage-output") -Value "Managed by eng/coverage/coverage.ps1" -Encoding ascii
+    $sentinelDir = Join-Path $reportOutput "raw\rust"
+    New-Item -ItemType Directory -Path $sentinelDir -Force | Out-Null
+    $sentinelFile = Join-Path $sentinelDir "existing.profraw"
+    Set-Content -LiteralPath $sentinelFile -Value "preserve-me" -Encoding ascii
+
+    Assert-ExpectedFailure {
+        & $coverageScript -OutputDirectory $reportOutput -Phase Report
+    } "-Phase Report requires one or more -CollectorInputs directories"
+    if ((Get-Content -LiteralPath $sentinelFile -Raw).Trim() -ne "preserve-me") {
+        throw "Empty -CollectorInputs deleted existing output files"
+    }
+
+    $nestedInput = Join-Path $reportOutput "raw"
+    Assert-ExpectedFailure {
+        & $coverageScript -OutputDirectory $reportOutput -Phase Report -CollectorInputs @($nestedInput)
+    } "Collector input directory cannot overlap OutputDirectory"
+    if ((Get-Content -LiteralPath $sentinelFile -Raw).Trim() -ne "preserve-me") {
+        throw "Overlapping -CollectorInputs deleted existing output files"
+    }
+
+    Assert-ExpectedFailure {
+        & $coverageScript -OutputDirectory $reportOutput -Phase Report -CollectorInputs @($reportOutput)
+    } "Collector input directory cannot overlap OutputDirectory"
+    if ((Get-Content -LiteralPath $sentinelFile -Raw).Trim() -ne "preserve-me") {
+        throw "Self-overlapping -CollectorInputs deleted existing output files"
+    }
+
+    Assert-ExpectedFailure {
+        & $coverageScript -OutputDirectory $reportOutput -Phase Report -CollectorInputs @($reportRoot)
+    } "Collector input directory cannot overlap OutputDirectory"
+    if ((Get-Content -LiteralPath $sentinelFile -Raw).Trim() -ne "preserve-me") {
+        throw "Parent-overlapping -CollectorInputs deleted existing output files"
+    }
+
+    Assert-ExpectedFailure {
+        & $coverageScript -OutputDirectory $reportOutput -Phase Report -CollectorInputs @($collectorA) -RequireCom -SkipCom
+    } "-RequireCom cannot be combined with -SkipCom or -SkipE2E"
+
+    New-CollectorFixture -Path $collectorA -PhaseName "RustCore"
+    Assert-ExpectedFailure {
+        & $coverageScript `
+            -OutputDirectory $reportOutput `
+            -CargoTarget "x86_64-pc-windows-msvc" `
+            -Phase Report `
+            -CollectorInputs @($collectorA) `
+            -RequiredPhases RustCore,Python
+    } "Missing required coverage collector phase: Python"
+
+    New-CollectorFixture -Path $collectorB -PhaseName "Python" -IncludeProfraw:$false
+    Assert-ExpectedFailure {
+        & $coverageScript `
+            -OutputDirectory $reportOutput `
+            -CargoTarget "x86_64-pc-windows-msvc" `
+            -Phase Report `
+            -CollectorInputs @($collectorA, $collectorB)
+    } "Collector 'Python' is missing Rust .profraw files"
+
+    New-CollectorFixture -Path $collectorB -PhaseName "Python" -IncludeObject:$false
+    Assert-ExpectedFailure {
+        & $coverageScript `
+            -OutputDirectory $reportOutput `
+            -CargoTarget "x86_64-pc-windows-msvc" `
+            -Phase Report `
+            -CollectorInputs @($collectorA, $collectorB)
+    } "Collector 'Python' is missing instrumented Rust binaries"
+
+    New-CollectorFixture -Path $collectorB -PhaseName "Python" -IncludeManifest:$false
+    Assert-ExpectedFailure {
+        & $coverageScript `
+            -OutputDirectory $reportOutput `
+            -CargoTarget "x86_64-pc-windows-msvc" `
+            -Phase Report `
+            -CollectorInputs @($collectorA, $collectorB)
+    } "Collector input is missing collector-manifest.json"
+
+    New-CollectorFixture -Path $collectorB -PhaseName "RustCore"
+    Assert-ExpectedFailure {
+        & $coverageScript `
+            -OutputDirectory $reportOutput `
+            -CargoTarget "x86_64-pc-windows-msvc" `
+            -Phase Report `
+            -CollectorInputs @($collectorA, $collectorB)
+    } "Duplicate coverage collector phase: RustCore"
+
+    New-CollectorFixture -Path $collectorB -PhaseName "Python" -Target "aarch64-pc-windows-msvc"
+    Assert-ExpectedFailure {
+        & $coverageScript `
+            -OutputDirectory $reportOutput `
+            -CargoTarget "x86_64-pc-windows-msvc" `
+            -Phase Report `
+            -CollectorInputs @($collectorA, $collectorB)
+    } "does not match expected target 'x86_64-pc-windows-msvc'"
+
+    New-CollectorFixture -Path $collectorJsNoCom -PhaseName "JavaScript" -ComCollectedValue:$false
+    Assert-ExpectedFailure {
+        & $coverageScript `
+            -OutputDirectory $reportOutput `
+            -CargoTarget "x86_64-pc-windows-msvc" `
+            -Phase Report `
+            -CollectorInputs @($collectorJsNoCom) `
+            -RequireCom
+    } "JavaScript collector did not collect Classic COM coverage as required by -RequireCom"
+
+    # Verify -Phase Report never modifies or deletes files in the caller's workspace target/.
+    $targetSentinelDir = Join-Path $root "target\x86_64-pc-windows-msvc\coverage\deps"
+    $targetSentinelCreatedDir = -not (Test-Path -LiteralPath $targetSentinelDir)
+    if ($targetSentinelCreatedDir) {
+        New-Item -ItemType Directory -Path $targetSentinelDir -Force | Out-Null
+    }
+    $targetSentinel = Join-Path $targetSentinelDir ".report-isolation-sentinel-$PID"
+    Set-Content -LiteralPath $targetSentinel -Value "untouched" -Encoding ascii
+    try {
+        Assert-ExpectedFailure {
+            & $coverageScript `
+                -OutputDirectory $reportOutput `
+                -CargoTarget "x86_64-pc-windows-msvc" `
+                -Phase Report `
+                -CollectorInputs @($collectorA) `
+                -RequiredPhases RustCore,Python
+        } "Missing required coverage collector phase: Python"
+        if (-not (Test-Path -LiteralPath $targetSentinel -PathType Leaf) -or
+            (Get-Content -LiteralPath $targetSentinel -Raw).Trim() -ne "untouched") {
+            throw "-Phase Report modified or deleted caller workspace target/ files"
+        }
+    } finally {
+        Remove-Item -LiteralPath $targetSentinel -Force -ErrorAction SilentlyContinue
+        if ($targetSentinelCreatedDir -and (Test-Path -LiteralPath $targetSentinelDir)) {
+            $remaining = @(Get-ChildItem -LiteralPath $targetSentinelDir -Force -ErrorAction SilentlyContinue)
+            if ($remaining.Count -eq 0) {
+                Remove-Item -LiteralPath $targetSentinelDir -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+} finally {
+    if (Test-Path -LiteralPath $reportRoot) {
+        Remove-Item -LiteralPath $reportRoot -Recurse -Force
+    }
+}
+
 Write-Host "Coverage threshold validation passed."

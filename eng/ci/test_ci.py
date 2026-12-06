@@ -23,8 +23,18 @@ CI = ROOT / "eng" / "ci"
 WORKFLOW = yaml.safe_load((ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8"))
 JOBS = WORKFLOW["jobs"]
 HEAVY = {
-    "test-rust", "test-native-collections", "build-codegen-x64", "build-bindings-x64", "build-js-test-hooks",
-    "build-arm64", "e2e-runtime", "e2e-native",
+    "test-rust-core",
+    "test-rust-codegen-lib",
+    "test-rust-codegen-tests",
+    "test-census",
+    "test-native-collections",
+    "build-codegen-x64",
+    "build-bindings-x64",
+    "build-js-test-hooks",
+    "build-arm64",
+    "e2e-runtime",
+    "e2e-python-codegen",
+    "e2e-native",
 }
 GATES = {"test", "e2e", "dynwinrt", "dynwinrt-codegen", "ci-success"}
 
@@ -264,7 +274,14 @@ class WindowsCorpusTests(unittest.TestCase):
         self.assertIn(
             "eng/ci/restore-windows-metadata.ps1", triggers["pull_request"]["paths"]
         )
-        for job in (JOBS["test-rust"], coverage["jobs"]["coverage"]):
+        for job in (
+            JOBS["test-rust-codegen-lib"],
+            JOBS["test-rust-codegen-tests"],
+            coverage["jobs"]["coverage-rust-codegen-lib"],
+            coverage["jobs"]["coverage-rust-codegen-tests"],
+            coverage["jobs"]["coverage-python"],
+            coverage["jobs"]["coverage-js"],
+        ):
             step, = [
                 step for step in job["steps"]
                 if step.get("name") == "Restore pinned Windows SDK corpus"
@@ -283,6 +300,13 @@ class WorkflowTests(unittest.TestCase):
 
     def test_graph_and_parallel_consumers(self):
         self.assertEqual(WORKFLOW["permissions"], {"contents": "read"})
+        self.assertEqual(
+            WORKFLOW["concurrency"],
+            {
+                "group": "build-${{ github.ref }}",
+                "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+            },
+        )
         # PyYAML uses YAML 1.1: an unquoted "on" key is represented by True.
         triggers = WORKFLOW.get("on", WORKFLOW.get(True))
         self.assertEqual(set(triggers), {"push", "pull_request"})
@@ -290,11 +314,29 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(JOBS["changes"]["steps"][0]["with"]["fetch-depth"], 0)
         for job in HEAVY:
             self.assertEqual(JOBS[job]["if"], "needs.changes.outputs.docs_only == 'false'")
-        for producer in ("build-codegen-x64", "build-bindings-x64", "build-js-test-hooks", "build-arm64"):
-            self.assertEqual(set(JOBS[producer]["needs"]), {"format", "changes"})
-        for consumer in ("e2e-runtime", "e2e-native"):
+        for parallel in (
+            "test-rust-core",
+            "test-rust-codegen-lib",
+            "test-rust-codegen-tests",
+            "test-native-collections",
+            "build-codegen-x64",
+            "build-bindings-x64",
+            "build-js-test-hooks",
+            "build-arm64",
+        ):
+            self.assertEqual(set(JOBS[parallel]["needs"]), {"changes"})
+        self.assertEqual(set(JOBS["test-census"]["needs"]), {"changes", "build-codegen-x64"})
+        for gate in ("test", "e2e", "ci-success"):
+            self.assertIn("format", JOBS[gate]["needs"])
+        for consumer in ("e2e-runtime", "e2e-python-codegen", "e2e-native"):
             self.assertTrue(self.ancestors(consumer).isdisjoint({
-                "test", "test-rust", "test-native-collections", "build-arm64",
+                "test",
+                "test-rust-core",
+                "test-rust-codegen-lib",
+                "test-rust-codegen-tests",
+                "test-census",
+                "test-native-collections",
+                "build-arm64",
             }))
         for final in ("dynwinrt", "dynwinrt-codegen"):
             self.assertTrue({"test", "test-native-collections", "e2e", "build-arm64"} <= self.ancestors(final))
@@ -302,7 +344,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_native_collections_execute_every_supported_target_on_native_hosts(self):
         job = JOBS["test-native-collections"]
-        self.assertEqual(set(job["needs"]), {"changes", "format"})
+        self.assertEqual(set(job["needs"]), {"changes"})
         self.assertEqual(job["runs-on"], "${{ matrix.runner }}")
         self.assertFalse(job["strategy"]["fail-fast"])
         targets = job["strategy"]["matrix"]["include"]
@@ -421,20 +463,101 @@ class WorkflowTests(unittest.TestCase):
                     inputs = step["with"]
                     self.assertEqual(set(inputs), {"name", "path"})
                     producer = uploads[inputs["name"]]
-                    self.assertTrue(producer == job or producer in self.ancestors(job))
+                    # Never download an artifact in the same job that uploaded it (Artifacts v4 eventual consistency).
+                    self.assertIn(producer, self.ancestors(job))
         self.assertEqual(uploads["dynwinrt"], "dynwinrt")
         self.assertEqual(uploads["dynwinrt-codegen"], "dynwinrt-codegen")
-        for job in ("e2e-runtime", "e2e-native", "dynwinrt", "dynwinrt-codegen"):
+        self.assertEqual(uploads["classic-com-capability-report"], "test-census")
+        ci_success_downloads = [
+            step["with"]["name"]
+            for step in JOBS["ci-success"]["steps"]
+            if step.get("uses", "").startswith("actions/download-artifact@")
+        ]
+        self.assertEqual(ci_success_downloads, ["dynwinrt"])
+        for job in ("test-census", "e2e-runtime", "e2e-python-codegen", "e2e-native", "dynwinrt", "dynwinrt-codegen"):
             commands = "\n".join(step.get("run", "") for step in JOBS[job]["steps"])
             for forbidden in ("cargo build", "cargo run", "napi build", "maturin build", "npm run test:tsfn",
                               "npm run test:generated-unsafe", "npm run test:native-completion",
                               "npm run test:borrowed-copy"):
                 self.assertNotIn(forbidden, commands)
-        runtime = "\n".join(step.get("run", "") for step in JOBS["e2e-runtime"]["steps"])
-        self.assertIn("cargo test -p dynwinrt-codegen `", runtime)
-        self.assertIn("--test implementation_naming_test", runtime)
-        self.assertIn("--test python_overload_legacy_compat_test", runtime)
-        self.assertIn("--test python_released_implementation_test", runtime)
+        py_codegen = "\n".join(step.get("run", "") for step in JOBS["e2e-python-codegen"]["steps"])
+        self.assertIn("cargo test -p dynwinrt-codegen `", py_codegen)
+        self.assertIn("--test implementation_naming_test", py_codegen)
+        self.assertIn("--test python_overload_legacy_compat_test", py_codegen)
+        self.assertIn("--test python_released_implementation_test", py_codegen)
+
+    def test_coverage_workflow_parallel_collectors_and_gate_contract(self):
+        coverage = yaml.safe_load(
+            (ROOT / ".github/workflows/coverage.yml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(coverage["permissions"], {"contents": "read"})
+        self.assertEqual(
+            coverage["concurrency"],
+            {
+                "group": "coverage-${{ github.ref }}",
+                "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+            },
+        )
+        cov_jobs = coverage["jobs"]
+        expected_collectors = {
+            "coverage-rust-core",
+            "coverage-rust-codegen-lib",
+            "coverage-rust-codegen-tests",
+            "coverage-python",
+            "coverage-js",
+        }
+        self.assertEqual(set(cov_jobs), expected_collectors | {"coverage"})
+        gate = cov_jobs["coverage"]
+        self.assertEqual(gate["if"], "${{ always() }}")
+        self.assertEqual(gate["permissions"], {"contents": "read", "pull-requests": "write"})
+        self.assertEqual(set(gate["needs"]), expected_collectors)
+        for collector in expected_collectors:
+            self.assertNotIn("needs", cov_jobs[collector])
+            self.assertNotIn("permissions", cov_jobs[collector])
+            uploads = [
+                step for step in cov_jobs[collector]["steps"]
+                if step.get("uses", "").startswith("actions/upload-artifact@")
+            ]
+            self.assertEqual(len(uploads), 1)
+            self.assertTrue(uploads[0]["with"]["name"].startswith("coverage-part-"))
+            self.assertEqual(uploads[0]["if"], "always()")
+        js_collect_step, = [
+            step for step in cov_jobs["coverage-js"]["steps"]
+            if "-Phase JavaScript" in step.get("run", "")
+        ]
+        self.assertIn("-RequireCom", js_collect_step["run"])
+        merge_step, = [
+            step for step in gate["steps"]
+            if step.get("id") == "coverage"
+        ]
+        self.assertIn("-Phase Report", merge_step["run"])
+        self.assertIn("-RequiredPhases RustCore,RustCodegenLib,RustCodegenTests,Python,JavaScript", merge_step["run"])
+        self.assertIn("-RequireCom", merge_step["run"])
+        self.assertIn("COLLECTOR_NEEDS", merge_step["env"])
+        final_uploads = [
+            step for step in gate["steps"]
+            if step.get("uses", "").startswith("actions/upload-artifact@")
+        ]
+        self.assertEqual([u["with"]["name"] for u in final_uploads], ["mixed-language-coverage"])
+
+    def test_python_release_pr_concurrency_and_shared_cache(self):
+        workflow = yaml.safe_load(
+            (ROOT / ".github/workflows/python-release.yml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            workflow["concurrency"],
+            {
+                "group": "python-release-${{ github.ref }}",
+                "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+            },
+        )
+        for arch in ("x64", "arm64"):
+            cache_step, = [
+                step for step in workflow["jobs"][f"runtime-{arch}"]["steps"]
+                if step.get("uses", "").startswith("Swatinem/rust-cache@")
+            ]
+            self.assertEqual(cache_step["with"]["shared-key"], f"rust-py-release-{arch}")
+            self.assertEqual(cache_step["with"]["save-if"], "${{ matrix.python == '3.12' }}")
 
     def test_release_notes_validated_in_lightweight_lane(self):
         steps = [
@@ -493,7 +616,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(set(required), set(config["needs"]))
             self.assertEqual(set(skipped), HEAVY & set(required))
             self.assertEqual(env["DOCS_ONLY"], "${{ needs.changes.outputs.docs_only }}")
-            if job in {"dynwinrt", "dynwinrt-codegen"}:
+            if job in {"dynwinrt", "dynwinrt-codegen", "ci-success"}:
                 for step in config["steps"][gate_index + 1:]:
                     self.assertEqual(step["if"], "needs.changes.outputs.docs_only == 'false'")
             for docs in (False, True):
