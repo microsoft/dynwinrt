@@ -3255,8 +3255,8 @@ mod tests {
         let py = crate::codegen::winrt::python::generate_class(&context, &class, &HashSet::new());
         let pyi =
             crate::codegen::python_stub::generate_class_stub(&context, &class, &HashSet::new());
-        assert!(py.contains("def _from_native(cls, obj: DynWinRTValue):"));
-        assert!(py.contains("User cannot be constructed directly"));
+        assert!(py.contains("class User(_RuntimeClassBase):"));
+        assert!(!py.contains("def __init__("));
         assert!(pyi.contains("def __init__(self, _not_constructible: NoReturn) -> None: ..."));
     }
 
@@ -3394,8 +3394,9 @@ mod tests {
             &automation_peer,
             &HashSet::new(),
         );
-        assert!(py.contains("AutomationPeer cannot be constructed directly"));
-        assert!(py.contains("def _from_native(cls, obj: DynWinRTValue):"));
+        assert!(py.contains("class AutomationPeer(_RuntimeClassBase):"));
+        let class_body = py.split("class AutomationPeer(").nth(1).unwrap();
+        assert!(!class_body.contains("def __init__("));
         assert!(pyi.contains("def __init__(self, _not_constructible: NoReturn) -> None: ..."));
     }
 

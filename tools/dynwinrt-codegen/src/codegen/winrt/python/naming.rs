@@ -28,10 +28,19 @@ pub(crate) enum PythonSupportSymbol {
     CanCast,
     LegacyCall,
     LegacyIntGuard,
+    ProjectedBase,
+    RuntimeClassBase,
+    InterfaceBase,
+    UnsupportedInterfaceBase,
+    ImplementableInterfaceBase,
+    ActivationFactory,
+    CtorError,
+    BoxReference,
+    UnboxReference,
 }
 
 impl PythonSupportSymbol {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::ObjectInput => "_DynWinRTObject",
             Self::MappingInput => "_SupportsKeysAndGetItem",
@@ -44,6 +53,15 @@ impl PythonSupportSymbol {
             Self::CanCast => "_dynwinrt_can_cast",
             Self::LegacyCall => "_dynwinrt_legacy_call",
             Self::LegacyIntGuard => "_dynwinrt_legacy_int_guard",
+            Self::ProjectedBase => "_ProjectedBase",
+            Self::RuntimeClassBase => "_RuntimeClassBase",
+            Self::InterfaceBase => "_InterfaceBase",
+            Self::UnsupportedInterfaceBase => "_UnsupportedInterfaceBase",
+            Self::ImplementableInterfaceBase => "_ImplementableInterfaceBase",
+            Self::ActivationFactory => "_dynwinrt_activation_factory",
+            Self::CtorError => "_dynwinrt_ctor_error",
+            Self::BoxReference => "_dynwinrt_box_reference",
+            Self::UnboxReference => "_dynwinrt_unbox_reference",
         }
     }
 }
@@ -70,7 +88,6 @@ pub(crate) enum PythonSymbol {
     PrivateUnpack,
     PrivateTypeConstant,
     Registration,
-    ActivationFactoryRegistration,
 }
 
 impl PythonSymbol {
@@ -86,15 +103,11 @@ impl PythonSymbol {
             Self::PrivateUnpack => format!("_unpack_{}", to_snake_case(name)),
             Self::PrivateTypeConstant => format!("_{name}_TYPE"),
             Self::Registration => format!("_{name}"),
-            Self::ActivationFactoryRegistration => "_IActivationFactory".into(),
         }
     }
 
     fn is_registration(self) -> bool {
-        matches!(
-            self,
-            Self::Registration | Self::ActivationFactoryRegistration
-        )
+        matches!(self, Self::Registration)
     }
 }
 
@@ -153,6 +166,20 @@ pub(super) fn format_py_type_import(
         TypeKind::Enum => type_import,
     };
     format!("from .{module} import {names}  # noqa: F401\n")
+}
+
+pub(super) fn format_py_interface_reexport(
+    context: &PythonProjectionContext,
+    namespace: &str,
+    name: &str,
+) -> String {
+    let identity = TypeIdentity::named(TypeIdentityKind::Interface, namespace, name);
+    let module = context.implementation_module(&identity);
+    let declared_name = context.projected_name(&identity);
+    let reference_name = context.reference_name(&identity);
+    format!(
+        "from .{module} import IID_{declared_name} as IID_{reference_name}, {declared_name} as {reference_name}  # noqa: F401\n"
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -571,6 +598,7 @@ fn public_module_name_with_hash_input(
 #[derive(Clone, Debug, Default)]
 pub struct PythonProjectionContext {
     packaged: bool,
+    emit_runtime_xml_docs: bool,
     projections: HashMap<PythonTypeIdentity, PythonProjection>,
     aliases: HashMap<PythonTypeIdentity, PythonTypeIdentity>,
     compatibility_counts: HashMap<String, usize>,
@@ -700,6 +728,7 @@ impl PythonProjectionContext {
 
         Ok(Self {
             packaged,
+            emit_runtime_xml_docs: false,
             projections,
             aliases,
             compatibility_counts,
@@ -805,12 +834,7 @@ impl PythonProjectionContext {
         let owner = TypeIdentity::named(TypeIdentityKind::Class, &class.namespace, &class.name);
         let registrations = class
             .all_interfaces()
-            .map(|interface| (interface.type_identity(), PythonSymbol::Registration))
-            .chain(
-                class
-                    .has_default_activation()
-                    .then(|| (owner.clone(), PythonSymbol::ActivationFactoryRegistration)),
-            );
+            .map(|interface| (interface.type_identity(), PythonSymbol::Registration));
         let argument_iids = argument_iid_names(
             class
                 .all_interfaces()
@@ -1025,6 +1049,15 @@ impl PythonProjectionContext {
             PythonSupportSymbol::CanCast,
             PythonSupportSymbol::LegacyCall,
             PythonSupportSymbol::LegacyIntGuard,
+            PythonSupportSymbol::ProjectedBase,
+            PythonSupportSymbol::RuntimeClassBase,
+            PythonSupportSymbol::InterfaceBase,
+            PythonSupportSymbol::UnsupportedInterfaceBase,
+            PythonSupportSymbol::ImplementableInterfaceBase,
+            PythonSupportSymbol::ActivationFactory,
+            PythonSupportSymbol::CtorError,
+            PythonSupportSymbol::BoxReference,
+            PythonSupportSymbol::UnboxReference,
         ] {
             let preferred = helper.name();
             let mut name = preferred.to_string();
@@ -1132,11 +1165,12 @@ impl PythonProjectionContext {
         self.symbol_reference(&interface.type_identity(), PythonSymbol::Registration)
     }
 
-    pub(crate) fn activation_factory_symbol(&self, class: &crate::meta::ClassMeta) -> String {
-        self.symbol_reference(
-            &TypeIdentity::named(TypeIdentityKind::Class, &class.namespace, &class.name),
-            PythonSymbol::ActivationFactoryRegistration,
-        )
+    pub fn set_emit_runtime_xml_docs(&mut self, emit: bool) {
+        self.emit_runtime_xml_docs = emit;
+    }
+
+    pub fn emit_runtime_xml_docs(&self) -> bool {
+        self.emit_runtime_xml_docs
     }
 
     pub fn configure_implementation_helpers(
@@ -1772,6 +1806,15 @@ mod tests {
             PythonSupportSymbol::CanCast,
             PythonSupportSymbol::LegacyCall,
             PythonSupportSymbol::LegacyIntGuard,
+            PythonSupportSymbol::ProjectedBase,
+            PythonSupportSymbol::RuntimeClassBase,
+            PythonSupportSymbol::InterfaceBase,
+            PythonSupportSymbol::UnsupportedInterfaceBase,
+            PythonSupportSymbol::ImplementableInterfaceBase,
+            PythonSupportSymbol::ActivationFactory,
+            PythonSupportSymbol::CtorError,
+            PythonSupportSymbol::BoxReference,
+            PythonSupportSymbol::UnboxReference,
         ] {
             assert_support_helper_yields_to_visible_roles(helper);
         }
@@ -2105,10 +2148,12 @@ mod tests {
             factory_interface: None,
         });
         let active = context.for_class_module(&class, structs);
+        // Activation factory registration lives in _runtime.py, so a metadata
+        // type named _IActivationFactory keeps its name without collision.
         assert_eq!(active.reference_name_for_type(&typ), "_IActivationFactory");
-        assert_ne!(
-            active.activation_factory_symbol(&class),
-            "_IActivationFactory"
+        assert_eq!(
+            active.support_symbol_reference(PythonSupportSymbol::ActivationFactory),
+            "_dynwinrt_activation_factory"
         );
     }
 

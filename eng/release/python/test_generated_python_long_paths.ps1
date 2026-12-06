@@ -63,17 +63,8 @@ try {
         throw "Long-path fixture did not generate the expected typed event handler"
     }
 
-    $buildBaseMatch = Select-String `
-        -LiteralPath (Join-Path $source "setup.cfg") `
-        -Pattern "^build_base\s*=\s*(.+)$"
-    if (-not $buildBaseMatch) {
-        throw "Generated setup.cfg does not define a scoped build cache"
-    }
-    $initialBuildBase = $buildBaseMatch.Matches[0].Groups[1].Value.Trim()
-    $initialScopedCache = Join-Path $source $initialBuildBase
     $cachedPackages = @(
         (Join-Path $source "build\lib\generated_bindings"),
-        (Join-Path $initialScopedCache "lib\generated_bindings"),
         (Join-Path $source ".venv\Lib\site-packages\generated_bindings"),
         (Join-Path $source "venv\Lib\site-packages\generated_bindings"),
         (Join-Path $source "env\Lib\site-packages\generated_bindings"),
@@ -99,7 +90,6 @@ try {
     Set-Content -LiteralPath (Join-Path $pycache "old.pyc") -Value $shortModule.BaseName
     $preservedArtifacts = @(
         (Join-Path $source "build"),
-        $initialScopedCache,
         (Join-Path $source ".venv"),
         (Join-Path $source "venv"),
         (Join-Path $source "env"),
@@ -120,12 +110,11 @@ try {
             throw "Incremental generation deleted user artifact $artifact"
         }
     }
-    $newBuildBaseMatch = Select-String `
-        -LiteralPath (Join-Path $source "setup.cfg") `
-        -Pattern "^build_base\s*=\s*(.+)$"
-    $newBuildBase = $newBuildBaseMatch.Matches[0].Groups[1].Value.Trim()
-    if ($newBuildBase -eq $initialBuildBase) {
-        throw "Generated file layout change did not rotate the scoped build cache"
+    if (Test-Path -LiteralPath (Join-Path $source "setup.cfg")) {
+        throw "Zero-dependency backend should not emit setup.cfg"
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $source "_dynwinrt_build.py"))) {
+        throw "Generated package is missing _dynwinrt_build.py"
     }
     foreach ($extension in @("py", "pyi")) {
         if (-not (Test-Path -LiteralPath (
@@ -134,12 +123,10 @@ try {
         }
     }
 
-    $preRenameBuildBase = $newBuildBase
     $renamedSource = Join-Path (Split-Path $source -Parent) "renamed_bindings"
     Move-Item -LiteralPath $source -Destination $renamedSource
     $source = $renamedSource
-    $staleOldPackage = Join-Path $source (
-        Join-Path $preRenameBuildBase "lib\generated_bindings")
+    $staleOldPackage = Join-Path $source "build\lib\generated_bindings"
     New-Item -ItemType Directory -Force -Path $staleOldPackage | Out-Null
     Set-Content `
         -LiteralPath (Join-Path $staleOldPackage "stale_old_package.py") `
@@ -153,18 +140,11 @@ try {
         --lang py `
         --output $source
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    $renamedBuildBaseMatch = Select-String `
-        -LiteralPath (Join-Path $source "setup.cfg") `
-        -Pattern "^build_base\s*=\s*(.+)$"
-    $renamedBuildBase = $renamedBuildBaseMatch.Matches[0].Groups[1].Value.Trim()
-    if ($renamedBuildBase -eq $preRenameBuildBase) {
-        throw "Output package rename did not rotate the scoped build cache"
-    }
     if (-not (Test-Path -LiteralPath $staleOldPackage)) {
-        throw "Output package rename deleted the old build cache"
+        throw "Output package rename deleted user build directory"
     }
 
-    & $Python -m pip install $source --no-deps --target $sourceInstall
+    & $Python -m pip install $source --no-deps --no-index --target $sourceInstall
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & $Python (Join-Path $PSScriptRoot "verify_generated_python_install.py") `
         --source $source `
@@ -173,13 +153,13 @@ try {
         --check-uri
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    & $Python -m pip wheel $source --no-deps --wheel-dir $wheelDirectory
+    & $Python -m pip wheel $source --no-deps --no-index --wheel-dir $wheelDirectory
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $wheel = Get-ChildItem -LiteralPath $wheelDirectory -Filter *.whl -File |
         Select-Object -First 1
     if (-not $wheel) { throw "Generated bindings wheel was not created" }
 
-    & $Python -m pip install $wheel.FullName --no-deps --target $install
+    & $Python -m pip install $wheel.FullName --no-deps --no-index --target $install
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & $Python (Join-Path $PSScriptRoot "verify_generated_python_install.py") `
         --source $source `

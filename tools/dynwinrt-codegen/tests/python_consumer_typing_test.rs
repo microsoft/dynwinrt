@@ -2937,7 +2937,8 @@ def string_keys(values: IMap_String_String) -> None:
         .unwrap();
         let nested_module = nested_context.implementation_module_for_interface(&nested);
         let nested_source = python::generate_interface(&nested_context, &nested);
-        assert!(nested_source.contains("def _dynwinrt_box_reference(value, value_type, wrap):"));
+        assert!(!nested_source.contains("def _dynwinrt_box_reference("));
+        assert!(nested_source.contains("_dynwinrt_box_reference"));
         assert!(nested_source.contains("_dynwinrt_vector(value, lambda item:"));
         assert!(nested_source.contains("_dynwinrt_map(value, lambda item:"));
         assert!(nested_source.contains("_dynwinrt_box_reference("));

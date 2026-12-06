@@ -52,7 +52,14 @@ def test_frozen_in_memory_loader_imports_dynwinrt_without_disk_py(tmp_path):
     runtime = tmp_path / "frozen_runtime"
     pkg = runtime / "dynwinrt"
     pkg.mkdir(parents=True)
-    for filename in ("__init__.py", "_events.py", "_winappsdk.py", "values.py", "auto_init.py"):
+    for filename in (
+        "__init__.py",
+        "_contract.py",
+        "_events.py",
+        "_winappsdk.py",
+        "values.py",
+        "auto_init.py",
+    ):
         shutil.copy2(PACKAGE / filename, pkg / filename)
     shutil.copy2(native.__file__, pkg / Path(native.__file__).name)
     # Intentionally DO NOT copy _implementation.py to disk!
@@ -120,7 +127,7 @@ def test_missing_implementation_module_raises_clear_import_error(tmp_path):
     runtime = tmp_path / "broken_runtime"
     pkg = runtime / "dynwinrt"
     pkg.mkdir(parents=True)
-    for filename in ("__init__.py", "_events.py", "_winappsdk.py", "values.py"):
+    for filename in ("__init__.py", "_contract.py", "_events.py", "_winappsdk.py", "values.py"):
         shutil.copy2(PACKAGE / filename, pkg / filename)
     shutil.copy2(native.__file__, pkg / Path(native.__file__).name)
     assert not (pkg / "_implementation.py").exists()
@@ -170,6 +177,7 @@ def test_pyinstaller_hook_discovery_and_collection(monkeypatch):
         candidates = [
             "dynwinrt",
             "dynwinrt.dynwinrt",
+            "dynwinrt._contract",
             "dynwinrt._implementation",
             "dynwinrt._events",
             "dynwinrt._winappsdk",

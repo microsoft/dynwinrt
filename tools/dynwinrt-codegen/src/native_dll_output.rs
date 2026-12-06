@@ -14,7 +14,6 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const MANIFEST: &str = ".dynwinrt-native-dlls.json";
 const CONFIG: &str = "_native_dlls.json";
-const WHEEL_HOOK: &str = "_dynwinrt_build/wheel.py";
 const ROOT_MARKER: &str = " # dynwinrt: native component DLL registration";
 const MAX_DLL_SIZE: u64 = 128 * 1024 * 1024;
 
@@ -364,30 +363,16 @@ fn from_inputs(paths: Vec<PathBuf>) -> Result<Bundle, String> {
 }
 
 fn resource_path(output: &Path, relative: &str) -> Result<String, String> {
-    if relative == "MANIFEST.in" {
-        return Ok(relative.into());
-    }
-    if relative == WHEEL_HOOK {
-        return Ok(format!("src/{WHEEL_HOOK}"));
-    }
     let layout = super::python_output_layout(output)?;
     Ok(format!("src/{}/{relative}", layout.import_name))
 }
 
-fn allowed_files(
-    output: &Path,
-    config: &Configuration,
-    include_wheel_hook: bool,
-) -> Result<BTreeSet<String>, String> {
+fn allowed_files(output: &Path, config: &Configuration) -> Result<BTreeSet<String>, String> {
     let mut files = vec![
         CONFIG.to_string(),
         "_native_dlls.py".to_string(),
         "_native_dlls.pyi".to_string(),
     ];
-    if include_wheel_hook {
-        files.push(WHEEL_HOOK.to_string());
-        files.push("MANIFEST.in".to_string());
-    }
     for (arch, entries) in &config.dlls {
         for filename in entries.keys() {
             files.push(dll_path(arch, filename));
@@ -432,10 +417,11 @@ fn read_manifest(output: &Path) -> Result<Option<Manifest>, String> {
             "Unsupported native component DLL manifest",
         ));
     }
-    let has_wheel_hook = manifest
-        .files
-        .contains_key(&resource_path(output, WHEEL_HOOK)?);
-    let allowed = allowed_files(output, config, has_wheel_hook)?;
+    let mut allowed = allowed_files(output, config)?;
+    // Tolerate legacy setuptools build-hook files recorded by older manifests
+    // so regeneration cleanly removes them when rewriting the bundle.
+    allowed.insert("MANIFEST.in".into());
+    allowed.insert("src/_dynwinrt_build/wheel.py".into());
     let mapped = |path: &str| resource_path(output, path);
     if manifest
         .files
@@ -456,6 +442,26 @@ fn read_manifest(output: &Path) -> Result<Option<Manifest>, String> {
         ));
     }
     Ok(Some(manifest))
+}
+
+pub(crate) fn python_platform_tags(output: &Path) -> Result<Vec<String>, String> {
+    let Some(manifest) = read_manifest(output)? else {
+        return Ok(Vec::new());
+    };
+    Ok(manifest
+        .configuration
+        .dlls
+        .keys()
+        .map(|arch| {
+            if arch == "x64" {
+                "win_amd64".to_string()
+            } else {
+                "win_arm64".to_string()
+            }
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
 }
 
 fn inspect_owned_path(output: &Path, relative: &str) -> Result<(), String> {
@@ -517,7 +523,6 @@ pub(super) fn relocate_python_package(
 pub(crate) fn prepare(
     output: &Path,
     inputs: Option<Vec<PathBuf>>,
-    owns_wheel_hook: bool,
 ) -> Result<Option<Bundle>, String> {
     let existing = read_manifest(output)?;
     if (inputs.is_some() || existing.is_some())
@@ -581,7 +586,7 @@ pub(crate) fn prepare(
         return Ok(None);
     };
 
-    let reservations = allowed_files(output, &bundle.manifest.configuration, owns_wheel_hook)?;
+    let reservations = allowed_files(output, &bundle.manifest.configuration)?;
     let prior = read_manifest(output)?;
     for relative in reservations {
         inspect_owned_path(output, &relative)?;
@@ -616,21 +621,12 @@ pub(crate) fn owns(output: &Path, relative: &Path) -> Result<bool, String> {
     Ok(owned_files(output)?.iter().any(|path| path == relative))
 }
 
-pub(crate) fn owned_file_digest(output: &Path, relative: &str) -> Result<Option<String>, String> {
-    Ok(read_manifest(output)?.and_then(|manifest| manifest.files.get(relative).cloned()))
-}
-
 impl Bundle {
     pub(crate) fn architectures(&self) -> BTreeSet<String> {
         self.manifest.configuration.dlls.keys().cloned().collect()
     }
 
-    pub(crate) fn write(
-        mut self,
-        output: &Path,
-        pyi: bool,
-        owns_wheel_hook: bool,
-    ) -> Result<(), String> {
+    pub(crate) fn write(mut self, output: &Path, pyi: bool) -> Result<(), String> {
         self.contents.insert(
             CONFIG.into(),
             format!(
@@ -642,21 +638,6 @@ impl Bundle {
         );
         self.contents
             .insert("_native_dlls.py".into(), python_registrar().into_bytes());
-        if owns_wheel_hook {
-            self.contents.insert(
-                WHEEL_HOOK.into(),
-                super::winappsdk_output::render_python_wheel_hook(&self.architectures())
-                    .into_bytes(),
-            );
-            self.contents.insert(
-                "MANIFEST.in".into(),
-                format!(
-                    "{}include src/{WHEEL_HOOK}\n",
-                    super::GENERATED_PYTHON_HEADER
-                )
-                .into_bytes(),
-            );
-        }
         if pyi {
             self.contents.insert(
                 "_native_dlls.pyi".into(),
@@ -673,19 +654,7 @@ impl Bundle {
             .map(|(relative, bytes)| Ok((resource_path(output, &relative)?, bytes)))
             .collect::<Result<_, String>>()?;
 
-        // When winappsdk_output has taken over the shared wheel hook and
-        // MANIFEST.in, relinquish ownership in this manifest without removing
-        // the newly written files on disk.
-        if !owns_wheel_hook {
-            self.manifest
-                .files
-                .remove(&resource_path(output, WHEEL_HOOK)?);
-            self.manifest
-                .files
-                .remove(&resource_path(output, "MANIFEST.in")?);
-        }
-
-        for relative in allowed_files(output, &self.manifest.configuration, owns_wheel_hook)? {
+        for relative in allowed_files(output, &self.manifest.configuration)? {
             inspect_owned_path(output, &relative)?;
             let path = output.join(&relative);
             match fs::symlink_metadata(&path) {
@@ -703,14 +672,28 @@ impl Bundle {
             }
         }
 
+        let mut removed_legacy_wheel_hook = false;
         for relative in self.manifest.files.keys() {
             if !self.contents.contains_key(relative) {
                 let path = output.join(relative);
                 match fs::remove_file(&path) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if relative == "src/_dynwinrt_build/wheel.py" {
+                            removed_legacy_wheel_hook = true;
+                        }
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(format!("Cannot remove {}: {error}", path.display())),
                 }
+            }
+        }
+        if removed_legacy_wheel_hook {
+            let legacy_build_dir = output.join("src").join("_dynwinrt_build");
+            if let Ok(meta) = fs::symlink_metadata(&legacy_build_dir)
+                && !super::is_link_or_reparse_point(&meta)
+                && meta.is_dir()
+            {
+                let _ = fs::remove_dir(&legacy_build_dir);
             }
         }
 
@@ -756,7 +739,12 @@ fn wire_root_init(output: &Path) -> Result<(), String> {
         .collect();
     let insert_at = lines
         .iter()
-        .position(|line| line.starts_with("from importlib import "))
+        .position(|line| line.trim() == "_check_runtime_contract()")
+        .or_else(|| {
+            lines
+                .iter()
+                .position(|line| line.starts_with("from importlib import "))
+        })
         .map_or(1.min(lines.len()), |index| index + 1);
     lines.insert(
         insert_at,

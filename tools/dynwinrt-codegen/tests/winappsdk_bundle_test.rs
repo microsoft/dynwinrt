@@ -315,13 +315,15 @@ fn original_dll_bytes_licenses_and_runtime_configuration_are_packaged() {
         assert!(!config.contains(&fixture.root.to_string_lossy().to_string()));
         if language == "py" {
             let project = fs::read_to_string(fixture.output.join("pyproject.toml")).unwrap();
+            assert!(project.contains("requires = []"));
+            assert!(project.contains("build-backend = \"_dynwinrt_build\""));
             assert!(project.contains("[project.entry-points.\"dynwinrt.winappsdk\"]"));
             assert!(project.contains("bindings._winappsdk:get_config"));
-            assert!(project.contains("_native/winappsdk/*/*.dll"));
+            assert!(project.contains("platform-tags = [\"win_amd64\", \"win_arm64\"]"));
             assert!(
-                fs::read_to_string(fixture.output.join("src/_dynwinrt_build/wheel.py"))
+                fs::read_to_string(fixture.output.join("_dynwinrt_build.py"))
                     .unwrap()
-                    .contains("win_amd64.win_arm64")
+                    .contains("def build_wheel(")
             );
         } else {
             let project: serde_json::Value =
@@ -574,7 +576,7 @@ fn conflicting_version_or_payload_requires_complete_regeneration_without_writes(
             "Conflicting Windows App SDK version or payload",
         );
         if language == "py" {
-            let old_cache = fs::read_to_string(fixture.output.join("setup.cfg")).unwrap();
+            let old_manifest = fs::read_to_string(fixture.output.join(MANIFEST)).unwrap();
             let fresh = fixture.root.join("fresh").join("bindings");
             let mut command = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"));
             command
@@ -593,10 +595,10 @@ fn conflicting_version_or_payload_requires_complete_regeneration_without_writes(
                 .arg("--winappsdk-bootstrap-path")
                 .arg(fixture.input("arm64"));
             succeeded(command.output().unwrap());
-            let new_cache = fs::read_to_string(fresh.join("setup.cfg")).unwrap();
+            let new_manifest = fs::read_to_string(fresh.join(MANIFEST)).unwrap();
             assert_ne!(
-                old_cache, new_cache,
-                "payload changes must isolate setuptools build caches"
+                old_manifest, new_manifest,
+                "payload changes must update the bundle digest manifest"
             );
         }
     }
@@ -634,14 +636,13 @@ fn concrete_input_selects_its_pe_architecture_without_using_codegen_host_archite
                     .exists()
             );
             if language == "py" {
-                let setup = fs::read_to_string(fixture.output.join("src/_dynwinrt_build/wheel.py"))
-                    .unwrap();
+                let project = fs::read_to_string(fixture.output.join("pyproject.toml")).unwrap();
                 let expected = if architecture == "x64" {
                     "win_amd64"
                 } else {
                     "win_arm64"
                 };
-                assert!(setup.contains(&format!("'py3', 'none', '{expected}'")));
+                assert!(project.contains(&format!("platform-tags = [\"{expected}\"]")));
             } else {
                 let package: serde_json::Value =
                     serde_json::from_slice(&fs::read(fixture.output.join("package.json")).unwrap())
@@ -764,11 +765,10 @@ fn projected_namespace_and_private_build_hook_remain_distinct() {
     );
     let projected =
         fs::read_to_string(fixture.package("py").join("dynwinrt_build/wheel.py")).unwrap();
-    let build_hook =
-        fs::read_to_string(fixture.output.join("src/_dynwinrt_build/wheel.py")).unwrap();
+    let build_backend = fs::read_to_string(fixture.output.join("_dynwinrt_build.py")).unwrap();
     assert!(projected.contains(" import Wheel"));
-    assert!(!projected.contains("class BootstrapWheel"));
-    assert!(build_hook.contains("class BootstrapWheel"));
+    assert!(!projected.contains("def build_wheel("));
+    assert!(build_backend.contains("def build_wheel("));
 }
 
 #[test]
@@ -823,7 +823,7 @@ fn python_project_rename_relocates_owned_package_and_bundle_without_changing_typ
         );
         let project = fs::read_to_string(fixture.output.join("pyproject.toml")).unwrap();
         assert!(project.contains("name = \"renamed-bindings\""));
-        assert!(project.contains("package-dir = { \"\" = \"src\" }"));
+        assert!(project.contains("package-dir = \"src\""));
         if bundled {
             assert!(project.contains("renamed_bindings._winappsdk:get_config"));
             assert_eq!(

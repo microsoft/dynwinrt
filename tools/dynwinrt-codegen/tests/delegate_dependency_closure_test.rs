@@ -175,9 +175,9 @@ fn generated_interfaces_lazily_import_input_and_output_delegate_helpers() {
         "{dts}",
     );
     assert!(
-        py.contains(
-            "from ._runtime import _dynwinrt_delegate_from_native, _dynwinrt_wrap_delegates"
-        ) && py.contains("WinRTCoroutine[list[AsyncHandlerCallable | None]]")
+        py.contains("_dynwinrt_delegate_from_native")
+            && py.contains("_dynwinrt_wrap_delegates")
+            && py.contains("WinRTCoroutine[list[AsyncHandlerCallable | None]]")
             && py.contains("_dynwinrt_wrap_delegates('async_handler', 'AsyncHandlerFromValue',")
             && py.contains(
                 "_dynwinrt_delegate_from_native('async_handler', 'AsyncHandlerFromValue',"

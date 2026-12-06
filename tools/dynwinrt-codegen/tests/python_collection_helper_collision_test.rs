@@ -160,9 +160,7 @@ fn module_name(context: &PythonProjectionContext, namespace: &str) -> String {
 
 fn assert_collision_safe(source: &str, operation: &str) {
     assert!(
-        source.contains(
-            "from ._runtime import _dynwinrt_collection_item as _dynwinrt_collection_item_2"
-        ),
+        source.contains("_dynwinrt_collection_item as _dynwinrt_collection_item_2"),
         "{source}"
     );
     assert!(source.contains(&format!("class {COLLIDING}(")), "{source}");

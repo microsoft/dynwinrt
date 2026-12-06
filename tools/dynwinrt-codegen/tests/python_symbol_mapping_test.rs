@@ -549,9 +549,8 @@ fn python_named_class_closed_generic_collision_uses_allocated_declaration() {
         let derived_stub =
             python_stub::generate_class_stub(&context, &derived, &Default::default());
         assert!(
-            derived_stub.contains(&format!(
-                "from .{named_module} import _{named_declaration}Identity"
-            )),
+            derived_stub.contains(&format!("from .{named_module} import "))
+                && derived_stub.contains(&format!("_{named_declaration}Identity")),
             "{derived_stub}",
         );
         module(
@@ -1633,12 +1632,12 @@ fn python_native_registration_class_routes_reserve_all_emitted_interfaces() {
                         required_symbol,
                     );
                     assert!(
-                        !source.contains(&format!("\nclass {required_symbol}:")),
+                        !source.contains(&format!("\nclass {required_symbol}")),
                         "{source}"
                     );
                 } else {
                     assert!(
-                        source.contains(&format!("\nclass {required_symbol}:")),
+                        source.contains(&format!("\nclass {required_symbol}(_InterfaceBase):")),
                         "{source}"
                     );
                     assert!(
@@ -1662,17 +1661,27 @@ fn python_native_registration_class_routes_reserve_all_emitted_interfaces() {
                 }
                 let expected = wrapper
                     .all_interfaces()
+                    .filter(|interface| !shared_required || interface.iid != required.iid)
                     .map(|interface| interface.name.as_str())
                     .collect::<Vec<_>>();
                 let registrations = registration_bindings(&source, &expected);
                 assert!(!registrations.contains_key("IActivationFactory"));
                 for interface in wrapper.all_interfaces() {
-                    let iid = format!("IID_{}", context.reference_name(&interface.type_identity()));
-                    assert!(
-                        source.contains(&format!("\"{}\", {iid})", interface.name)),
-                        "{source}"
-                    );
-                    assert!(source.contains(&interface.iid), "{source}");
+                    if shared_required && interface.iid == required.iid {
+                        assert!(
+                            source
+                                .contains(&format!("= {required_symbol}._dynwinrt_interface_reg")),
+                            "{source}"
+                        );
+                    } else {
+                        let iid =
+                            format!("IID_{}", context.reference_name(&interface.type_identity()));
+                        assert!(
+                            source.contains(&format!("\"{}\", {iid})", interface.name)),
+                            "{source}"
+                        );
+                        assert!(source.contains(&interface.iid), "{source}");
+                    }
                 }
                 assert!(
                     source.contains("activation_factory('Audit.Wrapper')"),
@@ -1864,12 +1873,13 @@ fn python_native_registration_activation_factory_reserves_only_when_emitted() {
         });
         let source = python::generate_class(&context, &owner, &Default::default());
         let stub = python_stub::generate_class_stub(&context, &owner, &Default::default());
-        let registrations =
-            registration_bindings(&source, &["IActivationOwner", "IActivationFactory"]);
-        let kind_symbol = imported_symbol(&source, &kind_module, "_IActivationFactory");
-        assert_ne!(registrations["IActivationFactory"], kind_symbol);
+        let registrations = registration_bindings(&source, &["IActivationOwner"]);
+        assert_eq!(
+            imported_symbol(&source, &kind_module, "_IActivationFactory"),
+            "_IActivationFactory"
+        );
         assert!(
-            source.contains("00000035-0000-0000-c000-000000000046"),
+            source.contains("_dynwinrt_activation_factory()"),
             "{source}"
         );
         let owner_module = context.implementation_module(&class_identity(&owner));
@@ -2022,8 +2032,8 @@ fn python_cross_role_imported_enums_do_not_shadow_struct_helpers() {
         let type_kind_alias = imported_symbol(&source, &type_kind_module, "URLValue_TYPE");
         if packaged {
             assert_eq!(
-                imported_symbol(&source, &struct_module, "unpack_url_value"),
-                "unpack_url_value"
+                imported_symbol(&source, &struct_module, "_unpack_url_value"),
+                "_unpack_url_value"
             );
         } else {
             assert!(source.contains("def unpack_url_value("), "{source}");
@@ -2152,7 +2162,7 @@ fn python_cross_role_class_owners_keep_self_bindings_and_qualified_helpers() {
                 stub,
                 python_stub::generate_class_stub(&baseline, &owner, &Default::default())
             );
-            assert!(source.contains(&format!("class {name}:")), "{source}");
+            assert!(source.contains(&format!("class {name}(")), "{source}");
             module(&package, &owner_module, source, stub);
             write_structs(&package, &context, &types[..1]);
             support(&package, &[]);
@@ -3065,7 +3075,11 @@ fn python_companion_aliases_cover_inherited_identities_and_required_views() {
                 if shared {
                     assert_eq!(imported_symbol(text, &required_module, "WidgetLike"), view);
                 } else {
-                    assert!(text.contains(&format!("class {view}:")), "{text}");
+                    assert!(
+                        text.contains(&format!("class {view}:"))
+                            || text.contains(&format!("class {view}(_InterfaceBase):")),
+                        "{text}"
+                    );
                 }
                 assert_ne!(
                     imported_symbol(text, &kind_module, "_Base_Widget_classIdentity"),
@@ -3212,7 +3226,14 @@ fn python_inline_struct_companions_share_declarations_defaults_and_native_conver
                     common::python_fixture_package(&package).join(format!("{owner}.py")),
                 )
                 .unwrap();
-                assert!(source.contains(&format!("DynWinRTType.struct_type('Audit.{leaf}'")));
+                if !packaged || owner == "audit__i_widget" {
+                    assert!(source.contains(&format!("DynWinRTType.struct_type('Audit.{leaf}'")));
+                } else {
+                    assert!(
+                        source.contains("._dynwinrt_interface_reg"),
+                        "packaged class should reuse shared default interface registration:\n{source}"
+                    );
+                }
                 if !packaged {
                     assert!(
                         source.contains(&format!(
@@ -3478,7 +3499,7 @@ Holder(17)
                 format!("_DynWinRTObject as {alias}")
             };
             for text in [&source, &stub] {
-                assert!(text.contains(&format!("    {import},")), "{text}");
+                assert!(text.contains(&import), "{text}");
                 assert!(text.contains(&format!("DynWinRTValue | {alias}")), "{text}");
                 assert!(text.contains(&format!("value: '{leaf}'")), "{text}");
             }

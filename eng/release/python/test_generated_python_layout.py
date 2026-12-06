@@ -40,7 +40,7 @@ def main():
         "runtime_sha256": hashlib.sha256(runtime.read_bytes()).hexdigest(),
         "versions": {
             name: importlib.metadata.version(name)
-            for name in ("pip", "build", "setuptools", "wheel", "mypy", "pyright", "poetry")
+            for name in ("pip", "build", "mypy", "pyright", "poetry")
         },
         "commands": [],
         "cases": [],
@@ -181,7 +181,7 @@ print(package)
                 if len(parts) > 2 and parts[0].endswith(".data") and parts[1] in ("purelib", "platlib"):
                     parts = parts[2:]
                 target = "/".join(parts)
-                assert not target.startswith(("src/", "_dynwinrt_build/")), name
+                assert not target.startswith(("src/", "_dynwinrt_build")), name
                 assert target not in installed, target
                 installed[target] = name
             assert "sdk_bindings/py.typed" in installed
@@ -226,19 +226,17 @@ print(package)
             rebuilt_wheel = next(rebuilt.glob("*.whl"))
             inspect_wheel(rebuilt_wheel, project)
             editable_consumers = []
-            for backend, wheel_version in (("68.0.0", "0.43.0"), ("84.2.1", "0.48.0")):
-                case = directory / f"setuptools-{backend}"
-                case.mkdir()
-                python = venv(case / "venv")
-                run([python, "-m", "pip", "install", f"setuptools=={backend}",
-                     f"wheel=={wheel_version}", runtime])
-                run([python, "-m", "pip", "wheel", "--no-build-isolation", "--no-deps",
-                     "--wheel-dir", case / "wheels", project])
-                inspect_wheel(next((case / "wheels").glob("*.whl")), project)
-                run([python, "-m", "pip", "install", "--no-build-isolation", "--editable", project])
-                check(python, project, True)
-                editable_consumers.append(python)
-                report["cases"].append({"bundle": variant, "backend": backend, "wheel": wheel_version, "status": "passed"})
+            case = directory / "zero-dep-offline"
+            case.mkdir()
+            python = venv(case / "venv")
+            run([python, "-m", "pip", "install", "--no-index", "--no-deps", runtime])
+            run([python, "-m", "pip", "wheel", "--no-index", "--no-deps",
+                 "--wheel-dir", case / "wheels", project])
+            inspect_wheel(next((case / "wheels").glob("*.whl")), project)
+            run([python, "-m", "pip", "install", "--no-index", "--no-deps", "--editable", project])
+            check(python, project, True)
+            editable_consumers.append(python)
+            report["cases"].append({"bundle": variant, "backend": "_dynwinrt_build", "offline": True, "status": "passed"})
             for frontend in ("pip-wheel", "pip-sdist", "pip-editable", "uv-normal", "uv-editable",
                              "uv-sync", "poetry-normal", "poetry-editable"):
                 case = directory / frontend

@@ -16,12 +16,273 @@ pub struct BindingsPackageManifestInput<'a> {
     pub winrt_subpath_names: &'a BTreeSet<String>,
 }
 
+pub const PYTHON_REQUIRES_PYTHON: &str = ">=3.11,<3.16";
+pub const PYTHON_RUNTIME_ABI_VERSION: u32 = 1;
+pub const PYTHON_RUNTIME_ABI_MAX_EXCLUSIVE: u32 = PYTHON_RUNTIME_ABI_VERSION + 1;
+pub const PYTHON_REQUIRED_RUNTIME_CAPABILITIES: &[&str] = &[
+    "winrt-core",
+    "projected-lifetime-scope",
+    "interface-implementations",
+    "try-query-interface",
+];
+
 pub struct PythonPackageManifestInput<'a> {
     pub distribution_name: &'a str,
     pub import_name: &'a str,
     pub package_version: &'a str,
     pub runtime_version: &'a str,
     pub namespace_packages: &'a [String],
+}
+
+/// Shared distribution metadata used by both `pyproject.toml` generation
+/// (`_dynwinrt_build.py`) and direct wheel emission (`--emit-wheel`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PythonDistributionMetadata {
+    pub distribution_name: String,
+    pub import_name: String,
+    pub package_version: String,
+    pub requires_python: &'static str,
+    pub runtime_dependency: String,
+    pub platform_tags: Vec<String>,
+    /// Sorted `(group, key, value)` entry points.
+    pub entry_points: Vec<(String, String, String)>,
+}
+
+impl PythonDistributionMetadata {
+    pub fn new(
+        input: &PythonPackageManifestInput<'_>,
+        winappsdk: bool,
+        platform_tags: &[String],
+    ) -> Self {
+        let mut entry_points = Vec::new();
+        if winappsdk {
+            entry_points.push((
+                "dynwinrt.winappsdk".to_string(),
+                "configuration".to_string(),
+                format!("{}._winappsdk:get_config", input.import_name),
+            ));
+        }
+        entry_points.push((
+            "pyinstaller40".to_string(),
+            "hook-dirs".to_string(),
+            format!("{}._pyinstaller:get_hook_dirs", input.import_name),
+        ));
+        entry_points.sort();
+        Self {
+            distribution_name: input.distribution_name.to_string(),
+            import_name: input.import_name.to_string(),
+            package_version: input.package_version.to_string(),
+            requires_python: PYTHON_REQUIRES_PYTHON,
+            runtime_dependency: python_runtime_dependency_spec(input.runtime_version),
+            platform_tags: platform_tags.to_vec(),
+            entry_points,
+        }
+    }
+
+    pub fn render_entry_points_txt(&self) -> String {
+        let mut by_group: std::collections::BTreeMap<&str, Vec<(&str, &str)>> =
+            std::collections::BTreeMap::new();
+        for (group, key, value) in &self.entry_points {
+            by_group
+                .entry(group.as_str())
+                .or_default()
+                .push((key.as_str(), value.as_str()));
+        }
+        let mut lines = Vec::new();
+        for (group, entries) in by_group {
+            lines.push(format!("[{group}]"));
+            for (key, value) in entries {
+                lines.push(format!("{key} = {value}"));
+            }
+            lines.push(String::new());
+        }
+        lines.join("\n")
+    }
+
+    pub fn render_pyproject(&self) -> String {
+        let mut by_group: std::collections::BTreeMap<&str, Vec<(&str, &str)>> =
+            std::collections::BTreeMap::new();
+        for (group, key, value) in &self.entry_points {
+            by_group
+                .entry(group.as_str())
+                .or_default()
+                .push((key.as_str(), value.as_str()));
+        }
+        let mut entry_points = String::new();
+        for (group, entries) in by_group {
+            let section = if group.contains('.') {
+                format!("[project.entry-points.\"{group}\"]")
+            } else {
+                format!("[project.entry-points.{group}]")
+            };
+            entry_points.push_str(&section);
+            entry_points.push('\n');
+            for (key, value) in entries {
+                entry_points.push_str(&format!("{key} = \"{value}\"\n"));
+            }
+            entry_points.push('\n');
+        }
+        let platform_line = if self.platform_tags.is_empty() {
+            String::new()
+        } else {
+            let quoted = self
+                .platform_tags
+                .iter()
+                .map(|tag| format!("\"{tag}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("platform-tags = [{quoted}]\n")
+        };
+        format!(
+            "[build-system]\n\
+             requires = []\n\
+             build-backend = \"_dynwinrt_build\"\n\
+             backend-path = [\".\"]\n\
+             \n\
+             [project]\n\
+             name = \"{distribution_name}\"\n\
+             version = \"{package_version}\"\n\
+             requires-python = \"{requires_python}\"\n\
+             dependencies = [\"{runtime_dep}\"]\n\
+             \n\
+             {entry_points}\
+             [tool.dynwinrt]\n\
+             import-name = \"{import_name}\"\n\
+             package-dir = \"src\"\n\
+             {platform_line}",
+            distribution_name = self.distribution_name,
+            package_version = self.package_version,
+            requires_python = self.requires_python,
+            runtime_dep = self.runtime_dependency,
+            import_name = self.import_name,
+        )
+    }
+}
+
+/// Compute a PEP 440 compatible runtime version range (`dynwinrt>={floor},<{next_breaking}`).
+///
+/// Normalizes Cargo SemVer / PEP 440 inputs to their canonical public PEP 440
+/// version (stripping any `+local` segment forbidden by ordered `>=` specifiers).
+/// Pre-1.0 versions (`0.x.y`) treat minor bumps as breaking (`<0.{x+1}.0`);
+/// 1.0+ versions treat major bumps as breaking (`<{major+1}.0.0`).
+pub fn python_runtime_dependency_spec(runtime_version: &str) -> String {
+    let normalized = normalize_pep440_version(runtime_version);
+    let public_floor = normalized
+        .as_deref()
+        .map(|v| v.split_once('+').map_or(v, |(public, _)| public))
+        .unwrap_or(runtime_version);
+    let core = public_floor
+        .split(['-', '+', 'a', 'b', 'r', 'p', 'd'])
+        .next()
+        .unwrap_or(public_floor);
+    let mut parts = core.split('.');
+    let major = parts.next().and_then(|part| part.parse::<u64>().ok());
+    let minor = parts.next().and_then(|part| part.parse::<u64>().ok());
+    match (major, minor) {
+        (Some(0), Some(minor)) => format!("dynwinrt>={public_floor},<0.{}.0", minor + 1),
+        (Some(major), Some(_)) => format!("dynwinrt>={public_floor},<{}.0.0", major + 1),
+        _ => format!("dynwinrt=={public_floor}"),
+    }
+}
+
+/// Normalize a PEP 440 / Cargo SemVer version string into its canonical PEP 440
+/// wheel version tag, matching `packaging.version.Version` used by
+/// `eng/release/python/prepare_python_release.py`. Fails closed if the input is
+/// not a valid PEP 440 version.
+pub fn normalize_pep440_version(version: &str) -> Result<String, String> {
+    static PEP440_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)^v?(?:(?P<epoch>[0-9]+)!)?(?P<release>[0-9]+(?:\.[0-9]+)*)(?:[-_.]?(?P<pre_l>alpha|a|beta|b|preview|pre|c|rc)[-_.]?(?P<pre_n>[0-9]+)?)?(?:(?:-(?P<post_n1>[0-9]+))|(?:[-_.]?(?P<post_l>post|rev|r)[-_.]?(?P<post_n2>[0-9]+)?))?(?:[-_.]?(?P<dev_l>dev)[-_.]?(?P<dev_n>[0-9]+)?)?(?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?$",
+        )
+        .expect("valid PEP 440 regex")
+    });
+
+    fn trim_numeric(s: &str) -> String {
+        let trimmed = s.trim_start_matches('0');
+        if trimmed.is_empty() {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    let trimmed = version.trim();
+    let Some(caps) = PEP440_RE.captures(trimmed) else {
+        return Err(format!(
+            "Invalid PEP 440 version for wheel emission: {version:?}"
+        ));
+    };
+    let mut out = String::new();
+    if let Some(epoch) = caps.name("epoch") {
+        let e = trim_numeric(epoch.as_str());
+        if e != "0" {
+            out.push_str(&e);
+            out.push('!');
+        }
+    }
+    let release = caps["release"]
+        .split('.')
+        .map(trim_numeric)
+        .collect::<Vec<_>>()
+        .join(".");
+    out.push_str(&release);
+
+    if let Some(pre_l) = caps.name("pre_l") {
+        let tag = match pre_l.as_str().to_ascii_lowercase().as_str() {
+            "alpha" | "a" => "a",
+            "beta" | "b" => "b",
+            "preview" | "pre" | "c" | "rc" => "rc",
+            _ => unreachable!(),
+        };
+        let num = caps
+            .name("pre_n")
+            .map_or_else(|| "0".to_string(), |m| trim_numeric(m.as_str()));
+        out.push_str(tag);
+        out.push_str(&num);
+    }
+
+    if let Some(post_n1) = caps.name("post_n1") {
+        out.push_str(".post");
+        out.push_str(&trim_numeric(post_n1.as_str()));
+    } else if caps.name("post_l").is_some() {
+        let num = caps
+            .name("post_n2")
+            .map_or_else(|| "0".to_string(), |m| trim_numeric(m.as_str()));
+        out.push_str(".post");
+        out.push_str(&num);
+    }
+
+    if caps.name("dev_l").is_some() {
+        let num = caps
+            .name("dev_n")
+            .map_or_else(|| "0".to_string(), |m| trim_numeric(m.as_str()));
+        out.push_str(".dev");
+        out.push_str(&num);
+    }
+
+    if let Some(local) = caps.name("local") {
+        out.push('+');
+        let normalized_local = local
+            .as_str()
+            .split(['-', '_', '.'])
+            .map(|seg| {
+                if seg.bytes().all(|b| b.is_ascii_digit()) {
+                    trim_numeric(seg)
+                } else {
+                    seg.to_ascii_lowercase()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(".");
+        out.push_str(&normalized_local);
+    }
+
+    if out.contains('-') {
+        return Err(format!(
+            "Invalid PEP 440 wheel version segment: {version:?}"
+        ));
+    }
+    Ok(out)
 }
 
 /// Preserve the existing WinRT-only renderer API and byte-for-byte output.
@@ -48,130 +309,375 @@ pub fn render_bindings_package_json_with_win32(
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct PythonPackageBundleOptions {
-    pub winappsdk: bool,
-    pub native_dlls: bool,
-}
-
 pub fn render_python_pyproject(input: &PythonPackageManifestInput<'_>) -> String {
-    render_python_pyproject_with_bundles(input, PythonPackageBundleOptions::default())
+    render_python_pyproject_with_platforms(input, false, &[])
 }
 
 pub fn render_python_pyproject_with_winappsdk(
     input: &PythonPackageManifestInput<'_>,
     winappsdk: bool,
 ) -> String {
-    render_python_pyproject_with_bundles(
-        input,
-        PythonPackageBundleOptions {
-            winappsdk,
-            native_dlls: false,
-        },
-    )
+    render_python_pyproject_with_platforms(input, winappsdk, &[])
 }
 
-pub fn render_python_pyproject_with_bundles(
+pub fn render_python_pyproject_with_platforms(
     input: &PythonPackageManifestInput<'_>,
-    bundles: PythonPackageBundleOptions,
+    winappsdk: bool,
+    platform_tags: &[String],
 ) -> String {
-    let has_native_wheel = bundles.winappsdk || bundles.native_dlls;
-    let mut packages = vec![format!("\"{}\"", input.import_name)];
-    packages.extend(
-        input
-            .namespace_packages
-            .iter()
-            .map(|namespace| format!("\"{}.{}\"", input.import_name, namespace)),
-    );
-    let mut resources = String::new();
-    if bundles.winappsdk {
-        resources.push_str(
-            ", \"_winappsdk.json\", \"_native/winappsdk/*/*.dll\", \"_native/winappsdk/*.txt\"",
-        );
-    }
-    if bundles.native_dlls {
-        resources.push_str(", \"_native_dlls.json\", \"_native/components/*/*.dll\"");
-    }
-    let mut package_data = vec![format!(
-        "\"{}\" = [\"py.typed\", \"*.pyi\"{resources}]",
-        input.import_name
-    )];
-    package_data.extend(input.namespace_packages.iter().map(|namespace| {
-        if namespace == "_pyinstaller" {
-            format!(
-                "\"{}.{}\" = [\"*.pyi\", \"hook-*.py\"]",
-                input.import_name, namespace
-            )
-        } else {
-            format!("\"{}.{}\" = [\"*.pyi\"]", input.import_name, namespace)
-        }
-    }));
-    let build_requirements = if has_native_wheel {
-        "\"setuptools>=68\", \"wheel>=0.43\""
-    } else {
-        "\"setuptools>=68\""
-    };
-    let mut entry_points = String::new();
-    if bundles.winappsdk {
-        entry_points.push_str(&format!(
-            "[project.entry-points.\"dynwinrt.winappsdk\"]\n\
-             configuration = \"{}._winappsdk:get_config\"\n\n",
-            input.import_name
-        ));
-    }
-    entry_points.push_str(&format!(
-        "[project.entry-points.pyinstaller40]\n\
-         hook-dirs = \"{}._pyinstaller:get_hook_dirs\"\n\n",
-        input.import_name
-    ));
-    let build_commands = if has_native_wheel {
-        "[tool.setuptools.cmdclass]\n\
-         bdist_wheel = \"_dynwinrt_build.wheel.BootstrapWheel\"\n\n"
-    } else {
-        ""
-    };
-    let explicit_package_data = if has_native_wheel {
-        "include-package-data = false\n"
-    } else {
-        ""
-    };
-    format!(
-        "[build-system]\n\
-         requires = [{build_requirements}]\n\
-         build-backend = \"setuptools.build_meta\"\n\
-         \n\
-         [project]\n\
-         name = \"{distribution_name}\"\n\
-         version = \"{package_version}\"\n\
-         requires-python = \">=3.11,<3.16\"\n\
-         dependencies = [\"dynwinrt=={runtime_version}\"]\n\
-         \n\
-         {entry_points}\
-         [tool.setuptools]\n\
-         {explicit_package_data}\
-         packages = [{packages}]\n\
-         package-dir = {{ \"\" = \"src\" }}\n\
-         \n\
-         {build_commands}\
-         [tool.setuptools.package-data]\n\
-         {package_data}\n",
-        distribution_name = input.distribution_name,
-        packages = packages.join(", "),
-        package_data = package_data.join("\n"),
-        package_version = input.package_version,
-        runtime_version = input.runtime_version,
-    )
+    PythonDistributionMetadata::new(input, winappsdk, platform_tags).render_pyproject()
 }
 
-pub fn render_python_setup_cfg(build_cache_key: &str) -> String {
-    format!(
-        "# Generated by dynwinrt-codegen — do not edit\n\
-         [build]\n\
-         build_base = .b/{build_cache_key}\n\
-         \n\
-         [bdist_wheel]\n\
-         bdist_dir = .b/{build_cache_key}/w\n"
-    )
+pub fn render_python_build_backend() -> String {
+    r#"# Generated by dynwinrt-codegen — do not edit
+"""Zero-dependency stdlib PEP 517 / PEP 660 build backend for dynwinrt Python bindings."""
+
+from __future__ import annotations
+
+import base64
+import csv
+import gzip
+import hashlib
+import io
+import os
+from pathlib import Path
+import re
+import stat
+import tarfile
+import tomllib
+from typing import Any
+import zipfile
+
+
+_FIXED_TIME = (2020, 1, 1, 0, 0, 0)
+_PEP440_RE = re.compile(
+    r"^v?"
+    r"(?:(?P<epoch>[0-9]+)!)?"
+    r"(?P<release>[0-9]+(?:\.[0-9]+)*)"
+    r"(?:[-_.]?(?P<pre_l>alpha|a|beta|b|preview|pre|c|rc)[-_.]?(?P<pre_n>[0-9]+)?)?"
+    r"(?:(?:-(?P<post_n1>[0-9]+))|(?:[-_.]?(?P<post_l>post|rev|r)[-_.]?(?P<post_n2>[0-9]+)?))?"
+    r"(?:[-_.]?(?P<dev_l>dev)[-_.]?(?P<dev_n>[0-9]+)?)?"
+    r"(?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?$",
+    re.IGNORECASE,
+)
+_PRE_MAP = {
+    "alpha": "a",
+    "a": "a",
+    "beta": "b",
+    "b": "b",
+    "preview": "rc",
+    "pre": "rc",
+    "c": "rc",
+    "rc": "rc",
+}
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
+def _fs_path(path: Path | str, *, always_extended: bool = False) -> str:
+    text = os.fspath(path)
+    if os.name == "nt" and text.startswith("\\\\?\\"):
+        return text
+    text = os.path.abspath(text)
+    if os.name == "nt" and (always_extended or len(text) >= 240):
+        if text.startswith("\\\\"):
+            return "\\\\?\\UNC\\" + text[2:]
+        return "\\\\?\\" + text
+    return text
+
+
+def _lstat_no_link(path: Path | str, role: str) -> os.stat_result:
+    st = os.lstat(_fs_path(path))
+    is_link = stat.S_ISLNK(st.st_mode)
+    if os.name == "nt":
+        attrs = getattr(st, "st_file_attributes", 0)
+        is_link = is_link or bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+    if is_link:
+        raise ValueError(f"Refusing to package linked {role}: {path}")
+    return st
+
+
+def _normalize_dist(name: str) -> str:
+    return re.sub(r"[-_.]+", "_", name).lower()
+
+
+def _normalize_version(version: str) -> str:
+    match = _PEP440_RE.match(version.strip())
+    if not match:
+        raise ValueError(f"Invalid PEP 440 version for wheel emission: {version!r}")
+    parts: list[str] = []
+    epoch = match.group("epoch")
+    if epoch is not None and int(epoch) != 0:
+        parts.append(f"{int(epoch)}!")
+    parts.append(".".join(str(int(seg)) for seg in match.group("release").split(".")))
+    pre_l = match.group("pre_l")
+    if pre_l is not None:
+        pre_n = match.group("pre_n")
+        parts.append(f"{_PRE_MAP[pre_l.lower()]}{int(pre_n) if pre_n is not None else 0}")
+    post_n1 = match.group("post_n1")
+    post_l = match.group("post_l")
+    if post_n1 is not None:
+        parts.append(f".post{int(post_n1)}")
+    elif post_l is not None:
+        post_n2 = match.group("post_n2")
+        parts.append(f".post{int(post_n2) if post_n2 is not None else 0}")
+    if match.group("dev_l") is not None:
+        dev_n = match.group("dev_n")
+        parts.append(f".dev{int(dev_n) if dev_n is not None else 0}")
+    local = match.group("local")
+    if local is not None:
+        local_segs = [
+            str(int(seg)) if seg.isdigit() else seg.lower()
+            for seg in re.split(r"[-_.]", local)
+        ]
+        parts.append("+" + ".".join(local_segs))
+    result = "".join(parts)
+    if "-" in result:
+        raise ValueError(f"Invalid PEP 440 wheel version segment: {version!r}")
+    return result
+
+
+def _load_config() -> dict[str, Any]:
+    root = Path.cwd().resolve()
+    manifest_path = root / "pyproject.toml"
+    manifest_st = _lstat_no_link(manifest_path, "manifest")
+    if not stat.S_ISREG(manifest_st.st_mode):
+        raise ValueError(f"Refusing to read non-regular manifest: {manifest_path}")
+    with open(_fs_path(manifest_path), "rb") as stream:
+        data = tomllib.load(stream)
+    project = data["project"]
+    tool = data.get("tool", {}).get("dynwinrt", {})
+    name = str(project["name"])
+    version = _normalize_version(str(project["version"]))
+    import_name = str(tool.get("import-name") or _normalize_dist(name))
+    package_dir = str(tool.get("package-dir", "src"))
+    platform_tags = [str(tag) for tag in tool.get("platform-tags", ())]
+    return {
+        "root": root,
+        "name": name,
+        "dist": _normalize_dist(name),
+        "version": version,
+        "requires_python": str(project.get("requires-python", ">=3.11,<3.16")),
+        "dependencies": [str(dep) for dep in project.get("dependencies", ())],
+        "entry_points": dict(project.get("entry-points", {})),
+        "import_name": import_name,
+        "package_dir": package_dir,
+        "platform_tags": platform_tags,
+    }
+
+
+def _wheel_tags(cfg: dict[str, Any]) -> tuple[bool, list[str], str]:
+    platforms: list[str] = cfg["platform_tags"]
+    if platforms:
+        return False, [f"py3-none-{p}" for p in platforms], f"py3-none-{'.'.join(platforms)}"
+    return True, ["py3-none-any"], "py3-none-any"
+
+
+def _dist_info_files(cfg: dict[str, Any]) -> dict[str, bytes]:
+    lines = [
+        "Metadata-Version: 2.1",
+        f"Name: {cfg['name']}",
+        f"Version: {cfg['version']}",
+        f"Requires-Python: {cfg['requires_python']}",
+    ]
+    for dep in cfg["dependencies"]:
+        lines.append(f"Requires-Dist: {dep}")
+    metadata = ("\n".join(lines) + "\n").encode("utf-8")
+
+    pure, tags, _ = _wheel_tags(cfg)
+    wheel_lines = [
+        "Wheel-Version: 1.0",
+        "Generator: dynwinrt-codegen",
+        f"Root-Is-Purelib: {'true' if pure else 'false'}",
+    ]
+    for tag in tags:
+        wheel_lines.append(f"Tag: {tag}")
+    wheel = ("\n".join(wheel_lines) + "\n").encode("utf-8")
+
+    files = {
+        "METADATA": metadata,
+        "WHEEL": wheel,
+        "top_level.txt": f"{cfg['import_name']}\n".encode("utf-8"),
+    }
+    entry_points: dict[str, dict[str, str]] = cfg["entry_points"]
+    if entry_points:
+        ep_lines: list[str] = []
+        for group in sorted(entry_points):
+            ep_lines.append(f"[{group}]")
+            for key, value in sorted(entry_points[group].items()):
+                ep_lines.append(f"{key} = {value}")
+            ep_lines.append("")
+        files["entry_points.txt"] = ("\n".join(ep_lines)).encode("utf-8")
+    return files
+
+
+def _validate_package_dir(cfg: dict[str, Any]) -> tuple[Path, Path]:
+    pkg_parent = cfg["root"] / cfg["package_dir"]
+    parent_st = _lstat_no_link(pkg_parent, "package directory")
+    if not stat.S_ISDIR(parent_st.st_mode):
+        raise NotADirectoryError(f"Package directory is not a directory: {pkg_parent}")
+    pkg_dir = pkg_parent / cfg["import_name"]
+    pkg_st = _lstat_no_link(pkg_dir, "package directory")
+    if not stat.S_ISDIR(pkg_st.st_mode):
+        raise NotADirectoryError(f"Package source directory is not a directory: {pkg_dir}")
+    init_py = pkg_dir / "__init__.py"
+    init_st = _lstat_no_link(init_py, "package entrypoint")
+    if not stat.S_ISREG(init_st.st_mode):
+        raise ValueError(f"Package entrypoint is not a regular file: {init_py}")
+    return pkg_parent, pkg_dir
+
+
+def _iter_package_files(cfg: dict[str, Any]) -> list[tuple[str, str]]:
+    _, pkg_dir = _validate_package_dir(cfg)
+    pkg_fs = _fs_path(pkg_dir, always_extended=True)
+
+    def _raise_walk_error(err: OSError) -> None:
+        raise err
+
+    entries: list[tuple[str, str]] = []
+    for dirpath, dirnames, filenames in os.walk(
+        pkg_fs, followlinks=False, onerror=_raise_walk_error
+    ):
+        kept_dirs: list[str] = []
+        for dirname in sorted(dirnames):
+            if dirname == "__pycache__":
+                continue
+            child_dir = _fs_path(os.path.join(dirpath, dirname))
+            _lstat_no_link(child_dir, "directory")
+            kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
+        rel_dir = os.path.relpath(dirpath, pkg_fs)
+        for filename in sorted(filenames):
+            if filename.endswith((".pyc", ".pyo")):
+                continue
+            full = _fs_path(os.path.join(dirpath, filename))
+            file_st = _lstat_no_link(full, "file")
+            if not stat.S_ISREG(file_st.st_mode):
+                raise ValueError(f"Refusing to package non-regular entry: {full}")
+            rel = filename if rel_dir == "." else f"{rel_dir}/{filename}"
+            arc = f"{cfg['import_name']}/{rel.replace(os.sep, '/')}"
+            entries.append((arc, full))
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+
+def _write_wheel(wheel_path: Path, cfg: dict[str, Any], payload: list[tuple[str, bytes]]) -> None:
+    dist_info = f"{cfg['dist']}-{cfg['version']}.dist-info"
+    records: list[tuple[str, str, str]] = []
+    with zipfile.ZipFile(_fs_path(wheel_path), "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        def add_bytes(arcname: str, data: bytes) -> None:
+            info = zipfile.ZipInfo(arcname, date_time=_FIXED_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o100644 << 16
+            zf.writestr(info, data)
+            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+            records.append((arcname, f"sha256={digest}", str(len(data))))
+
+        for arcname, data in payload:
+            add_bytes(arcname, data)
+        for name, data in _dist_info_files(cfg).items():
+            add_bytes(f"{dist_info}/{name}", data)
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\n")
+        writer.writerows(records)
+        writer.writerow((f"{dist_info}/RECORD", "", ""))
+        info = zipfile.ZipInfo(f"{dist_info}/RECORD", date_time=_FIXED_TIME)
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.external_attr = 0o100644 << 16
+        zf.writestr(info, buf.getvalue().encode("utf-8"))
+
+
+def get_requires_for_build_wheel(config_settings: dict[str, Any] | None = None) -> list[str]:
+    return []
+
+
+def get_requires_for_build_editable(config_settings: dict[str, Any] | None = None) -> list[str]:
+    return []
+
+
+def get_requires_for_build_sdist(config_settings: dict[str, Any] | None = None) -> list[str]:
+    return []
+
+
+def prepare_metadata_for_build_wheel(
+    metadata_directory: str, config_settings: dict[str, Any] | None = None
+) -> str:
+    cfg = _load_config()
+    dist_info = f"{cfg['dist']}-{cfg['version']}.dist-info"
+    target = Path(metadata_directory) / dist_info
+    os.makedirs(_fs_path(target), exist_ok=True)
+    for name, data in _dist_info_files(cfg).items():
+        with open(_fs_path(target / name), "wb") as stream:
+            stream.write(data)
+    return dist_info
+
+
+prepare_metadata_for_build_editable = prepare_metadata_for_build_wheel
+
+
+def build_wheel(
+    wheel_directory: str,
+    config_settings: dict[str, Any] | None = None,
+    metadata_directory: str | None = None,
+) -> str:
+    cfg = _load_config()
+    _, _, tag = _wheel_tags(cfg)
+    filename = f"{cfg['dist']}-{cfg['version']}-{tag}.whl"
+    payload = []
+    for arcname, full in _iter_package_files(cfg):
+        with open(full, "rb") as stream:
+            payload.append((arcname, stream.read()))
+    _write_wheel(Path(wheel_directory) / filename, cfg, payload)
+    return filename
+
+
+def build_editable(
+    wheel_directory: str,
+    config_settings: dict[str, Any] | None = None,
+    metadata_directory: str | None = None,
+) -> str:
+    cfg = _load_config()
+    pkg_parent, _ = _validate_package_dir(cfg)
+    _, _, tag = _wheel_tags(cfg)
+    filename = f"{cfg['dist']}-{cfg['version']}-{tag}.whl"
+    src_dir = pkg_parent.resolve()
+    pth = f"{src_dir}\n".encode("utf-8")
+    _write_wheel(Path(wheel_directory) / filename, cfg, [(f"{cfg['import_name']}.pth", pth)])
+    return filename
+
+
+def build_sdist(
+    sdist_directory: str, config_settings: dict[str, Any] | None = None
+) -> str:
+    cfg = _load_config()
+    stem = f"{cfg['dist']}-{cfg['version']}"
+    filename = f"{stem}.tar.gz"
+    out_path = Path(sdist_directory) / filename
+    members: list[tuple[str, bytes]] = [
+        ("PKG-INFO", _dist_info_files(cfg)["METADATA"]),
+    ]
+    for root_file in ("pyproject.toml", "_dynwinrt_build.py"):
+        root_path = cfg["root"] / root_file
+        root_st = _lstat_no_link(root_path, "file")
+        if not stat.S_ISREG(root_st.st_mode):
+            raise ValueError(f"Refusing to package non-regular entry: {root_path}")
+        with open(_fs_path(root_path), "rb") as stream:
+            members.append((root_file, stream.read()))
+    for arcname, full in _iter_package_files(cfg):
+        with open(full, "rb") as stream:
+            members.append((f"{cfg['package_dir']}/{arcname}", stream.read()))
+    members.sort(key=lambda item: item[0])
+    with open(_fs_path(out_path), "wb") as raw:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode="w") as tf:
+                for rel, data in members:
+                    info = tarfile.TarInfo(f"{stem}/{rel}")
+                    info.size = len(data)
+                    info.mtime = 1577836800
+                    info.mode = 0o644
+                    tf.addfile(info, io.BytesIO(data))
+    return filename
+"#
+    .to_string()
 }
 
 fn render_winrt_package(
@@ -410,7 +916,7 @@ mod tests {
     }
 
     #[test]
-    fn python_manifest_pins_runtime_and_typed_package_data() {
+    fn python_manifest_uses_abi_range_and_zero_dep_backend() {
         let out = render_python_pyproject(&PythonPackageManifestInput {
             distribution_name: "contoso-winrt",
             import_name: "contoso_winrt",
@@ -423,53 +929,135 @@ mod tests {
             ],
         });
 
+        assert!(out.contains("requires = []"));
+        assert!(out.contains("build-backend = \"_dynwinrt_build\""));
+        assert!(out.contains("backend-path = [\".\"]"));
         assert!(out.contains("name = \"contoso-winrt\""));
         assert!(out.contains("requires-python = \">=3.11,<3.16\""));
-        assert!(out.contains(
-            "packages = [\"contoso_winrt\", \"contoso_winrt._pyinstaller\", \
-             \"contoso_winrt.windows\", \"contoso_winrt.windows.foundation\"]"
-        ));
-        assert!(out.contains("dependencies = [\"dynwinrt==0.4.5\"]"));
+        assert!(out.contains("dependencies = [\"dynwinrt>=0.4.5,<0.5.0\"]"));
         assert!(out.contains("[project.entry-points.pyinstaller40]"));
         assert!(out.contains("hook-dirs = \"contoso_winrt._pyinstaller:get_hook_dirs\""));
-        assert!(out.contains("package-dir = { \"\" = \"src\" }"));
-        assert!(out.contains("\"contoso_winrt\" = [\"py.typed\", \"*.pyi\"]"));
-        assert!(out.contains("\"contoso_winrt._pyinstaller\" = [\"*.pyi\", \"hook-*.py\"]"));
-        assert!(out.contains("\"contoso_winrt.windows\" = [\"*.pyi\"]"));
-        assert!(out.contains("\"contoso_winrt.windows.foundation\" = [\"*.pyi\"]"));
-        assert!(!out.contains("**/*.pyi"));
-    }
+        assert!(out.contains("import-name = \"contoso_winrt\""));
+        assert!(out.contains("package-dir = \"src\""));
+        assert!(!out.contains("setuptools"));
+        assert!(!out.contains("platform-tags"));
 
-    #[test]
-    fn python_manifest_bundles_native_component_dlls() {
-        let out = render_python_pyproject_with_bundles(
+        let winappsdk = render_python_pyproject_with_platforms(
             &PythonPackageManifestInput {
                 distribution_name: "contoso-winrt",
                 import_name: "contoso_winrt",
                 package_version: "1.2.3",
-                runtime_version: "0.4.5",
-                namespace_packages: &["_pyinstaller".into()],
+                runtime_version: "1.2.3",
+                namespace_packages: &[],
             },
-            PythonPackageBundleOptions {
-                winappsdk: false,
-                native_dlls: true,
-            },
+            true,
+            &["win_amd64".into(), "win_arm64".into()],
         );
-
-        assert!(out.contains("\"wheel>=0.43\""));
-        assert!(out.contains("include-package-data = false"));
-        assert!(out.contains("bdist_wheel = \"_dynwinrt_build.wheel.BootstrapWheel\""));
-        assert!(out.contains("\"_native_dlls.json\", \"_native/components/*/*.dll\""));
-        assert!(!out.contains("_winappsdk.json"));
+        assert!(winappsdk.contains("dependencies = [\"dynwinrt>=1.2.3,<2.0.0\"]"));
+        assert!(winappsdk.contains("[project.entry-points.\"dynwinrt.winappsdk\"]"));
+        assert!(winappsdk.contains("[project.entry-points.pyinstaller40]"));
+        assert!(winappsdk.contains("platform-tags = [\"win_amd64\", \"win_arm64\"]"));
     }
 
     #[test]
-    fn python_build_cache_is_layout_scoped() {
-        let out = render_python_setup_cfg("0123456789abcdef");
+    fn python_runtime_dependency_spec_handles_pre_1_and_post_1_versions() {
+        assert_eq!(
+            python_runtime_dependency_spec("0.1.0"),
+            "dynwinrt>=0.1.0,<0.2.0"
+        );
+        assert_eq!(
+            python_runtime_dependency_spec("0.1.0-alpha.1"),
+            "dynwinrt>=0.1.0a1,<0.2.0"
+        );
+        assert_eq!(
+            python_runtime_dependency_spec("0.1.0-rc.24"),
+            "dynwinrt>=0.1.0rc24,<0.2.0"
+        );
+        assert_eq!(
+            python_runtime_dependency_spec("0.1.0rc24"),
+            "dynwinrt>=0.1.0rc24,<0.2.0"
+        );
+        assert_eq!(
+            python_runtime_dependency_spec("0.1.0-dev.1"),
+            "dynwinrt>=0.1.0.dev1,<0.2.0"
+        );
+        assert_eq!(
+            python_runtime_dependency_spec("0.1.0+build-1"),
+            "dynwinrt>=0.1.0,<0.2.0"
+        );
+        assert_eq!(
+            python_runtime_dependency_spec("0.1.0-alpha.2+local.9"),
+            "dynwinrt>=0.1.0a2,<0.2.0"
+        );
+        assert_eq!(
+            python_runtime_dependency_spec("1.4.2"),
+            "dynwinrt>=1.4.2,<2.0.0"
+        );
+        assert_eq!(
+            python_runtime_dependency_spec("1.4.2+local.1"),
+            "dynwinrt>=1.4.2,<2.0.0"
+        );
+    }
 
-        assert!(out.contains("build_base = .b/0123456789abcdef"));
-        assert!(out.contains("[bdist_wheel]\nbdist_dir = .b/0123456789abcdef/w"));
-        assert!(!out.contains("build-base"));
-        assert!(!out.contains("bdist-dir"));
+    #[test]
+    fn pep440_version_normalization_matches_release_rules_and_fails_closed() {
+        for (input, expected) in [
+            ("0.1.0", "0.1.0"),
+            ("1.2.3", "1.2.3"),
+            ("0.1.0-alpha.1", "0.1.0a1"),
+            ("0.1.0-a.1", "0.1.0a1"),
+            ("0.1.0-alpha1", "0.1.0a1"),
+            ("0.1.0-beta.2", "0.1.0b2"),
+            ("0.1.0-rc.2", "0.1.0rc2"),
+            ("0.1.0-pre.3", "0.1.0rc3"),
+            ("0.1.0-preview.24", "0.1.0rc24"),
+            ("0.1.0-dev.1", "0.1.0.dev1"),
+            ("0.1.0-dev1", "0.1.0.dev1"),
+            ("0.1.0-post.5", "0.1.0.post5"),
+            ("0.1.0-1", "0.1.0.post1"),
+            ("0.1.0a1", "0.1.0a1"),
+            ("0.1.0b2", "0.1.0b2"),
+            ("0.1.0rc3", "0.1.0rc3"),
+            ("0.1.0.dev4", "0.1.0.dev4"),
+            ("0.1.0.post5", "0.1.0.post5"),
+            ("0.1.0-alpha.1.dev.2", "0.1.0a1.dev2"),
+            ("0.1.0-rc.1.post.2", "0.1.0rc1.post2"),
+            ("0.1.0+build-1", "0.1.0+build.1"),
+        ] {
+            assert_eq!(
+                normalize_pep440_version(input).unwrap(),
+                expected,
+                "version {input}"
+            );
+        }
+        for invalid in [
+            "0.1.0-foo.1",
+            "0.1.0-snapshot",
+            "0.1.0-rc.1-extra",
+            "not-a-version",
+            "",
+        ] {
+            assert!(
+                normalize_pep440_version(invalid).is_err(),
+                "expected error for invalid PEP 440 version {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn python_build_backend_has_all_pep517_and_pep660_hooks() {
+        let backend = render_python_build_backend();
+        for hook in [
+            "def get_requires_for_build_wheel(",
+            "def get_requires_for_build_editable(",
+            "def get_requires_for_build_sdist(",
+            "def prepare_metadata_for_build_wheel(",
+            "prepare_metadata_for_build_editable",
+            "def build_wheel(",
+            "def build_editable(",
+            "def build_sdist(",
+        ] {
+            assert!(backend.contains(hook), "missing hook {hook}");
+        }
     }
 }

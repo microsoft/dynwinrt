@@ -13,7 +13,6 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const MANIFEST: &str = ".dynwinrt-winappsdk.json";
 const CONFIG: &str = "_winappsdk.json";
-const WHEEL_HOOK: &str = "_dynwinrt_build/wheel.py";
 const DLL_NAME: &str = "Microsoft.WindowsAppRuntime.Bootstrap.dll";
 const NOTICE: &str = "_native/winappsdk/NOTICE.txt";
 const LICENSE: &str = "_native/winappsdk/LICENSE.txt";
@@ -499,7 +498,13 @@ fn read_manifest(output: &Path) -> Result<Option<Manifest>, String> {
             "Unsupported Windows App SDK bundle manifest",
         ));
     }
-    let allowed = allowed_files(output, &manifest.language, config)?;
+    let mut allowed = allowed_files(output, &manifest.language, config)?;
+    if manifest.language == "py" {
+        // Tolerate legacy setuptools build-hook files recorded by older manifests
+        // so regeneration cleanly removes them when rewriting the bundle.
+        allowed.insert("MANIFEST.in".into());
+        allowed.insert("src/_dynwinrt_build/wheel.py".into());
+    }
     let mapped = |path: &str| resource_path(output, &manifest.language, path);
     if manifest
         .files
@@ -512,7 +517,7 @@ fn read_manifest(output: &Path) -> Result<Option<Manifest>, String> {
             !mapped(&dll_path(arch)).is_ok_and(|path| manifest.files.get(&path) == Some(hash))
         })
         || (manifest.language == "py"
-            && !["_winappsdk.py", WHEEL_HOOK, "MANIFEST.in"]
+            && !["_winappsdk.py"]
                 .iter()
                 .all(|path| mapped(path).is_ok_and(|path| manifest.files.contains_key(&path))))
         || (manifest.language == "js" && !manifest.files.contains_key("_winappsdk.cjs"))
@@ -524,6 +529,26 @@ fn read_manifest(output: &Path) -> Result<Option<Manifest>, String> {
     Ok(Some(manifest))
 }
 
+pub(crate) fn python_platform_tags(output: &Path) -> Result<Vec<String>, String> {
+    let Some(manifest) = read_manifest(output)? else {
+        return Ok(Vec::new());
+    };
+    Ok(manifest
+        .configuration
+        .dlls
+        .keys()
+        .map(|arch| {
+            if arch == "x64" {
+                "win_amd64".to_string()
+            } else {
+                "win_arm64".to_string()
+            }
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
 fn valid_hash(hash: &str) -> bool {
     hash.len() == 64
         && hash
@@ -532,11 +557,8 @@ fn valid_hash(hash: &str) -> bool {
 }
 
 fn resource_path(output: &Path, language: &str, relative: &str) -> Result<String, String> {
-    if language != "py" || relative == "MANIFEST.in" {
+    if language != "py" {
         return Ok(relative.into());
-    }
-    if relative == WHEEL_HOOK {
-        return Ok(format!("src/{WHEEL_HOOK}"));
     }
     let layout = super::python_output_layout(output)?;
     Ok(format!("src/{}/{relative}", layout.import_name))
@@ -553,7 +575,7 @@ fn allowed_files(
         .chain(config.dlls.keys().map(|arch| dll_path(arch)))
         .chain(
             if language == "py" {
-                vec!["_winappsdk.py", "_winappsdk.pyi", WHEEL_HOOK, "MANIFEST.in"]
+                vec!["_winappsdk.py", "_winappsdk.pyi"]
             } else {
                 vec!["_winappsdk.cjs"]
             }
@@ -741,17 +763,6 @@ pub(crate) fn prepare(
     // Keep every currently-owned helper in the reservation set, including optional stubs.
     let reservations = allowed_files(output, language, &bundle.manifest.configuration)?;
     let prior = read_manifest(output)?;
-    let mut handed_off = BTreeMap::new();
-    let wheel_hook_paths: BTreeSet<String> = if language == "py" {
-        [
-            resource_path(output, language, WHEEL_HOOK)?,
-            resource_path(output, language, "MANIFEST.in")?,
-        ]
-        .into_iter()
-        .collect()
-    } else {
-        BTreeSet::new()
-    };
     for relative in reservations {
         inspect_owned_path(output, &relative)?;
         if super::path_entry_exists(&output.join(&relative))
@@ -759,26 +770,12 @@ pub(crate) fn prepare(
                 .as_ref()
                 .is_some_and(|manifest| manifest.files.contains_key(&relative))
         {
-            if wheel_hook_paths.contains(&relative)
-                && let Some(expected_hash) =
-                    super::native_dll_output::owned_file_digest(output, &relative)?
-            {
-                let bytes = read_input(&output.join(&relative), MAX_DLL_SIZE)?;
-                if digest(&bytes) != expected_hash {
-                    return Err(regeneration_error(format!(
-                        "Native component DLL wheel hook `{relative}` was modified before Windows App SDK takeover"
-                    )));
-                }
-                handed_off.insert(relative, expected_hash);
-                continue;
-            }
             return Err(format!(
                 "Refusing to overwrite non-generated Windows App SDK resource `{relative}`"
             ));
         }
     }
     bundle.manifest.files = prior.map(|manifest| manifest.files).unwrap_or_default();
-    bundle.manifest.files.extend(handed_off);
     bundle
         .contents
         .insert(NOTICE.into(), NOTICE_TEXT.as_bytes().to_vec());
@@ -807,16 +804,7 @@ impl Bundle {
         self.manifest.configuration.dlls.keys().cloned().collect()
     }
 
-    pub(crate) fn write(self, output: &Path, pyi: bool) -> Result<(), String> {
-        self.write_with_wheel_architectures(output, pyi, None)
-    }
-
-    pub(crate) fn write_with_wheel_architectures(
-        mut self,
-        output: &Path,
-        pyi: bool,
-        wheel_architectures: Option<&BTreeSet<String>>,
-    ) -> Result<(), String> {
+    pub(crate) fn write(mut self, output: &Path, pyi: bool) -> Result<(), String> {
         self.contents.insert(
             CONFIG.into(),
             format!(
@@ -830,21 +818,6 @@ impl Bundle {
         if self.manifest.language == "py" {
             self.contents
                 .insert("_winappsdk.py".into(), python_provider().into_bytes());
-            let effective_arches: BTreeSet<String> = wheel_architectures
-                .cloned()
-                .unwrap_or_else(|| self.architectures());
-            self.contents.insert(
-                WHEEL_HOOK.into(),
-                render_python_wheel_hook(&effective_arches).into_bytes(),
-            );
-            self.contents.insert(
-                "MANIFEST.in".into(),
-                format!(
-                    "{}include src/{WHEEL_HOOK}\n",
-                    super::GENERATED_PYTHON_HEADER
-                )
-                .into_bytes(),
-            );
             if pyi {
                 self.contents.insert(
                     "_winappsdk.pyi".into(),
@@ -900,14 +873,28 @@ impl Bundle {
                 Err(error) => return Err(format!("Cannot inspect {}: {error}", path.display())),
             }
         }
+        let mut removed_legacy_wheel_hook = false;
         for relative in self.manifest.files.keys() {
             if !self.contents.contains_key(relative) {
                 let path = output.join(relative);
                 match fs::remove_file(&path) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if relative == "src/_dynwinrt_build/wheel.py" {
+                            removed_legacy_wheel_hook = true;
+                        }
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(format!("Cannot remove {}: {error}", path.display())),
                 }
+            }
+        }
+        if removed_legacy_wheel_hook {
+            let legacy_build_dir = output.join("src").join("_dynwinrt_build");
+            if let Ok(meta) = fs::symlink_metadata(&legacy_build_dir)
+                && !super::is_link_or_reparse_point(&meta)
+                && meta.is_dir()
+            {
+                let _ = fs::remove_dir(&legacy_build_dir);
             }
         }
         for (relative, bytes) in &self.contents {
@@ -937,33 +924,6 @@ impl Bundle {
         }
         Ok(())
     }
-}
-
-pub(crate) fn render_python_wheel_hook(architectures: &BTreeSet<String>) -> String {
-    let platforms = architectures
-        .iter()
-        .map(|arch| {
-            if arch == "x64" {
-                "win_amd64"
-            } else {
-                "win_arm64"
-            }
-        })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>()
-        .join(".");
-    format!(
-        "{}\
-         from wheel.bdist_wheel import bdist_wheel\n\n\
-         class BootstrapWheel(bdist_wheel):\n\
-         \x20   def finalize_options(self):\n\
-         \x20       super().finalize_options()\n\
-         \x20       self.root_is_pure = False\n\n\
-         \x20   def get_tag(self):\n\
-         \x20       return ('py3', 'none', '{platforms}')\n",
-        super::GENERATED_PYTHON_HEADER
-    )
 }
 
 fn python_provider() -> String {

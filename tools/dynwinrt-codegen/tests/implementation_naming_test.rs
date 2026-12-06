@@ -924,7 +924,10 @@ fn python_full_identity_collision_preserves_local_struct_declarations() {
         ] {
             for text in [&source, &stub] {
                 if packaged {
-                    assert!(text.contains(&format!("IBox_String as {struct_alias}")));
+                    // Unused transitive struct dependencies are pruned from host modules;
+                    // the direct Envelope import keeps its module binding clean.
+                    assert!(text.contains("from .contoso__envelope import "));
+                    assert!(!text.contains("class IBox_String:"));
                 } else {
                     assert!(text.contains("class IBox_String:"));
                     assert!(text.contains("class Envelope:"));

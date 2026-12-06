@@ -88,7 +88,7 @@ fn assert_helpers(interface: &InterfaceMeta, close: bool, context: bool) {
         );
     }
     if close {
-        assert!(runtime.contains("self._closed = False"), "{runtime}");
+        assert!(runtime.contains("_dynwinrt_closable = True"), "{runtime}");
         assert!(
             runtime.contains(".from_value(self._obj).close()"),
             "{runtime}"

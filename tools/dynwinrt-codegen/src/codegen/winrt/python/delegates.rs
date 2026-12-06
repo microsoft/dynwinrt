@@ -249,16 +249,6 @@ pub(crate) fn py_event_handler_arg(
         .unwrap_or_else(|| format!("_dynwinrt_delegate({name}, None, None)"))
 }
 
-/// Reject native delegates in `once_<event>`, which must wrap a Python
-/// callable to remove the subscription after its first invocation.
-pub(crate) fn py_once_callback_check(name: &str, event: &str, indent: &str) -> String {
-    format!(
-        "{indent}if not callable({name}) or isinstance(getattr({name}, '_obj', {name}), DynWinRTValue):\n\
-         {indent}    raise TypeError('once_{event} requires a Python callable; \
-         use on_{event} or subscribe_{event} for native delegates')\n"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,11 +500,12 @@ mod tests {
 
     #[test]
     fn once_rejects_native_delegates_before_subscribing() {
-        assert_eq!(
-            py_once_callback_check("callback", "changed", "        "),
-            "        if not callable(callback) or isinstance(getattr(callback, '_obj', callback), DynWinRTValue):\n\
-             \x20           raise TypeError('once_changed requires a Python callable; \
-             use on_changed or subscribe_changed for native delegates')\n"
+        let runtime = super::super::generator::generate_runtime_support_module();
+        assert!(
+            runtime.contains(
+                "if not callable(callback) or isinstance(getattr(callback, '_obj', callback), DynWinRTValue):"
+            ),
+            "{runtime}"
         );
     }
 }

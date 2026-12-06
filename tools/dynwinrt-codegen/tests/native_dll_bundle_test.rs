@@ -252,21 +252,43 @@ fn native_dll_bundle_packages_dlls_hashes_autoregistration_and_pyinstaller_hooks
     }
 
     let root_init = fs::read_to_string(pkg.join("__init__.py")).unwrap();
+    let contract_pos = root_init
+        .find("_check_runtime_contract()")
+        .expect("root __init__.py must call _check_runtime_contract()");
+    let native_pos = root_init
+        .find("_import_module(\"._native_dlls\", __name__).register_native_dlls()")
+        .expect("root __init__.py must auto-register native DLLs");
     assert!(
-        root_init.contains("_import_module(\"._native_dlls\", __name__).register_native_dlls()")
+        contract_pos < native_pos,
+        "runtime ABI contract check must run before native DLL registration:\n{root_init}"
     );
     assert!(!root_init.contains("\"_register_native_dlls"));
 
     let pyproject = fs::read_to_string(fixture.output.join("pyproject.toml")).unwrap();
-    assert!(pyproject.contains("requires-python = \">=3.11,<3.16\""));
-    assert!(pyproject.contains("[project.entry-points.pyinstaller40]"));
-    assert!(pyproject.contains("hook-dirs = \"contoso_bindings._pyinstaller:get_hook_dirs\""));
-    assert!(pyproject.contains("\"_native_dlls.json\", \"_native/components/*/*.dll\""));
-    assert!(pyproject.contains("bdist_wheel = \"_dynwinrt_build.wheel.BootstrapWheel\""));
-
-    let wheel_hook =
-        fs::read_to_string(fixture.output.join("src/_dynwinrt_build/wheel.py")).unwrap();
-    assert!(wheel_hook.contains("'py3', 'none', 'win_amd64.win_arm64'"));
+    assert!(pyproject.contains("requires = []"), "{pyproject}");
+    assert!(
+        pyproject.contains("build-backend = \"_dynwinrt_build\""),
+        "{pyproject}"
+    );
+    assert!(
+        pyproject.contains("requires-python = \">=3.11,<3.16\""),
+        "{pyproject}"
+    );
+    assert!(
+        pyproject.contains("[project.entry-points.pyinstaller40]"),
+        "{pyproject}"
+    );
+    assert!(
+        pyproject.contains("hook-dirs = \"contoso_bindings._pyinstaller:get_hook_dirs\""),
+        "{pyproject}"
+    );
+    assert!(
+        pyproject.contains("platform-tags = [\"win_amd64\", \"win_arm64\"]"),
+        "{pyproject}"
+    );
+    assert!(fixture.output.join("_dynwinrt_build.py").is_file());
+    assert!(!fixture.output.join("src/_dynwinrt_build/wheel.py").exists());
+    assert!(!fixture.output.join("MANIFEST.in").exists());
 
     let registrar_pyi = fs::read_to_string(pkg.join("_native_dlls.pyi")).unwrap();
     assert!(registrar_pyi.contains("def register_native_dlls() -> Path: ..."));
@@ -284,6 +306,60 @@ fn native_dll_bundle_packages_dlls_hashes_autoregistration_and_pyinstaller_hooks
             .unwrap(),
     );
     assert_eq!(files(&fixture.output), before);
+
+    // Offline wheel build via zero-dep _dynwinrt_build.py preserves platform tags, DLLs, and PyInstaller hooks.
+    let python = common::resolve_python();
+    let wheel_dir = fixture.root.join("built_wheels");
+    fs::create_dir_all(&wheel_dir).unwrap();
+    succeeded(
+        Command::new(&python)
+            .args([
+                "-m",
+                "pip",
+                "wheel",
+                "--no-deps",
+                "--no-index",
+                "--wheel-dir",
+            ])
+            .arg(&wheel_dir)
+            .arg(&fixture.output)
+            .output()
+            .unwrap(),
+    );
+    let wheel = fs::read_dir(&wheel_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "whl"))
+        .expect("built wheel");
+    assert!(
+        wheel
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("-py3-none-win_amd64.win_arm64.whl"),
+        "{}",
+        wheel.display()
+    );
+    let probe = r#"
+import pathlib, sys, zipfile
+with zipfile.ZipFile(pathlib.Path(sys.argv[1])) as zf:
+    assert zf.testzip() is None
+    names = set(zf.namelist())
+    assert "contoso_bindings/_native_dlls.json" in names
+    assert "contoso_bindings/_native/components/x64/Contoso.ComponentTest.dll" in names
+    assert "contoso_bindings/_native/components/arm64/Contoso.ComponentTest.dll" in names
+    assert "contoso_bindings/_pyinstaller/__init__.py" in names
+    assert "contoso_bindings/_pyinstaller/hook-contoso_bindings.py" in names
+    ep = zf.read(next(n for n in names if n.endswith(".dist-info/entry_points.txt"))).decode("utf-8")
+    assert "[pyinstaller40]" in ep and "hook-dirs = contoso_bindings._pyinstaller:get_hook_dirs" in ep, ep
+"#;
+    succeeded(
+        Command::new(&python)
+            .args(["-I", "-c", probe])
+            .arg(&wheel)
+            .output()
+            .unwrap(),
+    );
 }
 
 #[test]
@@ -340,10 +416,12 @@ fn native_dll_path_validates_inputs_and_rejects_js_and_conflicts() {
             .output()
             .unwrap(),
     );
-    let wheel_hook =
-        fs::read_to_string(fixture.output.join("src/_dynwinrt_build/wheel.py")).unwrap();
-    assert!(wheel_hook.contains("'py3', 'none', 'win_amd64'"));
-    assert!(!wheel_hook.contains("win_arm64"));
+    let pyproject = fs::read_to_string(fixture.output.join("pyproject.toml")).unwrap();
+    assert!(
+        pyproject.contains("platform-tags = [\"win_amd64\"]"),
+        "{pyproject}"
+    );
+    assert!(!pyproject.contains("win_arm64"), "{pyproject}");
 }
 
 #[test]
@@ -365,7 +443,12 @@ fn native_dll_bundle_combines_with_winappsdk_and_intersects_architectures() {
     succeeded(
         fixture
             .command("py")
-            .args(["--winappsdk-version", "2.5", "--winappsdk-bootstrap-path"])
+            .args([
+                "--emit-wheel",
+                "--winappsdk-version",
+                "2.5",
+                "--winappsdk-bootstrap-path",
+            ])
             .arg(fixture.bootstrap_dll("x64"))
             .arg("--winappsdk-bootstrap-path")
             .arg(fixture.bootstrap_dll("arm64"))
@@ -374,13 +457,52 @@ fn native_dll_bundle_combines_with_winappsdk_and_intersects_architectures() {
             .output()
             .unwrap(),
     );
-    let wheel_hook =
-        fs::read_to_string(fixture.output.join("src/_dynwinrt_build/wheel.py")).unwrap();
-    assert!(wheel_hook.contains("'py3', 'none', 'win_amd64'"));
-    assert!(!wheel_hook.contains("win_arm64"));
     let pyproject = fs::read_to_string(fixture.output.join("pyproject.toml")).unwrap();
-    assert!(pyproject.contains("_winappsdk.json"));
-    assert!(pyproject.contains("_native_dlls.json"));
+    assert!(
+        pyproject.contains("platform-tags = [\"win_amd64\"]"),
+        "{pyproject}"
+    );
+    assert!(!pyproject.contains("win_arm64"), "{pyproject}");
+    assert!(pyproject.contains("[project.entry-points.\"dynwinrt.winappsdk\"]"));
+    assert!(pyproject.contains("[project.entry-points.pyinstaller40]"));
+    let pkg = fixture.package();
+    assert!(pkg.join("_winappsdk.json").is_file());
+    assert!(pkg.join("_native_dlls.json").is_file());
+
+    let emitted = fs::read_dir(fixture.output.join("dist"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "whl"))
+        .expect("emitted combined wheel");
+    assert!(
+        emitted
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("-py3-none-win_amd64.whl"),
+        "{}",
+        emitted.display()
+    );
+    let python = common::resolve_python();
+    let probe = r#"
+import pathlib, sys, zipfile
+with zipfile.ZipFile(pathlib.Path(sys.argv[1])) as zf:
+    assert zf.testzip() is None
+    names = set(zf.namelist())
+    assert "contoso_bindings/_winappsdk.json" in names
+    assert "contoso_bindings/_native_dlls.json" in names
+    assert "contoso_bindings/_pyinstaller/hook-contoso_bindings.py" in names
+    ep = zf.read(next(n for n in names if n.endswith(".dist-info/entry_points.txt"))).decode("utf-8")
+    assert "[dynwinrt.winappsdk]" in ep, ep
+    assert "[pyinstaller40]" in ep, ep
+"#;
+    succeeded(
+        Command::new(&python)
+            .args(["-I", "-c", probe])
+            .arg(&emitted)
+            .output()
+            .unwrap(),
+    );
 }
 
 #[test]
@@ -420,7 +542,7 @@ fn native_dll_bundle_and_pyinstaller_hook_survive_project_rename() {
 }
 
 #[test]
-fn incremental_handoff_between_native_dll_and_winappsdk_preserves_wheel_hook_ownership() {
+fn incremental_handoff_between_native_dll_and_winappsdk_updates_platform_tags() {
     // (a) --native-dll-path (x64+arm64) -> incremental --winappsdk-* (x64) -> third incremental run.
     let fixture_a = Fixture::new();
     succeeded(
@@ -431,18 +553,15 @@ fn incremental_handoff_between_native_dll_and_winappsdk_preserves_wheel_hook_own
             .output()
             .unwrap(),
     );
-    let native_manifest_initial: serde_json::Value =
-        serde_json::from_slice(&fs::read(fixture_a.output.join(MANIFEST)).unwrap()).unwrap();
+    let pyproject_a_initial = fs::read_to_string(fixture_a.output.join("pyproject.toml")).unwrap();
+    assert!(pyproject_a_initial.contains("platform-tags = [\"win_amd64\", \"win_arm64\"]"));
     assert!(
-        native_manifest_initial["files"]
-            .get("src/_dynwinrt_build/wheel.py")
-            .is_some()
+        !fixture_a
+            .output
+            .join("src/_dynwinrt_build/wheel.py")
+            .exists()
     );
-    assert!(
-        native_manifest_initial["files"]
-            .get("MANIFEST.in")
-            .is_some()
-    );
+    assert!(!fixture_a.output.join("MANIFEST.in").exists());
 
     succeeded(
         fixture_a
@@ -458,38 +577,12 @@ fn incremental_handoff_between_native_dll_and_winappsdk_preserves_wheel_hook_own
             .output()
             .unwrap(),
     );
-    let wheel_a =
-        fs::read_to_string(fixture_a.output.join("src/_dynwinrt_build/wheel.py")).unwrap();
-    assert!(wheel_a.contains("'py3', 'none', 'win_amd64'"));
-    assert!(!wheel_a.contains("win_arm64"));
-    assert!(fixture_a.output.join("MANIFEST.in").is_file());
-
-    let native_manifest_after: serde_json::Value =
-        serde_json::from_slice(&fs::read(fixture_a.output.join(MANIFEST)).unwrap()).unwrap();
-    assert!(
-        native_manifest_after["files"]
-            .get("src/_dynwinrt_build/wheel.py")
-            .is_none(),
-        "native manifest must relinquish wheel.py ownership after winappsdk takeover"
-    );
-    assert!(
-        native_manifest_after["files"].get("MANIFEST.in").is_none(),
-        "native manifest must relinquish MANIFEST.in ownership after winappsdk takeover"
-    );
-    let winappsdk_manifest_after: serde_json::Value = serde_json::from_slice(
-        &fs::read(fixture_a.output.join(".dynwinrt-winappsdk.json")).unwrap(),
-    )
-    .unwrap();
-    assert!(
-        winappsdk_manifest_after["files"]
-            .get("src/_dynwinrt_build/wheel.py")
-            .is_some()
-    );
-    assert!(
-        winappsdk_manifest_after["files"]
-            .get("MANIFEST.in")
-            .is_some()
-    );
+    let pyproject_a_after = fs::read_to_string(fixture_a.output.join("pyproject.toml")).unwrap();
+    assert!(pyproject_a_after.contains("platform-tags = [\"win_amd64\"]"));
+    assert!(!pyproject_a_after.contains("win_arm64"));
+    assert!(pyproject_a_after.contains("[project.entry-points.\"dynwinrt.winappsdk\"]"));
+    assert!(fixture_a.output.join(MANIFEST).is_file());
+    assert!(fixture_a.output.join(".dynwinrt-winappsdk.json").is_file());
 
     let before_third_a = files(&fixture_a.output);
     succeeded(
@@ -521,18 +614,16 @@ fn incremental_handoff_between_native_dll_and_winappsdk_preserves_wheel_hook_own
             .output()
             .unwrap(),
     );
-    let wheel_b =
-        fs::read_to_string(fixture_b.output.join("src/_dynwinrt_build/wheel.py")).unwrap();
-    assert!(wheel_b.contains("'py3', 'none', 'win_arm64'"));
-    assert!(!wheel_b.contains("win_amd64"));
-    let native_manifest_b: serde_json::Value =
-        serde_json::from_slice(&fs::read(fixture_b.output.join(MANIFEST)).unwrap()).unwrap();
+    let pyproject_b = fs::read_to_string(fixture_b.output.join("pyproject.toml")).unwrap();
+    assert!(pyproject_b.contains("platform-tags = [\"win_arm64\"]"));
+    assert!(!pyproject_b.contains("win_amd64"));
     assert!(
-        native_manifest_b["files"]
-            .get("src/_dynwinrt_build/wheel.py")
-            .is_none()
+        !fixture_b
+            .output
+            .join("src/_dynwinrt_build/wheel.py")
+            .exists()
     );
-    assert!(native_manifest_b["files"].get("MANIFEST.in").is_none());
+    assert!(!fixture_b.output.join("MANIFEST.in").exists());
 
     let before_third_b = files(&fixture_b.output);
     succeeded(
@@ -544,7 +635,7 @@ fn incremental_handoff_between_native_dll_and_winappsdk_preserves_wheel_hook_own
     );
     assert_eq!(files(&fixture_b.output), before_third_b);
 
-    // Tampering with native-owned wheel.py before incremental winappsdk takeover must fail closed.
+    // (c) Incremental addition of a disjoint architecture fails closed without changing existing output.
     let fixture_c = Fixture::new();
     succeeded(
         fixture_c
@@ -554,8 +645,17 @@ fn incremental_handoff_between_native_dll_and_winappsdk_preserves_wheel_hook_own
             .output()
             .unwrap(),
     );
+    fixture_c.refused_unchanged(
+        fixture_c
+            .command("py")
+            .args(["--winappsdk-version", "2.5", "--winappsdk-bootstrap-path"])
+            .arg(fixture_c.bootstrap_dll("arm64")),
+        "share no common target architecture",
+    );
+
+    // (d) Tampering with a native-owned file before incremental winappsdk addition fails closed.
     fs::write(
-        fixture_c.output.join("src/_dynwinrt_build/wheel.py"),
+        fixture_c.package().join("_native_dlls.py"),
         "# user modified\n",
     )
     .unwrap();

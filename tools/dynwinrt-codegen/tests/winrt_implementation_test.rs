@@ -249,16 +249,16 @@ fn run(program: &str, args: &[&str], input: &str) -> String {
 fn implementation_renderers_preserve_abi_order_and_emit_typed_named_results() {
     let [js, dts, py, pyi] = generated(&fixture());
     assert!(js.contains("signature: new DynWinRtMethodSig().addOut(DynWinRtType.hstring()).addIn(DynWinRtType.arrayType(DynWinRtType.i32())).addOutFill(DynWinRtType.arrayType(DynWinRtType.i32())).addOut(DynWinRtType.boolType())"), "{js}");
-    assert!(py.contains("DynWinRTImplementationMethod(\"Transform\", 8, DynWinRTMethodSig().add_out(DynWinRTType.hstring()).add_in(DynWinRTType.array_type(DynWinRTType.i32_type())).add_out_fill(DynWinRTType.array_type(DynWinRTType.i32_type())).add_out(DynWinRTType.bool_type()))"), "{py}");
+    assert!(py.contains("(8, \"Transform\", \"transform\", 2, lambda: DynWinRTMethodSig().add_out(DynWinRTType.hstring()).add_in(DynWinRTType.array_type(DynWinRTType.i32_type())).add_out_fill(DynWinRTType.array_type(DynWinRTType.i32_type())).add_out(DynWinRTType.bool_type()),"), "{py}");
     assert!(dts.contains("transform(values: (number)[], bufferCapacity: number): { label: string; buffer: (number)[]; result: boolean }"), "{dts}");
     assert!(dts.contains("getTitle(): string") && dts.contains("setTitle(value: string): void"));
     assert!(pyi.contains("def transform(self, values: list[int], buffer_capacity: int) -> IContractImplementationTransformResult"), "{pyi}");
     assert!(pyi.contains("class IContractImplementationTransformResult(TypedDict):\n    label: str\n    buffer: list[int]\n    result: bool"));
     assert!(js.contains("bufferCapacity") || dts.contains("bufferCapacity"));
+    let runtime = python::generate_runtime_support_module();
     assert!(
         js.contains("FillArray result must match capacity")
-            && python::generate_runtime_support_module()
-                .contains("FillArray result must match capacity")
+            && runtime.contains("FillArray result must match capacity")
     );
     assert!(dts.contains("private constructor();"));
     assert!(dts.contains("static fromImplementation(owner: DynWinRtImplementation | DynWinRtImplementationHandle<unknown>): IContract;"));
@@ -271,13 +271,17 @@ fn implementation_renderers_preserve_abi_order_and_emit_typed_named_results() {
     assert!(
         js.contains("return this.from(value);\n        } finally {\n            value.release();")
     );
-    assert!(py.contains("value = owner.to_value()"));
-    assert!(py.contains("native = value.cast(IID_IContract)"));
-    assert!(py.contains("cls._set_native(view, native, cache=False)"));
-    assert!(py.contains(
+    assert!(
+        py.contains("class IContract(_ImplementableInterfaceBase):"),
+        "{py}"
+    );
+    assert!(runtime.contains("value = owner.to_value()"));
+    assert!(runtime.contains("native = value.cast(cls._dynwinrt_interface_iid)"));
+    assert!(runtime.contains("cls._set_native(view, native, cache=False)"));
+    assert!(runtime.contains(
         "except BaseException:\n                native.release()\n                raise"
     ));
-    assert!(py.contains("finally:\n            value.release()"));
+    assert!(runtime.contains("finally:\n            value.release()"));
 }
 
 #[test]
@@ -388,7 +392,8 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
         let [js, dts, py, pyi] = generated(iface);
         assert!(
             js.contains("DynWinRtImplementationHandle.create")
-                && py.contains("DynWinRTImplementationHandle._create"),
+                && py.contains("_ImplementableInterfaceBase")
+                && py.contains("_dynwinrt_impl_spec ="),
             "{js}\n{py}"
         );
         assert!(js.contains(&format!("name: \"{method}\", vtableIndex: 6")));
@@ -433,7 +438,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
         "{js}"
     );
     assert!(
-        py.contains("add_out_fill") && py.contains("DynWinRTImplementationHandle._create"),
+        py.contains("add_out_fill") && py.contains("_ImplementableInterfaceBase"),
         "{py}"
     );
     let properties = foundation
@@ -447,7 +452,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
     );
     assert!(
         py.contains("DynWinRTArray.from_object_values")
-            && py.contains("DynWinRTImplementationHandle._create")
+            && py.contains("_ImplementableInterfaceBase")
     );
     let transforms = meta::parse_class(winmd, "Windows.UI.Xaml.Media", "GeneralTransform").unwrap();
     let transform = transforms.default_interface.unwrap();
@@ -461,7 +466,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
     let [js, dts, py, pyi] = generated(&transform);
     assert!(
         js.contains("DynWinRtImplementationHandle.create")
-            && py.contains("DynWinRTImplementationHandle._create")
+            && py.contains("_ImplementableInterfaceBase")
     );
     assert!(dts.contains("result: boolean") && pyi.contains("result: bool"));
     let streams = meta::parse_interfaces(winmd, "Windows.Storage.Streams");
@@ -487,7 +492,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
     let [js, dts, py, pyi] = generated(random_access);
     assert!(
         js.contains("DynWinRtImplementationHandle.create")
-            && py.contains("DynWinRTImplementationHandle._create")
+            && py.contains("_ImplementableInterfaceBase")
     );
     assert!(dts.contains("Required QI views") && pyi.contains("Required QI views"));
     for iid in [
@@ -787,7 +792,7 @@ fn implementation_python_projection_validates_handlers_results_arrays_and_dispat
         assert!(source.contains("def __call__(self, /) -> str: ..."));
     }
     let test = r#"
-import sys, json, types, typing, datetime, uuid, weakref, ast, threading
+import sys, json, types, typing, datetime, uuid, weakref, ast, math, threading
 payload = json.load(sys.stdin)
 source = payload['code']
 # Projection-only doubles, not native ABI fixtures.
@@ -893,7 +898,10 @@ def from_native(cls, obj, setter, *, release_redundant=True):
 for name, value in dict(
     TYPE_CHECKING=False, Callable=typing.Callable, DynWinRTType=Type, DynWinRTMethodSig=Signature,
     DynWinRTValue=Value, DynWinRTArray=Array, WinGUID=types.SimpleNamespace(parse=lambda value: value),
+    DynWinRTInterfacePlan=Plan, DynWinRTImplementationMethod=Method,
+    DynWinRTImplementation=Implementation, DynWinRTImplementationDescriptor=Descriptor,
     _property=property, _weakref_ref=weakref.ref, _threading_lock=threading.Lock, UUID=uuid.UUID,
+    _math_isfinite=math.isfinite,
     datetime=datetime.datetime, timedelta=datetime.timedelta,
     _dynwinrt_projected_from_native=from_native,
     _dynwinrt_track_projected=lambda value, *args: value,
@@ -907,6 +915,8 @@ for name, value in dict(DynWinRTInterfacePlan=Plan, DynWinRTImplementationMethod
 binding.DynWinRTValue = Value
 binding.release_projected = release_projected
 exec(payload['handle'], binding.__dict__)
+runtime.DynWinRTImplementationDescriptor = binding.DynWinRTImplementationDescriptor
+runtime.DynWinRTImplementationHandle = binding.DynWinRTImplementationHandle
 exec('import inspect as _implementation_inspect' + payload['support'].split('import inspect as _implementation_inspect', 1)[1], runtime.__dict__)
 package = types.ModuleType('generated'); package.__path__ = []
 sys.modules.update({'generated': package, 'generated._runtime': runtime, 'dynwinrt': binding})
@@ -1163,14 +1173,12 @@ fn implementation_cli_emits_background_instance_public_views() {
     assert!(artifacts[0].1.contains(
         "static fromImplementation(owner: DynWinRtImplementation | DynWinRtImplementationHandle<unknown>): IBackgroundTaskInstance;"
     ));
-    assert!(artifacts[1].0.contains(
-        "def from_implementation(cls, owner: DynWinRTImplementation | DynWinRTImplementationHandle)"
-    ));
     assert!(
         artifacts[1]
             .0
-            .contains("finally:\n            value.release()")
+            .contains("class IBackgroundTaskInstance(_ImplementableInterfaceBase):")
     );
+    assert!(artifacts[1].0.contains("_dynwinrt_impl_spec ="));
     assert!(artifacts[1].1.contains(
         "def from_implementation(cls, owner: DynWinRTImplementation | DynWinRTImplementationHandle[object]) -> IBackgroundTaskInstance: ..."
     ));
