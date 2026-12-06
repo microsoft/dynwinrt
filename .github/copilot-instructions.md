@@ -20,6 +20,13 @@ When preparing, writing, or revising a PR title or body, follow
 [`pr-writing`](skills/pr-writing/SKILL.md) and use the
 [PR template](PULL_REQUEST_TEMPLATE.md) for the body structure.
 
+## Code review
+
+When reviewing pull requests, commits, or local diffs, follow
+[`code-review`](skills/code-review/SKILL.md). When a change also touches
+Classic COM, `Windows.Win32.winmd`, native pointers/handles, or COM codegen,
+apply [`classic-com-abi`](skills/classic-com-abi/SKILL.md) as well.
+
 ## Build & Test Commands
 
 ```bash
