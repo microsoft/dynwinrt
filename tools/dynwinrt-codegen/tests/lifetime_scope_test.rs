@@ -580,6 +580,24 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
     outer.dispose();
     if (!opReleased) throw new Error('outer.dispose() must release op once inner is disposed');
   }
+
+  // External review Medium #2: createOnceEvent must reject async/generator/non-function callbacks
+  // synchronously BEFORE invoking subscribeFn.
+  {
+    let subscribeCalls = 0;
+    const subscribe = () => { subscribeCalls += 1; return () => {}; };
+    for (const bad of [async () => {}, function* () {}, 42]) {
+      let threwTypeError = false;
+      try { lifetime.createOnceEvent(subscribe, bad, {}, 'Changed'); }
+      catch (e) { threwTypeError = e instanceof TypeError; }
+      if (!threwTypeError) {
+        throw new Error(`createOnceEvent must throw TypeError for ${String(bad)}`);
+      }
+    }
+    if (subscribeCalls !== 0) {
+      throw new Error(`createOnceEvent subscribed ${subscribeCalls} time(s) for invalid callback`);
+    }
+  }
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

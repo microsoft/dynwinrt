@@ -205,11 +205,20 @@ fn leave_managed_apartment(operation: &str) -> napi::Result<()> {
   if depth == 1 {
     // Synchronously poll any retained unobservable cancelled ops and release
     // terminal retained COM references on this apartment thread BEFORE checking
-    // the pending-cancel teardown guard or calling RoUninitialize().
+    // the pending-cancel teardown guard.
     crate::async_promise::prune_retained_cancelled_for_current_thread();
     if crate::async_promise::has_unsettled_cancelled_ops_for_thread(std::thread::current().id()) {
       return Err(napi::Error::from_reason(format!(
         "Cannot leave the WinRT apartment via {operation} while a cancelled WinRT async operation on this thread is still winding down; await waitTerminal() and retry"
+      )));
+    }
+    // Close the TOCTOU window where an operation settles between the first
+    // prune and the unsettled check: prune again and fail closed if any
+    // retained COM reference still remains on this apartment thread.
+    crate::async_promise::prune_retained_cancelled_for_current_thread();
+    if crate::async_promise::has_retained_cancelled_ops_for_current_thread() {
+      return Err(napi::Error::from_reason(format!(
+        "Cannot leave the WinRT apartment via {operation} while a cancelled WinRT async operation on this thread still holds an unreleased COM reference; await waitTerminal() and retry"
       )));
     }
   }

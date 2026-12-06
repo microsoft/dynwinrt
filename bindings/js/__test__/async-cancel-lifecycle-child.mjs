@@ -406,5 +406,55 @@ assert.equal(native.testLiveAsyncPromiseResourceCount(), 0)
   assert.equal(unobsResult, 'unobs-apt-ok')
 }
 
+// 14. External review Medium #1: observable cancelled op completing immediately before
+// apartment teardown (with zero event-loop yield for TSFN pruning) must synchronously
+// release all retained COM references in retained_cancelled before RoUninitialize() runs.
+{
+  const { Worker } = await import('node:worker_threads')
+  const worker = new Worker(
+    `
+    const { parentPort, workerData } = require('node:worker_threads');
+    const assert = require('node:assert/strict');
+    const native = require(workerData.runtimePath);
+    for (let i = 0; i < 10; i += 1) {
+      const apt = native.enterRoApartment(native.RO_INIT_MULTITHREADED);
+      const resource = new native.TestSlowCancelResource();
+      const handle = resource.startOperation({
+        mode: 'ignore_cancel',
+        agile: true,
+        progressIntervalMs: 5,
+        resultText: 'teardown-race-' + i,
+      });
+      const op = handle.takeValue();
+      const probe = handle.takeProbe();
+      op.cancel({ force: true });
+      // Release JS handle immediately; only dispatcher.retained_cancelled holds the COM ref.
+      op.release();
+      assert.equal(native.testRetainedCancelledCount(), 1);
+      assert.throws(() => apt.dispose(), /still winding down/);
+      // Complete native op and call apt.dispose() synchronously with ZERO event-loop turns
+      // so the queued TSFN PruneCancelled work cannot run first.
+      probe.releaseHung();
+      assert.equal(probe.waitWorkerExit(5000), true);
+      apt.dispose();
+      assert.equal(
+        native.testRetainedCancelledCount(),
+        0,
+        'round ' + i + ': retained_cancelled must be empty when RoUninitialize runs',
+      );
+      resource.close();
+    }
+    parentPort.postMessage('obs-apt-prune-ok');
+    `,
+    { eval: true, workerData: { runtimePath: join(runtimeDir, 'index.js') } },
+  )
+  const raceResult = await new Promise((resolve, reject) => {
+    worker.once('message', resolve)
+    worker.once('error', reject)
+  })
+  await worker.terminate()
+  assert.equal(raceResult, 'obs-apt-prune-ok')
+}
+
 assert.equal(native.testLiveAsyncPromiseResourceCount(), 0)
 console.log('js-async-cancel-lifecycle-ok')

@@ -380,6 +380,7 @@ function createEventUnsubscribe(removeFn, token, target, eventName) {\n\
   return unsub;\n\
 }\n\
 function createOnceEvent(subscribeFn, callback, target, eventName) {\n\
+  assertSyncCallback(callback, eventName ? `WinRT event ${eventName}` : 'WinRT event');\n\
   let unsub, fired = false;\n\
   unsub = subscribeFn((...args) => {\n\
     if (fired) return;\n\

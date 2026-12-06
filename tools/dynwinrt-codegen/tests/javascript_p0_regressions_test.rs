@@ -563,6 +563,21 @@ assert.equal(listenerInvoked, false, 'offChanged must not invoke an arbitrary ca
 // Raw token remains accepted
 GlobalHub.offChanged({{ id: 999 }});
 assert.deepEqual(removedTokens, [100, 101, 102, 999]);
+
+// onceXxx validates callback synchronously BEFORE subscribing natively
+const tokenBeforeBadOnce = nextToken;
+for (const bad of [async () => {{}}, function* () {{}}, 42]) {{
+  assert.throws(
+    () => GlobalHub.onceChanged(bad),
+    {{ name: 'TypeError' }},
+  );
+  assert.throws(
+    () => hub.onceLocalNotice(bad),
+    {{ name: 'TypeError' }},
+  );
+}}
+assert.equal(nextToken, tokenBeforeBadOnce, 'rejected onceXxx callbacks must not subscribe natively');
+assert.equal(activeHandlers.size, 0);
 "#,
         serde_json::to_string(&class_js).unwrap(),
     ));

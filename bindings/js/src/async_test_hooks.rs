@@ -215,6 +215,11 @@ pub fn test_async_waiter_count(value: &DynWinRTValue) -> u32 {
   value.pending_waiter_count() as u32
 }
 
+#[napi]
+pub fn test_retained_cancelled_count() -> u32 {
+  crate::async_promise::retained_cancelled_op_count_for_current_thread() as u32
+}
+
 /// Test-only helper that attaches a competing WinRT `Completed` handler
 /// directly via `dynwinrt::AsyncCompletion::attach`, forcing a subsequent
 /// `SharedJsAsyncState::ensure_completion` to fail with

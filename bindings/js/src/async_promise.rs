@@ -129,16 +129,21 @@ struct PendingCancelledEntry {
   owner_thread: ThreadId,
 }
 
+fn is_completion_settled(
+  completion: &dynwinrt::AsyncCompletion,
+  progress_in_flight: &InFlightCounter,
+) -> bool {
+  completion.is_completed() && progress_in_flight.is_idle()
+}
+
 impl PendingCancelledEntry {
   fn is_settled(&self) -> bool {
     match &self.kind {
       PendingCancelledKind::Observable {
         completion,
         progress_in_flight,
-      } => completion.is_completed() && progress_in_flight.is_idle(),
-      PendingCancelledKind::Unobservable { shared } => {
-        shared.confirmed_terminal.load(Ordering::Acquire) && shared.progress_in_flight.is_idle()
-      }
+      } => is_completion_settled(completion, progress_in_flight),
+      PendingCancelledKind::Unobservable { shared } => shared.is_confirmed_settled(),
     }
   }
 
@@ -255,8 +260,22 @@ impl SharedJsAsyncState {
   }
 
   fn is_confirmed_settled(&self) -> bool {
-    (self.confirmed_terminal.load(Ordering::Acquire) || self.is_table_settled())
-      && self.progress_in_flight.is_idle()
+    if self.confirmed_terminal.load(Ordering::Acquire) {
+      return self.progress_in_flight.is_idle();
+    }
+    let completion = self
+      .completion
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .clone();
+    if let Some(completion) = completion {
+      if is_completion_settled(&completion, &self.progress_in_flight) {
+        self.confirmed_terminal.store(true, Ordering::Release);
+        return true;
+      }
+      return false;
+    }
+    self.is_table_settled() && self.progress_in_flight.is_idle()
   }
 
   fn has_completion(&self) -> bool {
@@ -1471,6 +1490,7 @@ impl EnvAsyncDispatcher {
       return;
     }
     state.settle_on_js(self.env);
+    self.prune_retained_cancelled();
     let close_status = unsafe { napi::sys::napi_close_handle_scope(self.env, scope) };
     if close_status != napi::sys::Status::napi_ok {
       eprintln!("[dynwinrt] DispatcherQueue async handle scope close failed: {close_status:?}");
@@ -2129,6 +2149,31 @@ pub(crate) fn prune_retained_cancelled_for_current_thread() {
   for dispatcher in matching {
     dispatcher.prune_retained_cancelled();
   }
+}
+
+pub(crate) fn retained_cancelled_op_count_for_current_thread() -> usize {
+  let current_tid = unsafe { GetCurrentThreadId() };
+  let matching = ENV_DISPATCHERS
+    .lock()
+    .unwrap_or_else(|error| error.into_inner())
+    .values()
+    .filter(|dispatcher| dispatcher.js_thread_id == current_tid)
+    .cloned()
+    .collect::<Vec<_>>();
+  matching
+    .iter()
+    .map(|dispatcher| {
+      dispatcher
+        .retained_cancelled
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .len()
+    })
+    .sum()
+}
+
+pub(crate) fn has_retained_cancelled_ops_for_current_thread() -> bool {
+  retained_cancelled_op_count_for_current_thread() > 0
 }
 
 pub fn to_promise<'env>(
