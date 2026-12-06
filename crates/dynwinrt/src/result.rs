@@ -31,6 +31,13 @@ pub enum Error {
         length: usize,
     },
     IBufferInputTooLarge(usize),
+    ExpectedMemoryBuffer(TypeKind),
+    NullMemoryBufferPointer {
+        capacity: usize,
+    },
+    MemoryBufferInUse {
+        count: usize,
+    },
     /// An async operation was canceled (status == AsyncStatus::Canceled).
     Canceled,
 }
@@ -91,6 +98,19 @@ impl Error {
                 format!(
                     "Cannot create an IBuffer from {length} bytes; the maximum is {}",
                     u32::MAX
+                )
+            }
+            Error::ExpectedMemoryBuffer(actual) => {
+                format!(
+                    "Expected a Windows.Foundation.IMemoryBuffer or Windows.Foundation.IMemoryBufferReference object, found {actual:?}"
+                )
+            }
+            Error::NullMemoryBufferPointer { capacity } => {
+                format!("IMemoryBufferByteAccess returned a null pointer for {capacity} bytes")
+            }
+            Error::MemoryBufferInUse { count } => {
+                format!(
+                    "Cannot close a WinRT IMemoryBuffer or IMemoryBufferReference while {count} exported memoryview(s) are still active; release all memoryviews and retry"
                 )
             }
             Error::Canceled => "Async operation was canceled".to_string(),

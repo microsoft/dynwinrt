@@ -1068,7 +1068,7 @@ fn parameterized_delegate_collection_inputs_handle_null_safely() {
     );
     assert!(
         vec_js.contains("(value == null ? DynWinRtValue.nullValue() : _unwrap(value))")
-            && vec_js.contains("(i == null ? DynWinRtValue.nullValue() : _unwrap(i))"),
+            && vec_js.contains("(i == null ? _own(DynWinRtValue.nullValue()) : _unwrap(i))"),
         "{vec_js}"
     );
 

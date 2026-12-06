@@ -47,14 +47,44 @@ pub enum AsyncKind {
     OperationWithProgress(String, String),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JsArgumentKind {
     String,
     Number,
-    BigInt,
+    BigInt {
+        unsigned: bool,
+    },
     Boolean,
-    Object,
+    ByteArray,
     Array,
+    Delegate,
+    /// A known projected class or interface wrapper supporting `instanceof`
+    /// and optional QueryInterface fallback when an implementing/derived WinRT object is passed.
+    NamedObject {
+        name: String,
+        iid_expr: Option<String>,
+    },
+    /// A WinRT Map / MapView (accepts JS `Map`, the projected wrapper, or QI-compatible objects).
+    Map {
+        wrapper: Option<String>,
+        iid_expr: Option<String>,
+    },
+    /// A WinRT Vector / VectorView / Iterable (accepts JS `Array`, the projected wrapper, or QI-compatible objects).
+    Vector {
+        wrapper: Option<String>,
+        iid_expr: Option<String>,
+    },
+    /// A nullable `IReference<T>` (accepts inner `T`, `null`, its `IReference_*` wrapper,
+    /// or a QI-compatible `DynWinRtValue`).
+    Reference {
+        inner: Box<JsArgumentKind>,
+        wrapper: Option<String>,
+        iid_expr: Option<String>,
+    },
+    /// A plain JS struct object with its camelCase field names.
+    Struct(Vec<String>),
+    /// Generic / unknown Object or external `DynWinRtValue`.
+    Object,
 }
 
 /// A projected member that appears in the class body.
@@ -110,6 +140,10 @@ pub struct ProjectedProperty {
     pub getter_expr: String,
     /// Full invocation line for setter (e.g. `_IFoo.method(7).invoke(this._obj, [DynWinRtValue.hstring(value)]);`)
     pub setter_line: Option<String>,
+    /// Temporary required-interface IID cast around the getter body.
+    pub getter_cast_iid: Option<String>,
+    /// Temporary required-interface IID cast around the setter body.
+    pub setter_cast_iid: Option<String>,
 }
 
 #[derive(Clone)]
@@ -141,6 +175,22 @@ pub struct ProjectedMethod {
     /// When set, this method is part of an overload group and should be
     /// merged with other methods sharing the same `overload_of` name.
     pub overload_of: Option<String>,
+    /// Temporary required-interface IID cast around the native invocation.
+    pub target_cast_iid: Option<String>,
+}
+
+impl ProjectedMethod {
+    /// Canonical overload deduplication key ignoring parameter names so
+    /// identical signatures differing only in parameter naming do not duplicate.
+    pub fn overload_signature_key(&self) -> String {
+        let params = self
+            .params
+            .iter()
+            .map(|p| format!("{}:{}", p.ts_type, p.optional))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{}|{}|{}", self.is_static, self.name, params)
+    }
 }
 
 #[derive(Clone)]
@@ -149,6 +199,7 @@ pub struct ProjectedEvent {
     pub unsubscribe_name: String,
     pub callback_type: String,
     pub callable_type: Option<String>,
+    pub is_static: bool,
     pub doc: Option<DocInfo>,
     // JS body details
     pub delegate_create: Option<String>,
@@ -159,6 +210,8 @@ pub struct ProjectedEvent {
     pub remove_vtable_index: Option<usize>,
     pub remove_iface_var: String,
     pub remove_obj_expr: String,
+    /// Temporary required-interface IID cast around subscribe/unsubscribe calls.
+    pub cast_iid: Option<String>,
 }
 
 #[derive(Clone)]
@@ -190,6 +243,31 @@ pub enum SymbolKind {
     },
     IteratorNext {
         element_type: String,
+    },
+    MapIterator {
+        key_type: String,
+        value_type: String,
+    },
+    MapEntries {
+        key_type: String,
+        value_type: String,
+        iter_helper: String,
+        key_convert: String,
+        value_convert: String,
+    },
+    MapKeys {
+        key_type: String,
+        iter_helper: String,
+        key_convert: String,
+    },
+    MapValues {
+        value_type: String,
+        iter_helper: String,
+        value_convert: String,
+    },
+    MapForEach {
+        key_type: String,
+        value_type: String,
     },
 }
 
@@ -250,6 +328,7 @@ pub struct ProjectedStruct {
 
 pub struct ProjectedEnum {
     pub name: String,
+    pub is_flags: bool,
     pub doc: Option<DocInfo>,
     pub members: Vec<ProjectedEnumMember>,
 }

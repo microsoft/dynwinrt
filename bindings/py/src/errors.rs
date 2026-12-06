@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 use pyo3::exceptions::asyncio::CancelledError as PyCancelledError;
-use pyo3::exceptions::{PyIndexError, PyOSError, PyRuntimeError};
+use pyo3::exceptions::{PyBufferError, PyIndexError, PyOSError, PyRuntimeError};
 use pyo3::prelude::*;
 use windows::Win32::Foundation::CO_E_NOTINITIALIZED;
 use windows::core::HRESULT;
@@ -110,6 +110,7 @@ pub(crate) fn map_dynwinrt_error(error: dynwinrt::Error) -> PyErr {
         dynwinrt::Error::IndexOutOfBounds { index, len } => {
             PyIndexError::new_err(format!("Index {index} out of bounds (len {len})"))
         }
+        dynwinrt::Error::MemoryBufferInUse { .. } => PyBufferError::new_err(error.message()),
         other => PyRuntimeError::new_err(other.message()),
     }
 }
@@ -119,6 +120,9 @@ pub(crate) fn map_dynwinrt_error_with_context(error: dynwinrt::Error, context: &
         dynwinrt::Error::WindowsError(error) => map_windows_error_with_context(error, context),
         dynwinrt::Error::Canceled => {
             PyCancelledError::new_err("WinRT async operation was canceled")
+        }
+        dynwinrt::Error::MemoryBufferInUse { .. } => {
+            PyBufferError::new_err(format!("{context}: {}", error.message()))
         }
         other => PyRuntimeError::new_err(format!("{context}: {}", other.message())),
     }
