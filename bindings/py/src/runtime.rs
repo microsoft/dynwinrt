@@ -1866,6 +1866,8 @@ unsafe impl SameThreadNative for dynwinrt::AsyncStatus {}
 unsafe impl SameThreadNative for dynwinrt::IBufferLease {}
 unsafe impl SameThreadNative for dynwinrt::MemoryBufferLease {}
 unsafe impl SameThreadNative for WinRtBufferLease {}
+unsafe impl SameThreadNative for WeakParent {}
+unsafe impl SameThreadNative for &WeakParent {}
 unsafe impl SameThreadNative for dynwinrt::PropertyValueData {}
 unsafe impl SameThreadNative for &dynwinrt::PropertyValueData {}
 unsafe impl SameThreadNative for dynwinrt::PropertyValueUnboxResult {}
@@ -1928,21 +1930,59 @@ impl PinnedReceiver {
     }
 }
 
+/// Non-owning weak COM reference to the parent `IMemoryBuffer` that created an
+/// `IMemoryBufferReference` via `CreateReference()`. Carried on the child
+/// `DynWinRTValue` and propagated across `cast()` without keeping the parent
+/// alive or populating any global raw-address table.
+#[derive(Clone)]
+pub(crate) struct WeakParent(Arc<windows::core::Weak<IUnknown>>);
+
+impl WeakParent {
+    fn from_object(object: &IUnknown) -> Option<Self> {
+        object.downgrade().ok().map(|weak| Self(Arc::new(weak)))
+    }
+
+    fn upgrade(&self) -> Option<IUnknown> {
+        self.0.upgrade()
+    }
+}
+
 /// A native return value whose `IAgileObject` agility has already been probed
 /// inside the detached native call, avoiding a second GIL transition.
 pub(crate) struct DetachedValue {
     value: dynwinrt::WinRTValue,
     agile: bool,
+    weak_parent: Option<WeakParent>,
 }
 
 impl DetachedValue {
     pub(crate) fn scalar(value: dynwinrt::WinRTValue) -> Self {
         debug_assert!(!value.contains_com_references());
-        Self { value, agile: true }
+        Self {
+            value,
+            agile: true,
+            weak_parent: None,
+        }
     }
 
     pub(crate) fn with_known_agility(value: dynwinrt::WinRTValue, agile: bool) -> Self {
-        Self { value, agile }
+        Self {
+            value,
+            agile,
+            weak_parent: None,
+        }
+    }
+
+    pub(crate) fn with_weak_parent(
+        mut self,
+        weak_parent: Option<WeakParent>,
+        parent_agile: bool,
+    ) -> Self {
+        if weak_parent.is_some() && !parent_agile {
+            self.agile = false;
+        }
+        self.weak_parent = weak_parent;
+        self
     }
 
     pub(crate) fn resolve(value: dynwinrt::WinRTValue) -> dynwinrt::Result<Self> {
@@ -1956,7 +1996,11 @@ impl DetachedValue {
         let agile = release_any_thread
             || !value.contains_com_references()
             || native_value_is_agile_core(&value)?;
-        Ok(Self { value, agile })
+        Ok(Self {
+            value,
+            agile,
+            weak_parent: None,
+        })
     }
 
     pub(crate) fn into_value(self) -> dynwinrt::WinRTValue {
@@ -2175,7 +2219,7 @@ impl DynWinRTMethodHandle {
         obj: &Bound<'_, DynWinRTValue>,
         args: Vec<Py<DynWinRTValue>>,
         operation: &str,
-        finish: impl FnOnce(Vec<dynwinrt::WinRTValue>) -> dynwinrt::Result<O> + Send,
+        finish: impl FnOnce(&IUnknown, Vec<dynwinrt::WinRTValue>) -> dynwinrt::Result<O> + Send,
     ) -> PyResult<O> {
         // Validate borrowed Python handles and pin native COM references before
         // releasing the GIL. Temporary pins stay on this stack frame so they
@@ -2186,7 +2230,7 @@ impl DynWinRTMethodHandle {
         let method = &self.0;
         detach_native(py, &object, move |object| {
             let results = method.invoke(object.as_raw(), wrt_args_slice)?;
-            finish(results)
+            finish(object, results)
         })
         .map_err(map_dynwinrt_error)
     }
@@ -2198,13 +2242,23 @@ impl DynWinRTMethodHandle {
         args: Vec<Py<DynWinRTValue>>,
         operation: &str,
     ) -> PyResult<Py<DynWinRTValue>> {
-        let value = self.invoke_detached_with(py, obj, args, operation, |results| match results
-            .into_iter()
-            .next()
-        {
-            Some(value) => DetachedValue::resolve(value),
-            None => Ok(DetachedValue::scalar(dynwinrt::WinRTValue::I32(0))),
-        })?;
+        let is_create_ref = self.0.is_memory_buffer_create_reference();
+        let value =
+            self.invoke_detached_with(py, obj, args, operation, move |receiver, results| {
+                match results.into_iter().next() {
+                    Some(value) => {
+                        let mut detached = DetachedValue::resolve(value)?;
+                        if is_create_ref && detached.value.as_object().is_some() {
+                            let weak_parent = WeakParent::from_object(receiver);
+                            let parent_agile = weak_parent.is_none()
+                                || receiver.cast::<windows::core::imp::IAgileObject>().is_ok();
+                            detached = detached.with_weak_parent(weak_parent, parent_agile);
+                        }
+                        Ok(detached)
+                    }
+                    None => Ok(DetachedValue::scalar(dynwinrt::WinRTValue::I32(0))),
+                }
+            })?;
         tracked_detached_value(py, value)
     }
 
@@ -2255,12 +2309,27 @@ impl DynWinRTMethodHandle {
         obj: &Bound<'_, DynWinRTValue>,
         args: Vec<Py<DynWinRTValue>>,
     ) -> PyResult<Vec<Py<DynWinRTValue>>> {
-        let results = self.invoke_detached_with(py, obj, args, "invoke_all()", |results| {
-            results
-                .into_iter()
-                .map(DetachedValue::resolve)
-                .collect::<dynwinrt::Result<Vec<_>>>()
-        })?;
+        let is_create_ref = self.0.is_memory_buffer_create_reference();
+        let results =
+            self.invoke_detached_with(py, obj, args, "invoke_all()", move |receiver, results| {
+                let mut resolved = results
+                    .into_iter()
+                    .map(DetachedValue::resolve)
+                    .collect::<dynwinrt::Result<Vec<_>>>()?;
+                if is_create_ref
+                    && let Some(first) = resolved.first_mut()
+                    && first.value.as_object().is_some()
+                {
+                    let weak_parent = WeakParent::from_object(receiver);
+                    let parent_agile = weak_parent.is_none()
+                        || receiver.cast::<windows::core::imp::IAgileObject>().is_ok();
+                    if weak_parent.is_some() && !parent_agile {
+                        first.agile = false;
+                    }
+                    first.weak_parent = weak_parent;
+                }
+                Ok(resolved)
+            })?;
         results
             .into_iter()
             .map(|value| tracked_detached_value(py, value))
@@ -2457,6 +2526,7 @@ pub struct DynWinRTValue(
     bool,
     pub(crate) Option<Arc<crate::async_runtime::SharedAsyncState>>,
     OnceLock<Arc<AtomicUsize>>,
+    Option<WeakParent>,
 );
 
 impl Clone for DynWinRTValue {
@@ -2468,6 +2538,7 @@ impl Clone for DynWinRTValue {
             self.3,
             self.4.clone(),
             OnceLock::new(),
+            self.6.clone(),
         )
     }
 }
@@ -2583,6 +2654,7 @@ enum BufferExportKind {
 fn acquire_winrt_buffer_lease(
     value: &dynwinrt::WinRTValue,
     kind: BufferExportKind,
+    parent: Option<&IUnknown>,
 ) -> dynwinrt::Result<WinRtBufferLease> {
     match kind {
         BufferExportKind::IBuffer => {
@@ -2591,7 +2663,7 @@ fn acquire_winrt_buffer_lease(
         BufferExportKind::MemoryBuffer => dynwinrt::acquire_memory_buffer_lease_from_buffer(value)
             .map(WinRtBufferLease::MemoryBuffer),
         BufferExportKind::MemoryBufferReference => {
-            dynwinrt::acquire_memory_buffer_lease_from_reference(value)
+            dynwinrt::acquire_memory_buffer_lease_from_reference_with_parent(value, parent)
                 .map(WinRtBufferLease::MemoryBuffer)
         }
         BufferExportKind::Auto => match dynwinrt::acquire_ibuffer_lease(value) {
@@ -2599,7 +2671,8 @@ fn acquire_winrt_buffer_lease(
             Err(dynwinrt::Error::WindowsError(err))
                 if err.code() == windows::Win32::Foundation::E_NOINTERFACE =>
             {
-                dynwinrt::acquire_memory_buffer_lease(value).map(WinRtBufferLease::MemoryBuffer)
+                dynwinrt::acquire_memory_buffer_lease_with_parent(value, parent)
+                    .map(WinRtBufferLease::MemoryBuffer)
             }
             Err(err) => Err(err),
         },
@@ -2660,20 +2733,26 @@ unsafe fn export_winrt_buffer_to_py_buffer(
         }
     }
 
-    let (pinned, owner_thread, release_any_thread, mut reserve) = {
+    let (pinned, weak_parent, owner_thread, release_any_thread, mut reserve) = {
         let value_ref = owner.try_borrow()?;
         value_ref.ensure_live()?;
         let exports = value_ref.increment_buffer_exports();
         (
             value_ref.0.clone(),
+            value_ref.6.clone(),
             value_ref.2,
             value_ref.3,
             ExportReserveGuard(Some(exports)),
         )
     };
-    let mut lease = detach_native(owner.py(), &pinned, move |pinned| {
-        acquire_winrt_buffer_lease(pinned, kind)
-    })
+    let mut lease = detach_native(
+        owner.py(),
+        (&pinned, weak_parent.as_ref()),
+        move |(pinned, weak_parent)| {
+            let parent = weak_parent.and_then(WeakParent::upgrade);
+            acquire_winrt_buffer_lease(pinned, kind, parent.as_ref())
+        },
+    )
     .map_err(map_dynwinrt_error)?;
     let len = pyo3::ffi::Py_ssize_t::try_from(lease.len()).map_err(|_| {
         PyBufferError::new_err(format!(
@@ -2900,6 +2979,7 @@ impl Drop for DynWinRTValue {
         {
             std::mem::forget(std::mem::replace(&mut self.0, dynwinrt::WinRTValue::Null));
             std::mem::forget(self.4.take());
+            std::mem::forget(self.6.take());
             log_unsafe_native_owner_drop();
         }
     }
@@ -3005,7 +3085,11 @@ pub(crate) fn tracked_detached_value(
     let owns_native = detached.value.contains_com_references();
     let output = Py::new(
         py,
-        DynWinRTValue::new_managed(detached.value, detached.agile),
+        DynWinRTValue::new_managed_with_parent(
+            detached.value,
+            detached.agile,
+            detached.weak_parent,
+        ),
     )?;
     if owns_native {
         track_native_owner(py, output.clone_ref(py).into_any())?;
@@ -3172,10 +3256,26 @@ impl DynWinRTValue {
 
     pub(crate) fn new(value: dynwinrt::WinRTValue) -> Self {
         let shared = Self::async_state_for(&value);
-        Self(value, Lifecycle::Live, None, false, shared, OnceLock::new())
+        Self(
+            value,
+            Lifecycle::Live,
+            None,
+            false,
+            shared,
+            OnceLock::new(),
+            None,
+        )
     }
 
     pub(crate) fn new_managed(value: dynwinrt::WinRTValue, release_any_thread: bool) -> Self {
+        Self::new_managed_with_parent(value, release_any_thread, None)
+    }
+
+    pub(crate) fn new_managed_with_parent(
+        value: dynwinrt::WinRTValue,
+        release_any_thread: bool,
+        weak_parent: Option<WeakParent>,
+    ) -> Self {
         let owner = current_native_owner_thread(value.contains_com_references());
         let shared = Self::async_state_for_with_agility(&value, release_any_thread);
         Self(
@@ -3185,6 +3285,7 @@ impl DynWinRTValue {
             release_any_thread,
             shared,
             OnceLock::new(),
+            weak_parent,
         )
     }
 
@@ -4049,9 +4150,11 @@ impl DynWinRTValue {
         if let Some(shared) = self.4.take() {
             shared.clear_raw_progress();
         }
+        let weak_parent = self.6.take();
         let value = std::mem::replace(&mut self.0, dynwinrt::WinRTValue::Null);
         self.1 = Lifecycle::Released;
         drop(value);
+        drop(weak_parent);
         Ok(())
     }
 
@@ -4072,16 +4175,17 @@ impl DynWinRTValue {
     /// COM QueryInterface — cast to a different interface.
     fn cast(slf: &Bound<'_, Self>, iid: &WinGUID) -> PyResult<Py<DynWinRTValue>> {
         let py = slf.py();
-        let (receiver, has_owner, release_any_thread) = {
+        let (receiver, has_owner, release_any_thread, weak_parent) = {
             let borrowed = slf.try_borrow()?;
             (
                 borrowed.pin_com_receiver("cast()")?,
                 borrowed.2.is_some(),
                 borrowed.3,
+                borrowed.6.clone(),
             )
         };
         let iid = iid.0;
-        let value = detach_native(py, &receiver, move |receiver| {
+        let mut value = detach_native(py, &receiver, move |receiver| {
             let casted = receiver.query(&iid)?;
             if has_owner {
                 Ok(DetachedValue::with_known_agility(
@@ -4093,6 +4197,7 @@ impl DynWinRTValue {
             }
         })
         .map_err(map_dynwinrt_error)?;
+        value.weak_parent = weak_parent;
         tracked_detached_value(py, value)
     }
 

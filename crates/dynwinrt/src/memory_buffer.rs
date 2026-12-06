@@ -44,18 +44,9 @@ struct IdentityState {
     closing: usize,
 }
 
-#[derive(Default)]
-struct LeaseRegistry {
-    identities: HashMap<usize, IdentityState>,
-    /// Tracks `child IMemoryBufferReference -> parent IMemoryBuffer` canonical
-    /// `IUnknown` identities for references created via `MethodHandle::invoke`
-    /// on `IMemoryBuffer::CreateReference`.
-    reference_parents: HashMap<usize, usize>,
-}
-
 static ACTIVE_LEASE_COUNT: AtomicUsize = AtomicUsize::new(0);
-static LEASE_REGISTRY: LazyLock<Mutex<LeaseRegistry>> =
-    LazyLock::new(|| Mutex::new(LeaseRegistry::default()));
+static LEASE_REGISTRY: LazyLock<Mutex<HashMap<usize, IdentityState>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 struct LeaseTracking {
     identity_key: usize,
@@ -63,21 +54,13 @@ struct LeaseTracking {
 }
 
 impl LeaseTracking {
-    fn register(identity_key: usize, track_registered_parent: bool) -> Result<Self> {
-        let mut registry = LEASE_REGISTRY
+    fn register(identity_key: usize, parent_key: Option<usize>) -> Result<Self> {
+        let parent_key = parent_key.filter(|&parent| parent != identity_key);
+        let mut identities = LEASE_REGISTRY
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let parent_key = if track_registered_parent {
-            registry
-                .reference_parents
-                .get(&identity_key)
-                .copied()
-                .filter(|&parent| parent != identity_key)
-        } else {
-            None
-        };
 
-        if let Some(state) = registry.identities.get(&identity_key)
+        if let Some(state) = identities.get(&identity_key)
             && state.closing > 0
         {
             return Err(Error::MemoryBufferInUse {
@@ -85,7 +68,7 @@ impl LeaseTracking {
             });
         }
         if let Some(parent) = parent_key
-            && let Some(state) = registry.identities.get(&parent)
+            && let Some(state) = identities.get(&parent)
             && state.closing > 0
         {
             return Err(Error::MemoryBufferInUse {
@@ -93,12 +76,12 @@ impl LeaseTracking {
             });
         }
 
-        registry.identities.entry(identity_key).or_default().leases += 1;
+        identities.entry(identity_key).or_default().leases += 1;
         if let Some(parent) = parent_key {
-            registry.identities.entry(parent).or_default().leases += 1;
+            identities.entry(parent).or_default().leases += 1;
         }
         ACTIVE_LEASE_COUNT.fetch_add(1, Ordering::Release);
-        drop(registry);
+        drop(identities);
         Ok(Self {
             identity_key,
             parent_key,
@@ -108,14 +91,14 @@ impl LeaseTracking {
 
 impl Drop for LeaseTracking {
     fn drop(&mut self) {
-        let mut registry = LEASE_REGISTRY
+        let mut identities = LEASE_REGISTRY
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for key in std::iter::once(self.identity_key).chain(self.parent_key) {
-            if let Some(entry) = registry.identities.get_mut(&key) {
+            if let Some(entry) = identities.get_mut(&key) {
                 entry.leases = entry.leases.saturating_sub(1);
                 if entry.leases == 0 && entry.closing == 0 {
-                    registry.identities.remove(&key);
+                    identities.remove(&key);
                 }
             }
         }
@@ -130,33 +113,19 @@ impl Drop for LeaseTracking {
 /// never block one another and synchronous `Closed` callbacks never deadlock.
 pub(crate) struct MemoryBufferCloseGuard {
     identity_key: usize,
-    succeeded: bool,
     _not_send: PhantomData<*const ()>,
-}
-
-impl MemoryBufferCloseGuard {
-    pub(crate) fn mark_succeeded(&mut self) {
-        self.succeeded = true;
-    }
 }
 
 impl Drop for MemoryBufferCloseGuard {
     fn drop(&mut self) {
-        let mut registry = LEASE_REGISTRY
+        let mut identities = LEASE_REGISTRY
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = registry.identities.get_mut(&self.identity_key) {
+        if let Some(entry) = identities.get_mut(&self.identity_key) {
             entry.closing = entry.closing.saturating_sub(1);
             if entry.leases == 0 && entry.closing == 0 {
-                registry.identities.remove(&self.identity_key);
+                identities.remove(&self.identity_key);
             }
-        }
-        if self.succeeded {
-            registry.reference_parents.remove(&self.identity_key);
-            let closed = self.identity_key;
-            registry
-                .reference_parents
-                .retain(|_, &mut parent| parent != closed);
         }
     }
 }
@@ -165,40 +134,31 @@ impl Drop for MemoryBufferCloseGuard {
 /// `IClosable::Close()` on `object`.
 pub(crate) fn enter_memory_buffer_close_guard(object: &IUnknown) -> Result<MemoryBufferCloseGuard> {
     let identity_key = canonical_identity_key(object)?;
-    let mut registry = LEASE_REGISTRY
+    let mut identities = LEASE_REGISTRY
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let entry = registry.identities.entry(identity_key).or_default();
+    let entry = identities.entry(identity_key).or_default();
     if entry.leases > 0 {
         let count = entry.leases;
         return Err(Error::MemoryBufferInUse { count });
     }
     entry.closing += 1;
-    drop(registry);
+    drop(identities);
     Ok(MemoryBufferCloseGuard {
         identity_key,
-        succeeded: false,
         _not_send: PhantomData,
     })
 }
 
-/// Record the parent `IMemoryBuffer` identity for an `IMemoryBufferReference`
-/// returned by `IMemoryBuffer::CreateReference()` so leasing the child also
-/// guards the parent against `IClosable::Close()`.
-pub(crate) fn register_memory_buffer_reference_parent(parent: &IUnknown, child: &IUnknown) {
-    let (Ok(parent_key), Ok(child_key)) = (
-        canonical_identity_key(parent),
-        canonical_identity_key(child),
-    ) else {
-        return;
+#[cfg(test)]
+fn registry_contains(object: &IUnknown) -> bool {
+    let Ok(key) = canonical_identity_key(object) else {
+        return false;
     };
-    if parent_key == child_key {
-        return;
-    }
-    let mut registry = LEASE_REGISTRY
+    LEASE_REGISTRY
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    registry.reference_parents.insert(child_key, parent_key);
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(&key)
 }
 
 /// Closes a newly created private `IMemoryBufferReference` if an error occurs
@@ -241,13 +201,10 @@ pub fn active_memory_buffer_lease_count(object: &IUnknown) -> Result<usize> {
         return Ok(0);
     }
     let key = canonical_identity_key(object)?;
-    let registry = LEASE_REGISTRY
+    let identities = LEASE_REGISTRY
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    Ok(registry
-        .identities
-        .get(&key)
-        .map_or(0, |state| state.leases))
+    Ok(identities.get(&key).map_or(0, |state| state.leases))
 }
 
 /// Reject `IClosable::Close()` while `object`'s canonical COM identity has an
@@ -318,6 +275,7 @@ pub struct MemoryBufferLease {
     access: Option<IMemoryBufferByteAccess>,
     reference: Option<IMemoryBufferReference>,
     owner: Option<IMemoryBuffer>,
+    parent_owner: Option<IUnknown>,
     close_reference_on_drop: bool,
     tracking: Option<LeaseTracking>,
     ptr: *mut u8,
@@ -392,6 +350,23 @@ impl MemoryBufferLease {
         }
     }
 
+    /// Acquire a lease directly from an existing `IMemoryBufferReference`,
+    /// optionally guarding a live parent `IMemoryBuffer` against
+    /// `IClosable::Close()` strictly for the duration of this lease.
+    pub fn from_reference_with_parent(
+        reference: &IUnknown,
+        parent: Option<&IUnknown>,
+    ) -> Result<Self> {
+        let reference: IMemoryBufferReference = reference.cast().map_err(Error::WindowsError)?;
+        acquire_from_imemory_buffer_reference(reference, parent)
+    }
+
+    /// Acquire a lease directly from an existing `IMemoryBufferReference`
+    /// without a parent `IMemoryBuffer` guard.
+    pub fn from_reference(reference: &IUnknown) -> Result<Self> {
+        Self::from_reference_with_parent(reference, None)
+    }
+
     /// Leak the underlying COM interfaces without invoking `Close()` or
     /// `Release()`, while still unregistering active-lease tracking.
     ///
@@ -401,6 +376,7 @@ impl MemoryBufferLease {
         std::mem::forget(self.access.take());
         std::mem::forget(self.reference.take());
         std::mem::forget(self.owner.take());
+        std::mem::forget(self.parent_owner.take());
         self.close_reference_on_drop = false;
         drop(self.tracking.take());
     }
@@ -417,13 +393,13 @@ impl Drop for MemoryBufferLease {
             }
             drop(self.reference.take());
         }
-        // Unregister the canonical IUnknown identity BEFORE dropping the
-        // tracked COM owner (`owner` for IMemoryBuffer leases, `reference` for
-        // IMemoryBufferReference leases) so its address cannot be recycled
-        // while still present in ACTIVE_LEASE_IDENTITIES.
+        // Unregister the canonical IUnknown identities BEFORE dropping the
+        // tracked COM owners (`owner`, `parent_owner`, `reference`) so their
+        // addresses cannot be recycled while still present in LEASE_REGISTRY.
         drop(self.tracking.take());
         drop(self.reference.take());
         drop(self.owner.take());
+        drop(self.parent_owner.take());
     }
 }
 
@@ -441,7 +417,7 @@ pub fn acquire_memory_buffer_lease_from_buffer(value: &WinRTValue) -> Result<Mem
 fn acquire_from_imemory_buffer(buffer: IMemoryBuffer) -> Result<MemoryBufferLease> {
     let owner_unknown: IUnknown = buffer.cast().map_err(Error::WindowsError)?;
     let identity_key = canonical_identity_key(&owner_unknown)?;
-    let tracking = LeaseTracking::register(identity_key, false)?;
+    let tracking = LeaseTracking::register(identity_key, None)?;
 
     let reference = buffer.CreateReference().map_err(Error::WindowsError)?;
     let rollback = CloseReferenceOnDrop(Some(reference));
@@ -452,6 +428,7 @@ fn acquire_from_imemory_buffer(buffer: IMemoryBuffer) -> Result<MemoryBufferLeas
         access: Some(access),
         reference: Some(reference),
         owner: Some(buffer),
+        parent_owner: None,
         close_reference_on_drop: true,
         tracking: Some(tracking),
         ptr,
@@ -460,31 +437,48 @@ fn acquire_from_imemory_buffer(buffer: IMemoryBuffer) -> Result<MemoryBufferLeas
 }
 
 /// Acquire a [`MemoryBufferLease`] directly from an existing
-/// `Windows.Foundation.IMemoryBufferReference` via `IMemoryBufferByteAccess::GetBuffer`.
+/// `Windows.Foundation.IMemoryBufferReference` via `IMemoryBufferByteAccess::GetBuffer`,
+/// optionally tracking a live parent `IMemoryBuffer` strictly for the duration
+/// of this lease.
 ///
 /// The caller retains closing ownership of the reference; dropping the lease
 /// releases the COM references without calling `IClosable::Close()`.
 ///
-/// When the `IMemoryBufferReference` was obtained through `dynwinrt` via
-/// `IMemoryBuffer::CreateReference()`, leasing it also tracks and guards the
-/// parent `IMemoryBuffer`'s canonical identity against `IClosable::Close()`.
-/// For externally obtained references whose parent was never observed by
-/// `dynwinrt` (WinRT `IMemoryBufferReference` exposes no `GetParent` COM API),
-/// only `IMemoryBufferReference::Close()` is guarded.
-pub fn acquire_memory_buffer_lease_from_reference(value: &WinRTValue) -> Result<MemoryBufferLease> {
+/// When `parent` is `Some`, the lease retains a COM reference to `parent` and
+/// guards both `reference` and `parent` against `IClosable::Close()` until the
+/// lease drops (eliminating any global parent-child map or pointer-reuse ABA).
+/// For externally obtained references whose parent cannot be supplied (WinRT
+/// `IMemoryBufferReference` exposes no `GetParent` COM API), pass `None` to
+/// guard `reference`'s own `Close()`.
+pub fn acquire_memory_buffer_lease_from_reference_with_parent(
+    value: &WinRTValue,
+    parent: Option<&IUnknown>,
+) -> Result<MemoryBufferLease> {
     let object = value
         .as_object()
         .ok_or_else(|| Error::ExpectedMemoryBuffer(value.get_type_kind()))?;
-    let reference: IMemoryBufferReference = object.cast().map_err(Error::WindowsError)?;
-    acquire_from_imemory_buffer_reference(reference)
+    MemoryBufferLease::from_reference_with_parent(&object, parent)
+}
+
+/// Acquire a [`MemoryBufferLease`] directly from an existing
+/// `Windows.Foundation.IMemoryBufferReference` without a parent `IMemoryBuffer`
+/// guard.
+pub fn acquire_memory_buffer_lease_from_reference(value: &WinRTValue) -> Result<MemoryBufferLease> {
+    acquire_memory_buffer_lease_from_reference_with_parent(value, None)
 }
 
 fn acquire_from_imemory_buffer_reference(
     reference: IMemoryBufferReference,
+    parent: Option<&IUnknown>,
 ) -> Result<MemoryBufferLease> {
     let ref_unknown: IUnknown = reference.cast().map_err(Error::WindowsError)?;
     let identity_key = canonical_identity_key(&ref_unknown)?;
-    let tracking = LeaseTracking::register(identity_key, true)?;
+    let parent_owner = parent.cloned();
+    let parent_key = parent_owner
+        .as_ref()
+        .map(canonical_identity_key)
+        .transpose()?;
+    let tracking = LeaseTracking::register(identity_key, parent_key)?;
 
     let (access, ptr, len) = query_byte_span(&reference)?;
 
@@ -492,6 +486,7 @@ fn acquire_from_imemory_buffer_reference(
         access: Some(access),
         reference: Some(reference),
         owner: None,
+        parent_owner,
         close_reference_on_drop: false,
         tracking: Some(tracking),
         ptr,
@@ -500,22 +495,31 @@ fn acquire_from_imemory_buffer_reference(
 }
 
 /// Acquire a [`MemoryBufferLease`] from either a `Windows.Foundation.IMemoryBuffer`
-/// or a `Windows.Foundation.IMemoryBufferReference`.
-///
-/// Tries `IMemoryBuffer` first and falls back to `IMemoryBufferReference` only on
-/// `E_NOINTERFACE`; any other error propagates immediately.
-pub fn acquire_memory_buffer_lease(value: &WinRTValue) -> Result<MemoryBufferLease> {
+/// or a `Windows.Foundation.IMemoryBufferReference`, optionally passing a live
+/// parent `IMemoryBuffer` for the `IMemoryBufferReference` branch.
+pub fn acquire_memory_buffer_lease_with_parent(
+    value: &WinRTValue,
+    parent: Option<&IUnknown>,
+) -> Result<MemoryBufferLease> {
     let object = value
         .as_object()
         .ok_or_else(|| Error::ExpectedMemoryBuffer(value.get_type_kind()))?;
     match object.cast::<IMemoryBuffer>() {
         Ok(buffer) => acquire_from_imemory_buffer(buffer),
         Err(err) if err.code() == E_NOINTERFACE => {
-            let reference: IMemoryBufferReference = object.cast().map_err(Error::WindowsError)?;
-            acquire_from_imemory_buffer_reference(reference)
+            MemoryBufferLease::from_reference_with_parent(&object, parent)
         }
         Err(err) => Err(Error::WindowsError(err)),
     }
+}
+
+/// Acquire a [`MemoryBufferLease`] from either a `Windows.Foundation.IMemoryBuffer`
+/// or a `Windows.Foundation.IMemoryBufferReference`.
+///
+/// Tries `IMemoryBuffer` first and falls back to `IMemoryBufferReference` only on
+/// `E_NOINTERFACE`; any other error propagates immediately.
+pub fn acquire_memory_buffer_lease(value: &WinRTValue) -> Result<MemoryBufferLease> {
+    acquire_memory_buffer_lease_with_parent(value, None)
 }
 
 #[cfg(test)]
@@ -1105,16 +1109,38 @@ mod tests {
         let close_method = iclosable.method(6).unwrap();
 
         let imem_obj: IMemoryBuffer = buffer.cast()?;
+        let parent_unk: IUnknown = buffer.cast()?;
+        let weak_parent = parent_unk.downgrade()?;
+
+        // Repeatedly creating and dropping IMemoryBufferReference objects
+        // without Close() must never insert entries into LEASE_REGISTRY.
+        for _ in 0..64 {
+            let dropped = create_ref
+                .invoke(imem_obj.as_raw(), &[])?
+                .into_iter()
+                .next()
+                .unwrap();
+            let dropped_unk = dropped.as_object().unwrap();
+            assert!(!registry_contains(&dropped_unk));
+            assert!(!registry_contains(&parent_unk));
+        }
+
         let ref_val = create_ref
             .invoke(imem_obj.as_raw(), &[])?
             .into_iter()
             .next()
             .unwrap();
-        let ref_closable: IClosable = ref_val.as_object().unwrap().cast()?;
+        let ref_unk = ref_val.as_object().unwrap();
+        let ref_closable: IClosable = ref_unk.cast()?;
         let buf_closable: IClosable = buffer.cast()?;
 
-        // Acquire ONLY the child IMemoryBufferReference lease (NO parent lease!).
-        let mut ref_lease = acquire_memory_buffer_lease(&ref_val)?;
+        // Acquire ONLY the child IMemoryBufferReference lease using the weak
+        // parent handle (NO parent lease held!).
+        let resolved_parent = weak_parent.upgrade();
+        assert!(resolved_parent.is_some());
+        let mut ref_lease =
+            MemoryBufferLease::from_reference_with_parent(&ref_unk, resolved_parent.as_ref())?;
+        drop(resolved_parent);
         unsafe {
             *ref_lease.as_mut_ptr().add(0) = 0x5A;
         }
@@ -1133,6 +1159,10 @@ mod tests {
         drop(ref_lease);
         close_method.invoke(ref_closable.as_raw(), &[])?;
         close_method.invoke(buf_closable.as_raw(), &[])?;
+
+        // Dropping all strong refs to parent allows weak_parent.upgrade() -> None.
+        drop((imem_obj, parent_unk, buf_closable, buffer));
+        assert!(weak_parent.upgrade().is_none());
         Ok(())
     }
 

@@ -67,13 +67,18 @@ impl MethodHandle {
         self.vtable_index
     }
 
+    /// True when this method handle targets `Windows.Foundation.IMemoryBuffer::CreateReference`.
+    pub fn is_memory_buffer_create_reference(&self) -> bool {
+        self.is_memory_buffer_create_reference
+    }
+
     /// Invoke this method on the given COM object with the provided arguments.
     pub fn invoke(
         &self,
         obj: *mut std::ffi::c_void,
         args: &[WinRTValue],
     ) -> crate::result::Result<Vec<WinRTValue>> {
-        let mut close_guard = if self.is_closable_close
+        let _close_guard = if self.is_closable_close
             && let Some(object) = unsafe { windows_core::IUnknown::from_raw_borrowed(&obj) }
         {
             Some(crate::memory_buffer::enter_memory_buffer_close_guard(
@@ -82,20 +87,9 @@ impl MethodHandle {
         } else {
             None
         };
-        let results = self
-            .method
+        self.method
             .call_dynamic(obj, args)
-            .map_err(crate::result::Error::WindowsError)?;
-        if let Some(guard) = close_guard.as_mut() {
-            guard.mark_succeeded();
-        }
-        if self.is_memory_buffer_create_reference
-            && let Some(parent) = unsafe { windows_core::IUnknown::from_raw_borrowed(&obj) }
-            && let Some(WinRTValue::Object(child)) = results.first()
-        {
-            crate::memory_buffer::register_memory_buffer_reference_parent(parent, child);
-        }
-        Ok(results)
+            .map_err(crate::result::Error::WindowsError)
     }
 
     // --- Fast getter paths: zero Vec/WinRTValue allocation ---

@@ -2137,6 +2137,24 @@ def test_memory_buffer_and_reference_zero_copy_memoryview_and_close_guard():
     child_ref.release()
     parent_mem.release()
 
+    # Weak provenance on child_ref must NOT keep parent MemoryBuffer alive when
+    # dropped, and leasing child_ref after `del parent` still works cleanly.
+    ephemeral_mem, eph_create_ref, eph_close, _, _, _ = _create_memory_buffer_handles(16)
+    mem_weak = weakref.ref(ephemeral_mem)
+    eph_ref = eph_create_ref.invoke(ephemeral_mem.cast(iid_mem_buf), [])
+    # Repeatedly dropping references without Close() must not leak or retain state.
+    for _ in range(64):
+        _ = eph_create_ref.invoke(ephemeral_mem.cast(iid_mem_buf), [])
+    del ephemeral_mem
+    gc.collect()
+    assert mem_weak() is None
+    with eph_ref.as_memoryview() as mv_after_parent_drop:
+        assert len(mv_after_parent_drop) == 16
+        mv_after_parent_drop[:4] = b"LIVE"
+        assert bytes(mv_after_parent_drop[:4]) == b"LIVE"
+    eph_close.invoke(eph_ref.cast(iid_closable), [])
+    eph_ref.release()
+
     # Zero-length MemoryBuffer exports a valid 0-byte writable memoryview.
     zero_mem, _, zero_close, _, _, _ = _create_memory_buffer_handles(0)
     with zero_mem.as_memoryview() as zero_mv:

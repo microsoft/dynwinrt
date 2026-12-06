@@ -310,8 +310,13 @@ PEP 3118 `T{...}` format strings with explicit padding), sharing its contiguous
 for single-`memcpy` ingestion from any contiguous 1D Python buffer
 (`bytes`, `bytearray`, `memoryview`, `array.array`, `ctypes` arrays, or NumPy
 `ndarray`), validating contiguity, item size, little-endian PEP 3118 format,
-and struct field layout, and normalizing `bool` fields to `0`/`1`. Active
-`memoryview`s over a `DynWinRTArray` guard `release()` with `BufferError`.
+and struct field layout, and normalizing `bool` fields to `0`/`1`. On
+free-threaded Python (`3.14t`/`3.15t`), `from_buffer()` uses CPython critical
+sections around `PyBuffer_ToContiguous`; callers sharing a writable
+`memoryview` or NumPy buffer across threads must still synchronize concurrent
+mutations during `from_buffer()` (matching CPython's `PyBuffer_ToContiguous` /
+`bytes(mv)` semantics). Active `memoryview`s over a `DynWinRTArray` guard
+`release()` with `BufferError`.
 
 Byte conversion can be repeated in independent `RoApartment` scopes. Buffer
 creation uses a call-local activation factory, so it does not retain a stale
