@@ -2588,3 +2588,218 @@ assert.equal(tokenObj.released, 1);
         serde_json::to_string(&retry_js).unwrap(),
     ));
 }
+
+#[test]
+fn review_round3_symmetric_lossy_overloads_and_intermediate_box_struct_release() {
+    // 1. Symmetric lossy distinction: pick(Int32[], Byte[]) (spec 70) sorts ahead of pick(Byte[], Int32) (spec 60)
+    let sym_class = ClassMeta {
+        namespace: "Tests".into(),
+        name: "SymPicker".into(),
+        full_name: "Tests.SymPicker".into(),
+        default_interface: Some(InterfaceMeta {
+            namespace: "Tests".into(),
+            name: "ISymPicker".into(),
+            iid: "55550000-0000-0000-0000-000000000001".into(),
+            methods: vec![
+                MethodMeta {
+                    name: "Pick".into(),
+                    raw_name: "PickBytesAndInt".into(),
+                    vtable_index: 6,
+                    params: vec![
+                        param("bytes", TypeMeta::Array(Box::new(TypeMeta::U8))),
+                        param("count", TypeMeta::I32),
+                    ],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Pick".into(),
+                    raw_name: "PickIntsAndBytes".into(),
+                    vtable_index: 7,
+                    params: vec![
+                        param("ints", TypeMeta::Array(Box::new(TypeMeta::I32))),
+                        param("bytes", TypeMeta::Array(Box::new(TypeMeta::U8))),
+                    ],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let sym_js = render_js::render(&project::project_class(
+        &Default::default(),
+        &sym_class,
+        &HashSet::from(["SymPicker".into()]),
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+
+    // 2. Intermediate handle release inside boxReference(...) and _packX(...).toValue()
+    let iref_u32 = TypeMeta::Parameterized {
+        namespace: "Windows.Foundation".into(),
+        name: "IReference`1".into(),
+        piid: "61c17706-2d65-11e0-9ae8-d48564015472".into(),
+        args: vec![TypeMeta::U32],
+    };
+    let vec_iref = InterfaceMeta {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IVector_IReference_UInt32".into(),
+        iid: PIID_IVECTOR.into(),
+        generic_piid: Some(PIID_IVECTOR.into()),
+        generic_args: vec![iref_u32.clone()],
+        methods: vec![MethodMeta {
+            name: "Append".into(),
+            raw_name: "Append".into(),
+            vtable_index: 6,
+            params: vec![param("value", iref_u32)],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let named_record = TypeMeta::Struct {
+        namespace: "Tests".into(),
+        name: "NamedRecord".into(),
+        fields: vec![FieldMeta {
+            name: "Label".into(),
+            typ: TypeMeta::String,
+        }],
+    };
+    let vec_struct = InterfaceMeta {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IVector_NamedRecord".into(),
+        iid: PIID_IVECTOR.into(),
+        generic_piid: Some(PIID_IVECTOR.into()),
+        generic_args: vec![named_record.clone()],
+        methods: vec![MethodMeta {
+            name: "Append".into(),
+            raw_name: "Append".into(),
+            vtable_index: 6,
+            params: vec![param("value", named_record)],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let vec_iref_js = render_js::render(&project::project_interface(
+        &Default::default(),
+        &vec_iref,
+        &HashSet::from(["IVector_IReference_UInt32".into()]),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    let vec_struct_js = render_js::render(&project::project_interface(
+        &Default::default(),
+        &vec_struct,
+        &HashSet::from(["IVector_NamedRecord".into()]),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+
+    run_node(&format!(
+        r#"
+const assert = require('node:assert/strict');
+
+// --- 1. Symmetric lossy overload matching ---
+class DynWinRtArray {{
+  static fromU8Values(v) {{ return {{ toValue: () => v }}; }}
+  static fromUint8Array(v) {{ return {{ toValue: () => v }}; }}
+  static fromI32Values(v) {{ return {{ toValue: () => v }}; }}
+}}
+const sig = {{ addIn() {{ return this; }}, addOut() {{ return this; }} }};
+const symRuntime = {{
+  WinGuid: {{ parse: v => v }},
+  DynWinRtType: {{
+    u8() {{}}, i32() {{}}, arrayType() {{}},
+    registerInterface() {{
+      return {{
+        addMethod() {{ return this; }},
+        method(slot) {{ return {{ invoke() {{ return {{ toNumber: () => slot }}; }} }}; }},
+      }};
+    }},
+  }},
+  DynWinRtMethodSig: function() {{ return sig; }},
+  DynWinRtArray,
+  DynWinRtValue: {{ i32: v => v }},
+}};
+const lifetime = {{
+  trackProjectedValue: v => v,
+  castProjectedValueBorrowed: (v, iid) => v.cast(iid),
+  castProjectedValueOwned: (v, iid) => {{ const p = v.cast(iid); if (p !== v) v.release(); return p; }},
+}};
+const symMod = {{}};
+new Function('exports', 'require', {})(symMod, (id) =>
+  id === '@microsoft/dynwinrt' ? symRuntime : lifetime
+);
+const picker = Object.assign(Object.create(symMod.SymPicker.prototype), {{ _obj: {{}} }});
+assert.equal(picker.pick([1], 2), 6, 'pick([1], 2) must NOT be hijacked by pick(Int32[], Byte[])');
+assert.equal(picker.pick(new Uint8Array([1]), 2), 6);
+assert.equal(picker.pick([1], [2]), 7);
+assert.equal(picker.pick([1], new Uint8Array([2])), 7);
+
+// --- 2. Intermediate boxReference payload & _packX struct release ---
+let valsCreated = 0, valsReleased = 0;
+let structsCreated = 0, structsReleased = 0;
+class TrackedValue {{
+  constructor(tag) {{ this.tag = tag; this.released = 0; valsCreated++; }}
+  cast(iid) {{ return new TrackedValue('cast:' + this.tag + ':' + iid); }}
+  release() {{ if (this.released === 0) valsReleased++; this.released++; }}
+  static u32(n) {{ return new TrackedValue('u32:' + n); }}
+  static nullValue() {{ return new TrackedValue('null'); }}
+  static boxReference(payload) {{
+    assert.equal(payload.released, 0, 'payload must still be live during boxReference');
+    return new TrackedValue('boxed:' + payload.tag);
+  }}
+  static createVector(items) {{
+    for (const item of items) assert.equal(item.released, 0);
+    return new TrackedValue('vec');
+  }}
+}}
+class TrackedStruct {{
+  constructor() {{ this.released = 0; structsCreated++; }}
+  setHstring(_idx, v) {{ this.label = v; }}
+  toValue() {{
+    assert.equal(this.released, 0, 'struct must still be live during toValue');
+    return new TrackedValue('struct:' + this.label);
+  }}
+  release() {{ if (this.released === 0) structsReleased++; this.released++; }}
+}}
+const collRuntime = {{
+  WinGuid: {{ parse: v => v }},
+  DynWinRtType: {{
+    u32() {{}}, hstring() {{}}, structType() {{}},
+    parameterized(piid) {{ return {{ iid: () => piid }}; }},
+    registerInterface() {{ return {{ addMethod() {{ return this; }}, method() {{ return {{ invoke() {{}} }}; }} }}; }},
+  }},
+  DynWinRtMethodSig: function() {{ return sig; }},
+  DynWinRtValue: TrackedValue,
+  DynWinRtStruct: {{ create: () => new TrackedStruct() }},
+}};
+const irefMod = {{}}, structMod = {{}};
+new Function('exports', 'require', {})(irefMod, (id) =>
+  id === '@microsoft/dynwinrt' ? collRuntime : lifetime
+);
+new Function('exports', 'require', {})(structMod, (id) =>
+  id === '@microsoft/dynwinrt' ? collRuntime : lifetime
+);
+
+const v1 = irefMod.IVector_IReference_UInt32.create([42, null]);
+v1._obj.release();
+assert.equal(valsCreated, 5, 'u32 payload + boxed ref + null + raw vec + cast view');
+assert.equal(valsReleased, valsCreated, 'boxReference intermediate payload and boxed values must all be released');
+
+const v2 = structMod.IVector_NamedRecord.create([{{ label: 'alpha' }}, {{ label: 'beta' }}]);
+v2._obj.release();
+assert.equal(structsCreated, 2, 'two _packNamedRecord structs created');
+assert.equal(structsReleased, 2, 'every intermediate _packNamedRecord DynWinRtStruct must be released');
+assert.equal(valsReleased, valsCreated, 'every struct value, raw vec, and view must be released');
+"#,
+        serde_json::to_string(&sym_js).unwrap(),
+        serde_json::to_string(&vec_iref_js).unwrap(),
+        serde_json::to_string(&vec_struct_js).unwrap(),
+    ));
+}

@@ -567,16 +567,19 @@ impl<'a> DispatchCandidate<'a> {
 }
 
 fn is_lossy_distinction(current: Option<&JsArgumentKind>, peer: Option<&JsArgumentKind>) -> bool {
-    matches!(
-        (current, peer),
-        (
-            Some(JsArgumentKind::ByteArray),
-            Some(JsArgumentKind::Array | JsArgumentKind::Vector { .. })
-        ) | (
-            Some(JsArgumentKind::BigInt { .. }),
-            Some(JsArgumentKind::Number)
+    let pair_overlaps = |a: Option<&JsArgumentKind>, b: Option<&JsArgumentKind>| {
+        matches!(
+            (a, b),
+            (
+                Some(JsArgumentKind::ByteArray),
+                Some(JsArgumentKind::Array | JsArgumentKind::Vector { .. })
+            ) | (
+                Some(JsArgumentKind::BigInt { .. }),
+                Some(JsArgumentKind::Number)
+            )
         )
-    )
+    };
+    pair_overlaps(current, peer) || pair_overlaps(peer, current)
 }
 
 fn same_arity_condition(

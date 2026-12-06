@@ -370,8 +370,9 @@ mod tests {
         };
 
         assert!(
-            wrap_arg("value", &reference(TypeMeta::String))
-                .contains("boxReference(DynWinRtValue.hstring(value), DynWinRtType.hstring())")
+            wrap_arg("value", &reference(TypeMeta::String)).contains(
+                "((_p) => { try { return DynWinRtValue.boxReference(_p, DynWinRtType.hstring()); } finally { _p.release(); } })(DynWinRtValue.hstring(value))"
+            )
         );
         assert!(
             wrap_arg(
@@ -382,7 +383,9 @@ mod tests {
                     fields: vec![],
                 })
             )
-            .contains("_packPoint(value).toValue()")
+            .contains(
+                "((_s) => { try { return _s.toValue(); } finally { _s.release(); } })(_packPoint(value))"
+            )
         );
         assert!(
             wrap_arg(

@@ -430,6 +430,12 @@ fn mark_owned(expr: String, own_fn: Option<&str>) -> String {
     }
 }
 
+fn pack_struct_to_value(struct_name: &str, value_expr: &str) -> String {
+    format!(
+        "((_s) => {{ try {{ return _s.toValue(); }} finally {{ _s.release(); }} }})(_pack{struct_name}({value_expr}))"
+    )
+}
+
 fn wrap_arg_impl(
     context: &JavaScriptProjectionContext,
     name: &str,
@@ -441,7 +447,9 @@ fn wrap_arg_impl(
         let wrapped = wrap_reference_value(context, "value", inner);
         let null_val = mark_owned("DynWinRtValue.nullValue()".into(), own_fn);
         let boxed = mark_owned(
-            format!("DynWinRtValue.boxReference({wrapped}, {value_type})"),
+            format!(
+                "((_p) => {{ try {{ return DynWinRtValue.boxReference(_p, {value_type}); }} finally {{ _p.release(); }} }})({wrapped})"
+            ),
             own_fn,
         );
         return format!(
@@ -620,7 +628,7 @@ fn wrap_arg_impl(
         }
         TypeMeta::Struct {
             name: struct_name, ..
-        } => mark_owned(format!("_pack{}({}).toValue()", struct_name, name), own_fn),
+        } => mark_owned(pack_struct_to_value(struct_name, name), own_fn),
         _ => name.to_string(),
     }
 }
@@ -654,7 +662,7 @@ fn wrap_reference_value(
         } if struct_name == "HResult" => format!("DynWinRtValue.hresult({})", name),
         TypeMeta::Struct {
             name: struct_name, ..
-        } => format!("_pack{}({}).toValue()", struct_name, name),
+        } => pack_struct_to_value(struct_name, name),
         _ => panic!("unsupported IReference inner type: {:?}", typ),
     }
 }
@@ -705,9 +713,7 @@ fn vector_item_wrap_expr(
         TypeMeta::Struct { name, .. } if name == "HResult" => {
             format!("DynWinRtValue.hresult({})", var)
         }
-        TypeMeta::Struct { name, .. } if name != "HResult" => {
-            format!("_pack{}({}).toValue()", name, var)
-        }
+        TypeMeta::Struct { name, .. } if name != "HResult" => pack_struct_to_value(name, var),
         TypeMeta::String => format!("DynWinRtValue.hstring({})", var),
         TypeMeta::Bool => format!("DynWinRtValue.boolValue({})", var),
         TypeMeta::Enum { underlying, .. } => vector_item_wrap_expr(
@@ -1067,7 +1073,7 @@ mod tests {
                     fields: vec![],
                 }
             ),
-            "_packSortEntry(_i).toValue()"
+            "((_s) => { try { return _s.toValue(); } finally { _s.release(); } })(_packSortEntry(_i))"
         );
     }
 }

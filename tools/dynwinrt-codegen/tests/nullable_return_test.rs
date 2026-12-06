@@ -179,9 +179,9 @@ fn ireference_values_are_projected_as_native_nullable_values() {
             && js.contains("(__get_releaseProjected())(_ref)"),
         "JavaScript IReference getter must unbox nullable values and release the temporary wrapper:\n{js}"
     );
-    assert!(
-        js.contains("DynWinRtValue.boxReference(DynWinRtValue.u32(value), DynWinRtType.u32())")
-    );
+    assert!(js.contains(
+        "((_p) => { try { return DynWinRtValue.boxReference(_p, DynWinRtType.u32()); } finally { _p.release(); } })(DynWinRtValue.u32(value))"
+    ));
     assert!(dts.contains("get day(): number | null;"));
     assert!(dts.contains("set day(value: number | null | IReference_UInt32);"));
 }

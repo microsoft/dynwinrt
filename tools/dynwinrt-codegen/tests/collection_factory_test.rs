@@ -121,7 +121,7 @@ fn collection_factories_preserve_projected_references_and_struct_packing() {
         assert!(factory.contains("value == null ? _own(DynWinRtValue.nullValue())"));
         assert!(factory.contains("value instanceof DynWinRtValue ? value : value?._obj"));
         assert!(factory.contains(
-            "_own(DynWinRtValue.boxReference(DynWinRtValue.u32(value), DynWinRtType.u32()))"
+            "_own(((_p) => { try { return DynWinRtValue.boxReference(_p, DynWinRtType.u32()); } finally { _p.release(); } })(DynWinRtValue.u32(value)))"
         ));
     }
 
@@ -147,7 +147,7 @@ fn collection_factories_preserve_projected_references_and_struct_packing() {
                     typ: TypeMeta::I64,
                 }],
             },
-            "_packDateTime(i).toValue()",
+            "((_s) => { try { return _s.toValue(); } finally { _s.release(); } })(_packDateTime(i))",
         ),
         (
             TypeMeta::Struct {

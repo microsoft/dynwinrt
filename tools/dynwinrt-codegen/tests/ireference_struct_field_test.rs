@@ -167,7 +167,7 @@ fn synthetic_ireference_point_field_uses_native_optional_projection() {
     );
     assert!(
         js.contains(
-            "DynWinRtValue.boxReference(_packPoint(value).toValue(), DynWinRtType.structType('Windows.Foundation.Point', [DynWinRtType.f32(), DynWinRtType.f32()]))"
+            "((_p) => { try { return DynWinRtValue.boxReference(_p, DynWinRtType.structType('Windows.Foundation.Point', [DynWinRtType.f32(), DynWinRtType.f32()])); } finally { _p.release(); } })(((_s) => { try { return _s.toValue(); } finally { _s.release(); } })(_packPoint(value)))"
         ),
         "{js}"
     );
@@ -447,7 +447,7 @@ fn sdk_http_progress_ireference_u64_fields_are_native_optional_values() {
             && js.contains("return _ref.value;")
             && js.contains("(__get_releaseProjected())(_ref)")
             && js.contains(
-                "DynWinRtValue.boxReference(DynWinRtValue.u64(value), DynWinRtType.u64())"
+                "((_p) => { try { return DynWinRtValue.boxReference(_p, DynWinRtType.u64()); } finally { _p.release(); } })(DynWinRtValue.u64(value))"
             ),
         "{js}"
     );
