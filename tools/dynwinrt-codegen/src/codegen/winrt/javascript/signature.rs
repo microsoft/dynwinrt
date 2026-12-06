@@ -602,26 +602,23 @@ fn wrap_arg_impl(
                 Some(CollectionInput::IterableMap(key, value, pair)) => {
                     let key_type = ts_dynwinrt_type(context, key);
                     let val_type = ts_dynwinrt_type(context, value);
-                    let k_wrap = vector_item_wrap_expr(context, "_k", key);
-                    let v_wrap = vector_item_wrap_expr(context, "_v", value);
+                    let k_wrap = wrap_owned_arg(context, "_k", key, "_own");
+                    let v_wrap = wrap_owned_arg(context, "_v", value, "_own");
                     let pair_type = ts_dynwinrt_type(context, pair);
-                    let pair_wrap = vector_item_wrap_expr(context, "_i", pair);
+                    let pair_wrap = wrap_owned_arg(context, "_i", pair, "_own");
                     let target_iid_expr = format!("{}.iid()", ts_dynwinrt_type(context, typ));
                     let reference =
                         nullable_reference_cast_expr_impl(name, &target_iid_expr, own_fn);
                     let null_val = mark_owned("DynWinRtValue.nullValue()".into(), own_fn);
-                    let map = format!(
-                        "DynWinRtValue.createMap([...{name}.keys()].map(_k => {k_wrap}), [...{name}.values()].map(_v => {v_wrap}), {key_type}, {val_type})"
-                    );
                     let map_expr = mark_owned(
                         format!(
-                            "((value) => {{ try {{ return value.cast({target_iid_expr}); }} finally {{ value.release(); }} }})({map})"
+                            "(() => {{ const _keys = []; const _values = []; const _owned = []; const _own = (w) => (_owned.push(w), w); let _map; try {{ for (const [_k, _v] of {name}.entries()) {{ _keys.push({k_wrap}); _values.push({v_wrap}); }} _map = DynWinRtValue.createMap(_keys, _values, {key_type}, {val_type}); return _map.cast({target_iid_expr}); }} finally {{ _map?.release(); for (let _j = 0; _j < _owned.length; _j++) _owned[_j].release(); }} }})()"
                         ),
                         own_fn,
                     );
                     let vector_expr = mark_owned(
                         format!(
-                            "((value) => {{ try {{ return value.cast({target_iid_expr}); }} finally {{ value.release(); }} }})(DynWinRtValue.createVector({name}.map(_i => {pair_wrap}), {pair_type}))"
+                            "(() => {{ const _items = []; const _owned = []; const _own = (w) => (_owned.push(w), w); let _vec; try {{ for (let _idx = 0; _idx < {name}.length; _idx++) {{ const _i = {name}[_idx]; _items.push({pair_wrap}); }} _vec = DynWinRtValue.createVector(_items, {pair_type}); return _vec.cast({target_iid_expr}); }} finally {{ _vec?.release(); for (let _j = 0; _j < _owned.length; _j++) _owned[_j].release(); }} }})()"
                         ),
                         own_fn,
                     );
@@ -637,7 +634,8 @@ fn wrap_arg_impl(
         }
         TypeMeta::Array(inner) => {
             // Accept DynWinRtArray (.toValue()), matching JS TypedArray (single-memcpy
-            // fast path for numeric scalars), and plain JS array.
+            // fast path for numeric scalars, cross-realm safe via `isTypedArray`),
+            // and plain JS array.
             if let Some((typed_array, from_typed, from_values)) = match inner.as_ref() {
                 TypeMeta::I8 => Some(("Int8Array", "fromInt8Array", "fromI8Values")),
                 TypeMeta::U8 => Some(("Uint8Array", "fromUint8Array", "fromU8Values")),
@@ -651,9 +649,10 @@ fn wrap_arg_impl(
                 TypeMeta::U64 => Some(("BigUint64Array", "fromBigUint64Array", "fromU64Values")),
                 _ => None,
             } {
+                let is_typed = ref_marker("isTypedArray");
                 return mark_owned(
                     format!(
-                        "({name} instanceof {typed_array} ? DynWinRtArray.{from_typed}({name}).toValue() : Array.isArray({name}) ? DynWinRtArray.{from_values}({name}).toValue() : {name}.toValue())"
+                        "({is_typed}({name}, '{typed_array}') ? DynWinRtArray.{from_typed}({name}).toValue() : Array.isArray({name}) ? DynWinRtArray.{from_values}({name}).toValue() : {name}.toValue())"
                     ),
                     own_fn,
                 );

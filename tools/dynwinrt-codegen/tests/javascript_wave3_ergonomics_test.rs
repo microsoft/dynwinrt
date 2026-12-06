@@ -129,9 +129,10 @@ import {
 import { Buffer as WinRtBuffer } from './windows/storage/streams/Buffer.js';
 
 function checkB17AndC13(ps: PropertySet, ips: IPropertySet, uri: Uri, raw: DynWinRtValue): void {
-    // B17: Object inputs accept DynWinRtValue, generated wrappers (DynWinRtObject), or null.
+    // B17: Object inputs accept DynWinRtValue, generated wrappers (DynWinRtObject), `{ _obj }` adapters, or null.
     ps.set('uri', uri);
     ps.set('raw', raw);
+    ps.set('adapter', { _obj: raw });
     ps.set('nil', null);
     ps.set('num', toWinrtObject(42, PropertyType.Int32));
     const readVal: DynWinRtValue | null | undefined = ps.get('num');
@@ -142,8 +143,8 @@ function checkB17AndC13(ps: PropertySet, ips: IPropertySet, uri: Uri, raw: DynWi
     ps.set('badNum', 42);
     // @ts-expect-error B17: raw JS string rejected for WinRT Object input.
     ps.set('badStr', 'hello');
-    // @ts-expect-error B17: plain object literal rejected for WinRT Object input.
-    ps.set('badObj', { _obj: raw });
+    // @ts-expect-error B17: plain object literal without _obj rejected for WinRT Object input.
+    ps.set('badObj', {});
 
     // C13: IPropertySet is a full usable map + observable map + compatible with objectValueView.
     ips.set('uri', uri);
@@ -440,16 +441,34 @@ try {
     const randBuf = CryptographicBuffer.generateRandom(16);
     assert.equal(randBuf.withByteView((bytes) => bytes.byteLength), 16);
 
-    // C03: Scalar TypedArrays passed directly to generated WinRT methods.
+    // C03: Scalar TypedArrays (both same-realm and cross-realm via node:vm) passed directly to generated WinRT methods.
+    const vm = require('node:vm');
     const pvI32 = PropertyValue.createInt32Array(new Int32Array([-7, 0, 42]));
     assert.deepEqual(unboxObject(pvI32), [-7, 0, 42]);
     pvI32.release();
-    const pvF32 = PropertyValue.createSingleArray(new Float32Array([0.5, -1.25]));
+    const pvI32Cross = PropertyValue.createInt32Array(vm.runInNewContext('new Int32Array([-9, 12, 99])'));
+    assert.deepEqual(unboxObject(pvI32Cross), [-9, 12, 99]);
+    pvI32Cross.release();
+    const pvF32 = PropertyValue.createSingleArray(vm.runInNewContext('new Float32Array([0.5, -1.25])'));
     assert.deepEqual(unboxObject(pvF32), [0.5, -1.25]);
     pvF32.release();
-    const pvI64 = PropertyValue.createInt64Array(new BigInt64Array([-(1n << 60n), 9n]));
+    const pvI64 = PropertyValue.createInt64Array(vm.runInNewContext('new BigInt64Array([-(1n << 60n), 9n])'));
     assert.deepEqual(unboxObject(pvI64), [-(1n << 60n), 9n]);
     pvI64.release();
+    const pvU8Cross = PropertyValue.createUInt8Array(vm.runInNewContext('new Uint8Array([1, 2, 255])'));
+    assert.deepEqual([...unboxObject(pvU8Cross)], [1, 2, 255]);
+    pvU8Cross.release();
+
+    // C15: Single-pass Map.prototype.entries() check on NotificationData (Map subclass verifying entries() is read once).
+    let entriesCalls = 0;
+    class CountingMap extends Map {
+        entries() { entriesCalls++; return super.entries(); }
+        keys() { throw new Error('IterableMap must not call keys() separately'); }
+        values() { throw new Error('IterableMap must not call values() separately'); }
+    }
+    const notifSinglePass = new NotificationData(new CountingMap([['single', 'pass']]));
+    assert.equal(entriesCalls, 1);
+    assert.equal(notifSinglePass.values.get('single'), 'pass');
 
     // B02: DateTime / TimeSpan helpers with real Windows Calendar & PropertyValue.
     const cal = new Calendar();
@@ -486,5 +505,150 @@ console.log('wave3-live-ok');
     assert!(
         String::from_utf8_lossy(&output.stdout).contains("wave3-live-ok"),
         "missing wave3-live-ok marker"
+    );
+}
+
+#[test]
+fn nullable_activation_factory_and_constructor_guard_null_results() {
+    use dynwinrt_codegen::codegen::{project, render_dts, render_js};
+    use dynwinrt_codegen::meta::{
+        ClassMeta, ConstructorKind, ConstructorMeta, InterfaceMeta, MethodMeta, ParamDirection,
+        ParamMeta,
+    };
+    use dynwinrt_codegen::types::{TypeKind, TypeMeta, TypeRef};
+    use std::collections::{HashMap, HashSet};
+
+    let class_type = TypeMeta::RuntimeClass {
+        namespace: "Contoso".into(),
+        name: "NullableWidget".into(),
+        default_interface: None,
+    };
+    let factory_iface = InterfaceMeta {
+        name: "INullableWidgetFactory".into(),
+        namespace: "Contoso".into(),
+        iid: "22222222-2222-2222-2222-222222222222".into(),
+        methods: vec![MethodMeta {
+            name: "TryCreate".into(),
+            raw_name: "TryCreate".into(),
+            vtable_index: 6,
+            params: vec![ParamMeta {
+                name: "tag".into(),
+                typ: TypeMeta::String,
+                direction: ParamDirection::In,
+            }],
+            return_type: Some(class_type.clone()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let default_iface = InterfaceMeta {
+        name: "INullableWidget".into(),
+        namespace: "Contoso".into(),
+        iid: "11111111-1111-1111-1111-111111111111".into(),
+        ..Default::default()
+    };
+    let class = ClassMeta {
+        name: "NullableWidget".into(),
+        namespace: "Contoso".into(),
+        full_name: "Contoso.NullableWidget".into(),
+        default_interface: Some(default_iface),
+        factory_interfaces: vec![factory_iface],
+        constructors: vec![ConstructorMeta {
+            kind: ConstructorKind::FactoryActivation,
+            factory_interface: Some(TypeRef {
+                namespace: "Contoso".into(),
+                name: "INullableWidgetFactory".into(),
+                kind: TypeKind::Interface,
+            }),
+        }],
+        ..Default::default()
+    };
+
+    let known = HashSet::from(["NullableWidget".into()]);
+    let projected = project::project_class(
+        &Default::default(),
+        &class,
+        &known,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    let js = render_js::render(&projected);
+    let dts = render_dts::render(&projected);
+
+    assert!(
+        dts.contains("static tryCreate(tag: string): NullableWidget | null;"),
+        "{dts}"
+    );
+    assert!(dts.contains("constructor(tag: string);"), "{dts}");
+    assert!(
+        js.contains("const _inst = NullableWidget.tryCreate(args[0]);"),
+        "{js}"
+    );
+    assert!(
+        js.contains("if (_inst === null) throw new Error('Failed to construct NullableWidget: activation factory returned null');"),
+        "{js}"
+    );
+
+    // Execute generated JS in Node with a mocked factory returning null and non-null.
+    let dir = support::TempDir::new("nullable-ctor-live");
+    fs::write(dir.path().join("NullableWidget.js"), &js).unwrap();
+    fs::write(
+        dir.path().join("lifetime.js"),
+        dynwinrt_codegen::codegen::winrt::javascript::lifetime::LIFETIME_MODULE_JS,
+    )
+    .unwrap();
+    let mock_pkg = dir.path().join("node_modules/@microsoft/dynwinrt");
+    fs::create_dir_all(&mock_pkg).unwrap();
+    fs::write(
+        mock_pkg.join("package.json"),
+        r#"{"name":"@microsoft/dynwinrt","main":"index.js"}"#,
+    )
+    .unwrap();
+    fs::write(
+        mock_pkg.join("index.js"),
+        r#"
+let returnNull = true;
+const makeVal = (isNull) => ({ isNull: () => isNull, cast: () => makeVal(isNull), release: () => {} });
+const iface = {
+  addMethod() { return this; },
+  method() { return { invoke: () => makeVal(returnNull) }; },
+};
+module.exports = {
+  __setReturnNull(v) { returnNull = v; },
+  DynWinRtType: { registerInterface: () => iface, hstring: () => ({}), object: () => ({}), runtimeClass: () => ({}), interface: () => ({}) },
+  DynWinRtMethodSig: class { addIn() { return this; } addOut() { return this; } },
+  DynWinRtValue: { activationFactory: () => makeVal(false), hstring: (s) => s },
+  DynWinRtArray: class {},
+  DynWinRtDelegate: class {},
+  WinGuid: { parse: (s) => s },
+};
+"#,
+    )
+    .unwrap();
+    let check = Command::new("node")
+        .arg("-e")
+        .arg(
+            r#"
+const assert = require('node:assert/strict');
+const rt = require('@microsoft/dynwinrt');
+const { NullableWidget } = require('./NullableWidget.js');
+rt.__setReturnNull(true);
+assert.equal(NullableWidget.tryCreate('missing'), null);
+assert.throws(() => new NullableWidget('missing'), /Failed to construct NullableWidget: activation factory returned null/);
+rt.__setReturnNull(false);
+const w = new NullableWidget('ok');
+assert.ok(w._obj);
+"#,
+        )
+        .current_dir(dir.path())
+        .output()
+        .expect("run node nullable constructor check");
+    assert!(
+        check.status.success(),
+        "nullable constructor check failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
     );
 }

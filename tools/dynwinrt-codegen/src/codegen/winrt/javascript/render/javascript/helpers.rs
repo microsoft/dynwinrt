@@ -371,6 +371,7 @@ fn argument_kind_condition(
             }
         }
         JsArgumentKind::ByteArray => {
+            let is_typed = ref_marker("isTypedArray");
             let competes_with_array = peer_kinds.iter().any(|peer| {
                 matches!(
                     peer,
@@ -383,14 +384,15 @@ fn argument_kind_condition(
                 )
             });
             if competes_with_array {
-                Some(format!("{arg} instanceof Uint8Array"))
+                Some(format!("{is_typed}({arg}, 'Uint8Array')"))
             } else {
                 Some(format!(
-                    "({arg} instanceof Uint8Array || Array.isArray({arg}) || {arg} instanceof DynWinRtArray)"
+                    "({is_typed}({arg}, 'Uint8Array') || Array.isArray({arg}) || {arg} instanceof DynWinRtArray)"
                 ))
             }
         }
         JsArgumentKind::TypedArray(typed_array) => {
+            let is_typed = ref_marker("isTypedArray");
             let competes_with_array = peer_kinds.iter().any(|peer| {
                 matches!(
                     peer,
@@ -404,10 +406,10 @@ fn argument_kind_condition(
                 )
             });
             if competes_with_array {
-                Some(format!("{arg} instanceof {typed_array}"))
+                Some(format!("{is_typed}({arg}, '{typed_array}')"))
             } else {
                 Some(format!(
-                    "({arg} instanceof {typed_array} || Array.isArray({arg}) || {arg} instanceof DynWinRtArray)"
+                    "({is_typed}({arg}, '{typed_array}') || Array.isArray({arg}) || {arg} instanceof DynWinRtArray)"
                 ))
             }
         }

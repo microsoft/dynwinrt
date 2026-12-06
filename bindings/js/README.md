@@ -520,11 +520,12 @@ const sum = winrtBuffer.withByteView((view) => {
 ```
 
 `fromBuffer()` and `toBuffer()` always copy. `withByteView()` rejects async and
-generator functions, detaches the backing `ArrayBuffer` on normal return or
-throw before releasing its native `IBuffer` lease, and fails closed with an
-actionable error in runtimes that disallow external `ArrayBuffer`s (such as
-Electron's V8 sandbox, `napi_no_external_buffers_allowed`)—use `toBuffer()` in
-those environments.
+generator functions, returned Promises/thenables, and callbacks that detach or
+transfer the scoped `ArrayBuffer`, detaches the backing `ArrayBuffer` on normal
+return or throw before releasing its native `IBuffer` lease, and fails closed
+with an actionable error in runtimes that disallow external `ArrayBuffer`s
+(such as Electron's V8 sandbox, `napi_no_external_buffers_allowed`)—use
+`toBuffer()` in those environments.
 
 `DynWinRtArray` provides single-`memcpy` constructors and exports for all 10
 numeric scalar TypedArrays (`fromInt8Array`..`fromBigUint64Array` and

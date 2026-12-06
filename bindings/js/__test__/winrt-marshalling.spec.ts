@@ -395,16 +395,30 @@ test('IBuffer withByteView provides zero-copy read/write, detaches on exit, and 
   )
   t.true((emptyLeaked!.buffer as ArrayBuffer).detached)
 
-  // ES2024 ArrayBuffer.prototype.transfer() inside callback must not UAF.
+  // ES2024 ArrayBuffer.prototype.transfer() inside callback must fail closed
+  // (scoped views cannot outlive withByteView) and must never UAF on any stashed buffer.
   const transferBuf = own(t, DynWinRtValue.fromBuffer(Buffer.from([5, 6, 7, 8])))
   let transferred: ArrayBuffer | undefined
-  transferBuf.withByteView((view) => {
-    transferred = (view.buffer as ArrayBuffer).transfer()
-  })
+  t.throws(
+    () =>
+      transferBuf.withByteView((view) => {
+        transferred = (view.buffer as ArrayBuffer).transfer()
+      }),
+    { message: /detached or transferred/ },
+  )
   t.truthy(transferred)
   t.deepEqual([...new Uint8Array(transferred!)], [5, 6, 7, 8])
 
-  // Reject async, generator, non-function, and non-IBuffer inputs.
+  // Empty buffer transfer inside callback also fails closed.
+  t.throws(
+    () =>
+      empty.withByteView((view) => {
+        ;(view.buffer as ArrayBuffer).transfer()
+      }),
+    { message: /detached or transferred/ },
+  )
+
+  // Reject async, generator, non-function, returned Promise/thenable, and non-IBuffer inputs.
   t.throws(() => buf.withByteView((async () => {}) as unknown as (v: Uint8Array) => void), {
     message: /synchronous function/,
   })
@@ -413,6 +427,17 @@ test('IBuffer withByteView provides zero-copy read/write, detaches on exit, and 
   })
   t.throws(() => buf.withByteView(42 as unknown as (v: Uint8Array) => void), {
     message: /synchronous function/,
+  })
+  t.throws(() => buf.withByteView(() => Promise.resolve(1)), {
+    message: /Promise\/thenable/,
+  })
+  t.throws(() => buf.withByteView(() => Promise.reject(new Error('rejected in withByteView'))), {
+    message: /Promise\/thenable/,
+  })
+  // oxlint-disable-next-line unicorn/no-thenable
+  const customThenable = { then() {} }
+  t.throws(() => buf.withByteView(() => customThenable), {
+    message: /Promise\/thenable/,
   })
   const nonBuf = own(t, DynWinRtValue.u8Value(1))
   t.throws(() => nonBuf.withByteView(() => {}))
@@ -513,6 +538,16 @@ test('toWinrtObject and unboxObject round-trip all 37 PropertyTypes with strict 
   t.is(getPropertyType(reboxedNested), PropertyType.InspectableArray)
   // Release COM object inside preservedNested.value[0]
   ;((preservedNested as WinRtPropertyValue<unknown[]>).value[0] as InstanceType<typeof DynWinRtValue>).release()
+
+  // Rollback on recursive InspectableArray unboxing failure: element 0 is a
+  // non-IPropertyValue COM object and element 1 exceeds MAX_NESTING (64),
+  // so Rust extraction must fail before materializing any leaked JS wrappers.
+  let deep = own(t, toWinrtObject(['leaf'], PropertyType.InspectableArray))
+  for (let depth = 0; depth < 65; depth++) {
+    deep = own(t, toWinrtObject([deep], PropertyType.InspectableArray))
+  }
+  const failingMixed = own(t, toWinrtObject([uriFactory, deep], PropertyType.InspectableArray))
+  t.throws(() => unboxObject(failingMixed), { message: /nest more than 64 levels/ })
 
   // Unambiguous auto-boxing without propertyType.
   t.is(unboxObject(own(t, toWinrtObject(true))), true)

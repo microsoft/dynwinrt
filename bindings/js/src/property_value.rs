@@ -292,21 +292,109 @@ fn parse_unbox_options(options: Option<Unknown<'_>>) -> napi::Result<bool> {
   }
 }
 
-fn unbox_iunknown<'env>(
-  env: Env,
+/// Pure-Rust representation of a recursively unboxed WinRT `IPropertyValue`.
+///
+/// Extracting the full tree in Rust before creating any JavaScript objects
+/// ensures that a failure on any later element (unsupported `PropertyType`,
+/// getter error, or nesting overflow) drops all previously extracted `IUnknown`
+/// handles deterministically without leaking JS `DynWinRtValue` wrappers.
+enum UnboxedNode {
+  Null,
+  Object(IUnknown),
+  /// Any `PropertyValueData` variant other than `InspectableArray`.
+  Leaf(Data),
+  InspectableArray(Vec<UnboxedNode>),
+}
+
+enum UnboxExtractError {
+  Unsupported(PropertyType),
+  Message(String),
+}
+
+fn extract_unboxed_iunknown(
   object: IUnknown,
-  preserve_type: bool,
   depth: usize,
-) -> napi::Result<Unknown<'env>> {
+) -> Result<UnboxedNode, UnboxExtractError> {
   let winrt = WinRTValue::Object(object);
   match dynwinrt::unbox_property_value(&winrt)
-    .map_err(|error| napi::Error::from_reason(error.message()))?
+    .map_err(|error| UnboxExtractError::Message(error.message()))?
   {
-    PropertyValueUnboxResult::Null => null_unknown(env),
-    PropertyValueUnboxResult::NotPropertyValue => to_unknown(env, DynWinRTValue::new(winrt)),
-    PropertyValueUnboxResult::Unsupported(pt) => Err(throw_unsupported_property_type(env, pt)),
-    PropertyValueUnboxResult::Value(data) => {
-      property_value_to_javascript(env, data, preserve_type, depth)
+    PropertyValueUnboxResult::Null => Ok(UnboxedNode::Null),
+    PropertyValueUnboxResult::NotPropertyValue => match winrt {
+      WinRTValue::Object(object) => Ok(UnboxedNode::Object(object)),
+      _ => Ok(UnboxedNode::Null),
+    },
+    PropertyValueUnboxResult::Unsupported(pt) => Err(UnboxExtractError::Unsupported(pt)),
+    PropertyValueUnboxResult::Value(data) => extract_unboxed_data(data, depth),
+  }
+}
+
+fn extract_unboxed_data(value: Data, depth: usize) -> Result<UnboxedNode, UnboxExtractError> {
+  match value {
+    Data::InspectableArray(items) => {
+      if depth >= MAX_NESTING {
+        return Err(UnboxExtractError::Message(format!(
+          "WinRT InspectableArray values nest more than {MAX_NESTING} levels"
+        )));
+      }
+      let mut nodes = Vec::with_capacity(items.len());
+      for item in items {
+        match item {
+          None => nodes.push(UnboxedNode::Null),
+          Some(object) => nodes.push(extract_unboxed_iunknown(object, depth + 1)?),
+        }
+      }
+      Ok(UnboxedNode::InspectableArray(nodes))
+    }
+    other => Ok(UnboxedNode::Leaf(other)),
+  }
+}
+
+fn rollback_created_wrappers(env: sys::napi_env, wrappers: &[sys::napi_value]) {
+  for &raw in wrappers.iter().rev() {
+    let _ = unsafe {
+      crate::native_class_ref::with_mut::<DynWinRTValue, _>(env, raw, |value| {
+        let _ = value.release();
+        Ok(())
+      })
+    };
+  }
+}
+
+fn materialize_unboxed_node<'env>(
+  env: Env,
+  node: UnboxedNode,
+  preserve_type: bool,
+  created_wrappers: &mut Vec<sys::napi_value>,
+) -> napi::Result<Unknown<'env>> {
+  match node {
+    UnboxedNode::Null => null_unknown(env),
+    UnboxedNode::Object(object) => {
+      let wrapped = to_unknown(env, DynWinRTValue::new(WinRTValue::Object(object)))?;
+      created_wrappers.push(wrapped.raw());
+      Ok(wrapped)
+    }
+    UnboxedNode::Leaf(data) => leaf_property_value_to_javascript(env, data, preserve_type),
+    UnboxedNode::InspectableArray(nodes) => {
+      let raw_env = env.raw();
+      let mut array = ptr::null_mut();
+      napi::check_status!(
+        unsafe { sys::napi_create_array_with_length(raw_env, nodes.len(), &mut array) },
+        "Failed to create JavaScript InspectableArray"
+      )?;
+      for (index, child) in nodes.into_iter().enumerate() {
+        let item = materialize_unboxed_node(env, child, preserve_type, created_wrappers)?;
+        napi::check_status!(
+          unsafe { sys::napi_set_element(raw_env, array, index as u32, item.raw()) },
+          "Failed to populate JavaScript InspectableArray"
+        )?;
+      }
+      let arr_unknown = unsafe { Unknown::from_napi_value(raw_env, array) }?;
+      if preserve_type {
+        create_tagged_value(env, PropertyType::InspectableArray, arr_unknown)
+      } else {
+        Ok(arr_unknown)
+      }
     }
   }
 }
@@ -315,7 +403,30 @@ fn property_value_to_javascript<'env>(
   env: Env,
   value: Data,
   preserve_type: bool,
-  depth: usize,
+) -> napi::Result<Unknown<'env>> {
+  let tree = match extract_unboxed_data(value, 0) {
+    Ok(node) => node,
+    Err(UnboxExtractError::Unsupported(pt)) => {
+      return Err(throw_unsupported_property_type(env, pt));
+    }
+    Err(UnboxExtractError::Message(message)) => {
+      return Err(napi::Error::from_reason(message));
+    }
+  };
+  let mut created_wrappers = Vec::new();
+  match materialize_unboxed_node(env, tree, preserve_type, &mut created_wrappers) {
+    Ok(result) => Ok(result),
+    Err(error) => {
+      rollback_created_wrappers(env.raw(), &created_wrappers);
+      Err(error)
+    }
+  }
+}
+
+fn leaf_property_value_to_javascript<'env>(
+  env: Env,
+  value: Data,
+  preserve_type: bool,
 ) -> napi::Result<Unknown<'env>> {
   let pt = value.property_type();
   let tag_if_needed = |val: Unknown<'env>| -> napi::Result<Unknown<'env>> {
@@ -449,21 +560,7 @@ fn property_value_to_javascript<'env>(
       env,
       v.into_iter().map(|item| create_rect_object(env, item)),
     )?),
-    Data::InspectableArray(v) => {
-      if depth >= MAX_NESTING {
-        return Err(napi::Error::from_reason(format!(
-          "WinRT InspectableArray values nest more than {MAX_NESTING} levels"
-        )));
-      }
-      let arr = create_array_from_unknowns(
-        env,
-        v.into_iter().map(|item| match item {
-          None => null_unknown(env),
-          Some(object) => unbox_iunknown(env, object, preserve_type, depth + 1),
-        }),
-      )?;
-      tag_if_needed(arr)
-    }
+    Data::InspectableArray(_) => unreachable!("InspectableArray extracted into UnboxedNode"),
   }
 }
 
@@ -501,9 +598,7 @@ pub fn unbox_object<'env>(
     PropertyValueUnboxResult::Unsupported(property_type) => {
       Err(throw_unsupported_property_type(env, property_type))
     }
-    PropertyValueUnboxResult::Value(data) => {
-      property_value_to_javascript(env, data, preserve_type, 0)
-    }
+    PropertyValueUnboxResult::Value(data) => property_value_to_javascript(env, data, preserve_type),
   }
 }
 

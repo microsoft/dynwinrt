@@ -233,10 +233,9 @@ writeFacade('winrt', winrtExports, [
   ...winrtExports.filter((name) => name !== 'initWinappsdk' && name !== 'unboxObject' && name !== 'toWinrtObject'),
   'DynWinRtImplementationMethod',
 ], [], [
-  'export declare const dynWinRtObjectBrand: unique symbol',
-  '/** Brand interface satisfied by generated WinRT classes, interfaces, and callable delegates. */',
+  '/** Structural interface satisfied by generated WinRT classes, interfaces, callable delegates, and `_obj` adapters. */',
   'export interface DynWinRtObject {',
-  '  readonly [dynWinRtObjectBrand]: never',
+  "  readonly _obj: import('./index.js').DynWinRtValue",
   '}',
   '/** Accepted inputs for WinRT `Object` (`IInspectable`) parameter positions. */',
   "export type DynWinRtObjectInput = import('./index.js').DynWinRtValue | DynWinRtObject | null",

@@ -44,7 +44,7 @@ fn delegate_callback_return_imports_dynwinrt_value() {
     let dts = render_dts::render(&projected);
 
     assert!(
-        dts.contains("import { WinGuid, DynWinRtValue, DynWinRtDelegate, DynWinRtObject }"),
+        dts.contains("import { WinGuid, DynWinRtValue, DynWinRtDelegate }"),
         "{dts}"
     );
     assert!(
@@ -121,7 +121,7 @@ fn delegate_empty_iid_and_unified_signature_contracts() {
     );
     assert!(
         unnamed_dts.contains(
-            "export type UnnamedVoidCallable = ((arg0: string) => void) & DynWinRtObject & { readonly _obj: DynWinRtValue; readonly __dynwinrt_delegate: \"Tests.UnnamedVoid\" };"
+            "export type UnnamedVoidCallable = ((arg0: string) => void) & { readonly _obj: DynWinRtValue; readonly __dynwinrt_delegate: \"Tests.UnnamedVoid\" };"
         ),
         "{unnamed_dts}"
     );

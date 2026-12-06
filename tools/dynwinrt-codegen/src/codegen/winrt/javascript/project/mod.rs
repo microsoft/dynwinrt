@@ -2387,11 +2387,7 @@ fn build_runtime_import(
 
 fn build_runtime_dts_import(context: &JavaScriptProjectionContext) -> ProjectedImport {
     ProjectedImport {
-        symbols: vec![
-            "dynWinRtObjectBrand".into(),
-            "DynWinRtObject".into(),
-            "DynWinRtObjectInput".into(),
-        ],
+        symbols: vec!["DynWinRtObject".into(), "DynWinRtObjectInput".into()],
         from: context.runtime_import_name().into(),
         runtime_only: false,
         dts_only: true,

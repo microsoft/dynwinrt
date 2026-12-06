@@ -659,9 +659,8 @@ export declare class DynWinRtValue {
 }
 export type DynWinRTValue = DynWinRtValue;
 
-export declare const dynWinRtObjectBrand: unique symbol;
 export interface DynWinRtObject {
-  readonly [dynWinRtObjectBrand]: never;
+  readonly _obj: DynWinRtValue;
 }
 export type DynWinRtObjectInput = DynWinRtValue | DynWinRtObject | null;
 

@@ -19,6 +19,9 @@ function withoutProjectedLifetimeScope(fn) {\n\
 function isObjectLike(value) {\n\
   return value !== null && (typeof value === 'object' || typeof value === 'function');\n\
 }\n\
+function isTypedArray(value, tag) {\n\
+  return ArrayBuffer.isView(value) && Object.prototype.toString.call(value) === '[object ' + tag + ']';\n\
+}\n\
 function removeTracking(scope, value) {\n\
   const scopes = trackedScopes.get(value);\n\
   if (!scopes) return;\n\
@@ -308,7 +311,8 @@ exports.projectOwnedDelegate = projectOwnedDelegate;\n\
 exports.projectOwnedDelegateArray = projectOwnedDelegateArray;\n\
 exports.projectAs = projectAs;\n\
 exports.releaseProjected = releaseProjected;\n\
-exports.createProjectedLifetimeScope = createProjectedLifetimeScope;\n";
+exports.createProjectedLifetimeScope = createProjectedLifetimeScope;\n\
+exports.isTypedArray = isTypedArray;\n";
 
 pub fn lifetime_module_dts(runtime_import: &str) -> String {
     format!(
@@ -339,7 +343,8 @@ export type ProjectedLifetimeScope = {{\n\
   readonly disposed: boolean;\n\
   dispose(): void;\n\
 }} & _DisposableProjectedLifetimeScope;\n\
-export declare function createProjectedLifetimeScope(): ProjectedLifetimeScope;\n"
+export declare function createProjectedLifetimeScope(): ProjectedLifetimeScope;\n\
+export declare function isTypedArray(value: unknown, tag: string): boolean;\n"
     )
 }
 
@@ -371,4 +376,5 @@ export type ProjectedLifetimeScope = {\n\
   readonly disposed: boolean;\n\
   dispose(): void;\n\
 } & _DisposableProjectedLifetimeScope;\n\
-export declare function createProjectedLifetimeScope(): ProjectedLifetimeScope;\n";
+export declare function createProjectedLifetimeScope(): ProjectedLifetimeScope;\n\
+export declare function isTypedArray(value: unknown, tag: string): boolean;\n";

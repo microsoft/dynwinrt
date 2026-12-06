@@ -204,7 +204,8 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
         out.push_str(&render_tsdoc(doc, ""));
     }
     out.push_str(&format!("export declare class {} {{\n", class.name));
-    out.push_str("    readonly [dynWinRtObjectBrand]: never;\n");
+    out.push_str("    /** @internal */\n");
+    out.push_str("    readonly _obj: DynWinRtValue;\n");
 
     // Collect method names from main class for overload merging (instance vs static separately)
     let main_method_names: std::collections::HashSet<(bool, String)> = class
@@ -320,7 +321,8 @@ fn render_iface_dts(out: &mut String, iface: &ProjectedIface, file: &ProjectedFi
         out.push_str(&render_tsdoc(doc, ""));
     }
     out.push_str(&format!("export declare class {} {{\n", iface.name));
-    out.push_str("    readonly [dynWinRtObjectBrand]: never;\n");
+    out.push_str("    /** @internal */\n");
+    out.push_str("    readonly _obj: DynWinRtValue;\n");
     // _obj is internal — not exposed in public declarations
 
     // Constructor — private (users should use static from() or factory methods)
@@ -348,7 +350,8 @@ fn render_iface_dts(out: &mut String, iface: &ProjectedIface, file: &ProjectedFi
 
 fn render_required_iface_dts(out: &mut String, ri: &ProjectedRequiredIface) {
     out.push_str(&format!("export declare class {} {{\n", ri.name));
-    out.push_str("    readonly [dynWinRtObjectBrand]: never;\n");
+    out.push_str("    /** @internal */\n");
+    out.push_str("    readonly _obj: DynWinRtValue;\n");
     // _obj and constructor are internal
     out.push_str("    private constructor();\n\n");
     out.push_str(

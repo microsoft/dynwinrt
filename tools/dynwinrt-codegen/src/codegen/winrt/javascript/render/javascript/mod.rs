@@ -148,6 +148,7 @@ fn render_esm(file: &ProjectedFile) -> String {
         "iterateWinRtMap",
         "projectOwnedDelegate",
         "projectOwnedDelegateArray",
+        "isTypedArray",
     ] {
         if body.contains(&ref_marker(symbol)) && !lifetime.contains(&symbol) {
             lifetime.push(symbol);
@@ -219,6 +220,7 @@ fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
         "releaseProjected",
         "projectOwnedDelegate",
         "projectOwnedDelegateArray",
+        "isTypedArray",
     ] {
         if body.contains(&ref_marker(symbol)) && !lifetime.contains(&symbol) {
             lifetime.push(symbol);

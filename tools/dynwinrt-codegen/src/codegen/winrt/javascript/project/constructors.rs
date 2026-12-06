@@ -16,6 +16,7 @@ struct ConstructorCandidate {
     params: Vec<ProjectedParam>,
     param_types: Vec<TypeMeta>,
     call_expr: String,
+    nullable: bool,
 }
 
 pub(super) fn default_activation_method_name(class: &ClassMeta) -> &'static str {
@@ -55,6 +56,7 @@ pub(super) fn project_constructor(
                         class.name,
                         default_activation_method_name(class)
                     ),
+                    nullable: false,
                 });
             }
             ConstructorKind::FactoryActivation => {
@@ -188,6 +190,19 @@ fn factory_candidate(
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
 ) -> ConstructorCandidate {
+    let class_meta_type = TypeMeta::RuntimeClass {
+        namespace: class.namespace.clone(),
+        name: class.name.clone(),
+        default_interface: None,
+    };
+    let nullable = crate::codegen::winrt::javascript::nullability::output_admits_null(
+        &class_meta_type,
+        crate::codegen::winrt::javascript::nullability::OutputSite::for_method(
+            method,
+            crate::codegen::winrt::javascript::nullability::OutputPosition::Activation,
+        ),
+        false,
+    );
     ConstructorCandidate {
         params: project_params(
             context,
@@ -201,6 +216,7 @@ fn factory_candidate(
             .map(|param| param.typ.clone())
             .collect(),
         call_expr: factory_call_expr(class, method, in_params, outer_index),
+        nullable,
     }
 }
 
@@ -326,7 +342,16 @@ fn constructor_dispatch(
             conditions.extend(candidate_type_conditions(candidate));
         }
         body.push(format!("if ({}) {{", conditions.join(" && ")));
-        body.push(format!("    this._obj = {}._obj;", candidate.call_expr));
+        if candidate.nullable {
+            body.push(format!("    const _inst = {};", candidate.call_expr));
+            body.push(format!(
+                "    if (_inst === null) throw new Error('Failed to construct {}: activation factory returned null');",
+                class.name
+            ));
+            body.push("    this._obj = _inst._obj;".into());
+        } else {
+            body.push(format!("    this._obj = {}._obj;", candidate.call_expr));
+        }
         body.push("    return;".into());
         body.push("}".into());
     }
@@ -406,9 +431,9 @@ fn js_type_condition(index: usize, typ: &TypeMeta) -> Option<String> {
         }
         TypeMeta::Array(inner) => {
             if let Some(typed_array) = super::super::method::scalar_typed_array_name(inner) {
+                let is_typed = ref_marker("isTypedArray");
                 Some(format!(
-                    "({0} instanceof {1} || Array.isArray({0}) || {0} instanceof DynWinRtArray)",
-                    arg, typed_array
+                    "({is_typed}({arg}, '{typed_array}') || Array.isArray({arg}) || {arg} instanceof DynWinRtArray)"
                 ))
             } else {
                 Some(format!(
@@ -447,6 +472,7 @@ mod tests {
             }],
             param_types: vec![typ],
             call_expr: String::new(),
+            nullable: false,
         }
     }
 
@@ -526,17 +552,43 @@ mod tests {
         let i32_arr = js_type_condition(0, &TypeMeta::Array(Box::new(TypeMeta::I32)))
             .expect("i32 array predicate");
         assert!(
-            i32_arr.contains("args[0] instanceof Int32Array"),
+            i32_arr.contains("__DWRT_REF__isTypedArray__(args[0], 'Int32Array')"),
             "{i32_arr}"
         );
         let f32_arr = js_type_condition(0, &TypeMeta::Array(Box::new(TypeMeta::F32)))
             .expect("f32 array predicate");
         assert!(
-            f32_arr.contains("args[0] instanceof Float32Array"),
+            f32_arr.contains("__DWRT_REF__isTypedArray__(args[0], 'Float32Array')"),
             "{f32_arr}"
         );
         assert_ne!(i32_arr, f32_arr);
         let obj = js_type_condition(0, &TypeMeta::Object).expect("object predicate");
         assert!(obj.contains("!ArrayBuffer.isView(args[0])"), "{obj}");
+    }
+
+    #[test]
+    fn nullable_activation_factory_guards_constructor_against_null() {
+        let class = ClassMeta {
+            name: "Probe".into(),
+            namespace: "Contoso".into(),
+            full_name: "Contoso.Probe".into(),
+            ..Default::default()
+        };
+        let mut nullable_candidate = candidate("string", TypeMeta::String);
+        nullable_candidate.call_expr = "Probe.tryCreate(args[0])".into();
+        nullable_candidate.nullable = true;
+        let ctor = constructor_dispatch(&class, &[nullable_candidate], &[0]);
+        let body = ctor.body_lines.join("\n");
+        assert!(
+            body.contains("const _inst = Probe.tryCreate(args[0]);"),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "if (_inst === null) throw new Error('Failed to construct Probe: activation factory returned null');"
+            ),
+            "{body}"
+        );
+        assert!(body.contains("this._obj = _inst._obj;"), "{body}");
     }
 }
