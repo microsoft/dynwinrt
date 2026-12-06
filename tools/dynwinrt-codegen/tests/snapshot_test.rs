@@ -584,27 +584,32 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
     );
     let dw_code = render_js::render(&dw_projected);
 
-    // The generated method must accept signal and wire it to cancel().
+    // The generated method must accept signal and delegate to the shared abortable async helper.
     assert!(
         dw_code.contains("storeAsync(signal)"),
         "Expected `storeAsync(signal)` in DataWriter.js, got:\n{}",
         dw_code
     );
     assert!(
-        dw_code.contains("if (signal?.aborted) throw signal.reason;"),
-        "Expected fast-path `if (signal?.aborted) throw signal.reason;` in DataWriter.js"
+        dw_code.contains("__get_awaitAbortableAsync"),
+        "Expected `__get_awaitAbortableAsync` helper call in DataWriter.js"
+    );
+    let lifetime_js = dynwinrt_codegen::codegen::winrt::javascript::lifetime::LIFETIME_MODULE_JS;
+    assert!(
+        lifetime_js.contains("if (signal?.aborted) throw signal.reason;"),
+        "Expected fast-path `if (signal?.aborted) throw signal.reason;` in lifetime.js"
     );
     assert!(
-        dw_code.contains("_op.cancel()"),
-        "Expected `_op.cancel()` invocation in DataWriter.js"
+        lifetime_js.contains("op.cancel()"),
+        "Expected `op.cancel()` invocation in lifetime.js"
     );
     assert!(
-        dw_code.contains("addEventListener('abort'"),
-        "Expected `addEventListener('abort'` listener registration in DataWriter.js"
+        lifetime_js.contains("addEventListener('abort'"),
+        "Expected `addEventListener('abort'` listener registration in lifetime.js"
     );
     assert!(
-        dw_code.contains("removeEventListener('abort'"),
-        "Expected `removeEventListener('abort'` cleanup in DataWriter.js"
+        lifetime_js.contains("removeEventListener('abort'"),
+        "Expected `removeEventListener('abort'` cleanup in lifetime.js"
     );
 
     // ---- HttpClient: IAsyncOperationWithProgress<T,P> ----------------------
@@ -663,20 +668,22 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
     );
     let hc_code = render_js::render(&hc_projected);
 
-    // WithProgress methods must accept signal AND expose cancel() on the wrapper.
+    // WithProgress methods must accept signal AND delegate to the shared progress-async helper.
     assert!(
         hc_code.contains("getStringAsync(uri, signal)"),
         "Expected `getStringAsync(uri, signal)` in HttpClient.js"
     );
     assert!(
-        hc_code.contains("cancel()"),
-        "Expected `cancel()` in WithProgress return type in HttpClient.js"
+        hc_code.contains("__get_createProgressAsync"),
+        "Expected `__get_createProgressAsync` helper call in HttpClient.js"
     );
-    assert!(hc_code.contains("cancel() { try { _op.cancel(); } catch (_ce) { /* cancel after completion is a no-op per WinRT spec */ } }"),
-        "Expected `cancel()` impl on returned WithProgress wrapper in HttpClient.js");
     assert!(
-        hc_code.contains("if (signal?.aborted) throw signal.reason;"),
-        "Expected `signal.reason` rethrow in HttpClient.js WithProgress wrapper"
+        lifetime_js.contains("cancel() { try { op.cancel(); } catch {} }"),
+        "Expected `cancel()` impl on returned WithProgress wrapper in lifetime.js"
+    );
+    assert!(
+        lifetime_js.contains("if (signal?.aborted) throw signal.reason;"),
+        "Expected `signal.reason` rethrow in lifetime.js WithProgress wrapper"
     );
 
     // WithProgress must also fast-fail BEFORE invoking the op when signal is
@@ -684,16 +691,16 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
     // the underlying op runs and may resolve successfully (cooperative cancel),
     // breaking the AbortSignal contract.
     assert!(
-        hc_code.contains("if (signal?.aborted) {"),
-        "Expected pre-invoke fast-fail `if (signal?.aborted) {{` block in HttpClient.js WithProgress methods"
+        lifetime_js.contains("if (signal?.aborted) {"),
+        "Expected pre-invoke fast-fail `if (signal?.aborted) {{` block in lifetime.js WithProgress helper"
     );
     assert!(
-        hc_code.contains("Promise.reject(signal.reason)"),
-        "Expected `Promise.reject(signal.reason)` in HttpClient.js WithProgress fast-fail"
+        lifetime_js.contains("Promise.reject(signal.reason)"),
+        "Expected `Promise.reject(signal.reason)` in lifetime.js WithProgress fast-fail"
     );
     assert!(
-        hc_code.contains("progress(_cb) { return this; }"),
-        "Expected shaped fast-fail wrapper to expose `progress(_cb)` in HttpClient.js"
+        lifetime_js.contains("progress(_cb) { return this; }"),
+        "Expected shaped fast-fail wrapper to expose `progress(_cb)` in lifetime.js"
     );
 
     // ---- ESM extension rule: every relative import/export ends with .js ----
@@ -867,7 +874,7 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
     );
     let uri_code = render_js::render(&uri_projected);
     assert!(
-        uri_code.contains("toString() {\n        const _v = IStringable.from(this._obj);\n        try {\n            return _v.toString();\n        } finally {\n            (__get_releaseProjected())(_v);\n        }\n    }"),
+        uri_code.contains("toString() { const _v = IStringable.from(this._obj); try { return _v.toString(); } finally { (__get_releaseProjected())(_v); } }"),
         "Expected auto-generated toString() with deterministic release in Uri.js:\n{uri_code}"
     );
     assert!(
@@ -951,7 +958,7 @@ fn data_package_view_projects_text_async_overloads_and_hstring_results() {
     ));
     assert!(code.contains("async _getTextAsync_1(signal)"));
     assert!(code.contains("async _getTextAsync_2(formatId, signal)"));
-    assert!(code.matches("return _v.toString();").count() >= 2);
+    assert!(code.matches("_v => _v.toString()").count() >= 2);
     assert!(code.contains(
         "if (args.length >= 1 && args[0] !== undefined && !(args[0] instanceof AbortSignal))"
     ));

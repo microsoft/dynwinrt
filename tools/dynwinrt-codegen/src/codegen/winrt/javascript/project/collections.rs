@@ -613,33 +613,15 @@ pub(super) fn project_collection_helpers(
 
             // JS Map iteration protocol: [Symbol.iterator], entries, keys, values, forEach
             let iter_helper = format!("_getIter_{}", iface.name);
-            let helper_sig = format!("function {iter_helper}()");
+            let helper_sig = format!("const {iter_helper} =");
             if !registrations.iter().any(|r| r.contains(&helper_sig)) {
                 let key_abi = ts_dynwinrt_type(context, &iface.generic_args[0]);
                 let val_abi = ts_dynwinrt_type(context, &iface.generic_args[1]);
                 let cache_var = format!("_{}_iterCache", iface.name);
+                let meta_fn = ref_marker("createWinRtMapIterMeta");
                 registrations.push(format!(
                     "let {cache_var};\n\
-                     function {iter_helper}() {{\n\
-                     \x20   if (!{cache_var}) {{\n\
-                     \x20       const _kvpType = DynWinRtType.parameterized(WinGuid.parse('02b51929-c1c4-4a7e-8940-0312b5c18500'), [{key_abi}, {val_abi}]);\n\
-                     \x20       const _iterType = DynWinRtType.parameterized(WinGuid.parse('6a79e863-4300-459a-9966-cbb660963ee1'), [_kvpType]);\n\
-                     \x20       const _iterableType = DynWinRtType.parameterized(WinGuid.parse('faa585ea-6214-4217-afda-7f46de5869b3'), [_kvpType]);\n\
-                     \x20       const _iterableIid = _iterableType.iid();\n\
-                     \x20       const _kvp = DynWinRtType.registerInterface('IKeyValuePair', _kvpType.iid())\n\
-                     \x20           .addMethod('get_Key', new DynWinRtMethodSig().addOut({key_abi}))\n\
-                     \x20           .addMethod('get_Value', new DynWinRtMethodSig().addOut({val_abi}));\n\
-                     \x20       const _iterator = DynWinRtType.registerInterface('IIterator', _iterType.iid())\n\
-                     \x20           .addMethod('get_Current', new DynWinRtMethodSig().addOut(_kvpType))\n\
-                     \x20           .addMethod('get_HasCurrent', new DynWinRtMethodSig().addOut(DynWinRtType.boolType()))\n\
-                     \x20           .addMethod('MoveNext', new DynWinRtMethodSig().addOut(DynWinRtType.boolType()))\n\
-                     \x20           .addMethod('GetMany', new DynWinRtMethodSig().addOutFill(DynWinRtType.arrayType(_kvpType)).addOut(DynWinRtType.u32()));\n\
-                     \x20       const _iterable = DynWinRtType.registerInterface('IIterable', _iterableIid)\n\
-                     \x20           .addMethod('First', new DynWinRtMethodSig().addOut(_iterType));\n\
-                     \x20       {cache_var} = {{ _iterableIid, _iterable, _iterator, _kvp }};\n\
-                     \x20   }}\n\
-                     \x20   return {cache_var};\n\
-                     }}\n"
+                     const {iter_helper} = () => ({cache_var} ??= {meta_fn}(DynWinRtType, DynWinRtMethodSig, WinGuid, {key_abi}, {val_abi}));\n"
                 ));
             }
             let key_convert = methods::convert_projected_return(

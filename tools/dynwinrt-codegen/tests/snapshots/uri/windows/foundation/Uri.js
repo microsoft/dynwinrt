@@ -15,8 +15,8 @@ let __m_lifetime;
 const __load_lifetime = () => (__m_lifetime ??= require('../../lifetime.js'));
 const __get_castProjectedValueBorrowed = () => __load_lifetime().castProjectedValueBorrowed;
 const __get_castProjectedValueOwned = () => __load_lifetime().castProjectedValueOwned;
-const __get_trackProjectedValue = () => __load_lifetime().trackProjectedValue;
 const __get_releaseProjected = () => __load_lifetime().releaseProjected;
+const __get_withTemporaryCast = () => __load_lifetime().withTemporaryCast;
 
 const _unwrap = (x) => x?._obj ?? x;
 
@@ -187,36 +187,15 @@ class Uri {
     combineUri(relativeUri) {
         return ((v) => v.isNull() ? null : Uri._fromNative(v))(_IUriRuntimeClass.method(22).invoke(this._obj, [DynWinRtValue.hstring(relativeUri)]));
     }
-    toString() {
-        const _v = (__get_IStringable()).from(this._obj);
-        try {
-            return _v.toString();
-        } finally {
-            (__get_releaseProjected())(_v);
-        }
-    }
-    [Symbol.toPrimitive](_hint) {
-        return this.toString();
-    }
+    toString() { const _v = (__get_IStringable()).from(this._obj); try { return _v.toString(); } finally { (__get_releaseProjected())(_v); } }
+    [Symbol.toPrimitive](_hint) { return this.toString(); }
     get [Symbol.toStringTag]() { return 'Uri'; }
-    as(InterfaceClass) {
-        return InterfaceClass.from(this._obj);
-    }
+    as(InterfaceClass) { return InterfaceClass.from(this._obj); }
     get absoluteCanonicalUri() {
-        const __target = this._obj.cast(IID_IUriRuntimeClassWithAbsoluteCanonicalUri);
-        try {
-            return (() => { const _m = _IUriRuntimeClassWithAbsoluteCanonicalUri.method(6); return typeof _m.getString === 'function' ? _m.getString(__target) : _IUriRuntimeClassWithAbsoluteCanonicalUri.method(6).invoke(__target, []).toString(); })();
-        } finally {
-            __target.release();
-        }
+        return (__get_withTemporaryCast())(this._obj, IID_IUriRuntimeClassWithAbsoluteCanonicalUri, __target => (() => { const _m = _IUriRuntimeClassWithAbsoluteCanonicalUri.method(6); return typeof _m.getString === 'function' ? _m.getString(__target) : _IUriRuntimeClassWithAbsoluteCanonicalUri.method(6).invoke(__target, []).toString(); })());
     }
     get displayIri() {
-        const __target = this._obj.cast(IID_IUriRuntimeClassWithAbsoluteCanonicalUri);
-        try {
-            return (() => { const _m = _IUriRuntimeClassWithAbsoluteCanonicalUri.method(7); return typeof _m.getString === 'function' ? _m.getString(__target) : _IUriRuntimeClassWithAbsoluteCanonicalUri.method(7).invoke(__target, []).toString(); })();
-        } finally {
-            __target.release();
-        }
+        return (__get_withTemporaryCast())(this._obj, IID_IUriRuntimeClassWithAbsoluteCanonicalUri, __target => (() => { const _m = _IUriRuntimeClassWithAbsoluteCanonicalUri.method(7); return typeof _m.getString === 'function' ? _m.getString(__target) : _IUriRuntimeClassWithAbsoluteCanonicalUri.method(7).invoke(__target, []).toString(); })());
     }
 }
 exports.IID_Uri = IID_Uri;

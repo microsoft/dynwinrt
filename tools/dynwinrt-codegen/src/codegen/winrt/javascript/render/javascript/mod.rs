@@ -132,19 +132,20 @@ fn render_esm(file: &ProjectedFile) -> String {
     }
 
     let mut lifetime = Vec::new();
-    if !file.classes.is_empty() {
-        lifetime.extend([
-            "castProjectedValueBorrowed",
-            "castProjectedValueOwned",
-            "trackProjectedValue",
-        ]);
-    }
     for symbol in [
         "castProjectedValueBorrowed",
         "castProjectedValueOwned",
         "trackProjectedValue",
         "withoutProjectedLifetimeScope",
         "releaseProjected",
+        "withTemporaryCast",
+        "awaitAbortableAsync",
+        "createProgressAsync",
+        "createEventUnsubscribe",
+        "createOnceEvent",
+        "removeEventToken",
+        "createWinRtMapIterMeta",
+        "iterateWinRtMap",
         "projectOwnedDelegate",
         "projectOwnedDelegateArray",
     ] {
@@ -507,11 +508,12 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                 out.push_str(&render_jsdoc(doc, "    "));
             }
             let static_kw = if prop.is_static { "static " } else { "" };
+            let with_cast = ref_marker("withTemporaryCast");
             if !prop.getter_expr.is_empty() {
                 out.push_str(&format!("    {}get {}() {{\n", static_kw, prop.name));
                 if let Some(ref iid) = prop.getter_cast_iid {
                     out.push_str(&format!(
-                        "        const __target = this._obj.cast({iid});\n        try {{\n            return {};\n        }} finally {{\n            __target.release();\n        }}\n",
+                        "        return {with_cast}(this._obj, {iid}, __target => {});\n",
                         prop.getter_expr
                     ));
                 } else {
@@ -523,7 +525,7 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                 out.push_str(&format!("    {}set {}(value) {{\n", static_kw, prop.name));
                 if let Some(ref iid) = prop.setter_cast_iid {
                     out.push_str(&format!(
-                        "        const __target = this._obj.cast({iid});\n        try {{\n            {}\n        }} finally {{\n            __target.release();\n        }}\n",
+                        "        {with_cast}(this._obj, {iid}, __target => {{ {} }});\n",
                         setter
                     ));
                 } else {
@@ -557,25 +559,23 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
         ProjectedMember::Event(event) => {
             let static_kw = if event.is_static { "static " } else { "" };
             let receiver = if event.is_static { class_name } else { "this" };
-            let emit_remove_call =
-                |out: &mut String, indent: &str, idx: usize, token_expr: &str| {
-                    if let Some(ref iid) = event.cast_iid {
-                        out.push_str(&format!(
-                            "{indent}const __target = this._obj.cast({iid});\n\
-                         {indent}try {{\n\
-                         {indent}    {}.method({idx}).invoke(__target, [{token_expr}]);\n\
-                         {indent}}} finally {{\n\
-                         {indent}    __target.release();\n\
-                         {indent}}}\n",
-                            event.remove_iface_var
-                        ));
-                    } else {
-                        out.push_str(&format!(
-                            "{indent}{}.method({idx}).invoke({}, [{token_expr}]);\n",
-                            event.remove_iface_var, event.remove_obj_expr
-                        ));
-                    }
-                };
+            let with_cast = ref_marker("withTemporaryCast");
+            let make_unsub = ref_marker("createEventUnsubscribe");
+            let make_once = ref_marker("createOnceEvent");
+            let remove_token = ref_marker("removeEventToken");
+            let remove_expr = |idx: usize, tok: &str| {
+                if let Some(ref iid) = event.cast_iid {
+                    format!(
+                        "{with_cast}(this._obj, {iid}, __target => {}.method({idx}).invoke(__target, [{tok}]))",
+                        event.remove_iface_var
+                    )
+                } else {
+                    format!(
+                        "{}.method({idx}).invoke({}, [{tok}])",
+                        event.remove_iface_var, event.remove_obj_expr
+                    )
+                }
+            };
             // Subscribe (onX)
             if !event.subscribe_name.is_empty() {
                 if let Some(ref doc) = event.doc {
@@ -602,58 +602,39 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                             "        const __handlerValue = {create}(callback);\n"
                         ));
                     }
-                    out.push_str("        try {\n");
-                    if let Some(ref iid) = event.cast_iid {
-                        out.push_str(&format!(
-                            "            const __target = this._obj.cast({iid});\n\
-                             \x20           try {{\n\
-                             \x20               __token = {}.method({}).invoke(__target, [__handlerValue]);\n\
-                             \x20           }} finally {{\n\
-                             \x20               __target.release();\n\
-                             \x20           }}\n",
+                    let add_call = if let Some(ref iid) = event.cast_iid {
+                        format!(
+                            "{with_cast}(this._obj, {iid}, __target => {}.method({}).invoke(__target, [__handlerValue]))",
                             event.add_iface_var, event.add_vtable_index
-                        ));
+                        )
                     } else {
-                        out.push_str(&format!(
-                            "            __token = {}.method({}).invoke({}, [__handlerValue]);\n",
+                        format!(
+                            "{}.method({}).invoke({}, [__handlerValue])",
                             event.add_iface_var, event.add_vtable_index, event.add_obj_expr
-                        ));
-                    }
-                    out.push_str(
-                        "        } finally {\n            __handlerValue.release();\n        }\n",
-                    );
+                        )
+                    };
+                    out.push_str(&format!(
+                        "        try {{ __token = {add_call}; }} finally {{ __handlerValue.release(); }}\n"
+                    ));
                 } else {
                     out.push_str(
-                        "        throw new TypeError('Event delegate metadata is incomplete; provide the defining WinMD reference');\n"
+                        "        throw new TypeError('Event delegate metadata is incomplete; provide the defining WinMD reference');\n",
                     );
                 }
-                out.push_str("        let __unsubscribed = false;\n");
-                out.push_str("        let __unsubscribing = false;\n");
-                out.push_str("        const __unsub = () => {\n");
-                out.push_str("            if (__unsubscribed || __unsubscribing) return;\n");
-                out.push_str("            __unsubscribing = true;\n");
-                out.push_str("            try {\n");
                 if let Some(idx) = event.remove_vtable_index {
-                    emit_remove_call(out, "                ", idx, "__token");
+                    let rem = remove_expr(idx, "t");
+                    out.push_str(&format!(
+                        "        return {make_unsub}(t => {rem}, __token);\n"
+                    ));
                 } else {
                     let cap = event
                         .subscribe_name
                         .strip_prefix("on")
                         .unwrap_or(&event.subscribe_name);
-                    out.push_str(&format!("                {receiver}.off{cap}(__token);\n"));
+                    out.push_str(&format!(
+                        "        return {make_unsub}(t => {receiver}.off{cap}(t), __token);\n"
+                    ));
                 }
-                out.push_str("                __unsubscribed = true;\n");
-                out.push_str(
-                    "                if (typeof __token?.release === 'function') __token.release();\n",
-                );
-                out.push_str("            } finally {\n");
-                out.push_str("                __unsubscribing = false;\n");
-                out.push_str("            }\n");
-                out.push_str("        };\n");
-                out.push_str(
-                    "        __unsub[Symbol.for('dynwinrt.eventUnsubscribe')] = __unsub;\n",
-                );
-                out.push_str("        return __unsub;\n");
                 out.push_str("    }\n");
 
                 // onceXxx — subscribe and auto-unsubscribe after first call (TDZ-safe on synchronous trigger)
@@ -664,26 +645,10 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                         .strip_prefix("on")
                         .unwrap_or(&event.subscribe_name)
                 );
-                out.push_str(&format!("    {}{}(callback) {{\n", static_kw, once_name));
-                out.push_str("        let unsub;\n");
-                out.push_str("        let fired = false;\n");
                 out.push_str(&format!(
-                    "        unsub = {receiver}.{}((...args) => {{\n",
-                    event.subscribe_name
+                    "    {}{}(callback) {{ return {make_once}(cb => {receiver}.{}(cb), callback); }}\n",
+                    static_kw, once_name, event.subscribe_name
                 ));
-                out.push_str("            if (fired) return;\n");
-                out.push_str("            fired = true;\n");
-                out.push_str("            if (unsub) unsub();\n");
-                out.push_str("            return callback(...args);\n");
-                out.push_str("        });\n");
-                out.push_str("        if (fired) unsub();\n");
-                out.push_str("        const cancel = () => {\n");
-                out.push_str("            fired = true;\n");
-                out.push_str("            unsub();\n");
-                out.push_str("        };\n");
-                out.push_str("        cancel[Symbol.for('dynwinrt.eventUnsubscribe')] = cancel;\n");
-                out.push_str("        return cancel;\n");
-                out.push_str("    }\n");
 
                 // offXxx — accepts either the unsubscribe function returned by onXxx/onceXxx or a raw DynWinRtValue token.
                 if let Some(idx) = event.remove_vtable_index {
@@ -692,41 +657,21 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                         .strip_prefix("on")
                         .unwrap_or(&event.subscribe_name);
                     let off_name = format!("off{}", event_name);
-                    out.push_str(&format!("    {}{}(token) {{\n", static_kw, off_name));
-                    out.push_str("        if (typeof token === 'function') {\n");
-                    out.push_str("            const unsub = token[Symbol.for('dynwinrt.eventUnsubscribe')];\n");
-                    out.push_str(
-                        "            if (typeof unsub === 'function') { unsub(); return; }\n",
-                    );
+                    let rem = remove_expr(idx, "t");
                     out.push_str(&format!(
-                        "            throw new TypeError('{off_name} expects the unsubscribe function returned by {}/{once_name} or a raw DynWinRtValue registration token');\n",
-                        event.subscribe_name
+                        "    {}{}(token) {{ {remove_token}(token, t => {rem}, '{off_name} expects the unsubscribe function returned by {}/{once_name} or a raw DynWinRtValue registration token'); }}\n",
+                        static_kw, off_name, event.subscribe_name
                     ));
-                    out.push_str("        }\n");
-                    emit_remove_call(out, "        ", idx, "token");
-                    out.push_str("    }\n");
                 }
             }
             // Unsubscribe (offX) — standalone event remove (only when no matching add_X on same interface)
             if event.subscribe_name.is_empty() && !event.unsubscribe_name.is_empty() {
                 let off_name = &event.unsubscribe_name;
-                out.push_str(&format!("    {}{}(token) {{\n", static_kw, off_name));
-                out.push_str("        if (typeof token === 'function') {\n");
-                out.push_str(
-                    "            const unsub = token[Symbol.for('dynwinrt.eventUnsubscribe')];\n",
-                );
-                out.push_str("            if (typeof unsub === 'function') { unsub(); return; }\n");
+                let rem = remove_expr(event.remove_vtable_index.unwrap_or(0), "t");
                 out.push_str(&format!(
-                    "            throw new TypeError('{off_name} expects an event unsubscribe function or a raw DynWinRtValue registration token');\n"
+                    "    {}{}(token) {{ {remove_token}(token, t => {rem}, '{off_name} expects an event unsubscribe function or a raw DynWinRtValue registration token'); }}\n",
+                    static_kw, off_name
                 ));
-                out.push_str("        }\n");
-                emit_remove_call(
-                    out,
-                    "        ",
-                    event.remove_vtable_index.unwrap_or(0),
-                    "token",
-                );
-                out.push_str("    }\n");
             }
         }
         ProjectedMember::Symbol(symbol) => {
@@ -734,12 +679,12 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                 SymbolKind::ToString { iface_name } => {
                     let release = ref_marker("releaseProjected");
                     out.push_str(&format!(
-                        "    toString() {{\n        const _v = {}.from(this._obj);\n        try {{\n            return _v.toString();\n        }} finally {{\n            {release}(_v);\n        }}\n    }}\n",
+                        "    toString() {{ const _v = {}.from(this._obj); try {{ return _v.toString(); }} finally {{ {release}(_v); }} }}\n",
                         ref_marker(iface_name)
                     ));
                 }
                 SymbolKind::ToPrimitive => {
-                    out.push_str("    [Symbol.toPrimitive](_hint) {\n        return this.toString();\n    }\n");
+                    out.push_str("    [Symbol.toPrimitive](_hint) { return this.toString(); }\n");
                 }
                 SymbolKind::ToStringTag { tag } => {
                     out.push_str(&format!(
@@ -816,38 +761,12 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                     value_convert,
                     ..
                 } => {
+                    let iterate = ref_marker("iterateWinRtMap");
                     if let Some(ref doc) = symbol.doc {
                         out.push_str(&format!("    /** {} */\n", doc));
                     }
                     out.push_str(&format!(
-                        "    *entries() {{\n\
-                         \x20       const {{ _iterableIid, _iterable, _iterator, _kvp }} = {iter_helper}();\n\
-                         \x20       const _src = this._obj.cast(_iterableIid);\n\
-                         \x20       let _it;\n\
-                         \x20       try {{\n\
-                         \x20           _it = _iterable.method(6).invoke(_src, []);\n\
-                         \x20       }} finally {{\n\
-                         \x20           _src.release();\n\
-                         \x20       }}\n\
-                         \x20       if (_it.isNull()) return;\n\
-                         \x20       try {{\n\
-                         \x20           while (_iterator.method(7).invoke(_it, []).toBool()) {{\n\
-                         \x20               const _pair = _iterator.method(6).invoke(_it, []);\n\
-                         \x20               let _k, _v;\n\
-                         \x20               try {{\n\
-                         \x20                   if (_pair.isNull()) break;\n\
-                         \x20                   _k = {key_convert};\n\
-                         \x20                   _v = {value_convert};\n\
-                         \x20               }} finally {{\n\
-                         \x20                   _pair.release();\n\
-                         \x20               }}\n\
-                         \x20               yield [_k, _v];\n\
-                         \x20               if (!_iterator.method(8).invoke(_it, []).toBool()) break;\n\
-                         \x20           }}\n\
-                         \x20       }} finally {{\n\
-                         \x20           _it.release();\n\
-                         \x20       }}\n\
-                         \x20   }}\n"
+                        "    entries() {{ return {iterate}(this._obj, {iter_helper}, (_kvp, _pair) => [{key_convert}, {value_convert}]); }}\n"
                     ));
                 }
                 SymbolKind::MapKeys {
@@ -855,37 +774,12 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                     key_convert,
                     ..
                 } => {
+                    let iterate = ref_marker("iterateWinRtMap");
                     if let Some(ref doc) = symbol.doc {
                         out.push_str(&format!("    /** {} */\n", doc));
                     }
                     out.push_str(&format!(
-                        "    *keys() {{\n\
-                         \x20       const {{ _iterableIid, _iterable, _iterator, _kvp }} = {iter_helper}();\n\
-                         \x20       const _src = this._obj.cast(_iterableIid);\n\
-                         \x20       let _it;\n\
-                         \x20       try {{\n\
-                         \x20           _it = _iterable.method(6).invoke(_src, []);\n\
-                         \x20       }} finally {{\n\
-                         \x20           _src.release();\n\
-                         \x20       }}\n\
-                         \x20       if (_it.isNull()) return;\n\
-                         \x20       try {{\n\
-                         \x20           while (_iterator.method(7).invoke(_it, []).toBool()) {{\n\
-                         \x20               const _pair = _iterator.method(6).invoke(_it, []);\n\
-                         \x20               let _k;\n\
-                         \x20               try {{\n\
-                         \x20                   if (_pair.isNull()) break;\n\
-                         \x20                   _k = {key_convert};\n\
-                         \x20               }} finally {{\n\
-                         \x20                   _pair.release();\n\
-                         \x20               }}\n\
-                         \x20               yield _k;\n\
-                         \x20               if (!_iterator.method(8).invoke(_it, []).toBool()) break;\n\
-                         \x20           }}\n\
-                         \x20       }} finally {{\n\
-                         \x20           _it.release();\n\
-                         \x20       }}\n\
-                         \x20   }}\n"
+                        "    keys() {{ return {iterate}(this._obj, {iter_helper}, (_kvp, _pair) => {key_convert}); }}\n"
                     ));
                 }
                 SymbolKind::MapValues {
@@ -893,37 +787,12 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                     value_convert,
                     ..
                 } => {
+                    let iterate = ref_marker("iterateWinRtMap");
                     if let Some(ref doc) = symbol.doc {
                         out.push_str(&format!("    /** {} */\n", doc));
                     }
                     out.push_str(&format!(
-                        "    *values() {{\n\
-                         \x20       const {{ _iterableIid, _iterable, _iterator, _kvp }} = {iter_helper}();\n\
-                         \x20       const _src = this._obj.cast(_iterableIid);\n\
-                         \x20       let _it;\n\
-                         \x20       try {{\n\
-                         \x20           _it = _iterable.method(6).invoke(_src, []);\n\
-                         \x20       }} finally {{\n\
-                         \x20           _src.release();\n\
-                         \x20       }}\n\
-                         \x20       if (_it.isNull()) return;\n\
-                         \x20       try {{\n\
-                         \x20           while (_iterator.method(7).invoke(_it, []).toBool()) {{\n\
-                         \x20               const _pair = _iterator.method(6).invoke(_it, []);\n\
-                         \x20               let _v;\n\
-                         \x20               try {{\n\
-                         \x20                   if (_pair.isNull()) break;\n\
-                         \x20                   _v = {value_convert};\n\
-                         \x20               }} finally {{\n\
-                         \x20                   _pair.release();\n\
-                         \x20               }}\n\
-                         \x20               yield _v;\n\
-                         \x20               if (!_iterator.method(8).invoke(_it, []).toBool()) break;\n\
-                         \x20           }}\n\
-                         \x20       }} finally {{\n\
-                         \x20           _it.release();\n\
-                         \x20       }}\n\
-                         \x20   }}\n"
+                        "    values() {{ return {iterate}(this._obj, {iter_helper}, (_kvp, _pair) => {value_convert}); }}\n"
                     ));
                 }
                 SymbolKind::MapForEach { .. } => {
@@ -931,24 +800,18 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                         out.push_str(&format!("    /** {} */\n", doc));
                     }
                     out.push_str(
-                        "    forEach(callbackfn, thisArg) {\n\
-                         \x20       for (const [key, value] of this.entries()) {\n\
-                         \x20           callbackfn.call(thisArg, value, key, this);\n\
-                         \x20       }\n\
-                         \x20   }\n",
+                        "    forEach(callbackfn, thisArg) { for (const [key, value] of this.entries()) callbackfn.call(thisArg, value, key, this); }\n",
                     );
                 }
             }
         }
         ProjectedMember::AsCast => {
-            out.push_str("    as(InterfaceClass) {\n");
-            out.push_str("        return InterfaceClass.from(this._obj);\n");
-            out.push_str("    }\n");
+            out.push_str("    as(InterfaceClass) { return InterfaceClass.from(this._obj); }\n");
         }
         ProjectedMember::Close { interface_name } => {
             let release = ref_marker("releaseProjected");
             out.push_str(&format!(
-                "    close() {{\n        const _v = {}.from(this._obj);\n        try {{\n            _v.close();\n        }} finally {{\n            {release}(_v);\n        }}\n    }}\n",
+                "    close() {{ const _v = {}.from(this._obj); try {{ _v.close(); }} finally {{ {release}(_v); }} }}\n",
                 ref_marker(interface_name)
             ));
         }

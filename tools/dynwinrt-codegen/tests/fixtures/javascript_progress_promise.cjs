@@ -45,6 +45,8 @@ const runtime = {
   },
   DynWinRtValue: { u32: (value) => value },
 };
+const lifetime = {};
+vm.runInNewContext(lifetimeSource, { exports: lifetime, Promise, AbortSignal });
 const generated = {};
 vm.runInNewContext(generatedSource, {
   exports: generated,
@@ -53,7 +55,7 @@ vm.runInNewContext(generatedSource, {
   require(name) {
     if (name === '@microsoft/dynwinrt') return runtime;
     assert.equal(name, './lifetime.js');
-    return {};
+    return lifetime;
   },
 });
 let probeCasts = 0;

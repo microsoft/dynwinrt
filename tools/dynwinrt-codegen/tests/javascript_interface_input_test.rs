@@ -232,10 +232,7 @@ fn interface_aliases_execute_the_original_slots_and_qi_views() {
     }
     fs::write(
         output.join("lifetime.js"),
-        "exports.trackProjectedValue = value => value;\n\
-         exports.castProjectedValueBorrowed = (value, iid) => value.cast(iid);\n\
-         exports.castProjectedValueOwned = (value, iid) => { const p = value.cast(iid); if (p !== value) value.release(); return p; };\n\
-         exports.releaseProjected = wrapper => wrapper._obj.release();\n",
+        dynwinrt_codegen::codegen::winrt::javascript::lifetime::LIFETIME_MODULE_JS,
     )
     .unwrap();
     let runtime = output

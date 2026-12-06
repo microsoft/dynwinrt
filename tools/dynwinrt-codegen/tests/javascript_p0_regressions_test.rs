@@ -37,6 +37,13 @@ const ISTRINGABLE_IID: &str = "96369f54-8eb6-48f0-abce-c1b211e627c3";
 const ICLOSABLE_IID: &str = "30d5a829-7fa4-4026-83bb-d75bae4ea99e";
 
 fn run_node(source: &str) {
+    let prelude = format!(
+        "const __realLifetime = (() => {{ const exports = {{}}; new Function('exports', {})(exports); return exports; }})();\n",
+        serde_json::to_string(
+            dynwinrt_codegen::codegen::winrt::javascript::lifetime::LIFETIME_MODULE_JS
+        )
+        .unwrap()
+    );
     let mut child = Command::new("node")
         .arg("-")
         .stdin(Stdio::piped())
@@ -44,12 +51,10 @@ fn run_node(source: &str) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("Node.js is required for JS codegen regression tests");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(source.as_bytes())
-        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(prelude.as_bytes()).unwrap();
+    stdin.write_all(source.as_bytes()).unwrap();
+    drop(stdin);
     let result = child.wait_with_output().unwrap();
     assert!(
         result.status.success(),
@@ -491,12 +496,7 @@ const delegateMod = {{
     return {{ cb, released: 0, release() {{ this.released++; }} }};
   }},
 }};
-const lifetime = {{
-  trackProjectedValue: v => v,
-  castProjectedValueBorrowed: (v, iid) => v.cast(iid),
-  castProjectedValueOwned: (v, iid) => v.cast(iid),
-  releaseProjected: w => w._obj.release(),
-}};
+const lifetime = __realLifetime;
 
 const exports = {{}};
 vm.runInNewContext({}, {{
@@ -920,12 +920,7 @@ const runtime = {{
   }},
 }};
 let viewReleases = 0;
-const lifetime = {{
-  trackProjectedValue: v => v,
-  castProjectedValueBorrowed: (v, iid) => v.cast(iid),
-  castProjectedValueOwned: (v, iid) => v.cast(iid),
-  releaseProjected(w) {{ w._obj.release(); }},
-}};
+const lifetime = __realLifetime;
 
 const mod = {{}};
 vm.runInNewContext({}, {{
@@ -1094,10 +1089,7 @@ const runtime = {{
   DynWinRtValue,
   DynWinRtArray,
 }};
-const lifetime = {{
-  trackProjectedValue: v => v,
-  castProjectedValueBorrowed: (v, iid) => v.cast(iid),
-}};
+const lifetime = __realLifetime;
 const mod = {{}};
 vm.runInNewContext({}, {{
   exports: mod,
@@ -1338,11 +1330,7 @@ function makeRuntime() {{
     DynWinRtMethodSig: function() {{ return sig; }},
     DynWinRtValue: {{ hstring: s => s, i32: n => n }},
   }};
-  const lifetime = {{
-    trackProjectedValue: v => v,
-    castProjectedValueBorrowed: (v, iid) => v.cast(iid),
-    castProjectedValueOwned: (v, iid) => v.cast(iid),
-  }};
+  const lifetime = __realLifetime;
   const makeObj = () => ({{
     cast() {{
       stats.srcCasts++;
@@ -2144,11 +2132,7 @@ const runtime = {{
   DynWinRtStruct: {{ create: () => ({{ setF32() {{}}, toValue: () => ({{}}), release() {{}} }}) }},
   DynWinRtValue: {{ i32: v => v, hstring: v => v, nullValue: () => null }},
 }};
-const lifetime = {{
-  trackProjectedValue: v => v,
-  castProjectedValueBorrowed: (v, iid) => v.cast(iid),
-  castProjectedValueOwned: (v, iid) => v.cast(iid),
-}};
+const lifetime = __realLifetime;
 const mod = {{}};
 new Function('exports', 'require', {})(mod, (id) => {{
   if (id === '@microsoft/dynwinrt') return runtime;
@@ -2430,12 +2414,7 @@ const pickerRuntime = {{
   DynWinRtArray,
   DynWinRtValue: {{ i32: v => v, hstring: v => v }},
 }};
-const lifetime = {{
-  trackProjectedValue: v => v,
-  castProjectedValueBorrowed: (v, iid) => v.cast(iid),
-  castProjectedValueOwned: (v, iid) => {{ const p = v.cast(iid); if (p !== v) v.release(); return p; }},
-  releaseProjected: w => w._obj.release(),
-}};
+const lifetime = __realLifetime;
 const pickerMod = {{}};
 new Function('exports', 'require', {})(pickerMod, (id) =>
   id === '@microsoft/dynwinrt' ? pickerRuntime : lifetime
@@ -2726,11 +2705,7 @@ const symRuntime = {{
   DynWinRtArray,
   DynWinRtValue: {{ i32: v => v }},
 }};
-const lifetime = {{
-  trackProjectedValue: v => v,
-  castProjectedValueBorrowed: (v, iid) => v.cast(iid),
-  castProjectedValueOwned: (v, iid) => {{ const p = v.cast(iid); if (p !== v) v.release(); return p; }},
-}};
+const lifetime = __realLifetime;
 const symMod = {{}};
 new Function('exports', 'require', {})(symMod, (id) =>
   id === '@microsoft/dynwinrt' ? symRuntime : lifetime

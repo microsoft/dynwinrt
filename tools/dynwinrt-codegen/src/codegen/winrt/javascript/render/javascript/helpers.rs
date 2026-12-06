@@ -15,23 +15,28 @@ pub(super) fn emit_method_body(out: &mut String, method: &ProjectedMethod) {
 
     match &method.async_kind {
         AsyncKind::None => {
-            let indent = if let Some(ref iid) = method.target_cast_iid {
-                out.push_str(&format!(
-                    "        const __target = this._obj.cast({iid});\n        try {{\n"
-                ));
-                "            "
-            } else {
-                "        "
-            };
-            if let Some(ref arr_expr) = method.array_return_expr {
-                out.push_str(&format!("{indent}return {arr_expr};\n"));
+            if let Some(ref iid) = method.target_cast_iid {
+                let with_cast = ref_marker("withTemporaryCast");
+                if let Some(ref arr_expr) = method.array_return_expr {
+                    out.push_str(&format!(
+                        "        return {with_cast}(this._obj, {iid}, __target => {arr_expr});\n"
+                    ));
+                } else if method.is_void {
+                    out.push_str(&format!(
+                        "        {with_cast}(this._obj, {iid}, __target => {{ {}; }});\n",
+                        method.invoke_expr
+                    ));
+                } else if let Some(ref ret) = method.sync_return_expr {
+                    out.push_str(&format!(
+                        "        return {with_cast}(this._obj, {iid}, __target => {ret});\n"
+                    ));
+                }
+            } else if let Some(ref arr_expr) = method.array_return_expr {
+                out.push_str(&format!("        return {arr_expr};\n"));
             } else if method.is_void {
-                out.push_str(&format!("{indent}{};\n", method.invoke_expr));
+                out.push_str(&format!("        {};\n", method.invoke_expr));
             } else if let Some(ref ret) = method.sync_return_expr {
-                out.push_str(&format!("{indent}return {ret};\n"));
-            }
-            if method.target_cast_iid.is_some() {
-                out.push_str("        } finally {\n            __target.release();\n        }\n");
+                out.push_str(&format!("        return {ret};\n"));
             }
         }
         AsyncKind::Action => {
@@ -80,14 +85,12 @@ pub(super) fn emit_method_body(out: &mut String, method: &ProjectedMethod) {
     emit_delegate_releases(out, method);
 }
 
-fn emit_op_acquisition(out: &mut String, invoke_expr: &str, target_cast_iid: Option<&str>) {
+fn start_op_expr(invoke_expr: &str, target_cast_iid: Option<&str>) -> String {
     if let Some(iid) = target_cast_iid {
-        out.push_str("        let _op;\n");
-        out.push_str(&format!(
-            "        {{\n            const __target = this._obj.cast({iid});\n            try {{\n                _op = {invoke_expr};\n            }} finally {{\n                __target.release();\n            }}\n        }}\n"
-        ));
+        let with_cast = ref_marker("withTemporaryCast");
+        format!("() => {with_cast}(this._obj, {iid}, __target => {invoke_expr})")
     } else {
-        out.push_str(&format!("        const _op = {};\n", invoke_expr));
+        format!("() => {invoke_expr}")
     }
 }
 
@@ -98,25 +101,15 @@ pub(super) fn emit_abortable_async_body(
     is_action: bool,
     target_cast_iid: Option<&str>,
 ) {
-    out.push_str("        if (signal?.aborted) throw signal.reason;\n");
-    emit_op_acquisition(out, invoke_expr, target_cast_iid);
-    out.push_str("        const _onAbort = signal ? () => { try { _op.cancel(); } catch (_ce) { /* cancel after completion is a no-op per WinRT spec */ } } : undefined;\n");
-    out.push_str("        try {\n");
-    out.push_str("            if (_onAbort) { signal.addEventListener('abort', _onAbort, { once: true }); if (signal.aborted) _onAbort(); }\n");
+    let helper = ref_marker("awaitAbortableAsync");
+    let start_op = start_op_expr(invoke_expr, target_cast_iid);
     if is_action {
-        out.push_str("            await _op.toPromise();\n");
-        out.push_str("            return;\n");
+        out.push_str(&format!("        await {helper}(signal, {start_op});\n"));
     } else {
-        out.push_str("            const _v = await _op.toPromise();\n");
-        out.push_str(&format!("            return {};\n", convert_v_expr));
+        out.push_str(&format!(
+            "        return await {helper}(signal, {start_op}, _v => {convert_v_expr});\n"
+        ));
     }
-    out.push_str("        } catch (_e) {\n");
-    out.push_str("            if (signal?.aborted) throw signal.reason;\n");
-    out.push_str("            throw _e;\n");
-    out.push_str("        } finally {\n");
-    out.push_str("            if (_onAbort) signal.removeEventListener('abort', _onAbort);\n");
-    out.push_str("            _op.release();\n");
-    out.push_str("        }\n");
 }
 
 pub(super) fn emit_with_progress_body(
@@ -127,41 +120,24 @@ pub(super) fn emit_with_progress_body(
     progress_convert: Option<&str>,
     target_cast_iid: Option<&str>,
 ) {
-    out.push_str("        if (signal?.aborted) {\n");
-    out.push_str("            const _rej = Promise.reject(signal.reason);\n");
-    out.push_str("            _rej.catch(() => {});\n");
-    out.push_str("            return Object.assign(_rej, {\n");
-    out.push_str("                progress(_cb) { return this; },\n");
-    out.push_str("                toPromise() { return _rej; },\n");
-    out.push_str("                cancel() {},\n");
-    out.push_str("            });\n");
-    out.push_str("        }\n");
-    emit_op_acquisition(out, invoke_expr, target_cast_iid);
-    out.push_str("        const _onAbort = signal ? () => { try { _op.cancel(); } catch (_ce) { /* cancel after completion is a no-op per WinRT spec */ } } : undefined;\n");
-    out.push_str("        if (_onAbort) { signal.addEventListener('abort', _onAbort, { once: true }); if (signal.aborted) _onAbort(); }\n");
-    let then_expr = if is_action {
-        "() => undefined".to_string()
+    let helper = ref_marker("createProgressAsync");
+    let start_op = start_op_expr(invoke_expr, target_cast_iid);
+    let result_arg = if is_action {
+        "undefined".to_string()
     } else {
-        format!("(_v) => {}", inner_convert)
+        format!("_v => {inner_convert}")
     };
-    out.push_str(&format!(
-        "        const _wrap = (p) => p.then({then}, (_e) => {{ if (signal?.aborted) throw signal.reason; throw _e; }}).finally(() => {{ if (_onAbort) signal.removeEventListener('abort', _onAbort); }});\n",
-        then = then_expr
-    ));
-    out.push_str("        const _promise = _wrap(_op.toPromise());\n");
-    out.push_str("        return Object.assign(_promise, {\n");
-    // Wrap progress callback to convert raw DynWinRtValue to the projected type
     if let Some(p_conv) = progress_convert {
         out.push_str(&format!(
-            "            progress(cb) {{ _op.onProgress((_p) => cb({})); return this; }},\n",
-            p_conv
+            "        return {helper}(signal, {start_op}, {result_arg}, _p => {p_conv});\n"
+        ));
+    } else if !is_action {
+        out.push_str(&format!(
+            "        return {helper}(signal, {start_op}, {result_arg});\n"
         ));
     } else {
-        out.push_str("            progress(cb) { _op.onProgress(cb); return this; },\n");
+        out.push_str(&format!("        return {helper}(signal, {start_op});\n"));
     }
-    out.push_str("            toPromise() { return _promise; },\n");
-    out.push_str("            cancel() { try { _op.cancel(); } catch (_ce) { /* cancel after completion is a no-op per WinRT spec */ } },\n");
-    out.push_str("        });\n");
 }
 
 // ======================================================================
@@ -688,12 +664,7 @@ fn emit_dispatch_call(
             let iface_ref = ref_marker(iface_name);
             let release = ref_marker("releaseProjected");
             out.push_str(&format!(
-                "{indent}const _view = {iface_ref}.from({obj_expr});\n\
-                 {indent}try {{\n\
-                 {indent}    return _view.{method_name}({args});\n\
-                 {indent}}} finally {{\n\
-                 {indent}    {release}(_view);\n\
-                 {indent}}}\n"
+                "{indent}const _view = {iface_ref}.from({obj_expr}); try {{ return _view.{method_name}({args}); }} finally {{ {release}(_view); }}\n"
             ));
         }
     }
