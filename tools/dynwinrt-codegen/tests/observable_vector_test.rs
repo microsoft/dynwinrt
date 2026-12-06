@@ -31,13 +31,17 @@ fn observable_vector_projects_mutable_create_helper() {
     let dts = render_dts::render(&projected);
 
     assert!(js.contains("DynWinRtValue.createVector"));
-    assert!(js.contains("new (__get_IVector_Object())(value)",), "{js}",);
+    assert!(js.contains("(__get_IVector_Object()).from(value)"), "{js}",);
+    assert!(js.contains("value?.release()"), "{js}",);
     assert!(js.contains("onVectorChanged"));
     assert!(
         js.contains("asVector: { value: observable.asVector.bind(observable) }"),
         "{js}",
     );
-    assert!(js.contains("asVector() {\n        return new (__get_IVector_Object())(this._obj);",));
+    assert!(
+        js.contains("asVector() {\n        return (__get_IVector_Object()).from(this._obj);"),
+        "{js}"
+    );
     assert!(dts.contains("asVector(): IVector_Object;"));
     assert!(dts.contains(
         "static create(items: unknown[]): IObservableVector_Object & IVector_Object;",

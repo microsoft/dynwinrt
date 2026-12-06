@@ -71,16 +71,20 @@ fn collection_factories_wrap_declared_scalar_types_in_every_role() {
         for piid in [VECTOR, OBSERVABLE_VECTOR] {
             let (js, _) = project_factory(piid, vec![typ.clone()]);
             assert!(
-                js.contains(&format!("items.map(i => DynWinRtValue.{constructor}(i))")),
+                js.contains(&format!(
+                    "_items.push(_own(DynWinRtValue.{constructor}(i)))"
+                )),
                 "{typ:?}: {js}"
             );
         }
         let (js, _) = project_factory(MAP, vec![typ.clone(), TypeMeta::String]);
-        assert!(js.contains(&format!("keys.map(k => DynWinRtValue.{constructor}(k))")));
-        assert!(js.contains("values.map(v => DynWinRtValue.hstring(v))"));
+        assert!(js.contains(&format!("_keys.push(_own(DynWinRtValue.{constructor}(k)))")));
+        assert!(js.contains("_values.push(_own(DynWinRtValue.hstring(v)))"));
         let (js, _) = project_factory(MAP, vec![TypeMeta::String, typ]);
-        assert!(js.contains("keys.map(k => DynWinRtValue.hstring(k))"));
-        assert!(js.contains(&format!("values.map(v => DynWinRtValue.{constructor}(v))")));
+        assert!(js.contains("_keys.push(_own(DynWinRtValue.hstring(k)))"));
+        assert!(js.contains(&format!(
+            "_values.push(_own(DynWinRtValue.{constructor}(v)))"
+        )));
     }
 }
 
@@ -100,11 +104,11 @@ fn collection_factories_preserve_projected_references_and_struct_packing() {
     for typ in [TypeMeta::Object, interface] {
         let (js, _) = project_factory(VECTOR, vec![typ.clone()]);
         assert!(
-            js.contains("items.map(i => (i == null ? DynWinRtValue.nullValue() : _unwrap(i)))")
+            js.contains("_items.push((i == null ? _own(DynWinRtValue.nullValue()) : _unwrap(i)))")
         );
         let (js, _) = project_factory(MAP, vec![TypeMeta::String, typ]);
         assert!(
-            js.contains("values.map(v => (v == null ? DynWinRtValue.nullValue() : _unwrap(v)))")
+            js.contains("_values.push((v == null ? _own(DynWinRtValue.nullValue()) : _unwrap(v)))")
         );
     }
     for (piid, args) in [
@@ -114,13 +118,11 @@ fn collection_factories_preserve_projected_references_and_struct_packing() {
     ] {
         let (js, _) = project_factory(piid, args);
         let factory = js.split("static create(").nth(1).unwrap();
-        assert!(factory.contains("value == null ? DynWinRtValue.nullValue()"));
+        assert!(factory.contains("value == null ? _own(DynWinRtValue.nullValue())"));
         assert!(factory.contains("value instanceof DynWinRtValue ? value : value?._obj"));
-        assert!(
-            factory.contains(
-                "DynWinRtValue.boxReference(DynWinRtValue.u32(value), DynWinRtType.u32())"
-            )
-        );
+        assert!(factory.contains(
+            "_own(((_p) => { try { return DynWinRtValue.boxReference(_p, DynWinRtType.u32()); } finally { _p.release(); } })(DynWinRtValue.u32(value)))"
+        ));
     }
 
     for (typ, expression) in [
@@ -145,7 +147,7 @@ fn collection_factories_preserve_projected_references_and_struct_packing() {
                     typ: TypeMeta::I64,
                 }],
             },
-            "_packDateTime(i).toValue()",
+            "((_s) => { try { return _s.toValue(); } finally { _s.release(); } })(_packDateTime(i))",
         ),
         (
             TypeMeta::Struct {
@@ -160,17 +162,17 @@ fn collection_factories_preserve_projected_references_and_struct_packing() {
         for piid in [VECTOR, OBSERVABLE_VECTOR] {
             let (js, _) = project_factory(piid, vec![typ.clone()]);
             assert!(
-                js.contains(&format!("items.map(i => {expression})")),
+                js.contains(&format!("_items.push(_own({expression}))")),
                 "{js}"
             );
         }
         let (js, _) = project_factory(MAP, vec![typ.clone(), typ]);
         assert!(js.contains(&format!(
-            "keys.map(k => {})",
+            "_keys.push(_own({}))",
             expression.replace("(i)", "(k)")
         )));
         assert!(js.contains(&format!(
-            "values.map(v => {})",
+            "_values.push(_own({}))",
             expression.replace("(i)", "(v)")
         )));
     }
@@ -241,8 +243,9 @@ fn reference_factories_preserve_managed_nulls_before_querying_every_role() {
         ] {
             let (js, _) = project_factory(piid, args);
             let factory = js.split("static create(").nth(1).unwrap();
-            let guard = "value instanceof DynWinRtValue && value.isNull() ? value : value.cast(";
-            assert!(factory.contains(guard), "{factory}");
+            let owned_guard =
+                "value instanceof DynWinRtValue && value.isNull() ? value : _own(value.cast(";
+            assert!(factory.contains(owned_guard), "{factory}");
             for var in variables {
                 let unwrap = format!("_unwrap({var})");
                 assert_eq!(factory.matches(&unwrap).count(), 1, "{factory}");
@@ -251,8 +254,10 @@ fn reference_factories_preserve_managed_nulls_before_querying_every_role() {
             // Class elements in automatically converted arrays/maps must use
             // the same null-preserving expected-IID query as direct inputs.
             if matches!(typ, TypeMeta::Parameterized { .. }) {
+                let nested_guard =
+                    "value instanceof DynWinRtValue && value.isNull() ? value : value.cast(";
                 assert!(factory.contains(&format!(
-                    "{guard}IID_ARG_Windows_ApplicationModel_Contacts_ContactDate)"
+                    "{nested_guard}IID_ARG_Windows_ApplicationModel_Contacts_ContactDate)"
                 )));
             }
         }

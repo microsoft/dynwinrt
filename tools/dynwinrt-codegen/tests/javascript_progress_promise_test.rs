@@ -81,8 +81,12 @@ fn progress_probe() -> ProjectedFile {
 fn generated_progress_promises_register_native_completion_once() {
     let projected = progress_probe();
     let source = format!(
-        "const generatedSource = {};\n{}",
+        "const generatedSource = {};\nconst lifetimeSource = {};\n{}",
         serde_json::to_string(&render_js::render(&projected)).unwrap(),
+        serde_json::to_string(
+            dynwinrt_codegen::codegen::winrt::javascript::lifetime::LIFETIME_MODULE_JS
+        )
+        .unwrap(),
         include_str!("fixtures/javascript_progress_promise.cjs"),
     );
     let mut child = Command::new("node")

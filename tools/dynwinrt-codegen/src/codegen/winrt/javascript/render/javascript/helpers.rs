@@ -4,35 +4,112 @@
 //! Member, overload, and asynchronous JavaScript emitters.
 
 use crate::codegen::winrt::javascript::ir::*;
+use crate::codegen::winrt::javascript::signature::ref_marker;
 
 // ======================================================================
-// Async scaffolding
+// Async & method body scaffolding
 // ======================================================================
+
+pub(super) fn emit_method_body(out: &mut String, method: &ProjectedMethod) {
+    emit_delegate_wraps(out, method);
+
+    match &method.async_kind {
+        AsyncKind::None => {
+            if let Some(ref iid) = method.target_cast_iid {
+                let with_cast = ref_marker("withTemporaryCast");
+                if let Some(ref arr_expr) = method.array_return_expr {
+                    out.push_str(&format!(
+                        "        return {with_cast}(this._obj, {iid}, __target => {arr_expr});\n"
+                    ));
+                } else if method.is_void {
+                    out.push_str(&format!(
+                        "        {with_cast}(this._obj, {iid}, __target => {{ {}; }});\n",
+                        method.invoke_expr
+                    ));
+                } else if let Some(ref ret) = method.sync_return_expr {
+                    out.push_str(&format!(
+                        "        return {with_cast}(this._obj, {iid}, __target => {ret});\n"
+                    ));
+                }
+            } else if let Some(ref arr_expr) = method.array_return_expr {
+                out.push_str(&format!("        return {arr_expr};\n"));
+            } else if method.is_void {
+                out.push_str(&format!("        {};\n", method.invoke_expr));
+            } else if let Some(ref ret) = method.sync_return_expr {
+                out.push_str(&format!("        return {ret};\n"));
+            }
+        }
+        AsyncKind::Action => {
+            emit_abortable_async_body(
+                out,
+                &method.invoke_expr,
+                "",
+                true,
+                method.target_cast_iid.as_deref(),
+            );
+        }
+        AsyncKind::Operation(_) => {
+            let convert = method.async_convert_v.as_deref().unwrap_or("_v");
+            emit_abortable_async_body(
+                out,
+                &method.invoke_expr,
+                convert,
+                false,
+                method.target_cast_iid.as_deref(),
+            );
+        }
+        AsyncKind::ActionWithProgress(_) => {
+            let convert = method.async_convert_v.as_deref().unwrap_or("undefined");
+            emit_with_progress_body(
+                out,
+                &method.invoke_expr,
+                convert,
+                true,
+                method.progress_convert.as_deref(),
+                method.target_cast_iid.as_deref(),
+            );
+        }
+        AsyncKind::OperationWithProgress(_, _) => {
+            let convert = method.async_convert_v.as_deref().unwrap_or("_v");
+            emit_with_progress_body(
+                out,
+                &method.invoke_expr,
+                convert,
+                false,
+                method.progress_convert.as_deref(),
+                method.target_cast_iid.as_deref(),
+            );
+        }
+    }
+
+    emit_delegate_releases(out, method);
+}
+
+fn start_op_expr(invoke_expr: &str, target_cast_iid: Option<&str>) -> String {
+    if let Some(iid) = target_cast_iid {
+        let with_cast = ref_marker("withTemporaryCast");
+        format!("() => {with_cast}(this._obj, {iid}, __target => {invoke_expr})")
+    } else {
+        format!("() => {invoke_expr}")
+    }
+}
 
 pub(super) fn emit_abortable_async_body(
     out: &mut String,
     invoke_expr: &str,
     convert_v_expr: &str,
     is_action: bool,
+    target_cast_iid: Option<&str>,
 ) {
-    out.push_str("        if (signal?.aborted) throw signal.reason;\n");
-    out.push_str(&format!("        const _op = {};\n", invoke_expr));
-    out.push_str("        const _onAbort = signal ? () => { try { _op.cancel(); } catch (_ce) { /* cancel after completion is a no-op per WinRT spec */ } } : undefined;\n");
-    out.push_str("        if (_onAbort) { signal.addEventListener('abort', _onAbort, { once: true }); if (signal.aborted) _onAbort(); }\n");
-    out.push_str("        try {\n");
+    let helper = ref_marker("awaitAbortableAsync");
+    let start_op = start_op_expr(invoke_expr, target_cast_iid);
     if is_action {
-        out.push_str("            await _op.toPromise();\n");
-        out.push_str("            return;\n");
+        out.push_str(&format!("        await {helper}(signal, {start_op});\n"));
     } else {
-        out.push_str("            const _v = await _op.toPromise();\n");
-        out.push_str(&format!("            return {};\n", convert_v_expr));
+        out.push_str(&format!(
+            "        return await {helper}(signal, {start_op}, _v => {convert_v_expr});\n"
+        ));
     }
-    out.push_str("        } catch (_e) {\n");
-    out.push_str("            if (signal?.aborted) throw signal.reason;\n");
-    out.push_str("            throw _e;\n");
-    out.push_str("        } finally {\n");
-    out.push_str("            if (_onAbort) signal.removeEventListener('abort', _onAbort);\n");
-    out.push_str("        }\n");
 }
 
 pub(super) fn emit_with_progress_body(
@@ -41,42 +118,26 @@ pub(super) fn emit_with_progress_body(
     inner_convert: &str,
     is_action: bool,
     progress_convert: Option<&str>,
+    target_cast_iid: Option<&str>,
 ) {
-    out.push_str("        if (signal?.aborted) {\n");
-    out.push_str("            const _rej = Promise.reject(signal.reason);\n");
-    out.push_str("            _rej.catch(() => {});\n");
-    out.push_str("            return Object.assign(_rej, {\n");
-    out.push_str("                progress(_cb) { return this; },\n");
-    out.push_str("                toPromise() { return _rej; },\n");
-    out.push_str("                cancel() {},\n");
-    out.push_str("            });\n");
-    out.push_str("        }\n");
-    out.push_str(&format!("        const _op = {};\n", invoke_expr));
-    out.push_str("        const _onAbort = signal ? () => { try { _op.cancel(); } catch (_ce) { /* cancel after completion is a no-op per WinRT spec */ } } : undefined;\n");
-    out.push_str("        if (_onAbort) { signal.addEventListener('abort', _onAbort, { once: true }); if (signal.aborted) _onAbort(); }\n");
-    let then_expr = if is_action {
-        "() => undefined".to_string()
+    let helper = ref_marker("createProgressAsync");
+    let start_op = start_op_expr(invoke_expr, target_cast_iid);
+    let result_arg = if is_action {
+        "undefined".to_string()
     } else {
-        format!("(_v) => {}", inner_convert)
+        format!("_v => {inner_convert}")
     };
-    out.push_str(&format!(
-        "        const _wrap = (p) => p.then({then}, (_e) => {{ if (signal?.aborted) throw signal.reason; throw _e; }}).finally(() => {{ if (_onAbort) signal.removeEventListener('abort', _onAbort); }});\n",
-        then = then_expr
-    ));
-    out.push_str("        const _promise = _wrap(_op.toPromise());\n");
-    out.push_str("        return Object.assign(_promise, {\n");
-    // Wrap progress callback to convert raw DynWinRtValue to the projected type
     if let Some(p_conv) = progress_convert {
         out.push_str(&format!(
-            "            progress(cb) {{ _op.onProgress((_p) => cb({})); return this; }},\n",
-            p_conv
+            "        return {helper}(signal, {start_op}, {result_arg}, _p => {p_conv});\n"
+        ));
+    } else if !is_action {
+        out.push_str(&format!(
+            "        return {helper}(signal, {start_op}, {result_arg});\n"
         ));
     } else {
-        out.push_str("            progress(cb) { _op.onProgress(cb); return this; },\n");
+        out.push_str(&format!("        return {helper}(signal, {start_op});\n"));
     }
-    out.push_str("            toPromise() { return _promise; },\n");
-    out.push_str("            cancel() { try { _op.cancel(); } catch (_ce) { /* cancel after completion is a no-op per WinRT spec */ } },\n");
-    out.push_str("        });\n");
 }
 
 // ======================================================================
@@ -115,6 +176,36 @@ pub(super) fn inject_unwrap(code: String) -> String {
             let mut out = String::with_capacity(code.len() + 64);
             out.push_str(&code[..insert_at]);
             out.push_str("const _unwrap = (x) => x?._obj ?? x;\n");
+            out.push_str(&code[insert_at..]);
+            out
+        }
+        None => code,
+    }
+}
+
+pub(super) fn inject_can_cast(code: String) -> String {
+    if !code.contains("_canCast(") {
+        return code;
+    }
+    let helper = "const _canCast = (x, iid) => {\n\
+    const raw = x?._obj ?? x;\n\
+    if (raw == null || typeof raw.cast !== 'function' || (typeof raw.isNull === 'function' && raw.isNull())) return false;\n\
+    try { const v = raw.cast(iid); if (typeof v?.release === 'function') v.release(); return true; } catch { return false; }\n\
+};\n";
+    let mut last_import_end: Option<usize> = None;
+    let mut cursor = 0usize;
+    for line in code.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("import ") || trimmed.starts_with("import{") {
+            last_import_end = Some(cursor + line.len());
+        }
+        cursor += line.len();
+    }
+    match last_import_end {
+        Some(insert_at) => {
+            let mut out = String::with_capacity(code.len() + helper.len());
+            out.push_str(&code[..insert_at]);
+            out.push_str(helper);
             out.push_str(&code[insert_at..]);
             out
         }
@@ -178,37 +269,765 @@ pub(super) fn emit_delegate_releases(out: &mut String, method: &ProjectedMethod)
     }
 }
 
-fn argument_kind_condition(index: usize, kind: JsArgumentKind, matches: bool) -> String {
-    let condition = match kind {
-        JsArgumentKind::String => format!("typeof args[{index}] === 'string'"),
-        JsArgumentKind::Number => format!("typeof args[{index}] === 'number'"),
-        JsArgumentKind::BigInt => format!("typeof args[{index}] === 'bigint'"),
-        JsArgumentKind::Boolean => format!("typeof args[{index}] === 'boolean'"),
-        JsArgumentKind::Object => format!(
-            "(args[{index}] === null || typeof args[{index}] === 'object' || typeof args[{index}] === 'function')"
-        ),
-        JsArgumentKind::Array => format!("Array.isArray(args[{index}])"),
-    };
-    if matches {
-        condition
-    } else {
-        format!("!({condition})")
+fn kind_specificity(kind: Option<&JsArgumentKind>) -> usize {
+    match kind {
+        Some(JsArgumentKind::ByteArray) => 40,
+        Some(JsArgumentKind::Struct(fields)) => 30 + fields.len().min(9),
+        Some(
+            JsArgumentKind::Array
+            | JsArgumentKind::NamedObject { .. }
+            | JsArgumentKind::Map { .. }
+            | JsArgumentKind::Vector { .. }
+            | JsArgumentKind::Delegate,
+        ) => 30,
+        Some(JsArgumentKind::Reference { inner, .. }) => kind_specificity(Some(inner)),
+        Some(
+            JsArgumentKind::String
+            | JsArgumentKind::Number
+            | JsArgumentKind::BigInt { .. }
+            | JsArgumentKind::Boolean
+            | JsArgumentKind::Object,
+        ) => 20,
+        None => 10,
     }
 }
 
-/// Generate a JS dispatcher for same-class overloads (from OverloadAttribute).
-/// Emits internal `_methodName__N` implementations and a public dispatcher.
+fn is_object_like_kind(kind: Option<&JsArgumentKind>) -> bool {
+    matches!(
+        kind,
+        Some(
+            JsArgumentKind::ByteArray
+                | JsArgumentKind::Array
+                | JsArgumentKind::NamedObject { .. }
+                | JsArgumentKind::Map { .. }
+                | JsArgumentKind::Vector { .. }
+                | JsArgumentKind::Reference { .. }
+                | JsArgumentKind::Struct(_)
+                | JsArgumentKind::Delegate
+                | JsArgumentKind::Object
+        )
+    )
+}
+
+fn kind_accepts_null(kind: Option<&JsArgumentKind>) -> bool {
+    matches!(
+        kind,
+        None | Some(
+            JsArgumentKind::NamedObject { .. }
+                | JsArgumentKind::Map { .. }
+                | JsArgumentKind::Vector { .. }
+                | JsArgumentKind::Reference { .. }
+                | JsArgumentKind::Object
+        )
+    )
+}
+
+fn kind_qi_iid(kind: Option<&JsArgumentKind>) -> Option<&str> {
+    match kind {
+        Some(
+            JsArgumentKind::NamedObject { iid_expr, .. }
+            | JsArgumentKind::Map { iid_expr, .. }
+            | JsArgumentKind::Vector { iid_expr, .. }
+            | JsArgumentKind::Reference { iid_expr, .. },
+        ) => iid_expr.as_deref(),
+        _ => None,
+    }
+}
+
+fn argument_kind_condition(
+    index: usize,
+    kind: &JsArgumentKind,
+    peer_kinds: &[Option<&JsArgumentKind>],
+    allow_qi_probe: bool,
+) -> Option<String> {
+    let arg = format!("args[{index}]");
+    match kind {
+        JsArgumentKind::String => Some(format!("typeof {arg} === 'string'")),
+        JsArgumentKind::Number => Some(format!("typeof {arg} === 'number'")),
+        JsArgumentKind::Boolean => Some(format!("typeof {arg} === 'boolean'")),
+        JsArgumentKind::BigInt { unsigned } => {
+            let competes_with_number = peer_kinds.iter().any(|peer| match peer {
+                Some(JsArgumentKind::Number) => true,
+                Some(JsArgumentKind::Reference { inner, .. }) => {
+                    matches!(inner.as_ref(), JsArgumentKind::Number)
+                }
+                _ => false,
+            });
+            if competes_with_number {
+                Some(format!("typeof {arg} === 'bigint'"))
+            } else if *unsigned {
+                Some(format!(
+                    "(typeof {arg} === 'bigint' || (typeof {arg} === 'number' && Number.isSafeInteger({arg}) && {arg} >= 0))"
+                ))
+            } else {
+                Some(format!(
+                    "(typeof {arg} === 'bigint' || (typeof {arg} === 'number' && Number.isSafeInteger({arg})))"
+                ))
+            }
+        }
+        JsArgumentKind::ByteArray => {
+            let competes_with_array = peer_kinds.iter().any(|peer| {
+                matches!(
+                    peer,
+                    Some(JsArgumentKind::Array | JsArgumentKind::Vector { .. })
+                )
+            });
+            if competes_with_array {
+                Some(format!("{arg} instanceof Uint8Array"))
+            } else {
+                Some(format!(
+                    "({arg} instanceof Uint8Array || Array.isArray({arg}) || {arg} instanceof DynWinRtArray)"
+                ))
+            }
+        }
+        JsArgumentKind::Array => Some(format!(
+            "(Array.isArray({arg}) || {arg} instanceof DynWinRtArray)"
+        )),
+        JsArgumentKind::Delegate => Some(format!(
+            "(typeof {arg} === 'function' || {arg} instanceof DynWinRtDelegate)"
+        )),
+        JsArgumentKind::Map { wrapper, iid_expr } => {
+            let competes_with_object = peer_kinds.iter().any(|peer| is_object_like_kind(*peer));
+            if competes_with_object {
+                let mut parts = vec![format!("{arg} instanceof Map")];
+                if let Some(name) = wrapper {
+                    parts.push(format!("{arg} instanceof {}", ref_marker(name)));
+                }
+                if allow_qi_probe && let Some(iid) = iid_expr {
+                    parts.push(format!("_canCast({arg}, {iid})"));
+                }
+                Some(if parts.len() == 1 {
+                    parts.pop().unwrap()
+                } else {
+                    format!("({})", parts.join(" || "))
+                })
+            } else {
+                match wrapper {
+                    Some(name) => Some(format!(
+                        "({arg} === null || {arg} instanceof Map || {arg} instanceof {} || {arg} instanceof DynWinRtValue)",
+                        ref_marker(name)
+                    )),
+                    None => Some(format!(
+                        "({arg} === null || {arg} instanceof Map || {arg} instanceof DynWinRtValue)"
+                    )),
+                }
+            }
+        }
+        JsArgumentKind::Vector { wrapper, iid_expr } => {
+            let competes_with_object = peer_kinds.iter().any(|peer| is_object_like_kind(*peer));
+            if competes_with_object {
+                let mut parts = vec![format!("Array.isArray({arg})")];
+                if let Some(name) = wrapper {
+                    parts.push(format!("{arg} instanceof {}", ref_marker(name)));
+                }
+                if allow_qi_probe && let Some(iid) = iid_expr {
+                    parts.push(format!("_canCast({arg}, {iid})"));
+                }
+                Some(if parts.len() == 1 {
+                    parts.pop().unwrap()
+                } else {
+                    format!("({})", parts.join(" || "))
+                })
+            } else {
+                match wrapper {
+                    Some(name) => Some(format!(
+                        "({arg} === null || Array.isArray({arg}) || {arg} instanceof {} || {arg} instanceof DynWinRtValue)",
+                        ref_marker(name)
+                    )),
+                    None => Some(format!(
+                        "({arg} === null || Array.isArray({arg}) || {arg} instanceof DynWinRtValue)"
+                    )),
+                }
+            }
+        }
+        JsArgumentKind::Reference {
+            inner,
+            wrapper,
+            iid_expr,
+        } => {
+            let inner_peers: Vec<Option<&JsArgumentKind>> = peer_kinds
+                .iter()
+                .map(|peer| match peer {
+                    Some(JsArgumentKind::Reference {
+                        inner: peer_inner, ..
+                    }) => Some(peer_inner.as_ref()),
+                    other => *other,
+                })
+                .collect();
+            let has_same_inner_peer = inner_peers
+                .iter()
+                .any(|peer_inner| !kind_distinguishes(Some(inner.as_ref()), *peer_inner));
+            let mut parts = Vec::new();
+            if !has_same_inner_peer
+                && let Some(inner_cond) =
+                    argument_kind_condition(index, inner, &inner_peers, allow_qi_probe)
+            {
+                parts.push(inner_cond);
+            }
+            if !peer_kinds.iter().any(|peer| kind_accepts_null(*peer)) {
+                parts.push(format!("{arg} === null"));
+            }
+            if let Some(name) = wrapper {
+                parts.push(format!("{arg} instanceof {}", ref_marker(name)));
+            }
+            let competes_with_object = peer_kinds.iter().any(|peer| is_object_like_kind(*peer));
+            if !competes_with_object {
+                parts.push(format!("{arg} instanceof DynWinRtValue"));
+            } else if allow_qi_probe && let Some(iid) = iid_expr {
+                parts.push(format!("_canCast({arg}, {iid})"));
+            }
+            if parts.is_empty() {
+                None
+            } else if parts.len() == 1 {
+                Some(parts.pop().unwrap())
+            } else {
+                Some(format!("({})", parts.join(" || ")))
+            }
+        }
+        JsArgumentKind::NamedObject { name, iid_expr } => {
+            let competes_with_object = peer_kinds.iter().any(|peer| is_object_like_kind(*peer));
+            if competes_with_object {
+                let exact = format!("{arg} instanceof {}", ref_marker(name));
+                if allow_qi_probe && let Some(iid) = iid_expr {
+                    Some(format!("({exact} || _canCast({arg}, {iid}))"))
+                } else {
+                    Some(exact)
+                }
+            } else {
+                Some(format!(
+                    "({arg} === null || typeof {arg} === 'object' || typeof {arg} === 'function')"
+                ))
+            }
+        }
+        JsArgumentKind::Struct(fields) => {
+            let has_non_struct_object_peer = peer_kinds.iter().any(|peer| {
+                is_object_like_kind(*peer) && !matches!(peer, Some(JsArgumentKind::Struct(_)))
+            });
+            let wrapper_exclusion = if has_non_struct_object_peer {
+                format!(
+                    " && !('_obj' in {arg}) && !Array.isArray({arg}) && !({arg} instanceof Uint8Array) && !({arg} instanceof Map)"
+                )
+            } else {
+                String::new()
+            };
+            let peer_structs: Vec<&[String]> = peer_kinds
+                .iter()
+                .filter_map(|peer| match peer {
+                    Some(JsArgumentKind::Struct(other_fields)) => Some(other_fields.as_slice()),
+                    _ => None,
+                })
+                .collect();
+            if !peer_structs.is_empty() {
+                let unique: Vec<&String> = fields
+                    .iter()
+                    .filter(|field| peer_structs.iter().all(|other| !other.contains(field)))
+                    .collect();
+                if unique.is_empty() {
+                    return None;
+                }
+                let checks = unique
+                    .iter()
+                    .map(|field| format!("'{field}' in {arg}"))
+                    .collect::<Vec<_>>()
+                    .join(" && ");
+                Some(format!(
+                    "(typeof {arg} === 'object' && {arg} !== null{wrapper_exclusion} && {checks})"
+                ))
+            } else if has_non_struct_object_peer {
+                let field_check = if fields.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " && {}",
+                        fields
+                            .iter()
+                            .map(|field| format!("'{field}' in {arg}"))
+                            .collect::<Vec<_>>()
+                            .join(" && ")
+                    )
+                };
+                Some(format!(
+                    "(typeof {arg} === 'object' && {arg} !== null{wrapper_exclusion}{field_check})"
+                ))
+            } else {
+                Some(format!("(typeof {arg} === 'object' && {arg} !== null)"))
+            }
+        }
+        JsArgumentKind::Object => {
+            if peer_kinds.iter().any(|peer| is_object_like_kind(*peer)) {
+                None
+            } else {
+                Some(format!(
+                    "({arg} === null || typeof {arg} === 'object' || typeof {arg} === 'function')"
+                ))
+            }
+        }
+    }
+}
+
+fn kind_distinguishes(current: Option<&JsArgumentKind>, peer: Option<&JsArgumentKind>) -> bool {
+    match (current, peer) {
+        (None, None) => false,
+        (Some(a), Some(b)) if a == b => false,
+        (Some(JsArgumentKind::BigInt { .. }), Some(JsArgumentKind::BigInt { .. })) => false,
+        (
+            Some(JsArgumentKind::Reference {
+                inner: a,
+                wrapper: wa,
+                iid_expr: ia,
+            }),
+            Some(JsArgumentKind::Reference {
+                inner: b,
+                wrapper: wb,
+                iid_expr: ib,
+            }),
+        ) => {
+            kind_distinguishes(Some(a), Some(b))
+                || (wa.is_some() && wa != wb)
+                || (ia.is_some() && ia != ib)
+        }
+        (Some(JsArgumentKind::Object), other) if is_object_like_kind(other) => false,
+        (Some(JsArgumentKind::Struct(fields)), Some(JsArgumentKind::Struct(other))) => {
+            fields.iter().any(|field| !other.contains(field))
+        }
+        (Some(_), _) => true,
+        (None, Some(other)) => !matches!(other, JsArgumentKind::Object),
+    }
+}
+
+enum DispatchTarget<'a> {
+    InternalMethod(String),
+    RequiredInterface(&'a str),
+}
+
+struct DispatchCandidate<'a> {
+    method: &'a ProjectedMethod,
+    target: DispatchTarget<'a>,
+    original_index: usize,
+    required_count: usize,
+}
+
+impl<'a> DispatchCandidate<'a> {
+    fn kind_at(&self, index: usize) -> Option<&'a JsArgumentKind> {
+        self.method
+            .argument_kinds
+            .get(index)
+            .and_then(|kind| kind.as_ref())
+    }
+
+    fn specificity(&self) -> usize {
+        (0..self.required_count)
+            .map(|index| kind_specificity(self.kind_at(index)))
+            .sum()
+    }
+}
+
+fn is_lossy_distinction(current: Option<&JsArgumentKind>, peer: Option<&JsArgumentKind>) -> bool {
+    fn unwrap_ref(k: Option<&JsArgumentKind>) -> Option<&JsArgumentKind> {
+        match k {
+            Some(JsArgumentKind::Reference { inner, .. }) => Some(inner.as_ref()),
+            other => other,
+        }
+    }
+    if (matches!(current, Some(JsArgumentKind::Reference { .. }))
+        || matches!(peer, Some(JsArgumentKind::Reference { .. })))
+        && !kind_distinguishes(unwrap_ref(current), unwrap_ref(peer))
+    {
+        return true;
+    }
+    let pair_overlaps = |a: Option<&JsArgumentKind>, b: Option<&JsArgumentKind>| {
+        matches!(
+            (unwrap_ref(a), unwrap_ref(b)),
+            (
+                Some(JsArgumentKind::ByteArray),
+                Some(JsArgumentKind::Array | JsArgumentKind::Vector { .. })
+            ) | (
+                Some(JsArgumentKind::BigInt { .. }),
+                Some(JsArgumentKind::Number)
+            )
+        )
+    };
+    pair_overlaps(current, peer) || pair_overlaps(peer, current)
+}
+
+fn broad_fallback_condition(
+    candidate: &DispatchCandidate<'_>,
+    earlier_peers: &[&DispatchCandidate<'_>],
+    suffix_peers: &[&DispatchCandidate<'_>],
+    exact_cond: Option<&str>,
+) -> Option<String> {
+    let (suffix_cond, _) = same_arity_condition(candidate, suffix_peers, false)?;
+    if suffix_cond.is_empty() || exact_cond == Some(suffix_cond.as_str()) {
+        return None;
+    }
+    let mut clauses = vec![suffix_cond];
+    for param_index in 0..candidate.required_count {
+        let current = candidate.kind_at(param_index);
+        if is_object_like_kind(current)
+            && !matches!(current, Some(JsArgumentKind::Reference { .. }))
+        {
+            continue;
+        }
+        let conflicting: Vec<Option<&JsArgumentKind>> = earlier_peers
+            .iter()
+            .map(|peer| peer.kind_at(param_index))
+            .filter(|peer_kind| kind_distinguishes(current, *peer_kind))
+            .collect();
+        if conflicting.is_empty() {
+            continue;
+        }
+        if let Some(kind) = current {
+            let cond = match kind {
+                JsArgumentKind::Reference { .. } => {
+                    argument_kind_condition(param_index, kind, &[], false)
+                }
+                _ => argument_kind_condition(param_index, kind, &conflicting, false),
+            };
+            if let Some(cond) = cond
+                && !clauses.contains(&cond)
+            {
+                clauses.push(cond);
+            }
+        }
+    }
+    let combined = clauses.join(" && ");
+    (exact_cond != Some(combined.as_str())).then_some(combined)
+}
+
+fn same_arity_condition_inner(
+    candidate: &DispatchCandidate<'_>,
+    peers: &[&DispatchCandidate<'_>],
+    allow_qi_probe: bool,
+    skip_param: Option<usize>,
+) -> Option<(String, bool, Vec<usize>)> {
+    if peers.is_empty() {
+        return Some((String::new(), false, Vec::new()));
+    }
+    let mut unresolved: Vec<&DispatchCandidate<'_>> = peers.to_vec();
+    let mut clauses = Vec::new();
+    let mut used_params = Vec::new();
+    let mut used_qi_probe = false;
+
+    // Pass 1: resolve peers using lossless parameter distinctions first so that
+    // narrowing checks (e.g., `ByteArray` -> `Uint8Array` vs `Array`, or `BigInt` ->
+    // `typeof === 'bigint'` vs `Number`) do not reject valid inputs (`number[]` for
+    // `Byte[]`, safe integer for `i64`/`u64`) when another parameter position already
+    // distinguishes the overloads.
+    // Pass 2: fall back to narrowing tie-breakers only for peers still unresolved.
+    for allow_lossy in [false, true] {
+        for param_index in 0..candidate.required_count {
+            if skip_param == Some(param_index) {
+                continue;
+            }
+            if unresolved.is_empty() {
+                break;
+            }
+            let current = candidate.kind_at(param_index);
+            let matches_pass = |peer_kind: Option<&JsArgumentKind>| {
+                kind_distinguishes(current, peer_kind)
+                    && (allow_lossy || !is_lossy_distinction(current, peer_kind))
+            };
+            let distinguished: Vec<&DispatchCandidate<'_>> = unresolved
+                .iter()
+                .copied()
+                .filter(|peer| matches_pass(peer.kind_at(param_index)))
+                .collect();
+            if distinguished.is_empty() {
+                continue;
+            }
+            let peer_kinds: Vec<Option<&JsArgumentKind>> = distinguished
+                .iter()
+                .map(|peer| peer.kind_at(param_index))
+                .collect();
+            if let Some(kind) = current {
+                let Some(cond) =
+                    argument_kind_condition(param_index, kind, &peer_kinds, allow_qi_probe)
+                else {
+                    continue;
+                };
+                if allow_qi_probe
+                    && kind_qi_iid(Some(kind)).is_some()
+                    && peer_kinds.iter().any(|peer| is_object_like_kind(*peer))
+                {
+                    used_qi_probe = true;
+                }
+                clauses.push(cond);
+                used_params.push(param_index);
+                unresolved.retain(|peer| !matches_pass(peer.kind_at(param_index)));
+            } else {
+                let mut negated_kinds: Vec<&JsArgumentKind> = Vec::new();
+                for peer_kind in peer_kinds.iter().flatten().copied() {
+                    if !negated_kinds.contains(&peer_kind)
+                        && let Some(cond) =
+                            argument_kind_condition(param_index, peer_kind, &[None], false)
+                    {
+                        clauses.push(format!("!({cond})"));
+                        negated_kinds.push(peer_kind);
+                    }
+                }
+                if negated_kinds.is_empty() {
+                    continue;
+                }
+                used_params.push(param_index);
+                unresolved.retain(|peer| {
+                    peer.kind_at(param_index)
+                        .is_none_or(|kind| !negated_kinds.contains(&kind))
+                });
+            }
+        }
+    }
+    if unresolved.is_empty() {
+        Some((clauses.join(" && "), used_qi_probe, used_params))
+    } else {
+        None
+    }
+}
+
+fn same_arity_condition(
+    candidate: &DispatchCandidate<'_>,
+    peers: &[&DispatchCandidate<'_>],
+    allow_qi_probe: bool,
+) -> Option<(String, bool)> {
+    let (primary_cond, mut used_qi_probe, used_params) =
+        same_arity_condition_inner(candidate, peers, allow_qi_probe, None)?;
+    // When a single nullable parameter resolved all peers (and at least one peer is
+    // also nullable at that slot), passing `null` there would miss `primary_cond`.
+    // If another parameter can independently resolve the peers, add a null-fallback
+    // disjunction so e.g. `mixed(null, true)` still routes to `(IVector<Int32>, IReference<Boolean>)`.
+    if candidate.required_count >= 2 && used_params.len() == 1 && !primary_cond.is_empty() {
+        let p = used_params[0];
+        if kind_accepts_null(candidate.kind_at(p))
+            && peers.iter().any(|peer| kind_accepts_null(peer.kind_at(p)))
+            && let Some((alt_cond, alt_qi, _)) =
+                same_arity_condition_inner(candidate, peers, allow_qi_probe, Some(p))
+            && !alt_cond.is_empty()
+        {
+            used_qi_probe |= alt_qi;
+            return Some((
+                format!("({primary_cond} || (args[{p}] === null && {alt_cond}))"),
+                used_qi_probe,
+            ));
+        }
+    }
+    Some((primary_cond, used_qi_probe))
+}
+
+fn emit_dispatch_call(
+    out: &mut String,
+    indent: &str,
+    candidate: &DispatchCandidate<'_>,
+    method_name: &str,
+    class_name: &str,
+) {
+    let args = (0..candidate.method.params.len())
+        .map(|i| format!("args[{i}]"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match &candidate.target {
+        DispatchTarget::InternalMethod(internal_name) => {
+            out.push_str(&format!("{indent}return this.{internal_name}({args});\n"));
+        }
+        DispatchTarget::RequiredInterface(iface_name) => {
+            let obj_expr = if candidate.method.is_static {
+                format!("{class_name}.s_{iface_name}()")
+            } else {
+                "this._obj".to_string()
+            };
+            let iface_ref = ref_marker(iface_name);
+            let release = ref_marker("releaseProjected");
+            out.push_str(&format!(
+                "{indent}const _view = {iface_ref}.from({obj_expr}); try {{ return _view.{method_name}({args}); }} finally {{ {release}(_view); }}\n"
+            ));
+        }
+    }
+}
+
+fn emit_unified_overload_dispatcher(
+    out: &mut String,
+    primary: &ProjectedMethod,
+    candidates: Vec<DispatchCandidate<'_>>,
+    class_name: &str,
+) {
+    if let Some(ref doc) = primary.doc {
+        out.push_str(&render_jsdoc(doc, "    "));
+    }
+    let static_kw = if primary.is_static { "static " } else { "" };
+    out.push_str(&format!("    {}{}(...args) {{\n", static_kw, primary.name));
+
+    // Group candidates by required_count, descending (highest arity first).
+    let mut by_arity: std::collections::BTreeMap<usize, Vec<DispatchCandidate<'_>>> =
+        std::collections::BTreeMap::new();
+    for candidate in candidates {
+        by_arity
+            .entry(candidate.required_count)
+            .or_default()
+            .push(candidate);
+    }
+
+    let arities: Vec<usize> = by_arity.keys().copied().rev().collect();
+    let min_arity = *arities.last().unwrap_or(&0);
+
+    for (arity_pos, &arity) in arities.iter().enumerate() {
+        let mut bucket = by_arity.remove(&arity).unwrap();
+        // Order most specific first; on ties keep highest original_index first so
+        // the primary overload (original_index 0) remains the fallthrough.
+        bucket.sort_by(|a, b| {
+            b.specificity()
+                .cmp(&a.specificity())
+                .then_with(|| b.original_index.cmp(&a.original_index))
+        });
+
+        let next_lower_arity = arities.get(arity_pos + 1).copied();
+        let is_lowest_arity = arity == min_arity;
+
+        let build_arity_prefix = |has_peers: bool| -> Vec<String> {
+            let mut conditions = Vec::new();
+            if let Some(lower) = next_lower_arity {
+                conditions.push(format!("args.length >= {arity}"));
+                let mut boundary_indices = vec![lower];
+                if arity > lower + 1 {
+                    boundary_indices.push(arity - 1);
+                }
+                for diff_idx in boundary_indices {
+                    conditions.push(format!("args[{diff_idx}] !== undefined"));
+                    conditions.push(format!("!(args[{diff_idx}] instanceof AbortSignal)"));
+                }
+            } else if has_peers && arity > 0 {
+                conditions.push(format!("args.length >= {arity}"));
+            }
+            conditions
+        };
+
+        // Three-phase same-arity dispatch using ALL other bucket candidates as peers:
+        // 1. Pass 1: exact `instanceof` / primitive / collection / struct checks
+        //    (including `last_idx` whenever Pass 2 QI or Pass 3 broad fallbacks exist,
+        //    so exact instances of `last_idx` are never hijacked by QI or broad checks).
+        // 2. Pass 2: QueryInterface `_canCast` checks for QI-capable candidates.
+        // 3. Pass 3: broad object fallbacks (after QI, before fallthrough) and final fallthrough.
+        let mut exact_branches: Vec<(usize, String)> = Vec::new();
+        let mut qi_fallbacks: Vec<(usize, String)> = Vec::new();
+        let mut broad_fallbacks: Vec<(usize, String)> = Vec::new();
+        let last_idx = bucket.len() - 1;
+
+        let make_cond = |type_cond: String| -> String {
+            let mut conditions = build_arity_prefix(true);
+            if !type_cond.is_empty() {
+                conditions.push(type_cond);
+            }
+            conditions.join(" && ")
+        };
+
+        for idx in 0..last_idx {
+            let candidate = &bucket[idx];
+            let all_peers: Vec<&DispatchCandidate<'_>> = bucket
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != idx)
+                .map(|(_, c)| c)
+                .collect();
+            let earlier_peers: Vec<&DispatchCandidate<'_>> = bucket[..idx].iter().collect();
+            let suffix_peers: Vec<&DispatchCandidate<'_>> = bucket[idx + 1..].iter().collect();
+
+            let exact_type_cond =
+                same_arity_condition(candidate, &all_peers, false).map(|(c, _)| c);
+            if let Some(ref type_cond) = exact_type_cond {
+                exact_branches.push((idx, make_cond(type_cond.clone())));
+            }
+
+            if let Some((qi_cond, true)) = same_arity_condition(candidate, &all_peers, true) {
+                qi_fallbacks.push((idx, make_cond(qi_cond)));
+            }
+
+            if let Some(broad_cond) = broad_fallback_condition(
+                candidate,
+                &earlier_peers,
+                &suffix_peers,
+                exact_type_cond.as_deref(),
+            ) {
+                broad_fallbacks.push((idx, make_cond(broad_cond)));
+            }
+        }
+
+        // Include `last_idx` in Pass 1 whenever Pass 2 QI or Pass 3 broad fallbacks
+        // run before fallthrough, preventing QI/broad checks from hijacking exact matches.
+        if (!qi_fallbacks.is_empty() || !broad_fallbacks.is_empty()) && last_idx > 0 {
+            let last_candidate = &bucket[last_idx];
+            let last_peers: Vec<&DispatchCandidate<'_>> = bucket[..last_idx].iter().collect();
+            if let Some((last_exact, _)) = same_arity_condition(last_candidate, &last_peers, false)
+                && !last_exact.is_empty()
+            {
+                exact_branches.push((last_idx, make_cond(last_exact)));
+            }
+        }
+
+        for (idx, cond) in exact_branches {
+            let candidate = &bucket[idx];
+            out.push_str(&format!("        if ({cond}) {{\n"));
+            emit_dispatch_call(out, "            ", candidate, &primary.name, class_name);
+            out.push_str("        }\n");
+        }
+
+        for (idx, cond) in qi_fallbacks {
+            let candidate = &bucket[idx];
+            out.push_str(&format!("        if ({cond}) {{\n"));
+            emit_dispatch_call(out, "            ", candidate, &primary.name, class_name);
+            out.push_str("        }\n");
+        }
+
+        for (idx, cond) in broad_fallbacks {
+            let candidate = &bucket[idx];
+            out.push_str(&format!("        if ({cond}) {{\n"));
+            emit_dispatch_call(out, "            ", candidate, &primary.name, class_name);
+            out.push_str("        }\n");
+        }
+
+        // Bucket fallthrough (either unconditional final branch or arity-guarded branch).
+        let final_candidate = &bucket[last_idx];
+        if is_lowest_arity {
+            emit_dispatch_call(out, "        ", final_candidate, &primary.name, class_name);
+        } else {
+            let cond = build_arity_prefix(false).join(" && ");
+            out.push_str(&format!("        if ({cond}) {{\n"));
+            emit_dispatch_call(
+                out,
+                "            ",
+                final_candidate,
+                &primary.name,
+                class_name,
+            );
+            out.push_str("        }\n");
+        }
+    }
+
+    out.push_str("    }\n");
+}
+
+/// Generate a JS dispatcher for same-class overloads (from OverloadAttribute),
+/// optionally combined with additional required-interface overloads.
+#[cfg(test)]
 pub(super) fn render_same_class_overload_js(
     out: &mut String,
     first: &ProjectedMethod,
     others: &[&ProjectedMethod],
 ) {
+    render_same_class_overload_with_extras_js(out, first, others, &[], "");
+}
+
+pub(super) fn render_same_class_overload_with_extras_js(
+    out: &mut String,
+    first: &ProjectedMethod,
+    others: &[&ProjectedMethod],
+    extra_overloads: &[(&ProjectedMethod, &str)],
+    class_name: &str,
+) {
     let mut all: Vec<&ProjectedMethod> = vec![first];
     all.extend(others.iter().copied());
-    // Sort by param count ascending (fewest params first)
-    all.sort_by_key(|m| m.params.len());
+    // Sort by required param count ascending (preserving original order on ties)
+    all.sort_by_key(|m| m.params.iter().filter(|p| !p.optional).count());
 
-    // Emit internal implementations as _name__1, _name__2, etc.
+    let mut candidates = Vec::with_capacity(all.len() + extra_overloads.len());
+
+    // Emit internal implementations as _name_1, _name_2, etc.
     for (idx, method) in all.iter().enumerate() {
         let internal_name = format!("_{}_{}", first.name, idx + 1);
         let static_kw = if method.is_static { "static " } else { "" };
@@ -226,138 +1045,27 @@ pub(super) fn render_same_class_overload_js(
             "    {}{}{}({}) {{\n",
             static_kw, async_kw, internal_name, params_str
         ));
-        emit_delegate_wraps(out, method);
-        match &method.async_kind {
-            AsyncKind::None => {
-                if let Some(ref arr_expr) = method.array_return_expr {
-                    out.push_str(&format!("        return {};\n", arr_expr));
-                } else if method.is_void {
-                    out.push_str(&format!("        {};\n", method.invoke_expr));
-                } else if let Some(ref ret) = method.sync_return_expr {
-                    out.push_str(&format!("        return {};\n", ret));
-                }
-            }
-            AsyncKind::Action => {
-                emit_abortable_async_body(out, &method.invoke_expr, "", true);
-            }
-            AsyncKind::Operation(_) => {
-                let convert = method.async_convert_v.as_deref().unwrap_or("_v");
-                emit_abortable_async_body(out, &method.invoke_expr, convert, false);
-            }
-            AsyncKind::ActionWithProgress(_) => {
-                let convert = method.async_convert_v.as_deref().unwrap_or("undefined");
-                emit_with_progress_body(
-                    out,
-                    &method.invoke_expr,
-                    convert,
-                    true,
-                    method.progress_convert.as_deref(),
-                );
-            }
-            AsyncKind::OperationWithProgress(_, _) => {
-                let convert = method.async_convert_v.as_deref().unwrap_or("_v");
-                emit_with_progress_body(
-                    out,
-                    &method.invoke_expr,
-                    convert,
-                    false,
-                    method.progress_convert.as_deref(),
-                );
-            }
-        }
-        emit_delegate_releases(out, method);
+        emit_method_body(out, method);
         out.push_str("    }\n");
+
+        candidates.push(DispatchCandidate {
+            method,
+            target: DispatchTarget::InternalMethod(internal_name),
+            original_index: idx,
+            required_count: method.params.iter().filter(|p| !p.optional).count(),
+        });
     }
 
-    // Emit public dispatcher
-    if let Some(ref doc) = first.doc {
-        out.push_str(&render_jsdoc(doc, "    "));
-    }
-    let static_kw = if first.is_static { "static " } else { "" };
-    out.push_str(&format!("    {}{}(...args) {{\n", static_kw, first.name));
-
-    // Dispatch branches from most-params to fewest-params
-    for (idx, method) in all.iter().enumerate().rev() {
-        let required_count = method.params.iter().filter(|p| !p.optional).count();
-        let internal_name = format!("_{}_{}", first.name, idx + 1);
-
-        if idx == 0 {
-            // Fewest params — default fallthrough
-            let args = (0..method.params.len())
-                .map(|i| format!("args[{}]", i))
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push_str(&format!(
-                "        return this.{}({});\n",
-                internal_name, args
-            ));
-        } else {
-            // Build condition to distinguish this overload from shorter ones.
-            // Compare against the next-shorter overload to find the discriminator.
-            let shorter = all[idx - 1];
-            let shorter_required = shorter.params.iter().filter(|p| !p.optional).count();
-
-            let mut conditions = Vec::new();
-
-            if required_count > shorter_required {
-                // Different param count: check args.length
-                conditions.push(format!("args.length >= {}", required_count));
-                // Also check the distinguishing arg is not AbortSignal
-                let diff_idx = shorter_required;
-                conditions.push(format!("args[{}] !== undefined", diff_idx));
-                conditions.push(format!("!(args[{}] instanceof AbortSignal)", diff_idx));
-            } else if required_count == shorter_required {
-                // Same required count: use the first argument whose projected
-                // JavaScript kinds differ. This keeps named enums numeric while
-                // runtime classes and object parameters select object overloads.
-                conditions.push(format!("args.length >= {}", required_count));
-                let discriminator = method
-                    .params
-                    .iter()
-                    .zip(&shorter.params)
-                    .enumerate()
-                    .find_map(|(param_index, (_current, _previous))| {
-                        let current_kind =
-                            method.argument_kinds.get(param_index).copied().flatten();
-                        let previous_kind =
-                            shorter.argument_kinds.get(param_index).copied().flatten();
-                        if current_kind == previous_kind {
-                            return None;
-                        }
-                        current_kind
-                            .map(|kind| argument_kind_condition(param_index, kind, true))
-                            .or_else(|| {
-                                previous_kind
-                                    .map(|kind| argument_kind_condition(param_index, kind, false))
-                            })
-                    });
-                if let Some(discriminator) = discriminator {
-                    conditions.push(discriminator);
-                } else {
-                    let first_param = &method.params[0].ts_type;
-                    if first_param == "string" {
-                        conditions.push("typeof args[0] === 'string'".to_string());
-                    } else {
-                        conditions.push("typeof args[0] !== 'string'".to_string());
-                    }
-                }
-            }
-
-            let cond = conditions.join(" && ");
-            let args = (0..method.params.len())
-                .map(|i| format!("args[{}]", i))
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push_str(&format!("        if ({}) {{\n", cond));
-            out.push_str(&format!(
-                "            return this.{}({});\n",
-                internal_name, args
-            ));
-            out.push_str("        }\n");
-        }
+    for (offset, (overload, iface_name)) in extra_overloads.iter().enumerate() {
+        candidates.push(DispatchCandidate {
+            method: overload,
+            target: DispatchTarget::RequiredInterface(iface_name),
+            original_index: all.len() + offset,
+            required_count: overload.params.iter().filter(|p| !p.optional).count(),
+        });
     }
 
-    out.push_str("    }\n");
+    emit_unified_overload_dispatcher(out, first, candidates, class_name);
 }
 
 #[cfg(test)]
@@ -392,6 +1100,7 @@ mod tests {
             delegate_wraps: Vec::new(),
             js_only: false,
             overload_of: None,
+            target_cast_iid: None,
         }
     }
 
@@ -454,7 +1163,7 @@ mod tests {
             "value",
             "bigint",
             "_ITest.method(7).invoke(this._obj, [DynWinRtValue.i64(value)])",
-            JsArgumentKind::BigInt,
+            JsArgumentKind::BigInt { unsigned: false },
         );
         let mut output = String::new();
 
@@ -472,7 +1181,7 @@ mod tests {
             "value",
             "bigint",
             "_ITest.method(6).invoke(this._obj, [DynWinRtValue.u64(value)])",
-            JsArgumentKind::BigInt,
+            JsArgumentKind::BigInt { unsigned: true },
         );
         let number = method(
             "value",
@@ -490,132 +1199,14 @@ mod tests {
         assert!(output.contains("return this._setPresenter_1(args[0]);"));
     }
 }
-/// and required interface overloads based on argument count.
-/// E.g. for `rewriteAsync(text, signal?)` (main) + `rewriteAsync(text, tone, signal?)` (ITextRewriter2),
-/// emits:
-/// ```js
-/// rewriteAsync(text, ...args) {
-///     if (args.length >= 1 && typeof args[0] !== 'object') {
-///         return ITextRewriter2.from(this._obj).rewriteAsync(text, ...args);
-///     }
-///     // original body for 1-arg version
-/// }
-/// ```
+
+/// Generate a JS dispatcher uniting a main class method with required-interface overloads
+/// across all arities (`<`, `==`, `>`) and releasing temporary `IFoo.from(...)` views.
 pub(super) fn render_overload_dispatcher_js(
     out: &mut String,
     main_method: &ProjectedMethod,
     overloads: &[(&ProjectedMethod, &str)],
-    _class_name: &str,
+    class_name: &str,
 ) {
-    // Count required params (non-optional, non-signal) in main method
-    let main_required: usize = main_method.params.iter().filter(|p| !p.optional).count();
-
-    // Collect all overloads sorted by required param count (descending) for dispatch
-    let mut all_overloads: Vec<(&ProjectedMethod, &str, usize)> = overloads
-        .iter()
-        .map(|(m, iface)| {
-            let required = m.params.iter().filter(|p| !p.optional).count();
-            (*m, *iface, required)
-        })
-        .collect();
-    all_overloads.sort_by(|a, b| b.2.cmp(&a.2));
-
-    // Build the dispatcher: use rest args, dispatch by argument count
-    if let Some(ref doc) = main_method.doc {
-        out.push_str(&render_jsdoc(doc, "    "));
-    }
-    let static_kw = if main_method.is_static { "static " } else { "" };
-    let async_kw = match main_method.async_kind {
-        AsyncKind::Action | AsyncKind::Operation(_) => "async ",
-        _ => "",
-    };
-    // Use all param names from the longest overload for the signature
-    let all_param_names: Vec<&str> = {
-        let longest = std::iter::once(main_method)
-            .chain(all_overloads.iter().map(|(m, _, _)| *m))
-            .max_by_key(|m| m.params.len())
-            .unwrap();
-        longest.params.iter().map(|p| p.name.as_str()).collect()
-    };
-    let params_str = all_param_names.join(", ");
-    out.push_str(&format!(
-        "    {}{}{}({}) {{\n",
-        static_kw, async_kw, main_method.name, params_str
-    ));
-
-    // Dispatch branches: check if extra args are provided (not AbortSignal)
-    for (overload, iface_name, required_count) in &all_overloads {
-        if *required_count > main_required {
-            // The differentiating param is the one at index main_required
-            let diff_param = &all_param_names[main_required];
-            out.push_str(&format!(
-                "        if ({} !== undefined && !({} instanceof AbortSignal)) {{\n",
-                diff_param, diff_param
-            ));
-            // Forward to required interface
-            let fwd_args = overload
-                .params
-                .iter()
-                .map(|p| p.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let obj_expr = if main_method.is_static {
-                format!("{}.s_{}()", _class_name, iface_name)
-            } else {
-                "this._obj".to_string()
-            };
-            out.push_str(&format!(
-                "            return {}.from({}).{}({});\n",
-                iface_name, obj_expr, main_method.name, fwd_args
-            ));
-            out.push_str("        }\n");
-        }
-    }
-
-    // Fall through to original method body
-    // Re-render the original method body inline (skip the signature, we already emitted it)
-    emit_delegate_wraps(out, main_method);
-    match &main_method.async_kind {
-        AsyncKind::None => {
-            if let Some(ref arr_expr) = main_method.array_return_expr {
-                out.push_str(&format!("        return {};\n", arr_expr));
-            } else if main_method.is_void {
-                out.push_str(&format!("        {};\n", main_method.invoke_expr));
-            } else if let Some(ref ret) = main_method.sync_return_expr {
-                out.push_str(&format!("        return {};\n", ret));
-            }
-        }
-        AsyncKind::Action => {
-            emit_abortable_async_body(out, &main_method.invoke_expr, "", true);
-        }
-        AsyncKind::Operation(_) => {
-            let convert = main_method.async_convert_v.as_deref().unwrap_or("_v");
-            emit_abortable_async_body(out, &main_method.invoke_expr, convert, false);
-        }
-        AsyncKind::ActionWithProgress(_) => {
-            let convert = main_method
-                .async_convert_v
-                .as_deref()
-                .unwrap_or("undefined");
-            emit_with_progress_body(
-                out,
-                &main_method.invoke_expr,
-                convert,
-                true,
-                main_method.progress_convert.as_deref(),
-            );
-        }
-        AsyncKind::OperationWithProgress(_, _) => {
-            let convert = main_method.async_convert_v.as_deref().unwrap_or("_v");
-            emit_with_progress_body(
-                out,
-                &main_method.invoke_expr,
-                convert,
-                false,
-                main_method.progress_convert.as_deref(),
-            );
-        }
-    }
-    emit_delegate_releases(out, main_method);
-    out.push_str("    }\n");
+    render_same_class_overload_with_extras_js(out, main_method, &[], overloads, class_name);
 }

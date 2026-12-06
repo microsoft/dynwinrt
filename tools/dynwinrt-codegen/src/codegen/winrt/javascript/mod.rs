@@ -6,6 +6,7 @@ pub mod generator;
 mod implementation;
 mod input;
 pub mod ir;
+pub mod lifetime;
 pub(crate) mod method;
 pub(crate) mod naming;
 pub mod project;

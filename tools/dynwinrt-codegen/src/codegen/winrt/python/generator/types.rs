@@ -121,6 +121,12 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
     let map_dispatch_companion = map_dispatch_companion_identity(iface);
     let is_buffer =
         crate::codegen::winrt::is_ibuffer_interface(&iface.namespace, &iface.name, &iface.iid);
+    let is_memory_buffer = crate::codegen::winrt::is_memory_buffer_interface(
+        &iface.namespace,
+        &iface.name,
+        &iface.iid,
+    );
+    let has_buffer_protocol = is_buffer || is_memory_buffer;
     let observable_collection = observable_collection_identity(iface);
 
     let mut body = String::new();
@@ -196,7 +202,7 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
             "\n{iface_dep}class {}({mixin}, {iface_base}):\n",
             iface.name
         ));
-    } else if is_buffer {
+    } else if has_buffer_protocol {
         body.push_str(&format!(
             "\n{iface_dep}class {}(_DynWinRTBufferBase, {iface_base}):\n",
             iface.name
@@ -726,7 +732,10 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
         && let Some(mixin) = collection_kind.and_then(runtime_mixin)
     {
         out.push_str(&format!("from dynwinrt.dynwinrt import {mixin}\n"));
-    } else if is_buffer && observable_collection.is_none() {
+    } else if has_buffer_protocol
+        && observable_collection.is_none()
+        && property_set_companion.is_none()
+    {
         out.push_str("from dynwinrt.dynwinrt import _DynWinRTBufferBase\n");
     }
     if methods_have_async_output(iface.methods.iter()) {

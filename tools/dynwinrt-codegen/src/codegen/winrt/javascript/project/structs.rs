@@ -13,6 +13,7 @@ use crate::codegen::winrt::javascript::JavaScriptProjectionContext;
 pub(super) fn project_struct_helpers(
     context: &JavaScriptProjectionContext,
     used_structs: &[TypeMeta],
+    known_types: &HashSet<String>,
 ) -> Vec<ProjectedStruct> {
     used_structs
         .iter()
@@ -41,7 +42,7 @@ pub(super) fn project_struct_helpers(
                 .map(|f| {
                     (
                         to_camel_case(&f.name),
-                        ts_struct_field_type(context, &f.typ),
+                        ts_struct_field_type(context, &f.typ, known_types),
                     )
                 })
                 .collect();
@@ -58,27 +59,32 @@ pub(super) fn project_struct_helpers(
                         )
                     })
                     .collect();
-                vec![
-                    "const s = v.asStruct();".into(),
-                    format!("return {{ {} }};", field_exprs.join(", ")),
-                ]
+                vec![format!(
+                    "const s = v.asStruct(); try {{ return {{ {} }}; }} finally {{ s.release(); }}",
+                    field_exprs.join(", ")
+                )]
             };
 
             let pack_body = {
-                let mut lines = vec![format!("const s = DynWinRtStruct.create({}_Type);", name)];
+                let mut stmts = Vec::with_capacity(fields.len() + 1);
                 for (i, f) in fields.iter().enumerate() {
-                    lines.push(format!(
-                        "{};",
-                        struct_field_setter(
-                            context,
-                            &f.typ,
-                            i,
-                            &format!("v.{}", to_camel_case(&f.name)),
-                        )
-                    ));
+                    let stmt = struct_field_setter(
+                        context,
+                        &f.typ,
+                        i,
+                        &format!("v.{}", to_camel_case(&f.name)),
+                    );
+                    if stmt.starts_with('{') {
+                        stmts.push(stmt);
+                    } else {
+                        stmts.push(format!("{stmt};"));
+                    }
                 }
-                lines.push("return s;".into());
-                lines
+                stmts.push("return s;".into());
+                vec![format!(
+                    "const s = DynWinRtStruct.create({name}_Type); try {{ {} }} catch (_e) {{ s.release(); throw _e; }}",
+                    stmts.join(" ")
+                )]
             };
 
             Some(ProjectedStruct {
