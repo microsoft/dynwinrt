@@ -1981,6 +1981,13 @@ async def run_check(
                     except BufferError:
                         pass
                     try:
+                        mem.close()
+                        mv_ref.release()
+                        cr['error'] = 'parent MemoryBuffer.close() succeeded while child ref memoryview was active'
+                        return cr
+                    except BufferError:
+                        pass
+                    try:
                         IClosable.from_value(ref._obj).close()
                         mv_ref.release()
                         cr['error'] = 'IClosable.close() alias succeeded while memoryview was active'

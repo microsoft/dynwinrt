@@ -822,6 +822,24 @@ pub(crate) fn array_from_buffer(
         ));
     }
 
+    // Identify the underlying mutable buffer owner (e.g. `bytearray` inside a
+    // `memoryview`) so free-threaded CPython (3.13t–3.15t) critical sections
+    // serialize our `PyBuffer_ToContiguous` snapshot against concurrent Python
+    // writers on the same exporter.
+    let lock_target: Option<Bound<'_, PyAny>> = if !guard.view.obj.is_null() {
+        let view_obj = unsafe { pyo3::Borrowed::from_ptr(py, guard.view.obj) }.to_owned();
+        if view_obj.is_instance_of::<pyo3::types::PyMemoryView>() {
+            view_obj
+                .getattr("obj")
+                .ok()
+                .filter(|inner| !inner.is_none())
+        } else {
+            Some(view_obj)
+        }
+    } else {
+        None
+    };
+
     // SAFETY: `PyBuffer_ToContiguous` initializes all `count` bytes in `dst`
     // whenever it returns 0.
     unsafe {
@@ -829,16 +847,24 @@ pub(crate) fn array_from_buffer(
             element_type.clone(),
             len,
             |dst, count| -> PyResult<()> {
-                let copy_rc = pyo3::ffi::PyBuffer_ToContiguous(
-                    dst.cast::<c_void>(),
-                    &mut guard.view,
-                    count as pyo3::ffi::Py_ssize_t,
-                    b'C' as c_char,
-                );
-                if copy_rc != 0 {
-                    return Err(PyErr::fetch(py));
+                let copy = || {
+                    let copy_rc = pyo3::ffi::PyBuffer_ToContiguous(
+                        dst.cast::<c_void>(),
+                        &mut guard.view,
+                        count as pyo3::ffi::Py_ssize_t,
+                        b'C' as c_char,
+                    );
+                    if copy_rc != 0 {
+                        return Err(PyErr::fetch(py));
+                    }
+                    Ok(())
+                };
+                match lock_target.as_ref() {
+                    Some(target) if !target.is(obj) => {
+                        pyo3::sync::critical_section::with_critical_section2(obj, target, copy)
+                    }
+                    _ => pyo3::sync::critical_section::with_critical_section(obj, copy),
                 }
-                Ok(())
             },
         )?
     }

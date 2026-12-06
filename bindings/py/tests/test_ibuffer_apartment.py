@@ -204,9 +204,17 @@ for fn in (
     else:
         raise AssertionError('expected BufferError while memoryview is active')
 
+mv_mem.release()
+# Only mv_ref remains active; parent mem.close() must STILL fail closed!
+try:
+    close_t.method(6).invoke(mem.cast(iid_closable), [])
+except BufferError:
+    pass
+else:
+    raise AssertionError('parent mem.close() should fail while child ref memoryview is active')
+
 mv_ref.release()
 close_t.method(6).invoke(ref.cast(iid_closable), [])
-mv_mem.release()
 close_t.method(6).invoke(mem.cast(iid_closable), [])
 scope.close()
 apt.close()

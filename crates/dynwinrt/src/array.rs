@@ -1322,6 +1322,96 @@ impl ArrayData {
 // Drop — release non-blittable elements, then free the buffer
 // ======================================================================
 
+/// Free a raw `CoTaskMemAlloc` array buffer without wrapping it into
+/// [`ArrayData::from_cotaskmem`] (so strictly-blittable buffers are never read
+/// or normalized on error cleanup paths).
+///
+/// For non-blittable element types (`HString`, COM pointers, non-blittable
+/// structs), releases any non-null element references in `0..len` before
+/// calling `CoTaskMemFree`.
+pub(crate) unsafe fn free_cotaskmem_buffer(
+    element_type: &TypeHandle,
+    ptr: *mut c_void,
+    len: usize,
+) {
+    if ptr.is_null() {
+        return;
+    }
+    if len > 0 && !is_strictly_blittable(element_type) {
+        let base = ptr as *const u8;
+        let elem_size = element_type.element_size();
+        let kind = element_type.kind();
+        match kind {
+            TypeKind::HString => {
+                for i in 0..len {
+                    unsafe {
+                        let raw = *(base.add(i * elem_size) as *const *mut c_void);
+                        if !raw.is_null() {
+                            let _hstr: windows_core::HSTRING = std::mem::transmute(raw);
+                        }
+                    }
+                }
+            }
+            kind if kind.is_com_pointer() => {
+                for i in 0..len {
+                    unsafe {
+                        let raw = *(base.add(i * elem_size) as *const *mut c_void);
+                        if !raw.is_null() {
+                            let _obj = IUnknown::from_raw(raw);
+                        }
+                    }
+                }
+            }
+            TypeKind::Struct(_) => {
+                for i in 0..len {
+                    unsafe {
+                        let elem_ptr = base.add(i * elem_size);
+                        release_struct_fields(element_type, elem_ptr);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    unsafe {
+        windows::Win32::System::Com::CoTaskMemFree(Some(ptr));
+    }
+}
+
+/// Cleanup-only RAII guard for a `CoTaskMemAlloc` buffer held across a native
+/// FillArray call. On error/drop, frees the buffer via [`free_cotaskmem_buffer`]
+/// without reading/normalizing blittable bytes; after `hr.ok()?` succeeds,
+/// [`Self::into_array_data`] transfers ownership into [`ArrayData::from_cotaskmem`].
+pub(crate) struct CoTaskMemAllocGuard {
+    element_type: TypeHandle,
+    ptr: *mut c_void,
+    len: usize,
+}
+
+impl CoTaskMemAllocGuard {
+    pub(crate) fn new(element_type: TypeHandle, ptr: *mut c_void, len: usize) -> Self {
+        Self {
+            element_type,
+            ptr,
+            len,
+        }
+    }
+
+    pub(crate) fn into_array_data(mut self) -> ArrayData {
+        let ptr = std::mem::replace(&mut self.ptr, std::ptr::null_mut());
+        ArrayData::from_cotaskmem(self.element_type.clone(), ptr, self.len)
+    }
+}
+
+impl Drop for CoTaskMemAllocGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            let ptr = std::mem::replace(&mut self.ptr, std::ptr::null_mut());
+            unsafe { free_cotaskmem_buffer(&self.element_type, ptr, self.len) };
+        }
+    }
+}
+
 impl Drop for ArrayData {
     fn drop(&mut self) {
         // Values: Vec<WinRTValue> drops automatically, WinRTValue handles Release/DeleteString.
@@ -1335,54 +1425,9 @@ impl Drop for ArrayData {
         );
 
         if let ArrayBuffer::CoTaskMem { ptr, len } = buffer {
-            if len > 0 && !ptr.is_null() {
-                let base = ptr as *const u8;
-                let elem_size = self.element_type.element_size();
-                let kind = self.element_type.kind();
-
-                // Release non-blittable elements
-                match kind {
-                    TypeKind::HString => {
-                        for i in 0..len {
-                            unsafe {
-                                let raw = *(base.add(i * elem_size) as *const *mut c_void);
-                                if !raw.is_null() {
-                                    let _hstr: windows_core::HSTRING = std::mem::transmute(raw);
-                                }
-                            }
-                        }
-                    }
-                    kind if kind.is_com_pointer() => {
-                        for i in 0..len {
-                            unsafe {
-                                let raw = *(base.add(i * elem_size) as *const *mut c_void);
-                                if !raw.is_null() {
-                                    let _obj = IUnknown::from_raw(raw);
-                                }
-                            }
-                        }
-                    }
-                    TypeKind::Struct(_) => {
-                        // Recurse: release non-blittable fields inside each struct element.
-                        // Reuse ValueTypeData machinery for correct recursive release.
-                        for i in 0..len {
-                            unsafe {
-                                let elem_ptr = base.add(i * elem_size);
-                                release_struct_fields(&self.element_type, elem_ptr);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            if !ptr.is_null() {
-                unsafe {
-                    windows::Win32::System::Com::CoTaskMemFree(Some(ptr));
-                }
-            }
+            unsafe { free_cotaskmem_buffer(&self.element_type, ptr, len) };
         }
-        // ArrayBuffer::Values is dropped automatically here
+        // ArrayBuffer::Values / ArrayBuffer::Raw drop automatically here.
     }
 }
 
@@ -2125,6 +2170,122 @@ mod tests {
                 .acquire_raw_lease()
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn direct_fill_array_normalizes_native_bools_post_call_and_frees_without_reading_on_error()
+    -> crate::result::Result<()> {
+        use crate::com_helpers::{E_FAIL, S_OK};
+        use windows_core::HRESULT;
+
+        #[repr(C)]
+        struct FillBoolVtbl {
+            base: [usize; 6],
+            fill_bools: unsafe extern "system" fn(*mut c_void, u32, *mut u8) -> HRESULT,
+            fill_bools_1in: unsafe extern "system" fn(*mut c_void, i32, u32, *mut u8) -> HRESULT,
+            fill_bools_err: unsafe extern "system" fn(*mut c_void, u32, *mut u8) -> HRESULT,
+            receive_bools_err:
+                unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut c_void) -> HRESULT,
+        }
+
+        #[repr(C)]
+        struct MockFillTarget {
+            vtbl: *const FillBoolVtbl,
+        }
+
+        unsafe extern "system" fn fill_bools(_: *mut c_void, len: u32, buf: *mut u8) -> HRESULT {
+            let values = [0x00u8, 0x02, 0xFF, 0x00, 0x7F];
+            for i in 0..(len as usize).min(values.len()) {
+                unsafe { buf.add(i).write(values[i]) };
+            }
+            S_OK
+        }
+
+        unsafe extern "system" fn fill_bools_1in(
+            _: *mut c_void,
+            tag: i32,
+            len: u32,
+            buf: *mut u8,
+        ) -> HRESULT {
+            assert_eq!(tag, 7);
+            let values = [0xFEu8, 0x00, 0x03];
+            for i in 0..(len as usize).min(values.len()) {
+                unsafe { buf.add(i).write(values[i]) };
+            }
+            S_OK
+        }
+
+        unsafe extern "system" fn fill_bools_err(_: *mut c_void, _: u32, _: *mut u8) -> HRESULT {
+            E_FAIL
+        }
+
+        unsafe extern "system" fn receive_bools_err(
+            _: *mut c_void,
+            out_len: *mut u32,
+            out_ptr: *mut *mut c_void,
+        ) -> HRESULT {
+            // Simulate a callee returning a bogus huge length alongside a small
+            // uninitialized CoTaskMem buffer on failure; cleanup must only call
+            // CoTaskMemFree and must NOT dereference `0..out_len`.
+            unsafe {
+                let ptr = windows::Win32::System::Com::CoTaskMemAlloc(4);
+                assert!(!ptr.is_null());
+                *out_len = 0x1000_0000;
+                *out_ptr = ptr;
+            }
+            E_FAIL
+        }
+
+        const VTBL: FillBoolVtbl = FillBoolVtbl {
+            base: [0; 6],
+            fill_bools,
+            fill_bools_1in,
+            fill_bools_err,
+            receive_bools_err,
+        };
+
+        let mut target = MockFillTarget { vtbl: &VTBL };
+        let raw_target = (&mut target as *mut MockFillTarget).cast::<c_void>();
+        let table = MetadataTable::new();
+        let bool_arr_ty = table.array(&table.bool_type());
+
+        // 1. DirectFillArray normalizes non-canonical native Bool bytes after S_OK.
+        let m_fill = MethodSignature::new(&table)
+            .add_out_fill(bool_arr_ty.clone())
+            .build(6);
+        let prealloc = ArrayData::from_bool_slice(table.bool_type(), &[false; 5])?;
+        let out = m_fill.call_dynamic(raw_target, &[WinRTValue::Array(prealloc)])?;
+        let filled = out[0].as_array().expect("filled bool array");
+        assert_eq!(filled.as_raw_bytes(), Some(&[0u8, 1, 1, 0, 1][..]));
+
+        // 2. Direct1InFillArray normalizes non-canonical native Bool bytes after S_OK.
+        let m_fill_1in = MethodSignature::new(&table)
+            .add_in(table.i32_type())
+            .add_out_fill(bool_arr_ty.clone())
+            .build(7);
+        let prealloc3 = ArrayData::from_bool_slice(table.bool_type(), &[false; 3])?;
+        let out = m_fill_1in.call_dynamic(
+            raw_target,
+            &[WinRTValue::I32(7), WinRTValue::Array(prealloc3)],
+        )?;
+        let filled1 = out[0].as_array().expect("filled 1-in bool array");
+        assert_eq!(filled1.as_raw_bytes(), Some(&[1u8, 0, 1][..]));
+
+        // 3. DirectFillArray on E_FAIL frees cleanly via CoTaskMemAllocGuard.
+        let m_fill_err = MethodSignature::new(&table)
+            .add_out_fill(bool_arr_ty.clone())
+            .build(8);
+        let prealloc2 = ArrayData::from_bool_slice(table.bool_type(), &[false; 2])?;
+        assert!(
+            m_fill_err
+                .call_dynamic(raw_target, &[WinRTValue::Array(prealloc2)])
+                .is_err()
+        );
+
+        // 4. DirectReceiveArray on E_FAIL with bogus huge length frees without reading memory.
+        let m_recv_err = MethodSignature::new(&table).add_out(bool_arr_ty).build(9);
+        assert!(m_recv_err.call_dynamic(raw_target, &[]).is_err());
         Ok(())
     }
 }

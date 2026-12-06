@@ -441,6 +441,7 @@ def test_concurrent_memory_buffer_and_array_buffer_protocol():
         shared_mem = factory_t.method(6).invoke(factory, [DynWinRTValue.from_u32(64)])
         shared_ref = mem_t.method(6).invoke(shared_mem.cast(iid_mem_buf), [])
         shared_arr = DynWinRTArray.from_i32_values(list(range(32)))
+        shared_ba = bytearray(range(64))
 
         def worker(worker_id: int) -> int:
             with RoApartment(1):
@@ -451,6 +452,14 @@ def test_concurrent_memory_buffer_and_array_buffer_protocol():
                         assert mv_r[offset] == ((worker_id + step) & 0xFF)
                     with memoryview(shared_arr) as arr_mv:
                         assert arr_mv[worker_id] == worker_id
+                    # Mutate shared bytearray from one thread while concurrently
+                    # snapshotting via from_buffer (exercises critical section).
+                    shared_ba[worker_id] = (worker_id + step) & 0xFF
+                    snap_ba = DynWinRTArray.from_buffer(shared_ba, DynWinRTType.u8_type())
+                    assert len(snap_ba) == 64
+                    with memoryview(shared_ba) as shared_mv:
+                        snap_mv = DynWinRTArray.from_buffer(shared_mv, DynWinRTType.u8_type())
+                        assert len(snap_mv) == 64
                     src = py_array.array("i", [worker_id, step, worker_id + step])
                     copied = DynWinRTArray.from_buffer(src, DynWinRTType.i32_type())
                     with memoryview(copied) as copied_mv:

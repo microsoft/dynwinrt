@@ -17,6 +17,7 @@ pub struct MethodHandle {
     interface_iid: windows_core::GUID,
     vtable_index: usize,
     is_closable_close: bool,
+    is_memory_buffer_create_reference: bool,
     pub(crate) index: u32,
     method: Arc<crate::signature::Method>,
 }
@@ -43,11 +44,14 @@ impl MethodHandle {
         let method = Arc::new(unsafe { (*descriptor).bind(&table) });
         let is_closable_close =
             interface_iid == crate::memory_buffer::IID_ICLOSABLE && vtable_index == 6;
+        let is_memory_buffer_create_reference =
+            interface_iid == crate::memory_buffer::IID_IMEMORY_BUFFER && vtable_index == 6;
         MethodHandle {
             _table: table,
             interface_iid,
             vtable_index,
             is_closable_close,
+            is_memory_buffer_create_reference,
             index,
             method,
         }
@@ -69,7 +73,7 @@ impl MethodHandle {
         obj: *mut std::ffi::c_void,
         args: &[WinRTValue],
     ) -> crate::result::Result<Vec<WinRTValue>> {
-        let _close_guard = if self.is_closable_close
+        let mut close_guard = if self.is_closable_close
             && let Some(object) = unsafe { windows_core::IUnknown::from_raw_borrowed(&obj) }
         {
             Some(crate::memory_buffer::enter_memory_buffer_close_guard(
@@ -78,9 +82,20 @@ impl MethodHandle {
         } else {
             None
         };
-        self.method
+        let results = self
+            .method
             .call_dynamic(obj, args)
-            .map_err(crate::result::Error::WindowsError)
+            .map_err(crate::result::Error::WindowsError)?;
+        if let Some(guard) = close_guard.as_mut() {
+            guard.mark_succeeded();
+        }
+        if self.is_memory_buffer_create_reference
+            && let Some(parent) = unsafe { windows_core::IUnknown::from_raw_borrowed(&obj) }
+            && let Some(WinRTValue::Object(child)) = results.first()
+        {
+            crate::memory_buffer::register_memory_buffer_reference_parent(parent, child);
+        }
+        Ok(results)
     }
 
     // --- Fast getter paths: zero Vec/WinRTValue allocation ---

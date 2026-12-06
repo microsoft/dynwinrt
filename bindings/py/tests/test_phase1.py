@@ -2117,6 +2117,26 @@ def test_memory_buffer_and_reference_zero_copy_memoryview_and_close_guard():
     ref.release()
     mem.release()
 
+    # Leasing ONLY a child IMemoryBufferReference created via create_reference()
+    # (with NO parent memoryview held) must guard BOTH ref.close() AND parent.close().
+    parent_mem, parent_create_ref, parent_close, _, _, _ = _create_memory_buffer_handles(24)
+    child_ref = parent_create_ref.invoke(parent_mem.cast(iid_mem_buf), [])
+    child_wrap = MemoryBufferRefWrapper(child_ref)
+    child_closable = child_ref.cast(iid_closable)
+    parent_closable = parent_mem.cast(iid_closable)
+    with memoryview(child_wrap) as child_only_mv:
+        child_only_mv[:4] = b"ONLY"
+        with pytest.raises(BufferError):
+            parent_close.invoke(child_closable, [])
+        with pytest.raises(BufferError):
+            parent_close.invoke(parent_closable, [])
+    parent_close.invoke(child_closable, [])
+    parent_close.invoke(parent_closable, [])
+    child_closable.release()
+    parent_closable.release()
+    child_ref.release()
+    parent_mem.release()
+
     # Zero-length MemoryBuffer exports a valid 0-byte writable memoryview.
     zero_mem, _, zero_close, _, _, _ = _create_memory_buffer_handles(0)
     with zero_mem.as_memoryview() as zero_mv:

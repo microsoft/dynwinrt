@@ -1,11 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex};
 
 use windows::Foundation::{IClosable, IMemoryBuffer, IMemoryBufferReference};
 use windows_core::{GUID, HRESULT, IUnknown, Interface};
@@ -44,190 +44,161 @@ struct IdentityState {
     closing: usize,
 }
 
+#[derive(Default)]
+struct LeaseRegistry {
+    identities: HashMap<usize, IdentityState>,
+    /// Tracks `child IMemoryBufferReference -> parent IMemoryBuffer` canonical
+    /// `IUnknown` identities for references created via `MethodHandle::invoke`
+    /// on `IMemoryBuffer::CreateReference`.
+    reference_parents: HashMap<usize, usize>,
+}
+
 static ACTIVE_LEASE_COUNT: AtomicUsize = AtomicUsize::new(0);
-static IN_FLIGHT_FAST_CLOSES: AtomicUsize = AtomicUsize::new(0);
-static ACTIVE_LEASE_IDENTITIES: LazyLock<Mutex<HashMap<usize, IdentityState>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static FAST_CLOSE_WAIT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-static FAST_CLOSE_CV: LazyLock<Condvar> = LazyLock::new(Condvar::new);
-
-thread_local! {
-    static THREAD_FAST_CLOSING_PTRS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-}
-
-fn release_fast_close() {
-    IN_FLIGHT_FAST_CLOSES.fetch_sub(1, Ordering::SeqCst);
-    if ACTIVE_LEASE_COUNT.load(Ordering::SeqCst) != 0 {
-        let _wait_guard = FAST_CLOSE_WAIT_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        FAST_CLOSE_CV.notify_all();
-    }
-}
-
-struct ActiveLeaseCountGuard(bool);
-
-impl ActiveLeaseCountGuard {
-    fn disarm(mut self) {
-        self.0 = false;
-    }
-}
-
-impl Drop for ActiveLeaseCountGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            ACTIVE_LEASE_COUNT.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-}
+static LEASE_REGISTRY: LazyLock<Mutex<LeaseRegistry>> =
+    LazyLock::new(|| Mutex::new(LeaseRegistry::default()));
 
 struct LeaseTracking {
     identity_key: usize,
+    parent_key: Option<usize>,
 }
 
 impl LeaseTracking {
-    fn register(identity_key: usize) -> Result<Self> {
-        ACTIVE_LEASE_COUNT.fetch_add(1, Ordering::SeqCst);
-        let active_guard = ActiveLeaseCountGuard(true);
-
-        // Reject re-entrant lease acquisition from a synchronous Closed
-        // callback running inside a fast-path IClosable::Close() for this same
-        // COM identity on the current thread.
-        let same_thread_closing_self = THREAD_FAST_CLOSING_PTRS
-            .try_with(|ptrs| {
-                let borrowed = ptrs.borrow();
-                for &raw_ptr in borrowed.iter() {
-                    let raw = raw_ptr as *mut c_void;
-                    if let Some(obj) = unsafe { IUnknown::from_raw_borrowed(&raw) }
-                        && let Ok(key) = canonical_identity_key(obj)
-                        && key == identity_key
-                    {
-                        return true;
-                    }
-                }
-                false
-            })
-            .unwrap_or(false);
-        if same_thread_closing_self {
-            return Err(Error::MemoryBufferInUse { count: 1 });
-        }
-
-        // Wait for any cross-thread fast-path IClosable::Close() that began
-        // before our ACTIVE_LEASE_COUNT increment to finish before calling
-        // CreateReference() / GetBuffer().
-        let own_fast_closes = THREAD_FAST_CLOSING_PTRS
-            .try_with(|ptrs| ptrs.borrow().len())
-            .unwrap_or(0);
-        if IN_FLIGHT_FAST_CLOSES.load(Ordering::SeqCst) > own_fast_closes {
-            let mut wait_guard = FAST_CLOSE_WAIT_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            while IN_FLIGHT_FAST_CLOSES.load(Ordering::SeqCst) > own_fast_closes {
-                wait_guard = FAST_CLOSE_CV
-                    .wait(wait_guard)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-            }
-        }
-
-        let mut map = ACTIVE_LEASE_IDENTITIES
+    fn register(identity_key: usize, track_registered_parent: bool) -> Result<Self> {
+        let mut registry = LEASE_REGISTRY
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = map.entry(identity_key).or_default();
-        if entry.closing > 0 {
-            let count = entry.closing;
-            return Err(Error::MemoryBufferInUse { count });
+        let parent_key = if track_registered_parent {
+            registry
+                .reference_parents
+                .get(&identity_key)
+                .copied()
+                .filter(|&parent| parent != identity_key)
+        } else {
+            None
+        };
+
+        if let Some(state) = registry.identities.get(&identity_key)
+            && state.closing > 0
+        {
+            return Err(Error::MemoryBufferInUse {
+                count: state.closing,
+            });
         }
-        entry.leases += 1;
-        drop(map);
-        active_guard.disarm();
-        Ok(Self { identity_key })
+        if let Some(parent) = parent_key
+            && let Some(state) = registry.identities.get(&parent)
+            && state.closing > 0
+        {
+            return Err(Error::MemoryBufferInUse {
+                count: state.closing,
+            });
+        }
+
+        registry.identities.entry(identity_key).or_default().leases += 1;
+        if let Some(parent) = parent_key {
+            registry.identities.entry(parent).or_default().leases += 1;
+        }
+        ACTIVE_LEASE_COUNT.fetch_add(1, Ordering::Release);
+        drop(registry);
+        Ok(Self {
+            identity_key,
+            parent_key,
+        })
     }
 }
 
 impl Drop for LeaseTracking {
     fn drop(&mut self) {
-        let mut map = ACTIVE_LEASE_IDENTITIES
+        let mut registry = LEASE_REGISTRY
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = map.get_mut(&self.identity_key) {
-            entry.leases = entry.leases.saturating_sub(1);
-            if entry.leases == 0 && entry.closing == 0 {
-                map.remove(&self.identity_key);
+        for key in std::iter::once(self.identity_key).chain(self.parent_key) {
+            if let Some(entry) = registry.identities.get_mut(&key) {
+                entry.leases = entry.leases.saturating_sub(1);
+                if entry.leases == 0 && entry.closing == 0 {
+                    registry.identities.remove(&key);
+                }
             }
         }
-        drop(map);
-        ACTIVE_LEASE_COUNT.fetch_sub(1, Ordering::SeqCst);
+        ACTIVE_LEASE_COUNT.fetch_sub(1, Ordering::Release);
     }
 }
 
-enum CloseGuardKind {
-    Fast,
-    Tracked { identity_key: usize },
+/// `!Send` RAII guard held on the invoking thread across `IClosable::Close()`.
+///
+/// Performs a strictly per-identity, non-blocking check under `LEASE_REGISTRY`
+/// and releases the mutex before invoking COM `Close()` so unrelated objects
+/// never block one another and synchronous `Closed` callbacks never deadlock.
+pub(crate) struct MemoryBufferCloseGuard {
+    identity_key: usize,
+    succeeded: bool,
+    _not_send: PhantomData<*const ()>,
 }
 
-/// RAII guard held across an `IClosable::Close()` native call to prevent
-/// concurrent `MemoryBufferLease` acquisition / use-after-free while keeping a
-/// lock-free, QI-free fast path when no memory buffer leases are active.
-pub struct MemoryBufferCloseGuard {
-    kind: CloseGuardKind,
+impl MemoryBufferCloseGuard {
+    pub(crate) fn mark_succeeded(&mut self) {
+        self.succeeded = true;
+    }
 }
 
 impl Drop for MemoryBufferCloseGuard {
     fn drop(&mut self) {
-        match self.kind {
-            CloseGuardKind::Fast => {
-                let _ = THREAD_FAST_CLOSING_PTRS.try_with(|ptrs| {
-                    ptrs.borrow_mut().pop();
-                });
-                release_fast_close();
+        let mut registry = LEASE_REGISTRY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = registry.identities.get_mut(&self.identity_key) {
+            entry.closing = entry.closing.saturating_sub(1);
+            if entry.leases == 0 && entry.closing == 0 {
+                registry.identities.remove(&self.identity_key);
             }
-            CloseGuardKind::Tracked { identity_key } => {
-                let mut map = ACTIVE_LEASE_IDENTITIES
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(entry) = map.get_mut(&identity_key) {
-                    entry.closing = entry.closing.saturating_sub(1);
-                    if entry.leases == 0 && entry.closing == 0 {
-                        map.remove(&identity_key);
-                    }
-                }
-            }
+        }
+        if self.succeeded {
+            registry.reference_parents.remove(&self.identity_key);
+            let closed = self.identity_key;
+            registry
+                .reference_parents
+                .retain(|_, &mut parent| parent != closed);
         }
     }
 }
 
-/// Enter a close guard before invoking `IClosable::Close()` on `object`.
-///
-/// When no `MemoryBufferLease` is active (`ACTIVE_LEASE_COUNT == 0`), takes a
-/// lock-free, QI-free fast path synchronized via `SeqCst` atomics against any
-/// concurrent lease acquisition. Otherwise verifies under the per-identity
-/// registry that `object` has zero active leases and holds a `closing` slot
-/// until the returned guard drops after `Close()` returns.
-pub fn enter_memory_buffer_close_guard(object: &IUnknown) -> Result<MemoryBufferCloseGuard> {
-    IN_FLIGHT_FAST_CLOSES.fetch_add(1, Ordering::SeqCst);
-    if ACTIVE_LEASE_COUNT.load(Ordering::SeqCst) == 0 {
-        let _ = THREAD_FAST_CLOSING_PTRS
-            .try_with(|ptrs| ptrs.borrow_mut().push(object.as_raw() as usize));
-        return Ok(MemoryBufferCloseGuard {
-            kind: CloseGuardKind::Fast,
-        });
-    }
-    release_fast_close();
-
+/// Enter a non-blocking per-identity close guard before invoking
+/// `IClosable::Close()` on `object`.
+pub(crate) fn enter_memory_buffer_close_guard(object: &IUnknown) -> Result<MemoryBufferCloseGuard> {
     let identity_key = canonical_identity_key(object)?;
-    let mut map = ACTIVE_LEASE_IDENTITIES
+    let mut registry = LEASE_REGISTRY
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let entry = map.entry(identity_key).or_default();
+    let entry = registry.identities.entry(identity_key).or_default();
     if entry.leases > 0 {
         let count = entry.leases;
         return Err(Error::MemoryBufferInUse { count });
     }
     entry.closing += 1;
-    drop(map);
+    drop(registry);
     Ok(MemoryBufferCloseGuard {
-        kind: CloseGuardKind::Tracked { identity_key },
+        identity_key,
+        succeeded: false,
+        _not_send: PhantomData,
     })
+}
+
+/// Record the parent `IMemoryBuffer` identity for an `IMemoryBufferReference`
+/// returned by `IMemoryBuffer::CreateReference()` so leasing the child also
+/// guards the parent against `IClosable::Close()`.
+pub(crate) fn register_memory_buffer_reference_parent(parent: &IUnknown, child: &IUnknown) {
+    let (Ok(parent_key), Ok(child_key)) = (
+        canonical_identity_key(parent),
+        canonical_identity_key(child),
+    ) else {
+        return;
+    };
+    if parent_key == child_key {
+        return;
+    }
+    let mut registry = LEASE_REGISTRY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry.reference_parents.insert(child_key, parent_key);
 }
 
 /// Closes a newly created private `IMemoryBufferReference` if an error occurs
@@ -270,10 +241,13 @@ pub fn active_memory_buffer_lease_count(object: &IUnknown) -> Result<usize> {
         return Ok(0);
     }
     let key = canonical_identity_key(object)?;
-    let map = ACTIVE_LEASE_IDENTITIES
+    let registry = LEASE_REGISTRY
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    Ok(map.get(&key).map_or(0, |state| state.leases))
+    Ok(registry
+        .identities
+        .get(&key)
+        .map_or(0, |state| state.leases))
 }
 
 /// Reject `IClosable::Close()` while `object`'s canonical COM identity has an
@@ -401,13 +375,19 @@ impl MemoryBufferLease {
     }
 
     /// Borrow the buffer bytes (`0..len`) while this lease is alive.
-    pub fn as_slice(&self) -> &[u8] {
+    ///
+    /// # Safety
+    /// The caller must guarantee that no other thread, `memoryview`, or native
+    /// WinRT component concurrently mutates the underlying COM memory for the
+    /// duration of the returned borrow.
+    pub unsafe fn as_slice(&self) -> &[u8] {
         if self.len == 0 {
             &[]
         } else {
             // Safety: acquisition verified `ptr` is non-null when `len > 0`
             // and `len <= isize::MAX`, and `reference` + `access` keep the
-            // backing allocation alive for `&self`.
+            // backing allocation alive for `&self`; caller guarantees no
+            // concurrent mutation.
             unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
         }
     }
@@ -461,7 +441,7 @@ pub fn acquire_memory_buffer_lease_from_buffer(value: &WinRTValue) -> Result<Mem
 fn acquire_from_imemory_buffer(buffer: IMemoryBuffer) -> Result<MemoryBufferLease> {
     let owner_unknown: IUnknown = buffer.cast().map_err(Error::WindowsError)?;
     let identity_key = canonical_identity_key(&owner_unknown)?;
-    let tracking = LeaseTracking::register(identity_key)?;
+    let tracking = LeaseTracking::register(identity_key, false)?;
 
     let reference = buffer.CreateReference().map_err(Error::WindowsError)?;
     let rollback = CloseReferenceOnDrop(Some(reference));
@@ -484,6 +464,13 @@ fn acquire_from_imemory_buffer(buffer: IMemoryBuffer) -> Result<MemoryBufferLeas
 ///
 /// The caller retains closing ownership of the reference; dropping the lease
 /// releases the COM references without calling `IClosable::Close()`.
+///
+/// When the `IMemoryBufferReference` was obtained through `dynwinrt` via
+/// `IMemoryBuffer::CreateReference()`, leasing it also tracks and guards the
+/// parent `IMemoryBuffer`'s canonical identity against `IClosable::Close()`.
+/// For externally obtained references whose parent was never observed by
+/// `dynwinrt` (WinRT `IMemoryBufferReference` exposes no `GetParent` COM API),
+/// only `IMemoryBufferReference::Close()` is guarded.
 pub fn acquire_memory_buffer_lease_from_reference(value: &WinRTValue) -> Result<MemoryBufferLease> {
     let object = value
         .as_object()
@@ -497,7 +484,7 @@ fn acquire_from_imemory_buffer_reference(
 ) -> Result<MemoryBufferLease> {
     let ref_unknown: IUnknown = reference.cast().map_err(Error::WindowsError)?;
     let identity_key = canonical_identity_key(&ref_unknown)?;
-    let tracking = LeaseTracking::register(identity_key)?;
+    let tracking = LeaseTracking::register(identity_key, true)?;
 
     let (access, ptr, len) = query_byte_span(&reference)?;
 
@@ -1008,7 +995,7 @@ mod tests {
         assert!(lease.owns_reference());
         assert!(!lease.as_ptr().is_null());
         assert!(!lease.as_mut_ptr().is_null());
-        assert_eq!(lease.as_slice(), &[] as &[u8]);
+        assert_eq!(unsafe { lease.as_slice() }, &[] as &[u8]);
         assert!(!ref_closed.load(Ordering::SeqCst));
         drop(lease);
         assert!(
@@ -1052,9 +1039,9 @@ mod tests {
         unsafe {
             *buf_lease.as_mut_ptr().add(0) = 0xDE;
             *buf_lease.as_mut_ptr().add(15) = 0xAD;
+            assert_eq!(*ref_lease.as_ptr().add(0), 0xDE);
+            assert_eq!(*ref_lease.as_ptr().add(15), 0xAD);
         }
-        assert_eq!(ref_lease.as_slice()[0], 0xDE);
-        assert_eq!(ref_lease.as_slice()[15], 0xAD);
 
         // Register IClosable::Close and verify MethodHandle::invoke fails closed while leased.
         let table = MetadataTable::new();
@@ -1094,8 +1081,174 @@ mod tests {
         assert!(zero_lease.is_empty());
         assert!(!zero_lease.as_ptr().is_null());
         assert!(!zero_lease.as_mut_ptr().is_null());
-        assert_eq!(zero_lease.as_slice(), &[] as &[u8]);
+        assert_eq!(unsafe { zero_lease.as_slice() }, &[] as &[u8]);
         drop(zero_lease);
+        Ok(())
+    }
+
+    #[test]
+    fn child_reference_lease_from_create_reference_blocks_parent_close_without_parent_lease()
+    -> Result<()> {
+        let buffer = MemoryBuffer::Create(16)?;
+        let table = MetadataTable::new();
+        let imem = table
+            .register_interface("IMemoryBuffer", IID_IMEMORY_BUFFER)
+            .add_method(
+                "CreateReference",
+                MethodSignature::new(&table).add_out(table.object()),
+            );
+        let iclosable = table
+            .register_interface("IClosable", IID_ICLOSABLE)
+            .add_method("Close", MethodSignature::new(&table));
+
+        let create_ref = imem.method(6).unwrap();
+        let close_method = iclosable.method(6).unwrap();
+
+        let imem_obj: IMemoryBuffer = buffer.cast()?;
+        let ref_val = create_ref
+            .invoke(imem_obj.as_raw(), &[])?
+            .into_iter()
+            .next()
+            .unwrap();
+        let ref_closable: IClosable = ref_val.as_object().unwrap().cast()?;
+        let buf_closable: IClosable = buffer.cast()?;
+
+        // Acquire ONLY the child IMemoryBufferReference lease (NO parent lease!).
+        let mut ref_lease = acquire_memory_buffer_lease(&ref_val)?;
+        unsafe {
+            *ref_lease.as_mut_ptr().add(0) = 0x5A;
+        }
+
+        // Both child close AND parent close must fail closed with MemoryBufferInUse.
+        assert!(matches!(
+            close_method.invoke(ref_closable.as_raw(), &[]),
+            Err(Error::MemoryBufferInUse { count: 1 })
+        ));
+        assert!(matches!(
+            close_method.invoke(buf_closable.as_raw(), &[]),
+            Err(Error::MemoryBufferInUse { count: 1 })
+        ));
+
+        // Dropping the child lease releases both guards so both close cleanly.
+        drop(ref_lease);
+        close_method.invoke(ref_closable.as_raw(), &[])?;
+        close_method.invoke(buf_closable.as_raw(), &[])?;
+        Ok(())
+    }
+
+    #[test]
+    fn close_on_object_a_does_not_block_lease_on_unrelated_object_b() -> Result<()> {
+        use std::sync::Barrier;
+
+        #[repr(C)]
+        struct BlockingClosableObject {
+            vtbl: *const MockClosableVtbl,
+            ref_count: windows_core::imp::RefCount,
+            entered: Arc<Barrier>,
+            release_close: Arc<Barrier>,
+        }
+
+        impl BlockingClosableObject {
+            const VTBL: MockClosableVtbl = MockClosableVtbl {
+                inspectable: windows_core::IInspectable_Vtbl {
+                    base: windows_core::IUnknown_Vtbl {
+                        QueryInterface: Self::qi,
+                        AddRef: Self::add_ref,
+                        Release: Self::release,
+                    },
+                    GetIids: MockRefObject::get_iids,
+                    GetRuntimeClassName: MockRefObject::get_name,
+                    GetTrustLevel: MockRefObject::get_trust,
+                },
+                close: Self::close,
+            };
+
+            fn new(entered: Arc<Barrier>, release_close: Arc<Barrier>) -> IUnknown {
+                let obj = Box::new(Self {
+                    vtbl: &Self::VTBL,
+                    ref_count: windows_core::imp::RefCount::new(1),
+                    entered,
+                    release_close,
+                });
+                unsafe { IUnknown::from_raw(Box::into_raw(obj).cast()) }
+            }
+
+            unsafe fn from_ptr(this: *mut c_void) -> &'static Self {
+                unsafe { &*(this as *const Self) }
+            }
+
+            unsafe extern "system" fn qi(
+                this: *mut c_void,
+                iid: *const GUID,
+                result: *mut *mut c_void,
+            ) -> HRESULT {
+                if iid.is_null() || result.is_null() {
+                    return E_POINTER;
+                }
+                unsafe {
+                    *result = std::ptr::null_mut();
+                    if *iid == IUnknown::IID || *iid == IInspectable::IID || *iid == IClosable::IID
+                    {
+                        *result = this;
+                        Self::from_ptr(this).ref_count.add_ref();
+                        S_OK
+                    } else {
+                        E_NOINTERFACE
+                    }
+                }
+            }
+
+            unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+                unsafe { Self::from_ptr(this).ref_count.add_ref() }
+            }
+
+            unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+                unsafe {
+                    let remaining = Self::from_ptr(this).ref_count.release();
+                    if remaining == 0 {
+                        drop(Box::from_raw(this as *mut Self));
+                    }
+                    remaining
+                }
+            }
+
+            unsafe extern "system" fn close(this: *mut c_void) -> HRESULT {
+                let obj = unsafe { Self::from_ptr(this) };
+                obj.entered.wait();
+                obj.release_close.wait();
+                S_OK
+            }
+        }
+
+        let entered = Arc::new(Barrier::new(2));
+        let release_close = Arc::new(Barrier::new(2));
+        let obj_a = BlockingClosableObject::new(Arc::clone(&entered), Arc::clone(&release_close));
+        let raw_a = obj_a.into_raw() as usize;
+
+        let table = MetadataTable::new();
+        let iclosable = table
+            .register_interface("IClosable", IID_ICLOSABLE)
+            .add_method("Close", MethodSignature::new(&table));
+        let close_method = iclosable.method(6).unwrap();
+
+        let thread_a = std::thread::spawn(move || {
+            let obj_a = unsafe { IUnknown::from_raw(raw_a as *mut c_void) };
+            close_method.invoke(obj_a.as_raw(), &[]).unwrap();
+        });
+
+        // Wait until thread A is actively paused INSIDE IClosable::Close() on object A.
+        entered.wait();
+
+        // Thread B acquires and drops a lease on unrelated object B — must NEVER block!
+        let buf_b = MemoryBuffer::Create(16)?;
+        let val_b = WinRTValue::Object(buf_b.cast()?);
+        let lease_b = acquire_memory_buffer_lease(&val_b)?;
+        assert_eq!(lease_b.len(), 16);
+        drop(lease_b);
+
+        // Now release thread A's Close() and join.
+        release_close.wait();
+        thread_a.join().unwrap();
         Ok(())
     }
 
@@ -1126,29 +1279,20 @@ mod tests {
         let other = MemoryBuffer::Create(8)?;
         let other_value = WinRTValue::Object(other.cast()?);
 
-        // Hold an active lease on `other` so `enter_memory_buffer_close_guard`
-        // enters the tracked per-identity path for `buffer`.
-        let _other_lease = acquire_memory_buffer_lease(&other_value)?;
         let close_guard = enter_memory_buffer_close_guard(&buf_unk)?;
 
         // While `close_guard` is active for `buffer`, acquiring a lease on `buffer`
-        // must fail closed with MemoryBufferInUse rather than racing Close().
+        // fails closed immediately with MemoryBufferInUse without blocking.
         let err = acquire_memory_buffer_lease(&buf_value).unwrap_err();
         assert!(matches!(err, Error::MemoryBufferInUse { count: 1 }));
 
-        // Once the close guard finishes, leasing succeeds again (and fast-path
-        // re-entrant close on the same thread also fails closed).
+        // An unrelated buffer can be leased concurrently without blocking.
+        let other_lease = acquire_memory_buffer_lease(&other_value)?;
+        assert_eq!(other_lease.len(), 8);
+        drop(other_lease);
+
+        // Once the close guard finishes, leasing `buffer` succeeds again.
         drop(close_guard);
-        drop(_other_lease);
-
-        let fast_guard = enter_memory_buffer_close_guard(&buf_unk)?;
-        let err = acquire_memory_buffer_lease(&buf_value).unwrap_err();
-        assert!(matches!(err, Error::MemoryBufferInUse { count: 1 }));
-        // An unrelated buffer can still be leased on the same thread without deadlock.
-        let other_lease2 = acquire_memory_buffer_lease(&other_value)?;
-        drop(other_lease2);
-        drop(fast_guard);
-
         let lease = acquire_memory_buffer_lease(&buf_value)?;
         assert_eq!(lease.len(), 16);
         drop(lease);

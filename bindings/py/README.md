@@ -295,7 +295,12 @@ with MemoryBuffer(64) as mem:
 - Active `memoryview`s track their owner's canonical COM `IUnknown` identity,
   so calling `close()` (including via `IClosable` or exiting a `with` block) on
   an `IMemoryBuffer` or `IMemoryBufferReference` with an active view fails
-  closed with `BufferError` until all views are released.
+  closed with `BufferError` until all views are released. When an
+  `IMemoryBufferReference` was obtained through `dynwinrt` via
+  `create_reference()`, leasing it also guards the parent `IMemoryBuffer`
+  against `close()`; for externally obtained `IMemoryBufferReference`s (whose
+  parent cannot be queried via WinRT COM), only closing the reference itself is
+  guarded.
 
 `DynWinRTArray` also supports the Python Buffer Protocol (`readonly=True`) for
 all strictly-blittable element types (`bool`, `i8`–`u64`, `f32`, `f64`,

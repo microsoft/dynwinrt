@@ -588,20 +588,14 @@ struct ArrayOutSlot {
 impl Drop for ArrayOutSlot {
     fn drop(&mut self) {
         // Release elements + free callee-allocated buffer if ownership was not
-        // transferred to ArrayData. Wrapping in ArrayData handles element-level
-        // Release (HString, COM pointers, struct fields) before CoTaskMemFree.
+        // transferred to ArrayData, without reading/normalizing blittable bytes.
         if !self.data_ptr.is_null() {
-            let len = self.length as usize;
-            if len > 0 {
-                let _ = crate::array::ArrayData::from_cotaskmem(
-                    self.element_type.clone(),
+            unsafe {
+                crate::array::free_cotaskmem_buffer(
+                    &self.element_type,
                     self.data_ptr,
-                    len,
+                    self.length as usize,
                 );
-            } else {
-                unsafe {
-                    windows::Win32::System::Com::CoTaskMemFree(Some(self.data_ptr));
-                }
             }
             self.data_ptr = std::ptr::null_mut();
         }
@@ -618,14 +612,16 @@ struct FillArraySlot {
 impl Drop for FillArraySlot {
     fn drop(&mut self) {
         // Release elements + free buffer if ownership was not transferred to ArrayData.
-        // Buffer was zero-initialized before the call, so null slots are safe to release.
-        // Use capacity as cleanup length — ArrayData::Drop skips null elements.
+        // Buffer was zero-initialized before the call, so null slots are safe to release,
+        // and strictly-blittable buffers are freed directly without reading/normalizing.
         if !self.buffer_ptr.is_null() {
-            let _ = crate::array::ArrayData::from_cotaskmem(
-                self.element_type.clone(),
-                self.buffer_ptr as *mut c_void,
-                self.capacity as usize,
-            );
+            unsafe {
+                crate::array::free_cotaskmem_buffer(
+                    &self.element_type,
+                    self.buffer_ptr as *mut c_void,
+                    self.capacity as usize,
+                );
+            }
             self.buffer_ptr = std::ptr::null_mut();
         }
     }
