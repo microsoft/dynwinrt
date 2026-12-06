@@ -202,12 +202,15 @@ fn leave_managed_apartment(operation: &str) -> napi::Result<()> {
       "No active dynwinrt RoInitialize lease remains on this thread",
     ));
   }
-  if depth == 1
-    && crate::async_promise::has_unsettled_cancelled_ops_for_thread(std::thread::current().id())
-  {
-    return Err(napi::Error::from_reason(format!(
-      "Cannot leave the WinRT apartment via {operation} while a cancelled WinRT async operation on this thread is still winding down; await waitTerminal() and retry"
-    )));
+  if depth == 1 {
+    if crate::async_promise::has_unsettled_cancelled_ops_for_thread(std::thread::current().id()) {
+      return Err(napi::Error::from_reason(format!(
+        "Cannot leave the WinRT apartment via {operation} while a cancelled WinRT async operation on this thread is still winding down; await waitTerminal() and retry"
+      )));
+    }
+    // Synchronously release any terminal retained cancelled COM references on
+    // this apartment thread before RoUninitialize() tears down the apartment.
+    crate::async_promise::prune_retained_cancelled_for_current_thread();
   }
   MANAGED_APARTMENT_DEPTH.with(|state| state.set(depth - 1));
   unsafe { RoUninitialize() };

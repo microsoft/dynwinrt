@@ -288,4 +288,78 @@ native.roInitialize(1)
 }
 
 assert.equal(native.testLiveAsyncPromiseResourceCount(), 0)
+
+// 12. Customized Promise constructor retaining/re-invoking executor after return
+// must be ignored safely (no stack UAF, no ref overwrite) and mutable Promise.resolve
+// must not corrupt resolved_bool_promise fast paths.
+{
+  const OrigPromise = globalThis.Promise
+  const origResolve = OrigPromise.resolve
+  const resource = new native.TestSlowCancelResource()
+  const handle = resource.startOperation({
+    mode: 'complete',
+    agile: true,
+    progressIntervalMs: 5,
+    resultText: 'executor-sealed',
+  })
+  const op = handle.takeValue()
+  const probe = handle.takeProbe()
+  // Mutate Promise.resolve to verify resolved_bool_promise doesn't trust it.
+  OrigPromise.resolve = () => 'not-a-promise'
+  try {
+    assert.equal(await op.toPromise().then((v) => v.toString()), 'executor-sealed')
+    assert.equal(await op.waitTerminal(0), true)
+  } finally {
+    OrigPromise.resolve = origResolve
+  }
+  assert.equal(probe.waitWorkerExit(5000), true)
+  resource.close()
+
+  // Fresh Worker with a customized globalThis.Promise that retains and re-invokes
+  // the executor after toPromise() has returned.
+  const { Worker } = await import('node:worker_threads')
+  const worker = new Worker(
+    `
+    const { parentPort, workerData } = require('node:worker_threads');
+    const Orig = globalThis.Promise;
+    let savedExecutor = null;
+    class WrappingPromise extends Orig {
+      constructor(exec) {
+        if (!savedExecutor) savedExecutor = exec;
+        super(exec);
+      }
+    }
+    globalThis.Promise = WrappingPromise;
+    const native = require(workerData.runtimePath);
+    native.roInitialize(1);
+    const resource = new native.TestSlowCancelResource();
+    const handle = resource.startOperation({
+      mode: 'complete',
+      agile: true,
+      progressIntervalMs: 5,
+      resultText: 'wrapped-ok',
+    });
+    const op = handle.takeValue();
+    const probe = handle.takeProbe();
+    const p = op.toPromise();
+    // Late/repeated invocation after create_async_promise_raw returned must be a safe no-op.
+    savedExecutor(() => { throw new Error('must not overwrite resolve'); }, () => {});
+    p.then((v) => {
+      const text = v.toString();
+      probe.waitWorkerExit(5000);
+      resource.close();
+      parentPort.postMessage(text);
+    }, (err) => parentPort.postMessage('ERR:' + err.message));
+    `,
+    { eval: true, workerData: { runtimePath: join(runtimeDir, 'index.js') } },
+  )
+  const workerResult = await new Promise((resolve, reject) => {
+    worker.once('message', resolve)
+    worker.once('error', reject)
+  })
+  await worker.terminate()
+  assert.equal(workerResult, 'wrapped-ok')
+}
+
+assert.equal(native.testLiveAsyncPromiseResourceCount(), 0)
 console.log('js-async-cancel-lifecycle-ok')

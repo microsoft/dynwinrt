@@ -143,10 +143,16 @@ async function awaitAbortableAsync(signal, startOp, convertResult) {\n\
   const ownerScope = activeScope;\n\
   const op = startOp();\n\
   let settled = false;\n\
+  let released = false;\n\
   let cancelFailed = false;\n\
   let cancelEntry = null;\n\
   let resolveDone;\n\
   const donePromise = new Promise((r) => { resolveDone = r; });\n\
+  const releaseOp = () => {\n\
+    if (released) return;\n\
+    released = true;\n\
+    if (typeof op?.release === 'function') { try { op.release(); } catch {} }\n\
+  };\n\
   const markCancelled = () => {\n\
     if (settled || cancelEntry || !ownerScope) return;\n\
     const set = scopePendingCancelled.get(ownerScope);\n\
@@ -156,6 +162,7 @@ async function awaitAbortableAsync(signal, startOp, convertResult) {\n\
       wait: typeof op?.waitTerminal === 'function'\n\
         ? (ms) => (ms === undefined ? op.waitTerminal() : op.waitTerminal(ms))\n\
         : (ms) => raceWithTimeout(donePromise.then(() => !cancelFailed), ms),\n\
+      release: releaseOp,\n\
     };\n\
     set.add(cancelEntry);\n\
   };\n\
@@ -180,7 +187,7 @@ async function awaitAbortableAsync(signal, startOp, convertResult) {\n\
     const terminal = cancelEntry ? isOpConfirmedTerminal(op, cancelFailed) : true;\n\
     if (terminal) {\n\
       clearCancelled();\n\
-      if (typeof op?.release === 'function') op.release();\n\
+      releaseOp();\n\
     }\n\
   }\n\
 }\n\
@@ -230,6 +237,7 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
       wait: typeof op?.waitTerminal === 'function'\n\
         ? (ms) => (ms === undefined ? op.waitTerminal() : op.waitTerminal(ms))\n\
         : (ms) => raceWithTimeout(promise.then(() => !cancelFailed, () => !cancelFailed), ms),\n\
+      release: releaseOp,\n\
     };\n\
     set.add(cancelEntry);\n\
   };\n\
@@ -524,7 +532,10 @@ function createProjectedLifetimeScope() {\n\
       for (const entry of [...pendingCancelled]) {\n\
         let done = false;\n\
         try { done = entry.isSettled() === true; } catch { done = false; }\n\
-        if (done) pendingCancelled.delete(entry);\n\
+        if (done) {\n\
+          pendingCancelled.delete(entry);\n\
+          try { entry.release?.(); } catch {}\n\
+        }\n\
       }\n\
       if (pendingCancelled.size > 0) {\n\
         throw new Error('Cannot dispose projection lifetime scope while a cancelled WinRT async operation is still winding down; await completion or disposeAsync() and retry.');\n\
@@ -552,6 +563,7 @@ function createProjectedLifetimeScope() {\n\
           try { alreadyDone = entry.isSettled() === true; } catch { alreadyDone = false; }\n\
           if (alreadyDone) {\n\
             pendingCancelled.delete(entry);\n\
+            try { entry.release?.(); } catch {}\n\
             continue;\n\
           }\n\
           const remaining = deadline === undefined ? undefined : Math.max(0, deadline - nowMs());\n\
@@ -560,6 +572,7 @@ function createProjectedLifetimeScope() {\n\
             throw new Error('Timed out waiting for a cancelled WinRT async operation to reach terminal state before disposing projection lifetime scope.');\n\
           }\n\
           pendingCancelled.delete(entry);\n\
+          try { entry.release?.(); } catch {}\n\
         }\n\
       }\n\
       scope.dispose();\n\

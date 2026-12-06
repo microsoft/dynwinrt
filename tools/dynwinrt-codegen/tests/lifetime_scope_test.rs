@@ -405,6 +405,7 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
   {
     const unobsScope = lifetime.createProjectedLifetimeScope();
     let parentReleased = false;
+    let opReleased = false;
     unobsScope.track({ release() { parentReleased = true; } }, 'Parent');
     const ac = new AbortController();
     let opTerminal = false;
@@ -415,23 +416,26 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
         isTerminal() { return opTerminal; },
         waitTerminal() { return Promise.resolve(opTerminal); },
         toPromise() { return Promise.reject(new Error('put_Completed failed')); },
-        release() {},
+        release() { opReleased = true; },
       }),
     );
     ac.abort(new Error('abort-unobs'));
     await p.catch(() => {});
     let blocked = false;
     try { unobsScope.dispose(); } catch (e) { blocked = /still winding down/.test(e.message); }
-    if (!blocked || parentReleased) {
+    if (!blocked || parentReleased || opReleased) {
       throw new Error('awaitAbortableAsync failed open on unobservable cooperative cancel');
     }
     opTerminal = true;
     unobsScope.dispose();
-    if (!parentReleased) throw new Error('parent was not released after op became terminal');
+    if (!parentReleased || !opReleased) {
+      throw new Error(`awaitAbortableAsync recovery failed: parentReleased=${parentReleased} opReleased=${opReleased}`);
+    }
   }
   {
     const unobsScope2 = lifetime.createProjectedLifetimeScope();
     let parentReleased2 = false;
+    let opReleased2 = false;
     unobsScope2.track({ release() { parentReleased2 = true; } }, 'Parent');
     let opTerminal2 = false;
     const progOp = lifetime.createProgressAsync(
@@ -442,19 +446,21 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
         waitTerminal() { return Promise.resolve(opTerminal2); },
         onProgress() {},
         toPromise() { return Promise.reject(new Error('put_Completed failed')); },
-        release() {},
+        release() { opReleased2 = true; },
       }),
     );
     progOp.cancel();
     await progOp.catch(() => {});
     let blocked2 = false;
     try { unobsScope2.dispose(); } catch (e) { blocked2 = /still winding down/.test(e.message); }
-    if (!blocked2 || parentReleased2) {
+    if (!blocked2 || parentReleased2 || opReleased2) {
       throw new Error('createProgressAsync failed open on unobservable cooperative cancel');
     }
     opTerminal2 = true;
     unobsScope2.dispose();
-    if (!parentReleased2) throw new Error('parent2 was not released after op became terminal');
+    if (!parentReleased2 || !opReleased2) {
+      throw new Error(`createProgressAsync recovery failed: parentReleased=${parentReleased2} opReleased=${opReleased2}`);
+    }
   }
 
   // Re-review Finding #5: disposeAsync rejects timeoutMs > Number.MAX_SAFE_INTEGER.

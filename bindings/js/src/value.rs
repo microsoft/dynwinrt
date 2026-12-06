@@ -444,12 +444,18 @@ impl DynWinRTValue {
   #[napi]
   pub fn cancel(&self, env: Env, options: Option<DynWinRtCancelOptions>) -> napi::Result<()> {
     let force = options.and_then(|opts| opts.force).unwrap_or(false);
-    let result = self.cancel_native(force)?;
+    let value = match self.checked_winrt_value()? {
+      value @ dynwinrt::WinRTValue::Async(_) => value.clone(),
+      _ => return Err(napi::Error::from_reason("cancel: not an async value")),
+    };
+    // Retain native COM ownership on the owning JS thread's dispatcher BEFORE
+    // issuing native Cancel() so force-cancel + release() cannot lose the last
+    // COM owner if dispatcher initialization or retention fails.
     if let Some(shared) = &self.async_state {
-      if let Ok(value @ dynwinrt::WinRTValue::Async(_)) = self.checked_winrt_value() {
-        let _ = async_promise::retain_cancelled_operation(env, value.clone(), shared.clone());
-      }
+      async_promise::retain_cancelled_operation(env, value, shared.clone())?;
     }
+    let result = self.cancel_native(force)?;
+    async_promise::prune_retained_cancelled_for_env(env);
     result.map_err(|e| crate::winrt_error::throw_dynwinrt_context(env, e, "Cancel failed"))
   }
 
@@ -467,9 +473,13 @@ impl DynWinRTValue {
       .async_state
       .as_ref()
       .ok_or_else(|| napi::Error::from_reason("isTerminal: not an async value"))?;
-    shared
+    let settled = shared
       .is_settled(async_info)
-      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))
+      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))?;
+    if settled {
+      async_promise::prune_retained_cancelled_for_env(env);
+    }
+    Ok(settled)
   }
 
   /// Asynchronously wait until the native WinRT async operation reaches a

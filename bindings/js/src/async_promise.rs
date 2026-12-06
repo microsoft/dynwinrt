@@ -223,6 +223,7 @@ pub(crate) struct SharedJsAsyncState {
   progress_registered: AtomicBool,
   waiters: Arc<Mutex<WaiterTable>>,
   owner_dispatcher: Arc<Mutex<Option<Weak<EnvAsyncDispatcher>>>>,
+  owner_env: AtomicUsize,
   owner_thread: ThreadId,
 }
 
@@ -240,6 +241,7 @@ impl SharedJsAsyncState {
       progress_registered: AtomicBool::new(false),
       waiters: Arc::new(Mutex::new(WaiterTable::new())),
       owner_dispatcher: Arc::new(Mutex::new(None)),
+      owner_env: AtomicUsize::new(0),
       owner_thread: std::thread::current().id(),
     }
   }
@@ -250,6 +252,11 @@ impl SharedJsAsyncState {
       .lock()
       .unwrap_or_else(|poisoned| poisoned.into_inner())
       .settled
+  }
+
+  fn is_confirmed_settled(&self) -> bool {
+    (self.confirmed_terminal.load(Ordering::Acquire) || self.is_table_settled())
+      && self.progress_in_flight.is_idle()
   }
 
   #[cfg(feature = "test-hooks")]
@@ -286,15 +293,6 @@ impl SharedJsAsyncState {
 
   pub(crate) fn deactivate_progress(&self) {
     self.progress_active.store(false, Ordering::Release);
-  }
-
-  fn remove_waiter(&self, waiter_id: u64) -> Option<WaiterEntry> {
-    self
-      .waiters
-      .lock()
-      .unwrap_or_else(|poisoned| poisoned.into_inner())
-      .waiters
-      .remove(&waiter_id)
   }
 
   fn register_waiter(
@@ -523,9 +521,26 @@ enum Completion {
 }
 
 struct CapturedResolvers {
+  sealed: bool,
   resolve_ref: napi::sys::napi_ref,
   reject_ref: napi::sys::napi_ref,
   status: napi::sys::napi_status,
+}
+
+unsafe impl Send for CapturedResolvers {}
+
+unsafe extern "C" fn finalize_captured_resolvers(
+  _env: napi::sys::napi_env,
+  finalize_data: *mut c_void,
+  _finalize_hint: *mut c_void,
+) {
+  if !finalize_data.is_null() {
+    unsafe {
+      drop(Arc::from_raw(
+        finalize_data.cast::<Mutex<CapturedResolvers>>(),
+      ))
+    };
+  }
 }
 
 unsafe extern "C" fn capture_promise_resolvers(
@@ -546,20 +561,30 @@ unsafe extern "C" fn capture_promise_resolvers(
     )
   };
   if !data.is_null() {
-    let slot = unsafe { &mut *data.cast::<CapturedResolvers>() };
-    if status != napi::sys::Status::napi_ok {
-      slot.status = status;
-    } else if argc < 2 {
-      slot.status = napi::sys::Status::napi_invalid_arg;
-    } else {
-      // Must create napi_refs INSIDE this callback before V8 closes its
-      // HandleScope and invalidates the local argv handles.
-      let s0 = unsafe { napi::sys::napi_create_reference(env, argv[0], 1, &mut slot.resolve_ref) };
-      if s0 != napi::sys::Status::napi_ok {
-        slot.status = s0;
+    let slot_mutex = unsafe { &*data.cast::<Mutex<CapturedResolvers>>() };
+    let mut slot = slot_mutex
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Single-use & expiry-safe: ignore late or repeated invocations (e.g. from a
+    // customized global Promise constructor that retained the executor function).
+    if !slot.sealed && slot.resolve_ref.is_null() && slot.reject_ref.is_null() {
+      slot.sealed = true;
+      if status != napi::sys::Status::napi_ok {
+        slot.status = status;
+      } else if argc < 2 {
+        slot.status = napi::sys::Status::napi_invalid_arg;
       } else {
-        let s1 = unsafe { napi::sys::napi_create_reference(env, argv[1], 1, &mut slot.reject_ref) };
-        slot.status = s1;
+        // Must create napi_refs INSIDE this callback before V8 closes its
+        // HandleScope and invalidates the local argv handles.
+        let s0 =
+          unsafe { napi::sys::napi_create_reference(env, argv[0], 1, &mut slot.resolve_ref) };
+        if s0 != napi::sys::Status::napi_ok {
+          slot.status = s0;
+        } else {
+          let s1 =
+            unsafe { napi::sys::napi_create_reference(env, argv[1], 1, &mut slot.reject_ref) };
+          slot.status = s1;
+        }
       }
     }
   }
@@ -846,16 +871,21 @@ struct RegisteredPromise {
   // at environment cleanup. Completion callbacks can run on foreign threads or
   // outlive the apartment; they retain only `state`.
   operation: Option<dynwinrt::WinRTValue>,
-  // Optional wait_terminal waiter cleanup so both timed and untimed waiters are
-  // removed from SharedJsAsyncState when the Promise settles or env shuts down.
-  waiter_cleanup: Option<(Weak<SharedJsAsyncState>, u64)>,
+  // Direct weak link to WaiterTable (independent of JS wrapper survival) so
+  // both timed and untimed waiters are removed on settle or env shutdown.
+  waiter_cleanup: Option<(Weak<Mutex<WaiterTable>>, u64)>,
 }
 
 impl Drop for RegisteredPromise {
   fn drop(&mut self) {
-    if let Some((shared, waiter_id)) = self.waiter_cleanup.take() {
-      if let Some(shared) = shared.upgrade() {
-        if let Some(removed) = shared.remove_waiter(waiter_id) {
+    if let Some((waiters, waiter_id)) = self.waiter_cleanup.take() {
+      if let Some(waiters) = waiters.upgrade() {
+        let removed = waiters
+          .lock()
+          .unwrap_or_else(|poisoned| poisoned.into_inner())
+          .waiters
+          .remove(&waiter_id);
+        if let Some(removed) = removed {
           if let Some((dispatcher, timer_id)) = removed.timer_id {
             if let Some(dispatcher) = dispatcher.upgrade() {
               dispatcher.cancel_timer(timer_id);
@@ -871,7 +901,7 @@ struct TimerEntry {
   id: u64,
   deadline_ms: u64,
   state: Arc<AsyncPromiseState>,
-  shared: Weak<SharedJsAsyncState>,
+  waiters: Weak<Mutex<WaiterTable>>,
   waiter_id: u64,
 }
 
@@ -965,10 +995,20 @@ impl EnvTimerScheduler {
       if !expired.is_empty() {
         drop(guard);
         for entry in expired {
-          if let Some(shared) = entry.shared.upgrade() {
-            shared.remove_waiter(entry.waiter_id);
+          // Arbitrate timeout vs native terminal via WaiterTable removal: only
+          // settle with `false` if this timer claimed the waiter before native
+          // completion drained it.
+          let claimed = entry.waiters.upgrade().is_some_and(|waiters| {
+            waiters
+              .lock()
+              .unwrap_or_else(|poisoned| poisoned.into_inner())
+              .waiters
+              .remove(&entry.waiter_id)
+              .is_some()
+          });
+          if claimed {
+            entry.state.complete(Completion::Bool(false));
           }
-          entry.state.complete(Completion::Bool(false));
         }
         guard = self.queue.lock().unwrap_or_else(|error| error.into_inner());
         continue;
@@ -997,7 +1037,7 @@ impl EnvTimerScheduler {
     &self,
     timeout_ms: u64,
     state: Arc<AsyncPromiseState>,
-    shared: Weak<SharedJsAsyncState>,
+    waiters: Weak<Mutex<WaiterTable>>,
     waiter_id: u64,
   ) -> Option<u64> {
     let deadline_ms = self.elapsed_ms().saturating_add(timeout_ms);
@@ -1011,7 +1051,7 @@ impl EnvTimerScheduler {
       id,
       deadline_ms,
       state,
-      shared,
+      waiters,
       waiter_id,
     });
     self.condvar.notify_all();
@@ -1034,8 +1074,12 @@ impl EnvTimerScheduler {
       std::mem::take(&mut guard.entries)
     };
     for entry in drained {
-      if let Some(shared) = entry.shared.upgrade() {
-        shared.remove_waiter(entry.waiter_id);
+      if let Some(waiters) = entry.waiters.upgrade() {
+        waiters
+          .lock()
+          .unwrap_or_else(|poisoned| poisoned.into_inner())
+          .waiters
+          .remove(&entry.waiter_id);
       }
     }
     let handle = self
@@ -1160,19 +1204,6 @@ impl EnvAsyncDispatcher {
       progress_gates: Mutex::new(Vec::new()),
       timer_scheduler: Arc::new(EnvTimerScheduler::new()),
     });
-    let cleanup_dispatcher = dispatcher.clone();
-    if let Err(error) = env.add_env_cleanup_hook(cleanup_dispatcher, |dispatcher| {
-      dispatcher.cleanup_env();
-    }) {
-      unsafe {
-        napi::sys::napi_delete_reference(raw_env, promise_ctor_ref);
-        napi::sys::napi_release_threadsafe_function(
-          tsfn,
-          napi::sys::ThreadsafeFunctionReleaseMode::abort,
-        );
-      }
-      return Err(error);
-    }
 
     trace_async(format!(
       "created shared Node dispatcher for env {raw_env:p}"
@@ -1180,18 +1211,56 @@ impl EnvAsyncDispatcher {
     Ok(dispatcher)
   }
 
+  fn destroy_unregistered(&self) {
+    let ctor_ref = self
+      .promise_ctor_ref
+      .swap(ptr::null_mut(), Ordering::AcqRel);
+    if !ctor_ref.is_null() {
+      let _ = unsafe { napi::sys::napi_delete_reference(self.env, ctor_ref) };
+    }
+    let raw_tsfn = self.tsfn.swap(ptr::null_mut(), Ordering::AcqRel);
+    if !raw_tsfn.is_null() {
+      unsafe {
+        napi::sys::napi_release_threadsafe_function(
+          raw_tsfn,
+          napi::sys::ThreadsafeFunctionReleaseMode::abort,
+        );
+      }
+    }
+  }
+
   fn get_or_create(env: Env) -> napi::Result<Arc<Self>> {
     let key = env.raw() as usize;
+    if let Some(dispatcher) = ENV_DISPATCHERS
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .get(&key)
+      .cloned()
+    {
+      return Ok(dispatcher);
+    }
+
+    // Create OUTSIDE the process-wide ENV_DISPATCHERS lock so user-observable
+    // JS property access (globalThis.Promise) cannot deadlock on re-entry.
+    let created = Self::create(env)?;
     let mut dispatchers = ENV_DISPATCHERS
       .lock()
       .unwrap_or_else(|error| error.into_inner());
-    if let Some(dispatcher) = dispatchers.get(&key) {
-      return Ok(dispatcher.clone());
+    if let Some(existing) = dispatchers.get(&key).cloned() {
+      drop(dispatchers);
+      created.destroy_unregistered();
+      return Ok(existing);
     }
-
-    let dispatcher = Self::create(env)?;
-    dispatchers.insert(key, dispatcher.clone());
-    Ok(dispatcher)
+    let cleanup_dispatcher = created.clone();
+    if let Err(error) = env.add_env_cleanup_hook(cleanup_dispatcher, |dispatcher| {
+      dispatcher.cleanup_env();
+    }) {
+      drop(dispatchers);
+      created.destroy_unregistered();
+      return Err(error);
+    }
+    dispatchers.insert(key, created.clone());
+    Ok(created)
   }
 
   fn existing(env: Env) -> Option<Arc<Self>> {
@@ -1467,10 +1536,16 @@ impl EnvAsyncDispatcher {
     self: &Arc<Self>,
     operation: dynwinrt::WinRTValue,
     shared: Arc<SharedJsAsyncState>,
-  ) {
+  ) -> napi::Result<()> {
     debug_assert_eq!(unsafe { GetCurrentThreadId() }, self.js_thread_id);
-    if self.closing.load(Ordering::Acquire) || shared.is_table_settled() {
-      return;
+    if self.closing.load(Ordering::Acquire) {
+      return Err(napi::Error::from_reason(
+        "Cannot retain cancelled async operation while the Node environment is closing",
+      ));
+    }
+    shared.owner_env.store(self.env as usize, Ordering::Release);
+    if shared.is_confirmed_settled() {
+      return Ok(());
     }
     *shared
       .owner_dispatcher
@@ -1484,13 +1559,14 @@ impl EnvAsyncDispatcher {
         .unwrap_or_else(|error| error.into_inner());
       let mut idx = 0;
       while idx < list.len() {
-        if list[idx].shared.is_table_settled() {
+        if list[idx].shared.is_confirmed_settled() {
           dropped.push(list.swap_remove(idx));
         } else {
           idx += 1;
         }
       }
-      if !shared.is_table_settled() && !list.iter().any(|entry| Arc::ptr_eq(&entry.shared, &shared))
+      if !shared.is_confirmed_settled()
+        && !list.iter().any(|entry| Arc::ptr_eq(&entry.shared, &shared))
       {
         list.push(RetainedCancelledOp {
           _operation: operation,
@@ -1499,6 +1575,7 @@ impl EnvAsyncDispatcher {
       }
     }
     drop(dropped);
+    Ok(())
   }
 
   fn prune_retained_cancelled(&self) {
@@ -1511,7 +1588,7 @@ impl EnvAsyncDispatcher {
         .unwrap_or_else(|error| error.into_inner());
       let mut idx = 0;
       while idx < list.len() {
-        if list[idx].shared.is_table_settled() {
+        if list[idx].shared.is_confirmed_settled() {
           dropped.push(list.swap_remove(idx));
         } else {
           idx += 1;
@@ -1624,7 +1701,7 @@ impl EnvAsyncDispatcher {
   fn attach_waiter_cleanup(
     &self,
     promise_id: u64,
-    shared: Weak<SharedJsAsyncState>,
+    waiters: Weak<Mutex<WaiterTable>>,
     waiter_id: u64,
   ) {
     let mut registry = self
@@ -1632,10 +1709,14 @@ impl EnvAsyncDispatcher {
       .lock()
       .unwrap_or_else(|error| error.into_inner());
     if let Some(entry) = registry.get_mut(&promise_id) {
-      entry.waiter_cleanup = Some((shared, waiter_id));
-    } else if let Some(shared) = shared.upgrade() {
+      entry.waiter_cleanup = Some((waiters, waiter_id));
+    } else if let Some(waiters) = waiters.upgrade() {
       drop(registry);
-      shared.remove_waiter(waiter_id);
+      waiters
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .waiters
+        .remove(&waiter_id);
     }
   }
 
@@ -1719,6 +1800,21 @@ impl EnvAsyncDispatcher {
       std::mem::take(&mut *list)
     };
     drop(retained);
+
+    // Drop any unobservable pending-cancel entries tied to this torn-down env
+    // so a dead Worker cannot permanently root SharedJsAsyncState process-wide.
+    let env_key = self.env as usize;
+    {
+      let mut pending = PENDING_CANCELLED_OPS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      pending.retain(|item| match &item.kind {
+        PendingCancelledKind::Unobservable { shared } => {
+          shared.owner_env.load(Ordering::Acquire) != env_key && !item.is_settled()
+        }
+        PendingCancelledKind::Observable { .. } => !item.is_settled(),
+      });
+    }
 
     let ctor_ref = self
       .promise_ctor_ref
@@ -1821,42 +1917,85 @@ fn create_async_promise_raw(
 
   let mut guard = PromiseResourceGuard::new(raw_env);
 
-  let mut captured = CapturedResolvers {
+  let captured = Arc::new(Mutex::new(CapturedResolvers {
+    sealed: false,
     resolve_ref: ptr::null_mut(),
     reject_ref: ptr::null_mut(),
     status: napi::sys::Status::napi_ok,
-  };
+  }));
+  let raw_captured = Arc::into_raw(captured.clone());
   let mut executor = ptr::null_mut();
-  status_result("Failed to create Promise executor", unsafe {
+  let fn_status = unsafe {
     napi::sys::napi_create_function(
       raw_env,
       c"executor".as_ptr(),
       8,
       Some(capture_promise_resolvers),
-      (&mut captured as *mut CapturedResolvers).cast(),
+      raw_captured.cast_mut().cast(),
       &mut executor,
     )
-  })?;
+  };
+  if fn_status != napi::sys::Status::napi_ok {
+    unsafe { drop(Arc::from_raw(raw_captured)) };
+    return Err(status_error("Failed to create Promise executor", fn_status));
+  }
+  let fin_status = unsafe {
+    napi::sys::napi_add_finalizer(
+      raw_env,
+      executor,
+      raw_captured.cast_mut().cast(),
+      Some(finalize_captured_resolvers),
+      ptr::null_mut(),
+      ptr::null_mut(),
+    )
+  };
+  if fin_status != napi::sys::Status::napi_ok {
+    unsafe { drop(Arc::from_raw(raw_captured)) };
+    return Err(status_error(
+      "Failed to attach Promise executor finalizer",
+      fin_status,
+    ));
+  }
+
   let mut promise = ptr::null_mut();
   let new_status =
     unsafe { napi::sys::napi_new_instance(raw_env, promise_ctor, 1, &executor, &mut promise) };
-  // Immediately hand any captured references to the rollback guard so even a
-  // partial failure inside `capture_promise_resolvers` or `napi_new_instance`
-  // cannot leak a reference.
-  guard.resolve_ref = captured.resolve_ref;
-  guard.reject_ref = captured.reject_ref;
+  // Seal the capture slot immediately so any customized Promise constructor
+  // retaining the executor cannot write refs later, and hand captured refs to
+  // the rollback guard immediately.
+  let (resolve_ref, reject_ref, capture_status) = {
+    let mut slot = captured
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    slot.sealed = true;
+    let r = slot.resolve_ref;
+    let j = slot.reject_ref;
+    let s = slot.status;
+    slot.resolve_ref = ptr::null_mut();
+    slot.reject_ref = ptr::null_mut();
+    (r, j, s)
+  };
+  guard.resolve_ref = resolve_ref;
+  guard.reject_ref = reject_ref;
   status_result("Failed to create async WinRT Promise", new_status)?;
   status_result(
     "Failed to retain Promise resolve/reject callbacks",
-    captured.status,
+    capture_status,
   )?;
-  if captured.resolve_ref.is_null() || captured.reject_ref.is_null() {
+  let mut is_promise = false;
+  status_result("Failed to validate created Promise", unsafe {
+    napi::sys::napi_is_promise(raw_env, promise, &mut is_promise)
+  })?;
+  if !is_promise {
+    return Err(napi::Error::from_reason(
+      "Global Promise constructor did not return a native Promise",
+    ));
+  }
+  if resolve_ref.is_null() || reject_ref.is_null() {
     return Err(napi::Error::from_reason(
       "Promise constructor did not supply resolve/reject callbacks",
     ));
   }
-  let resolve_ref = captured.resolve_ref;
-  let reject_ref = captured.reject_ref;
 
   let mut resource = ptr::null_mut();
   status_result("Failed to create async WinRT resource", unsafe {
@@ -1918,8 +2057,27 @@ pub(crate) fn retain_cancelled_operation(
   shared: Arc<SharedJsAsyncState>,
 ) -> napi::Result<()> {
   let dispatcher = EnvAsyncDispatcher::get_or_create(env)?;
-  dispatcher.retain_cancelled_op(operation, shared);
-  Ok(())
+  dispatcher.retain_cancelled_op(operation, shared)
+}
+
+pub(crate) fn prune_retained_cancelled_for_env(env: Env) {
+  if let Some(dispatcher) = EnvAsyncDispatcher::existing(env) {
+    dispatcher.prune_retained_cancelled();
+  }
+}
+
+pub(crate) fn prune_retained_cancelled_for_current_thread() {
+  let current_tid = unsafe { GetCurrentThreadId() };
+  let matching = ENV_DISPATCHERS
+    .lock()
+    .unwrap_or_else(|error| error.into_inner())
+    .values()
+    .filter(|dispatcher| dispatcher.js_thread_id == current_tid)
+    .cloned()
+    .collect::<Vec<_>>();
+  for dispatcher in matching {
+    dispatcher.prune_retained_cancelled();
+  }
 }
 
 pub fn to_promise<'env>(
@@ -2017,28 +2175,19 @@ pub fn to_promise<'env>(
   Ok(promise)
 }
 
-fn resolved_bool_promise<'env>(
-  env: Env,
-  dispatcher: &EnvAsyncDispatcher,
-  value: bool,
-) -> napi::Result<PromiseRaw<'env, bool>> {
+fn resolved_bool_promise<'env>(env: Env, value: bool) -> napi::Result<PromiseRaw<'env, bool>> {
   let raw_env = env.raw();
-  let promise_ctor = dispatcher.promise_ctor(raw_env)?;
-  let mut resolve_fn = ptr::null_mut();
-  status_result("Failed to fetch Promise.resolve", unsafe {
-    napi::sys::napi_get_named_property(raw_env, promise_ctor, c"resolve".as_ptr(), &mut resolve_fn)
-  })?;
+  // Convert the JS value BEFORE allocating the deferred so napi_resolve_deferred
+  // always consumes and frees the deferred immediately, immune to mutable
+  // globalThis.Promise.resolve.
   let js_value = unsafe { bool::to_napi_value(raw_env, value) }?;
+  let mut deferred = ptr::null_mut();
   let mut promise = ptr::null_mut();
   status_result("Failed to create resolved bool Promise", unsafe {
-    napi::sys::napi_call_function(
-      raw_env,
-      promise_ctor,
-      resolve_fn,
-      1,
-      &js_value,
-      &mut promise,
-    )
+    napi::sys::napi_create_promise(raw_env, &mut deferred, &mut promise)
+  })?;
+  status_result("Failed to resolve bool Promise", unsafe {
+    napi::sys::napi_resolve_deferred(raw_env, deferred, js_value)
   })?;
   Ok(PromiseRaw::new(raw_env, promise))
 }
@@ -2076,7 +2225,8 @@ pub fn wait_terminal<'env>(
   {
     shared.deactivate_progress();
     prune_settled_cancelled();
-    return resolved_bool_promise(env, &dispatcher, true);
+    dispatcher.prune_retained_cancelled();
+    return resolved_bool_promise(env, true);
   }
 
   if !shared.has_observable_terminal(info) {
@@ -2086,7 +2236,7 @@ pub fn wait_terminal<'env>(
   }
 
   if matches!(timeout_ms_u64, Some(0)) {
-    return resolved_bool_promise(env, &dispatcher, false);
+    return resolved_bool_promise(env, false);
   }
 
   // Ensure the single SharedJsAsyncState completion observer is attached.
@@ -2120,13 +2270,14 @@ pub fn wait_terminal<'env>(
     // Already settled while attaching.
     return Ok(promise);
   };
-  dispatcher.attach_waiter_cleanup(state.id, Arc::downgrade(shared), waiter_id);
+  let weak_waiters = Arc::downgrade(&shared.waiters);
+  dispatcher.attach_waiter_cleanup(state.id, weak_waiters.clone(), waiter_id);
 
   if let Some(ms) = timeout_ms_u64 {
     if let Some(timer_id) =
       dispatcher
         .timer_scheduler
-        .schedule(ms, state.clone(), Arc::downgrade(shared), waiter_id)
+        .schedule(ms, state.clone(), weak_waiters, waiter_id)
     {
       let attached_timer = {
         let mut table = shared
