@@ -730,7 +730,7 @@ pub(super) fn project_collection_create(
             delegate_names,
             delegate_sigs,
         );
-        let item_wrap = wrap_arg(context, "i", &iface.generic_args[0]);
+        let item_wrap = wrap_owned_arg(context, "i", &iface.generic_args[0], "_own");
         members.push(ProjectedMember::Method(ProjectedMethod {
             name: "create".into(),
             doc: Some(DocInfo {
@@ -751,7 +751,7 @@ pub(super) fn project_collection_create(
             is_static: true,
             invoke_expr: String::new(),
             sync_return_expr: Some(format!(
-                "(() => {{ const _items = []; try {{ for (let _i = 0; _i < items.length; _i++) {{ const i = items[_i]; _items.push({item_wrap}); }} return new {name}(DynWinRtValue.createVector(_items, {elem_type})); }} finally {{ for (let _j = 0; _j < _items.length; _j++) {{ const _raw = items[_j]; if (_items[_j] !== _raw && _items[_j] !== _raw?._obj) _items[_j].release(); }} }} }})()",
+                "(() => {{ const _items = []; const _owned = []; const _own = (w) => (_owned.push(w), w); try {{ for (let _i = 0; _i < items.length; _i++) {{ const i = items[_i]; _items.push({item_wrap}); }} return {name}._fromOwned(DynWinRtValue.createVector(_items, {elem_type})); }} finally {{ for (let _j = 0; _j < _owned.length; _j++) _owned[_j].release(); }} }})()",
                 name = iface.name,
             )),
             async_convert_v: None,
@@ -772,7 +772,7 @@ pub(super) fn project_collection_create(
             delegate_names,
             delegate_sigs,
         );
-        let item_wrap = wrap_arg(context, "i", &iface.generic_args[0]);
+        let item_wrap = wrap_owned_arg(context, "i", &iface.generic_args[0], "_own");
         let vector_name = context.projected_parameterized_name(
             crate::meta::WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE,
             "IVector",
@@ -842,7 +842,7 @@ pub(super) fn project_collection_create(
             is_static: true,
             invoke_expr: String::new(),
             sync_return_expr: Some(format!(
-                "(() => {{ const _items = []; let value, observable; try {{ for (let _i = 0; _i < items.length; _i++) {{ const i = items[_i]; _items.push({item_wrap}); }} value = DynWinRtValue.createVector(_items, {elem_type}); observable = {observable}.from(value); const vector = {vector}.from(value); Object.defineProperties(vector, {{ asVector: {{ value: observable.asVector.bind(observable) }}, onVectorChanged: {{ value: observable.onVectorChanged.bind(observable) }}, onceVectorChanged: {{ value: observable.onceVectorChanged.bind(observable) }}, offVectorChanged: {{ value: observable.offVectorChanged.bind(observable) }} }}); return vector; }} catch (_e) {{ if (observable) {release}(observable); throw _e; }} finally {{ value?.release(); for (let _j = 0; _j < _items.length; _j++) {{ const _raw = items[_j]; if (_items[_j] !== _raw && _items[_j] !== _raw?._obj) _items[_j].release(); }} }} }})()",
+                "(() => {{ const _items = []; const _owned = []; const _own = (w) => (_owned.push(w), w); let value, observable; try {{ for (let _i = 0; _i < items.length; _i++) {{ const i = items[_i]; _items.push({item_wrap}); }} value = DynWinRtValue.createVector(_items, {elem_type}); observable = {observable}.from(value); const vector = {vector}.from(value); Object.defineProperties(vector, {{ asVector: {{ value: observable.asVector.bind(observable) }}, onVectorChanged: {{ value: observable.onVectorChanged.bind(observable) }}, onceVectorChanged: {{ value: observable.onceVectorChanged.bind(observable) }}, offVectorChanged: {{ value: observable.offVectorChanged.bind(observable) }} }}); return vector; }} catch (_e) {{ if (observable) {release}(observable); throw _e; }} finally {{ value?.release(); for (let _j = 0; _j < _owned.length; _j++) _owned[_j].release(); }} }})()",
                 observable = iface.name,
                 vector = ref_marker(&vector_name),
             )),
@@ -858,8 +858,8 @@ pub(super) fn project_collection_create(
     } else if piid == PIID_IMAP && iface.generic_args.len() == 2 {
         let key_type = ts_dynwinrt_type(context, &iface.generic_args[0]);
         let val_type = ts_dynwinrt_type(context, &iface.generic_args[1]);
-        let key_wrap = wrap_arg(context, "k", &iface.generic_args[0]);
-        let val_wrap = wrap_arg(context, "v", &iface.generic_args[1]);
+        let key_wrap = wrap_owned_arg(context, "k", &iface.generic_args[0], "_own");
+        let val_wrap = wrap_owned_arg(context, "v", &iface.generic_args[1], "_own");
         let key_ts = collection_input_ts(
             context,
             &iface.generic_args[0],
@@ -900,7 +900,7 @@ pub(super) fn project_collection_create(
             is_static: true,
             invoke_expr: String::new(),
             sync_return_expr: Some(format!(
-                "(() => {{ const _keys = []; const _values = []; try {{ for (let _i = 0; _i < keys.length; _i++) {{ const k = keys[_i]; _keys.push({key_wrap}); }} for (let _i = 0; _i < values.length; _i++) {{ const v = values[_i]; _values.push({val_wrap}); }} return new {name}(DynWinRtValue.createMap(_keys, _values, {key_type}, {val_type})); }} finally {{ for (let _j = 0; _j < _keys.length; _j++) {{ const _raw = keys[_j]; if (_keys[_j] !== _raw && _keys[_j] !== _raw?._obj) _keys[_j].release(); }} for (let _j = 0; _j < _values.length; _j++) {{ const _raw = values[_j]; if (_values[_j] !== _raw && _values[_j] !== _raw?._obj) _values[_j].release(); }} }} }})()",
+                "(() => {{ const _keys = []; const _values = []; const _owned = []; const _own = (w) => (_owned.push(w), w); try {{ for (let _i = 0; _i < keys.length; _i++) {{ const k = keys[_i]; _keys.push({key_wrap}); }} for (let _i = 0; _i < values.length; _i++) {{ const v = values[_i]; _values.push({val_wrap}); }} return {name}._fromOwned(DynWinRtValue.createMap(_keys, _values, {key_type}, {val_type})); }} finally {{ for (let _j = 0; _j < _owned.length; _j++) _owned[_j].release(); }} }})()",
                 name = iface.name,
             )),
             async_convert_v: None,

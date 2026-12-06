@@ -153,7 +153,7 @@ class WwwFormUrlDecoder {
     first() {
         const __target = this._obj.cast(IID_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb);
         try {
-            return ((v) => v.isNull() ? null : new (__get_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce())(v))(_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb.method(6).invoke(__target, []));
+            return ((v) => v.isNull() ? null : (__get_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce())._fromOwned(v))(_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb.method(6).invoke(__target, []));
         } finally {
             __target.release();
         }
@@ -227,7 +227,7 @@ class IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb {
     }
 
     first() {
-        return ((v) => v.isNull() ? null : new (__get_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce())(v))(_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb.method(6).invoke(this._obj, []));
+        return ((v) => v.isNull() ? null : (__get_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce())._fromOwned(v))(_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb.method(6).invoke(this._obj, []));
     }
 
     [Symbol.iterator]() { return this.first(); }

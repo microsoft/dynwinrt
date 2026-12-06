@@ -85,7 +85,7 @@ pub(crate) fn struct_field_getter(
             ref_marker(&context.projected_parameterized_name(namespace, name, piid, args));
         let release = ref_marker("releaseProjected");
         return format!(
-            "((value) => {{ if (value.isNull()) return null; const _ref = new {wrapper}(value); try {{ return _ref.value; }} finally {{ {release}(_ref); }} }})(s.getObject({index}))"
+            "((value) => {{ if (value.isNull()) return null; const _ref = {wrapper}._fromOwned(value); try {{ return _ref.value; }} finally {{ {release}(_ref); }} }})(s.getObject({index}))"
         );
     }
 

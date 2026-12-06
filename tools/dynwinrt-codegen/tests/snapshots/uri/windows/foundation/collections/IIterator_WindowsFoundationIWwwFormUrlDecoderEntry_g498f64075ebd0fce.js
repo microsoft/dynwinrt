@@ -32,7 +32,11 @@ class IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce {
     _obj;
 
     constructor(obj) {
-        this._obj = (__get_castProjectedValueOwned())(obj, IID_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce, 'IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce');
+        this._obj = (__get_castProjectedValueBorrowed())(obj, IID_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce, 'IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce');
+    }
+
+    static _fromOwned(obj) {
+        return Object.assign(Object.create(IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce.prototype), { _obj: (__get_castProjectedValueOwned())(obj, IID_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce, 'IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce') });
     }
 
     static from(obj) {

@@ -1830,9 +1830,10 @@ const { ResourceHost, unpackOuter, packOuter } = require('./ResourceHost.js');
   const s1 = IStringable.from(borrowedSource);
   const s2 = new IStringable(ownedSource);
   const itFrom = IIterator_String.from(borrowedSource);
-  const itNew = new IIterator_String(ownedIterSource);
-  assert.equal(borrowedSource.released, 0, 'from() must borrow caller handle');
-  assert.equal(ownedIterSource.released, 1, 'parameterized constructor must consume pre-cast owned handle');
+  const itNew = new IIterator_String(borrowedSource);
+  const itOwned = IIterator_String._fromOwned(ownedIterSource);
+  assert.equal(borrowedSource.released, 0, 'from() and new ParameterizedInterface() must borrow caller handle');
+  assert.equal(ownedIterSource.released, 1, 'parameterized _fromOwned must consume pre-cast owned handle');
 
   // wrapper.as(IStringable) tracked by scope
   const host = Object.assign(Object.create(ResourceHost.prototype), { _obj: borrowedSource });
@@ -1853,6 +1854,7 @@ const { ResourceHost, unpackOuter, packOuter } = require('./ResourceHost.js');
   assert.equal(s2._obj.released, 1, 'new IStringable view released on scope.dispose');
   assert.equal(itFrom._obj.released, 1, 'IIterator.from view released on scope.dispose');
   assert.equal(itNew._obj.released, 1, 'new IIterator view released on scope.dispose');
+  assert.equal(itOwned._obj.released, 1, 'IIterator._fromOwned view released on scope.dispose');
   assert.equal(asStringable._obj.released, 1, 'wrapper.as() view released on scope.dispose');
   assert.equal(vec._obj.released, 1, 'IVector.create released on scope.dispose');
   assert.equal(obsVec._obj.released, 1, 'IObservableVector.create vector released on scope.dispose');
@@ -2506,6 +2508,19 @@ assert.throws(() => mapMod.IMap_String_Uri.create(['k0', 'k1'], [goodUri, badUri
 assert.equal(ownedCreated, 5, '2 key hstrings + 1 value cast handle created before failure');
 assert.equal(ownedReleased, 5, 'IMap.create must release all wrapped keys and prior values on partial failure');
 assert.equal(goodObj.released, 0);
+
+// Getter _obj must be read at most once even on successful .create() (no second read in finally)
+let getterReads = 0;
+const nilVal = new MockValue('nil', false);
+nilVal.isNull = () => true;
+const wrappedNull = {{ get _obj() {{ getterReads++; return nilVal; }} }};
+MockValue.createVector = () => new MockValue('vec', true);
+const createdVec = vecMod.IVector_Uri.create([wrappedNull, goodUri]);
+assert.equal(getterReads, 1, 'IVector.create must read _obj getter exactly once');
+assert.equal(nilVal.released, 0, 'borrowed managed null must not be released');
+assert.equal(goodObj.released, 0, 'borrowed caller handle must not be released');
+createdVec._obj.release();
+assert.equal(ownedReleased, ownedCreated, 'all owned temporaries and vector view released');
 
 // --- 3. Failing first remove must allow retry and retain __token until remove succeeds ---
 let removeCalls = 0;

@@ -423,15 +423,22 @@ fn render_iface_js(out: &mut String, iface: &ProjectedIface, _file: &ProjectedFi
     out.push_str(&format!("export class {} {{\n", iface.name));
     out.push_str("    _obj;\n\n");
 
-    // Constructor — track owned interface views in ProjectedLifetimeScope
+    // Constructor — borrow `obj` on parameterized interfaces (matching pre-existing
+    // `new IFoo(source._obj)` contract) while still tracking the view in ProjectedLifetimeScope.
+    // Owned native returns and `.create()` factories use `static _fromOwned(obj)`.
     if iface.has_parameterized_cast {
-        let caster = ref_marker("castProjectedValueOwned");
+        let caster_borrowed = ref_marker("castProjectedValueBorrowed");
+        let caster_owned = ref_marker("castProjectedValueOwned");
         out.push_str("    constructor(obj) {\n");
         out.push_str(&format!(
-            "        this._obj = {caster}(obj, IID_{0}, '{0}');\n",
+            "        this._obj = {caster_borrowed}(obj, IID_{0}, '{0}');\n",
             iface.name
         ));
-        out.push_str("    }\n");
+        out.push_str("    }\n\n");
+        out.push_str(&format!(
+            "    static _fromOwned(obj) {{\n        return Object.assign(Object.create({0}.prototype), {{ _obj: {caster_owned}(obj, IID_{0}, '{0}') }});\n    }}\n",
+            iface.name
+        ));
     } else {
         let tracker = ref_marker("trackProjectedValue");
         out.push_str("    constructor(obj) {\n");
