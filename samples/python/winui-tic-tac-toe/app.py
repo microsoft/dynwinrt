@@ -25,12 +25,10 @@ from generated.windows.graphics import SizeInt32
 class TicTacToePanel(StackPanel):
     measure_count = 0
 
-    def measure_override(
-        self, available_size: tuple[float, float]
-    ) -> tuple[float, float]:
+    def measure_override(self, available_size: Size) -> Size:
         """Handle WinUI's native layout callback in Python."""
         type(self).measure_count += 1
-        width = available_size[0]
+        width = available_size.width
         if not math.isfinite(width) or width <= 0:
             width = 560.0
         width = min(width, 560.0)
@@ -47,7 +45,7 @@ class TicTacToePanel(StackPanel):
                 desired_width = max(desired_width, desired.width)
                 desired_height += desired.height
 
-        return (max(desired_width, 480.0), max(desired_height, 640.0))
+        return Size(max(desired_width, 480.0), max(desired_height, 640.0))
 
 
 WINNING_LINES = (

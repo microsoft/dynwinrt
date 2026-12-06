@@ -42,14 +42,17 @@ pub mod vector;
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod async_test_fixture;
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod composition_test_fixture;
 #[cfg(test)]
 mod test_apartment;
 
 pub use crate::apartment::ensure_winrt_apartment;
 pub use crate::array::{ArrayData, RawArrayBacking};
 pub use crate::composition::{
-    LocalOverrideAbi, LocalOverrideInterface, LocalOverrideSizeCallback, LocalOverrideVoidCallback,
-    compose_winrt, compose_winrt_with_overrides,
+    ComposedOuterController, ComposedOverrideInterface, ComposedOverridePlan,
+    WinRtOverrideCallback, compose_winrt, compose_winrt_with_overrides,
+    compose_winrt_with_overrides_and_controller, query_base_interface,
 };
 pub use windows_future::AsyncStatus;
 

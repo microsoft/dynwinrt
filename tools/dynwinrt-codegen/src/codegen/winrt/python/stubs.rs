@@ -867,10 +867,12 @@ pub fn generate_class_stub<'a>(
     let input_contract = CollectionInputContract::for_class(class);
     let known_full_names = context.known_full_names();
     let winui_bootstrap = winui::resolve_application_bootstrap(class, &known_full_names);
-    let has_public_composition = class
-        .constructors
-        .iter()
-        .any(|constructor| constructor.kind == crate::meta::ConstructorKind::PublicComposition);
+    let has_composable_ctor = class_has_composable_constructor(class);
+    let has_xaml_registration = has_composable_ctor
+        && class
+            .default_interface
+            .as_ref()
+            .is_some_and(|interface| !interface.iid.is_empty());
     let has_closable = class
         .required_interfaces
         .iter()
@@ -885,7 +887,12 @@ pub fn generate_class_stub<'a>(
     let mut delegate_names = HashSet::new();
     let mut runtime_delegate_names = HashSet::new();
     let mut callable_delegate_names = HashSet::new();
-    for iface in class.all_interfaces() {
+    for iface in class.all_interfaces().chain(
+        has_composable_ctor
+            .then_some(class.overridable_interfaces.iter())
+            .into_iter()
+            .flatten(),
+    ) {
         delegate_names.extend(super::collect_referenced_delegate_names(
             &iface.methods,
             context,
@@ -1156,6 +1163,29 @@ pub fn generate_class_stub<'a>(
         out.push_str(&instance_stub_body);
     }
 
+    let class_name_str = context.class_name(class);
+    let mut override_projections = Vec::new();
+    if has_composable_ctor {
+        for (iface_index, iface) in class.overridable_interfaces.iter().enumerate() {
+            let symbol = interface_symbol(context, iface);
+            let reg_var = context.registration_symbol(iface);
+            let iid_var = format!("IID_{symbol}");
+            if let Ok(projection) = super::implementation::project_overridable_interface(
+                context,
+                iface,
+                iface_index,
+                &reg_var,
+                &iid_var,
+                &class_name_str,
+            ) {
+                if !projection.declarations.is_empty() {
+                    out.push_str(&projection.declarations);
+                }
+                override_projections.push(projection);
+            }
+        }
+    }
+
     let bases = collection_base
         .as_ref()
         .map(|base| vec![identity_name, base.clone()])
@@ -1291,6 +1321,22 @@ pub fn generate_class_stub<'a>(
         ));
     }
 
+    if has_composable_ctor && !override_projections.is_empty() {
+        let mut emitted_override_stubs = HashSet::new();
+        for projection in &override_projections {
+            for method in &projection.methods {
+                if plan.instance.has_defined_name(&method.method_name)
+                    || plan.statics.has_defined_name(&method.method_name)
+                    || !emitted_override_stubs.insert(method.method_name.clone())
+                {
+                    continue;
+                }
+                out.push('\n');
+                out.push_str(&method.base_method_stub);
+            }
+        }
+    }
+
     // Inline wrapper classes for required interfaces
     for req_iface in &class.required_interfaces {
         if req_iface.iid.is_empty() {
@@ -1391,7 +1437,7 @@ pub fn generate_class_stub<'a>(
         &used,
         false,
         false,
-        has_public_composition,
+        has_xaml_registration,
     ));
     if context.is_packaged() {
         final_out.push_str(&generate_struct_stub_imports_filtered(
@@ -1719,14 +1765,43 @@ fn collection_protocol_stubs(
     result
 }
 
+fn class_has_composable_constructor(class: &ClassMeta) -> bool {
+    class.constructors.iter().any(|constructor| {
+        if !matches!(
+            constructor.kind,
+            crate::meta::ConstructorKind::PublicComposition
+                | crate::meta::ConstructorKind::ProtectedComposition
+        ) {
+            return false;
+        }
+        let Some(factory_ref) = constructor.factory_interface.as_ref() else {
+            return false;
+        };
+        let Some(factory) = class.factory_interfaces.iter().find(|iface| {
+            iface.namespace == factory_ref.namespace && iface.name == factory_ref.name
+        }) else {
+            return false;
+        };
+        factory.methods.iter().any(|method| {
+            constructor_method_returns_class(method, class)
+                && composable_has_public_shape(
+                    method,
+                    &crate::codegen::winrt::shared::imports::get_in_params(method),
+                )
+        })
+    })
+}
+
 fn emit_constructor_stubs(class: &ClassMeta, context: &PythonProjectionContext) -> String {
     // Collect (public_params_only, ...) for each accessible constructor.
-    // Composable factories: strip trailing outer + skip ProtectedComposition.
+    // Composable factories (PublicComposition and ProtectedComposition): strip trailing outer.
     let mut overloads: Vec<Vec<&crate::meta::ParamMeta>> = Vec::new();
-    let has_public_composition = class
-        .constructors
-        .iter()
-        .any(|constructor| constructor.kind == crate::meta::ConstructorKind::PublicComposition);
+    let mut has_public_ctor = false;
+    let mut has_composable_ctor = false;
+    let has_default_iid = class
+        .default_interface
+        .as_ref()
+        .is_some_and(|interface| !interface.iid.is_empty());
 
     // Deduplicate by param-type signature.
     fn push_unique<'a>(
@@ -1748,6 +1823,7 @@ fn emit_constructor_stubs(class: &ClassMeta, context: &PythonProjectionContext) 
     for constructor in &class.constructors {
         match constructor.kind {
             crate::meta::ConstructorKind::DefaultActivation => {
+                has_public_ctor = true;
                 push_unique(&mut overloads, Vec::new());
             }
             crate::meta::ConstructorKind::FactoryActivation => {
@@ -1767,11 +1843,14 @@ fn emit_constructor_stubs(class: &ClassMeta, context: &PythonProjectionContext) 
                     ) {
                         continue;
                     }
+                    has_public_ctor = true;
                     let in_params = crate::codegen::winrt::shared::imports::get_in_params(method);
                     push_unique(&mut overloads, in_params);
                 }
             }
-            crate::meta::ConstructorKind::PublicComposition => {
+            crate::meta::ConstructorKind::PublicComposition
+            | crate::meta::ConstructorKind::ProtectedComposition => {
+                let is_public = constructor.kind == crate::meta::ConstructorKind::PublicComposition;
                 let Some(factory_ref) = constructor.factory_interface.as_ref() else {
                     continue;
                 };
@@ -1786,24 +1865,37 @@ fn emit_constructor_stubs(class: &ClassMeta, context: &PythonProjectionContext) 
                     }
                     let in_params = crate::codegen::winrt::shared::imports::get_in_params(method);
                     if composable_has_public_shape(method, &in_params) {
+                        has_composable_ctor = true;
+                        if is_public {
+                            has_public_ctor = true;
+                        }
                         push_unique(&mut overloads, in_params[..in_params.len() - 1].to_vec());
                     }
                 }
             }
-            crate::meta::ConstructorKind::ProtectedComposition => {}
         }
     }
 
     let mut out = String::new();
-    if has_public_composition {
-        out.push_str(
-            "    # Python subclasses may use public composable constructors. Metadata-supported\n\
-             \x20   # native overrides are registered during construction; unsupported ABI shapes fail closed.\n",
-        );
-        out.push_str("    @classmethod\n");
-        out.push_str(
-            "    def register_xaml_runtime_class(cls, runtime_class_name: str, control_type: type[Self]) -> DynWinRTXamlRegistration: ...\n",
-        );
+    if has_composable_ctor {
+        if has_public_ctor {
+            out.push_str(
+                "    # Python subclasses may use composable constructors. Metadata-supported\n\
+                 \x20   # native overrides are registered during construction; unsupported ABI shapes fail closed.\n",
+            );
+        } else {
+            out.push_str(
+                "    # Protected composable constructor: direct instantiation raises TypeError at runtime;\n\
+                 \x20   # subclass this class and call super().__init__(...). Metadata-supported native overrides\n\
+                 \x20   # are registered during construction; unsupported ABI shapes fail closed.\n",
+            );
+        }
+        if has_default_iid {
+            out.push_str("    @classmethod\n");
+            out.push_str(
+                "    def register_xaml_runtime_class(cls, runtime_class_name: str, control_type: type[Self]) -> DynWinRTXamlRegistration: ...\n",
+            );
+        }
     }
     if overloads.is_empty() {
         out.push_str("    def __init__(self, _not_constructible: NoReturn) -> None: ...\n");

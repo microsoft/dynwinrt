@@ -8,7 +8,8 @@ use std::collections::HashSet;
 use crate::codegen::winrt::shared::implementation::{
     ImplementationAbi, ImplementationHandlerKind, ImplementationMethod, ImplementationProjection,
     ImplementationType, WinRtImplementationPlan, project_delegate as delegate_contract,
-    project_implementation, validate_type,
+    project_implementation, project_overridable_interface as shared_overridable_interface,
+    validate_type,
 };
 use crate::codegen::winrt::shared::imports::ireference_inner_type;
 use crate::meta::{InterfaceMeta, ParamDirection};
@@ -181,10 +182,81 @@ def _implementation_make_descriptor(spec, plan_box, handlers):
         return invoke_fn(handler, args, label)
     return DynWinRTImplementationDescriptor(plan, dispatch)
 
+
+def _override_make_interface(spec, plan_box, target, overridden_names):
+    name, iid_str, method_specs, needs_delegate = spec
+    bound = {}
+    overridden_slots = []
+    for slot, abi_name, method_name, arity, _sig_fn, invoke_fn in method_specs:
+        if method_name in overridden_names:
+            bound[slot] = (
+                arity,
+                _implementation_handler(target, method_name, arity, name),
+                invoke_fn,
+                f'{name}.{method_name}',
+            )
+            overridden_slots.append(slot)
+    if not overridden_slots:
+        return None
+    if needs_delegate and not callable(getattr(DynWinRTValue, 'invoke_delegate', None)):
+        raise TypeError('this override interface requires WinRT delegate invocation support in the runtime')
+    plan = plan_box[0]
+    if plan is None:
+        with _implementation_plan_lock:
+            plan = plan_box[0]
+            if plan is None:
+                plan = DynWinRTInterfacePlan.create(
+                    name,
+                    DynWinRTType.interface(WinGUID.parse(iid_str)),
+                    [
+                        DynWinRTImplementationMethod(abi_name, slot, sig_fn())
+                        for slot, abi_name, _, _, sig_fn, _ in method_specs
+                    ],
+                    [],
+                )
+                plan_box[0] = plan
+    def dispatch(vtable_index, args):
+        if not isinstance(args, list):
+            raise TypeError('override arguments must be a list')
+        entry = bound.get(vtable_index)
+        if entry is None:
+            raise ValueError('unknown override vtable slot')
+        arity, handler, invoke_fn, label = entry
+        if len(args) != arity:
+            raise TypeError('override argument count mismatch')
+        return invoke_fn(handler, args, label)
+    return DynWinRTOverrideInterface.from_plan(plan, overridden_slots, dispatch)
+
 "#;
 
 fn quote(value: &str) -> String {
     serde_json::to_string(value).expect("string serialization")
+}
+
+pub(crate) fn overridable_method_name(method: &crate::meta::MethodMeta) -> String {
+    if method.is_property_getter {
+        format!(
+            "get_{}",
+            to_snake_case(method.name.strip_prefix("get_").unwrap_or(&method.name))
+        )
+    } else if method.is_property_setter {
+        format!(
+            "set_{}",
+            to_snake_case(method.name.strip_prefix("put_").unwrap_or(&method.name))
+        )
+    } else if method.is_event_add {
+        format!(
+            "add_{}",
+            to_snake_case(method.name.strip_prefix("add_").unwrap_or(&method.name))
+        )
+    } else if method.is_event_remove {
+        format!(
+            "remove_{}",
+            to_snake_case(method.name.strip_prefix("remove_").unwrap_or(&method.name))
+        )
+    } else {
+        to_snake_case(&method.name)
+    }
 }
 
 fn handler_name(method: &ImplementationMethod) -> String {
@@ -202,16 +274,18 @@ fn handler_name(method: &ImplementationMethod) -> String {
 }
 
 fn input_name(name: &str, index: usize, fill: bool) -> String {
-    let name = if name.is_empty() {
+    let mut name = if name.is_empty() {
         format!("arg{index}")
     } else {
         to_snake_case(name)
     };
     if fill {
-        format!("{name}_capacity")
-    } else {
-        name
+        name = format!("{name}_capacity");
     }
+    if name == "self" || super::naming::is_py_reserved(&name) {
+        name.push('_');
+    }
+    name
 }
 
 fn output_names(method: &ImplementationMethod) -> Result<Vec<String>, String> {
@@ -1352,6 +1426,337 @@ fn project_validated(
         factory_declarations,
         supported: true,
         exports,
+    })
+}
+
+pub(crate) struct ComposableOverrideMethod {
+    pub(crate) method_name: String,
+    pub(crate) base_method_body: String,
+    pub(crate) base_method_stub: String,
+}
+
+pub(crate) struct ComposableOverrideProjection {
+    pub(crate) support_code: String,
+    pub(crate) declarations: String,
+    pub(crate) spec_expr: String,
+    pub(crate) methods: Vec<ComposableOverrideMethod>,
+}
+
+/// Project one `[Overridable]` interface of a composable runtime class into:
+/// - runtime support helpers (struct packers & embedded delegate adapters),
+/// - a lazy override spec tuple consumed by `_override_make_interface`,
+/// - Python base methods (invoking `self._obj.cast_base(IID_...)`) for `super()`,
+/// - matching `.pyi` stub declarations (plus multi-out `TypedDict`s when needed).
+pub(crate) fn project_overridable_interface(
+    context: &PythonProjectionContext,
+    iface: &InterfaceMeta,
+    iface_index: usize,
+    reg_var: &str,
+    iid_var: &str,
+    class_name: &str,
+) -> Result<ComposableOverrideProjection, String> {
+    let plan = shared_overridable_interface(iface)?;
+    let mut structs = Vec::new();
+    for method in plan
+        .methods
+        .iter()
+        .chain(plan.delegates.iter().map(|delegate| &delegate.invoke))
+    {
+        for typ in method
+            .parameters
+            .iter()
+            .map(|parameter| &parameter.typ)
+            .chain(method.return_type.iter())
+        {
+            collect_structs(typ, &mut structs);
+        }
+    }
+    let prefix = format!("dynwinrt_ovr{iface_index}_{}", iface.name);
+    let projector = Projector {
+        context,
+        plan: &plan,
+        structs,
+        prefix: prefix.clone(),
+        interface: iface,
+    };
+
+    let mut support = String::new();
+    let mut declarations = String::new();
+    for (index, typ) in projector.structs.iter().enumerate() {
+        support.push_str(&format!("\ndef _{prefix}Struct{index}(value, label):\n"));
+        if let Some(kind) = foundation_type(&typ.metadata) {
+            let annotation = match kind {
+                FoundationType::DateTime => "datetime",
+                FoundationType::TimeSpan => "timedelta",
+            };
+            support.push_str(&format!(
+                "    _implementation_check(value, isinstance(value, {annotation}), label)\n    return {}(value).to_value()\n\n",
+                context.struct_symbol(&typ.metadata, super::naming::PythonSymbol::PrivatePack)
+            ));
+            continue;
+        }
+        support.push_str(&format!(
+            "    _implementation_check(value, isinstance(value, {}), label)\n    s = DynWinRTStruct.create({})\n",
+            projector.struct_symbol(&typ.metadata),
+            projector.native(typ)
+        ));
+        let (
+            ImplementationAbi::Struct(fields),
+            TypeMeta::Struct {
+                fields: metadata, ..
+            },
+        ) = (&typ.abi, &typ.metadata)
+        else {
+            unreachable!()
+        };
+        for (field_index, (field, typ)) in metadata.iter().zip(fields).enumerate() {
+            let field_name = to_snake_case(&field.name);
+            let value = format!("value.{field_name}");
+            let setter = match &typ.abi {
+                ImplementationAbi::Reference => format!(
+                    "s.set_object({field_index}, {})",
+                    projector.write(typ, &value, &field_name, None)
+                ),
+                ImplementationAbi::Struct(_) => format!(
+                    "s.set_struct({field_index}, {}.as_struct())",
+                    projector.write(typ, &value, &field_name, None)
+                ),
+                _ => super::structs::py_struct_field_setter(
+                    context,
+                    &typ.metadata,
+                    field_index,
+                    &projector.check_scalar(typ, &value, &field_name),
+                ),
+            };
+            support.push_str(&format!("    {setter}\n"));
+        }
+        support.push_str("    return s.to_value()\n\n");
+    }
+
+    for (index, delegate) in plan.delegates.iter().enumerate() {
+        let method = &delegate.invoke;
+        let delegate_type_name = projector.delegate_name(index);
+        let result_type_name = if method.output_count > 1 {
+            let name = format!("_{class_name}Ovr{iface_index}Delegate{index}Result");
+            declarations.push_str(&projector.named_result(&name, method, Received)?);
+            name
+        } else {
+            projector.result_type(method, Received)
+        };
+        let params = projector.parameters(method, DelegateWrite)?;
+        let comma = if params.is_empty() { "" } else { ", " };
+        declarations.push_str(&format!(
+            "\nclass {delegate_type_name}(Protocol):\n    @property\n    def _obj(self) -> DynWinRTValue: ...\n    def __call__(self{comma}{params}, /) -> {result_type_name}: ...\n",
+        ));
+        let body = projector.delegate_call_body(method, |inputs| {
+            format!(
+                "value.invoke_delegate({}, {}, [{inputs}])",
+                projector.iid(&delegate.typ),
+                projector.signature(method)
+            )
+        })?;
+        support.push_str(&format!(
+            "\ndef _{delegate_type_name}(value):\n    if value.is_null():\n        return None\n    def callback(*args):\n{body}    callback._obj = value\n    return callback\n\n",
+        ));
+    }
+
+    let mut seen_names = HashSet::new();
+    let mut method_specs = Vec::with_capacity(plan.methods.len());
+    let mut methods = Vec::with_capacity(plan.methods.len());
+
+    for method in &plan.methods {
+        let method_name = handler_name(method);
+        if !seen_names.insert(method_name.clone()) {
+            return Err(format!(
+                "{} cannot be overridden: colliding method name {method_name}",
+                plan.name
+            ));
+        }
+
+        let slot = method.vtable_index;
+        let label = format!("{}.{}", plan.name, method_name);
+        let names = output_names(method)?;
+
+        // Multi-output result TypedDict declaration (stub-only)
+        let stub_return_type = if method.output_count > 1 {
+            let dict_name = format!("_{class_name}Ovr{iface_index}Slot{slot}Result");
+            declarations.push_str(&projector.named_result(
+                &dict_name,
+                method,
+                InterfaceHandlerResult,
+            )?);
+            dict_name
+        } else {
+            projector.result_type(method, InterfaceHandlerResult)
+        };
+
+        // Reverse-dispatch invocation spec (native -> Python override)
+        let reverse_args = method
+            .parameters
+            .iter()
+            .filter_map(|parameter| {
+                parameter.input_index.map(|index| {
+                    if parameter.direction == ParamDirection::OutFill {
+                        format!("args[{index}].to_u32()")
+                    } else {
+                        projector.read(&parameter.typ, &format!("args[{index}]"))
+                    }
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut reverse_outputs = Vec::new();
+        for (index, (typ, fill)) in method
+            .parameters
+            .iter()
+            .filter(|p| p.output_index.is_some())
+            .map(|p| {
+                (
+                    &p.typ,
+                    if p.direction == ParamDirection::OutFill {
+                        p.input_index
+                    } else {
+                        None
+                    },
+                )
+            })
+            .chain(method.return_type.iter().map(|typ| (typ, None)))
+            .enumerate()
+        {
+            let value = if method.output_count == 1 {
+                "result".into()
+            } else {
+                format!(
+                    "_implementation_field(result, {}, {})",
+                    quote(&names[index]),
+                    quote(&label)
+                )
+            };
+            let capacity = fill.map(|index| format!("args[{index}].to_u32()"));
+            reverse_outputs.push(projector.write(
+                typ,
+                &value,
+                &format!("{label}.{}", names[index]),
+                capacity.as_deref(),
+            ));
+        }
+        let invoke_expr = if reverse_outputs.is_empty() {
+            "lambda h, args, label: _implementation_void(_implementation_sync(h(), label), label)"
+                .replace("h()", &format!("h({reverse_args})"))
+        } else {
+            format!(
+                "lambda h, args, label: (lambda result: [{}])(_implementation_sync(h({reverse_args}), label))",
+                reverse_outputs.join(", ")
+            )
+        };
+        method_specs.push(format!(
+            "({slot}, {}, {}, {}, lambda: {}, {invoke_expr})",
+            quote(&method.name),
+            quote(&method_name),
+            method.input_count,
+            projector.signature(method),
+        ));
+
+        // Base method parameters (Python -> native inner via cast_base)
+        let mut param_names_set = HashSet::new();
+        let mut py_param_names = Vec::new();
+        let mut py_stub_params = Vec::new();
+        let mut outbound_args = Vec::new();
+        for parameter in &method.parameters {
+            if let Some(index) = parameter.input_index {
+                let fill = parameter.direction == ParamDirection::OutFill;
+                let pname = input_name(&parameter.name, index, fill);
+                if !param_names_set.insert(pname.clone()) {
+                    return Err(format!(
+                        "{} has colliding parameter names in {}",
+                        plan.name, method.name
+                    ));
+                }
+                let annotation = if fill {
+                    "int".to_string()
+                } else {
+                    projector.annotation(&parameter.typ, Received)
+                };
+                py_param_names.push(pname.clone());
+                py_stub_params.push(format!("{pname}: {annotation}"));
+                let arg_expr = if fill {
+                    projector.delegate_fill_input(&parameter.typ, &pname)
+                } else {
+                    projector.write(&parameter.typ, &pname, &format!("{label}.{pname}"), None)
+                };
+                outbound_args.push(arg_expr);
+            }
+        }
+        let runtime_sig = if py_param_names.is_empty() {
+            "self".to_string()
+        } else {
+            format!("self, {}", py_param_names.join(", "))
+        };
+        let stub_sig = if py_stub_params.is_empty() {
+            "self".to_string()
+        } else {
+            format!("self, {}", py_stub_params.join(", "))
+        };
+        let call_expr = format!(
+            "{reg_var}.method({slot}).invoke_all(self._obj.cast_base({iid_var}), [{}])",
+            outbound_args.join(", ")
+        );
+        let base_method_body = match method.output_count {
+            0 => format!(
+                "    def {method_name}({runtime_sig}):\n        {call_expr}\n        return None\n"
+            ),
+            1 => {
+                let out_typ = output_types(method).next().expect("single output");
+                let read_expr = projector.read(out_typ, "_res[0]");
+                format!(
+                    "    def {method_name}({runtime_sig}):\n        _res = {call_expr}\n        return {read_expr}\n"
+                )
+            }
+            _ => {
+                let entries = names
+                    .iter()
+                    .zip(output_types(method))
+                    .enumerate()
+                    .map(|(index, (field_name, typ))| {
+                        format!(
+                            "{}: {}",
+                            quote(field_name),
+                            projector.read(typ, &format!("_res[{index}]"))
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "    def {method_name}({runtime_sig}):\n        _res = {call_expr}\n        return {{ {entries} }}\n"
+                )
+            }
+        };
+        let base_method_stub =
+            format!("    def {method_name}({stub_sig}) -> {stub_return_type}: ...\n");
+
+        methods.push(ComposableOverrideMethod {
+            method_name,
+            base_method_body,
+            base_method_stub,
+        });
+    }
+
+    let needs_delegate = if plan.delegates.is_empty() {
+        "False"
+    } else {
+        "True"
+    };
+    let methods_tuple = format!("(\n        {},\n    )", method_specs.join(",\n        "));
+    let spec_expr = format!(
+        "({}, {}, {methods_tuple}, {needs_delegate})",
+        quote(&plan.name),
+        quote(&plan.iid),
+    );
+    Ok(ComposableOverrideProjection {
+        support_code: support,
+        declarations,
+        spec_expr,
+        methods,
     })
 }
 

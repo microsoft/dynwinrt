@@ -69,7 +69,7 @@ impl DynWinRTImplementationMethod {
 
 #[pyclass(frozen, from_py_object, module = "dynwinrt")]
 #[derive(Clone)]
-pub struct DynWinRTInterfacePlan(WinRtInterfaceDefinition);
+pub struct DynWinRTInterfacePlan(pub(crate) WinRtInterfaceDefinition);
 
 #[pymethods]
 impl DynWinRTInterfacePlan {
@@ -121,13 +121,17 @@ impl DynWinRTInterfacePlan {
 }
 
 #[derive(Default)]
-struct InterpreterState {
+pub(crate) struct InterpreterState {
     stopping: AtomicBool,
     callbacks: Mutex<Vec<Weak<CallbackCell>>>,
 }
 
 impl InterpreterState {
-    fn register(&self, callback: &Arc<CallbackCell>) -> PyResult<()> {
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn register(&self, callback: &Arc<CallbackCell>) -> PyResult<()> {
         let mut callbacks = self.callbacks.lock().map_err(|_| {
             PyRuntimeError::new_err("WinRT implementation shutdown registry is poisoned")
         })?;
@@ -241,6 +245,39 @@ impl CallbackCell {
         drop(callback);
     }
 
+    pub(crate) fn callback_slot(&self) -> &Mutex<Option<Py<PyAny>>> {
+        &self.callback
+    }
+
+    pub(crate) fn invoke_override(
+        &self,
+        vtable_index: usize,
+        args: &[dynwinrt::WinRTValue],
+    ) -> windows::core::Result<Vec<dynwinrt::WinRTValue>> {
+        if self.interpreter.stopping.load(Ordering::Acquire) {
+            return Err(closed_error());
+        }
+        with_python_callback(|py| {
+            let callback = self.clone_callback(py)?;
+            let result = (|| -> PyResult<Vec<dynwinrt::WinRTValue>> {
+                let inputs = args
+                    .iter()
+                    .map(|value| callback_native_argument(py, value.clone()))
+                    .collect::<PyResult<Vec<_>>>()?;
+                let inputs = PyList::new(py, inputs)?;
+                let outputs = callback.call1(py, (vtable_index, inputs))?;
+                native_outputs(py, "override callback", outputs.extract(py)?)
+            })();
+            result.map_err(|error| {
+                let message =
+                    format!("Python WinRT override callback at slot {vtable_index}: {error}");
+                error.write_unraisable(py, Some(callback.bind(py)));
+                Error::new(PYWINRT_E_UNRAISABLE_PYTHON_EXCEPTION, message)
+            })
+        })
+        .unwrap_or_else(|| Err(closed_error()))
+    }
+
     fn invoke(
         &self,
         interface_index: usize,
@@ -274,23 +311,53 @@ impl CallbackCell {
     }
 }
 
+pub(crate) fn implementation_interpreter(py: Python<'_>) -> PyResult<Arc<InterpreterState>> {
+    let runtime = py
+        .import("dynwinrt.dynwinrt")?
+        .getattr("_dynwinrt_implementation_runtime")?;
+    Ok(runtime
+        .extract::<PyRef<'_, ImplementationRuntime>>()?
+        .0
+        .clone())
+}
+
 pub(crate) fn register_callback(
     py: Python<'_>,
     callback: Py<PyAny>,
 ) -> PyResult<Arc<CallbackCell>> {
-    let runtime = py
-        .import("dynwinrt.dynwinrt")?
-        .getattr("_dynwinrt_implementation_runtime")?;
-    let interpreter = runtime
-        .extract::<PyRef<'_, ImplementationRuntime>>()?
-        .0
-        .clone();
+    let interpreter = implementation_interpreter(py)?;
     let cell = Arc::new(CallbackCell {
         callback: Mutex::new(Some(callback)),
         interpreter: interpreter.clone(),
     });
     interpreter.register(&cell)?;
     Ok(cell)
+}
+
+pub(crate) fn register_override_callback(
+    py: Python<'_>,
+    callback: Py<PyAny>,
+) -> PyResult<(Arc<CallbackCell>, Arc<InterpreterState>)> {
+    ensure_python_callbacks_open()?;
+    if unsafe { pyo3::ffi::PyInterpreterState_Get() != pyo3::ffi::PyInterpreterState_Main() } {
+        return Err(PyRuntimeError::new_err(
+            "WinRT composable overrides do not support Python subinterpreters",
+        ));
+    }
+    let interpreter = implementation_interpreter(py)?;
+    if interpreter.is_stopping() {
+        return Err(PyRuntimeError::new_err(
+            "cannot create a WinRT composable override while the interpreter is shutting down",
+        ));
+    }
+    let wrapped = wrap_python_callback_context(py, callback)?;
+    let cell = Arc::new(CallbackCell {
+        callback: Mutex::new(Some(wrapped)),
+        interpreter: interpreter.clone(),
+    });
+    interpreter.register(&cell)?;
+    ensure_python_callbacks_open()?;
+    Ok((cell, interpreter))
 }
 
 #[pyclass(weakref, module = "dynwinrt")]

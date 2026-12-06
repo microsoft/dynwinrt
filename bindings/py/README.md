@@ -1241,25 +1241,43 @@ thread-level XAML/DispatcherQueue shutdown, guarantee repeated
 are gone when a window closes. The JavaScript and independent WinRT/COM
 lifetime policies are unchanged.
 
-Python subclasses of public composable controls preserve one COM identity for
-inherited properties and methods. Metadata-supported
-`measure_override`, `arrange_override`, and `on_apply_template` callbacks run
-synchronously on the creating UI apartment with the `contextvars` context
-captured during construction. Unsupported native override shapes fail during
-construction instead of falling back to an unsafe ABI.
+Python subclasses of both public and protected composable WinRT classes
+(for example `StackPanel`, `Button`, `Panel`, `FrameworkElement`, `Control`,
+and `AutomationPeer`) preserve one COM identity for inherited properties and
+methods. Direct instantiation of protected-only composable classes (such as
+`Panel()`) raises `TypeError`; subclass them and call `super().__init__(...)`
+instead.
 
-After creating the generated application, publicly composable controls can
+All metadata-validated `[Overridable]` virtual interfaces and slots (including
+interfaces with more than 8 slots and full WinRT signatures — structs such as
+`Size`, strings, booleans, interfaces, runtime classes, arrays, and explicit
+outputs) are supported via the shared reverse-call marshaler. Override callbacks
+run synchronously on the creating apartment with the `contextvars` context
+captured during construction, and can invoke base class implementations without
+recursion via `super().measure_override(...)` (which dispatches to the
+aggregated non-delegating `inner` via `DynWinRTValue.cast_base()`). Un-overridden
+slots on a hosted override interface forward bit-exactly to `inner`. Native
+references keep composed Python subclass instances alive while held by a native
+tree, and cyclic GC breaks standalone cycles automatically once native owners
+release them. Unsupported override contracts fail closed during construction.
+
+After creating the generated application, composable controls can
 register a Python subclass for activation by `XamlReader`:
 
 ```python
-from generated.microsoft.ui.xaml.controls import StackPanel
+from generated.microsoft.ui.xaml.controls import Panel
 from generated.microsoft.ui.xaml.markup import XamlReader
+from generated.windows.foundation import Size
 
-class PythonPanel(StackPanel):
-    def measure_override(self, available_size):
-        return available_size
+class PythonPanel(Panel):
+    def __init__(self) -> None:
+        super().__init__()
 
-registration = StackPanel.register_xaml_runtime_class(
+    def measure_override(self, available_size: Size) -> Size:
+        base = super().measure_override(available_size)
+        return Size(base.width + 10.0, base.height + 10.0)
+
+registration = Panel.register_xaml_runtime_class(
     "MyApp.Controls.PythonPanel",
     PythonPanel,
 )

@@ -14,29 +14,37 @@ use windows::Win32::System::WinRT::{
 };
 use windows_core::{GUID, HRESULT, IUnknown, Interface};
 
-use super::{E_FAIL, E_NOINTERFACE, E_POINTER, Host, S_OK};
+use super::{E_FAIL, E_NOINTERFACE, E_POINTER, S_OK};
 
 // One native +1 is one Arc strong reference. Using Arc/Weak keeps failed weak
 // resolution on the same destruction path as ordinary Release, including a
 // concurrent final Release while QueryInterface rejects the requested IID.
-pub(super) unsafe fn borrowed<T>(this: *mut c_void) -> ManuallyDrop<Arc<T>> {
+pub(crate) trait ComIdentity: Send + Sync + 'static {
+    unsafe fn query_interface(
+        this: *mut c_void,
+        iid: *const GUID,
+        result: *mut *mut c_void,
+    ) -> HRESULT;
+}
+
+pub(crate) unsafe fn borrowed<T>(this: *mut c_void) -> ManuallyDrop<Arc<T>> {
     ManuallyDrop::new(unsafe { Arc::from_raw(this.cast::<T>()) })
 }
 
-pub(super) unsafe fn pin<T>(this: *mut c_void) -> Arc<T> {
+pub(crate) unsafe fn pin<T>(this: *mut c_void) -> Arc<T> {
     unsafe {
         Arc::increment_strong_count(this.cast::<T>());
         Arc::from_raw(this.cast::<T>())
     }
 }
 
-pub(super) unsafe extern "system" fn add_ref<T>(this: *mut c_void) -> u32 {
+pub(crate) unsafe extern "system" fn add_ref<T>(this: *mut c_void) -> u32 {
     let owner = unsafe { borrowed::<T>(this) };
     unsafe { Arc::increment_strong_count(this.cast::<T>()) };
     Arc::strong_count(&owner) as u32
 }
 
-pub(super) unsafe extern "system" fn release<T>(this: *mut c_void) -> u32 {
+pub(crate) unsafe extern "system" fn release<T>(this: *mut c_void) -> u32 {
     let owner = unsafe { Arc::from_raw(this.cast::<T>()) };
     let remaining = Arc::strong_count(&owner) - 1;
     if catch_unwind(AssertUnwindSafe(|| drop(owner))).is_err() {
@@ -46,12 +54,12 @@ pub(super) unsafe extern "system" fn release<T>(this: *mut c_void) -> u32 {
 }
 
 #[repr(C)]
-pub(super) struct WeakSource {
+pub(crate) struct WeakSource<T: ComIdentity> {
     vtable: *const IWeakReferenceSource_Vtbl,
-    pub owner: *mut Host,
+    pub owner: *mut T,
 }
 
-impl WeakSource {
+impl<T: ComIdentity> WeakSource<T> {
     pub fn new() -> Self {
         Self {
             vtable: &Self::VTABLE,
@@ -77,15 +85,15 @@ impl WeakSource {
         iid: *const GUID,
         result: *mut *mut c_void,
     ) -> HRESULT {
-        unsafe { Host::query_interface(Self::owner(this), iid, result) }
+        unsafe { T::query_interface(Self::owner(this), iid, result) }
     }
 
     unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
-        unsafe { add_ref::<Host>(Self::owner(this)) }
+        unsafe { add_ref::<T>(Self::owner(this)) }
     }
 
     unsafe extern "system" fn release(this: *mut c_void) -> u32 {
-        unsafe { release::<Host>(Self::owner(this)) }
+        unsafe { release::<T>(Self::owner(this)) }
     }
 
     unsafe extern "system" fn get_weak_reference(
@@ -97,9 +105,9 @@ impl WeakSource {
         }
         unsafe { result.write(ptr::null_mut()) };
         match catch_unwind(AssertUnwindSafe(|| {
-            let owner = unsafe { borrowed::<Host>(Self::owner(this)) };
-            let weak = Arc::new(NativeWeakReference {
-                vtable: &NativeWeakReference::VTABLE,
+            let owner = unsafe { borrowed::<T>(Self::owner(this)) };
+            let weak = Arc::new(NativeWeakReference::<T> {
+                vtable: &NativeWeakReference::<T>::VTABLE,
                 owner: Arc::downgrade(&owner),
                 #[cfg(test)]
                 after_upgrade: std::sync::Mutex::new(None),
@@ -113,19 +121,19 @@ impl WeakSource {
 }
 
 #[repr(C)]
-pub(super) struct NativeWeakReference {
+pub(crate) struct NativeWeakReference<T: ComIdentity> {
     vtable: *const IWeakReference_Vtbl,
-    owner: Weak<Host>,
+    owner: Weak<T>,
     #[cfg(test)]
     after_upgrade: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 // This separate weak-reference identity contains no apartment-bound values.
-// It only upgrades an atomic Weak and calls thread-safe Host identity methods.
-unsafe impl Send for NativeWeakReference {}
-unsafe impl Sync for NativeWeakReference {}
+// It only upgrades an atomic Weak and calls thread-safe owner identity methods.
+unsafe impl<T: ComIdentity> Send for NativeWeakReference<T> {}
+unsafe impl<T: ComIdentity> Sync for NativeWeakReference<T> {}
 
-impl NativeWeakReference {
+impl<T: ComIdentity> NativeWeakReference<T> {
     const VTABLE: IWeakReference_Vtbl = IWeakReference_Vtbl {
         base__: windows_core::IUnknown_Vtbl {
             QueryInterface: Self::query,
@@ -195,7 +203,7 @@ impl NativeWeakReference {
             }
             // `owner` releases through Arc on every return path, including
             // E_NOINTERFACE when this pin became the final strong reference.
-            unsafe { Host::query_interface(Arc::as_ptr(&owner).cast_mut().cast(), iid, result) }
+            unsafe { T::query_interface(Arc::as_ptr(&owner).cast_mut().cast(), iid, result) }
         }))
         .unwrap_or(E_FAIL)
     }

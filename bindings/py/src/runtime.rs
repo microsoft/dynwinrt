@@ -6,7 +6,7 @@ use std::{
     marker::PhantomData,
     rc::Rc,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, OnceLock,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, ThreadId},
@@ -20,6 +20,7 @@ use pyo3::exceptions::{
 };
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
+use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyMemoryView};
 use windows::Win32::Foundation::CO_E_NOTINITIALIZED;
@@ -1868,6 +1869,7 @@ unsafe impl SameThreadNative for dynwinrt::PropertyValueData {}
 unsafe impl SameThreadNative for &dynwinrt::PropertyValueData {}
 unsafe impl SameThreadNative for dynwinrt::PropertyValueUnboxResult {}
 unsafe impl SameThreadNative for DetachedValue {}
+unsafe impl SameThreadNative for dynwinrt::ComposedOuterController {}
 unsafe impl SameThreadNative for Vec<DetachedValue> {}
 unsafe impl SameThreadNative for PinnedReceiver {}
 unsafe impl SameThreadNative for &PinnedReceiver {}
@@ -1924,6 +1926,17 @@ impl PinnedReceiver {
     pub(crate) fn query(&self, iid: &GUID) -> dynwinrt::Result<dynwinrt::WinRTValue> {
         self.query_iunknown(iid).map(dynwinrt::WinRTValue::Object)
     }
+
+    pub(crate) fn query_base(&self, iid: &GUID) -> dynwinrt::Result<dynwinrt::WinRTValue> {
+        let base = match self {
+            Self::Object(object) => dynwinrt::query_base_interface(object, iid)?,
+            Self::Async(info) => {
+                let unknown: IUnknown = info.info.cast()?;
+                dynwinrt::query_base_interface(&unknown, iid)?
+            }
+        };
+        Ok(dynwinrt::WinRTValue::Object(base))
+    }
 }
 
 /// A native return value whose `IAgileObject` agility has already been probed
@@ -1969,106 +1982,44 @@ impl DetachedValue {
 #[pyclass(frozen)]
 pub struct DynWinRTMethodHandle(dynwinrt::MethodHandle);
 
-#[pyclass(frozen)]
+#[pyclass(frozen, module = "dynwinrt")]
 pub struct DynWinRTOverrideInterface {
-    iid: GUID,
-    methods: Vec<dynwinrt::LocalOverrideAbi>,
-    callbacks: Vec<(usize, Py<PyAny>)>,
-    context: Py<PyAny>,
-    thread_id: std::thread::ThreadId,
-}
-
-impl DynWinRTOverrideInterface {
-    fn to_core(&self, py: Python<'_>) -> PyResult<dynwinrt::LocalOverrideInterface> {
-        let mut interface = dynwinrt::LocalOverrideInterface::new(self.iid, self.methods.clone())
-            .map_err(map_windows_error)?;
-        for (vtable_index, callback) in &self.callbacks {
-            let callback = callback.clone_ref(py);
-            let context = self.context.clone_ref(py);
-            let thread_id = self.thread_id;
-            let method_index = vtable_index - 6;
-            match self.methods[method_index] {
-                dynwinrt::LocalOverrideAbi::Void0 => {
-                    let callback = Arc::new(move || {
-                        if std::thread::current().id() != thread_id {
-                            return windows::core::HRESULT(0x8001010Eu32 as i32);
-                        }
-                        with_python_callback(|py| {
-                            let result = (|| -> PyResult<()> {
-                                let invocation_context = context.call_method0(py, "copy")?;
-                                invocation_context.call_method1(py, "run", (callback.bind(py),))?;
-                                Ok(())
-                            })();
-                            match result {
-                                Ok(()) => windows::core::HRESULT(0),
-                                Err(error) => {
-                                    error.write_unraisable(py, Some(callback.bind(py)));
-                                    PYWINRT_E_UNRAISABLE_PYTHON_EXCEPTION
-                                }
-                            }
-                        })
-                        .unwrap_or(PYWINRT_E_INTERPRETER_CLOSED)
-                    });
-                    interface = interface
-                        .with_void_callback(*vtable_index, callback)
-                        .map_err(map_windows_error)?;
-                }
-                dynwinrt::LocalOverrideAbi::SizeF32ToSizeF32 => {
-                    let callback = Arc::new(
-                        move |width: f32,
-                              height: f32,
-                              result_width: &mut f32,
-                              result_height: &mut f32| {
-                            if std::thread::current().id() != thread_id {
-                                return windows::core::HRESULT(0x8001010Eu32 as i32);
-                            }
-                            with_python_callback(|py| {
-                                let result = (|| -> PyResult<(f32, f32)> {
-                                    let invocation_context = context.call_method0(py, "copy")?;
-                                    let result = invocation_context.call_method1(
-                                        py,
-                                        "run",
-                                        (callback.bind(py), (width, height)),
-                                    )?;
-                                    if let Ok(size) = result.extract::<(f32, f32)>(py) {
-                                        return Ok(size);
-                                    }
-                                    let bound = result.bind(py);
-                                    Ok((
-                                        bound.getattr("width")?.extract()?,
-                                        bound.getattr("height")?.extract()?,
-                                    ))
-                                })();
-                                match result {
-                                    Ok((width, height)) => {
-                                        *result_width = width;
-                                        *result_height = height;
-                                        windows::core::HRESULT(0)
-                                    }
-                                    Err(error) => {
-                                        error.write_unraisable(py, Some(callback.bind(py)));
-                                        PYWINRT_E_UNRAISABLE_PYTHON_EXCEPTION
-                                    }
-                                }
-                            })
-                            .unwrap_or(PYWINRT_E_INTERPRETER_CLOSED)
-                        },
-                    );
-                    interface = interface
-                        .with_size_callback(*vtable_index, callback)
-                        .map_err(map_windows_error)?;
-                }
-                dynwinrt::LocalOverrideAbi::HStringBoolToBool => {
-                    unreachable!("constructor rejects callbacks for unsupported ABI shapes")
-                }
-            }
-        }
-        Ok(interface)
-    }
+    definition: dynwinrt::WinRtInterfaceDefinition,
+    overridden_slots: Vec<usize>,
+    callback: Py<PyAny>,
 }
 
 #[pymethods]
 impl DynWinRTOverrideInterface {
+    /// Construct a complete-signature local override interface from a validated
+    /// `DynWinRTInterfacePlan` and synchronous `(vtable_index, args) -> outputs` callback.
+    #[staticmethod]
+    fn from_plan(
+        py: Python<'_>,
+        plan: &crate::implementation::DynWinRTInterfacePlan,
+        overridden_slots: Vec<usize>,
+        callback: Py<PyAny>,
+    ) -> PyResult<Self> {
+        ensure_python_callbacks_open()?;
+        let definition = plan.0.clone();
+        // Validate slots and signatures immediately before composition.
+        dynwinrt::ComposedOverridePlan::new(vec![dynwinrt::ComposedOverrideInterface {
+            definition: definition.clone(),
+            overridden_slots: overridden_slots.clone(),
+        }])
+        .map_err(map_windows_error)?;
+        let module = py.import("dynwinrt.dynwinrt")?;
+        let checked = module
+            .getattr("_dynwinrt_checked_override_callback")?
+            .call1((callback,))?
+            .unbind();
+        Ok(Self {
+            definition,
+            overridden_slots,
+            callback: checked,
+        })
+    }
+
     #[new]
     fn new(
         py: Python<'_>,
@@ -2077,26 +2028,42 @@ impl DynWinRTOverrideInterface {
         callbacks: &Bound<'_, PyDict>,
     ) -> PyResult<Self> {
         ensure_python_callbacks_open()?;
-        let methods = abi_shapes
-            .iter()
-            .enumerate()
-            .map(|(index, shape)| match shape.as_str() {
-                "void0" => Ok(dynwinrt::LocalOverrideAbi::Void0),
-                "size_f32_to_size_f32" => Ok(dynwinrt::LocalOverrideAbi::SizeF32ToSizeF32),
-                "hstring_bool_to_bool" => Ok(dynwinrt::LocalOverrideAbi::HStringBoolToBool),
-                _ => Err(PyRuntimeError::new_err(format!(
-                    "unsupported native override ABI shape '{shape}' at vtable index {}",
-                    index + 6
-                ))),
-            })
-            .collect::<PyResult<Vec<_>>>()?;
-        if methods.is_empty() {
+        if abi_shapes.is_empty() {
             return Err(PyRuntimeError::new_err(
                 "native override interface must contain at least one method",
             ));
         }
+        let size_t = TABLE.struct_type(
+            "Windows.Foundation.Size",
+            &[TABLE.f32_type(), TABLE.f32_type()],
+        );
+        let mut methods = Vec::with_capacity(abi_shapes.len());
+        for (index, shape) in abi_shapes.iter().enumerate() {
+            let sig = match shape.as_str() {
+                "void0" => dynwinrt::MethodSignature::new(&TABLE),
+                "size_f32_to_size_f32" => dynwinrt::MethodSignature::new(&TABLE)
+                    .add_in(size_t.clone())
+                    .add_out(size_t.clone()),
+                "hstring_bool_to_bool" => dynwinrt::MethodSignature::new(&TABLE)
+                    .add_in(TABLE.hstring())
+                    .add_in(TABLE.bool_type())
+                    .add_out(TABLE.bool_type()),
+                _ => {
+                    return Err(PyRuntimeError::new_err(format!(
+                        "unsupported native override ABI shape '{shape}' at vtable index {}",
+                        index + 6
+                    )));
+                }
+            };
+            methods.push(dynwinrt::WinRtMethodDefinition {
+                name: format!("Slot{}", index + 6),
+                vtable_index: index + 6,
+                signature: sig,
+            });
+        }
 
-        let mut captured = Vec::with_capacity(callbacks.len());
+        let mut overridden_slots = Vec::with_capacity(callbacks.len());
+        let captured = PyDict::new(py);
         for (key, value) in callbacks.iter() {
             let vtable_index = key.extract::<usize>().map_err(|_| {
                 PyRuntimeError::new_err("native override callback keys must be vtable indexes")
@@ -2107,11 +2074,8 @@ impl DynWinRTOverrideInterface {
                 )));
             };
             if !matches!(
-                methods.get(method_index),
-                Some(
-                    dynwinrt::LocalOverrideAbi::Void0
-                        | dynwinrt::LocalOverrideAbi::SizeF32ToSizeF32
-                )
+                abi_shapes.get(method_index).map(String::as_str),
+                Some("void0" | "size_f32_to_size_f32")
             ) {
                 return Err(PyRuntimeError::new_err(format!(
                     "native override callback at vtable index {vtable_index} has an unsupported ABI shape"
@@ -2122,21 +2086,145 @@ impl DynWinRTOverrideInterface {
                     "native override callback at vtable index {vtable_index} is not callable"
                 )));
             }
-            captured.push((vtable_index, value.unbind()));
+            overridden_slots.push(vtable_index);
+            captured.set_item(vtable_index, value)?;
         }
-        captured.sort_by_key(|(index, _)| *index);
-        let context = py
-            .import("contextvars")?
-            .call_method0("copy_context")?
+        overridden_slots.sort_unstable();
+        let definition = dynwinrt::WinRtInterfaceDefinition {
+            name: format!("LegacyOverride_{:?}", iid.0),
+            interface_type: TABLE.interface(iid.0),
+            required_iids: Vec::new(),
+            methods,
+        };
+        dynwinrt::ComposedOverridePlan::new(vec![dynwinrt::ComposedOverrideInterface {
+            definition: definition.clone(),
+            overridden_slots: overridden_slots.clone(),
+        }])
+        .map_err(map_windows_error)?;
+        let module = py.import("dynwinrt.dynwinrt")?;
+        let adapter = module
+            .getattr("_dynwinrt_legacy_override_adapter")?
+            .call1((abi_shapes, captured))?
             .unbind();
         Ok(Self {
-            iid: iid.0,
-            methods,
-            callbacks: captured,
-            context,
-            thread_id: std::thread::current().id(),
+            definition,
+            overridden_slots,
+            callback: adapter,
         })
     }
+}
+
+/// Non-owning GC & lifecycle handle for a composed Python subclass with native overrides.
+#[pyclass(weakref, module = "dynwinrt")]
+pub struct DynWinRTCompositionOwner {
+    controller: dynwinrt::ComposedOuterController,
+    callbacks: Vec<Weak<crate::implementation::CallbackCell>>,
+    interpreter: Arc<crate::implementation::InterpreterState>,
+    expected_native_refs: AtomicUsize,
+}
+
+#[pymethods]
+impl DynWinRTCompositionOwner {
+    fn set_expected_native_refs(&self, count: usize) {
+        self.expected_native_refs.store(count, Ordering::Release);
+    }
+
+    fn disconnect(&self) -> PyResult<()> {
+        self.controller.disconnect().map_err(map_windows_error)
+    }
+
+    #[getter]
+    fn is_closed(&self) -> bool {
+        self.interpreter.is_stopping() || self.controller.is_closed()
+    }
+
+    #[getter]
+    fn is_alive(&self) -> bool {
+        self.controller.is_alive()
+    }
+
+    fn take_error(&self) -> Option<String> {
+        self.controller.take_error()
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if self
+            .controller
+            .has_only_refs(self.expected_native_refs.load(Ordering::Acquire))
+        {
+            for weak in &self.callbacks {
+                if let Some(cell) = weak.upgrade() {
+                    if let Ok(captured) = cell.callback_slot().try_lock() {
+                        if let Some(captured) = captured.as_ref() {
+                            visit.call(captured)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn __clear__(slf: &Bound<'_, Self>) {
+        let result = (|| -> PyResult<()> {
+            let borrowed = slf.try_borrow()?;
+            if borrowed
+                .controller
+                .has_only_refs(borrowed.expected_native_refs.load(Ordering::Acquire))
+            {
+                borrowed
+                    .controller
+                    .disconnect()
+                    .map_err(map_windows_error)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            error.write_unraisable(slf.py(), Some(slf.as_any()));
+        }
+    }
+}
+
+fn prepare_composed_overrides(
+    py: Python<'_>,
+    override_interfaces: &[PyRef<'_, DynWinRTOverrideInterface>],
+) -> PyResult<(
+    dynwinrt::ComposedOverridePlan,
+    dynwinrt::WinRtOverrideCallback,
+    Vec<Weak<crate::implementation::CallbackCell>>,
+    Arc<crate::implementation::InterpreterState>,
+)> {
+    let mut specs = Vec::with_capacity(override_interfaces.len());
+    let mut cells = Vec::with_capacity(override_interfaces.len());
+    let mut interpreter = None;
+    for interface in override_interfaces {
+        specs.push(dynwinrt::ComposedOverrideInterface {
+            definition: interface.definition.clone(),
+            overridden_slots: interface.overridden_slots.clone(),
+        });
+        let (cell, state) = crate::implementation::register_override_callback(
+            py,
+            interface.callback.clone_ref(py),
+        )?;
+        cells.push(cell);
+        interpreter = Some(state);
+    }
+    let plan = dynwinrt::ComposedOverridePlan::new(specs).map_err(map_windows_error)?;
+    let weak_cells = cells.iter().map(Arc::downgrade).collect::<Vec<_>>();
+    let interpreter = match interpreter {
+        Some(state) => state,
+        None => crate::implementation::implementation_interpreter(py)?,
+    };
+    let callback: dynwinrt::WinRtOverrideCallback =
+        Arc::new(move |interface_index, vtable_index, args| {
+            let Some(cell) = cells.get(interface_index) else {
+                return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                    0x80070057u32 as i32,
+                )));
+            };
+            cell.invoke_override(vtable_index, args)
+        });
+    Ok((plan, callback, weak_cells, interpreter))
 }
 
 fn pin_object_receiver(obj: &Bound<'_, DynWinRTValue>, operation: &str) -> PyResult<IUnknown> {
@@ -2325,10 +2413,8 @@ impl DynWinRTMethodHandle {
         let factory = pin_com_receiver(factory, "invoke_composed_with_overrides() factory")?;
         let args = native_arguments(py, "invoke_composed_with_overrides()", args)?;
         let args_slice = args.as_slice();
-        let overrides = override_interfaces
-            .iter()
-            .map(|interface| interface.to_core(py))
-            .collect::<PyResult<Vec<_>>>()?;
+        let (plan, callback, _weak_cells, _interpreter) =
+            prepare_composed_overrides(py, &override_interfaces)?;
         drop(override_interfaces);
         let method = &self.0;
         let value = Self::call_com_receiver(
@@ -2344,12 +2430,79 @@ impl DynWinRTMethodHandle {
                     inner_output_index,
                     instance_output_index,
                     agile,
-                    overrides,
+                    plan,
+                    callback,
                 )?;
                 DetachedValue::resolve(value)
             },
         )?;
         tracked_detached_value(py, value)
+    }
+
+    /// Invoke a composable factory with complete-signature local overrides and
+    /// return `(instance, composition_owner)` for GC cycle-breaking and diagnostics.
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_composed_with_plan(
+        &self,
+        py: Python<'_>,
+        factory: &Bound<'_, DynWinRTValue>,
+        args: Vec<Py<DynWinRTValue>>,
+        outer_index: usize,
+        inner_output_index: usize,
+        instance_output_index: usize,
+        agile: bool,
+        override_interfaces: Vec<PyRef<'_, DynWinRTOverrideInterface>>,
+    ) -> PyResult<(Py<DynWinRTValue>, Option<Py<DynWinRTCompositionOwner>>)> {
+        if override_interfaces.is_empty() {
+            drop(override_interfaces);
+            let value = self.invoke_composed(
+                py,
+                factory,
+                args,
+                outer_index,
+                inner_output_index,
+                instance_output_index,
+                agile,
+            )?;
+            return Ok((value, None));
+        }
+        let factory = pin_com_receiver(factory, "invoke_composed_with_plan() factory")?;
+        let args = native_arguments(py, "invoke_composed_with_plan()", args)?;
+        let args_slice = args.as_slice();
+        let (plan, callback, weak_cells, interpreter) =
+            prepare_composed_overrides(py, &override_interfaces)?;
+        drop(override_interfaces);
+        let method = &self.0;
+        let (value, controller) = Self::call_com_receiver(
+            py,
+            &factory,
+            "invoke_composed_with_plan() factory",
+            move |factory| {
+                let (value, controller) = dynwinrt::compose_winrt_with_overrides_and_controller(
+                    factory,
+                    method,
+                    args_slice,
+                    outer_index,
+                    inner_output_index,
+                    instance_output_index,
+                    agile,
+                    plan,
+                    callback,
+                )?;
+                Ok((DetachedValue::resolve(value)?, controller))
+            },
+        )?;
+        let py_value = tracked_detached_value(py, value)?;
+        let owner = Py::new(
+            py,
+            DynWinRTCompositionOwner {
+                controller,
+                callbacks: weak_cells,
+                interpreter,
+                expected_native_refs: AtomicUsize::new(1),
+            },
+        )?;
+        Ok((py_value, Some(owner)))
     }
 
     // --- Fast paths: skip Vec alloc for common getter patterns ---
@@ -3972,6 +4125,35 @@ impl DynWinRTValue {
         let iid = iid.0;
         let value = detach_native(py, &receiver, move |receiver| {
             let casted = receiver.query(&iid)?;
+            if has_owner {
+                Ok(DetachedValue::with_known_agility(
+                    casted,
+                    release_any_thread,
+                ))
+            } else {
+                DetachedValue::resolve_with_policy(casted, release_any_thread)
+            }
+        })
+        .map_err(map_dynwinrt_error)?;
+        tracked_detached_value(py, value)
+    }
+
+    /// Query the aggregated base (`inner`) implementation of `iid`, bypassing
+    /// local override vtables on a composed outer so `super()` calls reach the
+    /// WinRT base class without recursion. Falls back to `cast(iid)` when not composed.
+    fn cast_base(slf: &Bound<'_, Self>, iid: &WinGUID) -> PyResult<Py<DynWinRTValue>> {
+        let py = slf.py();
+        let (receiver, has_owner, release_any_thread) = {
+            let borrowed = slf.try_borrow()?;
+            (
+                borrowed.pin_com_receiver("cast_base()")?,
+                borrowed.2.is_some(),
+                borrowed.3,
+            )
+        };
+        let iid = iid.0;
+        let value = detach_native(py, &receiver, move |receiver| {
+            let casted = receiver.query_base(&iid)?;
             if has_owner {
                 Ok(DetachedValue::with_known_agility(
                     casted,

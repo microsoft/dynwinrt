@@ -533,6 +533,10 @@ impl MethodPlan {
         Ok(())
     }
 
+    pub(crate) unsafe fn zero_outputs(&self, args: *const *const c_void) {
+        let _ = unsafe { self.initialize_outputs(args) };
+    }
+
     pub(super) unsafe fn initialize_outputs(
         &self,
         args: *const *const c_void,

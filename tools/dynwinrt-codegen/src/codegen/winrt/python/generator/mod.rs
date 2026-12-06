@@ -106,6 +106,8 @@ fn filtered_runtime_imports(
         "DynWinRTStruct".into(),
         "DynWinRtDelegate".into(),
         "DynWinRTOverrideInterface".into(),
+        "DynWinRTInterfacePlan".into(),
+        "DynWinRTImplementationMethod".into(),
         context.support_symbol_import(PythonSupportSymbol::ObjectInput),
         context.support_symbol_import(PythonSupportSymbol::MappingInput),
         context.support_symbol_import(PythonSupportSymbol::ProjectedBase),
@@ -155,10 +157,12 @@ fn filtered_runtime_imports(
         "_implementation_check".into(),
         "_implementation_field".into(),
         "_implementation_handler".into(),
+        "_implementation_plan_lock".into(),
         "_implementation_reference".into(),
         "_implementation_scalar".into(),
         "_implementation_sync".into(),
         "_implementation_void".into(),
+        "_override_make_interface".into(),
     ];
     candidates.extend(extra.iter().cloned());
     imports::format_filtered_from_import("._runtime", &candidates, used)

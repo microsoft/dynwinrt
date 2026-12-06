@@ -24,6 +24,7 @@ pub const PYTHON_REQUIRED_RUNTIME_CAPABILITIES: &[&str] = &[
     "projected-lifetime-scope",
     "interface-implementations",
     "try-query-interface",
+    "composable-overrides",
 ];
 
 pub struct PythonPackageManifestInput<'a> {

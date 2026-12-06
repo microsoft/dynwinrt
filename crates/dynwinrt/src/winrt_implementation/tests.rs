@@ -1072,7 +1072,7 @@ fn failed_weak_resolve_racing_final_release_destroys_the_host() {
     let resume = Arc::new(std::sync::Barrier::new(2));
     let hook_upgraded = upgraded.clone();
     let hook_resume = resume.clone();
-    let native = unsafe { &*weak.as_raw().cast::<identity::NativeWeakReference>() };
+    let native = unsafe { &*weak.as_raw().cast::<identity::NativeWeakReference<Host>>() };
     native.after_upgrade(move || {
         hook_upgraded.wait();
         hook_resume.wait();

@@ -140,15 +140,18 @@ fn composable_factory_returns_public_instance() {
     );
     assert!(py.contains("if _is_python_subclass:"));
     assert!(py.contains(
-        "_IWidgetFactory.method(6).invoke_composed_with_overrides(Widget._get_f_IWidgetFactory(), [], 0, 0, 1, False, _override_interfaces)"
+        "_IWidgetFactory.method(6).invoke_composed_with_plan(Widget._get_f_IWidgetFactory(), [], 0, 0, 1, False, _override_interfaces)"
     ));
-    assert!(py.contains("DynWinRTOverrideInterface(IID_IWidgetOverrides, ['void0']"));
-    assert!(py.contains("_override_callbacks[6] = _override_measure_override"));
-    assert!(py.contains("for _type in type(self).__mro__ if _type is not Widget"));
+    assert!(py.contains("_override_make_interface("));
+    assert!(py.contains(
+        "_dynwinrt_override_specs = ((_dynwinrt_override_spec_0, _dynwinrt_override_plan_0),)"
+    ));
+    assert!(py.contains("if _type is Widget:"));
     assert!(py.contains("'measure_override'"));
-    assert!(py.contains("_override_target_ref = _weakref_ref(self)"));
-    assert!(py.contains("_target = _target_ref()"));
-    assert!(py.contains("native overrides require public composable construction"));
+    assert!(py.contains("def measure_override(self):"));
+    assert!(py.contains("self._obj.cast_base(IID_IWidgetOverrides)"));
+    assert!(py.contains("self._dynwinrt_composition_owner = _composition_owner"));
+    assert!(py.contains("native overrides require composable construction"));
     assert!(py.contains(
         "def register_xaml_runtime_class(cls, runtime_class_name: str, control_type: type):"
     ));
@@ -160,6 +163,7 @@ fn composable_factory_returns_public_instance() {
         pyi.contains("def __init__(self) -> None: ..."),
         "Python composable constructor stub must hide the ABI-only outer argument:\n{pyi}"
     );
+    assert!(pyi.contains("def measure_override(self) -> None: ..."));
     assert!(pyi.contains(
         "def create_instance(outer: 'DynWinRTValue | _DynWinRTObject') -> 'Widget': ..."
     ));
@@ -186,19 +190,32 @@ fn composable_factory_returns_public_instance() {
     );
     assert!(
         duplicate_py.contains(
-            "_IWidgetFactory.method(6).invoke_composed_with_overrides(Widget._get_f_IWidgetFactory(), [], 0, 0, 1, False, _override_interfaces)"
+            "_IWidgetFactory.method(6).invoke_composed_with_plan(Widget._get_f_IWidgetFactory(), [], 0, 0, 1, False, _override_interfaces)"
         ),
         "same-signature activation must retain composable subclass support:\n{duplicate_py}"
     );
 
-    let mut unsupported_override = class.clone();
-    unsupported_override.overridable_interfaces[0].methods[0]
+    // Rich WinRT types (like Object) are now supported by the generalized engine!
+    let mut object_override = class.clone();
+    object_override.overridable_interfaces[0].methods[0]
         .params
         .push(ParamMeta {
             name: "value".into(),
             typ: TypeMeta::Object,
             direction: ParamDirection::In,
         });
+    let object_py = common::generate_class(
+        &object_override,
+        &HashSet::from(["Widget".into()]),
+        &HashSet::new(),
+        &HashSet::new(),
+    );
+    assert!(object_py.contains("_dynwinrt_override_spec_0"));
+    assert!(object_py.contains("def measure_override(self, value):"));
+
+    // An overridable interface with invalid/unresolved IID fails closed cleanly.
+    let mut unsupported_override = class.clone();
+    unsupported_override.overridable_interfaces[0].iid = String::new();
     let unsupported_py = common::generate_class(
         &unsupported_override,
         &HashSet::from(["Widget".into()]),
@@ -207,7 +224,7 @@ fn composable_factory_returns_public_instance() {
     );
     assert!(unsupported_py.contains("Widget native override ABI is unsupported: "));
     assert!(unsupported_py.contains("difference(())"));
-    assert!(!unsupported_py.contains("DynWinRTOverrideInterface(IID_IWidgetOverrides"));
+    assert!(!unsupported_py.contains("_dynwinrt_override_spec_0"));
 
     let mut protected = class.clone();
     protected.constructors[0].kind = ConstructorKind::ProtectedComposition;
@@ -243,13 +260,24 @@ fn composable_factory_returns_public_instance() {
         "protected composition must not become a public Python constructor:\n{protected_py}"
     );
     assert!(
-        protected_py.contains("class Widget(_RuntimeClassBase):")
-            && !protected_py.contains("def __init__("),
-        "protected composition must remain non-constructible from Python:\n{protected_py}"
+        protected_py.contains(
+            "Widget cannot be constructed directly; subclass it to use its protected constructor"
+        ),
+        "direct instantiation of protected composable class must fail closed:\n{protected_py}"
     );
     assert!(
-        !protected_pyi.contains("def __init__(self) -> None: ..."),
-        "protected composition must not advertise a public no-arg constructor:\n{protected_pyi}"
+        protected_py.contains("invoke_composed_with_plan("),
+        "protected composable class must allow subclass composition:\n{protected_py}"
+    );
+    assert!(
+        !protected_py.contains("def create() -> 'Widget':"),
+        "protected composable class must not expose static create() alias:\n{protected_py}"
+    );
+    assert!(
+        protected_pyi.contains("Protected composable constructor")
+            && protected_pyi.contains("def __init__(self) -> None: ...")
+            && protected_pyi.contains("def measure_override(self) -> None: ..."),
+        "protected composition stub must support subclass super().__init__() and super().measure_override():\n{protected_pyi}"
     );
 }
 
@@ -624,4 +652,862 @@ fn winui_application_without_extension_dependencies_has_no_bootstrap_helpers() {
     assert!(!dts.contains("createWithMetadataProvider"));
     assert!(!py.contains("create_with_metadata_provider"));
     assert!(!pyi.contains("create_with_metadata_provider"));
+}
+
+#[test]
+fn protected_composable_python_subclass_and_super_pass_strict_mypy_and_pyright() {
+    use dynwinrt_codegen::codegen::{python, python_stub};
+    use dynwinrt_codegen::types::{FieldMeta, TypeIdentity, TypeIdentityKind};
+    use std::process::Command;
+
+    let mypy_python = common::resolve_mypy();
+    let pyright = common::resolve_pyright();
+    if mypy_python.is_none() && pyright.is_none() {
+        return;
+    }
+
+    let size_struct = TypeMeta::Struct {
+        namespace: "Windows.Foundation".into(),
+        name: "Size".into(),
+        fields: vec![
+            FieldMeta {
+                name: "Width".into(),
+                typ: TypeMeta::F32,
+            },
+            FieldMeta {
+                name: "Height".into(),
+                typ: TypeMeta::F32,
+            },
+        ],
+    };
+    let panel_type = TypeMeta::RuntimeClass {
+        namespace: "Contoso".into(),
+        name: "Panel".into(),
+        default_interface: Some(Box::new(TypeMeta::Interface {
+            namespace: "Contoso".into(),
+            name: "IPanel".into(),
+            iid: "22222222-2222-2222-2222-222222222222".into(),
+        })),
+    };
+    let panel = ClassMeta {
+        name: "Panel".into(),
+        namespace: "Contoso".into(),
+        full_name: "Contoso.Panel".into(),
+        is_agile: true,
+        default_interface: Some(InterfaceMeta {
+            name: "IPanel".into(),
+            namespace: "Contoso".into(),
+            iid: "22222222-2222-2222-2222-222222222222".into(),
+            methods: vec![MethodMeta {
+                name: "get_Tag".into(),
+                raw_name: "get_Tag".into(),
+                vtable_index: 6,
+                is_property_getter: true,
+                return_type: Some(TypeMeta::String),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        factory_interfaces: vec![InterfaceMeta {
+            name: "IPanelFactory".into(),
+            namespace: "Contoso".into(),
+            iid: "11111111-1111-1111-1111-111111111111".into(),
+            methods: vec![
+                MethodMeta {
+                    name: "CreateInstance".into(),
+                    raw_name: "CreateInstance".into(),
+                    vtable_index: 6,
+                    params: vec![
+                        ParamMeta {
+                            name: "baseInterface".into(),
+                            typ: TypeMeta::Object,
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "innerInterface".into(),
+                            typ: TypeMeta::Object,
+                            direction: ParamDirection::Out,
+                        },
+                    ],
+                    return_type: Some(panel_type.clone()),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "CreateInstanceWithTag".into(),
+                    raw_name: "CreateInstanceWithTag".into(),
+                    vtable_index: 7,
+                    params: vec![
+                        ParamMeta {
+                            name: "tag".into(),
+                            typ: TypeMeta::String,
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "baseInterface".into(),
+                            typ: TypeMeta::Object,
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "innerInterface".into(),
+                            typ: TypeMeta::Object,
+                            direction: ParamDirection::Out,
+                        },
+                    ],
+                    return_type: Some(panel_type),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        overridable_interfaces: vec![InterfaceMeta {
+            name: "IPanelOverrides".into(),
+            namespace: "Contoso".into(),
+            iid: "33333333-3333-3333-3333-333333333333".into(),
+            methods: vec![
+                MethodMeta {
+                    name: "MeasureOverride".into(),
+                    raw_name: "MeasureOverride".into(),
+                    vtable_index: 6,
+                    params: vec![ParamMeta {
+                        name: "availableSize".into(),
+                        typ: size_struct.clone(),
+                        direction: ParamDirection::In,
+                    }],
+                    return_type: Some(size_struct.clone()),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "OnApplyTemplate".into(),
+                    raw_name: "OnApplyTemplate".into(),
+                    vtable_index: 7,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "GoToElementStateCore".into(),
+                    raw_name: "GoToElementStateCore".into(),
+                    vtable_index: 8,
+                    params: vec![
+                        ParamMeta {
+                            name: "stateName".into(),
+                            typ: TypeMeta::String,
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "useTransitions".into(),
+                            typ: TypeMeta::Bool,
+                            direction: ParamDirection::In,
+                        },
+                    ],
+                    return_type: Some(TypeMeta::Bool),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        constructors: vec![ConstructorMeta {
+            kind: ConstructorKind::ProtectedComposition,
+            factory_interface: Some(TypeRef {
+                namespace: "Contoso".into(),
+                name: "IPanelFactory".into(),
+                kind: TypeKind::Interface,
+            }),
+        }],
+        ..Default::default()
+    };
+
+    let scratch = std::env::temp_dir().join(format!(
+        "dynwinrt-composable-typecheck-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let pkg = common::python_fixture_package(&scratch.join("pkg"));
+    std::fs::create_dir_all(&pkg).unwrap();
+    let context = python::PythonProjectionContext::packaged([
+        TypeIdentity::named(TypeIdentityKind::Class, "Contoso", "Panel"),
+        size_struct.type_identity(),
+    ])
+    .unwrap();
+
+    std::fs::write(
+        pkg.join("_typing.pyi"),
+        python_stub::generate_typing_support_module(),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("_runtime.pyi"),
+        python_stub::generate_runtime_support_stub(),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("_runtime.py"),
+        python::generate_runtime_support_module(),
+    )
+    .unwrap();
+    let size_mod = context.implementation_module_for_type(&size_struct);
+    std::fs::write(
+        pkg.join(format!("{size_mod}.py")),
+        python::generate_struct(&context, &size_struct).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join(format!("{size_mod}.pyi")),
+        python_stub::generate_struct_stub(&context, &size_struct).unwrap(),
+    )
+    .unwrap();
+    let panel_mod =
+        context.implementation_module_for_named(TypeIdentityKind::Class, "Contoso", "Panel");
+    std::fs::write(
+        pkg.join(format!("{panel_mod}.py")),
+        python::generate_class(&context, &panel, &HashSet::new()),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join(format!("{panel_mod}.pyi")),
+        python_stub::generate_class_stub(&context, &panel, &HashSet::new()),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("__init__.py"),
+        python::generate_index(&context, std::slice::from_ref(&panel), &[], &[]),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("__init__.pyi"),
+        python_stub::generate_index_stub(&context, std::slice::from_ref(&panel), &[], &[]),
+    )
+    .unwrap();
+
+    let positive = scratch.join("positive.py");
+    std::fs::write(
+        &positive,
+        format!(
+            r#"from __future__ import annotations
+from pkg import Panel
+from pkg.{size_mod} import Size
+
+class MyPanel(Panel):
+    def __init__(self, tag: str) -> None:
+        super().__init__(tag)
+
+    def measure_override(self, available_size: Size) -> Size:
+        base: Size = super().measure_override(available_size)
+        return Size(base.width + 10.0, base.height + 20.0)
+
+    def on_apply_template(self) -> None:
+        super().on_apply_template()
+
+    def go_to_element_state_core(self, state_name: str, use_transitions: bool) -> bool:
+        return super().go_to_element_state_core(state_name, use_transitions)
+
+class SubPanel(MyPanel):
+    def __init__(self) -> None:
+        super().__init__("sub")
+
+    def measure_override(self, available_size: Size) -> Size:
+        return super().measure_override(available_size)
+
+p: Panel = SubPanel()
+_tag: str = p.tag
+_reg = Panel.register_xaml_runtime_class("Contoso.SubPanel", SubPanel)
+"#
+        ),
+    )
+    .unwrap();
+
+    let negative_cases = [
+        (
+            "bad_param.py",
+            format!(
+                r#"from __future__ import annotations
+from pkg import Panel
+from pkg.{size_mod} import Size
+
+class BadOverrideParam(Panel):
+    def measure_override(self, available_size: int) -> Size:
+        return Size(1.0, 2.0)
+"#
+            ),
+        ),
+        (
+            "bad_return.py",
+            format!(
+                r#"from __future__ import annotations
+from pkg import Panel
+from pkg.{size_mod} import Size
+
+class BadOverrideReturn(Panel):
+    def measure_override(self, available_size: Size) -> str:
+        return "wrong"
+"#
+            ),
+        ),
+        (
+            "bad_super.py",
+            format!(
+                r#"from __future__ import annotations
+from pkg import Panel
+from pkg.{size_mod} import Size
+
+class BadSuperCall(Panel):
+    def measure_override(self, available_size: Size) -> Size:
+        return super().measure_override("not-a-size")
+"#
+            ),
+        ),
+    ];
+    for (file, content) in &negative_cases {
+        std::fs::write(scratch.join(file), content).unwrap();
+    }
+
+    if let Some(python_exe) = mypy_python {
+        let mypy_path = common::python_fixture_mypy_path(&scratch, true);
+        let ok = Command::new(&python_exe)
+            .args(["-m", "mypy", "--strict"])
+            .arg(&positive)
+            .env("MYPYPATH", &mypy_path)
+            .output()
+            .unwrap();
+        assert!(
+            ok.status.success(),
+            "mypy --strict positive failed:\n{}\n{}",
+            String::from_utf8_lossy(&ok.stdout),
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        for (file, _) in &negative_cases {
+            let bad = Command::new(&python_exe)
+                .args(["-m", "mypy", "--strict"])
+                .arg(scratch.join(file))
+                .env("MYPYPATH", &mypy_path)
+                .output()
+                .unwrap();
+            assert!(
+                !bad.status.success(),
+                "mypy --strict unexpectedly accepted {file}:\n{}",
+                String::from_utf8_lossy(&bad.stdout)
+            );
+        }
+    }
+
+    if let Some(pyright_exe) = pyright {
+        common::python_fixture_pyright_config(&scratch);
+        let ok = Command::new(&pyright_exe)
+            .arg(&positive)
+            .current_dir(&scratch)
+            .output()
+            .unwrap();
+        assert!(
+            ok.status.success(),
+            "pyright positive failed:\n{}\n{}",
+            String::from_utf8_lossy(&ok.stdout),
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        for (file, _) in &negative_cases {
+            let bad = Command::new(&pyright_exe)
+                .arg(scratch.join(file))
+                .current_dir(&scratch)
+                .output()
+                .unwrap();
+            assert!(
+                !bad.status.success(),
+                "pyright unexpectedly accepted {file}:\n{}",
+                String::from_utf8_lossy(&bad.stdout)
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn generated_python_composable_class_executes_against_real_com_fixture() {
+    use dynwinrt_codegen::codegen::python;
+    use dynwinrt_codegen::types::{FieldMeta, TypeIdentity, TypeIdentityKind};
+    use std::process::Command;
+
+    let python_exe = common::resolve_python();
+    let probe = Command::new(&python_exe)
+        .args([
+            "-c",
+            "import dynwinrt; assert hasattr(dynwinrt.dynwinrt, '_TestComposablePanelFixture')",
+        ])
+        .output();
+    if !probe.is_ok_and(|out| out.status.success()) {
+        eprintln!(
+            "Skipping generated runtime composition test: dynwinrt with test-hooks unavailable under {}",
+            python_exe.display()
+        );
+        return;
+    }
+
+    let size_struct = TypeMeta::Struct {
+        namespace: "Windows.Foundation".into(),
+        name: "Size".into(),
+        fields: vec![
+            FieldMeta {
+                name: "Width".into(),
+                typ: TypeMeta::F32,
+            },
+            FieldMeta {
+                name: "Height".into(),
+                typ: TypeMeta::F32,
+            },
+        ],
+    };
+    let i32_array = TypeMeta::Array(Box::new(TypeMeta::I32));
+    let panel_type = TypeMeta::RuntimeClass {
+        namespace: "Tests".into(),
+        name: "ComposablePanel".into(),
+        default_interface: Some(Box::new(TypeMeta::Interface {
+            namespace: "Tests".into(),
+            name: "IComposablePanel".into(),
+            iid: "7a2b1c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d".into(),
+        })),
+    };
+    let class = ClassMeta {
+        name: "ComposablePanel".into(),
+        namespace: "Tests".into(),
+        full_name: "Tests.ComposablePanel".into(),
+        is_agile: true,
+        default_interface: Some(InterfaceMeta {
+            name: "IComposablePanel".into(),
+            namespace: "Tests".into(),
+            iid: "7a2b1c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d".into(),
+            methods: vec![
+                MethodMeta {
+                    name: "get_Tag".into(),
+                    raw_name: "get_Tag".into(),
+                    vtable_index: 6,
+                    is_property_getter: true,
+                    return_type: Some(TypeMeta::String),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "TriggerMeasure".into(),
+                    raw_name: "TriggerMeasure".into(),
+                    vtable_index: 7,
+                    params: vec![ParamMeta {
+                        name: "availableSize".into(),
+                        typ: size_struct.clone(),
+                        direction: ParamDirection::In,
+                    }],
+                    return_type: Some(size_struct.clone()),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "TriggerArrange".into(),
+                    raw_name: "TriggerArrange".into(),
+                    vtable_index: 8,
+                    params: vec![ParamMeta {
+                        name: "finalSize".into(),
+                        typ: size_struct.clone(),
+                        direction: ParamDirection::In,
+                    }],
+                    return_type: Some(size_struct.clone()),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "TriggerApplyTemplate".into(),
+                    raw_name: "TriggerApplyTemplate".into(),
+                    vtable_index: 9,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "TriggerGoToState".into(),
+                    raw_name: "TriggerGoToState".into(),
+                    vtable_index: 10,
+                    params: vec![
+                        ParamMeta {
+                            name: "stateName".into(),
+                            typ: TypeMeta::String,
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "useTransitions".into(),
+                            typ: TypeMeta::Bool,
+                            direction: ParamDirection::In,
+                        },
+                    ],
+                    return_type: Some(TypeMeta::Bool),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "TriggerSlot15".into(),
+                    raw_name: "TriggerSlot15".into(),
+                    vtable_index: 11,
+                    params: vec![
+                        ParamMeta {
+                            name: "code".into(),
+                            typ: TypeMeta::I32,
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "text".into(),
+                            typ: TypeMeta::String,
+                            direction: ParamDirection::In,
+                        },
+                    ],
+                    return_type: Some(TypeMeta::String),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "TriggerTransformArray".into(),
+                    raw_name: "TriggerTransformArray".into(),
+                    vtable_index: 12,
+                    params: vec![ParamMeta {
+                        name: "values".into(),
+                        typ: i32_array.clone(),
+                        direction: ParamDirection::In,
+                    }],
+                    return_type: Some(i32_array.clone()),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "TriggerEchoObject".into(),
+                    raw_name: "TriggerEchoObject".into(),
+                    vtable_index: 13,
+                    params: vec![ParamMeta {
+                        name: "value".into(),
+                        typ: TypeMeta::Object,
+                        direction: ParamDirection::In,
+                    }],
+                    return_type: Some(TypeMeta::Object),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }),
+        factory_interfaces: vec![InterfaceMeta {
+            name: "IPanelFactory".into(),
+            namespace: "Tests".into(),
+            iid: "9c4d3e5f-6071-4c8d-ae9f-1a2b3c4d5e6f".into(),
+            methods: vec![
+                MethodMeta {
+                    name: "CreateInstance".into(),
+                    raw_name: "CreateInstance".into(),
+                    vtable_index: 6,
+                    params: vec![
+                        ParamMeta {
+                            name: "baseInterface".into(),
+                            typ: TypeMeta::Object,
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "innerInterface".into(),
+                            typ: TypeMeta::Object,
+                            direction: ParamDirection::Out,
+                        },
+                    ],
+                    return_type: Some(panel_type.clone()),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "CreateInstanceWithTag".into(),
+                    raw_name: "CreateInstanceWithTag".into(),
+                    vtable_index: 7,
+                    params: vec![
+                        ParamMeta {
+                            name: "tag".into(),
+                            typ: TypeMeta::String,
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "baseInterface".into(),
+                            typ: TypeMeta::Object,
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "innerInterface".into(),
+                            typ: TypeMeta::Object,
+                            direction: ParamDirection::Out,
+                        },
+                    ],
+                    return_type: Some(panel_type),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        overridable_interfaces: vec![InterfaceMeta {
+            name: "IPanelOverrides".into(),
+            namespace: "Tests".into(),
+            iid: "8b3c2d4e-5f60-4b7c-9d8e-0f1a2b3c4d5e".into(),
+            methods: vec![
+                MethodMeta {
+                    name: "MeasureOverride".into(),
+                    raw_name: "MeasureOverride".into(),
+                    vtable_index: 6,
+                    params: vec![ParamMeta {
+                        name: "availableSize".into(),
+                        typ: size_struct.clone(),
+                        direction: ParamDirection::In,
+                    }],
+                    return_type: Some(size_struct.clone()),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "ArrangeOverride".into(),
+                    raw_name: "ArrangeOverride".into(),
+                    vtable_index: 7,
+                    params: vec![ParamMeta {
+                        name: "finalSize".into(),
+                        typ: size_struct.clone(),
+                        direction: ParamDirection::In,
+                    }],
+                    return_type: Some(size_struct.clone()),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "OnApplyTemplate".into(),
+                    raw_name: "OnApplyTemplate".into(),
+                    vtable_index: 8,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "GoToElementStateCore".into(),
+                    raw_name: "GoToElementStateCore".into(),
+                    vtable_index: 9,
+                    params: vec![
+                        ParamMeta {
+                            name: "stateName".into(),
+                            typ: TypeMeta::String,
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "useTransitions".into(),
+                            typ: TypeMeta::Bool,
+                            direction: ParamDirection::In,
+                        },
+                    ],
+                    return_type: Some(TypeMeta::Bool),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Reserved10".into(),
+                    raw_name: "Reserved10".into(),
+                    vtable_index: 10,
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Reserved11".into(),
+                    raw_name: "Reserved11".into(),
+                    vtable_index: 11,
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Reserved12".into(),
+                    raw_name: "Reserved12".into(),
+                    vtable_index: 12,
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Reserved13".into(),
+                    raw_name: "Reserved13".into(),
+                    vtable_index: 13,
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Reserved14".into(),
+                    raw_name: "Reserved14".into(),
+                    vtable_index: 14,
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "FormatAtSlot15".into(),
+                    raw_name: "FormatAtSlot15".into(),
+                    vtable_index: 15,
+                    params: vec![
+                        ParamMeta {
+                            name: "code".into(),
+                            typ: TypeMeta::I32,
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "text".into(),
+                            typ: TypeMeta::String,
+                            direction: ParamDirection::In,
+                        },
+                    ],
+                    return_type: Some(TypeMeta::String),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "TransformArray".into(),
+                    raw_name: "TransformArray".into(),
+                    vtable_index: 16,
+                    params: vec![ParamMeta {
+                        name: "values".into(),
+                        typ: i32_array.clone(),
+                        direction: ParamDirection::In,
+                    }],
+                    return_type: Some(i32_array),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "EchoObject".into(),
+                    raw_name: "EchoObject".into(),
+                    vtable_index: 17,
+                    params: vec![ParamMeta {
+                        name: "value".into(),
+                        typ: TypeMeta::Object,
+                        direction: ParamDirection::In,
+                    }],
+                    return_type: Some(TypeMeta::Object),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        constructors: vec![ConstructorMeta {
+            kind: ConstructorKind::ProtectedComposition,
+            factory_interface: Some(TypeRef {
+                namespace: "Tests".into(),
+                name: "IPanelFactory".into(),
+                kind: TypeKind::Interface,
+            }),
+        }],
+        ..Default::default()
+    };
+
+    let scratch = std::env::temp_dir().join(format!(
+        "dynwinrt-generated-composable-rt-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let pkg = scratch.join("genpkg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    let context = python::PythonProjectionContext::packaged([
+        TypeIdentity::named(TypeIdentityKind::Class, "Tests", "ComposablePanel"),
+        size_struct.type_identity(),
+    ])
+    .unwrap();
+    std::fs::write(
+        pkg.join("_runtime.py"),
+        python::generate_runtime_support_module(),
+    )
+    .unwrap();
+    let size_mod = context.implementation_module_for_type(&size_struct);
+    std::fs::write(
+        pkg.join(format!("{size_mod}.py")),
+        python::generate_struct(&context, &size_struct).unwrap(),
+    )
+    .unwrap();
+    let panel_mod = context.implementation_module_for_named(
+        TypeIdentityKind::Class,
+        "Tests",
+        "ComposablePanel",
+    );
+    std::fs::write(
+        pkg.join(format!("{panel_mod}.py")),
+        python::generate_class(&context, &class, &HashSet::new()),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("__init__.py"),
+        python::generate_index(&context, std::slice::from_ref(&class), &[], &[]),
+    )
+    .unwrap();
+
+    let runner = scratch.join("run_generated.py");
+    std::fs::write(
+        &runner,
+        format!(
+            r#"import gc, sys, weakref
+sys.path.insert(0, r"{root}")
+import dynwinrt
+from dynwinrt import projected_lifetime_scope, release_projected, ro_initialize
+from genpkg import ComposablePanel
+from genpkg.{size_mod} import Size
+
+ro_initialize(1)
+fixture = dynwinrt.dynwinrt._TestComposablePanelFixture(protected_only=True)
+ComposablePanel._get_f_IPanelFactory = staticmethod(lambda: fixture.factory())
+
+# 1. Direct instantiation of ProtectedComposition class must fail closed!
+try:
+    ComposablePanel()
+except TypeError as exc:
+    assert "cannot be constructed directly" in str(exc)
+else:
+    raise AssertionError("Direct ProtectedComposition construction should have failed")
+
+# 2. Multi-level Python subclassing + super().__init__(tag) + super().measure_override(Size)!
+class BasePanel(ComposablePanel):
+    def __init__(self, tag: str) -> None:
+        super().__init__(tag)
+
+    def measure_override(self, available_size: Size) -> Size:
+        assert isinstance(available_size, Size)
+        base = super().measure_override(available_size)
+        return Size(base.width + 10.0, base.height + 20.0)
+
+    def go_to_element_state_core(self, state_name: str, use_transitions: bool) -> bool:
+        return state_name == "Custom" or super().go_to_element_state_core(state_name, use_transitions)
+
+    def format_at_slot15(self, code: int, text: str) -> str:
+        return f"gen:{{super().format_at_slot15(code, text)}}"
+
+    def transform_array(self, values: list[int]) -> list[int]:
+        return [x + 1 for x in super().transform_array(values)]
+
+class DerivedPanel(BasePanel):
+    def measure_override(self, available_size: Size) -> Size:
+        mid = super().measure_override(available_size)
+        return Size(mid.width * 2.0, mid.height * 2.0)
+
+with projected_lifetime_scope():
+    p = DerivedPanel("real-gen")
+    assert p.tag == "real-gen"
+    res = p.trigger_measure(Size(80.0, 40.0))
+    assert (res.width, res.height) == (100.0, 80.0)
+    assert fixture.base_measure_calls == 1
+    arr = p.trigger_arrange(Size(12.0, 34.0))
+    assert (arr.width, arr.height) == (13.0, 36.0)
+    assert fixture.base_arrange_calls == 1
+    p.trigger_apply_template()
+    assert fixture.base_apply_template_calls == 1
+    assert p.trigger_go_to_state("Custom", False) is True
+    assert p.trigger_go_to_state("Pressed", True) is True
+    assert p.trigger_slot15(9, "ok") == "gen:base:9:ok"
+    assert p.trigger_transform_array([2, 3]) == [5, 7]
+assert fixture.inner_drops == 1
+
+# 3. Self-release inside generated override callback does not UAF!
+class SelfReleasing(ComposablePanel):
+    def measure_override(self, available_size: Size) -> Size:
+        release_projected(self)
+        return Size(available_size.width + 1.0, available_size.height + 2.0)
+
+sr = SelfReleasing()
+out = sr.trigger_measure(Size(5.0, 6.0))
+assert (out.width, out.height) == (6.0, 8.0)
+assert fixture.inner_drops == 2
+
+# 4. Cyclic GC cleans up standalone generated subclass automatically!
+ep = BasePanel("gc")
+ep_ref = weakref.ref(ep)
+del ep
+gc.collect()
+assert ep_ref() is None
+assert fixture.inner_drops == 3
+print("GENERATED_COMPOSABLE_RUNTIME_OK")
+"#,
+            root = scratch.display(),
+        ),
+    )
+    .unwrap();
+
+    let run = Command::new(&python_exe).arg(&runner).output().unwrap();
+    let _ = std::fs::remove_dir_all(&scratch);
+    assert!(
+        run.status.success(),
+        "Generated Python composable runtime test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run.stdout).contains("GENERATED_COMPOSABLE_RUNTIME_OK"));
 }

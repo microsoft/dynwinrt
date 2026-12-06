@@ -552,6 +552,54 @@ pub(crate) fn project_implementation(
     })
 }
 
+/// Validate a composable class's `[Overridable]` interface for dynamic outer hosting.
+///
+/// Shares all method, type, slot, and embedded-delegate validation with standalone
+/// interface implementations, while allowing the aggregated `inner` to supply any
+/// required/base interfaces.
+pub(crate) fn project_overridable_interface(
+    iface: &InterfaceMeta,
+) -> Result<WinRtImplementationPlan, String> {
+    let full_name = format!("{}.{}", iface.namespace, iface.name);
+    let fail = |reason: String| format!("{full_name} cannot be overridden: {reason}");
+    if iface.is_delegate() {
+        return Err(fail(
+            "delegates cannot be hosted as overridable interfaces".into(),
+        ));
+    }
+    if iface.generic_piid.is_some()
+        || iface.generic_name.is_some()
+        || !iface.generic_args.is_empty()
+        || iface.implementation_metadata.is_generic_definition
+        || iface.name.contains('`')
+    {
+        return Err(fail(
+            "generic overridable interfaces are not supported".into(),
+        ));
+    }
+    validate_iid_and_diagnostics(iface, &fail)?;
+    if iface.methods.is_empty() {
+        return Err(fail("overridable interface contains no methods".into()));
+    }
+    let methods = iface
+        .methods
+        .iter()
+        .enumerate()
+        .map(|(position, method)| {
+            let slot = 6 + position;
+            validate_method(method, slot, &format!("WinRT slot {slot}"), &fail)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let delegates = validate_embedded_delegates(iface, &fail)?;
+    Ok(WinRtImplementationPlan {
+        name: full_name,
+        iid: iface.iid.clone(),
+        required_interfaces: Vec::new(),
+        methods,
+        delegates,
+    })
+}
+
 /// Validate a delegate's complete Invoke contract directly at IUnknown slot 3.
 pub(crate) fn project_delegate(iface: &InterfaceMeta) -> Result<WinRtImplementationPlan, String> {
     let name = format!("{}.{}", iface.namespace, iface.name);

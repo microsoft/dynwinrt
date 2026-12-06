@@ -66,10 +66,6 @@ pub fn generate_class<'a>(
         .and_then(|(iface, kind)| non_null_json_collection(kind, &iface.generic_args));
     let known_full_names = context.known_full_names();
     let winui_bootstrap = winui::resolve_application_bootstrap(class, &known_full_names);
-    let has_public_composition = class
-        .constructors
-        .iter()
-        .any(|constructor| constructor.kind == ConstructorKind::PublicComposition);
     let collection_uses_default = collection_iface.is_some_and(|collection_iface| {
         class
             .default_interface
@@ -86,6 +82,15 @@ pub fn generate_class<'a>(
     let projectable = super::super::has_projectable_default_interface(class);
     let native_projectable = super::super::has_native_projector(class);
     let plan = ClassMemberPlan::new(class, context);
+    let ctor_candidates = build_ctor_candidates(context, class, &plan.statics);
+    let has_composable_ctor = ctor_candidates
+        .iter()
+        .any(|candidate| candidate.composed_call_expr.is_some());
+    let has_xaml_registration = has_composable_ctor
+        && class
+            .default_interface
+            .as_ref()
+            .is_some_and(|interface| !interface.iid.is_empty());
     let is_buffer = crate::codegen::winrt::is_buffer_class(&class.namespace, &class.name);
 
     let mut collection_mixins = class
@@ -103,7 +108,12 @@ pub fn generate_class<'a>(
     let mut delegate_names = HashSet::new();
     let mut runtime_delegate_names = HashSet::new();
     let mut callable_delegate_names = HashSet::new();
-    for iface in class.all_interfaces() {
+    for iface in class.all_interfaces().chain(
+        has_composable_ctor
+            .then_some(class.overridable_interfaces.iter())
+            .into_iter()
+            .flatten(),
+    ) {
         delegate_names.extend(super::super::collect_referenced_delegate_names(
             &iface.methods,
             context,
@@ -239,12 +249,68 @@ pub fn generate_class<'a>(
         }
     }
 
+    // Overridable interface projections (registrations, override specs, and base methods).
+    let class_name_str = context.class_name(class);
+    let mut override_projections = Vec::new();
+    let mut supported_override_names = Vec::new();
+    let mut seen_supported_override_names = HashSet::new();
+    if has_composable_ctor {
+        for (iface_index, iface) in class.overridable_interfaces.iter().enumerate() {
+            let symbol = interface_symbol(context, iface);
+            let reg_var = context.registration_symbol(iface);
+            let iid_var = format!("IID_{symbol}");
+            if let Ok(projection) = super::super::implementation::project_overridable_interface(
+                context,
+                iface,
+                iface_index,
+                &reg_var,
+                &iid_var,
+                &class_name_str,
+            ) {
+                body.push_str(&py_generate_interface_registration(
+                    iface, &reg_var, &symbol,
+                ));
+                body.push('\n');
+                for method in &projection.methods {
+                    if seen_supported_override_names.insert(method.method_name.clone()) {
+                        supported_override_names.push(method.method_name.clone());
+                    }
+                }
+                override_projections.push((iface_index, projection));
+            }
+        }
+        supported_override_names.sort();
+        supported_override_names.dedup();
+    }
+
     // Struct helpers
     if !context.is_packaged() {
         for s in &used_structs {
             body.push_str(&generate_struct_helpers(context, s));
             body.push('\n');
         }
+    }
+
+    // Override helper functions and lazy override spec/plan tables.
+    if has_composable_ctor && !override_projections.is_empty() {
+        for (iface_index, projection) in &override_projections {
+            body.push_str(&projection.support_code);
+            body.push_str(&format!(
+                "_dynwinrt_override_spec_{iface_index} = {}\n\
+                 _dynwinrt_override_plan_{iface_index} = [None]\n",
+                projection.spec_expr
+            ));
+        }
+        let entries = override_projections
+            .iter()
+            .map(|(iface_index, _)| {
+                format!(
+                    "(_dynwinrt_override_spec_{iface_index}, _dynwinrt_override_plan_{iface_index})"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        body.push_str(&format!("_dynwinrt_override_specs = ({entries},)\n"));
     }
 
     // Class declaration
@@ -331,7 +397,13 @@ pub fn generate_class<'a>(
         emit_map_dispatch(&mut body, &format!("IID_{symbol}"), dispatch);
     }
 
-    body.push_str(&generate_python_constructor(context, class, &plan.statics));
+    body.push_str(&generate_python_constructor(
+        context,
+        class,
+        &plan.statics,
+        &supported_override_names,
+        !override_projections.is_empty(),
+    ));
 
     if is_buffer {
         body.push_str(
@@ -713,6 +785,23 @@ pub fn generate_class<'a>(
         body.push_str("        return f'{type(self).__name__}({self.__str__()!r})'\n");
     }
 
+    // Overridable base methods (`super().method(...)` -> `inner` via `cast_base`).
+    if has_composable_ctor && !override_projections.is_empty() {
+        let mut emitted_base_overrides = HashSet::new();
+        for (_, projection) in &override_projections {
+            for method in &projection.methods {
+                if plan.instance.has_defined_name(&method.method_name)
+                    || plan.statics.has_defined_name(&method.method_name)
+                    || !emitted_base_overrides.insert(method.method_name.clone())
+                {
+                    continue;
+                }
+                body.push('\n');
+                body.push_str(&method.base_method_body);
+            }
+        }
+    }
+
     // .as_interface() is inherited from _ProjectedBase when native_projectable.
     if !native_projectable
         && (super::super::has_projectable_default_interface(class)
@@ -987,7 +1076,7 @@ pub fn generate_class<'a>(
             context.support_symbol_reference(PythonSupportSymbol::PropertyType),
         ));
     }
-    if has_public_composition {
+    if has_xaml_registration {
         out.push_str(
             "from dynwinrt import register_xaml_runtime_class as _dynwinrt_register_xaml_runtime_class\n",
         );
@@ -1093,6 +1182,9 @@ struct PyCtorCandidate<'a> {
     /// Aggregated call for Python subclasses. `None` means subclass activation
     /// is not semantically available for this constructor shape.
     composed_call_expr: Option<String>,
+    /// True when declared solely via `ConstructorKind::ProtectedComposition`:
+    /// callable from Python subclasses (`super().__init__(...)`), rejected on direct `Cls(...)`.
+    is_protected: bool,
 }
 
 fn build_ctor_candidates<'a>(
@@ -1111,6 +1203,10 @@ fn build_ctor_candidates<'a>(
         }) {
             if existing.composed_call_expr.is_none() {
                 existing.composed_call_expr = candidate.composed_call_expr;
+            }
+            if existing.is_protected && !candidate.is_protected {
+                existing.is_protected = false;
+                existing.call_expr = candidate.call_expr;
             }
             return;
         }
@@ -1137,6 +1233,7 @@ fn build_ctor_candidates<'a>(
                         order_key: call_expr.clone(),
                         call_expr,
                         composed_call_expr: None,
+                        is_protected: false,
                     },
                 );
             }
@@ -1164,11 +1261,13 @@ fn build_ctor_candidates<'a>(
                             call_expr,
                             order_key,
                             composed_call_expr: None,
+                            is_protected: false,
                         },
                     );
                 }
             }
-            ConstructorKind::PublicComposition => {
+            ConstructorKind::PublicComposition | ConstructorKind::ProtectedComposition => {
+                let is_protected = constructor.kind == ConstructorKind::ProtectedComposition;
                 let Some(factory_ref) = constructor.factory_interface.as_ref() else {
                     continue;
                 };
@@ -1216,7 +1315,7 @@ fn build_ctor_candidates<'a>(
                         .collect::<Vec<_>>()
                         .join(", ");
                     let composed_call_expr = format!(
-                        "{registration}.method({vtable}).invoke_composed_with_overrides({class}._get_f_{factory}(), [{wrapped_args}], {outer_index}, {inner_output_index}, {instance_output_index}, {agile}, _override_interfaces)",
+                        "{registration}.method({vtable}).invoke_composed_with_plan({class}._get_f_{factory}(), [{wrapped_args}], {outer_index}, {inner_output_index}, {instance_output_index}, {agile}, _override_interfaces)",
                         registration = context.registration_symbol(factory),
                         factory = interface_symbol(context, factory),
                         class = context.class_name(class),
@@ -1230,11 +1329,11 @@ fn build_ctor_candidates<'a>(
                             call_expr,
                             order_key,
                             composed_call_expr: Some(composed_call_expr),
+                            is_protected,
                         },
                     );
                 }
             }
-            ConstructorKind::ProtectedComposition => {}
         }
     }
 
@@ -1275,47 +1374,6 @@ fn build_factory_call_expr(
     format!("type(self).{call_name}({args})")
 }
 
-fn is_size_f32(typ: &TypeMeta) -> bool {
-    matches!(
-        typ,
-        TypeMeta::Struct {
-            namespace,
-            name,
-            fields,
-        } if namespace == "Windows.Foundation"
-            && name == "Size"
-            && fields.len() == 2
-            && fields.iter().all(|field| field.typ == TypeMeta::F32)
-    )
-}
-
-fn override_abi_shape(method: &MethodMeta) -> Option<&'static str> {
-    let inputs = method
-        .params
-        .iter()
-        .filter(|param| param.direction == ParamDirection::In)
-        .collect::<Vec<_>>();
-    if method
-        .params
-        .iter()
-        .any(|param| param.direction != ParamDirection::In)
-    {
-        return None;
-    }
-    match (inputs.as_slice(), method.return_type.as_ref()) {
-        ([], None) => Some("void0"),
-        ([input], Some(output)) if is_size_f32(&input.typ) && is_size_f32(output) => {
-            Some("size_f32_to_size_f32")
-        }
-        ([first, second], Some(TypeMeta::Bool))
-            if first.typ == TypeMeta::String && second.typ == TypeMeta::Bool =>
-        {
-            Some("hstring_bool_to_bool")
-        }
-        _ => None,
-    }
-}
-
 fn python_tuple(values: &[String]) -> String {
     if values.is_empty() {
         "()".to_string()
@@ -1335,53 +1393,12 @@ fn generate_python_constructor(
     context: &PythonProjectionContext,
     class: &ClassMeta,
     statics: &ScopePlan<'_>,
+    supported_override_names: &[String],
+    has_override_specs: bool,
 ) -> String {
     let mut out = String::new();
     let native_projectable = super::super::has_native_projector(class);
-    let has_public_composition = class
-        .constructors
-        .iter()
-        .any(|constructor| constructor.kind == ConstructorKind::PublicComposition);
     let json_contract = stock_json_class_contract(class);
-    let native_override_names = if has_public_composition {
-        let mut names = class
-            .overridable_interfaces
-            .iter()
-            .flat_map(|interface| interface.methods.iter())
-            .map(|method| to_snake_case(&method.name))
-            .collect::<Vec<_>>();
-        names.sort();
-        names.dedup();
-        Some(python_tuple(&names))
-    } else {
-        None
-    };
-    let supported_override_interfaces = class
-        .overridable_interfaces
-        .iter()
-        .filter_map(|interface| {
-            let shapes = interface
-                .methods
-                .iter()
-                .map(override_abi_shape)
-                .collect::<Option<Vec<_>>>()?;
-            (shapes.len() <= 8).then_some((interface, shapes))
-        })
-        .collect::<Vec<_>>();
-    let mut supported_override_names = supported_override_interfaces
-        .iter()
-        .flat_map(|(interface, shapes)| {
-            interface
-                .methods
-                .iter()
-                .zip(shapes)
-                .filter(|(_, shape)| matches!(**shape, "void0" | "size_f32_to_size_f32"))
-                .map(|(method, _)| to_snake_case(&method.name))
-        })
-        .collect::<Vec<_>>();
-    supported_override_names.sort();
-    supported_override_names.dedup();
-    let supported_override_names_expr = python_tuple(&supported_override_names);
     let mut candidates = build_ctor_candidates(context, class, statics);
     candidates.sort_by(|left, right| {
         crate::codegen::winrt::python::member_plan::cmp_python_dispatch_params(
@@ -1390,6 +1407,29 @@ fn generate_python_constructor(
         )
         .then_with(|| left.order_key.cmp(&right.order_key))
     });
+    let has_composable_ctor = candidates
+        .iter()
+        .any(|candidate| candidate.composed_call_expr.is_some());
+    let has_public_ctor = candidates.iter().any(|candidate| !candidate.is_protected);
+    let has_xaml_registration = has_composable_ctor
+        && class
+            .default_interface
+            .as_ref()
+            .is_some_and(|interface| !interface.iid.is_empty());
+    let native_override_names = if has_composable_ctor {
+        let mut names = class
+            .overridable_interfaces
+            .iter()
+            .flat_map(|interface| interface.methods.iter())
+            .map(super::super::implementation::overridable_method_name)
+            .collect::<Vec<_>>();
+        names.sort();
+        names.dedup();
+        Some(python_tuple(&names))
+    } else {
+        None
+    };
+    let supported_override_names_expr = python_tuple(supported_override_names);
 
     if !native_projectable {
         if candidates.is_empty() {
@@ -1400,7 +1440,11 @@ fn generate_python_constructor(
             ));
             return out;
         }
-    } else if candidates.is_empty() && !has_public_composition && json_contract.is_none() {
+    } else if candidates.is_empty()
+        && !has_composable_ctor
+        && !class.has_public_composition()
+        && json_contract.is_none()
+    {
         // __new__, _set_native, __init__, _from_native, and as_interface are
         // inherited directly from _ProjectedBase.
         return out;
@@ -1418,26 +1462,34 @@ fn generate_python_constructor(
             "        if cls is {}:\n",
             context.class_name(class)
         ));
-        let dispatch = candidates
-            .iter()
-            .map(|candidate| DispatchCandidate {
-                legacy_preservation: None,
-                params: candidate.public_params.clone(),
-                guards: None,
-                body: vec![format!(
-                    "return {}",
-                    candidate.call_expr.replace("type(self)", "cls")
-                )],
-            })
-            .collect::<Vec<_>>();
-        emit_dispatch(&mut out, "            ", &dispatch, None, context);
+        if !has_public_ctor {
+            out.push_str(&format!(
+                "            raise TypeError(\"{} cannot be constructed directly; subclass it to use its protected constructor\")\n",
+                context.class_name(class)
+            ));
+        } else {
+            let dispatch = candidates
+                .iter()
+                .filter(|candidate| !candidate.is_protected)
+                .map(|candidate| DispatchCandidate {
+                    legacy_preservation: None,
+                    params: candidate.public_params.clone(),
+                    guards: None,
+                    body: vec![format!(
+                        "return {}",
+                        candidate.call_expr.replace("type(self)", "cls")
+                    )],
+                })
+                .collect::<Vec<_>>();
+            emit_dispatch(&mut out, "            ", &dispatch, None, context);
+        }
         out.push_str("        return super().__new__(cls)\n\n");
     }
 
-    if has_public_composition || json_contract.is_some() {
-        if has_public_composition {
+    if has_composable_ctor || json_contract.is_some() {
+        if has_composable_ctor {
             out.push_str(
-                "    def _set_native(self, obj: DynWinRTValue, _allow_native_overrides=False):\n",
+                "    def _set_native(self, obj: DynWinRTValue, _allow_native_overrides=False, _composition_owner=None):\n",
             );
         } else {
             out.push_str("    def _set_native(self, obj: DynWinRTValue):\n");
@@ -1447,8 +1499,12 @@ fn generate_python_constructor(
                 "        if type(self) is not {}:\n",
                 context.class_name(class)
             ));
+            out.push_str("            _native_members = set()\n");
             out.push_str(&format!(
-                "            _native_members = set().union(*(set(_type.__dict__) for _type in type(self).__mro__ if _type is not {}))\n",
+                "            for _type in type(self).__mro__:\n\
+                 \x20               if _type is {}:\n\
+                 \x20                   break\n\
+                 \x20               _native_members.update(_type.__dict__)\n",
                 context.class_name(class)
             ));
             out.push_str(&format!(
@@ -1456,7 +1512,7 @@ fn generate_python_constructor(
             ));
             out.push_str("            if _native_overrides:\n");
             out.push_str(&format!(
-                "                if _allow_native_overrides:\n                    pass\n                else:\n                    raise TypeError(\"{} native overrides require public composable construction: \" + \", \".join(_native_overrides))\n",
+                "                if _allow_native_overrides:\n                    pass\n                else:\n                    raise TypeError(\"{} native overrides require composable construction: \" + \", \".join(_native_overrides))\n",
                 context.class_name(class)
             ));
         }
@@ -1467,10 +1523,18 @@ fn generate_python_constructor(
                 contract.class_iid, contract.class_name, contract.class_name
             ));
         }
-        out.push_str("        super()._set_native(obj)\n\n");
+        out.push_str("        super()._set_native(obj)\n");
+        if has_composable_ctor {
+            out.push_str(
+                "        if _composition_owner is not None:\n\
+                 \x20           self._dynwinrt_composition_owner = _composition_owner\n\
+                 \x20           _composition_owner.set_expected_native_refs(2 if getattr(self, '_collection_obj', None) is not None else 1)\n",
+            );
+        }
+        out.push('\n');
     }
 
-    if let Some(native_override_names) = &native_override_names {
+    if has_xaml_registration && let Some(native_override_names) = &native_override_names {
         out.push_str("    @classmethod\n");
         out.push_str(
             "    def register_xaml_runtime_class(cls, runtime_class_name: str, control_type: type):\n",
@@ -1487,8 +1551,12 @@ fn generate_python_constructor(
             "            raise TypeError(\"control_type must be a Python subclass of {}\")\n",
             context.class_name(class)
         ));
+        out.push_str("        _native_members = set()\n");
         out.push_str(&format!(
-            "        _native_members = set().union(*(set(_type.__dict__) for _type in control_type.__mro__ if _type is not {}))\n",
+            "        for _type in control_type.__mro__:\n\
+             \x20           if _type is {}:\n\
+             \x20               break\n\
+             \x20           _native_members.update(_type.__dict__)\n",
             context.class_name(class)
         ));
         out.push_str(&format!(
@@ -1506,14 +1574,14 @@ fn generate_python_constructor(
             .default_interface
             .as_ref()
             .map(|interface| format!("IID_{}", interface_symbol(context, interface)))
-            .expect("public composable runtime class has a default interface");
+            .expect("composable runtime class has a default interface");
         out.push_str(&format!(
             "        return _dynwinrt_register_xaml_runtime_class(runtime_class_name, '{}', {default_iid}, control_type, _native_overrides)\n\n",
             class.full_name
         ));
     }
 
-    if candidates.is_empty() && !has_public_composition {
+    if candidates.is_empty() && !has_composable_ctor && !class.has_public_composition() {
         return out;
     }
 
@@ -1530,17 +1598,28 @@ fn generate_python_constructor(
         );
     }
 
-    if has_public_composition {
+    if has_composable_ctor {
         let native_override_names = native_override_names
             .as_ref()
-            .expect("public composition override names");
+            .expect("composable override names");
         out.push_str(&format!(
             "        _is_python_subclass = type(self) is not {}\n",
             context.class_name(class)
         ));
+        if !has_public_ctor {
+            out.push_str(&format!(
+                "        if not _is_python_subclass:\n\
+                 \x20           raise TypeError(\"{} cannot be constructed directly; subclass it to use its protected constructor\")\n",
+                context.class_name(class)
+            ));
+        }
         out.push_str("        if _is_python_subclass:\n");
+        out.push_str("            _native_members = set()\n");
         out.push_str(&format!(
-            "            _native_members = set().union(*(set(_type.__dict__) for _type in type(self).__mro__ if _type is not {}))\n",
+            "            for _type in type(self).__mro__:\n\
+             \x20               if _type is {}:\n\
+             \x20                   break\n\
+             \x20               _native_members.update(_type.__dict__)\n",
             context.class_name(class)
         ));
         out.push_str(&format!(
@@ -1555,62 +1634,60 @@ fn generate_python_constructor(
             context.class_name(class)
         ));
         out.push_str("            _override_interfaces = []\n");
-        out.push_str("            _override_target_ref = _weakref_ref(self)\n");
-        for (interface, shapes) in &supported_override_interfaces {
-            let callback_methods = interface
-                .methods
-                .iter()
-                .zip(shapes)
-                .filter(|(_, shape)| matches!(**shape, "void0" | "size_f32_to_size_f32"))
-                .collect::<Vec<_>>();
-            if callback_methods.is_empty() {
-                continue;
-            }
-            out.push_str("            _override_callbacks = {}\n");
-            for (method, _) in callback_methods {
-                let name = to_snake_case(&method.name);
-                out.push_str(&format!(
-                    "            if '{name}' in _native_overrides:\n\
-                     \x20               def _override_{name}(*_args, _target_ref=_override_target_ref):\n\
-                     \x20                   _target = _target_ref()\n\
-                     \x20                   if _target is None:\n\
-                     \x20                       raise RuntimeError('Python override target has been released.')\n\
-                     \x20                   return _target.{name}(*_args)\n\
-                     \x20               _override_callbacks[{}] = _override_{name}\n",
-                    method.vtable_index
-                ));
-            }
-            out.push_str("            if _override_callbacks:\n");
-            let symbol = interface_symbol(context, interface);
-            out.push_str(&format!(
-                "                _override_interfaces.append(DynWinRTOverrideInterface(IID_{symbol}, [{}], _override_callbacks))\n",
-                shapes
-                    .iter()
-                    .map(|shape| format!("'{shape}'"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
+        if has_override_specs {
+            out.push_str(
+                "            if _native_overrides:\n\
+                 \x20               _native_override_set = set(_native_overrides)\n\
+                 \x20               for _spec, _plan_box in _dynwinrt_override_specs:\n\
+                 \x20                   _ovr = _override_make_interface(_spec, _plan_box, self, _native_override_set)\n\
+                 \x20                   if _ovr is not None:\n\
+                 \x20                       _override_interfaces.append(_ovr)\n",
+            );
         }
     }
     let dispatch = candidates
         .iter()
         .map(|candidate| {
             let mut body = Vec::new();
-            if let Some(composed_call) = &candidate.composed_call_expr {
+            if candidate.is_protected {
+                let composed_call = candidate
+                    .composed_call_expr
+                    .as_ref()
+                    .expect("protected composition candidate has a composed call");
                 body.push("if _is_python_subclass:".to_string());
-                body.push(format!(
-                    "    self._set_native({composed_call}, _allow_native_overrides=True)"
-                ));
+                body.push(format!("    _composed_obj, _composed_owner = {composed_call}"));
+                body.push(
+                    "    self._set_native(_composed_obj, _allow_native_overrides=True, _composition_owner=_composed_owner)"
+                        .to_string(),
+                );
+                body.push("    if self._obj is not _composed_obj:".to_string());
+                body.push("        _composed_obj.release()".to_string());
                 body.push("    return".to_string());
-            } else if has_public_composition {
-                body.push("if _is_python_subclass:".to_string());
                 body.push(format!(
-                    "    raise TypeError(\"{} does not support Python subclass construction for this constructor\")",
+                    "raise TypeError(\"{} cannot be constructed directly with a protected constructor; subclass it instead\")",
                     context.class_name(class)
                 ));
+            } else {
+                if let Some(composed_call) = &candidate.composed_call_expr {
+                    body.push("if _is_python_subclass:".to_string());
+                    body.push(format!("    _composed_obj, _composed_owner = {composed_call}"));
+                    body.push(
+                        "    self._set_native(_composed_obj, _allow_native_overrides=True, _composition_owner=_composed_owner)"
+                            .to_string(),
+                    );
+                    body.push("    if self._obj is not _composed_obj:".to_string());
+                    body.push("        _composed_obj.release()".to_string());
+                    body.push("    return".to_string());
+                } else if has_composable_ctor {
+                    body.push("if _is_python_subclass:".to_string());
+                    body.push(format!(
+                        "    raise TypeError(\"{} does not support Python subclass construction for this constructor\")",
+                        context.class_name(class)
+                    ));
+                }
+                body.push(format!("self._set_native({}._obj)", candidate.call_expr));
+                body.push("return".to_string());
             }
-            body.push(format!("self._set_native({}._obj)", candidate.call_expr));
-            body.push("return".to_string());
             DispatchCandidate {
                 legacy_preservation: None,
                 params: candidate.public_params.clone(),
@@ -1870,11 +1947,15 @@ mod tests {
             &context,
             &forward_class,
             &ClassMemberPlan::new(&forward_class, &context).statics,
+            &[],
+            false,
         );
         let reverse = generate_python_constructor(
             &context,
             &reverse_class,
             &ClassMemberPlan::new(&reverse_class, &context).statics,
+            &[],
+            false,
         );
 
         assert_eq!(forward, reverse);
@@ -1988,6 +2069,8 @@ print(json.dumps([exercise(WidgetForward), exercise(WidgetReverse)]))
             &context,
             &class,
             &ClassMemberPlan::new(&class, &context).statics,
+            &[],
+            false,
         );
         assert!(
             code.contains("isinstance(_bound[0], DynWinRtDelegate)"),
