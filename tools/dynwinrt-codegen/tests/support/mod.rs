@@ -669,6 +669,14 @@ export interface WinRtTimeSpan { duration: bigint; }
 export interface WinRtPoint { x: number; y: number; }
 export interface WinRtSize { width: number; height: number; }
 export interface WinRtRect { x: number; y: number; width: number; height: number; }
+export declare const WINRT_TICKS_PER_MILLISECOND: 10000n;
+export declare const WINRT_TICKS_PER_SECOND: 10000000n;
+export declare const WINRT_EPOCH_OFFSET_TICKS: 116444736000000000n;
+export declare function dateToWinrtDateTime(value: Date | number): WinRtDateTime;
+export declare function winrtDateTimeToDate(value: WinRtDateTime | bigint): Date;
+export declare function winrtDateTimeToEpochMs(value: WinRtDateTime | bigint): number;
+export declare function msToWinrtTimeSpan(milliseconds: number): WinRtTimeSpan;
+export declare function winrtTimeSpanToMs(value: WinRtTimeSpan | bigint): number;
 
 export declare const PropertyType: {
   readonly Empty: 0;

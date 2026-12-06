@@ -403,6 +403,12 @@ class ObjectValueView {
   }
 
   *values() {
+    if (typeof this.#map.values === 'function') {
+      for (const rawVal of this.#map.values()) {
+        yield readUnboxedValue(rawVal, this.#preserveType)
+      }
+      return
+    }
     for (const [, rawVal] of this.#map.entries()) {
       yield readUnboxedValue(rawVal, this.#preserveType)
     }

@@ -446,11 +446,29 @@ fn js_type_condition(index: usize, typ: &TypeMeta) -> Option<String> {
         TypeMeta::Object
         | TypeMeta::Interface { .. }
         | TypeMeta::Guid
-        | TypeMeta::Struct { .. }
-        | TypeMeta::Parameterized { .. } => Some(format!(
+        | TypeMeta::Struct { .. } => Some(format!(
             "({0} === null || (typeof {0} === 'object' && !Array.isArray({0}) && !ArrayBuffer.isView({0})))",
             arg
         )),
+        TypeMeta::Parameterized { .. } => {
+            if matches!(
+                super::super::input::CollectionInput::from_type(typ),
+                Some(
+                    super::super::input::CollectionInput::Vector(_)
+                        | super::super::input::CollectionInput::IterableMap(_, _, _)
+                )
+            ) {
+                Some(format!(
+                    "({0} === null || (typeof {0} === 'object' && !ArrayBuffer.isView({0})))",
+                    arg
+                ))
+            } else {
+                Some(format!(
+                    "({0} === null || (typeof {0} === 'object' && !Array.isArray({0}) && !ArrayBuffer.isView({0})))",
+                    arg
+                ))
+            }
+        }
         TypeMeta::AsyncAction
         | TypeMeta::AsyncActionWithProgress(_)
         | TypeMeta::AsyncOperation(_)
@@ -564,6 +582,45 @@ mod tests {
         assert_ne!(i32_arr, f32_arr);
         let obj = js_type_condition(0, &TypeMeta::Object).expect("object predicate");
         assert!(obj.contains("!ArrayBuffer.isView(args[0])"), "{obj}");
+    }
+
+    #[test]
+    fn same_arity_parameterized_collection_overloads_distinguish_array_inputs() {
+        let iterable_strings = TypeMeta::Parameterized {
+            namespace: "Windows.Foundation.Collections".into(),
+            name: "IIterable".into(),
+            piid: "faa585ea-6214-4217-afda-7f46de5869b3".into(),
+            args: vec![TypeMeta::String],
+        };
+        let iterable_kvp = TypeMeta::Parameterized {
+            namespace: "Windows.Foundation.Collections".into(),
+            name: "IIterable".into(),
+            piid: "faa585ea-6214-4217-afda-7f46de5869b3".into(),
+            args: vec![TypeMeta::Parameterized {
+                namespace: "Windows.Foundation.Collections".into(),
+                name: "IKeyValuePair".into(),
+                piid: "02b51929-c1c4-4a7e-8940-0312b5c18500".into(),
+                args: vec![TypeMeta::String, TypeMeta::String],
+            }],
+        };
+        let imap = TypeMeta::Parameterized {
+            namespace: "Windows.Foundation.Collections".into(),
+            name: "IMap".into(),
+            piid: "3c2925fe-8519-45c1-aa79-197b6718c1c1".into(),
+            args: vec![TypeMeta::String, TypeMeta::String],
+        };
+
+        let vec_cond = js_type_condition(0, &iterable_strings).expect("IIterable<String> guard");
+        assert!(!vec_cond.contains("!Array.isArray"), "{vec_cond}");
+        assert!(vec_cond.contains("!ArrayBuffer.isView"), "{vec_cond}");
+
+        let kvp_cond = js_type_condition(0, &iterable_kvp).expect("IIterable<IKeyValuePair> guard");
+        assert!(!kvp_cond.contains("!Array.isArray"), "{kvp_cond}");
+        assert!(kvp_cond.contains("!ArrayBuffer.isView"), "{kvp_cond}");
+
+        let map_cond = js_type_condition(0, &imap).expect("IMap<String, String> guard");
+        assert!(map_cond.contains("!Array.isArray"), "{map_cond}");
+        assert!(map_cond.contains("!ArrayBuffer.isView"), "{map_cond}");
     }
 
     #[test]

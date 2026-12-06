@@ -658,6 +658,20 @@ const nativeDeclaration = readFileSync(join(distDir, 'index.d.ts'), 'utf8')
     /  toBuffer\(\): Buffer\n(?:  withByteView<T>\(callback: \(view: Uint8Array\) => [^\n]+\): T\n)?  isNull\(\): boolean/,
     '  toBuffer(): Buffer\n  withByteView<T>(callback: (view: Uint8Array) => T extends PromiseLike<unknown> ? never : T): T\n  isNull(): boolean',
   )
+if (!nativeDeclaration.includes('private readonly __WinGuidBrand: never')) {
+  throw new Error(
+    'generate-entrypoints: failed to inject __WinGuidBrand into dist/index.d.ts WinGuid declaration',
+  )
+}
+if (
+  !nativeDeclaration.includes(
+    'withByteView<T>(callback: (view: Uint8Array) => T extends PromiseLike<unknown> ? never : T): T',
+  )
+) {
+  throw new Error(
+    'generate-entrypoints: failed to inject constrained withByteView declaration into dist/index.d.ts DynWinRtValue',
+  )
+}
 writeFileSync(join(distDir, 'index.d.ts'), [
   nativeDeclaration.trimEnd(), '', carrierMarker,
   ...win32CleanupDeclarations,

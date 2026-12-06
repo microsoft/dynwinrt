@@ -2282,10 +2282,17 @@ fn project_delegate_with_names(
             && reference.name != iface.name
             && !delegate_sigs.contains_key(&reference.name)
         {
-            imports.push(format_type_import_projected(
-                &reference.name,
-                reference.kind,
-            ));
+            // Delegate modules never reference an imported interface's `IID_*`
+            // (all ABI signatures inline `WinGuid.parse(...)`). Importing only
+            // the class/interface symbol avoids eager top-level `require()`
+            // cycles with interfaces whose events depend on this delegate.
+            imports.push(ProjectedImport {
+                symbols: vec![reference.name.clone()],
+                from: format!("./{}.js", reference.name),
+                runtime_only: false,
+                dts_only: false,
+                is_runtime_package: false,
+            });
         }
     }
     for name in interface_generics(context, iface) {

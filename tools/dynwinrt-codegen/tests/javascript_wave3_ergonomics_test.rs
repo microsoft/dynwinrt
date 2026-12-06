@@ -99,10 +99,18 @@ fn wave3_generated_declarations_pass_strict_tsc_positive_and_negative_checks() {
 import {
     DynWinRtValue,
     PropertyType,
+    WINRT_EPOCH_OFFSET_TICKS,
+    WINRT_TICKS_PER_MILLISECOND,
+    WINRT_TICKS_PER_SECOND,
+    dateToWinrtDateTime,
+    msToWinrtTimeSpan,
     objectValueView,
     toWinrtObject,
     typedPropertyValue,
     unboxObject,
+    winrtDateTimeToDate,
+    winrtDateTimeToEpochMs,
+    winrtTimeSpanToMs,
 } from '@microsoft/dynwinrt';
 import {
     Accelerometer,
@@ -276,6 +284,13 @@ function checkB12AndB02(uri: Uri, ps: PropertySet, raw: DynWinRtValue, sm: Strin
 
     const dt = cal.getDateTime();
     cal.setDateTime(dt);
+    const convertedDt = dateToWinrtDateTime(new Date(0));
+    const backDate: Date = winrtDateTimeToDate(convertedDt);
+    const backMs: number = winrtDateTimeToEpochMs(convertedDt);
+    const ts = msToWinrtTimeSpan(250);
+    const tsMs: number = winrtTimeSpanToMs(ts);
+    const ticks: bigint = WINRT_TICKS_PER_MILLISECOND + WINRT_TICKS_PER_SECOND + WINRT_EPOCH_OFFSET_TICKS;
+    void [backDate, backMs, tsMs, ticks];
 
     releaseProjected(s4);
     releaseProjected(s3);
@@ -406,12 +421,32 @@ try {
     assert.equal(ips.delete('nonexistent'), false);
     ips.offMapChanged(unsub);
 
-    // Read-only IMapView via objectValueView.
+    // Read-only IMapView via objectValueView (including direct `.values()` delegation without reading keys via `entries()`).
     const roMap = ps.getView();
     const roView = objectValueView(roMap);
     assert.equal(roView.get('name'), 'dynwinrt');
     assert.equal(roView.get('missing'), undefined);
     assert.equal(typeof roView.set, 'undefined');
+    let valuesCalled = 0;
+    let entriesCalled = 0;
+    const spiedMap = Object.assign(Object.create(Object.getPrototypeOf(roMap)), {
+        _obj: roMap._obj,
+        values() {
+            valuesCalled += 1;
+            return roMap.values();
+        },
+        entries() {
+            entriesCalled += 1;
+            return roMap.entries();
+        },
+    });
+    const unboxedValues = [...objectValueView(spiedMap).values()];
+    assert.equal(valuesCalled, 1);
+    assert.equal(entriesCalled, 0);
+    assert.equal(unboxedValues.length, roMap.size);
+    for (const v of unboxedValues) {
+        if (v && typeof v === 'object' && typeof v.release === 'function') v.release();
+    }
 
     // Non-Object map (StringMap) rejected by objectValueView.
     const sm = new StringMap();
@@ -670,6 +705,265 @@ assert.ok(w._obj);
     assert!(
         check.status.success(),
         "nullable constructor check failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
+
+#[test]
+fn storage_file_closure_has_no_cjs_event_cycle_when_loading_derived_interface_first() {
+    let Some(winmd) = support::resolve_windows_winmd() else {
+        eprintln!("Skipping Windows SDK test: Windows.winmd not found");
+        return;
+    };
+
+    let temp = support::TempDir::new("storage-file-cjs-cycle");
+    let dir = temp.path();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args([
+            "generate",
+            "--namespace",
+            "Windows.Storage",
+            "--class-name",
+            "StorageFile",
+            "--lang",
+            "js",
+            "--winmd",
+        ])
+        .arg(&winmd)
+        .arg("--output")
+        .arg(dir)
+        .output()
+        .expect("run dynwinrt-codegen on Windows.Storage.StorageFile");
+    assert!(
+        output.status.success(),
+        "dynwinrt-codegen failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // 1. Static source assertions: delegate file has no eager require on
+    //    IStorageQueryResultBase, and event host interfaces access event
+    //    IID_* / *_PARAM_TYPES lazily.
+    let q2_path = dir.join("windows/storage/search/IStorageFileQueryResult2.js");
+    let qbase_path = dir.join("windows/storage/search/IStorageQueryResultBase.js");
+    let q2_src = fs::read_to_string(&q2_path).expect("read IStorageFileQueryResult2.js");
+    let qbase_src = fs::read_to_string(&qbase_path).expect("read IStorageQueryResultBase.js");
+    let foundation_dir = dir.join("windows/foundation");
+    let delegate_path = fs::read_dir(&foundation_dir)
+        .expect("read windows/foundation")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with("TypedEventHandler_WindowsStorageSearchIStorageQueryResultBase_")
+                    && n.ends_with(".js")
+            })
+        })
+        .expect("TypedEventHandler for IStorageQueryResultBase should be generated");
+    let delegate_stem = delegate_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .expect("delegate stem")
+        .to_string();
+    let delegate_src = fs::read_to_string(&delegate_path).expect("read delegate js");
+
+    assert!(
+        !delegate_src.contains("\nrequire('./../storage/search/IStorageQueryResultBase.js');"),
+        "delegate must not emit top-level eager require for unused interface IID:\n{delegate_src}"
+    );
+    assert!(
+        !q2_src.contains(&format!("const {{ IID_{delegate_stem}")),
+        "IStorageFileQueryResult2 must access event IID/PARAM_TYPES lazily:\n{q2_src}"
+    );
+    assert!(
+        !qbase_src.contains(&format!("const {{ IID_{delegate_stem}")),
+        "IStorageQueryResultBase must access event IID/PARAM_TYPES lazily:\n{qbase_src}"
+    );
+    assert!(
+        q2_src.contains(&format!("__get_IID_{delegate_stem}()"))
+            && q2_src.contains(&format!("__get_{delegate_stem}_PARAM_TYPES()")),
+        "IStorageFileQueryResult2 should call lazy getters for event delegate constants:\n{q2_src}"
+    );
+    assert!(
+        qbase_src.contains(&format!("__get_IID_{delegate_stem}()"))
+            && qbase_src.contains(&format!("__get_{delegate_stem}_PARAM_TYPES()")),
+        "IStorageQueryResultBase should call lazy getters for event delegate constants:\n{qbase_src}"
+    );
+
+    // 2. Runtime Node check with a mock runtime that spies on DynWinRtDelegate.create
+    //    AND checks the entire closure has zero eager destructuring cycles.
+    let mock_pkg = dir.join("node_modules/@microsoft/dynwinrt");
+    fs::create_dir_all(&mock_pkg).unwrap();
+    fs::write(
+        mock_pkg.join("package.json"),
+        r#"{"name":"@microsoft/dynwinrt","main":"index.js"}"#,
+    )
+    .unwrap();
+    fs::write(
+        mock_pkg.join("index.js"),
+        r#"
+const createdDelegates = [];
+const makeVal = () => ({
+  isNull: () => false,
+  cast: () => makeVal(),
+  release: () => {},
+});
+const iface = {
+  addMethod() { return this; },
+  method() { return { invoke: () => makeVal() }; },
+};
+const makeType = (label) => ({ label, iid: () => ({ guid: label }) });
+module.exports = {
+  __createdDelegates: createdDelegates,
+  DynWinRtType: {
+    registerInterface: () => iface,
+    hstring: () => makeType('hstring'),
+    object: () => makeType('object'),
+    boolType: () => makeType('bool'),
+    i8Type: () => makeType('i8'),
+    u8: () => makeType('u8'),
+    i16: () => makeType('i16'),
+    u16: () => makeType('u16'),
+    i32: () => makeType('i32'),
+    u32: () => makeType('u32'),
+    i64: () => makeType('i64'),
+    u64: () => makeType('u64'),
+    f32: () => makeType('f32'),
+    f64: () => makeType('f64'),
+    char16: () => makeType('char16'),
+    guidType: () => makeType('guid'),
+    hresult: () => makeType('hresult'),
+    runtimeClass: (n) => makeType('rc:' + n),
+    interface: (id) => makeType('iface:' + id.guid),
+    delegate: (id) => makeType('del:' + id.guid),
+    parameterized: (id, args) => makeType('param:' + id.guid + ':' + args.length),
+    structType: (n) => makeType('struct:' + n),
+    enumType: (n) => makeType('enum:' + n),
+    arrayType: (t) => makeType('arr:' + t.label),
+    iAsyncAction: () => makeType('asyncAction'),
+    iAsyncActionWithProgress: () => makeType('asyncActionP'),
+    iAsyncOperation: () => makeType('asyncOp'),
+    iAsyncOperationWithProgress: () => makeType('asyncOpP'),
+  },
+  DynWinRtMethodSig: class {
+    addIn() { return this; }
+    addOut() { return this; }
+    addOutFill() { return this; }
+  },
+  DynWinRtValue: class DynWinRtValue {
+    static activationFactory() { return makeVal(); }
+    static nullValue() { return makeVal(); }
+    static hstring(s) { return s; }
+  },
+  DynWinRtArray: class {},
+  DynWinRtStruct: { create: () => makeVal() },
+  DynWinRtDelegate: {
+    create(iid, paramTypes, cb) {
+      createdDelegates.push({ iid, paramTypes, cb });
+      return { toValue: () => makeVal(), release: () => {} };
+    },
+  },
+  DynWinRtDelegateMethod: { create: () => ({ invoke: () => [] }) },
+  DynWinRtInterfacePlan: { create: () => ({}) },
+  DynWinRtImplementation: class {},
+  DynWinRtImplementationHandle: class {},
+  WinGuid: { parse: (s) => ({ guid: s }) },
+};
+"#,
+    )
+    .unwrap();
+
+    let node_script = format!(
+        r#"
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const warnings = [];
+process.on('warning', (w) => warnings.push(String(w)));
+
+// Load IStorageFileQueryResult2 FIRST (previously triggered the CJS cycle).
+const q2Mod = require('./windows/storage/search/IStorageFileQueryResult2.js');
+const qbaseMod = require('./windows/storage/search/IStorageQueryResultBase.js');
+const delMod = require('./windows/foundation/{delegate_stem}.js');
+const rt = require('@microsoft/dynwinrt');
+
+assert.ok(q2Mod.IID_IStorageFileQueryResult2, 'IID_IStorageFileQueryResult2 defined');
+assert.ok(qbaseMod.IID_IStorageQueryResultBase, 'IID_IStorageQueryResultBase defined');
+assert.ok(delMod.IID_{delegate_stem}, 'delegate IID defined');
+assert.ok(Array.isArray(delMod.{delegate_stem}_PARAM_TYPES), 'delegate PARAM_TYPES defined');
+assert.equal(delMod.{delegate_stem}_PARAM_TYPES.length, 2);
+
+// Subscribe on both IStorageQueryResultBase and IStorageFileQueryResult2 and verify
+// DynWinRtDelegate.create receives defined IID and PARAM_TYPES (never undefined).
+const fakeObj = {{ isNull: () => false, cast: () => fakeObj, release: () => {{}} }};
+const qbaseInst = Object.assign(Object.create(qbaseMod.IStorageQueryResultBase.prototype), {{ _obj: fakeObj }});
+const q2Inst = Object.assign(Object.create(q2Mod.IStorageFileQueryResult2.prototype), {{ _obj: fakeObj }});
+qbaseInst.onContentsChanged(() => {{}});
+q2Inst.onContentsChanged(() => {{}});
+assert.equal(rt.__createdDelegates.length, 2);
+for (const entry of rt.__createdDelegates) {{
+  assert.strictEqual(entry.iid, delMod.IID_{delegate_stem});
+  assert.strictEqual(entry.paramTypes, delMod.{delegate_stem}_PARAM_TYPES);
+}}
+
+// Also scan every generated .js file in the StorageFile closure for any eager
+// top-level destructuring cycle.
+const files = [];
+(function walk(d) {{
+  for (const ent of fs.readdirSync(d, {{ withFileTypes: true }})) {{
+    if (ent.name === 'node_modules') continue;
+    const p = path.join(d, ent.name);
+    if (ent.isDirectory()) walk(p);
+    else if (ent.name.endsWith('.js') && ent.name !== 'index.js' && ent.name !== 'lifetime.js') files.push(p);
+  }}
+}})(process.cwd());
+const graph = new Map();
+for (const f of files) {{
+  const edges = [];
+  for (const line of fs.readFileSync(f, 'utf8').split('\n')) {{
+    let m = line.match(/^const \{{ ([^}}]+) \}} = require\('(\.[^']+)'\);/);
+    if (m) {{ edges.push({{ target: path.resolve(path.dirname(f), m[2]), hasDestructure: true }}); continue; }}
+    m = line.match(/^require\('(\.[^']+)'\);/);
+    if (m) {{ edges.push({{ target: path.resolve(path.dirname(f), m[1]), hasDestructure: false }}); }}
+  }}
+  graph.set(f, edges);
+}}
+const visited = new Set();
+const cycles = [];
+function dfs(u, stack, edgeStack) {{
+  const idx = stack.indexOf(u);
+  if (idx !== -1) {{
+    if (edgeStack.slice(idx).some((e) => e.hasDestructure)) cycles.push(stack.slice(idx));
+    return;
+  }}
+  if (visited.has(u)) return;
+  stack.push(u);
+  for (const e of (graph.get(u) || [])) {{
+    edgeStack.push(e);
+    dfs(e.target, stack, edgeStack);
+    edgeStack.pop();
+  }}
+  stack.pop();
+  visited.add(u);
+}}
+for (const f of files) dfs(f, [], []);
+assert.equal(cycles.length, 0, 'expected zero eager CJS destructuring cycles');
+assert.deepEqual(warnings, [], 'expected zero Node.js warnings');
+"#
+    );
+
+    let check = Command::new("node")
+        .arg("-e")
+        .arg(&node_script)
+        .current_dir(dir)
+        .output()
+        .expect("run node CJS cycle regression test");
+    assert!(
+        check.status.success(),
+        "StorageFile CJS cycle regression test failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&check.stdout),
         String::from_utf8_lossy(&check.stderr)
     );

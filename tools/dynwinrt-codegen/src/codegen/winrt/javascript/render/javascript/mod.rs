@@ -583,8 +583,10 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                         if let Some(guard) = &legacy.runtime_guard {
                             out.push_str(&format!("            {guard}\n"));
                         }
+                        let iid_ref = ref_marker(&format!("IID_{name}"));
+                        let param_types_ref = ref_marker(&format!("{name}_PARAM_TYPES"));
                         out.push_str(&format!(
-                            "            const owner = DynWinRtDelegate.create(IID_{name}, {name}_PARAM_TYPES, {});\n            try {{ __handlerValue = owner.toValue(); }} finally {{ owner.release(); }}\n        }} else {{\n            __handlerValue = {create}(callback);\n        }}\n",
+                            "            const owner = DynWinRtDelegate.create({iid_ref}, {param_types_ref}, {});\n            try {{ __handlerValue = owner.toValue(); }} finally {{ owner.release(); }}\n        }} else {{\n            __handlerValue = {create}(callback);\n        }}\n",
                             legacy.callback
                         ));
                     } else {
