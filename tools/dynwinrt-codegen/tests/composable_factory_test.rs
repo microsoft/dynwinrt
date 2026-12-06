@@ -1509,6 +1509,25 @@ del alias
 gc.collect()
 assert ap_ref() is None
 assert fixture.inner_drops == 4
+
+# 6. If `_set_native` raises midway during composed construction, `_composed_owner`
+#    disconnects and native handles are released immediately (no GC needed).
+class FailingSetNativePanel(BasePanel):
+    def _set_native(self, obj, _allow_native_overrides=False, _composition_owner=None):
+        super()._set_native(
+            obj,
+            _allow_native_overrides=_allow_native_overrides,
+            _composition_owner=_composition_owner,
+        )
+        raise RuntimeError("boom after _set_native")
+
+try:
+    FailingSetNativePanel("fail-init")
+except RuntimeError as exc:
+    assert "boom after _set_native" in str(exc)
+else:
+    raise AssertionError("FailingSetNativePanel should have raised")
+assert fixture.inner_drops == 5
 print("GENERATED_COMPOSABLE_RUNTIME_OK")
 "#,
             root = scratch.display(),
@@ -1669,4 +1688,366 @@ print("BASELINE_COMPAT_OK")
     assert!(root_after_www.contains("composable-overrides"));
 
     let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn overridable_super_registration_preserves_interleaved_winmd_param_order_and_releases_base() {
+    use dynwinrt_codegen::codegen::python;
+    use dynwinrt_codegen::types::{TypeIdentity, TypeIdentityKind};
+    use std::process::Command;
+
+    let i32_array = TypeMeta::Array(Box::new(TypeMeta::I32));
+    let widget_type = TypeMeta::RuntimeClass {
+        namespace: "Tests".into(),
+        name: "InterleavedWidget".into(),
+        default_interface: Some(Box::new(TypeMeta::Interface {
+            namespace: "Tests".into(),
+            name: "IInterleavedWidget".into(),
+            iid: "11111111-2222-3333-4444-555555555551".into(),
+        })),
+    };
+    let class = ClassMeta {
+        name: "InterleavedWidget".into(),
+        namespace: "Tests".into(),
+        full_name: "Tests.InterleavedWidget".into(),
+        default_interface: Some(InterfaceMeta {
+            name: "IInterleavedWidget".into(),
+            namespace: "Tests".into(),
+            iid: "11111111-2222-3333-4444-555555555551".into(),
+            ..Default::default()
+        }),
+        factory_interfaces: vec![InterfaceMeta {
+            name: "IInterleavedWidgetFactory".into(),
+            namespace: "Tests".into(),
+            iid: "11111111-2222-3333-4444-555555555552".into(),
+            methods: vec![MethodMeta {
+                name: "CreateInstance".into(),
+                raw_name: "CreateInstance".into(),
+                vtable_index: 6,
+                params: vec![
+                    ParamMeta {
+                        name: "baseInterface".into(),
+                        typ: TypeMeta::Object,
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "innerInterface".into(),
+                        typ: TypeMeta::Object,
+                        direction: ParamDirection::Out,
+                    },
+                ],
+                return_type: Some(widget_type),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        overridable_interfaces: vec![InterfaceMeta {
+            name: "IInterleavedOverrides".into(),
+            namespace: "Tests".into(),
+            iid: "11111111-2222-3333-4444-555555555553".into(),
+            methods: vec![MethodMeta {
+                name: "FillAndSplit".into(),
+                raw_name: "FillAndSplit".into(),
+                vtable_index: 6,
+                params: vec![
+                    ParamMeta {
+                        name: "outCount".into(),
+                        typ: TypeMeta::I32,
+                        direction: ParamDirection::Out,
+                    },
+                    ParamMeta {
+                        name: "buffer".into(),
+                        typ: i32_array.clone(),
+                        direction: ParamDirection::OutFill,
+                    },
+                    ParamMeta {
+                        name: "scale".into(),
+                        typ: TypeMeta::I32,
+                        direction: ParamDirection::In,
+                    },
+                ],
+                return_type: Some(TypeMeta::Bool),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        constructors: vec![ConstructorMeta {
+            kind: ConstructorKind::ProtectedComposition,
+            factory_interface: Some(TypeRef {
+                namespace: "Tests".into(),
+                name: "IInterleavedWidgetFactory".into(),
+                kind: TypeKind::Interface,
+            }),
+        }],
+        ..Default::default()
+    };
+
+    let context = python::PythonProjectionContext::packaged([TypeIdentity::named(
+        TypeIdentityKind::Class,
+        "Tests",
+        "InterleavedWidget",
+    )])
+    .unwrap();
+    let py = python::generate_class(&context, &class, &HashSet::new());
+
+    // Exact WinMD parameter order must be preserved in BOTH interface registration and override spec:
+    // out(i32) -> out_fill(i32[]) -> in(i32) -> out(bool).
+    let expected_sig = "DynWinRTMethodSig().add_out(DynWinRTType.i32_type()).add_out_fill(DynWinRTType.array_type(DynWinRTType.i32_type())).add_in(DynWinRTType.i32_type()).add_out(DynWinRTType.bool_type())";
+    assert!(
+        py.contains(&format!(".add_method(\"FillAndSplit\", {expected_sig})")),
+        "overridable registration must preserve exact WinMD parameter order:\n{py}"
+    );
+    assert!(
+        py.contains(&format!("lambda: {expected_sig}")),
+        "override spec must use identical WinMD parameter order:\n{py}"
+    );
+    // Base super() method must deterministically release `_base` in finally.
+    assert!(
+        py.contains("_base = self._obj.cast_base(IID_IInterleavedOverrides)"),
+        "super() base method should bind `_base`:\n{py}"
+    );
+    assert!(
+        py.contains("finally:\n            _base.release()"),
+        "super() base method should release `_base` in finally:\n{py}"
+    );
+    // Composed constructor must disconnect owner and release handles if `_set_native` raises.
+    assert!(
+        py.contains("_composed_owner.disconnect()"),
+        "composed __init__ should disconnect `_composed_owner` on failure:\n{py}"
+    );
+
+    // Execute generated module against a minimal Python fake verifying runtime signature order,
+    // `super().fill_and_split(capacity, scale)` call + `_base.release()` (on both success and error),
+    // and composed `__init__` cleanup when `_set_native` raises.
+    let scratch =
+        std::env::temp_dir().join(format!("dynwinrt-interleaved-super-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let pkg = scratch.join("interpkg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("_runtime.py"),
+        python::generate_runtime_support_module(),
+    )
+    .unwrap();
+    let widget_mod = context.implementation_module_for_named(
+        TypeIdentityKind::Class,
+        "Tests",
+        "InterleavedWidget",
+    );
+    std::fs::write(pkg.join(format!("{widget_mod}.py")), &py).unwrap();
+    std::fs::write(
+        pkg.join("__init__.py"),
+        python::generate_index(&context, std::slice::from_ref(&class), &[], &[]),
+    )
+    .unwrap();
+
+    let python_exe = common::resolve_python();
+    let probe = format!(
+        r#"import sys, types
+
+registered = {{}}
+base_releases = []
+owner_disconnects = []
+handle_releases = []
+invoke_should_raise = False
+
+class FakeSig:
+    def __init__(self):
+        self.steps = []
+    def add_in(self, t):
+        self.steps.append(("in", t)); return self
+    def add_out(self, t):
+        self.steps.append(("out", t)); return self
+    def add_out_fill(self, t):
+        self.steps.append(("out_fill", t)); return self
+
+class FakeMethod:
+    def __init__(self, sig):
+        self.sig = sig
+    def invoke_all(self, obj, args):
+        if invoke_should_raise:
+            raise RuntimeError("native boom")
+        # args[0] is fill buffer array (len=3), args[1] is scale=10
+        assert len(args) == 2
+        cap = len(args[0].values)
+        scale = args[1].val
+        return [
+            FakeValue(cap),
+            FakeValue([FakeValue(i * scale) for i in range(cap)], is_array=True),
+            FakeValue(True),
+        ]
+    def invoke_composed_with_plan(self, factory, args, outer_idx, inner_idx, inst_idx, agile, overrides):
+        return (FakeValue("raw", tag="composed_obj"), FakeOwner())
+
+class FakeReg:
+    def __init__(self, name):
+        self.name = name
+        self.methods = {{}}
+        self.next_slot = 6
+    def add_method(self, name, sig):
+        self.methods[self.next_slot] = (name, sig)
+        self.next_slot += 1
+        return self
+    def method(self, slot):
+        return FakeMethod(self.methods[slot][1])
+
+class FakeType:
+    @staticmethod
+    def register_interface(name, iid):
+        r = FakeReg(name)
+        registered[name] = r
+        return r
+    @staticmethod
+    def i32_type(): return "i32"
+    @staticmethod
+    def bool_type(): return "bool"
+    @staticmethod
+    def object(): return "object"
+    @staticmethod
+    def array_type(elem): return f"array({{elem}})"
+    @staticmethod
+    def interface(iid): return f"iface({{iid}})"
+    @staticmethod
+    def runtime_class(name, default): return f"rc({{name}})"
+
+class FakeArray:
+    def __init__(self, values):
+        self.values = list(values)
+    @staticmethod
+    def from_object_values(values, elem_type):
+        return FakeArray(values)
+    def to_value(self):
+        return FakeValue(self.values, is_array=True)
+    def to_values(self):
+        return list(self.values)
+
+class FakeValue:
+    def __init__(self, val, *, is_array=False, tag="val"):
+        self.val = val
+        self.values = val if is_array else []
+        self.tag = tag
+        self.released = False
+    @staticmethod
+    def from_i32(v): return FakeValue(v)
+    @staticmethod
+    def from_bool(v): return FakeValue(v)
+    @staticmethod
+    def null_value(): return FakeValue(None)
+    def to_i32(self): return self.val
+    def to_number(self): return self.val
+    def to_bool(self): return self.val
+    def as_array(self): return FakeArray(self.values)
+    def is_null(self): return self.val is None
+    def cast(self, iid): return FakeValue("casted", tag="casted_obj")
+    def cast_base(self, iid):
+        return FakeValue("base", tag="base_view")
+    def release(self):
+        self.released = True
+        if self.tag == "base_view":
+            base_releases.append(self)
+        else:
+            handle_releases.append(self.tag)
+    def _transfer_composition_gc(self, src): pass
+    def _attach_composition_gc(self, owner): pass
+
+class FakeOwner:
+    def disconnect(self):
+        owner_disconnects.append(True)
+
+stub_mod = types.ModuleType("dynwinrt")
+stub_mod._require_runtime_contract = lambda *a, **kw: None
+stub_mod.register_xaml_runtime_class = lambda *a, **kw: None
+stub_mod.DynWinRTType = FakeType
+stub_mod.DynWinRTMethodSig = FakeSig
+stub_mod.DynWinRTValue = FakeValue
+stub_mod.DynWinRTArray = FakeArray
+stub_mod.DynWinRTStruct = object
+stub_mod.DynWinRtDelegate = object
+stub_mod.DynWinRTOverrideInterface = object
+stub_mod.WinGUID = types.SimpleNamespace(parse=lambda s: s)
+stub_mod.DynWinRTInterfacePlan = object
+stub_mod.DynWinRTImplementationMethod = object
+stub_mod.DynWinRTImplementation = object
+stub_mod.DynWinRTImplementationDescriptor = object
+stub_mod.DynWinRTImplementationHandle = object
+stub_inner = types.ModuleType("dynwinrt.dynwinrt")
+for name in [
+    "_dynwinrt_array", "_dynwinrt_datetime_to_ticks", "_dynwinrt_guid",
+    "_dynwinrt_map", "_dynwinrt_new_vector", "_dynwinrt_ticks_to_datetime", "_dynwinrt_ticks_to_timedelta",
+    "_dynwinrt_timedelta_to_ticks", "_dynwinrt_cache_projected", "_dynwinrt_projected_from_native",
+    "_dynwinrt_track_projected", "_dynwinrt_uuid", "_dynwinrt_vector",
+    "_dynwinrt_wrap_delegate_callback", "_active_projected_lifetime_scope",
+]:
+    setattr(stub_inner, name, lambda *a, **kw: None)
+stub_inner._dynwinrt_bind_overload = lambda params, args, kwargs: () if not args and not kwargs else None
+stub_impl = types.ModuleType("dynwinrt._implementation")
+stub_impl._implementation_check = lambda value, cond, label: value if cond else (_ for _ in ()).throw(TypeError(label))
+stub_impl._implementation_scalar = lambda value, kind, label: value
+stub_impl._implementation_field = lambda d, key, label: d[key]
+stub_impl._implementation_array = lambda values, *a, **kw: list(values)
+stub_impl._implementation_make_factory = lambda *a, **kw: None
+stub_impl._implementation_sync = lambda value, label: value
+stub_impl._implementation_void = lambda value, label: []
+stub_impl._override_make_interface = lambda *a, **kw: None
+stub_mod.dynwinrt = stub_inner
+sys.modules["dynwinrt"] = stub_mod
+sys.modules["dynwinrt.dynwinrt"] = stub_inner
+sys.modules["dynwinrt._implementation"] = stub_impl
+
+sys.path.insert(0, r"{root}")
+from interpkg import InterleavedWidget
+
+# 1. Verify exact WinMD order in registered overridable interface.
+name, sig = registered["IInterleavedOverrides"].methods[6]
+assert name == "FillAndSplit"
+assert sig.steps == [("out", "i32"), ("out_fill", "array(i32)"), ("in", "i32"), ("out", "bool")], sig.steps
+
+# 2. Verify super().fill_and_split(3, 10) works and releases `_base` on both success and failure.
+w = object.__new__(InterleavedWidget)
+w._obj = FakeValue("primary", tag="primary")
+res = w.fill_and_split(3, 10)
+assert res == {{"out_count": 3, "buffer": [0, 10, 20], "result": True}}, res
+assert len(base_releases) == 1
+
+invoke_should_raise = True
+try:
+    w.fill_and_split(2, 5)
+except RuntimeError:
+    pass
+else:
+    raise AssertionError("expected native boom")
+assert len(base_releases) == 2
+
+# 3. Verify composed __init__ cleans up owner + partial `_obj` + `_composed_obj` when `_set_native` fails.
+class BrokenSub(InterleavedWidget):
+    def _set_native(self, obj, _allow_native_overrides=False, _composition_owner=None):
+        super()._set_native(obj, _allow_native_overrides=_allow_native_overrides, _composition_owner=_composition_owner)
+        raise RuntimeError("set_native failed")
+
+InterleavedWidget._get_f_IInterleavedWidgetFactory = staticmethod(lambda: FakeValue("factory", tag="factory"))
+try:
+    BrokenSub()
+except RuntimeError as exc:
+    assert "set_native failed" in str(exc)
+else:
+    raise AssertionError("expected set_native failed")
+assert owner_disconnects == [True]
+assert "casted_obj" in handle_releases
+assert "composed_obj" in handle_releases
+print("INTERLEAVED_SUPER_AND_CLEANUP_OK")
+"#,
+        root = scratch.display(),
+    );
+    let run = Command::new(&python_exe)
+        .args(["-c", &probe])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&scratch);
+    assert!(
+        run.status.success(),
+        "Interleaved super() & cleanup probe failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run.stdout).contains("INTERLEAVED_SUPER_AND_CLEANUP_OK"));
 }

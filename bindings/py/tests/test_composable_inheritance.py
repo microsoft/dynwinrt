@@ -874,4 +874,19 @@ def test_dual_handle_wrapper_gc_and_aliases_on_either_handle():
     assert p_ref() is None
     assert fixture.inner_drops == 4
 
+    # (e) Transferring composition GC into a released or non-Object value is a safe no-op
+    #     that must not steal the link or drift live_count.
+    p = DualHandlePanel("transfer-guard")
+    p_ref = weakref.ref(p)
+    scalar = DynWinRTValue.from_i32(42)
+    scalar._transfer_composition_gc(p._obj)
+    released = p._obj.cast(iid_panel)
+    released.release()
+    released._transfer_composition_gc(p._obj)
+    del scalar, released, p
+    gc.collect()
+    assert p_ref() is None
+    assert fixture.inner_drops == 5
+
+
 

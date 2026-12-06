@@ -581,14 +581,20 @@ impl CompositionState {
             self.add_ref();
             return S_OK;
         }
-        if self.agile && *iid == windows_core::imp::IAgileObject::IID {
-            *result = identity;
-            self.add_ref();
-            return S_OK;
+        if *iid == windows_core::imp::IAgileObject::IID {
+            if self.agile {
+                *result = identity;
+                self.add_ref();
+                return S_OK;
+            }
+            return E_NOINTERFACE;
         }
-        if self.agile && *iid == windows_core::imp::IMarshal::IID {
-            self.add_ref();
-            return windows_core::imp::marshaler(core::mem::transmute(identity), result);
+        if *iid == windows_core::imp::IMarshal::IID {
+            if self.agile {
+                self.add_ref();
+                return windows_core::imp::marshaler(core::mem::transmute(identity), result);
+            }
+            return E_NOINTERFACE;
         }
         if let Some(local) = local(iid) {
             *result = local;
@@ -643,7 +649,25 @@ impl CompositionState {
 #[repr(C)]
 struct GenericOuter {
     vtable: *const IInspectableVtbl,
-    state: CompositionState,
+    agile: bool,
+    inner: Mutex<Option<IUnknown>>,
+    weak_source: Box<identity::WeakSource<GenericOuter>>,
+}
+
+// Safety: `GenericOuter` holds immutable/synchronized fields (`Mutex`, atomic
+// `Arc` refcount). When `agile == false`, `IAgileObject`/`IMarshal` return
+// `E_NOINTERFACE` and `IWeakReference` is apartment-bound.
+unsafe impl Send for GenericOuter {}
+unsafe impl Sync for GenericOuter {}
+
+impl identity::ComIdentity for GenericOuter {
+    unsafe fn query_interface(
+        this: *mut c_void,
+        iid: *const GUID,
+        result: *mut *mut c_void,
+    ) -> HRESULT {
+        Self::query_interface(this, iid, result)
+    }
 }
 
 static GENERIC_OUTER_VTABLE: IInspectableVtbl = IInspectableVtbl {
@@ -659,11 +683,22 @@ static GENERIC_OUTER_VTABLE: IInspectableVtbl = IInspectableVtbl {
 
 impl GenericOuter {
     fn create(agile: bool) -> IUnknown {
-        let outer = Box::new(Self {
+        let weak_policy = if agile {
+            identity::WeakReferencePolicy::Agile
+        } else {
+            identity::WeakReferencePolicy::ApartmentBound(thread::current().id())
+        };
+        let mut outer = Arc::new(Self {
             vtable: &GENERIC_OUTER_VTABLE,
-            state: CompositionState::new(agile),
+            agile,
+            inner: Mutex::new(None),
+            weak_source: Box::new(identity::WeakSource::new_with_policy(weak_policy)),
         });
-        unsafe { IUnknown::from_raw(Box::into_raw(outer).cast()) }
+        let owner_ptr = Arc::as_ptr(&outer).cast_mut();
+        let unpublished =
+            Arc::get_mut(&mut outer).expect("freshly allocated GenericOuter has unique ownership");
+        unpublished.weak_source.owner = owner_ptr;
+        unsafe { IUnknown::from_raw(Arc::into_raw(outer).cast_mut().cast()) }
     }
 }
 
@@ -913,14 +948,20 @@ impl DynamicOuter {
                 identity::add_ref::<Self>(this);
                 return S_OK;
             }
-            if owner.agile && *iid == windows_core::imp::IAgileObject::IID {
-                *result = this;
-                identity::add_ref::<Self>(this);
-                return S_OK;
+            if *iid == windows_core::imp::IAgileObject::IID {
+                if owner.agile {
+                    *result = this;
+                    identity::add_ref::<Self>(this);
+                    return S_OK;
+                }
+                return E_NOINTERFACE;
             }
-            if owner.agile && *iid == windows_core::imp::IMarshal::IID {
-                identity::add_ref::<Self>(this);
-                return windows_core::imp::marshaler(IUnknown::from_raw(this), result);
+            if *iid == windows_core::imp::IMarshal::IID {
+                if owner.agile {
+                    identity::add_ref::<Self>(this);
+                    return windows_core::imp::marshaler(IUnknown::from_raw(this), result);
+                }
+                return E_NOINTERFACE;
             }
             if let Some(index) = owner
                 .local_iids
@@ -1336,40 +1377,89 @@ impl GenericOuter {
         &*(this as *const Self)
     }
 
+    fn set_inner(&self, inner: IUnknown) -> windows_core::Result<()> {
+        let mut slot = self
+            .inner
+            .lock()
+            .map_err(|_| windows_core::Error::from_hresult(E_FAIL))?;
+        if slot.is_some() {
+            return Err(windows_core::Error::from_hresult(E_UNEXPECTED));
+        }
+        *slot = Some(inner);
+        Ok(())
+    }
+
+    fn inner(&self) -> std::result::Result<Option<IUnknown>, HRESULT> {
+        self.inner
+            .lock()
+            .map(|inner| inner.clone())
+            .map_err(|_| E_FAIL)
+    }
+
     unsafe extern "system" fn query_interface(
         this: *mut c_void,
         iid: *const GUID,
         result: *mut *mut c_void,
     ) -> HRESULT {
-        match catch_unwind(AssertUnwindSafe(|| {
-            Self::from_ptr(this)
-                .state
-                .query_interface(this, iid, result, |_| None)
+        if result.is_null() {
+            return E_POINTER;
+        }
+        *result = ptr::null_mut();
+        if iid.is_null() {
+            return E_POINTER;
+        }
+        let owner = identity::pin::<Self>(this);
+        let hr = match catch_unwind(AssertUnwindSafe(|| {
+            let iid = &*iid;
+            if *iid == IUnknown::IID || *iid == IInspectable::IID {
+                *result = this;
+                identity::add_ref::<Self>(this);
+                return S_OK;
+            }
+            if *iid == windows_core::imp::IAgileObject::IID {
+                if owner.agile {
+                    *result = this;
+                    identity::add_ref::<Self>(this);
+                    return S_OK;
+                }
+                return E_NOINTERFACE;
+            }
+            if *iid == windows_core::imp::IMarshal::IID {
+                if owner.agile {
+                    identity::add_ref::<Self>(this);
+                    return windows_core::imp::marshaler(IUnknown::from_raw(this), result);
+                }
+                return E_NOINTERFACE;
+            }
+            if *iid == IWeakReferenceSource::IID {
+                *result = ptr::from_ref(owner.weak_source.as_ref()).cast_mut().cast();
+                identity::add_ref::<Self>(this);
+                return S_OK;
+            }
+            let Some(inner) = (match owner.inner() {
+                Ok(inner) => inner,
+                Err(hr) => return hr,
+            }) else {
+                return E_NOINTERFACE;
+            };
+            query_forwarded_inner(&inner, this, iid, result)
         })) {
             Ok(hr) => hr,
             Err(_) => {
-                if !result.is_null() {
-                    *result = ptr::null_mut();
-                }
+                *result = ptr::null_mut();
                 E_FAIL
             }
-        }
+        };
+        drop(owner);
+        hr
     }
 
     unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
-        catch_unwind(AssertUnwindSafe(|| Self::from_ptr(this).state.add_ref())).unwrap_or(0)
+        catch_unwind(AssertUnwindSafe(|| identity::add_ref::<Self>(this))).unwrap_or(0)
     }
 
     unsafe extern "system" fn release(this: *mut c_void) -> u32 {
-        catch_unwind(AssertUnwindSafe(|| {
-            let outer = Self::from_ptr(this);
-            let remaining = outer.state.release();
-            if remaining == 0 {
-                drop(Box::from_raw(this as *mut Self));
-            }
-            remaining
-        }))
-        .unwrap_or(0)
+        identity::release::<Self>(this)
     }
 
     unsafe extern "system" fn get_iids(
@@ -1377,27 +1467,48 @@ impl GenericOuter {
         count: *mut u32,
         result: *mut *mut GUID,
     ) -> HRESULT {
-        catch_unwind(AssertUnwindSafe(|| {
-            Self::from_ptr(this).state.get_iids(&[], count, result)
+        let owner = identity::pin::<Self>(this);
+        let hr = catch_unwind(AssertUnwindSafe(|| {
+            let inner = match owner.inner() {
+                Ok(inner) => inner,
+                Err(hr) => return hr,
+            };
+            combine_iids(inner, &[], count, result)
         }))
-        .unwrap_or(E_FAIL)
+        .unwrap_or(E_FAIL);
+        drop(owner);
+        hr
     }
 
     unsafe extern "system" fn get_runtime_class_name(
         this: *mut c_void,
         result: *mut *mut c_void,
     ) -> HRESULT {
-        catch_unwind(AssertUnwindSafe(|| {
-            Self::from_ptr(this).state.get_runtime_class_name(result)
+        let owner = identity::pin::<Self>(this);
+        let hr = catch_unwind(AssertUnwindSafe(|| {
+            let inner = match owner.inner() {
+                Ok(inner) => inner,
+                Err(hr) => return hr,
+            };
+            inner_runtime_class_name(inner, result)
         }))
-        .unwrap_or(E_FAIL)
+        .unwrap_or(E_FAIL);
+        drop(owner);
+        hr
     }
 
     unsafe extern "system" fn get_trust_level(this: *mut c_void, result: *mut i32) -> HRESULT {
-        catch_unwind(AssertUnwindSafe(|| {
-            Self::from_ptr(this).state.get_trust_level(result)
+        let owner = identity::pin::<Self>(this);
+        let hr = catch_unwind(AssertUnwindSafe(|| {
+            let inner = match owner.inner() {
+                Ok(inner) => inner,
+                Err(hr) => return hr,
+            };
+            inner_trust_level(inner, result)
         }))
-        .unwrap_or(E_FAIL)
+        .unwrap_or(E_FAIL);
+        drop(owner);
+        hr
     }
 }
 
@@ -1443,7 +1554,7 @@ pub fn query_base_interface(object: &IUnknown, iid: &GUID) -> windows_core::Resu
         unsafe { query_delegating_inner_interface(&inner, controlling.as_raw(), iid) }
             .map_err(windows_core::Error::from_hresult)
     } else if ptr::eq(vtable, &GENERIC_OUTER_VTABLE) {
-        let Some(inner) = unsafe { GenericOuter::from_ptr(controlling.as_raw()).state.inner() }
+        let Some(inner) = unsafe { GenericOuter::from_ptr(controlling.as_raw()).inner() }
             .map_err(windows_core::Error::from_hresult)?
         else {
             return Err(windows_core::Error::from_hresult(E_NOINTERFACE));
@@ -1706,9 +1817,7 @@ fn compose_winrt_with_outer(
     validate_nondelegating_inner(&inner, &outer)?;
     let vtable = unsafe { *(outer.as_raw() as *const *const IInspectableVtbl) };
     if ptr::eq(vtable, &GENERIC_OUTER_VTABLE) {
-        unsafe { GenericOuter::from_ptr(outer.as_raw()) }
-            .state
-            .set_inner(inner)?;
+        unsafe { GenericOuter::from_ptr(outer.as_raw()) }.set_inner(inner)?;
     } else if ptr::eq(vtable, &DYNAMIC_OUTER_VTABLE) {
         unsafe { DynamicOuter::from_ptr(outer.as_raw()) }.set_inner(inner)?;
     } else {
@@ -1916,7 +2025,6 @@ mod tests {
         let outer = GenericOuter::create(false);
         let inner = TestInner::create(outer.as_raw(), drops.clone());
         unsafe { GenericOuter::from_ptr(outer.as_raw()) }
-            .state
             .set_inner(inner)
             .unwrap();
 
@@ -1942,21 +2050,22 @@ mod tests {
     fn local_interfaces_win_before_inner_forwarding() {
         let drops = Arc::new(AtomicUsize::new(0));
         let outer = GenericOuter::create(false);
-        let host = unsafe { GenericOuter::from_ptr(outer.as_raw()) };
-        host.state
+        let state = CompositionState::new(false);
+        state
             .set_inner(TestInner::create(outer.as_raw(), drops.clone()))
             .unwrap();
 
         let mut local = std::ptr::null_mut();
         let hr = unsafe {
-            host.state
-                .query_interface(outer.as_raw(), &IID_FORWARDED, &mut local, |_| {
-                    Some(outer.as_raw())
-                })
+            state.query_interface(outer.as_raw(), &IID_FORWARDED, &mut local, |_| {
+                Some(outer.as_raw())
+            })
         };
         assert!(hr.is_ok());
         assert_eq!(local, outer.as_raw());
-        unsafe { drop(IUnknown::from_raw(local)) };
+        // Compensate the `state.add_ref()` paired with returning `local`.
+        assert_eq!(state.release(), 1);
+        drop(state);
         drop(outer);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
@@ -1966,12 +2075,10 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let outer = GenericOuter::create(false);
         let host = unsafe { GenericOuter::from_ptr(outer.as_raw()) };
-        host.state
-            .set_inner(TestInner::create(outer.as_raw(), drops.clone()))
+        host.set_inner(TestInner::create(outer.as_raw(), drops.clone()))
             .unwrap();
         assert!(
-            host.state
-                .set_inner(TestInner::create(outer.as_raw(), drops.clone()))
+            host.set_inner(TestInner::create(outer.as_raw(), drops.clone()))
                 .is_err()
         );
 
@@ -2890,7 +2997,6 @@ mod tests {
         // Passing `other_outer` makes TestInner's forwarded interface delegate to `other_outer != outer`.
         let rogue_inner = TestInner::create(other_outer.as_raw(), drops);
         unsafe { GenericOuter::from_ptr(outer.as_raw()) }
-            .state
             .set_inner(rogue_inner)
             .unwrap();
         let err = query_base_interface(&outer, &IID_FORWARDED).unwrap_err();
@@ -3224,6 +3330,239 @@ mod tests {
         };
         assert_eq!(hr, S_OK);
         assert!(expired.is_null());
+    }
+
+    #[test]
+    fn non_agile_outers_do_not_leak_inner_agile_object_or_marshal() {
+        use crate::composition_test_fixture::{
+            ComposableFixtureMetrics, create_mock_panel_factory,
+        };
+
+        let table = crate::MetadataTable::new();
+        let (factory_type, _panel_type, _overrides_type) = register_panel_interfaces(&table);
+
+        // 1. DynamicOuter (agile = false) with an inner that exposes IAgileObject & IMarshal.
+        let dyn_metrics = ComposableFixtureMetrics::new();
+        dyn_metrics
+            .inner_exposes_agile_and_marshal
+            .store(true, Ordering::Release);
+        let dyn_factory = create_mock_panel_factory(false, dyn_metrics.clone());
+        let plan = ComposedOverridePlan::new(vec![ComposedOverrideInterface {
+            definition: panel_override_definition(&table),
+            overridden_slots: vec![6],
+        }])
+        .unwrap();
+        let (dyn_instance, _ctrl) = compose_winrt_with_override_plans_and_controller(
+            &dyn_factory,
+            &factory_type.method(6).unwrap(),
+            &[],
+            0,
+            0,
+            1,
+            false,
+            plan,
+            Arc::new(|_, _, _| Ok(vec![])),
+        )
+        .unwrap();
+        let dyn_obj = dyn_instance.as_object().unwrap();
+        let qi_before = dyn_metrics.qi_calls.load(Ordering::SeqCst);
+        let mut raw = ptr::null_mut();
+        assert_eq!(
+            unsafe { dyn_obj.query(&windows_core::imp::IAgileObject::IID, &mut raw) },
+            E_NOINTERFACE
+        );
+        assert!(raw.is_null());
+        assert_eq!(
+            unsafe { dyn_obj.query(&windows_core::imp::IMarshal::IID, &mut raw) },
+            E_NOINTERFACE
+        );
+        assert!(raw.is_null());
+        assert_eq!(dyn_metrics.qi_calls.load(Ordering::SeqCst), qi_before);
+        drop(dyn_obj);
+        drop(dyn_instance);
+        assert_eq!(dyn_metrics.inner_drops.load(Ordering::SeqCst), 1);
+
+        // 2. GenericOuter (agile = false) with an inner that exposes IAgileObject & IMarshal.
+        let gen_metrics = ComposableFixtureMetrics::new();
+        gen_metrics
+            .inner_exposes_agile_and_marshal
+            .store(true, Ordering::Release);
+        let gen_factory = create_mock_panel_factory(false, gen_metrics.clone());
+        let gen_instance = compose_winrt(
+            &gen_factory,
+            &factory_type.method(6).unwrap(),
+            &[],
+            0,
+            0,
+            1,
+            false,
+        )
+        .unwrap();
+        let gen_obj = gen_instance.as_object().unwrap();
+        let qi_before = gen_metrics.qi_calls.load(Ordering::SeqCst);
+        assert_eq!(
+            unsafe { gen_obj.query(&windows_core::imp::IAgileObject::IID, &mut raw) },
+            E_NOINTERFACE
+        );
+        assert!(raw.is_null());
+        assert_eq!(
+            unsafe { gen_obj.query(&windows_core::imp::IMarshal::IID, &mut raw) },
+            E_NOINTERFACE
+        );
+        assert!(raw.is_null());
+        assert_eq!(gen_metrics.qi_calls.load(Ordering::SeqCst), qi_before);
+        drop(gen_obj);
+        drop(gen_instance);
+        assert_eq!(gen_metrics.inner_drops.load(Ordering::SeqCst), 1);
+
+        // 3. CompositionState (agile = false) with an inner that exposes IAgileObject & IMarshal.
+        let state_metrics = ComposableFixtureMetrics::new();
+        state_metrics
+            .inner_exposes_agile_and_marshal
+            .store(true, Ordering::Release);
+        let state_factory = create_mock_panel_factory(false, state_metrics.clone());
+        let state_outer = GenericOuter::create(false);
+        let outputs = factory_type
+            .method(6)
+            .unwrap()
+            .invoke(
+                state_factory.as_raw(),
+                &[WinRTValue::Object(state_outer.clone())],
+            )
+            .unwrap();
+        let state_inner = outputs[0].as_object().unwrap();
+        let state = CompositionState::new(false);
+        state.set_inner(state_inner).unwrap();
+        drop(outputs);
+        let qi_before = state_metrics.qi_calls.load(Ordering::SeqCst);
+        assert_eq!(
+            unsafe {
+                state.query_interface(
+                    state_outer.as_raw(),
+                    &windows_core::imp::IAgileObject::IID,
+                    &mut raw,
+                    |_| None,
+                )
+            },
+            E_NOINTERFACE
+        );
+        assert!(raw.is_null());
+        assert_eq!(
+            unsafe {
+                state.query_interface(
+                    state_outer.as_raw(),
+                    &windows_core::imp::IMarshal::IID,
+                    &mut raw,
+                    |_| None,
+                )
+            },
+            E_NOINTERFACE
+        );
+        assert!(raw.is_null());
+        assert_eq!(state_metrics.qi_calls.load(Ordering::SeqCst), qi_before);
+        drop(state);
+        drop(state_outer);
+        assert_eq!(state_metrics.inner_drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn generic_outer_self_release_during_forwarded_qi_does_not_uaf() {
+        use crate::composition_test_fixture::{
+            ComposableFixtureMetrics, IID_COMPOSABLE_PANEL, create_mock_panel_factory,
+        };
+
+        let table = crate::MetadataTable::new();
+        let (factory_type, _panel_type, _overrides_type) = register_panel_interfaces(&table);
+        let unknown_iid = GUID::from_u128(0xdeadbeef_0001_4002_8003_000000000099);
+
+        // (a) Self-release during a forwarded QI that returns E_NOINTERFACE.
+        {
+            let metrics = ComposableFixtureMetrics::new();
+            let factory = create_mock_panel_factory(false, metrics.clone());
+            let instance = compose_winrt(
+                &factory,
+                &factory_type.method(6).unwrap(),
+                &[],
+                0,
+                0,
+                1,
+                false,
+            )
+            .unwrap();
+            let mut controlling = ptr::null_mut();
+            unsafe {
+                instance
+                    .as_object()
+                    .unwrap()
+                    .query(&IUnknown::IID, &mut controlling)
+            }
+            .ok()
+            .unwrap();
+            let controlling = unsafe { IUnknown::from_raw(controlling) };
+            drop(instance);
+            let raw_ptr = controlling.as_raw();
+            let holder = Arc::new(Mutex::new(Some(WinRTValue::Object(controlling))));
+            let holder_hook = holder.clone();
+            *metrics.qi_hook.lock().unwrap() = Some(Box::new(move || {
+                // Drop the ONLY external COM reference to GenericOuter mid-QI!
+                let _ = holder_hook.lock().unwrap().take();
+            }));
+
+            let vtable = unsafe { *(raw_ptr as *const *const windows_core::IUnknown_Vtbl) };
+            let mut out = ptr::null_mut();
+            let hr = unsafe { ((*vtable).QueryInterface)(raw_ptr, &unknown_iid, &mut out) };
+            assert_eq!(hr, E_NOINTERFACE);
+            assert!(out.is_null());
+            assert!(holder.lock().unwrap().is_none());
+            // Outer and inner were destroyed cleanly when GenericOuter::query_interface dropped its Arc pin.
+            assert_eq!(metrics.inner_drops.load(Ordering::SeqCst), 1);
+        }
+
+        // (b) Self-release during a forwarded QI that succeeds (inner AddRefs pinned outer).
+        {
+            let metrics = ComposableFixtureMetrics::new();
+            let factory = create_mock_panel_factory(false, metrics.clone());
+            let instance = compose_winrt(
+                &factory,
+                &factory_type.method(6).unwrap(),
+                &[],
+                0,
+                0,
+                1,
+                false,
+            )
+            .unwrap();
+            let mut controlling = ptr::null_mut();
+            unsafe {
+                instance
+                    .as_object()
+                    .unwrap()
+                    .query(&IUnknown::IID, &mut controlling)
+            }
+            .ok()
+            .unwrap();
+            let controlling = unsafe { IUnknown::from_raw(controlling) };
+            drop(instance);
+            let raw_ptr = controlling.as_raw();
+            let holder = Arc::new(Mutex::new(Some(WinRTValue::Object(controlling))));
+            let holder_hook = holder.clone();
+            *metrics.qi_hook.lock().unwrap() = Some(Box::new(move || {
+                // Drop the ONLY external COM reference BEFORE inner calls delegate_add_ref().
+                let _ = holder_hook.lock().unwrap().take();
+            }));
+
+            let vtable = unsafe { *(raw_ptr as *const *const windows_core::IUnknown_Vtbl) };
+            let mut out = ptr::null_mut();
+            let hr =
+                unsafe { ((*vtable).QueryInterface)(raw_ptr, &IID_COMPOSABLE_PANEL, &mut out) };
+            assert_eq!(hr, S_OK);
+            assert!(!out.is_null());
+            let survived = unsafe { IUnknown::from_raw(out) };
+            assert!(holder.lock().unwrap().is_none());
+            assert_eq!(metrics.inner_drops.load(Ordering::SeqCst), 0);
+            drop(survived);
+            assert_eq!(metrics.inner_drops.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[test]

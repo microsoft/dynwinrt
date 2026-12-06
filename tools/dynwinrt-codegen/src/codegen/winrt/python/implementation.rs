@@ -1436,6 +1436,7 @@ pub(crate) struct ComposableOverrideMethod {
 }
 
 pub(crate) struct ComposableOverrideProjection {
+    pub(crate) registration_code: String,
     pub(crate) support_code: String,
     pub(crate) declarations: String,
     pub(crate) spec_expr: String,
@@ -1698,18 +1699,30 @@ pub(crate) fn project_overridable_interface(
             format!("self, {}", py_stub_params.join(", "))
         };
         let call_expr = format!(
-            "{reg_var}.method({slot}).invoke_all(self._obj.cast_base({iid_var}), [{}])",
+            "{reg_var}.method({slot}).invoke_all(_base, [{}])",
             outbound_args.join(", ")
         );
         let base_method_body = match method.output_count {
             0 => format!(
-                "    def {method_name}({runtime_sig}):\n        {call_expr}\n        return None\n"
+                "    def {method_name}({runtime_sig}):\n\
+                 \x20       _base = self._obj.cast_base({iid_var})\n\
+                 \x20       try:\n\
+                 \x20           {call_expr}\n\
+                 \x20       finally:\n\
+                 \x20           _base.release()\n\
+                 \x20       return None\n"
             ),
             1 => {
                 let out_typ = output_types(method).next().expect("single output");
                 let read_expr = projector.read(out_typ, "_res[0]");
                 format!(
-                    "    def {method_name}({runtime_sig}):\n        _res = {call_expr}\n        return {read_expr}\n"
+                    "    def {method_name}({runtime_sig}):\n\
+                     \x20       _base = self._obj.cast_base({iid_var})\n\
+                     \x20       try:\n\
+                     \x20           _res = {call_expr}\n\
+                     \x20       finally:\n\
+                     \x20           _base.release()\n\
+                     \x20       return {read_expr}\n"
                 )
             }
             _ => {
@@ -1727,7 +1740,13 @@ pub(crate) fn project_overridable_interface(
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!(
-                    "    def {method_name}({runtime_sig}):\n        _res = {call_expr}\n        return {{ {entries} }}\n"
+                    "    def {method_name}({runtime_sig}):\n\
+                     \x20       _base = self._obj.cast_base({iid_var})\n\
+                     \x20       try:\n\
+                     \x20           _res = {call_expr}\n\
+                     \x20       finally:\n\
+                     \x20           _base.release()\n\
+                     \x20       return {{ {entries} }}\n"
                 )
             }
         };
@@ -1741,6 +1760,19 @@ pub(crate) fn project_overridable_interface(
         });
     }
 
+    let mut registration_code = format!(
+        "{reg_var} = DynWinRTType.register_interface(\n    {}, {iid_var})",
+        quote(&iface.name)
+    );
+    for method in &plan.methods {
+        registration_code.push_str(&format!(
+            " \\\n    .add_method({}, {})",
+            quote(&method.name),
+            projector.signature(method),
+        ));
+    }
+    registration_code.push('\n');
+
     let needs_delegate = if plan.delegates.is_empty() {
         "False"
     } else {
@@ -1753,6 +1785,7 @@ pub(crate) fn project_overridable_interface(
         quote(&plan.iid),
     );
     Ok(ComposableOverrideProjection {
+        registration_code,
         support_code: support,
         declarations,
         spec_expr,

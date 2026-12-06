@@ -8,7 +8,7 @@
 
 use core::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::System::Com::CoTaskMemAlloc;
@@ -44,6 +44,7 @@ pub struct ComposableFixtureMetrics {
     pub forward_hook: Mutex<Option<Box<dyn FnMut() + Send>>>,
     pub qi_hook: Mutex<Option<Box<dyn FnMut() + Send>>>,
     pub qi_calls: AtomicUsize,
+    pub inner_exposes_agile_and_marshal: AtomicBool,
 }
 
 impl ComposableFixtureMetrics {
@@ -280,6 +281,16 @@ impl MockComposableInner {
             S_OK
         } else if *iid == IID_PANEL_OVERRIDES {
             *result = inner.overrides_ptr();
+            inner.delegate_add_ref();
+            S_OK
+        } else if inner
+            .metrics
+            .inner_exposes_agile_and_marshal
+            .load(Ordering::Acquire)
+            && (*iid == windows_core::imp::IAgileObject::IID
+                || *iid == windows_core::imp::IMarshal::IID)
+        {
+            *result = inner.panel_ptr();
             inner.delegate_add_ref();
             S_OK
         } else {

@@ -267,9 +267,7 @@ pub fn generate_class<'a>(
                 &iid_var,
                 &class_name_str,
             ) {
-                body.push_str(&py_generate_interface_registration(
-                    iface, &reg_var, &symbol,
-                ));
+                body.push_str(&projection.registration_code);
                 body.push('\n');
                 for method in &projection.methods {
                     if seen_supported_override_names.insert(method.method_name.clone()) {
@@ -1648,6 +1646,42 @@ fn generate_python_constructor(
             );
         }
     }
+    let push_composed_init_branch = |body: &mut Vec<String>, composed_call: &str| {
+        body.push("if _is_python_subclass:".to_string());
+        body.push(format!(
+            "    _composed_obj, _composed_owner = {composed_call}"
+        ));
+        body.push("    _composed_ok = False".to_string());
+        body.push("    try:".to_string());
+        body.push(
+            "        self._set_native(_composed_obj, _allow_native_overrides=True, _composition_owner=_composed_owner)"
+                .to_string(),
+        );
+        body.push("        _composed_ok = True".to_string());
+        body.push("    except BaseException:".to_string());
+        body.push("        if _composed_owner is not None:".to_string());
+        body.push("            _composed_owner.disconnect()".to_string());
+        body.push("        _partial_obj = getattr(self, '_obj', None)".to_string());
+        body.push(
+            "        if _partial_obj is not None and _partial_obj is not _composed_obj:"
+                .to_string(),
+        );
+        body.push("            _partial_obj.release()".to_string());
+        body.push("        _partial_col = getattr(self, '_collection_obj', None)".to_string());
+        body.push(
+            "        if _partial_col is not None and _partial_col is not _composed_obj and _partial_col is not _partial_obj:"
+                .to_string(),
+        );
+        body.push("            _partial_col.release()".to_string());
+        body.push("        raise".to_string());
+        body.push("    finally:".to_string());
+        body.push(
+            "        if not _composed_ok or getattr(self, '_obj', None) is not _composed_obj:"
+                .to_string(),
+        );
+        body.push("            _composed_obj.release()".to_string());
+        body.push("    return".to_string());
+    };
     let dispatch = candidates
         .iter()
         .map(|candidate| {
@@ -1657,30 +1691,14 @@ fn generate_python_constructor(
                     .composed_call_expr
                     .as_ref()
                     .expect("protected composition candidate has a composed call");
-                body.push("if _is_python_subclass:".to_string());
-                body.push(format!("    _composed_obj, _composed_owner = {composed_call}"));
-                body.push(
-                    "    self._set_native(_composed_obj, _allow_native_overrides=True, _composition_owner=_composed_owner)"
-                        .to_string(),
-                );
-                body.push("    if self._obj is not _composed_obj:".to_string());
-                body.push("        _composed_obj.release()".to_string());
-                body.push("    return".to_string());
+                push_composed_init_branch(&mut body, composed_call);
                 body.push(format!(
                     "raise TypeError(\"{} cannot be constructed directly with a protected constructor; subclass it instead\")",
                     context.class_name(class)
                 ));
             } else {
                 if let Some(composed_call) = &candidate.composed_call_expr {
-                    body.push("if _is_python_subclass:".to_string());
-                    body.push(format!("    _composed_obj, _composed_owner = {composed_call}"));
-                    body.push(
-                        "    self._set_native(_composed_obj, _allow_native_overrides=True, _composition_owner=_composed_owner)"
-                            .to_string(),
-                    );
-                    body.push("    if self._obj is not _composed_obj:".to_string());
-                    body.push("        _composed_obj.release()".to_string());
-                    body.push("    return".to_string());
+                    push_composed_init_branch(&mut body, composed_call);
                 } else if has_composable_ctor {
                     body.push("if _is_python_subclass:".to_string());
                     body.push(format!(

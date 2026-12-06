@@ -4161,6 +4161,14 @@ impl DynWinRTValue {
         if slf.as_ptr() == source.as_ptr() {
             return Ok(());
         }
+        {
+            let borrowed = slf.try_borrow()?;
+            if !matches!(borrowed.1, Lifecycle::Live)
+                || !matches!(borrowed.0, dynwinrt::WinRTValue::Object(_))
+            {
+                return Ok(());
+            }
+        }
         let link = source.try_borrow_mut()?.6.take();
         if let Some(link) = link {
             let old = slf.try_borrow_mut()?.6.replace(link);
