@@ -171,6 +171,13 @@ than forcing every change through recent bug patterns.
   generation/ownership before commit. Audit indirect COM `QueryInterface` /
   `IAgileObject` callers (collection, array, and struct coercion/probing) as
   well as direct method calls for GIL deadlocks.
+- **Free-threaded Python (`gil_used = false`) & Node teardown lifecycle:** Under
+  free-threaded Python (3.13t/3.14t/3.15t), module/class-level lazy caches,
+  generated registries, and shared mutable `#[pyclass]` or Python state are no
+  longer serialized by the GIL and require explicit synchronization. In Node
+  bindings, verify long-lived TSFNs use `weak`/unref semantics where appropriate
+  so they do not keep the event loop alive, and register
+  `napi_add_env_cleanup_hook` for worker/env teardown.
 - **Host↔Rust GC cycles & post-apartment drops:** Trace host↔Rust retention
   cycles (e.g., Python exception `__traceback__` -> frame locals -> `#[pyclass]`
   `Arc` -> `Py<PyAny>` without `__traverse__`/`__clear__`), which leak COM
@@ -192,6 +199,14 @@ than forcing every change through recent bug patterns.
 - **Independent wrapper lifetimes:** Releasing a raw wrapper (e.g.,
   `DynWinRTValue`) must not disable an independently wrapped projection sharing
   the same native state.
+- **`ProjectedLifetimeScope` tracking atomicity, isolation & untrack sync:**
+  Populate all native handles and fields on a wrapper before registering it with
+  `ProjectedLifetimeScope` so partial initialization or tracking failures cannot
+  leak; isolate independently owned long-lived handles (e.g.,
+  `DynWinRtImplementationHandle.value`) and self-managed internal temporaries
+  (e.g., transient `MapView` snapshots) via `withoutProjectedLifetimeScope`; and
+  ensure deterministic early release always untracks from active scopes (e.g.,
+  via `releaseProjected`, never bare `_obj.release()`).
 - **Borrowed vs owned discipline:** Never promote borrowed pointers or handles
   into owned wrappers without explicit ownership transfer, and never double-free
   transferred resources.
@@ -213,6 +228,13 @@ than forcing every change through recent bug patterns.
   and slot diagnostics (`output N` vs `argument N`). Ensure a narrow fast-path
   guard cannot silently fall through into a looser slow path that accepts
   invalid inputs or diverges in error type or behavior across entrypoints.
+- **Strict host scalar bounds & shared-carrier subsystem gates:** When
+  converting host numbers (such as JS `f64`) to fixed-width integers, `char16`,
+  or enums, reject `NaN`/`Infinity`, non-integers, out-of-range values, and
+  silent truncation rather than using raw casts. Where WinRT and Classic COM
+  share a host wrapper type (e.g., `DynWinRtValue`), verify every entrypoint
+  enforces carrier-kind guards so COM-only carriers cannot enter WinRT paths
+  (and vice versa).
 - **Core WinRT type invariants:**
   - Parameterized IID signatures preserve distinct type identities (e.g.,
     `Char16` `c2` vs `UInt16` `u2`).
@@ -235,6 +257,16 @@ than forcing every change through recent bug patterns.
   `project_class` vs `project_interface`, and JS vs Python parity. Gate helper
   emission on one shared capability check so unsupported types fail closed
   without unresolved imports or broken calls.
+- **Codegen overload dispatcher stage shadowing & classifier/declaration parity:**
+  Audit multi-parameter and multi-stage overload dispatchers (exact match ->
+  QueryInterface probe -> fallback) so local/trailing peer checks never emit
+  broad object fallbacks (`typeof === 'object'`) ahead of deferred QI probes and
+  never omit exact checks on the final candidate when earlier candidates use QI
+  probes. Verify argument classifiers (e.g., `JsArgumentKind`) match the full
+  runtime input domain accepted by `.d.ts`/`.pyi` and `wrap_arg` (including
+  `IReference<T>` `null` and wrappers, `Uint8Array`/`Buffer`, and `BigInt`/safe
+  integers), and keep overload deduplication keys consistent across projection,
+  JS, and declaration renderers.
 - **Nominal branding, null safety & declaration fidelity:** Phantom brands in
   `.d.ts` (e.g., `__dynwinrt_delegate`) must be required (never optional `?`) so
   plain `{ _obj }` objects cannot satisfy branded callables. Verify contextual
@@ -251,6 +283,11 @@ than forcing every change through recent bug patterns.
 - **Untrusted input boundaries:** Check untrusted buffer lengths, offsets, WinMD
   metadata, and CLI/CI paths against integer overflow, arbitrary pointer
   adoption, and path or command injection.
+- **Codegen, packaging & DLL-loading filesystem safety and ownership:** For
+  codegen output, wheel/package emission, and native DLL fallback loading, check
+  symlink/reparse-point escapes, path traversal (`..`), Windows long-path
+  prefixes, ownership boundaries across incremental regeneration modes, and
+  cleanup of obsolete legacy packaging artifacts.
 
 ### 7. Validation, test truthfulness & documentation accuracy
 - **Real typecheckers & truthful native tests:** Confirm tests exercise real
