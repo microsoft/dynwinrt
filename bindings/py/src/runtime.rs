@@ -46,6 +46,7 @@ pub(crate) static TABLE: std::sync::LazyLock<Arc<dynwinrt::MetadataTable>> =
 pub(crate) static WINUI_MODULES: dynwinrt::WinUiProcessModules =
     dynwinrt::WinUiProcessModules::new();
 static PYTHON_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static INTERPRETER_ATEXIT_FINALIZING: AtomicBool = AtomicBool::new(false);
 static CALLBACKS_IN_FLIGHT: Mutex<usize> = Mutex::new(0);
 static CALLBACKS_IDLE_CV: Condvar = Condvar::new();
 #[cfg(test)]
@@ -140,10 +141,7 @@ fn python_is_finalizing() -> bool {
     }
     #[cfg(not(Py_3_13))]
     {
-        unsafe extern "C" {
-            fn _Py_IsFinalizing() -> std::ffi::c_int;
-        }
-        unsafe { _Py_IsFinalizing() != 0 }
+        false
     }
 }
 
@@ -235,6 +233,7 @@ fn with_python_gate<R>(
 
 #[pyfunction]
 pub(crate) fn _dynwinrt_close_callback_gate(py: Python<'_>) {
+    INTERPRETER_ATEXIT_FINALIZING.store(true, Ordering::Release);
     PYTHON_SHUTTING_DOWN.store(true, Ordering::Release);
     crate::async_runtime::deactivate_all_async_gates();
     let deadline = Instant::now().checked_add(crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT);
@@ -2827,6 +2826,7 @@ unsafe fn release_exported_winrt_buffer(view: *mut pyo3::ffi::Py_buffer) {
     if exported.lease.is_some() {
         if must_quarantine_owner(exported.owner_thread, exported.release_any_thread)
             || !python_gil_usable()
+            || INTERPRETER_ATEXIT_FINALIZING.load(Ordering::Acquire)
         {
             if let Some(lease) = exported.lease.take() {
                 lease.quarantine();
@@ -3028,6 +3028,7 @@ pub(crate) fn _active_projected_scope_count() -> usize {
 }
 
 pub(crate) fn init_native_tracking(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    INTERPRETER_ATEXIT_FINALIZING.store(false, Ordering::Release);
     PYTHON_SHUTTING_DOWN.store(false, Ordering::Release);
     ACTIVE_PROJECTED_SCOPES.store(0, Ordering::Release);
     let py = module.py();
