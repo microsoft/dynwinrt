@@ -418,8 +418,16 @@ test('IBuffer withByteView provides zero-copy read/write, detaches on exit, and 
     { message: /detached or transferred/ },
   )
 
+  // Compile-time checks: synchronous return types infer cleanly; Promise-returning callbacks are rejected.
+  const voidCheck: void = buf.withByteView((view) => {
+    void view.byteLength
+  })
+  const copyCheck: Uint8Array = buf.withByteView((view) => new Uint8Array(view))
+  const objCheck: { a: number } = buf.withByteView((view) => ({ a: view.byteLength }))
+  void [voidCheck, copyCheck, objCheck]
   // Reject async, generator, non-function, returned Promise/thenable, and non-IBuffer inputs.
-  t.throws(() => buf.withByteView((async () => {}) as unknown as (v: Uint8Array) => void), {
+  // @ts-expect-error async callback is rejected at compile time
+  t.throws(() => buf.withByteView(async () => 1), {
     message: /synchronous function/,
   })
   t.throws(() => buf.withByteView((function* () {}) as unknown as (v: Uint8Array) => void), {
@@ -428,9 +436,11 @@ test('IBuffer withByteView provides zero-copy read/write, detaches on exit, and 
   t.throws(() => buf.withByteView(42 as unknown as (v: Uint8Array) => void), {
     message: /synchronous function/,
   })
+  // @ts-expect-error Promise-returning callback is rejected at compile time
   t.throws(() => buf.withByteView(() => Promise.resolve(1)), {
     message: /Promise\/thenable/,
   })
+  // @ts-expect-error Promise-returning callback is rejected at compile time
   t.throws(() => buf.withByteView(() => Promise.reject(new Error('rejected in withByteView'))), {
     message: /Promise\/thenable/,
   })

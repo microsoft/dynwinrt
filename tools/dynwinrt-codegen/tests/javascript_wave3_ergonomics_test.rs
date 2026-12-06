@@ -216,6 +216,19 @@ async function checkB24(
 function checkC05AndC03(rawBuf: IBuffer, clsBuf: WinRtBuffer): void {
     const a: number = rawBuf.withByteView((view: Uint8Array) => view.byteLength);
     const b: string = clsBuf.withByteView((view: Uint8Array) => String(view[0] ?? 0));
+    const c: void = rawBuf.withByteView((view: Uint8Array) => { void view.byteLength; });
+    const d: Uint8Array = clsBuf.withByteView((view: Uint8Array) => new Uint8Array(view));
+    const e: { a: number } = rawBuf.withByteView((view: Uint8Array) => ({ a: view.byteLength }));
+    // @ts-expect-error C05: async callback is rejected at compile time on IBuffer.withByteView.
+    rawBuf.withByteView(async () => 1);
+    // @ts-expect-error C05: Promise-returning callback is rejected at compile time on IBuffer.withByteView.
+    rawBuf.withByteView(() => Promise.resolve(1));
+    // @ts-expect-error C05: async callback is rejected at compile time on Buffer.withByteView.
+    clsBuf.withByteView(async () => 1);
+    // @ts-expect-error C05: Promise-returning callback is rejected at compile time on Buffer.withByteView.
+    clsBuf.withByteView(() => Promise.resolve(1));
+    // @ts-expect-error C05: union return containing Promise is rejected at compile time.
+    clsBuf.withByteView((view: Uint8Array) => (view.byteLength > 0 ? 1 : Promise.resolve(1)));
 
     PropertyValue.createUInt8Array(new Uint8Array([1, 2]));
     PropertyValue.createInt16Array(new Int16Array([-1, 2]));
@@ -229,7 +242,7 @@ function checkC05AndC03(rawBuf: IBuffer, clsBuf: WinRtBuffer): void {
     // @ts-expect-error C03: mismatched TypedArray rejected for Int32Array param.
     PropertyValue.createInt32Array(new Float32Array([1.5]));
 
-    void [a, b];
+    void [a, b, c, d, e];
 }
 
 function checkC15AndC10(): void {
@@ -334,6 +347,7 @@ const {
     releaseProjected,
 } = require('./index.js');
 const { Buffer: WinRtBuffer } = require('./windows/storage/streams/Buffer.js');
+const { isTypedArray } = require('./lifetime.js');
 
 roInitialize(1);
 
@@ -458,6 +472,14 @@ try {
     const pvU8Cross = PropertyValue.createUInt8Array(vm.runInNewContext('new Uint8Array([1, 2, 255])'));
     assert.deepEqual([...unboxObject(pvU8Cross)], [1, 2, 255]);
     pvU8Cross.release();
+    class TaggedInt32Array extends Int32Array {
+        get [Symbol.toStringTag]() { return 'TaggedInt32Array'; }
+    }
+    const pvI32Sub = PropertyValue.createInt32Array(new TaggedInt32Array([-3, 8, 15]));
+    assert.deepEqual(unboxObject(pvI32Sub), [-3, 8, 15]);
+    pvI32Sub.release();
+    assert.equal(isTypedArray({ [Symbol.toStringTag]: 'Int32Array' }, 'Int32Array'), false);
+    assert.equal(isTypedArray(new DataView(new ArrayBuffer(4)), 'Uint8Array'), false);
 
     // C15: Single-pass Map.prototype.entries() check on NotificationData (Map subclass verifying entries() is read once).
     let entriesCalls = 0;

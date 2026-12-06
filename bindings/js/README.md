@@ -520,12 +520,17 @@ const sum = winrtBuffer.withByteView((view) => {
 ```
 
 `fromBuffer()` and `toBuffer()` always copy. `withByteView()` rejects async and
-generator functions, returned Promises/thenables, and callbacks that detach or
-transfer the scoped `ArrayBuffer`, detaches the backing `ArrayBuffer` on normal
-return or throw before releasing its native `IBuffer` lease, and fails closed
-with an actionable error in runtimes that disallow external `ArrayBuffer`s
-(such as Electron's V8 sandbox, `napi_no_external_buffers_allowed`)—use
-`toBuffer()` in those environments.
+generator functions, returned Promises/thenables (both at compile time in `.d.ts`
+and at runtime), and callbacks that detach or transfer the scoped `ArrayBuffer`,
+detaches the backing `ArrayBuffer` on normal return or throw before releasing
+its native `IBuffer` lease, and fails closed with an actionable error in
+runtimes that disallow external `ArrayBuffer`s (such as Electron's V8 sandbox,
+`napi_no_external_buffers_allowed`)—use `toBuffer()` in those environments.
+Because N-API external `ArrayBuffer`s are detachable, a callback can still call
+`ArrayBuffer.prototype.transfer()` before returning; `withByteView()` detects
+this on exit, throws an error, and keeps the native lease alive until V8
+finalizes the transferred buffer (quarantining non-agile COM leases in the
+finalizer so late COM `Release` never runs on a torn-down or foreign apartment).
 
 `DynWinRtArray` provides single-`memcpy` constructors and exports for all 10
 numeric scalar TypedArrays (`fromInt8Array`..`fromBigUint64Array` and

@@ -10,15 +10,9 @@
 
 use std::{
   cell::{Cell, RefCell},
-  collections::HashMap,
   ffi::c_void,
   ptr,
   rc::Rc,
-  sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, LazyLock, Mutex,
-  },
-  thread::ThreadId,
 };
 
 use napi::{
@@ -30,30 +24,11 @@ use windows::core::Interface;
 
 use crate::DynWinRTValue;
 
-/// Maximum byte length accepted for a zero-copy external ArrayBuffer across
-/// both 32-bit (`i686`, `isize::MAX == i32::MAX`) and 64-bit Node 18–26 hosts.
+/// Upper pre-check ceiling (`i32::MAX`, matching `isize::MAX` on 32-bit `i686`
+/// hosts) before requesting an external `ArrayBuffer`. Runtime-specific V8
+/// ceilings (such as ~1 GiB on 32-bit Node 18 i686) are still enforced by
+/// `napi_create_external_arraybuffer` / `napi_create_typedarray` on failure.
 pub(crate) const MAX_BYTE_VIEW_LEN: usize = i32::MAX as usize;
-
-static ENV_CLOSING_FLAGS: LazyLock<Mutex<HashMap<usize, Arc<AtomicBool>>>> =
-  LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn env_closing_flag(env: Env) -> napi::Result<Arc<AtomicBool>> {
-  let key = env.raw() as usize;
-  let mut map = ENV_CLOSING_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
-  if let Some(flag) = map.get(&key) {
-    return Ok(Arc::clone(flag));
-  }
-  let flag = Arc::new(AtomicBool::new(false));
-  let hook_flag = Arc::clone(&flag);
-  let _hook = env.add_env_cleanup_hook((key, hook_flag), |(key, hook_flag)| {
-    hook_flag.store(true, Ordering::Release);
-    if let Ok(mut map) = ENV_CLOSING_FLAGS.lock() {
-      map.remove(&key);
-    }
-  })?;
-  map.insert(key, Arc::clone(&flag));
-  Ok(flag)
-}
 
 /// An owned native byte lease whose backing allocation remains valid until
 /// dropped.
@@ -98,28 +73,10 @@ fn validate_byte_view_len(len: usize, label: &str) -> napi::Result<()> {
 struct LeaseSlot<L> {
   lease: RefCell<Option<L>>,
   finalized: Cell<bool>,
-  owner_thread: ThreadId,
+  /// `true` only while `create_external_ab_with` is synchronously inside the
+  /// external-ArrayBuffer creation call on the originating thread/apartment.
+  creating: Cell<bool>,
   is_agile: bool,
-  env_closing: Arc<AtomicBool>,
-}
-
-impl<L> LeaseSlot<L> {
-  fn drop_or_quarantine_lease(&self) {
-    if let Some(lease) = self.lease.borrow_mut().take() {
-      let env_closing = self.env_closing.load(Ordering::Acquire);
-      let wrong_thread = std::thread::current().id() != self.owner_thread;
-      let dispatcher_exited = crate::winui_dispatcher_loop_exited();
-      if (!self.is_agile && (wrong_thread || env_closing || dispatcher_exited))
-        || (env_closing && dispatcher_exited)
-      {
-        // Avoid calling COM Release on a thread-affine pointer during V8
-        // environment teardown or on a foreign thread/torn-down apartment.
-        std::mem::forget(lease);
-      } else {
-        drop(lease);
-      }
-    }
-  }
 }
 
 unsafe extern "C" fn finalize_lease<L>(
@@ -132,9 +89,23 @@ unsafe extern "C" fn finalize_lease<L>(
   }
   let slot = unsafe { Rc::from_raw(finalize_hint as *const LeaseSlot<L>) };
   slot.finalized.set(true);
-  // Drop (or safely quarantine during teardown/wrong-apartment GC) any lease
-  // not already reclaimed synchronously on callback exit.
-  slot.drop_or_quarantine_lease();
+  // In all normal `withByteView` calls the backing ArrayBuffer is detached and
+  // `slot.lease` is dropped synchronously before returning, so `slot.lease` is
+  // already `None` here. `Some(lease)` only occurs either synchronously during
+  // an eager-finalizer creation failure (`slot.creating`) or when a callback
+  // escaped the buffer via `ArrayBuffer.prototype.transfer()` / failed detach.
+  // Because Node's `Environment::RunCleanup` drains external-buffer finalizers
+  // before addon env cleanup hooks, drop an escaped lease here only when it is
+  // agile (`IAgileObject`); conservatively quarantine non-agile escaped leases
+  // so late COM `Release` cannot run on a torn-down or wrong apartment.
+  let taken = slot.lease.borrow_mut().take();
+  if let Some(lease) = taken {
+    if slot.creating.get() || slot.is_agile {
+      drop(lease);
+    } else {
+      std::mem::forget(lease);
+    }
+  }
 }
 
 /// Transfer one `Rc<LeaseSlot<L>>` clone to an external ArrayBuffer creator
@@ -151,14 +122,16 @@ fn create_external_ab_with<L>(
   ) -> sys::napi_status,
 ) -> sys::napi_status {
   let hint = Rc::into_raw(Rc::clone(slot)) as *mut c_void;
+  slot.creating.set(true);
   let status = create(Some(finalize_lease::<L>), hint);
+  slot.creating.set(false);
   if status != sys::Status::napi_ok {
     if !slot.finalized.get() {
       unsafe { drop(Rc::from_raw(hint as *const LeaseSlot<L>)) };
       slot.finalized.set(true);
     }
     // We are still synchronously on the originating thread/apartment; drop any
-    // lease not already taken by the finalizer.
+    // lease not already taken by an eager finalizer.
     let _ = slot.lease.borrow_mut().take();
   }
   status
@@ -281,15 +254,13 @@ pub(crate) fn with_scoped_byte_view<'env, L: ByteLease>(
     );
   }
 
-  let env_closing = env_closing_flag(env)?;
   let is_agile = lease.is_agile();
   let data_ptr = lease.as_mut_ptr();
   let slot = Rc::new(LeaseSlot {
     lease: RefCell::new(Some(lease)),
     finalized: Cell::new(false),
-    owner_thread: std::thread::current().id(),
+    creating: Cell::new(false),
     is_agile,
-    env_closing,
   });
 
   let mut ab = ptr::null_mut();
@@ -399,7 +370,7 @@ fn finish_invocation<'env>(
 /// `callback` never alias an active `&DynWinRTValue` borrow.
 #[napi(
   ts_generic_types = "T",
-  ts_args_type = "value: DynWinRtValue, callback: (view: Uint8Array) => T",
+  ts_args_type = "value: DynWinRtValue, callback: (view: Uint8Array) => T extends PromiseLike<unknown> ? never : T",
   ts_return_type = "T"
 )]
 pub fn with_byte_view<'env>(
@@ -435,7 +406,10 @@ pub fn with_byte_view<'env>(
 #[cfg(test)]
 mod tests {
   use super::*;
-  use std::sync::atomic::AtomicUsize;
+  use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+  };
 
   struct CountingLease(Arc<AtomicUsize>);
 
@@ -445,20 +419,19 @@ mod tests {
     }
   }
 
-  fn make_slot(drops: Arc<AtomicUsize>) -> Rc<LeaseSlot<CountingLease>> {
+  fn make_slot(drops: Arc<AtomicUsize>, is_agile: bool) -> Rc<LeaseSlot<CountingLease>> {
     Rc::new(LeaseSlot {
       lease: RefCell::new(Some(CountingLease(drops))),
       finalized: Cell::new(false),
-      owner_thread: std::thread::current().id(),
-      is_agile: false,
-      env_closing: Arc::new(AtomicBool::new(false)),
+      creating: Cell::new(false),
+      is_agile,
     })
   }
 
   #[test]
   fn failed_external_ab_creation_without_finalizer_reclaims_once() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let slot = make_slot(Arc::clone(&drops));
+    let slot = make_slot(Arc::clone(&drops), false);
     let status = create_external_ab_with(&slot, |_cb, _hint| {
       sys::Status::napi_no_external_buffers_allowed
     });
@@ -471,7 +444,7 @@ mod tests {
   #[test]
   fn failed_external_ab_creation_with_eager_finalizer_does_not_double_reclaim() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let slot = make_slot(Arc::clone(&drops));
+    let slot = make_slot(Arc::clone(&drops), false);
     let status = create_external_ab_with(&slot, |cb, hint| {
       // Simulate Node 18/24 invoking the finalizer before returning failure.
       unsafe { cb.unwrap()(ptr::null_mut(), ptr::null_mut(), hint) };
@@ -492,11 +465,24 @@ mod tests {
   }
 
   #[test]
-  fn non_agile_late_finalizer_quarantines_when_env_closing() {
+  fn escaped_non_agile_lease_quarantines_in_finalizer() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let slot = make_slot(Arc::clone(&drops));
-    slot.env_closing.store(true, Ordering::Release);
-    slot.drop_or_quarantine_lease();
+    let slot = make_slot(Arc::clone(&drops), false);
+    let hint = Rc::into_raw(Rc::clone(&slot)) as *mut c_void;
+    unsafe { finalize_lease::<CountingLease>(ptr::null_mut(), ptr::null_mut(), hint) };
+    assert!(slot.finalized.get());
+    assert_eq!(Rc::strong_count(&slot), 1);
     assert_eq!(drops.load(Ordering::SeqCst), 0);
+  }
+
+  #[test]
+  fn escaped_agile_lease_drops_in_finalizer() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let slot = make_slot(Arc::clone(&drops), true);
+    let hint = Rc::into_raw(Rc::clone(&slot)) as *mut c_void;
+    unsafe { finalize_lease::<CountingLease>(ptr::null_mut(), ptr::null_mut(), hint) };
+    assert!(slot.finalized.get());
+    assert_eq!(Rc::strong_count(&slot), 1);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
   }
 }

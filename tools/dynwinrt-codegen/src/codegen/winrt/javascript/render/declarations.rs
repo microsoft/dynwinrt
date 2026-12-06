@@ -608,7 +608,7 @@ fn render_member_dts(out: &mut String, member: &ProjectedMember) {
         }
         ProjectedMember::WithByteView => {
             out.push_str("    /** Borrow this IBuffer's initialized bytes as a scoped zero-copy `Uint8Array` for the synchronous duration of `callback`. */\n");
-            out.push_str("    withByteView<T>(callback: (view: Uint8Array) => T): T;\n");
+            out.push_str("    withByteView<T>(callback: (view: Uint8Array) => T extends PromiseLike<unknown> ? never : T): T;\n");
         }
     }
 }

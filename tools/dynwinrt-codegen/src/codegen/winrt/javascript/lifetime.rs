@@ -19,8 +19,9 @@ function withoutProjectedLifetimeScope(fn) {\n\
 function isObjectLike(value) {\n\
   return value !== null && (typeof value === 'object' || typeof value === 'function');\n\
 }\n\
+const _typedArrayTag = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;\n\
 function isTypedArray(value, tag) {\n\
-  return ArrayBuffer.isView(value) && Object.prototype.toString.call(value) === '[object ' + tag + ']';\n\
+  return ArrayBuffer.isView(value) && _typedArrayTag.call(value) === tag;\n\
 }\n\
 function removeTracking(scope, value) {\n\
   const scopes = trackedScopes.get(value);\n\

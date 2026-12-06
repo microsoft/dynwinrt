@@ -647,7 +647,7 @@ export declare class DynWinRtValue {
   toF64(): number;
   toGuid(): WinGuid;
   toBuffer(): Buffer;
-  withByteView<T>(callback: (view: Uint8Array) => T): T;
+  withByteView<T>(callback: (view: Uint8Array) => T extends PromiseLike<unknown> ? never : T): T;
   isNull(): boolean;
   asRaw(): number;
   identityRaw(): number;

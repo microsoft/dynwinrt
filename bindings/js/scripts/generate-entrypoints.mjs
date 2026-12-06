@@ -655,8 +655,8 @@ const nativeDeclaration = readFileSync(join(distDir, 'index.d.ts'), 'utf8')
     'export declare class WinGuid {\n  private readonly __WinGuidBrand: never\n  static parse(guidStr: string): WinGuid\n  toString(): string\n}',
   )
   .replace(
-    /  toBuffer\(\): Buffer\n(?:  withByteView<T>\(callback: \(view: Uint8Array\) => T\): T\n)?  isNull\(\): boolean/,
-    '  toBuffer(): Buffer\n  withByteView<T>(callback: (view: Uint8Array) => T): T\n  isNull(): boolean',
+    /  toBuffer\(\): Buffer\n(?:  withByteView<T>\(callback: \(view: Uint8Array\) => [^\n]+\): T\n)?  isNull\(\): boolean/,
+    '  toBuffer(): Buffer\n  withByteView<T>(callback: (view: Uint8Array) => T extends PromiseLike<unknown> ? never : T): T\n  isNull(): boolean',
   )
 writeFileSync(join(distDir, 'index.d.ts'), [
   nativeDeclaration.trimEnd(), '', carrierMarker,
