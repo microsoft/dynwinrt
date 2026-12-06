@@ -680,10 +680,13 @@ callback fires (rejecting with `signal.reason` when aborted via `AbortSignal`,
 or an error with `code === 'ERR_WINRT_CANCELED'` when cancelled directly), so
 closing parent `IClosable` resources after `await` runs after cooperative native
 work has finished. For non-cooperative native operations that ignore `Cancel()`,
-`op.cancel({ force: true })` detaches the Promise immediately while
-`op.waitTerminal(timeoutMs?)` tracks native completion without blocking the
-event loop; `ProjectedLifetimeScope.dispose()` and final apartment teardown fail
-closed while a cancelled operation is still winding down (use
+`op.cancel({ force: true })` detaches the Promise immediately while keeping
+native COM ownership alive until completion and letting
+`op.waitTerminal(timeoutMs?)` (accepting finite `0 <= timeoutMs <= Number.MAX_SAFE_INTEGER`)
+track native completion without blocking the event loop; releasing an unobserved
+async handle fails closed (`isTerminal() === false`).
+`ProjectedLifetimeScope.dispose()` and final apartment teardown fail closed
+while a cancelled operation is still winding down (use
 `await scope.disposeAsync(timeoutMs?)` or `await using scope = createProjectedLifetimeScope()`
 to drain asynchronously). Calling `onProgress()` after an operation has already
 reached a terminal state or been cancelled is a no-op.

@@ -160,6 +160,14 @@ impl DynWinRTValue {
     })
   }
 
+  #[cfg(feature = "test-hooks")]
+  pub(crate) fn pending_waiter_count(&self) -> usize {
+    self
+      .async_state
+      .as_ref()
+      .map_or(0, |shared| shared.pending_waiter_count())
+  }
+
   pub(crate) fn to_buffer_native(&self) -> napi::Result<Result<Vec<u8>, dynwinrt::Error>> {
     let checked = self.checked_winrt_value()?;
     Ok(dynwinrt::copy_from_ibuffer(checked))
@@ -436,9 +444,13 @@ impl DynWinRTValue {
   #[napi]
   pub fn cancel(&self, env: Env, options: Option<DynWinRtCancelOptions>) -> napi::Result<()> {
     let force = options.and_then(|opts| opts.force).unwrap_or(false);
-    self
-      .cancel_native(force)?
-      .map_err(|e| crate::winrt_error::throw_dynwinrt_context(env, e, "Cancel failed"))
+    let result = self.cancel_native(force)?;
+    if let Some(shared) = &self.async_state {
+      if let Ok(value @ dynwinrt::WinRTValue::Async(_)) = self.checked_winrt_value() {
+        let _ = async_promise::retain_cancelled_operation(env, value.clone(), shared.clone());
+      }
+    }
+    result.map_err(|e| crate::winrt_error::throw_dynwinrt_context(env, e, "Cancel failed"))
   }
 
   /// Return `true` when the underlying WinRT async operation has reached a

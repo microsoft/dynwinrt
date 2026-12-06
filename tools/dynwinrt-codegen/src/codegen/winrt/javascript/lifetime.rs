@@ -96,17 +96,27 @@ function nowMs() {\n\
 const bindAls = (() => {\n\
   try {\n\
     if (typeof require === 'function') {\n\
-      const { AsyncLocalStorage } = require('node:async_hooks');\n\
+      const { AsyncLocalStorage, AsyncResource } = require('node:async_hooks');\n\
       if (typeof AsyncLocalStorage?.snapshot === 'function') {\n\
         return (fn) => {\n\
           const snap = AsyncLocalStorage.snapshot();\n\
           return (...args) => snap(fn, ...args);\n\
         };\n\
       }\n\
+      if (typeof AsyncResource?.bind === 'function') {\n\
+        return (fn) => AsyncResource.bind(fn);\n\
+      }\n\
     }\n\
   } catch {}\n\
   return (fn) => fn;\n\
 })();\n\
+function isOpConfirmedTerminal(op, cancelFailed) {\n\
+  if (typeof op?.isTerminal === 'function') {\n\
+    try { return op.isTerminal() === true; }\n\
+    catch { return false; }\n\
+  }\n\
+  return !cancelFailed;\n\
+}\n\
 function raceWithTimeout(promise, ms) {\n\
   if (ms === undefined) return promise;\n\
   return new Promise((res, rej) => {\n\
@@ -133,6 +143,7 @@ async function awaitAbortableAsync(signal, startOp, convertResult) {\n\
   const ownerScope = activeScope;\n\
   const op = startOp();\n\
   let settled = false;\n\
+  let cancelFailed = false;\n\
   let cancelEntry = null;\n\
   let resolveDone;\n\
   const donePromise = new Promise((r) => { resolveDone = r; });\n\
@@ -141,10 +152,10 @@ async function awaitAbortableAsync(signal, startOp, convertResult) {\n\
     const set = scopePendingCancelled.get(ownerScope);\n\
     if (!set) return;\n\
     cancelEntry = {\n\
-      isSettled: typeof op?.isTerminal === 'function' ? () => op.isTerminal() : () => settled,\n\
+      isSettled: typeof op?.isTerminal === 'function' ? () => op.isTerminal() : () => settled && !cancelFailed,\n\
       wait: typeof op?.waitTerminal === 'function'\n\
         ? (ms) => (ms === undefined ? op.waitTerminal() : op.waitTerminal(ms))\n\
-        : (ms) => raceWithTimeout(donePromise.then(() => true), ms),\n\
+        : (ms) => raceWithTimeout(donePromise.then(() => !cancelFailed), ms),\n\
     };\n\
     set.add(cancelEntry);\n\
   };\n\
@@ -154,7 +165,7 @@ async function awaitAbortableAsync(signal, startOp, convertResult) {\n\
       cancelEntry = null;\n\
     }\n\
   };\n\
-  const onAbort = signal ? () => { markCancelled(); try { op.cancel(); } catch {} } : undefined;\n\
+  const onAbort = signal ? () => { markCancelled(); try { op.cancel(); } catch { cancelFailed = true; } } : undefined;\n\
   try {\n\
     if (onAbort) { signal.addEventListener('abort', onAbort, { once: true }); if (signal.aborted) onAbort(); }\n\
     const value = await op.toPromise();\n\
@@ -165,9 +176,12 @@ async function awaitAbortableAsync(signal, startOp, convertResult) {\n\
   } finally {\n\
     settled = true;\n\
     resolveDone();\n\
-    clearCancelled();\n\
     if (onAbort) signal.removeEventListener('abort', onAbort);\n\
-    if (typeof op?.release === 'function') op.release();\n\
+    const terminal = cancelEntry ? isOpConfirmedTerminal(op, cancelFailed) : true;\n\
+    if (terminal) {\n\
+      clearCancelled();\n\
+      if (typeof op?.release === 'function') op.release();\n\
+    }\n\
   }\n\
 }\n\
 function createProgressAsync(signal, startOp, convertResult, convertProgress) {\n\
@@ -186,6 +200,7 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
   let settled = false;\n\
   let released = false;\n\
   let attached = false;\n\
+  let cancelFailed = false;\n\
   let nativeProgressRegistered = false;\n\
   let cancelEntry = null;\n\
   const listeners = [];\n\
@@ -211,14 +226,14 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
         ? () => op.isTerminal()\n\
         : typeof op?.waitTerminal === 'function'\n\
           ? () => false\n\
-          : () => settled,\n\
+          : () => settled && !cancelFailed,\n\
       wait: typeof op?.waitTerminal === 'function'\n\
         ? (ms) => (ms === undefined ? op.waitTerminal() : op.waitTerminal(ms))\n\
-        : (ms) => raceWithTimeout(promise.then(() => true, () => true), ms),\n\
+        : (ms) => raceWithTimeout(promise.then(() => !cancelFailed, () => !cancelFailed), ms),\n\
     };\n\
     set.add(cancelEntry);\n\
   };\n\
-  const onAbort = signal ? () => { markCancelled(); try { op.cancel(); } catch {} } : undefined;\n\
+  const onAbort = signal ? () => { markCancelled(); try { op.cancel(); } catch { cancelFailed = true; } } : undefined;\n\
   const removeAbortListener = () => {\n\
     if (onAbort) { try { signal.removeEventListener('abort', onAbort); } catch {} }\n\
   };\n\
@@ -226,8 +241,10 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
     if (onAbort) { signal.addEventListener('abort', onAbort, { once: true }); if (signal.aborted) onAbort(); }\n\
   } catch (error) {\n\
     removeAbortListener();\n\
-    clearCancelled();\n\
-    releaseOp();\n\
+    if (!cancelEntry || isOpConfirmedTerminal(op, cancelFailed)) {\n\
+      clearCancelled();\n\
+      releaseOp();\n\
+    }\n\
     throw error;\n\
   }\n\
   const attach = () => {\n\
@@ -239,8 +256,10 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
     } catch (error) {\n\
       settled = true;\n\
       removeAbortListener();\n\
-      clearCancelled();\n\
-      releaseOp();\n\
+      if (!cancelEntry || isOpConfirmedTerminal(op, cancelFailed)) {\n\
+        clearCancelled();\n\
+        releaseOp();\n\
+      }\n\
       rejectPromise(error);\n\
       return;\n\
     }\n\
@@ -249,13 +268,14 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
         if (settled) return;\n\
         settled = true;\n\
         removeAbortListener();\n\
-        clearCancelled();\n\
+        const terminal = !cancelEntry || isOpConfirmedTerminal(op, cancelFailed);\n\
+        if (terminal) clearCancelled();\n\
         try {\n\
           const converted = convertResult ? convertResult(v) : undefined;\n\
-          releaseOp();\n\
+          if (terminal) releaseOp();\n\
           resolvePromise(converted);\n\
         } catch (error) {\n\
-          releaseOp();\n\
+          if (terminal) releaseOp();\n\
           rejectPromise(error);\n\
         }\n\
       },\n\
@@ -263,8 +283,10 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
         if (settled) return;\n\
         settled = true;\n\
         removeAbortListener();\n\
-        clearCancelled();\n\
-        releaseOp();\n\
+        if (!cancelEntry || isOpConfirmedTerminal(op, cancelFailed)) {\n\
+          clearCancelled();\n\
+          releaseOp();\n\
+        }\n\
         rejectPromise(signal?.aborted ? signal.reason : e);\n\
       },\n\
     );\n\
@@ -291,20 +313,21 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
       if (typeof op?.waitTerminal === 'function') {\n\
         return timeoutMs === undefined ? op.waitTerminal() : op.waitTerminal(timeoutMs);\n\
       }\n\
-      return raceWithTimeout(promise.then(() => true, () => true), timeoutMs);\n\
+      return raceWithTimeout(promise.then(() => !cancelFailed, () => !cancelFailed), timeoutMs);\n\
     },\n\
     cancel(options) {\n\
       if (settled) return;\n\
       const force = Boolean(options && options.force);\n\
       markCancelled();\n\
       if (force) {\n\
-        try { op.cancel({ force: true }); } catch {}\n\
-        if (typeof op?.isTerminal !== 'function' && typeof op?.waitTerminal !== 'function') {\n\
+        let cancelSucceeded = false;\n\
+        try { op.cancel({ force: true }); cancelSucceeded = true; } catch { cancelFailed = true; }\n\
+        if (cancelSucceeded && typeof op?.isTerminal !== 'function' && typeof op?.waitTerminal !== 'function') {\n\
           clearCancelled();\n\
         }\n\
         settled = true;\n\
         removeAbortListener();\n\
-        releaseOp();\n\
+        if (cancelSucceeded) releaseOp();\n\
         const err = signal?.aborted\n\
           ? signal.reason\n\
           : Object.assign(\n\
@@ -314,7 +337,7 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
         rejectPromise(err);\n\
         return;\n\
       }\n\
-      try { op.cancel(); } catch {}\n\
+      try { op.cancel(); } catch { cancelFailed = true; }\n\
     },\n\
   });\n\
 }\n\
@@ -518,8 +541,8 @@ function createProjectedLifetimeScope() {\n\
     async disposeAsync(timeoutMs) {\n\
       if (disposed) return;\n\
       if (activeScope !== scope) throw new Error('Projection lifetime scopes must be disposed in LIFO order.');\n\
-      if (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs < 0)) {\n\
-        throw new RangeError('disposeAsync: timeoutMs must be a non-negative finite number.');\n\
+      if (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > Number.MAX_SAFE_INTEGER)) {\n\
+        throw new RangeError('disposeAsync: timeoutMs must be a non-negative finite number <= Number.MAX_SAFE_INTEGER.');\n\
       }\n\
       const deadline = timeoutMs === undefined ? undefined : nowMs() + timeoutMs;\n\
       while (pendingCancelled.size > 0) {\n\

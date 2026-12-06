@@ -11,9 +11,9 @@ const require = createRequire(import.meta.url)
 const distDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist')
 const runtimePath = join(distDir, 'index.js')
 // Keep the test addon loaded in the parent process while background fixture
-// threads from terminated workers are still winding down.
-const _keepLoaded = require(runtimePath)
-void _keepLoaded
+// threads from terminated workers are still winding down, and inspect the
+// global N-API Promise resource counter after each Worker exits.
+const parentNative = require(runtimePath)
 
 for (let round = 0; round < 5; round += 1) {
   const worker = new Worker(
@@ -50,7 +50,13 @@ for (let round = 0; round < 5; round += 1) {
   await new Promise((resolve) => setTimeout(resolve, 10))
   const exitCode = await worker.terminate()
   assert.equal(typeof exitCode, 'number')
+  assert.equal(
+    parentNative.testLiveAsyncPromiseResourceCount(),
+    0,
+    `round ${round}: expected all abandoned Worker Promise N-API resources to be freed`,
+  )
 }
 
+assert.equal(parentNative.testLiveAsyncPromiseResourceCount(), 0)
 console.log('js-async-worker-teardown-ok')
 process.exit(0)

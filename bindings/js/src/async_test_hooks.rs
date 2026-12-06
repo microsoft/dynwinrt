@@ -204,3 +204,13 @@ impl TestSlowCancelResource {
     })
   }
 }
+
+#[napi]
+pub fn test_live_async_promise_resource_count() -> u32 {
+  crate::async_promise::live_async_promise_resource_count() as u32
+}
+
+#[napi]
+pub fn test_async_waiter_count(value: &DynWinRTValue) -> u32 {
+  value.pending_waiter_count() as u32
+}

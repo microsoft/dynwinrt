@@ -210,9 +210,82 @@ native.roInitialize(1)
   probe.releaseHung()
   assert.equal(await op.waitTerminal(5000), true)
   assert.equal(op.isTerminal(), true)
+  assert.equal(probe.completedInvocations, 1)
   resource.close()
   assert.equal(resource.closedWhileActive, false)
   assert.equal(probe.waitWorkerExit(5000), true)
 }
 
+// 9. Re-review #2: explicit release() on an unobserved op must NOT fabricate terminal === true.
+{
+  const resource = new native.TestSlowCancelResource()
+  const handle = resource.startOperation({
+    mode: 'ignore_cancel',
+    agile: true,
+    progressIntervalMs: 5,
+    resultText: 'released-unobserved',
+  })
+  const op = handle.takeValue()
+  const probe = handle.takeProbe()
+  op.release()
+  assert.equal(op.isTerminal(), false)
+  assert.throws(() => op.waitTerminal(0), /released before a completion observer/)
+  probe.releaseHung()
+  assert.equal(probe.waitWorkerExit(5000), true)
+  resource.close()
+}
+
+// 10. Re-review #4 & #5: repeated timed waitTerminal polls must not accumulate waiters,
+// large native timeouts (>= 2**32 ms) must not expire early or turn INFINITE,
+// and > Number.MAX_SAFE_INTEGER must reject synchronously.
+{
+  const resource = new native.TestSlowCancelResource()
+  const handle = resource.startOperation({
+    mode: 'ignore_cancel',
+    agile: true,
+    progressIntervalMs: 10,
+    resultText: 'waiter-poll',
+  })
+  const op = handle.takeValue()
+  const probe = handle.takeProbe()
+  for (let i = 0; i < 20; i += 1) {
+    assert.equal(await op.waitTerminal(1), false)
+  }
+  assert.equal(native.testAsyncWaiterCount(op), 0)
+  assert.throws(() => op.waitTerminal(1e20), /MAX_SAFE_INTEGER/)
+
+  const largeWait = op.waitTerminal(2 ** 32)
+  await new Promise((r) => setTimeout(r, 25))
+  assert.equal(op.isTerminal(), false)
+  probe.releaseHung()
+  assert.equal(await largeWait, true)
+  assert.equal(native.testAsyncWaiterCount(op), 0)
+  assert.equal(probe.waitWorkerExit(5000), true)
+  resource.close()
+}
+
+// 11. AsyncLocalStorage preservation across toPromise() settlement.
+{
+  const { AsyncLocalStorage } = await import('node:async_hooks')
+  const als = new AsyncLocalStorage()
+  const resource = new native.TestSlowCancelResource()
+  await als.run({ tag: 'winrt-promise-als' }, async () => {
+    const handle = resource.startOperation({
+      mode: 'complete',
+      agile: true,
+      progressIntervalMs: 5,
+      initialProgress: 1,
+      resultText: 'als-ok',
+    })
+    const op = handle.takeValue()
+    const probe = handle.takeProbe()
+    const result = await op.toPromise()
+    assert.equal(result.toString(), 'als-ok')
+    assert.equal(als.getStore()?.tag, 'winrt-promise-als')
+    assert.equal(probe.waitWorkerExit(5000), true)
+  })
+  resource.close()
+}
+
+assert.equal(native.testLiveAsyncPromiseResourceCount(), 0)
 console.log('js-async-cancel-lifecycle-ok')

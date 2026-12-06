@@ -398,6 +398,73 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
   if (!bigTimeoutScope.disposed) {
     throw new Error('disposeAsync(2**31) failed to wait for 25ms completion');
   }
+
+  // Re-review Finding #1: unobservable cooperative cancel in BOTH awaitAbortableAsync and
+  // createProgressAsync must keep the pending ticket and block scope.dispose() (fail closed)
+  // when op.isTerminal() is still false after toPromise() rejects.
+  {
+    const unobsScope = lifetime.createProjectedLifetimeScope();
+    let parentReleased = false;
+    unobsScope.track({ release() { parentReleased = true; } }, 'Parent');
+    const ac = new AbortController();
+    let opTerminal = false;
+    const p = lifetime.awaitAbortableAsync(
+      ac.signal,
+      () => ({
+        cancel() { throw new Error('attach failed'); },
+        isTerminal() { return opTerminal; },
+        waitTerminal() { return Promise.resolve(opTerminal); },
+        toPromise() { return Promise.reject(new Error('put_Completed failed')); },
+        release() {},
+      }),
+    );
+    ac.abort(new Error('abort-unobs'));
+    await p.catch(() => {});
+    let blocked = false;
+    try { unobsScope.dispose(); } catch (e) { blocked = /still winding down/.test(e.message); }
+    if (!blocked || parentReleased) {
+      throw new Error('awaitAbortableAsync failed open on unobservable cooperative cancel');
+    }
+    opTerminal = true;
+    unobsScope.dispose();
+    if (!parentReleased) throw new Error('parent was not released after op became terminal');
+  }
+  {
+    const unobsScope2 = lifetime.createProjectedLifetimeScope();
+    let parentReleased2 = false;
+    unobsScope2.track({ release() { parentReleased2 = true; } }, 'Parent');
+    let opTerminal2 = false;
+    const progOp = lifetime.createProgressAsync(
+      undefined,
+      () => ({
+        cancel() { throw new Error('attach failed'); },
+        isTerminal() { return opTerminal2; },
+        waitTerminal() { return Promise.resolve(opTerminal2); },
+        onProgress() {},
+        toPromise() { return Promise.reject(new Error('put_Completed failed')); },
+        release() {},
+      }),
+    );
+    progOp.cancel();
+    await progOp.catch(() => {});
+    let blocked2 = false;
+    try { unobsScope2.dispose(); } catch (e) { blocked2 = /still winding down/.test(e.message); }
+    if (!blocked2 || parentReleased2) {
+      throw new Error('createProgressAsync failed open on unobservable cooperative cancel');
+    }
+    opTerminal2 = true;
+    unobsScope2.dispose();
+    if (!parentReleased2) throw new Error('parent2 was not released after op became terminal');
+  }
+
+  // Re-review Finding #5: disposeAsync rejects timeoutMs > Number.MAX_SAFE_INTEGER.
+  {
+    const rangeScope = lifetime.createProjectedLifetimeScope();
+    let rejectedRange = false;
+    try { await rangeScope.disposeAsync(1e20); } catch (e) { rejectedRange = e instanceof RangeError; }
+    if (!rejectedRange) throw new Error('disposeAsync(1e20) must reject with RangeError');
+    rangeScope.dispose();
+  }
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;
