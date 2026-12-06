@@ -889,4 +889,45 @@ def test_dual_handle_wrapper_gc_and_aliases_on_either_handle():
     assert fixture.inner_drops == 5
 
 
+def test_private_bind_slot_ignores_global_iid_registration_order():
+    fixture = _TestComposablePanelFixture(protected_only=True)
+    Panel = _make_panel_base_class(fixture, protected_only=True)
+    iid_overrides = _TestComposablePanelFixture.iid_overrides()
+
+    # Invalid slot (< 6) fails closed with ValueError.
+    with pytest.raises(ValueError):
+        DynWinRTMethodSig()._bind_slot(5)
+
+    # Bind slot 18 privately with exact WinMD order:
+    # [out] i32, [out_fill] i32[], [in] i32 -> [out] bool
+    # even though IID_PANEL_OVERRIDES is already registered in global MetadataTable!
+    i32_arr = DynWinRTType.array_type(DynWinRTType.i32_type())
+    private_fill = (
+        DynWinRTMethodSig()
+        .add_out(DynWinRTType.i32_type())
+        .add_out_fill(i32_arr)
+        .add_in(DynWinRTType.i32_type())
+        .add_out(DynWinRTType.bool_type())
+        ._bind_slot(18)
+    )
+
+    class Sub(Panel):
+        def __init__(self) -> None:
+            super().__init__()
+
+    with projected_lifetime_scope():
+        p = Sub()
+        base = p._obj.cast_base(iid_overrides)
+        try:
+            buf = DynWinRTArray.from_object_values(
+                [DynWinRTValue.from_i32(0) for _ in range(3)],
+                DynWinRTType.i32_type(),
+            ).to_value()
+            res = private_fill.invoke_all(base, [buf, DynWinRTValue.from_i32(7)])
+        finally:
+            base.release()
+        assert res[0].to_number() == 3
+        assert [v.to_number() for v in res[1].as_array().to_values()] == [0, 7, 14]
+        assert res[2].to_bool() is True
+    assert fixture.inner_drops == 1
 

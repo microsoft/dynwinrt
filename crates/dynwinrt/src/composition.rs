@@ -3566,6 +3566,95 @@ mod tests {
     }
 
     #[test]
+    fn private_method_handle_from_signature_ignores_prior_reordered_iid_registration() {
+        use crate::composition_test_fixture::{
+            ComposableFixtureMetrics, IID_PANEL_OVERRIDES, create_mock_panel_factory,
+        };
+
+        let table = crate::MetadataTable::new();
+        let i32_arr = table.array(&table.i32_type());
+
+        // Simulate a standalone interface module imported FIRST that registers `IID_PANEL_OVERRIDES`
+        // in the global first-wins MetadataTable with slot 18 reordered (In before Out/OutFill).
+        let _reordered_reg = table
+            .register_interface("IPanelOverridesStandalone", IID_PANEL_OVERRIDES)
+            .add_method("Slot6", MethodSignature::new(&table))
+            .add_method("Slot7", MethodSignature::new(&table))
+            .add_method("Slot8", MethodSignature::new(&table))
+            .add_method("Slot9", MethodSignature::new(&table))
+            .add_method("Slot10", MethodSignature::new(&table))
+            .add_method("Slot11", MethodSignature::new(&table))
+            .add_method("Slot12", MethodSignature::new(&table))
+            .add_method("Slot13", MethodSignature::new(&table))
+            .add_method("Slot14", MethodSignature::new(&table))
+            .add_method("Slot15", MethodSignature::new(&table))
+            .add_method("Slot16", MethodSignature::new(&table))
+            .add_method("Slot17", MethodSignature::new(&table))
+            .add_method(
+                "FillAndSplit",
+                MethodSignature::new(&table)
+                    .add_in(table.i32_type())
+                    .add_out(table.i32_type())
+                    .add_out_fill(i32_arr.clone())
+                    .add_out(table.bool_type()),
+            ); // slot 18 (reordered!)
+
+        let (factory_type, _panel_type, _overrides_type) = register_panel_interfaces(&table);
+
+        let metrics = ComposableFixtureMetrics::new();
+        let factory = create_mock_panel_factory(true, metrics.clone());
+        let plan = ComposedOverridePlan::new(vec![ComposedOverrideInterface {
+            definition: panel_override_definition(&table),
+            overridden_slots: vec![6],
+        }])
+        .unwrap();
+        let (instance, _ctrl) = compose_winrt_with_override_plans_and_controller(
+            &factory,
+            &factory_type.method(6).unwrap(),
+            &[],
+            0,
+            0,
+            1,
+            true,
+            plan,
+            Arc::new(|_, _, _| Ok(vec![])),
+        )
+        .unwrap();
+        let obj = instance.as_object().unwrap();
+        let base = query_base_interface(&obj, &IID_PANEL_OVERRIDES).unwrap();
+
+        // Bind privately from exact WinMD parameter order: [out] i32, [out_fill] i32[], [in] i32, [out] bool.
+        let private_sig = MethodSignature::new(&table)
+            .add_out(table.i32_type())
+            .add_out_fill(i32_arr.clone())
+            .add_in(table.i32_type())
+            .add_out(table.bool_type());
+        let handle = MethodHandle::from_signature(table.clone(), 18, private_sig);
+        let fill_buf = crate::ArrayData::from_values(
+            table.i32_type(),
+            &[WinRTValue::I32(0), WinRTValue::I32(0), WinRTValue::I32(0)],
+        );
+        let results = handle
+            .invoke(
+                base.as_raw(),
+                &[WinRTValue::Array(fill_buf), WinRTValue::I32(10)],
+            )
+            .unwrap();
+        assert_eq!(results.len(), 3);
+        assert!(matches!(results[0], WinRTValue::I32(3)));
+        let filled = results[1].as_array().unwrap();
+        assert_eq!(filled.len(), 3);
+        assert!(matches!(filled.get(0), WinRTValue::I32(0)));
+        assert!(matches!(filled.get(1), WinRTValue::I32(10)));
+        assert!(matches!(filled.get(2), WinRTValue::I32(20)));
+        assert!(matches!(results[2], WinRTValue::Bool(true)));
+        drop(base);
+        drop(obj);
+        drop(instance);
+        assert_eq!(metrics.inner_drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn dynamic_override_plan_rejects_invalid_specs() {
         let table = crate::MetadataTable::new();
         // Empty method list

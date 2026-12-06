@@ -1803,6 +1803,23 @@ impl DynWinRTMethodSig {
     fn add_out_fill(&self, typ: &DynWinRTType) -> DynWinRTMethodSig {
         DynWinRTMethodSig(self.0.clone().add_out_fill(typ.0.clone()))
     }
+
+    /// Bind a private `DynWinRTMethodHandle` directly to vtable `vtable_index`
+    /// without consulting or mutating the global IID registration table.
+    fn _bind_slot(&self, vtable_index: usize) -> PyResult<DynWinRTMethodHandle> {
+        if vtable_index < 6 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "WinRT method vtable slot must be >= 6 (got {vtable_index})"
+            )));
+        }
+        Ok(DynWinRTMethodHandle(
+            dynwinrt::MethodHandle::from_signature(
+                Arc::clone(&*TABLE),
+                vtable_index,
+                self.0.clone(),
+            ),
+        ))
+    }
 }
 
 // ======================================================================
@@ -4161,19 +4178,17 @@ impl DynWinRTValue {
         if slf.as_ptr() == source.as_ptr() {
             return Ok(());
         }
-        {
-            let borrowed = slf.try_borrow()?;
-            if !matches!(borrowed.1, Lifecycle::Live)
-                || !matches!(borrowed.0, dynwinrt::WinRTValue::Object(_))
+        let old = {
+            let mut dst = slf.try_borrow_mut()?;
+            let mut src = source.try_borrow_mut()?;
+            if !matches!(dst.1, Lifecycle::Live)
+                || !matches!(dst.0, dynwinrt::WinRTValue::Object(_))
             {
                 return Ok(());
             }
-        }
-        let link = source.try_borrow_mut()?.6.take();
-        if let Some(link) = link {
-            let old = slf.try_borrow_mut()?.6.replace(link);
-            drop(old);
-        }
+            src.6.take().and_then(|link| dst.6.replace(link))
+        };
+        drop(old);
         Ok(())
     }
 

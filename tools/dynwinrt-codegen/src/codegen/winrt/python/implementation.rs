@@ -1699,7 +1699,7 @@ pub(crate) fn project_overridable_interface(
             format!("self, {}", py_stub_params.join(", "))
         };
         let call_expr = format!(
-            "{reg_var}.method({slot}).invoke_all(_base, [{}])",
+            "{reg_var}[{slot}].invoke_all(_base, [{}])",
             outbound_args.join(", ")
         );
         let base_method_body = match method.output_count {
@@ -1760,18 +1760,15 @@ pub(crate) fn project_overridable_interface(
         });
     }
 
-    let mut registration_code = format!(
-        "{reg_var} = DynWinRTType.register_interface(\n    {}, {iid_var})",
-        quote(&iface.name)
-    );
+    let mut registration_code = format!("{reg_var} = {{\n");
     for method in &plan.methods {
+        let slot = method.vtable_index;
         registration_code.push_str(&format!(
-            " \\\n    .add_method({}, {})",
-            quote(&method.name),
+            "    {slot}: {}._bind_slot({slot}),\n",
             projector.signature(method),
         ));
     }
-    registration_code.push('\n');
+    registration_code.push_str("}\n");
 
     let needs_delegate = if plan.delegates.is_empty() {
         "False"

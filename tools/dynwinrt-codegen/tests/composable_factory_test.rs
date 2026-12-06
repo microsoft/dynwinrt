@@ -1344,7 +1344,7 @@ fn generated_python_composable_class_executes_against_real_com_fixture() {
                         typ: i32_array.clone(),
                         direction: ParamDirection::In,
                     }],
-                    return_type: Some(i32_array),
+                    return_type: Some(i32_array.clone()),
                     ..Default::default()
                 },
                 MethodMeta {
@@ -1357,6 +1357,30 @@ fn generated_python_composable_class_executes_against_real_com_fixture() {
                         direction: ParamDirection::In,
                     }],
                     return_type: Some(TypeMeta::Object),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "FillAndSplit".into(),
+                    raw_name: "FillAndSplit".into(),
+                    vtable_index: 18,
+                    params: vec![
+                        ParamMeta {
+                            name: "outCount".into(),
+                            typ: TypeMeta::I32,
+                            direction: ParamDirection::Out,
+                        },
+                        ParamMeta {
+                            name: "buffer".into(),
+                            typ: i32_array.clone(),
+                            direction: ParamDirection::OutFill,
+                        },
+                        ParamMeta {
+                            name: "scale".into(),
+                            typ: TypeMeta::I32,
+                            direction: ParamDirection::In,
+                        },
+                    ],
+                    return_type: Some(TypeMeta::Bool),
                     ..Default::default()
                 },
             ],
@@ -1380,8 +1404,10 @@ fn generated_python_composable_class_executes_against_real_com_fixture() {
     let _ = std::fs::remove_dir_all(&scratch);
     let pkg = scratch.join("genpkg");
     std::fs::create_dir_all(&pkg).unwrap();
+    let overrides_iface = class.overridable_interfaces[0].clone();
     let context = python::PythonProjectionContext::packaged([
         TypeIdentity::named(TypeIdentityKind::Class, "Tests", "ComposablePanel"),
+        TypeIdentity::named(TypeIdentityKind::Interface, "Tests", "IPanelOverrides"),
         size_struct.type_identity(),
     ])
     .unwrap();
@@ -1396,6 +1422,16 @@ fn generated_python_composable_class_executes_against_real_com_fixture() {
         python::generate_struct(&context, &size_struct).unwrap(),
     )
     .unwrap();
+    let overrides_mod = context.implementation_module_for_named(
+        TypeIdentityKind::Interface,
+        "Tests",
+        "IPanelOverrides",
+    );
+    std::fs::write(
+        pkg.join(format!("{overrides_mod}.py")),
+        python::generate_interface(&context, &overrides_iface),
+    )
+    .unwrap();
     let panel_mod = context.implementation_module_for_named(
         TypeIdentityKind::Class,
         "Tests",
@@ -1408,7 +1444,12 @@ fn generated_python_composable_class_executes_against_real_com_fixture() {
     .unwrap();
     std::fs::write(
         pkg.join("__init__.py"),
-        python::generate_index(&context, std::slice::from_ref(&class), &[], &[]),
+        python::generate_index(
+            &context,
+            std::slice::from_ref(&class),
+            std::slice::from_ref(&overrides_iface),
+            &[],
+        ),
     )
     .unwrap();
 
@@ -1420,7 +1461,10 @@ fn generated_python_composable_class_executes_against_real_com_fixture() {
 sys.path.insert(0, r"{root}")
 import dynwinrt
 from dynwinrt import projected_lifetime_scope, release_projected, ro_initialize
-from genpkg import ComposablePanel
+# Import standalone IPanelOverrides FIRST so its In-before-Out reordered signature
+# claims IID_PANEL_OVERRIDES in the global MetadataTable before ComposablePanel loads!
+import genpkg.{overrides_mod}
+from genpkg.{panel_mod} import ComposablePanel
 from genpkg.{size_mod} import Size
 
 ro_initialize(1)
@@ -1474,6 +1518,10 @@ with projected_lifetime_scope():
     assert p.trigger_go_to_state("Pressed", True) is True
     assert p.trigger_slot15(9, "ok") == "gen:base:9:ok"
     assert p.trigger_transform_array([2, 3]) == [5, 7]
+    # Interleaved [out] i32 + [out_fill] i32[] before [in] i32 via super()
+    # must succeed over real libffi + MetadataTable even though standalone
+    # IPanelOverrides registered its reordered signature first!
+    assert p.fill_and_split(3, 10) == {{"out_count": 3, "buffer": [0, 10, 20], "result": True}}
 assert fixture.inner_drops == 1
 
 # 3. Self-release inside generated override callback does not UAF!
@@ -1511,9 +1559,12 @@ assert ap_ref() is None
 assert fixture.inner_drops == 4
 
 # 6. If `_set_native` raises midway during composed construction, `_composed_owner`
-#    disconnects and native handles are released immediately (no GC needed).
+#    disconnects, native handles are released immediately (no GC needed), and
+#    `_dynwinrt_native_ready` is reset to False on any retained `self`.
+retained = []
 class FailingSetNativePanel(BasePanel):
     def _set_native(self, obj, _allow_native_overrides=False, _composition_owner=None):
+        retained.append(self)
         super()._set_native(
             obj,
             _allow_native_overrides=_allow_native_overrides,
@@ -1528,6 +1579,7 @@ except RuntimeError as exc:
 else:
     raise AssertionError("FailingSetNativePanel should have raised")
 assert fixture.inner_drops == 5
+assert getattr(retained[0], "_dynwinrt_native_ready", False) is False
 print("GENERATED_COMPOSABLE_RUNTIME_OK")
 "#,
             root = scratch.display(),
@@ -1536,14 +1588,54 @@ print("GENERATED_COMPOSABLE_RUNTIME_OK")
     .unwrap();
 
     let run = Command::new(&python_exe).arg(&runner).output().unwrap();
-    let _ = std::fs::remove_dir_all(&scratch);
     assert!(
         run.status.success(),
-        "Generated Python composable runtime test failed:\nstdout:\n{}\nstderr:\n{}",
+        "Generated Python composable runtime test (standalone-first import order) failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(String::from_utf8_lossy(&run.stdout).contains("GENERATED_COMPOSABLE_RUNTIME_OK"));
+
+    // Also run the reverse import order in a fresh process: ComposablePanel FIRST,
+    // then standalone IPanelOverrides, verifying both coexist without IID collisions.
+    let runner_rev = scratch.join("run_generated_reverse_order.py");
+    std::fs::write(
+        &runner_rev,
+        format!(
+            r#"import sys
+sys.path.insert(0, r"{root}")
+import dynwinrt
+from dynwinrt import projected_lifetime_scope, ro_initialize
+from genpkg.{panel_mod} import ComposablePanel
+import genpkg.{overrides_mod}
+
+ro_initialize(1)
+fixture = dynwinrt.dynwinrt._TestComposablePanelFixture(protected_only=True)
+ComposablePanel._get_f_IPanelFactory = staticmethod(lambda: fixture.factory())
+
+class SubPanel(ComposablePanel):
+    def __init__(self) -> None:
+        super().__init__()
+
+with projected_lifetime_scope():
+    p = SubPanel()
+    assert p.fill_and_split(4, 5) == {{"out_count": 4, "buffer": [0, 5, 10, 15], "result": True}}
+assert fixture.inner_drops == 1
+print("REVERSE_IMPORT_ORDER_OK")
+"#,
+            root = scratch.display(),
+        ),
+    )
+    .unwrap();
+    let run_rev = Command::new(&python_exe).arg(&runner_rev).output().unwrap();
+    let _ = std::fs::remove_dir_all(&scratch);
+    assert!(
+        run_rev.status.success(),
+        "Generated Python composable runtime test (subclass-first import order) failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run_rev.stdout),
+        String::from_utf8_lossy(&run_rev.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run_rev.stdout).contains("REVERSE_IMPORT_ORDER_OK"));
 }
 
 #[test]
@@ -1790,12 +1882,17 @@ fn overridable_super_registration_preserves_interleaved_winmd_param_order_and_re
     .unwrap();
     let py = python::generate_class(&context, &class, &HashSet::new());
 
-    // Exact WinMD parameter order must be preserved in BOTH interface registration and override spec:
+    // Exact WinMD parameter order must be bound privately via `_bind_slot` (immune to
+    // first-wins global IID table collisions) AND match the override spec:
     // out(i32) -> out_fill(i32[]) -> in(i32) -> out(bool).
     let expected_sig = "DynWinRTMethodSig().add_out(DynWinRTType.i32_type()).add_out_fill(DynWinRTType.array_type(DynWinRTType.i32_type())).add_in(DynWinRTType.i32_type()).add_out(DynWinRTType.bool_type())";
     assert!(
-        py.contains(&format!(".add_method(\"FillAndSplit\", {expected_sig})")),
-        "overridable registration must preserve exact WinMD parameter order:\n{py}"
+        py.contains(&format!("6: {expected_sig}._bind_slot(6),")),
+        "overridable base handle must bind privately in exact WinMD parameter order:\n{py}"
+    );
+    assert!(
+        !py.contains("register_interface(\n    \"IInterleavedOverrides\""),
+        "overridable base handle must not mutate global IID registration table:\n{py}"
     );
     assert!(
         py.contains(&format!("lambda: {expected_sig}")),
@@ -1810,15 +1907,19 @@ fn overridable_super_registration_preserves_interleaved_winmd_param_order_and_re
         py.contains("finally:\n            _base.release()"),
         "super() base method should release `_base` in finally:\n{py}"
     );
-    // Composed constructor must disconnect owner and release handles if `_set_native` raises.
+    // Composed constructor must disconnect owner, release handles, and reset `_dynwinrt_native_ready` on failure.
     assert!(
         py.contains("_composed_owner.disconnect()"),
         "composed __init__ should disconnect `_composed_owner` on failure:\n{py}"
     );
+    assert!(
+        py.contains("self._dynwinrt_native_ready = False"),
+        "composed __init__ should reset `_dynwinrt_native_ready` on failure:\n{py}"
+    );
 
-    // Execute generated module against a minimal Python fake verifying runtime signature order,
-    // `super().fill_and_split(capacity, scale)` call + `_base.release()` (on both success and error),
-    // and composed `__init__` cleanup when `_set_native` raises.
+    // Execute generated module against a minimal Python fake verifying private `_bind_slot`
+    // signature order, `super().fill_and_split(capacity, scale)` call + `_base.release()`
+    // (on both success and error), and composed `__init__` cleanup + `_dynwinrt_native_ready = False`.
     let scratch =
         std::env::temp_dir().join(format!("dynwinrt-interleaved-super-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
@@ -1845,6 +1946,7 @@ fn overridable_super_registration_preserves_interleaved_winmd_param_order_and_re
     let probe = format!(
         r#"import sys, types
 
+bound_slots = {{}}
 registered = {{}}
 base_releases = []
 owner_disconnects = []
@@ -1860,6 +1962,10 @@ class FakeSig:
         self.steps.append(("out", t)); return self
     def add_out_fill(self, t):
         self.steps.append(("out_fill", t)); return self
+    def _bind_slot(self, slot):
+        m = FakeMethod(self)
+        bound_slots[slot] = self
+        return m
 
 class FakeMethod:
     def __init__(self, sig):
@@ -1997,10 +2103,9 @@ sys.modules["dynwinrt._implementation"] = stub_impl
 sys.path.insert(0, r"{root}")
 from interpkg import InterleavedWidget
 
-# 1. Verify exact WinMD order in registered overridable interface.
-name, sig = registered["IInterleavedOverrides"].methods[6]
-assert name == "FillAndSplit"
-assert sig.steps == [("out", "i32"), ("out_fill", "array(i32)"), ("in", "i32"), ("out", "bool")], sig.steps
+# 1. Verify exact WinMD order bound privately without polluting global interface registration.
+assert "IInterleavedOverrides" not in registered
+assert bound_slots[6].steps == [("out", "i32"), ("out_fill", "array(i32)"), ("in", "i32"), ("out", "bool")], bound_slots[6].steps
 
 # 2. Verify super().fill_and_split(3, 10) works and releases `_base` on both success and failure.
 w = object.__new__(InterleavedWidget)
@@ -2018,9 +2123,11 @@ else:
     raise AssertionError("expected native boom")
 assert len(base_releases) == 2
 
-# 3. Verify composed __init__ cleans up owner + partial `_obj` + `_composed_obj` when `_set_native` fails.
+# 3. Verify composed __init__ cleans up owner + partial `_obj` + `_composed_obj` and resets `_dynwinrt_native_ready`.
+retained = []
 class BrokenSub(InterleavedWidget):
     def _set_native(self, obj, _allow_native_overrides=False, _composition_owner=None):
+        retained.append(self)
         super()._set_native(obj, _allow_native_overrides=_allow_native_overrides, _composition_owner=_composition_owner)
         raise RuntimeError("set_native failed")
 
@@ -2034,6 +2141,7 @@ else:
 assert owner_disconnects == [True]
 assert "casted_obj" in handle_releases
 assert "composed_obj" in handle_releases
+assert getattr(retained[0], "_dynwinrt_native_ready", False) is False
 print("INTERLEAVED_SUPER_AND_CLEANUP_OK")
 "#,
         root = scratch.display(),

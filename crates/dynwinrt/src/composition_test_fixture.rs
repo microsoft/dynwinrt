@@ -88,6 +88,8 @@ struct PanelOverridesVtbl {
     transform_array:
         unsafe extern "system" fn(*mut c_void, u32, *const i32, *mut u32, *mut *mut i32) -> HRESULT,
     echo_object: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT,
+    fill_and_split:
+        unsafe extern "system" fn(*mut c_void, *mut i32, u32, *mut i32, i32, *mut u8) -> HRESULT,
 }
 
 #[repr(C)]
@@ -183,6 +185,7 @@ impl MockComposableInner {
         format_at_slot_15: Self::base_format_at_slot_15,
         transform_array: Self::base_transform_array,
         echo_object: Self::base_echo_object,
+        fill_and_split: Self::base_fill_and_split,
     };
 
     unsafe fn create(
@@ -287,12 +290,19 @@ impl MockComposableInner {
             .metrics
             .inner_exposes_agile_and_marshal
             .load(Ordering::Acquire)
-            && (*iid == windows_core::imp::IAgileObject::IID
-                || *iid == windows_core::imp::IMarshal::IID)
+            && *iid == windows_core::imp::IAgileObject::IID
         {
             *result = inner.panel_ptr();
             inner.delegate_add_ref();
             S_OK
+        } else if inner
+            .metrics
+            .inner_exposes_agile_and_marshal
+            .load(Ordering::Acquire)
+            && *iid == windows_core::imp::IMarshal::IID
+        {
+            inner.delegate_add_ref();
+            windows_core::imp::marshaler(IUnknown::from_raw(inner.panel_ptr()), result)
         } else {
             E_NOINTERFACE
         }
@@ -675,6 +685,25 @@ impl MockComposableInner {
             let owned = borrowed.clone();
             *result = owned.into_raw();
         }
+        S_OK
+    }
+
+    unsafe extern "system" fn base_fill_and_split(
+        _this: *mut c_void,
+        out_count: *mut i32,
+        buf_len: u32,
+        buf_ptr: *mut i32,
+        scale: i32,
+        result: *mut u8,
+    ) -> HRESULT {
+        if out_count.is_null() || result.is_null() || (buf_len > 0 && buf_ptr.is_null()) {
+            return E_POINTER;
+        }
+        *out_count = buf_len as i32;
+        for i in 0..(buf_len as usize) {
+            buf_ptr.add(i).write((i as i32).wrapping_mul(scale));
+        }
+        *result = 1;
         S_OK
     }
 }

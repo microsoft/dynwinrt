@@ -1673,6 +1673,7 @@ fn generate_python_constructor(
                 .to_string(),
         );
         body.push("            _partial_col.release()".to_string());
+        body.push("        self._dynwinrt_native_ready = False".to_string());
         body.push("        raise".to_string());
         body.push("    finally:".to_string());
         body.push(
