@@ -889,6 +889,7 @@ def _dynwinrt_dispatch_progress(dispatch_state, value):
         m.add_class::<super::runtime::DynWinRTMethodSig>()?;
         m.add_class::<super::runtime::DynWinRTMethodHandle>()?;
         m.add_class::<super::runtime::DynWinRTOverrideInterface>()?;
+        m.add_class::<super::runtime::DynWinRTCompositionOwner>()?;
         m.add_class::<super::runtime::DynWinRTXamlRegistration>()?;
         m.add_class::<super::runtime::DynWinRTValue>()?;
         m.add(
@@ -987,6 +988,7 @@ _Coroutine.register(_DynWinRTAsyncWithProgress)
         {
             m.add_class::<super::winui_test_hooks::TestSlowCancelResource>()?;
             m.add_class::<super::winui_test_hooks::TestSlowCancelOpProbe>()?;
+            m.add_class::<super::winui_test_hooks::TestComposablePanelFixture>()?;
             m.add_function(wrap_pyfunction!(
                 super::winui_test_hooks::_test_winui_owned_references,
                 m

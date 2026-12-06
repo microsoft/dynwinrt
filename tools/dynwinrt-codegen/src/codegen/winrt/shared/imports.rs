@@ -92,7 +92,7 @@ pub(crate) fn collect_used_generic_identities_from_methods(
 }
 
 pub(crate) fn collect_used_generic_identities_from_class(class: &ClassMeta) -> Vec<TypeIdentity> {
-    let methods = class
+    let mut methods = class
         .all_interfaces()
         .flat_map(|interface| {
             interface
@@ -101,6 +101,18 @@ pub(crate) fn collect_used_generic_identities_from_class(class: &ClassMeta) -> V
                 .chain(input_delegate_invokes(interface))
         })
         .collect::<Vec<_>>();
+    if class.is_composable() {
+        for iface in &class.overridable_interfaces {
+            methods.extend(iface.methods.iter());
+            methods.extend(
+                iface
+                    .implementation_metadata
+                    .delegates
+                    .iter()
+                    .map(|delegate| &delegate.invoke),
+            );
+        }
+    }
     collect_used_generic_identities_from_methods_inner(&methods)
 }
 
@@ -262,6 +274,19 @@ pub(crate) fn collect_class_type_imports_by_identity(class: &ClassMeta) -> HashS
         collect_methods_type_imports(&iface.methods, "", true, &mut imports);
         for invoke in input_delegate_invokes(iface) {
             collect_methods_type_imports(std::slice::from_ref(invoke), "", true, &mut imports);
+        }
+    }
+    if class.is_composable() {
+        for iface in &class.overridable_interfaces {
+            collect_methods_type_imports(&iface.methods, "", true, &mut imports);
+            for delegate in &iface.implementation_metadata.delegates {
+                collect_methods_type_imports(
+                    std::slice::from_ref(&delegate.invoke),
+                    "",
+                    true,
+                    &mut imports,
+                );
+            }
         }
     }
     imports.retain(|reference| {

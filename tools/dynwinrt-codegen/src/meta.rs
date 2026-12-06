@@ -410,6 +410,25 @@ impl ClassMeta {
             .any(|constructor| constructor.kind == ConstructorKind::DefaultActivation)
     }
 
+    /// Whether metadata declares at least one public composable constructor.
+    pub fn has_public_composition(&self) -> bool {
+        self.constructors
+            .iter()
+            .any(|constructor| constructor.kind == ConstructorKind::PublicComposition)
+    }
+
+    /// Whether metadata declares at least one protected composable constructor.
+    pub fn has_protected_composition(&self) -> bool {
+        self.constructors
+            .iter()
+            .any(|constructor| constructor.kind == ConstructorKind::ProtectedComposition)
+    }
+
+    /// Whether metadata declares any public or protected composable constructor.
+    pub fn is_composable(&self) -> bool {
+        self.has_public_composition() || self.has_protected_composition()
+    }
+
     /// Whether an interface is named by public activation/composition metadata.
     pub fn is_public_constructor_factory(&self, interface: &InterfaceMeta) -> bool {
         self.constructors.iter().any(|constructor| {
@@ -1301,6 +1320,26 @@ fn collect_all_refs_from_classes(
                 param_out,
                 preserve_semantic_identity,
             );
+        }
+        if include_class_bases && c.is_composable() {
+            for iface in &c.overridable_interfaces {
+                collect_all_refs_from_methods(
+                    &iface.methods,
+                    known,
+                    named_out,
+                    param_out,
+                    preserve_semantic_identity,
+                );
+                for delegate in &iface.implementation_metadata.delegates {
+                    collect_all_refs_from_methods(
+                        std::slice::from_ref(&delegate.invoke),
+                        known,
+                        named_out,
+                        param_out,
+                        preserve_semantic_identity,
+                    );
+                }
+            }
         }
         // Required interfaces themselves may need to be resolved
         for iface in &c.required_interfaces {
@@ -3396,8 +3435,13 @@ mod tests {
         );
         assert!(py.contains("class AutomationPeer(_RuntimeClassBase):"));
         let class_body = py.split("class AutomationPeer(").nth(1).unwrap();
-        assert!(!class_body.contains("def __init__("));
-        assert!(pyi.contains("def __init__(self, _not_constructible: NoReturn) -> None: ..."));
+        assert!(class_body.contains("def __init__("));
+        assert!(class_body.contains(
+            "cannot be constructed directly; subclass it to use its protected constructor"
+        ));
+        assert!(class_body.contains("invoke_composed_with_plan("));
+        assert!(pyi.contains("Protected composable constructor"));
+        assert!(pyi.contains("def __init__(self) -> None: ..."));
     }
 
     #[test]

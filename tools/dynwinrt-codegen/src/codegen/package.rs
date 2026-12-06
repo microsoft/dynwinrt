@@ -25,6 +25,7 @@ pub const PYTHON_REQUIRED_RUNTIME_CAPABILITIES: &[&str] = &[
     "interface-implementations",
     "try-query-interface",
 ];
+pub const PYTHON_COMPOSABLE_OVERRIDES_CAPABILITY: &str = "composable-overrides";
 
 pub struct PythonPackageManifestInput<'a> {
     pub distribution_name: &'a str,
