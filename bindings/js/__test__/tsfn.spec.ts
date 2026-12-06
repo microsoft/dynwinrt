@@ -64,6 +64,11 @@ interface TsfnTestRuntime {
   tsfnTestInvokeRetainedComSinkCallerBuffer(): TsfnComAllocatedBufferResult
   tsfnTestInvokeRetainedComObjectI32(iid: unknown, value: number): number
   tsfnTestReleaseRetainedComSink(): void
+  tsfnTestRetainElementFactory(factory: unknown): void
+  tsfnTestInvokeRetainedElementFactoryGet(arg: unknown, foreignThread?: boolean): number
+  tsfnTestInvokeRetainedElementFactoryRecycle(arg: unknown, foreignThread?: boolean): number
+  tsfnTestReleaseRetainedElementFactory(foreignThread?: boolean): void
+  tsfnTestFinalizedElementFactoryCount(): number
 }
 
 interface TestComMethodSig {
@@ -728,5 +733,155 @@ if (!hasTestHooks) {
     }
     t.is(callbacks, results.succeeded)
     native.tsfnTestReleaseRetainedDelegate()
+  })
+
+  test.serial('element factory uses TsfnLifecycle, enforces thread/COM boundaries, and releases cleanly', async (t) => {
+    const native = runtime as TsfnTestRuntime & {
+      DynCom: { bstr(value: string): { release(): void } }
+      DynWinRtElementFactory: {
+        create(
+          iid: unknown,
+          getElement: (arg: unknown) => unknown,
+          recycleElement: (arg: unknown) => void,
+        ): { toValue(): { release(): void }; releaseCallbacks(): void }
+      }
+      DynWinRtValue: {
+        activationFactory(name: string): { release(): void }
+      }
+      WinGuid: { parse(value: string): unknown }
+      roInitialize(mode?: number): void
+    }
+    native.roInitialize(1)
+    const E_FAIL = 0x80004005 | 0
+    const E_NOINTERFACE = 0x80004002 | 0
+    const RPC_E_WRONG_THREAD = 0x8001010e | 0
+    const RO_E_CLOSED = 0x80000013 | 0
+    const iunknownIid = native.WinGuid.parse('00000000-0000-0000-c000-000000000046')
+    const arg = native.DynWinRtValue.activationFactory('Windows.Foundation.Uri')
+    const comSidecar = native.DynCom.bstr('not-a-winrt-element')
+    t.teardown(() => {
+      native.tsfnTestReleaseRetainedElementFactory(false)
+      comSidecar.release()
+      arg.release()
+    })
+
+    t.throws(
+      () =>
+        native.DynWinRtElementFactory.create(
+          iunknownIid,
+          async () => arg,
+          () => {},
+        ),
+      { message: /synchronous/ },
+    )
+    t.throws(
+      () =>
+        native.DynWinRtElementFactory.create(
+          iunknownIid,
+          () => arg,
+          async () => {},
+        ),
+      { message: /synchronous/ },
+    )
+
+    let mode: 'ok' | 'com-sidecar' | 'throw' | 'reentrant-release' = 'ok'
+    let recycleCount = 0
+    let getCount = 0
+    const finalizedBefore = native.tsfnTestFinalizedElementFactoryCount()
+    const factory = native.DynWinRtElementFactory.create(
+      iunknownIid,
+      () => {
+        getCount += 1
+        if (mode === 'com-sidecar') return comSidecar
+        if (mode === 'throw') throw new Error('element factory failure')
+        return arg
+      },
+      () => {
+        recycleCount += 1
+        if (mode === 'throw') throw new Error('recycle failure')
+        if (mode === 'reentrant-release') {
+          // Reentrant releaseCallbacks() must let the active call finish safely.
+          factory.releaseCallbacks()
+        }
+      },
+    )
+    native.tsfnTestRetainElementFactory(factory)
+
+    // Returned Uri passes JS cast(IUnknown); core then queries IUIElement -> E_NOINTERFACE.
+    t.is(native.tsfnTestInvokeRetainedElementFactoryGet(arg, false), E_NOINTERFACE)
+    t.is(getCount, 1)
+    t.is(native.tsfnTestInvokeRetainedElementFactoryRecycle(arg, false), 0)
+    t.is(recycleCount, 1)
+
+    // Classic COM sidecar returned from getElement fails closed (E13 -> E_FAIL).
+    mode = 'com-sidecar'
+    t.is(native.tsfnTestInvokeRetainedElementFactoryGet(arg, false), E_FAIL)
+    t.is(getCount, 2)
+
+    // JS exceptions return E_FAIL without raising uncaughtException.
+    mode = 'throw'
+    t.is(native.tsfnTestInvokeRetainedElementFactoryGet(arg, false), E_FAIL)
+    t.is(native.tsfnTestInvokeRetainedElementFactoryRecycle(arg, false), E_FAIL)
+    mode = 'reentrant-release'
+
+    // Foreign-thread calls fail closed without touching napi_env.
+    t.is(native.tsfnTestInvokeRetainedElementFactoryGet(arg, true), RPC_E_WRONG_THREAD)
+    t.is(native.tsfnTestInvokeRetainedElementFactoryRecycle(arg, true), RPC_E_WRONG_THREAD)
+
+    const waitForElementFactoryFinalized = async (expected: number) => {
+      const deadline = Date.now() + 2_000
+      while (native.tsfnTestFinalizedElementFactoryCount() < expected && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      return native.tsfnTestFinalizedElementFactoryCount()
+    }
+
+    // Reentrant releaseCallbacks() completes current call, closes subsequent ones, and finalizes.
+    t.is(native.tsfnTestInvokeRetainedElementFactoryRecycle(arg, false), 0)
+    t.is(native.tsfnTestInvokeRetainedElementFactoryGet(arg, false), RO_E_CLOSED)
+    t.is(native.tsfnTestInvokeRetainedElementFactoryRecycle(arg, false), RO_E_CLOSED)
+    t.is(await waitForElementFactoryFinalized(finalizedBefore + 1), finalizedBefore + 1)
+    native.tsfnTestReleaseRetainedElementFactory(true)
+
+    // Foreign-thread COM drop after releaseCallbacks() finalizes safely on JS thread.
+    const beforeDrop = native.tsfnTestFinalizedElementFactoryCount()
+    const droppedFactory = native.DynWinRtElementFactory.create(
+      iunknownIid,
+      () => arg,
+      () => {},
+    )
+    native.tsfnTestRetainElementFactory(droppedFactory)
+    droppedFactory.releaseCallbacks()
+    native.tsfnTestReleaseRetainedElementFactory(true)
+    t.is(await waitForElementFactoryFinalized(beforeDrop + 1), beforeDrop + 1)
+  })
+
+  test.serial('worker termination cleans up retained element factory callbacks safely', async (t) => {
+    const child = spawn(
+      process.execPath,
+      [fileURLToPath(new URL('./element-factory-worker-child.mjs', import.meta.url))],
+      {
+        env: {
+          ...process.env,
+          DYNWINRT_TEST_RUNTIME: fileURLToPath(new URL('../dist/index.js', import.meta.url)),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      },
+    )
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', (chunk) => {
+      stdout += String(chunk)
+    })
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk)
+    })
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject)
+      child.once('close', resolve)
+    })
+    t.is(exitCode, 0, stderr)
+    t.regex(stdout, /element-factory-worker-ok/)
   })
 }

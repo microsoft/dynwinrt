@@ -9,7 +9,7 @@ use napi::{
 use napi_derive::napi;
 
 fn property_value_guid(value: windows::core::GUID) -> String {
-  format!("{value:?}")
+  crate::winrt_types::format_guid(&value)
 }
 
 fn to_unknown<'env, T: ToNapiValue>(env: Env, value: T) -> napi::Result<Unknown<'env>> {
@@ -146,7 +146,7 @@ pub fn unbox_object<'env>(env: Env, value: Unknown<'env>) -> napi::Result<Unknow
     crate::native_class_ref::with_ref::<DynWinRTValue, _>(
       env.raw(),
       napi::JsValue::raw(&value),
-      |raw| match dynwinrt::unbox_property_value(raw.winrt())
+      |raw| match dynwinrt::unbox_property_value(raw.checked_winrt_value()?)
         .map_err(|error| napi::Error::from_reason(error.message()))?
       {
         dynwinrt::PropertyValueUnboxResult::Null => null_unknown(env),

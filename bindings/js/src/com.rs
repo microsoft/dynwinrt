@@ -4721,27 +4721,27 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn i8_value(value: i32) -> DynWinRTValue {
+  pub fn i8_value(value: f64) -> napi::Result<DynWinRTValue> {
     DynWinRTValue::i8_value(value)
   }
 
   #[napi]
-  pub fn u8_value(value: u32) -> DynWinRTValue {
+  pub fn u8_value(value: f64) -> napi::Result<DynWinRTValue> {
     DynWinRTValue::u8_value(value)
   }
 
   #[napi]
-  pub fn i16(value: i32) -> DynWinRTValue {
+  pub fn i16(value: f64) -> napi::Result<DynWinRTValue> {
     DynWinRTValue::i16(value)
   }
 
   #[napi]
-  pub fn u16(value: u32) -> DynWinRTValue {
+  pub fn u16(value: f64) -> napi::Result<DynWinRTValue> {
     DynWinRTValue::u16(value)
   }
 
   #[napi]
-  pub fn i32(value: i32) -> DynWinRTValue {
+  pub fn i32(value: f64) -> napi::Result<DynWinRTValue> {
     DynWinRTValue::i32(value)
   }
 
@@ -4817,7 +4817,7 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn f32(value: f64) -> DynWinRTValue {
+  pub fn f32(value: f64) -> napi::Result<DynWinRTValue> {
     DynWinRTValue::f32(value)
   }
 

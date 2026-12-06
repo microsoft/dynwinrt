@@ -109,6 +109,126 @@ pub(crate) fn create_direct_callback_resources(
   result
 }
 
+pub(crate) struct CallbackHandleScope {
+  env: napi::sys::napi_env,
+  scope: Option<napi::sys::napi_handle_scope>,
+}
+
+impl CallbackHandleScope {
+  pub(crate) fn open(env: napi::sys::napi_env) -> napi::Result<Self> {
+    let mut scope = std::ptr::null_mut();
+    napi_status("napi_open_handle_scope(callback)", unsafe {
+      napi::sys::napi_open_handle_scope(env, &mut scope)
+    })?;
+    Ok(Self {
+      env,
+      scope: Some(scope),
+    })
+  }
+
+  pub(crate) fn close(&mut self) -> napi::Result<()> {
+    if let Some(scope) = self.scope.take() {
+      napi_status("napi_close_handle_scope(callback)", unsafe {
+        napi::sys::napi_close_handle_scope(self.env, scope)
+      })?;
+    }
+    Ok(())
+  }
+}
+
+impl Drop for CallbackHandleScope {
+  fn drop(&mut self) {
+    if let Err(error) = self.close() {
+      eprintln!("[dynwinrt] callback handle scope cleanup failed: {error}");
+    }
+  }
+}
+
+fn clear_pending_exception(env: napi::sys::napi_env, error: napi::Error) -> napi::Error {
+  let mut pending = false;
+  if unsafe { napi::sys::napi_is_exception_pending(env, &mut pending) }
+    != napi::sys::Status::napi_ok
+    || !pending
+  {
+    return error;
+  }
+  let mut exception = std::ptr::null_mut();
+  if unsafe { napi::sys::napi_get_and_clear_last_exception(env, &mut exception) }
+    != napi::sys::Status::napi_ok
+  {
+    return error;
+  }
+  let mut message = std::ptr::null_mut();
+  if unsafe { napi::sys::napi_coerce_to_string(env, exception, &mut message) }
+    == napi::sys::Status::napi_ok
+  {
+    if let Ok(message) =
+      unsafe { <String as napi::bindgen_prelude::FromNapiValue>::from_napi_value(env, message) }
+    {
+      return napi::Error::from_reason(message);
+    }
+  }
+  // Even an exception's toString() may throw. Never leak a pending exception
+  // across the native HRESULT boundary.
+  let mut ignored = std::ptr::null_mut();
+  unsafe { napi::sys::napi_get_and_clear_last_exception(env, &mut ignored) };
+  napi::Error::from_reason(format!(
+    "JavaScript handler threw an exception (message unavailable): {}",
+    error.reason
+  ))
+}
+
+pub(crate) fn invoke_direct_js_callback_catching<R>(
+  direct: &DirectJsCallback,
+  label: &str,
+  build_args: impl FnOnce(napi::sys::napi_env) -> napi::Result<Vec<napi::sys::napi_value>>,
+  parse_result: impl FnOnce(napi::sys::napi_env, napi::sys::napi_value) -> napi::Result<R>,
+) -> napi::Result<R> {
+  if dynwinrt::com::borrowed::callbacks_suppressed() {
+    return Err(napi::Error::from_reason(format!(
+      "{label} callbacks are forbidden during a native borrowed-copy transaction",
+    )));
+  }
+  if direct.lifecycle.is_closing() {
+    return Err(napi::Error::from_reason(format!(
+      "{label}'s Node environment is closing",
+    )));
+  }
+
+  let env = direct.env;
+  let mut scope = CallbackHandleScope::open(env)?;
+  let result = (|| {
+    let mut function = std::ptr::null_mut();
+    napi_status("napi_get_reference_value(callback)", unsafe {
+      napi::sys::napi_get_reference_value(env, direct.callback_ref, &mut function)
+    })?;
+    let args = build_args(env)?;
+    let mut receiver = std::ptr::null_mut();
+    napi_status("napi_get_global(callback)", unsafe {
+      napi::sys::napi_get_global(env, &mut receiver)
+    })?;
+    let mut result = std::ptr::null_mut();
+    napi_status("napi_make_callback(callback)", unsafe {
+      napi::sys::napi_make_callback(
+        env,
+        direct.async_context,
+        receiver,
+        function,
+        args.len(),
+        args.as_ptr(),
+        &mut result,
+      )
+    })?;
+    parse_result(env, result)
+  })()
+  .map_err(|error| clear_pending_exception(env, error));
+  let close = scope.close();
+  match result {
+    Err(error) => Err(error),
+    Ok(value) => close.map(|()| value),
+  }
+}
+
 pub(crate) fn invoke_direct_js_callback<R>(
   direct: &DirectJsCallback,
   build_args: impl FnOnce(napi::sys::napi_env) -> napi::Result<Vec<napi::sys::napi_value>>,
@@ -126,14 +246,9 @@ pub(crate) fn invoke_direct_js_callback<R>(
   }
 
   let env = direct.env;
-  unsafe {
-    let mut scope: napi::sys::napi_handle_scope = std::ptr::null_mut();
-    napi_status(
-      "napi_open_handle_scope(callback)",
-      napi::sys::napi_open_handle_scope(env, &mut scope),
-    )?;
-
-    let result = (|| {
+  let mut scope = CallbackHandleScope::open(env)?;
+  let result = unsafe {
+    (|| {
       let mut function = std::ptr::null_mut();
       napi_status(
         "napi_get_reference_value(callback)",
@@ -177,12 +292,12 @@ pub(crate) fn invoke_direct_js_callback<R>(
         )));
       }
       parse_result(env, result)
-    })();
+    })()
+  };
 
-    napi_status(
-      "napi_close_handle_scope(callback)",
-      napi::sys::napi_close_handle_scope(env, scope),
-    )?;
-    result
+  let close = scope.close();
+  match result {
+    Err(error) => Err(error),
+    Ok(value) => close.map(|()| value),
   }
 }

@@ -76,7 +76,8 @@ mod benchmarks;
 pub use benchmarks::{RustStaticBench, StaticObj, StaticUri};
 mod direct_callback;
 pub(crate) use direct_callback::{
-  create_direct_callback_resources, invoke_direct_js_callback, napi_status, DirectJsCallback,
+  create_direct_callback_resources, invoke_direct_js_callback, invoke_direct_js_callback_catching,
+  napi_status, DirectJsCallback,
 };
 mod winrt_delegate;
 pub use winrt_delegate::DynWinRtDelegate;
