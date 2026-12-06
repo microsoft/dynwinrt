@@ -138,6 +138,13 @@ jobs:
           shared-key: rust-test-core-x64-i686
       - name: Test core library
         run: cargo test -p dynwinrt-com-contracts -p dynwinrt-win32-contracts -p dynwinrt
+      - name: Test Classic COM failure cleanup contracts
+        run: >-
+          cargo test -p dynwinrt-com-contracts -p dynwinrt-win32-contracts -p dynwinrt --lib --
+          failing_hresult_releases_written_interface_output
+          automation_validation_failure_cleans_other_owned_outputs
+          bstr_in_out_failure_cleans_unchanged_replaced_and_null_slots
+          excep_info_deferred_fill_runs_once_and_cleans_on_every_failure_path
       - name: Test native-independent contracts on i686
         run: cargo test -p dynwinrt-com-contracts -p dynwinrt-win32-contracts --target i686-pc-windows-msvc
       - name: Test borrowed-copy ABI on live i686
@@ -148,13 +155,6 @@ jobs:
         run: cargo test -p jswinrt_rs --features test-hooks com_raw::tests::msvc_c_union_oracle_executes_through_libffi -- --exact
       - name: Test raw union MSVC C oracle (live i686)
         run: cargo test -p jswinrt_rs --features test-hooks --target i686-pc-windows-msvc com_raw::tests::msvc_c_union_oracle_executes_through_libffi -- --exact
-      - name: Test Classic COM failure cleanup contracts
-        run: >-
-          cargo test -p dynwinrt --lib --
-          failing_hresult_releases_written_interface_output
-          automation_validation_failure_cleans_other_owned_outputs
-          bstr_in_out_failure_cleans_unchanged_replaced_and_null_slots
-          excep_info_deferred_fill_runs_once_and_cleans_on_every_failure_path
       - name: Check x86 Classic COM runtime
         run: cargo check -p jswinrt_rs --target i686-pc-windows-msvc
 
@@ -318,7 +318,7 @@ jobs:
           "DYNWINRT_WIN32_WINMD=$($winmd.FullName)" >> $env:GITHUB_ENV
           "DYNWINRT_REQUIRE_WIN32_METADATA=1" >> $env:GITHUB_ENV
       - name: Test dynwinrt-codegen integration tests
-        run: cargo nextest run --no-fail-fast -p dynwinrt-codegen --tests
+        run: cargo nextest run --no-fail-fast -p dynwinrt-codegen --tests -E "kind(test)"
 
   test-census:
     if: needs.changes.outputs.docs_only == 'false'
@@ -872,6 +872,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+          cache: npm
+          cache-dependency-path: bindings/js/package-lock.json
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -883,6 +885,10 @@ jobs:
           path: artifacts\codegen-x64
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: ci-js-x64
+          path: artifacts\js-x64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
           name: ci-python-x64
           path: artifacts\python-x64
       - name: Verify production input artifacts
@@ -890,8 +896,13 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           .\eng\ci\artifact.ps1 -Mode Verify -Path artifacts\codegen-x64 -Kind codegen -Architecture x64
+          .\eng\ci\artifact.ps1 -Mode Verify -Path artifacts\js-x64 -Kind js -Architecture x64
           .\eng\ci\artifact.ps1 -Mode Verify -Path artifacts\python-x64 -Kind python -Architecture x64 -Profile dev -PythonAbi cp312
+          Copy-Item artifacts\js-x64\payload bindings\js\dist -Recurse
           "DYNWINRT_CODEGEN=$((Resolve-Path artifacts\codegen-x64\payload\dynwinrt-codegen.exe).Path)" >> $env:GITHUB_ENV
+      - name: Install JS test dependencies
+        working-directory: bindings/js
+        run: npm ci --no-audit --no-fund
       - name: Cache Pyright compiler
         id: pyright-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

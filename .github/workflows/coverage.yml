@@ -44,8 +44,7 @@ jobs:
           tool: cargo-llvm-cov@0.8.7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: ". -> target/llvm-cov-target"
-          shared-key: rust-coverage-x64-runtime
+          shared-key: rust-coverage-x64-runtime-v2
       - name: Collect Rust core and native binding coverage
         shell: pwsh
         run: .\eng\coverage\coverage.ps1 -Phase RustCore
@@ -71,8 +70,7 @@ jobs:
           tool: cargo-llvm-cov@0.8.7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: ". -> target/llvm-cov-target"
-          shared-key: rust-coverage-x64-codegen
+          shared-key: rust-coverage-x64-codegen-v2
           save-if: false
       - name: Cache pinned Windows SDK corpus
         id: windows-corpus-cache
@@ -142,8 +140,7 @@ jobs:
           tool: cargo-llvm-cov@0.8.7, cargo-nextest
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: ". -> target/llvm-cov-target"
-          shared-key: rust-coverage-x64-codegen
+          shared-key: rust-coverage-x64-codegen-v2
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
@@ -216,8 +213,7 @@ jobs:
           tool: cargo-llvm-cov@0.8.7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: ". -> target/llvm-cov-target"
-          shared-key: rust-coverage-x64-runtime
+          shared-key: rust-coverage-x64-runtime-v2
           save-if: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -262,8 +258,7 @@ jobs:
           tool: cargo-llvm-cov@0.8.7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: ". -> target/llvm-cov-target"
-          shared-key: rust-coverage-x64-runtime
+          shared-key: rust-coverage-x64-runtime-v2
           save-if: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

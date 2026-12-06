@@ -385,7 +385,10 @@ function Initialize-LlvmCovEnvironment {
 }
 
 function Get-CargoCompiledArtifacts {
-    param([string[]]$CargoArguments)
+    param(
+        [string[]]$CargoArguments,
+        [switch]$IntegrationTestsOnly
+    )
 
     $lines = & cargo @CargoArguments --no-run --message-format=json
     if ($LASTEXITCODE -ne 0) {
@@ -414,6 +417,13 @@ function Get-CargoCompiledArtifacts {
         }
         if (-not $message.manifest_path -or -not (Test-PathContains $root $message.manifest_path)) {
             continue
+        }
+        if ($IntegrationTestsOnly -and $message.target) {
+            $isIntegrationTest = $message.target.kind -contains "test"
+            $isNormalBin = ($message.target.kind -contains "bin") -and (-not ($message.profile -and $message.profile.test))
+            if (-not $isIntegrationTest -and -not $isNormalBin) {
+                continue
+            }
         }
         if ($message.executable -and (Test-Path -LiteralPath $message.executable -PathType Leaf)) {
             [void]$paths.Add((Resolve-Path -LiteralPath $message.executable).Path)
@@ -743,6 +753,11 @@ try {
     New-LiteralDirectory @($rustReport, $rustRaw, $pythonReport, $jsTemp, $scratchRoot)
 
     $script:cargoTarget = Resolve-CargoTarget
+    $script:cargoTargetDir = if ($env:CARGO_TARGET_DIR) {
+        $env:CARGO_TARGET_DIR
+    } else {
+        Join-Path $root "target"
+    }
     if ($Win32Winmd) {
         $resolvedWinmd = (Resolve-Path -LiteralPath $Win32Winmd).Path
         $env:DYNWINRT_WIN32_WINMD = $resolvedWinmd
@@ -853,7 +868,7 @@ try {
                         $languages += "com"
                         $comCoverageExpected = $true
                     }
-                    $coverageCodegen = Join-Path $env:CARGO_TARGET_DIR "$($script:cargoTarget)\coverage\dynwinrt-codegen.exe"
+                    $coverageCodegen = Join-Path $script:cargoTargetDir "$($script:cargoTarget)\coverage\dynwinrt-codegen.exe"
                     if (-not (Test-Path -LiteralPath $coverageCodegen -PathType Leaf)) {
                         Invoke-Step "Build instrumented codegen CLI" {
                             & cargo build -p dynwinrt-codegen --profile coverage --target $script:cargoTarget
@@ -992,14 +1007,15 @@ try {
                         --cargo-profile coverage `
                         --target $script:cargoTarget `
                         -p dynwinrt-codegen `
-                        --tests
+                        --tests `
+                        -E 'kind(test)'
                 }
             } catch {
                 $pipelineError = $_
                 Write-Warning "RustCodegenTests coverage collector failed: $($_.Exception.Message)"
             } finally {
                 try {
-                    $objects = Get-CargoCompiledArtifacts -CargoArguments $cargoBuildArgs
+                    $objects = Get-CargoCompiledArtifacts -CargoArguments $cargoBuildArgs -IntegrationTestsOnly
                     Export-CollectorRustData -ProfileDirectory $profileDirectory -ObjectPaths $objects -ArchiveObjects
                 } catch {
                     if (-not $pipelineError) { $pipelineError = $_ }
@@ -1016,8 +1032,8 @@ try {
                 "pytest>=8.3.5"
             )
             $profileDirectory = Initialize-LlvmCovEnvironment -ProfilePrefix "python"
-            $coverageCodegen = Join-Path $env:CARGO_TARGET_DIR "$($script:cargoTarget)\coverage\dynwinrt-codegen.exe"
-            $pyDll = Join-Path $env:CARGO_TARGET_DIR "$($script:cargoTarget)\coverage\dynwinrt.dll"
+            $coverageCodegen = Join-Path $script:cargoTargetDir "$($script:cargoTarget)\coverage\dynwinrt-codegen.exe"
+            $pyDll = Join-Path $script:cargoTargetDir "$($script:cargoTarget)\coverage\dynwinrt.dll"
             try {
                 Invoke-Step "Python coverage report regression tests" {
                     & $script:pythonExe -m unittest discover -s eng\coverage -p test_python_coverage.py
@@ -1109,8 +1125,8 @@ try {
 
         "JavaScript" {
             $profileDirectory = Initialize-LlvmCovEnvironment -ProfilePrefix "javascript"
-            $coverageCodegen = Join-Path $env:CARGO_TARGET_DIR "$($script:cargoTarget)\coverage\dynwinrt-codegen.exe"
-            $jsDll = Join-Path $env:CARGO_TARGET_DIR "$($script:cargoTarget)\coverage\jswinrt_rs.dll"
+            $coverageCodegen = Join-Path $script:cargoTargetDir "$($script:cargoTarget)\coverage\dynwinrt-codegen.exe"
+            $jsDll = Join-Path $script:cargoTargetDir "$($script:cargoTarget)\coverage\jswinrt_rs.dll"
             try {
                 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
                     throw "Node.js is required"
@@ -1185,7 +1201,14 @@ try {
                     else { Write-Warning "JavaScript report generation also failed: $($_.Exception.Message)" }
                 }
                 try {
-                    $objects = @($jsDll)
+                    $resolvedJsBinary = if (Test-Path -LiteralPath $jsDll -PathType Leaf) {
+                        $jsDll
+                    } else {
+                        @(Get-ChildItem -LiteralPath $jsDist -Filter "*.node" -File -ErrorAction SilentlyContinue |
+                            Select-Object -First 1 -ExpandProperty FullName)[0]
+                    }
+                    $objects = @()
+                    if ($resolvedJsBinary) { $objects += $resolvedJsBinary }
                     if (-not $SkipE2E -or (Test-Path -LiteralPath $coverageCodegen -PathType Leaf)) {
                         $objects += $coverageCodegen
                     }
@@ -1204,7 +1227,7 @@ try {
             $winrtCoverageExpected = -not $SkipE2E
             $comCoverageExpected = -not $SkipE2E -and -not $SkipCom
             $profileDirectory = Initialize-LlvmCovEnvironment -ProfilePrefix "report"
-            $profileDirBase = Join-Path $env:CARGO_TARGET_DIR "$($script:cargoTarget)\coverage"
+            $profileDirBase = Join-Path $script:cargoTargetDir "$($script:cargoTarget)\coverage"
             New-LiteralDirectory @($profileDirectory, $profileDirBase)
             Get-ChildItem -LiteralPath $profileDirectory -Filter "*.profraw" -File -ErrorAction SilentlyContinue |
                 Remove-Item -Force
