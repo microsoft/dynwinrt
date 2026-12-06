@@ -76,6 +76,7 @@ impl DynWinRTMethodHandle {
   #[napi]
   pub fn invoke(
     &self,
+    env: Env,
     obj: &DynWinRTValue,
     args: Vec<&DynWinRTValue>,
   ) -> napi::Result<DynWinRTValue> {
@@ -85,7 +86,7 @@ impl DynWinRTMethodHandle {
     let results = self
       .0
       .invoke(raw, &wrt_args)
-      .map_err(|e| napi::Error::from_reason(e.message()))?;
+      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))?;
     if results.is_empty() {
       Ok(DynWinRTValue::new(dynwinrt::WinRTValue::I32(0)))
     } else {
@@ -115,6 +116,7 @@ impl DynWinRTMethodHandle {
   #[napi]
   pub fn invoke_all(
     &self,
+    env: Env,
     obj: &DynWinRTValue,
     args: Vec<&DynWinRTValue>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
@@ -124,7 +126,7 @@ impl DynWinRTMethodHandle {
     let results = self
       .0
       .invoke(raw, &wrt_args)
-      .map_err(|e| napi::Error::from_reason(e.message()))?;
+      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))?;
     Ok(results.into_iter().map(DynWinRTValue::new).collect())
   }
 
@@ -132,111 +134,116 @@ impl DynWinRTMethodHandle {
 
   /// Getter → string (0 args, returns JS string directly, zero Vec allocation)
   #[napi]
-  pub fn get_string(&self, obj: &DynWinRTValue) -> napi::Result<String> {
+  pub fn get_string(&self, env: Env, obj: &DynWinRTValue) -> napi::Result<String> {
     let raw = checked_as_object_raw(obj, "get_string: not an Object")?;
     let hs = self
       .0
       .call_getter_hstring(raw)
-      .map_err(|e| napi::Error::from_reason(e.message()))?;
+      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))?;
     Ok(hs.to_string())
   }
 
   /// Getter → i32 (0 args, returns JS number directly, zero Vec allocation)
   #[napi]
-  pub fn get_i32(&self, obj: &DynWinRTValue) -> napi::Result<i32> {
+  pub fn get_i32(&self, env: Env, obj: &DynWinRTValue) -> napi::Result<i32> {
     let raw = checked_as_object_raw(obj, "get_i32: not an Object")?;
     self
       .0
       .call_getter_i32(raw)
-      .map_err(|e| napi::Error::from_reason(e.message()))
+      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))
   }
 
   /// Getter → bool (0 args, returns JS boolean directly, zero Vec allocation)
   #[napi]
-  pub fn get_bool(&self, obj: &DynWinRTValue) -> napi::Result<bool> {
+  pub fn get_bool(&self, env: Env, obj: &DynWinRTValue) -> napi::Result<bool> {
     let raw = checked_as_object_raw(obj, "get_bool: not an Object")?;
     self
       .0
       .call_getter_bool(raw)
-      .map_err(|e| napi::Error::from_reason(e.message()))
+      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))
   }
 
   /// Getter → DynWinRTValue (0 args, returns wrapped object, zero Vec allocation)
   #[napi]
-  pub fn get_obj(&self, obj: &DynWinRTValue) -> napi::Result<DynWinRTValue> {
+  pub fn get_obj(&self, env: Env, obj: &DynWinRTValue) -> napi::Result<DynWinRTValue> {
     let raw = checked_as_object_raw(obj, "get_obj: not an Object")?;
     self
       .0
       .call_getter_object(raw)
       .map(DynWinRTValue::new)
-      .map_err(|e| napi::Error::from_reason(e.message()))
+      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))
   }
 
   #[napi]
-  pub fn set_hstring(&self, obj: &DynWinRTValue, value: String) -> napi::Result<()> {
+  pub fn set_hstring(&self, env: Env, obj: &DynWinRTValue, value: String) -> napi::Result<()> {
     let raw = checked_as_object_raw(obj, "set_hstring: not an Object")?;
     self
       .0
       .call_setter_hstring(raw, &HSTRING::from(value))
-      .map_err(|e| napi::Error::from_reason(e.message()))
+      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))
   }
 
   #[napi]
-  pub fn set_bool(&self, obj: &DynWinRTValue, value: bool) -> napi::Result<()> {
+  pub fn set_bool(&self, env: Env, obj: &DynWinRTValue, value: bool) -> napi::Result<()> {
     let raw = checked_as_object_raw(obj, "set_bool: not an Object")?;
     self
       .0
       .call_setter_bool(raw, value)
-      .map_err(|e| napi::Error::from_reason(e.message()))
+      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))
   }
 
   #[napi]
-  pub fn set_i32(&self, obj: &DynWinRTValue, value: f64) -> napi::Result<()> {
+  pub fn set_i32(&self, env: Env, obj: &DynWinRTValue, value: f64) -> napi::Result<()> {
     let value = crate::js_numbers::js_i32(value, "setI32")?;
     let raw = checked_as_object_raw(obj, "set_i32: not an Object")?;
     self
       .0
       .call_setter_i32(raw, value)
-      .map_err(|e| napi::Error::from_reason(e.message()))
+      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))
   }
 
   #[napi]
-  pub fn set_u32(&self, obj: &DynWinRTValue, value: f64) -> napi::Result<()> {
+  pub fn set_u32(&self, env: Env, obj: &DynWinRTValue, value: f64) -> napi::Result<()> {
     let value = crate::js_numbers::js_u32(value, "setU32")?;
     let raw = checked_as_object_raw(obj, "set_u32: not an Object")?;
     self
       .0
       .call_setter_u32(raw, value)
-      .map_err(|e| napi::Error::from_reason(e.message()))
+      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))
   }
 
   #[napi]
-  pub fn set_f32(&self, obj: &DynWinRTValue, value: f64) -> napi::Result<()> {
+  pub fn set_f32(&self, env: Env, obj: &DynWinRTValue, value: f64) -> napi::Result<()> {
     let value = crate::js_numbers::js_f32(value, "setF32")?;
     let raw = checked_as_object_raw(obj, "set_f32: not an Object")?;
     self
       .0
       .call_setter_f32(raw, value)
-      .map_err(|e| napi::Error::from_reason(e.message()))
+      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))
   }
 
   #[napi]
-  pub fn set_f64(&self, obj: &DynWinRTValue, value: f64) -> napi::Result<()> {
+  pub fn set_f64(&self, env: Env, obj: &DynWinRTValue, value: f64) -> napi::Result<()> {
     let raw = checked_as_object_raw(obj, "set_f64: not an Object")?;
     self
       .0
       .call_setter_f64(raw, value)
-      .map_err(|e| napi::Error::from_reason(e.message()))
+      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))
   }
 
   /// 1-arg invoke with hstring input → DynWinRTValue result
   #[napi]
-  pub fn invoke_hstring(&self, obj: &DynWinRTValue, arg: String) -> napi::Result<DynWinRTValue> {
+  pub fn invoke_hstring(
+    &self,
+    env: Env,
+    obj: &DynWinRTValue,
+    arg: String,
+  ) -> napi::Result<DynWinRTValue> {
     let raw = checked_as_object_raw(obj, "invoke_hstring: not an Object")?;
     let results = self
       .0
       .invoke(raw, &[dynwinrt::WinRTValue::HString(HSTRING::from(arg))])
-      .map_err(|e| napi::Error::from_reason(e.message()))?;
+      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))?;
     Ok(DynWinRTValue::new(results.into_iter().next().ok_or_else(
       || napi::Error::from_reason("invoke_hstring: no result"),
     )?))
@@ -244,13 +251,13 @@ impl DynWinRTMethodHandle {
 
   /// 1-arg invoke with i32 input → DynWinRTValue result
   #[napi]
-  pub fn invoke_i32(&self, obj: &DynWinRTValue, arg: f64) -> napi::Result<DynWinRTValue> {
+  pub fn invoke_i32(&self, env: Env, obj: &DynWinRTValue, arg: f64) -> napi::Result<DynWinRTValue> {
     let arg = crate::js_numbers::js_i32(arg, "invokeI32")?;
     let raw = checked_as_object_raw(obj, "invoke_i32: not an Object")?;
     let results = self
       .0
       .invoke(raw, &[dynwinrt::WinRTValue::I32(arg)])
-      .map_err(|e| napi::Error::from_reason(e.message()))?;
+      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))?;
     Ok(DynWinRTValue::new(results.into_iter().next().ok_or_else(
       || napi::Error::from_reason("invoke_i32: no result"),
     )?))
@@ -272,6 +279,7 @@ impl DynWinRTMethodHandle {
 /// rawGetString(methodHandle, objValue) → string
 #[napi]
 pub fn raw_get_string(
+  env: Env,
   method: &DynWinRTMethodHandle,
   #[napi(ts_arg_type = "DynWinRtValue")] obj: &DynWinRTValue,
 ) -> napi::Result<String> {
@@ -280,7 +288,7 @@ pub fn raw_get_string(
     method
       .0
       .call_getter_hstring(raw)
-      .map_err(|e| napi::Error::from_reason(e.message()))?
+      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))?
       .to_string(),
   )
 }
@@ -288,6 +296,7 @@ pub fn raw_get_string(
 /// rawGetI32(methodHandle, objValue) → number
 #[napi]
 pub fn raw_get_i32(
+  env: Env,
   method: &DynWinRTMethodHandle,
   #[napi(ts_arg_type = "DynWinRtValue")] obj: &DynWinRTValue,
 ) -> napi::Result<i32> {
@@ -295,5 +304,5 @@ pub fn raw_get_i32(
   method
     .0
     .call_getter_i32(raw)
-    .map_err(|e| napi::Error::from_reason(e.message()))
+    .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))
 }

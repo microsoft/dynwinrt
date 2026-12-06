@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use napi::{bindgen_prelude::Unknown, JsValue};
+use napi::{bindgen_prelude::Unknown, Env, JsValue};
 use napi_derive::napi;
 use windows::core::{IInspectable, IUnknown, Interface, GUID};
 
@@ -23,6 +23,7 @@ native_class! {
 }
 
 pub(crate) fn invoke_delegate_value(
+  env: Env,
   target: dynwinrt::WinRTValue,
   iid: Unknown<'_>,
   signature: Unknown<'_>,
@@ -30,7 +31,7 @@ pub(crate) fn invoke_delegate_value(
 ) -> napi::Result<Vec<DynWinRTValue>> {
   let caller = DynWinRtDelegateMethod::create(iid, signature)?;
   let args = caller.arguments(args)?;
-  caller.invoke_native(target, &args)
+  caller.invoke_native(env, target, &args)
 }
 
 impl DynWinRtDelegateMethod {
@@ -44,6 +45,7 @@ impl DynWinRtDelegateMethod {
 
   fn invoke_native(
     &self,
+    env: Env,
     target: dynwinrt::WinRTValue,
     args: &[dynwinrt::WinRTValue],
   ) -> napi::Result<Vec<DynWinRTValue>> {
@@ -53,17 +55,14 @@ impl DynWinRtDelegateMethod {
       ));
     }
     let view = target.cast(&self.iid).map_err(|error| {
-      napi::Error::from_reason(format!(
-        "Delegate QueryInterface failed: {}",
-        error.message()
-      ))
+      crate::winrt_error::throw_dynwinrt_context(env, error, "Delegate QueryInterface failed")
     })?;
     let object = view.as_object().ok_or_else(|| {
       napi::Error::from_reason("Delegate QueryInterface did not return a managed Object")
     })?;
     (self.call)(&object, args)
       .map(|values| values.into_iter().map(DynWinRTValue::new).collect())
-      .map_err(|error| napi::Error::from_reason(error.message()))
+      .map_err(|error| crate::winrt_error::throw_windows(env, error))
   }
 }
 
@@ -119,6 +118,7 @@ impl DynWinRtDelegateMethod {
   #[napi(strict)]
   pub fn invoke(
     &self,
+    env: Env,
     #[napi(ts_arg_type = "DynWinRtValue")] value: Unknown<'_>,
     #[napi(ts_arg_type = "(DynWinRtValue | readonly DynWinRtValue[])[]")] args: Vec<Unknown<'_>>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
@@ -131,6 +131,6 @@ impl DynWinRtDelegateMethod {
       )
     }?;
     let args = self.arguments(args)?;
-    self.invoke_native(target, &args)
+    self.invoke_native(env, target, &args)
   }
 }

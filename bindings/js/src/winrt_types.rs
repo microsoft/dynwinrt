@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use crate::{DynWinRTMethodHandle, DynWinRTMethodSig};
+use napi::Env;
 use napi_derive::napi;
 use std::sync::Arc;
 
@@ -151,6 +152,7 @@ impl DynWinRTType {
   /// `member_names` and `member_values` are parallel arrays of enum member definitions.
   #[napi]
   pub fn enum_type(
+    env: Env,
     name: String,
     member_names: Option<Vec<String>>,
     member_values: Option<Vec<f64>>,
@@ -188,7 +190,7 @@ impl DynWinRTType {
     TABLE
       .enum_type_with_underlying(&name, members, underlying)
       .map(DynWinRTType)
-      .map_err(|error| napi::Error::from_reason(error.message()))
+      .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))
   }
 
   /// Look up an enum member's value, preserving signed or unsigned numeric values.

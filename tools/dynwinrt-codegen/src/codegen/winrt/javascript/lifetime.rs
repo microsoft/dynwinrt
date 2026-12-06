@@ -6,6 +6,38 @@
 pub const LIFETIME_MODULE_JS: &str = "'use strict';\n\
 let activeScope = null;\n\
 const trackedScopes = new WeakMap();\n\
+const scopePendingCancelled = new WeakMap();\n\
+function assertSyncCallback(callback, label) {\n\
+  if (typeof callback !== 'function') {\n\
+    throw new TypeError(`${label}: expected a callback function`);\n\
+  }\n\
+  const tag = Object.prototype.toString.call(callback);\n\
+  if (tag === '[object AsyncFunction]' || tag === '[object AsyncGeneratorFunction]' || tag === '[object GeneratorFunction]') {\n\
+    throw new TypeError(`${label}: async/generator handlers are not supported`);\n\
+  }\n\
+  return callback;\n\
+}\n\
+function rejectThenableResult(value, label) {\n\
+  if (value !== null && (typeof value === 'object' || typeof value === 'function')) {\n\
+    if (typeof Promise === 'function' && value instanceof Promise) {\n\
+      Promise.prototype.then.call(value, undefined, () => {});\n\
+      throw new TypeError(`${label}: handlers must return synchronously, not a Promise/thenable`);\n\
+    }\n\
+    if (typeof value.then === 'function') {\n\
+      throw new TypeError(`${label}: handlers must return synchronously, not a Promise/thenable`);\n\
+    }\n\
+  }\n\
+}\n\
+function defineSymbolDispose(ctor) {\n\
+  if (typeof Symbol !== 'undefined' && typeof Symbol.dispose === 'symbol') {\n\
+    Object.defineProperty(ctor.prototype, Symbol.dispose, {\n\
+      value() { this.close(); },\n\
+      writable: true,\n\
+      enumerable: false,\n\
+      configurable: true,\n\
+    });\n\
+  }\n\
+}\n\
 function trackProjectedValue(value, typeName) {\n\
   activeScope?.track(value, typeName);\n\
   return value;\n\
@@ -55,10 +87,44 @@ function withTemporaryCast(obj, iid, fn) {\n\
   try { return fn(target); }\n\
   finally { target.release(); }\n\
 }\n\
+function raceWithTimeout(promise, ms) {\n\
+  if (ms === undefined) return promise;\n\
+  return new Promise((res) => {\n\
+    let done = false;\n\
+    const timer = setTimeout(() => { if (!done) { done = true; res(false); } }, ms);\n\
+    if (typeof timer?.unref === 'function') timer.unref();\n\
+    promise.then(\n\
+      (value) => { if (!done) { done = true; clearTimeout(timer); res(value); } },\n\
+      () => { if (!done) { done = true; clearTimeout(timer); res(true); } },\n\
+    );\n\
+  });\n\
+}\n\
 async function awaitAbortableAsync(signal, startOp, convertResult) {\n\
   if (signal?.aborted) throw signal.reason;\n\
+  const ownerScope = activeScope;\n\
   const op = startOp();\n\
-  const onAbort = signal ? () => { try { op.cancel(); } catch {} } : undefined;\n\
+  let settled = false;\n\
+  let cancelEntry = null;\n\
+  let resolveDone;\n\
+  const donePromise = new Promise((r) => { resolveDone = r; });\n\
+  const markCancelled = () => {\n\
+    if (settled || cancelEntry || !ownerScope) return;\n\
+    const set = scopePendingCancelled.get(ownerScope);\n\
+    if (!set) return;\n\
+    cancelEntry = {\n\
+      wait: typeof op?.waitTerminal === 'function'\n\
+        ? (ms) => (ms === undefined ? op.waitTerminal() : op.waitTerminal(ms))\n\
+        : (ms) => raceWithTimeout(donePromise.then(() => true), ms),\n\
+    };\n\
+    set.add(cancelEntry);\n\
+  };\n\
+  const clearCancelled = () => {\n\
+    if (cancelEntry && ownerScope) {\n\
+      scopePendingCancelled.get(ownerScope)?.delete(cancelEntry);\n\
+      cancelEntry = null;\n\
+    }\n\
+  };\n\
+  const onAbort = signal ? () => { markCancelled(); try { op.cancel(); } catch {} } : undefined;\n\
   try {\n\
     if (onAbort) { signal.addEventListener('abort', onAbort, { once: true }); if (signal.aborted) onAbort(); }\n\
     const value = await op.toPromise();\n\
@@ -67,33 +133,162 @@ async function awaitAbortableAsync(signal, startOp, convertResult) {\n\
     if (signal?.aborted) throw signal.reason;\n\
     throw error;\n\
   } finally {\n\
+    settled = true;\n\
+    resolveDone();\n\
+    clearCancelled();\n\
     if (onAbort) signal.removeEventListener('abort', onAbort);\n\
-    op.release();\n\
+    if (typeof op?.release === 'function') op.release();\n\
   }\n\
 }\n\
 function createProgressAsync(signal, startOp, convertResult, convertProgress) {\n\
   if (signal?.aborted) {\n\
     const rej = Promise.reject(signal.reason);\n\
     rej.catch(() => {});\n\
-    return Object.assign(rej, { progress(_cb) { return this; }, toPromise() { return rej; }, cancel() {} });\n\
+    return Object.assign(rej, { progress(cb) { assertSyncCallback(cb, 'WinRT progress'); return this; }, toPromise() { return rej; }, cancel() {} });\n\
   }\n\
+  const ownerScope = activeScope;\n\
   const op = startOp();\n\
-  const onAbort = signal ? () => { try { op.cancel(); } catch {} } : undefined;\n\
-  let promise;\n\
+  let settled = false;\n\
+  let released = false;\n\
+  let attached = false;\n\
+  let nativeProgressRegistered = false;\n\
+  let cancelEntry = null;\n\
+  const listeners = [];\n\
+  let resolvePromise, rejectPromise;\n\
+  const promise = new Promise((res, rej) => { resolvePromise = res; rejectPromise = rej; });\n\
+  const releaseOp = () => {\n\
+    if (released) return;\n\
+    released = true;\n\
+    if (typeof op?.release === 'function') { try { op.release(); } catch {} }\n\
+  };\n\
+  const clearCancelled = () => {\n\
+    if (cancelEntry && ownerScope) {\n\
+      scopePendingCancelled.get(ownerScope)?.delete(cancelEntry);\n\
+      cancelEntry = null;\n\
+    }\n\
+  };\n\
+  const markCancelled = () => {\n\
+    if (settled || cancelEntry || !ownerScope) return;\n\
+    const set = scopePendingCancelled.get(ownerScope);\n\
+    if (!set) return;\n\
+    cancelEntry = {\n\
+      wait: typeof op?.waitTerminal === 'function'\n\
+        ? (ms) => (ms === undefined ? op.waitTerminal() : op.waitTerminal(ms))\n\
+        : (ms) => raceWithTimeout(promise.then(() => true, () => true), ms),\n\
+    };\n\
+    set.add(cancelEntry);\n\
+  };\n\
+  const onAbort = signal ? () => { markCancelled(); try { op.cancel(); } catch {} } : undefined;\n\
+  const removeAbortListener = () => {\n\
+    if (onAbort) { try { signal.removeEventListener('abort', onAbort); } catch {} }\n\
+  };\n\
   try {\n\
     if (onAbort) { signal.addEventListener('abort', onAbort, { once: true }); if (signal.aborted) onAbort(); }\n\
-    promise = op.toPromise()\n\
-      .then(convertResult ? (v) => convertResult(v) : () => undefined, (e) => { if (signal?.aborted) throw signal.reason; throw e; })\n\
-      .finally(() => { if (onAbort) signal.removeEventListener('abort', onAbort); });\n\
   } catch (error) {\n\
-    if (onAbort) { try { signal.removeEventListener('abort', onAbort); } catch {} }\n\
-    if (typeof op?.release === 'function') { try { op.release(); } catch {} }\n\
+    removeAbortListener();\n\
+    clearCancelled();\n\
+    releaseOp();\n\
     throw error;\n\
   }\n\
+  const attach = () => {\n\
+    if (attached || settled) return;\n\
+    attached = true;\n\
+    let rawPromise;\n\
+    try {\n\
+      rawPromise = op.toPromise();\n\
+    } catch (error) {\n\
+      settled = true;\n\
+      removeAbortListener();\n\
+      clearCancelled();\n\
+      releaseOp();\n\
+      rejectPromise(error);\n\
+      return;\n\
+    }\n\
+    rawPromise.then(\n\
+      (v) => {\n\
+        if (settled) return;\n\
+        settled = true;\n\
+        removeAbortListener();\n\
+        clearCancelled();\n\
+        try {\n\
+          const converted = convertResult ? convertResult(v) : undefined;\n\
+          releaseOp();\n\
+          resolvePromise(converted);\n\
+        } catch (error) {\n\
+          releaseOp();\n\
+          rejectPromise(error);\n\
+        }\n\
+      },\n\
+      (e) => {\n\
+        if (settled) return;\n\
+        settled = true;\n\
+        removeAbortListener();\n\
+        clearCancelled();\n\
+        releaseOp();\n\
+        rejectPromise(signal?.aborted ? signal.reason : e);\n\
+      },\n\
+    );\n\
+  };\n\
+  Promise.resolve().then(attach);\n\
   return Object.assign(promise, {\n\
-    progress(cb) { op.onProgress(convertProgress ? (p) => cb(convertProgress(p)) : cb); return this; },\n\
+    progress(cb) {\n\
+      assertSyncCallback(cb, 'WinRT progress');\n\
+      if (settled) return this;\n\
+      listeners.push(cb);\n\
+      if (!nativeProgressRegistered) {\n\
+        nativeProgressRegistered = true;\n\
+        op.onProgress((rawProgress) => {\n\
+          if (settled) return;\n\
+          const value = convertProgress ? convertProgress(rawProgress) : rawProgress;\n\
+          for (const listener of [...listeners]) rejectThenableResult(listener(value), 'WinRT progress');\n\
+        });\n\
+      }\n\
+      return this;\n\
+    },\n\
     toPromise() { return promise; },\n\
-    cancel() { try { op.cancel(); } catch {} },\n\
+    cancel(options) {\n\
+      if (settled) return;\n\
+      const force = Boolean(options && options.force);\n\
+      markCancelled();\n\
+      if (force) {\n\
+        try { op.cancel({ force: true }); } catch {}\n\
+        if (typeof op?.waitTerminal === 'function') {\n\
+          try {\n\
+            const terminalWait = op.waitTerminal();\n\
+            if (cancelEntry && ownerScope) {\n\
+              const entry = cancelEntry;\n\
+              entry.wait = (ms) => raceWithTimeout(terminalWait, ms);\n\
+              terminalWait.then(\n\
+                () => {\n\
+                  scopePendingCancelled.get(ownerScope)?.delete(entry);\n\
+                  if (cancelEntry === entry) cancelEntry = null;\n\
+                },\n\
+                () => {\n\
+                  scopePendingCancelled.get(ownerScope)?.delete(entry);\n\
+                  if (cancelEntry === entry) cancelEntry = null;\n\
+                },\n\
+              );\n\
+            }\n\
+          } catch {\n\
+            clearCancelled();\n\
+          }\n\
+        } else {\n\
+          clearCancelled();\n\
+        }\n\
+        settled = true;\n\
+        removeAbortListener();\n\
+        releaseOp();\n\
+        const err = signal?.aborted\n\
+          ? signal.reason\n\
+          : Object.assign(\n\
+              new Error('Async operation was canceled (detached before native terminal completion)'),\n\
+              { code: 'ERR_WINRT_CANCELED' },\n\
+            );\n\
+        rejectPromise(err);\n\
+        return;\n\
+      }\n\
+      try { op.cancel(); } catch {}\n\
+    },\n\
   });\n\
 }\n\
 const eventUnsubscribeSymbol = Symbol.for('dynwinrt.eventUnsubscribe');\n\
@@ -257,6 +452,7 @@ function releaseProjected(value) {\n\
 function createProjectedLifetimeScope() {\n\
   const previousScope = activeScope;\n\
   const registry = new Map();\n\
+  const pendingCancelled = new Set();\n\
   let disposed = false;\n\
   const scope = {\n\
     get disposed() { return disposed; },\n\
@@ -275,6 +471,9 @@ function createProjectedLifetimeScope() {\n\
     dispose() {\n\
       if (disposed) return;\n\
       if (activeScope !== scope) throw new Error('Projection lifetime scopes must be disposed in LIFO order.');\n\
+      if (pendingCancelled.size > 0) {\n\
+        throw new Error('Cannot dispose projection lifetime scope while a cancelled WinRT async operation is still winding down; await completion or disposeAsync() and retry.');\n\
+      }\n\
       let firstError;\n\
       for (const [value] of [...registry].reverse()) {\n\
         try { value.release(); scope.untrack(value); }\n\
@@ -284,13 +483,39 @@ function createProjectedLifetimeScope() {\n\
       disposed = true;\n\
       activeScope = previousScope;\n\
     },\n\
+    async disposeAsync(timeoutMs) {\n\
+      if (disposed) return;\n\
+      if (activeScope !== scope) throw new Error('Projection lifetime scopes must be disposed in LIFO order.');\n\
+      if (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs < 0)) {\n\
+        throw new RangeError('disposeAsync: timeoutMs must be a non-negative finite number.');\n\
+      }\n\
+      const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;\n\
+      while (pendingCancelled.size > 0) {\n\
+        const snapshot = [...pendingCancelled];\n\
+        for (const entry of snapshot) {\n\
+          const remaining = deadline === undefined ? undefined : Math.max(0, deadline - Date.now());\n\
+          const settled = await entry.wait(remaining);\n\
+          if (!settled) {\n\
+            throw new Error('Timed out waiting for a cancelled WinRT async operation to reach terminal state before disposing projection lifetime scope.');\n\
+          }\n\
+          pendingCancelled.delete(entry);\n\
+        }\n\
+      }\n\
+      scope.dispose();\n\
+    },\n\
   };\n\
+  scopePendingCancelled.set(scope, pendingCancelled);\n\
   if (typeof Symbol !== 'undefined' && typeof Symbol.dispose === 'symbol') {\n\
     scope[Symbol.dispose] = () => scope.dispose();\n\
+  }\n\
+  if (typeof Symbol !== 'undefined' && typeof Symbol.asyncDispose === 'symbol') {\n\
+    scope[Symbol.asyncDispose] = () => scope.disposeAsync();\n\
   }\n\
   activeScope = scope;\n\
   return scope;\n\
 }\n\
+exports.assertSyncCallback = assertSyncCallback;\n\
+exports.defineSymbolDispose = defineSymbolDispose;\n\
 exports.trackProjectedValue = trackProjectedValue;\n\
 exports.withoutProjectedLifetimeScope = withoutProjectedLifetimeScope;\n\
 exports.castProjectedValue = castProjectedValue;\n\
@@ -333,8 +558,14 @@ type _DisposableProjectedLifetimeScope = SymbolConstructor extends {\n\
 }\n\
   ? { [K in DisposeSymbol]: () => void }\n\
   : {};\n\
+type _AsyncDisposableProjectedLifetimeScope = SymbolConstructor extends {\n\
+  readonly asyncDispose: infer AsyncDisposeSymbol extends symbol;\n\
+}\n\
+  ? { [K in AsyncDisposeSymbol]: () => Promise<void> }\n\
+  : {};\n\
 export type ProjectedLifetimeScope = {\n\
   readonly disposed: boolean;\n\
   dispose(): void;\n\
-} & _DisposableProjectedLifetimeScope;\n\
+  disposeAsync(timeoutMs?: number): Promise<void>;\n\
+} & _DisposableProjectedLifetimeScope & _AsyncDisposableProjectedLifetimeScope;\n\
 export declare function createProjectedLifetimeScope(): ProjectedLifetimeScope;\n";

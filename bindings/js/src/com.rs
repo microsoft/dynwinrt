@@ -176,14 +176,7 @@ fn create_com_object_value(
     super::create_direct_callback_resources(env, raw_callback, b"dynwinrt.comSink")?;
   // COM sinks dispatch synchronously on the creating thread and never queue onto
   // this TSFN; keep it unref'd so cleanup/lifecycle tracking does not block exit.
-  let tsfn = super::managed_tsfn::ManagedTsfn::create(
-    env,
-    raw_callback,
-    1,
-    true,
-    |(), _env| Ok(Vec::new()),
-    Some(finalizer),
-  )?;
+  let tsfn = super::managed_tsfn::ManagedTsfn::<()>::create_cleanup(env, raw_callback, finalizer)?;
   let direct = std::sync::Arc::new(super::DirectJsCallback {
     env,
     callback_ref,

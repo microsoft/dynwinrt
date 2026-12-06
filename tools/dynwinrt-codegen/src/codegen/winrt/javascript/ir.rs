@@ -315,6 +315,8 @@ pub struct ProjectedRequiredIface {
     pub registration: Option<String>,
     pub has_static_from: bool,
     pub has_parameterized_cast: bool,
+    /// Whether this required interface is `Windows.Foundation.IClosable`.
+    pub is_closable: bool,
 }
 
 pub struct ProjectedStruct {
@@ -348,6 +350,8 @@ pub struct ProjectedClass {
     pub static_cache_fields: Vec<String>,
     /// Static factory/static interface accessor methods (JS only)
     pub static_accessors: Vec<String>,
+    /// Whether this class implements `Windows.Foundation.IClosable`.
+    pub is_closable: bool,
 }
 
 pub struct ProjectedIface {
@@ -358,6 +362,8 @@ pub struct ProjectedIface {
     pub has_parameterized_cast: bool,
     pub members: Vec<ProjectedMember>,
     pub is_delegate: bool,
+    /// Whether this interface is `Windows.Foundation.IClosable`.
+    pub is_closable: bool,
     pub(crate) implementation: super::super::shared::implementation::ImplementationProjection,
 }
 

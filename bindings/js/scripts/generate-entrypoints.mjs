@@ -212,11 +212,30 @@ const winrtExports = nativeExports.filter(
   (name) => !name.startsWith('DynCom') && !name.startsWith('DynWin32') &&
     !name.startsWith('win32') && name !== 'initializeCom',
 )
-writeFacade('winrt', winrtExports, [...winrtExports.filter((name) => name !== 'initWinappsdk'), 'DynWinRtImplementationMethod'], [], [
+const customWinrtTypeExports = new Set(['initWinappsdk', 'DynWinRtApartment', 'enterRoApartment'])
+writeFacade('winrt', winrtExports, [...winrtExports.filter((name) => !customWinrtTypeExports.has(name)), 'DynWinRtImplementationMethod', 'DynWinRtCancelOptions'], [], [
   '/** Initialize from the imported generated SDK configuration; does not initialize COM. */',
   'export declare function initWinappsdk(): void',
   '/** Explicit versions keep the existing native/environment initialization behavior. */',
   'export declare function initWinappsdk(major: number, minor: number, bootstrapDllPath?: string): void',
+  '/** Structured WinRT error metadata attached to synchronous and asynchronous WinRT failures. */',
+  'export interface DynWinRtError extends Error {',
+  '  readonly hresult?: number',
+  '  readonly code?: string',
+  '}',
+  'type _DisposableWinRtResource = SymbolConstructor extends {',
+  '  readonly dispose: infer DisposeSymbol extends symbol',
+  '}',
+  '  ? { [K in DisposeSymbol]: () => void }',
+  '  : {}',
+  'declare const _DisposableWinRtResourceBase: abstract new () => _DisposableWinRtResource',
+  'export declare class DynWinRtApartment extends _DisposableWinRtResourceBase {',
+  '  private constructor()',
+  '  readonly apartmentType: number',
+  '  readonly disposed: boolean',
+  '  dispose(): void',
+  '}',
+  'export declare function enterRoApartment(apartmentType?: number | undefined | null): DynWinRtApartment',
   '/** A generated interface plan and its synchronous, metadata-ordered dispatcher. */',
   'export interface DynWinRtImplementationDescriptor {',
   "  readonly plan: import('./index.js').DynWinRtInterfacePlan",

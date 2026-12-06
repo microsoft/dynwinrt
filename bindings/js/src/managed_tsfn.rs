@@ -125,19 +125,89 @@ type Mapper<T> = dyn Fn(T, sys::napi_env) -> napi::Result<Vec<sys::napi_value>> 
 type NativeDispatch<T> = dyn Fn(T, sys::napi_env) -> napi::Result<()> + Send + Sync;
 pub(crate) type TsfnFinalizer = dyn FnOnce(sys::napi_env);
 
+struct TsfnAsyncContext {
+  async_context: sys::napi_async_context,
+  resource_ref: sys::napi_ref,
+}
+
+impl TsfnAsyncContext {
+  fn create(env: sys::napi_env, resource_name: sys::napi_value) -> napi::Result<Self> {
+    let mut resource = ptr::null_mut();
+    let status = unsafe { sys::napi_create_object(env, &mut resource) };
+    if status != sys::Status::napi_ok {
+      return Err(napi::Error::from_reason(format!(
+        "Failed to create managed TSFN async resource: {}",
+        Status::from(status),
+      )));
+    }
+    let mut resource_ref = ptr::null_mut();
+    let ref_status = unsafe { sys::napi_create_reference(env, resource, 1, &mut resource_ref) };
+    if ref_status != sys::Status::napi_ok {
+      return Err(napi::Error::from_reason(format!(
+        "Failed to retain managed TSFN async resource: {}",
+        Status::from(ref_status),
+      )));
+    }
+    let mut async_context = ptr::null_mut();
+    let init_status =
+      unsafe { sys::napi_async_init(env, resource, resource_name, &mut async_context) };
+    if init_status != sys::Status::napi_ok {
+      unsafe {
+        let _ = sys::napi_delete_reference(env, resource_ref);
+      }
+      return Err(napi::Error::from_reason(format!(
+        "Failed to initialize managed TSFN async context: {}",
+        Status::from(init_status),
+      )));
+    }
+    Ok(Self {
+      async_context,
+      resource_ref,
+    })
+  }
+
+  fn destroy(self, env: sys::napi_env) {
+    if env.is_null() {
+      return;
+    }
+    let async_status = unsafe { sys::napi_async_destroy(env, self.async_context) };
+    if async_status != sys::Status::napi_ok {
+      eprintln!(
+        "[dynwinrt] managed TSFN async context cleanup failed: {}",
+        Status::from(async_status),
+      );
+    }
+    let ref_status = unsafe { sys::napi_delete_reference(env, self.resource_ref) };
+    if ref_status != sys::Status::napi_ok {
+      eprintln!(
+        "[dynwinrt] managed TSFN async resource cleanup failed: {}",
+        Status::from(ref_status),
+      );
+    }
+  }
+}
+
 enum Dispatch<T> {
-  JavaScript(Box<Mapper<T>>),
+  JavaScript {
+    mapper: Box<Mapper<T>>,
+    reject_thenable: Option<&'static str>,
+  },
   Native(Box<NativeDispatch<T>>),
+  Cleanup,
 }
 
 struct TsfnContext<T> {
   dispatch: Dispatch<T>,
+  async_context: Option<TsfnAsyncContext>,
   finalizer: Option<Box<TsfnFinalizer>>,
   fallback_env: sys::napi_env,
 }
 
 impl<T> TsfnContext<T> {
   fn finalize(&mut self, env: sys::napi_env) {
+    if let Some(async_ctx) = self.async_context.take() {
+      async_ctx.destroy(env);
+    }
     if let Some(finalizer) = self.finalizer.take() {
       finalizer(env);
     }
@@ -146,6 +216,9 @@ impl<T> TsfnContext<T> {
 
 impl<T> Drop for TsfnContext<T> {
   fn drop(&mut self) {
+    if let Some(async_ctx) = self.async_context.take() {
+      async_ctx.destroy(self.fallback_env);
+    }
     if let Some(finalizer) = self.finalizer.take() {
       finalizer(self.fallback_env);
     }
@@ -226,9 +299,46 @@ impl<T: Send + 'static> ManagedTsfn<T> {
       callback,
       max_queue_size,
       weak,
-      Dispatch::JavaScript(Box::new(mapper)),
+      Dispatch::JavaScript {
+        mapper: Box::new(mapper),
+        reject_thenable: None,
+      },
       finalizer,
     )
+  }
+
+  /// Create a JS-dispatched TSFN whose callback is required to return
+  /// synchronously (not a Promise/thenable) while preserving AsyncLocalStorage.
+  pub(crate) fn create_with_thenable_guard(
+    env: sys::napi_env,
+    callback: sys::napi_value,
+    max_queue_size: usize,
+    weak: bool,
+    label: &'static str,
+    mapper: impl Fn(T, sys::napi_env) -> napi::Result<Vec<sys::napi_value>> + Send + Sync + 'static,
+    finalizer: Option<Box<TsfnFinalizer>>,
+  ) -> napi::Result<Self> {
+    Self::create_with_dispatch(
+      env,
+      callback,
+      max_queue_size,
+      weak,
+      Dispatch::JavaScript {
+        mapper: Box::new(mapper),
+        reject_thenable: Some(label),
+      },
+      finalizer,
+    )
+  }
+
+  /// Weak lifecycle/finalizer bridge for callbacks dispatched synchronously via
+  /// `DirectJsCallback` (never queued through this TSFN).
+  pub(crate) fn create_cleanup(
+    env: sys::napi_env,
+    callback: sys::napi_value,
+    finalizer: Box<TsfnFinalizer>,
+  ) -> napi::Result<Self> {
+    Self::create_with_dispatch(env, callback, 1, true, Dispatch::Cleanup, Some(finalizer))
   }
 
   // No napi_value callback and no arbitrary JS execution on the producer.
@@ -279,8 +389,45 @@ impl<T: Send + 'static> ManagedTsfn<T> {
       ));
     }
 
+    let mut resource_name = ptr::null_mut();
+    let name = b"dynwinrt.managedTsfn";
+    let name_status = unsafe {
+      sys::napi_create_string_utf8(
+        env,
+        name.as_ptr().cast(),
+        name.len() as isize,
+        &mut resource_name,
+      )
+    };
+    if name_status != sys::Status::napi_ok {
+      drop(open);
+      if let Some(finalizer) = finalizer {
+        finalizer(env);
+      }
+      return Err(napi::Error::from_reason(format!(
+        "Failed to create managed TSFN resource name: {}",
+        Status::from(name_status),
+      )));
+    }
+
+    let async_context = if matches!(dispatch, Dispatch::JavaScript { .. }) {
+      match TsfnAsyncContext::create(env, resource_name) {
+        Ok(ctx) => Some(ctx),
+        Err(error) => {
+          drop(open);
+          if let Some(finalizer) = finalizer {
+            finalizer(env);
+          }
+          return Err(error);
+        }
+      }
+    } else {
+      None
+    };
+
     let context = Box::new(TsfnContext {
       dispatch,
+      async_context,
       finalizer,
       fallback_env: env,
     });
@@ -294,27 +441,6 @@ impl<T: Send + 'static> ManagedTsfn<T> {
       lifecycle: lifecycle.clone(),
     });
     let finalize_native = Weak::into_raw(Arc::downgrade(&native));
-
-    let mut resource_name = ptr::null_mut();
-    let name = b"dynwinrt.managedTsfn";
-    let name_status = unsafe {
-      sys::napi_create_string_utf8(
-        env,
-        name.as_ptr().cast(),
-        name.len() as isize,
-        &mut resource_name,
-      )
-    };
-    if name_status != sys::Status::napi_ok {
-      unsafe {
-        drop(Box::from_raw(context_ptr));
-        drop(Weak::from_raw(finalize_native));
-      }
-      return Err(napi::Error::from_reason(format!(
-        "Failed to create managed TSFN resource name: {}",
-        Status::from(name_status),
-      )));
-    }
 
     let mut raw = ptr::null_mut();
     let create_status = unsafe {
@@ -479,7 +605,7 @@ unsafe extern "C" fn call_js<T: Send + 'static>(
   }
 
   let context = unsafe { &*context.cast::<TsfnContext<T>>() };
-  let mapper = match &context.dispatch {
+  let (mapper, reject_thenable) = match &context.dispatch {
     Dispatch::Native(dispatch) => {
       if let Err(error) = dispatch(value, env) {
         let error = unsafe { JsError::from(error).into_value(env) };
@@ -489,9 +615,14 @@ unsafe extern "C" fn call_js<T: Send + 'static>(
       }
       return;
     }
-    Dispatch::JavaScript(mapper) if !callback.is_null() => mapper,
-    Dispatch::JavaScript(_) => return,
+    Dispatch::Cleanup => return,
+    Dispatch::JavaScript {
+      mapper,
+      reject_thenable,
+    } if !callback.is_null() => (mapper, *reject_thenable),
+    Dispatch::JavaScript { .. } => return,
   };
+
   let args = match mapper(value, env) {
     Ok(args) => args,
     Err(error) => {
@@ -503,32 +634,81 @@ unsafe extern "C" fn call_js<T: Send + 'static>(
     }
   };
 
-  let mut receiver = ptr::null_mut();
-  let receiver_status = unsafe { sys::napi_get_undefined(env, &mut receiver) };
-  if receiver_status != sys::Status::napi_ok {
-    report_callback_status(env, receiver_status);
-    return;
-  }
-
   let mut result = ptr::null_mut();
-  let status = unsafe {
-    sys::napi_call_function(
-      env,
-      receiver,
-      callback,
-      args.len(),
-      args.as_ptr(),
-      &mut result,
-    )
+  let status = if let Some(async_ctx) = &context.async_context {
+    let mut receiver = ptr::null_mut();
+    let receiver_status = unsafe { sys::napi_get_global(env, &mut receiver) };
+    if receiver_status != sys::Status::napi_ok {
+      report_callback_status(env, receiver_status);
+      return;
+    }
+    unsafe {
+      sys::napi_make_callback(
+        env,
+        async_ctx.async_context,
+        receiver,
+        callback,
+        args.len(),
+        args.as_ptr(),
+        &mut result,
+      )
+    }
+  } else {
+    let mut receiver = ptr::null_mut();
+    let receiver_status = unsafe { sys::napi_get_undefined(env, &mut receiver) };
+    if receiver_status != sys::Status::napi_ok {
+      report_callback_status(env, receiver_status);
+      return;
+    }
+    unsafe {
+      sys::napi_call_function(
+        env,
+        receiver,
+        callback,
+        args.len(),
+        args.as_ptr(),
+        &mut result,
+      )
+    }
   };
-  report_callback_status(env, status);
+  if status != sys::Status::napi_ok {
+    report_callback_status(env, status);
+  } else if let Some(label) = reject_thenable {
+    if let Err(error) = crate::winrt_implementation::reject_promise_or_thenable(
+      env,
+      result,
+      label,
+      "return synchronously",
+    ) {
+      let mut pending = false;
+      if unsafe { sys::napi_is_exception_pending(env, &mut pending) } == sys::Status::napi_ok
+        && pending
+      {
+        let mut exception = ptr::null_mut();
+        if unsafe { sys::napi_get_and_clear_last_exception(env, &mut exception) }
+          == sys::Status::napi_ok
+        {
+          unsafe {
+            sys::napi_fatal_exception(env, exception);
+          }
+        }
+      } else {
+        let js_error = unsafe { JsError::from(error).into_value(env) };
+        unsafe {
+          sys::napi_fatal_exception(env, js_error);
+        }
+      }
+    }
+  }
 }
 
 fn report_callback_status(env: sys::napi_env, status: sys::napi_status) {
   if status == sys::Status::napi_ok {
     return;
   }
-  if status == sys::Status::napi_pending_exception {
+  let mut pending = false;
+  if unsafe { sys::napi_is_exception_pending(env, &mut pending) } == sys::Status::napi_ok && pending
+  {
     let mut error = ptr::null_mut();
     let clear = unsafe { sys::napi_get_and_clear_last_exception(env, &mut error) };
     if clear == sys::Status::napi_ok {
@@ -536,6 +716,9 @@ fn report_callback_status(env: sys::napi_env, status: sys::napi_status) {
         sys::napi_fatal_exception(env, error);
       }
     }
+    return;
+  }
+  if status == sys::Status::napi_pending_exception {
     return;
   }
   eprintln!(

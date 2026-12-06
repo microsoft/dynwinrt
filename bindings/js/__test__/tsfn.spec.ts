@@ -449,6 +449,80 @@ if (!hasTestHooks) {
     t.is(observed, 'tsfn-context')
   })
 
+  test.serial('cross-thread ManagedTsfn and delegate dispatch preserve AsyncLocalStorage context', async (t) => {
+    const native = runtime as TsfnTestRuntime & {
+      DynWinRtDelegate: {
+        create(iid: unknown, paramTypes: unknown[], callback: () => void): { release(): void }
+      }
+      WinGuid: {
+        parse(value: string): unknown
+      }
+    }
+    const storage = new AsyncLocalStorage<string>()
+    const observedTsfn: Array<string | undefined> = []
+    runtime.tsfnTestReset!()
+    storage.run('cross-thread-tsfn-ctx', () => {
+      runtime.tsfnTestStartUnbounded!(
+        () => {
+          observedTsfn.push(storage.getStore())
+        },
+        3,
+        0,
+      )
+    })
+    t.is(storage.getStore(), undefined)
+    t.true(runtime.tsfnTestWaitProduced!(3, 2_000))
+    await waitForDrops(3)
+    t.deepEqual(observedTsfn, ['cross-thread-tsfn-ctx', 'cross-thread-tsfn-ctx', 'cross-thread-tsfn-ctx'])
+
+    let observedDelegate: string | undefined
+    let resolveDelegate!: () => void
+    const delegateFired = new Promise<void>((resolve) => {
+      resolveDelegate = resolve
+    })
+    const delegate = storage.run('cross-thread-delegate-ctx', () =>
+      native.DynWinRtDelegate.create(native.WinGuid.parse('7e029d3a-4b4e-4b02-b8b8-13708d58c5f1'), [], () => {
+        observedDelegate = storage.getStore()
+        resolveDelegate()
+      }),
+    )
+    native.tsfnTestRetainDelegate(delegate)
+    t.is(storage.getStore(), undefined)
+    t.is(native.tsfnTestInvokeRetainedDelegateOnThread(), 0)
+    await delegateFired
+    t.is(observedDelegate, 'cross-thread-delegate-ctx')
+    native.tsfnTestReleaseRetainedDelegate()
+    delegate.release()
+  })
+
+  test.serial('cross-thread void delegate returning a rejected Promise observes rejection and reports contract error', async (t) => {
+    const child = spawn(
+      process.execPath,
+      [fileURLToPath(new URL('./tsfn-void-delegate-thenable-child.mjs', import.meta.url))],
+      {
+        env: {
+          ...process.env,
+          DYNWINRT_TEST_RUNTIME: fileURLToPath(new URL('../dist/index.js', import.meta.url)),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      },
+    )
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', (chunk) => {
+      stdout += String(chunk)
+    })
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk)
+    })
+    const code = await new Promise<number | null>((resolve) => {
+      child.once('close', resolve)
+    })
+    t.is(code, 0, `${stdout}\n${stderr}`)
+    t.regex(stdout, /tsfn-void-delegate-thenable-ok/)
+  })
+
   test.serial('COM sinks execute synchronously on their owner thread and reject other threads', (t) => {
     const native = runtime as ComSinkTestRuntime
     let calls = 0
@@ -682,7 +756,7 @@ if (!hasTestHooks) {
   test.serial('cross-thread delegate S_OK means queued, not executed', async (t) => {
     const native = runtime as TsfnTestRuntime & {
       DynWinRtDelegate: {
-        create(iid: unknown, paramTypes: unknown[], callback: () => void): unknown
+        create(iid: unknown, paramTypes: unknown[], callback: () => void): { release(): void }
       }
       WinGuid: {
         parse(value: string): unknown
@@ -696,13 +770,19 @@ if (!hasTestHooks) {
         fired = true
       },
     )
+    t.teardown(() => {
+      native.tsfnTestReleaseRetainedDelegate()
+      delegate.release()
+    })
     native.tsfnTestRetainDelegate(delegate)
 
     t.is(native.tsfnTestInvokeRetainedDelegateOnThread(), 0)
     t.false(fired)
-    await new Promise((resolve) => setImmediate(resolve))
+    const deadline = Date.now() + 2_000
+    while (!fired && Date.now() < deadline) {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
     t.true(fired)
-    native.tsfnTestReleaseRetainedDelegate()
   })
 
   test.serial('production delegate TSFN applies a finite queue limit', async (t) => {

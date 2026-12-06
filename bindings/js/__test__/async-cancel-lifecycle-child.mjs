@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import assert from 'node:assert/strict'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
@@ -25,6 +26,8 @@ native.roInitialize(1)
   const op = handle.takeValue()
   const probe = handle.takeProbe()
 
+  const als = new AsyncLocalStorage()
+  const observedStores = []
   const tokens = []
   let cancelled = false
   let resolveFirst
@@ -32,12 +35,15 @@ native.roInitialize(1)
     resolveFirst = resolve
   })
 
-  op.onProgress((value) => {
-    const text = value.toString()
-    tokens.push(text)
-    if (!cancelled) {
-      resolveFirst()
-    }
+  als.run('progress-als-ctx', () => {
+    op.onProgress((value) => {
+      observedStores.push(als.getStore())
+      const text = value.toString()
+      tokens.push(text)
+      if (!cancelled) {
+        resolveFirst()
+      }
+    })
   })
 
   const promise = op.toPromise()
@@ -46,11 +52,17 @@ native.roInitialize(1)
   cancelled = true
   op.cancel()
 
-  await assert.rejects(promise, /Async operation was canceled/)
+  await assert.rejects(promise, (error) => {
+    assert.match(error.message, /Async operation was canceled/)
+    assert.equal(error.code, 'ERR_WINRT_CANCELED')
+    assert.equal(error.hresult, undefined)
+    return true
+  })
   assert.ok(probe.cancelCount >= 1)
   assert.equal(probe.completedInvocations, 1)
   assert.ok(probe.postCancelProgressInvocations >= 1)
   assert.equal(resource.activeOps, 0)
+  assert.ok(observedStores.length >= 1 && observedStores.every((s) => s === 'progress-als-ctx'))
 
   // Immediate resource.close() after await rejects must not hit active worker.
   resource.close()
@@ -101,7 +113,12 @@ native.roInitialize(1)
   })
   const op = handle.takeValue()
   const probe = handle.takeProbe()
-  await assert.rejects(op.toPromise(), /Async operation failed/)
+  await assert.rejects(op.toPromise(), (error) => {
+    assert.match(error.message, /Async operation failed/)
+    assert.equal(error.hresult, -2147024891)
+    assert.equal(error.code, 'GenericFailure')
+    return true
+  })
   assert.equal(probe.completedInvocations, 1)
   resource.close()
   assert.equal(resource.closedWhileActive, false)
@@ -121,10 +138,19 @@ native.roInitialize(1)
   const op = handle.takeValue()
   const probe = handle.takeProbe()
 
+  assert.throws(() => op.onProgress(async () => {}), /synchronous/)
+
   const firstPromise = op.toPromise()
   // Second toPromise() fails with E_ILLEGAL_DELEGATE_ASSIGNMENT while op is still Started.
-  await assert.rejects(op.toPromise(), /Async operation failed/)
+  await assert.rejects(op.toPromise(), (error) => {
+    assert.match(error.message, /Async operation failed/)
+    assert.equal(error.hresult, 0x80000018 | 0)
+    assert.equal(error.code, 'GenericFailure')
+    return true
+  })
 
+  // Multiple onProgress registrations swap the JS target cleanly without E_ILLEGAL_DELEGATE_ASSIGNMENT.
+  op.onProgress(() => {})
   let resolveProgress
   const progressSeen = new Promise((resolve) => {
     resolveProgress = resolve
@@ -141,10 +167,47 @@ native.roInitialize(1)
   probe.releaseHung()
   const result = await firstPromise
   assert.equal(result.toString(), 'dup-ok')
+  assert.equal(await op.waitTerminal(0), true)
   resource.close()
   assert.equal(resource.closedWhileActive, false)
   assert.equal(probe.waitWorkerExit(5000), true)
   result.release()
+  op.release()
+}
+
+// 5. Non-cooperative cancel: cooperative cancel stays pending; cancel({ force: true }) detaches
+// immediately while waitTerminal() tracks true native completion without blocking the event loop.
+{
+  const resource = new native.TestSlowCancelResource()
+  const handle = resource.startOperation({
+    mode: 'ignore_cancel',
+    agile: true,
+    progressIntervalMs: 5,
+    resultText: 'never-delivered',
+  })
+  const op = handle.takeValue()
+  const probe = handle.takeProbe()
+  const promise = op.toPromise()
+
+  op.cancel()
+  assert.equal(await op.waitTerminal(25), false)
+  op.cancel()
+  assert.equal(await op.waitTerminal(0), false)
+
+  op.cancel({ force: true })
+  await assert.rejects(promise, (error) => {
+    assert.equal(error.code, 'ERR_WINRT_CANCELED')
+    assert.equal(error.hresult, undefined)
+    assert.match(error.message, /detached before native terminal completion/)
+    return true
+  })
+  assert.equal(await op.waitTerminal(25), false)
+
+  probe.releaseHung()
+  assert.equal(await op.waitTerminal(5000), true)
+  resource.close()
+  assert.equal(resource.closedWhileActive, false)
+  assert.equal(probe.waitWorkerExit(5000), true)
   op.release()
 }
 

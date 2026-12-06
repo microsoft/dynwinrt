@@ -1186,7 +1186,12 @@ pub fn project_class(
     // Merge overload names in default interface members
     let mut interface_aliases = merge_overload_names(&mut members);
 
-    // IClosable → close()  (import already registered pre-emptively above)
+    // IClosable → close() + [Symbol.dispose]() (import already registered pre-emptively above)
+    let is_closable = iclosable_name.is_some()
+        || class
+            .default_interface
+            .as_ref()
+            .is_some_and(|di| di.iid == ICLOSABLE_IID);
     if let Some(interface_name) = iclosable_name {
         members.push(ProjectedMember::Close { interface_name });
     }
@@ -1440,6 +1445,7 @@ pub fn project_class(
                 registration: None,
                 has_static_from: true,
                 has_parameterized_cast: false,
+                is_closable: req_iface.iid == ICLOSABLE_IID,
             });
         }
     }
@@ -1492,6 +1498,7 @@ pub fn project_class(
             required_ifaces,
             static_cache_fields,
             static_accessors,
+            is_closable,
         }],
         enums: vec![],
         ifaces: vec![],
@@ -1876,6 +1883,7 @@ pub fn project_interface(
             has_parameterized_cast,
             members,
             is_delegate: false,
+            is_closable: iface.iid == ICLOSABLE_IID,
             implementation,
         }],
         delegates: vec![],

@@ -5,9 +5,11 @@ use std::{
   collections::HashMap,
   ffi::c_void,
   sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, LazyLock, Mutex, Weak,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    Arc, Condvar, LazyLock, Mutex, Weak,
   },
+  thread::ThreadId,
+  time::{Duration, Instant},
 };
 
 use napi::{
@@ -18,20 +20,316 @@ use napi_derive::napi;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
 use super::DynWinRTValue;
+use crate::winrt_error::{self, WinRtErrorPayload};
 
 static ENV_DISPATCHERS: LazyLock<Mutex<HashMap<usize, Arc<EnvAsyncDispatcher>>>> =
   LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn trace_async(message: impl AsRef<str>) {
-  if std::env::var_os("DYNWINRT_ASYNC_TRACE").is_some() {
-    eprintln!("[dynwinrt] async: {}", message.as_ref());
+static PENDING_CANCELLED_OPS: LazyLock<Mutex<Vec<PendingCancelledEntry>>> =
+  LazyLock::new(|| Mutex::new(Vec::new()));
+
+pub(crate) struct InFlightCounter {
+  count: AtomicUsize,
+  state: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+  condvar: Condvar,
+}
+
+impl InFlightCounter {
+  pub(crate) fn new() -> Self {
+    Self {
+      count: AtomicUsize::new(0),
+      state: Mutex::new(Vec::new()),
+      condvar: Condvar::new(),
+    }
+  }
+
+  pub(crate) fn enter(self: &Arc<Self>) -> InFlightGuard {
+    self.count.fetch_add(1, Ordering::AcqRel);
+    InFlightGuard {
+      counter: self.clone(),
+    }
+  }
+
+  pub(crate) fn is_idle(&self) -> bool {
+    self.count.load(Ordering::Acquire) == 0
+  }
+
+  pub(crate) fn on_idle(&self, callback: impl FnOnce() + Send + 'static) {
+    let immediate = {
+      let mut callbacks = self
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      if self.count.load(Ordering::Acquire) == 0 {
+        true
+      } else {
+        callbacks.push(Box::new(callback));
+        return;
+      }
+    };
+    if immediate {
+      callback();
+    }
+  }
+
+  pub(crate) fn wait_idle_until(&self, deadline: Instant) -> bool {
+    if self.count.load(Ordering::Acquire) == 0 {
+      return true;
+    }
+    let mut guard = self
+      .state
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+      if self.count.load(Ordering::Acquire) == 0 {
+        return true;
+      }
+      let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return self.count.load(Ordering::Acquire) == 0;
+      };
+      if remaining.is_zero() {
+        return self.count.load(Ordering::Acquire) == 0;
+      }
+      let (next, res) = self
+        .condvar
+        .wait_timeout(guard, remaining)
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      guard = next;
+      if self.count.load(Ordering::Acquire) == 0 {
+        return true;
+      }
+      if res.timed_out() {
+        return false;
+      }
+    }
   }
 }
 
-fn async_error_message(error: dynwinrt::Error) -> String {
-  match error {
-    dynwinrt::Error::Canceled => "Async operation was canceled".to_string(),
-    other => format!("Async operation failed: {}", other.message()),
+pub(crate) struct InFlightGuard {
+  counter: Arc<InFlightCounter>,
+}
+
+impl Drop for InFlightGuard {
+  fn drop(&mut self) {
+    if self.counter.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+      let callbacks = {
+        let mut guard = self
+          .counter
+          .state
+          .lock()
+          .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.counter.count.load(Ordering::Acquire) == 0 {
+          self.counter.condvar.notify_all();
+          std::mem::take(&mut *guard)
+        } else {
+          Vec::new()
+        }
+      };
+      for callback in callbacks {
+        callback();
+      }
+    }
+  }
+}
+
+/// Pure-Rust entry tracking a cancelled WinRT async operation until it reaches
+/// terminal completion and all native progress callbacks exit.
+/// Holds NO COM pointers and NO JS objects.
+#[derive(Clone)]
+struct PendingCancelledEntry {
+  completion: dynwinrt::AsyncCompletion,
+  progress_in_flight: Arc<InFlightCounter>,
+  owner_thread: ThreadId,
+}
+
+impl PendingCancelledEntry {
+  fn is_settled(&self) -> bool {
+    self.completion.is_completed() && self.progress_in_flight.is_idle()
+  }
+}
+
+fn register_pending_cancelled(entry: PendingCancelledEntry) {
+  if entry.is_settled() {
+    return;
+  }
+  let mut pending = PENDING_CANCELLED_OPS
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  pending.retain(|item| !item.is_settled());
+  if !pending
+    .iter()
+    .any(|existing| Arc::ptr_eq(existing.completion.state(), entry.completion.state()))
+  {
+    pending.push(entry);
+  }
+}
+
+pub(crate) fn prune_settled_cancelled() {
+  let mut pending = PENDING_CANCELLED_OPS
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  pending.retain(|item| !item.is_settled());
+}
+
+pub(crate) fn has_unsettled_cancelled_ops_for_thread(thread_id: ThreadId) -> bool {
+  let mut pending = PENDING_CANCELLED_OPS
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  pending.retain(|item| !item.is_settled());
+  pending
+    .iter()
+    .any(|item| item.owner_thread == thread_id && !item.is_settled())
+}
+
+pub(crate) struct SharedJsAsyncState {
+  completion: Mutex<Option<dynwinrt::AsyncCompletion>>,
+  to_promise_claimed: AtomicBool,
+  active_promise: Mutex<Option<Weak<AsyncPromiseState>>>,
+  cancel_requested: AtomicBool,
+  force_canceled: AtomicBool,
+  progress_active: Arc<AtomicBool>,
+  progress_in_flight: Arc<InFlightCounter>,
+  progress_target: Arc<Mutex<Option<crate::managed_tsfn::ManagedTsfn<DynWinRTValue>>>>,
+  progress_registered: AtomicBool,
+  owner_thread: ThreadId,
+}
+
+impl SharedJsAsyncState {
+  pub(crate) fn new() -> Self {
+    Self {
+      completion: Mutex::new(None),
+      to_promise_claimed: AtomicBool::new(false),
+      active_promise: Mutex::new(None),
+      cancel_requested: AtomicBool::new(false),
+      force_canceled: AtomicBool::new(false),
+      progress_active: Arc::new(AtomicBool::new(true)),
+      progress_in_flight: Arc::new(InFlightCounter::new()),
+      progress_target: Arc::new(Mutex::new(None)),
+      progress_registered: AtomicBool::new(false),
+      owner_thread: std::thread::current().id(),
+    }
+  }
+
+  pub(crate) fn progress_active(&self) -> &Arc<AtomicBool> {
+    &self.progress_active
+  }
+
+  pub(crate) fn progress_in_flight(&self) -> &Arc<InFlightCounter> {
+    &self.progress_in_flight
+  }
+
+  pub(crate) fn progress_target(
+    &self,
+  ) -> &Arc<Mutex<Option<crate::managed_tsfn::ManagedTsfn<DynWinRTValue>>>> {
+    &self.progress_target
+  }
+
+  pub(crate) fn claim_progress_registration(&self) -> bool {
+    !self.progress_registered.swap(true, Ordering::AcqRel)
+  }
+
+  pub(crate) fn reset_progress_registration(&self) {
+    self.progress_registered.store(false, Ordering::Release);
+  }
+
+  pub(crate) fn deactivate_progress(&self) {
+    self.progress_active.store(false, Ordering::Release);
+  }
+
+  pub(crate) fn ensure_completion(
+    &self,
+    info: &dynwinrt::AsyncInfo,
+  ) -> dynwinrt::Result<dynwinrt::AsyncCompletion> {
+    {
+      let slot = self
+        .completion
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      if let Some(existing) = slot.as_ref() {
+        return Ok(existing.clone());
+      }
+    }
+    let attached = dynwinrt::AsyncCompletion::attach(info)?;
+    let (completion, installed) = {
+      let mut slot = self
+        .completion
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      if let Some(existing) = slot.as_ref() {
+        (existing.clone(), false)
+      } else {
+        *slot = Some(attached.clone());
+        (attached, true)
+      }
+    };
+    if installed {
+      let progress_active = self.progress_active.clone();
+      let progress_target = self.progress_target.clone();
+      completion.on_complete(move |_status| {
+        progress_active.store(false, Ordering::Release);
+        if let Ok(mut guard) = progress_target.lock() {
+          guard.take();
+        }
+        prune_settled_cancelled();
+      });
+    }
+    Ok(completion)
+  }
+
+  pub(crate) fn is_settled(&self, info: &dynwinrt::AsyncInfo) -> dynwinrt::Result<bool> {
+    if !self.progress_in_flight.is_idle() {
+      return Ok(false);
+    }
+    {
+      let slot = self
+        .completion
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      if let Some(completion) = slot.as_ref() {
+        return Ok(completion.is_completed());
+      }
+    }
+    info.is_terminal()
+  }
+
+  pub(crate) fn cancel(&self, info: &dynwinrt::AsyncInfo, force: bool) -> dynwinrt::Result<()> {
+    self.cancel_requested.store(true, Ordering::Release);
+    self.progress_active.store(false, Ordering::Release);
+    if force {
+      self.force_canceled.store(true, Ordering::Release);
+    }
+    // Attach completion before requesting cancel so PENDING_CANCELLED_OPS and
+    // waitTerminal() can observe terminal completion even if toPromise() was
+    // never called or was detached.
+    let completion = self.ensure_completion(info).ok();
+    let cancel_result = info.cancel();
+    if let Some(completion) = completion {
+      register_pending_cancelled(PendingCancelledEntry {
+        completion,
+        progress_in_flight: self.progress_in_flight.clone(),
+        owner_thread: self.owner_thread,
+      });
+    }
+    if force {
+      let pending = self
+        .active_promise
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .and_then(Weak::upgrade);
+      if let Some(state) = pending {
+        state.complete(Completion::Failed(WinRtErrorPayload::canceled(
+          "Async operation was canceled (detached before native terminal completion)",
+        )));
+      }
+    }
+    cancel_result
+  }
+}
+
+fn trace_async(message: impl AsRef<str>) {
+  if std::env::var_os("DYNWINRT_ASYNC_TRACE").is_some() {
+    eprintln!("[dynwinrt] async: {}", message.as_ref());
   }
 }
 
@@ -49,7 +347,8 @@ fn status_result(context: &str, status: napi::sys::napi_status) -> napi::Result<
 
 enum Completion {
   Ready,
-  Failed(String),
+  Bool(bool),
+  Failed(WinRtErrorPayload),
 }
 
 struct AsyncPromiseState {
@@ -130,24 +429,50 @@ impl AsyncPromiseState {
       get_resource_status
     };
     if open_scope_status == napi::sys::Status::napi_ok {
-      let result = match completion {
-        Some(Completion::Ready) => dispatcher
-          .take_operation(self.id)
-          .ok_or_else(|| "Async operation was unavailable".to_string())
-          .and_then(|operation| collect_async_result(self, &operation)),
-        Some(Completion::Failed(error)) => Err(error),
-        None => Err("Async completion result was unavailable".to_string()),
-      };
-      self.settle_deferred(env, result);
+      match completion {
+        Some(Completion::Bool(value)) => {
+          let js_value = unsafe { bool::to_napi_value(env, value) };
+          match js_value {
+            Ok(val) => {
+              let status = unsafe { napi::sys::napi_resolve_deferred(env, self.deferred, val) };
+              if status != napi::sys::Status::napi_ok {
+                eprintln!("[dynwinrt] async bool Promise resolution failed: {status:?}");
+              }
+            }
+            Err(error) => {
+              self.reject_deferred(
+                env,
+                WinRtErrorPayload::generic(format!("Async bool conversion failed: {error}")),
+              );
+            }
+          }
+        }
+        Some(Completion::Ready) => {
+          let result = dispatcher
+            .take_operation(self.id)
+            .ok_or_else(|| WinRtErrorPayload::generic("Async operation was unavailable"))
+            .and_then(|operation| collect_async_result(self, &operation));
+          self.settle_deferred(env, result);
+        }
+        Some(Completion::Failed(error)) => {
+          self.reject_deferred(env, error);
+        }
+        None => {
+          self.reject_deferred(
+            env,
+            WinRtErrorPayload::generic("Async completion result was unavailable"),
+          );
+        }
+      }
       let close_status = unsafe { napi::sys::napi_close_callback_scope(env, callback_scope) };
       if close_status != napi::sys::Status::napi_ok {
         eprintln!("[dynwinrt] async callback scope close failed: {close_status:?}");
       }
     } else {
       eprintln!("[dynwinrt] async callback scope open failed: {open_scope_status:?}");
-      self.settle_deferred(
+      self.reject_deferred(
         env,
-        Err(format!(
+        WinRtErrorPayload::generic(format!(
           "Failed to open async callback scope: {open_scope_status:?}"
         )),
       );
@@ -167,11 +492,12 @@ impl AsyncPromiseState {
   fn settle_deferred(
     &self,
     env: napi::sys::napi_env,
-    result: Result<dynwinrt::WinRTValue, String>,
+    result: Result<dynwinrt::WinRTValue, WinRtErrorPayload>,
   ) {
     let result = result.and_then(|value| {
-      unsafe { DynWinRTValue::to_napi_value(env, DynWinRTValue::new(value)) }
-        .map_err(|error| format!("Async result conversion failed: {error}"))
+      unsafe { DynWinRTValue::to_napi_value(env, DynWinRTValue::new(value)) }.map_err(|error| {
+        WinRtErrorPayload::generic(format!("Async result conversion failed: {error}"))
+      })
     });
 
     match result {
@@ -181,30 +507,20 @@ impl AsyncPromiseState {
           eprintln!("[dynwinrt] async Promise resolution failed: {status:?}");
         }
       }
-      Err(reason) => {
-        let mut message = std::ptr::null_mut();
-        let mut error = std::ptr::null_mut();
-        let string_status = unsafe {
-          napi::sys::napi_create_string_utf8(
-            env,
-            reason.as_ptr().cast(),
-            reason.len() as isize,
-            &mut message,
-          )
-        };
-        let error_status = if string_status == napi::sys::Status::napi_ok {
-          unsafe { napi::sys::napi_create_error(env, std::ptr::null_mut(), message, &mut error) }
-        } else {
-          string_status
-        };
-        if error_status == napi::sys::Status::napi_ok {
-          let reject_status = unsafe { napi::sys::napi_reject_deferred(env, self.deferred, error) };
-          if reject_status != napi::sys::Status::napi_ok {
-            eprintln!("[dynwinrt] async Promise rejection failed: {reject_status:?}");
-          }
-        } else {
-          eprintln!("[dynwinrt] async promise error creation failed: {error_status:?}");
+      Err(payload) => self.reject_deferred(env, payload),
+    }
+  }
+
+  fn reject_deferred(&self, env: napi::sys::napi_env, payload: WinRtErrorPayload) {
+    match winrt_error::create_error_value(env, &payload) {
+      Ok(error) => {
+        let reject_status = unsafe { napi::sys::napi_reject_deferred(env, self.deferred, error) };
+        if reject_status != napi::sys::Status::napi_ok {
+          eprintln!("[dynwinrt] async Promise rejection failed: {reject_status:?}");
         }
+      }
+      Err(error) => {
+        eprintln!("[dynwinrt] async promise error creation failed: {error}");
       }
     }
   }
@@ -234,6 +550,7 @@ struct EnvAsyncDispatcher {
   registry: Mutex<HashMap<u64, RegisteredPromise>>,
   tsfn_referenced: AtomicBool,
   queue: Mutex<Option<QueueRegistration>>,
+  progress_gates: Mutex<Vec<Weak<AtomicBool>>>,
 }
 
 unsafe impl Send for EnvAsyncDispatcher {}
@@ -292,6 +609,7 @@ impl EnvAsyncDispatcher {
       registry: Mutex::new(HashMap::new()),
       tsfn_referenced: AtomicBool::new(false),
       queue: Mutex::new(None),
+      progress_gates: Mutex::new(Vec::new()),
     });
     let cleanup_dispatcher = dispatcher.clone();
     if let Err(error) = env.add_env_cleanup_hook(cleanup_dispatcher, |dispatcher| {
@@ -334,10 +652,28 @@ impl EnvAsyncDispatcher {
       .cloned()
   }
 
+  fn register_progress_gate(&self, gate: &Arc<AtomicBool>) {
+    if self.closing.load(Ordering::Acquire) {
+      gate.store(false, Ordering::Release);
+      return;
+    }
+    let mut gates = self
+      .progress_gates
+      .lock()
+      .unwrap_or_else(|error| error.into_inner());
+    gates.retain(|entry| entry.strong_count() > 0);
+    if !gates
+      .iter()
+      .any(|existing| existing.as_ptr() == Arc::as_ptr(gate))
+    {
+      gates.push(Arc::downgrade(gate));
+    }
+  }
+
   fn register_promise(
     self: &Arc<Self>,
     state: Arc<AsyncPromiseState>,
-    operation: dynwinrt::WinRTValue,
+    operation: Option<dynwinrt::WinRTValue>,
     env: napi::sys::napi_env,
   ) -> napi::Result<()> {
     if self.closing.load(Ordering::Acquire) {
@@ -353,13 +689,7 @@ impl EnvAsyncDispatcher {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
       let should_ref = registry.is_empty();
-      registry.insert(
-        state.id,
-        RegisteredPromise {
-          state,
-          operation: Some(operation),
-        },
-      );
+      registry.insert(state.id, RegisteredPromise { state, operation });
       should_ref
     };
 
@@ -532,7 +862,7 @@ impl EnvAsyncDispatcher {
     }
   }
 
-  fn register_queue(self: &Arc<Self>) -> napi::Result<()> {
+  fn register_queue(self: &Arc<Self>, env: Env) -> napi::Result<()> {
     if self.closing.load(Ordering::Acquire) {
       return Err(napi::Error::from_reason(
         "Cannot register a DispatcherQueue while the Node environment is closing",
@@ -546,9 +876,12 @@ impl EnvAsyncDispatcher {
       }
     }
 
-    let mut owner =
-      dynwinrt::SystemDispatcherQueue::ensure_for_current_thread().map_err(map_win_error)?;
-    if !owner.has_thread_access().map_err(map_win_error)? {
+    let mut owner = dynwinrt::SystemDispatcherQueue::ensure_for_current_thread()
+      .map_err(|error| winrt_error::throw_windows(env, error))?;
+    if !owner
+      .has_thread_access()
+      .map_err(|error| winrt_error::throw_windows(env, error))?
+    {
       return Err(napi::Error::from_reason(
         "The system DispatcherQueue was not captured on its owning thread",
       ));
@@ -564,7 +897,7 @@ impl EnvAsyncDispatcher {
         },
         || {},
       )
-      .map_err(map_win_error)?;
+      .map_err(|error| winrt_error::throw_windows(env, error))?;
 
     let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
     if queue.is_none() {
@@ -613,7 +946,7 @@ impl EnvAsyncDispatcher {
     }
   }
 
-  fn unregister_queue(&self) -> napi::Result<()> {
+  fn unregister_queue(&self, env: Env) -> napi::Result<()> {
     self.settle_queue_pending_on_ui();
     let owner = self
       .queue
@@ -622,7 +955,9 @@ impl EnvAsyncDispatcher {
       .take()
       .map(|queue| queue.owner);
     if let Some(mut owner) = owner {
-      owner.request_shutdown().map_err(map_win_error)?;
+      owner
+        .request_shutdown()
+        .map_err(|error| winrt_error::throw_windows(env, error))?;
     }
     Ok(())
   }
@@ -630,6 +965,19 @@ impl EnvAsyncDispatcher {
   fn cleanup_env(self: &Arc<Self>) {
     if self.closing.swap(true, Ordering::AcqRel) {
       return;
+    }
+
+    let gates = {
+      let mut guard = self
+        .progress_gates
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+      std::mem::take(&mut *guard)
+    };
+    for gate in gates {
+      if let Some(gate) = gate.upgrade() {
+        gate.store(false, Ordering::Release);
+      }
     }
 
     for state in self.drain_queue_pending() {
@@ -668,10 +1016,6 @@ impl EnvAsyncDispatcher {
   }
 }
 
-fn map_win_error(error: windows::core::Error) -> napi::Error {
-  napi::Error::from_reason(error.message())
-}
-
 extern "C" fn shared_tsfn_callback(
   env: napi::sys::napi_env,
   _callback: napi::sys::napi_value,
@@ -700,25 +1044,33 @@ extern "C" fn shared_tsfn_callback(
 fn collect_async_result(
   state: &AsyncPromiseState,
   operation: &dynwinrt::WinRTValue,
-) -> Result<dynwinrt::WinRTValue, String> {
+) -> Result<dynwinrt::WinRTValue, WinRtErrorPayload> {
   dynwinrt::get_async_results(operation)
-    .map_err(async_error_message)
+    .map_err(WinRtErrorPayload::from_async_error)
     .and_then(|value| match value {
-      dynwinrt::WinRTValue::RawPtr(_) | dynwinrt::WinRTValue::OutValue(_, _) => {
-        Err("Async GetResults returned an unresolved ABI pointer".to_string())
-      }
+      dynwinrt::WinRTValue::RawPtr(_) | dynwinrt::WinRTValue::OutValue(_, _) => Err(
+        WinRtErrorPayload::generic("Async GetResults returned an unresolved ABI pointer"),
+      ),
       resolved => Ok(resolved),
     })
     .map_err(|error| {
-      trace_async(format!("promise {} GetResults failed: {error}", state.id));
+      trace_async(format!(
+        "promise {} GetResults failed: {}",
+        state.id, error.message
+      ));
       error
     })
 }
 
-fn create_async_promise<'env>(
+fn create_async_promise_raw(
   env: Env,
-  operation: dynwinrt::WinRTValue,
-) -> napi::Result<(PromiseRaw<'env, DynWinRTValue>, Arc<AsyncPromiseState>)> {
+  operation: Option<dynwinrt::WinRTValue>,
+  resource_name_bytes: &[u8],
+) -> napi::Result<(
+  napi::sys::napi_value,
+  Arc<AsyncPromiseState>,
+  Arc<EnvAsyncDispatcher>,
+)> {
   let raw_env = env.raw();
   let dispatcher = EnvAsyncDispatcher::get_or_create(env)?;
   let mut deferred = std::ptr::null_mut();
@@ -737,7 +1089,6 @@ fn create_async_promise<'env>(
   })?;
 
   let mut resource_name = std::ptr::null_mut();
-  let resource_name_bytes = b"dynwinrt.asyncPromise";
   let name_status = unsafe {
     napi::sys::napi_create_string_utf8(
       raw_env,
@@ -789,37 +1140,182 @@ fn create_async_promise<'env>(
   }
 
   trace_async(format!("registered promise {id}"));
-  Ok((PromiseRaw::new(raw_env, promise), state))
+  Ok((promise, state, dispatcher))
+}
+
+pub(crate) fn register_env_progress_gate(env: Env, gate: &Arc<AtomicBool>) -> napi::Result<()> {
+  let dispatcher = EnvAsyncDispatcher::get_or_create(env)?;
+  dispatcher.register_progress_gate(gate);
+  Ok(())
 }
 
 pub fn to_promise<'env>(
   env: Env,
   operation: dynwinrt::WinRTValue,
-  progress_active: Option<Arc<AtomicBool>>,
+  shared: Option<Arc<SharedJsAsyncState>>,
 ) -> napi::Result<PromiseRaw<'env, DynWinRTValue>> {
-  let (promise, state) = create_async_promise(env, operation.clone())?;
+  let (promise_raw, state, dispatcher) =
+    create_async_promise_raw(env, Some(operation.clone()), b"dynwinrt.asyncPromise")?;
+  let promise = PromiseRaw::new(env.raw(), promise_raw);
+
+  if let Some(shared) = shared {
+    dispatcher.register_progress_gate(&shared.progress_active);
+    let already_claimed = shared.to_promise_claimed.swap(true, Ordering::AcqRel);
+    if already_claimed {
+      let still_started = matches!(
+        &operation,
+        dynwinrt::WinRTValue::Async(info) if info.is_started().unwrap_or(false)
+      );
+      if !still_started {
+        shared.deactivate_progress();
+      }
+      const E_ILLEGAL_DELEGATE_ASSIGNMENT: windows::core::HRESULT =
+        windows::core::HRESULT(0x80000018u32 as i32);
+      state.complete(Completion::Failed(WinRtErrorPayload::from_async_error(
+        dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
+          E_ILLEGAL_DELEGATE_ASSIGNMENT,
+        )),
+      )));
+      return Ok(promise);
+    }
+
+    *shared
+      .active_promise
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::downgrade(&state));
+
+    let async_info = match &operation {
+      dynwinrt::WinRTValue::Async(info) => info,
+      other => {
+        state.complete(Completion::Failed(WinRtErrorPayload::from_async_error(
+          dynwinrt::Error::ExpectedAsync(other.get_type_kind()),
+        )));
+        return Ok(promise);
+      }
+    };
+
+    match shared.ensure_completion(async_info) {
+      Ok(completion) => {
+        if shared.force_canceled.load(Ordering::Acquire) {
+          state.complete(Completion::Failed(WinRtErrorPayload::canceled(
+            "Async operation was canceled (detached before native terminal completion)",
+          )));
+          return Ok(promise);
+        }
+        let completion_state = state.clone();
+        let callback_progress_active = shared.progress_active.clone();
+        completion.on_complete(move |_status| {
+          callback_progress_active.store(false, Ordering::Release);
+          completion_state.complete(Completion::Ready);
+          prune_settled_cancelled();
+        });
+      }
+      Err(error) => {
+        let still_started = async_info.is_started().unwrap_or(false);
+        if !still_started {
+          shared.deactivate_progress();
+        }
+        state.complete(Completion::Failed(WinRtErrorPayload::from_async_error(
+          error,
+        )));
+      }
+    }
+    return Ok(promise);
+  }
+
   let completion_state = state.clone();
-  let callback_progress_active = progress_active.clone();
   let registration = dynwinrt::set_async_completed_handler(
     &operation,
     Box::new(move || {
-      if let Some(active) = &callback_progress_active {
-        active.store(false, Ordering::Release);
-      }
       completion_state.complete(Completion::Ready);
     }),
   );
   if let Err(error) = registration {
-    let still_started = matches!(
-      &operation,
-      dynwinrt::WinRTValue::Async(info) if info.is_started().unwrap_or(false)
-    );
-    if !still_started {
-      if let Some(active) = &progress_active {
-        active.store(false, Ordering::Release);
+    state.complete(Completion::Failed(WinRtErrorPayload::from_async_error(
+      error,
+    )));
+  }
+
+  Ok(promise)
+}
+
+pub fn wait_terminal<'env>(
+  env: Env,
+  info: &dynwinrt::AsyncInfo,
+  shared: &Arc<SharedJsAsyncState>,
+  timeout_ms: Option<f64>,
+) -> napi::Result<PromiseRaw<'env, bool>> {
+  let timeout = match timeout_ms {
+    None => None,
+    Some(ms) => {
+      if !ms.is_finite() || ms < 0.0 {
+        return Err(napi::Error::from_reason(
+          "waitTerminal: timeoutMs must be a non-negative finite number",
+        ));
       }
+      let secs = ms / 1000.0;
+      let duration = Duration::try_from_secs_f64(secs)
+        .map_err(|_| napi::Error::from_reason("waitTerminal: timeoutMs exceeds supported range"))?;
+      Some(duration)
     }
-    state.complete(Completion::Failed(async_error_message(error)));
+  };
+
+  let (promise_raw, state, _dispatcher) =
+    create_async_promise_raw(env, None, b"dynwinrt.asyncWaitTerminal")?;
+  let promise = PromiseRaw::new(env.raw(), promise_raw);
+
+  if shared
+    .is_settled(info)
+    .map_err(|error| winrt_error::throw_dynwinrt(env, error))?
+  {
+    shared.deactivate_progress();
+    prune_settled_cancelled();
+    state.complete(Completion::Bool(true));
+    return Ok(promise);
+  }
+
+  if matches!(timeout, Some(duration) if duration.is_zero()) {
+    state.complete(Completion::Bool(false));
+    return Ok(promise);
+  }
+
+  let completion = match shared.ensure_completion(info) {
+    Ok(completion) => completion,
+    Err(error) => {
+      state.complete(Completion::Failed(WinRtErrorPayload::from_async_error(
+        error,
+      )));
+      return Ok(promise);
+    }
+  };
+
+  let on_complete_state = state.clone();
+  let in_flight = shared.progress_in_flight.clone();
+  let progress_active = shared.progress_active.clone();
+  completion.on_complete(move |_status| {
+    progress_active.store(false, Ordering::Release);
+    in_flight.on_idle(move || {
+      prune_settled_cancelled();
+      on_complete_state.complete(Completion::Bool(true));
+    });
+  });
+
+  if let Some(duration) = timeout {
+    let timer_state = state.clone();
+    let timer_completion = completion.clone();
+    let timer_in_flight = shared.progress_in_flight.clone();
+    std::thread::spawn(move || {
+      let Some(deadline) = Instant::now().checked_add(duration) else {
+        return;
+      };
+      if timer_completion.wait_terminal_timeout(duration).is_none() {
+        timer_state.complete(Completion::Bool(false));
+        return;
+      }
+      if !timer_in_flight.wait_idle_until(deadline) {
+        timer_state.complete(Completion::Bool(false));
+      }
+    });
   }
 
   Ok(promise)
@@ -828,14 +1324,14 @@ pub fn to_promise<'env>(
 #[napi]
 /// Capture the current WinUI STA's system DispatcherQueue for Promise settlement.
 pub fn register_winui_dispatcher_queue(env: Env) -> napi::Result<()> {
-  EnvAsyncDispatcher::get_or_create(env)?.register_queue()
+  EnvAsyncDispatcher::get_or_create(env)?.register_queue(env)
 }
 
 #[napi]
 /// Stop routing Promise settlements to the captured WinUI DispatcherQueue.
 pub fn unregister_winui_dispatcher_queue(env: Env) -> napi::Result<()> {
   if let Some(dispatcher) = EnvAsyncDispatcher::existing(env) {
-    dispatcher.unregister_queue()
+    dispatcher.unregister_queue(env)
   } else {
     Ok(())
   }

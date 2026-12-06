@@ -177,7 +177,101 @@ if (typeof Symbol.dispose === 'symbol') {
   if (!disposableScope.disposed || disposableValue.released !== 1) {
     throw new Error('[Symbol.dispose]() did not dispose idempotently');
   }
+
+  class ClosableSample {
+    constructor() { this.closed = 0; }
+    close() { this.closed += 1; }
+  }
+  lifetime.defineSymbolDispose(ClosableSample);
+  const sample = new ClosableSample();
+  if (typeof sample[Symbol.dispose] !== 'function') {
+    throw new Error('defineSymbolDispose did not attach [Symbol.dispose]');
+  }
+  if (Object.getOwnPropertyDescriptor(ClosableSample.prototype, Symbol.dispose).enumerable) {
+    throw new Error('[Symbol.dispose] should be non-enumerable');
+  }
+  sample[Symbol.dispose]();
+  if (sample.closed !== 1) throw new Error('[Symbol.dispose]() did not invoke close()');
 }
+
+// Simulated Node 18 realm where Symbol.dispose is undefined must not define prototype["undefined"].
+const vm = require('node:vm');
+const fs = require('node:fs');
+const node18Lifetime = {};
+const FakeSymbol = Object.assign(() => Symbol(), { iterator: Symbol.iterator, for: Symbol.for });
+vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
+  exports: node18Lifetime,
+  Promise,
+  AbortSignal,
+  Symbol: FakeSymbol,
+});
+class Node18Closable { close() {} }
+node18Lifetime.defineSymbolDispose(Node18Closable);
+if (Object.prototype.hasOwnProperty.call(Node18Closable.prototype, 'undefined')) {
+  throw new Error('defineSymbolDispose polluted prototype["undefined"] when Symbol.dispose is absent');
+}
+
+// assertSyncCallback rejects async/generator callbacks and non-functions.
+for (const bad of [async () => {}, function* () {}, async function* () {}, 42, null]) {
+  let threw = false;
+  try { lifetime.assertSyncCallback(bad, 'TestEvent'); } catch (e) { threw = e instanceof TypeError; }
+  if (!threw) throw new Error('assertSyncCallback failed to reject invalid callback');
+}
+
+// ProjectedLifetimeScope.dispose() fails closed while a cancelled async op is unsettled,
+// and disposeAsync() drains then disposes cleanly.
+(async () => {
+  const drainScope = lifetime.createProjectedLifetimeScope();
+  const tracked = { released: 0, release() { this.released += 1; } };
+  lifetime.trackProjectedValue(tracked, 'TrackedDuringCancel');
+
+  let resolveTerminal;
+  const terminalPromise = new Promise((r) => { resolveTerminal = r; });
+  let opReleased = 0;
+  const op = lifetime.createProgressAsync(
+    undefined,
+    () => ({
+      toPromise() { return new Promise(() => {}); },
+      onProgress() {},
+      cancel() {},
+      waitTerminal(ms) {
+        if (ms !== undefined && ms <= 30) return new Promise((r) => setTimeout(() => r(false), ms));
+        return terminalPromise;
+      },
+      release() { opReleased += 1; },
+    }),
+  );
+  op.cancel({ force: true });
+  try { await op; } catch (error) {
+    if (error.code !== 'ERR_WINRT_CANCELED') throw new Error('unexpected force-cancel error');
+  }
+  if (opReleased !== 1) throw new Error('force-canceled op was not released after capturing waitTerminal');
+
+  let blocked = false;
+  try { drainScope.dispose(); } catch (error) { blocked = /cancelled WinRT async operation/.test(error.message); }
+  if (!blocked || drainScope.disposed || tracked.released !== 0) {
+    throw new Error('scope.dispose() did not fail closed for unsettled cancelled op');
+  }
+
+  let timedOut = false;
+  try { await drainScope.disposeAsync(20); } catch (error) { timedOut = /Timed out/.test(error.message); }
+  if (!timedOut || drainScope.disposed || tracked.released !== 0) {
+    throw new Error('scope.disposeAsync(timeout) did not time out cleanly');
+  }
+
+  setTimeout(() => resolveTerminal(true), 20);
+  if (typeof Symbol.asyncDispose === 'symbol') {
+    await drainScope[Symbol.asyncDispose]();
+  } else {
+    await drainScope.disposeAsync();
+  }
+  if (!drainScope.disposed || tracked.released !== 1) {
+    throw new Error('scope.disposeAsync() did not drain and dispose cleanly');
+  }
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
 "#;
     let result = Command::new(node)
         .args(["-e", script])

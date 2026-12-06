@@ -81,10 +81,20 @@ console.log(uri.port);                                // 443
 
 Ordinary WinRT calls lazily initialize an implicit multithreaded apartment
 (MTA) via `CoIncrementMTAUsage` on first use; importing `@microsoft/dynwinrt`
-stays passive. Call `roInitialize(0)` for STA threads (such as WinUI 3), which
-remains valid even after earlier implicit-MTA WinRT calls on the same thread.
-`roInitialize(1)` remains available for callers that want explicit MTA
-initialization (for example before `initWinappsdk()`).
+stays passive. Call `roInitialize(RO_INIT_SINGLETHREADED)` (`0`) for STA threads
+(such as WinUI 3), which remains valid even after earlier implicit-MTA WinRT
+calls on the same thread, or `roInitialize(RO_INIT_MULTITHREADED)` (`1`) for
+explicit MTA initialization (for example before `initWinappsdk()`). Same-mode
+re-entry (`S_FALSE`) succeeds and balances with `roUninitialize()`, while
+requesting an incompatible apartment model throws an error with
+`error.hresult === (0x80010106 | 0)` (`RPC_E_CHANGED_MODE`). For scoped
+apartment lifetime, use `enterRoApartment(mode)` (returns a `DynWinRtApartment`
+supporting `dispose()` and `[Symbol.dispose]()` for `using`).
+
+Synchronous and asynchronous WinRT failures preserve their `.message` and attach
+numeric `.hresult` (signed 32-bit Windows `HRESULT`, e.g. `0x80004002 | 0` for
+`E_NOINTERFACE`) and string `.code` (`'GenericFailure'`, or `'ERR_WINRT_CANCELED'`
+with `hresult === undefined` for `AsyncStatus::Canceled`; typed as `DynWinRtError`).
 
 ### Generated module layout
 
@@ -652,17 +662,38 @@ ABI, ownership, element types, and complete IID set themselves.
 The metadata-free `create_value_vector` retains packed-byte equality, including
 padding, rather than metadata-directed field equality.
 
-### Async cancellation and progress
+### Async cancellation, progress, and disposal
 
 Generated WinRT async methods accept an optional `AbortSignal`, and
-`WithProgress` operations expose `.progress(cb)` and `.cancel()`. Calling
-`AbortController.abort()` or `op.cancel()` disables further native progress
-queueing and requests `IAsyncInfo::Cancel()`. `await op` / `await op.toPromise()`
-settles only after the native `Completed` callback fires (rejecting with
-`signal.reason` when aborted via `AbortSignal`, or `"Async operation was canceled"`
-when cancelled directly), so closing parent `IClosable` resources after `await`
-runs after cooperative native work has finished. Calling `onProgress()` after
-an operation has already reached a terminal state or been cancelled is a no-op.
+`WithProgress` operations expose `.progress(cb)` and `.cancel(options?)`.
+`WithProgress` defers native completion attachment to a microtask so `.progress(cb)`
+chained in the same turn (even after `.toPromise()`) registers `put_Progress`
+before `put_Completed`, and fans out multiple `.progress()` listeners through one
+native progress handler. Calling `AbortController.abort()` or `op.cancel()`
+disables further native progress queueing and requests `IAsyncInfo::Cancel()`.
+`await op` / `await op.toPromise()` settles only after the native `Completed`
+callback fires (rejecting with `signal.reason` when aborted via `AbortSignal`,
+or an error with `code === 'ERR_WINRT_CANCELED'` when cancelled directly), so
+closing parent `IClosable` resources after `await` runs after cooperative native
+work has finished. For non-cooperative native operations that ignore `Cancel()`,
+`op.cancel({ force: true })` detaches the Promise immediately while
+`op.waitTerminal(timeoutMs?)` tracks native completion without blocking the
+event loop; `ProjectedLifetimeScope.dispose()` and final apartment teardown fail
+closed while a cancelled operation is still winding down (use
+`await scope.disposeAsync(timeoutMs?)` or `await using scope = createProjectedLifetimeScope()`
+to drain asynchronously). Calling `onProgress()` after an operation has already
+reached a terminal state or been cancelled is a no-op.
+
+Generated `IClosable` and every projected WinRT class implementing `IClosable`
+expose `[Symbol.dispose]()` calling `this.close()` (guarded at runtime when
+`Symbol.dispose` is available, compatible with both `ES2022` and
+`ESNext.Disposable` TypeScript targets) for `using resource = ...`.
+
+Synchronous WinRT void delegates (`DynWinRtDelegate.create`, generated event
+handlers, and `onProgress`) reject `async`/generator callbacks at registration
+time and reject returned Promises/thenables safely; cross-thread `ManagedTsfn`
+callbacks preserve Node.js `AsyncLocalStorage` identically to same-thread
+callbacks.
 
 ## Platform support
 

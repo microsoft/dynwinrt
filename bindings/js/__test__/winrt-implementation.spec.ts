@@ -156,6 +156,55 @@ test('delegate signature rejects async handlers and reports thrown or invalid re
   }
 })
 
+test('void delegates reject async/generator callbacks and handle same-thread errors/Promises without crashing', async (t) => {
+  const iid = WinGuid.parse('88415241-6b8b-4447-a4d2-8f61ddaa21e1')
+  const signature = new DynWinRtMethodSig()
+  t.throws(
+    () => DynWinRtDelegate.create(iid, [], async () => {}),
+    { message: /synchronous/ },
+  )
+  function* gen() {
+    yield 1
+  }
+  t.throws(
+    () => DynWinRtDelegate.create(iid, [], gen as unknown as () => void),
+    { message: /synchronous/ },
+  )
+
+  let unhandled = 0
+  const onUnhandled = () => {
+    unhandled += 1
+  }
+  process.on('unhandledRejection', onUnhandled)
+  t.teardown(() => process.off('unhandledRejection', onUnhandled))
+
+  const cases: Array<() => unknown> = [
+    () => {
+      throw new Error('void delegate sync failure')
+    },
+    () => Promise.reject(new Error('void delegate rejected promise')),
+    // oxlint-disable-next-line unicorn/no-thenable -- Deliberately rejected callback result.
+    () => ({ then() {} }),
+  ]
+  for (const callback of cases) {
+    const owner = DynWinRtDelegate.create(iid, [], callback as () => void)
+    const value = owner.toValue()
+    try {
+      const error = t.throws(() => DynWinRtDelegateMethod.create(iid, signature).invoke(value, [])) as Error & {
+        hresult?: number
+        code?: string
+      }
+      t.is(error.hresult, 0x80004005 | 0)
+      t.is(error.code, 'GenericFailure')
+    } finally {
+      value.release()
+      owner.release()
+    }
+  }
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  t.is(unhandled, 0)
+})
+
 function viewOf(owner: DynWinRtImplementation, iid = stringableIid) {
   const identity = owner.toValue()
   try {

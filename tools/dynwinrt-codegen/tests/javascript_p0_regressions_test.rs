@@ -867,9 +867,11 @@ fn b11_overload_dispatch_handles_classes_structs_uint8array_bigint_and_cross_int
                 registration: None,
                 has_static_from: true,
                 has_parameterized_cast: false,
+                is_closable: false,
             }],
             static_cache_fields: vec![],
             static_accessors: vec![],
+            is_closable: false,
         }],
         enums: vec![],
         ifaces: vec![],
@@ -3278,24 +3280,26 @@ scope.dispose();
 assert.equal(mapViewObjs[0].releases, 1, 'MapView snapshot must NOT be tracked or double-released by scope.dispose()');
 assert.equal(vec._obj.releases, 1, 'returned vector view is released once by scope.dispose()');
 
-// (6) createProgressAsync synchronous setup error must remove abort listener and release op
-let listenerAdded = 0, listenerRemoved = 0, opReleased = 0;
-const fakeSignal = {{
-  aborted: false,
-  addEventListener(_e, _fn) {{ listenerAdded++; }},
-  removeEventListener(_e, _fn) {{ listenerRemoved++; }},
-}};
-assert.throws(() => lifetime.createProgressAsync(
-  fakeSignal,
-  () => ({{
-    cancel() {{}},
-    release() {{ opReleased++; }},
-    toPromise() {{ throw new Error('sync setup failure'); }},
-  }}),
-), /sync setup failure/);
-assert.equal(listenerAdded, 1);
-assert.equal(listenerRemoved, 1, 'abort listener must be removed on sync setup throw');
-assert.equal(opReleased, 1, 'op must be released on sync setup throw');
+// (6) createProgressAsync setup error must remove abort listener and release op
+(async () => {{
+  let listenerAdded = 0, listenerRemoved = 0, opReleased = 0;
+  const fakeSignal = {{
+    aborted: false,
+    addEventListener(_e, _fn) {{ listenerAdded++; }},
+    removeEventListener(_e, _fn) {{ listenerRemoved++; }},
+  }};
+  await assert.rejects(lifetime.createProgressAsync(
+    fakeSignal,
+    () => ({{
+      cancel() {{}},
+      release() {{ opReleased++; }},
+      toPromise() {{ throw new Error('sync setup failure'); }},
+    }}),
+  ), /sync setup failure/);
+  assert.equal(listenerAdded, 1);
+  assert.equal(listenerRemoved, 1, 'abort listener must be removed on toPromise throw');
+  assert.equal(opReleased, 1, 'op must be released on toPromise throw');
+}})().catch((error) => {{ console.error(error); process.exitCode = 1; }});
 "#,
         serde_json::to_string(&host_js).unwrap(),
         serde_json::to_string(&vec_map_view_js).unwrap(),
@@ -3598,5 +3602,169 @@ assert.equal(disp.pairNum(null, true), 13, 'pairNum(null, true) must hit (IRefer
 "#,
         serde_json::to_string(&class_js).unwrap(),
         serde_json::to_string(&vec_map_view_js).unwrap(),
+    ));
+}
+
+#[test]
+fn wave3_4_iclosable_symbol_dispose_and_void_delegate_async_rejection() {
+    let closable_iface = InterfaceMeta {
+        namespace: "Windows.Foundation".into(),
+        name: "IClosable".into(),
+        iid: ICLOSABLE_IID.into(),
+        methods: vec![MethodMeta {
+            name: "Close".into(),
+            raw_name: "Close".into(),
+            vtable_index: 6,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let host_class = ClassMeta {
+        namespace: "Tests".into(),
+        name: "ClosableHost".into(),
+        full_name: "Tests.ClosableHost".into(),
+        default_interface: Some(InterfaceMeta {
+            namespace: "Tests".into(),
+            name: "IClosableHost".into(),
+            iid: "aa112233-4455-6677-8899-aabbccddeeff".into(),
+            ..Default::default()
+        }),
+        required_interfaces: vec![closable_iface.clone()],
+        ..Default::default()
+    };
+    let void_delegate = InterfaceMeta {
+        namespace: "Tests".into(),
+        name: "VoidNotifyHandler".into(),
+        iid: "bb112233-4455-6677-8899-aabbccddeeff".into(),
+        methods: vec![
+            MethodMeta {
+                name: ".ctor".into(),
+                raw_name: ".ctor".into(),
+                vtable_index: 0,
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "Invoke".into(),
+                raw_name: "Invoke".into(),
+                vtable_index: 3,
+                params: vec![ParamMeta {
+                    name: "code".into(),
+                    typ: TypeMeta::I32,
+                    direction: ParamDirection::In,
+                }],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let known = HashSet::from([
+        "IClosable".into(),
+        "ClosableHost".into(),
+        "VoidNotifyHandler".into(),
+    ]);
+    let delegate_names = HashSet::from(["VoidNotifyHandler".into()]);
+    let shared = HashSet::from([ICLOSABLE_IID.into()]);
+
+    let closable_file = project::project_interface(
+        &Default::default(),
+        &closable_iface,
+        &known,
+        &delegate_names,
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    let host_file = project::project_class(
+        &Default::default(),
+        &host_class,
+        &known,
+        &delegate_names,
+        &shared,
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    let delegate_file = project::project_interface(
+        &Default::default(),
+        &void_delegate,
+        &known,
+        &delegate_names,
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+
+    let closable_js = render_js::render(&closable_file);
+    let host_js = render_js::render(&host_file);
+    let delegate_js = render_js::render(&delegate_file);
+
+    run_node(&format!(
+        r#"
+const assert = require('node:assert/strict');
+const lifetime = {{}};
+new Function('exports', {})(lifetime);
+
+let closeInvocations = 0;
+const fakeSig = {{ addIn() {{ return this; }}, addOut() {{ return this; }} }};
+const runtime = {{
+  WinGuid: {{ parse: (v) => v }},
+  DynWinRtType: {{
+    i32: () => 'i32',
+    registerInterface: (name) => ({{
+      addMethod() {{ return this; }},
+      method(slot) {{
+        return {{
+          invoke() {{
+            if (name === 'IClosable' && slot === 6) closeInvocations++;
+          }},
+        }};
+      }},
+    }}),
+  }},
+  DynWinRtMethodSig: function () {{ return fakeSig; }},
+  DynWinRtValue: class DynWinRtValue {{}},
+  DynWinRtDelegate: class DynWinRtDelegate {{
+    static create() {{ return {{ toValue: () => ({{}}), release() {{}} }}; }}
+  }},
+  DynWinRtDelegateMethod: {{ create: () => ({{ invoke() {{ return []; }} }}) }},
+}};
+
+const closableMod = {{}};
+const hostMod = {{}};
+const delegateMod = {{}};
+const req = (id) => {{
+  if (id === '@microsoft/dynwinrt') return runtime;
+  if (id === './lifetime.js') return lifetime;
+  if (id === './IClosable.js') return closableMod;
+  return {{}};
+}};
+
+new Function('exports', 'require', {})(closableMod, req);
+new Function('exports', 'require', {})(hostMod, req);
+new Function('exports', 'require', {})(delegateMod, req);
+
+if (typeof Symbol.dispose === 'symbol') {{
+  const makeHandle = () => ({{ cast() {{ return {{ release() {{}} }}; }}, release() {{}} }});
+  const ic = closableMod.IClosable.from(makeHandle());
+  assert.equal(typeof ic[Symbol.dispose], 'function');
+  ic[Symbol.dispose]();
+  assert.equal(closeInvocations, 1);
+
+  const host = Object.assign(Object.create(hostMod.ClosableHost.prototype), {{ _obj: makeHandle() }});
+  assert.equal(typeof host[Symbol.dispose], 'function');
+  host[Symbol.dispose]();
+  assert.equal(closeInvocations, 2);
+}}
+
+// Generated void delegate NameCreate must reject async/generator handlers synchronously.
+assert.throws(() => delegateMod.VoidNotifyHandlerCreate(async () => {{}}), TypeError);
+assert.throws(() => delegateMod.VoidNotifyHandlerCreate(function* () {{}}), TypeError);
+assert.doesNotThrow(() => delegateMod.VoidNotifyHandlerCreate(() => {{}}));
+"#,
+        serde_json::to_string(
+            dynwinrt_codegen::codegen::winrt::javascript::lifetime::LIFETIME_MODULE_JS
+        )
+        .unwrap(),
+        serde_json::to_string(&closable_js).unwrap(),
+        serde_json::to_string(&host_js).unwrap(),
+        serde_json::to_string(&delegate_js).unwrap(),
     ));
 }

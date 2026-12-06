@@ -573,6 +573,36 @@ export declare class DynWinRtDelegateMethod {
   ): Array<DynWinRtValue>;
 }
 
+export interface DynWinRtCancelOptions {
+  force?: boolean;
+}
+
+export interface DynWinRtError extends Error {
+  readonly hresult?: number;
+  readonly code?: string;
+}
+
+export declare const RO_INIT_SINGLETHREADED: number;
+export declare const RO_INIT_MULTITHREADED: number;
+export declare function roInitialize(apartmentType?: number | undefined | null): void;
+export declare function roUninitialize(): void;
+type _DisposableWinRtResource = SymbolConstructor extends {
+  readonly dispose: infer DisposeSymbol extends symbol;
+}
+  ? { [K in DisposeSymbol]: () => void }
+  : {};
+declare const _DisposableWinRtResourceBase: abstract new () => _DisposableWinRtResource;
+export declare class DynWinRtApartment extends _DisposableWinRtResourceBase {
+  private constructor();
+  private readonly __dynWinRtApartmentBrand: never;
+  readonly apartmentType: number;
+  readonly disposed: boolean;
+  dispose(): void;
+}
+export declare function enterRoApartment(
+  apartmentType?: number | undefined | null,
+): DynWinRtApartment;
+
 export declare class DynWinRtValue {
   private constructor();
   private readonly __dynWinRtValueBrand: never;
@@ -611,7 +641,8 @@ export declare class DynWinRtValue {
     valueType: DynWinRtType,
   ): DynWinRtValue;
   toPromise(): Promise<DynWinRtValue>;
-  cancel(): void;
+  cancel(options?: DynWinRtCancelOptions | undefined | null): void;
+  waitTerminal(timeoutMs?: number | undefined | null): Promise<boolean>;
   onProgress(callback: (progress: DynWinRtValue) => void): void;
   toString(): string;
   cast(iid: WinGuid): DynWinRtValue;
