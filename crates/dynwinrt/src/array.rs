@@ -1030,6 +1030,7 @@ impl ArrayData {
             if elem_size > 0
                 && (data_ptr as usize).is_multiple_of(align)
                 && let Some(byte_len) = len.checked_mul(elem_size)
+                && byte_len <= isize::MAX as usize
             {
                 let raw_ptr = data_ptr.cast::<u8>();
                 unsafe {

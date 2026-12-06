@@ -2214,6 +2214,29 @@ fn pin_xaml_argument(
     }
 }
 
+fn attach_memory_buffer_parent(
+    detached: DetachedValue,
+    receiver: &IUnknown,
+    receiver_has_owner: bool,
+    receiver_release_any_thread: bool,
+) -> dynwinrt::Result<DetachedValue> {
+    if detached.value.as_object().is_none() {
+        return Ok(detached);
+    }
+    let weak_parent = WeakParent::from_object(receiver);
+    let parent_agile = if weak_parent.is_none() {
+        true
+    } else {
+        let probed = native_value_is_agile_core(&dynwinrt::WinRTValue::Object(receiver.clone()))?;
+        if receiver_has_owner {
+            receiver_release_any_thread && probed
+        } else {
+            probed
+        }
+    };
+    Ok(detached.with_weak_parent(weak_parent, parent_agile))
+}
+
 impl DynWinRTMethodHandle {
     fn invoke_detached_with<O: SameThreadNative>(
         &self,
@@ -2245,18 +2268,27 @@ impl DynWinRTMethodHandle {
         operation: &str,
     ) -> PyResult<Py<DynWinRTValue>> {
         let is_create_ref = self.0.is_memory_buffer_create_reference();
+        let (receiver_has_owner, receiver_release_any_thread) = if is_create_ref {
+            let borrowed = obj.try_borrow()?;
+            (borrowed.2.is_some(), borrowed.3)
+        } else {
+            (false, false)
+        };
         let value =
             self.invoke_detached_with(py, obj, args, operation, move |receiver, results| {
                 match results.into_iter().next() {
                     Some(value) => {
-                        let mut detached = DetachedValue::resolve(value)?;
-                        if is_create_ref && detached.value.as_object().is_some() {
-                            let weak_parent = WeakParent::from_object(receiver);
-                            let parent_agile = weak_parent.is_none()
-                                || receiver.cast::<windows::core::imp::IAgileObject>().is_ok();
-                            detached = detached.with_weak_parent(weak_parent, parent_agile);
+                        let detached = DetachedValue::resolve(value)?;
+                        if is_create_ref {
+                            attach_memory_buffer_parent(
+                                detached,
+                                receiver,
+                                receiver_has_owner,
+                                receiver_release_any_thread,
+                            )
+                        } else {
+                            Ok(detached)
                         }
-                        Ok(detached)
                     }
                     None => Ok(DetachedValue::scalar(dynwinrt::WinRTValue::I32(0))),
                 }
@@ -2312,23 +2344,27 @@ impl DynWinRTMethodHandle {
         args: Vec<Py<DynWinRTValue>>,
     ) -> PyResult<Vec<Py<DynWinRTValue>>> {
         let is_create_ref = self.0.is_memory_buffer_create_reference();
+        let (receiver_has_owner, receiver_release_any_thread) = if is_create_ref {
+            let borrowed = obj.try_borrow()?;
+            (borrowed.2.is_some(), borrowed.3)
+        } else {
+            (false, false)
+        };
         let results =
             self.invoke_detached_with(py, obj, args, "invoke_all()", move |receiver, results| {
                 let mut resolved = results
                     .into_iter()
                     .map(DetachedValue::resolve)
                     .collect::<dynwinrt::Result<Vec<_>>>()?;
-                if is_create_ref
-                    && let Some(first) = resolved.first_mut()
-                    && first.value.as_object().is_some()
-                {
-                    let weak_parent = WeakParent::from_object(receiver);
-                    let parent_agile = weak_parent.is_none()
-                        || receiver.cast::<windows::core::imp::IAgileObject>().is_ok();
-                    if weak_parent.is_some() && !parent_agile {
-                        first.agile = false;
-                    }
-                    first.weak_parent = weak_parent;
+                if is_create_ref && !resolved.is_empty() {
+                    let first = resolved.remove(0);
+                    let updated = attach_memory_buffer_parent(
+                        first,
+                        receiver,
+                        receiver_has_owner,
+                        receiver_release_any_thread,
+                    )?;
+                    resolved.insert(0, updated);
                 }
                 Ok(resolved)
             })?;

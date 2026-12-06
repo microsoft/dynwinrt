@@ -326,11 +326,11 @@ impl<'a> FormatParser<'a> {
         }
     }
 
-    fn parse_struct(&mut self) -> Result<ParsedFormat, String> {
+    fn parse_struct(&mut self, initial_mode: OrderMode) -> Result<ParsedFormat, String> {
         if self.bump() != Some(b'T') || self.bump() != Some(b'{') {
             return Err("expected 'T{' to start structured PEP 3118 format".to_string());
         }
-        let mut mode = OrderMode::NativeAligned;
+        let mut mode = initial_mode;
         let mut cursor = 0usize;
         let mut max_align = 1usize;
         let mut fields = Vec::new();
@@ -380,7 +380,7 @@ impl<'a> FormatParser<'a> {
                             .to_string(),
                     );
                 }
-                self.parse_struct()?
+                self.parse_struct(mode)?
             } else {
                 let code = self
                     .bump()
@@ -423,8 +423,8 @@ impl<'a> FormatParser<'a> {
                         .checked_add(field_align - rem)
                         .ok_or_else(|| "PEP 3118 struct offset overflow".to_string())?;
                 }
+                max_align = max_align.max(field_align);
             }
-            max_align = max_align.max(field_align);
             fields.push((cursor, field_fmt));
             cursor = cursor
                 .checked_add(field_size)
@@ -466,7 +466,7 @@ impl<'a> FormatParser<'a> {
             if shape_count.is_some() || repeat_count.is_some_and(|n| n != 1) {
                 return Err("top-level repeated struct format is not supported".to_string());
             }
-            self.parse_struct()?
+            self.parse_struct(mode)?
         } else {
             let code = self
                 .bump()
@@ -980,6 +980,54 @@ mod tests {
         assert!(
             validate_buffer_format_for_type("T{T{<f:x:<f:y:}:p:<?:flag:<B:tag:2x}", 12, &outer)
                 .is_ok()
+        );
+
+        // OrderMode inheritance and standard-mode alignment rules inside T{...}:
+        // 1. `n`/`N` are only valid under `@`, never inherited `<` (top-level or nested).
+        assert!(FormatParser::new("<T{n:a:}").parse_top_level().is_err());
+        assert!(
+            FormatParser::new("T{<B:a:T{n:x:}:inner:}")
+                .parse_top_level()
+                .is_err()
+        );
+
+        // 2. `<T{B:a:I:b:}` inherits standard mode: unpadded offsets (a@0, b@1), size 5, align 1.
+        assert_eq!(
+            FormatParser::new("<T{B:a:I:b:}").parse_top_level().unwrap(),
+            ParsedFormat::Struct {
+                size: 5,
+                align: 1,
+                fields: vec![(0, ParsedFormat::U8), (1, ParsedFormat::U32)],
+            }
+        );
+
+        // 3. Standard `<` nested struct has align 1, so under outer `@` it lands at
+        //    offset 1 instead of offset 2 and must be rejected against WinRT's padded layout.
+        let inner_u16 = table.struct_type("Tests.InnerU16", &[table.u16_type(), table.u16_type()]);
+        let outer_u16 = table.struct_type(
+            "Tests.OuterU16",
+            &[table.u8_type(), inner_u16, table.u16_type()],
+        );
+        assert_eq!(outer_u16.size_of(), 8);
+        assert_eq!(outer_u16.field_offset(0), 0);
+        assert_eq!(outer_u16.field_offset(1), 2);
+        assert_eq!(outer_u16.field_offset(2), 6);
+        assert!(
+            validate_buffer_format_for_type("T{@B:tag:T{<H:x:<H:y:}:inner:H:tail:}", 8, &outer_u16)
+                .is_err()
+        );
+        // With explicit padding (or native `@` inner), the same WinRT layout is accepted.
+        assert!(
+            validate_buffer_format_for_type("T{@B:tag:T{@H:x:H:y:}:inner:H:tail:}", 8, &outer_u16)
+                .is_ok()
+        );
+        assert!(
+            validate_buffer_format_for_type(
+                "T{<B:tag:xT{<H:x:<H:y:}:inner:<H:tail:}",
+                8,
+                &outer_u16
+            )
+            .is_ok()
         );
     }
 }
