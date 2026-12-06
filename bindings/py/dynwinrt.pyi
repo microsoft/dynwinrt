@@ -51,6 +51,7 @@ __all__ = [
     "DynWinRTImplementationHandle",
     "DynWinRTDelegateMethod",
     "DynWinRTOverrideInterface",
+    "DynWinRTCompositionOwner",
     "DynWinRTXamlRegistration",
     "DynWinRTValue",
     "DynWinRTArray",
@@ -438,12 +439,28 @@ class DynWinRTImplementationHandle(Generic[_Projected_co]):
 
 @final
 class DynWinRTOverrideInterface:
+    @staticmethod
+    def from_plan(
+        plan: DynWinRTInterfacePlan,
+        overridden_slots: Sequence[int],
+        callback: Callable[[int, List[DynWinRTValue]], List[DynWinRTValue]],
+    ) -> DynWinRTOverrideInterface: ...
     def __new__(
         cls,
         iid: WinGUID,
         abi_shapes: Sequence[str],
         callbacks: Mapping[int, Callable[..., object]],
     ) -> DynWinRTOverrideInterface: ...
+
+
+@final
+class DynWinRTCompositionOwner:
+    def disconnect(self) -> None: ...
+    @property
+    def is_closed(self) -> bool: ...
+    @property
+    def is_alive(self) -> bool: ...
+    def take_error(self) -> Optional[str]: ...
 
 
 @final
@@ -476,6 +493,16 @@ class DynWinRTMethodHandle:
         agile: bool,
         override_interfaces: Sequence[DynWinRTOverrideInterface],
     ) -> DynWinRTValue: ...
+    def invoke_composed_with_plan(
+        self,
+        factory: DynWinRTValue,
+        args: Sequence[DynWinRTValue],
+        outer_index: int,
+        inner_output_index: int,
+        instance_output_index: int,
+        agile: bool,
+        override_interfaces: Sequence[DynWinRTOverrideInterface],
+    ) -> tuple[DynWinRTValue, Optional[DynWinRTCompositionOwner]]: ...
     def get_string(self, obj: DynWinRTValue) -> str: ...
     def get_i32(self, obj: DynWinRTValue) -> int: ...
     def get_bool(self, obj: DynWinRTValue) -> bool: ...
@@ -573,6 +600,7 @@ class DynWinRTValue:
     def as_raw(self) -> int: ...
     def identity_raw(self) -> int: ...
     def cast(self, iid: WinGUID) -> DynWinRTValue: ...
+    def cast_base(self, iid: WinGUID) -> DynWinRTValue: ...
     def invoke_delegate(
         self,
         iid: WinGUID,

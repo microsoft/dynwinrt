@@ -40,9 +40,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::codegen::winrt::extensions::winui;
 use crate::codegen::winrt::shared::imports::{get_in_params, ireference_inner_type};
-use crate::meta::{
-    ClassMeta, ConstructorKind, InterfaceMeta, MethodMeta, ParamDirection, ParamMeta,
-};
+use crate::meta::{ClassMeta, InterfaceMeta, MethodMeta, ParamDirection, ParamMeta};
 use crate::types::TypeMeta;
 
 use super::collections::{
@@ -327,6 +325,11 @@ impl<'a> ScopePlan<'a> {
         self.previous_attributes
             .get(&(method as *const MethodMeta))
             .map(String::as_str)
+    }
+
+    /// Whether this scope already defines a member with `name`.
+    pub(crate) fn has_defined_name(&self, name: &str) -> bool {
+        self.defined_names.contains(name)
     }
 
     /// Previously emitted names kept as aliases, sorted by name.
@@ -631,11 +634,7 @@ fn class_reserved_names(class: &ClassMeta, context: &PythonProjectionContext) ->
             "create_with_metadata_provider".to_string(),
         ]);
     }
-    if class
-        .constructors
-        .iter()
-        .any(|constructor| constructor.kind == ConstructorKind::PublicComposition)
-    {
+    if class.is_composable() {
         names.insert("register_xaml_runtime_class".to_string());
     }
     if class_interface(class)

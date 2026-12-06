@@ -73,6 +73,49 @@ def _dynwinrt_checked_implementation_callback(callback):
     return invoke
 
 
+def _dynwinrt_checked_override_callback(callback):
+    _dynwinrt_require_sync_callable(callback, "WinRT override")
+
+    def invoke(vtable_index, args):
+        return _dynwinrt_validate_callback_outputs(
+            callback(vtable_index, args), "WinRT override"
+        )
+
+    return invoke
+
+
+def _dynwinrt_legacy_override_adapter(shapes, callbacks):
+    size_type = None
+
+    def invoke(vtable_index, args):
+        nonlocal size_type
+        method_index = vtable_index - 6
+        shape = shapes[method_index]
+        callback = callbacks[vtable_index]
+        if shape == "void0":
+            callback()
+            return []
+        if shape == "size_f32_to_size_f32":
+            struct_val = args[0].as_struct()
+            result = callback((struct_val.get_f32(0), struct_val.get_f32(1)))
+            if isinstance(result, tuple) and len(result) == 2:
+                rw, rh = float(result[0]), float(result[1])
+            else:
+                rw, rh = float(result.width), float(result.height)
+            if size_type is None:
+                size_type = DynWinRTType.struct_type(
+                    "Windows.Foundation.Size",
+                    [DynWinRTType.f32_type(), DynWinRTType.f32_type()],
+                )
+            out = DynWinRTStruct.create(size_type)
+            out.set_f32(0, rw)
+            out.set_f32(1, rh)
+            return [out.to_value()]
+        raise RuntimeError(f"unsupported legacy override ABI shape '{shape}'")
+
+    return invoke
+
+
 class DynWinRTImplementationDescriptor:
     """One generated interface plan and its synchronous projected dispatcher."""
 

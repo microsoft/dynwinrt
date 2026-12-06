@@ -172,17 +172,32 @@ pub(crate) type CallbackDispatch = unsafe fn(
     result: *mut c_void,
 );
 
+pub(crate) type CallbackForwardDispatch = unsafe fn(
+    cif: *mut libffi_sys::ffi_cif,
+    slot: usize,
+    signature: &CallbackSignature,
+    args: *const *const c_void,
+    result: *mut c_void,
+);
+
+#[derive(Clone, Copy)]
+enum DispatchFn {
+    Standard(CallbackDispatch),
+    WithCif(CallbackForwardDispatch),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ClosureKey {
     slot: usize,
     signature: CallbackSignature,
+    kind: u8,
     dispatch: usize,
 }
 
 struct CallbackContext {
     slot: usize,
     signature: CallbackSignature,
-    dispatch: CallbackDispatch,
+    dispatch: DispatchFn,
 }
 
 struct PreparedCallbackCif {
@@ -251,7 +266,7 @@ impl OwnedCallbackClosure {
     fn new(
         slot: usize,
         signature: CallbackSignature,
-        dispatch: CallbackDispatch,
+        dispatch: DispatchFn,
     ) -> Result<Self, String> {
         Self::new_with_allocator(slot, signature, dispatch, |code| unsafe {
             libffi_sys::ffi_closure_alloc(size_of::<low::ffi_closure>(), code).cast()
@@ -261,7 +276,7 @@ impl OwnedCallbackClosure {
     fn new_with_allocator(
         slot: usize,
         signature: CallbackSignature,
-        dispatch: CallbackDispatch,
+        dispatch: DispatchFn,
         allocate: impl FnOnce(*mut *mut c_void) -> *mut low::ffi_closure,
     ) -> Result<Self, String> {
         let cif = PreparedCallbackCif::new(signature.argument_types(), signature.result_type())?;
@@ -312,19 +327,28 @@ impl Drop for OwnedCallbackClosure {
 }
 
 unsafe extern "C" fn invoke_callback(
-    _cif: *mut libffi_sys::ffi_cif,
+    cif: *mut libffi_sys::ffi_cif,
     result: *mut c_void,
     args: *mut *mut c_void,
     userdata: *mut c_void,
 ) {
     let context = unsafe { &*userdata.cast::<CallbackContext>() };
     let dispatch = catch_unwind(AssertUnwindSafe(|| unsafe {
-        (context.dispatch)(
-            context.slot,
-            &context.signature,
-            args.cast_const().cast(),
-            result,
-        )
+        match context.dispatch {
+            DispatchFn::Standard(func) => func(
+                context.slot,
+                &context.signature,
+                args.cast_const().cast(),
+                result,
+            ),
+            DispatchFn::WithCif(func) => func(
+                cif,
+                context.slot,
+                &context.signature,
+                args.cast_const().cast(),
+                result,
+            ),
+        }
     }));
     if dispatch.is_err() {
         unsafe { context.signature.initialize_failure_result(result, E_FAIL) };
@@ -334,16 +358,19 @@ unsafe extern "C" fn invoke_callback(
 static CLOSURES: LazyLock<Mutex<HashMap<ClosureKey, Arc<OwnedCallbackClosure>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub(crate) fn callback_code(
+fn cached_callback_code(
     slot: usize,
     signature: CallbackSignature,
-    dispatch: CallbackDispatch,
+    kind: u8,
+    dispatch_addr: usize,
+    dispatch: DispatchFn,
 ) -> Result<*const c_void, String> {
     signature.validate()?;
     let key = ClosureKey {
         slot,
         signature: signature.clone(),
-        dispatch: dispatch as usize,
+        kind,
+        dispatch: dispatch_addr,
     };
     let mut closures = CLOSURES
         .lock()
@@ -355,6 +382,78 @@ pub(crate) fn callback_code(
     let code = closure.code;
     closures.insert(key, closure);
     Ok(code)
+}
+
+pub(crate) fn callback_code(
+    slot: usize,
+    signature: CallbackSignature,
+    dispatch: CallbackDispatch,
+) -> Result<*const c_void, String> {
+    cached_callback_code(
+        slot,
+        signature,
+        0,
+        dispatch as usize,
+        DispatchFn::Standard(dispatch),
+    )
+}
+
+pub(crate) fn callback_code_with_cif(
+    slot: usize,
+    signature: CallbackSignature,
+    dispatch: CallbackForwardDispatch,
+) -> Result<*const c_void, String> {
+    cached_callback_code(
+        slot,
+        signature,
+        1,
+        dispatch as usize,
+        DispatchFn::WithCif(dispatch),
+    )
+}
+
+/// Forward an incoming libffi closure call verbatim to another COM receiver
+/// with the same vtable method ABI, replacing only argument 0 (`this`).
+pub(crate) unsafe fn forward_com_call(
+    cif: *mut libffi_sys::ffi_cif,
+    fn_ptr: *const c_void,
+    mut receiver: *mut c_void,
+    args: *const *const c_void,
+    param_count: usize,
+) -> HRESULT {
+    let nargs = 1 + param_count;
+    let mut hr_out: libffi_sys::ffi_sarg = 0;
+    let code: unsafe extern "C" fn() = unsafe { std::mem::transmute(fn_ptr) };
+    if nargs <= 16 {
+        let mut forward_args = [std::ptr::null_mut::<c_void>(); 16];
+        forward_args[0] = std::ptr::from_mut(&mut receiver).cast();
+        for (index, slot) in forward_args[1..nargs].iter_mut().enumerate() {
+            *slot = unsafe { (*args.add(1 + index)).cast_mut() };
+        }
+        unsafe {
+            libffi_sys::ffi_call(
+                cif,
+                Some(code),
+                std::ptr::from_mut(&mut hr_out).cast(),
+                forward_args.as_mut_ptr(),
+            );
+        }
+    } else {
+        let mut forward_args = Vec::with_capacity(nargs);
+        forward_args.push(std::ptr::from_mut(&mut receiver).cast());
+        for index in 0..param_count {
+            forward_args.push(unsafe { (*args.add(1 + index)).cast_mut() });
+        }
+        unsafe {
+            libffi_sys::ffi_call(
+                cif,
+                Some(code),
+                std::ptr::from_mut(&mut hr_out).cast(),
+                forward_args.as_mut_ptr(),
+            );
+        }
+    }
+    HRESULT(hr_out as i32)
 }
 
 #[cfg(test)]
@@ -467,10 +566,12 @@ mod tests {
     #[test]
     fn callback_closure_allocation_failure_is_returned() {
         let signature = CallbackSignature::hresult(vec![(CallbackAbiType::I32, Type::i32())]);
-        let result =
-            OwnedCallbackClosure::new_with_allocator(3, signature, test_dispatch, |_code| {
-                std::ptr::null_mut()
-            });
+        let result = OwnedCallbackClosure::new_with_allocator(
+            3,
+            signature,
+            DispatchFn::Standard(test_dispatch),
+            |_code| std::ptr::null_mut(),
+        );
         let error = match result {
             Ok(_) => panic!("failed callback allocation unexpectedly succeeded"),
             Err(error) => error,

@@ -246,3 +246,110 @@ impl TestSlowCancelOpProbe {
         py.detach(move || state.wait_worker_exit(std::time::Duration::from_millis(timeout_ms)))
     }
 }
+
+// ======================================================================
+// Synthetic WinRT composable factory fixture hooks
+// ======================================================================
+
+#[pyclass(frozen, name = "_TestComposablePanelFixture")]
+pub(crate) struct TestComposablePanelFixture {
+    protected_only: bool,
+    metrics: std::sync::Arc<dynwinrt::composition_test_fixture::ComposableFixtureMetrics>,
+}
+
+#[pymethods]
+impl TestComposablePanelFixture {
+    #[new]
+    #[pyo3(signature = (protected_only=true))]
+    fn new(protected_only: bool) -> Self {
+        Self {
+            protected_only,
+            metrics: dynwinrt::composition_test_fixture::ComposableFixtureMetrics::new(),
+        }
+    }
+
+    fn factory(&self, py: Python<'_>) -> PyResult<Py<crate::runtime::DynWinRTValue>> {
+        let factory = dynwinrt::composition_test_fixture::create_mock_panel_factory(
+            self.protected_only,
+            self.metrics.clone(),
+        );
+        crate::runtime::tracked_detached_value(
+            py,
+            crate::runtime::DetachedValue::with_known_agility(
+                dynwinrt::WinRTValue::Object(factory),
+                true,
+            ),
+        )
+    }
+
+    #[staticmethod]
+    fn iid_panel() -> crate::runtime::WinGUID {
+        crate::runtime::WinGUID(dynwinrt::composition_test_fixture::IID_COMPOSABLE_PANEL)
+    }
+
+    #[staticmethod]
+    fn iid_overrides() -> crate::runtime::WinGUID {
+        crate::runtime::WinGUID(dynwinrt::composition_test_fixture::IID_PANEL_OVERRIDES)
+    }
+
+    #[staticmethod]
+    fn iid_factory() -> crate::runtime::WinGUID {
+        crate::runtime::WinGUID(dynwinrt::composition_test_fixture::IID_PANEL_FACTORY)
+    }
+
+    #[getter]
+    fn inner_drops(&self) -> usize {
+        self.metrics
+            .inner_drops
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[getter]
+    fn base_measure_calls(&self) -> usize {
+        self.metrics
+            .base_measure_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[getter]
+    fn base_arrange_calls(&self) -> usize {
+        self.metrics
+            .base_arrange_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[getter]
+    fn base_apply_template_calls(&self) -> usize {
+        self.metrics
+            .base_apply_template_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[getter]
+    fn base_go_to_state_calls(&self) -> usize {
+        self.metrics
+            .base_go_to_state_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[getter]
+    fn base_slot15_calls(&self) -> usize {
+        self.metrics
+            .base_slot15_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[getter]
+    fn base_array_calls(&self) -> usize {
+        self.metrics
+            .base_array_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[getter]
+    fn base_object_calls(&self) -> usize {
+        self.metrics
+            .base_object_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}

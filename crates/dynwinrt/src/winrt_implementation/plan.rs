@@ -59,10 +59,58 @@ pub(crate) struct MethodPlan {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct InterfacePlan {
+pub(crate) struct InterfacePlan {
     pub name: String,
     pub iid: GUID,
     pub methods: Vec<MethodPlan>,
+}
+
+impl InterfacePlan {
+    pub(crate) fn from_definition(
+        definition: WinRtInterfaceDefinition,
+    ) -> windows_core::Result<Self> {
+        let TypeKind::Interface(iid) = definition.interface_type.kind() else {
+            return Err(invalid_argument(format!(
+                "{}: only non-generic IInspectable-rooted interfaces can be implemented",
+                definition.name
+            )));
+        };
+        if definition.name.is_empty() {
+            return Err(invalid_argument("WinRT interface names cannot be empty"));
+        }
+        if reserved_iid(&iid) {
+            return Err(invalid_argument(format!(
+                "{}: IID {iid:?} is reserved for the WinRT object infrastructure",
+                definition.name
+            )));
+        }
+        let mut methods = Vec::with_capacity(definition.methods.len());
+        for (index, method) in definition.methods.into_iter().enumerate() {
+            if method.vtable_index != index + 6 {
+                return Err(invalid_argument(format!(
+                    "{}: WinRT methods must occupy every contiguous slot starting at 6; \
+                     expected slot {}, found {}",
+                    definition.name,
+                    index + 6,
+                    method.vtable_index
+                )));
+            }
+            if method.name.is_empty() {
+                return Err(invalid_argument(format!(
+                    "{}: method at slot {} has no metadata name",
+                    definition.name, method.vtable_index
+                )));
+            }
+            methods.push(MethodPlan::new(method).map_err(|error| {
+                invalid_argument(format!("{}: {}", definition.name, error.message()))
+            })?);
+        }
+        Ok(Self {
+            name: definition.name,
+            iid,
+            methods,
+        })
+    }
 }
 
 /// Immutable, validated WinRT reverse-call contracts shared by all bindings.
@@ -157,37 +205,7 @@ impl WinRtImplementationPlan {
         }
         let interfaces = definitions
             .into_iter()
-            .map(|definition| {
-                let mut methods = Vec::with_capacity(definition.methods.len());
-                for (index, method) in definition.methods.into_iter().enumerate() {
-                    if method.vtable_index != index + 6 {
-                        return Err(invalid_argument(format!(
-                            "{}: WinRT methods must occupy every contiguous slot starting at 6; \
-                             expected slot {}, found {}",
-                            definition.name,
-                            index + 6,
-                            method.vtable_index
-                        )));
-                    }
-                    if method.name.is_empty() {
-                        return Err(invalid_argument(format!(
-                            "{}: method at slot {} has no metadata name",
-                            definition.name, method.vtable_index
-                        )));
-                    }
-                    methods.push(MethodPlan::new(method).map_err(|error| {
-                        invalid_argument(format!("{}: {}", definition.name, error.message()))
-                    })?);
-                }
-                Ok(InterfacePlan {
-                    name: definition.name,
-                    iid: definition
-                        .interface_type
-                        .iid()
-                        .expect("validated interface IID"),
-                    methods,
-                })
-            })
+            .map(InterfacePlan::from_definition)
             .collect::<windows_core::Result<Vec<_>>>()?;
         Ok(Self {
             interfaces,

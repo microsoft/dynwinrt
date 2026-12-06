@@ -29,11 +29,11 @@ use crate::{
     native_callback::{CallbackAbiType, CallbackSignature},
 };
 
-mod identity;
+pub(crate) mod identity;
 mod plan;
 mod values;
 
-pub(crate) use plan::MethodPlan;
+pub(crate) use plan::{InterfacePlan, MethodPlan};
 
 pub use plan::{
     WinRtImplementationPlan, WinRtInterfaceDefinition, WinRtMethodDefinition, WinRtThreadingPolicy,
@@ -228,7 +228,7 @@ struct Host {
     // The individually boxed views and vtables never move after publication.
     #[allow(clippy::vec_box)]
     views: Vec<Box<View>>,
-    weak_source: Box<identity::WeakSource>,
+    weak_source: Box<identity::WeakSource<Host>>,
     weak_requested: AtomicBool,
 }
 
@@ -237,6 +237,16 @@ struct Host {
 // dispatch rejects foreign threads before accessing language resources.
 unsafe impl Send for Host {}
 unsafe impl Sync for Host {}
+
+impl identity::ComIdentity for Host {
+    unsafe fn query_interface(
+        this: *mut c_void,
+        iid: *const GUID,
+        result: *mut *mut c_void,
+    ) -> HRESULT {
+        unsafe { Host::query_interface(this, iid, result) }
+    }
+}
 
 impl Drop for Host {
     fn drop(&mut self) {

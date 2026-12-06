@@ -130,6 +130,7 @@ def run(bindings_dir: Path, bootstrap_dll: Path, major: int, minor: int) -> None
     StackPanel = load_type(
         package, "microsoft.ui.xaml.controls", "StackPanel"
     )
+    Size = load_type(package, "windows.foundation", "Size")
     IElementFactory = load_type(
         package, "microsoft.ui.xaml", "IElementFactory"
     )
@@ -308,35 +309,32 @@ def run(bindings_dir: Path, bootstrap_dll: Path, major: int, minor: int) -> None
 
                     class PythonStackPanel(StackPanel):
                         def measure_override(
-                            self, available_size: tuple[float, float]
-                        ) -> tuple[float, float]:
+                            self, available_size: Size
+                        ) -> Size:
                             state["measure_override_count"] = (
                                 int(state.get("measure_override_count", 0)) + 1
                             )
                             state["measure_override_thread_id"] = threading.get_ident()
                             state["measure_override_context"] = override_context.get()
-                            if (
-                                not isinstance(available_size, tuple)
-                                or len(available_size) != 2
-                            ):
+                            if not isinstance(available_size, Size):
                                 raise RuntimeError(
-                                    "MeasureOverride did not receive a Size tuple"
+                                    "MeasureOverride did not receive a Size struct"
                                 )
-                            return available_size
+                            return super().measure_override(available_size)
 
                         def arrange_override(
-                            self, final_size: tuple[float, float]
-                        ) -> tuple[float, float]:
+                            self, final_size: Size
+                        ) -> Size:
                             state["arrange_override_count"] = (
                                 int(state.get("arrange_override_count", 0)) + 1
                             )
                             state["arrange_override_thread_id"] = threading.get_ident()
                             state["arrange_override_context"] = override_context.get()
-                            if not isinstance(final_size, tuple) or len(final_size) != 2:
+                            if not isinstance(final_size, Size):
                                 raise RuntimeError(
-                                    "ArrangeOverride did not receive a Size tuple"
+                                    "ArrangeOverride did not receive a Size struct"
                                 )
-                            return final_size
+                            return super().arrange_override(final_size)
 
                     class PythonButton(Button):
                         def on_apply_template(self) -> None:
@@ -345,18 +343,19 @@ def run(bindings_dir: Path, bootstrap_dll: Path, major: int, minor: int) -> None
                             )
                             state["on_apply_template_thread_id"] = threading.get_ident()
                             state["on_apply_template_context"] = override_context.get()
+                            super().on_apply_template()
 
                     class MarkupPythonStackPanel(StackPanel):
                         def measure_override(
-                            self, available_size: tuple[float, float]
-                        ) -> tuple[float, float]:
+                            self, available_size: Size
+                        ) -> Size:
                             state["markup_measure_override_count"] = (
                                 int(state.get("markup_measure_override_count", 0)) + 1
                             )
                             state["markup_measure_override_thread_id"] = (
                                 threading.get_ident()
                             )
-                            return available_size
+                            return super().measure_override(available_size)
 
                     markup_registration = StackPanel.register_xaml_runtime_class(
                         "DynWinRT.Tests.MarkupPythonStackPanel",
@@ -468,22 +467,18 @@ def run(bindings_dir: Path, bootstrap_dll: Path, major: int, minor: int) -> None
                             "Exact StackPanel construction changed unexpectedly"
                         )
 
-                    class UnsupportedOverrideStackPanel(StackPanel):
+                    class FullAbiOverrideStackPanel(StackPanel):
                         def go_to_element_state_core(
                             self, state_name: str, use_transitions: bool
                         ) -> bool:
-                            return False
+                            return super().go_to_element_state_core(
+                                state_name, use_transitions
+                            )
 
-                    try:
-                        UnsupportedOverrideStackPanel()
-                    except TypeError as error:
-                        if "native override ABI is unsupported" not in str(error):
-                            raise RuntimeError(
-                                "Native override rejection was unclear"
-                            ) from error
-                    else:
+                    full_abi_panel = FullAbiOverrideStackPanel()
+                    if len(full_abi_panel.children) != 0:
                         raise RuntimeError(
-                            "Native WinRT override subclass was not rejected"
+                            "Full-ABI override StackPanel subclass was not functional"
                         )
                     state["composition_constructed"] = True
 
