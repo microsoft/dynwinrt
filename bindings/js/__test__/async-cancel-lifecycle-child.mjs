@@ -116,7 +116,7 @@ native.roInitialize(1)
   await assert.rejects(op.toPromise(), (error) => {
     assert.match(error.message, /Async operation failed/)
     assert.equal(error.hresult, -2147024891)
-    assert.equal(error.code, 'GenericFailure')
+    assert.equal(error.code, undefined)
     return true
   })
   assert.equal(probe.completedInvocations, 1)
@@ -145,7 +145,7 @@ native.roInitialize(1)
   await assert.rejects(op.toPromise(), (error) => {
     assert.match(error.message, /Async operation failed/)
     assert.equal(error.hresult, 0x80000018 | 0)
-    assert.equal(error.code, 'GenericFailure')
+    assert.equal(error.code, undefined)
     return true
   })
 
@@ -359,6 +359,51 @@ assert.equal(native.testLiveAsyncPromiseResourceCount(), 0)
   })
   await worker.terminate()
   assert.equal(workerResult, 'wrapped-ok')
+}
+
+// 13. Review #2 Medium #2: unobservable cancel (put_Completed registration fails) ->
+// caller releases op -> apartment exit fails closed while op is running, then succeeds
+// once native op reaches terminal state (owner-thread prune queries IAsyncInfo::Status).
+{
+  const { Worker } = await import('node:worker_threads')
+  const worker = new Worker(
+    `
+    const { parentPort, workerData } = require('node:worker_threads');
+    const assert = require('node:assert/strict');
+    const native = require(workerData.runtimePath);
+    const apt = native.enterRoApartment(native.RO_INIT_MULTITHREADED);
+    const resource = new native.TestSlowCancelResource();
+    const handle = resource.startOperation({
+      mode: 'ignore_cancel',
+      agile: true,
+      progressIntervalMs: 5,
+      resultText: 'unobs-apartment',
+    });
+    const op = handle.takeValue();
+    const probe = handle.takeProbe();
+    // Force put_Completed to fail with E_ILLEGAL_DELEGATE_ASSIGNMENT inside op.cancel().
+    native.testPreattachCompletedHandler(op);
+    assert.throws(() => op.cancel(), (err) => err.hresult === (0x80000018 | 0));
+    // Caller releases its JS handle while native op is still hung.
+    op.release();
+    // Apartment teardown must fail closed while unobservable op is still active.
+    assert.throws(() => apt.dispose(), /still winding down/);
+    // Now finish the native op and verify owner-thread prune queries IAsyncInfo::Status
+    // and unblocks clean apartment exit.
+    probe.releaseHung();
+    assert.equal(probe.waitWorkerExit(5000), true);
+    apt.dispose();
+    resource.close();
+    parentPort.postMessage('unobs-apt-ok');
+    `,
+    { eval: true, workerData: { runtimePath: join(runtimeDir, 'index.js') } },
+  )
+  const unobsResult = await new Promise((resolve, reject) => {
+    worker.once('message', resolve)
+    worker.once('error', reject)
+  })
+  await worker.terminate()
+  assert.equal(unobsResult, 'unobs-apt-ok')
 }
 
 assert.equal(native.testLiveAsyncPromiseResourceCount(), 0)

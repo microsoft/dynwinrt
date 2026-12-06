@@ -17,10 +17,19 @@ function assertSyncCallback(callback, label) {\n\
   }\n\
   return callback;\n\
 }\n\
+const isNativePromise = (() => {\n\
+  try {\n\
+    if (typeof require === 'function') {\n\
+      const { types } = require('node:util');\n\
+      if (typeof types?.isPromise === 'function') return (v) => types.isPromise(v);\n\
+    }\n\
+  } catch {}\n\
+  return (v) => (typeof Promise === 'function' && v instanceof Promise) || Object.prototype.toString.call(v) === '[object Promise]';\n\
+})();\n\
 function rejectThenableResult(value, label) {\n\
   if (value !== null && (typeof value === 'object' || typeof value === 'function')) {\n\
-    if (typeof Promise === 'function' && value instanceof Promise) {\n\
-      Promise.prototype.then.call(value, undefined, () => {});\n\
+    if (isNativePromise(value)) {\n\
+      try { Promise.prototype.then.call(value, undefined, () => {}); } catch {}\n\
       throw new TypeError(`${label}: handlers must return synchronously, not a Promise/thenable`);\n\
     }\n\
     if (typeof value.then === 'function') {\n\
@@ -319,7 +328,13 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
     toPromise() { return promise; },\n\
     waitTerminal(timeoutMs) {\n\
       if (typeof op?.waitTerminal === 'function') {\n\
-        return timeoutMs === undefined ? op.waitTerminal() : op.waitTerminal(timeoutMs);\n\
+        if (timeoutMs === 0 || attached || settled) {\n\
+          return timeoutMs === undefined ? op.waitTerminal() : op.waitTerminal(timeoutMs);\n\
+        }\n\
+        if (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > Number.MAX_SAFE_INTEGER)) {\n\
+          return op.waitTerminal(timeoutMs);\n\
+        }\n\
+        return Promise.resolve().then(() => (timeoutMs === undefined ? op.waitTerminal() : op.waitTerminal(timeoutMs)));\n\
       }\n\
       return raceWithTimeout(promise.then(() => !cancelFailed, () => !cancelFailed), timeoutMs);\n\
     },\n\
@@ -568,6 +583,9 @@ function createProjectedLifetimeScope() {\n\
           }\n\
           const remaining = deadline === undefined ? undefined : Math.max(0, deadline - nowMs());\n\
           const settled = await entry.wait(remaining);\n\
+          if (activeScope !== scope) {\n\
+            throw new Error('Projection lifetime scopes must be disposed in LIFO order.');\n\
+          }\n\
           if (settled !== true) {\n\
             throw new Error('Timed out waiting for a cancelled WinRT async operation to reach terminal state before disposing projection lifetime scope.');\n\
           }\n\

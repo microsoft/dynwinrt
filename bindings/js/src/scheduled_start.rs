@@ -646,7 +646,8 @@ unsafe extern "C" fn run_scheduled_start(handle: *mut UvAsyncHandle) {
 
     if !env_can_run_scheduled_start(invocation.env) {
       cleanup_start_promise(invocation.env, &invocation.promise);
-      let _ = async_promise::unregister_winui_dispatcher_queue(Env::from_raw(invocation.env));
+      let _ =
+        async_promise::unregister_winui_dispatcher_queue_payload(Env::from_raw(invocation.env));
       return;
     }
 
@@ -657,19 +658,21 @@ unsafe extern "C" fn run_scheduled_start(handle: *mut UvAsyncHandle) {
         .method
         .invoke(object.as_raw(), &invocation.args)
         .map(|_| ())
-        .map_err(crate::winrt_error::WinRtErrorPayload::from_dynwinrt),
-      _ => Err(crate::winrt_error::WinRtErrorPayload::generic(
+        .map_err(crate::winrt_error::WinRtErrorPayload::from_dynwinrt_async),
+      _ => Err(crate::winrt_error::WinRtErrorPayload::generic_async(
         "Scheduled WinUI Start requires an Object target",
       )),
     };
     drop(loop_guard);
 
     let env = Env::from_raw(invocation.env);
-    if let Err(error) = async_promise::unregister_winui_dispatcher_queue(env) {
+    if let Err(mut cleanup_error) = async_promise::unregister_winui_dispatcher_queue_payload(env) {
       if result.is_ok() {
-        result = Err(crate::winrt_error::WinRtErrorPayload::generic(format!(
-          "Scheduled WinUI Start dispatcher cleanup failed: {error}"
-        )));
+        cleanup_error.message = format!(
+          "Scheduled WinUI Start dispatcher cleanup failed: {}",
+          cleanup_error.message
+        );
+        result = Err(cleanup_error);
       }
     }
     settle_start_promise(invocation.env, invocation.promise, result);

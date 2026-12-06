@@ -259,6 +259,14 @@ impl SharedJsAsyncState {
       && self.progress_in_flight.is_idle()
   }
 
+  fn has_completion(&self) -> bool {
+    self
+      .completion
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .is_some()
+  }
+
   #[cfg(feature = "test-hooks")]
   pub(crate) fn pending_waiter_count(&self) -> usize {
     self
@@ -752,18 +760,18 @@ impl AsyncPromiseState {
         Ok(val) => self.invoke_resolver(env, true, val),
         Err(error) => self.reject_with_payload(
           env,
-          WinRtErrorPayload::generic(format!("Async bool conversion failed: {error}")),
+          WinRtErrorPayload::generic_async(format!("Async bool conversion failed: {error}")),
         ),
       },
       Some(Completion::Ready) => {
         let result = dispatcher
           .take_operation(self.id)
-          .ok_or_else(|| WinRtErrorPayload::generic("Async operation was unavailable"))
+          .ok_or_else(|| WinRtErrorPayload::generic_async("Async operation was unavailable"))
           .and_then(|operation| collect_async_result(self, &operation))
           .and_then(|value| {
             unsafe { DynWinRTValue::to_napi_value(env, DynWinRTValue::new(value)) }.map_err(
               |error| {
-                WinRtErrorPayload::generic(format!("Async result conversion failed: {error}"))
+                WinRtErrorPayload::generic_async(format!("Async result conversion failed: {error}"))
               },
             )
           });
@@ -778,7 +786,7 @@ impl AsyncPromiseState {
       None => {
         self.reject_with_payload(
           env,
-          WinRtErrorPayload::generic("Async completion result was unavailable"),
+          WinRtErrorPayload::generic_async("Async completion result was unavailable"),
         );
       }
     }
@@ -1115,7 +1123,7 @@ impl EnvTimerScheduler {
 struct RetainedCancelledOp {
   // Owned and dropped ONLY on the originating JS thread (inside
   // `prune_retained_cancelled` or `cleanup_env`) so apartment affinity is preserved.
-  _operation: dynwinrt::WinRTValue,
+  operation: dynwinrt::WinRTValue,
   shared: Arc<SharedJsAsyncState>,
 }
 
@@ -1587,10 +1595,7 @@ impl EnvAsyncDispatcher {
       if !shared.is_confirmed_settled()
         && !list.iter().any(|entry| Arc::ptr_eq(&entry.shared, &shared))
       {
-        list.push(RetainedCancelledOp {
-          _operation: operation,
-          shared,
-        });
+        list.push(RetainedCancelledOp { operation, shared });
       }
     }
     drop(dropped);
@@ -1599,6 +1604,30 @@ impl EnvAsyncDispatcher {
 
   fn prune_retained_cancelled(&self) {
     debug_assert_eq!(unsafe { GetCurrentThreadId() }, self.js_thread_id);
+    // Poll IAsyncInfo::Status strictly OUTSIDE the `retained_cancelled` lock
+    // for retained unobservable cancelled operations so that even if a caller
+    // released its JS handle after a put_Completed registration failure, late
+    // native completion unblocks final apartment exit cleanly.
+    let unobservable_probes: Vec<(dynwinrt::WinRTValue, Arc<SharedJsAsyncState>)> = {
+      let list = self
+        .retained_cancelled
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+      list
+        .iter()
+        .filter(|entry| !entry.shared.is_confirmed_settled() && !entry.shared.has_completion())
+        .map(|entry| (entry.operation.clone(), entry.shared.clone()))
+        .collect()
+    };
+    let mut newly_terminal = false;
+    for (operation, shared) in unobservable_probes {
+      if let dynwinrt::WinRTValue::Async(info) = &operation {
+        if info.is_terminal().unwrap_or(false) {
+          shared.confirmed_terminal.store(true, Ordering::Release);
+          newly_terminal = true;
+        }
+      }
+    }
     let mut dropped = Vec::new();
     {
       let mut list = self
@@ -1615,6 +1644,9 @@ impl EnvAsyncDispatcher {
       }
     }
     drop(dropped);
+    if newly_terminal {
+      prune_settled_cancelled();
+    }
   }
 
   fn register_queue(self: &Arc<Self>, env: Env) -> napi::Result<()> {
@@ -1701,7 +1733,7 @@ impl EnvAsyncDispatcher {
     }
   }
 
-  fn unregister_queue(&self, env: Env) -> napi::Result<()> {
+  fn unregister_queue(&self) -> Result<(), WinRtErrorPayload> {
     self.settle_queue_pending_on_ui();
     let owner = self
       .queue
@@ -1712,7 +1744,7 @@ impl EnvAsyncDispatcher {
     if let Some(mut owner) = owner {
       owner
         .request_shutdown()
-        .map_err(|error| winrt_error::throw_windows(env, error))?;
+        .map_err(WinRtErrorPayload::from_windows_async)?;
     }
     Ok(())
   }
@@ -1909,7 +1941,7 @@ fn collect_async_result(
     .map_err(WinRtErrorPayload::from_async_error)
     .and_then(|value| match value {
       dynwinrt::WinRTValue::RawPtr(_) | dynwinrt::WinRTValue::OutValue(_, _) => Err(
-        WinRtErrorPayload::generic("Async GetResults returned an unresolved ABI pointer"),
+        WinRtErrorPayload::generic_async("Async GetResults returned an unresolved ABI pointer"),
       ),
       resolved => Ok(resolved),
     })
@@ -2325,12 +2357,21 @@ pub fn register_winui_dispatcher_queue(env: Env) -> napi::Result<()> {
   EnvAsyncDispatcher::get_or_create(env)?.register_queue(env)
 }
 
-#[napi]
-/// Stop routing Promise settlements to the captured WinUI DispatcherQueue.
-pub fn unregister_winui_dispatcher_queue(env: Env) -> napi::Result<()> {
+pub(crate) fn unregister_winui_dispatcher_queue_payload(env: Env) -> Result<(), WinRtErrorPayload> {
   if let Some(dispatcher) = EnvAsyncDispatcher::existing(env) {
-    dispatcher.unregister_queue(env)
+    dispatcher.unregister_queue()
   } else {
     Ok(())
   }
+}
+
+#[napi]
+/// Stop routing Promise settlements to the captured WinUI DispatcherQueue.
+pub fn unregister_winui_dispatcher_queue(env: Env) -> napi::Result<()> {
+  unregister_winui_dispatcher_queue_payload(env).map_err(|mut payload| {
+    if payload.code.is_none() {
+      payload.code = Some(winrt_error::CODE_GENERIC_FAILURE);
+    }
+    winrt_error::throw_payload(env, payload)
+  })
 }

@@ -15,7 +15,7 @@ pub(crate) const CODE_WINRT_CANCELED: &str = "ERR_WINRT_CANCELED";
 pub(crate) struct WinRtErrorPayload {
   pub(crate) message: String,
   pub(crate) hresult: Option<i32>,
-  pub(crate) code: &'static str,
+  pub(crate) code: Option<&'static str>,
 }
 
 impl WinRtErrorPayload {
@@ -23,7 +23,15 @@ impl WinRtErrorPayload {
     Self {
       message: message.into(),
       hresult: None,
-      code: CODE_GENERIC_FAILURE,
+      code: Some(CODE_GENERIC_FAILURE),
+    }
+  }
+
+  pub(crate) fn generic_async(message: impl Into<String>) -> Self {
+    Self {
+      message: message.into(),
+      hresult: None,
+      code: None,
     }
   }
 
@@ -31,7 +39,7 @@ impl WinRtErrorPayload {
     Self {
       message: message.into(),
       hresult: None,
-      code: CODE_WINRT_CANCELED,
+      code: Some(CODE_WINRT_CANCELED),
     }
   }
 
@@ -39,12 +47,24 @@ impl WinRtErrorPayload {
     Self {
       message: message.into(),
       hresult: Some(hresult),
-      code: CODE_GENERIC_FAILURE,
+      code: Some(CODE_GENERIC_FAILURE),
+    }
+  }
+
+  pub(crate) fn from_hresult_async(hresult: i32, message: impl Into<String>) -> Self {
+    Self {
+      message: message.into(),
+      hresult: Some(hresult),
+      code: None,
     }
   }
 
   pub(crate) fn from_windows(error: windows::core::Error) -> Self {
     Self::from_hresult(error.code().0, error.message())
+  }
+
+  pub(crate) fn from_windows_async(error: windows::core::Error) -> Self {
+    Self::from_hresult_async(error.code().0, error.message())
   }
 
   pub(crate) fn from_windows_with_message(
@@ -63,6 +83,18 @@ impl WinRtErrorPayload {
       }
       dynwinrt::Error::Canceled => Self::canceled(dynwinrt::Error::Canceled.message()),
       other => Self::generic(other.message()),
+    }
+  }
+
+  pub(crate) fn from_dynwinrt_async(error: dynwinrt::Error) -> Self {
+    match error {
+      dynwinrt::Error::WindowsError(err) => {
+        let hresult = err.code().0;
+        let message = dynwinrt::Error::WindowsError(err).message();
+        Self::from_hresult_async(hresult, message)
+      }
+      dynwinrt::Error::Canceled => Self::canceled(dynwinrt::Error::Canceled.message()),
+      other => Self::generic_async(other.message()),
     }
   }
 
@@ -86,9 +118,9 @@ impl WinRtErrorPayload {
       dynwinrt::Error::WindowsError(err) => {
         let hresult = err.code().0;
         let message = dynwinrt::Error::WindowsError(err).message();
-        Self::from_hresult(hresult, format!("Async operation failed: {message}"))
+        Self::from_hresult_async(hresult, format!("Async operation failed: {message}"))
       }
-      other => Self::generic(format!("Async operation failed: {}", other.message())),
+      other => Self::generic_async(format!("Async operation failed: {}", other.message())),
     }
   }
 }
@@ -98,14 +130,16 @@ pub(crate) fn create_error_value(
   payload: &WinRtErrorPayload,
 ) -> napi::Result<sys::napi_value> {
   let mut code_val = ptr::null_mut();
-  napi::check_status!(unsafe {
-    sys::napi_create_string_utf8(
-      env,
-      payload.code.as_ptr().cast(),
-      payload.code.len() as isize,
-      &mut code_val,
-    )
-  })?;
+  if let Some(code) = payload.code {
+    napi::check_status!(unsafe {
+      sys::napi_create_string_utf8(
+        env,
+        code.as_ptr().cast(),
+        code.len() as isize,
+        &mut code_val,
+      )
+    })?;
+  }
   let mut msg_val = ptr::null_mut();
   napi::check_status!(unsafe {
     sys::napi_create_string_utf8(
@@ -139,7 +173,7 @@ pub(crate) fn throw_payload(env: Env, payload: WinRtErrorPayload) -> napi::Error
   {
     return napi::Error::new(napi::Status::PendingException, String::new());
   }
-  if payload.hresult.is_none() && payload.code == CODE_GENERIC_FAILURE {
+  if payload.hresult.is_none() && payload.code == Some(CODE_GENERIC_FAILURE) {
     return napi::Error::from_reason(payload.message);
   }
   match create_error_value(env.raw(), &payload) {

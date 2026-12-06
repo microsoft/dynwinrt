@@ -471,6 +471,115 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
     if (!rejectedRange) throw new Error('disposeAsync(1e20) must reject with RangeError');
     rangeScope.dispose();
   }
+
+  // Review #2 Medium #1: non-zero / untimed waitTerminal() before same-turn .progress(cb)
+  // must defer until microtask so onProgress runs before waitTerminal/toPromise;
+  // waitTerminal(0) stays synchronous.
+  for (const timeoutArg of [undefined, 500]) {
+    const order = [];
+    let resolveOp;
+    const rawP = new Promise((r) => { resolveOp = r; });
+    const progOp = lifetime.createProgressAsync(
+      undefined,
+      () => ({
+        onProgress() { order.push('onProgress'); },
+        toPromise() { order.push('toPromise'); return rawP; },
+        waitTerminal(ms) { order.push(`waitTerminal(${ms})`); return Promise.resolve(true); },
+        cancel() {},
+        release() {},
+      }),
+    );
+    const syncZero = progOp.waitTerminal(0);
+    order.push('after-zero');
+    const drain = timeoutArg === undefined ? progOp.waitTerminal() : progOp.waitTerminal(timeoutArg);
+    progOp.progress(() => {});
+    order.push('after-progress');
+    await syncZero;
+    await drain;
+    resolveOp(undefined);
+    await progOp;
+    const idxZero = order.indexOf('waitTerminal(0)');
+    const idxAfterZero = order.indexOf('after-zero');
+    const idxProgress = order.indexOf('onProgress');
+    const idxWait = order.indexOf(`waitTerminal(${timeoutArg})`);
+    const idxToPromise = order.indexOf('toPromise');
+    if (!(idxZero >= 0 && idxZero < idxAfterZero)) {
+      throw new Error(`waitTerminal(0) must run synchronously: ${JSON.stringify(order)}`);
+    }
+    if (!(idxProgress >= 0 && idxProgress < idxWait && idxProgress < idxToPromise)) {
+      throw new Error(`onProgress must run before waitTerminal(${timeoutArg}) and toPromise: ${JSON.stringify(order)}`);
+    }
+  }
+
+  // Review #2 Medium #3: cross-realm rejected Promise from a progress callback must be
+  // observed before throwing TypeError (zero unhandledRejection events).
+  {
+    const vm = require('node:vm');
+    let unhandled = 0;
+    const onUnhandled = () => { unhandled += 1; };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      let cbRef = null;
+      let resolveVm;
+      const vmP = new Promise((r) => { resolveVm = r; });
+      const vmOp = lifetime.createProgressAsync(
+        undefined,
+        () => ({
+          onProgress(cb) { cbRef = cb; },
+          toPromise() { return vmP; },
+          cancel() {},
+          release() {},
+        }),
+      );
+      vmOp.progress(() => vm.runInNewContext('Promise.reject(new Error("cross-realm"))'));
+      let threwTypeError = false;
+      try { cbRef(1); } catch (e) { threwTypeError = e instanceof TypeError; }
+      if (!threwTypeError) throw new Error('expected TypeError for cross-realm Promise');
+      resolveVm(undefined);
+      await vmOp;
+      await new Promise((r) => setTimeout(r, 20));
+      if (unhandled !== 0) {
+        throw new Error(`cross-realm rejected Promise caused ${unhandled} unhandledRejection(s)`);
+      }
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  }
+
+  // Review #2 Low #5: opening an inner scope while disposeAsync() is awaiting must fail
+  // with LIFO error BEFORE deleting pendingCancelled or releasing op.
+  {
+    const outer = lifetime.createProjectedLifetimeScope();
+    let resolveWait;
+    let opReleased = false;
+    let isTerminalFlag = false;
+    const op = lifetime.createProgressAsync(
+      undefined,
+      () => ({
+        onProgress() {},
+        toPromise() { return new Promise(() => {}); },
+        cancel() {},
+        isTerminal() { return isTerminalFlag; },
+        waitTerminal() { return new Promise((r) => { resolveWait = r; }); },
+        release() { opReleased = true; },
+      }),
+    );
+    op.cancel();
+    const disposing = outer.disposeAsync();
+    // Wait one tick so disposeAsync enters await entry.wait()
+    await Promise.resolve();
+    const inner = lifetime.createProjectedLifetimeScope();
+    resolveWait(true);
+    let lifoRejected = false;
+    try { await disposing; } catch (e) { lifoRejected = /LIFO order/.test(e.message); }
+    if (!lifoRejected || opReleased) {
+      throw new Error(`expected LIFO error without releasing op: lifoRejected=${lifoRejected} opReleased=${opReleased}`);
+    }
+    inner.dispose();
+    isTerminalFlag = true;
+    outer.dispose();
+    if (!opReleased) throw new Error('outer.dispose() must release op once inner is disposed');
+  }
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;
