@@ -764,6 +764,7 @@
       "id": "memory_buffer_closed_event",
       "namespace": "Windows.Foundation",
       "class": "MemoryBuffer",
+      "extra_classes": ["IMemoryBuffer"],
       "langs": ["py", "ts"],
       "instantiate": {
         "kind": "static_factory",
@@ -772,7 +773,8 @@
       },
       "checks": [
         { "kind": "event_callback", "member": "create_reference", "event_name": "Closed", "trigger": "close" },
-        { "kind": "closable_context", "member": "context", "args": [32], "langs": ["py"] }
+        { "kind": "closable_context", "member": "context", "args": [32], "langs": ["py"] },
+        { "kind": "memory_buffer_memoryview", "member": "create_reference", "langs": ["py"] }
       ]
     },
     {

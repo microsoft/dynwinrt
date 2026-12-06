@@ -1974,13 +1974,15 @@ impl Method {
                 };
                 if hr.is_err() {
                     // Callee may have allocated a buffer before returning failure.
-                    // Wrap in ArrayData to release elements + CoTaskMemFree.
+                    // Free without reading/normalizing uninitialized blittable bytes.
                     if !data_ptr.is_null() {
-                        let _ = crate::array::ArrayData::from_cotaskmem(
-                            elem_type.clone(),
-                            data_ptr,
-                            length as usize,
-                        );
+                        unsafe {
+                            crate::array::free_cotaskmem_buffer(
+                                &elem_type,
+                                data_ptr,
+                                length as usize,
+                            );
+                        }
                     }
                     hr.ok()?;
                 }
@@ -2072,13 +2074,16 @@ impl Method {
                     .get_value(param.input_index.unwrap())
                     .as_array()
                     .unwrap();
-                let capacity = array_data.len() as u32;
-                let total_bytes = capacity as usize * elem_type.element_size();
+                let capacity = u32::try_from(array_data.len())
+                    .map_err(|_| invalid_argument("FillArray length exceeds UINT32_MAX"))?;
+                let total_bytes = (capacity as usize)
+                    .checked_mul(elem_type.element_size())
+                    .ok_or_else(|| invalid_argument("FillArray byte length overflows usize"))?;
                 let buffer_ptr =
                     unsafe { windows::Win32::System::Com::CoTaskMemAlloc(total_bytes) as *mut u8 };
                 assert!(!buffer_ptr.is_null(), "CoTaskMemAlloc failed for FillArray");
                 unsafe { std::ptr::write_bytes(buffer_ptr, 0, total_bytes) };
-                let array = crate::array::ArrayData::from_cotaskmem(
+                let guard = crate::array::CoTaskMemAllocGuard::new(
                     elem_type,
                     buffer_ptr as _,
                     capacity as usize,
@@ -2094,6 +2099,7 @@ impl Method {
                     method(obj, capacity, buffer_ptr)
                 };
                 hr.ok()?;
+                let array = guard.into_array_data();
                 Ok(vec![WinRTValue::Array(array)])
             }
             CallStrategy::Direct1InFillArray => {
@@ -2110,13 +2116,16 @@ impl Method {
                     .as_array()
                     .unwrap();
                 let elem_type = fill_param.typ.array_element_type();
-                let capacity = array_data.len() as u32;
-                let total_bytes = capacity as usize * elem_type.element_size();
+                let capacity = u32::try_from(array_data.len())
+                    .map_err(|_| invalid_argument("FillArray length exceeds UINT32_MAX"))?;
+                let total_bytes = (capacity as usize)
+                    .checked_mul(elem_type.element_size())
+                    .ok_or_else(|| invalid_argument("FillArray byte length overflows usize"))?;
                 let buffer_ptr =
                     unsafe { windows::Win32::System::Com::CoTaskMemAlloc(total_bytes) as *mut u8 };
                 assert!(!buffer_ptr.is_null(), "CoTaskMemAlloc failed for FillArray");
                 unsafe { std::ptr::write_bytes(buffer_ptr, 0, total_bytes) };
-                let array = crate::array::ArrayData::from_cotaskmem(
+                let guard = crate::array::CoTaskMemAllocGuard::new(
                     elem_type,
                     buffer_ptr as _,
                     capacity as usize,
@@ -2131,6 +2140,7 @@ impl Method {
                     buffer_ptr,
                 );
                 hr.ok()?;
+                let array = guard.into_array_data();
                 Ok(vec![WinRTValue::Array(array)])
             }
             CallStrategy::Libffi(cif) => call::call_method_dynamic(

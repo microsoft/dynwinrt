@@ -478,6 +478,11 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
     let has_factory = implementation.supported || (is_protocol && has_projection);
     let is_buffer =
         crate::codegen::winrt::is_ibuffer_interface(&iface.namespace, &iface.name, &iface.iid);
+    let is_memory_buffer = crate::codegen::winrt::is_memory_buffer_interface(
+        &iface.namespace,
+        &iface.name,
+        &iface.iid,
+    );
 
     let mut relative_imports = Vec::new();
     let delegate_names = super::collect_referenced_delegate_names(&iface.methods, context);
@@ -704,6 +709,11 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
         out.push_str(
             "\n    def to_bytes(self) -> bytes: ...\n\
              \x20   def __buffer__(self, flags: int, /) -> memoryview: ...\n\
+             \x20   def __release_buffer__(self, buffer: memoryview, /) -> None: ...\n",
+        );
+    } else if is_memory_buffer {
+        out.push_str(
+            "\n    def __buffer__(self, flags: int, /) -> memoryview: ...\n\
              \x20   def __release_buffer__(self, buffer: memoryview, /) -> None: ...\n",
         );
     }
@@ -1122,6 +1132,11 @@ pub fn generate_class_stub<'a>(
              \x20   def __buffer__(self, flags: int, /) -> memoryview: ...\n\
              \x20   def __release_buffer__(self, buffer: memoryview, /) -> None: ...\n",
         );
+    } else if native_projectable && crate::codegen::winrt::class_implements_memory_buffer(class) {
+        instance_stub_body.push_str(
+            "    def __buffer__(self, flags: int, /) -> memoryview: ...\n\
+             \x20   def __release_buffer__(self, buffer: memoryview, /) -> None: ...\n",
+        );
     }
     let identity_name = format!("_{}Identity", context.class_name(class));
     let mut identity_bases = base_identity.into_iter().collect::<Vec<_>>();
@@ -1196,6 +1211,19 @@ pub fn generate_class_stub<'a>(
             collection_kind == Some(CollectionKind::MutableSequence),
             has_closable,
         ));
+        if crate::codegen::winrt::is_buffer_class(&class.namespace, &class.name) {
+            out.push_str(
+                "    def to_bytes(self) -> bytes: ...\n\
+                 \x20   def __buffer__(self, flags: int, /) -> memoryview: ...\n\
+                 \x20   def __release_buffer__(self, buffer: memoryview, /) -> None: ...\n",
+            );
+        } else if native_projectable && crate::codegen::winrt::class_implements_memory_buffer(class)
+        {
+            out.push_str(
+                "    def __buffer__(self, flags: int, /) -> memoryview: ...\n\
+                 \x20   def __release_buffer__(self, buffer: memoryview, /) -> None: ...\n",
+            );
+        }
     }
 
     // Default constructor
@@ -1330,6 +1358,20 @@ pub fn generate_class_stub<'a>(
         out.push_str(
             "    def as_interface(self, interface_class: _DynWinRTProjector[_InterfaceT]) -> _InterfaceT: ...\n",
         );
+        if crate::codegen::winrt::is_ibuffer_interface(
+            &req_iface.namespace,
+            &req_iface.name,
+            &req_iface.iid,
+        ) || crate::codegen::winrt::is_memory_buffer_interface(
+            &req_iface.namespace,
+            &req_iface.name,
+            &req_iface.iid,
+        ) {
+            out.push_str(
+                "    def __buffer__(self, flags: int, /) -> memoryview: ...\n\
+                 \x20   def __release_buffer__(self, buffer: memoryview, /) -> None: ...\n",
+            );
+        }
         let members = reorder_getters_before_setters(&req_iface.methods)
             .into_iter()
             .map(|method| (req_iface, method));

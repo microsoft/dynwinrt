@@ -1,3 +1,4 @@
+import sys
 from asyncio import AbstractEventLoop
 from collections.abc import Collection, Coroutine
 from datetime import datetime, timedelta
@@ -5,6 +6,11 @@ from os import PathLike
 from types import TracebackType
 from typing import Any, Awaitable, Callable, Final, Generic, List, Literal, Mapping, Optional, ParamSpec, Protocol, Sequence, TypeVar, Union, final, overload
 from uuid import UUID
+
+if sys.version_info >= (3, 12):
+    from collections.abc import Buffer as _Buffer
+else:
+    _Buffer = Any
 
 _T = TypeVar("_T", covariant=True)
 _P = TypeVar("_P", covariant=True)
@@ -672,6 +678,10 @@ class DynWinRTArray:
     def to_bytes(self) -> bytes: ...
     @staticmethod
     def from_bytes(data: Union[bytes, bytearray, memoryview]) -> DynWinRTArray: ...
+    @staticmethod
+    def from_buffer(obj: _Buffer, element_type: DynWinRTType) -> DynWinRTArray: ...
+    def __buffer__(self, flags: int, /) -> memoryview: ...
+    def __release_buffer__(self, buffer: memoryview, /) -> None: ...
     def to_value(self) -> DynWinRTValue: ...
     def __repr__(self) -> str: ...
 

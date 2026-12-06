@@ -361,13 +361,13 @@ impl MetadataTable {
         vtable_index: usize,
     ) -> Option<MethodHandle> {
         let arena_index = self.get_method_arena_index_by_vtable(iid, vtable_index)?;
-        Some(MethodHandle::new(Arc::clone(self), arena_index))
+        Some(MethodHandle::new(Arc::clone(self), *iid, arena_index))
     }
 
     /// Get a MethodHandle by method name. O(1) IID lookup + linear name scan.
     pub(crate) fn method_by_name(self: &Arc<Self>, iid: &GUID, name: &str) -> Option<MethodHandle> {
         let arena_index = self.get_method_arena_index_by_name(iid, name)?;
-        Some(MethodHandle::new(Arc::clone(self), arena_index))
+        Some(MethodHandle::new(Arc::clone(self), *iid, arena_index))
     }
 
     // -----------------------------------------------------------------------
