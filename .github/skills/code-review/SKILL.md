@@ -130,6 +130,15 @@ than forcing every change through recent bug patterns.
   whose underlying COM wrapper answers `QI(IAgileObject)`), verify derived
   views (`cast()` / `QI` / `GetView` / `First`) cannot silently re-upgrade
   agility back to `true` via a fresh `IAgileObject` probe.
+- **COM aggregation outer agility & self-release pin consistency:** When an
+  aggregated COM outer is non-agile (`agile == false`), its `QueryInterface`
+  must explicitly reject `IAgileObject` and `IMarshal` with `E_NOINTERFACE`
+  rather than forwarding to `inner` (otherwise an agile inner leaks agility and
+  defeats apartment-bound ownership/weak-ref checks). Verify every outer
+  implementation that forwards to `inner` (both override-hosting `DynamicOuter`
+  and no-override `GenericOuter`) consistently pins a strong reference across
+  dispatch and `IInspectable`/`QueryInterface` forwarding to prevent mid-call
+  self-release UAF.
 - **Apartment identity, implicit MTA & shutdown gates:** With implicit MTA
   leaving `managed_apartment_depth() == 0` by default, audit `depth > 0` gates
   (e.g., `callback_native_argument`, tracking fast paths) so zero-boilerplate
@@ -235,6 +244,13 @@ than forcing every change through recent bug patterns.
   share a host wrapper type (e.g., `DynWinRtValue`), verify every entrypoint
   enforces carrier-kind guards so COM-only carriers cannot enter WinRT paths
   (and vice versa).
+- **Bidirectional WinRT ABI signature parameter order parity:** When an
+  interface has both a reverse callback plan (e.g., interface implementations or
+  composable overrides) and a forward outbound registration (e.g., `super()`
+  base dispatch), verify both construct `MethodSignature` in the exact same
+  metadata parameter order for interleaved `In`, `Out`, and `OutFill` parameters
+  rather than using a forward helper that reorders all `In` before
+  `Out`/`OutFill`.
 - **Core WinRT type invariants:**
   - Parameterized IID signatures preserve distinct type identities (e.g.,
     `Char16` `c2` vs `UInt16` `u2`).
