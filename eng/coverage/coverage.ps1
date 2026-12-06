@@ -492,7 +492,6 @@ function Export-CollectorRustData {
 function Invoke-RustCoverageReports {
     param(
         [string]$ProfileDirectory,
-        [string[]]$ExtraObjects = @(),
         [switch]$RequireWinrtImplementation
     )
 
@@ -513,26 +512,21 @@ function Invoke-RustCoverageReports {
         }
     }
 
-    $objectArgs = @()
-    foreach ($objectPath in $ExtraObjects) {
-        $objectArgs += @("--object", $objectPath)
-    }
-
     Invoke-Step "Rust HTML coverage report" {
         & cargo llvm-cov report --profile coverage --target $script:cargoTarget --failure-mode any `
-            @objectArgs --html --output-dir $rustReport
+            --html --output-dir $rustReport
     }
     Invoke-Step "Rust LCOV coverage report" {
         & cargo llvm-cov report --profile coverage --target $script:cargoTarget --failure-mode any `
-            @objectArgs --lcov --output-path (Join-Path $rustReport "lcov.info")
+            --lcov --output-path (Join-Path $rustReport "lcov.info")
     }
     Invoke-Step "Rust Cobertura coverage report" {
         & cargo llvm-cov report --profile coverage --target $script:cargoTarget --failure-mode any `
-            @objectArgs --cobertura --output-path (Join-Path $rustReport "cobertura.xml")
+            --cobertura --output-path (Join-Path $rustReport "cobertura.xml")
     }
     Invoke-Step "Rust JSON coverage summary" {
         & cargo llvm-cov report --profile coverage --target $script:cargoTarget --failure-mode any `
-            @objectArgs --json --summary-only --output-path (Join-Path $rustReport "summary.json")
+            --json --summary-only --output-path (Join-Path $rustReport "summary.json")
     }
 
     $lcov = Get-Content -LiteralPath (Join-Path $rustReport "lcov.info") -Raw
@@ -1044,6 +1038,7 @@ try {
                 Invoke-Step "Build instrumented codegen CLI" {
                     & cargo build -p dynwinrt-codegen --profile coverage --target $script:cargoTarget
                 }
+                $env:DYNWINRT_CODEGEN = $coverageCodegen
                 Invoke-Step "Build instrumented Python binding" {
                     Push-Location (Join-Path $root "bindings\py")
                     try {
@@ -1105,8 +1100,13 @@ try {
                     $resolvedPyBinary = if (Test-Path -LiteralPath $pyDll -PathType Leaf) {
                         $pyDll
                     } elseif ($sitePackages) {
-                        @(Get-ChildItem -LiteralPath (Join-Path $sitePackages "dynwinrt") -Filter "*.pyd" -File -ErrorAction SilentlyContinue |
+                        $pyd = @(Get-ChildItem -LiteralPath (Join-Path $sitePackages "dynwinrt") -Filter "*.pyd" -File -ErrorAction SilentlyContinue |
                             Select-Object -First 1 -ExpandProperty FullName)[0]
+                        if ($pyd) {
+                            $stagedPyDll = Join-Path $scratchRoot "dynwinrt.dll"
+                            Copy-Item -LiteralPath $pyd -Destination $stagedPyDll -Force
+                            $stagedPyDll
+                        } else { $null }
                     } else {
                         $null
                     }
@@ -1145,6 +1145,7 @@ try {
                 Invoke-Step "Build instrumented codegen CLI" {
                     & cargo build -p dynwinrt-codegen --profile coverage --target $script:cargoTarget
                 }
+                $env:DYNWINRT_CODEGEN = $coverageCodegen
                 Invoke-Step "Build instrumented JavaScript binding" {
                     Prepare-JavaScriptOutput
                     Push-Location (Join-Path $root "bindings\js")
@@ -1204,8 +1205,13 @@ try {
                     $resolvedJsBinary = if (Test-Path -LiteralPath $jsDll -PathType Leaf) {
                         $jsDll
                     } else {
-                        @(Get-ChildItem -LiteralPath $jsDist -Filter "*.node" -File -ErrorAction SilentlyContinue |
+                        $nodeAddon = @(Get-ChildItem -LiteralPath $jsDist -Filter "*.node" -File -ErrorAction SilentlyContinue |
                             Select-Object -First 1 -ExpandProperty FullName)[0]
+                        if ($nodeAddon) {
+                            $stagedJsDll = Join-Path $scratchRoot "jswinrt_rs.dll"
+                            Copy-Item -LiteralPath $nodeAddon -Destination $stagedJsDll -Force
+                            $stagedJsDll
+                        } else { $null }
                     }
                     $objects = @()
                     if ($resolvedJsBinary) { $objects += $resolvedJsBinary }
@@ -1227,16 +1233,20 @@ try {
             $winrtCoverageExpected = -not $SkipE2E
             $comCoverageExpected = -not $SkipE2E -and -not $SkipCom
             $profileDirectory = Initialize-LlvmCovEnvironment -ProfilePrefix "report"
-            $profileDirBase = Join-Path $script:cargoTargetDir "$($script:cargoTarget)\coverage"
-            New-LiteralDirectory @($profileDirectory, $profileDirBase)
+            # cargo-llvm-cov 0.8.7 discovers workspace .exe/.dll objects by walking
+            # <llvm-cov-target>/<triple>/coverage; stage each collector into its own
+            # deps/<index> slot so identically named binaries (e.g. dynwinrt-codegen.exe)
+            # never collide while preserving Cargo target stems.
+            $profileDirBase = Join-Path $profileDirectory "$($script:cargoTarget)\coverage"
+            $objectExtractRoot = Join-Path $profileDirBase "deps"
+            if (Test-Path -LiteralPath $objectExtractRoot) {
+                Remove-Item -LiteralPath $objectExtractRoot -Recurse -Force
+            }
+            New-LiteralDirectory @($profileDirectory, $profileDirBase, $objectExtractRoot)
             Get-ChildItem -LiteralPath $profileDirectory -Filter "*.profraw" -File -ErrorAction SilentlyContinue |
                 Remove-Item -Force
             Get-ChildItem -LiteralPath $profileDirectory -Filter "*.profdata" -File -ErrorAction SilentlyContinue |
                 Remove-Item -Force
-
-            $extractParent = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $scratchRoot }
-            $objectExtractRoot = Join-Path $extractParent "cov-obj-$PID-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
-            New-LiteralDirectory $objectExtractRoot
 
             $collectorIndex = 0
             $collectedObjects = [System.Collections.Generic.List[string]]::new()
@@ -1271,10 +1281,10 @@ try {
                                 & tar -xzf $archive.FullName -C $slotDir
                             }
                         }
-                        foreach ($binary in @(Get-ChildItem -LiteralPath $inputObjectsDir -File | Where-Object { $_.Extension -in @(".exe", ".dll", ".pyd", ".node") })) {
+                        foreach ($binary in @(Get-ChildItem -LiteralPath $inputObjectsDir -File | Where-Object { $_.Extension -in @(".exe", ".dll") })) {
                             Copy-Item -LiteralPath $binary.FullName -Destination $slotDir -Force
                         }
-                        foreach ($extracted in @(Get-ChildItem -LiteralPath $slotDir -File -Recurse | Where-Object { $_.Extension -in @(".exe", ".dll", ".pyd", ".node") } | Sort-Object FullName)) {
+                        foreach ($extracted in @(Get-ChildItem -LiteralPath $slotDir -File -Recurse | Where-Object { $_.Extension -in @(".exe", ".dll") } | Sort-Object FullName)) {
                             $collectedObjects.Add($extracted.FullName)
                         }
                     }
@@ -1307,7 +1317,6 @@ try {
 
                 Invoke-RustCoverageReports `
                     -ProfileDirectory $profileDirectory `
-                    -ExtraObjects @($collectedObjects) `
                     -RequireWinrtImplementation:$winrtCoverageExpected
 
                 if (-not (Test-Path -LiteralPath (Join-Path $pythonReport "coverage.json") -PathType Leaf)) {
