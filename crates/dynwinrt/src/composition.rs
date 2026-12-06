@@ -210,24 +210,52 @@ impl ComposedOverridePlan {
     }
 }
 
+type OverrideStatusCallback = Arc<
+    dyn Fn(usize, usize, &[WinRTValue]) -> windows_core::Result<(HRESULT, Vec<WinRTValue>)>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+enum OverrideDispatcher {
+    Standard(WinRtOverrideCallback),
+    WithStatus(OverrideStatusCallback),
+}
+
+impl OverrideDispatcher {
+    fn invoke(
+        &self,
+        interface_index: usize,
+        slot: usize,
+        inputs: &[WinRTValue],
+    ) -> windows_core::Result<(HRESULT, Vec<WinRTValue>)> {
+        match self {
+            Self::Standard(cb) => cb(interface_index, slot, inputs).map(|outs| (S_OK, outs)),
+            Self::WithStatus(cb) => cb(interface_index, slot, inputs),
+        }
+    }
+}
+
 struct OverrideControl {
     owner_thread: ThreadId,
     closed: AtomicBool,
-    callback: Mutex<Option<WinRtOverrideCallback>>,
+    weak_requested: AtomicBool,
+    callback: Mutex<Option<OverrideDispatcher>>,
     last_error: Mutex<Option<String>>,
 }
 
 impl OverrideControl {
-    fn new(callback: WinRtOverrideCallback) -> Self {
+    fn new(callback: OverrideDispatcher) -> Self {
         Self {
             owner_thread: thread::current().id(),
             closed: AtomicBool::new(false),
+            weak_requested: AtomicBool::new(false),
             callback: Mutex::new(Some(callback)),
             last_error: Mutex::new(None),
         }
     }
 
-    fn callback(&self) -> windows_core::Result<WinRtOverrideCallback> {
+    fn dispatcher(&self) -> windows_core::Result<OverrideDispatcher> {
         if thread::current().id() != self.owner_thread {
             return Err(error(
                 RPC_E_WRONG_THREAD,
@@ -292,12 +320,14 @@ impl ComposedOuterController {
     /// Conservative GC hint: returns `true` when the composed outer is already
     /// destroyed or when no native references beyond `expected_refs` exist (and
     /// no native weak reference was handed out).
+    ///
+    /// Never calls `Weak::upgrade()`, so checking from any thread can never
+    /// transiently acquire the final strong reference and drop an apartment-bound
+    /// `inner` on the wrong thread.
     pub fn has_only_refs(&self, expected_refs: usize) -> bool {
-        let Some(outer) = self.outer.upgrade() else {
-            return true;
-        };
-        !outer.weak_requested.load(Ordering::Acquire)
-            && Arc::strong_count(&outer) <= expected_refs.saturating_add(1)
+        let strong = self.outer.strong_count();
+        strong == 0
+            || (!self.control.weak_requested.load(Ordering::Acquire) && strong <= expected_refs)
     }
 
     /// Returns `true` if the composed native outer still has at least one strong COM reference.
@@ -656,7 +686,6 @@ struct DynamicOuter {
     #[allow(clippy::vec_box)]
     local_interfaces: Vec<Box<DynamicLocalInterface>>,
     weak_source: Box<identity::WeakSource<DynamicOuter>>,
-    weak_requested: AtomicBool,
 }
 
 static DYNAMIC_OUTER_VTABLE: IInspectableVtbl = IInspectableVtbl {
@@ -701,6 +730,14 @@ impl DynamicOuter {
         agile: bool,
         plan: ComposedOverridePlan,
         callback: WinRtOverrideCallback,
+    ) -> windows_core::Result<(IUnknown, ComposedOuterController)> {
+        Self::create_with_dispatcher(agile, plan, OverrideDispatcher::Standard(callback))
+    }
+
+    fn create_with_dispatcher(
+        agile: bool,
+        plan: ComposedOverridePlan,
+        dispatcher: OverrideDispatcher,
     ) -> windows_core::Result<(IUnknown, ComposedOuterController)> {
         if plan.is_empty() {
             return Err(invalid_argument(
@@ -771,7 +808,7 @@ impl DynamicOuter {
             }));
         }
 
-        let control = Arc::new(OverrideControl::new(callback));
+        let control = Arc::new(OverrideControl::new(dispatcher));
         let weak_policy = if agile {
             identity::WeakReferencePolicy::Agile
         } else {
@@ -786,7 +823,6 @@ impl DynamicOuter {
             local_iids: local_iids.into_boxed_slice(),
             local_interfaces,
             weak_source: Box::new(identity::WeakSource::new_with_policy(weak_policy)),
-            weak_requested: AtomicBool::new(false),
         });
         let owner_ptr = Arc::as_ptr(&outer).cast_mut();
         let unpublished =
@@ -896,7 +932,7 @@ impl DynamicOuter {
                 return S_OK;
             }
             if *iid == IWeakReferenceSource::IID {
-                owner.weak_requested.store(true, Ordering::Release);
+                owner.control.weak_requested.store(true, Ordering::Release);
                 *result = ptr::from_ref(owner.weak_source.as_ref()).cast_mut().cast();
                 identity::add_ref::<Self>(this);
                 return S_OK;
@@ -1040,17 +1076,24 @@ impl DynamicOuter {
                 return E_INVALIDARG;
             };
             let context = format!("{}::{} (slot {slot})", interface.plan.name, method.name);
-            let invocation = catch_unwind(AssertUnwindSafe(|| -> windows_core::Result<()> {
+            let invocation = catch_unwind(AssertUnwindSafe(|| -> windows_core::Result<HRESULT> {
+                let success_hr = std::cell::Cell::new(S_OK);
+                let success_hr_ref = &success_hr;
                 method.invoke(args, || {
-                    let callback = control.callback()?;
-                    Ok(move |inputs: &[WinRTValue]| callback(interface_index, slot, inputs))
-                })
+                    let dispatcher = control.dispatcher()?;
+                    Ok(move |inputs: &[WinRTValue]| {
+                        let (hr, outputs) = dispatcher.invoke(interface_index, slot, inputs)?;
+                        success_hr_ref.set(hr);
+                        Ok(outputs)
+                    })
+                })?;
+                Ok(success_hr.get())
             }))
             .unwrap_or_else(|_| Err(error(E_FAIL, "Rust panic in WinRT override callback")));
             (control, context, invocation)
         };
         match invocation {
-            Ok(()) => S_OK,
+            Ok(hr) => hr,
             Err(cause) => {
                 control.record_error(format!(
                     "{context}: 0x{:08X}: {}",
@@ -1518,7 +1561,7 @@ pub fn compose_winrt_with_overrides(
     }
     let plan = ComposedOverridePlan::new(specs)?;
     let size_t_cb = size_t;
-    let callback: WinRtOverrideCallback = Arc::new(move |iface_idx, slot, inputs| {
+    let callback: OverrideStatusCallback = Arc::new(move |iface_idx, slot, inputs| {
         let method_idx = slot
             .checked_sub(6)
             .ok_or_else(|| windows_core::Error::from_hresult(E_INVALIDARG))?;
@@ -1528,8 +1571,9 @@ pub fn compose_winrt_with_overrides(
             .ok_or_else(|| windows_core::Error::from_hresult(E_INVALIDARG))?;
         match cb {
             LocalOverrideCallback::Void(func) => {
-                func().ok()?;
-                Ok(Vec::new())
+                let hr = func();
+                hr.ok()?;
+                Ok((hr, Vec::new()))
             }
             LocalOverrideCallback::Size(func) => {
                 let s = inputs
@@ -1538,30 +1582,33 @@ pub fn compose_winrt_with_overrides(
                     .ok_or_else(|| windows_core::Error::from_hresult(E_INVALIDARG))?;
                 let mut out_w = 0.0f32;
                 let mut out_h = 0.0f32;
-                func(
+                let hr = func(
                     s.get_field::<f32>(0),
                     s.get_field::<f32>(1),
                     &mut out_w,
                     &mut out_h,
-                )
-                .ok()?;
+                );
+                hr.ok()?;
                 let mut out = size_t_cb.default_value();
                 out.set_field(0, out_w);
                 out.set_field(1, out_h);
-                Ok(vec![WinRTValue::Struct(out)])
+                Ok((hr, vec![WinRTValue::Struct(out)]))
             }
         }
     });
-    compose_winrt_with_override_plans(
+    let (outer, _controller) = DynamicOuter::create_with_dispatcher(
+        agile,
+        plan,
+        OverrideDispatcher::WithStatus(callback),
+    )?;
+    compose_winrt_with_outer(
+        outer,
         factory,
         method,
         args,
         outer_index,
         inner_output_index,
         instance_output_index,
-        agile,
-        plan,
-        callback,
     )
 }
 
@@ -3059,6 +3106,81 @@ mod tests {
             .unwrap();
         assert!(matches!(go_state[0], WinRTValue::Bool(true)));
         assert_eq!(metrics.base_go_to_state_calls.load(Ordering::SeqCst), 1);
+
+        // Verify non-zero success HRESULT (S_FALSE = 1) is preserved and still commits outputs!
+        const S_FALSE: HRESULT = HRESULT(1);
+        let s_false_spec = LocalOverrideInterface::new(
+            IID_PANEL_OVERRIDES,
+            vec![
+                LocalOverrideAbi::SizeF32ToSizeF32,
+                LocalOverrideAbi::SizeF32ToSizeF32,
+                LocalOverrideAbi::Void0,
+            ],
+        )
+        .unwrap()
+        .with_size_callback(
+            6,
+            Arc::new(|w, h, out_w, out_h| {
+                *out_w = w + 3.0;
+                *out_h = h + 4.0;
+                S_FALSE
+            }),
+        )
+        .unwrap()
+        .with_void_callback(8, Arc::new(|| S_FALSE))
+        .unwrap();
+        let s_false_instance = compose_winrt_with_overrides(
+            &factory,
+            &factory_type.method(6).unwrap(),
+            &[],
+            0,
+            0,
+            1,
+            true,
+            vec![s_false_spec],
+        )
+        .unwrap();
+        let mut raw_ovr = ptr::null_mut();
+        unsafe {
+            s_false_instance
+                .as_object()
+                .unwrap()
+                .query(&IID_PANEL_OVERRIDES, &mut raw_ovr)
+        }
+        .ok()
+        .unwrap();
+        let ovr_unknown = unsafe { IUnknown::from_raw(raw_ovr) };
+        let vtable = unsafe { *(ovr_unknown.as_raw() as *const *const *const c_void) };
+        let invoke_size: unsafe extern "system" fn(
+            *mut c_void,
+            crate::composition_test_fixture::AbiSize,
+            *mut crate::composition_test_fixture::AbiSize,
+        ) -> HRESULT = unsafe { std::mem::transmute(*vtable.add(6)) };
+        let mut out_size = crate::composition_test_fixture::AbiSize {
+            width: 0.0,
+            height: 0.0,
+        };
+        let hr_size = unsafe {
+            invoke_size(
+                ovr_unknown.as_raw(),
+                crate::composition_test_fixture::AbiSize {
+                    width: 10.0,
+                    height: 20.0,
+                },
+                &mut out_size,
+            )
+        };
+        assert_eq!(hr_size, S_FALSE);
+        assert_eq!(
+            out_size,
+            crate::composition_test_fixture::AbiSize {
+                width: 13.0,
+                height: 24.0,
+            }
+        );
+        let invoke_void: unsafe extern "system" fn(*mut c_void) -> HRESULT =
+            unsafe { std::mem::transmute(*vtable.add(8)) };
+        assert_eq!(unsafe { invoke_void(ovr_unknown.as_raw()) }, S_FALSE);
     }
 
     #[test]

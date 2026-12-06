@@ -799,3 +799,79 @@ def test_python_dynwinrt_value_alias_keeps_overrides_live_until_alias_drops():
         assert p_ref() is None
         assert fixture.inner_drops == iteration + 1
 
+
+def test_dual_handle_wrapper_gc_and_aliases_on_either_handle():
+    fixture = _TestComposablePanelFixture(protected_only=True)
+    Panel = _make_panel_base_class(fixture, protected_only=True)
+    iid_panel = _TestComposablePanelFixture.iid_panel()
+    panel_reg = _register_fixture_interfaces()[4]
+
+    class DualHandlePanel(Panel):
+        def __init__(self, tag: str) -> None:
+            super().__init__(tag)
+            # Simulate a non-default collection view (`_collection_obj`) on the same wrapper.
+            self._collection_obj = self._obj.cast(iid_panel)
+            self._collection_obj._attach_composition_gc(self._dynwinrt_composition_owner)
+            self.calls = 0
+
+        def measure_override(self, available_size: Size) -> Size:
+            self.calls += 1
+            base = super().measure_override(available_size)
+            return Size(base.width + 3.0, base.height + 4.0)
+
+    # (a) Dual internal handles with zero external aliases collect cleanly!
+    p = DualHandlePanel("dual-clean")
+    p_ref = weakref.ref(p)
+    del p
+    gc.collect()
+    assert p_ref() is None
+    assert fixture.inner_drops == 1
+
+    # (b) External alias on `_obj` keeps wrapper + callbacks alive until alias drops!
+    p = DualHandlePanel("dual-alias-obj")
+    p_ref = weakref.ref(p)
+    alias_obj = p._obj
+    del p
+    gc.collect()
+    assert p_ref() is not None
+    assert fixture.inner_drops == 1
+    assert _unpack_size(
+        panel_reg.method(7).invoke(alias_obj, [_pack_size(Size(10.0, 20.0))])
+    ) == Size(8.0, 14.0)
+    assert p_ref().calls == 1
+    del alias_obj
+    gc.collect()
+    assert p_ref() is None
+    assert fixture.inner_drops == 2
+
+    # (c) External alias on `_collection_obj` keeps wrapper + callbacks alive until alias drops!
+    p = DualHandlePanel("dual-alias-col")
+    p_ref = weakref.ref(p)
+    alias_col = p._collection_obj
+    del p
+    gc.collect()
+    assert p_ref() is not None
+    assert fixture.inner_drops == 2
+    assert _unpack_size(
+        panel_reg.method(7).invoke(alias_col, [_pack_size(Size(10.0, 20.0))])
+    ) == Size(8.0, 14.0)
+    assert p_ref().calls == 1
+    del alias_col
+    gc.collect()
+    assert p_ref() is None
+    assert fixture.inner_drops == 3
+
+    # (d) External alias on `_dynwinrt_composition_owner` keeps wrapper alive until alias drops!
+    p = DualHandlePanel("dual-alias-owner")
+    p_ref = weakref.ref(p)
+    alias_owner = p._dynwinrt_composition_owner
+    del p
+    gc.collect()
+    assert p_ref() is not None
+    assert alias_owner.is_alive
+    del alias_owner
+    gc.collect()
+    assert p_ref() is None
+    assert fixture.inner_drops == 4
+
+
