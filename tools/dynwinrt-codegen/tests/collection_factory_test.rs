@@ -117,7 +117,11 @@ fn collection_factories_preserve_projected_references_and_struct_packing() {
         (MAP, vec![reference.clone(), reference]),
     ] {
         let (js, _) = project_factory(piid, args);
-        let factory = js.split("static create(").nth(1).unwrap();
+        let factory = js
+            .split("static _create_1(")
+            .nth(1)
+            .or_else(|| js.split("static create(").nth(1))
+            .unwrap();
         assert!(factory.contains("value == null ? _own(DynWinRtValue.nullValue())"));
         assert!(factory.contains("value instanceof DynWinRtValue ? value : value?._obj"));
         assert!(factory.contains(
@@ -242,7 +246,11 @@ fn reference_factories_preserve_managed_nulls_before_querying_every_role() {
             (MAP, vec![typ.clone(), typ.clone()], vec!["k", "v"]),
         ] {
             let (js, _) = project_factory(piid, args);
-            let factory = js.split("static create(").nth(1).unwrap();
+            let factory = if piid == MAP {
+                js.split("static _create_2(").nth(1).unwrap()
+            } else {
+                js.split("static create(").nth(1).unwrap()
+            };
             let owned_guard =
                 "value instanceof DynWinRtValue && value.isNull() ? value : _own(value.cast(";
             assert!(factory.contains(owned_guard), "{factory}");

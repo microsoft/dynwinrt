@@ -83,9 +83,15 @@ fn nullable_runtime_class_returns_are_guarded_without_type_changes() {
     let dts = render_dts::render(&projected);
 
     assert!(js.contains("v.isNull() ? null : Accelerometer._fromNative(v)"));
-    assert!(dts.contains("static getDefault(): Accelerometer;"));
-    assert!(dts.contains("Promise<Accelerometer>"));
-    assert!(dts.contains("getCurrentReading(): AccelerometerReading;"));
+    assert!(
+        dts.contains("static getDefault(): Accelerometer | null;"),
+        "{dts}"
+    );
+    assert!(dts.contains("Promise<Accelerometer | null>"), "{dts}");
+    assert!(
+        dts.contains("getCurrentReading(): AccelerometerReading | null;"),
+        "{dts}"
+    );
 }
 
 #[test]

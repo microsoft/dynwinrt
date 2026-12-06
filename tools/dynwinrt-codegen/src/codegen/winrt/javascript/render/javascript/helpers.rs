@@ -271,12 +271,13 @@ pub(super) fn emit_delegate_releases(out: &mut String, method: &ProjectedMethod)
 
 fn kind_specificity(kind: Option<&JsArgumentKind>) -> usize {
     match kind {
-        Some(JsArgumentKind::ByteArray) => 40,
+        Some(JsArgumentKind::ByteArray | JsArgumentKind::TypedArray(_)) => 40,
         Some(JsArgumentKind::Struct(fields)) => 30 + fields.len().min(9),
         Some(
             JsArgumentKind::Array
             | JsArgumentKind::NamedObject { .. }
             | JsArgumentKind::Map { .. }
+            | JsArgumentKind::IterableMap { .. }
             | JsArgumentKind::Vector { .. }
             | JsArgumentKind::Delegate,
         ) => 30,
@@ -297,9 +298,11 @@ fn is_object_like_kind(kind: Option<&JsArgumentKind>) -> bool {
         kind,
         Some(
             JsArgumentKind::ByteArray
+                | JsArgumentKind::TypedArray(_)
                 | JsArgumentKind::Array
                 | JsArgumentKind::NamedObject { .. }
                 | JsArgumentKind::Map { .. }
+                | JsArgumentKind::IterableMap { .. }
                 | JsArgumentKind::Vector { .. }
                 | JsArgumentKind::Reference { .. }
                 | JsArgumentKind::Struct(_)
@@ -315,6 +318,7 @@ fn kind_accepts_null(kind: Option<&JsArgumentKind>) -> bool {
         None | Some(
             JsArgumentKind::NamedObject { .. }
                 | JsArgumentKind::Map { .. }
+                | JsArgumentKind::IterableMap { .. }
                 | JsArgumentKind::Vector { .. }
                 | JsArgumentKind::Reference { .. }
                 | JsArgumentKind::Object
@@ -327,6 +331,7 @@ fn kind_qi_iid(kind: Option<&JsArgumentKind>) -> Option<&str> {
         Some(
             JsArgumentKind::NamedObject { iid_expr, .. }
             | JsArgumentKind::Map { iid_expr, .. }
+            | JsArgumentKind::IterableMap { iid_expr, .. }
             | JsArgumentKind::Vector { iid_expr, .. }
             | JsArgumentKind::Reference { iid_expr, .. },
         ) => iid_expr.as_deref(),
@@ -369,7 +374,12 @@ fn argument_kind_condition(
             let competes_with_array = peer_kinds.iter().any(|peer| {
                 matches!(
                     peer,
-                    Some(JsArgumentKind::Array | JsArgumentKind::Vector { .. })
+                    Some(
+                        JsArgumentKind::TypedArray(_)
+                            | JsArgumentKind::Array
+                            | JsArgumentKind::Vector { .. }
+                            | JsArgumentKind::IterableMap { .. }
+                    )
                 )
             });
             if competes_with_array {
@@ -377,6 +387,27 @@ fn argument_kind_condition(
             } else {
                 Some(format!(
                     "({arg} instanceof Uint8Array || Array.isArray({arg}) || {arg} instanceof DynWinRtArray)"
+                ))
+            }
+        }
+        JsArgumentKind::TypedArray(typed_array) => {
+            let competes_with_array = peer_kinds.iter().any(|peer| {
+                matches!(
+                    peer,
+                    Some(
+                        JsArgumentKind::ByteArray
+                            | JsArgumentKind::TypedArray(_)
+                            | JsArgumentKind::Array
+                            | JsArgumentKind::Vector { .. }
+                            | JsArgumentKind::IterableMap { .. }
+                    )
+                )
+            });
+            if competes_with_array {
+                Some(format!("{arg} instanceof {typed_array}"))
+            } else {
+                Some(format!(
+                    "({arg} instanceof {typed_array} || Array.isArray({arg}) || {arg} instanceof DynWinRtArray)"
                 ))
             }
         }
@@ -409,6 +440,32 @@ fn argument_kind_condition(
                     )),
                     None => Some(format!(
                         "({arg} === null || {arg} instanceof Map || {arg} instanceof DynWinRtValue)"
+                    )),
+                }
+            }
+        }
+        JsArgumentKind::IterableMap { wrapper, iid_expr } => {
+            let competes_with_object = peer_kinds.iter().any(|peer| is_object_like_kind(*peer));
+            if competes_with_object {
+                let mut parts = vec![
+                    format!("{arg} instanceof Map"),
+                    format!("Array.isArray({arg})"),
+                ];
+                if let Some(name) = wrapper {
+                    parts.push(format!("{arg} instanceof {}", ref_marker(name)));
+                }
+                if allow_qi_probe && let Some(iid) = iid_expr {
+                    parts.push(format!("_canCast({arg}, {iid})"));
+                }
+                Some(format!("({})", parts.join(" || ")))
+            } else {
+                match wrapper {
+                    Some(name) => Some(format!(
+                        "({arg} === null || {arg} instanceof Map || Array.isArray({arg}) || {arg} instanceof {} || {arg} instanceof DynWinRtValue)",
+                        ref_marker(name)
+                    )),
+                    None => Some(format!(
+                        "({arg} === null || {arg} instanceof Map || Array.isArray({arg}) || {arg} instanceof DynWinRtValue)"
                     )),
                 }
             }
@@ -505,7 +562,7 @@ fn argument_kind_condition(
             });
             let wrapper_exclusion = if has_non_struct_object_peer {
                 format!(
-                    " && !('_obj' in {arg}) && !Array.isArray({arg}) && !({arg} instanceof Uint8Array) && !({arg} instanceof Map)"
+                    " && !('_obj' in {arg}) && !Array.isArray({arg}) && !ArrayBuffer.isView({arg}) && !({arg} instanceof Map)"
                 )
             } else {
                 String::new()
@@ -639,8 +696,21 @@ fn is_lossy_distinction(current: Option<&JsArgumentKind>, peer: Option<&JsArgume
         matches!(
             (unwrap_ref(a), unwrap_ref(b)),
             (
-                Some(JsArgumentKind::ByteArray),
-                Some(JsArgumentKind::Array | JsArgumentKind::Vector { .. })
+                Some(JsArgumentKind::ByteArray | JsArgumentKind::TypedArray(_)),
+                Some(
+                    JsArgumentKind::ByteArray
+                        | JsArgumentKind::TypedArray(_)
+                        | JsArgumentKind::Array
+                        | JsArgumentKind::Vector { .. }
+                        | JsArgumentKind::IterableMap { .. }
+                )
+            ) | (
+                Some(JsArgumentKind::IterableMap { .. }),
+                Some(
+                    JsArgumentKind::Map { .. }
+                        | JsArgumentKind::Vector { .. }
+                        | JsArgumentKind::Array
+                )
             ) | (
                 Some(JsArgumentKind::BigInt { .. }),
                 Some(JsArgumentKind::Number)

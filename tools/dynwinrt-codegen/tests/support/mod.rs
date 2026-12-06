@@ -481,6 +481,16 @@ export declare class DynWinRtArray {
   toI8Vec(): Array<number>;
   toU8Vec(): Array<number>;
   toBuffer(): Buffer;
+  toInt8Array(): Int8Array;
+  toUint8Array(): Uint8Array;
+  toInt16Array(): Int16Array;
+  toUint16Array(): Uint16Array;
+  toInt32Array(): Int32Array;
+  toUint32Array(): Uint32Array;
+  toFloat32Array(): Float32Array;
+  toFloat64Array(): Float64Array;
+  toBigInt64Array(): BigInt64Array;
+  toBigUint64Array(): BigUint64Array;
   toI16Vec(): Array<number>;
   toU16Vec(): Array<number>;
   toI32Vec(): Array<number>;
@@ -492,7 +502,16 @@ export declare class DynWinRtArray {
   toStringVec(): Array<string>;
   static fromI8Values(values: Array<number>): DynWinRtArray;
   static fromU8Values(values: Array<number>): DynWinRtArray;
+  static fromInt8Array(values: Int8Array): DynWinRtArray;
   static fromUint8Array(values: Uint8Array): DynWinRtArray;
+  static fromInt16Array(values: Int16Array): DynWinRtArray;
+  static fromUint16Array(values: Uint16Array): DynWinRtArray;
+  static fromInt32Array(values: Int32Array): DynWinRtArray;
+  static fromUint32Array(values: Uint32Array): DynWinRtArray;
+  static fromFloat32Array(values: Float32Array): DynWinRtArray;
+  static fromFloat64Array(values: Float64Array): DynWinRtArray;
+  static fromBigInt64Array(values: BigInt64Array): DynWinRtArray;
+  static fromBigUint64Array(values: BigUint64Array): DynWinRtArray;
   static fromI16Values(values: Array<number>): DynWinRtArray;
   static fromU16Values(values: Array<number>): DynWinRtArray;
   static fromI32Values(values: Array<number>): DynWinRtArray;
@@ -628,6 +647,7 @@ export declare class DynWinRtValue {
   toF64(): number;
   toGuid(): WinGuid;
   toBuffer(): Buffer;
+  withByteView<T>(callback: (view: Uint8Array) => T): T;
   isNull(): boolean;
   asRaw(): number;
   identityRaw(): number;
@@ -639,20 +659,168 @@ export declare class DynWinRtValue {
 }
 export type DynWinRTValue = DynWinRtValue;
 
-export declare function unboxObject(
-  value: unknown,
-):
+export declare const dynWinRtObjectBrand: unique symbol;
+export interface DynWinRtObject {
+  readonly [dynWinRtObjectBrand]: never;
+}
+export type DynWinRtObjectInput = DynWinRtValue | DynWinRtObject | null;
+
+export interface WinRtDateTime { universalTime: bigint; }
+export interface WinRtTimeSpan { duration: bigint; }
+export interface WinRtPoint { x: number; y: number; }
+export interface WinRtSize { width: number; height: number; }
+export interface WinRtRect { x: number; y: number; width: number; height: number; }
+
+export declare const PropertyType: {
+  readonly Empty: 0;
+  readonly UInt8: 1;
+  readonly Int16: 2;
+  readonly UInt16: 3;
+  readonly Int32: 4;
+  readonly UInt32: 5;
+  readonly Int64: 6;
+  readonly UInt64: 7;
+  readonly Single: 8;
+  readonly Double: 9;
+  readonly Char16: 10;
+  readonly Boolean: 11;
+  readonly String: 12;
+  readonly Inspectable: 13;
+  readonly DateTime: 14;
+  readonly TimeSpan: 15;
+  readonly Guid: 16;
+  readonly Point: 17;
+  readonly Size: 18;
+  readonly Rect: 19;
+  readonly OtherType: 20;
+  readonly UInt8Array: 1025;
+  readonly Int16Array: 1026;
+  readonly UInt16Array: 1027;
+  readonly Int32Array: 1028;
+  readonly UInt32Array: 1029;
+  readonly Int64Array: 1030;
+  readonly UInt64Array: 1031;
+  readonly SingleArray: 1032;
+  readonly DoubleArray: 1033;
+  readonly Char16Array: 1034;
+  readonly BooleanArray: 1035;
+  readonly StringArray: 1036;
+  readonly InspectableArray: 1037;
+  readonly DateTimeArray: 1038;
+  readonly TimeSpanArray: 1039;
+  readonly GuidArray: 1040;
+  readonly PointArray: 1041;
+  readonly SizeArray: 1042;
+  readonly RectArray: 1043;
+  readonly OtherTypeArray: 1044;
+};
+export type PropertyType = (typeof PropertyType)[keyof typeof PropertyType];
+export declare class WinRtPropertyValue<T = unknown> {
+  readonly propertyType: PropertyType;
+  readonly value: T;
+  constructor(propertyType: PropertyType, value: T);
+}
+export declare function typedPropertyValue<T>(propertyType: PropertyType, value: T): WinRtPropertyValue<T>;
+export declare function isTypedPropertyValue(value: unknown): value is WinRtPropertyValue;
+export type WinRtTypedArray =
+  | Uint8Array
+  | Int16Array
+  | Uint16Array
+  | Int32Array
+  | Uint32Array
+  | BigInt64Array
+  | BigUint64Array
+  | Float32Array
+  | Float64Array;
+export type WinRtAutoBoxable =
+  | DynWinRtObjectInput
+  | boolean
+  | string
+  | WinGuid
+  | Date
+  | WinRtTypedArray
+  | WinRtPropertyValue
+  | readonly boolean[]
+  | readonly string[]
+  | readonly WinGuid[]
+  | readonly Date[];
+export type WinRtUnboxedObject =
   | boolean
   | number
   | bigint
   | string
-  | Uint8Array
+  | WinRtDateTime
+  | WinRtTimeSpan
+  | WinRtPoint
+  | WinRtSize
+  | WinRtRect
+  | WinRtTypedArray
+  | WinRtPropertyValue
   | number[]
   | bigint[]
   | boolean[]
   | string[]
+  | WinRtDateTime[]
+  | WinRtTimeSpan[]
+  | WinRtPoint[]
+  | WinRtSize[]
+  | WinRtRect[]
+  | WinRtUnboxedObject[]
   | DynWinRtValue
   | null;
+export interface UnboxObjectOptions {
+  readonly preserveType?: boolean;
+}
+export declare function unboxObject(value: unknown, options?: UnboxObjectOptions): WinRtUnboxedObject;
+export declare function toWinrtObject(value: WinRtAutoBoxable): DynWinRtValue;
+export declare function toWinrtObject(value: unknown, propertyType: PropertyType): DynWinRtValue;
+export declare function toWinrtObject(value: WinRtAutoBoxable, propertyType?: PropertyType): DynWinRtValue;
+export interface WinRtReadOnlyObjectMap<K extends string = string> extends DynWinRtObject {
+  readonly size: number;
+  has(key: K): boolean;
+  get(key: K): DynWinRtValue | null | undefined;
+  lookup(key: K): DynWinRtValue | null;
+  keys(): IterableIterator<K>;
+  values(): IterableIterator<DynWinRtValue | null>;
+  entries(): IterableIterator<[K, DynWinRtValue | null]>;
+  [Symbol.iterator](): IterableIterator<[K, DynWinRtValue | null]>;
+}
+export interface WinRtMutableObjectMap<K extends string = string> extends WinRtReadOnlyObjectMap<K> {
+  set(key: K, value: DynWinRtObjectInput): this;
+  insert(key: K, value: DynWinRtObjectInput): boolean;
+  delete(key: K): boolean;
+  remove(key: K): void;
+  clear(): void;
+}
+export declare class ObjectValueView<K extends string = string, TRaw extends WinRtReadOnlyObjectMap<K> = WinRtReadOnlyObjectMap<K>> {
+  constructor(mapping: TRaw, options?: UnboxObjectOptions);
+  readonly raw: TRaw;
+  readonly preserveType: boolean;
+  readonly size: number;
+  readonly length: number;
+  has(key: K): boolean;
+  hasKey(key: K): boolean;
+  get(key: K): WinRtUnboxedObject | undefined;
+  lookup(key: K): WinRtUnboxedObject;
+  keys(): IterableIterator<K>;
+  values(): IterableIterator<WinRtUnboxedObject>;
+  entries(): IterableIterator<[K, WinRtUnboxedObject]>;
+  [Symbol.iterator](): IterableIterator<[K, WinRtUnboxedObject]>;
+  forEach(callbackfn: (value: WinRtUnboxedObject, key: K, map: this) => void, thisArg?: unknown): void;
+}
+export declare class MutableObjectValueView<K extends string = string, TRaw extends WinRtMutableObjectMap<K> = WinRtMutableObjectMap<K>> extends ObjectValueView<K, TRaw> {
+  constructor(mapping: TRaw, options?: UnboxObjectOptions);
+  readonly raw: TRaw;
+  set(key: K, value: WinRtAutoBoxable): this;
+  set(key: K, value: unknown, propertyType: PropertyType): this;
+  insert(key: K, value: WinRtAutoBoxable): boolean;
+  insert(key: K, value: unknown, propertyType: PropertyType): boolean;
+  delete(key: K): boolean;
+  remove(key: K): void;
+  clear(): void;
+}
+export declare function objectValueView<K extends string, TRaw extends WinRtMutableObjectMap<K>>(mapping: TRaw, options?: UnboxObjectOptions): MutableObjectValueView<K, TRaw>;
+export declare function objectValueView<K extends string, TRaw extends WinRtReadOnlyObjectMap<K>>(mapping: TRaw, options?: UnboxObjectOptions): ObjectValueView<K, TRaw>;
 "#,
     )
     .expect("write WinRT runtime declarations");

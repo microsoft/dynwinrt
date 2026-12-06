@@ -305,7 +305,13 @@ pub(crate) fn js_argument_kind(
         TypeMeta::Array(inner) if matches!(inner.as_ref(), TypeMeta::U8) => {
             Some(JsArgumentKind::ByteArray)
         }
-        TypeMeta::Array(_) => Some(JsArgumentKind::Array),
+        TypeMeta::Array(inner) => {
+            if let Some(typed_array) = super::method::scalar_typed_array_name(inner) {
+                Some(JsArgumentKind::TypedArray(typed_array))
+            } else {
+                Some(JsArgumentKind::Array)
+            }
+        }
         TypeMeta::Delegate { .. } => Some(JsArgumentKind::Delegate),
         TypeMeta::RuntimeClass { name, .. } => {
             if known_types.contains(name) && !delegate_names.contains(name) {
@@ -350,6 +356,9 @@ pub(crate) fn js_argument_kind(
                 }
                 Some(CollectionInput::Map(_, _) | CollectionInput::MapView(_, _)) => {
                     Some(JsArgumentKind::Map { wrapper, iid_expr })
+                }
+                Some(CollectionInput::IterableMap(_, _, _)) => {
+                    Some(JsArgumentKind::IterableMap { wrapper, iid_expr })
                 }
                 None => wrapper
                     .map(|name| JsArgumentKind::NamedObject { name, iid_expr })
@@ -590,6 +599,36 @@ fn wrap_arg_impl(
                         "({name} === null ? {null_val} : {name} instanceof Map ? {collection} : {reference})"
                     )
                 }
+                Some(CollectionInput::IterableMap(key, value, pair)) => {
+                    let key_type = ts_dynwinrt_type(context, key);
+                    let val_type = ts_dynwinrt_type(context, value);
+                    let k_wrap = vector_item_wrap_expr(context, "_k", key);
+                    let v_wrap = vector_item_wrap_expr(context, "_v", value);
+                    let pair_type = ts_dynwinrt_type(context, pair);
+                    let pair_wrap = vector_item_wrap_expr(context, "_i", pair);
+                    let target_iid_expr = format!("{}.iid()", ts_dynwinrt_type(context, typ));
+                    let reference =
+                        nullable_reference_cast_expr_impl(name, &target_iid_expr, own_fn);
+                    let null_val = mark_owned("DynWinRtValue.nullValue()".into(), own_fn);
+                    let map = format!(
+                        "DynWinRtValue.createMap([...{name}.keys()].map(_k => {k_wrap}), [...{name}.values()].map(_v => {v_wrap}), {key_type}, {val_type})"
+                    );
+                    let map_expr = mark_owned(
+                        format!(
+                            "((value) => {{ try {{ return value.cast({target_iid_expr}); }} finally {{ value.release(); }} }})({map})"
+                        ),
+                        own_fn,
+                    );
+                    let vector_expr = mark_owned(
+                        format!(
+                            "((value) => {{ try {{ return value.cast({target_iid_expr}); }} finally {{ value.release(); }} }})(DynWinRtValue.createVector({name}.map(_i => {pair_wrap}), {pair_type}))"
+                        ),
+                        own_fn,
+                    );
+                    format!(
+                        "({name} === null ? {null_val} : {name} instanceof Map ? {map_expr} : Array.isArray({name}) ? {vector_expr} : {reference})"
+                    )
+                }
                 None => {
                     let null_val = mark_owned("DynWinRtValue.nullValue()".into(), own_fn);
                     format!("({name} == null ? {null_val} : _unwrap({name}))")
@@ -597,15 +636,24 @@ fn wrap_arg_impl(
             }
         }
         TypeMeta::Array(inner) => {
-            // Accept both DynWinRtArray (.toValue()) and plain JS array.
-            // For primitive arrays, use typed DynWinRtArray constructors.
-            // For object arrays, use createVector which WinRT can consume as PassArray.
-            // Special: byte[] (U8) also accepts Uint8Array — far more memory-efficient
-            // than `new Array(N).fill(0)` (8 bytes/elem) for large pixel buffers.
-            if matches!(inner.as_ref(), TypeMeta::U8) {
+            // Accept DynWinRtArray (.toValue()), matching JS TypedArray (single-memcpy
+            // fast path for numeric scalars), and plain JS array.
+            if let Some((typed_array, from_typed, from_values)) = match inner.as_ref() {
+                TypeMeta::I8 => Some(("Int8Array", "fromInt8Array", "fromI8Values")),
+                TypeMeta::U8 => Some(("Uint8Array", "fromUint8Array", "fromU8Values")),
+                TypeMeta::I16 => Some(("Int16Array", "fromInt16Array", "fromI16Values")),
+                TypeMeta::U16 => Some(("Uint16Array", "fromUint16Array", "fromU16Values")),
+                TypeMeta::I32 => Some(("Int32Array", "fromInt32Array", "fromI32Values")),
+                TypeMeta::U32 => Some(("Uint32Array", "fromUint32Array", "fromU32Values")),
+                TypeMeta::F32 => Some(("Float32Array", "fromFloat32Array", "fromF32Values")),
+                TypeMeta::F64 => Some(("Float64Array", "fromFloat64Array", "fromF64Values")),
+                TypeMeta::I64 => Some(("BigInt64Array", "fromBigInt64Array", "fromI64Values")),
+                TypeMeta::U64 => Some(("BigUint64Array", "fromBigUint64Array", "fromU64Values")),
+                _ => None,
+            } {
                 return mark_owned(
                     format!(
-                        "({name} instanceof Uint8Array ? DynWinRtArray.fromUint8Array({name}).toValue() : Array.isArray({name}) ? DynWinRtArray.fromU8Values({name}).toValue() : {name}.toValue())"
+                        "({name} instanceof {typed_array} ? DynWinRtArray.{from_typed}({name}).toValue() : Array.isArray({name}) ? DynWinRtArray.{from_values}({name}).toValue() : {name}.toValue())"
                     ),
                     own_fn,
                 );

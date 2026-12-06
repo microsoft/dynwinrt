@@ -235,11 +235,11 @@ function projectAs(value, type) {\n\
   const source = isObjectLike(value) && '_obj' in value ? value._obj : value;\n\
   if (!isObjectLike(source)) throw new TypeError('projectAs requires a projected value or wrapper.');\n\
   if (!isObjectLike(type) || typeof type._fromNativeBorrowed !== 'function') {\n\
-    throw new TypeError('projectAs requires a generated runtime class type.');\n\
+    throw new TypeError('projectAs requires a generated runtime class or interface type.');\n\
   }\n\
   const projected = type._fromNativeBorrowed(source);\n\
   if (!isObjectLike(projected) || !('_obj' in projected)) {\n\
-    throw new TypeError('The generated runtime class returned an invalid projection.');\n\
+    throw new TypeError('The generated type returned an invalid projection.');\n\
   }\n\
   return projected;\n\
 }\n\
@@ -310,24 +310,58 @@ exports.projectAs = projectAs;\n\
 exports.releaseProjected = releaseProjected;\n\
 exports.createProjectedLifetimeScope = createProjectedLifetimeScope;\n";
 
-pub const LIFETIME_MODULE_DTS: &str = "\
+pub fn lifetime_module_dts(runtime_import: &str) -> String {
+    format!(
+        "import type {{ DynWinRtObject, DynWinRtValue }} from '{runtime_import}';\n\
 export declare function trackProjectedValue<T extends object>(value: T, typeName: string): T;\n\
 export declare function withoutProjectedLifetimeScope<T>(fn: () => T): T;\n\
 export declare function castProjectedValue<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
 export declare function castProjectedValueOwned<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
 export declare function castProjectedValueBorrowed<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
-export declare function projectOwnedDelegate<T extends object>(value: unknown, fromValue: (value: any) => T | null): T | null;\n\
-export declare function projectOwnedDelegateArray<T extends object>(arrayValue: unknown, fromValue: (value: any) => T | null, limit?: number): Array<T | null>;\n\
-export interface ProjectedType<T extends object> {\n\
+export declare function projectOwnedDelegate<T extends object>(value: DynWinRtValue, fromValue: (value: DynWinRtValue) => T | null): T | null;\n\
+export declare function projectOwnedDelegateArray<T extends object>(arrayValue: DynWinRtValue, fromValue: (value: DynWinRtValue) => T | null, limit?: number): Array<T | null>;\n\
+export interface ProjectedType<T extends DynWinRtObject> {{\n\
   readonly prototype: T;\n\
-}\n\
+}}\n\
 /**\n\
- * Borrows a raw projected value or wrapper and exposes it as a generated type.\n\
+ * Borrows a raw projected value or wrapper and exposes it as a generated runtime class or interface type.\n\
  * The input remains valid; the returned projection owns its interface view and\n\
  * must be released independently or retained by a projected lifetime scope.\n\
  */\n\
-export declare function projectAs<T extends object>(value: unknown, type: ProjectedType<T>): T;\n\
-export declare function releaseProjected(value: object): void;\n\
+export declare function projectAs<T extends DynWinRtObject>(value: DynWinRtValue | DynWinRtObject, type: ProjectedType<T>): T;\n\
+export declare function releaseProjected(value: DynWinRtObject): void;\n\
+type _DisposableProjectedLifetimeScope = SymbolConstructor extends {{\n\
+  readonly dispose: infer DisposeSymbol extends symbol;\n\
+}}\n\
+  ? {{ [K in DisposeSymbol]: () => void }}\n\
+  : {{}};\n\
+export type ProjectedLifetimeScope = {{\n\
+  readonly disposed: boolean;\n\
+  dispose(): void;\n\
+}} & _DisposableProjectedLifetimeScope;\n\
+export declare function createProjectedLifetimeScope(): ProjectedLifetimeScope;\n"
+    )
+}
+
+pub const LIFETIME_MODULE_DTS: &str = "\
+import type { DynWinRtObject, DynWinRtValue } from '@microsoft/dynwinrt';\n\
+export declare function trackProjectedValue<T extends object>(value: T, typeName: string): T;\n\
+export declare function withoutProjectedLifetimeScope<T>(fn: () => T): T;\n\
+export declare function castProjectedValue<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
+export declare function castProjectedValueOwned<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
+export declare function castProjectedValueBorrowed<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
+export declare function projectOwnedDelegate<T extends object>(value: DynWinRtValue, fromValue: (value: DynWinRtValue) => T | null): T | null;\n\
+export declare function projectOwnedDelegateArray<T extends object>(arrayValue: DynWinRtValue, fromValue: (value: DynWinRtValue) => T | null, limit?: number): Array<T | null>;\n\
+export interface ProjectedType<T extends DynWinRtObject> {\n\
+  readonly prototype: T;\n\
+}\n\
+/**\n\
+ * Borrows a raw projected value or wrapper and exposes it as a generated runtime class or interface type.\n\
+ * The input remains valid; the returned projection owns its interface view and\n\
+ * must be released independently or retained by a projected lifetime scope.\n\
+ */\n\
+export declare function projectAs<T extends DynWinRtObject>(value: DynWinRtValue | DynWinRtObject, type: ProjectedType<T>): T;\n\
+export declare function releaseProjected(value: DynWinRtObject): void;\n\
 type _DisposableProjectedLifetimeScope = SymbolConstructor extends {\n\
   readonly dispose: infer DisposeSymbol extends symbol;\n\
 }\n\

@@ -225,7 +225,12 @@ fn factory_call_expr(
         })
         .collect::<Vec<_>>()
         .join(", ");
-    format!("{}.{}({})", class.name, to_camel_case(&method.name), args)
+    let callee = if method.raw_name.is_empty() {
+        &method.name
+    } else {
+        &method.raw_name
+    };
+    format!("{}.{}({})", class.name, to_camel_case(callee), args)
 }
 
 fn deduplicate_candidates(candidates: Vec<ConstructorCandidate>) -> Vec<ConstructorCandidate> {
@@ -399,21 +404,26 @@ fn js_type_condition(index: usize, typ: &TypeMeta) -> Option<String> {
         TypeMeta::RuntimeClass { name, .. } => {
             Some(format!("{} instanceof {}", arg, ref_marker(name)))
         }
-        TypeMeta::Array(inner) if matches!(inner.as_ref(), TypeMeta::U8) => Some(format!(
-            "({0} instanceof Uint8Array || Array.isArray({0}) || {0} instanceof DynWinRtArray)",
-            arg
-        )),
-        TypeMeta::Array(_) => Some(format!(
-            "(Array.isArray({0}) || {0} instanceof DynWinRtArray)",
-            arg
-        )),
+        TypeMeta::Array(inner) => {
+            if let Some(typed_array) = super::super::method::scalar_typed_array_name(inner) {
+                Some(format!(
+                    "({0} instanceof {1} || Array.isArray({0}) || {0} instanceof DynWinRtArray)",
+                    arg, typed_array
+                ))
+            } else {
+                Some(format!(
+                    "(Array.isArray({0}) || {0} instanceof DynWinRtArray)",
+                    arg
+                ))
+            }
+        }
         TypeMeta::Delegate { .. } => Some(format!("typeof {} === 'function'", arg)),
         TypeMeta::Object
         | TypeMeta::Interface { .. }
         | TypeMeta::Guid
         | TypeMeta::Struct { .. }
         | TypeMeta::Parameterized { .. } => Some(format!(
-            "({0} === null || (typeof {0} === 'object' && !Array.isArray({0})))",
+            "({0} === null || (typeof {0} === 'object' && !Array.isArray({0}) && !ArrayBuffer.isView({0})))",
             arg
         )),
         TypeMeta::AsyncAction
@@ -509,5 +519,24 @@ mod tests {
             ),
             Some("args[0] instanceof __DWRT_REF__Widget__".into())
         );
+    }
+
+    #[test]
+    fn same_arity_constructors_recognize_all_scalar_typed_arrays_and_exclude_views_from_objects() {
+        let i32_arr = js_type_condition(0, &TypeMeta::Array(Box::new(TypeMeta::I32)))
+            .expect("i32 array predicate");
+        assert!(
+            i32_arr.contains("args[0] instanceof Int32Array"),
+            "{i32_arr}"
+        );
+        let f32_arr = js_type_condition(0, &TypeMeta::Array(Box::new(TypeMeta::F32)))
+            .expect("f32 array predicate");
+        assert!(
+            f32_arr.contains("args[0] instanceof Float32Array"),
+            "{f32_arr}"
+        );
+        assert_ne!(i32_arr, f32_arr);
+        let obj = js_type_condition(0, &TypeMeta::Object).expect("object predicate");
+        assert!(obj.contains("!ArrayBuffer.isView(args[0])"), "{obj}");
     }
 }

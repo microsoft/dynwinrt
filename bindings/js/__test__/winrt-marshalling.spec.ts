@@ -8,8 +8,27 @@ import {
   DynWinRtStruct,
   DynWinRtType,
   DynWinRtValue,
+  PropertyType,
+  WINRT_EPOCH_OFFSET_TICKS,
+  WINRT_TICKS_PER_MILLISECOND,
+  WINRT_TICKS_PER_SECOND,
   WinGuid,
+  WinRtPropertyValue,
+  dateToWinrtDateTime,
+  isTypedPropertyValue,
+  msToWinrtTimeSpan,
   roInitialize,
+  toWinrtObject,
+  typedPropertyValue,
+  unboxObject,
+  winrtDateTimeToDate,
+  winrtDateTimeToEpochMs,
+  winrtTimeSpanToMs,
+  type WinRtDateTime,
+  type WinRtPoint,
+  type WinRtRect,
+  type WinRtSize,
+  type WinRtTimeSpan,
 } from '../dist/winrt.js'
 
 test.before(() => roInitialize(1))
@@ -90,9 +109,28 @@ function registerMethodAt(
   return type.addMethod(methodName, signature).method(slot)
 }
 
+const IPROPERTY_VALUE_IID = WinGuid.parse('4bd682dd-7554-40e9-9a9b-82654ede7e62')
+let registeredPropertyValueInterface: ReturnType<typeof DynWinRtType.registerInterface> | undefined
+function getPropertyValueInterface() {
+  if (!registeredPropertyValueInterface) {
+    let iface = DynWinRtType.registerInterface('IPropertyValueMarshallingTest', IPROPERTY_VALUE_IID).addMethod(
+      'get_Type',
+      new DynWinRtMethodSig().addOut(DynWinRtType.i32()),
+    )
+    for (let index = 7; index < 29; index++) {
+      iface = iface.addMethod(`Unused${index}`, new DynWinRtMethodSig())
+    }
+    registeredPropertyValueInterface = iface.addMethod(
+      'GetInt32Array',
+      new DynWinRtMethodSig().addOut(DynWinRtType.arrayType(DynWinRtType.i32())),
+    )
+  }
+  return registeredPropertyValueInterface
+}
+
 test('round-trip WinRT arrays through PropertyValue', (t) => {
   const staticsIid = WinGuid.parse('629bdbc8-d932-4ff4-96b9-8d96c5c1e858')
-  const propertyIid = WinGuid.parse('4bd682dd-7554-40e9-9a9b-82654ede7e62')
+  const propertyIid = IPROPERTY_VALUE_IID
   const arrayType = DynWinRtType.arrayType(DynWinRtType.i32())
   const createArray = registerMethodAt(
     'IPropertyValueStaticsArrayTest',
@@ -101,13 +139,7 @@ test('round-trip WinRT arrays through PropertyValue', (t) => {
     'CreateInt32Array',
     new DynWinRtMethodSig().addIn(arrayType).addOut(DynWinRtType.object()),
   )
-  const getArray = registerMethodAt(
-    'IPropertyValueArrayTest',
-    propertyIid,
-    29,
-    'GetInt32Array',
-    new DynWinRtMethodSig().addOut(arrayType),
-  )
+  const getArray = getPropertyValueInterface().method(29)
   const activationFactory = own(t, DynWinRtValue.activationFactory('Windows.Foundation.PropertyValue'))
   const factory = own(t, activationFactory.cast(staticsIid))
 
@@ -218,4 +250,312 @@ test('contiguous scalar and Uint8Array arrays round-trip through DataWriter', (t
   const detached = own(t, detachBuffer.invoke(writerView, []))
   t.deepEqual(detached.toBuffer(), Buffer.from(payload))
 })
+
+test('DateTime and TimeSpan conversion helpers preserve epoch, ticks, and bounds', (t) => {
+  t.is(WINRT_TICKS_PER_MILLISECOND, 10_000n)
+  t.is(WINRT_TICKS_PER_SECOND, 10_000_000n)
+  t.is(WINRT_EPOCH_OFFSET_TICKS, 116_444_736_000_000_000n)
+
+  const unixEpoch = dateToWinrtDateTime(new Date(0))
+  t.deepEqual(unixEpoch, { universalTime: WINRT_EPOCH_OFFSET_TICKS })
+  t.is(winrtDateTimeToEpochMs(unixEpoch), 0)
+  t.is(winrtDateTimeToDate(unixEpoch).getTime(), 0)
+  t.is(winrtDateTimeToDate(WINRT_EPOCH_OFFSET_TICKS).getTime(), 0)
+
+  const sampleDate = new Date('2026-05-15T12:34:56.789Z')
+  const dt: WinRtDateTime = dateToWinrtDateTime(sampleDate)
+  t.is(winrtDateTimeToDate(dt).toISOString(), sampleDate.toISOString())
+  t.is(winrtDateTimeToEpochMs(dt), sampleDate.getTime())
+  t.deepEqual(dateToWinrtDateTime(sampleDate.getTime()), dt)
+
+  // Sub-millisecond 100ns ticks truncate toward zero when converted to ms/Date.
+  t.is(winrtDateTimeToEpochMs({ universalTime: dt.universalTime + 9_999n }), sampleDate.getTime())
+
+  const span: WinRtTimeSpan = msToWinrtTimeSpan(1234.5)
+  t.deepEqual(span, { duration: 12_345_000n })
+  t.is(winrtTimeSpanToMs(span), 1234.5)
+  t.is(winrtTimeSpanToMs(-12_345_000n), -1234.5)
+  t.deepEqual(msToWinrtTimeSpan(-0.1), { duration: -1_000n })
+
+  t.throws(() => dateToWinrtDateTime(new Date(Number.NaN)), { instanceOf: RangeError })
+  t.throws(() => dateToWinrtDateTime(Number.POSITIVE_INFINITY), { instanceOf: RangeError })
+  t.throws(() => msToWinrtTimeSpan(Number.NaN), { instanceOf: RangeError })
+  t.throws(() => winrtDateTimeToDate((1n << 63n)), { instanceOf: RangeError })
+  t.throws(() => winrtTimeSpanToMs(-(1n << 63n) - 1n), { instanceOf: RangeError })
+})
+
+test('all 10 scalar TypedArray constructors and single-memcpy exports round-trip cleanly', (t) => {
+  const i8 = new Int8Array([-128, -1, 0, 127])
+  t.deepEqual(DynWinRtArray.fromInt8Array(i8).toInt8Array(), i8)
+  t.deepEqual(DynWinRtArray.fromInt8Array(new Int8Array(0)).toInt8Array(), new Int8Array(0))
+
+  const u8Full = new Uint8Array([99, 0, 1, 127, 255, 88])
+  const u8Sub = u8Full.subarray(1, 5)
+  t.deepEqual(DynWinRtArray.fromUint8Array(u8Sub).toUint8Array(), u8Sub)
+  t.deepEqual(DynWinRtArray.fromUint8Array(u8Sub).toBuffer(), Buffer.from(u8Sub))
+
+  const i16 = new Int16Array([-32768, -5, 0, 32767])
+  t.deepEqual(DynWinRtArray.fromInt16Array(i16).toInt16Array(), i16)
+
+  const u16 = new Uint16Array([0, 1, 0xd800, 65535])
+  t.deepEqual(DynWinRtArray.fromUint16Array(u16).toUint16Array(), u16)
+
+  const i32 = new Int32Array([-2147483648, -42, 0, 2147483647])
+  t.deepEqual(DynWinRtArray.fromInt32Array(i32).toInt32Array(), i32)
+
+  const u32 = new Uint32Array([0, 42, 0x80000000, 0xffffffff])
+  t.deepEqual(DynWinRtArray.fromUint32Array(u32).toUint32Array(), u32)
+
+  const f32 = new Float32Array([-1.5, -0, 0.25, Number.POSITIVE_INFINITY, Number.NaN])
+  const f32Out = DynWinRtArray.fromFloat32Array(f32).toFloat32Array()
+  t.is(f32Out.length, f32.length)
+  t.is(f32Out[0], -1.5)
+  t.true(Object.is(f32Out[1], -0))
+  t.is(f32Out[2], 0.25)
+  t.is(f32Out[3], Number.POSITIVE_INFINITY)
+  t.true(Number.isNaN(f32Out[4]))
+
+  const f64 = new Float64Array([-Number.MAX_VALUE, -0, Math.PI, Number.NEGATIVE_INFINITY, Number.NaN])
+  const f64Out = DynWinRtArray.fromFloat64Array(f64).toFloat64Array()
+  t.is(f64Out[0], -Number.MAX_VALUE)
+  t.true(Object.is(f64Out[1], -0))
+  t.is(f64Out[2], Math.PI)
+  t.is(f64Out[3], Number.NEGATIVE_INFINITY)
+  t.true(Number.isNaN(f64Out[4]))
+
+  const i64 = new BigInt64Array([-(1n << 63n), -1n, 0n, (1n << 63n) - 1n])
+  t.deepEqual(DynWinRtArray.fromBigInt64Array(i64).toBigInt64Array(), i64)
+
+  const u64 = new BigUint64Array([0n, 1n, (1n << 63n) + 7n, (1n << 64n) - 1n])
+  t.deepEqual(DynWinRtArray.fromBigUint64Array(u64).toBigUint64Array(), u64)
+
+  // Reject wrong TypedArray kinds, detached ArrayBuffers, SharedArrayBuffers, and mismatched exports.
+  t.throws(() => DynWinRtArray.fromInt32Array(u32 as unknown as Int32Array), { message: /expected a Int32Array/ })
+  t.throws(() => DynWinRtArray.fromInt32Array(i32).toFloat32Array(), { message: /cannot read an array/ })
+
+  const transferable = new Int32Array([1, 2, 3])
+  transferable.buffer.transfer()
+  t.throws(() => DynWinRtArray.fromInt32Array(transferable), { message: /detached/ })
+
+  const shared = new Int32Array(new SharedArrayBuffer(16))
+  t.throws(() => DynWinRtArray.fromInt32Array(shared), { message: /SharedArrayBuffer/ })
+})
+
+test('IBuffer withByteView provides zero-copy read/write, detaches on exit, and handles transfer/exceptions safely', (t) => {
+  const buf = own(t, DynWinRtValue.fromBuffer(Buffer.from([1, 2, 3, 4])))
+  let leaked: Uint8Array | undefined
+  const sum = buf.withByteView((view) => {
+    leaked = view
+    t.true(view instanceof Uint8Array)
+    t.deepEqual([...view], [1, 2, 3, 4])
+    view[1] = 42
+    return view[0] + view[1] + view[2] + view[3]
+  })
+  t.is(sum, 50)
+  // In-place write is visible on the WinRT IBuffer without copying back.
+  t.deepEqual(buf.toBuffer(), Buffer.from([1, 42, 3, 4]))
+  // View is detached immediately after callback exit.
+  t.truthy(leaked)
+  t.true((leaked!.buffer as ArrayBuffer).detached)
+  t.is(leaked!.byteLength, 0)
+
+  // Callback exceptions preserve the original Error and still detach the view.
+  let leakedOnThrow: Uint8Array | undefined
+  const sentinel = new RangeError('byte view boom')
+  const thrown = t.throws(() =>
+    buf.withByteView((view) => {
+      leakedOnThrow = view
+      throw sentinel
+    }),
+  )
+  t.is(thrown, sentinel)
+  t.true((leakedOnThrow!.buffer as ArrayBuffer).detached)
+
+  // Nested views and releasing the caller's handle inside the callback are safe.
+  const transient = DynWinRtValue.fromBuffer(Buffer.from([10, 20]))
+  const nestedRead = transient.withByteView((outer) => {
+    const innerVal = transient.withByteView((inner) => {
+      inner[0] = 99
+      return outer[0]
+    })
+    transient.release()
+    return [innerVal, outer[0], outer[1]]
+  })
+  t.deepEqual(nestedRead, [99, 99, 20])
+
+  // Empty IBuffer works and detaches on exit.
+  const empty = own(t, DynWinRtValue.fromBuffer(Buffer.alloc(0)))
+  let emptyLeaked: Uint8Array | undefined
+  t.is(
+    empty.withByteView((view) => {
+      emptyLeaked = view
+      return view.byteLength
+    }),
+    0,
+  )
+  t.true((emptyLeaked!.buffer as ArrayBuffer).detached)
+
+  // ES2024 ArrayBuffer.prototype.transfer() inside callback must not UAF.
+  const transferBuf = own(t, DynWinRtValue.fromBuffer(Buffer.from([5, 6, 7, 8])))
+  let transferred: ArrayBuffer | undefined
+  transferBuf.withByteView((view) => {
+    transferred = (view.buffer as ArrayBuffer).transfer()
+  })
+  t.truthy(transferred)
+  t.deepEqual([...new Uint8Array(transferred!)], [5, 6, 7, 8])
+
+  // Reject async, generator, non-function, and non-IBuffer inputs.
+  t.throws(() => buf.withByteView((async () => {}) as unknown as (v: Uint8Array) => void), {
+    message: /synchronous function/,
+  })
+  t.throws(() => buf.withByteView((function* () {}) as unknown as (v: Uint8Array) => void), {
+    message: /synchronous function/,
+  })
+  t.throws(() => buf.withByteView(42 as unknown as (v: Uint8Array) => void), {
+    message: /synchronous function/,
+  })
+  const nonBuf = own(t, DynWinRtValue.u8Value(1))
+  t.throws(() => nonBuf.withByteView(() => {}))
+})
+
+test('toWinrtObject and unboxObject round-trip all 37 PropertyTypes with strict non-guessing rules', (t) => {
+  const pvIid = IPROPERTY_VALUE_IID
+  const pvTypeMethod = getPropertyValueInterface().method(6)
+  const getPropertyType = (val: InstanceType<typeof DynWinRtValue>): number => {
+    const view = val.cast(pvIid)
+    try {
+      return pvTypeMethod.invoke(view, []).toNumber()
+    } finally {
+      view.release()
+    }
+  }
+
+  const guid = '9e365e57-48b2-4160-956f-c7385120bbfc'
+  const dt: WinRtDateTime = { universalTime: 133_000_000_000_000_001n }
+  const ts: WinRtTimeSpan = { duration: -12_345_678n }
+  const pt: WinRtPoint = { x: 1.5, y: -2.25 }
+  const sz: WinRtSize = { width: 3, height: 4.5 }
+  const rc: WinRtRect = { x: 1, y: 2, width: 3, height: 4 }
+  const uriFactory = own(t, DynWinRtValue.activationFactory('Windows.Foundation.Uri'))
+
+  const cases: Array<[PropertyType, unknown, unknown]> = [
+    [PropertyType.UInt8, 255, 255],
+    [PropertyType.Int16, -32768, -32768],
+    [PropertyType.UInt16, 65535, 65535],
+    [PropertyType.Int32, -42, -42],
+    [PropertyType.UInt32, 0xffffffff, 0xffffffff],
+    [PropertyType.Int64, -(1n << 63n), -(1n << 63n)],
+    [PropertyType.UInt64, (1n << 64n) - 1n, (1n << 64n) - 1n],
+    [PropertyType.Single, 0.5, 0.5],
+    [PropertyType.Double, -0.125, -0.125],
+    [PropertyType.Char16, '\ud800', '\ud800'],
+    [PropertyType.Boolean, true, true],
+    [PropertyType.String, 'BLE Device', 'BLE Device'],
+    [PropertyType.Guid, guid, guid],
+    [PropertyType.DateTime, dt, dt],
+    [PropertyType.TimeSpan, ts, ts],
+    [PropertyType.Point, pt, pt],
+    [PropertyType.Size, sz, sz],
+    [PropertyType.Rect, rc, rc],
+    [PropertyType.UInt8Array, new Uint8Array([0, 1, 255]), Buffer.from([0, 1, 255])],
+    [PropertyType.Int16Array, [-32768, 0, 32767], [-32768, 0, 32767]],
+    [PropertyType.UInt16Array, [0, 65535], [0, 65535]],
+    [PropertyType.Int32Array, [-1, 0, 42], [-1, 0, 42]],
+    [PropertyType.UInt32Array, [0, 0xffffffff], [0, 0xffffffff]],
+    [PropertyType.Int64Array, [-(1n << 63n), 7n], [-(1n << 63n), 7n]],
+    [PropertyType.UInt64Array, [0n, (1n << 64n) - 1n], [0n, (1n << 64n) - 1n]],
+    [PropertyType.SingleArray, [0.5, -1.25], [0.5, -1.25]],
+    [PropertyType.DoubleArray, [0.1, Number.MAX_VALUE], [0.1, Number.MAX_VALUE]],
+    [PropertyType.Char16Array, ['\ud800', 'a'], ['\ud800', 'a']],
+    [PropertyType.BooleanArray, [true, false], [true, false]],
+    [PropertyType.StringArray, ['one', ''], ['one', '']],
+    [PropertyType.DateTimeArray, [dt, { universalTime: 0n }], [dt, { universalTime: 0n }]],
+    [PropertyType.TimeSpanArray, [ts], [ts]],
+    [PropertyType.GuidArray, [guid, '00000000-0000-0000-0000-000000000000'], [guid, '00000000-0000-0000-0000-000000000000']],
+    [PropertyType.PointArray, [pt], [pt]],
+    [PropertyType.SizeArray, [sz], [sz]],
+    [PropertyType.RectArray, [rc], [rc]],
+  ]
+
+  for (const [propertyType, input, expectedPlain] of cases) {
+    const boxed = own(t, toWinrtObject(input, propertyType))
+    t.is(getPropertyType(boxed), propertyType, `PropertyType ${propertyType}`)
+    t.deepEqual(unboxObject(boxed), expectedPlain, `plain unbox ${propertyType}`)
+
+    const preserved = unboxObject(boxed, { preserveType: true })
+    const reboxed = own(t, toWinrtObject(preserved as Parameters<typeof toWinrtObject>[0]))
+    t.is(getPropertyType(reboxed), propertyType, `preserveType round-trip ${propertyType}`)
+    t.deepEqual(unboxObject(reboxed), expectedPlain, `reboxed value ${propertyType}`)
+  }
+
+  // InspectableArray (37th PropertyType) — nested boxes, null, and non-box COM object.
+  const nestedInspectables = own(
+    t,
+    toWinrtObject(
+      [uriFactory, null, typedPropertyValue(PropertyType.UInt32, 7), 'nested'],
+      PropertyType.InspectableArray,
+    ),
+  )
+  t.is(getPropertyType(nestedInspectables), PropertyType.InspectableArray)
+  const unboxedNested = unboxObject(nestedInspectables) as unknown[]
+  t.is(unboxedNested.length, 4)
+  t.true(unboxedNested[0] instanceof DynWinRtValue)
+  t.is((unboxedNested[0] as InstanceType<typeof DynWinRtValue>).identityRaw(), uriFactory.identityRaw())
+  ;(unboxedNested[0] as InstanceType<typeof DynWinRtValue>).release()
+  t.is(unboxedNested[1], null)
+  t.is(unboxedNested[2], 7)
+  t.is(unboxedNested[3], 'nested')
+
+  const preservedNested = unboxObject(nestedInspectables, { preserveType: true })
+  t.true(isTypedPropertyValue(preservedNested))
+  t.true(preservedNested instanceof WinRtPropertyValue)
+  const reboxedNested = own(t, toWinrtObject(preservedNested as WinRtPropertyValue))
+  t.is(getPropertyType(reboxedNested), PropertyType.InspectableArray)
+  // Release COM object inside preservedNested.value[0]
+  ;((preservedNested as WinRtPropertyValue<unknown[]>).value[0] as InstanceType<typeof DynWinRtValue>).release()
+
+  // Unambiguous auto-boxing without propertyType.
+  t.is(unboxObject(own(t, toWinrtObject(true))), true)
+  t.is(unboxObject(own(t, toWinrtObject('hello'))), 'hello')
+  t.is(unboxObject(own(t, toWinrtObject(WinGuid.parse(guid)))), guid)
+  const now = new Date('2026-01-02T03:04:05.678Z')
+  t.deepEqual(unboxObject(own(t, toWinrtObject(now))), dateToWinrtDateTime(now))
+  t.is(getPropertyType(own(t, toWinrtObject(new Int32Array([1, 2])))), PropertyType.Int32Array)
+  t.is(getPropertyType(own(t, toWinrtObject(new Float32Array([1.5])))), PropertyType.SingleArray)
+  t.is(getPropertyType(own(t, toWinrtObject(new BigUint64Array([9n])))), PropertyType.UInt64Array)
+  t.is(getPropertyType(own(t, toWinrtObject(['a', 'b']))), PropertyType.StringArray)
+  t.is(getPropertyType(own(t, toWinrtObject([true, false]))), PropertyType.BooleanArray)
+  t.is(toWinrtObject(uriFactory), uriFactory)
+  t.true(own(t, toWinrtObject(null)).isNull())
+
+  // Never guess ambiguous numeric types, empty arrays, mixed arrays, Int8Array, or undefined.
+  // @ts-expect-error Plain number requires explicit PropertyType.
+  t.throws(() => toWinrtObject(42), { message: /cannot infer WinRT numeric PropertyType/ })
+  // @ts-expect-error Plain bigint requires explicit PropertyType.
+  t.throws(() => toWinrtObject(42n), { message: /cannot infer WinRT 64-bit integer PropertyType/ })
+  // @ts-expect-error undefined is rejected; pass null for WinRT null.
+  t.throws(() => toWinrtObject(undefined), { message: /cannot convert undefined to a WinRT Object/ })
+  // Objects carrying non-native `_obj: null | undefined` must not leak a V8 ToObject TypeError.
+  t.deepEqual(
+    unboxObject(own(t, toWinrtObject({ _obj: null, x: 1.5, y: 2.5 }, PropertyType.Point))),
+    { x: 1.5, y: 2.5 },
+  )
+  const dateWithNullObj = Object.assign(new Date('2026-01-02T03:04:05.678Z'), { _obj: null })
+  t.deepEqual(unboxObject(own(t, toWinrtObject(dateWithNullObj))), dateToWinrtDateTime(dateWithNullObj))
+  t.throws(() => toWinrtObject([null], PropertyType.GuidArray), {
+    message: /expected a WinGuid or GUID string/,
+  })
+  t.throws(() => toWinrtObject([] as unknown as string[]), { message: /empty array/ })
+  t.throws(() => toWinrtObject(['a', true] as unknown as string[]), { message: /mixed array/ })
+  t.throws(() => toWinrtObject(new Int8Array([1]) as unknown as Uint8Array), { message: /Int8Array/ })
+  t.throws(() => toWinrtObject(null, PropertyType.Int32), { message: /pass null without propertyType/ })
+  t.throws(() => toWinrtObject(uriFactory, PropertyType.Int32), { message: /already a WinRT object/ })
+  t.throws(() => toWinrtObject(1, PropertyType.Empty), { message: /PropertyType\.Empty/ })
+  t.throws(() => toWinrtObject(1, PropertyType.Inspectable), { message: /PropertyType\.Inspectable/ })
+  t.throws(() => toWinrtObject(1, PropertyType.OtherType), { message: /PropertyType\.OtherType/ })
+  t.throws(() => toWinrtObject('ab', PropertyType.Char16), { message: /exactly 1 UTF-16 code unit/ })
+  t.throws(() => toWinrtObject('\ud83d\ude00', PropertyType.Char16), { message: /exactly 1 UTF-16 code unit/ })
+  t.throws(() => toWinrtObject(own(t, DynWinRtValue.i32(1))), { message: /non-object/ })
+})
+
 

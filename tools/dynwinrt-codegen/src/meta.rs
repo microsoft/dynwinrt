@@ -838,6 +838,7 @@ pub fn resolve_dependencies(
         existing_interfaces,
         existing_enums,
         false,
+        false,
         true,
         |_| Vec::new(),
     )
@@ -858,6 +859,7 @@ pub fn resolve_dependencies_with_projection(
         existing_enums,
         false,
         true,
+        true,
         projection_dependencies,
     )
 }
@@ -876,6 +878,7 @@ pub fn resolve_python_dependencies(
         existing_enums,
         true,
         true,
+        true,
         |_| Vec::new(),
     )
 }
@@ -885,7 +888,8 @@ fn resolve_dependencies_impl(
     classes: &[ClassMeta],
     existing_interfaces: &[InterfaceMeta],
     existing_enums: &[TypeMeta],
-    include_inheritance: bool,
+    include_class_bases: bool,
+    include_interface_bases: bool,
     preserve_semantic_identity: bool,
     projection_dependencies: fn(&InterfaceMeta) -> Vec<TypeMeta>,
 ) -> ResolvedDeps {
@@ -932,7 +936,7 @@ fn resolve_dependencies_impl(
         &known,
         &mut worklist,
         &mut param_worklist,
-        include_inheritance,
+        include_class_bases,
         preserve_semantic_identity,
     );
     collect_all_refs_from_interfaces(
@@ -940,7 +944,7 @@ fn resolve_dependencies_impl(
         &known,
         &mut worklist,
         &mut param_worklist,
-        include_inheritance,
+        include_interface_bases,
         preserve_semantic_identity,
     );
     param_worklist.extend(existing_interfaces.iter().flat_map(projection_dependencies));
@@ -1063,7 +1067,7 @@ fn resolve_dependencies_impl(
             &known,
             &mut worklist,
             &mut param_worklist,
-            include_inheritance,
+            include_class_bases,
             preserve_semantic_identity,
         );
         collect_all_refs_from_interfaces(
@@ -1071,7 +1075,7 @@ fn resolve_dependencies_impl(
             &known,
             &mut worklist,
             &mut param_worklist,
-            include_inheritance,
+            include_interface_bases,
             preserve_semantic_identity,
         );
         param_worklist.extend(new_interfaces.iter().flat_map(projection_dependencies));

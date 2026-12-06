@@ -9,6 +9,7 @@ pub mod ir;
 pub mod lifetime;
 pub(crate) mod method;
 pub(crate) mod naming;
+pub(crate) mod nullability;
 pub mod project;
 pub mod render;
 pub(crate) mod signature;

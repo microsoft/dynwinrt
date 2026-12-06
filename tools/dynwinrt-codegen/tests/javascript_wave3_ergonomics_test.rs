@@ -1,0 +1,490 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! End-to-end codegen, strict TypeScript (`tsc --noEmit --strict`), and live
+//! Windows runtime tests for Wave 3-5 JS/TS ergonomics:
+//! - B17: Object `.d.ts` tightening (`DynWinRtObjectInput` / `DynWinRtValue | null`),
+//!        `toWinrtObject`, `unboxObject`, `PropertyType`, `objectValueView`
+//! - B24: `documented_nulls`, `Try*`, and `contract_nullable_outputs` in `.d.ts`
+//! - C05: Scoped zero-copy `IBuffer.withByteView` / `Buffer.withByteView`
+//! - C03: Full scalar TypedArray parameters in codegen
+//! - C13: Standalone interface `required_interfaces` flattening (`IPropertySet`)
+//! - C15: JS `Map` inputs for `IIterable<IKeyValuePair<K, V>>` (`NotificationData`)
+//! - C10: `IMap.create(map)` overload alongside `IMap.create(keys, values)`
+//! - B12: `projectAs` interface support & removal of `any` in `from()` / `as()`
+//! - B02: `DateTime` / `TimeSpan` helpers with generated `Calendar` & `PropertyValue`
+
+mod support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn workspace_root() -> PathBuf {
+    support::repo_root()
+}
+
+fn generate_wave3_sdk_slice(winmd: &Path, out_dir: &Path) {
+    let classes = [
+        "Windows.Foundation.Uri",
+        "Windows.Foundation.PropertyValue",
+        "Windows.Foundation.Collections.PropertySet",
+        "Windows.Foundation.Collections.IPropertySet",
+        "Windows.Foundation.Collections.StringMap",
+        "Windows.Storage.Streams.Buffer",
+        "Windows.Storage.Streams.DataWriter",
+        "Windows.Security.Cryptography.CryptographicBuffer",
+        "Windows.UI.Notifications.NotificationData",
+        "Windows.Data.Xml.Dom.XmlDocument",
+        "Windows.Devices.Sensors.Accelerometer",
+        "Windows.Devices.Geolocation.GeoboundingBox",
+        "Windows.Storage.StorageFolder",
+        "Windows.Globalization.Calendar",
+    ]
+    .join(",");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(winmd)
+        .args(["--class-name", &classes, "--output"])
+        .arg(out_dir)
+        .output()
+        .expect("run dynwinrt-codegen");
+    assert!(
+        status.status.success(),
+        "dynwinrt-codegen failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&status.stdout),
+        String::from_utf8_lossy(&status.stderr)
+    );
+}
+
+#[test]
+fn wave3_generated_declarations_pass_strict_tsc_positive_and_negative_checks() {
+    let Some(winmd) = support::resolve_windows_winmd() else {
+        eprintln!("Skipping: Windows.winmd not found");
+        return;
+    };
+    let Some(tsc) = support::resolve_tsc() else {
+        eprintln!("Skipping: tsc not found");
+        return;
+    };
+
+    let temp = support::TempDir::new("wave3-js-ergonomics-dts");
+    let dir = temp.path();
+    generate_wave3_sdk_slice(&winmd, dir);
+    support::write_winrt_runtime_stub(dir);
+
+    let iproperty_set_dts =
+        fs::read_to_string(dir.join("windows/foundation/collections/IPropertySet.d.ts"))
+            .expect("IPropertySet.d.ts must be generated");
+    assert!(
+        iproperty_set_dts.contains("get(key: string): DynWinRtValue | null | undefined;"),
+        "IPropertySet must flatten IMap<String, Object>:\n{iproperty_set_dts}"
+    );
+    assert!(
+        iproperty_set_dts.contains("set(key: string, value: DynWinRtObjectInput): this;"),
+        "IPropertySet must flatten IMap.set:\n{iproperty_set_dts}"
+    );
+    assert!(
+        iproperty_set_dts.contains("onMapChanged("),
+        "IPropertySet must flatten IObservableMap.onMapChanged:\n{iproperty_set_dts}"
+    );
+    assert!(
+        iproperty_set_dts
+            .contains("[Symbol.iterator](): IterableIterator<[string, DynWinRtValue | null]>;"),
+        "IPropertySet iterator must yield [string, DynWinRtValue | null] tuples:\n{iproperty_set_dts}"
+    );
+
+    let consumer = r#"
+import {
+    DynWinRtValue,
+    PropertyType,
+    objectValueView,
+    toWinrtObject,
+    typedPropertyValue,
+    unboxObject,
+} from '@microsoft/dynwinrt';
+import {
+    Accelerometer,
+    Calendar,
+    CryptographicBuffer,
+    DataWriter,
+    GeoboundingBox,
+    IBuffer,
+    IMap_String_Object,
+    IMap_String_String,
+    IPropertySet,
+    IStringable,
+    NotificationData,
+    PropertySet,
+    PropertyValue,
+    StorageFolder,
+    StringMap,
+    Uri,
+    XmlDocument,
+    createProjectedLifetimeScope,
+    projectAs,
+    releaseProjected,
+} from './index.js';
+import { Buffer as WinRtBuffer } from './windows/storage/streams/Buffer.js';
+
+function checkB17AndC13(ps: PropertySet, ips: IPropertySet, uri: Uri, raw: DynWinRtValue): void {
+    // B17: Object inputs accept DynWinRtValue, generated wrappers (DynWinRtObject), or null.
+    ps.set('uri', uri);
+    ps.set('raw', raw);
+    ps.set('nil', null);
+    ps.set('num', toWinrtObject(42, PropertyType.Int32));
+    const readVal: DynWinRtValue | null | undefined = ps.get('num');
+    const unboxed = unboxObject(readVal);
+    void unboxed;
+
+    // @ts-expect-error B17: raw JS number rejected for WinRT Object input.
+    ps.set('badNum', 42);
+    // @ts-expect-error B17: raw JS string rejected for WinRT Object input.
+    ps.set('badStr', 'hello');
+    // @ts-expect-error B17: plain object literal rejected for WinRT Object input.
+    ps.set('badObj', { _obj: raw });
+
+    // C13: IPropertySet is a full usable map + observable map + compatible with objectValueView.
+    ips.set('uri', uri);
+    ips.set('boxed', toWinrtObject('ok'));
+    const ipsRead: DynWinRtValue | null | undefined = ips.get('uri');
+    const ipsHas: boolean = ips.has('uri');
+    const ipsDeleted: boolean = ips.delete('uri');
+    const ipsSize: number = ips.size;
+    const ipsLen: number = ips.length;
+    for (const [k, v] of ips) {
+        const key: string = k;
+        const val: DynWinRtValue | null = v;
+        void [key, val];
+    }
+    const unsub: () => void = ips.onMapChanged((_sender, _args) => {});
+    ips.offMapChanged(unsub);
+    const ipsView = objectValueView(ips);
+    ipsView.set('host', 'example.com');
+    ipsView.set('port', 443, PropertyType.UInt32);
+    ipsView.set('tag', typedPropertyValue(PropertyType.Single, 1.5));
+    // @ts-expect-error B17: plain number rejected on MutableObjectValueView.set without PropertyType.
+    ipsView.set('ambiguous', 100);
+
+    const ro = ps.getView();
+    if (ro !== null) {
+        const roView = objectValueView(ro);
+        const roVal = roView.get('host');
+        // @ts-expect-error B17: read-only ObjectValueView has no set method.
+        roView.set('x', 'y');
+        void roVal;
+    }
+
+    void [ipsRead, ipsHas, ipsDeleted, ipsSize, ipsLen];
+}
+
+async function checkB24(
+    doc: XmlDocument,
+    folder: StorageFolder,
+    writer: DataWriter,
+): Promise<void> {
+    const accel: Accelerometer | null = Accelerometer.getDefault();
+    // @ts-expect-error B24: documented-null static method requires null check.
+    const unsafeAccel: Accelerometer = Accelerometer.getDefault();
+
+    const asyncAccel: Accelerometer | null = await Accelerometer.fromIdAsync('id');
+    // @ts-expect-error B24: documented-null async result requires null check.
+    const unsafeAsyncAccel: Accelerometer = await Accelerometer.fromIdAsync('id');
+
+    const root = doc.documentElement;
+    // @ts-expect-error B24: documented-null property requires null check.
+    const unsafeTag: string = doc.documentElement.tagName;
+    const safeTag: string = root !== null ? root.tagName : '';
+
+    const bounds = GeoboundingBox.tryCompute([]);
+    // @ts-expect-error B24: Try* method requires null check.
+    const unsafeBounds: GeoboundingBox = GeoboundingBox.tryCompute([]);
+
+    const item = await folder.tryGetItemAsync('missing.txt');
+    // @ts-expect-error B24: Try* async method requires null check.
+    const unsafeItem: NonNullable<typeof item> = await folder.tryGetItemAsync('missing.txt');
+
+    const stream = writer.detachStream();
+    // @ts-expect-error B24: documented-null DetachStream requires null check.
+    const unsafeStream: NonNullable<typeof stream> = writer.detachStream();
+
+    void [accel, unsafeAccel, asyncAccel, unsafeAsyncAccel, safeTag, unsafeTag, bounds, unsafeBounds, item, unsafeItem, stream, unsafeStream];
+}
+
+function checkC05AndC03(rawBuf: IBuffer, clsBuf: WinRtBuffer): void {
+    const a: number = rawBuf.withByteView((view: Uint8Array) => view.byteLength);
+    const b: string = clsBuf.withByteView((view: Uint8Array) => String(view[0] ?? 0));
+
+    PropertyValue.createUInt8Array(new Uint8Array([1, 2]));
+    PropertyValue.createInt16Array(new Int16Array([-1, 2]));
+    PropertyValue.createUInt16Array(new Uint16Array([1, 2]));
+    PropertyValue.createInt32Array(new Int32Array([-1, 2]));
+    PropertyValue.createUInt32Array(new Uint32Array([1, 2]));
+    PropertyValue.createInt64Array(new BigInt64Array([-1n, 2n]));
+    PropertyValue.createUInt64Array(new BigUint64Array([1n, 2n]));
+    PropertyValue.createSingleArray(new Float32Array([0.5, 1.5]));
+    PropertyValue.createDoubleArray(new Float64Array([0.5, 1.5]));
+    // @ts-expect-error C03: mismatched TypedArray rejected for Int32Array param.
+    PropertyValue.createInt32Array(new Float32Array([1.5]));
+
+    void [a, b];
+}
+
+function checkC15AndC10(): void {
+    const n1 = new NotificationData(new Map([['a', '1']]));
+    const n2 = new NotificationData(new Map([['a', '1']]), 3);
+    const m1: IMap_String_String = IMap_String_String.create(new Map([['k', 'v']]));
+    const m2: IMap_String_String = IMap_String_String.create(['k'], ['v']);
+    const m3: IMap_String_Object = IMap_String_Object.create(
+        new Map([['k', toWinrtObject(1, PropertyType.Int32)]]),
+    );
+    // @ts-expect-error C10 + B17: IMap_String_Object.create(Map) rejects unboxed number values.
+    IMap_String_Object.create(new Map([['k', 1]]));
+    void [n1, n2, m1, m2, m3];
+}
+
+function checkB12AndB02(uri: Uri, ps: PropertySet, raw: DynWinRtValue, sm: StringMap, cal: Calendar): void {
+    const scope = createProjectedLifetimeScope();
+    const s1: IStringable = projectAs(uri, IStringable);
+    const s2: IStringable = projectAs(raw, IStringable);
+    const ips: IPropertySet = projectAs(ps, IPropertySet);
+    const s3: IStringable = IStringable.from(uri);
+    const s4: IStringable = uri.as(IStringable);
+    // @ts-expect-error B12: projectAs rejects non-generated JS classes.
+    projectAs(raw, Date);
+    // @ts-expect-error B12: IStringable.from rejects raw primitives.
+    IStringable.from(42);
+    // @ts-expect-error B12: uri.as rejects incompatible from(obj: string) signature.
+    uri.as({ from: (_x: string) => _x });
+    // @ts-expect-error B17: StringMap is not an Object-valued map.
+    objectValueView(sm);
+
+    const dt = cal.getDateTime();
+    cal.setDateTime(dt);
+
+    releaseProjected(s4);
+    releaseProjected(s3);
+    releaseProjected(ips);
+    releaseProjected(s2);
+    releaseProjected(s1);
+    scope.dispose();
+}
+
+void [checkB17AndC13, checkB24, checkC05AndC03, checkC15AndC10, checkB12AndB02, CryptographicBuffer];
+"#;
+
+    fs::write(dir.join("consumer.ts"), consumer).expect("write consumer.ts");
+    support::run_strict_tsc(&tsc, dir);
+}
+
+#[test]
+fn wave3_generated_bindings_execute_live_windows_apis() {
+    let Some(winmd) = support::resolve_windows_winmd() else {
+        eprintln!("Skipping: Windows.winmd not found");
+        return;
+    };
+    let js_pkg = workspace_root().join("bindings").join("js");
+    if !js_pkg.join("dist").join("winrt.js").is_file() {
+        eprintln!("Skipping live Node execution: bindings/js/dist/winrt.js not built");
+        return;
+    }
+
+    let temp = support::TempDir::new("wave3-js-ergonomics-live");
+    let dir = temp.path();
+    generate_wave3_sdk_slice(&winmd, dir);
+
+    // Link @microsoft/dynwinrt to the local bindings/js package.
+    let scope_dir = dir.join("node_modules").join("@microsoft");
+    fs::create_dir_all(&scope_dir).expect("create node_modules/@microsoft");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&js_pkg, scope_dir.join("dynwinrt"))
+        .expect("symlink @microsoft/dynwinrt");
+
+    let script = r#"
+'use strict';
+const assert = require('node:assert/strict');
+const {
+    PropertyType,
+    dateToWinrtDateTime,
+    msToWinrtTimeSpan,
+    objectValueView,
+    roInitialize,
+    toWinrtObject,
+    typedPropertyValue,
+    unboxObject,
+    winrtDateTimeToDate,
+    winrtTimeSpanToMs,
+} = require('@microsoft/dynwinrt');
+const {
+    Calendar,
+    CryptographicBuffer,
+    IMap_String_Object,
+    IMap_String_String,
+    IPropertySet,
+    IStringable,
+    NotificationData,
+    PropertySet,
+    PropertyValue,
+    StringMap,
+    Uri,
+    createProjectedLifetimeScope,
+    projectAs,
+    releaseProjected,
+} = require('./index.js');
+const { Buffer: WinRtBuffer } = require('./windows/storage/streams/Buffer.js');
+
+roInitialize(1);
+
+const scope = createProjectedLifetimeScope();
+try {
+    // B12: projectAs works for standalone interfaces + tracks in ProjectedLifetimeScope.
+    const uri = new Uri('https://example.com/wave3');
+    const str1 = projectAs(uri, IStringable);
+    assert.equal(str1.toString(), 'https://example.com/wave3');
+    const str2 = IStringable.from(uri);
+    assert.equal(str2.toString(), 'https://example.com/wave3');
+    // Callable function wrappers with `_obj` (like WinRT delegate callables) unwrap cleanly in `IFoo.from` and stay alive in `objectValueView.set`.
+    const fnWrapper = Object.assign(() => {}, { _obj: uri._obj });
+    const strFromFn = IStringable.from(fnWrapper);
+    assert.equal(strFromFn.toString(), 'https://example.com/wave3');
+    releaseProjected(strFromFn);
+    assert.throws(() => projectAs(uri, Array), /generated runtime class or interface/);
+
+    // C13 + B17: IPropertySet flattened map + objectValueView (mutable & read-only).
+    const ps = new PropertySet();
+    const ips = projectAs(ps, IPropertySet);
+    const events = [];
+    const unsub = ips.onMapChanged((_sender, args) => {
+        events.push(args);
+    });
+    const view = objectValueView(ips);
+    assert.equal(view.raw, ips);
+    view.set('name', 'dynwinrt');
+    view.set('port', 8080, PropertyType.UInt32);
+    view.set('scale', typedPropertyValue(PropertyType.Single, 1.5));
+    view.set('uri', uri);
+    view.set('fnWrapper', fnWrapper);
+    assert.equal(fnWrapper._obj.isNull(), false);
+    assert.equal(ips.delete('fnWrapper'), true);
+    assert.equal(ips.size, 4);
+    assert.equal(ips.length, 4);
+    assert.equal(view.get('name'), 'dynwinrt');
+    assert.equal(view.get('port'), 8080);
+    assert.equal(view.get('scale'), 1.5);
+    const rawUri = view.get('uri');
+    assert.equal(projectAs(rawUri, Uri).host, 'example.com');
+    rawUri.release();
+
+    // preserveType round-trip through objectValueView.
+    const preservedView = objectValueView(ips, { preserveType: true });
+    const preservedPort = preservedView.get('port');
+    assert.equal(preservedPort.propertyType, PropertyType.UInt32);
+    assert.equal(preservedPort.value, 8080);
+    preservedView.set('portCopy', preservedPort);
+    assert.equal(preservedView.get('portCopy').propertyType, PropertyType.UInt32);
+
+    // Iteration over IPropertySet yields [string, DynWinRtValue | null] tuples.
+    const keys = [...ips].map(([k]) => k).sort();
+    assert.deepEqual(keys, ['name', 'port', 'portCopy', 'scale', 'uri']);
+    assert.equal(ips.delete('portCopy'), true);
+    assert.equal(ips.delete('nonexistent'), false);
+    ips.offMapChanged(unsub);
+
+    // Read-only IMapView via objectValueView.
+    const roMap = ps.getView();
+    const roView = objectValueView(roMap);
+    assert.equal(roView.get('name'), 'dynwinrt');
+    assert.equal(roView.get('missing'), undefined);
+    assert.equal(typeof roView.set, 'undefined');
+
+    // Non-Object map (StringMap) rejected by objectValueView.
+    const sm = new StringMap();
+    assert.throws(() => objectValueView(sm), /not a map with Object values/);
+
+    // C15: JS Map input for IIterable<IKeyValuePair<String, String>>.
+    const notif1 = new NotificationData(new Map([['phase', 'build'], ['target', 'js']]));
+    assert.equal(notif1.values.get('phase'), 'build');
+    assert.equal(notif1.values.get('target'), 'js');
+    const notif2 = new NotificationData(new Map([['step', 'verify']]), 9);
+    assert.equal(notif2.values.get('step'), 'verify');
+    assert.equal(notif2.sequenceNumber, 9);
+
+    // C10: IMap.create(Map) AND backward-compatible IMap.create(keys, values).
+    const mapFromJsMap = IMap_String_String.create(new Map([['a', '1'], ['b', '2']]));
+    assert.equal(mapFromJsMap.size, 2);
+    assert.equal(mapFromJsMap.get('a'), '1');
+    assert.equal(mapFromJsMap.get('b'), '2');
+    const mapFromArrays = IMap_String_String.create(['x'], ['9']);
+    assert.equal(mapFromArrays.get('x'), '9');
+    const boxedOne = toWinrtObject(1, PropertyType.Int32);
+    try {
+        const objMap = IMap_String_Object.create(new Map([['one', boxedOne]]));
+        assert.equal(objectValueView(objMap).get('one'), 1);
+    } finally {
+        boxedOne.release();
+    }
+
+    // C05: IBuffer / Buffer zero-copy withByteView.
+    const buf = WinRtBuffer.fromBuffer(new Uint8Array([10, 20, 30, 40]));
+    let leaked;
+    const total = buf.withByteView((bytes) => {
+        leaked = bytes;
+        bytes[2] = 99;
+        return bytes[0] + bytes[1] + bytes[2] + bytes[3];
+    });
+    assert.equal(total, 169);
+    assert.equal(leaked.buffer.detached, true);
+    assert.deepEqual([...buf.toBuffer()], [10, 20, 99, 40]);
+
+    const randBuf = CryptographicBuffer.generateRandom(16);
+    assert.equal(randBuf.withByteView((bytes) => bytes.byteLength), 16);
+
+    // C03: Scalar TypedArrays passed directly to generated WinRT methods.
+    const pvI32 = PropertyValue.createInt32Array(new Int32Array([-7, 0, 42]));
+    assert.deepEqual(unboxObject(pvI32), [-7, 0, 42]);
+    pvI32.release();
+    const pvF32 = PropertyValue.createSingleArray(new Float32Array([0.5, -1.25]));
+    assert.deepEqual(unboxObject(pvF32), [0.5, -1.25]);
+    pvF32.release();
+    const pvI64 = PropertyValue.createInt64Array(new BigInt64Array([-(1n << 60n), 9n]));
+    assert.deepEqual(unboxObject(pvI64), [-(1n << 60n), 9n]);
+    pvI64.release();
+
+    // B02: DateTime / TimeSpan helpers with real Windows Calendar & PropertyValue.
+    const cal = new Calendar();
+    const targetDate = new Date('2026-07-04T15:30:00.000Z');
+    cal.setDateTime(dateToWinrtDateTime(targetDate));
+    const readBack = winrtDateTimeToDate(cal.getDateTime());
+    assert.equal(readBack.toISOString(), targetDate.toISOString());
+
+    const pvSpan = PropertyValue.createTimeSpan(msToWinrtTimeSpan(1250));
+    assert.equal(winrtTimeSpanToMs(unboxObject(pvSpan)), 1250);
+    pvSpan.release();
+
+    releaseProjected(str1);
+    releaseProjected(str2);
+} finally {
+    scope.dispose();
+}
+console.log('wave3-live-ok');
+"#;
+
+    let script_path = dir.join("run_live.cjs");
+    fs::write(&script_path, script).expect("write run_live.cjs");
+    let output = Command::new("node")
+        .arg(&script_path)
+        .current_dir(&dir)
+        .output()
+        .expect("run live Wave 3-5 Node script");
+    assert!(
+        output.status.success(),
+        "Live Node Wave 3-5 verification failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("wave3-live-ok"),
+        "missing wave3-live-ok marker"
+    );
+}
