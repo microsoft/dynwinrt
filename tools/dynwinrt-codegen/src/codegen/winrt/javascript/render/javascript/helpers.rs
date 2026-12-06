@@ -454,9 +454,13 @@ fn argument_kind_condition(
                     other => *other,
                 })
                 .collect();
+            let has_same_inner_peer = inner_peers
+                .iter()
+                .any(|peer_inner| !kind_distinguishes(Some(inner.as_ref()), *peer_inner));
             let mut parts = Vec::new();
-            if let Some(inner_cond) =
-                argument_kind_condition(index, inner, &inner_peers, allow_qi_probe)
+            if !has_same_inner_peer
+                && let Some(inner_cond) =
+                    argument_kind_condition(index, inner, &inner_peers, allow_qi_probe)
             {
                 parts.push(inner_cond);
             }
@@ -567,9 +571,21 @@ fn kind_distinguishes(current: Option<&JsArgumentKind>, peer: Option<&JsArgument
         (Some(a), Some(b)) if a == b => false,
         (Some(JsArgumentKind::BigInt { .. }), Some(JsArgumentKind::BigInt { .. })) => false,
         (
-            Some(JsArgumentKind::Reference { inner: a, .. }),
-            Some(JsArgumentKind::Reference { inner: b, .. }),
-        ) => kind_distinguishes(Some(a), Some(b)),
+            Some(JsArgumentKind::Reference {
+                inner: a,
+                wrapper: wa,
+                iid_expr: ia,
+            }),
+            Some(JsArgumentKind::Reference {
+                inner: b,
+                wrapper: wb,
+                iid_expr: ib,
+            }),
+        ) => {
+            kind_distinguishes(Some(a), Some(b))
+                || (wa.is_some() && wa != wb)
+                || (ia.is_some() && ia != ib)
+        }
         (Some(JsArgumentKind::Object), other) if is_object_like_kind(other) => false,
         (Some(JsArgumentKind::Struct(fields)), Some(JsArgumentKind::Struct(other))) => {
             fields.iter().any(|field| !other.contains(field))
@@ -613,6 +629,16 @@ fn is_lossy_distinction(current: Option<&JsArgumentKind>, peer: Option<&JsArgume
             other => other,
         }
     }
+    if matches!(
+        (current, peer),
+        (
+            Some(JsArgumentKind::Reference { .. }),
+            Some(JsArgumentKind::Reference { .. })
+        )
+    ) && !kind_distinguishes(unwrap_ref(current), unwrap_ref(peer))
+    {
+        return true;
+    }
     let pair_overlaps = |a: Option<&JsArgumentKind>, b: Option<&JsArgumentKind>| {
         matches!(
             (unwrap_ref(a), unwrap_ref(b)),
@@ -641,7 +667,9 @@ fn broad_fallback_condition(
     let mut clauses = vec![suffix_cond];
     for param_index in 0..candidate.required_count {
         let current = candidate.kind_at(param_index);
-        if is_object_like_kind(current) {
+        if is_object_like_kind(current)
+            && !matches!(current, Some(JsArgumentKind::Reference { .. }))
+        {
             continue;
         }
         let conflicting: Vec<Option<&JsArgumentKind>> = earlier_peers
@@ -652,27 +680,36 @@ fn broad_fallback_condition(
         if conflicting.is_empty() {
             continue;
         }
-        if let Some(kind) = current
-            && let Some(cond) = argument_kind_condition(param_index, kind, &conflicting, false)
-            && !clauses.contains(&cond)
-        {
-            clauses.push(cond);
+        if let Some(kind) = current {
+            let cond = match kind {
+                JsArgumentKind::Reference { .. } => {
+                    argument_kind_condition(param_index, kind, &[], false)
+                }
+                _ => argument_kind_condition(param_index, kind, &conflicting, false),
+            };
+            if let Some(cond) = cond
+                && !clauses.contains(&cond)
+            {
+                clauses.push(cond);
+            }
         }
     }
     let combined = clauses.join(" && ");
     (exact_cond != Some(combined.as_str())).then_some(combined)
 }
 
-fn same_arity_condition(
+fn same_arity_condition_inner(
     candidate: &DispatchCandidate<'_>,
     peers: &[&DispatchCandidate<'_>],
     allow_qi_probe: bool,
-) -> Option<(String, bool)> {
+    skip_param: Option<usize>,
+) -> Option<(String, bool, Vec<usize>)> {
     if peers.is_empty() {
-        return Some((String::new(), false));
+        return Some((String::new(), false, Vec::new()));
     }
     let mut unresolved: Vec<&DispatchCandidate<'_>> = peers.to_vec();
     let mut clauses = Vec::new();
+    let mut used_params = Vec::new();
     let mut used_qi_probe = false;
 
     // Pass 1: resolve peers using lossless parameter distinctions first so that
@@ -683,6 +720,9 @@ fn same_arity_condition(
     // Pass 2: fall back to narrowing tie-breakers only for peers still unresolved.
     for allow_lossy in [false, true] {
         for param_index in 0..candidate.required_count {
+            if skip_param == Some(param_index) {
+                continue;
+            }
             if unresolved.is_empty() {
                 break;
             }
@@ -716,6 +756,7 @@ fn same_arity_condition(
                     used_qi_probe = true;
                 }
                 clauses.push(cond);
+                used_params.push(param_index);
                 unresolved.retain(|peer| !matches_pass(peer.kind_at(param_index)));
             } else {
                 let mut negated_kinds: Vec<&JsArgumentKind> = Vec::new();
@@ -731,6 +772,7 @@ fn same_arity_condition(
                 if negated_kinds.is_empty() {
                     continue;
                 }
+                used_params.push(param_index);
                 unresolved.retain(|peer| {
                     peer.kind_at(param_index)
                         .is_none_or(|kind| !negated_kinds.contains(&kind))
@@ -739,10 +781,39 @@ fn same_arity_condition(
         }
     }
     if unresolved.is_empty() {
-        Some((clauses.join(" && "), used_qi_probe))
+        Some((clauses.join(" && "), used_qi_probe, used_params))
     } else {
         None
     }
+}
+
+fn same_arity_condition(
+    candidate: &DispatchCandidate<'_>,
+    peers: &[&DispatchCandidate<'_>],
+    allow_qi_probe: bool,
+) -> Option<(String, bool)> {
+    let (primary_cond, mut used_qi_probe, used_params) =
+        same_arity_condition_inner(candidate, peers, allow_qi_probe, None)?;
+    // When a single nullable parameter resolved all peers (and at least one peer is
+    // also nullable at that slot), passing `null` there would miss `primary_cond`.
+    // If another parameter can independently resolve the peers, add a null-fallback
+    // disjunction so e.g. `mixed(null, true)` still routes to `(IVector<Int32>, IReference<Boolean>)`.
+    if candidate.required_count >= 2 && used_params.len() == 1 && !primary_cond.is_empty() {
+        let p = used_params[0];
+        if kind_accepts_null(candidate.kind_at(p))
+            && peers.iter().any(|peer| kind_accepts_null(peer.kind_at(p)))
+            && let Some((alt_cond, alt_qi, _)) =
+                same_arity_condition_inner(candidate, peers, allow_qi_probe, Some(p))
+            && !alt_cond.is_empty()
+        {
+            used_qi_probe |= alt_qi;
+            return Some((
+                format!("({primary_cond} || (args[{p}] === null && {alt_cond}))"),
+                used_qi_probe,
+            ));
+        }
+    }
+    Some((primary_cond, used_qi_probe))
 }
 
 fn emit_dispatch_call(

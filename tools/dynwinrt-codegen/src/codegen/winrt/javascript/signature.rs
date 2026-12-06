@@ -561,13 +561,20 @@ fn wrap_arg_impl(
                             &context.projected_parameterized_name(&namespace, &name, &piid, &args),
                         );
                         let release = ref_marker("releaseProjected");
-                        let without_scope = ref_marker("withoutProjectedLifetimeScope");
                         // GetView owns a separate snapshot; QI cannot manufacture that identity.
-                        // Keep the temporary snapshot outside any active ProjectedLifetimeScope so
-                        // releasing it later does not leave stale entries until scope.dispose().
+                        // When `own_fn` is present (e.g. collection `.create()`), `_owned` releases
+                        // the snapshot deterministically in `finally`, so keep it out of any active
+                        // `ProjectedLifetimeScope`. For ordinary method calls (`own_fn == None`),
+                        // leave it tracked so `scope.dispose()` releases the temporary snapshot.
+                        let get_view_expr = if own_fn.is_some() {
+                            let without_scope = ref_marker("withoutProjectedLifetimeScope");
+                            format!("{without_scope}(() => map.getView()._obj)")
+                        } else {
+                            "map.getView()._obj".to_string()
+                        };
                         mark_owned(
                             format!(
-                                "((value) => {{ let map; try {{ map = {source}.from(value); return {without_scope}(() => map.getView()._obj); }} finally {{ if (map) {release}(map); value.release(); }} }})({map})"
+                                "((value) => {{ let map; try {{ map = {source}.from(value); return {get_view_expr}; }} finally {{ if (map) {release}(map); value.release(); }} }})({map})"
                             ),
                             own_fn,
                         )

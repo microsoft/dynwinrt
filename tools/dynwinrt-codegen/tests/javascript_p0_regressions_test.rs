@@ -3301,3 +3301,277 @@ assert.equal(opReleased, 1, 'op must be released on sync setup throw');
         serde_json::to_string(&vec_map_view_js).unwrap(),
     ));
 }
+
+#[test]
+fn review_round5_mapview_scope_gating_broad_reference_constraints_and_iref_same_scalar_overloads() {
+    let iref_piid = "61c17706-2d65-11e0-9ae8-d48564015472";
+    let map_view_piid = "e480ce40-a338-4ada-adcf-272272e48cb9";
+
+    let iref_i32 = TypeMeta::Parameterized {
+        namespace: "Windows.Foundation".into(),
+        name: "IReference`1".into(),
+        piid: iref_piid.into(),
+        args: vec![TypeMeta::I32],
+    };
+    let iref_u32 = TypeMeta::Parameterized {
+        namespace: "Windows.Foundation".into(),
+        name: "IReference`1".into(),
+        piid: iref_piid.into(),
+        args: vec![TypeMeta::U32],
+    };
+    let iref_bool = TypeMeta::Parameterized {
+        namespace: "Windows.Foundation".into(),
+        name: "IReference`1".into(),
+        piid: iref_piid.into(),
+        args: vec![TypeMeta::Bool],
+    };
+    let iref_str = TypeMeta::Parameterized {
+        namespace: "Windows.Foundation".into(),
+        name: "IReference`1".into(),
+        piid: iref_piid.into(),
+        args: vec![TypeMeta::String],
+    };
+    let vec_i32 = TypeMeta::Parameterized {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IVector`1".into(),
+        piid: PIID_IVECTOR.into(),
+        args: vec![TypeMeta::I32],
+    };
+    let map_view_str_i32 = TypeMeta::Parameterized {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IMapView`2".into(),
+        piid: map_view_piid.into(),
+        args: vec![TypeMeta::String, TypeMeta::I32],
+    };
+
+    let class = ClassMeta {
+        namespace: "Test.Review5".into(),
+        name: "EdgeDispatcher".into(),
+        full_name: "Test.Review5.EdgeDispatcher".into(),
+        default_interface: Some(InterfaceMeta {
+            namespace: "Test.Review5".into(),
+            name: "IEdgeDispatcher".into(),
+            iid: "55550000-0000-0000-0000-000000000010".into(),
+            methods: vec![
+                // (1) Normal method taking IMapView<String, Int32> (own_fn == None)
+                MethodMeta {
+                    name: "TakeMapView".into(),
+                    raw_name: "TakeMapView".into(),
+                    vtable_index: 6,
+                    params: vec![param("view", map_view_str_i32.clone())],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                // (2) 3-overload bucket: (string, number) / (IVector<Int32>, IReference<Boolean>) / (IReference<Int32>, IReference<String>)
+                MethodMeta {
+                    name: "Mixed".into(),
+                    raw_name: "MixedStrNum".into(),
+                    vtable_index: 7,
+                    params: vec![param("a", TypeMeta::String), param("b", TypeMeta::I32)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Mixed".into(),
+                    raw_name: "MixedVecBool".into(),
+                    vtable_index: 8,
+                    params: vec![param("a", vec_i32), param("b", iref_bool)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Mixed".into(),
+                    raw_name: "MixedRefRef".into(),
+                    vtable_index: 9,
+                    params: vec![param("a", iref_i32.clone()), param("b", iref_str)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                // (3) Same scalar inner: IReference<Int32> vs IReference<UInt32>
+                MethodMeta {
+                    name: "PickRef".into(),
+                    raw_name: "PickRefI32".into(),
+                    vtable_index: 10,
+                    params: vec![param("value", iref_i32)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "PickRef".into(),
+                    raw_name: "PickRefU32".into(),
+                    vtable_index: 11,
+                    params: vec![param("value", iref_u32)],
+                    return_type: Some(TypeMeta::I32),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let known: HashSet<String> = [
+        "IMap_String_Int32",
+        "IMapView_String_Int32",
+        "IVector_Int32",
+        "IReference_Int32",
+        "IReference_UInt32",
+        "IReference_Boolean",
+        "IReference_String",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    let class_js = render_js::render(&project::project_class(
+        &Default::default(),
+        &class,
+        &known,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+
+    let vec_map_view_iface = InterfaceMeta {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IVector_IMapView_String_Int32".into(),
+        iid: PIID_IVECTOR.into(),
+        methods: vec![MethodMeta {
+            name: "get_Size".into(),
+            raw_name: "get_Size".into(),
+            vtable_index: 7,
+            params: vec![],
+            return_type: Some(TypeMeta::U32),
+            is_property_getter: true,
+            ..Default::default()
+        }],
+        generic_piid: Some(PIID_IVECTOR.into()),
+        generic_args: vec![map_view_str_i32],
+        ..Default::default()
+    };
+    let vec_map_view_js = render_js::render(&project::project_interface(
+        &Default::default(),
+        &vec_map_view_iface,
+        &known,
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+
+    run_node(&format!(
+        r#"
+const assert = require('node:assert/strict');
+const lifetime = __realLifetime;
+
+const mapViews = [];
+class MockVal {{
+  constructor(tag, iids = []) {{ this.tag = tag; this.iids = new Set(iids); this.releases = 0; }}
+  isNull() {{ return false; }}
+  cast(iid) {{
+    if (this.iids.size > 0 && !this.iids.has(iid)) throw new Error('E_NOINTERFACE:' + iid);
+    return new MockVal('cast:' + this.tag + ':' + iid, [iid]);
+  }}
+  release() {{ this.releases++; }}
+  static hstring(v) {{
+    if (typeof v !== 'string') throw new TypeError('hstring requires string, got ' + typeof v);
+    return new MockVal('str:' + v);
+  }}
+  static i32(v) {{ return new MockVal('i32:' + v); }}
+  static u32(v) {{ return new MockVal('u32:' + v); }}
+  static boolValue(v) {{ return new MockVal('bool:' + v); }}
+  static nullValue() {{ return new MockVal('null'); }}
+  static boxReference(p) {{ return new MockVal('box:' + p.tag); }}
+  static createMap() {{ return new MockVal('rawMap'); }}
+  static createVector() {{ return new MockVal('rawVec'); }}
+}}
+class IVector_Int32 {{ constructor(obj) {{ this._obj = obj; }} }}
+class IReference_Int32 {{ constructor(obj) {{ this._obj = obj; }} }}
+class IReference_UInt32 {{ constructor(obj) {{ this._obj = obj; }} }}
+class IReference_Boolean {{ constructor(obj) {{ this._obj = obj; }} }}
+class IReference_String {{ constructor(obj) {{ this._obj = obj; }} }}
+const IMap_String_Int32 = {{
+  from(raw) {{
+    return {{
+      _obj: lifetime.castProjectedValueBorrowed(raw, 'IID_IMap', 'IMap_String_Int32'),
+      getView() {{
+        const viewObj = lifetime.trackProjectedValue(new MockVal('mapView'), 'IMapView_String_Int32');
+        mapViews.push(viewObj);
+        return {{ _obj: viewObj }};
+      }},
+    }};
+  }},
+}};
+
+const IREF_I32_IID = 'param:{iref_piid}:i32';
+const IREF_U32_IID = 'param:{iref_piid}:u32';
+const sig = {{ addIn() {{ return this; }}, addOut() {{ return this; }} }};
+const runtime = {{
+  WinGuid: {{ parse: v => v }},
+  DynWinRtType: {{
+    i32: () => 'i32', u32: () => 'u32', boolType: () => 'bool', hstring: () => 'hstring',
+    parameterized: (piid, args) => ({{ iid: () => 'param:' + piid + ':' + args.join(',') }}),
+    registerInterface: () => ({{
+      addMethod() {{ return this; }},
+      method: slot => ({{ invoke: () => ({{ toNumber: () => slot }}) }}),
+    }}),
+  }},
+  DynWinRtMethodSig: function() {{ return sig; }},
+  DynWinRtValue: MockVal,
+}};
+
+const req = (id) => {{
+  if (id === '@microsoft/dynwinrt') return runtime;
+  if (id === './lifetime.js') return lifetime;
+  if (id === './IMap_String_Int32.js') return {{ IMap_String_Int32 }};
+  if (id === './IVector_Int32.js') return {{ IVector_Int32 }};
+  if (id === './IReference_Int32.js') return {{ IReference_Int32 }};
+  if (id === './IReference_UInt32.js') return {{ IReference_UInt32 }};
+  if (id === './IReference_Boolean.js') return {{ IReference_Boolean }};
+  if (id === './IReference_String.js') return {{ IReference_String }};
+  return {{}};
+}};
+
+const classMod = {{}};
+const vecMod = {{}};
+new Function('exports', 'require', {})(classMod, req);
+new Function('exports', 'require', {})(vecMod, req);
+
+const disp = Object.assign(Object.create(classMod.EdgeDispatcher.prototype), {{ _obj: {{}} }});
+
+// (1a) own_fn == None: ordinary method call inside ProjectedLifetimeScope MUST track and dispose MapView snapshot
+const scopeMethod = lifetime.createProjectedLifetimeScope();
+assert.equal(disp.takeMapView(new Map([['k', 1]])), 6);
+assert.equal(mapViews.length, 1);
+assert.equal(mapViews[0].releases, 0, 'ordinary method call leaves MapView alive until scope.dispose()');
+scopeMethod.dispose();
+assert.equal(mapViews[0].releases, 1, 'scope.dispose() must release ordinary method MapView snapshot');
+
+// (1b) own_fn == Some: collection .create() inside ProjectedLifetimeScope MUST NOT track/double-release MapView snapshot
+const scopeCreate = lifetime.createProjectedLifetimeScope();
+const vec = vecMod.IVector_IMapView_String_Int32.create([new Map([['k', 1]])]);
+assert.equal(mapViews.length, 2);
+assert.equal(mapViews[1].releases, 1, 'collection create() releases temporary MapView in finally');
+scopeCreate.dispose();
+assert.equal(mapViews[1].releases, 1, 'scope.dispose() must NOT double-release create() MapView snapshot');
+assert.equal(vec._obj.releases, 1);
+
+// (2) 3-overload bucket: (string, number) / (IVector<Int32>, IReference<Boolean>) / (IReference<Int32>, IReference<String>)
+assert.equal(disp.mixed('a', 1), 7, 'mixed(string, number) hits slot 7');
+assert.equal(disp.mixed([1, 2], true), 8, 'mixed(array, boolean) hits slot 8');
+assert.equal(disp.mixed([1, 2], null), 8, 'mixed(array, null) hits slot 8');
+assert.equal(disp.mixed(null, true), 8, 'mixed(null, true) must route to (IVector<Int32>, IReference<Boolean>) slot 8');
+assert.equal(disp.mixed(42, 'hi'), 9, 'mixed(number, string) hits slot 9');
+assert.equal(disp.mixed(42, null), 9, 'mixed(number, null) hits slot 9');
+assert.equal(disp.mixed(null, 'hi'), 9, 'mixed(null, string) must route to (IReference<Int32>, IReference<String>) slot 9');
+
+// (3) Same scalar inner: IReference<Int32> vs IReference<UInt32>
+assert.equal(disp.pickRef(new IReference_UInt32(new MockVal('u32', [IREF_U32_IID]))), 11, 'IReference_UInt32 wrapper hits slot 11');
+assert.equal(disp.pickRef(new IReference_Int32(new MockVal('i32', [IREF_I32_IID]))), 10, 'IReference_Int32 wrapper hits slot 10');
+assert.equal(disp.pickRef(new MockVal('rawU32', [IREF_U32_IID])), 11, 'raw DynWinRtValue with IReference<UInt32> IID hits Pass 2 slot 11');
+assert.equal(disp.pickRef(42), 10, 'raw scalar falls through cleanly to primary slot 10');
+"#,
+        serde_json::to_string(&class_js).unwrap(),
+        serde_json::to_string(&vec_map_view_js).unwrap(),
+    ));
+}
