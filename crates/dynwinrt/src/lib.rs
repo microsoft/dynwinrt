@@ -12,6 +12,7 @@ pub mod com;
 mod composition;
 mod ibuffer;
 mod interfaces;
+mod memory_buffer;
 mod native_call;
 mod native_callback;
 mod property_value;
@@ -46,7 +47,7 @@ pub mod async_test_fixture;
 mod test_apartment;
 
 pub use crate::apartment::ensure_winrt_apartment;
-pub use crate::array::{ArrayData, RawArrayBacking};
+pub use crate::array::{ArrayData, RawArrayBacking, RawArrayLease, is_strictly_blittable_type};
 pub use crate::composition::{
     LocalOverrideAbi, LocalOverrideInterface, LocalOverrideSizeCallback, LocalOverrideVoidCallback,
     compose_winrt, compose_winrt_with_overrides,
@@ -65,6 +66,14 @@ pub use crate::element_factory::{
     create_element_factory_value,
 };
 pub use crate::ibuffer::{IBufferLease, acquire_ibuffer_lease, copy_from_ibuffer, copy_to_ibuffer};
+pub use crate::memory_buffer::{
+    IID_ICLOSABLE, IID_IMEMORY_BUFFER, IID_IMEMORY_BUFFER_BYTE_ACCESS,
+    IID_IMEMORY_BUFFER_REFERENCE, MemoryBufferLease, acquire_memory_buffer_lease,
+    acquire_memory_buffer_lease_from_buffer, acquire_memory_buffer_lease_from_reference,
+    acquire_memory_buffer_lease_from_reference_with_parent,
+    acquire_memory_buffer_lease_with_parent, active_memory_buffer_lease_count,
+    check_memory_buffer_close_allowed, has_active_memory_buffer_leases,
+};
 pub use crate::metadata_table::{MetadataTable, MethodHandle, TypeHandle, TypeKind, ValueTypeData};
 pub use crate::property_value::{
     PropertyValueData, PropertyValueUnboxResult, box_property_value, unbox_property_value,

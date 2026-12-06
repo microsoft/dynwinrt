@@ -414,3 +414,64 @@ def test_implementation_handle_concurrent_value_waits_cleanly_and_preserves_reen
         assert reentrant_owner.is_closed
         assert not reentrant_handle._projecting
 
+
+def test_concurrent_memory_buffer_and_array_buffer_protocol():
+    """Concurrent IMemoryBuffer/IMemoryBufferReference memoryview acquire/release
+    and DynWinRTArray buffer export/from_buffer across threads are data-race free."""
+    import array as py_array
+
+    iid_factory = WinGUID.parse("fbc4dd2b-245b-11e4-af98-689423260cf8")
+    iid_mem_buf = WinGUID.parse("fbc4dd2a-245b-11e4-af98-689423260cf8")
+    iid_closable = WinGUID.parse("30d5a829-7fa4-4026-83bb-d75bae4ea99e")
+    factory_t = DynWinRTType.register_interface("IMemoryBufferFactory", iid_factory).add_method(
+        "Create",
+        DynWinRTMethodSig().add_in(DynWinRTType.u32_type()).add_out(DynWinRTType.object()),
+    )
+    mem_t = DynWinRTType.register_interface("IMemoryBuffer", iid_mem_buf).add_method(
+        "CreateReference", DynWinRTMethodSig().add_out(DynWinRTType.object())
+    )
+    close_t = DynWinRTType.register_interface("IClosable", iid_closable).add_method(
+        "Close", DynWinRTMethodSig()
+    )
+
+    with RoApartment(1):
+        factory = DynWinRTValue.activation_factory("Windows.Foundation.MemoryBuffer").cast(
+            iid_factory
+        )
+        shared_mem = factory_t.method(6).invoke(factory, [DynWinRTValue.from_u32(64)])
+        shared_ref = mem_t.method(6).invoke(shared_mem.cast(iid_mem_buf), [])
+        shared_arr = DynWinRTArray.from_i32_values(list(range(32)))
+        shared_ba = bytearray(range(64))
+
+        def worker(worker_id: int) -> int:
+            with RoApartment(1):
+                for step in range(30):
+                    with shared_mem.as_memoryview() as mv_m, shared_ref.as_memoryview() as mv_r:
+                        offset = worker_id * 4
+                        mv_m[offset] = (worker_id + step) & 0xFF
+                        assert mv_r[offset] == ((worker_id + step) & 0xFF)
+                    with memoryview(shared_arr) as arr_mv:
+                        assert arr_mv[worker_id] == worker_id
+                    # Mutate shared bytearray from one thread while concurrently
+                    # snapshotting via from_buffer (exercises critical section).
+                    shared_ba[worker_id] = (worker_id + step) & 0xFF
+                    snap_ba = DynWinRTArray.from_buffer(shared_ba, DynWinRTType.u8_type())
+                    assert len(snap_ba) == 64
+                    with memoryview(shared_ba) as shared_mv:
+                        snap_mv = DynWinRTArray.from_buffer(shared_mv, DynWinRTType.u8_type())
+                        assert len(snap_mv) == 64
+                    src = py_array.array("i", [worker_id, step, worker_id + step])
+                    copied = DynWinRTArray.from_buffer(src, DynWinRTType.i32_type())
+                    with memoryview(copied) as copied_mv:
+                        assert copied_mv.tolist() == [worker_id, step, worker_id + step]
+            return worker_id
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            assert list(pool.map(worker, range(4))) == [0, 1, 2, 3]
+
+        close_t.method(6).invoke(shared_ref.cast(iid_closable), [])
+        close_t.method(6).invoke(shared_mem.cast(iid_closable), [])
+        shared_ref.release()
+        shared_mem.release()
+        shared_arr.release()
+

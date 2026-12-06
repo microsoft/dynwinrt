@@ -3,6 +3,7 @@
 
 use pyo3::prelude::*;
 
+mod array_buffer;
 mod async_runtime;
 mod delegate_method;
 mod errors;
