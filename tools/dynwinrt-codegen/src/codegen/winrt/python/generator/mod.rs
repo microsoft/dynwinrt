@@ -370,8 +370,9 @@ def _dynwinrt_collection_item(value, wrap, allow_none, role):
 
 def _dynwinrt_enum(module, name, value):
     enum_type = _dynwinrt_symbol(module, name)
+    raw_new = getattr(enum_type.__new__, '__wrapped__', enum_type.__new__)
     try:
-        return enum_type(value)
+        return raw_new(enum_type, value)
     except ValueError:
         return value
 

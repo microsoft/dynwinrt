@@ -1943,13 +1943,7 @@ impl AsyncOperation {
         let info = self.async_info()?;
         let raw = detach_native(py, info, |info| info.status()).map_err(map_dynwinrt_error)?;
         let enum_cls = py.import("dynwinrt.dynwinrt")?.getattr("AsyncStatus")?;
-        match enum_cls.call1((raw.0,)) {
-            Ok(member) => Ok(member.unbind()),
-            Err(err) if err.is_instance_of::<PyValueError>(py) => {
-                Ok(raw.0.into_pyobject(py)?.into_any().unbind())
-            }
-            Err(err) => Err(err),
-        }
+        Ok(enum_cls.call1((raw.0,))?.unbind())
     }
 
     fn error_code(&self, py: Python<'_>) -> PyResult<i32> {

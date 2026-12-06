@@ -81,7 +81,7 @@ class WwwFormUrlDecoder(_WinRTSequenceMixin, _RuntimeClassBase):
         return _IVectorView_IWwwFormUrlDecoderEntry.method(7).invoke(self._collection_obj, []).to_u32()
 
     def get_at(self, index: int) -> IWwwFormUrlDecoderEntry | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__foundation__i_www_form_url_decoder_entry', 'IWwwFormUrlDecoderEntry')(value))(_IVectorView_IWwwFormUrlDecoderEntry.method(6).invoke(self._collection_obj, [DynWinRTValue.from_u32(index)]))
+        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__foundation__i_www_form_url_decoder_entry', 'IWwwFormUrlDecoderEntry')._from_native(value))(_IVectorView_IWwwFormUrlDecoderEntry.method(6).invoke(self._collection_obj, [DynWinRTValue.from_u32(index)]))
 
     def index_of(self, value: IWwwFormUrlDecoderEntry | None) -> tuple[int, bool]:
         _results = _IVectorView_IWwwFormUrlDecoderEntry.method(8).invoke_all(self._collection_obj, [_dynwinrt_collection_item(value, lambda item: getattr(item, '_obj', item), True, 'collection element')])
@@ -105,7 +105,7 @@ class IVectorView_IWwwFormUrlDecoderEntry(_WinRTSequenceMixin, _InterfaceBase):
         return _IVectorView_IWwwFormUrlDecoderEntry.method(7).invoke(self._obj, []).to_u32()
 
     def get_at(self, index: int) -> IWwwFormUrlDecoderEntry | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__foundation__i_www_form_url_decoder_entry', 'IWwwFormUrlDecoderEntry')(value))(_IVectorView_IWwwFormUrlDecoderEntry.method(6).invoke(self._obj, [DynWinRTValue.from_u32(index)]))
+        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__foundation__i_www_form_url_decoder_entry', 'IWwwFormUrlDecoderEntry')._from_native(value))(_IVectorView_IWwwFormUrlDecoderEntry.method(6).invoke(self._obj, [DynWinRTValue.from_u32(index)]))
 
     def index_of(self, value: IWwwFormUrlDecoderEntry | None) -> tuple[int, bool]:
         _results = _IVectorView_IWwwFormUrlDecoderEntry.method(8).invoke_all(self._obj, [_dynwinrt_collection_item(value, lambda item: getattr(item, '_obj', item), True, 'collection element')])

@@ -29,7 +29,7 @@ class IIterator_IWwwFormUrlDecoderEntry(_WinRTIteratorMixin, _UnsupportedInterfa
 
     @_property
     def current(self) -> IWwwFormUrlDecoderEntry | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__foundation__i_www_form_url_decoder_entry', 'IWwwFormUrlDecoderEntry')(value))(_IIterator_IWwwFormUrlDecoderEntry.method(6).invoke(self._obj, []))
+        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__foundation__i_www_form_url_decoder_entry', 'IWwwFormUrlDecoderEntry')._from_native(value))(_IIterator_IWwwFormUrlDecoderEntry.method(6).invoke(self._obj, []))
 
     @_property
     def has_current(self) -> bool:

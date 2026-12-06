@@ -101,30 +101,33 @@ fn run_mypy_and_pyright(
         let mut paths = std::env::split_paths(&common::python_fixture_search_path(&fixture.0))
             .collect::<Vec<_>>();
         paths.push(common::python_binding_stubs_dir().join("python"));
+        let mut include = vec!["consumer.py".to_string()];
+        if expected_errors == 0 {
+            for pkg in packages {
+                let pkg_dir = common::python_fixture_package(&fixture.0.join(pkg));
+                let rel = pkg_dir
+                    .strip_prefix(&fixture.0)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                include.push(format!("{rel}/**/*.pyi"));
+            }
+        }
         fs::write(
             fixture.0.join("pyrightconfig.json"),
             serde_json::json!({
+                "include": include,
                 "extraPaths": paths,
                 "reportIncompatibleMethodOverride": "error",
             })
             .to_string(),
         )
         .unwrap();
-        let mut cmd = Command::new(&pyright);
-        cmd.arg("--project").arg(&fixture.0);
-        if expected_errors == 0 {
-            for pkg in packages {
-                let pkg_dir = common::python_fixture_package(&fixture.0.join(pkg));
-                for entry in fs::read_dir(&pkg_dir).unwrap() {
-                    let path = entry.unwrap().path();
-                    if path.extension().and_then(|ext| ext.to_str()) == Some("pyi") {
-                        cmd.arg(path);
-                    }
-                }
-            }
-        }
-        cmd.arg(&consumer_path);
-        let output = cmd.output().unwrap();
+        let output = Command::new(&pyright)
+            .arg("--project")
+            .arg(&fixture.0)
+            .output()
+            .unwrap();
         if expected_errors == 0 {
             assert!(
                 output.status.success(),
@@ -916,16 +919,100 @@ fn b25_deprecated_emits_pep702_in_stubs_and_runtime_for_311_to_315() {
         doc: None,
         deprecated: Some("Use NewMode.".into()),
     };
+    let dep_flags = TypeMeta::Enum {
+        namespace: "Synthetic".into(),
+        name: "OldFlags".into(),
+        underlying: Box::new(TypeMeta::U32),
+        members: vec![EnumMember {
+            name: "Read".into(),
+            value: 1,
+            doc: None,
+        }],
+        is_flags: true,
+        doc: None,
+        deprecated: Some("Use NewFlags.".into()),
+    };
+    let dep_iface = InterfaceMeta {
+        namespace: "Synthetic".into(),
+        name: "IOldService".into(),
+        iid: "99999999-8888-7777-6666-555555555555".into(),
+        deprecated: Some("Use INewService.".into()),
+        ..Default::default()
+    };
+    let dep_iface_type = TypeMeta::Interface {
+        namespace: "Synthetic".into(),
+        name: "IOldService".into(),
+        iid: "99999999-8888-7777-6666-555555555555".into(),
+    };
+    let live_provider = InterfaceMeta {
+        namespace: "Synthetic".into(),
+        name: "ILiveProvider".into(),
+        iid: "aaaaaaaa-bbbb-cccc-dddd-111111111111".into(),
+        methods: vec![
+            MethodMeta {
+                name: "GetMode".into(),
+                raw_name: "GetMode".into(),
+                vtable_index: 6,
+                return_type: Some(dep_enum.clone()),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "GetModes".into(),
+                raw_name: "GetModes".into(),
+                vtable_index: 7,
+                return_type: Some(TypeMeta::Array(Box::new(dep_enum.clone()))),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "GetFlags".into(),
+                raw_name: "GetFlags".into(),
+                vtable_index: 8,
+                return_type: Some(dep_flags.clone()),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "GetService".into(),
+                raw_name: "GetService".into(),
+                vtable_index: 9,
+                return_type: Some(dep_iface_type.clone()),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "GetServices".into(),
+                raw_name: "GetServices".into(),
+                vtable_index: 10,
+                return_type: Some(TypeMeta::Array(Box::new(dep_iface_type))),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
 
     let ctx = PythonProjectionContext::packaged([
         TypeIdentity::named(TypeIdentityKind::Class, "Synthetic", "LegacyWidget"),
         dep_enum.type_identity(),
+        dep_flags.type_identity(),
+        dep_iface.type_identity(),
+        live_provider.type_identity(),
     ])
     .unwrap();
     let cls_py = python::generate_class(&ctx, &class_with_winmd_dep, &HashSet::new());
     let cls_pyi = python_stub::generate_class_stub(&ctx, &class_with_winmd_dep, &HashSet::new());
     let enum_py = python::generate_enum(&ctx, &dep_enum).unwrap();
     let enum_pyi = python_stub::generate_enum_stub(&ctx, &dep_enum).unwrap();
+    let flags_py = python::generate_enum(&ctx, &dep_flags).unwrap();
+    let flags_pyi = python_stub::generate_enum_stub(&ctx, &dep_flags).unwrap();
+    let dep_iface_py = python::generate_interface(&ctx, &dep_iface);
+    let dep_iface_pyi = python_stub::generate_interface_stub(&ctx, &dep_iface);
+    let provider_py = python::generate_interface(&ctx, &live_provider);
+    let provider_pyi = python_stub::generate_interface_stub(&ctx, &live_provider);
+
+    assert!(
+        provider_py.contains(
+            "_dynwinrt_symbol('synthetic__i_old_service', 'IOldService')._from_native(value)"
+        ),
+        "{provider_py}"
+    );
 
     assert!(
         cls_py
@@ -999,10 +1086,21 @@ fn b25_deprecated_emits_pep702_in_stubs_and_runtime_for_311_to_315() {
         python_stub::generate_typing_support_module(),
     )
     .unwrap();
+    fs::write(
+        pkg.join("_implementation_types.pyi"),
+        python_stub::generate_implementation_pair_types(&[]),
+    )
+    .unwrap();
     fs::write(pkg.join("synthetic__legacy_widget.py"), &cls_py).unwrap();
     fs::write(pkg.join("synthetic__legacy_widget.pyi"), &cls_pyi).unwrap();
     fs::write(pkg.join("synthetic__old_mode.py"), &enum_py).unwrap();
     fs::write(pkg.join("synthetic__old_mode.pyi"), &enum_pyi).unwrap();
+    fs::write(pkg.join("synthetic__old_flags.py"), &flags_py).unwrap();
+    fs::write(pkg.join("synthetic__old_flags.pyi"), &flags_pyi).unwrap();
+    fs::write(pkg.join("synthetic__i_old_service.py"), &dep_iface_py).unwrap();
+    fs::write(pkg.join("synthetic__i_old_service.pyi"), &dep_iface_pyi).unwrap();
+    fs::write(pkg.join("synthetic__i_live_provider.py"), &provider_py).unwrap();
+    fs::write(pkg.join("synthetic__i_live_provider.pyi"), &provider_pyi).unwrap();
 
     run_mypy_and_pyright(
         &fixture,
@@ -1061,6 +1159,79 @@ with warnings.catch_warnings(record=True) as caught:
     warnings.simplefilter("always")
     assert OldMode(1) is OldMode.A
 assert any(issubclass(w.category, DeprecationWarning) and "Use NewMode." in str(w.message) for w in caught)
+
+# Non-deprecated internal decoding of deprecated enums (scalar, array, unknown-bit IntFlag)
+# and deprecated interfaces (scalar, array) must NOT emit DeprecationWarning even under -W error.
+from dep_pkg.synthetic__old_flags import OldFlags
+from dep_pkg.synthetic__i_old_service import IOldService
+from dep_pkg.synthetic__i_live_provider import ILiveProvider
+import dep_pkg.synthetic__i_live_provider as live_mod
+from dep_pkg._runtime import _dynwinrt_enum, _dynwinrt_wrap_values
+from dynwinrt import DynWinRTArray, DynWinRTValue
+
+class _FakeMethod:
+    def __init__(self, result):
+        self._result = result
+    def invoke(self, _obj, _args):
+        return self._result
+
+class _FakeIfaceReg:
+    def __init__(self, results):
+        self._results = results
+    def method(self, slot):
+        return _FakeMethod(self._results[slot])
+
+class _DummyObj:
+    def __init__(self):
+        self._released = False
+    def is_null(self):
+        return False
+    def cast(self, _iid):
+        return self
+    def release(self):
+        self._released = True
+
+fake_native = _DummyObj()
+fake_arr_objs = _DummyObj()
+class _FakeObjArrayVal:
+    def as_array(self):
+        class _Arr:
+            def to_values(self):
+                return [fake_arr_objs, DynWinRTValue.null_value()]
+        return _Arr()
+
+live_mod._ILiveProvider = _FakeIfaceReg({
+    6: DynWinRTValue.from_i32(1),
+    7: DynWinRTArray.from_i32_values([1, 99]).to_value(),
+    8: DynWinRTValue.from_u32(1 | 0x40000000),
+    9: fake_native,
+    10: _FakeObjArrayVal(),
+})
+provider = object.__new__(ILiveProvider)
+provider._obj = DynWinRTValue.null_value()
+
+with warnings.catch_warnings():
+    warnings.simplefilter("error", DeprecationWarning)
+    assert provider.get_mode() is OldMode.A
+    assert provider.get_modes() == [OldMode.A, 99]
+    decoded_flags = provider.get_flags()
+    assert isinstance(decoded_flags, OldFlags)
+    assert int(decoded_flags) == (1 | 0x40000000)
+    assert OldFlags.Read in decoded_flags
+    svc = provider.get_service()
+    assert isinstance(svc, IOldService)
+    svcs = provider.get_services()
+    assert len(svcs) == 2 and isinstance(svcs[0], IOldService) and svcs[1] is None
+    assert _dynwinrt_enum("synthetic__old_mode", "OldMode", 1) is OldMode.A
+    assert _dynwinrt_wrap_values("synthetic__i_old_service", "IOldService", [DynWinRTValue.null_value()]) == [None]
+
+# Public direct construction of deprecated enum/flags/interface still emits DeprecationWarning.
+with warnings.catch_warnings(record=True) as direct_caught:
+    warnings.simplefilter("always")
+    assert OldFlags(1 | 0x40000000) == decoded_flags
+    _ = IOldService(fake_native)
+direct_msgs = [str(w.message) for w in direct_caught if issubclass(w.category, DeprecationWarning)]
+assert "Use NewFlags." in direct_msgs and "Use INewService." in direct_msgs, direct_msgs
 
 # Verify deprecated constructible class emits a single warning (not duplicated by _from_native)
 from dep_pkg._runtime import _ProjectedBase, _dynwinrt_deprecated

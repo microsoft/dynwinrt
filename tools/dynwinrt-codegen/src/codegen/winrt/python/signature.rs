@@ -1401,7 +1401,7 @@ pub(crate) fn py_convert_return(
             let projected_name = context.projected_name_for_type(typ);
             let wrapper = py_runtime_type_symbol(context, typ, &projected_name);
             format!(
-                "(lambda value: None if value.is_null() else {}(value))({})",
+                "(lambda value: None if value.is_null() else {}._from_native(value))({})",
                 wrapper, expr
             )
         }
