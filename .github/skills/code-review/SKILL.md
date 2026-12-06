@@ -31,8 +31,9 @@ than forcing every change through recent bug patterns.
    code must uphold.
 3. **Trace every changed contract end-to-end** across layers:
    `metadata / TypeMeta -> crates/dynwinrt -> bindings/{js,py} -> codegen project/IR -> renderers (.js/.d.ts/.py/.pyi) -> tests & docs`.
-   When codegen or runtime contracts change, also inspect generated-output and
-   snapshot diffs for compatibility with existing generated bindings.
+   When codegen or runtime projection contracts change, inspect generated-output
+   and snapshot diffs and generate representative bindings locally to verify
+   real output and backward compatibility (see section 7).
 4. **Inspect unmodified callers and sibling sites** whenever a contract changes
    (for example, overloaded constructors, standalone setters, collection helpers,
    `project_class` vs `project_interface`, and JS vs Python parity).
@@ -324,6 +325,16 @@ than forcing every change through recent bug patterns.
   `pyright` strict mode, `mypy --strict`, and `stubtest`), negative fail-closed
   and `@ts-expect-error` checks, and truthful native boundaries (complete
   vtables/QI rather than substring-only checks or silent skips).
+- **Local binding generation & output inspection:** Whenever a PR changes
+  `tools/dynwinrt-codegen/` or runtime/binding projection contracts affecting
+  generated bindings, do not rely solely on static diff reading and existing CI
+  specs: build `dynwinrt-codegen` from the PR branch (using an isolated
+  temporary worktree when reviewing read-only, cleaning it up afterward),
+  generate bindings for representative real Windows SDK / Win32 / WinAppSDK
+  types exercised by the change, inspect the actual generated
+  `.js`/`.d.ts`/`.py`/`.pyi` files for correctness, imports, ergonomics, and
+  backward compatibility, and run targeted typecheck (`tsc --strict`,
+  `mypy --strict`, `pyright`) or runtime smoke checks when feasible.
 - **Fail-closed test gates & environment portability:** When adding or
   tightening `DYNWINRT_REQUIRE_*` gates, tool/metadata resolvers, or E2E
   scripts, verify: (a) explicitly configured tool or metadata paths
