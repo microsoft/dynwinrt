@@ -245,7 +245,10 @@ pub(crate) fn collect_iface_type_imports_by_identity(iface: &InterfaceMeta) -> H
     imports
 }
 
-fn collect_iface_type_imports_except(iface: &InterfaceMeta, self_name: &str) -> HashSet<TypeRef> {
+pub(crate) fn collect_iface_type_imports_except(
+    iface: &InterfaceMeta,
+    self_name: &str,
+) -> HashSet<TypeRef> {
     let mut imports = HashSet::new();
     collect_methods_type_imports(&iface.methods, self_name, false, &mut imports);
     for delegate in &iface.implementation_metadata.delegates {

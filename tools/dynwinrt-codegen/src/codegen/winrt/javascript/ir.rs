@@ -56,6 +56,9 @@ pub enum JsArgumentKind {
     },
     Boolean,
     ByteArray,
+    /// A scalar WinRT array that also accepts a specific JS TypedArray
+    /// (e.g. `"Int32Array"`, `"Float32Array"`, `"BigInt64Array"`).
+    TypedArray(&'static str),
     Array,
     Delegate,
     /// A known projected class or interface wrapper supporting `instanceof`
@@ -66,6 +69,11 @@ pub enum JsArgumentKind {
     },
     /// A WinRT Map / MapView (accepts JS `Map`, the projected wrapper, or QI-compatible objects).
     Map {
+        wrapper: Option<String>,
+        iid_expr: Option<String>,
+    },
+    /// A WinRT `IIterable<IKeyValuePair<K, V>>` (accepts JS `Map`, `Array`, wrapper, or QI-compatible objects).
+    IterableMap {
         wrapper: Option<String>,
         iid_expr: Option<String>,
     },
@@ -101,6 +109,8 @@ pub enum ProjectedMember {
     Close {
         interface_name: String,
     },
+    /// `.withByteView<T>(callback)` scoped zero-copy byte view on `IBuffer` / `Buffer`.
+    WithByteView,
 }
 
 #[derive(Clone)]

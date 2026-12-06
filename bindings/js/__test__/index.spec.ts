@@ -194,6 +194,21 @@ test('package facades exactly partition native exports', (t) => {
       (name) => !name.startsWith('DynCom') && name !== 'initializeCom' && !win32NativeNames.has(name),
     ),
     'DynWinRtImplementationHandle',
+    'MutableObjectValueView',
+    'ObjectValueView',
+    'PropertyType',
+    'WINRT_EPOCH_OFFSET_TICKS',
+    'WINRT_TICKS_PER_MILLISECOND',
+    'WINRT_TICKS_PER_SECOND',
+    'WinRtPropertyValue',
+    'dateToWinrtDateTime',
+    'isTypedPropertyValue',
+    'msToWinrtTimeSpan',
+    'objectValueView',
+    'typedPropertyValue',
+    'winrtDateTimeToDate',
+    'winrtDateTimeToEpochMs',
+    'winrtTimeSpanToMs',
   ].sort()
   const safeComNames = new Set([
     'DynComDispatchParams',
@@ -1498,12 +1513,17 @@ test('explicitly unbox WinRT property values without changing raw objects', (t) 
   t.is(uriFactory.identityRaw(), identity)
 
   const dateTime = DynWinRtStruct.create(DynWinRtType.structType('Windows.Foundation.DateTime', [DynWinRtType.i64()]))
-  dateTime.setI64(0, 0n)
-  const unsupported = staticsType.methodByName('CreateDateTime').invoke(factory, [dateTime.toValue()])
-  // The core now models DateTime; JavaScript keeps its exact pre-existing error.
-  t.throws(() => unboxObject(unsupported), {
-    message: '0x80004001: Unsupported WinRT IPropertyValue type: 14 (0x80004001)',
-  })
+  dateTime.setI64(0, 133_000_000_000_000_001n)
+  const boxedDateTime = staticsType.methodByName('CreateDateTime').invoke(factory, [dateTime.toValue()])
+  t.deepEqual(unboxObject(boxedDateTime), { universalTime: 133_000_000_000_000_001n })
+
+  const emptyIid = WinGuid.parse('629bdbc8-d932-4ff4-96b9-8d96c5c1e858')
+  const emptyStatics = DynWinRtType.registerInterface('IPropertyValueStaticsEmptyTest', emptyIid).addMethod(
+    'CreateEmpty',
+    new DynWinRtMethodSig().addOut(objectType),
+  )
+  const emptyBox = emptyStatics.methodByName('CreateEmpty').invoke(factory, [])
+  t.is(unboxObject(emptyBox), null)
 
   const keyType = DynWinRtType.hstring()
   const propertyMap = DynWinRtValue.createMap(

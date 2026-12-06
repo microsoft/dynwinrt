@@ -115,6 +115,29 @@ pub(super) fn convert_to_cjs_with_lazy(
         name.starts_with("IID_") || name.ends_with("_PARAM_TYPES") || name.ends_with("_Type")
     }
 
+    fn is_js_ident_char(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+    }
+
+    fn contains_ident(haystack: &str, ident: &str) -> bool {
+        if ident.is_empty() {
+            return false;
+        }
+        let bytes = haystack.as_bytes();
+        let mut offset = 0;
+        while let Some(pos) = haystack[offset..].find(ident) {
+            let start = offset + pos;
+            let end = start + ident.len();
+            let left_ok = start == 0 || !is_js_ident_char(bytes[start - 1]);
+            let right_ok = end == bytes.len() || !is_js_ident_char(bytes[end]);
+            if left_ok && right_ok {
+                return true;
+            }
+            offset = start + 1;
+        }
+        false
+    }
+
     // Track every lazy symbol across every sibling so the body rewrite pass
     // knows what identifiers to rewrap.
     let mut all_lazy_symbols: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -123,16 +146,35 @@ pub(super) fn convert_to_cjs_with_lazy(
         let symbols = &sibling_symbols[module];
         let var_name = sanitize_ident(module);
 
-        let all_eager: Vec<&String> = symbols
-            .iter()
-            .filter(|symbol| is_eager_symbol(symbol))
-            .collect();
-        let eager: Vec<&String> = all_eager
-            .iter()
-            .copied()
-            .filter(|symbol| transformed_body.contains(symbol.as_str()))
-            .collect();
-        let lazy: Vec<&String> = symbols.iter().filter(|s| !is_eager_symbol(s)).collect();
+        let mut all_eager: Vec<&String> = Vec::new();
+        let mut eager: Vec<&String> = Vec::new();
+        let mut lazy: Vec<&String> = Vec::new();
+        for sym in symbols {
+            if is_eager_symbol(sym) {
+                let marker = crate::codegen::winrt::javascript::signature::ref_marker(sym);
+                let has_marker = transformed_body.contains(&marker);
+                let has_bare = if has_marker {
+                    contains_ident(&transformed_body.replace(&marker, ""), sym)
+                } else {
+                    contains_ident(&transformed_body, sym)
+                };
+                // Symbols referenced exclusively via `ref_marker(...)` (such as
+                // event delegate `IID_*` and `*_PARAM_TYPES`) are evaluated
+                // inside method bodies at runtime rather than at module load
+                // time; emit lazy `__get_*` accessors so CJS load-order cycles
+                // can never capture `undefined`.
+                if has_marker && !has_bare {
+                    lazy.push(sym);
+                } else {
+                    all_eager.push(sym);
+                    if has_bare {
+                        eager.push(sym);
+                    }
+                }
+            } else {
+                lazy.push(sym);
+            }
+        }
 
         // Eager block first: `const { IID_X, X_PARAM_TYPES } = require('./X.js');`
         if !eager.is_empty() {
@@ -330,6 +372,43 @@ export class Thing extends IThing4 {\n\
         assert!(cjs.contains("class Thing extends IThing4"));
         assert!(cjs.contains("exports.Thing = Thing;"));
         assert!(!cjs.contains("__get_IThing4"));
+    }
+
+    #[test]
+    fn ref_marked_eager_symbols_become_lazy_getters() {
+        let esm = "\
+import { IID_MyHandler, MyHandler_PARAM_TYPES, MyHandlerCreate } from './MyHandler.js';\n\
+export class Emitter {\n\
+  onChanged(cb) {\n\
+    return DynWinRtDelegate.create(__DWRT_REF__IID_MyHandler__, __DWRT_REF__MyHandler_PARAM_TYPES__, cb) || __DWRT_REF__MyHandlerCreate__(cb);\n\
+  }\n\
+}\n\
+const IID_MyHandler2 = 'unrelated-prefix';\n";
+
+        let cjs = convert_to_cjs_with_lazy(esm, &HashSet::new());
+
+        assert!(
+            !cjs.contains("const { IID_MyHandler"),
+            "ref-marked event constants must not be eagerly destructured:\n{cjs}"
+        );
+        assert!(
+            !cjs.contains("\nrequire('./MyHandler.js');"),
+            "must not emit bare top-level require for ref-marked event constants:\n{cjs}"
+        );
+        assert!(
+            cjs.contains("const __get_IID_MyHandler = () => __load_MyHandler().IID_MyHandler;"),
+            "{cjs}"
+        );
+        assert!(
+            cjs.contains(
+                "const __get_MyHandler_PARAM_TYPES = () => __load_MyHandler().MyHandler_PARAM_TYPES;"
+            ),
+            "{cjs}"
+        );
+        assert!(
+            cjs.contains("DynWinRtDelegate.create((__get_IID_MyHandler()), (__get_MyHandler_PARAM_TYPES()), cb)"),
+            "{cjs}"
+        );
     }
 
     #[test]

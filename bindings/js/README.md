@@ -502,17 +502,47 @@ The same projection applies when `IReference<T>` appears inside a WinRT struct;
 packing boxes the field automatically and unpacking returns the native value.
 
 Generated `Windows.Storage.Streams.Buffer` and `IBuffer` projections provide
-copied byte conversion. `fromBuffer()` accepts a Node.js `Buffer` or
-`Uint8Array`, and `toBuffer()` returns a new `Buffer` containing exactly
-`Length` bytes:
+both copied byte conversion and scoped zero-copy access. `fromBuffer()` accepts
+a Node.js `Buffer` or `Uint8Array`, `toBuffer()` returns a new `Buffer`
+containing exactly `Length` bytes, and `withByteView(callback)` borrows the
+backing `IBufferByteAccess` memory directly as a `Uint8Array` for the
+synchronous duration of `callback`:
 
 ```js
 const winrtBuffer = IBuffer.fromBuffer(Buffer.from([0, 1, 255]))
-const bytes = winrtBuffer.toBuffer()
+const bytes = winrtBuffer.toBuffer() // copied Buffer
+
+const sum = winrtBuffer.withByteView((view) => {
+  view[0] = 42 // mutates the underlying IBuffer in-place
+  return view[0] + view[1]
+})
+// `view.buffer` is detached immediately on callback exit
 ```
 
-Both directions copy. Mutating the input or releasing the WinRT object does not
-change the returned bytes, and no native buffer pointer is exposed.
+`fromBuffer()` and `toBuffer()` always copy. `withByteView()` rejects async and
+generator functions, returned Promises/thenables (both at compile time in `.d.ts`
+and at runtime), and callbacks that detach or transfer the scoped `ArrayBuffer`,
+detaches the backing `ArrayBuffer` on normal return or throw before releasing
+its native `IBuffer` lease, and fails closed with an actionable error in
+runtimes that disallow external `ArrayBuffer`s (such as Electron's V8 sandbox,
+`napi_no_external_buffers_allowed`)—use `toBuffer()` in those environments.
+Because N-API external `ArrayBuffer`s are detachable, a callback can still call
+`ArrayBuffer.prototype.transfer()` before returning; `withByteView()` detects
+this on exit, throws an error, and keeps the native lease alive until V8
+finalizes the transferred buffer (quarantining non-agile COM leases in the
+finalizer so late COM `Release` never runs on a torn-down or foreign apartment).
+
+`DynWinRtArray` provides single-`memcpy` constructors and exports for all 10
+numeric scalar TypedArrays (`fromInt8Array`..`fromBigUint64Array` and
+`toInt8Array`..`toBigUint64Array`), and generated scalar array parameters accept
+the matching TypedArray alongside plain JavaScript arrays.
+
+Opt-in `DateTime` and `TimeSpan` helpers (`dateToWinrtDateTime`,
+`winrtDateTimeToDate`, `winrtDateTimeToEpochMs`, `msToWinrtTimeSpan`,
+`winrtTimeSpanToMs`, plus `WINRT_TICKS_PER_MILLISECOND`,
+`WINRT_TICKS_PER_SECOND`, and `WINRT_EPOCH_OFFSET_TICKS`) convert between
+JavaScript `Date`/milliseconds and the lossless 100ns-tick struct shapes
+`{ universalTime: bigint }` / `{ duration: bigint }`.
 
 Generated packages export `createProjectedLifetimeScope()`. WinUI/XAML hosts
 and callers needing deterministic bulk release can create a scope and dispose it
@@ -525,11 +555,13 @@ scope do not retain projected values. Direct runtime users can release an
 individual `DynWinRtValue` with `value.release()`.
 `projectAs(value, Type)` is the public conversion for APIs whose metadata
 returns `Object`/`IInspectable` even though the application knows the concrete
-runtime class. It accepts either a raw projected value or an existing wrapper,
-borrows the input, and creates a separately releasable projection:
+runtime class or interface. It accepts either a raw projected value or an
+existing wrapper, borrows the input, and creates a separately releasable
+projection:
 
 ```js
 import {
+  IStringable,
   projectAs,
   StackPanel,
   XamlReader,
@@ -538,41 +570,68 @@ import {
 const raw = XamlReader.load(xaml);
 if (raw === null) throw new Error("XamlReader returned no value");
 const panel = projectAs(raw, StackPanel);
+const stringable = projectAs(panel, IStringable);
 ```
 
-Use `wrapper.as(InterfaceClass)` when converting an existing runtime-class
-wrapper to another interface view. Use `projectAs(raw, RuntimeClass)` when
+Use `wrapper.as(InterfaceClass)` or `projectAs(value, InterfaceClass)` to query
+for a generated interface view, and `projectAs(raw, RuntimeClass)` when
 converting a raw value to a generated runtime class. A failed QueryInterface is
 reported as an error. Internal generated `_fromNative()` paths consume native
 return values; application code should use `projectAs()` instead.
 
-### Explicit boxed-value unboxing
+### Explicit boxed-value boxing and unboxing
 
-Generic WinRT `Object`/`IInspectable` results remain raw `DynWinRtValue`
-instances. Use `unboxObject()` only where the application expects a boxed
-`Windows.Foundation.IPropertyValue`, such as values from
-`DeviceInformation.properties`:
+Generic WinRT `Object`/`IInspectable` positions remain native: generated `.d.ts`
+output positions return `DynWinRtValue | null`, and input positions accept
+`DynWinRtObjectInput` (`DynWinRtValue | DynWinRtObject | null`), rejecting raw
+JavaScript primitives at compile time. Convert explicitly with `toWinrtObject()`,
+`unboxObject()`, and opt-in live `objectValueView(map)`:
 
 ```js
-import { unboxObject } from '@microsoft/dynwinrt'
+import {
+  PropertyType,
+  objectValueView,
+  toWinrtObject,
+  typedPropertyValue,
+  unboxObject,
+} from '@microsoft/dynwinrt'
 
-const raw = deviceInformation.properties.get('System.Devices.DeviceInstanceId')
-const instanceId = unboxObject(raw)
+const boxedPort = toWinrtObject(8080, PropertyType.UInt32)
+const port = unboxObject(boxedPort) // 8080
+const preserved = unboxObject(boxedPort, { preserveType: true }) // WinRtPropertyValue(UInt32, 8080)
+
+const view = objectValueView(propertySet)
+view.set('host', 'localhost')
+view.set('port', 8080, PropertyType.UInt32)
+view.set('scale', typedPropertyValue(PropertyType.Single, 1.5))
+const host = view.get('host') // 'localhost'
 ```
 
-The helper borrows its argument. It maps supported numeric, Boolean, string,
-character, GUID, and corresponding array property types to JavaScript values;
-`Int64` and `UInt64` use `bigint`, GUIDs use canonical lowercase RFC 4122
-strings (matching `WinGuid.toString()` and `DynWinRtValue.toString()`), `Char16`
-and `Char16Array` use 1-code-unit UTF-16 strings (preserving `Char16` vs
-`UInt16` distinction and unpaired surrogates, whereas typed WinRT APIs project
-`Char16` as range-checked `0..=65535` UTF-16 code-unit numbers), and
-`UInt8Array` uses `Uint8Array`. `null` stays `null`. Passing a Classic COM
-payload fails closed rather than returning `null`. If a WinRT object does not
-implement `IPropertyValue`, the exact same JavaScript object is returned, so
-identity and later projection remain intact. Unsupported property types
-(including `DateTime`, `TimeSpan`, geometry, inspectable, and other types) and
-native getter failures throw.
+`unboxObject(value, { preserveType? })` borrows its argument and supports all 37
+language-neutral `Windows.Foundation.PropertyType` values: numeric scalars,
+`Boolean`, `String`, `Char16`, `Guid`, `DateTime` (`{ universalTime: bigint }`),
+`TimeSpan` (`{ duration: bigint }`), `Point`, `Size`, `Rect`, recursive
+`InspectableArray`, and all corresponding `*Array` types. Passing `{ preserveType: true }`
+returns exact TypedArrays for numeric arrays and frozen `WinRtPropertyValue`
+tags for ambiguous scalar/geometry/other-array types so `toWinrtObject()`
+restores the exact `PropertyType`. `null` stays `null`, Classic COM payloads
+fail closed, non-`IPropertyValue` WinRT objects are returned unchanged
+preserving identity, and payloadless kinds (`Empty`, `Inspectable`, `OtherType`,
+`OtherTypeArray`) throw.
+
+`toWinrtObject(value, propertyType?)` never guesses ambiguous WinRT numeric
+types: plain JavaScript `number` and `bigint` values require an explicit
+`propertyType` or `typedPropertyValue(propertyType, value)`. Unambiguous inputs
+(`null`, `DynWinRtValue` objects, projected WinRT wrappers, `boolean`, `string`,
+`WinGuid`, `Date`, numeric TypedArrays except `Int8Array`, and non-empty
+homogeneous arrays of `boolean`/`string`/`WinGuid`/`Date`) box without
+`propertyType`.
+
+`objectValueView(map, { preserveType? })` validates via `QueryInterface` that a
+generated map wrapper implements `IMap`/`IMapView<String | Guid, Object>` (such
+as `PropertySet`, `ValueSet`, `IPropertySet`, or `DeviceInformation.properties`),
+unboxes on read, boxes via `toWinrtObject()` on write, and exposes `view.raw`
+for native access.
 
 Generated WinUI `IElementFactory` bindings expose `IElementFactory.create()`.
 It creates a synchronous, UI-thread factory backed by JavaScript
@@ -589,15 +648,21 @@ properties, and codegen emits the paired `IVector<T>` binding automatically.
 ### Creating WinRT collections
 
 Generated methods accept JavaScript arrays for `IVector<T>`, `IVectorView<T>`
-and `IIterable<T>`, and JavaScript `Map` values for `IMap<K,V>` and
-`IMapView<K,V>`. A map-view input is an independently owned snapshot obtained
-through `getView()`, not a query for another interface on the mutable map.
-All five collection reference inputs also accept `null`, but not `undefined`
-or an omitted argument. Empty arrays/maps create non-null collections.
+and `IIterable<T>`, and JavaScript `Map` values for `IMap<K,V>`,
+`IMapView<K,V>`, and `IIterable<IKeyValuePair<K,V>>`. Generated `IMap_*.create()`
+accepts either a JavaScript `Map` (`IMap.create(map)`) or parallel `(keys, values)`
+arrays. Standalone interfaces such as `IPropertySet` flatten their transitive
+required interfaces (`IMap<String, Object>`, `IObservableMap<String, Object>`)
+so they expose full map and event ergonomics directly. A map-view input is an
+independently owned snapshot obtained through `getView()`, not a query for
+another interface on the mutable map. All collection reference inputs also
+accept `null`, but not `undefined` or an omitted argument. Empty arrays/maps
+create non-null collections.
 
-**Strict TypeScript consumers:** returned collection references can be `null`,
-including getters, async results and collection-valued elements. Check for
-`null` before accessing a returned collection. A map's `get()` distinguishes
+**Strict TypeScript consumers:** generated `.d.ts` files mark documented-null
+Windows SDK returns, `Try*` methods, `contract_nullable_outputs`, `Object`
+returns, delegates, `IReference<T>`, and collection references as `| null`. Check
+for `null` before dereferencing nullable results. A map's `get()` distinguishes
 a present `null` from a missing key's `undefined`; `at()` similarly returns
 `undefined` only outside the vector's range. Collection factories still
 return non-null wrappers, and array containers remain non-nullable.

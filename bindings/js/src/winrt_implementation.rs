@@ -353,12 +353,10 @@ pub(crate) fn reject_async_function(
   Ok(())
 }
 
-fn parse_outputs(
+pub(crate) fn observe_rejected_promise(
   env: sys::napi_env,
   result: sys::napi_value,
-  label: &str,
-  output_types: &[dynwinrt::TypeHandle],
-) -> napi::Result<Vec<WinRTValue>> {
+) -> napi::Result<bool> {
   let mut promise = false;
   crate::napi_status("napi_is_promise(WinRT result)", unsafe {
     sys::napi_is_promise(env, result, &mut promise)
@@ -374,9 +372,21 @@ fn parse_outputs(
       prototype.get_named_property("then")?;
     let ignore = env.create_function_from_closure("ignoreUnsupportedWinRtRejection", |_| Ok(()))?;
     then.apply(promise, ((), ignore).into())?;
-    return Err(napi::Error::from_reason(format!(
-      "{label} handlers must return synchronous DynWinRtValue[] results, not a Promise/thenable",
-    )));
+  }
+  Ok(promise)
+}
+
+pub(crate) fn reject_promise_or_thenable(
+  env: sys::napi_env,
+  result: sys::napi_value,
+  label: &str,
+  expected: &str,
+) -> napi::Result<()> {
+  if observe_rejected_promise(env, result)? {
+    return Err(napi::Error::new(
+      napi::Status::InvalidArg,
+      format!("{label} must return {expected}, not a Promise/thenable"),
+    ));
   }
   let mut typ = sys::ValueType::napi_undefined;
   crate::napi_status("napi_typeof(WinRT result)", unsafe {
@@ -395,11 +405,27 @@ fn parse_outputs(
       sys::napi_typeof(env, then, &mut then_type)
     })?;
     if then_type == sys::ValueType::napi_function {
-      return Err(napi::Error::from_reason(format!(
-        "{label} handlers must return synchronous DynWinRtValue[] results, not a Promise/thenable",
-      )));
+      return Err(napi::Error::new(
+        napi::Status::InvalidArg,
+        format!("{label} must return {expected}, not a Promise/thenable"),
+      ));
     }
   }
+  Ok(())
+}
+
+fn parse_outputs(
+  env: sys::napi_env,
+  result: sys::napi_value,
+  label: &str,
+  output_types: &[dynwinrt::TypeHandle],
+) -> napi::Result<Vec<WinRTValue>> {
+  reject_promise_or_thenable(
+    env,
+    result,
+    &format!("{label} handlers"),
+    "synchronous DynWinRtValue[] results",
+  )?;
   let mut array = false;
   crate::napi_status("napi_is_array(WinRT outputs)", unsafe {
     sys::napi_is_array(env, result, &mut array)

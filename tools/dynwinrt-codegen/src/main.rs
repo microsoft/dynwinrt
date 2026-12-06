@@ -1812,7 +1812,11 @@ fn generate_for_types(
                     &current_javascript_records,
                 )?,
             )?;
-            write_js_barrel_and_manifest(output_dir, &mut plan)?;
+            write_js_barrel_and_manifest_with_runtime(
+                output_dir,
+                &mut plan,
+                context.runtime_import_name(),
+            )?;
         }
     }
 
@@ -3274,6 +3278,13 @@ fn generate_js_files(
             .map(|target| target.canonical_module.clone())
     }));
     let mut plan = load_effective_generation_plan(context, output_dir, &regenerated_modules)?;
+    let mut interface_lookup: HashMap<dynwinrt_codegen::types::TypeIdentity, &meta::InterfaceMeta> =
+        HashMap::new();
+    for iface in shared_interfaces.iter().chain(all_interfaces.iter()) {
+        interface_lookup
+            .entry(iface.type_identity())
+            .or_insert(iface);
+    }
     for iface in shared_interfaces {
         if class_names.contains(iface.name.as_str()) {
             continue;
@@ -3287,13 +3298,14 @@ fn generate_js_files(
         {
             continue;
         }
-        let projected = project::project_interface(
+        let projected = project::project_interface_with_required(
             context,
             iface,
             known_types,
             delegate_type_names,
             delegate_sigs,
             delegate_sig_refs,
+            &interface_lookup,
         );
         plan.insert(emit_javascript_projected_file(context, projected)?)?;
     }
@@ -3304,13 +3316,14 @@ fn generate_js_files(
         if !is_emittable_interface(iface) {
             continue;
         }
-        let projected = project::project_interface(
+        let projected = project::project_interface_with_required(
             context,
             iface,
             known_types,
             delegate_type_names,
             delegate_sigs,
             delegate_sig_refs,
+            &interface_lookup,
         );
         plan.insert(emit_javascript_projected_file(context, projected)?)?;
     }
@@ -3456,9 +3469,18 @@ fn generate_js_files(
 ///
 /// Root barrels point directly at canonical modules. Package subpaths expose
 /// only canonical namespace paths.
+#[cfg(test)]
 fn write_js_barrel_and_manifest(
     output_dir: &Path,
     plan: &mut dynwinrt_codegen::codegen::projected::GenerationPlan,
+) -> Result<(), String> {
+    write_js_barrel_and_manifest_with_runtime(output_dir, plan, "@microsoft/dynwinrt")
+}
+
+fn write_js_barrel_and_manifest_with_runtime(
+    output_dir: &Path,
+    plan: &mut dynwinrt_codegen::codegen::projected::GenerationPlan,
+    runtime_import: &str,
 ) -> Result<(), String> {
     use dynwinrt_codegen::codegen::projected::GeneratedModule;
 
@@ -3466,7 +3488,7 @@ fn write_js_barrel_and_manifest(
     let mjs_path = output_dir.join("index.mjs");
     let proxy_path = output_dir.join("index.proxy.js");
     let dts_path = output_dir.join("index.d.ts");
-    write_lifetime_module(output_dir)?;
+    write_lifetime_module_with_runtime(output_dir, runtime_import)?;
     let lifetime = plan
         .modules
         .entry("lifetime".into())
@@ -4050,15 +4072,26 @@ fn collect_com_cjs_exports(content: &str) -> BTreeSet<String> {
         .collect()
 }
 
+#[cfg(test)]
 fn write_lifetime_module(output_dir: &Path) -> Result<(), String> {
+    write_lifetime_module_with_runtime(output_dir, "@microsoft/dynwinrt")
+}
+
+fn write_lifetime_module_with_runtime(
+    output_dir: &Path,
+    runtime_import: &str,
+) -> Result<(), String> {
     let js_path = output_dir.join("lifetime.js");
     let dts_path = output_dir.join("lifetime.d.ts");
     ensure_safe_generated_destination(output_dir, &js_path)?;
     ensure_safe_generated_destination(output_dir, &dts_path)?;
     fs::write(&js_path, javascript::lifetime::LIFETIME_MODULE_JS)
         .map_err(|e| format!("Failed to write lifetime.js: {e}"))?;
-    fs::write(&dts_path, javascript::lifetime::LIFETIME_MODULE_DTS)
-        .map_err(|e| format!("Failed to write lifetime.d.ts: {e}"))?;
+    fs::write(
+        &dts_path,
+        javascript::lifetime::lifetime_module_dts(runtime_import),
+    )
+    .map_err(|e| format!("Failed to write lifetime.d.ts: {e}"))?;
     Ok(())
 }
 

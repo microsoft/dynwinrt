@@ -1,13 +1,13 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use crate::{com_input, js_numbers::*, DynWinRTType, DynWinRTValue, TABLE};
+use crate::{com_input, js_numbers::*, js_storage, DynWinRTType, DynWinRTValue, TABLE};
 use napi::{
   bindgen_prelude::{Array, BigInt, Either, FromNapiValue, Unknown},
-  JsValue,
+  sys, Env, JsValue,
 };
 use napi_derive::napi;
-use std::mem;
+use std::{mem, ptr};
 use windows::core::HSTRING;
 
 pub(crate) fn delegate_slots<'a>(
@@ -112,6 +112,167 @@ pub(crate) fn array_values(
       Ok(value)
     })
     .collect()
+}
+
+pub(crate) fn slice_to_typed_array<'env, T: Copy>(
+  env: Env,
+  slice: &[T],
+  typed_kind: i32,
+  context: &str,
+) -> napi::Result<Unknown<'env>> {
+  let byte_len = slice
+    .len()
+    .checked_mul(mem::size_of::<T>())
+    .filter(|&bytes| isize::try_from(bytes).is_ok())
+    .ok_or_else(|| napi::Error::from_reason(format!("{context}: array byte length overflows")))?;
+  let mut raw_data = ptr::null_mut();
+  let mut ab = ptr::null_mut();
+  napi::check_status!(
+    unsafe { sys::napi_create_arraybuffer(env.raw(), byte_len, &mut raw_data, &mut ab) },
+    "{context}: failed to allocate ArrayBuffer"
+  )?;
+  if byte_len > 0 {
+    if raw_data.is_null() {
+      return Err(napi::Error::from_reason(format!(
+        "{context}: ArrayBuffer allocation returned null pointer"
+      )));
+    }
+    unsafe {
+      ptr::copy_nonoverlapping(slice.as_ptr().cast::<u8>(), raw_data.cast::<u8>(), byte_len);
+    }
+  }
+  let mut typed = ptr::null_mut();
+  napi::check_status!(
+    unsafe { sys::napi_create_typedarray(env.raw(), typed_kind, slice.len(), ab, 0, &mut typed) },
+    "{context}: failed to create TypedArray view"
+  )?;
+  unsafe { Unknown::from_napi_value(env.raw(), typed) }
+}
+
+fn export_typed_array<'env, T: Copy>(
+  env: Env,
+  array: &dynwinrt::ArrayData,
+  typed_kind: i32,
+  method: &str,
+  expected: impl Fn(dynwinrt::TypeKind) -> bool,
+  from_value: impl Fn(dynwinrt::WinRTValue) -> Option<T>,
+) -> napi::Result<Unknown<'env>> {
+  let actual = array.element_type.kind();
+  if !expected(array.element_type.underlying_kind()) {
+    return Err(napi::Error::from_reason(format!(
+      "{method} cannot read an array with element type {actual:?}",
+    )));
+  }
+
+  if let Some(slice) = unsafe { array.try_as_typed_slice::<T>() } {
+    return slice_to_typed_array(env, slice, typed_kind, method);
+  }
+
+  let count = array.len();
+  let byte_len = count
+    .checked_mul(mem::size_of::<T>())
+    .filter(|&bytes| isize::try_from(bytes).is_ok())
+    .ok_or_else(|| napi::Error::from_reason(format!("{method}: array byte length overflows")))?;
+  let mut raw_data = ptr::null_mut();
+  let mut ab = ptr::null_mut();
+  napi::check_status!(
+    unsafe { sys::napi_create_arraybuffer(env.raw(), byte_len, &mut raw_data, &mut ab) },
+    "{method}: failed to allocate ArrayBuffer"
+  )?;
+  if byte_len > 0 && raw_data.is_null() {
+    return Err(napi::Error::from_reason(format!(
+      "{method}: ArrayBuffer allocation returned null pointer"
+    )));
+  }
+  let dst = raw_data.cast::<T>();
+  for index in 0..count {
+    let value = array.get(index);
+    let actual_val = value.get_type_kind();
+    let elem = from_value(value).ok_or_else(|| {
+      napi::Error::from_reason(format!(
+        "{method} found incompatible stored value {actual_val:?} at index {index}",
+      ))
+    })?;
+    unsafe { ptr::write_unaligned(dst.add(index), elem) };
+  }
+  let mut typed = ptr::null_mut();
+  napi::check_status!(
+    unsafe { sys::napi_create_typedarray(env.raw(), typed_kind, count, ab, 0, &mut typed) },
+    "{method}: failed to create TypedArray view"
+  )?;
+  unsafe { Unknown::from_napi_value(env.raw(), typed) }
+}
+
+pub(crate) fn read_typed_array_bytes<T: Copy, R>(
+  value: Unknown<'_>,
+  expected_kind: i32,
+  expected_name: &str,
+  method: &str,
+  consume: impl FnOnce(&[T]) -> napi::Result<R>,
+) -> napi::Result<R> {
+  let raw_env = value.value().env;
+  let raw_val = value.raw();
+  if !js_storage::is_typed_array(raw_env, raw_val, Some("Failed to inspect TypedArray value"))? {
+    return Err(napi::Error::new(
+      napi::Status::InvalidArg,
+      format!("{method}: expected a {expected_name}"),
+    ));
+  }
+  let info = js_storage::TypedArrayView::inspect(
+    raw_env,
+    raw_val,
+    Some("Failed to inspect TypedArray backing storage"),
+  )?;
+  if info.kind != expected_kind {
+    return Err(napi::Error::new(
+      napi::Status::InvalidArg,
+      format!("{method}: expected a {expected_name}"),
+    ));
+  }
+  info.require_unshared(
+    raw_env,
+    Some("Failed to inspect TypedArray backing storage"),
+    &format!("{method}: SharedArrayBuffer-backed views are not supported"),
+  )?;
+  info.require_attached(
+    raw_env,
+    Some("Failed to inspect TypedArray backing storage"),
+    &format!("{method}: cannot use a detached {expected_name}"),
+  )?;
+  let bytes = info.bytes(
+    mem::size_of::<T>(),
+    &format!("{method}: {expected_name} byte length overflows"),
+  )?;
+  let checked = info.checked_extent(
+    raw_env,
+    bytes,
+    isize::MAX as usize,
+    &format!("{method}: {expected_name} exceeds its backing ArrayBuffer"),
+  )?;
+  if info.elements == 0 {
+    return consume(&[]);
+  }
+  if checked.pointer.is_null() || !checked.is_aligned(mem::align_of::<T>()) {
+    return Err(napi::Error::from_reason(format!(
+      "{method}: {expected_name} backing storage is null or misaligned"
+    )));
+  }
+  let slice = unsafe { std::slice::from_raw_parts(checked.pointer.cast::<T>(), info.elements) };
+  consume(slice)
+}
+
+fn from_typed_array<T: Copy>(
+  value: Unknown<'_>,
+  expected_kind: i32,
+  expected_name: &str,
+  method: &str,
+  build: impl FnOnce(&[T]) -> dynwinrt::Result<dynwinrt::ArrayData>,
+) -> napi::Result<DynWinRTArray> {
+  read_typed_array_bytes(value, expected_kind, expected_name, method, |slice| {
+    build(slice)
+      .map(DynWinRTArray::new)
+      .map_err(|error| napi::Error::from_reason(error.message()))
+  })
 }
 
 fn collect_typed_array<T, U>(
@@ -252,11 +413,183 @@ impl DynWinRTArray {
     )
   }
 
-  /// Return the u8 array data as a Node.js Buffer (zero-copy friendly, much
-  /// more memory-efficient than to_u8_vec for large byte arrays).
+  /// Copy the u8 array data into a new Node.js Buffer (single-copy when
+  /// stored contiguously, much more memory-efficient than `toU8Vec()` for
+  /// large byte arrays).
   #[napi]
   pub fn to_buffer(&self) -> napi::Result<napi::bindgen_prelude::Buffer> {
+    let actual = self.0.element_type.kind();
+    if !matches!(
+      self.0.element_type.underlying_kind(),
+      dynwinrt::TypeKind::U8 | dynwinrt::TypeKind::Bool
+    ) {
+      return Err(napi::Error::from_reason(format!(
+        "toBuffer cannot read an array with element type {actual:?}",
+      )));
+    }
+    if let Some(slice) = unsafe { self.0.try_as_typed_slice::<u8>() } {
+      return Ok(napi::bindgen_prelude::Buffer::from(slice));
+    }
     self.to_u8_vec().map(Into::into)
+  }
+
+  // -- Single-memcpy TypedArray exports --
+
+  #[napi(ts_return_type = "Int8Array")]
+  pub fn to_int8_array<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
+    export_typed_array(
+      env,
+      &self.0,
+      sys::TypedarrayType::int8_array,
+      "toInt8Array",
+      |kind| kind == dynwinrt::TypeKind::I8,
+      |value| match value {
+        dynwinrt::WinRTValue::I8(v) => Some(v),
+        _ => None,
+      },
+    )
+  }
+
+  #[napi(ts_return_type = "Uint8Array")]
+  pub fn to_uint8_array<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
+    export_typed_array(
+      env,
+      &self.0,
+      sys::TypedarrayType::uint8_array,
+      "toUint8Array",
+      |kind| matches!(kind, dynwinrt::TypeKind::U8 | dynwinrt::TypeKind::Bool),
+      |value| match value {
+        dynwinrt::WinRTValue::U8(v) => Some(v),
+        dynwinrt::WinRTValue::Bool(v) => Some(u8::from(v)),
+        _ => None,
+      },
+    )
+  }
+
+  #[napi(ts_return_type = "Int16Array")]
+  pub fn to_int16_array<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
+    export_typed_array(
+      env,
+      &self.0,
+      sys::TypedarrayType::int16_array,
+      "toInt16Array",
+      |kind| kind == dynwinrt::TypeKind::I16,
+      |value| match value {
+        dynwinrt::WinRTValue::I16(v) => Some(v),
+        _ => None,
+      },
+    )
+  }
+
+  #[napi(ts_return_type = "Uint16Array")]
+  pub fn to_uint16_array<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
+    export_typed_array(
+      env,
+      &self.0,
+      sys::TypedarrayType::uint16_array,
+      "toUint16Array",
+      |kind| matches!(kind, dynwinrt::TypeKind::U16 | dynwinrt::TypeKind::Char16),
+      |value| match value {
+        dynwinrt::WinRTValue::U16(v) => Some(v),
+        _ => None,
+      },
+    )
+  }
+
+  #[napi(ts_return_type = "Int32Array")]
+  pub fn to_int32_array<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
+    export_typed_array(
+      env,
+      &self.0,
+      sys::TypedarrayType::int32_array,
+      "toInt32Array",
+      |kind| matches!(kind, dynwinrt::TypeKind::I32 | dynwinrt::TypeKind::HResult),
+      |value| match value {
+        dynwinrt::WinRTValue::I32(v) | dynwinrt::WinRTValue::Enum { value: v, .. } => Some(v),
+        dynwinrt::WinRTValue::HResult(v) => Some(v.0),
+        _ => None,
+      },
+    )
+  }
+
+  #[napi(ts_return_type = "Uint32Array")]
+  pub fn to_uint32_array<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
+    export_typed_array(
+      env,
+      &self.0,
+      sys::TypedarrayType::uint32_array,
+      "toUint32Array",
+      |kind| kind == dynwinrt::TypeKind::U32,
+      |value| match value {
+        dynwinrt::WinRTValue::U32(v) => Some(v),
+        dynwinrt::WinRTValue::Enum { value, type_handle }
+          if type_handle.underlying_kind() == dynwinrt::TypeKind::U32 =>
+        {
+          Some(value as u32)
+        }
+        _ => None,
+      },
+    )
+  }
+
+  #[napi(ts_return_type = "Float32Array")]
+  pub fn to_float32_array<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
+    export_typed_array(
+      env,
+      &self.0,
+      sys::TypedarrayType::float32_array,
+      "toFloat32Array",
+      |kind| kind == dynwinrt::TypeKind::F32,
+      |value| match value {
+        dynwinrt::WinRTValue::F32(v) => Some(v),
+        _ => None,
+      },
+    )
+  }
+
+  #[napi(ts_return_type = "Float64Array")]
+  pub fn to_float64_array<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
+    export_typed_array(
+      env,
+      &self.0,
+      sys::TypedarrayType::float64_array,
+      "toFloat64Array",
+      |kind| kind == dynwinrt::TypeKind::F64,
+      |value| match value {
+        dynwinrt::WinRTValue::F64(v) => Some(v),
+        _ => None,
+      },
+    )
+  }
+
+  #[napi(ts_return_type = "BigInt64Array")]
+  pub fn to_big_int64_array<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
+    export_typed_array(
+      env,
+      &self.0,
+      sys::TypedarrayType::bigint64_array,
+      "toBigInt64Array",
+      |kind| kind == dynwinrt::TypeKind::I64,
+      |value| match value {
+        dynwinrt::WinRTValue::I64(v) => Some(v),
+        _ => None,
+      },
+    )
+  }
+
+  #[napi(ts_return_type = "BigUint64Array")]
+  pub fn to_big_uint64_array<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
+    export_typed_array(
+      env,
+      &self.0,
+      sys::TypedarrayType::biguint64_array,
+      "toBigUint64Array",
+      |kind| kind == dynwinrt::TypeKind::U64,
+      |value| match value {
+        dynwinrt::WinRTValue::U64(v) => Some(v),
+        _ => None,
+      },
+    )
   }
 
   #[napi]
@@ -413,12 +746,143 @@ impl DynWinRTArray {
     ))
   }
 
-  /// Build a u8 DynWinRtArray from a JS `Uint8Array` (contiguous raw byte storage;
-  /// avoids boxing each byte into a JS number or WinRTValue enum).
+  /// Build an i8 DynWinRtArray from a JS `Int8Array` via single-memcpy.
   #[napi]
-  pub fn from_uint8_array(values: napi::bindgen_prelude::Uint8Array) -> DynWinRTArray {
-    DynWinRTArray::new(
-      dynwinrt::ArrayData::from_u8_slice(TABLE.u8_type(), &values).expect("matching u8 type"),
+  pub fn from_int8_array(
+    #[napi(ts_arg_type = "Int8Array")] values: Unknown<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    from_typed_array(
+      values,
+      sys::TypedarrayType::int8_array,
+      "Int8Array",
+      "fromInt8Array",
+      |slice| dynwinrt::ArrayData::from_i8_slice(TABLE.i8_type(), slice),
+    )
+  }
+
+  /// Build a u8 DynWinRtArray from a JS `Uint8Array` (or Node `Buffer`) via single-memcpy.
+  #[napi]
+  pub fn from_uint8_array(
+    #[napi(ts_arg_type = "Uint8Array")] values: Unknown<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    from_typed_array(
+      values,
+      sys::TypedarrayType::uint8_array,
+      "Uint8Array",
+      "fromUint8Array",
+      |slice| dynwinrt::ArrayData::from_u8_slice(TABLE.u8_type(), slice),
+    )
+  }
+
+  /// Build an i16 DynWinRtArray from a JS `Int16Array` via single-memcpy.
+  #[napi]
+  pub fn from_int16_array(
+    #[napi(ts_arg_type = "Int16Array")] values: Unknown<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    from_typed_array(
+      values,
+      sys::TypedarrayType::int16_array,
+      "Int16Array",
+      "fromInt16Array",
+      |slice| dynwinrt::ArrayData::from_i16_slice(TABLE.i16_type(), slice),
+    )
+  }
+
+  /// Build a u16 DynWinRtArray from a JS `Uint16Array` via single-memcpy.
+  #[napi]
+  pub fn from_uint16_array(
+    #[napi(ts_arg_type = "Uint16Array")] values: Unknown<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    from_typed_array(
+      values,
+      sys::TypedarrayType::uint16_array,
+      "Uint16Array",
+      "fromUint16Array",
+      |slice| dynwinrt::ArrayData::from_u16_slice(TABLE.u16_type(), slice),
+    )
+  }
+
+  /// Build an i32 DynWinRtArray from a JS `Int32Array` via single-memcpy.
+  #[napi]
+  pub fn from_int32_array(
+    #[napi(ts_arg_type = "Int32Array")] values: Unknown<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    from_typed_array(
+      values,
+      sys::TypedarrayType::int32_array,
+      "Int32Array",
+      "fromInt32Array",
+      |slice| dynwinrt::ArrayData::from_i32_slice(TABLE.i32_type(), slice),
+    )
+  }
+
+  /// Build a u32 DynWinRtArray from a JS `Uint32Array` via single-memcpy.
+  #[napi]
+  pub fn from_uint32_array(
+    #[napi(ts_arg_type = "Uint32Array")] values: Unknown<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    from_typed_array(
+      values,
+      sys::TypedarrayType::uint32_array,
+      "Uint32Array",
+      "fromUint32Array",
+      |slice| dynwinrt::ArrayData::from_u32_slice(TABLE.u32_type(), slice),
+    )
+  }
+
+  /// Build an f32 DynWinRtArray from a JS `Float32Array` via single-memcpy.
+  #[napi]
+  pub fn from_float32_array(
+    #[napi(ts_arg_type = "Float32Array")] values: Unknown<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    from_typed_array(
+      values,
+      sys::TypedarrayType::float32_array,
+      "Float32Array",
+      "fromFloat32Array",
+      |slice| dynwinrt::ArrayData::from_f32_slice(TABLE.f32_type(), slice),
+    )
+  }
+
+  /// Build an f64 DynWinRtArray from a JS `Float64Array` via single-memcpy.
+  #[napi]
+  pub fn from_float64_array(
+    #[napi(ts_arg_type = "Float64Array")] values: Unknown<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    from_typed_array(
+      values,
+      sys::TypedarrayType::float64_array,
+      "Float64Array",
+      "fromFloat64Array",
+      |slice| dynwinrt::ArrayData::from_f64_slice(TABLE.f64_type(), slice),
+    )
+  }
+
+  /// Build an i64 DynWinRtArray from a JS `BigInt64Array` via single-memcpy.
+  #[napi]
+  pub fn from_big_int64_array(
+    #[napi(ts_arg_type = "BigInt64Array")] values: Unknown<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    from_typed_array(
+      values,
+      sys::TypedarrayType::bigint64_array,
+      "BigInt64Array",
+      "fromBigInt64Array",
+      |slice| dynwinrt::ArrayData::from_i64_slice(TABLE.i64_type(), slice),
+    )
+  }
+
+  /// Build a u64 DynWinRtArray from a JS `BigUint64Array` via single-memcpy.
+  #[napi]
+  pub fn from_big_uint64_array(
+    #[napi(ts_arg_type = "BigUint64Array")] values: Unknown<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    from_typed_array(
+      values,
+      sys::TypedarrayType::biguint64_array,
+      "BigUint64Array",
+      "fromBigUint64Array",
+      |slice| dynwinrt::ArrayData::from_u64_slice(TABLE.u64_type(), slice),
     )
   }
 

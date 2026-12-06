@@ -44,7 +44,7 @@ fn delegate_callback_return_imports_dynwinrt_value() {
     let dts = render_dts::render(&projected);
 
     assert!(
-        dts.contains("import { DynWinRtType, WinGuid, DynWinRtValue,"),
+        dts.contains("import { WinGuid, DynWinRtValue, DynWinRtDelegate }"),
         "{dts}"
     );
     assert!(

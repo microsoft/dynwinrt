@@ -132,9 +132,11 @@ fn class_keeps_interface_names_without_changing_existing_overloads() {
         let signatures = class_declarations
             .lines()
             .filter(|line| {
-                ["read", "write", "fetch"]
-                    .iter()
-                    .any(|prefix| line.trim_start().starts_with(prefix))
+                let trimmed = line.trim_start();
+                !trimmed.starts_with("readonly ")
+                    && ["read", "write", "fetch"]
+                        .iter()
+                        .any(|prefix| trimmed.starts_with(prefix))
             })
             .collect::<Vec<_>>()
             .join("\n");

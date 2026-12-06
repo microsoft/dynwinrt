@@ -320,6 +320,38 @@ async function runCheck(
         cr.error = `copied bytes changed after owner release: ${copied.toString("hex")}`;
         return cr;
       }
+
+      // Scoped zero-copy withByteView on Buffer and IBuffer.
+      assert.equal(empty.withByteView((view: Uint8Array) => view.byteLength), 0);
+      const mod = generatedRoot(generatedDir);
+      const scoped = cls.fromBuffer(Uint8Array.from([10, 20, 30, 40]));
+      let leakedView: Uint8Array | undefined;
+      try {
+        const sum = scoped.withByteView((view: Uint8Array) => {
+          leakedView = view;
+          view[1] = 77;
+          return view[0] + view[1] + view[2] + view[3];
+        });
+        assert.equal(sum, 157);
+        assert.equal(leakedView!.buffer.detached, true);
+        assert.deepEqual([...scoped.toBuffer()], [10, 77, 30, 40]);
+
+        const ibuf = mod.projectAs(scoped, mod.IBuffer);
+        try {
+          let leakedIbuf: Uint8Array | undefined;
+          const first = ibuf.withByteView((view: Uint8Array) => {
+            leakedIbuf = view;
+            return view[0];
+          });
+          assert.equal(first, 10);
+          assert.equal(leakedIbuf!.buffer.detached, true);
+        } finally {
+          mod.releaseProjected(ibuf);
+        }
+      } finally {
+        mod.releaseProjected(scoped);
+      }
+      empty._obj.release();
       cr.pass = true;
     } else if (kind === "property_exists") {
       const _ = obj[member]; // should not throw
@@ -397,12 +429,31 @@ async function runCheck(
       const ifaceClsName = (check as any).interface_class as string;
       const methodName = toCamelCase((check as any).method as string);
 
+      const mod = generatedRoot(generatedDir);
       const ifaceCls = await importClass(generatedDir, ifaceClsName);
       const casted = ifaceCls.from(obj._obj);
       const resultVal = casted[methodName];
       const actual = String(
         typeof resultVal === "function" ? resultVal.call(casted) : resultVal,
       );
+
+      // Also verify projectAs() on standalone interfaces with ProjectedLifetimeScope.
+      const scope = mod.createProjectedLifetimeScope();
+      try {
+        const projected = mod.projectAs(obj, ifaceCls);
+        const projectedVal = projected[methodName];
+        const projectedActual = String(
+          typeof projectedVal === "function"
+            ? projectedVal.call(projected)
+            : projectedVal,
+        );
+        assert.equal(projectedActual, actual);
+        assert.equal(scope.disposed, false);
+      } finally {
+        scope.dispose();
+      }
+      assert.equal(scope.disposed, true);
+      mod.releaseProjected(casted);
 
       if (
         (check as any).contains &&
@@ -595,8 +646,32 @@ async function runCheck(
           return cr;
         }
       }
+      if (clsName === "NotificationData") {
+        const mod = generatedRoot(generatedDir);
+        const fromMap1 = new cls(new Map([["k1", "v1"], ["k2", "v2"]]));
+        const fromMap2 = new cls(new Map([["step", "ok"]]), 9);
+        const mapFromJs = mod.IMap_String_String.create(
+          new Map([["a", "1"], ["b", "2"]]),
+        );
+        const mapFromArr = mod.IMap_String_String.create(["x"], ["9"]);
+        try {
+          assert.equal(fromMap1.values.get("k1"), "v1");
+          assert.equal(fromMap1.values.get("k2"), "v2");
+          assert.equal(fromMap2.values.get("step"), "ok");
+          assert.equal(fromMap2.sequenceNumber, 9);
+          assert.equal(mapFromJs.size, 2);
+          assert.equal(mapFromJs.get("a"), "1");
+          assert.equal(mapFromArr.get("x"), "9");
+        } finally {
+          mod.releaseProjected(mapFromArr);
+          mod.releaseProjected(mapFromJs);
+          mod.releaseProjected(fromMap2);
+          mod.releaseProjected(fromMap1);
+        }
+      }
       cr.pass = true;
     } else if (kind === "value_set_mapping") {
+      const mod = generatedRoot(generatedDir);
       const PropertyValue = await importClass(generatedDir, "PropertyValue");
       const first = PropertyValue.createString("first");
       const second = PropertyValue.createInt32(2);
@@ -657,9 +732,507 @@ async function runCheck(
       obj.clear();
       if (obj.length !== 0) {
         cr.error = "ValueSet clear failed";
-      } else {
-        cr.pass = true;
+        return cr;
       }
+
+      // C13 + B17 + C10: Exercise flattened IPropertySet, objectValueView (mutable +
+      // read-only + preserveType), and IMap_String_Object.create(Map / parallel arrays).
+      const {
+        PropertyType,
+        objectValueView,
+        toWinrtObject,
+        typedPropertyValue,
+        isTypedPropertyValue,
+        unboxObject,
+      } = runtime;
+      const ips = mod.projectAs(obj, mod.IPropertySet);
+      const events: unknown[] = [];
+      const unsub = ips.onMapChanged((_sender: unknown, args: unknown) => {
+        events.push(args);
+      });
+      try {
+        const objView = objectValueView(ips);
+        assert.equal(objView.raw, ips);
+        assert.equal(objView.preserveType, false);
+        assert.equal(objView.set("label", "dynwinrt"), objView);
+        assert.equal(objView.insert("count", 42, PropertyType.Int32), false);
+        assert.equal(
+          objView.insert("count", typedPropertyValue(PropertyType.UInt32, 99)),
+          true,
+        );
+        assert.equal(objView.set("flag", true), objView);
+        assert.equal(objView.set("empty", null), objView);
+        assert.equal(objView.size, 4);
+        assert.equal(objView.length, 4);
+        assert.equal(objView.has("label"), true);
+        assert.equal(objView.hasKey("count"), true);
+        assert.equal(objView.get("label"), "dynwinrt");
+        assert.equal(objView.lookup("count"), 99);
+        assert.equal(objView.get("flag"), true);
+        assert.equal(objView.get("empty"), null);
+        assert.equal(objView.get("missing"), undefined);
+        assert.deepEqual(
+          [...objView.keys()].sort(),
+          ["count", "empty", "flag", "label"],
+        );
+        assert.equal([...objView.values()].length, 4);
+        assert.equal([...objView.entries()].length, 4);
+        assert.equal([...objView].length, 4);
+        const seen: string[] = [];
+        objView.forEach((_v: unknown, k: string) => seen.push(k));
+        assert.deepEqual(seen.sort(), ["count", "empty", "flag", "label"]);
+
+        // Direct flattened IPropertySet iteration & forEach
+        assert.deepEqual(
+          [...ips.keys()].sort(),
+          ["count", "empty", "flag", "label"],
+        );
+        assert.equal([...ips.entries()].length, 4);
+        assert.equal([...ips.values()].length, 4);
+        assert.equal([...ips].length, 4);
+        let ipsCount = 0;
+        ips.forEach(() => {
+          ipsCount += 1;
+        });
+        assert.equal(ipsCount, 4);
+
+        // preserveType + read-only view
+        const preservedView = objectValueView(ips, { preserveType: true });
+        assert.equal(preservedView.preserveType, true);
+        const preservedCount = preservedView.get("count");
+        assert.equal(isTypedPropertyValue(preservedCount), true);
+        assert.equal(preservedCount.propertyType, PropertyType.UInt32);
+        assert.equal(preservedCount.value, 99);
+
+        const roMap = ips.getView();
+        assert.ok(roMap);
+        const roView = objectValueView(roMap);
+        assert.equal(roView.raw, roMap);
+        assert.equal(roView.size, 4);
+        assert.equal(roView.length, 4);
+        assert.equal(roView.has("label"), true);
+        assert.equal(roView.hasKey("label"), true);
+        assert.equal(roView.get("label"), "dynwinrt");
+        assert.equal(roView.lookup("count"), 99);
+        assert.equal([...roView.keys()].length, 4);
+        assert.equal([...roView.values()].length, 4);
+        assert.equal([...roView.entries()].length, 4);
+        assert.equal(typeof (roView as any).set, "undefined");
+        mod.releaseProjected(roMap);
+
+        assert.equal(objView.delete("missing"), false);
+        assert.equal(objView.delete("empty"), true);
+        objView.remove("flag");
+        assert.equal(objView.size, 2);
+        objView.clear();
+        assert.equal(objView.size, 0);
+
+        // Validation error paths on objectValueView
+        assert.throws(() => objectValueView(null as any), TypeError);
+        assert.throws(
+          () => objectValueView(ips, { preserveType: "yes" as any }),
+          TypeError,
+        );
+        const strMap = mod.IMap_String_String.create(new Map([["k", "v"]]));
+        try {
+          assert.throws(
+            () => objectValueView(strMap),
+            /not a map with Object values/,
+          );
+        } finally {
+          mod.releaseProjected(strMap);
+        }
+
+        // IMap_String_Object.create(Map) + IMap_String_Object.create(keys, values)
+        const boxed1 = toWinrtObject(123, PropertyType.Int32);
+        const boxed2 = toWinrtObject("hi");
+        const objMap1 = mod.IMap_String_Object.create(
+          new Map([
+            ["n", boxed1],
+            ["s", boxed2],
+          ]),
+        );
+        const objMap2 = mod.IMap_String_Object.create(["only"], [boxed1]);
+        try {
+          assert.equal(objMap1.size, 2);
+          assert.equal(objMap1.length, 2);
+          assert.equal(objMap1.has("n"), true);
+          assert.equal(objMap1.hasKey("s"), true);
+          assert.equal(unboxObject(objMap1.get("n")), 123);
+          assert.equal(unboxObject(objMap1.lookup("s")), "hi");
+          assert.deepEqual([...objMap1.keys()].sort(), ["n", "s"]);
+          assert.equal([...objMap1.values()].length, 2);
+          assert.equal([...objMap1.entries()].length, 2);
+          assert.equal([...objMap1].length, 2);
+          objMap1.set("added", boxed2);
+          assert.equal(objMap1.delete("added"), true);
+          objMap1.insert("tmp", boxed1);
+          objMap1.remove("tmp");
+          const mView = objMap1.getView();
+          assert.ok(mView);
+          assert.equal(mView.size, 2);
+          mod.releaseProjected(mView);
+          let objMapIter = 0;
+          objMap1.forEach(() => {
+            objMapIter += 1;
+          });
+          assert.equal(objMapIter, 2);
+          objMap1.clear();
+          assert.equal(objMap1.size, 0);
+          assert.equal(objMap2.size, 1);
+          assert.equal(unboxObject(objMap2.get("only")), 123);
+        } finally {
+          mod.releaseProjected(objMap2);
+          mod.releaseProjected(objMap1);
+          boxed2.release();
+          boxed1.release();
+        }
+      } finally {
+        ips.offMapChanged(unsub);
+        mod.releaseProjected(ips);
+      }
+      cr.pass = true;
+    } else if (kind === "object_value_roundtrip") {
+      const mod = generatedRoot(generatedDir);
+      const {
+        PropertyType,
+        dateToWinrtDateTime,
+        msToWinrtTimeSpan,
+        toWinrtObject,
+        unboxObject,
+        typedPropertyValue,
+        isTypedPropertyValue,
+      } = runtime;
+      const IPropertyValue = mod.IPropertyValue;
+      const dt = dateToWinrtDateTime(new Date("2026-01-02T03:04:05.678Z"));
+      const ts = msToWinrtTimeSpan(1250);
+      const guid = "9e365e57-48b2-4160-956f-c7385120bbfc";
+      const pt = { x: 1.5, y: 2.5 };
+      const sz = { width: 10.0, height: 20.0 };
+      const rc = { x: 1.0, y: 2.0, width: 3.0, height: 4.0 };
+      const scope = mod.createProjectedLifetimeScope();
+      const rawOwned: any[] = [];
+      const trackRaw = (v: any) => {
+        if (v && typeof v.release === "function") rawOwned.push(v);
+        return v;
+      };
+      try {
+        assert.equal(cls.createEmpty(), null);
+        const checkPv = (
+          raw: any,
+          expectedType: number,
+          expectPreservedTag: boolean,
+          verify: (ipv: any, unboxed: any, preserved: any) => void,
+        ) => {
+          trackRaw(raw);
+          assert.ok(raw);
+          const ipv = mod.projectAs(raw, IPropertyValue);
+          assert.equal(ipv.type, expectedType);
+          assert.equal(typeof ipv.isNumericScalar, "boolean");
+          const unboxed = unboxObject(raw);
+          const preserved = unboxObject(raw, { preserveType: true });
+          assert.equal(isTypedPropertyValue(preserved), expectPreservedTag);
+          if (expectPreservedTag) {
+            assert.equal(preserved.propertyType, expectedType);
+          }
+          verify(ipv, unboxed, preserved);
+        };
+
+        checkPv(cls.createUInt8(200), PropertyType.UInt8, true, (ipv, u) => {
+          assert.equal(ipv.getUInt8(), 200);
+          assert.equal(u, 200);
+        });
+        checkPv(cls.createInt16(-1234), PropertyType.Int16, true, (ipv, u) => {
+          assert.equal(ipv.getInt16(), -1234);
+          assert.equal(u, -1234);
+        });
+        checkPv(cls.createUInt16(54321), PropertyType.UInt16, true, (ipv, u) => {
+          assert.equal(ipv.getUInt16(), 54321);
+          assert.equal(u, 54321);
+        });
+        checkPv(cls.createInt32(-42), PropertyType.Int32, true, (ipv, u) => {
+          assert.equal(ipv.getInt32(), -42);
+          assert.equal(u, -42);
+        });
+        checkPv(cls.createUInt32(3000000000), PropertyType.UInt32, true, (ipv, u) => {
+          assert.equal(ipv.getUInt32(), 3000000000);
+          assert.equal(u, 3000000000);
+        });
+        checkPv(cls.createInt64(-(1n << 55n)), PropertyType.Int64, true, (ipv, u) => {
+          assert.equal(ipv.getInt64(), -(1n << 55n));
+          assert.equal(u, -(1n << 55n));
+        });
+        checkPv(cls.createUInt64(1n << 60n), PropertyType.UInt64, true, (ipv, u) => {
+          assert.equal(ipv.getUInt64(), 1n << 60n);
+          assert.equal(u, 1n << 60n);
+        });
+        checkPv(cls.createSingle(1.5), PropertyType.Single, true, (ipv, u) => {
+          assert.equal(ipv.getSingle(), 1.5);
+          assert.equal(u, 1.5);
+        });
+        checkPv(cls.createDouble(3.25), PropertyType.Double, true, (ipv, u) => {
+          assert.equal(ipv.getDouble(), 3.25);
+          assert.equal(u, 3.25);
+        });
+        checkPv(cls.createChar16(65), PropertyType.Char16, true, (ipv, u) => {
+          assert.equal(ipv.getChar16(), 65);
+          assert.equal(u, "A");
+        });
+        checkPv(cls.createBoolean(true), PropertyType.Boolean, false, (ipv, u) => {
+          assert.equal(ipv.getBoolean(), true);
+          assert.equal(u, true);
+        });
+        checkPv(cls.createString("hello"), PropertyType.String, false, (ipv, u) => {
+          assert.equal(ipv.getString(), "hello");
+          assert.equal(u, "hello");
+        });
+        checkPv(cls.createGuid(guid), PropertyType.Guid, true, (ipv, u) => {
+          assert.equal(ipv.getGuid(), guid);
+          assert.equal(u, guid);
+        });
+        checkPv(cls.createDateTime(dt), PropertyType.DateTime, true, (ipv, u) => {
+          assert.deepEqual(ipv.getDateTime(), dt);
+          assert.deepEqual(u, dt);
+        });
+        checkPv(cls.createTimeSpan(ts), PropertyType.TimeSpan, true, (ipv, u) => {
+          assert.deepEqual(ipv.getTimeSpan(), ts);
+          assert.deepEqual(u, ts);
+        });
+        checkPv(cls.createPoint(pt), PropertyType.Point, true, (ipv, u) => {
+          assert.deepEqual(ipv.getPoint(), pt);
+          assert.deepEqual(u, pt);
+        });
+        checkPv(cls.createSize(sz), PropertyType.Size, true, (ipv, u) => {
+          assert.deepEqual(ipv.getSize(), sz);
+          assert.deepEqual(u, sz);
+        });
+        checkPv(cls.createRect(rc), PropertyType.Rect, true, (ipv, u) => {
+          assert.deepEqual(ipv.getRect(), rc);
+          assert.deepEqual(u, rc);
+        });
+
+        // Scalar TypedArrays + struct/string/inspectable arrays through PropertyValue + IPropertyValue.
+        checkPv(
+          cls.createUInt8Array(new Uint8Array([1, 2, 255])),
+          PropertyType.UInt8Array,
+          false,
+          (ipv, u) => {
+            assert.deepEqual([...ipv.getUInt8Array()], [1, 2, 255]);
+            assert.deepEqual([...u], [1, 2, 255]);
+          },
+        );
+        checkPv(
+          cls.createInt16Array(new Int16Array([-5, 6])),
+          PropertyType.Int16Array,
+          false,
+          (ipv, u, p) => {
+            assert.deepEqual(ipv.getInt16Array(), [-5, 6]);
+            assert.deepEqual(u, [-5, 6]);
+            assert.ok(p instanceof Int16Array);
+          },
+        );
+        checkPv(
+          cls.createUInt16Array(new Uint16Array([7, 8])),
+          PropertyType.UInt16Array,
+          false,
+          (ipv, u, p) => {
+            assert.deepEqual(ipv.getUInt16Array(), [7, 8]);
+            assert.deepEqual(u, [7, 8]);
+            assert.ok(p instanceof Uint16Array);
+          },
+        );
+        checkPv(
+          cls.createInt32Array(new Int32Array([-9, 42])),
+          PropertyType.Int32Array,
+          false,
+          (ipv, u, p) => {
+            assert.deepEqual(ipv.getInt32Array(), [-9, 42]);
+            assert.deepEqual(u, [-9, 42]);
+            assert.ok(p instanceof Int32Array);
+          },
+        );
+        checkPv(
+          cls.createUInt32Array(new Uint32Array([10, 20])),
+          PropertyType.UInt32Array,
+          false,
+          (ipv, u, p) => {
+            assert.deepEqual(ipv.getUInt32Array(), [10, 20]);
+            assert.deepEqual(u, [10, 20]);
+            assert.ok(p instanceof Uint32Array);
+          },
+        );
+        checkPv(
+          cls.createInt64Array(new BigInt64Array([-100n, 200n])),
+          PropertyType.Int64Array,
+          false,
+          (ipv, u, p) => {
+            assert.deepEqual(ipv.getInt64Array(), [-100n, 200n]);
+            assert.deepEqual(u, [-100n, 200n]);
+            assert.ok(p instanceof BigInt64Array);
+          },
+        );
+        checkPv(
+          cls.createUInt64Array(new BigUint64Array([100n, 200n])),
+          PropertyType.UInt64Array,
+          false,
+          (ipv, u, p) => {
+            assert.deepEqual(ipv.getUInt64Array(), [100n, 200n]);
+            assert.deepEqual(u, [100n, 200n]);
+            assert.ok(p instanceof BigUint64Array);
+          },
+        );
+        checkPv(
+          cls.createSingleArray(new Float32Array([0.5, -1.25])),
+          PropertyType.SingleArray,
+          false,
+          (ipv, u, p) => {
+            assert.deepEqual(ipv.getSingleArray(), [0.5, -1.25]);
+            assert.deepEqual(u, [0.5, -1.25]);
+            assert.ok(p instanceof Float32Array);
+          },
+        );
+        checkPv(
+          cls.createDoubleArray(new Float64Array([1.25, 2.5])),
+          PropertyType.DoubleArray,
+          false,
+          (ipv, u, p) => {
+            assert.deepEqual(ipv.getDoubleArray(), [1.25, 2.5]);
+            assert.deepEqual(u, [1.25, 2.5]);
+            assert.ok(p instanceof Float64Array);
+          },
+        );
+        checkPv(
+          cls.createChar16Array([65, 66]),
+          PropertyType.Char16Array,
+          true,
+          (ipv, u) => {
+            assert.deepEqual(ipv.getChar16Array(), [65, 66]);
+            assert.deepEqual(u, ["A", "B"]);
+          },
+        );
+        checkPv(
+          cls.createBooleanArray([true, false]),
+          PropertyType.BooleanArray,
+          true,
+          (ipv, u) => {
+            assert.deepEqual(ipv.getBooleanArray(), [true, false]);
+            assert.deepEqual(u, [true, false]);
+          },
+        );
+        checkPv(
+          cls.createStringArray(["a", "b"]),
+          PropertyType.StringArray,
+          true,
+          (ipv, u) => {
+            assert.deepEqual(ipv.getStringArray(), ["a", "b"]);
+            assert.deepEqual(u, ["a", "b"]);
+          },
+        );
+        checkPv(
+          cls.createGuidArray([guid]),
+          PropertyType.GuidArray,
+          true,
+          (ipv, u) => {
+            assert.deepEqual(ipv.getGuidArray(), [guid]);
+            assert.deepEqual(u, [guid]);
+          },
+        );
+        checkPv(
+          cls.createDateTimeArray([dt]),
+          PropertyType.DateTimeArray,
+          true,
+          (ipv, u) => {
+            assert.deepEqual(ipv.getDateTimeArray(), [dt]);
+            assert.deepEqual(u, [dt]);
+          },
+        );
+        checkPv(
+          cls.createTimeSpanArray([ts]),
+          PropertyType.TimeSpanArray,
+          true,
+          (ipv, u) => {
+            assert.deepEqual(ipv.getTimeSpanArray(), [ts]);
+            assert.deepEqual(u, [ts]);
+          },
+        );
+        checkPv(
+          cls.createPointArray([pt]),
+          PropertyType.PointArray,
+          true,
+          (ipv, u) => {
+            assert.deepEqual(ipv.getPointArray(), [pt]);
+            assert.deepEqual(u, [pt]);
+          },
+        );
+        checkPv(
+          cls.createSizeArray([sz]),
+          PropertyType.SizeArray,
+          true,
+          (ipv, u) => {
+            assert.deepEqual(ipv.getSizeArray(), [sz]);
+            assert.deepEqual(u, [sz]);
+          },
+        );
+        checkPv(
+          cls.createRectArray([rc]),
+          PropertyType.RectArray,
+          true,
+          (ipv, u) => {
+            assert.deepEqual(ipv.getRectArray(), [rc]);
+            assert.deepEqual(u, [rc]);
+          },
+        );
+
+        const boxedA = trackRaw(toWinrtObject("nested"));
+        const boxedB = trackRaw(toWinrtObject(typedPropertyValue(PropertyType.Int32, 7)));
+        checkPv(
+          cls.createInspectableArray([boxedA, boxedB, null]),
+          PropertyType.InspectableArray,
+          true,
+          (ipv, u) => {
+            const arr = ipv.getInspectableArray();
+            assert.equal(arr.length, 3);
+            for (const item of arr) {
+              if (item) item.release();
+            }
+            assert.deepEqual(u, ["nested", 7, null]);
+          },
+        );
+      } finally {
+        scope.dispose();
+        for (const v of rawOwned.reverse()) v.release();
+      }
+      cr.pass = true;
+    } else if (kind === "datetime_roundtrip") {
+      const {
+        WINRT_TICKS_PER_MILLISECOND,
+        WINRT_TICKS_PER_SECOND,
+        WINRT_EPOCH_OFFSET_TICKS,
+        dateToWinrtDateTime,
+        winrtDateTimeToDate,
+        winrtDateTimeToEpochMs,
+        msToWinrtTimeSpan,
+        winrtTimeSpanToMs,
+      } = runtime;
+      assert.equal(WINRT_TICKS_PER_MILLISECOND, 10_000n);
+      assert.equal(WINRT_TICKS_PER_SECOND, 10_000_000n);
+      assert.equal(WINRT_EPOCH_OFFSET_TICKS, 116_444_736_000_000_000n);
+
+      const target = new Date("2026-06-15T12:34:56.789Z");
+      const dt = dateToWinrtDateTime(target);
+      obj.setDateTime(dt);
+      const roundTripped = obj.getDateTime();
+      assert.equal(roundTripped.universalTime, dt.universalTime);
+      assert.equal(
+        winrtDateTimeToDate(roundTripped).toISOString(),
+        target.toISOString(),
+      );
+      assert.equal(winrtDateTimeToEpochMs(roundTripped), target.getTime());
+
+      const ts = msToWinrtTimeSpan(2500);
+      assert.equal(ts.duration, 25_000_000n);
+      assert.equal(winrtTimeSpanToMs(ts), 2500);
+      cr.pass = true;
     } else if (kind === "mutable_sequence_protocol") {
       const sequence = obj[member];
       const values = (check as any).set_value as any[];

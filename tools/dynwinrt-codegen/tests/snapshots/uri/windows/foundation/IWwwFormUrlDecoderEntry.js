@@ -87,7 +87,12 @@ class IWwwFormUrlDecoderEntry {
     }
 
     static from(obj) {
-        return Object.assign(Object.create(IWwwFormUrlDecoderEntry.prototype), { _obj: (__get_castProjectedValueBorrowed())(obj, IID_IWwwFormUrlDecoderEntry, 'IWwwFormUrlDecoderEntry') });
+        const _src = obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj;
+        return Object.assign(Object.create(IWwwFormUrlDecoderEntry.prototype), { _obj: (__get_castProjectedValueBorrowed())(_src, IID_IWwwFormUrlDecoderEntry, 'IWwwFormUrlDecoderEntry') });
+    }
+
+    static _fromNativeBorrowed(obj) {
+        return IWwwFormUrlDecoderEntry.from(obj);
     }
 
     static implementation(handlers) {
