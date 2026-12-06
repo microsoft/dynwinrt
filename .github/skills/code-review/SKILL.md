@@ -171,7 +171,14 @@ than forcing every change through recent bug patterns.
   awaits native terminal completion (with an escape hatch for hung providers),
   and drains or fails closed before `IClosable.close()`,
   `ProjectedLifetimeScope.close()`, `RoApartment` exit,
-  `shutdown_python_callbacks()`, and `atexit`.
+  `shutdown_python_callbacks()`, and `atexit`. When final apartment teardown
+  (`RoUninitialize`/`CoUninitialize`) or scope disposal both prunes
+  thread-retained COM handles (e.g., `retained_cancelled`) and checks an
+  unsettled-cancelled guard, verify both use the exact same settled predicate
+  (avoiding windows where `completion.is_completed()` flips before
+  `on_complete` updates `confirmed_terminal`) and that teardown cannot proceed
+  while any retained COM reference on that thread remains unpruned (prune after
+  or re-check retained emptiness before `RoUninitialize`).
 - **Per-scope isolation:** Per-scope cleanup (e.g., `ProjectedLifetimeScope`)
   must not scan thread-global state in a way that disrupts unrelated concurrent
   tasks on the same event loop.
@@ -249,7 +256,12 @@ than forcing every change through recent bug patterns.
   (rejecting `GUID::zeroed()` and reserved COM/WinRT host IIDs), null handling,
   and slot diagnostics (`output N` vs `argument N`). Ensure a narrow fast-path
   guard cannot silently fall through into a looser slow path that accepts
-  invalid inputs or diverges in error type or behavior across entrypoints.
+  invalid inputs or diverges in error type or behavior across entrypoints. When
+  registration-time callback checks reject `async`/generator or non-callable
+  handlers, audit every higher-level adapter wrapper (such as `onceXxx` /
+  `createOnceEvent` or legacy event adapters) that wraps the user callback in a
+  synchronous closure before calling the underlying registrar—an unvalidated
+  outer wrapper silently defeats registration-time checks.
 - **Strict host scalar bounds & shared-carrier subsystem gates:** When
   converting host numbers (such as JS `f64`) to fixed-width integers, `char16`,
   or enums, reject `NaN`/`Infinity`, non-integers, out-of-range values, and
