@@ -87,6 +87,9 @@ pub fn generate_class<'a>(
     let native_projectable = super::super::has_native_projector(class);
     let plan = ClassMemberPlan::new(class, context);
     let is_buffer = crate::codegen::winrt::is_buffer_class(&class.namespace, &class.name);
+    let is_memory_buffer =
+        native_projectable && crate::codegen::winrt::class_implements_memory_buffer(class);
+    let has_buffer_protocol = is_buffer || is_memory_buffer;
 
     let mut collection_mixins = class
         .default_interface
@@ -251,7 +254,8 @@ pub fn generate_class<'a>(
     let mut bases = Vec::new();
     if let Some(mixin) = collection_kind.and_then(runtime_mixin) {
         bases.push(mixin.to_string());
-    } else if is_buffer {
+    }
+    if has_buffer_protocol {
         bases.push("_DynWinRTBufferBase".to_string());
     }
     if native_projectable {
@@ -792,6 +796,7 @@ pub fn generate_class<'a>(
     // Generate inline wrapper classes for required interfaces (non-default)
     // that do not have a shared standalone module.
     let iface_base = context.support_symbol_reference(PythonSupportSymbol::InterfaceBase);
+    let mut has_inline_buffer_iface = false;
     for req_iface in &class.required_interfaces {
         if req_iface.iid.is_empty() {
             continue;
@@ -801,12 +806,26 @@ pub fn generate_class<'a>(
             continue;
         }
         let reg_var = context.registration_symbol(req_iface);
+        let req_has_buffer = crate::codegen::winrt::is_ibuffer_interface(
+            &req_iface.namespace,
+            &req_iface.name,
+            &req_iface.iid,
+        ) || crate::codegen::winrt::is_memory_buffer_interface(
+            &req_iface.namespace,
+            &req_iface.name,
+            &req_iface.iid,
+        );
         body.push('\n');
+        let mut req_bases = Vec::new();
         if let Some(mixin) = interface_kind(req_iface).and_then(runtime_mixin) {
-            body.push_str(&format!("\nclass {symbol}({mixin}, {iface_base}):\n"));
-        } else {
-            body.push_str(&format!("\nclass {symbol}({iface_base}):\n"));
+            req_bases.push(mixin.to_string());
         }
+        if req_has_buffer {
+            has_inline_buffer_iface = true;
+            req_bases.push("_DynWinRTBufferBase".to_string());
+        }
+        req_bases.push(iface_base.to_string());
+        body.push_str(&format!("\nclass {symbol}({}):\n", req_bases.join(", ")));
         body.push_str("    _dynwinrt_interface_type = True\n");
         body.push_str(&format!(
             "    _dynwinrt_full_name = '{}.{}'\n",
@@ -1006,7 +1025,7 @@ pub fn generate_class<'a>(
             used_mixins.join(", ")
         ));
     }
-    if is_buffer && collection_kind.and_then(runtime_mixin).is_none() {
+    if has_buffer_protocol || has_inline_buffer_iface {
         out.push_str("from dynwinrt.dynwinrt import _DynWinRTBufferBase\n");
     }
     if methods_have_async_output(

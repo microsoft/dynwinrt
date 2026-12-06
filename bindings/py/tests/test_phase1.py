@@ -2014,6 +2014,440 @@ def test_ibuffer_bytes_rejects_unsupported_values():
     assert exc_info.value.winerror == -2147467262  # E_NOINTERFACE
 
 
+def _create_memory_buffer_handles(capacity: int):
+    iid_factory = WinGUID.parse("fbc4dd2b-245b-11e4-af98-689423260cf8")
+    iid_mem_buf = WinGUID.parse("fbc4dd2a-245b-11e4-af98-689423260cf8")
+    iid_mem_ref = WinGUID.parse("fbc4dd29-245b-11e4-af98-689423260cf8")
+    iid_closable = WinGUID.parse("30d5a829-7fa4-4026-83bb-d75bae4ea99e")
+
+    factory_iface = DynWinRTType.register_interface("IMemoryBufferFactory", iid_factory).add_method(
+        "Create",
+        DynWinRTMethodSig().add_in(DynWinRTType.u32_type()).add_out(DynWinRTType.object()),
+    )
+    mem_iface = DynWinRTType.register_interface("IMemoryBuffer", iid_mem_buf).add_method(
+        "CreateReference",
+        DynWinRTMethodSig().add_out(DynWinRTType.object()),
+    )
+    closable_iface = DynWinRTType.register_interface("IClosable", iid_closable).add_method(
+        "Close", DynWinRTMethodSig()
+    )
+
+    factory = DynWinRTValue.activation_factory("Windows.Foundation.MemoryBuffer").cast(iid_factory)
+    mem = factory_iface.method(6).invoke(factory, [DynWinRTValue.from_u32(capacity)])
+    return mem, mem_iface.method(6), closable_iface.method(6), iid_mem_buf, iid_mem_ref, iid_closable
+
+
+def test_memory_buffer_and_reference_zero_copy_memoryview_and_close_guard():
+    import ctypes
+    import struct
+    from dynwinrt.dynwinrt import _DynWinRTBufferBase
+
+    mem, create_ref_m, close_m, iid_mem_buf, iid_mem_ref, iid_closable = (
+        _create_memory_buffer_handles(32)
+    )
+
+    class MemoryBufferWrapper(_DynWinRTBufferBase):
+        _dynwinrt_default_iid = iid_mem_buf
+
+        def __init__(self, obj):
+            self._obj = obj
+
+    class MemoryBufferRefWrapper(_DynWinRTBufferBase):
+        _dynwinrt_interface_iid = iid_mem_ref
+
+        def __init__(self, obj):
+            self._obj = obj
+
+    mem_wrap = MemoryBufferWrapper(mem)
+    ref = create_ref_m.invoke(mem.cast(iid_mem_buf), [])
+    ref_wrap = MemoryBufferRefWrapper(ref)
+    ref_closable = ref.cast(iid_closable)
+    mem_closable = mem.cast(iid_closable)
+
+    # Zero-copy read/write shared across IMemoryBuffer view, IMemoryBufferReference view, and raw as_memoryview().
+    mv_mem = memoryview(mem_wrap)
+    mv_ref = memoryview(ref_wrap)
+    mv_raw = ref.as_memoryview()
+    try:
+        assert len(mv_mem) == 32
+        assert len(mv_ref) == 32
+        assert len(mv_raw) == 32
+        assert mv_mem.format == "B"
+        assert mv_mem.readonly is False
+        assert mv_ref.readonly is False
+        assert mv_mem.shape == (32,)
+        assert mv_mem.strides == (1,)
+
+        struct.pack_into("<Q", mv_mem, 0, 0x0123456789ABCDEF)
+        assert struct.unpack_from("<Q", mv_ref, 0)[0] == 0x0123456789ABCDEF
+        assert struct.unpack_from("<Q", mv_raw, 0)[0] == 0x0123456789ABCDEF
+
+        mv_ref[8:12] = b"TEST"
+        assert bytes(mv_mem[8:12]) == b"TEST"
+
+        # IClosable::Close() and DynWinRTValue.release() must fail closed with BufferError while views exist.
+        with pytest.raises(BufferError):
+            close_m.invoke(ref_closable, [])
+        with pytest.raises(BufferError):
+            close_m.invoke(mem_closable, [])
+        with pytest.raises(BufferError):
+            ref.release()
+        with pytest.raises(BufferError):
+            mem.release()
+
+        # Releasing one ref view still keeps close blocked until all views on that identity are released.
+        mv_raw.release()
+        with pytest.raises(BufferError):
+            close_m.invoke(ref_closable, [])
+
+        mv_ref.release()
+        # Now ref can close, while mem is still blocked by mv_mem.
+        close_m.invoke(ref_closable, [])
+        with pytest.raises(BufferError):
+            close_m.invoke(mem_closable, [])
+    finally:
+        mv_raw.release()
+        mv_ref.release()
+        mv_mem.release()
+
+    # After all views are released, mem can close and both wrappers can release cleanly.
+    close_m.invoke(mem_closable, [])
+    ref_closable.release()
+    mem_closable.release()
+    ref.release()
+    mem.release()
+
+    # Zero-length MemoryBuffer exports a valid 0-byte writable memoryview.
+    zero_mem, _, zero_close, _, _, _ = _create_memory_buffer_handles(0)
+    with zero_mem.as_memoryview() as zero_mv:
+        assert len(zero_mv) == 0
+        assert zero_mv.format == "B"
+        assert zero_mv.shape == (0,)
+        assert zero_mv.strides == (1,)
+        assert zero_mv.readonly is False
+        assert bytes(zero_mv) == b""
+    zero_close.invoke(zero_mem.cast(iid_closable), [])
+    zero_mem.release()
+
+    # Verify PyObject_GetBuffer flags on MemoryBufferWrapper directly.
+    class PyBufferStruct(ctypes.Structure):
+        _fields_ = [
+            ("buf", ctypes.c_void_p),
+            ("obj", ctypes.c_void_p),
+            ("len", ctypes.c_ssize_t),
+            ("itemsize", ctypes.c_ssize_t),
+            ("readonly", ctypes.c_int),
+            ("ndim", ctypes.c_int),
+            ("format", ctypes.c_char_p),
+            ("shape", ctypes.POINTER(ctypes.c_ssize_t)),
+            ("strides", ctypes.POINTER(ctypes.c_ssize_t)),
+            ("suboffsets", ctypes.POINTER(ctypes.c_ssize_t)),
+            ("internal", ctypes.c_void_p),
+        ]
+
+    get_buffer = ctypes.pythonapi.PyObject_GetBuffer
+    get_buffer.argtypes = [ctypes.py_object, ctypes.POINTER(PyBufferStruct), ctypes.c_int]
+    get_buffer.restype = ctypes.c_int
+    release_buffer = ctypes.pythonapi.PyBuffer_Release
+    release_buffer.argtypes = [ctypes.POINTER(PyBufferStruct)]
+    release_buffer.restype = None
+
+    mem2, _, close2, _, _, _ = _create_memory_buffer_handles(16)
+    wrap2 = MemoryBufferWrapper(mem2)
+    try:
+        for flags, expect_fmt, expect_shape, expect_strides in [
+            (0x0000, False, False, False),
+            (0x0001, False, False, False),
+            (0x0004, True, False, False),
+            (0x0008, False, True, False),
+            (0x0018, False, True, True),
+            (0x011D, True, True, True),
+        ]:
+            buf = PyBufferStruct()
+            assert get_buffer(wrap2, ctypes.byref(buf), flags) == 0
+            try:
+                assert buf.len == 16
+                assert buf.itemsize == 1
+                assert buf.readonly == 0
+                assert (buf.format == b"B") if expect_fmt else (buf.format is None)
+                assert bool(buf.shape) is expect_shape
+                assert bool(buf.strides) is expect_strides
+            finally:
+                release_buffer(ctypes.byref(buf))
+    finally:
+        close2.invoke(mem2.cast(iid_closable), [])
+        mem2.release()
+
+
+def test_dynwinrt_array_buffer_protocol_and_from_buffer():
+    import array as py_array
+    import collections.abc
+    import ctypes
+    import struct
+    import sys
+
+    if sys.version_info >= (3, 12):
+        assert isinstance(DynWinRTArray.from_i32_values([1, 2]), collections.abc.Buffer)
+
+    # 1. All primitive types + enums + Char16 + HResult export exact readonly PEP 3118 views.
+    signed_enum = DynWinRTType.enum_type("Tests.PyBufSignedEnum", ["A", "B"], [-1, 7])
+    unsigned_enum = DynWinRTType.enum_type(
+        "Tests.PyBufUnsignedEnum", ["U"], [0x80000001], DynWinRTType.u32_type()
+    )
+    cases = [
+        (DynWinRTArray.from_i8_values([-128, 0, 127]), "b", 1, [-128, 0, 127]),
+        (DynWinRTArray.from_u8_values([0, 42, 255]), "B", 1, [0, 42, 255]),
+        (DynWinRTArray.from_i16_values([-32768, 12, 32767]), "h", 2, [-32768, 12, 32767]),
+        (DynWinRTArray.from_u16_values([0, 500, 65535]), "H", 2, [0, 500, 65535]),
+        (DynWinRTArray.from_i32_values([-10, 0, 99]), "i", 4, [-10, 0, 99]),
+        (DynWinRTArray.from_u32_values([0, 42, 0xFFFFFFFF]), "I", 4, [0, 42, 0xFFFFFFFF]),
+        (DynWinRTArray.from_i64_values([-(2**60), 0, 2**60]), "q", 8, [-(2**60), 0, 2**60]),
+        (DynWinRTArray.from_u64_values([0, 2**63 + 5]), "Q", 8, [0, 2**63 + 5]),
+        (DynWinRTArray.from_f32_values([-1.5, 0.0, 2.25]), "f", 4, [-1.5, 0.0, 2.25]),
+        (DynWinRTArray.from_f64_values([-1.5, 0.0, 3.125]), "d", 8, [-1.5, 0.0, 3.125]),
+        (
+            DynWinRTArray.from_values(
+                [DynWinRTValue.from_bool(False), DynWinRTValue.from_bool(True)],
+                DynWinRTType.bool_type(),
+            ),
+            "?",
+            1,
+            [False, True],
+        ),
+        (
+            DynWinRTArray.from_values(
+                [DynWinRTValue.from_u16(ord("A")), DynWinRTValue.from_u16(ord("Z"))],
+                DynWinRTType.char16(),
+            ),
+            "H",
+            2,
+            [ord("A"), ord("Z")],
+        ),
+        (
+            DynWinRTArray.from_values(
+                [DynWinRTValue.from_hresult(-2147467259)], DynWinRTType.hresult()
+            ),
+            "i",
+            4,
+            [-2147467259],
+        ),
+        (
+            DynWinRTArray.from_values(
+                [DynWinRTValue.enum_value(signed_enum, -1), DynWinRTValue.enum_value(signed_enum, 7)],
+                signed_enum,
+            ),
+            "i",
+            4,
+            [-1, 7],
+        ),
+        (
+            DynWinRTArray.from_values(
+                [DynWinRTValue.enum_value(unsigned_enum, 0x80000001)], unsigned_enum
+            ),
+            "I",
+            4,
+            [0x80000001],
+        ),
+    ]
+    for arr, fmt, itemsize, expected in cases:
+        with memoryview(arr) as mv:
+            assert mv.readonly is True
+            assert mv.format == fmt
+            assert mv.itemsize == itemsize
+            assert mv.ndim == 1
+            assert mv.shape == (len(expected),)
+            assert mv.strides == (itemsize,)
+            assert mv.c_contiguous is True
+            assert mv.tolist() == expected
+            with pytest.raises(TypeError):
+                mv[0] = expected[0]
+
+    # 2. Empty blittable array succeeds; non-blittable array fails with BufferError.
+    empty_f64 = DynWinRTArray.from_f64_values([])
+    with memoryview(empty_f64) as mv_empty:
+        assert mv_empty.readonly is True
+        assert mv_empty.format == "d"
+        assert mv_empty.itemsize == 8
+        assert mv_empty.shape == (0,)
+        assert mv_empty.strides == (8,)
+        assert mv_empty.nbytes == 0
+
+    for non_blittable in (
+        DynWinRTArray.from_string_values(["a", "b"]),
+        DynWinRTArray.from_string_values([]),
+        DynWinRTArray.from_object_values([DynWinRTValue.null_value()], DynWinRTType.object()),
+    ):
+        with pytest.raises(BufferError):
+            memoryview(non_blittable)
+
+    # 3. Release and ProjectedLifetimeScope.close() fail closed with BufferError while view is active.
+    arr_guard = DynWinRTArray.from_i32_values([1, 2, 3])
+    with projected_lifetime_scope() as scope:
+        scope.track_native(arr_guard)
+        mv = memoryview(arr_guard)
+        with pytest.raises(BufferError):
+            arr_guard.release()
+        with pytest.raises(BufferError):
+            scope.close()
+        mv.release()
+    assert arr_guard.is_released()
+    with pytest.raises(RuntimeError, match="release"):
+        memoryview(arr_guard)
+
+    # 4. PyObject_GetBuffer flag compliance and PyBUF_WRITABLE rejection.
+    class PyBufferStruct(ctypes.Structure):
+        _fields_ = [
+            ("buf", ctypes.c_void_p),
+            ("obj", ctypes.c_void_p),
+            ("len", ctypes.c_ssize_t),
+            ("itemsize", ctypes.c_ssize_t),
+            ("readonly", ctypes.c_int),
+            ("ndim", ctypes.c_int),
+            ("format", ctypes.c_char_p),
+            ("shape", ctypes.POINTER(ctypes.c_ssize_t)),
+            ("strides", ctypes.POINTER(ctypes.c_ssize_t)),
+            ("suboffsets", ctypes.POINTER(ctypes.c_ssize_t)),
+            ("internal", ctypes.c_void_p),
+        ]
+
+    get_buffer = ctypes.pythonapi.PyObject_GetBuffer
+    get_buffer.argtypes = [ctypes.py_object, ctypes.POINTER(PyBufferStruct), ctypes.c_int]
+    get_buffer.restype = ctypes.c_int
+    release_buffer = ctypes.pythonapi.PyBuffer_Release
+    release_buffer.argtypes = [ctypes.POINTER(PyBufferStruct)]
+    release_buffer.restype = None
+
+    arr_flags = DynWinRTArray.from_i32_values([10, 20, 30])
+    # PyBUF_WRITABLE must fail with BufferError and NULL out obj & internal.
+    bad_buf = PyBufferStruct()
+    ctypes.memset(ctypes.byref(bad_buf), 0xAA, ctypes.sizeof(bad_buf))
+    with pytest.raises(BufferError):
+        get_buffer(arr_flags, ctypes.byref(bad_buf), 0x0001)
+    assert bad_buf.obj is None
+    assert bad_buf.internal is None
+
+    for flags, expect_fmt, expect_shape, expect_strides in [
+        (0x0000, False, False, False),
+        (0x0004, True, False, False),
+        (0x0008, False, True, False),
+        (0x0018, False, True, True),
+        (0x011C, True, True, True),
+    ]:
+        buf = PyBufferStruct()
+        assert get_buffer(arr_flags, ctypes.byref(buf), flags) == 0
+        try:
+            assert buf.len == 12
+            assert buf.itemsize == 4
+            assert buf.readonly == 1
+            assert (buf.format == b"i") if expect_fmt else (buf.format is None)
+            assert bool(buf.shape) is expect_shape
+            assert bool(buf.strides) is expect_strides
+        finally:
+            release_buffer(ctypes.byref(buf))
+
+    # 5. DynWinRTArray.from_buffer: array.array, bytearray, bytes, memoryview, ctypes structs & GUID, bool normalization.
+    src_f32 = py_array.array("f", [-1.5, 0.25, 42.0])
+    arr_f32 = DynWinRTArray.from_buffer(src_f32, DynWinRTType.f32_type())
+    src_f32[0] = 999.0  # Mutation after copy must not affect DynWinRTArray
+    assert arr_f32.to_f32_list() == [-1.5, 0.25, 42.0]
+
+    # Unnormalized bool bytes (0x02, 0xff) must normalize to canonical 0 / 1.
+    bool_raw = bytearray(b"\x00\x02\xff\x00\x01")
+    with memoryview(bool_raw).cast("?") as bool_mv:
+        arr_bool = DynWinRTArray.from_buffer(bool_mv, DynWinRTType.bool_type())
+    with memoryview(arr_bool) as mv_bool:
+        assert mv_bool.tolist() == [False, True, True, False, True]
+        assert mv_bool.cast("B").tobytes() == b"\x00\x01\x01\x00\x01"
+
+    # Unaligned slice cast to i32 must still copy cleanly into aligned storage.
+    unaligned_backing = bytearray(b"\xff" + struct.pack("<3i", -5, 0, 123456))
+    with memoryview(unaligned_backing)[1:].cast("i") as unaligned_mv:
+        arr_unaligned = DynWinRTArray.from_buffer(unaligned_mv, DynWinRTType.i32_type())
+    assert arr_unaligned.to_i32_list() == [-5, 0, 123456]
+
+    # GUID structured ctypes array round-trip + T{...} export.
+    class CGuid(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_uint8 * 8),
+        ]
+
+    g_arr = (CGuid * 1)(CGuid(0x12345678, 0x1234, 0x5678, (ctypes.c_uint8 * 8)(1, 2, 3, 4, 5, 6, 7, 8)))
+    winrt_guids = DynWinRTArray.from_buffer(g_arr, DynWinRTType.guid_type())
+    with memoryview(winrt_guids) as mv_g:
+        assert mv_g.itemsize == 16
+        assert mv_g.format == "T{<I:data1:<H:data2:<H:data3:(8)<B:data4:}"
+        assert mv_g.cast("B").tobytes() == bytes(g_arr)
+    assert winrt_guids.get(0).to_guid().to_string().lower() == "12345678-1234-5678-0102-030405060708"
+
+    # Nested padded bool-bearing struct ctypes round-trip with bool normalization.
+    class InnerPoint(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_float), ("y", ctypes.c_float)]
+
+    class OuterRecord(ctypes.Structure):
+        _fields_ = [("p", InnerPoint), ("flag", ctypes.c_bool), ("tag", ctypes.c_uint8)]
+
+    inner_t = DynWinRTType.struct_type("Tests.PyBufInnerPt", [DynWinRTType.f32_type(), DynWinRTType.f32_type()])
+    outer_t = DynWinRTType.struct_type(
+        "Tests.PyBufOuterRec", [inner_t, DynWinRTType.bool_type(), DynWinRTType.u8_type()]
+    )
+    recs = (OuterRecord * 2)(
+        OuterRecord(InnerPoint(1.5, -2.5), True, 7),
+        OuterRecord(InnerPoint(3.0, 4.0), False, 9),
+    )
+    # Write a non-canonical bool byte (0x7f) into recs[0].flag via raw memory.
+    ctypes.memset(ctypes.addressof(recs) + 8, 0x7F, 1)
+    winrt_recs = DynWinRTArray.from_buffer(recs, outer_t)
+    with memoryview(winrt_recs) as mv_rec:
+        assert mv_rec.itemsize == 12
+        assert mv_rec.format == "T{T{<f:f0:<f:f1:}:f0:<?:f1:<B:f2:2x}"
+        raw_bytes = mv_rec.cast("B").tobytes()
+        assert raw_bytes[8] == 1  # Normalized from 0x7f -> 1
+        assert raw_bytes[9] == 7
+        assert raw_bytes[20] == 0
+        assert raw_bytes[21] == 9
+    # Round-trip DynWinRTArray -> from_buffer -> DynWinRTArray directly.
+    roundtripped = DynWinRTArray.from_buffer(winrt_recs, outer_t)
+    assert bytes(memoryview(roundtripped)) == bytes(memoryview(winrt_recs))
+
+    # 6. Strict rejection cases for from_buffer.
+    with pytest.raises(TypeError):
+        DynWinRTArray.from_buffer(b"abc", DynWinRTType.hstring())
+    with pytest.raises(TypeError):
+        DynWinRTArray.from_buffer("not a buffer", DynWinRTType.u8_type())
+    with pytest.raises(ValueError):
+        DynWinRTArray.from_buffer(py_array.array("i", [1, 2]), DynWinRTType.f32_type())
+    with pytest.raises(ValueError):
+        DynWinRTArray.from_buffer(py_array.array("i", [1, 2]), DynWinRTType.u32_type())
+    with pytest.raises(ValueError):
+        DynWinRTArray.from_buffer(bytearray(8), DynWinRTType.i32_type())
+    with pytest.raises(BufferError):
+        DynWinRTArray.from_buffer(memoryview(py_array.array("i", [1, 2, 3, 4]))[::2], DynWinRTType.i32_type())
+    with pytest.raises(ValueError):
+        DynWinRTArray.from_buffer(memoryview(b"abcd").cast("B", (2, 2)), DynWinRTType.u8_type())
+    with pytest.raises(ValueError):
+        DynWinRTArray.from_buffer(memoryview(b"a").cast("B", ()), DynWinRTType.u8_type())
+    # Big-endian ctypes array rejected
+    class BigEndianI32(ctypes.BigEndianStructure):
+        _fields_ = [("v", ctypes.c_int32)]
+
+    be_arr = (BigEndianI32 * 1)(BigEndianI32(42))
+    with pytest.raises(ValueError):
+        DynWinRTArray.from_buffer(be_arr, DynWinRTType.struct_type("Tests.OneI32", [DynWinRTType.i32_type()]))
+
+    # PEP 688 bytes subclass overriding __buffer__ must NOT be bypassed by the exact PyBytes fast path.
+    if sys.version_info >= (3, 12):
+        class CustomBufferBytes(bytes):
+            def __buffer__(self, flags):
+                return memoryview(bytearray(b"XXXX"))
+
+        custom = CustomBufferBytes(b"1234")
+        arr_custom = DynWinRTArray.from_buffer(custom, DynWinRTType.u8_type())
+        assert arr_custom.to_bytes() == b"XXXX"
+
+
 def test_winrt_datetime_round_trip():
     value = datetime(2024, 1, 2, 3, 4, 5, 678901, tzinfo=timezone.utc)
     assert _dynwinrt_ticks_to_datetime(_dynwinrt_datetime_to_ticks(value)) == value

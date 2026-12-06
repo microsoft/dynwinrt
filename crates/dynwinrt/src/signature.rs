@@ -173,6 +173,10 @@ pub(crate) struct RegisteredMethod {
 }
 
 impl RegisteredMethod {
+    pub(crate) fn vtable_index(&self) -> usize {
+        self.index
+    }
+
     pub(crate) fn bind(&self, table: &Arc<MetadataTable>) -> Method {
         let parameters = self
             .parameters

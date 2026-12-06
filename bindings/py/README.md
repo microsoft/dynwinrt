@@ -261,14 +261,52 @@ with memoryview(winrt_buffer) as view:
 `from_bytes` and `to_bytes` copy exactly `Length` bytes; mutating the input or
 releasing the WinRT object does not change the returned `bytes`.
 
-`memoryview(buf)` (and `DynWinRTValue.as_memoryview()` on raw `IBuffer` values)
-exposes a live, writable, zero-copy 1D byte view (`format="B"`) over the
-initialized `Length` bytes (`0 <= Length <= Capacity`) via `IBufferByteAccess`.
-Each view snapshots `Length` at creation time, so updating `buf.length` later
-does not resize an existing `memoryview`.
+`memoryview(buf)` (and `DynWinRTValue.as_memoryview()` on raw `IBuffer`,
+`IMemoryBuffer`, or `IMemoryBufferReference` values) exposes a live, writable,
+zero-copy 1D byte view (`format="B"`) over the initialized `Length` bytes
+(`0 <= Length <= Capacity`) of an `IBuffer` via `IBufferByteAccess`, or over
+the `Capacity` bytes of an `IMemoryBuffer` / `IMemoryBufferReference` via
+`IMemoryBufferByteAccess`. Each `IBuffer` view snapshots `Length` at creation
+time, so updating `buf.length` later does not resize an existing `memoryview`.
 While any `memoryview` remains active, `release()`, `release_projected()`,
 `ProjectedLifetimeScope.close()`, and `RoApartment.close()` raise `BufferError`
 and retain ownership so cleanup can be retried after releasing the view.
+
+Generated `Windows.Foundation.IMemoryBuffer`, `IMemoryBufferReference`, and any
+runtime class implementing `IMemoryBuffer` (such as `MemoryBuffer`,
+`BitmapBuffer`, `AudioBuffer`, and AI `Tensor*` classes) also expose the Python
+Buffer Protocol directly:
+
+```python
+with MemoryBuffer(64) as mem:
+    with memoryview(mem) as mv:
+        mv[:4] = b"TEST"
+
+    with mem.create_reference() as ref:
+        with memoryview(ref) as mv:
+            assert bytes(mv[:4]) == b"TEST"
+```
+
+- Calling `memoryview(mem)` on an `IMemoryBuffer` creates a private
+  `IMemoryBufferReference` internally and closes it automatically when the
+  `memoryview` is released.
+- Calling `memoryview(ref)` on an existing `IMemoryBufferReference` borrows it
+  without closing it on view release.
+- Active `memoryview`s track their owner's canonical COM `IUnknown` identity,
+  so calling `close()` (including via `IClosable` or exiting a `with` block) on
+  an `IMemoryBuffer` or `IMemoryBufferReference` with an active view fails
+  closed with `BufferError` until all views are released.
+
+`DynWinRTArray` also supports the Python Buffer Protocol (`readonly=True`) for
+all strictly-blittable element types (`bool`, `i8`–`u64`, `f32`, `f64`,
+`char16`, `HResult`, enums, `Guid`, and strictly-blittable structs using
+PEP 3118 `T{...}` format strings with explicit padding), sharing its contiguous
+`Arc`-backed storage with zero copies. Use `DynWinRTArray.from_buffer(obj, element_type)`
+for single-`memcpy` ingestion from any contiguous 1D Python buffer
+(`bytes`, `bytearray`, `memoryview`, `array.array`, `ctypes` arrays, or NumPy
+`ndarray`), validating contiguity, item size, little-endian PEP 3118 format,
+and struct field layout, and normalizing `bool` fields to `0`/`1`. Active
+`memoryview`s over a `DynWinRTArray` guard `release()` with `BufferError`.
 
 Byte conversion can be repeated in independent `RoApartment` scopes. Buffer
 creation uses a call-local activation factory, so it does not retain a stale

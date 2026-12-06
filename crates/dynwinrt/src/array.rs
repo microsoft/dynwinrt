@@ -68,6 +68,50 @@ impl AlignedRawBuffer {
         Ok(Self { ptr, layout })
     }
 
+    fn alloc_with<E>(
+        byte_len: usize,
+        align: usize,
+        fill: impl FnOnce(*mut u8, usize) -> std::result::Result<(), E>,
+    ) -> std::result::Result<crate::result::Result<Self>, E> {
+        let align = align.max(1);
+        if byte_len == 0 {
+            let layout = match Layout::from_size_align(0, align) {
+                Ok(layout) => layout,
+                Err(_) => {
+                    return Ok(Err(crate::result::Error::WindowsError(
+                        windows_core::Error::new(
+                            windows_core::HRESULT(0x80070057u32 as i32),
+                            "invalid array element alignment",
+                        ),
+                    )));
+                }
+            };
+            let ptr = NonNull::new(std::ptr::without_provenance_mut(align))
+                .expect("alignment is non-zero");
+            return Ok(Ok(Self { ptr, layout }));
+        }
+        let layout = match Layout::from_size_align(byte_len, align) {
+            Ok(layout) => layout,
+            Err(_) => {
+                return Ok(Err(crate::result::Error::WindowsError(
+                    windows_core::Error::new(
+                        windows_core::HRESULT(0x80070057u32 as i32),
+                        "array byte length overflows allocation layout",
+                    ),
+                )));
+            }
+        };
+        let raw = unsafe { std::alloc::alloc(layout) };
+        let Some(ptr) = NonNull::new(raw) else {
+            return Ok(Err(crate::result::Error::WindowsError(
+                windows_core::Error::from_hresult(windows_core::HRESULT(0x8007000Eu32 as i32)),
+            )));
+        };
+        let buffer = Self { ptr, layout };
+        fill(buffer.ptr.as_ptr(), byte_len)?;
+        Ok(Ok(buffer))
+    }
+
     fn alloc_bools(values: &[bool]) -> crate::result::Result<Self> {
         let layout = Layout::from_size_align(values.len(), 1).map_err(|_| {
             crate::result::Error::WindowsError(windows_core::Error::new(
@@ -118,6 +162,122 @@ unsafe impl RawArrayBacking for AlignedRawBuffer {
     }
 }
 
+struct CoTaskMemBacking {
+    ptr: NonNull<u8>,
+    byte_len: usize,
+    alignment: usize,
+}
+
+// Safety: CoTaskMemBacking owns immutable strictly-blittable COM-free bytes;
+// CoTaskMemFree is process-heap backed and safe from any thread without COM apartments.
+unsafe impl Send for CoTaskMemBacking {}
+unsafe impl Sync for CoTaskMemBacking {}
+
+impl Drop for CoTaskMemBacking {
+    fn drop(&mut self) {
+        unsafe {
+            windows::Win32::System::Com::CoTaskMemFree(Some(self.ptr.as_ptr().cast()));
+        }
+    }
+}
+
+unsafe impl RawArrayBacking for CoTaskMemBacking {
+    fn as_ptr(&self) -> *const u8 {
+        self.ptr.as_ptr()
+    }
+
+    fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    fn alignment(&self) -> usize {
+        self.alignment
+    }
+}
+
+/// Owned read-only lease over the contiguous ABI bytes of a strictly-blittable
+/// [`ArrayData`]. Shares `ArrayBuffer::Raw` storage in O(1) via `Arc`.
+pub struct RawArrayLease {
+    _owner: Option<Arc<dyn RawArrayBacking>>,
+    ptr: *const u8,
+    len: usize,
+    element_size: usize,
+}
+
+// Safety: `RawArrayBacking` is `Send + Sync` and immutable; when `_owner` is
+// `None`, `len == 0` and `ptr` is an aligned non-null dangling pointer.
+unsafe impl Send for RawArrayLease {}
+unsafe impl Sync for RawArrayLease {}
+
+impl RawArrayLease {
+    /// Non-null, element-aligned pointer to the contiguous ABI bytes.
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    /// Number of elements in the array.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// ABI byte size of one element.
+    pub fn element_size(&self) -> usize {
+        self.element_size
+    }
+
+    /// Total byte length (`len * element_size`).
+    pub fn byte_len(&self) -> usize {
+        self.len * self.element_size
+    }
+}
+
+fn collect_bool_offsets(element_type: &TypeHandle, base_offset: usize, offsets: &mut Vec<usize>) {
+    match element_type.kind() {
+        TypeKind::Bool => offsets.push(base_offset),
+        TypeKind::Struct(_) => {
+            for index in 0..element_type.field_count() {
+                let field_type = element_type.field_type(index);
+                if contains_bool(&field_type) {
+                    let offset = base_offset + element_type.field_offset(index);
+                    collect_bool_offsets(&field_type, offset, offsets);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe fn normalize_bool_bytes_raw(element_type: &TypeHandle, ptr: *mut u8, len: usize) {
+    if len == 0 || !contains_bool(element_type) {
+        return;
+    }
+    if element_type.kind() == TypeKind::Bool {
+        for index in 0..len {
+            unsafe {
+                let slot = ptr.add(index);
+                *slot = u8::from(*slot != 0);
+            }
+        }
+        return;
+    }
+    let elem_size = element_type.element_size();
+    let mut offsets = Vec::new();
+    collect_bool_offsets(element_type, 0, &mut offsets);
+    for index in 0..len {
+        let elem_base = index * elem_size;
+        for &rel in &offsets {
+            unsafe {
+                let slot = ptr.add(elem_base + rel);
+                *slot = u8::from(*slot != 0);
+            }
+        }
+    }
+}
+
 /// True when `element_type` is `Bool` or a struct containing a `Bool` field
 /// (recursively). Such types require canonical 0/1 byte normalization.
 pub(crate) fn contains_bool(element_type: &TypeHandle) -> bool {
@@ -131,6 +291,10 @@ pub(crate) fn contains_bool(element_type: &TypeHandle) -> bool {
 
 /// True when `element_type` has a self-contained, drop-free, COM-free ABI layout
 /// that can be stored directly as contiguous raw bytes.
+pub fn is_strictly_blittable_type(element_type: &TypeHandle) -> bool {
+    is_strictly_blittable(element_type)
+}
+
 pub(crate) fn is_strictly_blittable(element_type: &TypeHandle) -> bool {
     match element_type.kind() {
         TypeKind::Bool
@@ -372,6 +536,35 @@ impl ArrayData {
                 })?;
             prepared.push(coerced.unwrap_or_else(|| value.clone()));
         }
+        if is_strictly_blittable(&element_type) {
+            if prepared.is_empty() {
+                return Ok(Self::empty(element_type));
+            }
+            let mut serialized = serialize_to_buffer(&element_type, &prepared);
+            unsafe {
+                normalize_bool_bytes_raw(&element_type, serialized.as_mut_ptr(), prepared.len());
+            }
+            let owner = Arc::new(
+                AlignedRawBuffer::alloc_copied(&serialized, element_type.align_of()).map_err(
+                    |error| match error {
+                        crate::result::Error::WindowsError(err) => err,
+                        other => windows_core::Error::new(
+                            windows_core::HRESULT(0x80070057u32 as i32),
+                            &other.message(),
+                        ),
+                    },
+                )?,
+            );
+            let ptr = owner.as_ptr();
+            return Ok(ArrayData {
+                element_type,
+                buffer: ArrayBuffer::Raw {
+                    ptr,
+                    len: prepared.len(),
+                    _owner: owner,
+                },
+            });
+        }
         Ok(Self::from_owned_values(element_type, prepared))
     }
 
@@ -610,14 +803,14 @@ impl ArrayData {
     }
 
     /// Copy `len` strictly blittable elements from an ABI source pointer into
-    /// contiguous aligned storage. Normalizes `Bool` elements to `0` or `1`.
+    /// contiguous aligned storage. Normalizes `Bool` elements and nested `Bool`
+    /// struct fields to `0` or `1`.
     pub(crate) unsafe fn from_blittable_abi_copy(
         element_type: TypeHandle,
         source: *const u8,
         len: usize,
     ) -> crate::result::Result<Self> {
         debug_assert!(is_strictly_blittable(&element_type));
-        debug_assert!(element_type.kind() == TypeKind::Bool || !contains_bool(&element_type));
         if len == 0 {
             return Ok(Self::empty(element_type));
         }
@@ -628,22 +821,19 @@ impl ArrayData {
                 "array byte length overflows usize",
             ))
         })?;
-        let src_bytes = unsafe { std::slice::from_raw_parts(source, byte_len) };
-        let owner = if element_type.kind() == TypeKind::Bool {
-            let mut normalized = Vec::new();
-            normalized.try_reserve_exact(len).map_err(|_| {
-                crate::result::Error::WindowsError(windows_core::Error::from_hresult(
-                    windows_core::HRESULT(0x8007000Eu32 as i32),
-                ))
-            })?;
-            normalized.extend(src_bytes.iter().map(|&b| u8::from(b != 0)));
-            Arc::new(AlignedRawBuffer::alloc_copied(&normalized, 1)?)
-        } else {
-            Arc::new(AlignedRawBuffer::alloc_copied(
-                src_bytes,
-                element_type.align_of(),
-            )?)
-        };
+        let buffer = AlignedRawBuffer::alloc_with(
+            byte_len,
+            element_type.align_of(),
+            |dst, count| -> std::result::Result<(), std::convert::Infallible> {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(source, dst, count);
+                    normalize_bool_bytes_raw(&element_type, dst, len);
+                }
+                Ok(())
+            },
+        )
+        .unwrap()?;
+        let owner = Arc::new(buffer);
         let ptr = owner.as_ptr();
         Ok(ArrayData {
             element_type,
@@ -655,6 +845,170 @@ impl ArrayData {
         })
     }
 
+    /// Allocate contiguous aligned storage for `len` strictly-blittable elements
+    /// and populate it via a single caller-supplied write (`fill`), normalizing
+    /// `Bool` elements and nested `Bool` struct fields to `0`/`1` in place.
+    ///
+    /// # Safety
+    /// Whenever `fill(dst, count)` returns `Ok(())`, it must have initialized all
+    /// `count` bytes in `dst[0..count]`.
+    pub unsafe fn from_aligned_bytes_with<E>(
+        element_type: TypeHandle,
+        len: usize,
+        fill: impl FnOnce(*mut u8, usize) -> std::result::Result<(), E>,
+    ) -> std::result::Result<crate::result::Result<Self>, E> {
+        if !is_strictly_blittable(&element_type) {
+            return Ok(Err(crate::result::Error::WindowsError(
+                windows_core::Error::new(
+                    windows_core::HRESULT(0x80070057u32 as i32),
+                    "from_aligned_bytes_with requires a strictly blittable element type",
+                ),
+            )));
+        }
+        if len == 0 {
+            return Ok(Ok(Self::empty(element_type)));
+        }
+        let elem_size = element_type.element_size();
+        let Some(byte_len) = len.checked_mul(elem_size) else {
+            return Ok(Err(crate::result::Error::WindowsError(
+                windows_core::Error::new(
+                    windows_core::HRESULT(0x80070057u32 as i32),
+                    "array byte length overflows usize",
+                ),
+            )));
+        };
+        let buffer = match AlignedRawBuffer::alloc_with(byte_len, element_type.align_of(), fill)? {
+            Ok(buffer) => buffer,
+            Err(error) => return Ok(Err(error)),
+        };
+        unsafe {
+            normalize_bool_bytes_raw(&element_type, buffer.ptr.as_ptr(), len);
+        }
+        let owner = Arc::new(buffer);
+        let ptr = owner.as_ptr();
+        Ok(Ok(ArrayData {
+            element_type,
+            buffer: ArrayBuffer::Raw {
+                ptr,
+                len,
+                _owner: owner,
+            },
+        }))
+    }
+
+    /// True when this array's element type is strictly blittable (drop-free,
+    /// COM-free, self-contained contiguous ABI layout).
+    pub fn is_strictly_blittable(&self) -> bool {
+        is_strictly_blittable(&self.element_type)
+    }
+
+    /// Acquire a read-only contiguous lease over this array's ABI bytes.
+    ///
+    /// Zero-copy (`Arc::clone`) for `Raw`-backed arrays (including strictly
+    /// blittable `from_*`, `try_from_values`, and `CoTaskMem` arrays). Rejects
+    /// non-blittable element types.
+    pub fn acquire_raw_lease(&self) -> crate::result::Result<RawArrayLease> {
+        if !is_strictly_blittable(&self.element_type) {
+            return Err(crate::result::Error::WindowsError(
+                windows_core::Error::new(
+                    windows_core::HRESULT(0x80070057u32 as i32),
+                    format!(
+                        "array element type {:?} is not strictly blittable",
+                        self.element_type.kind()
+                    ),
+                ),
+            ));
+        }
+        let elem_size = self.element_type.element_size();
+        let align = self.element_type.align_of().max(1);
+        if elem_size == 0 || !align.is_power_of_two() {
+            return Err(crate::result::Error::WindowsError(
+                windows_core::Error::new(
+                    windows_core::HRESULT(0x80070057u32 as i32),
+                    "invalid blittable element layout",
+                ),
+            ));
+        }
+        let len = self.len();
+        if len == 0 {
+            return Ok(RawArrayLease {
+                _owner: None,
+                ptr: std::ptr::without_provenance(align),
+                len: 0,
+                element_size: elem_size,
+            });
+        }
+        match &self.buffer {
+            ArrayBuffer::Raw { ptr, len, _owner } => Ok(RawArrayLease {
+                _owner: Some(Arc::clone(_owner)),
+                ptr: *ptr,
+                len: *len,
+                element_size: elem_size,
+            }),
+            ArrayBuffer::CoTaskMem { ptr, len } => {
+                let Some(byte_len) = len.checked_mul(elem_size) else {
+                    return Err(crate::result::Error::WindowsError(
+                        windows_core::Error::new(
+                            windows_core::HRESULT(0x80070057u32 as i32),
+                            "array byte length overflows usize",
+                        ),
+                    ));
+                };
+                if ptr.is_null() {
+                    return Err(crate::result::Error::WindowsError(
+                        windows_core::Error::new(
+                            windows_core::HRESULT(0x80004003u32 as i32),
+                            "non-empty CoTaskMem array has a null pointer",
+                        ),
+                    ));
+                }
+                let copied = AlignedRawBuffer::alloc_with(
+                    byte_len,
+                    align,
+                    |dst, count| -> std::result::Result<(), std::convert::Infallible> {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), dst, count);
+                            normalize_bool_bytes_raw(&self.element_type, dst, *len);
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap()?;
+                let owner: Arc<dyn RawArrayBacking> = Arc::new(copied);
+                let out_ptr = owner.as_ptr();
+                Ok(RawArrayLease {
+                    _owner: Some(owner),
+                    ptr: out_ptr,
+                    len: *len,
+                    element_size: elem_size,
+                })
+            }
+            ArrayBuffer::Values(values) => {
+                for (index, value) in values.iter().enumerate() {
+                    crate::native_call::validate_array_element(&self.element_type, value, index)
+                        .map_err(crate::result::Error::WindowsError)?;
+                }
+                let mut serialized = serialize_to_buffer(&self.element_type, values);
+                unsafe {
+                    normalize_bool_bytes_raw(
+                        &self.element_type,
+                        serialized.as_mut_ptr(),
+                        values.len(),
+                    );
+                }
+                let owner: Arc<dyn RawArrayBacking> =
+                    Arc::new(AlignedRawBuffer::alloc_copied(&serialized, align)?);
+                let out_ptr = owner.as_ptr();
+                Ok(RawArrayLease {
+                    _owner: Some(owner),
+                    ptr: out_ptr,
+                    len: values.len(),
+                    element_size: elem_size,
+                })
+            }
+        }
+    }
+
     /// Wrap a CoTaskMem-allocated buffer (ReceiveArray or FillArray pattern).
     /// ArrayData takes ownership and will CoTaskMemFree on drop.
     pub(crate) fn from_cotaskmem(
@@ -662,6 +1016,40 @@ impl ArrayData {
         data_ptr: *mut c_void,
         len: usize,
     ) -> Self {
+        if len == 0 {
+            if !data_ptr.is_null() {
+                unsafe {
+                    windows::Win32::System::Com::CoTaskMemFree(Some(data_ptr));
+                }
+            }
+            return Self::empty(element_type);
+        }
+        if !data_ptr.is_null() && is_strictly_blittable(&element_type) {
+            let elem_size = element_type.element_size();
+            let align = element_type.align_of().max(1);
+            if elem_size > 0
+                && (data_ptr as usize).is_multiple_of(align)
+                && let Some(byte_len) = len.checked_mul(elem_size)
+            {
+                let raw_ptr = data_ptr.cast::<u8>();
+                unsafe {
+                    normalize_bool_bytes_raw(&element_type, raw_ptr, len);
+                }
+                let owner: Arc<dyn RawArrayBacking> = Arc::new(CoTaskMemBacking {
+                    ptr: NonNull::new(raw_ptr).expect("checked non-null"),
+                    byte_len,
+                    alignment: align,
+                });
+                return ArrayData {
+                    element_type,
+                    buffer: ArrayBuffer::Raw {
+                        ptr: raw_ptr,
+                        len,
+                        _owner: owner,
+                    },
+                };
+            }
+        }
         ArrayData {
             element_type,
             buffer: ArrayBuffer::CoTaskMem { ptr: data_ptr, len },
@@ -1637,6 +2025,106 @@ mod tests {
         assert!(matches!(normalized.get(2), WinRTValue::Bool(true)));
         assert!(matches!(normalized.get(3), WinRTValue::Bool(false)));
         assert!(matches!(normalized.get(4), WinRTValue::Bool(true)));
+        Ok(())
+    }
+
+    #[test]
+    fn cotaskmem_blittable_and_try_from_values_share_raw_lease_and_normalize_nested_bools()
+    -> crate::result::Result<()> {
+        let table = MetadataTable::new();
+
+        // 1. CoTaskMem strictly-blittable array is stored in Raw and shares Arc on clone & lease.
+        let count = 3usize;
+        let total = count * std::mem::size_of::<i32>();
+        let ptr = unsafe { windows::Win32::System::Com::CoTaskMemAlloc(total) as *mut i32 };
+        assert!(!ptr.is_null());
+        unsafe {
+            ptr.add(0).write(11);
+            ptr.add(1).write(-22);
+            ptr.add(2).write(33);
+        }
+        let arr = ArrayData::from_cotaskmem(table.i32_type(), ptr.cast(), count);
+        let cloned = arr.clone();
+        let lease = arr.acquire_raw_lease()?;
+        assert_eq!(lease.len(), 3);
+        assert_eq!(lease.element_size(), 4);
+        assert_eq!(lease.byte_len(), 12);
+        assert_eq!(lease.as_ptr(), ptr.cast::<u8>());
+        assert_eq!(cloned.as_raw_bytes().unwrap().as_ptr(), ptr.cast::<u8>());
+        drop(arr);
+        drop(cloned);
+        // Lease alone keeps CoTaskMem memory alive until dropped.
+        let readback = unsafe { std::slice::from_raw_parts(lease.as_ptr().cast::<i32>(), 3) };
+        assert_eq!(readback, &[11, -22, 33]);
+        drop(lease);
+
+        // 2. try_from_values stores strictly-blittable structs in Raw with O(1) lease.
+        let point_type = table.struct_type("Tests.RawPoint", &[table.f32_type(), table.f32_type()]);
+        let mut p0 = point_type.default_value();
+        p0.set_field(0, 1.5f32);
+        p0.set_field(1, -2.5f32);
+        let points =
+            ArrayData::try_from_values(point_type.clone(), &[WinRTValue::Struct(p0)]).unwrap();
+        assert!(points.is_raw_or_cotaskmem());
+        let point_lease = points.acquire_raw_lease()?;
+        assert_eq!(point_lease.len(), 1);
+        assert_eq!(point_lease.element_size(), 8);
+        assert_eq!(
+            point_lease.as_ptr(),
+            points.as_raw_bytes().unwrap().as_ptr()
+        );
+
+        // 3. from_aligned_bytes_with normalizes nested Bool fields inside padded structs.
+        let inner = table.struct_type("Tests.InnerBoolPod", &[table.bool_type(), table.u16_type()]);
+        let outer = table.struct_type(
+            "Tests.OuterBoolPod",
+            &[table.u32_type(), inner.clone(), table.bool_type()],
+        );
+        let elem_size = outer.size_of();
+        let mut raw = vec![0u8; elem_size * 2];
+        let inner_off = outer.field_offset(1);
+        let inner_bool_off = inner_off + inner.field_offset(0);
+        let inner_u16_off = inner_off + inner.field_offset(1);
+        let outer_bool_off = outer.field_offset(2);
+        // Element 0: non-canonical bools (0x7f, 0xff)
+        raw[0..4].copy_from_slice(&42u32.to_ne_bytes());
+        raw[inner_bool_off] = 0x7f;
+        raw[inner_u16_off..inner_u16_off + 2].copy_from_slice(&0x1234u16.to_ne_bytes());
+        raw[outer_bool_off] = 0xff;
+        // Element 1: zero bools
+        raw[elem_size..elem_size + 4].copy_from_slice(&99u32.to_ne_bytes());
+        raw[elem_size + inner_bool_off] = 0;
+        raw[elem_size + outer_bool_off] = 0;
+
+        let ingested = unsafe {
+            ArrayData::from_aligned_bytes_with(
+                outer.clone(),
+                2,
+                |dst, count| -> std::result::Result<(), &'static str> {
+                    assert_eq!(count, raw.len());
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), dst, count);
+                    Ok(())
+                },
+            )
+        }
+        .unwrap()?;
+        let bytes = ingested.as_raw_bytes().unwrap();
+        assert_eq!(bytes[inner_bool_off], 1);
+        assert_eq!(bytes[outer_bool_off], 1);
+        assert_eq!(bytes[elem_size + inner_bool_off], 0);
+        assert_eq!(bytes[elem_size + outer_bool_off], 0);
+
+        // 4. Empty strictly-blittable array produces non-null aligned lease; non-blittable fails.
+        let empty_lease = ArrayData::empty(table.f64_type()).acquire_raw_lease()?;
+        assert!(empty_lease.is_empty());
+        assert!(!empty_lease.as_ptr().is_null());
+        assert_eq!((empty_lease.as_ptr() as usize) % 8, 0);
+        assert_eq!(empty_lease.element_size(), 8);
+        assert!(
+            ArrayData::empty(table.hstring())
+                .acquire_raw_lease()
+                .is_err()
+        );
         Ok(())
     }
 }

@@ -1940,6 +1940,71 @@ async def run_check(
             else:
                 cr['pass'] = True
 
+        elif kind == 'memory_buffer_memoryview':
+            from dynwinrt import DynWinRTArray, DynWinRTType
+
+            IClosable = generated_type(pkg_name, 'IClosable')
+            IMemoryBuffer = generated_type(pkg_name, 'IMemoryBuffer')
+            mem = cls(64)
+            try:
+                with memoryview(mem) as mv:
+                    if mv.readonly or mv.format != 'B' or len(mv) != 64:
+                        cr['error'] = f'unexpected MemoryBuffer view metadata: readonly={mv.readonly}, format={mv.format}, len={len(mv)}'
+                        return cr
+                    mv[:8] = b'DYNWINRT'
+                    try:
+                        mem.close()
+                        cr['error'] = 'MemoryBuffer.close() succeeded while memoryview was active'
+                        return cr
+                    except BufferError:
+                        pass
+
+                ref = mem.create_reference()
+                try:
+                    mv_ref = memoryview(ref)
+                    if bytes(mv_ref[:8]) != b'DYNWINRT':
+                        mv_ref.release()
+                        cr['error'] = f'reference view did not see MemoryBuffer writes: {bytes(mv_ref[:8])!r}'
+                        return cr
+                    mv_ref[8:12] = b'ZERO'
+                    arr = DynWinRTArray.from_buffer(mv_ref[:12], DynWinRTType.u8_type())
+                    with memoryview(arr) as arr_mv:
+                        if not arr_mv.readonly or bytes(arr_mv) != b'DYNWINRTZERO':
+                            mv_ref.release()
+                            cr['error'] = f'DynWinRTArray buffer round-trip failed: {bytes(arr_mv)!r}'
+                            return cr
+                    try:
+                        ref.close()
+                        mv_ref.release()
+                        cr['error'] = 'IMemoryBufferReference.close() succeeded while memoryview was active'
+                        return cr
+                    except BufferError:
+                        pass
+                    try:
+                        IClosable.from_value(ref._obj).close()
+                        mv_ref.release()
+                        cr['error'] = 'IClosable.close() alias succeeded while memoryview was active'
+                        return cr
+                    except BufferError:
+                        pass
+                    mv_ref.release()
+                finally:
+                    ref.close()
+
+                with memoryview(mem.as_interface(IMemoryBuffer)) as iface_mv:
+                    if bytes(iface_mv[:12]) != b'DYNWINRTZERO':
+                        cr['error'] = f'IMemoryBuffer view did not observe reference writes: {bytes(iface_mv[:12])!r}'
+                        return cr
+            finally:
+                mem.close()
+
+            with cls(0) as zero_mem:
+                with memoryview(zero_mem) as zero_mv:
+                    if len(zero_mv) != 0 or bytes(zero_mv) != b'':
+                        cr['error'] = f'zero-length MemoryBuffer view failed: len={len(zero_mv)}'
+                        return cr
+            cr['pass'] = True
+
         elif kind == 'closable_context':
             resource = cls(*[literal_arg(value) for value in check.get('args', [])])
             with resource as entered:

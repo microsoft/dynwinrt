@@ -140,7 +140,7 @@ fn python_is_finalizing() -> bool {
     }
     #[cfg(not(Py_3_13))]
     {
-        false
+        unsafe { pyo3::ffi::_Py_IsFinalizing() != 0 }
     }
 }
 
@@ -1864,6 +1864,8 @@ unsafe impl SameThreadNative for &dynwinrt::AsyncInfo {}
 unsafe impl SameThreadNative for dynwinrt::AsyncCompletion {}
 unsafe impl SameThreadNative for dynwinrt::AsyncStatus {}
 unsafe impl SameThreadNative for dynwinrt::IBufferLease {}
+unsafe impl SameThreadNative for dynwinrt::MemoryBufferLease {}
+unsafe impl SameThreadNative for WinRtBufferLease {}
 unsafe impl SameThreadNative for dynwinrt::PropertyValueData {}
 unsafe impl SameThreadNative for &dynwinrt::PropertyValueData {}
 unsafe impl SameThreadNative for dynwinrt::PropertyValueUnboxResult {}
@@ -2470,7 +2472,7 @@ impl Clone for DynWinRTValue {
     }
 }
 
-struct PyBytesBacking(PyBackedBytes);
+pub(crate) struct PyBytesBacking(pub(crate) PyBackedBytes);
 
 // Safety: PyBackedBytes is immutable, Send + Sync, and holds no COM references.
 unsafe impl dynwinrt::RawArrayBacking for PyBytesBacking {
@@ -2540,8 +2542,92 @@ pub(crate) fn _dynwinrt_bytes_array_value(
     Py::new(py, DynWinRTValue::new(dynwinrt::WinRTValue::Array(array)))
 }
 
-struct ExportedIBuffer {
-    lease: Option<dynwinrt::IBufferLease>,
+const IID_IBUFFER: GUID = GUID::from_u128(0x905a0fe0_bc53_11df_8c49_001e4fc686da);
+
+enum WinRtBufferLease {
+    IBuffer(dynwinrt::IBufferLease),
+    MemoryBuffer(dynwinrt::MemoryBufferLease),
+}
+
+impl WinRtBufferLease {
+    fn len(&self) -> usize {
+        match self {
+            Self::IBuffer(lease) => lease.len(),
+            Self::MemoryBuffer(lease) => lease.len(),
+        }
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        match self {
+            Self::IBuffer(lease) => lease.as_mut_ptr(),
+            Self::MemoryBuffer(lease) => lease.as_mut_ptr(),
+        }
+    }
+
+    fn quarantine(self) {
+        match self {
+            Self::IBuffer(lease) => std::mem::forget(lease),
+            Self::MemoryBuffer(lease) => lease.quarantine(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BufferExportKind {
+    Auto,
+    IBuffer,
+    MemoryBuffer,
+    MemoryBufferReference,
+}
+
+fn acquire_winrt_buffer_lease(
+    value: &dynwinrt::WinRTValue,
+    kind: BufferExportKind,
+) -> dynwinrt::Result<WinRtBufferLease> {
+    match kind {
+        BufferExportKind::IBuffer => {
+            dynwinrt::acquire_ibuffer_lease(value).map(WinRtBufferLease::IBuffer)
+        }
+        BufferExportKind::MemoryBuffer => dynwinrt::acquire_memory_buffer_lease_from_buffer(value)
+            .map(WinRtBufferLease::MemoryBuffer),
+        BufferExportKind::MemoryBufferReference => {
+            dynwinrt::acquire_memory_buffer_lease_from_reference(value)
+                .map(WinRtBufferLease::MemoryBuffer)
+        }
+        BufferExportKind::Auto => match dynwinrt::acquire_ibuffer_lease(value) {
+            Ok(lease) => Ok(WinRtBufferLease::IBuffer(lease)),
+            Err(dynwinrt::Error::WindowsError(err))
+                if err.code() == windows::Win32::Foundation::E_NOINTERFACE =>
+            {
+                dynwinrt::acquire_memory_buffer_lease(value).map(WinRtBufferLease::MemoryBuffer)
+            }
+            Err(err) => Err(err),
+        },
+    }
+}
+
+fn detect_buffer_export_kind(obj: &Bound<'_, PyAny>) -> BufferExportKind {
+    let cls = obj.get_type();
+    for attr in ["_dynwinrt_interface_iid", "_dynwinrt_default_iid"] {
+        if let Ok(val) = cls.getattr(attr)
+            && let Ok(guid) = val.extract::<WinGUID>()
+        {
+            if guid.0 == IID_IBUFFER {
+                return BufferExportKind::IBuffer;
+            }
+            if guid.0 == dynwinrt::IID_IMEMORY_BUFFER {
+                return BufferExportKind::MemoryBuffer;
+            }
+            if guid.0 == dynwinrt::IID_IMEMORY_BUFFER_REFERENCE {
+                return BufferExportKind::MemoryBufferReference;
+            }
+        }
+    }
+    BufferExportKind::Auto
+}
+
+struct ExportedWinRtBuffer {
+    lease: Option<WinRtBufferLease>,
     exports: Arc<AtomicUsize>,
     _owner_value: Py<DynWinRTValue>,
     owner_thread: Option<NativeOwner>,
@@ -2550,9 +2636,10 @@ struct ExportedIBuffer {
     stride: pyo3::ffi::Py_ssize_t,
 }
 
-unsafe fn export_ibuffer_to_py_buffer(
+unsafe fn export_winrt_buffer_to_py_buffer(
     exporter: *mut pyo3::ffi::PyObject,
     owner: &Bound<'_, DynWinRTValue>,
+    kind: BufferExportKind,
     view: *mut pyo3::ffi::Py_buffer,
     flags: std::ffi::c_int,
 ) -> PyResult<()> {
@@ -2584,18 +2671,20 @@ unsafe fn export_ibuffer_to_py_buffer(
             ExportReserveGuard(Some(exports)),
         )
     };
-    let mut lease = detach_native(owner.py(), &pinned, dynwinrt::acquire_ibuffer_lease)
-        .map_err(map_dynwinrt_error)?;
+    let mut lease = detach_native(owner.py(), &pinned, move |pinned| {
+        acquire_winrt_buffer_lease(pinned, kind)
+    })
+    .map_err(map_dynwinrt_error)?;
     let len = pyo3::ffi::Py_ssize_t::try_from(lease.len()).map_err(|_| {
         PyBufferError::new_err(format!(
-            "IBuffer length {} exceeds platform Py_ssize_t maximum",
+            "WinRT buffer length {} exceeds platform Py_ssize_t maximum",
             lease.len()
         ))
     })?;
     let buf_ptr = lease.as_mut_ptr().cast::<std::ffi::c_void>();
     let exports = reserve.0.take().expect("buffer export counter reserved");
 
-    let exported = Box::new(ExportedIBuffer {
+    let exported = Box::new(ExportedWinRtBuffer {
         lease: Some(lease),
         exports,
         _owner_value: owner.clone().unbind(),
@@ -2639,7 +2728,7 @@ unsafe fn export_ibuffer_to_py_buffer(
     Ok(())
 }
 
-unsafe fn release_exported_ibuffer(view: *mut pyo3::ffi::Py_buffer) {
+unsafe fn release_exported_winrt_buffer(view: *mut pyo3::ffi::Py_buffer) {
     if view.is_null() {
         return;
     }
@@ -2652,13 +2741,25 @@ unsafe fn release_exported_ibuffer(view: *mut pyo3::ffi::Py_buffer) {
         (*view).shape = std::ptr::null_mut();
         (*view).strides = std::ptr::null_mut();
     }
-    let mut exported = unsafe { Box::from_raw(internal.cast::<ExportedIBuffer>()) };
-    if let Some(lease) = exported.lease.take() {
-        if must_quarantine_owner(exported.owner_thread, exported.release_any_thread) {
-            std::mem::forget(lease);
+    let mut exported = unsafe { Box::from_raw(internal.cast::<ExportedWinRtBuffer>()) };
+    if exported.lease.is_some() {
+        if must_quarantine_owner(exported.owner_thread, exported.release_any_thread)
+            || !python_gil_usable()
+        {
+            if let Some(lease) = exported.lease.take() {
+                lease.quarantine();
+            }
             log_unsafe_native_owner_drop();
         } else {
-            drop(lease);
+            let _ = Python::try_attach(|py| {
+                if let Some(lease) = exported.lease.take() {
+                    detach_native(py, lease, drop);
+                }
+            });
+            if let Some(lease) = exported.lease.take() {
+                lease.quarantine();
+                log_unsafe_native_owner_drop();
+            }
         }
     }
     exported.exports.fetch_sub(1, Ordering::Release);
@@ -2692,7 +2793,8 @@ unsafe extern "C" fn buffer_base_getbuffer(
         let owner = obj.cast::<DynWinRTValue>().map_err(|_| {
             PyTypeError::new_err("buffer wrapper '_obj' attribute must be a DynWinRTValue")
         })?;
-        unsafe { export_ibuffer_to_py_buffer(exporter, owner, view, flags) }
+        let kind = detect_buffer_export_kind(&borrowed);
+        unsafe { export_winrt_buffer_to_py_buffer(exporter, owner, kind, view, flags) }
     });
     match result {
         Ok(Ok(())) => 0,
@@ -2714,13 +2816,14 @@ unsafe extern "C" fn buffer_base_releasebuffer(
     _exporter: *mut pyo3::ffi::PyObject,
     view: *mut pyo3::ffi::Py_buffer,
 ) {
-    let _ = std::panic::catch_unwind(|| unsafe { release_exported_ibuffer(view) });
+    let _ = std::panic::catch_unwind(|| unsafe { release_exported_winrt_buffer(view) });
 }
 
 /// Create the internal `_DynWinRTBufferBase` mixin type using `PyType_FromSpec`
-/// with `basicsize = 0` so subclasses (`Buffer`, `IBuffer`, and user subclasses)
-/// keep `object`'s exact C layout and `object.__new__` compatibility while
-/// exposing C-level `bf_getbuffer`/`bf_releasebuffer` on Python 3.11–3.15.
+/// with `basicsize = 0` so subclasses (`Buffer`, `IBuffer`, `MemoryBuffer`,
+/// `IMemoryBuffer`, `IMemoryBufferReference`, and user subclasses) keep
+/// `object`'s exact C layout and `object.__new__` compatibility while exposing
+/// C-level `bf_getbuffer`/`bf_releasebuffer` on Python 3.11–3.15.
 pub(crate) fn create_buffer_base_type(py: Python<'_>) -> PyResult<Py<PyAny>> {
     let mut slots = [
         pyo3::ffi::PyType_Slot {
@@ -2768,11 +2871,19 @@ impl DynWinRTIBufferExport {
             }
         }
         let owner = slf.get().0.clone_ref(slf.py());
-        unsafe { export_ibuffer_to_py_buffer(slf.as_ptr(), owner.bind(slf.py()), view, flags) }
+        unsafe {
+            export_winrt_buffer_to_py_buffer(
+                slf.as_ptr(),
+                owner.bind(slf.py()),
+                BufferExportKind::Auto,
+                view,
+                flags,
+            )
+        }
     }
 
     unsafe fn __releasebuffer__(&self, view: *mut pyo3::ffi::Py_buffer) {
-        unsafe { release_exported_ibuffer(view) };
+        unsafe { release_exported_winrt_buffer(view) };
     }
 }
 
@@ -2994,7 +3105,7 @@ fn tracked_detached_array(
 ) -> PyResult<Py<DynWinRTArray>> {
     let output = Py::new(
         py,
-        DynWinRTArray(Some(array), current_native_owner_thread(owns_com), agile),
+        DynWinRTArray::new(Some(array), current_native_owner_thread(owns_com), agile),
     )?;
     if owns_com {
         track_native_owner(py, output.clone_ref(py).into_any())?;
@@ -3093,7 +3204,7 @@ impl DynWinRTValue {
         let count = self.active_buffer_exports();
         if count > 0 {
             return Err(PyBufferError::new_err(format!(
-                "cannot release a WinRT IBuffer while {count} exported memoryview(s) are still active; release all memoryviews and retry"
+                "cannot release a WinRT buffer while {count} exported memoryview(s) are still active; release all memoryviews and retry"
             )));
         }
         Ok(())
@@ -4153,7 +4264,12 @@ impl DynWinRTValue {
 // ======================================================================
 
 #[pyclass(weakref)]
-pub struct DynWinRTArray(Option<dynwinrt::ArrayData>, Option<NativeOwner>, bool);
+pub struct DynWinRTArray(
+    Option<dynwinrt::ArrayData>,
+    Option<NativeOwner>,
+    bool,
+    OnceLock<Arc<AtomicUsize>>,
+);
 
 // PyO3 enforces exclusive mutable borrows even on free-threaded Python.
 // Shared borrows only read the owned buffer, and off-thread COM reads require
@@ -4176,15 +4292,41 @@ impl Drop for DynWinRTArray {
 }
 
 impl DynWinRTArray {
-    fn data(&self) -> PyResult<&dynwinrt::ArrayData> {
+    fn new(data: Option<dynwinrt::ArrayData>, owner: Option<NativeOwner>, agile: bool) -> Self {
+        Self(data, owner, agile, OnceLock::new())
+    }
+
+    pub(crate) fn data(&self) -> PyResult<&dynwinrt::ArrayData> {
         ensure_native_access_thread(self.1, self.2, "DynWinRTArray")?;
         self.0
             .as_ref()
             .ok_or_else(|| released_native_container_error("DynWinRTArray"))
     }
 
+    fn active_buffer_exports(&self) -> usize {
+        self.3
+            .get()
+            .map_or(0, |counter| counter.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn increment_buffer_exports(&self) -> Arc<AtomicUsize> {
+        let counter = self.3.get_or_init(|| Arc::new(AtomicUsize::new(0)));
+        counter.fetch_add(1, Ordering::AcqRel);
+        Arc::clone(counter)
+    }
+
+    fn ensure_no_active_buffer_exports(&self) -> PyResult<()> {
+        let count = self.active_buffer_exports();
+        if count > 0 {
+            return Err(PyBufferError::new_err(format!(
+                "cannot release a DynWinRTArray while {count} exported memoryview(s) are still active; release all memoryviews and retry"
+            )));
+        }
+        Ok(())
+    }
+
     fn scalar_array(typ: dynwinrt::TypeHandle, values: &[dynwinrt::WinRTValue]) -> Self {
-        Self(
+        Self::new(
             Some(dynwinrt::ArrayData::from_values(typ, values)),
             None,
             false,
@@ -4414,13 +4556,13 @@ impl DynWinRTArray {
             .collect::<PyResult<_>>()?;
         let data = dynwinrt::ArrayData::from_i8_slice(TABLE.i8_type(), &raw)
             .map_err(map_dynwinrt_error)?;
-        Ok(Self(Some(data), None, false))
+        Ok(Self::new(Some(data), None, false))
     }
     #[staticmethod]
     fn from_u8_values(values: Vec<u8>) -> PyResult<DynWinRTArray> {
         let data = dynwinrt::ArrayData::from_u8_slice(TABLE.u8_type(), &values)
             .map_err(map_dynwinrt_error)?;
-        Ok(Self(Some(data), None, false))
+        Ok(Self::new(Some(data), None, false))
     }
     #[staticmethod]
     fn from_i16_values(values: Vec<i32>) -> PyResult<DynWinRTArray> {
@@ -4430,7 +4572,7 @@ impl DynWinRTArray {
             .collect::<PyResult<_>>()?;
         let data = dynwinrt::ArrayData::from_i16_slice(TABLE.i16_type(), &raw)
             .map_err(map_dynwinrt_error)?;
-        Ok(Self(Some(data), None, false))
+        Ok(Self::new(Some(data), None, false))
     }
     #[staticmethod]
     fn from_u16_values(values: Vec<u32>) -> PyResult<DynWinRTArray> {
@@ -4440,43 +4582,43 @@ impl DynWinRTArray {
             .collect::<PyResult<_>>()?;
         let data = dynwinrt::ArrayData::from_u16_slice(TABLE.u16_type(), &raw)
             .map_err(map_dynwinrt_error)?;
-        Ok(Self(Some(data), None, false))
+        Ok(Self::new(Some(data), None, false))
     }
     #[staticmethod]
     fn from_i32_values(values: Vec<i32>) -> PyResult<DynWinRTArray> {
         let data = dynwinrt::ArrayData::from_i32_slice(TABLE.i32_type(), &values)
             .map_err(map_dynwinrt_error)?;
-        Ok(Self(Some(data), None, false))
+        Ok(Self::new(Some(data), None, false))
     }
     #[staticmethod]
     fn from_u32_values(values: Vec<u32>) -> PyResult<DynWinRTArray> {
         let data = dynwinrt::ArrayData::from_u32_slice(TABLE.u32_type(), &values)
             .map_err(map_dynwinrt_error)?;
-        Ok(Self(Some(data), None, false))
+        Ok(Self::new(Some(data), None, false))
     }
     #[staticmethod]
     fn from_f32_values(values: Vec<f32>) -> PyResult<DynWinRTArray> {
         let data = dynwinrt::ArrayData::from_f32_slice(TABLE.f32_type(), &values)
             .map_err(map_dynwinrt_error)?;
-        Ok(Self(Some(data), None, false))
+        Ok(Self::new(Some(data), None, false))
     }
     #[staticmethod]
     fn from_f64_values(values: Vec<f64>) -> PyResult<DynWinRTArray> {
         let data = dynwinrt::ArrayData::from_f64_slice(TABLE.f64_type(), &values)
             .map_err(map_dynwinrt_error)?;
-        Ok(Self(Some(data), None, false))
+        Ok(Self::new(Some(data), None, false))
     }
     #[staticmethod]
     fn from_i64_values(values: Vec<i64>) -> PyResult<DynWinRTArray> {
         let data = dynwinrt::ArrayData::from_i64_slice(TABLE.i64_type(), &values)
             .map_err(map_dynwinrt_error)?;
-        Ok(Self(Some(data), None, false))
+        Ok(Self::new(Some(data), None, false))
     }
     #[staticmethod]
     fn from_u64_values(values: Vec<u64>) -> PyResult<DynWinRTArray> {
         let data = dynwinrt::ArrayData::from_u64_slice(TABLE.u64_type(), &values)
             .map_err(map_dynwinrt_error)?;
-        Ok(Self(Some(data), None, false))
+        Ok(Self::new(Some(data), None, false))
     }
     #[staticmethod]
     fn from_string_values(values: Vec<String>) -> DynWinRTArray {
@@ -4540,7 +4682,38 @@ impl DynWinRTArray {
     /// `bytearray`, or a 1-byte buffer such as `memoryview`.
     #[staticmethod]
     fn from_bytes(data: &Bound<'_, PyAny>) -> PyResult<DynWinRTArray> {
-        Ok(Self(Some(u8_array_from_bytes_like(data)?), None, false))
+        Ok(Self::new(
+            Some(u8_array_from_bytes_like(data)?),
+            None,
+            false,
+        ))
+    }
+
+    /// Build a strictly-blittable DynWinRTArray from a contiguous 1D Python
+    /// buffer (`bytes`, `bytearray`, `memoryview`, `array.array`, `ctypes`,
+    /// NumPy `ndarray`, or another `DynWinRTArray`) via single-`memcpy`
+    /// ingestion with strict format/size/contiguity validation and `bool`
+    /// normalization (`0`/`1`).
+    #[staticmethod]
+    fn from_buffer(
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        element_type: &DynWinRTType,
+    ) -> PyResult<DynWinRTArray> {
+        let data = crate::array_buffer::array_from_buffer(py, obj, &element_type.0)?;
+        Ok(Self::new(Some(data), None, false))
+    }
+
+    unsafe fn __getbuffer__(
+        slf: Bound<'_, Self>,
+        view: *mut pyo3::ffi::Py_buffer,
+        flags: std::ffi::c_int,
+    ) -> PyResult<()> {
+        unsafe { crate::array_buffer::export_array_to_py_buffer(&slf, view, flags) }
+    }
+
+    unsafe fn __releasebuffer__(&self, view: *mut pyo3::ffi::Py_buffer) {
+        unsafe { crate::array_buffer::release_exported_array_buffer(view) };
     }
 
     /// Wrap as DynWinRTValue::Array for passing to call().
@@ -4555,8 +4728,17 @@ impl DynWinRTArray {
         self.0.is_none()
     }
 
+    fn _check_apartment_release(&self) -> PyResult<()> {
+        self.ensure_no_active_buffer_exports()
+    }
+
+    fn _check_scope_release(&self) -> PyResult<()> {
+        self.ensure_no_active_buffer_exports()
+    }
+
     fn release(&mut self) -> PyResult<()> {
         ensure_native_owner_thread(self.1, self.2, "DynWinRTArray")?;
+        self.ensure_no_active_buffer_exports()?;
         drop(self.0.take());
         Ok(())
     }
@@ -6024,7 +6206,7 @@ pub(crate) mod tests {
                 panic!("expected a received native array");
             };
             assert!(format!("{array:?}").contains("CoTaskMem("));
-            DynWinRTArray(Some(array), Some(NativeOwner::current()), false)
+            DynWinRTArray::new(Some(array), Some(NativeOwner::current()), false)
         }
 
         unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
@@ -8071,7 +8253,7 @@ pub(crate) mod tests {
         apartment.initialize().unwrap();
         let (source, counts) = QueryProbe::new();
         let owned = DynWinRTValue::new_managed(dynwinrt::WinRTValue::Object(source.clone()), false);
-        let values = DynWinRTArray(
+        let values = DynWinRTArray::new(
             Some(dynwinrt::ArrayData::from_values(
                 TABLE.interface(IUnknown::IID),
                 &[dynwinrt::WinRTValue::Object(source.clone())],
