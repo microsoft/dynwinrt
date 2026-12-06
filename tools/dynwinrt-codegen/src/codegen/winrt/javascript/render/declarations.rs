@@ -52,6 +52,8 @@ pub fn render(file: &ProjectedFile) -> String {
         body.push_str("    toPromise(): Promise<T>;\n");
         body.push_str("    /** Cancel the underlying WinRT async operation. Pass `{ force: true }` to detach immediately if native ignores cancellation. */\n");
         body.push_str("    cancel(options?: { force?: boolean }): void;\n");
+        body.push_str("    /** Asynchronously wait until native completion and all progress callbacks finish; resolves `false` on timeout. */\n");
+        body.push_str("    waitTerminal(timeoutMs?: number): Promise<boolean>;\n");
         body.push_str("};\n\n");
     }
 

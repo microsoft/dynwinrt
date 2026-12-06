@@ -4,9 +4,10 @@
 use std::{
   collections::HashMap,
   ffi::c_void,
+  ptr,
   sync::{
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    Arc, Condvar, LazyLock, Mutex, Weak,
+    atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+    Arc, Condvar, LazyLock, Mutex, RwLock, Weak,
   },
   thread::ThreadId,
   time::{Duration, Instant},
@@ -276,7 +277,7 @@ impl SharedJsAsyncState {
     Ok(completion)
   }
 
-  pub(crate) fn is_settled(&self, info: &dynwinrt::AsyncInfo) -> dynwinrt::Result<bool> {
+  pub(crate) fn is_settled(&self, info: Option<&dynwinrt::AsyncInfo>) -> dynwinrt::Result<bool> {
     if !self.progress_in_flight.is_idle() {
       return Ok(false);
     }
@@ -289,7 +290,14 @@ impl SharedJsAsyncState {
         return Ok(completion.is_completed());
       }
     }
-    info.is_terminal()
+    if let Some(info) = info {
+      info.is_terminal()
+    } else if self.cancel_requested.load(Ordering::Acquire) {
+      // Released without a confirmed completion observer after cancel: fail closed.
+      Ok(false)
+    } else {
+      Ok(true)
+    }
   }
 
   pub(crate) fn cancel(&self, info: &dynwinrt::AsyncInfo, force: bool) -> dynwinrt::Result<()> {
@@ -301,14 +309,17 @@ impl SharedJsAsyncState {
     // Attach completion before requesting cancel so PENDING_CANCELLED_OPS and
     // waitTerminal() can observe terminal completion even if toPromise() was
     // never called or was detached.
-    let completion = self.ensure_completion(info).ok();
+    let attach_result = self.ensure_completion(info);
     let cancel_result = info.cancel();
-    if let Some(completion) = completion {
-      register_pending_cancelled(PendingCancelledEntry {
-        completion,
-        progress_in_flight: self.progress_in_flight.clone(),
-        owner_thread: self.owner_thread,
-      });
+    match &attach_result {
+      Ok(completion) => {
+        register_pending_cancelled(PendingCancelledEntry {
+          completion: completion.clone(),
+          progress_in_flight: self.progress_in_flight.clone(),
+          owner_thread: self.owner_thread,
+        });
+      }
+      Err(_) => {}
     }
     if force {
       let pending = self
@@ -323,7 +334,13 @@ impl SharedJsAsyncState {
         )));
       }
     }
-    cancel_result
+    cancel_result?;
+    if let Err(attach_error) = attach_result {
+      if !info.is_terminal().unwrap_or(false) {
+        return Err(attach_error);
+      }
+    }
+    Ok(())
   }
 }
 
@@ -358,6 +375,7 @@ struct AsyncPromiseState {
   resource_ref: napi::sys::napi_ref,
   completion: Mutex<Option<Completion>>,
   settled: AtomicBool,
+  resources_cleaned: AtomicBool,
   fallback_queued: AtomicBool,
   dispatcher: Weak<EnvAsyncDispatcher>,
 }
@@ -366,6 +384,20 @@ unsafe impl Send for AsyncPromiseState {}
 unsafe impl Sync for AsyncPromiseState {}
 
 impl AsyncPromiseState {
+  fn cleanup_resources(&self, env: napi::sys::napi_env) {
+    if env.is_null() || self.resources_cleaned.swap(true, Ordering::AcqRel) {
+      return;
+    }
+    let destroy_status = unsafe { napi::sys::napi_async_destroy(env, self.async_context) };
+    if destroy_status != napi::sys::Status::napi_ok {
+      eprintln!("[dynwinrt] async context destroy failed: {destroy_status:?}");
+    }
+    let delete_status = unsafe { napi::sys::napi_delete_reference(env, self.resource_ref) };
+    if delete_status != napi::sys::Status::napi_ok {
+      eprintln!("[dynwinrt] async resource reference delete failed: {delete_status:?}");
+    }
+  }
+
   fn complete(self: &Arc<Self>, completion: Completion) {
     let Some(dispatcher) = self.dispatcher.upgrade() else {
       self.abandon();
@@ -478,14 +510,7 @@ impl AsyncPromiseState {
       );
     }
 
-    let destroy_status = unsafe { napi::sys::napi_async_destroy(env, self.async_context) };
-    if destroy_status != napi::sys::Status::napi_ok {
-      eprintln!("[dynwinrt] async context destroy failed: {destroy_status:?}");
-    }
-    let delete_status = unsafe { napi::sys::napi_delete_reference(env, self.resource_ref) };
-    if delete_status != napi::sys::Status::napi_ok {
-      eprintln!("[dynwinrt] async resource reference delete failed: {delete_status:?}");
-    }
+    self.cleanup_resources(env);
     dispatcher.finish_promise(self.id, env);
   }
 
@@ -512,16 +537,43 @@ impl AsyncPromiseState {
   }
 
   fn reject_deferred(&self, env: napi::sys::napi_env, payload: WinRtErrorPayload) {
-    match winrt_error::create_error_value(env, &payload) {
-      Ok(error) => {
-        let reject_status = unsafe { napi::sys::napi_reject_deferred(env, self.deferred, error) };
-        if reject_status != napi::sys::Status::napi_ok {
-          eprintln!("[dynwinrt] async Promise rejection failed: {reject_status:?}");
-        }
-      }
+    let rejection = match winrt_error::create_error_value(env, &payload) {
+      Ok(error) => error,
       Err(error) => {
         eprintln!("[dynwinrt] async promise error creation failed: {error}");
+        let mut pending = false;
+        if unsafe { napi::sys::napi_is_exception_pending(env, &mut pending) }
+          == napi::sys::Status::napi_ok
+          && pending
+        {
+          let mut ignored = ptr::null_mut();
+          let _ = unsafe { napi::sys::napi_get_and_clear_last_exception(env, &mut ignored) };
+        }
+        let mut msg = ptr::null_mut();
+        let fallback_text = b"Async operation failed";
+        let mut err_obj = ptr::null_mut();
+        if unsafe {
+          napi::sys::napi_create_string_utf8(
+            env,
+            fallback_text.as_ptr().cast(),
+            fallback_text.len() as isize,
+            &mut msg,
+          )
+        } == napi::sys::Status::napi_ok
+          && unsafe { napi::sys::napi_create_error(env, ptr::null_mut(), msg, &mut err_obj) }
+            == napi::sys::Status::napi_ok
+        {
+          err_obj
+        } else {
+          let mut undef = ptr::null_mut();
+          let _ = unsafe { napi::sys::napi_get_undefined(env, &mut undef) };
+          undef
+        }
       }
+    };
+    let reject_status = unsafe { napi::sys::napi_reject_deferred(env, self.deferred, rejection) };
+    if reject_status != napi::sys::Status::napi_ok {
+      eprintln!("[dynwinrt] async Promise rejection failed: {reject_status:?}");
     }
   }
 }
@@ -541,16 +593,23 @@ struct RegisteredPromise {
   operation: Option<dynwinrt::WinRTValue>,
 }
 
+struct WaitTimer {
+  signal: Arc<(Mutex<bool>, Condvar)>,
+  join: Option<std::thread::JoinHandle<()>>,
+}
+
 struct EnvAsyncDispatcher {
   env: napi::sys::napi_env,
   js_thread_id: u32,
-  tsfn: napi::sys::napi_threadsafe_function,
+  tsfn: AtomicPtr<napi::sys::napi_threadsafe_function__>,
+  tsfn_open: RwLock<bool>,
   closing: AtomicBool,
   next_id: AtomicU64,
   registry: Mutex<HashMap<u64, RegisteredPromise>>,
   tsfn_referenced: AtomicBool,
   queue: Mutex<Option<QueueRegistration>>,
   progress_gates: Mutex<Vec<Weak<AtomicBool>>>,
+  wait_timers: Mutex<Vec<WaitTimer>>,
 }
 
 unsafe impl Send for EnvAsyncDispatcher {}
@@ -603,13 +662,15 @@ impl EnvAsyncDispatcher {
     let dispatcher = Arc::new(Self {
       env: raw_env,
       js_thread_id: unsafe { GetCurrentThreadId() },
-      tsfn,
+      tsfn: AtomicPtr::new(tsfn),
+      tsfn_open: RwLock::new(true),
       closing: AtomicBool::new(false),
       next_id: AtomicU64::new(1),
       registry: Mutex::new(HashMap::new()),
       tsfn_referenced: AtomicBool::new(false),
       queue: Mutex::new(None),
       progress_gates: Mutex::new(Vec::new()),
+      wait_timers: Mutex::new(Vec::new()),
     });
     let cleanup_dispatcher = dispatcher.clone();
     if let Err(error) = env.add_env_cleanup_hook(cleanup_dispatcher, |dispatcher| {
@@ -694,7 +755,12 @@ impl EnvAsyncDispatcher {
     };
 
     if should_ref {
-      let status = unsafe { napi::sys::napi_ref_threadsafe_function(env, self.tsfn) };
+      let raw_tsfn = self.tsfn.load(Ordering::Acquire);
+      let status = if raw_tsfn.is_null() {
+        napi::sys::Status::napi_closing
+      } else {
+        unsafe { napi::sys::napi_ref_threadsafe_function(env, raw_tsfn) }
+      };
       if status != napi::sys::Status::napi_ok {
         let removed = self
           .registry
@@ -737,9 +803,12 @@ impl EnvAsyncDispatcher {
     };
     drop(removed);
     if should_unref && !self.closing.load(Ordering::Acquire) {
-      let status = unsafe { napi::sys::napi_unref_threadsafe_function(env, self.tsfn) };
-      if status != napi::sys::Status::napi_ok {
-        eprintln!("[dynwinrt] shared async dispatcher unref failed: {status:?}");
+      let raw_tsfn = self.tsfn.load(Ordering::Acquire);
+      if !raw_tsfn.is_null() {
+        let status = unsafe { napi::sys::napi_unref_threadsafe_function(env, raw_tsfn) };
+        if status != napi::sys::Status::napi_ok {
+          eprintln!("[dynwinrt] shared async dispatcher unref failed: {status:?}");
+        }
       }
     }
   }
@@ -828,7 +897,16 @@ impl EnvAsyncDispatcher {
   }
 
   fn queue_fallback(&self, state: Arc<AsyncPromiseState>) {
-    if self.closing.load(Ordering::Acquire) {
+    let open = self
+      .tsfn_open
+      .read()
+      .unwrap_or_else(|error| error.into_inner());
+    if !*open || self.closing.load(Ordering::Acquire) {
+      state.abandon();
+      return;
+    }
+    let raw_tsfn = self.tsfn.load(Ordering::Acquire);
+    if raw_tsfn.is_null() {
       state.abandon();
       return;
     }
@@ -839,11 +917,12 @@ impl EnvAsyncDispatcher {
     let data = Box::into_raw(Box::new(state.clone())).cast();
     let status = unsafe {
       napi::sys::napi_call_threadsafe_function(
-        self.tsfn,
+        raw_tsfn,
         data,
         napi::sys::ThreadsafeFunctionCallMode::nonblocking,
       )
     };
+    drop(open);
     if status != napi::sys::Status::napi_ok {
       unsafe { drop(Box::from_raw(data.cast::<Arc<AsyncPromiseState>>())) };
       if status == napi::sys::Status::napi_closing {
@@ -962,10 +1041,64 @@ impl EnvAsyncDispatcher {
     Ok(())
   }
 
+  fn register_wait_timer(&self, timer: WaitTimer) {
+    if self.closing.load(Ordering::Acquire) {
+      let (lock, cv) = &*timer.signal;
+      *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+      cv.notify_all();
+      if let Some(handle) = timer.join {
+        let _ = handle.join();
+      }
+      return;
+    }
+    let mut timers = self
+      .wait_timers
+      .lock()
+      .unwrap_or_else(|error| error.into_inner());
+    timers.retain(|entry| {
+      entry
+        .join
+        .as_ref()
+        .is_some_and(|handle| !handle.is_finished())
+    });
+    timers.push(timer);
+  }
+
   fn cleanup_env(self: &Arc<Self>) {
     if self.closing.swap(true, Ordering::AcqRel) {
       return;
     }
+
+    // Wake and join all waitTerminal timeout threads before releasing the TSFN
+    // or returning from env cleanup (so no thread outlives Worker DLL unload).
+    let timers = {
+      let mut guard = self
+        .wait_timers
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+      std::mem::take(&mut *guard)
+    };
+    for timer in &timers {
+      let (lock, cv) = &*timer.signal;
+      *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+      cv.notify_all();
+    }
+    for mut timer in timers {
+      if let Some(handle) = timer.join.take() {
+        let _ = handle.join();
+      }
+    }
+
+    // Barrier: wait for any in-flight producer inside `queue_fallback` to exit
+    // before aborting and invalidating the raw TSFN handle.
+    let raw_tsfn = {
+      let mut open = self
+        .tsfn_open
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+      *open = false;
+      self.tsfn.swap(ptr::null_mut(), Ordering::AcqRel)
+    };
 
     let gates = {
       let mut guard = self
@@ -982,6 +1115,7 @@ impl EnvAsyncDispatcher {
 
     for state in self.drain_queue_pending() {
       state.abandon();
+      state.cleanup_resources(self.env);
     }
     self
       .queue
@@ -997,17 +1131,20 @@ impl EnvAsyncDispatcher {
       .collect::<Vec<_>>();
     for promise in pending {
       promise.state.abandon();
+      promise.state.cleanup_resources(self.env);
     }
 
     ENV_DISPATCHERS
       .lock()
       .unwrap_or_else(|error| error.into_inner())
       .remove(&(self.env as usize));
-    unsafe {
-      napi::sys::napi_release_threadsafe_function(
-        self.tsfn,
-        napi::sys::ThreadsafeFunctionReleaseMode::abort,
-      );
+    if !raw_tsfn.is_null() {
+      unsafe {
+        napi::sys::napi_release_threadsafe_function(
+          raw_tsfn,
+          napi::sys::ThreadsafeFunctionReleaseMode::abort,
+        );
+      }
     }
     trace_async(format!(
       "cleaned shared Node dispatcher for env {:p}",
@@ -1128,6 +1265,7 @@ fn create_async_promise_raw(
     resource_ref,
     completion: Mutex::new(None),
     settled: AtomicBool::new(false),
+    resources_cleaned: AtomicBool::new(false),
     fallback_queued: AtomicBool::new(false),
     dispatcher: Arc::downgrade(&dispatcher),
   });
@@ -1204,10 +1342,13 @@ pub fn to_promise<'env>(
         }
         let completion_state = state.clone();
         let callback_progress_active = shared.progress_active.clone();
+        let in_flight = shared.progress_in_flight.clone();
         completion.on_complete(move |_status| {
           callback_progress_active.store(false, Ordering::Release);
-          completion_state.complete(Completion::Ready);
-          prune_settled_cancelled();
+          in_flight.on_idle(move || {
+            prune_settled_cancelled();
+            completion_state.complete(Completion::Ready);
+          });
         });
       }
       Err(error) => {
@@ -1239,9 +1380,23 @@ pub fn to_promise<'env>(
   Ok(promise)
 }
 
+fn resolved_bool_promise<'env>(env: Env, value: bool) -> napi::Result<PromiseRaw<'env, bool>> {
+  let raw_env = env.raw();
+  let mut deferred = ptr::null_mut();
+  let mut promise = ptr::null_mut();
+  status_result("Failed to create resolved bool Promise", unsafe {
+    napi::sys::napi_create_promise(raw_env, &mut deferred, &mut promise)
+  })?;
+  let js_value = unsafe { bool::to_napi_value(raw_env, value) }?;
+  status_result("Failed to resolve bool Promise", unsafe {
+    napi::sys::napi_resolve_deferred(raw_env, deferred, js_value)
+  })?;
+  Ok(PromiseRaw::new(raw_env, promise))
+}
+
 pub fn wait_terminal<'env>(
   env: Env,
-  info: &dynwinrt::AsyncInfo,
+  info: Option<&dynwinrt::AsyncInfo>,
   shared: &Arc<SharedJsAsyncState>,
   timeout_ms: Option<f64>,
 ) -> napi::Result<PromiseRaw<'env, bool>> {
@@ -1260,61 +1415,101 @@ pub fn wait_terminal<'env>(
     }
   };
 
-  let (promise_raw, state, _dispatcher) =
-    create_async_promise_raw(env, None, b"dynwinrt.asyncWaitTerminal")?;
-  let promise = PromiseRaw::new(env.raw(), promise_raw);
-
+  // Perform fallible status/completion checks BEFORE allocating and registering
+  // a dispatcher Promise so no deferred or async context can ever leak on error.
   if shared
     .is_settled(info)
     .map_err(|error| winrt_error::throw_dynwinrt(env, error))?
   {
     shared.deactivate_progress();
     prune_settled_cancelled();
-    state.complete(Completion::Bool(true));
-    return Ok(promise);
+    return resolved_bool_promise(env, true);
   }
 
   if matches!(timeout, Some(duration) if duration.is_zero()) {
-    state.complete(Completion::Bool(false));
-    return Ok(promise);
+    return resolved_bool_promise(env, false);
   }
 
-  let completion = match shared.ensure_completion(info) {
-    Ok(completion) => completion,
-    Err(error) => {
-      state.complete(Completion::Failed(WinRtErrorPayload::from_async_error(
-        error,
-      )));
-      return Ok(promise);
+  let completion = {
+    let existing = shared
+      .completion
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .clone();
+    match existing {
+      Some(completion) => completion,
+      None => match info {
+        Some(info) => shared
+          .ensure_completion(info)
+          .map_err(|error| winrt_error::throw_dynwinrt(env, error))?,
+        None => {
+          return Err(napi::Error::from_reason(
+            "waitTerminal: async operation was released before a completion observer was attached",
+          ));
+        }
+      },
     }
   };
+
+  let (promise_raw, state, dispatcher) =
+    create_async_promise_raw(env, None, b"dynwinrt.asyncWaitTerminal")?;
+  let promise = PromiseRaw::new(env.raw(), promise_raw);
+
+  let timer_signal = timeout.map(|_| Arc::new((Mutex::new(false), Condvar::new())));
 
   let on_complete_state = state.clone();
   let in_flight = shared.progress_in_flight.clone();
   let progress_active = shared.progress_active.clone();
+  let complete_signal = timer_signal.clone();
   completion.on_complete(move |_status| {
     progress_active.store(false, Ordering::Release);
     in_flight.on_idle(move || {
       prune_settled_cancelled();
+      if let Some(sig) = complete_signal {
+        let (lock, cv) = &*sig;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
+      }
       on_complete_state.complete(Completion::Bool(true));
     });
   });
 
-  if let Some(duration) = timeout {
+  if let (Some(duration), Some(signal)) = (timeout, timer_signal) {
     let timer_state = state.clone();
-    let timer_completion = completion.clone();
-    let timer_in_flight = shared.progress_in_flight.clone();
-    std::thread::spawn(move || {
+    let thread_signal = signal.clone();
+    let handle = std::thread::spawn(move || {
       let Some(deadline) = Instant::now().checked_add(duration) else {
         return;
       };
-      if timer_completion.wait_terminal_timeout(duration).is_none() {
-        timer_state.complete(Completion::Bool(false));
-        return;
+      let (lock, cv) = &*thread_signal;
+      let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+      loop {
+        if *guard {
+          return;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+          break;
+        };
+        if remaining.is_zero() {
+          break;
+        }
+        let (next, res) = cv
+          .wait_timeout(guard, remaining)
+          .unwrap_or_else(|e| e.into_inner());
+        guard = next;
+        if *guard {
+          return;
+        }
+        if res.timed_out() {
+          break;
+        }
       }
-      if !timer_in_flight.wait_idle_until(deadline) {
-        timer_state.complete(Completion::Bool(false));
-      }
+      drop(guard);
+      timer_state.complete(Completion::Bool(false));
+    });
+    dispatcher.register_wait_timer(WaitTimer {
+      signal,
+      join: Some(handle),
     });
   }
 

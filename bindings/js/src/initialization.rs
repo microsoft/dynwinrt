@@ -347,8 +347,12 @@ fn attach_symbol_dispose(env: Env, instance: sys::napi_value) -> napi::Result<()
   Ok(())
 }
 
-/// Enter a WinRT apartment (`0` = STA, `1` = MTA, default `1`) and return a
-/// disposable RAII handle supporting `dispose()` and `[Symbol.dispose]()`.
+/// Enter a WinRT apartment (`0` = STA, `1` = MTA, default `1`) and return an
+/// explicitly disposable lease supporting `dispose()` and `[Symbol.dispose]()`.
+///
+/// Disposal is explicit (not GC-driven): call `dispose()` or use `using` on the
+/// creating thread so `RoUninitialize()` runs deterministically after native
+/// references are released rather than during arbitrary V8 garbage collection.
 #[napi]
 pub fn enter_ro_apartment<'env>(
   env: &'env Env,

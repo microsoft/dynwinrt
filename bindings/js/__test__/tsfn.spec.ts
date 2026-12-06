@@ -459,12 +459,12 @@ if (!hasTestHooks) {
       }
     }
     const storage = new AsyncLocalStorage<string>()
-    const observedTsfn: Array<string | undefined> = []
+    const observedTsfn: Array<{ store: string | undefined; receiver: unknown }> = []
     runtime.tsfnTestReset!()
     storage.run('cross-thread-tsfn-ctx', () => {
       runtime.tsfnTestStartUnbounded!(
-        () => {
-          observedTsfn.push(storage.getStore())
+        function (this: unknown) {
+          observedTsfn.push({ store: storage.getStore(), receiver: this })
         },
         3,
         0,
@@ -473,24 +473,32 @@ if (!hasTestHooks) {
     t.is(storage.getStore(), undefined)
     t.true(runtime.tsfnTestWaitProduced!(3, 2_000))
     await waitForDrops(3)
-    t.deepEqual(observedTsfn, ['cross-thread-tsfn-ctx', 'cross-thread-tsfn-ctx', 'cross-thread-tsfn-ctx'])
+    t.deepEqual(observedTsfn, [
+      { store: 'cross-thread-tsfn-ctx', receiver: undefined },
+      { store: 'cross-thread-tsfn-ctx', receiver: undefined },
+      { store: 'cross-thread-tsfn-ctx', receiver: undefined },
+    ])
 
-    let observedDelegate: string | undefined
+    let observedDelegate: { store: string | undefined; receiver: unknown } | undefined
     let resolveDelegate!: () => void
     const delegateFired = new Promise<void>((resolve) => {
       resolveDelegate = resolve
     })
     const delegate = storage.run('cross-thread-delegate-ctx', () =>
-      native.DynWinRtDelegate.create(native.WinGuid.parse('7e029d3a-4b4e-4b02-b8b8-13708d58c5f1'), [], () => {
-        observedDelegate = storage.getStore()
-        resolveDelegate()
-      }),
+      native.DynWinRtDelegate.create(
+        native.WinGuid.parse('7e029d3a-4b4e-4b02-b8b8-13708d58c5f1'),
+        [],
+        function (this: unknown) {
+          observedDelegate = { store: storage.getStore(), receiver: this }
+          resolveDelegate()
+        },
+      ),
     )
     native.tsfnTestRetainDelegate(delegate)
     t.is(storage.getStore(), undefined)
     t.is(native.tsfnTestInvokeRetainedDelegateOnThread(), 0)
     await delegateFired
-    t.is(observedDelegate, 'cross-thread-delegate-ctx')
+    t.deepEqual(observedDelegate, { store: 'cross-thread-delegate-ctx', receiver: undefined })
     native.tsfnTestReleaseRetainedDelegate()
     delegate.release()
   })

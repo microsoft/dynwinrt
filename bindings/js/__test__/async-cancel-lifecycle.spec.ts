@@ -35,4 +35,10 @@ if (!hasTestHooks) {
     t.is(result.code, 0, `${result.stdout}\n${result.stderr}`)
     t.true(result.stdout.includes('js-async-cancel-lifecycle-ok'), `${result.stdout}\n${result.stderr}`)
   })
+
+  test('Worker termination while waitTerminal timers fire cleans up dispatcher safely', async (t) => {
+    const result = await runChild(new URL('./async-worker-teardown-child.mjs', import.meta.url))
+    t.is(result.code, 0, `${result.stdout}\n${result.stderr}`)
+    t.true(result.stdout.includes('js-async-worker-teardown-ok'), `${result.stdout}\n${result.stderr}`)
+  })
 }

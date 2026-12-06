@@ -268,6 +268,136 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
   if (!drainScope.disposed || tracked.released !== 1) {
     throw new Error('scope.disposeAsync() did not drain and dispose cleanly');
   }
+
+  // Finding #2: force-cancel outside any scope must NOT invoke waitTerminal() or leak unhandled rejections.
+  let waitTerminalCalls = 0;
+  const unscopedOp = lifetime.createProgressAsync(
+    undefined,
+    () => ({
+      toPromise() { return new Promise(() => {}); },
+      onProgress() {},
+      cancel() {},
+      waitTerminal() { waitTerminalCalls += 1; return Promise.reject(new Error('should not be called')); },
+      release() {},
+    }),
+  );
+  unscopedOp.cancel({ force: true });
+  try { await unscopedOp; } catch {}
+  if (waitTerminalCalls !== 0) {
+    throw new Error('force-cancel without active scope must not start waitTerminal()');
+  }
+
+  // Finding #2: failing terminal observer inside scope must fail closed (never delete entry or dispose).
+  const failObserverScope = lifetime.createProjectedLifetimeScope();
+  const failTracked = { released: 0, release() { this.released += 1; } };
+  lifetime.trackProjectedValue(failTracked, 'FailObserverTracked');
+  let allowSucceed = false;
+  const failObsOp = lifetime.createProgressAsync(
+    undefined,
+    () => ({
+      toPromise() { return new Promise(() => {}); },
+      onProgress() {},
+      cancel() {},
+      isTerminal() { return allowSucceed; },
+      waitTerminal() {
+        return allowSucceed
+          ? Promise.resolve(true)
+          : Promise.reject(new Error('observer error'));
+      },
+      release() {},
+    }),
+  );
+  failObsOp.cancel({ force: true });
+  try { await failObsOp; } catch {}
+  let observerThrew = false;
+  try { await failObserverScope.disposeAsync(500); } catch (e) { observerThrew = /observer error/.test(e.message); }
+  if (!observerThrew || failObserverScope.disposed || failTracked.released !== 0) {
+    throw new Error('disposeAsync() must fail closed when terminal observer rejects');
+  }
+  allowSucceed = true;
+  failObserverScope.dispose();
+  if (!failObserverScope.disposed || failTracked.released !== 1) {
+    throw new Error('scope.dispose() should succeed once isTerminal() confirms settled');
+  }
+
+  // Finding #6: failed op.onProgress() must roll back so subsequent .progress() retries cleanly.
+  let progressAttempts = 0;
+  let capturedProgressCb = null;
+  let retryResolve;
+  const retryPromise = new Promise((r) => { retryResolve = r; });
+  const retryOp = lifetime.createProgressAsync(
+    undefined,
+    () => ({
+      toPromise() { return retryPromise; },
+      onProgress(cb) {
+        progressAttempts += 1;
+        if (progressAttempts === 1) throw new Error('transient SetProgress error');
+        capturedProgressCb = cb;
+      },
+      cancel() {},
+      release() {},
+    }),
+  );
+  const failedCalls = [];
+  const retriedCalls = [];
+  let threwFirst = false;
+  try { retryOp.progress((v) => failedCalls.push(v)); } catch (e) { threwFirst = /transient/.test(e.message); }
+  if (!threwFirst) throw new Error('expected first .progress() to propagate error');
+  retryOp.progress((v) => retriedCalls.push(v));
+  if (progressAttempts !== 2 || !capturedProgressCb) {
+    throw new Error('second .progress() must retry op.onProgress() after earlier failure');
+  }
+  capturedProgressCb(99);
+  if (failedCalls.length !== 0 || retriedCalls.length !== 1 || retriedCalls[0] !== 99) {
+    throw new Error('failed listener was retained or retried listener did not receive progress');
+  }
+  retryResolve(undefined);
+  await retryOp;
+
+  // Finding #7b: distinct AsyncLocalStorage contexts per .progress() listener.
+  const { AsyncLocalStorage } = require('node:async_hooks');
+  const als = new AsyncLocalStorage();
+  let alsProgressCb = null;
+  let alsResolve;
+  const alsPromise = new Promise((r) => { alsResolve = r; });
+  const alsOp = lifetime.createProgressAsync(
+    undefined,
+    () => ({
+      toPromise() { return alsPromise; },
+      onProgress(cb) { alsProgressCb = cb; },
+      cancel() {},
+      release() {},
+    }),
+  );
+  const seenAls = [];
+  als.run('ctx-A', () => alsOp.progress(() => seenAls.push(als.getStore())));
+  als.run('ctx-B', () => alsOp.progress(() => seenAls.push(als.getStore())));
+  alsProgressCb(1);
+  alsResolve(undefined);
+  await alsOp;
+  if (seenAls.length !== 2 || seenAls[0] !== 'ctx-A' || seenAls[1] !== 'ctx-B') {
+    throw new Error(`per-listener ALS mismatch: ${JSON.stringify(seenAls)}`);
+  }
+
+  // Finding #8: large valid timeout (>= 2**31 ms) must not clamp to 1ms and prematurely time out.
+  const bigTimeoutScope = lifetime.createProjectedLifetimeScope();
+  let resolveBig;
+  const bigPromise = new Promise((r) => { resolveBig = r; });
+  const bigOp = lifetime.createProgressAsync(
+    undefined,
+    () => ({
+      toPromise() { return bigPromise; },
+      onProgress() {},
+      cancel() {},
+      release() {},
+    }),
+  );
+  bigOp.cancel();
+  setTimeout(() => resolveBig(undefined), 25);
+  await bigTimeoutScope.disposeAsync(2 ** 31);
+  if (!bigTimeoutScope.disposed) {
+    throw new Error('disposeAsync(2**31) failed to wait for 25ms completion');
+  }
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

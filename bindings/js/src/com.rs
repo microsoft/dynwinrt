@@ -6173,7 +6173,7 @@ mod tests {
     let mut object = FakeComObject {
       vtable: vtable.as_ptr(),
     };
-    let factory = DynWinRTValue::activation_factory("Windows.Foundation.Uri".into()).unwrap();
+    let factory = DynWinRTValue::activation_factory_native("Windows.Foundation.Uri").unwrap();
 
     for descriptor_iid in [None, Some(windows::core::IUnknown::IID)] {
       let array = if let Some(iid) = descriptor_iid {
@@ -6537,7 +6537,7 @@ mod tests {
       let error = value
         .ensure_com_apartment()
         .expect_err("cross-thread COM use must fail");
-      let cast_error = match value.cast(&cross_thread_iid) {
+      let cast_error = match value.cast_native(&cross_thread_iid) {
         Ok(_) => panic!("QueryInterface must validate the source apartment first"),
         Err(error) => error,
       };

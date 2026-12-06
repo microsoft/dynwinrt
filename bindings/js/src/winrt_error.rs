@@ -133,6 +133,12 @@ pub(crate) fn create_error_value(
 }
 
 pub(crate) fn throw_payload(env: Env, payload: WinRtErrorPayload) -> napi::Error {
+  let mut pending = false;
+  if unsafe { sys::napi_is_exception_pending(env.raw(), &mut pending) } == sys::Status::napi_ok
+    && pending
+  {
+    return napi::Error::new(napi::Status::PendingException, String::new());
+  }
   if payload.hresult.is_none() && payload.code == CODE_GENERIC_FAILURE {
     return napi::Error::from_reason(payload.message);
   }
@@ -150,8 +156,7 @@ pub(crate) fn throw_payload(env: Env, payload: WinRtErrorPayload) -> napi::Error
       if unsafe { sys::napi_is_exception_pending(env.raw(), &mut pending) } == sys::Status::napi_ok
         && pending
       {
-        let mut ignored = ptr::null_mut();
-        let _ = unsafe { sys::napi_get_and_clear_last_exception(env.raw(), &mut ignored) };
+        return napi::Error::new(napi::Status::PendingException, String::new());
       }
       napi::Error::from_reason(payload.message)
     }

@@ -87,15 +87,44 @@ function withTemporaryCast(obj, iid, fn) {\n\
   try { return fn(target); }\n\
   finally { target.release(); }\n\
 }\n\
+const MAX_TIMEOUT_MS = 2147483647;\n\
+function nowMs() {\n\
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'\n\
+    ? performance.now()\n\
+    : Date.now();\n\
+}\n\
+const bindAls = (() => {\n\
+  try {\n\
+    if (typeof require === 'function') {\n\
+      const { AsyncLocalStorage } = require('node:async_hooks');\n\
+      if (typeof AsyncLocalStorage?.snapshot === 'function') {\n\
+        return (fn) => {\n\
+          const snap = AsyncLocalStorage.snapshot();\n\
+          return (...args) => snap(fn, ...args);\n\
+        };\n\
+      }\n\
+    }\n\
+  } catch {}\n\
+  return (fn) => fn;\n\
+})();\n\
 function raceWithTimeout(promise, ms) {\n\
   if (ms === undefined) return promise;\n\
-  return new Promise((res) => {\n\
+  return new Promise((res, rej) => {\n\
     let done = false;\n\
-    const timer = setTimeout(() => { if (!done) { done = true; res(false); } }, ms);\n\
-    if (typeof timer?.unref === 'function') timer.unref();\n\
+    let timer = null;\n\
+    const deadline = nowMs() + ms;\n\
+    const clear = () => { if (timer !== null) { clearTimeout(timer); timer = null; } };\n\
+    const arm = () => {\n\
+      if (done) return;\n\
+      const remaining = deadline - nowMs();\n\
+      if (remaining <= 0) { done = true; clear(); res(false); return; }\n\
+      timer = setTimeout(() => { timer = null; arm(); }, Math.min(remaining, MAX_TIMEOUT_MS));\n\
+      if (typeof timer?.unref === 'function') timer.unref();\n\
+    };\n\
+    arm();\n\
     promise.then(\n\
-      (value) => { if (!done) { done = true; clearTimeout(timer); res(value); } },\n\
-      () => { if (!done) { done = true; clearTimeout(timer); res(true); } },\n\
+      (value) => { if (!done) { done = true; clear(); res(value); } },\n\
+      (error) => { if (!done) { done = true; clear(); rej(error); } },\n\
     );\n\
   });\n\
 }\n\
@@ -112,6 +141,7 @@ async function awaitAbortableAsync(signal, startOp, convertResult) {\n\
     const set = scopePendingCancelled.get(ownerScope);\n\
     if (!set) return;\n\
     cancelEntry = {\n\
+      isSettled: typeof op?.isTerminal === 'function' ? () => op.isTerminal() : () => settled,\n\
       wait: typeof op?.waitTerminal === 'function'\n\
         ? (ms) => (ms === undefined ? op.waitTerminal() : op.waitTerminal(ms))\n\
         : (ms) => raceWithTimeout(donePromise.then(() => true), ms),\n\
@@ -144,7 +174,12 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
   if (signal?.aborted) {\n\
     const rej = Promise.reject(signal.reason);\n\
     rej.catch(() => {});\n\
-    return Object.assign(rej, { progress(cb) { assertSyncCallback(cb, 'WinRT progress'); return this; }, toPromise() { return rej; }, cancel() {} });\n\
+    return Object.assign(rej, {\n\
+      progress(cb) { assertSyncCallback(cb, 'WinRT progress'); return this; },\n\
+      toPromise() { return rej; },\n\
+      cancel() {},\n\
+      waitTerminal() { return Promise.resolve(true); },\n\
+    });\n\
   }\n\
   const ownerScope = activeScope;\n\
   const op = startOp();\n\
@@ -172,6 +207,11 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
     const set = scopePendingCancelled.get(ownerScope);\n\
     if (!set) return;\n\
     cancelEntry = {\n\
+      isSettled: typeof op?.isTerminal === 'function'\n\
+        ? () => op.isTerminal()\n\
+        : typeof op?.waitTerminal === 'function'\n\
+          ? () => false\n\
+          : () => settled,\n\
       wait: typeof op?.waitTerminal === 'function'\n\
         ? (ms) => (ms === undefined ? op.waitTerminal() : op.waitTerminal(ms))\n\
         : (ms) => raceWithTimeout(promise.then(() => true, () => true), ms),\n\
@@ -234,45 +274,32 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
     progress(cb) {\n\
       assertSyncCallback(cb, 'WinRT progress');\n\
       if (settled) return this;\n\
-      listeners.push(cb);\n\
+      const bound = bindAls(cb);\n\
       if (!nativeProgressRegistered) {\n\
-        nativeProgressRegistered = true;\n\
         op.onProgress((rawProgress) => {\n\
           if (settled) return;\n\
           const value = convertProgress ? convertProgress(rawProgress) : rawProgress;\n\
           for (const listener of [...listeners]) rejectThenableResult(listener(value), 'WinRT progress');\n\
         });\n\
+        nativeProgressRegistered = true;\n\
       }\n\
+      listeners.push(bound);\n\
       return this;\n\
     },\n\
     toPromise() { return promise; },\n\
+    waitTerminal(timeoutMs) {\n\
+      if (typeof op?.waitTerminal === 'function') {\n\
+        return timeoutMs === undefined ? op.waitTerminal() : op.waitTerminal(timeoutMs);\n\
+      }\n\
+      return raceWithTimeout(promise.then(() => true, () => true), timeoutMs);\n\
+    },\n\
     cancel(options) {\n\
       if (settled) return;\n\
       const force = Boolean(options && options.force);\n\
       markCancelled();\n\
       if (force) {\n\
         try { op.cancel({ force: true }); } catch {}\n\
-        if (typeof op?.waitTerminal === 'function') {\n\
-          try {\n\
-            const terminalWait = op.waitTerminal();\n\
-            if (cancelEntry && ownerScope) {\n\
-              const entry = cancelEntry;\n\
-              entry.wait = (ms) => raceWithTimeout(terminalWait, ms);\n\
-              terminalWait.then(\n\
-                () => {\n\
-                  scopePendingCancelled.get(ownerScope)?.delete(entry);\n\
-                  if (cancelEntry === entry) cancelEntry = null;\n\
-                },\n\
-                () => {\n\
-                  scopePendingCancelled.get(ownerScope)?.delete(entry);\n\
-                  if (cancelEntry === entry) cancelEntry = null;\n\
-                },\n\
-              );\n\
-            }\n\
-          } catch {\n\
-            clearCancelled();\n\
-          }\n\
-        } else {\n\
+        if (typeof op?.isTerminal !== 'function' && typeof op?.waitTerminal !== 'function') {\n\
           clearCancelled();\n\
         }\n\
         settled = true;\n\
@@ -471,6 +498,11 @@ function createProjectedLifetimeScope() {\n\
     dispose() {\n\
       if (disposed) return;\n\
       if (activeScope !== scope) throw new Error('Projection lifetime scopes must be disposed in LIFO order.');\n\
+      for (const entry of [...pendingCancelled]) {\n\
+        let done = false;\n\
+        try { done = entry.isSettled() === true; } catch { done = false; }\n\
+        if (done) pendingCancelled.delete(entry);\n\
+      }\n\
       if (pendingCancelled.size > 0) {\n\
         throw new Error('Cannot dispose projection lifetime scope while a cancelled WinRT async operation is still winding down; await completion or disposeAsync() and retry.');\n\
       }\n\
@@ -489,13 +521,19 @@ function createProjectedLifetimeScope() {\n\
       if (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs < 0)) {\n\
         throw new RangeError('disposeAsync: timeoutMs must be a non-negative finite number.');\n\
       }\n\
-      const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;\n\
+      const deadline = timeoutMs === undefined ? undefined : nowMs() + timeoutMs;\n\
       while (pendingCancelled.size > 0) {\n\
         const snapshot = [...pendingCancelled];\n\
         for (const entry of snapshot) {\n\
-          const remaining = deadline === undefined ? undefined : Math.max(0, deadline - Date.now());\n\
+          let alreadyDone = false;\n\
+          try { alreadyDone = entry.isSettled() === true; } catch { alreadyDone = false; }\n\
+          if (alreadyDone) {\n\
+            pendingCancelled.delete(entry);\n\
+            continue;\n\
+          }\n\
+          const remaining = deadline === undefined ? undefined : Math.max(0, deadline - nowMs());\n\
           const settled = await entry.wait(remaining);\n\
-          if (!settled) {\n\
+          if (settled !== true) {\n\
             throw new Error('Timed out waiting for a cancelled WinRT async operation to reach terminal state before disposing projection lifetime scope.');\n\
           }\n\
           pendingCancelled.delete(entry);\n\

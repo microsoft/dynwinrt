@@ -642,6 +642,7 @@ export declare class DynWinRtValue {
   ): DynWinRtValue;
   toPromise(): Promise<DynWinRtValue>;
   cancel(options?: DynWinRtCancelOptions | undefined | null): void;
+  isTerminal(): boolean;
   waitTerminal(timeoutMs?: number | undefined | null): Promise<boolean>;
   onProgress(callback: (progress: DynWinRtValue) => void): void;
   toString(): string;

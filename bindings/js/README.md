@@ -85,11 +85,13 @@ stays passive. Call `roInitialize(RO_INIT_SINGLETHREADED)` (`0`) for STA threads
 (such as WinUI 3), which remains valid even after earlier implicit-MTA WinRT
 calls on the same thread, or `roInitialize(RO_INIT_MULTITHREADED)` (`1`) for
 explicit MTA initialization (for example before `initWinappsdk()`). Same-mode
-re-entry (`S_FALSE`) succeeds and balances with `roUninitialize()`, while
-requesting an incompatible apartment model throws an error with
-`error.hresult === (0x80010106 | 0)` (`RPC_E_CHANGED_MODE`). For scoped
-apartment lifetime, use `enterRoApartment(mode)` (returns a `DynWinRtApartment`
-supporting `dispose()` and `[Symbol.dispose]()` for `using`).
+re-entry (`S_FALSE`, such as `roInitialize(0)` on Electron's STA main thread)
+succeeds and balances with `roUninitialize()`, while requesting an incompatible
+apartment model throws an error with `error.hresult === (0x80010106 | 0)`
+(`RPC_E_CHANGED_MODE`) — hosts already initialized as STA must pass `0`, not
+`1` or omitted. For scoped apartment lifetime, use `enterRoApartment(mode)`
+(returns an explicitly disposable `DynWinRtApartment` supporting `dispose()`
+and `[Symbol.dispose]()` for `using`; disposal is explicit rather than GC-driven).
 
 Synchronous and asynchronous WinRT failures preserve their `.message` and attach
 numeric `.hresult` (signed 32-bit Windows `HRESULT`, e.g. `0x80004002 | 0` for
@@ -665,7 +667,9 @@ padding, rather than metadata-directed field equality.
 ### Async cancellation, progress, and disposal
 
 Generated WinRT async methods accept an optional `AbortSignal`, and
-`WithProgress` operations expose `.progress(cb)` and `.cancel(options?)`.
+`WithProgress` operations expose `.progress(cb)`, `.cancel(options?)`, and
+`.waitTerminal(timeoutMs?)` (raw async `DynWinRtValue` objects also expose
+`cancel(options?)`, `isTerminal()`, and `waitTerminal(timeoutMs?)`).
 `WithProgress` defers native completion attachment to a microtask so `.progress(cb)`
 chained in the same turn (even after `.toPromise()`) registers `put_Progress`
 before `put_Completed`, and fans out multiple `.progress()` listeners through one

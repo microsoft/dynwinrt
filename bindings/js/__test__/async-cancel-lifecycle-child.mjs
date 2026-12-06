@@ -201,14 +201,18 @@ native.roInitialize(1)
     assert.match(error.message, /detached before native terminal completion/)
     return true
   })
+  assert.equal(op.isTerminal(), false)
   assert.equal(await op.waitTerminal(25), false)
+  // Releasing the COM handle after force-cancel still keeps pure-Rust terminal tracking intact.
+  op.release()
+  assert.equal(op.isTerminal(), false)
 
   probe.releaseHung()
   assert.equal(await op.waitTerminal(5000), true)
+  assert.equal(op.isTerminal(), true)
   resource.close()
   assert.equal(resource.closedWhileActive, false)
   assert.equal(probe.waitWorkerExit(5000), true)
-  op.release()
 }
 
 console.log('js-async-cancel-lifecycle-ok')

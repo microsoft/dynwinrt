@@ -590,6 +590,71 @@ unsafe extern "C" fn finalize_tsfn<T: Send + 'static>(
   context.finalize(env);
 }
 
+unsafe extern "C" fn invoke_with_undefined_receiver(
+  env: sys::napi_env,
+  info: sys::napi_callback_info,
+) -> sys::napi_value {
+  let mut argc = 0usize;
+  if unsafe {
+    sys::napi_get_cb_info(
+      env,
+      info,
+      &mut argc,
+      ptr::null_mut(),
+      ptr::null_mut(),
+      ptr::null_mut(),
+    )
+  } != sys::Status::napi_ok
+    || argc == 0
+  {
+    return ptr::null_mut();
+  }
+  let mut stack_buf = [ptr::null_mut(); 16];
+  let mut heap_buf = Vec::new();
+  let argv_slice: &mut [sys::napi_value] = if argc <= stack_buf.len() {
+    &mut stack_buf[..argc]
+  } else {
+    heap_buf.resize(argc, ptr::null_mut());
+    &mut heap_buf[..argc]
+  };
+  let mut actual_argc = argc;
+  if unsafe {
+    sys::napi_get_cb_info(
+      env,
+      info,
+      &mut actual_argc,
+      argv_slice.as_mut_ptr(),
+      ptr::null_mut(),
+      ptr::null_mut(),
+    )
+  } != sys::Status::napi_ok
+    || actual_argc == 0
+  {
+    return ptr::null_mut();
+  }
+  let mut undefined = ptr::null_mut();
+  if unsafe { sys::napi_get_undefined(env, &mut undefined) } != sys::Status::napi_ok {
+    return ptr::null_mut();
+  }
+  let callback = argv_slice[0];
+  let call_args = &argv_slice[1..actual_argc];
+  let mut result = ptr::null_mut();
+  let status = unsafe {
+    sys::napi_call_function(
+      env,
+      undefined,
+      callback,
+      call_args.len(),
+      call_args.as_ptr(),
+      &mut result,
+    )
+  };
+  if status != sys::Status::napi_ok {
+    return ptr::null_mut();
+  }
+  result
+}
+
 unsafe extern "C" fn call_js<T: Send + 'static>(
   env: sys::napi_env,
   callback: sys::napi_value,
@@ -637,19 +702,43 @@ unsafe extern "C" fn call_js<T: Send + 'static>(
   let mut result = ptr::null_mut();
   let status = if let Some(async_ctx) = &context.async_context {
     let mut receiver = ptr::null_mut();
-    let receiver_status = unsafe { sys::napi_get_global(env, &mut receiver) };
+    let receiver_status =
+      unsafe { sys::napi_get_reference_value(env, async_ctx.resource_ref, &mut receiver) };
+    let receiver_status = if receiver_status == sys::Status::napi_ok {
+      receiver_status
+    } else {
+      unsafe { sys::napi_get_global(env, &mut receiver) }
+    };
     if receiver_status != sys::Status::napi_ok {
       report_callback_status(env, receiver_status);
       return;
     }
+    let mut trampoline = ptr::null_mut();
+    let fn_status = unsafe {
+      sys::napi_create_function(
+        env,
+        ptr::null(),
+        0,
+        Some(invoke_with_undefined_receiver),
+        ptr::null_mut(),
+        &mut trampoline,
+      )
+    };
+    if fn_status != sys::Status::napi_ok {
+      report_callback_status(env, fn_status);
+      return;
+    }
+    let mut wrapped_args = Vec::with_capacity(args.len() + 1);
+    wrapped_args.push(callback);
+    wrapped_args.extend(args);
     unsafe {
       sys::napi_make_callback(
         env,
         async_ctx.async_context,
         receiver,
-        callback,
-        args.len(),
-        args.as_ptr(),
+        trampoline,
+        wrapped_args.len(),
+        wrapped_args.as_ptr(),
         &mut result,
       )
     }
