@@ -574,16 +574,32 @@ unsafe extern "C" fn capture_promise_resolvers(
       } else if argc < 2 {
         slot.status = napi::sys::Status::napi_invalid_arg;
       } else {
-        // Must create napi_refs INSIDE this callback before V8 closes its
-        // HandleScope and invalidates the local argv handles.
-        let s0 =
-          unsafe { napi::sys::napi_create_reference(env, argv[0], 1, &mut slot.resolve_ref) };
-        if s0 != napi::sys::Status::napi_ok {
-          slot.status = s0;
+        let mut t0 = napi::sys::ValueType::napi_undefined;
+        let mut t1 = napi::sys::ValueType::napi_undefined;
+        let ts0 = unsafe { napi::sys::napi_typeof(env, argv[0], &mut t0) };
+        let ts1 = unsafe { napi::sys::napi_typeof(env, argv[1], &mut t1) };
+        if ts0 != napi::sys::Status::napi_ok || ts1 != napi::sys::Status::napi_ok {
+          slot.status = if ts0 != napi::sys::Status::napi_ok {
+            ts0
+          } else {
+            ts1
+          };
+        } else if t0 != napi::sys::ValueType::napi_function
+          || t1 != napi::sys::ValueType::napi_function
+        {
+          slot.status = napi::sys::Status::napi_function_expected;
         } else {
-          let s1 =
-            unsafe { napi::sys::napi_create_reference(env, argv[1], 1, &mut slot.reject_ref) };
-          slot.status = s1;
+          // Must create napi_refs INSIDE this callback before V8 closes its
+          // HandleScope and invalidates the local argv handles.
+          let s0 =
+            unsafe { napi::sys::napi_create_reference(env, argv[0], 1, &mut slot.resolve_ref) };
+          if s0 != napi::sys::Status::napi_ok {
+            slot.status = s0;
+          } else {
+            let s1 =
+              unsafe { napi::sys::napi_create_reference(env, argv[1], 1, &mut slot.reject_ref) };
+            slot.status = s1;
+          }
         }
       }
     }
@@ -995,18 +1011,21 @@ impl EnvTimerScheduler {
       if !expired.is_empty() {
         drop(guard);
         for entry in expired {
-          // Arbitrate timeout vs native terminal via WaiterTable removal: only
-          // settle with `false` if this timer claimed the waiter before native
-          // completion drained it.
-          let claimed = entry.waiters.upgrade().is_some_and(|waiters| {
-            waiters
+          // Arbitrate timeout vs native terminal via WaiterTable removal: if
+          // the table is still alive, only settle `false` when this timer
+          // claims the waiter before native completion drains it; if the table
+          // was already dropped (e.g. uncancelled op released/GC'd without
+          // settling), still settle `false` (no-op if completion already won).
+          let should_timeout = match entry.waiters.upgrade() {
+            Some(waiters) => waiters
               .lock()
               .unwrap_or_else(|poisoned| poisoned.into_inner())
               .waiters
               .remove(&entry.waiter_id)
-              .is_some()
-          });
-          if claimed {
+              .is_some(),
+            None => true,
+          };
+          if should_timeout {
             entry.state.complete(Completion::Bool(false));
           }
         }
