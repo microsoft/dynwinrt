@@ -100,14 +100,8 @@ impl DynWinRtElementFactory {
 
     // Weak TSFN acts as the env-cleanup / cross-thread finalizer bridge without
     // keeping an otherwise idle Node event loop alive.
-    let cleanup = managed_tsfn::ManagedTsfn::create(
-      raw_env,
-      raw_get,
-      1,
-      true,
-      |(), _| Ok(Vec::new()),
-      Some(combined_finalizer),
-    )?;
+    let cleanup =
+      managed_tsfn::ManagedTsfn::<()>::create_cleanup(raw_env, raw_get, combined_finalizer)?;
     let lifecycle = cleanup.lifecycle();
     *callbacks
       .lock()

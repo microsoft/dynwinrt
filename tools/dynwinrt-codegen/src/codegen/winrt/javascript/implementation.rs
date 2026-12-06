@@ -1147,8 +1147,7 @@ fn project_delegate_root(
     mut declarations: String,
 ) -> Result<ImplementationProjection, String> {
     let method = &projector.plan.methods[0];
-    if method.output_count > 0 {
-        support.push_str(r#"
+    support.push_str(r#"
 function __implementationCallable(callback, label) {
     if (typeof callback !== 'function') throw new TypeError(`${label}: expected a callback`);
     const tag = Object.prototype.toString.call(callback);
@@ -1158,7 +1157,6 @@ function __implementationCallable(callback, label) {
     return callback;
 }
 "#);
-    }
     let iface = projector.interface;
     let name = &iface.name;
     let create = projector
@@ -1314,13 +1312,7 @@ function __implementationCallable(callback, label) {
             outputs.join(", "),
         )
     };
-    let mut check = if method.output_count == 0 {
-        format!(
-            "    if (typeof callback !== 'function') throw new TypeError({label} + ': expected a callback');\n"
-        )
-    } else {
-        format!("    __implementationCallable(callback, {label});\n")
-    };
+    let mut check = format!("    __implementationCallable(callback, {label});\n");
     let runtime = delegate_runtime(
         iface
             .methods

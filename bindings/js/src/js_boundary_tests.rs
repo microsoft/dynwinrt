@@ -185,14 +185,14 @@ fn checked_winrt_value_rejects_classic_com_payloads_across_value_methods() {
   assert_rejected(bstr.to_u64_bigint().err());
   assert_rejected(bstr.to_f64().err());
   assert_rejected(bstr.to_guid().err());
-  assert_rejected(bstr.to_buffer().err());
+  assert_rejected(bstr.to_buffer_native().err());
   assert_rejected(bstr.as_raw().err());
-  assert_rejected(bstr.identity_raw().err());
+  assert_rejected(bstr.identity_raw_native().err());
   assert_rejected(bstr.as_array().err());
   assert_rejected(bstr.as_struct().err());
   assert_rejected(bstr.get_enum_int().err());
   assert_rejected(bstr.get_enum_name().err());
-  assert_rejected(bstr.cancel().err());
-  assert_rejected(DynWinRTValue::box_reference(&bstr, &DynWinRTType::hstring()).err());
-  assert_rejected(DynWinRTValue::create_xaml_application(&bstr, None).err());
+  assert_rejected(bstr.cancel_native(false).err());
+  assert_rejected(DynWinRTValue::box_reference_native(&bstr, &DynWinRTType::hstring()).err());
+  assert_rejected(DynWinRTValue::create_xaml_application_native(&bstr, None).err());
 }

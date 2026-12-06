@@ -52,14 +52,8 @@ impl DynWinRtDelegate {
     )?;
     let (callback_ref, async_context, finalizer) =
       create_direct_callback_resources(env.raw(), callback.raw(), b"dynwinrt.delegateSignature")?;
-    let cleanup = managed_tsfn::ManagedTsfn::create(
-      env.raw(),
-      callback.raw(),
-      1,
-      true,
-      |(), _| Ok(Vec::new()),
-      Some(finalizer),
-    )?;
+    let cleanup =
+      managed_tsfn::ManagedTsfn::<()>::create_cleanup(env.raw(), callback.raw(), finalizer)?;
     let direct = DirectJsCallback {
       env: env.raw(),
       callback_ref,
@@ -97,10 +91,7 @@ impl DynWinRtDelegate {
     )
     .map(|object| Self(dynwinrt::WinRTValue::Object(object)))
     .map_err(|error| {
-      napi::Error::from_reason(format!(
-        "DynWinRtDelegate.createWithSignature: {}",
-        error.message()
-      ))
+      crate::winrt_error::throw_dynwinrt_context(env, error, "DynWinRtDelegate.createWithSignature")
     })
   }
 
@@ -111,13 +102,13 @@ impl DynWinRtDelegate {
   /// - `callback`: JS function called when WinRT fires the event
   #[napi(factory)]
   pub fn create(
+    env: Env,
     iid: &WinGUID,
     param_types: Vec<&DynWinRTType>,
     #[napi(ts_arg_type = "(...args: DynWinRTValue[]) => void")]
     callback: napi::bindgen_prelude::Function<'static, Vec<DynWinRTValue>, ()>,
   ) -> napi::Result<DynWinRtDelegate> {
     use napi::bindgen_prelude::ToNapiValue;
-    use napi::JsValue;
     use windows::Win32::System::Threading::GetCurrentThreadId;
 
     // Track the thread we were registered on. WinRT delegate callbacks that
@@ -127,15 +118,17 @@ impl DynWinRtDelegate {
     // path never wakes up. Any other thread falls back to the TSFN.
     //
     let register_tid = unsafe { GetCurrentThreadId() };
-    let raw_env = callback.value().env;
+    let raw_env = env.raw();
     let raw_callback = napi::JsValue::raw(&callback);
+    crate::winrt_implementation::reject_async_function(raw_env, raw_callback, "WinRT delegate")?;
     let (callback_ref, async_context, finalizer) =
       create_direct_callback_resources(raw_env, raw_callback, b"dynwinrt.delegate")?;
-    let tsfn = managed_tsfn::ManagedTsfn::create(
+    let tsfn = managed_tsfn::ManagedTsfn::create_with_thenable_guard(
       raw_env,
       raw_callback,
       1024,
       false,
+      "WinRT delegate",
       |values: Vec<DynWinRTValue>, env| {
         values
           .into_iter()
@@ -177,18 +170,30 @@ impl DynWinRtDelegate {
           // convert to E_UNEXPECTED so the WinRT caller sees a clean failure.
           let unwind_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || -> windows::core::HRESULT {
-              let call_result = invoke_direct_js_callback(
+              let call_result = invoke_direct_js_callback_catching(
                 &direct,
+                "WinRT delegate",
                 |env| {
                   js_args
                     .into_iter()
                     .map(|value| unsafe { DynWinRTValue::to_napi_value(env, value) })
                     .collect()
                 },
-                |_env, _result| Ok(()),
+                |env, result| {
+                  crate::winrt_implementation::reject_promise_or_thenable(
+                    env,
+                    result,
+                    "WinRT delegate",
+                    "return synchronously",
+                  )
+                },
               );
               if let Err(error) = call_result {
                 eprintln!("[dynwinrt] delegate dispatch error: {error}");
+                let _ = windows::core::Error::new(
+                  E_FAIL,
+                  format!("WinRT delegate callback failed: {}", error.reason),
+                );
                 return E_FAIL;
               }
               windows::core::HRESULT(0)
@@ -220,7 +225,7 @@ impl DynWinRtDelegate {
     let value =
       dynwinrt::delegate::try_create_delegate_value(iid.0, type_handles, delegate_callback)
         .map_err(|error| {
-          napi::Error::from_reason(format!("DynWinRtDelegate.create: {}", error.message()))
+          crate::winrt_error::throw_dynwinrt_context(env, error, "DynWinRtDelegate.create")
         })?;
     Ok(DynWinRtDelegate(value))
   }
