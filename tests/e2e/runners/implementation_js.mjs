@@ -275,6 +275,22 @@ const cases = {
             g.releaseProjected(nativeRetainedView);
             assert.equal(owner.takeError(), null);
         } finally { retained.release(); }
+
+        // Accessing handle.value inside a ProjectedLifetimeScope must not bind the handle's
+        // cached primary view to that scope, while fromImplementation() views remain scoped.
+        const scopedOwner = own(g.IStringable.implement({ toString: () => 'scope-isolated' }));
+        let scopedView;
+        const scope = g.createProjectedLifetimeScope();
+        try {
+            assert.equal(scopedOwner.value.toString(), 'scope-isolated');
+            scopedView = g.IStringable.fromImplementation(scopedOwner);
+            assert.equal(scopedView.toString(), 'scope-isolated');
+        } finally {
+            scope.dispose();
+        }
+        assert.equal(scopedOwner.isClosed, false);
+        assert.equal(scopedOwner.value.toString(), 'scope-isolated');
+        assert.throws(() => scopedView.toString(), /Object/i);
     },
 
     dispose_disconnects({ g, runtime, own }) {

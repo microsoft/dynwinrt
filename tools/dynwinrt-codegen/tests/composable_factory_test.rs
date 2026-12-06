@@ -549,6 +549,14 @@ fn winui_application_projects_fluent_bootstrap_helpers() {
     assert!(js.contains("ApplicationInitializationCallback.js"));
     assert!(js.contains("f81c4e72-7a18-4a30-9126-6f62b6bdac83"));
     assert!(js.contains("DynWinRtValue.createXamlApplication"));
+    assert!(
+        js.contains("_launched?.release(); _launchedOwner?.release();"),
+        "{js}"
+    );
+    assert!(
+        js.contains("_launchedValue?.release(); _launchedOwner?.release(); (__get_releaseProjected())(_provider);"),
+        "{js}"
+    );
     assert!(js.contains("static startScheduled(callback)"));
     assert!(js.contains(".invokeScheduled("));
     assert!(!js.contains("registerWinuiDispatcherQueue"));

@@ -1,0 +1,340 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Shared runtime support module emitted as `lifetime.js` and `lifetime.d.ts`.
+
+pub const LIFETIME_MODULE_JS: &str = "'use strict';\n\
+let activeScope = null;\n\
+const trackedScopes = new WeakMap();\n\
+function trackProjectedValue(value, typeName) {\n\
+  activeScope?.track(value, typeName);\n\
+  return value;\n\
+}\n\
+function withoutProjectedLifetimeScope(fn) {\n\
+  const previousScope = activeScope;\n\
+  activeScope = null;\n\
+  try { return fn(); }\n\
+  finally { activeScope = previousScope; }\n\
+}\n\
+function isObjectLike(value) {\n\
+  return value !== null && (typeof value === 'object' || typeof value === 'function');\n\
+}\n\
+function removeTracking(scope, value) {\n\
+  const scopes = trackedScopes.get(value);\n\
+  if (!scopes) return;\n\
+  scopes.delete(scope);\n\
+  if (scopes.size === 0) trackedScopes.delete(value);\n\
+}\n\
+function untrackProjectedValue(value) {\n\
+  const scopes = trackedScopes.get(value);\n\
+  if (!scopes) return;\n\
+  for (const scope of [...scopes]) scope.untrack(value);\n\
+}\n\
+function castProjectedValueOwned(value, iid, typeName) {\n\
+  let projected;\n\
+  try { projected = value.cast(iid); }\n\
+  catch (error) {\n\
+    try { value.release(); } catch {}\n\
+    throw error;\n\
+  }\n\
+  if (projected !== value) {\n\
+    try { value.release(); }\n\
+    catch (error) {\n\
+      try { projected.release(); } catch {}\n\
+      throw error;\n\
+    }\n\
+  }\n\
+  return trackProjectedValue(projected, typeName);\n\
+}\n\
+function castProjectedValueBorrowed(value, iid, typeName) {\n\
+  return trackProjectedValue(value.cast(iid), typeName);\n\
+}\n\
+const castProjectedValue = castProjectedValueOwned;\n\
+function withTemporaryCast(obj, iid, fn) {\n\
+  const target = obj.cast(iid);\n\
+  try { return fn(target); }\n\
+  finally { target.release(); }\n\
+}\n\
+async function awaitAbortableAsync(signal, startOp, convertResult) {\n\
+  if (signal?.aborted) throw signal.reason;\n\
+  const op = startOp();\n\
+  const onAbort = signal ? () => { try { op.cancel(); } catch {} } : undefined;\n\
+  try {\n\
+    if (onAbort) { signal.addEventListener('abort', onAbort, { once: true }); if (signal.aborted) onAbort(); }\n\
+    const value = await op.toPromise();\n\
+    return convertResult ? convertResult(value) : undefined;\n\
+  } catch (error) {\n\
+    if (signal?.aborted) throw signal.reason;\n\
+    throw error;\n\
+  } finally {\n\
+    if (onAbort) signal.removeEventListener('abort', onAbort);\n\
+    op.release();\n\
+  }\n\
+}\n\
+function createProgressAsync(signal, startOp, convertResult, convertProgress) {\n\
+  if (signal?.aborted) {\n\
+    const rej = Promise.reject(signal.reason);\n\
+    rej.catch(() => {});\n\
+    return Object.assign(rej, { progress(_cb) { return this; }, toPromise() { return rej; }, cancel() {} });\n\
+  }\n\
+  const op = startOp();\n\
+  const onAbort = signal ? () => { try { op.cancel(); } catch {} } : undefined;\n\
+  let promise;\n\
+  try {\n\
+    if (onAbort) { signal.addEventListener('abort', onAbort, { once: true }); if (signal.aborted) onAbort(); }\n\
+    promise = op.toPromise()\n\
+      .then(convertResult ? (v) => convertResult(v) : () => undefined, (e) => { if (signal?.aborted) throw signal.reason; throw e; })\n\
+      .finally(() => { if (onAbort) signal.removeEventListener('abort', onAbort); });\n\
+  } catch (error) {\n\
+    if (onAbort) { try { signal.removeEventListener('abort', onAbort); } catch {} }\n\
+    if (typeof op?.release === 'function') { try { op.release(); } catch {} }\n\
+    throw error;\n\
+  }\n\
+  return Object.assign(promise, {\n\
+    progress(cb) { op.onProgress(convertProgress ? (p) => cb(convertProgress(p)) : cb); return this; },\n\
+    toPromise() { return promise; },\n\
+    cancel() { try { op.cancel(); } catch {} },\n\
+  });\n\
+}\n\
+const eventUnsubscribeSymbol = Symbol.for('dynwinrt.eventUnsubscribe');\n\
+function createEventUnsubscribe(removeFn, token, target, eventName) {\n\
+  let unsubscribed = false, unsubscribing = false;\n\
+  const unsub = () => {\n\
+    if (unsubscribed || unsubscribing) return;\n\
+    unsubscribing = true;\n\
+    try {\n\
+      removeFn(token);\n\
+      unsubscribed = true;\n\
+      if (typeof token?.release === 'function') token.release();\n\
+    } finally { unsubscribing = false; }\n\
+  };\n\
+  unsub[eventUnsubscribeSymbol] = { unsub, target, eventName };\n\
+  return unsub;\n\
+}\n\
+function createOnceEvent(subscribeFn, callback, target, eventName) {\n\
+  let unsub, fired = false;\n\
+  unsub = subscribeFn((...args) => {\n\
+    if (fired) return;\n\
+    fired = true;\n\
+    if (unsub) unsub();\n\
+    return callback(...args);\n\
+  });\n\
+  if (fired) unsub();\n\
+  const cancel = () => { fired = true; unsub(); };\n\
+  cancel[eventUnsubscribeSymbol] = { unsub: cancel, target, eventName };\n\
+  return cancel;\n\
+}\n\
+function removeEventToken(token, removeFn, errorMessage, target, eventName) {\n\
+  if (typeof token === 'function') {\n\
+    const entry = token[eventUnsubscribeSymbol];\n\
+    if (typeof entry === 'function') { entry(); return; }\n\
+    if (entry && typeof entry.unsub === 'function') {\n\
+      if ((entry.target !== undefined && entry.target !== target) || (entry.eventName !== undefined && entry.eventName !== eventName)) {\n\
+        throw new TypeError(errorMessage);\n\
+      }\n\
+      entry.unsub();\n\
+      return;\n\
+    }\n\
+    throw new TypeError(errorMessage);\n\
+  }\n\
+  removeFn(token);\n\
+}\n\
+function createWinRtMapIterMeta(DynWinRtType, DynWinRtMethodSig, WinGuid, keyAbi, valAbi) {\n\
+  const kvpType = DynWinRtType.parameterized(WinGuid.parse('02b51929-c1c4-4a7e-8940-0312b5c18500'), [keyAbi, valAbi]);\n\
+  const iterType = DynWinRtType.parameterized(WinGuid.parse('6a79e863-4300-459a-9966-cbb660963ee1'), [kvpType]);\n\
+  const iterableType = DynWinRtType.parameterized(WinGuid.parse('faa585ea-6214-4217-afda-7f46de5869b3'), [kvpType]);\n\
+  const iterableIid = iterableType.iid();\n\
+  const kvp = DynWinRtType.registerInterface('IKeyValuePair', kvpType.iid())\n\
+    .addMethod('get_Key', new DynWinRtMethodSig().addOut(keyAbi))\n\
+    .addMethod('get_Value', new DynWinRtMethodSig().addOut(valAbi));\n\
+  const iterator = DynWinRtType.registerInterface('IIterator', iterType.iid())\n\
+    .addMethod('get_Current', new DynWinRtMethodSig().addOut(kvpType))\n\
+    .addMethod('get_HasCurrent', new DynWinRtMethodSig().addOut(DynWinRtType.boolType()))\n\
+    .addMethod('MoveNext', new DynWinRtMethodSig().addOut(DynWinRtType.boolType()))\n\
+    .addMethod('GetMany', new DynWinRtMethodSig().addOutFill(DynWinRtType.arrayType(kvpType)).addOut(DynWinRtType.u32()));\n\
+  const iterable = DynWinRtType.registerInterface('IIterable', iterableIid)\n\
+    .addMethod('First', new DynWinRtMethodSig().addOut(iterType));\n\
+  return { _iterableIid: iterableIid, _iterable: iterable, _iterator: iterator, _kvp: kvp };\n\
+}\n\
+function* iterateWinRtMap(obj, getMeta, readEntry) {\n\
+  const { _iterableIid, _iterable, _iterator, _kvp } = getMeta();\n\
+  const src = obj.cast(_iterableIid);\n\
+  let it;\n\
+  try { it = _iterable.method(6).invoke(src, []); }\n\
+  finally { src.release(); }\n\
+  if (it.isNull()) return;\n\
+  try {\n\
+    while (_iterator.method(7).invoke(it, []).toBool()) {\n\
+      const pair = _iterator.method(6).invoke(it, []);\n\
+      let item;\n\
+      try {\n\
+        if (pair.isNull()) break;\n\
+        item = readEntry(_kvp, pair);\n\
+      } finally { pair.release(); }\n\
+      yield item;\n\
+      if (!_iterator.method(8).invoke(it, []).toBool()) break;\n\
+    }\n\
+  } finally { it.release(); }\n\
+}\n\
+function projectOwnedDelegate(value, fromValue) {\n\
+  if (value.isNull()) return null;\n\
+  let projected;\n\
+  try { projected = fromValue(value); }\n\
+  catch (error) {\n\
+    try { value.release(); } catch {}\n\
+    throw error;\n\
+  }\n\
+  try { value.release(); }\n\
+  catch (error) {\n\
+    if (projected !== null) {\n\
+      try { releaseProjected(projected); } catch {}\n\
+    }\n\
+    throw error;\n\
+  }\n\
+  return projected;\n\
+}\n\
+function projectOwnedDelegateArray(arrayValue, fromValue, limit) {\n\
+  let values;\n\
+  try {\n\
+    values = typeof arrayValue.arrayValues === 'function'\n\
+      ? arrayValue.arrayValues()\n\
+      : arrayValue.asArray().toValues();\n\
+  } catch (error) {\n\
+    try { arrayValue.release(); } catch {}\n\
+    throw error;\n\
+  }\n\
+  try { arrayValue.release(); }\n\
+  catch (error) {\n\
+    for (const value of values) {\n\
+      try { value.release(); } catch {}\n\
+    }\n\
+    throw error;\n\
+  }\n\
+  const count = limit === undefined ? values.length : Math.min(values.length, Math.max(0, limit));\n\
+  const results = [];\n\
+  for (let i = 0; i < count; i++) {\n\
+    try { results.push(projectOwnedDelegate(values[i], fromValue)); }\n\
+    catch (error) {\n\
+      for (let j = i + 1; j < values.length; j++) {\n\
+        try { values[j].release(); } catch {}\n\
+      }\n\
+      for (const item of results) {\n\
+        if (item !== null) {\n\
+          try { releaseProjected(item); } catch {}\n\
+        }\n\
+      }\n\
+      throw error;\n\
+    }\n\
+  }\n\
+  for (let j = count; j < values.length; j++) {\n\
+    try { values[j].release(); } catch {}\n\
+  }\n\
+  return results;\n\
+}\n\
+function projectAs(value, type) {\n\
+  const source = isObjectLike(value) && '_obj' in value ? value._obj : value;\n\
+  if (!isObjectLike(source)) throw new TypeError('projectAs requires a projected value or wrapper.');\n\
+  if (!isObjectLike(type) || typeof type._fromNativeBorrowed !== 'function') {\n\
+    throw new TypeError('projectAs requires a generated runtime class type.');\n\
+  }\n\
+  const projected = type._fromNativeBorrowed(source);\n\
+  if (!isObjectLike(projected) || !('_obj' in projected)) {\n\
+    throw new TypeError('The generated runtime class returned an invalid projection.');\n\
+  }\n\
+  return projected;\n\
+}\n\
+function releaseProjected(value) {\n\
+  if (!isObjectLike(value) || !('_obj' in value)) {\n\
+    throw new TypeError('releaseProjected requires a generated projected wrapper.');\n\
+  }\n\
+  const projected = value._obj;\n\
+  if (!isObjectLike(projected) || typeof projected.release !== 'function') {\n\
+    throw new TypeError('The projected wrapper does not contain a releasable native value.');\n\
+  }\n\
+  projected.release();\n\
+  untrackProjectedValue(projected);\n\
+}\n\
+function createProjectedLifetimeScope() {\n\
+  const previousScope = activeScope;\n\
+  const registry = new Map();\n\
+  let disposed = false;\n\
+  const scope = {\n\
+    get disposed() { return disposed; },\n\
+    track(value, typeName) {\n\
+      if (disposed) throw new Error('Cannot track values in a disposed projection scope.');\n\
+      if (registry.has(value)) return;\n\
+      registry.set(value, typeName);\n\
+      let scopes = trackedScopes.get(value);\n\
+      if (!scopes) trackedScopes.set(value, scopes = new Set());\n\
+      scopes.add(scope);\n\
+    },\n\
+    untrack(value) {\n\
+      registry.delete(value);\n\
+      removeTracking(scope, value);\n\
+    },\n\
+    dispose() {\n\
+      if (disposed) return;\n\
+      if (activeScope !== scope) throw new Error('Projection lifetime scopes must be disposed in LIFO order.');\n\
+      let firstError;\n\
+      for (const [value] of [...registry].reverse()) {\n\
+        try { value.release(); scope.untrack(value); }\n\
+        catch (error) { firstError ??= error; }\n\
+      }\n\
+      if (firstError !== undefined) throw firstError;\n\
+      disposed = true;\n\
+      activeScope = previousScope;\n\
+    },\n\
+  };\n\
+  if (typeof Symbol !== 'undefined' && typeof Symbol.dispose === 'symbol') {\n\
+    scope[Symbol.dispose] = () => scope.dispose();\n\
+  }\n\
+  activeScope = scope;\n\
+  return scope;\n\
+}\n\
+exports.trackProjectedValue = trackProjectedValue;\n\
+exports.withoutProjectedLifetimeScope = withoutProjectedLifetimeScope;\n\
+exports.castProjectedValue = castProjectedValue;\n\
+exports.castProjectedValueOwned = castProjectedValueOwned;\n\
+exports.castProjectedValueBorrowed = castProjectedValueBorrowed;\n\
+exports.withTemporaryCast = withTemporaryCast;\n\
+exports.awaitAbortableAsync = awaitAbortableAsync;\n\
+exports.createProgressAsync = createProgressAsync;\n\
+exports.createEventUnsubscribe = createEventUnsubscribe;\n\
+exports.createOnceEvent = createOnceEvent;\n\
+exports.removeEventToken = removeEventToken;\n\
+exports.createWinRtMapIterMeta = createWinRtMapIterMeta;\n\
+exports.iterateWinRtMap = iterateWinRtMap;\n\
+exports.projectOwnedDelegate = projectOwnedDelegate;\n\
+exports.projectOwnedDelegateArray = projectOwnedDelegateArray;\n\
+exports.projectAs = projectAs;\n\
+exports.releaseProjected = releaseProjected;\n\
+exports.createProjectedLifetimeScope = createProjectedLifetimeScope;\n";
+
+pub const LIFETIME_MODULE_DTS: &str = "\
+export declare function trackProjectedValue<T extends object>(value: T, typeName: string): T;\n\
+export declare function withoutProjectedLifetimeScope<T>(fn: () => T): T;\n\
+export declare function castProjectedValue<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
+export declare function castProjectedValueOwned<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
+export declare function castProjectedValueBorrowed<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
+export declare function projectOwnedDelegate<T extends object>(value: unknown, fromValue: (value: any) => T | null): T | null;\n\
+export declare function projectOwnedDelegateArray<T extends object>(arrayValue: unknown, fromValue: (value: any) => T | null, limit?: number): Array<T | null>;\n\
+export interface ProjectedType<T extends object> {\n\
+  readonly prototype: T;\n\
+}\n\
+/**\n\
+ * Borrows a raw projected value or wrapper and exposes it as a generated type.\n\
+ * The input remains valid; the returned projection owns its interface view and\n\
+ * must be released independently or retained by a projected lifetime scope.\n\
+ */\n\
+export declare function projectAs<T extends object>(value: unknown, type: ProjectedType<T>): T;\n\
+export declare function releaseProjected(value: object): void;\n\
+type _DisposableProjectedLifetimeScope = SymbolConstructor extends {\n\
+  readonly dispose: infer DisposeSymbol extends symbol;\n\
+}\n\
+  ? { [K in DisposeSymbol]: () => void }\n\
+  : {};\n\
+export type ProjectedLifetimeScope = {\n\
+  readonly disposed: boolean;\n\
+  dispose(): void;\n\
+} & _DisposableProjectedLifetimeScope;\n\
+export declare function createProjectedLifetimeScope(): ProjectedLifetimeScope;\n";

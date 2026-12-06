@@ -207,13 +207,13 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
     }
     out.push_str(&format!("export declare class {} {{\n", class.name));
 
-    // Collect method names from main class for overload merging
-    let main_method_names: std::collections::HashSet<String> = class
+    // Collect method names from main class for overload merging (instance vs static separately)
+    let main_method_names: std::collections::HashSet<(bool, String)> = class
         .members
         .iter()
         .filter_map(|m| {
             if let ProjectedMember::Method(method) = m {
-                Some(method.name.clone())
+                Some((method.is_static, method.name.clone()))
             } else {
                 None
             }
@@ -221,43 +221,29 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
         .collect();
 
     // Collect overloads from required interfaces that share a name with a main class method.
-    // Skip if class.members already contains the same overload (same name + same param list).
+    // Skip if class.members already contains the same overload (same staticness + name + param types).
     let main_method_sigs: std::collections::HashSet<String> = class
         .members
         .iter()
         .filter_map(|m| {
             if let ProjectedMember::Method(method) = m {
-                let sig: String = method
-                    .params
-                    .iter()
-                    .map(|p| format!("{}:{}", p.name, p.ts_type))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                Some(format!("{}|{}", method.name, sig))
+                Some(method.overload_signature_key())
             } else {
                 None
             }
         })
         .collect();
-    let mut extra_overloads: std::collections::HashMap<String, Vec<&ProjectedMethod>> =
+    let mut extra_overloads: std::collections::HashMap<(bool, String), Vec<&ProjectedMethod>> =
         std::collections::HashMap::new();
     for ri in &class.required_ifaces {
         for member in &ri.members {
             if let ProjectedMember::Method(method) = member {
-                if main_method_names.contains(&method.name) && !method.js_only {
-                    let sig: String = method
-                        .params
-                        .iter()
-                        .map(|p| format!("{}:{}", p.name, p.ts_type))
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let key = format!("{}|{}", method.name, sig);
-                    if !main_method_sigs.contains(&key) {
-                        extra_overloads
-                            .entry(method.name.clone())
-                            .or_default()
-                            .push(method);
-                    }
+                let key_name = (method.is_static, method.name.clone());
+                if main_method_names.contains(&key_name)
+                    && !method.js_only
+                    && !main_method_sigs.contains(&method.overload_signature_key())
+                {
+                    extra_overloads.entry(key_name).or_default().push(method);
                 }
             }
         }
@@ -268,26 +254,18 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
         std::collections::HashSet::new();
 
     for member in &class.members {
-        // Deduplicate method overloads by full signature
-        if let ProjectedMember::Method(method) = member {
-            let sig_key = format!(
-                "{}|{}",
-                method.name,
-                method
-                    .params
-                    .iter()
-                    .map(|p| format!("{}:{}", p.name, p.ts_type))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
-            if !emitted_method_sigs.insert(sig_key) {
-                continue; // skip duplicate
-            }
+        // Deduplicate method overloads by canonical signature (ignoring parameter names)
+        if let ProjectedMember::Method(method) = member
+            && !emitted_method_sigs.insert(method.overload_signature_key())
+        {
+            continue; // skip duplicate
         }
         render_member_dts(out, member);
         // After each main class method, emit any additional overloads from required interfaces
         if let ProjectedMember::Method(method) = member {
-            if let Some(overloads) = extra_overloads.get(&method.name) {
+            if let Some(overloads) =
+                extra_overloads.remove(&(method.is_static, method.name.clone()))
+            {
                 for overload in overloads {
                     if let Some(ref doc) = overload.doc {
                         out.push_str(&render_tsdoc(doc, "    "));
@@ -456,6 +434,7 @@ fn render_member_dts(out: &mut String, member: &ProjectedMember) {
             ));
         }
         ProjectedMember::Event(event) => {
+            let static_kw = if event.is_static { "static " } else { "" };
             // Subscribe — public API
             if !event.subscribe_name.is_empty() {
                 if let Some(ref doc) = event.doc {
@@ -482,8 +461,8 @@ fn render_member_dts(out: &mut String, member: &ProjectedMember) {
                     ),
                 };
                 out.push_str(&format!(
-                    "    {}(callback: {}): () => void;\n",
-                    event.subscribe_name, on_type
+                    "    {}{}(callback: {}): () => void;\n",
+                    static_kw, event.subscribe_name, on_type
                 ));
                 // onceXxx — fire-and-forget version
                 let once_name = format!(
@@ -498,10 +477,10 @@ fn render_member_dts(out: &mut String, member: &ProjectedMember) {
                     event.subscribe_name
                 ));
                 out.push_str(&format!(
-                    "    {}(callback: {}): () => void;\n",
-                    once_name, event.callback_type
+                    "    {}{}(callback: {}): () => void;\n",
+                    static_kw, once_name, event.callback_type
                 ));
-                // offXxx — manual unsubscribe with raw token
+                // offXxx — accepts either the unsubscribe function returned by onXxx/onceXxx or a raw registration token
                 if event.remove_vtable_index.is_some() {
                     let event_name = event
                         .subscribe_name
@@ -509,11 +488,27 @@ fn render_member_dts(out: &mut String, member: &ProjectedMember) {
                         .unwrap_or(&event.subscribe_name);
                     let off_name = format!("off{}", event_name);
                     out.push_str(&format!(
-                        "    /** Unsubscribe from the `{}` event using a raw registration token. */\n",
-                        event_name
+                        "    /** Unsubscribe from the `{}` event using the unsubscribe function returned by `{}`/`{}` or a raw registration token. */\n",
+                        event_name, event.subscribe_name, once_name
                     ));
-                    out.push_str(&format!("    {}(token: unknown): void;\n", off_name));
+                    out.push_str(&format!(
+                        "    {}{}(token: (() => void) | DynWinRtValue): void;\n",
+                        static_kw, off_name
+                    ));
                 }
+            } else if !event.unsubscribe_name.is_empty() {
+                let event_name = event
+                    .unsubscribe_name
+                    .strip_prefix("off")
+                    .unwrap_or(&event.unsubscribe_name);
+                out.push_str(&format!(
+                    "    /** Unsubscribe from the `{}` event using a registration token. */\n",
+                    event_name
+                ));
+                out.push_str(&format!(
+                    "    {}{}(token: (() => void) | DynWinRtValue): void;\n",
+                    static_kw, event.unsubscribe_name
+                ));
             }
         }
         ProjectedMember::Symbol(symbol) => match &symbol.kind {
@@ -553,6 +548,43 @@ fn render_member_dts(out: &mut String, member: &ProjectedMember) {
                     element_type
                 ));
             }
+            SymbolKind::MapIterator {
+                key_type,
+                value_type,
+            } => {
+                out.push_str(&format!(
+                    "\n    [Symbol.iterator](): IterableIterator<[{}, {}]>;\n",
+                    key_type, value_type
+                ));
+            }
+            SymbolKind::MapEntries {
+                key_type,
+                value_type,
+                ..
+            } => {
+                out.push_str(&format!(
+                    "\n    entries(): IterableIterator<[{}, {}]>;\n",
+                    key_type, value_type
+                ));
+            }
+            SymbolKind::MapKeys { key_type, .. } => {
+                out.push_str(&format!("\n    keys(): IterableIterator<{}>;\n", key_type));
+            }
+            SymbolKind::MapValues { value_type, .. } => {
+                out.push_str(&format!(
+                    "\n    values(): IterableIterator<{}>;\n",
+                    value_type
+                ));
+            }
+            SymbolKind::MapForEach {
+                key_type,
+                value_type,
+            } => {
+                out.push_str(&format!(
+                    "\n    forEach(callbackfn: (value: {}, key: {}, map: this) => void, thisArg?: unknown): void;\n",
+                    value_type, key_type
+                ));
+            }
         },
         ProjectedMember::AsCast => {
             out.push_str("    /** Cast this object to another WinRT interface. */\n");
@@ -571,10 +603,19 @@ fn render_enum_dts(out: &mut String, en: &ProjectedEnum) {
     }
     // Emit as a const object + companion type — matches the JS `Object.freeze({...})` runtime shape.
     // Avoids TS `enum` reverse-mapping mismatch and `const enum` isolatedModules issues.
-    out.push_str(&format!(
-        "export type {} = (typeof {})[keyof typeof {}];\n",
-        en.name, en.name, en.name
-    ));
+    // `[Flags]` enums widen with `| (number & {})` so bitwise combinations compile under `tsc --strict`
+    // while preserving literal member names for IDE autocompletion.
+    if en.is_flags {
+        out.push_str(&format!(
+            "export type {0} = (typeof {0})[keyof typeof {0}] | (number & {{}});\n",
+            en.name
+        ));
+    } else {
+        out.push_str(&format!(
+            "export type {} = (typeof {})[keyof typeof {}];\n",
+            en.name, en.name, en.name
+        ));
+    }
     out.push_str(&format!("export declare const {}: {{\n", en.name));
     for member in &en.members {
         if let Some(ref doc) = member.doc {

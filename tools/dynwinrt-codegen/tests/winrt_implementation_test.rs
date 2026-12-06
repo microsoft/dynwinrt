@@ -577,8 +577,15 @@ const runtime = { DynWinRtValue: Value, DynWinRtType: Type, DynWinRtMethodSig: S
 const handleModule = { exports: {} };
 new Function('require', 'module', payload.handle)(() => runtime, handleModule);
 runtime.DynWinRtImplementationHandle = handleModule.exports.DynWinRtImplementationHandle;
+const lifetime = {
+    trackProjectedValue: value => value,
+    castProjectedValueBorrowed: (value, iid) => value.cast(iid),
+    castProjectedValueOwned: (value, iid) => { const p = value.cast(iid); if (p !== value) value.release(); return p; },
+    withoutProjectedLifetimeScope: fn => fn(),
+    releaseProjected,
+};
 const moduleObject = { exports: {} };
-new Function('require', 'module', 'exports', input)((name) => name === 'node:util' ? require(name) : runtime, moduleObject, moduleObject.exports);
+new Function('require', 'module', 'exports', input)((name) => name === 'node:util' ? require(name) : name === './lifetime.js' ? lifetime : runtime, moduleObject, moduleObject.exports);
 const IContract = moduleObject.exports.IContract;
 let title = 'start', seen;
 const handlers = {
