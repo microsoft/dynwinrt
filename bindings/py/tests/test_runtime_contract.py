@@ -21,6 +21,7 @@ def test_runtime_contract_exports_and_default_compatibility():
         "buffer-protocol",
         "try-query-interface",
         "async-coroutine",
+        "async-info",
     ):
         assert capability in dynwinrt.RUNTIME_CAPABILITIES
 

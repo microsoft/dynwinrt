@@ -22,6 +22,7 @@ pub(crate) const IMAP_PIID: &str = "3c2925fe-8519-45c1-aa79-197b6718c1c1";
 pub(crate) const IOBSERVABLE_MAP_PIID: &str = "65df2bf5-bf39-41b5-aebc-5a9d865e472b";
 pub(crate) const IMAP_VIEW_PIID: &str = "e480ce40-a338-4ada-adcf-272272e48cb9";
 pub(crate) const IKEY_VALUE_PAIR_PIID: &str = "02b51929-c1c4-4a7e-8940-0312b5c18500";
+pub(crate) const IPROPERTY_SET_IID: &str = "8a43ed9f-f4e6-4421-acf9-1dab2986820c";
 
 #[derive(Clone, Copy)]
 pub(crate) struct NonNullJsonCollection {
@@ -181,11 +182,36 @@ pub(crate) fn interface_kind(iface: &InterfaceMeta) -> Option<CollectionKind> {
     iface.generic_piid.as_deref().and_then(kind_from_piid)
 }
 
+pub(crate) fn is_property_set(iface: &InterfaceMeta) -> bool {
+    iface.generic_piid.is_none()
+        && iface.namespace == WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE
+        && iface.iid.eq_ignore_ascii_case(IPROPERTY_SET_IID)
+}
+
+pub(crate) fn is_property_set_type(typ: &TypeMeta) -> bool {
+    matches!(
+        typ,
+        TypeMeta::Interface { namespace, iid, .. }
+            if namespace == WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE
+                && iid.eq_ignore_ascii_case(IPROPERTY_SET_IID)
+    )
+}
+
+pub(crate) fn projected_collection_args(iface: &InterfaceMeta) -> std::borrow::Cow<'_, [TypeMeta]> {
+    if is_property_set(iface) {
+        std::borrow::Cow::Owned(vec![TypeMeta::String, TypeMeta::Object])
+    } else {
+        std::borrow::Cow::Borrowed(&iface.generic_args)
+    }
+}
+
 /// Collection protocol of an interface's own Python projection. An
-/// `IObservableMap<K, V>` projection extends its `IMap<K, V>` companion.
+/// `IObservableMap<K, V>` projection extends its `IMap<K, V>` companion, and
+/// `IPropertySet` extends `IObservableMap<String, Object>`.
 pub(crate) fn projected_interface_kind(iface: &InterfaceMeta) -> Option<CollectionKind> {
     interface_kind(iface)
         .or_else(|| observable_map_identity(iface).map(|_| CollectionKind::MutableMapping))
+        .or_else(|| is_property_set(iface).then_some(CollectionKind::MutableMapping))
 }
 
 pub(crate) fn class_interface(class: &ClassMeta) -> Option<&InterfaceMeta> {
@@ -285,6 +311,42 @@ pub(crate) fn observable_map_identity(iface: &InterfaceMeta) -> Option<TypeIdent
         })
 }
 
+/// The `IObservableMap<String, Object>` companion an `IPropertySet` projection extends.
+pub(crate) fn property_set_observable_map_identity(iface: &InterfaceMeta) -> Option<TypeIdentity> {
+    is_property_set(iface).then(|| {
+        TypeIdentity::closed_generic(
+            TypeIdentityKind::Interface,
+            WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE,
+            "IObservableMap",
+            [
+                TypeMeta::String.type_identity(),
+                TypeMeta::Object.type_identity(),
+            ],
+        )
+    })
+}
+
+/// The mutable `IMap<String, Object>` dispatch target of `IPropertySet`.
+pub(crate) fn property_set_map_identity(iface: &InterfaceMeta) -> Option<TypeIdentity> {
+    is_property_set(iface).then(|| {
+        TypeIdentity::closed_generic(
+            TypeIdentityKind::Interface,
+            WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE,
+            "IMap",
+            [
+                TypeMeta::String.type_identity(),
+                TypeMeta::Object.type_identity(),
+            ],
+        )
+    })
+}
+
+/// Companion `IMap<K, V>` identity used for `_dynwinrt_map_dispatch` on
+/// interfaces that inherit a mutable map (`IObservableMap`, `IPropertySet`).
+pub(crate) fn map_dispatch_companion_identity(iface: &InterfaceMeta) -> Option<TypeIdentity> {
+    observable_map_identity(iface).or_else(|| property_set_map_identity(iface))
+}
+
 /// Observable collections extend their mutable companion in Python, so an
 /// event sender still behaves as a sequence or mapping.
 pub(crate) fn observable_collection_identity(iface: &InterfaceMeta) -> Option<TypeIdentity> {
@@ -338,10 +400,8 @@ pub(super) fn protocol_helper_methods(
         }
     };
     let is_stub = surface == AnnotationSurface::Stub;
-    match (
-        projected_interface_kind(iface),
-        iface.generic_args.as_slice(),
-    ) {
+    let collection_args = projected_collection_args(iface);
+    match (projected_interface_kind(iface), collection_args.as_ref()) {
         (Some(CollectionKind::MutableSequence), [element]) => {
             let element = input(element);
             let mut result = String::new();

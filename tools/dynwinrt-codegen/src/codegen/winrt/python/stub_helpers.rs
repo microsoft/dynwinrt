@@ -12,6 +12,7 @@ use super::delegates::{py_delegate_callable_type, py_delegate_param_type};
 use super::naming::{PythonProjectionContext, PythonSymbol, STRUCT_SYMBOLS, to_snake_case};
 use super::native_types::{FoundationType, foundation_type};
 use super::nullability::{AnnotationSurface, ElementContainer};
+use super::shared::py_deprecated_decorator;
 use super::structs::{py_struct_field_read_type, py_struct_field_type};
 use super::type_helpers::{
     method_pydoc_with_indent, py_collection_item_type, py_factory_return_type,
@@ -70,12 +71,17 @@ pub(super) fn emit_struct_stub(context: &PythonProjectionContext, s: &TypeMeta) 
     };
     let name = context.struct_symbol(s, PythonSymbol::Type);
     let mut out = String::new();
+    let field_names: Vec<String> = fields.iter().map(|f| to_snake_case(&f.name)).collect();
     let slot_names = fields.iter().map(py_struct_slot_name).collect::<Vec<_>>();
 
     out.push_str(&format!("\nclass {}:\n", name));
     out.push_str(&format!(
         "    __slots__ = {}\n",
         py_string_tuple_literal(&slot_names)
+    ));
+    out.push_str(&format!(
+        "    __match_args__ = {}\n",
+        py_string_tuple_literal(&field_names)
     ));
     if fields.is_empty() {
         out.push_str("    def __init__(self) -> None: ...\n");
@@ -116,6 +122,29 @@ pub(super) fn emit_struct_stub(context: &PythonProjectionContext, s: &TypeMeta) 
     }
     out.push_str("    def __eq__(self, other: object) -> bool: ...\n");
     out.push_str("    def __repr__(self) -> str: ...\n");
+    if fields.is_empty() {
+        out.push_str("    def __replace__(self, /) -> Self: ...\n");
+    } else {
+        let receiver = if field_names.iter().any(|field| field == "self") {
+            "__self"
+        } else {
+            "self"
+        };
+        let replace_params: Vec<String> = fields
+            .iter()
+            .map(|f| {
+                format!(
+                    "{}: {} = ...",
+                    to_snake_case(&f.name),
+                    py_struct_field_stub_type(context, &f.typ)
+                )
+            })
+            .collect();
+        out.push_str(&format!(
+            "    def __replace__({receiver}, /, *, {}) -> Self: ...\n",
+            replace_params.join(", ")
+        ));
+    }
     out.push('\n');
 
     out.push_str(&format!("def {unpack}(v: DynWinRTValue) -> {name}: ...\n",));
@@ -230,6 +259,7 @@ pub(super) fn emit_method_stub_named(
     let mut out = String::new();
     let body_indent = format!("{indent}    ");
     let doc = method_pydoc_with_indent(method, &in_params, &body_indent);
+    let dep = py_deprecated_decorator(context, &indent, method.deprecated.as_deref(), None);
 
     // Events
     if method.is_event_add {
@@ -247,6 +277,7 @@ pub(super) fn emit_method_stub_named(
                 "Callable[..., object]".to_string(),
             ),
         };
+        out.push_str(&dep);
         emit_documented_stub(
             &mut out,
             &indent,
@@ -258,10 +289,12 @@ pub(super) fn emit_method_stub_named(
             "",
         );
         if event_has_remove {
+            out.push_str(&dep);
             out.push_str(&format!(
                 "{indent}def subscribe_{}(self, callback: {}) -> Callable[[], None]: ...\n",
                 event_name, input_sig
             ));
+            out.push_str(&dep);
             out.push_str(&format!(
                 "{indent}def once_{}(self, callback: {}) -> Callable[[], None]: ...\n",
                 event_name, callable_sig
@@ -271,6 +304,7 @@ pub(super) fn emit_method_stub_named(
     }
     if method.is_event_remove {
         let event_name = to_snake_case(method.name.strip_prefix("remove_").unwrap_or(&method.name));
+        out.push_str(&dep);
         emit_documented_stub(
             &mut out,
             &indent,
@@ -290,6 +324,7 @@ pub(super) fn emit_method_stub_named(
             .map(|typ| py_property_type(method, typ, AnnotationSurface::Stub, context))
             .unwrap_or_else(|| "None".to_string());
         out.push_str(&format!("{indent}@builtins.property\n"));
+        out.push_str(&dep);
         emit_documented_stub(
             &mut out,
             &indent,
@@ -311,6 +346,7 @@ pub(super) fn emit_method_stub_named(
             .unwrap_or_else(|| "object".to_string());
         if property_has_getter {
             out.push_str(&format!("{indent}@{}.setter\n", prop_name));
+            out.push_str(&dep);
             emit_documented_stub(
                 &mut out,
                 &indent,
@@ -319,6 +355,7 @@ pub(super) fn emit_method_stub_named(
                 "",
             );
         } else {
+            out.push_str(&dep);
             emit_documented_stub(
                 &mut out,
                 &indent,
@@ -377,6 +414,7 @@ pub(super) fn emit_method_stub_named(
         } else {
             ""
         };
+        out.push_str(&dep);
         emit_documented_stub(
             &mut out,
             &indent,
@@ -416,12 +454,14 @@ pub(super) fn emit_static_method_stub_named(
 
     let mut out = String::new();
     let doc = method_pydoc_with_indent(method, &in_params, "        ");
+    let dep = py_deprecated_decorator(context, "    ", method.deprecated.as_deref(), None);
 
     if is_factory || !method.is_property_getter || !in_params.is_empty() {
         let method_name = name_override
             .map(str::to_string)
             .unwrap_or_else(|| to_snake_case(&method.name));
         out.push_str("    @staticmethod\n");
+        out.push_str(&dep);
         if py_params.is_empty() {
             emit_documented_stub(
                 &mut out,
@@ -442,6 +482,7 @@ pub(super) fn emit_static_method_stub_named(
     } else {
         let prop_name = to_snake_case(method.name.strip_prefix("get_").unwrap_or(&method.name));
         out.push_str("    @classmethod\n");
+        out.push_str(&dep);
         emit_documented_stub(
             &mut out,
             "    ",

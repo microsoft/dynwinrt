@@ -3527,7 +3527,7 @@ assert typing.get_type_hints(Owner.echo_leaf)['value'] is Leaf
 assert typing.get_type_hints(Owner.echo_leaf)['return'] is Leaf
 assert typing.get_type_hints(Owner.set_object)['value'] == dw.DynWinRTValue | ObjectInput
 array_hint = typing.get_type_hints(Owner.set_objects)['value']
-assert typing.get_args(typing.get_args(array_hint)[1])[0] == dw.DynWinRTValue | ObjectInput
+assert typing.get_args(typing.get_args(array_hint)[1])[0] == dw.DynWinRTValue | ObjectInput | None
 with dw.RoApartment(1):
     for Container, Item, pack, unpack in (
         (Holder, Leaf, pack_holder, unpack_holder),

@@ -266,11 +266,20 @@ pub fn generate_class<'a>(
         };
         bases.push(context.support_symbol_reference(base_sym).to_string());
     }
+    let class_dep = super::super::shared::py_deprecated_decorator(
+        context,
+        "",
+        class.deprecated.as_deref(),
+        None,
+    );
     if bases.is_empty() {
-        body.push_str(&format!("\nclass {}:\n", context.class_name(class)));
+        body.push_str(&format!(
+            "\n{class_dep}class {}:\n",
+            context.class_name(class)
+        ));
     } else {
         body.push_str(&format!(
-            "\nclass {}({}):\n",
+            "\n{class_dep}class {}({}):\n",
             context.class_name(class),
             bases.join(", ")
         ));

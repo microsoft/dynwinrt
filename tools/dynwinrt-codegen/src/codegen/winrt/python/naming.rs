@@ -37,6 +37,8 @@ pub(crate) enum PythonSupportSymbol {
     CtorError,
     BoxReference,
     UnboxReference,
+    StructReplace,
+    Deprecated,
 }
 
 impl PythonSupportSymbol {
@@ -62,6 +64,8 @@ impl PythonSupportSymbol {
             Self::CtorError => "_dynwinrt_ctor_error",
             Self::BoxReference => "_dynwinrt_box_reference",
             Self::UnboxReference => "_dynwinrt_unbox_reference",
+            Self::StructReplace => "_dynwinrt_struct_replace",
+            Self::Deprecated => "_dynwinrt_deprecated",
         }
     }
 }
@@ -157,7 +161,20 @@ pub(super) fn format_py_type_import(
             } else {
                 format!("{declaration} as {reference}")
             };
-            format!("{iid}, {type_import}")
+            let like = if namespace == crate::meta::WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE
+                && name == "IPropertySet"
+            {
+                let declared_like = format!("{}Like", context.projected_name(&identity));
+                let reference_like = format!("{}Like", context.reference_name(&identity));
+                if declared_like == reference_like {
+                    format!(", {declared_like}")
+                } else {
+                    format!(", {declared_like} as {reference_like}")
+                }
+            } else {
+                String::new()
+            };
+            format!("{iid}, {type_import}{like}")
         }
         TypeKind::Class => format!(
             "{type_import}, {}",
@@ -1058,6 +1075,8 @@ impl PythonProjectionContext {
             PythonSupportSymbol::CtorError,
             PythonSupportSymbol::BoxReference,
             PythonSupportSymbol::UnboxReference,
+            PythonSupportSymbol::StructReplace,
+            PythonSupportSymbol::Deprecated,
         ] {
             let preferred = helper.name();
             let mut name = preferred.to_string();
@@ -1815,6 +1834,8 @@ mod tests {
             PythonSupportSymbol::CtorError,
             PythonSupportSymbol::BoxReference,
             PythonSupportSymbol::UnboxReference,
+            PythonSupportSymbol::StructReplace,
+            PythonSupportSymbol::Deprecated,
         ] {
             assert_support_helper_yields_to_visible_roles(helper);
         }

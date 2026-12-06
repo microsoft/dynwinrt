@@ -9,6 +9,7 @@ from uuid import UUID
 
 from dynwinrt import (
     AsyncEventScope,
+    AsyncStatus,
     DynWinRTArray,
     DynWinRtDelegate,
     WinRTAsync,
@@ -82,6 +83,18 @@ from python_bindings.windows.system.threading import (
 
 
 class StructuralAsyncAdapter:
+    @property
+    def id(self) -> int:
+        return 1
+
+    @property
+    def status(self) -> AsyncStatus:
+        return AsyncStatus.Completed
+
+    @property
+    def error_code(self) -> int:
+        return 0
+
     def __await__(self) -> Generator[None, None, int]:
         if False:
             yield None
@@ -169,6 +182,9 @@ def check_async_types(
     buffer: IBuffer,
 ) -> None:
     store: WinRTCoroutine[int] = writer.store_async()
+    assert_type(store.id, int)
+    assert_type(store.status, AsyncStatus)
+    assert_type(store.error_code, int)
     assert_type(store.wait_terminal(), bool)
     assert_type(store.wait_terminal(1.0), bool)
     assert_type(store.wait_terminal(None), bool)
@@ -177,6 +193,9 @@ def check_async_types(
     coroutine: Coroutine[Any, Any, int] = store
     task: asyncio.Task[int] = asyncio.create_task(store)
     write: WinRTCoroutineWithProgress[int, int] = output.write_async(buffer)
+    assert_type(write.id, int)
+    assert_type(write.status, AsyncStatus)
+    assert_type(write.error_code, int)
     assert_type(write.wait_terminal(), bool)
     assert_type(write.wait_terminal(1.0), bool)
     assert_type(write.wait_terminal(None), bool)

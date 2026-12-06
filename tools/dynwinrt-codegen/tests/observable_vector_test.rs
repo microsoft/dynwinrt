@@ -153,7 +153,7 @@ fn observable_vector_projects_python_mutable_sequence_and_typed_events() {
          (lambda value: None if value.is_null() else \
          _dynwinrt_symbol('i_observable_vector_object', 'IObservableVector_Object')(value))(__p0__), \
          (lambda value: None if value.is_null() else \
-         _dynwinrt_symbol('{arguments_module}', 'IVectorChangedEventArgs')(value))(__p1__))"
+         _dynwinrt_symbol('{arguments_module}', 'IVectorChangedEventArgs')._from_native(value))(__p1__))"
     )), "{py}");
     assert!(py.contains("_dynwinrt_delegate(callback,"));
     assert!(py.contains("_IObservableVector_Object.method(6).invoke(self._observable_obj"));

@@ -108,6 +108,11 @@ fn py_param_type(typ: &TypeMeta, context: &PythonProjectionContext) -> String {
                 context.symbol_reference(&typ.type_identity(), PythonSymbol::Like)
             )
         }
+        TypeMeta::Interface { .. }
+            if super::collections::is_property_set_type(typ) && context.is_known_type(typ) =>
+        {
+            format!("'{}Like'", context.reference_name_for_type(typ))
+        }
         TypeMeta::Enum { .. } | TypeMeta::Interface { .. } => {
             format!("'{}'", context.reference_name_for_type(typ))
         }
@@ -175,17 +180,7 @@ pub(super) fn py_collection_contract_input_type(
     context: &PythonProjectionContext,
 ) -> String {
     if let TypeMeta::Array(inner) = typ {
-        let element = py_native_param_element_type(inner, context);
-        let element = if may_project_none(inner) {
-            py_optional_type(element)
-        } else {
-            element
-        };
-        return if matches!(inner.as_ref(), TypeMeta::U8) {
-            format!("DynWinRTArray | bytes | bytearray | memoryview | Sequence[{element}]")
-        } else {
-            format!("DynWinRTArray | Sequence[{element}]")
-        };
+        return py_array_param_type(inner, context);
     }
     py_collection_input_type(typ, context)
 }
@@ -717,6 +712,11 @@ fn py_native_element_type(inner: &TypeMeta, context: &PythonProjectionContext) -
 
 fn py_array_param_type(inner: &TypeMeta, context: &PythonProjectionContext) -> String {
     let element = py_native_param_element_type(inner, context);
+    let element = if may_project_none(inner) {
+        py_optional_type(element)
+    } else {
+        element
+    };
     if matches!(inner, TypeMeta::U8) {
         format!("DynWinRTArray | bytes | bytearray | memoryview | Sequence[{element}]")
     } else {
@@ -725,11 +725,22 @@ fn py_array_param_type(inner: &TypeMeta, context: &PythonProjectionContext) -> S
 }
 
 fn py_native_param_element_type(inner: &TypeMeta, context: &PythonProjectionContext) -> String {
+    if ireference_inner_type(inner).is_some() {
+        return py_param_type_safe(inner, context);
+    }
+    if let Some(collection) = py_collection_param_type(inner, context) {
+        return collection;
+    }
     if context.is_delegate_type(inner) {
         return py_param_type(inner, context);
     }
     match inner {
         TypeMeta::Object => py_param_type(inner, context),
+        TypeMeta::Interface { .. }
+            if super::collections::is_property_set_type(inner) && context.is_known_type(inner) =>
+        {
+            format!("'{}Like'", context.reference_name_for_type(inner))
+        }
         TypeMeta::RuntimeClass { name, .. } if context.is_known_type(inner) => {
             format!(
                 "'{}'",
@@ -1115,7 +1126,7 @@ mod tests {
         );
         assert_eq!(
             py_array_param_type(&TypeMeta::Object, &context),
-            "DynWinRTArray | Sequence['DynWinRTValue | _DynWinRTObject']"
+            "DynWinRTArray | Sequence[DynWinRTValue | _DynWinRTObject | None]"
         );
         for (name, piid, args, expected) in [
             (
