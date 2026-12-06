@@ -334,40 +334,6 @@ impl<'a> ScopePlan<'a> {
         &self.aliases
     }
 
-    pub(crate) fn has_legacy_fallback(&self) -> bool {
-        self.groups
-            .iter()
-            .any(|group| group.legacy_fallback.is_some())
-    }
-
-    pub(crate) fn has_legacy_int_guard(&self) -> bool {
-        self.groups
-            .iter()
-            .chain(
-                self.aliases
-                    .iter()
-                    .filter_map(|alias| alias.dispatcher.as_ref()),
-            )
-            .any(|group| {
-                group.candidates.iter().any(|candidate| {
-                    candidate.legacy_preservation.as_ref().is_some_and(|plan| {
-                        plan.strict
-                            .iter()
-                            .chain(plan.permissive.iter())
-                            .flatten()
-                            .any(|predicate| {
-                                matches!(
-                                    predicate,
-                                    LegacyPreservationPredicate::ExactIntConversionRangeOrSubclass {
-                                        ..
-                                    }
-                                )
-                            })
-                    })
-                })
-            })
-    }
-
     /// CLR names that kept their previous Python names because of a collision.
     #[cfg(test)]
     pub(crate) fn fallbacks(&self) -> &[String] {

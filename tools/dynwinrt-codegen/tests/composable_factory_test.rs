@@ -243,7 +243,8 @@ fn composable_factory_returns_public_instance() {
         "protected composition must not become a public Python constructor:\n{protected_py}"
     );
     assert!(
-        protected_py.contains("raise TypeError(\"Widget cannot be constructed directly\")"),
+        protected_py.contains("class Widget(_RuntimeClassBase):")
+            && !protected_py.contains("def __init__("),
         "protected composition must remain non-constructible from Python:\n{protected_py}"
     );
     assert!(
@@ -470,7 +471,7 @@ fn parameterized_default_interface_uses_computed_iid() {
         &HashSet::new(),
     );
     assert!(py.contains("IID_IVector_RowDefinition = DynWinRTType.parameterized("));
-    assert!(py.contains("self._obj = obj.cast(IID_IVector_RowDefinition)"));
+    assert!(py.contains("_dynwinrt_default_iid = IID_IVector_RowDefinition"));
     assert!(py.contains("def index_of(self, value: 'RowDefinitionLike') -> tuple[int, bool]:"));
     assert!(py.contains("_IVector_RowDefinition.method(9).invoke_all("));
 }

@@ -132,6 +132,10 @@ def main() -> None:
             f"Installed package has {len(unexpected)} unexpected generated files: "
             f"{unexpected[:10]}"
         )
+    if (args.install.resolve() / "_dynwinrt_build.py").exists() or (
+        installed / "_dynwinrt_build.py"
+    ).exists():
+        raise RuntimeError("Build-only backend _dynwinrt_build.py was installed")
     bundle_manifest = source / ".dynwinrt-winappsdk.json"
     if bundle_manifest.is_file():
         bundle = json.loads(bundle_manifest.read_text(encoding="utf-8"))

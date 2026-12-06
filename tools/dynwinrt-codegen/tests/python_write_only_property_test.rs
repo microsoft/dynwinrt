@@ -56,7 +56,7 @@ fn versioned_setter_uses_main_property_but_standalone_set_method() {
     let pyi = common::generate_class_stub(&class, &known, &HashSet::new(), &HashSet::new());
 
     let inline_py = py
-        .split("class IWidget2:")
+        .split("class IWidget2(_InterfaceBase):")
         .nth(1)
         .expect("inline interface implementation");
     assert!(py.contains("@value.setter"));

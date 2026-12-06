@@ -2,17 +2,11 @@
 from __future__ import annotations
 import builtins
 from ._typing import (
-    Callable, Iterable, Iterator, Mapping, MutableMapping, MutableSequence, Sequence,
-    UUID, WinGUID, datetime, overload, timedelta,
-    DynWinRTType, DynWinRTValue, DynWinRTArray, DynWinRTStruct, DynWinRtDelegate,
-    _DynWinRTObject, _DynWinRTProjector,
+    Iterable, Iterator, Sequence, WinGUID, overload, DynWinRTValue, DynWinRTArray,
+    _DynWinRTProjector, _DynWinRTRuntimeClass,
 )
-from ._typing import _DynWinRTRuntimeClass
-from typing import Protocol, Self
-from typing import TypeVar
-
-from .i_iterator_i_www_form_url_decoder_entry import IIterator_IWwwFormUrlDecoderEntry  # noqa: F401
-from .windows__foundation__i_www_form_url_decoder_entry import IID_IWwwFormUrlDecoderEntry, IWwwFormUrlDecoderEntry  # noqa: F401
+from typing import Protocol, Self, TypeVar
+from .windows__foundation__i_www_form_url_decoder_entry import IWwwFormUrlDecoderEntry  # noqa: F401
 
 _InterfaceT = TypeVar('_InterfaceT')
 

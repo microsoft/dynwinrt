@@ -1,5 +1,5 @@
 from asyncio import AbstractEventLoop
-from collections.abc import Coroutine
+from collections.abc import Collection, Coroutine
 from datetime import datetime, timedelta
 from os import PathLike
 from types import TracebackType
@@ -28,6 +28,8 @@ class _DynWinRTRuntimeClass(_DynWinRTProjectableClass): ...
 
 __all__ = [
     "AsyncEventScope",
+    "RUNTIME_ABI_VERSION",
+    "RUNTIME_CAPABILITIES",
     "WinAppSDKContext",
     "RoApartment",
     "RO_INIT_SINGLETHREADED",
@@ -70,6 +72,17 @@ __all__ = [
     "get_winappsdk_resource_pri_path",
     "get_computer_name",
 ]
+
+RUNTIME_ABI_VERSION: Final[int]
+RUNTIME_CAPABILITIES: Final[frozenset[str]]
+
+
+def _require_runtime_contract(
+    min_abi: int,
+    max_abi_exclusive: int,
+    required_capabilities: Collection[str] = ...,
+) -> None: ...
+
 
 @final
 class AsyncEventScope:

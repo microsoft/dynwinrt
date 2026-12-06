@@ -354,13 +354,12 @@ fn same_version_incremental_output_matches_fresh_typed_and_untyped_union() {
         assert!(
             expected
                 .keys()
+                .filter_map(|path| path.strip_prefix("src/generated_bindings").ok())
                 .filter(|path| {
                     path.extension()
                         .is_some_and(|extension| extension == "py" || extension == "pyi")
                 })
-                .all(
-                    |path| path_length(path.strip_prefix("src/generated_bindings").unwrap()) <= 60
-                )
+                .all(|path| path_length(path) <= 60)
         );
         let stamp: serde_json::Value =
             serde_json::from_slice(&expected[Path::new(".dynwinrt-generator.json")]).unwrap();
@@ -421,11 +420,12 @@ fn synthetic_long_metadata_installs_through_a_utf16_output_root() {
     assert!(
         generated
             .keys()
+            .filter_map(|path| path.strip_prefix("src/generated_bindings").ok())
             .filter(|path| {
                 path.extension()
                     .is_some_and(|extension| extension == "py" || extension == "pyi")
             })
-            .all(|path| path_length(path.strip_prefix("src/generated_bindings").unwrap()) <= 60)
+            .all(|path| path_length(path) <= 60)
     );
     for name in &names {
         let identity = dynwinrt_codegen::types::TypeIdentity::named(

@@ -20,7 +20,7 @@ native extension or handwritten metadata, COM ABI, and marshaling code.
 - asyncio-compatible WinRT operations
 - Python-native collections, GUIDs, dates, times, and byte arrays
 - enums, structs, delegates, and event helpers
-- a package manifest pinned to the matching `dynwinrt` runtime version
+- a zero-dependency PEP 517 / PEP 660 package manifest with a compatible `dynwinrt` ABI range and import-time contract check
 
 The generator is a standalone Windows executable. Installing or running it does
 not require Cargo or Rust.
@@ -37,7 +37,7 @@ dynwinrt-codegen generate `
   --lang py `
   --output .\generated_uri
 
-# Install the generated package and its exact dynwinrt runtime dependency.
+# Install the generated package (zero build dependencies; works offline) and a compatible dynwinrt runtime.
 python -m pip install .\generated_uri
 ```
 
@@ -74,6 +74,7 @@ results from generated factories and methods (for example,
 | `--dry-run` | Validate metadata and dependencies without writing files. |
 | `--pyi` | Explicitly request the default Python type stubs; retained for compatibility. |
 | `--no-pyi` | Omit `.pyi` files and the `py.typed` marker. |
+| `--emit-wheel` | Also emit a ready-to-install PEP 427 `.whl` archive under `<output>/dist/` directly without invoking a Python build frontend (`--lang py`). |
 | `--winappsdk-version MAJOR.MINOR` | Stable SDK product version, such as `2.5`, not a NuGet servicing version. Requires `--winappsdk-bootstrap-path`. |
 | `--winappsdk-bootstrap-path PATH` | Bootstrap DLL file or recursively searched directory; repeat for multiple inputs. Requires `--winappsdk-version`. |
 | `--native-dll-path PATH` | Third-party WinRT component DLL file or recursively searched directory to bundle in generated Python packages; repeat for multiple inputs. Architecture (x64/arm64) comes from each PE header. |
@@ -125,10 +126,11 @@ collects lazy submodules, package metadata, and bundled `_native/` DLLs with
 `sys._MEIPASS` resolution and SHA-256 verification.
 
 The generated wheel is Windows/platform-specific, with a compressed
-`py3-none-win_amd64.win_arm64` tag when both DLLs are present. A small build-only
-setuptools hook supplies the tag and is retained in sdists, not installed as
-runtime code. Matching `dynwinrt` CPython 3.11–3.15 (including 3.14t/3.15t)
-wheels are still required.
+`py3-none-win_amd64.win_arm64` tag when both DLLs are present. The bundled
+zero-dependency `_dynwinrt_build.py` PEP 517 backend supplies the platform tag
+from `[tool.dynwinrt]` in `pyproject.toml` and is retained in sdists, not
+installed as runtime code. Compatible `dynwinrt` CPython 3.11–3.15 (including
+free-threaded 3.14t/3.15t) wheels are still required.
 
 ### Bundling third-party component DLLs
 
@@ -146,12 +148,13 @@ python -m pip install .\contoso_bindings
 
 Each DLL's architecture (`x64` or `arm64`) is read from its PE header and placed
 under `_native/components/<arch>/` alongside `_native_dlls.json` (SHA-256
-digests) and `_native_dlls.py`. Importing the generated package performs
-synchronous SHA-256 verification of the current architecture's bundled DLLs and
-calls `dynwinrt.add_component_dll_directory()` automatically (repeated calls to
+digests) and `_native_dlls.py`. Importing the generated package validates the
+runtime ABI contract first, performs synchronous SHA-256 verification of the
+current architecture's bundled DLLs, and calls
+`dynwinrt.add_component_dll_directory()` automatically (repeated calls to
 `register_native_dlls()` return the cached `Path`). When combined with
-`--winappsdk-bootstrap-path`, the wheel platform tag uses the architectures
-supported by both bundles.
+`--winappsdk-bootstrap-path`, the wheel platform tag in `[tool.dynwinrt]` (and
+`--emit-wheel`) uses the architectures supported by both bundles.
 
 `MAJOR.MINOR` identifies the stable product, not a NuGet patch version or the
 DLL's FileVersion. Metadata/configuration presence does not prove that an
@@ -204,16 +207,22 @@ dynwinrt-codegen generate `
 
 ## Generated output
 
-The output is an installable Python package. Its generated `pyproject.toml` pins
-`dynwinrt` to the generator's exact version and requires CPython 3.11–3.15.
-`.pyi` files and a `py.typed` marker are emitted by default.
+The output is an installable Python package. Its generated `pyproject.toml` uses
+a self-contained zero-dependency stdlib PEP 517 / PEP 660 build backend
+(`_dynwinrt_build.py`, `requires = []`), declares a compatible `dynwinrt` ABI
+version range (for example `dynwinrt>=0.1.0,<0.2.0`), and requires CPython
+3.11–3.15 (including free-threaded 3.14t/3.15t). At import time, the generated
+package validates the installed runtime against
+`dynwinrt._require_runtime_contract(...)` so incompatible ABI or capability
+mismatches fail fast. `.pyi` files (with XML docstrings) and a `py.typed` marker
+are emitted by default.
 
 `--output` is the **installable project root**, not the import package directory:
 
 ```text
 generated_uri/
   pyproject.toml
-  setup.cfg
+  _dynwinrt_build.py
   .dynwinrt-generator.json
   .dynwinrt-generated-files
   .dynwinrt-generated-types
@@ -231,7 +240,11 @@ generated_uri/
 
 The import/distribution names still come from the normalized final output leaf
 (`My Bindings` becomes import `my_bindings` and distribution `my-bindings`).
-Setuptools uses the global `package-dir = { "" = "src" }` mapping. A default
+The zero-dependency PEP 517 / PEP 660 backend (`_dynwinrt_build.py`) packages
+`src/<import_name>` directly without downloading `setuptools` or `wheel`, so
+standard installs, editable installs (`pip install -e`), and sdist builds work
+offline in ~1–3 seconds. Pass `--emit-wheel` to also emit a ready-to-install
+`.whl` under `<output>/dist/` directly from `dynwinrt-codegen`. A default
 editable install adds the source directory through an ordinary path `.pth`;
 no dynamic editable finder, custom import hook, or strict/compat mode is needed.
 Use `python -m pip install -e .\generated_uri` for development. uv supports
@@ -239,11 +252,12 @@ Use `python -m pip install -e .\generated_uri` for development. uv supports
 Poetry supports a local path dependency with `develop = true`. Select that
 environment in the editor and type checker.
 
-Bootstrap projects additionally keep `MANIFEST.in` and
-`.dynwinrt-winappsdk.json` at the project root, and the build-only hook at
-`src/_dynwinrt_build/wheel.py`. The provider, JSON configuration, DLLs and notices
-are inside `src/<import_name>`. The hook is included in sdists but excluded from
-runtime wheels; neither `src` nor the hook becomes an installed runtime package.
+Bootstrap projects additionally keep `.dynwinrt-winappsdk.json` at the project
+root and declare `platform-tags` under `[tool.dynwinrt]` in `pyproject.toml`.
+The provider, JSON configuration, DLLs and notices are inside
+`src/<import_name>`. `_dynwinrt_build.py` is included in sdists but excluded
+from runtime wheels; neither `src` nor `_dynwinrt_build.py` becomes an installed
+runtime package.
 
 Transitive metadata dependencies are resolved automatically. Namespace packages
 and imports mirror the metadata hierarchy, while public members use Python
@@ -394,10 +408,9 @@ their atomic-write temporary suffixes. For example, it fits the legacy 259-unit
 limit with a 130-unit site-packages prefix and a 16-unit package name, including
 a maximum-width 64-bit temporary identifier. Deep metadata namespaces may exceed this
 budget even with a minimal basename; their namespace hierarchy is not flattened.
-Generated `setup.cfg` also shortens the isolated setuptools build cache to
-`.b/<layout-and-package-hash>` and wheel staging to `.b/<same-hash>/w`, avoiding
-the extra default `bdist.<platform>/wheel` nesting. Cache isolation still tracks
-the source layout and import package name.
+The bundled zero-dependency `_dynwinrt_build.py` backend also reads directly from
+`src/<import_name>` using extended Windows paths when needed without creating
+intermediate `build/` or `.b/` staging directories.
 
 A short module name does not guarantee a short **absolute** path. In deep
 checkouts, codegen can successfully write files that ordinary Python imports,

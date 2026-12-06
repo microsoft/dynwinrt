@@ -13,13 +13,16 @@ dynwinrt-codegen generate --namespace Windows.Foundation --class-name Uri `
   --lang py --output generated_uri
 ```
 
-Generated package manifests pin `dynwinrt` to the exact version of
-`dynwinrt-codegen` that produced them. The runtime wheel includes
+Generated package manifests declare a compatible `dynwinrt` ABI version range
+(for example `dynwinrt>=0.1.0,<0.2.0`) and use a self-contained zero-dependency
+PEP 517 / PEP 660 build backend (`_dynwinrt_build.py`), so generated packages
+install offline without `setuptools` or `wheel`. At import time, generated
+packages call `dynwinrt._require_runtime_contract(...)` against the runtime's
+exported `RUNTIME_ABI_VERSION` and `RUNTIME_CAPABILITIES` so incompatible
+runtime or capability mismatches fail fast. The runtime wheel includes
 `__init__.pyi` and `py.typed` for static type checking.
-Do not mix generated bindings with an older runtime wheel. Upgrade to the
-matching runtime version and regenerate all Python bindings together; generated
-interface overloads fail explicitly when a required native guard is missing.
-Generated Python packages record the full producer version separately.
+Generated Python packages still record the exact `generator_version` producer
+stamp in `.dynwinrt-generator.json`.
 Upgrades, downgrades, and legacy unstamped output require manually cleaning
 the dedicated codegen output and regenerating the complete bindings selection;
 incompatible generation fails without changing existing output.

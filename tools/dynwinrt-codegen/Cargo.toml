@@ -14,6 +14,7 @@ windows-metadata = "0.59.0"
 clap = { version = "4", features = ["derive"] }
 csv = "1"
 fs2 = "0.4"
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 object = { version = "0.37", default-features = false, features = ["read", "pe", "std"] }
 roxmltree = "0.20"
 regex = "1"

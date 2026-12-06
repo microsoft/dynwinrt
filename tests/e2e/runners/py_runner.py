@@ -929,7 +929,7 @@ async def run_check(
             released = reference_cls.from_value(getattr(released_box, '_obj', released_box))
             dw.release_projected(released)
             unbox = importlib.import_module(
-                implementation_module_name(pkg_name, namespace, cls.__name__)
+                f'{pkg_name}._runtime'
             )._dynwinrt_unbox_reference
             if unbox(None) is not None or unbox(reference) != check['compatibility_value']:
                 cr['error'] = 'IReference unbox helper changed a null or live value'
@@ -4266,7 +4266,6 @@ async def run_check(
                 for path in sorted((Path(generated_dir) / 'src' / pkg_name).glob('*.py'))
                 if path.name not in ('__init__.py', '_runtime.py')
             ]
-            reference_modules = []
             shared_definitions = (
                 'def _dynwinrt_enum(',
                 'def _dynwinrt_delegate(',
@@ -4275,6 +4274,8 @@ async def run_check(
                 'def _dynwinrt_delegate_from_native(',
                 'def _dynwinrt_wrap_delegates(',
                 'def _dynwinrt_wrap_values(',
+                'def _dynwinrt_box_reference(',
+                'def _dynwinrt_unbox_reference(',
             )
             for module_path in module_paths:
                 source = module_path.read_text(encoding='utf-8')
@@ -4283,8 +4284,6 @@ async def run_check(
                         f'{module_path.name}: shared runtime helper was duplicated'
                     )
                     return cr
-                if 'def _dynwinrt_box_reference(' in source:
-                    reference_modules.append(module_path)
 
             counters = {
                 'modules': len(module_paths),
@@ -4647,56 +4646,40 @@ async def run_check(
                     return cr
                 counters['struct_helpers'] += 1
 
-            for module_path in reference_modules:
-                generated_module = importlib.import_module(
-                    f'{pkg_name}.{module_path.stem}'
-                )
-                box_reference = getattr(
-                    generated_module, '_dynwinrt_box_reference', None
-                )
-                unbox_reference = getattr(
-                    generated_module, '_dynwinrt_unbox_reference', None
-                )
-                if box_reference is not None and unbox_reference is not None:
-                    raw = dw.DynWinRTValue.null_value()
-                    if (
-                        box_reference(
-                            raw,
-                            value_type,
-                            dw.DynWinRTValue.from_u32,
-                        )
-                        is not raw
-                    ):
-                        cr['error'] = (
-                            f'{module_path.name}: raw IReference was not preserved'
-                        )
-                        return cr
-                    if not box_reference(
-                        None,
-                        value_type,
-                        dw.DynWinRTValue.from_u32,
-                    ).is_null():
-                        cr['error'] = (
-                            f'{module_path.name}: None IReference was not null'
-                        )
-                        return cr
-                    boxed = box_reference(
-                        17,
+            box_reference = getattr(runtime_module, '_dynwinrt_box_reference', None)
+            unbox_reference = getattr(runtime_module, '_dynwinrt_unbox_reference', None)
+            if box_reference is not None and unbox_reference is not None:
+                raw = dw.DynWinRTValue.null_value()
+                if (
+                    box_reference(
+                        raw,
                         value_type,
                         dw.DynWinRTValue.from_u32,
                     )
-                    reference = reference_type.from_value(boxed)
-                    if unbox_reference(reference) != 17:
-                        cr['error'] = (
-                            f'{module_path.name}: IReference did not unbox'
-                        )
-                        return cr
-                    if unbox_reference(23) != 23:
-                        cr['error'] = (
-                            f'{module_path.name}: native optional value changed'
-                        )
-                        return cr
-                    counters['ireference'] += 1
+                    is not raw
+                ):
+                    cr['error'] = '_runtime: raw IReference was not preserved'
+                    return cr
+                if not box_reference(
+                    None,
+                    value_type,
+                    dw.DynWinRTValue.from_u32,
+                ).is_null():
+                    cr['error'] = '_runtime: None IReference was not null'
+                    return cr
+                boxed = box_reference(
+                    17,
+                    value_type,
+                    dw.DynWinRTValue.from_u32,
+                )
+                reference = reference_type.from_value(boxed)
+                if unbox_reference(reference) != 17:
+                    cr['error'] = '_runtime: IReference did not unbox'
+                    return cr
+                if unbox_reference(23) != 23:
+                    cr['error'] = '_runtime: native optional value changed'
+                    return cr
+                counters['ireference'] += 1
 
             uri._obj.release()
             if (
