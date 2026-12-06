@@ -100,9 +100,15 @@ than forcing every change through recent bug patterns.
   (timeouts, indices, lengths, capacities) with checked arithmetic and
   conversions (e.g., `Duration::try_from_secs_f64`, `Instant::checked_add`)
   before allocation or pointer arithmetic.
-- **`libffi` call storage & native layout:** Verify argument/result storage
-  outlives the `libffi` invocation, struct alignment and packing match the native
-  Windows ABI, and mutable/shared pointer aliasing rules hold.
+- **`libffi` call storage, native layout & structured buffers:** Verify
+  argument/result storage outlives the `libffi` invocation, struct alignment
+  and packing match the native Windows ABI, and mutable/shared pointer aliasing
+  rules hold. When parsing or validating host-supplied structured buffer
+  descriptors (e.g., PEP 3118 `T{...}`), propagate enclosing byte-order/packing
+  mode (`@` vs `<`/`=`) into nested structs and treat standard/packed (`<`/`=`)
+  fields and structs as alignment `1` rather than natural alignment, so mixed
+  packed/native formats cannot false-match naturally aligned native WinRT/COM
+  struct layouts or accept `@`-only codes (`n`/`N`) in standard mode.
 - **Raw pointer provenance & slice invariants:** Derive interior raw pointers
   only *after* `Box::into_raw` (never retain `&mut` or raw pointers across a
   `Box` move), and verify `slice::from_raw_parts` byte and element lengths
@@ -113,10 +119,16 @@ than forcing every change through recent bug patterns.
 - **Cross-architecture portability (`x64` / `i686` / `arm64`):** Check `i686`
   `stdcall` calling conventions and pointer-width assumptions (`usize` vs
   `u32`/`u64`, pointer/handle truncation or sign extension).
-- **Host C-API slot error contracts:** Verify raw C-API slots (e.g., CPython
-  `bf_getbuffer`) initialize required output fields (such as `view->obj = NULL`)
-  before *every* early return or failure path rather than assuming callers
-  zero-initialize output structs.
+- **Host C-API slot error contracts & finalization portability:** Verify raw
+  C-API slots (e.g., CPython `bf_getbuffer`) initialize required output fields
+  (such as `view->obj = NULL`) before *every* early return or failure path
+  rather than assuming callers zero-initialize output structs. On Windows
+  CPython 3.11–3.15, `Py_IsFinalizing()` is only available under `Py_3_13+` and
+  `_Py_IsFinalizing` is not exported from `python311.lib`/`python312.lib`;
+  teardown/release quarantine paths (such as `bf_releasebuffer` and COM handle
+  drops) that must survive interpreter finalization need an `atexit`-driven
+  finalization flag rather than relying solely on `Py_IsFinalizing()` or
+  linking `_Py_IsFinalizing`.
 - **N-API native class identity:** Handwritten bridges must use tag-checked
   `native_class_ref::with_ref` / `with_mut`, never JavaScript `instanceof`,
   constructor names, or unguarded `napi_unwrap`.
