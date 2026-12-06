@@ -140,7 +140,10 @@ fn python_is_finalizing() -> bool {
     }
     #[cfg(not(Py_3_13))]
     {
-        unsafe { pyo3::ffi::_Py_IsFinalizing() != 0 }
+        unsafe extern "C" {
+            fn _Py_IsFinalizing() -> std::ffi::c_int;
+        }
+        unsafe { _Py_IsFinalizing() != 0 }
     }
 }
 
