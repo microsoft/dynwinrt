@@ -193,11 +193,14 @@ impl DynWinRTMethodHandle {
   #[napi]
   pub fn get_obj(&self, env: Env, obj: &DynWinRTValue) -> napi::Result<DynWinRTValue> {
     let raw = checked_as_object_raw(obj, "get_obj: not an Object")?;
-    self
+    let is_create_ref = self.0.is_memory_buffer_create_reference();
+    let mut value = self
       .0
       .call_getter_object(raw)
       .map(DynWinRTValue::new)
-      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))
+      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))?;
+    attach_memory_buffer_parent(is_create_ref, raw, &mut value);
+    Ok(value)
   }
 
   #[napi]

@@ -509,6 +509,24 @@ test('IMemoryBuffer and IMemoryBufferReference withByteView share storage and en
   // Verify the write via ref persisted back to mb.
   t.is(mb.withByteView((view) => view[1]), 0x42)
 
+  // Fast-path getObj() on IMemoryBuffer::CreateReference must also attach the parent
+  // close guard so ref.withByteView() blocks parent mb.close().
+  const refViaGetObj = own(t, createReference.getObj(mbView))
+  const refViaGetObjClosable = own(t, refViaGetObj.cast(closableIid))
+  const observedViaGetObj = refViaGetObj.withByteView((view) => {
+    t.is(view[0], 0xde)
+    t.is(view[1], 0x42)
+    t.throws(() => closableClose.invoke(refViaGetObjClosable, []), {
+      message: /active|in use|memory buffer/i,
+    })
+    t.throws(() => closableClose.invoke(mbClosable, []), {
+      message: /active|in use|memory buffer/i,
+    })
+    return view[1]
+  })
+  t.is(observedViaGetObj, 0x42)
+  closableClose.invoke(refViaGetObjClosable, [])
+
   // Callback exceptions preserve the original Error, detach, and release the close guard.
   const sentinel = new TypeError('memory buffer view boom')
   let leakedOnThrow: Uint8Array | undefined
