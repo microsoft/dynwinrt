@@ -463,7 +463,15 @@ fn render_iface_js(out: &mut String, iface: &ProjectedIface, _file: &ProjectedFi
     render_members_with_overloads_js(out, &iface.members, &iface.name, &no_extras, true);
     if iface.is_closable {
         let define_dispose = ref_marker("defineSymbolDispose");
-        out.push_str(&format!("\n    static {{ {define_dispose}(this); }}\n"));
+        if let Some(ref direct) = iface.direct_closable_dispose {
+            let with_cast = ref_marker("withTemporaryCast");
+            out.push_str(&format!(
+                "\n    static {{ {define_dispose}(this, function () {{ {with_cast}(this._obj, {}, __target => {}.method({}).invoke(__target, [])); }}); }}\n",
+                direct.iid_const, direct.reg_var, direct.vtable_index
+            ));
+        } else {
+            out.push_str(&format!("\n    static {{ {define_dispose}(this); }}\n"));
+        }
     }
 
     out.push_str("}\n");

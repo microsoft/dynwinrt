@@ -1870,6 +1870,17 @@ pub fn project_interface_with_required(
         InvokeTarget::Borrowed("this._obj"),
     );
 
+    let iface_has_own_close = members.iter().any(|m| match m {
+        ProjectedMember::Method(pm) => !pm.is_static && pm.name == "close",
+        ProjectedMember::Property(pp) => !pp.is_static && pp.name == "close",
+        ProjectedMember::Event(pe) => {
+            !pe.is_static && (pe.subscribe_name == "close" || pe.unsubscribe_name == "close")
+        }
+        ProjectedMember::Close { .. } => true,
+        _ => false,
+    });
+    let mut closable_close_flattened = false;
+
     // Flatten transitive required interfaces (e.g. IMap/IObservableMap on IPropertySet)
     // using the same TemporaryCast + MapIterator-over-Iterator deduplication as classes.
     if !required_ifaces.is_empty() {
@@ -1900,6 +1911,7 @@ pub fn project_interface_with_required(
             .collect();
 
         for req_iface in &required_ifaces {
+            let is_req_closable = req_iface.iid.eq_ignore_ascii_case(ICLOSABLE_IID);
             let reg_var = format!("_{}", req_iface.name);
             let iid_const = format!("IID_{}", req_iface.name);
             let temp_target = InvokeTarget::TemporaryCast {
@@ -1957,6 +1969,9 @@ pub fn project_interface_with_required(
                         continue;
                     }
                     if main_method_signatures.insert(pm.overload_signature_key()) {
+                        if is_req_closable && pm.name == "close" && pm.params.is_empty() {
+                            closable_close_flattened = true;
+                        }
                         members.push(member);
                     }
                 } else if matches!(
@@ -2089,10 +2104,27 @@ pub fn project_interface_with_required(
         });
     }
 
-    let is_closable = iface.iid.eq_ignore_ascii_case(ICLOSABLE_IID)
-        || required_ifaces
-            .iter()
-            .any(|ri| ri.iid.eq_ignore_ascii_case(ICLOSABLE_IID));
+    let req_closable = required_ifaces
+        .iter()
+        .find(|ri| ri.iid.eq_ignore_ascii_case(ICLOSABLE_IID))
+        .copied();
+    let is_closable = iface.iid.eq_ignore_ascii_case(ICLOSABLE_IID) || req_closable.is_some();
+    let direct_closable_dispose = if !iface.iid.eq_ignore_ascii_case(ICLOSABLE_IID) {
+        req_closable.and_then(|closable_ri| {
+            (!closable_close_flattened || iface_has_own_close).then(|| DirectClosableDispose {
+                iid_const: format!("IID_{}", closable_ri.name),
+                reg_var: format!("_{}", closable_ri.name),
+                vtable_index: closable_ri
+                    .methods
+                    .iter()
+                    .find(|m| m.name == "Close")
+                    .map(|m| m.vtable_index)
+                    .unwrap_or(6),
+            })
+        })
+    } else {
+        None
+    };
 
     ProjectedFile {
         name: iface.name.clone(),
@@ -2112,6 +2144,7 @@ pub fn project_interface_with_required(
             members,
             is_delegate: false,
             is_closable,
+            direct_closable_dispose,
             implementation,
         }],
         delegates: vec![],

@@ -364,6 +364,12 @@ pub struct ProjectedClass {
     pub is_closable: bool,
 }
 
+pub struct DirectClosableDispose {
+    pub iid_const: String,
+    pub reg_var: String,
+    pub vtable_index: usize,
+}
+
 pub struct ProjectedIface {
     pub name: String,
     pub doc: Option<DocInfo>,
@@ -374,6 +380,9 @@ pub struct ProjectedIface {
     pub is_delegate: bool,
     /// Whether this interface is or flattens `Windows.Foundation.IClosable`.
     pub is_closable: bool,
+    /// When a flattened `IClosable` is shadowed by an own `close` member,
+    /// `[Symbol.dispose]()` dispatches directly to canonical `IClosable::Close`.
+    pub direct_closable_dispose: Option<DirectClosableDispose>,
     pub(crate) implementation: super::super::shared::implementation::ImplementationProjection,
 }
 

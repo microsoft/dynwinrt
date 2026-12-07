@@ -3694,10 +3694,33 @@ fn wave3_4_iclosable_symbol_dispose_and_void_delegate_async_rejection() {
         ..Default::default()
     };
 
+    let custom_close_iface = InterfaceMeta {
+        namespace: "Tests".into(),
+        name: "ICustomCloseStream".into(),
+        iid: "dd112233-4455-6677-8899-aabbccddeeff".into(),
+        methods: vec![MethodMeta {
+            name: "Close".into(),
+            raw_name: "Close".into(),
+            vtable_index: 6,
+            return_type: Some(TypeMeta::I32),
+            ..Default::default()
+        }],
+        implementation_metadata: dynwinrt_codegen::meta::InterfaceImplementationMetadata {
+            required_interfaces: vec![TypeMeta::Interface {
+                namespace: "Windows.Foundation".into(),
+                name: "IClosable".into(),
+                iid: ICLOSABLE_IID.into(),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
     let known = HashSet::from([
         "IClosable".into(),
         "ClosableHost".into(),
         "IClosableStream".into(),
+        "ICustomCloseStream".into(),
         "VoidNotifyHandler".into(),
     ]);
     let delegate_names = HashSet::from(["VoidNotifyHandler".into()]);
@@ -3731,6 +3754,15 @@ fn wave3_4_iclosable_symbol_dispose_and_void_delegate_async_rejection() {
         &HashMap::new(),
         &iface_lookup,
     );
+    let custom_close_file = project::project_interface_with_required(
+        &Default::default(),
+        &custom_close_iface,
+        &known,
+        &delegate_names,
+        &HashMap::new(),
+        &HashMap::new(),
+        &iface_lookup,
+    );
     let delegate_file = project::project_interface(
         &Default::default(),
         &void_delegate,
@@ -3744,6 +3776,8 @@ fn wave3_4_iclosable_symbol_dispose_and_void_delegate_async_rejection() {
     let host_js = render_js::render(&host_file);
     let flattened_iface_js = render_js::render(&flattened_iface_file);
     let flattened_iface_dts = render_dts::render(&flattened_iface_file);
+    let custom_close_js = render_js::render(&custom_close_file);
+    let custom_close_dts = render_dts::render(&custom_close_file);
     let delegate_js = render_js::render(&delegate_file);
 
     assert!(
@@ -3755,6 +3789,83 @@ fn wave3_4_iclosable_symbol_dispose_and_void_delegate_async_rejection() {
         flattened_iface_dts.contains("close(): void;"),
         "Flattened standalone IClosable interface must declare close(): void:\n{flattened_iface_dts}"
     );
+    assert!(
+        custom_close_dts
+            .contains("export declare class ICustomCloseStream extends _WinRtDisposableBase {"),
+        "Standalone interface with own Close() + required IClosable must extend _WinRtDisposableBase:\n{custom_close_dts}"
+    );
+    assert!(
+        custom_close_dts.contains("close(): number;"),
+        "Standalone interface must preserve its own public close() signature:\n{custom_close_dts}"
+    );
+
+    if let Some(tsc) = support::resolve_tsc() {
+        let tmp = support::TempDir::new("custom-close-iclosable");
+        fs::write(
+            tmp.path().join("ICustomCloseStream.d.ts"),
+            &custom_close_dts,
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("consumer.ts"),
+            r#"import { DynWinRtValue } from '@microsoft/dynwinrt';
+import { ICustomCloseStream } from './ICustomCloseStream.js';
+
+declare const raw: DynWinRtValue;
+const s = ICustomCloseStream.from(raw);
+const code: number = s.close();
+void code;
+"#,
+        )
+        .unwrap();
+        support::write_winrt_runtime_stub(tmp.path());
+        support::run_strict_tsc(&tsc, tmp.path());
+
+        fs::write(
+            tmp.path().join("using-consumer.ts"),
+            r#"import { DynWinRtValue } from '@microsoft/dynwinrt';
+import { ICustomCloseStream } from './ICustomCloseStream.js';
+
+function check(raw: DynWinRtValue) {
+  using s = ICustomCloseStream.from(raw);
+  const code: number = s.close();
+  void code;
+}
+void check;
+"#,
+        )
+        .unwrap();
+        let esnext_tsconfig = tmp.path().join("tsconfig.esnext.json");
+        fs::write(
+            &esnext_tsconfig,
+            r#"{
+  "compilerOptions": {
+    "target": "ESNext",
+    "lib": ["ESNext", "ESNext.Disposable", "DOM"],
+    "module": "Node16",
+    "moduleResolution": "Node16",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": false,
+    "types": []
+  },
+  "include": ["globals.d.ts", "ICustomCloseStream.d.ts", "using-consumer.ts"]
+}"#,
+        )
+        .unwrap();
+        let esnext_output = support::tsc_command(&tsc)
+            .args(["--noEmit", "-p"])
+            .arg(&esnext_tsconfig)
+            .current_dir(tmp.path())
+            .output()
+            .expect("spawn esnext tsc");
+        assert!(
+            esnext_output.status.success(),
+            "ESNext.Disposable tsc check failed on ICustomCloseStream:\n{}{}",
+            String::from_utf8_lossy(&esnext_output.stdout),
+            String::from_utf8_lossy(&esnext_output.stderr)
+        );
+    }
 
     run_node(&format!(
         r#"
@@ -3763,6 +3874,8 @@ const lifetime = {{}};
 new Function('exports', {})(lifetime);
 
 let closeInvocations = 0;
+let customCloseInvocations = 0;
+let throwOnClosableClose = false;
 const fakeSig = {{ addIn() {{ return this; }}, addOut() {{ return this; }} }};
 const runtime = {{
   WinGuid: {{ parse: (v) => v }},
@@ -3773,7 +3886,21 @@ const runtime = {{
       method(slot) {{
         return {{
           invoke() {{
-            if (name === 'IClosable' && slot === 6) closeInvocations++;
+            if (name === 'IClosable' && slot === 6) {{
+              closeInvocations++;
+              if (throwOnClosableClose) throw new Error('closable-boom');
+            }}
+            if (name === 'ICustomCloseStream' && slot === 6) {{
+              customCloseInvocations++;
+              return {{ toNumber: () => 77 }};
+            }}
+          }},
+          getI32() {{
+            if (name === 'ICustomCloseStream' && slot === 6) {{
+              customCloseInvocations++;
+              return 77;
+            }}
+            return 0;
           }},
         }};
       }},
@@ -3790,6 +3917,7 @@ const runtime = {{
 const closableMod = {{}};
 const hostMod = {{}};
 const flattenedMod = {{}};
+const customCloseMod = {{}};
 const delegateMod = {{}};
 const req = (id) => {{
   if (id === '@microsoft/dynwinrt') return runtime;
@@ -3801,12 +3929,22 @@ const req = (id) => {{
 new Function('exports', 'require', {})(closableMod, req);
 new Function('exports', 'require', {})(hostMod, req);
 new Function('exports', 'require', {})(flattenedMod, req);
+new Function('exports', 'require', {})(customCloseMod, req);
 new Function('exports', 'require', {})(delegateMod, req);
 
 if (typeof Symbol.dispose === 'symbol') {{
   const castIids = [];
+  let qiAllocated = 0;
+  let qiReleased = 0;
   const makeHandle = () => ({{
-    cast(iid) {{ castIids.push(iid); return makeHandle(); }},
+    cast(iid) {{
+      castIids.push(iid);
+      qiAllocated++;
+      return {{
+        cast(innerIid) {{ return makeHandle().cast(innerIid); }},
+        release() {{ qiReleased++; }},
+      }};
+    }},
     release() {{}},
   }});
   const ic = closableMod.IClosable.from(makeHandle());
@@ -3824,6 +3962,35 @@ if (typeof Symbol.dispose === 'symbol') {{
   stream[Symbol.dispose]();
   assert.equal(closeInvocations, 3);
   assert.equal(castIids[castIids.length - 1], '30d5a829-7fa4-4026-83bb-d75bae4ea99e');
+
+  // Standalone interface with BOTH its own 0-arg Close() and required IClosable:
+  // obj.close() must hit custom Close(), while obj[Symbol.dispose]() must QI to
+  // IID_IClosable, hit IClosable::Close (slot 6), and always release the QI handle.
+  const custom = customCloseMod.ICustomCloseStream.from(makeHandle());
+  const castsBeforeCustomClose = castIids.length;
+  const allocBeforeCustom = qiAllocated;
+  const relBeforeCustom = qiReleased;
+  assert.equal(custom.close(), 77);
+  assert.equal(customCloseInvocations, 1);
+  assert.equal(closeInvocations, 3, 'custom.close() must not dispatch IClosable::Close');
+  assert.equal(castIids.length, castsBeforeCustomClose, 'custom.close() must not QI to IClosable');
+
+  assert.equal(typeof custom[Symbol.dispose], 'function');
+  custom[Symbol.dispose]();
+  assert.equal(customCloseInvocations, 1, '[Symbol.dispose]() must not dispatch custom Close()');
+  assert.equal(closeInvocations, 4, '[Symbol.dispose]() must dispatch canonical IClosable::Close');
+  assert.equal(castIids[castIids.length - 1], '30d5a829-7fa4-4026-83bb-d75bae4ea99e');
+  assert.equal(qiAllocated - allocBeforeCustom, 1);
+  assert.equal(qiReleased - relBeforeCustom, 1, 'temporary IClosable QI handle must be released');
+
+  throwOnClosableClose = true;
+  try {{
+    assert.throws(() => custom[Symbol.dispose](), /closable-boom/);
+    assert.equal(qiAllocated - allocBeforeCustom, 2);
+    assert.equal(qiReleased - relBeforeCustom, 2, 'temporary IClosable QI handle must be released on throw');
+  }} finally {{
+    throwOnClosableClose = false;
+  }}
 }}
 
 // Generated void delegate NameCreate must reject async/generator handlers synchronously.
@@ -3838,6 +4005,7 @@ assert.doesNotThrow(() => delegateMod.VoidNotifyHandlerCreate(() => {{}}));
         serde_json::to_string(&closable_js).unwrap(),
         serde_json::to_string(&host_js).unwrap(),
         serde_json::to_string(&flattened_iface_js).unwrap(),
+        serde_json::to_string(&custom_close_js).unwrap(),
         serde_json::to_string(&delegate_js).unwrap(),
     ));
 }

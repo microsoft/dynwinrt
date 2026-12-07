@@ -37,10 +37,10 @@ function rejectThenableResult(value, label) {\n\
     }\n\
   }\n\
 }\n\
-function defineSymbolDispose(ctor) {\n\
+function defineSymbolDispose(ctor, disposeFn) {\n\
   if (typeof Symbol !== 'undefined' && typeof Symbol.dispose === 'symbol') {\n\
     Object.defineProperty(ctor.prototype, Symbol.dispose, {\n\
-      value() { this.close(); },\n\
+      value: disposeFn || function () { this.close(); },\n\
       writable: true,\n\
       enumerable: false,\n\
       configurable: true,\n\
