@@ -363,15 +363,8 @@ with zipfile.ZipFile(pathlib.Path(sys.argv[1])) as zf:
 }
 
 #[test]
-fn native_dll_path_validates_inputs_and_rejects_js_and_conflicts() {
+fn native_dll_path_validates_inputs_and_rejects_conflicts() {
     let fixture = Fixture::new();
-    fixture.refused_unchanged(
-        fixture
-            .command("js")
-            .arg("--native-dll-path")
-            .arg(fixture.dll("x64", "Contoso.ComponentTest.dll")),
-        "--native-dll-path requires --lang py",
-    );
 
     // Explicit x86 DLL fails.
     let x86 = fixture.root.join("x86_explicit.dll");
@@ -666,4 +659,217 @@ fn incremental_handoff_between_native_dll_and_winappsdk_updates_platform_tags() 
             .arg(fixture_c.bootstrap_dll("x64")),
         "was modified",
     );
+}
+
+#[test]
+fn native_dll_bundle_js_packages_dlls_verifies_hashes_and_handles_asar() {
+    let fixture = Fixture::new();
+    let mock_runtime = fixture.root.join("mock_runtime.cjs");
+    fs::write(
+        &mock_runtime,
+        "const dirs = []; module.exports = { dirs, addComponentDllDirectory(d) { dirs.push(d); } };\n",
+    )
+    .unwrap();
+
+    succeeded(
+        fixture
+            .command("js")
+            .arg("--import-name")
+            .arg(mock_runtime.to_string_lossy().as_ref())
+            .arg("--native-dll-path")
+            .arg(fixture.root.join("dlls"))
+            .output()
+            .unwrap(),
+    );
+
+    assert!(fixture.output.join(MANIFEST).is_file());
+    assert!(fixture.output.join("_native_dlls.json").is_file());
+    assert!(fixture.output.join("_native_dlls.cjs").is_file());
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.output.join("_native_dlls.json")).unwrap())
+            .unwrap();
+    assert_eq!(config["schema_version"], 1);
+    for arch in ["x64", "arm64"] {
+        for name in ["Contoso.ComponentTest.dll", "Contoso.Helper.dll"] {
+            let expected = fs::read(fixture.dll(arch, name)).unwrap();
+            let bundled = fs::read(
+                fixture
+                    .output
+                    .join("_native/components")
+                    .join(arch)
+                    .join(name),
+            )
+            .unwrap();
+            assert_eq!(bundled, expected);
+            let digest = format!("{:x}", Sha256::digest(&expected));
+            assert_eq!(config["dlls"][arch][name], digest);
+        }
+    }
+
+    let pkg: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.output.join("package.json")).unwrap()).unwrap();
+    assert_eq!(pkg["sideEffects"], true);
+    assert_eq!(pkg["os"], serde_json::json!(["win32"]));
+    assert_eq!(pkg["cpu"], serde_json::json!(["arm64", "x64"]));
+    let pkg_files: Vec<&str> = pkg["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(pkg_files.contains(&"_native_dlls.json"));
+    assert!(pkg_files.contains(&"_native/components"));
+
+    let index_js = fs::read_to_string(fixture.output.join("index.js")).unwrap();
+    let index_mjs = fs::read_to_string(fixture.output.join("index.mjs")).unwrap();
+    assert!(
+        index_js.contains(
+            "require('./_native_dlls.cjs'); // dynwinrt: native component DLL registration"
+        )
+    );
+    assert!(
+        index_mjs.contains(
+            "import './_native_dlls.cjs'; // dynwinrt: native component DLL registration"
+        )
+    );
+
+    // Incremental pass without --native-dll-path preserves bundle byte-for-byte.
+    let before = files(&fixture.output);
+    succeeded(
+        fixture
+            .command("js")
+            .arg("--import-name")
+            .arg(mock_runtime.to_string_lossy().as_ref())
+            .args(["--class-name", "Widget"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(files(&fixture.output), before);
+
+    // Execute generated _native_dlls.cjs in Node: happy path, idempotency, digest mismatch, ASAR.
+    let node_test = r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const outputDir = process.argv[1];
+const mockRuntimePath = process.argv[2];
+const mockRuntime = require(mockRuntimePath);
+const reg = require(path.join(outputDir, '_native_dlls.cjs'));
+const expectedDir = path.join(outputDir, '_native', 'components', process.arch);
+assert.deepEqual(mockRuntime.dirs, [expectedDir]);
+assert.equal(reg.registerNativeDlls(), expectedDir);
+assert.deepEqual(mockRuntime.dirs, [expectedDir]);
+
+// Simulated Electron app.asar -> app.asar.unpacked resolution.
+const asarBase = path.join(path.dirname(outputDir), 'electron_test');
+const asarPkg = path.join(asarBase, 'app.asar', 'pkg');
+const unpackedDir = path.join(asarBase, 'app.asar.unpacked', 'pkg', '_native', 'components', process.arch);
+fs.mkdirSync(asarPkg, { recursive: true });
+fs.mkdirSync(unpackedDir, { recursive: true });
+fs.copyFileSync(path.join(outputDir, '_native_dlls.cjs'), path.join(asarPkg, '_native_dlls.cjs'));
+fs.copyFileSync(path.join(outputDir, '_native_dlls.json'), path.join(asarPkg, '_native_dlls.json'));
+for (const entry of fs.readdirSync(expectedDir)) {
+  fs.copyFileSync(path.join(expectedDir, entry), path.join(unpackedDir, entry));
+}
+const asarReg = require(path.join(asarPkg, '_native_dlls.cjs'));
+assert.equal(asarReg.registerNativeDlls(), unpackedDir);
+assert.equal(mockRuntime.dirs[1], unpackedDir);
+
+// Missing unpacked directory under app.asar fails closed with asarUnpack guidance.
+const packedOnly = path.join(asarBase, 'packed_only.asar', 'pkg');
+fs.mkdirSync(packedOnly, { recursive: true });
+fs.copyFileSync(path.join(outputDir, '_native_dlls.cjs'), path.join(packedOnly, '_native_dlls.cjs'));
+fs.copyFileSync(path.join(outputDir, '_native_dlls.json'), path.join(packedOnly, '_native_dlls.json'));
+assert.throws(() => require(path.join(packedOnly, '_native_dlls.cjs')), /asarUnpack/);
+
+// Tampered DLL fails closed with digest mismatch before registration.
+const tamperedDir = path.join(asarBase, 'tampered');
+fs.cpSync(outputDir, tamperedDir, { recursive: true });
+fs.writeFileSync(path.join(tamperedDir, '_native', 'components', process.arch, 'Contoso.Helper.dll'), 'corrupted');
+const countBefore = mockRuntime.dirs.length;
+assert.throws(() => require(path.join(tamperedDir, '_native_dlls.cjs')), /digest mismatch/);
+assert.equal(mockRuntime.dirs.length, countBefore);
+console.log('js-native-dll-runtime-ok');
+"#;
+    let node_out = Command::new("node")
+        .args(["-e", node_test])
+        .arg(&fixture.output)
+        .arg(&mock_runtime)
+        .output()
+        .expect("run node");
+    assert!(
+        node_out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&node_out.stdout),
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&node_out.stdout).contains("js-native-dll-runtime-ok"));
+}
+
+#[test]
+fn native_dll_bundle_js_combines_with_winappsdk_and_exposes_capability() {
+    let fixture = Fixture::new();
+
+    // Disjoint architectures fail closed.
+    fixture.refused_unchanged(
+        fixture
+            .command("js")
+            .args(["--winappsdk-version", "2.5", "--winappsdk-bootstrap-path"])
+            .arg(fixture.bootstrap_dll("x64"))
+            .arg("--native-dll-path")
+            .arg(fixture.dll("arm64", "Contoso.ComponentTest.dll")),
+        "share no common target architecture",
+    );
+
+    // Overlapping architectures intersect cpu and merge files + both registration hooks.
+    succeeded(
+        fixture
+            .command("js")
+            .args(["--winappsdk-version", "2.5", "--winappsdk-bootstrap-path"])
+            .arg(fixture.bootstrap_dll("x64"))
+            .arg("--winappsdk-bootstrap-path")
+            .arg(fixture.bootstrap_dll("arm64"))
+            .arg("--native-dll-path")
+            .arg(fixture.dll("x64", "Contoso.ComponentTest.dll"))
+            .output()
+            .unwrap(),
+    );
+
+    let pkg: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.output.join("package.json")).unwrap()).unwrap();
+    assert_eq!(pkg["cpu"], serde_json::json!(["x64"]));
+    let pkg_files: Vec<&str> = pkg["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for expected in [
+        "_winappsdk.json",
+        "_native/winappsdk",
+        "_native_dlls.json",
+        "_native/components",
+    ] {
+        assert!(
+            pkg_files.contains(&expected),
+            "missing {expected} in {pkg_files:?}"
+        );
+    }
+    let index_js = fs::read_to_string(fixture.output.join("index.js")).unwrap();
+    assert!(
+        index_js
+            .contains("require('./_winappsdk.cjs'); // dynwinrt: Windows App SDK configuration")
+    );
+    assert!(
+        index_js.contains(
+            "require('./_native_dlls.cjs'); // dynwinrt: native component DLL registration"
+        )
+    );
+
+    let caps = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .arg("capabilities")
+        .output()
+        .unwrap();
+    succeeded(caps.clone());
+    assert!(String::from_utf8_lossy(&caps.stdout).contains("javascript.native-dll-bundle"));
 }

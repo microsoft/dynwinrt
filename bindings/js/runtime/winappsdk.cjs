@@ -6,6 +6,7 @@
 const { createHash } = require('node:crypto')
 const { readFileSync, statSync } = require('node:fs')
 const { dirname, isAbsolute, join, resolve } = require('node:path')
+const { resolveUnpackedFile } = require('./asar.cjs')
 
 const configurations = new Map()
 const dllName = 'Microsoft.WindowsAppRuntime.Bootstrap.dll'
@@ -101,7 +102,12 @@ function resourcePath(config) {
       `Windows App SDK configuration from ${config.source} has no ${process.arch} DLL; install matching bindings`,
     )
   }
-  const path = join(dirname(config.source), '_native', 'winappsdk', process.arch, dllName)
+  const rawPath = join(dirname(config.source), '_native', 'winappsdk', process.arch, dllName)
+  const { path } = resolveUnpackedFile(
+    rawPath,
+    'Generated Windows App SDK bootstrap DLL',
+    '**/_native/winappsdk/**/*.dll',
+  )
   let bytes
   try {
     bytes = readFileSync(path)

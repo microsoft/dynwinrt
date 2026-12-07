@@ -218,8 +218,9 @@ enum Commands {
         )]
         winappsdk_bootstrap_path: Vec<String>,
 
-        /// Third-party WinRT component DLL file or directory to bundle in generated Python
-        /// packages; repeat for multiple inputs. Architecture (x64/arm64) comes from each PE.
+        /// Third-party WinRT component DLL file or directory to bundle in generated
+        /// JavaScript or Python packages; repeat for multiple inputs. Architecture
+        /// (x64/arm64) comes from each PE.
         #[arg(long = "native-dll-path", value_name = "PATH", num_args = 1)]
         native_dll_path: Vec<String>,
     },
@@ -434,9 +435,6 @@ fn run() -> Result<(), String> {
             if lang != "py" && emit_wheel {
                 return Err("--emit-wheel requires --lang py".into());
             }
-            if lang != "py" && !native_dll_path.is_empty() {
-                return Err("--native-dll-path requires --lang py".into());
-            }
             let pyi = lang == "py" && !no_pyi;
             let bootstrap_inputs = winappsdk_output::parse_inputs(
                 winappsdk_version.as_deref(),
@@ -597,11 +595,16 @@ fn run() -> Result<(), String> {
                 },
                 bootstrap_inputs,
             )?;
-            let native_dlls = if lang == "py" {
-                native_dll_output::prepare(output_dir, native_dll_inputs)?
-            } else {
-                None
-            };
+            let native_dlls = native_dll_output::prepare(
+                output_dir,
+                &lang,
+                if lang == "py" {
+                    "dynwinrt"
+                } else {
+                    &import_name
+                },
+                native_dll_inputs,
+            )?;
             if let (Some(bootstrap_bundle), Some(native_bundle)) = (&bootstrap, &native_dlls)
                 && bootstrap_bundle
                     .architectures()
@@ -3660,7 +3663,7 @@ fn write_js_barrel_and_manifest_with_runtime(
     plan.validate_dependencies()?;
     let index_content = plan.render_root_index();
 
-    let js_content = typescript::esm_index_to_cjs_getter(&index_content);
+    let js_content = typescript::esm_index_to_cjs_static_getter(&index_content);
     ensure_safe_generated_destination(output_dir, &js_path)?;
     fs::write(&js_path, &js_content)
         .map_err(|e| format!("Failed to write {}: {}", js_path.display(), e))?;
@@ -7472,7 +7475,7 @@ fn prepare_python_output_layout(output_dir: &Path, final_output: &Path) -> Resul
         if previous.import_name != layout.import_name {
             // Validate retained resources before relocating their ownership records.
             winappsdk_output::prepare(output_dir, "py", "dynwinrt", None)?;
-            native_dll_output::prepare(output_dir, None)?;
+            native_dll_output::prepare(output_dir, "py", "dynwinrt", None)?;
             let inventory = output_dir.join(PYTHON_GENERATED_INVENTORY);
             let content = fs::read_to_string(&inventory)
                 .map_err(|error| format!("Failed to read {}: {error}", inventory.display()))?;
@@ -8095,6 +8098,7 @@ fn print_capabilities() {
         "python.winappsdk-bootstrap-config",
         "python.native-dll-bundle",
         "javascript.winappsdk-bootstrap-config",
+        "javascript.native-dll-bundle",
         "input.winmd",
         "input.ref",
         "input.winmd-list",

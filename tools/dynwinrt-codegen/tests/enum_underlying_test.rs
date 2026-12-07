@@ -239,7 +239,7 @@ fn enum_projection_preserves_backing_type_in_properties_arrays_structs_and_callb
                 ".toU32Vec()",
                 "_m.setU32(this._obj, _flagsU32(value))",
                 "DynWinRtValue.enumValue(",
-                "_flagsU32(((v) => __implementationCheck(",
+                "_flagsU32(((v) => __impl.check(",
                 "v >= -2147483648 && v <= 4294967295",
                 "v <= 4294967295",
             ] {

@@ -15,7 +15,9 @@ use sha2::{Digest, Sha256};
 pub(crate) const MANIFEST: &str = ".dynwinrt-native-dlls.json";
 const CONFIG: &str = "_native_dlls.json";
 const ROOT_MARKER: &str = " # dynwinrt: native component DLL registration";
+const JS_MARKER: &str = " // dynwinrt: native component DLL registration";
 const MAX_DLL_SIZE: u64 = 128 * 1024 * 1024;
+const NPM_VERSION_ENV: &str = "DYNWINRT_CODEGEN_NPM_VERSION";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -29,8 +31,53 @@ pub(crate) struct Configuration {
 struct Manifest {
     schema_version: u32,
     generator_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_import: Option<String>,
     configuration: Configuration,
     files: BTreeMap<String, String>,
+}
+
+fn manifest_language(manifest: &Manifest) -> &str {
+    manifest.language.as_deref().unwrap_or("py")
+}
+
+fn producer_version(language: &str) -> Result<String, String> {
+    if language != "js" {
+        return Ok(env!("CARGO_PKG_VERSION").into());
+    }
+    let version = match std::env::var(NPM_VERSION_ENV) {
+        Ok(version) => version,
+        Err(std::env::VarError::NotPresent) => return Ok(env!("CARGO_PKG_VERSION").into()),
+        Err(error) => return Err(format!("Invalid npm codegen version: {error}")),
+    };
+    semver::Version::parse(&version)
+        .map_err(|error| format!("Invalid {NPM_VERSION_ENV} {version:?}: {error}"))?;
+    Ok(version)
+}
+
+fn is_npm_package_name(name: &str) -> bool {
+    fn component(name: &str) -> bool {
+        !name.is_empty()
+            && !name.starts_with(['.', '_'])
+            && name.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')
+            })
+    }
+    if name.len() > 214
+        || name.eq_ignore_ascii_case("node_modules")
+        || name.eq_ignore_ascii_case("favicon.ico")
+    {
+        return false;
+    }
+    if let Some(scoped) = name.strip_prefix('@') {
+        scoped
+            .split_once('/')
+            .is_some_and(|(scope, package)| component(scope) && component(package))
+    } else {
+        component(name)
+    }
 }
 
 pub(crate) struct Bundle {
@@ -262,7 +309,11 @@ fn directory_dlls(input: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files.into_iter().collect())
 }
 
-fn from_inputs(paths: Vec<PathBuf>) -> Result<Bundle, String> {
+fn from_inputs(
+    paths: Vec<PathBuf>,
+    language: &str,
+    runtime_import: &str,
+) -> Result<Bundle, String> {
     let mut contents = BTreeMap::new();
     let mut dlls: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut sources: BTreeMap<(String, String), (String, PathBuf)> = BTreeMap::new();
@@ -354,7 +405,9 @@ fn from_inputs(paths: Vec<PathBuf>) -> Result<Bundle, String> {
     Ok(Bundle {
         manifest: Manifest {
             schema_version: 1,
-            generator_version: env!("CARGO_PKG_VERSION").into(),
+            generator_version: producer_version(language)?,
+            language: (language != "py").then(|| language.to_string()),
+            runtime_import: (language != "py").then(|| runtime_import.to_string()),
             configuration,
             files: BTreeMap::new(),
         },
@@ -362,17 +415,28 @@ fn from_inputs(paths: Vec<PathBuf>) -> Result<Bundle, String> {
     })
 }
 
-fn resource_path(output: &Path, relative: &str) -> Result<String, String> {
+fn resource_path(output: &Path, language: &str, relative: &str) -> Result<String, String> {
+    if language != "py" {
+        return Ok(relative.into());
+    }
     let layout = super::python_output_layout(output)?;
     Ok(format!("src/{}/{relative}", layout.import_name))
 }
 
-fn allowed_files(output: &Path, config: &Configuration) -> Result<BTreeSet<String>, String> {
-    let mut files = vec![
-        CONFIG.to_string(),
-        "_native_dlls.py".to_string(),
-        "_native_dlls.pyi".to_string(),
-    ];
+fn allowed_files(
+    output: &Path,
+    language: &str,
+    config: &Configuration,
+) -> Result<BTreeSet<String>, String> {
+    let mut files = if language == "py" {
+        vec![
+            CONFIG.to_string(),
+            "_native_dlls.py".to_string(),
+            "_native_dlls.pyi".to_string(),
+        ]
+    } else {
+        vec![CONFIG.to_string(), "_native_dlls.cjs".to_string()]
+    };
     for (arch, entries) in &config.dlls {
         for filename in entries.keys() {
             files.push(dll_path(arch, filename));
@@ -380,7 +444,7 @@ fn allowed_files(output: &Path, config: &Configuration) -> Result<BTreeSet<Strin
     }
     files
         .into_iter()
-        .map(|relative| resource_path(output, &relative))
+        .map(|relative| resource_path(output, language, &relative))
         .collect()
 }
 
@@ -400,10 +464,17 @@ fn read_manifest(output: &Path) -> Result<Option<Manifest>, String> {
     let manifest: Manifest = serde_json::from_slice(&content).map_err(|error| {
         regeneration_error(format!("Invalid native component DLL manifest: {error}"))
     })?;
+    let language = manifest_language(&manifest);
     let config = &manifest.configuration;
     if manifest.schema_version != 1
         || config.schema_version != 1
-        || manifest.generator_version != env!("CARGO_PKG_VERSION")
+        || !matches!(language, "py" | "js")
+        || manifest.generator_version != producer_version(language)?
+        || (language == "js"
+            && manifest
+                .runtime_import
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty()))
         || config.dlls.is_empty()
         || config.dlls.iter().any(|(arch, entries)| {
             !matches!(arch.as_str(), "x64" | "arm64")
@@ -417,17 +488,24 @@ fn read_manifest(output: &Path) -> Result<Option<Manifest>, String> {
             "Unsupported native component DLL manifest",
         ));
     }
-    let mut allowed = allowed_files(output, config)?;
-    // Tolerate legacy setuptools build-hook files recorded by older manifests
-    // so regeneration cleanly removes them when rewriting the bundle.
-    allowed.insert("MANIFEST.in".into());
-    allowed.insert("src/_dynwinrt_build/wheel.py".into());
-    let mapped = |path: &str| resource_path(output, path);
+    let mut allowed = allowed_files(output, language, config)?;
+    if language == "py" {
+        // Tolerate legacy setuptools build-hook files recorded by older manifests
+        // so regeneration cleanly removes them when rewriting the bundle.
+        allowed.insert("MANIFEST.in".into());
+        allowed.insert("src/_dynwinrt_build/wheel.py".into());
+    }
+    let mapped = |path: &str| resource_path(output, language, path);
+    let required_registrar = if language == "py" {
+        "_native_dlls.py"
+    } else {
+        "_native_dlls.cjs"
+    };
     if manifest
         .files
         .iter()
         .any(|(path, hash)| !allowed.contains(path) || !valid_hash(hash))
-        || ![CONFIG, "_native_dlls.py"]
+        || ![CONFIG, required_registrar]
             .iter()
             .all(|path| mapped(path).is_ok_and(|path| manifest.files.contains_key(&path)))
         || config.dlls.iter().any(|(arch, entries)| {
@@ -522,22 +600,30 @@ pub(super) fn relocate_python_package(
 
 pub(crate) fn prepare(
     output: &Path,
+    language: &str,
+    runtime_import: &str,
     inputs: Option<Vec<PathBuf>>,
 ) -> Result<Option<Bundle>, String> {
     let existing = read_manifest(output)?;
-    if (inputs.is_some() || existing.is_some())
+    if language == "py"
+        && (inputs.is_some() || existing.is_some())
         && super::python_output_layout(output)?.import_name == "_dynwinrt_build"
     {
         return Err("Python native DLL output name `_dynwinrt_build` conflicts with the build-only helper; choose a different --output leaf name".into());
     }
     if existing.is_none()
         && inputs.is_none()
-        && [CONFIG, "_native_dlls.py", "_native/components"]
-            .iter()
-            .map(|name| resource_path(output, name))
-            .collect::<Result<Vec<_>, _>>()?
-            .iter()
-            .any(|name| super::path_entry_exists(&output.join(name)))
+        && [
+            CONFIG,
+            "_native_dlls.py",
+            "_native_dlls.cjs",
+            "_native/components",
+        ]
+        .iter()
+        .map(|name| resource_path(output, language, name))
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .any(|name| super::path_entry_exists(&output.join(name)))
     {
         return Err(regeneration_error(
             "Native component DLL bundle artifacts have no ownership manifest",
@@ -546,7 +632,22 @@ pub(crate) fn prepare(
 
     let mut retained = BTreeMap::new();
     if let Some(manifest) = &existing {
-        let prefix = format!("src/{}/", super::python_output_layout(output)?.import_name);
+        let existing_language = manifest_language(manifest);
+        if existing_language != language
+            || (language == "js" && manifest.runtime_import.as_deref() != Some(runtime_import))
+        {
+            return Err(regeneration_error(
+                "Conflicting native component DLL language/runtime import",
+            ));
+        }
+        let prefix = if language == "py" {
+            Some(format!(
+                "src/{}/",
+                super::python_output_layout(output)?.import_name
+            ))
+        } else {
+            None
+        };
         for (relative, hash) in &manifest.files {
             inspect_owned_path(output, relative)?;
             let path = output.join(relative);
@@ -558,17 +659,21 @@ pub(crate) fn prepare(
                 )));
             }
             if relative.ends_with(".dll") {
-                let logical = relative
-                    .strip_prefix(&prefix)
-                    .ok_or("Invalid Python native DLL resource prefix")?
-                    .to_string();
+                let logical = if let Some(prefix) = &prefix {
+                    relative
+                        .strip_prefix(prefix)
+                        .ok_or("Invalid Python native DLL resource prefix")?
+                        .to_string()
+                } else {
+                    relative.clone()
+                };
                 retained.insert(logical, bytes);
             }
         }
     }
 
     let mut bundle = if let Some(inputs) = inputs {
-        let requested = from_inputs(inputs)?;
+        let requested = from_inputs(inputs, language, runtime_import)?;
         if let Some(existing) = &existing
             && existing.configuration != requested.manifest.configuration
         {
@@ -586,7 +691,7 @@ pub(crate) fn prepare(
         return Ok(None);
     };
 
-    let reservations = allowed_files(output, &bundle.manifest.configuration)?;
+    let reservations = allowed_files(output, language, &bundle.manifest.configuration)?;
     let prior = read_manifest(output)?;
     for relative in reservations {
         inspect_owned_path(output, &relative)?;
@@ -627,6 +732,7 @@ impl Bundle {
     }
 
     pub(crate) fn write(mut self, output: &Path, pyi: bool) -> Result<(), String> {
+        let language = manifest_language(&self.manifest).to_string();
         self.contents.insert(
             CONFIG.into(),
             format!(
@@ -636,25 +742,37 @@ impl Bundle {
             )
             .into_bytes(),
         );
-        self.contents
-            .insert("_native_dlls.py".into(), python_registrar().into_bytes());
-        if pyi {
+        if language == "py" {
+            self.contents
+                .insert("_native_dlls.py".into(), python_registrar().into_bytes());
+            if pyi {
+                self.contents.insert(
+                    "_native_dlls.pyi".into(),
+                    format!(
+                        "{}from pathlib import Path\n\ndef register_native_dlls() -> Path: ...\n",
+                        super::GENERATED_PYTHON_HEADER
+                    )
+                    .into_bytes(),
+                );
+            }
+        } else {
+            let runtime_import = self
+                .manifest
+                .runtime_import
+                .as_deref()
+                .unwrap_or("@microsoft/dynwinrt");
             self.contents.insert(
-                "_native_dlls.pyi".into(),
-                format!(
-                    "{}from pathlib import Path\n\ndef register_native_dlls() -> Path: ...\n",
-                    super::GENERATED_PYTHON_HEADER
-                )
-                .into_bytes(),
+                "_native_dlls.cjs".into(),
+                javascript_registrar(runtime_import)?.into_bytes(),
             );
         }
         self.contents = self
             .contents
             .into_iter()
-            .map(|(relative, bytes)| Ok((resource_path(output, &relative)?, bytes)))
+            .map(|(relative, bytes)| Ok((resource_path(output, &language, &relative)?, bytes)))
             .collect::<Result<_, String>>()?;
 
-        for relative in allowed_files(output, &self.manifest.configuration)? {
+        for relative in allowed_files(output, &language, &self.manifest.configuration)? {
             inspect_owned_path(output, &relative)?;
             let path = output.join(&relative);
             match fs::symlink_metadata(&path) {
@@ -719,7 +837,12 @@ impl Bundle {
                     .map_err(|error| format!("Cannot serialize native DLL manifest: {error}"))?
             ),
         )?;
-        wire_root_init(output)?;
+        if language == "py" {
+            wire_root_init(output)?;
+        } else {
+            wire_javascript(output, output)?;
+            decorate_javascript_package(output, &self.manifest)?;
+        }
         Ok(())
     }
 }
@@ -831,5 +954,227 @@ def register_native_dlls() -> Path:
         return dll_dir
 ",
         super::GENERATED_PYTHON_HEADER
+    )
+}
+
+fn javascript_registrar(runtime_import: &str) -> Result<String, String> {
+    let import = serde_json::to_string(runtime_import)
+        .map_err(|error| format!("Invalid runtime import: {error}"))?;
+    Ok(format!(
+        "// Generated by dynwinrt-codegen - do not edit\n\
+         'use strict';\n\
+         const {{ createHash }} = require('node:crypto');\n\
+         const {{ readFileSync, statSync }} = require('node:fs');\n\
+         const {{ join }} = require('node:path');\n\
+         const runtime = require({import});\n\
+         const config = require('./{CONFIG}');\n\
+         \n\
+         const ASAR_SEGMENT = /(^|[\\\\/])([^\\\\/]+\\.asar)([\\\\/]|$)/i;\n\
+         let registeredDir = null;\n\
+         \n\
+         function resolveComponentDir(baseDir, arch) {{\n\
+           const rawDir = join(baseDir, '_native', 'components', arch);\n\
+           if (!ASAR_SEGMENT.test(rawDir)) return rawDir;\n\
+           const unpackedDir = rawDir.replace(ASAR_SEGMENT, '$1$2.unpacked$3');\n\
+           try {{\n\
+             if (statSync(unpackedDir).isDirectory()) return unpackedDir;\n\
+           }} catch {{}}\n\
+           throw new Error(\n\
+             `Bundled native component DLLs cannot be loaded from inside an Electron ASAR archive (${{rawDir}}). ` +\n\
+               `Configure asarUnpack (for example \"**/_native/components/**/*.dll\") so the unpacked directory exists at ${{unpackedDir}}.`,\n\
+           );\n\
+         }}\n\
+         \n\
+         function registerNativeDlls() {{\n\
+           if (registeredDir !== null) return registeredDir;\n\
+           if (!config || config.schema_version !== 1 || !config.dlls || typeof config.dlls !== 'object') {{\n\
+             throw new Error('Unsupported native component DLL schema_version');\n\
+           }}\n\
+           if (process.platform !== 'win32' || !['x64', 'arm64'].includes(process.arch)) {{\n\
+             throw new Error(\n\
+               `Unsupported Node platform ${{process.platform}}/${{process.arch}} for bundled native DLLs; use Windows x64 or ARM64 Node.js.`,\n\
+             );\n\
+           }}\n\
+           const archDlls = config.dlls[process.arch];\n\
+           if (!archDlls || typeof archDlls !== 'object' || !Object.keys(archDlls).length) {{\n\
+             throw new Error(`Bundled native component DLL configuration has no ${{process.arch}} DLLs.`);\n\
+           }}\n\
+           if (typeof runtime.addComponentDllDirectory !== 'function') {{\n\
+             throw new TypeError(\n\
+               'Bundled native component DLL registration requires a matching @microsoft/dynwinrt runtime with addComponentDllDirectory().',\n\
+             );\n\
+           }}\n\
+           const dllDir = resolveComponentDir(__dirname, process.arch);\n\
+           for (const filename of Object.keys(archDlls).sort()) {{\n\
+             const expectedDigest = archDlls[filename];\n\
+             const dllPath = join(dllDir, filename);\n\
+             let bytes;\n\
+             try {{\n\
+               bytes = readFileSync(dllPath);\n\
+             }} catch (error) {{\n\
+               if (error && error.code === 'ENOENT') {{\n\
+                 throw new Error(\n\
+                   `Bundled native component DLL is missing: ${{dllPath}}. Reinstall the complete generated bindings package.`,\n\
+                   {{ cause: error }},\n\
+                 );\n\
+               }}\n\
+               throw error;\n\
+             }}\n\
+             const actualDigest = createHash('sha256').update(bytes).digest('hex');\n\
+             if (actualDigest !== expectedDigest) {{\n\
+               throw new Error(\n\
+                 `Bundled native component DLL digest mismatch: ${{dllPath}}. Reinstall the complete generated bindings package.`,\n\
+               );\n\
+             }}\n\
+           }}\n\
+           runtime.addComponentDllDirectory(dllDir);\n\
+           registeredDir = dllDir;\n\
+           return dllDir;\n\
+         }}\n\
+         \n\
+         registerNativeDlls();\n\
+         module.exports.registerNativeDlls = registerNativeDlls;\n"
+    ))
+}
+
+fn javascript_registration(relative: &Path, text: &str) -> String {
+    let extension = relative
+        .extension()
+        .and_then(|extension| extension.to_str());
+    if !matches!(extension, Some("js" | "mjs"))
+        || !text.starts_with("// Generated by dynwinrt-codegen")
+    {
+        return text.into();
+    }
+    let depth = relative
+        .parent()
+        .map_or(0, |parent| parent.components().count());
+    let import = if depth == 0 {
+        "./".into()
+    } else {
+        "../".repeat(depth)
+    };
+    let hook = if extension == Some("mjs") {
+        format!("import '{import}_native_dlls.cjs';{JS_MARKER}")
+    } else {
+        format!("require('{import}_native_dlls.cjs');{JS_MARKER}")
+    };
+    let mut lines = text
+        .lines()
+        .filter(|line| !line.ends_with(JS_MARKER))
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let offset = if lines.get(1).is_some_and(|line| {
+        matches!(
+            line.trim(),
+            "'use strict';" | "\"use strict\";" | "'use strict'"
+        )
+    }) {
+        2
+    } else {
+        1
+    };
+    lines.insert(offset, hook);
+    format!("{}\n", lines.join("\n"))
+}
+
+fn wire_javascript(root: &Path, current: &Path) -> Result<(), String> {
+    for entry in fs::read_dir(current)
+        .map_err(|error| format!("Cannot inspect {}: {error}", current.display()))?
+    {
+        let entry = entry.map_err(|error| format!("Cannot inspect generated module: {error}"))?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| format!("Cannot inspect {}: {error}", path.display()))?;
+        if super::is_link_or_reparse_point(&metadata) {
+            continue;
+        }
+        if metadata.is_dir() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with('.')
+                && !matches!(name.as_ref(), "node_modules" | "_native" | "com" | "win32")
+            {
+                wire_javascript(root, &path)?;
+            }
+            continue;
+        }
+        let extension = path.extension().and_then(|extension| extension.to_str());
+        if !matches!(extension, Some("js" | "mjs")) {
+            continue;
+        }
+        let text = fs::read_to_string(&path)
+            .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
+        if !text.starts_with("// Generated by dynwinrt-codegen") {
+            continue;
+        }
+        let registered = javascript_registration(path.strip_prefix(root).unwrap(), &text);
+        if registered != text {
+            super::write_file(&path, &registered)?;
+        }
+    }
+    Ok(())
+}
+
+fn decorate_javascript_package(output: &Path, manifest: &Manifest) -> Result<(), String> {
+    let path = output.join("package.json");
+    if !path.is_file() {
+        return Ok(());
+    }
+    let bytes =
+        fs::read(&path).map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
+    let mut package: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Invalid generated package.json: {error}"))?;
+    package["version"] = manifest.generator_version.clone().into();
+    package["sideEffects"] = true.into();
+    package["os"] = serde_json::json!(["win32"]);
+
+    let bundle_cpus: BTreeSet<String> = manifest.configuration.dlls.keys().cloned().collect();
+    let merged_cpus: Vec<String> = if let Some(existing) = package["cpu"].as_array() {
+        let existing_set: BTreeSet<String> = existing
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        existing_set.intersection(&bundle_cpus).cloned().collect()
+    } else {
+        bundle_cpus.into_iter().collect()
+    };
+    package["cpu"] = serde_json::json!(merged_cpus);
+
+    if let Some(runtime_import) = manifest.runtime_import.as_deref()
+        && is_npm_package_name(runtime_import)
+    {
+        package["peerDependencies"][runtime_import] = manifest.generator_version.clone().into();
+    }
+
+    let mut files: Vec<String> = package["files"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            vec![
+                "**/*.js".into(),
+                "**/*.mjs".into(),
+                "**/*.cjs".into(),
+                "**/*.d.ts".into(),
+            ]
+        });
+    for entry in [CONFIG, "_native/components"] {
+        if !files.iter().any(|existing| existing == entry) {
+            files.push(entry.into());
+        }
+    }
+    package["files"] = serde_json::json!(files);
+
+    super::write_file(
+        &path,
+        &format!(
+            "{}\n",
+            serde_json::to_string_pretty(&super::winappsdk_output::TypesFirst(&package))
+                .map_err(|error| format!("Cannot serialize package.json: {error}"))?
+        ),
     )
 }

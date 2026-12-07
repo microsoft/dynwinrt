@@ -3,9 +3,10 @@
 
 import test from 'ava'
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
@@ -16,6 +17,8 @@ import {
   DynWinRtType,
   DynWinRtValue,
   WinGuid,
+  addComponentDllDirectory,
+  componentDllDirectories,
   getComputerName,
   getWindowsDirectory,
   hasPackageIdentity,
@@ -1598,6 +1601,64 @@ test('completed operations preserve Node ordering and share one dispatcher', asy
 
   t.is(code, 0, stderr)
   t.regex(stdout, /async-promise-ok/)
+})
+
+test('addComponentDllDirectory validates inputs, deduplicates canonically, and stays isolated to WinRT root', (t) => {
+  // Compile-time negative type checks enforced by `npm run test:types:index` (tsc --strict).
+  const _typeCheck = () => {
+    // @ts-expect-error addComponentDllDirectory requires a string path
+    addComponentDllDirectory(123)
+    // @ts-expect-error addComponentDllDirectory requires a path argument
+    addComponentDllDirectory()
+    const dirs: string[] = componentDllDirectories()
+    void dirs
+  }
+  void _typeCheck
+
+  for (const facade of [comCjsRuntime, unsafeComRuntime, rawComRuntime, win32CjsRuntime, unsafeWin32Runtime]) {
+    t.false(Object.prototype.hasOwnProperty.call(facade, 'addComponentDllDirectory'))
+    t.false(Object.prototype.hasOwnProperty.call(facade, 'componentDllDirectories'))
+  }
+  t.is(typeof winrtCjsRuntime.addComponentDllDirectory, 'function')
+  t.is(typeof winrtCjsRuntime.componentDllDirectories, 'function')
+
+  for (const bad of ['', '   ', 'C:\\bad\0dir']) {
+    const err = t.throws(() => addComponentDllDirectory(bad)) as Error & { hresult?: number }
+    t.is(err.hresult, (0x80070057 | 0)) // HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER)
+  }
+
+  const root = mkdtempSync(join(tmpdir(), 'dynwinrt-js-comp-dll-'))
+  t.teardown(() => rmSync(root, { recursive: true, force: true }))
+
+  const missingLeafErr = t.throws(() => addComponentDllDirectory(join(root, 'does-not-exist'))) as Error & {
+    hresult?: number
+  }
+  t.is(missingLeafErr.hresult, 0x80070002 | 0) // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+
+  const missingPathErr = t.throws(() =>
+    addComponentDllDirectory(join(root, 'missing-parent', 'does-not-exist')),
+  ) as Error & { hresult?: number }
+  t.is(missingPathErr.hresult, 0x80070003 | 0) // HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)
+
+  const filePath = join(root, 'not-a-dir.dll')
+  writeFileSync(filePath, 'stub')
+  const fileErr = t.throws(() => addComponentDllDirectory(filePath)) as Error & { hresult?: number }
+  t.is(fileErr.hresult, (0x8007010b | 0)) // HRESULT_FROM_WIN32(ERROR_DIRECTORY)
+
+  addComponentDllDirectory(root)
+  const afterFirst = componentDllDirectories()
+  const lowerRoot = root.toLowerCase()
+  t.is(afterFirst.filter((d) => d.toLowerCase().endsWith(lowerRoot.slice(lowerRoot.lastIndexOf('\\')))).length, 1)
+
+  // Repeat registration via trailing `.` segment is a deduplicated no-op.
+  addComponentDllDirectory(join(root, '.'))
+  const afterSecond = componentDllDirectories()
+  t.deepEqual(afterSecond, afterFirst)
+
+  // Standard WinRT activation continues working after registering custom directories.
+  const uriFactory = DynWinRtValue.activationFactory('Windows.Foundation.Uri')
+  t.teardown(() => uriFactory.release())
+  t.false(uriFactory.isNull())
 })
 
 test('DispatcherQueue shutdown drains accepted work exactly once', async (t) => {
