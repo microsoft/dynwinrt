@@ -548,6 +548,39 @@ impl WinAppSDKContext {
     fn resource_pri_path(&self) -> PyResult<String> {
         self.0.resource_pri_path().map_err(map_windows_error)
     }
+
+    /// Return whether this bootstrap context lease has been shut down.
+    #[getter]
+    fn is_shutdown(&self) -> bool {
+        self.0.is_shutdown()
+    }
+
+    /// Explicitly shut down this Windows App SDK bootstrap lease via `MddBootstrapShutdown()`.
+    ///
+    /// Idempotent: subsequent calls on the same context are no-ops.
+    fn shutdown(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| self.0.shutdown()).map_err(map_windows_error)
+    }
+
+    fn __enter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<Self>> {
+        if slf.borrow(py).0.is_shutdown() {
+            return Err(PyRuntimeError::new_err(
+                "Windows App SDK bootstrap context has already been shut down",
+            ));
+        }
+        Ok(slf)
+    }
+
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        _exc_type: &Bound<'_, PyAny>,
+        _exc_value: &Bound<'_, PyAny>,
+        _traceback: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        py.detach(|| self.0.shutdown()).map_err(map_windows_error)?;
+        Ok(false)
+    }
 }
 
 #[pyclass]
@@ -1210,25 +1243,120 @@ pub fn add_component_dll_directory(py: Python<'_>, path: &Bound<'_, PyAny>) -> P
     })
 }
 
+fn parse_winappsdk_min_version(value: &Bound<'_, PyAny>) -> PyResult<u64> {
+    use pyo3::exceptions::PyValueError;
+    use pyo3::ffi;
+    use pyo3::types::{PyBool, PyString, PyTuple};
+
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(
+            "min_version must be an int, a 'major.minor.build.revision' str, or a 4-tuple of ints, not bool",
+        ));
+    }
+    if let Ok(text) = value.cast::<PyString>() {
+        let s = text.to_str()?;
+        return dynwinrt::parse_package_version(s)
+            .map_err(|error| PyValueError::new_err(error.message()));
+    }
+    if unsafe { ffi::PyIndex_Check(value.as_ptr()) } != 0 {
+        let ptr = unsafe { ffi::PyNumber_Index(value.as_ptr()) };
+        let index = unsafe { Bound::from_owned_ptr_or_err(value.py(), ptr) }?;
+        return index.extract::<u64>().map_err(|_| {
+            PyOverflowError::new_err(
+                "min_version integer must fit in an unsigned 64-bit PACKAGE_VERSION (0..=2**64-1)",
+            )
+        });
+    }
+    if let Ok(tuple) = value.cast::<PyTuple>() {
+        if tuple.len() != 4 {
+            return Err(PyValueError::new_err(
+                "min_version tuple must have exactly 4 components: (major, minor, build, revision)",
+            ));
+        }
+        let mut parts = [0u16; 4];
+        for (idx, item) in tuple.iter().enumerate() {
+            if item.is_instance_of::<PyBool>() || unsafe { ffi::PyIndex_Check(item.as_ptr()) } == 0
+            {
+                return Err(PyTypeError::new_err(
+                    "min_version tuple components must be integers (0..=65535), not bool",
+                ));
+            }
+            let ptr = unsafe { ffi::PyNumber_Index(item.as_ptr()) };
+            let index = unsafe { Bound::from_owned_ptr_or_err(value.py(), ptr) }?;
+            parts[idx] = index.extract::<u16>().map_err(|_| {
+                PyOverflowError::new_err("min_version tuple components must be between 0 and 65535")
+            })?;
+        }
+        return Ok(dynwinrt::pack_package_version(
+            parts[0], parts[1], parts[2], parts[3],
+        ));
+    }
+    Err(PyTypeError::new_err(
+        "min_version must be None, an int, a 'major.minor.build.revision' str, or a 4-tuple of ints",
+    ))
+}
+
+fn parse_winappsdk_options(value: &Bound<'_, PyAny>) -> PyResult<u32> {
+    use pyo3::ffi;
+    use pyo3::types::PyBool;
+
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(
+            "options must be an integer or WinAppSDKInitializeOptions flag, not bool",
+        ));
+    }
+    if unsafe { ffi::PyIndex_Check(value.as_ptr()) } == 0 {
+        return Err(PyTypeError::new_err(
+            "options must be an integer or WinAppSDKInitializeOptions flag",
+        ));
+    }
+    let ptr = unsafe { ffi::PyNumber_Index(value.as_ptr()) };
+    let index = unsafe { Bound::from_owned_ptr_or_err(value.py(), ptr) }?;
+    index.extract::<u32>().map_err(|_| {
+        PyOverflowError::new_err("options must fit in an unsigned 32-bit flag mask (0..=2**32-1)")
+    })
+}
+
 #[pyfunction]
-#[pyo3(signature = (major, minor, *, bootstrap_dll_path=None))]
+#[pyo3(signature = (major, minor, *, version_tag=None, min_version=None, options=None, bootstrap_dll_path=None))]
 pub fn init_winappsdk(
     py: Python<'_>,
     major: u32,
     minor: u32,
+    version_tag: Option<String>,
+    min_version: Option<&Bound<'_, PyAny>>,
+    options: Option<&Bound<'_, PyAny>>,
     bootstrap_dll_path: Option<String>,
 ) -> PyResult<WinAppSDKContext> {
+    let min_version = match min_version {
+        Some(value) if !value.is_none() => Some(parse_winappsdk_min_version(value)?),
+        _ => None,
+    };
+    let options_flags = match options {
+        Some(value) if !value.is_none() => parse_winappsdk_options(value)?,
+        _ => dynwinrt::WinAppSdkInitializeOptions::NONE,
+    };
     py.detach(move || {
         dynwinrt::initialize_winappsdk_with_options(dynwinrt::WinAppSdkBootstrapOptions {
             major_version: major,
             minor_version: minor,
             build_version: 0,
             revision_version: 0,
+            version_tag,
+            min_version,
+            options: options_flags,
             bootstrap_dll_path,
         })
     })
     .map(WinAppSDKContext)
     .map_err(map_windows_error)
+}
+
+/// Balance one active Windows App SDK bootstrap initialization via `MddBootstrapShutdown()`.
+#[pyfunction]
+pub fn shutdown_winappsdk(py: Python<'_>) -> PyResult<()> {
+    py.detach(dynwinrt::shutdown_winappsdk)
+        .map_err(map_windows_error)
 }
 
 #[pyfunction]
@@ -6199,9 +6327,7 @@ pub fn has_package_identity() -> PyResult<bool> {
 /// before calling this function.
 #[pyfunction]
 pub fn get_winappsdk_resource_pri_path() -> PyResult<String> {
-    dynwinrt::WinAppSdkContext {}
-        .resource_pri_path()
-        .map_err(map_windows_error)
+    dynwinrt::winappsdk_resource_pri_path().map_err(map_windows_error)
 }
 
 #[pyfunction]

@@ -1,0 +1,286 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+from __future__ import annotations
+
+import ctypes
+import subprocess
+import sys
+
+import pytest
+
+import dynwinrt
+from dynwinrt import (
+    DynWinRTMethodSig,
+    DynWinRTType,
+    DynWinRTValue,
+    WinGUID,
+    get_display_id_from_monitor,
+    get_icon_from_icon_id,
+    get_icon_id_from_icon,
+    get_monitor_from_display_id,
+    get_window_from_window_id,
+    get_window_id_from_window,
+    initialize_with_window,
+)
+
+E_NOINTERFACE = -2147467262  # 0x80004002
+HRESULT_ERROR_MOD_NOT_FOUND = -2147024770  # 0x8007007E
+POINTER_MAX = (1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1
+
+
+class _IndexHandle:
+    def __init__(self, raw: int) -> None:
+        self._raw = raw
+
+    def __index__(self) -> int:
+        return self._raw
+
+
+class _FakeIdStruct:
+    def __init__(self, value: object) -> None:
+        self.value = value
+
+
+class _ProjectedWrapper:
+    def __init__(self, obj: object) -> None:
+        self._obj = obj
+
+
+def _create_uri() -> DynWinRTValue:
+    factory = DynWinRTValue.activation_factory("Windows.Foundation.Uri")
+    iid = WinGUID.parse("44A9796F-723E-4FDF-A218-033E75B0C084")
+    iface = DynWinRTType.register_interface("IUriRuntimeClassFactory", iid)
+    iface.add_method(
+        "CreateUri",
+        DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.object()),
+    )
+    cast_factory = factory.cast(iid)
+    return iface.method(6).invoke(cast_factory, [DynWinRTValue.from_hstring("https://example.com")])
+
+
+def _create_file_open_picker() -> DynWinRTValue:
+    factory = DynWinRTValue.activation_factory("Windows.Storage.Pickers.FileOpenPicker")
+    return factory.activate()
+
+
+def test_initialize_with_window_on_stock_file_open_picker_raw_and_wrapper():
+    picker = _create_file_open_picker()
+    try:
+        initialize_with_window(picker, 0)
+        initialize_with_window(picker, 0x0001_0000)
+        initialize_with_window(_ProjectedWrapper(picker), _IndexHandle(0x0001_0000))
+    finally:
+        picker.release()
+
+
+def test_initialize_with_window_e_nointerface_on_uri():
+    uri = _create_uri()
+    try:
+        with pytest.raises(OSError) as caught:
+            initialize_with_window(uri, 0x0001_0000)
+        assert caught.value.winerror == E_NOINTERFACE
+        with pytest.raises(OSError) as caught_wrapper:
+            initialize_with_window(_ProjectedWrapper(uri), 0x0001_0000)
+        assert caught_wrapper.value.winerror == E_NOINTERFACE
+    finally:
+        uri.release()
+
+
+def test_initialize_with_window_input_validation():
+    picker = _create_file_open_picker()
+    try:
+        with pytest.raises(TypeError, match="not bool"):
+            initialize_with_window(picker, True)
+        with pytest.raises(TypeError, match="SupportsIndex"):
+            initialize_with_window(picker, "0x1000")  # type: ignore[arg-type]
+        with pytest.raises(OverflowError):
+            initialize_with_window(picker, -1)
+        with pytest.raises(OverflowError):
+            initialize_with_window(picker, POINTER_MAX + 1)
+
+        with pytest.raises(TypeError):
+            initialize_with_window("not-an-object", 0)
+        with pytest.raises(TypeError, match="_obj"):
+            initialize_with_window(_ProjectedWrapper("not-a-value"), 0)
+        with pytest.raises(RuntimeError):
+            initialize_with_window(DynWinRTValue.from_i32(42), 0)
+        with pytest.raises(RuntimeError):
+            initialize_with_window(DynWinRTValue.null_value(), 0)
+    finally:
+        picker.release()
+
+    # Released receiver must fail with RuntimeError before COM dispatch.
+    with pytest.raises(RuntimeError, match="released"):
+        initialize_with_window(picker, 0)
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        get_window_id_from_window,
+        get_display_id_from_monitor,
+        get_icon_id_from_icon,
+    ],
+)
+def test_handle_to_id_validation_and_uninitialized_error(fn):
+    with pytest.raises(TypeError, match="not bool"):
+        fn(False)
+    with pytest.raises(TypeError):
+        fn("123")
+    with pytest.raises(OverflowError):
+        fn(-1)
+    with pytest.raises(OverflowError):
+        fn(POINTER_MAX + 1)
+
+    with pytest.raises(OSError) as caught:
+        fn(_IndexHandle(0x0001_0000))
+    assert caught.value.winerror == HRESULT_ERROR_MOD_NOT_FOUND
+    assert "Microsoft.Internal.FrameworkUdk.dll" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        get_window_from_window_id,
+        get_monitor_from_display_id,
+        get_icon_from_icon_id,
+    ],
+)
+def test_id_to_handle_validation_and_uninitialized_error(fn):
+    with pytest.raises(TypeError, match="not bool"):
+        fn(True)
+    with pytest.raises(TypeError):
+        fn("123")
+    with pytest.raises(TypeError, match="not bool"):
+        fn(_FakeIdStruct(True))
+    with pytest.raises(OverflowError):
+        fn(-1)
+    with pytest.raises(OverflowError):
+        fn(1 << 64)
+    with pytest.raises(OverflowError):
+        fn(_FakeIdStruct(-5))
+    with pytest.raises(OverflowError):
+        fn(_FakeIdStruct(1 << 64))
+
+    for candidate in (0, _IndexHandle(0x1000C), _FakeIdStruct(0x1000C)):
+        with pytest.raises(OSError) as caught:
+            fn(candidate)
+        assert caught.value.winerror == HRESULT_ERROR_MOD_NOT_FOUND
+        assert "Microsoft.Internal.FrameworkUdk.dll" in str(caught.value)
+
+
+def test_desktop_interop_and_bootstrap_mypy_strict(tmp_path):
+    positive = tmp_path / "positive.py"
+    positive.write_text(
+        """
+from __future__ import annotations
+import dynwinrt
+
+class FakeWindowId:
+    value: int
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+def ok(obj: object, hwnd: int, wid: FakeWindowId) -> None:
+    dynwinrt.initialize_with_window(obj, hwnd)
+    w_id: int = dynwinrt.get_window_id_from_window(hwnd)
+    h1: int = dynwinrt.get_window_from_window_id(w_id)
+    h2: int = dynwinrt.get_window_from_window_id(wid)
+    d_id: int = dynwinrt.get_display_id_from_monitor(h1)
+    h3: int = dynwinrt.get_monitor_from_display_id(d_id)
+    i_id: int = dynwinrt.get_icon_id_from_icon(h2)
+    h4: int = dynwinrt.get_icon_from_icon_id(i_id)
+    flags = (
+        dynwinrt.WinAppSDKInitializeOptions.ON_NO_MATCH_SHOW_UI
+        | dynwinrt.WinAppSDKInitializeOptions.ON_PACKAGE_IDENTITY_NOOP
+    )
+    with dynwinrt.init_winappsdk(
+        1,
+        8,
+        version_tag="preview1",
+        min_version=(8000, 1, 2, 3),
+        options=flags,
+    ) as ctx:
+        _pri: str = ctx.resource_pri_path()
+        _closed: bool = ctx.is_shutdown
+        ctx.shutdown()
+    dynwinrt.shutdown_winappsdk()
+    _ = (h3, h4)
+""",
+        encoding="utf-8",
+    )
+    negative = tmp_path / "negative.py"
+    negative.write_text(
+        """
+from __future__ import annotations
+import dynwinrt
+
+def bad(obj: object) -> None:
+    dynwinrt.initialize_with_window(obj, "not-an-int")  # type: ignore[arg-type]
+    dynwinrt.get_window_id_from_window("bad")  # type: ignore[arg-type]
+    dynwinrt.get_window_from_window_id("bad")  # type: ignore[arg-type]
+    dynwinrt.init_winappsdk(1, 8, min_version=(1, 2, 3))  # type: ignore[arg-type]
+    dynwinrt.init_winappsdk(1)  # type: ignore[call-overload]
+""",
+        encoding="utf-8",
+    )
+    for script in (positive, negative):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "mypy",
+                "--strict",
+                "--warn-unused-ignores",
+                "--no-incremental",
+                "--cache-dir",
+                str(tmp_path / "mypy_cache"),
+                str(script),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert result.returncode == 0, f"{script.name}:\n{result.stdout}\n{result.stderr}"
+
+    # Verify with pyright when installed (or required via DYNWINRT_REQUIRE_PYRIGHT=1).
+    import importlib.util
+    import os
+
+    if importlib.util.find_spec("pyright") is not None or os.environ.get("DYNWINRT_REQUIRE_PYRIGHT") == "1":
+        pyright_pos = subprocess.run(
+            [sys.executable, "-m", "pyright", "--pythonpath", sys.executable, str(positive)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert pyright_pos.returncode == 0, (
+            f"pyright positive:\n{pyright_pos.stdout}\n{pyright_pos.stderr}"
+        )
+
+        negative_raw = tmp_path / "negative_raw.py"
+        negative_raw.write_text(
+            """
+from __future__ import annotations
+import dynwinrt
+
+def bad(obj: object) -> None:
+    dynwinrt.initialize_with_window(obj, "not-an-int")
+    dynwinrt.get_window_id_from_window("bad")
+    dynwinrt.get_window_from_window_id("bad")
+    dynwinrt.init_winappsdk(1, 8, min_version=(1, 2, 3))
+    dynwinrt.init_winappsdk(1)
+""",
+            encoding="utf-8",
+        )
+        pyright_neg = subprocess.run(
+            [sys.executable, "-m", "pyright", "--pythonpath", sys.executable, str(negative_raw)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert pyright_neg.returncode != 0, (
+            f"pyright negative unexpectedly passed:\n{pyright_neg.stdout}"
+        )
+        assert "5 errors" in pyright_neg.stdout, pyright_neg.stdout
