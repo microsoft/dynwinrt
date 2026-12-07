@@ -40,12 +40,14 @@ from collections.abc import (
     ValuesView,
 )
 from datetime import datetime, timedelta
-from enum import IntEnum
+from enum import Enum, IntEnum
 from importlib import import_module as _import_module
 from typing import (
     TYPE_CHECKING,
     Any,
     ClassVar,
+    Final,
+    Literal,
     Self,
     SupportsFloat,
     SupportsIndex,
@@ -351,6 +353,13 @@ class _WinRTGeometry:
         return (type(self), self._values())
 
 
+class _UnsetType(Enum):
+    _UNSET = 0
+
+
+_UNSET: Final = _UnsetType._UNSET
+
+
 class Point(_WinRTGeometry):
     """An immutable ``Windows.Foundation.Point`` that boxes as ``PropertyType.Point``."""
 
@@ -372,6 +381,18 @@ class Point(_WinRTGeometry):
     @property
     def y(self) -> float:
         return self._y
+
+    def __replace__(
+        self,
+        /,
+        *,
+        x: float | Literal[_UnsetType._UNSET] = _UNSET,
+        y: float | Literal[_UnsetType._UNSET] = _UNSET,
+    ) -> Self:
+        return type(self)(
+            self._x if x is _UNSET else x,
+            self._y if y is _UNSET else y,
+        )
 
 
 class Size(_WinRTGeometry):
@@ -395,6 +416,18 @@ class Size(_WinRTGeometry):
     @property
     def height(self) -> float:
         return self._height
+
+    def __replace__(
+        self,
+        /,
+        *,
+        width: float | Literal[_UnsetType._UNSET] = _UNSET,
+        height: float | Literal[_UnsetType._UNSET] = _UNSET,
+    ) -> Self:
+        return type(self)(
+            self._width if width is _UNSET else width,
+            self._height if height is _UNSET else height,
+        )
 
 
 class Rect(_WinRTGeometry):
@@ -432,6 +465,22 @@ class Rect(_WinRTGeometry):
     @property
     def height(self) -> float:
         return self._height
+
+    def __replace__(
+        self,
+        /,
+        *,
+        x: float | Literal[_UnsetType._UNSET] = _UNSET,
+        y: float | Literal[_UnsetType._UNSET] = _UNSET,
+        width: float | Literal[_UnsetType._UNSET] = _UNSET,
+        height: float | Literal[_UnsetType._UNSET] = _UNSET,
+    ) -> Self:
+        return type(self)(
+            self._x if x is _UNSET else x,
+            self._y if y is _UNSET else y,
+            self._width if width is _UNSET else width,
+            self._height if height is _UNSET else height,
+        )
 
 
 # ----------------------------------------------------------------------

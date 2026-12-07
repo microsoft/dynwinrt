@@ -37,6 +37,7 @@ from collections.abc import (
 )
 from datetime import datetime as _datetime, timedelta as _timedelta, timezone as _timezone
 from contextvars import ContextVar as _ContextVar, copy_context as _copy_context
+from enum import IntEnum as _IntEnum
 from operator import index as _index
 from threading import current_thread as _thread_current_thread, local as _thread_local
 from types import TracebackType as _TracebackType
@@ -49,7 +50,19 @@ _T = _TypeVar('_T', covariant=True)
 _P = _TypeVar('_P', covariant=True)
 _WINRT_EPOCH = _datetime(1601, 1, 1, tzinfo=_timezone.utc)
 
+class AsyncStatus(_IntEnum):
+    Started = 0
+    Completed = 1
+    Canceled = 2
+    Error = 3
+
 class WinRTAsync(_Awaitable[_T], _Protocol[_T]):
+    @property
+    def id(self) -> int: ...
+    @property
+    def status(self) -> AsyncStatus: ...
+    @property
+    def error_code(self) -> int: ...
     def wait(self) -> _T: ...
     def cancel(self) -> None: ...
     def release(self) -> None: ...
@@ -1006,6 +1019,7 @@ _Coroutine.register(_DynWinRTAsyncWithProgress)
             c"
 __all__ = [name for name in __all__ if not name.startswith('_')]
 for _name in (
+   'AsyncStatus',
    'WinRTAsync',
    'WinRTAsyncWithProgress',
    'WinRTCoroutine',

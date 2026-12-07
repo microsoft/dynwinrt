@@ -152,6 +152,10 @@ pub(super) fn generate_struct_helpers(context: &PythonProjectionContext, s: &Typ
         "    __slots__ = {}\n",
         py_string_tuple_literal(&slot_names)
     ));
+    out.push_str(&format!(
+        "    __match_args__ = {}\n",
+        py_string_tuple_literal(&field_names)
+    ));
     out.push('\n');
     if fields.is_empty() {
         out.push_str("    def __init__(self):\n");
@@ -224,6 +228,12 @@ pub(super) fn generate_struct_helpers(context: &PythonProjectionContext, s: &Typ
     out.push_str(&format!(
         "        return {}\n",
         py_struct_repr_expr(&field_names)
+    ));
+    out.push('\n');
+    let struct_replace = context.support_symbol_reference(PythonSupportSymbol::StructReplace);
+    out.push_str("    def __replace__(self, /, **changes: object) -> 'Self':\n");
+    out.push_str(&format!(
+        "        return {struct_replace}(self, self.__match_args__, changes)\n"
     ));
     out.push('\n');
 

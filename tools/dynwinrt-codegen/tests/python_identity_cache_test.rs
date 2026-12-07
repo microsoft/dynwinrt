@@ -63,7 +63,9 @@ fn runtime_class_generation_uses_projected_identity_cache() {
         "missing projected cache registration:\n{runtime}"
     );
     assert!(
-        runtime.contains("def _from_native(cls, obj: DynWinRTValue):\n        return cls(obj)"),
+        runtime.contains(
+            "def _from_native(cls, obj: DynWinRTValue):\n        return _dynwinrt_projected_from_native(cls, obj, '_set_native')"
+        ),
         "missing cached _from_native helper:\n{runtime}"
     );
 }

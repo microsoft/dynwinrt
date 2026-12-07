@@ -675,7 +675,7 @@ fn apartment_mismatch_error(action: &str, owner: NativeOwner, current: NativeOwn
     }
 }
 
-fn ensure_native_access_thread(
+pub(crate) fn ensure_native_access_thread(
     owner: Option<NativeOwner>,
     release_any_thread: bool,
     name: &str,

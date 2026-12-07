@@ -7,6 +7,25 @@
 use crate::meta::{InterfaceMeta, MethodMeta};
 use crate::types::TypeMeta;
 
+use super::naming::{PythonProjectionContext, PythonSupportSymbol};
+
+pub(crate) fn py_deprecated_decorator(
+    context: &PythonProjectionContext,
+    indent: &str,
+    deprecated: Option<&str>,
+    stacklevel: Option<u8>,
+) -> String {
+    let Some(message) = deprecated else {
+        return String::new();
+    };
+    let sym = context.support_symbol_reference(PythonSupportSymbol::Deprecated);
+    let escaped = serde_json::to_string(message).expect("serialize deprecation message");
+    match stacklevel {
+        Some(level) => format!("{indent}@{sym}({escaped}, stacklevel={level})\n"),
+        None => format!("{indent}@{sym}({escaped})\n"),
+    }
+}
+
 pub(super) const ICLOSABLE_IID: &str = "30d5a829-7fa4-4026-83bb-d75bae4ea99e";
 
 pub(super) fn is_closable(interface: &InterfaceMeta) -> bool {

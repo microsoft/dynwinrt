@@ -958,7 +958,7 @@ pub(crate) fn py_wrap_arg(name: &str, typ: &TypeMeta, context: &PythonProjection
         TypeMeta::Array(inner) => format!(
             "_dynwinrt_array({}, lambda item: {}, {}, {})",
             name,
-            py_wrap_native_value("item", inner, context),
+            py_wrap_array_item("item", inner, context),
             py_dynwinrt_type(inner),
             if matches!(inner.as_ref(), TypeMeta::U8) {
                 "True"
@@ -1025,7 +1025,7 @@ pub(crate) fn py_wrap_native_value(
         TypeMeta::Array(inner) => format!(
             "_dynwinrt_array({}, lambda item: {}, {}, {})",
             name,
-            py_wrap_native_value("item", inner, context),
+            py_wrap_array_item("item", inner, context),
             py_dynwinrt_type(inner),
             if matches!(inner.as_ref(), TypeMeta::U8) {
                 "True"
@@ -1035,6 +1035,27 @@ pub(crate) fn py_wrap_native_value(
         ),
         _ => panic!("unsupported Python value type: {:?}", typ),
     }
+}
+
+fn py_wrap_array_item(name: &str, inner: &TypeMeta, context: &PythonProjectionContext) -> String {
+    if ireference_inner_type(inner).is_some() {
+        return py_wrap_arg(name, inner, context);
+    }
+    if let Some(delegate) = super::delegates::py_delegate_input_arg("item", inner, context) {
+        return format!(
+            "{}({name}, lambda item: {}, True, 'array element')",
+            context.support_symbol_reference(PythonSupportSymbol::CollectionItem),
+            delegate
+        );
+    }
+    if super::nullability::may_project_none(inner) {
+        return format!(
+            "{}({name}, lambda item: {}, True, 'array element')",
+            context.support_symbol_reference(PythonSupportSymbol::CollectionItem),
+            py_wrap_arg("item", inner, context)
+        );
+    }
+    py_wrap_native_value(name, inner, context)
 }
 
 /// Wrap one Python collection item through the shared runtime validator.
@@ -1380,7 +1401,7 @@ pub(crate) fn py_convert_return(
             let projected_name = context.projected_name_for_type(typ);
             let wrapper = py_runtime_type_symbol(context, typ, &projected_name);
             format!(
-                "(lambda value: None if value.is_null() else {}(value))({})",
+                "(lambda value: None if value.is_null() else {}._from_native(value))({})",
                 wrapper, expr
             )
         }
@@ -1557,6 +1578,9 @@ pub(crate) fn py_convert_array_return(
                     arr_expr
                 )
             }
+        }
+        TypeMeta::RuntimeClass { .. } | TypeMeta::Interface { .. } => {
+            format!("[None if v.is_null() else v for v in {arr_expr}.to_values()]")
         }
         _ => format!("{}.to_values()", arr_expr),
     }

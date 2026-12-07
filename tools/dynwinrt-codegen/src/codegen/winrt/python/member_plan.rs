@@ -337,6 +337,29 @@ impl<'a> ScopePlan<'a> {
         &self.aliases
     }
 
+    /// True when `target` is defined by a multi-candidate group in this scope
+    /// whose candidates all share the same deprecation message (so the
+    /// deprecation decorator sits on the public dispatcher instead of `target`).
+    pub(crate) fn is_target_suppressed_by_uniform_group(&self, target: &str) -> bool {
+        self.groups.iter().any(|group| {
+            group.candidates.len() > 1
+                && group
+                    .candidates
+                    .first()
+                    .and_then(|c| c.method.deprecated.as_deref())
+                    .is_some_and(|first| {
+                        group
+                            .candidates
+                            .iter()
+                            .all(|c| c.method.deprecated.as_deref() == Some(first))
+                    })
+                && group
+                    .candidates
+                    .iter()
+                    .any(|c| c.define && c.attribute == target)
+        })
+    }
+
     /// CLR names that kept their previous Python names because of a collision.
     #[cfg(test)]
     pub(crate) fn fallbacks(&self) -> &[String] {

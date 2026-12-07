@@ -783,7 +783,7 @@ fn static_events_callback_parameters_and_setters_project_callables() {
         command.contains(
             "'UICommandInvokedHandler_PARAM_TYPES'), lambda __p0__: (\
              (lambda value: None if value.is_null() else \
-             _dynwinrt_symbol('windows__ui__popups__iui_command', 'IUICommand')(value))(__p0__),)"
+             _dynwinrt_symbol('windows__ui__popups__iui_command', 'IUICommand')._from_native(value))(__p0__),)"
         ),
         "{command}"
     );

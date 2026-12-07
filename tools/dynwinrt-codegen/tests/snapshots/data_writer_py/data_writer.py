@@ -230,10 +230,10 @@ class DataWriter(_RuntimeClassBase):
         return _dynwinrt_track_projected(_DynWinRTAsync(_IDataWriter.method(30).invoke(self._obj, []), lambda value: value.to_bool()), 'WinRTAsync')
 
     def detach_buffer(self) -> IBuffer | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__storage__streams__i_buffer', 'IBuffer')(value))(_IDataWriter.method(31).invoke(self._obj, []))
+        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__storage__streams__i_buffer', 'IBuffer')._from_native(value))(_IDataWriter.method(31).invoke(self._obj, []))
 
     def detach_stream(self) -> IOutputStream | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__storage__streams__i_output_stream', 'IOutputStream')(value))(_IDataWriter.method(32).invoke(self._obj, []))
+        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__storage__streams__i_output_stream', 'IOutputStream')._from_native(value))(_IDataWriter.method(32).invoke(self._obj, []))
 
     @unicode_encoding.setter
     def unicode_encoding(self, value: 'UnicodeEncoding'):

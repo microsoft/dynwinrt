@@ -226,17 +226,33 @@ pub fn package_structs(
     classes: &[crate::meta::ClassMeta],
     interfaces: &[crate::meta::InterfaceMeta],
 ) -> Vec<crate::types::TypeMeta> {
+    package_structs_with_explicit(classes, interfaces, &[])
+}
+
+pub fn package_structs_with_explicit(
+    classes: &[crate::meta::ClassMeta],
+    interfaces: &[crate::meta::InterfaceMeta],
+    explicit_structs: &[crate::types::TypeMeta],
+) -> Vec<crate::types::TypeMeta> {
     use crate::codegen::winrt::shared::structs::{
         collect_used_structs_from_class_and_callbacks, collect_used_structs_from_iface,
+        collect_used_structs_from_type,
     };
     use crate::types::TypeMeta;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashSet};
+
+    let mut explicit_collected = Vec::new();
+    let mut seen = HashSet::new();
+    for typ in explicit_structs {
+        collect_used_structs_from_type(typ, &mut seen, &mut explicit_collected);
+    }
 
     let mut structs = BTreeMap::new();
     for typ in classes
         .iter()
         .flat_map(collect_used_structs_from_class_and_callbacks)
         .chain(interfaces.iter().flat_map(collect_used_structs_from_iface))
+        .chain(explicit_collected)
     {
         if let TypeMeta::Struct {
             namespace, name, ..
@@ -268,6 +284,14 @@ pub fn package_struct_identities(
 pub fn validate_struct_symbol_uniqueness(
     classes: &[crate::meta::ClassMeta],
     interfaces: &[crate::meta::InterfaceMeta],
+) -> Result<(), String> {
+    validate_struct_symbol_uniqueness_with_explicit(classes, interfaces, &[])
+}
+
+pub fn validate_struct_symbol_uniqueness_with_explicit(
+    classes: &[crate::meta::ClassMeta],
+    interfaces: &[crate::meta::InterfaceMeta],
+    explicit_structs: &[crate::types::TypeMeta],
 ) -> Result<(), String> {
     use crate::codegen::winrt::shared::structs::{
         collect_used_structs_from_class_and_callbacks, collect_used_structs_from_iface,
@@ -312,7 +336,7 @@ pub fn validate_struct_symbol_uniqueness(
             collect_used_structs_from_iface(interface),
         )?;
     }
-    for typ in package_structs(classes, interfaces) {
+    for typ in package_structs_with_explicit(classes, interfaces, explicit_structs) {
         let TypeMeta::Struct {
             namespace, name, ..
         } = &typ
