@@ -356,6 +356,8 @@ pub struct ProjectedEnumMember {
 
 #[derive(Clone)]
 pub struct ProjectedOverridableMethod {
+    pub interface_iid: String,
+    pub vtable_index: usize,
     pub name: String,
     pub js_body: String,
     pub dts_signature: String,

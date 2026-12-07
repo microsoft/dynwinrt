@@ -639,6 +639,23 @@ function disposeComposedInstance(value) {\n\
   }\n\
   if (firstError !== undefined) throw firstError;\n\
 }\n\
+const disposedClosableComposed = new WeakSet();\n\
+function disposeClosableComposedInstance(value) {\n\
+  if (!isObjectLike(value)) return;\n\
+  let closeError;\n\
+  const obj = value._obj;\n\
+  const objNull = isObjectLike(obj) && typeof obj.isNull === 'function' && obj.isNull();\n\
+  if (!disposedClosableComposed.has(value) && !objNull && typeof value.close === 'function') {\n\
+    disposedClosableComposed.add(value);\n\
+    try { value.close(); }\n\
+    catch (error) { closeError = error; }\n\
+  }\n\
+  let disposeError;\n\
+  try { disposeComposedInstance(value); }\n\
+  catch (error) { disposeError = error; }\n\
+  if (closeError !== undefined) throw closeError;\n\
+  if (disposeError !== undefined) throw disposeError;\n\
+}\n\
 function withBaseCast(obj, iid, fn) {\n\
   const base = obj.castBase(iid);\n\
   try { return fn(base); }\n\
@@ -675,8 +692,21 @@ function composeWinRtSubclass(self, baseCtor, className, allNames, specs, PlanCt
     : new Set();\n\
   if (overridden.size > 0) {\n\
     const supported = new Set();\n\
+    const ambiguous = new Set();\n\
     for (const spec of specs) {\n\
-      for (const m of spec.methods) supported.add(m.name);\n\
+      for (const m of spec.methods) {\n\
+        if (typeof m.name !== 'string') continue;\n\
+        if (m.ambiguous || supported.has(m.name)) {\n\
+          ambiguous.add(m.name);\n\
+          supported.delete(m.name);\n\
+        } else if (!ambiguous.has(m.name)) {\n\
+          supported.add(m.name);\n\
+        }\n\
+      }\n\
+    }\n\
+    const conflicting = [...overridden].filter(n => ambiguous.has(n)).sort();\n\
+    if (conflicting.length > 0) {\n\
+      throw new TypeError(`${className} native override is ambiguous across multiple overridable interfaces: ${conflicting.join(', ')}`);\n\
     }\n\
     const unsupported = [...overridden].filter(n => !supported.has(n)).sort();\n\
     if (unsupported.length > 0) {\n\
@@ -690,7 +720,7 @@ function composeWinRtSubclass(self, baseCtor, className, allNames, specs, PlanCt
       const slots = [];\n\
       const slotMap = new Map();\n\
       for (const m of spec.methods) {\n\
-        if (overridden.has(m.name)) {\n\
+        if (typeof m.name === 'string' && !m.ambiguous && overridden.has(m.name)) {\n\
           slots.push(m.slot);\n\
           slotMap.set(m.slot, m);\n\
         }\n\
@@ -810,6 +840,7 @@ exports.getCompositionOwner = getCompositionOwner;\n\
 exports.disposeComposition = disposeComposition;\n\
 exports.disposeCompositionOwner = disposeCompositionOwner;\n\
 exports.disposeComposedInstance = disposeComposedInstance;\n\
+exports.disposeClosableComposedInstance = disposeClosableComposedInstance;\n\
 exports.withBaseCast = withBaseCast;\n\
 exports.assertNoNativeOverrides = assertNoNativeOverrides;\n\
 exports.composeWinRtSubclass = composeWinRtSubclass;\n\
@@ -822,7 +853,7 @@ exports.projectOwnedValues = projectOwnedValues;\n";
 
 pub fn lifetime_module_dts(runtime_import: &str) -> String {
     format!(
-        "import type {{ DynWinRtCompositionOwner, DynWinRtObject, DynWinRtValue }} from '{runtime_import}';\n\
+        "import type {{ DynWinRtObject, DynWinRtValue }} from '{runtime_import}';\n\
 export declare function trackProjectedValue<T extends object>(value: T, typeName: string): T;\n\
 export declare function withoutProjectedLifetimeScope<T>(fn: () => T): T;\n\
 export declare function castProjectedValue<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
@@ -858,10 +889,21 @@ export type ProjectedLifetimeScope = {{\n\
 export declare function createProjectedLifetimeScope(): ProjectedLifetimeScope;\n\
 export declare function isTypedArray(value: unknown, tag: string): boolean;\n\
 /**\n\
+ * Non-owning lifecycle and diagnostics controller returned by `getCompositionOwner()`\n\
+ * for a composed WinRT subclass instance with active native overrides.\n\
+ */\n\
+export type ProjectedCompositionOwner = {{\n\
+  disconnect(): void;\n\
+  dispose(): void;\n\
+  readonly isClosed: boolean;\n\
+  readonly isAlive: boolean;\n\
+  takeError(): string | null;\n\
+}} & _DisposableProjectedLifetimeScope;\n\
+/**\n\
  * Return the composition owner controller for a composed WinRT subclass instance\n\
  * with native overrides, or `null` if the instance has no active native overrides.\n\
  */\n\
-export declare function getCompositionOwner(value: DynWinRtObject): DynWinRtCompositionOwner | null;\n\
+export declare function getCompositionOwner(value: DynWinRtObject): ProjectedCompositionOwner | null;\n\
 /**\n\
  * Disconnect any active native override callbacks on a composed WinRT subclass instance\n\
  * without releasing `value._obj`. Idempotent.\n\
@@ -871,7 +913,7 @@ export declare function disposeComposition(value: DynWinRtObject): void;\n"
 }
 
 pub const LIFETIME_MODULE_DTS: &str = "\
-import type { DynWinRtCompositionOwner, DynWinRtObject, DynWinRtValue } from '@microsoft/dynwinrt';\n\
+import type { DynWinRtObject, DynWinRtValue } from '@microsoft/dynwinrt';\n\
 export declare function trackProjectedValue<T extends object>(value: T, typeName: string): T;\n\
 export declare function withoutProjectedLifetimeScope<T>(fn: () => T): T;\n\
 export declare function castProjectedValue<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
@@ -907,10 +949,21 @@ export type ProjectedLifetimeScope = {\n\
 export declare function createProjectedLifetimeScope(): ProjectedLifetimeScope;\n\
 export declare function isTypedArray(value: unknown, tag: string): boolean;\n\
 /**\n\
+ * Non-owning lifecycle and diagnostics controller returned by `getCompositionOwner()`\n\
+ * for a composed WinRT subclass instance with active native overrides.\n\
+ */\n\
+export type ProjectedCompositionOwner = {\n\
+  disconnect(): void;\n\
+  dispose(): void;\n\
+  readonly isClosed: boolean;\n\
+  readonly isAlive: boolean;\n\
+  takeError(): string | null;\n\
+} & _DisposableProjectedLifetimeScope;\n\
+/**\n\
  * Return the composition owner controller for a composed WinRT subclass instance\n\
  * with native overrides, or `null` if the instance has no active native overrides.\n\
  */\n\
-export declare function getCompositionOwner(value: DynWinRtObject): DynWinRtCompositionOwner | null;\n\
+export declare function getCompositionOwner(value: DynWinRtObject): ProjectedCompositionOwner | null;\n\
 /**\n\
  * Disconnect any active native override callbacks on a composed WinRT subclass instance\n\
  * without releasing `value._obj`. Idempotent.\n\

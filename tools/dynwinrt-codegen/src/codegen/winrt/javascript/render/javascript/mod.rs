@@ -155,6 +155,7 @@ fn render_esm(file: &ProjectedFile) -> String {
         "disposeComposition",
         "disposeCompositionOwner",
         "disposeComposedInstance",
+        "disposeClosableComposedInstance",
         "withBaseCast",
         "assertNoNativeOverrides",
         "composeWinRtSubclass",
@@ -374,9 +375,9 @@ fn render_class_js(out: &mut String, class: &ProjectedClass) {
     }
     if class.is_closable && class.composable.is_some() {
         let define_dispose = ref_marker("defineSymbolDispose");
-        let dispose_owner = ref_marker("disposeCompositionOwner");
+        let dispose_closable = ref_marker("disposeClosableComposedInstance");
         out.push_str(&format!(
-            "    static {{ {define_dispose}(this, function () {{ try {{ this.close(); }} finally {{ {dispose_owner}(this); }} }}); }}\n"
+            "    static {{ {define_dispose}(this, function () {{ {dispose_closable}(this); }}); }}\n"
         ));
     } else if class.is_closable {
         let define_dispose = ref_marker("defineSymbolDispose");

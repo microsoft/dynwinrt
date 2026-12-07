@@ -389,7 +389,10 @@ interfaces:
 - **Protected constructors (`ProtectedComposition`)** emit `protected constructor(...)`
   in `.d.ts` (blocking direct `new Base()` at compile time) and throw `TypeError`
   at runtime when `new.target === Base`, while allowing subclasses to invoke
-  `super(...)`.
+  `super(...)`. On classes that expose both public and distinct protected
+  constructors, `.d.ts` emits all supported overloads (since TypeScript cannot
+  mix `public` and `protected` constructor modifiers on one class) and direct
+  calls to protected overloads fail closed at runtime via `new.target`.
 - **Public composable classes (`PublicComposition`)** keep the zero-overhead
   direct path (`outer = null`) for `new Base(...)`, and automatically aggregate
   a native outer (`DynamicOuter` when overrides are present, or `GenericOuter`

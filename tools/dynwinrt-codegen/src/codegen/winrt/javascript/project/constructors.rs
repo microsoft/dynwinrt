@@ -418,22 +418,18 @@ fn constructor_dispatch(
         params
     };
 
-    let (overloads, protected_overloads) = if has_public {
-        (
-            supported
-                .iter()
-                .copied()
-                .filter(|&index| !candidates[index].is_protected)
-                .map(format_overload)
-                .collect(),
-            Vec::new(),
-        )
-    } else {
-        (
-            Vec::new(),
-            supported.iter().copied().map(format_overload).collect(),
-        )
-    };
+    let overloads = supported
+        .iter()
+        .copied()
+        .filter(|&index| !candidates[index].is_protected)
+        .map(format_overload)
+        .collect();
+    let protected_overloads = supported
+        .iter()
+        .copied()
+        .filter(|&index| candidates[index].is_protected)
+        .map(format_overload)
+        .collect();
 
     let project_obj_expr = if let Some(ref di) = class.default_interface
         && !di.iid.is_empty()

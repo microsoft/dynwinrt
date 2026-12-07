@@ -420,36 +420,36 @@ fn render_required_iface_dts(out: &mut String, ri: &ProjectedRequiredIface) {
 fn render_member_dts(out: &mut String, member: &ProjectedMember) {
     match member {
         ProjectedMember::Constructor(ctor) => {
+            let format_params = |overload: &[ProjectedParam]| {
+                overload
+                    .iter()
+                    .map(|param| {
+                        if param.optional {
+                            format!("{}?: {}", param.name, param.ts_type)
+                        } else {
+                            format!("{}: {}", param.name, param.ts_type)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             if !ctor.overloads.is_empty() {
                 for overload in &ctor.overloads {
-                    let params = overload
-                        .iter()
-                        .map(|param| {
-                            if param.optional {
-                                format!("{}?: {}", param.name, param.ts_type)
-                            } else {
-                                format!("{}: {}", param.name, param.ts_type)
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    out.push_str(&format!("    constructor({});\n", params));
+                    out.push_str(&format!("    constructor({});\n", format_params(overload)));
+                }
+                if !ctor.protected_overloads.is_empty() {
+                    for overload in &ctor.protected_overloads {
+                        out.push_str("    /** Protected composable constructor: direct instantiation throws TypeError at runtime; subclass to invoke via `super()`. */\n");
+                        out.push_str(&format!("    constructor({});\n", format_params(overload)));
+                    }
                 }
             } else if !ctor.protected_overloads.is_empty() {
                 out.push_str("    /** Protected composable constructor: direct instantiation throws TypeError; subclass to invoke via `super()`. */\n");
                 for overload in &ctor.protected_overloads {
-                    let params = overload
-                        .iter()
-                        .map(|param| {
-                            if param.optional {
-                                format!("{}?: {}", param.name, param.ts_type)
-                            } else {
-                                format!("{}: {}", param.name, param.ts_type)
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    out.push_str(&format!("    protected constructor({});\n", params));
+                    out.push_str(&format!(
+                        "    protected constructor({});\n",
+                        format_params(overload)
+                    ));
                 }
             } else {
                 out.push_str("    private constructor();\n");

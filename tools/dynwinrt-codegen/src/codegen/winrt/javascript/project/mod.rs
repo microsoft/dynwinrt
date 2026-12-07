@@ -1518,6 +1518,28 @@ pub fn project_class(
                 _ => None,
             })
             .collect();
+        let existing_member_names = all_class_member_names.clone();
+        let mut override_name_interfaces: HashMap<String, HashSet<String>> = HashMap::new();
+        for (iface_idx, iface) in class.overridable_interfaces.iter().enumerate() {
+            let iface_key = if !iface.iid.is_empty() {
+                iface.iid.to_ascii_lowercase()
+            } else {
+                format!("#{iface_idx}:{}", iface.name)
+            };
+            for method in &iface.methods {
+                let name = super::implementation::overridable_method_name(method);
+                override_name_interfaces
+                    .entry(name)
+                    .or_default()
+                    .insert(iface_key.clone());
+            }
+        }
+        let ambiguous_override_names: HashSet<String> = override_name_interfaces
+            .into_iter()
+            .filter(|(_, ifaces)| ifaces.len() > 1)
+            .map(|(name, _)| name)
+            .collect();
+
         let mut all_override_names: Vec<String> = class
             .overridable_interfaces
             .iter()
@@ -1532,6 +1554,7 @@ pub fn project_class(
         let mut declarations = String::new();
         let mut spec_exprs = Vec::new();
         let mut base_methods = Vec::new();
+        let mut emitted_base_slots: HashSet<(String, usize)> = HashSet::new();
         let mut override_uses_structs = false;
         let mut override_uses_arrays = false;
 
@@ -1543,8 +1566,12 @@ pub fn project_class(
                 known_types,
                 &all_delegate_names,
                 &iid_var,
+                &ambiguous_override_names,
+                &existing_member_names,
             ) {
-                base_slot_tables.push(proj.base_slot_table);
+                if !proj.base_slot_table.is_empty() {
+                    base_slot_tables.push(proj.base_slot_table);
+                }
                 if !proj.support_code.is_empty() {
                     support_code.push_str(&proj.support_code);
                     support_code.push('\n');
@@ -1556,7 +1583,13 @@ pub fn project_class(
                 override_uses_structs |= proj.uses_structs;
                 override_uses_arrays |= proj.uses_arrays;
                 for method in proj.methods {
-                    if all_class_member_names.insert(method.name.clone()) {
+                    let slot_key = (
+                        method.interface_iid.to_ascii_lowercase(),
+                        method.vtable_index,
+                    );
+                    if emitted_base_slots.insert(slot_key)
+                        && all_class_member_names.insert(method.name.clone())
+                    {
                         base_methods.push(method);
                     }
                 }

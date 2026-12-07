@@ -748,11 +748,22 @@ impl Projector<'_> {
         let array_fn = self.array_fn();
         if let Some(inner) = ireference_inner_type(&typ.metadata) {
             let inner = validate_type(inner, false).expect("validated IReference");
+            let boxed = if self.hoisted {
+                format!(
+                    "((_p) => {{ try {{ return DynWinRtValue.boxReference(_p, {}); }} finally {{ _p.release?.(); }} }})({})",
+                    self.native(&inner),
+                    self.write(&inner, "v", label, None),
+                )
+            } else {
+                format!(
+                    "DynWinRtValue.boxReference({}, {})",
+                    self.write(&inner, "v", label, None),
+                    self.native(&inner),
+                )
+            };
             return format!(
-                "((v) => v === null ? DynWinRtValue.nullValue() : (v instanceof DynWinRtValue || v?._obj instanceof DynWinRtValue) ? {} : DynWinRtValue.boxReference({}, {}))({value})",
+                "((v) => v === null ? DynWinRtValue.nullValue() : (v instanceof DynWinRtValue || v?._obj instanceof DynWinRtValue) ? {} : {boxed})({value})",
                 self.reference_call("v", label),
-                self.write(&inner, "v", label, None),
-                self.native(&inner)
             );
         }
         match &typ.abi {
@@ -1738,6 +1749,8 @@ pub(crate) fn project_overridable_interface(
     known: &HashSet<String>,
     delegate_type_names: &HashSet<String>,
     iid_var: &str,
+    ambiguous_names: &HashSet<String>,
+    existing_member_names: &HashSet<String>,
 ) -> Result<ComposableOverrideProjection, String> {
     let plan = shared_overridable_interface(iface)?;
     let projector = Projector {
@@ -1827,6 +1840,18 @@ pub(crate) fn project_overridable_interface(
         let label = format!("{}.{}", plan.name, method_name);
         let names = projector.output_names(method)?;
         let sig_expr = projector.signature(method);
+        if ambiguous_names.contains(&method_name) || existing_member_names.contains(&method_name) {
+            // Retain the complete contiguous vtable signature so DynamicOuter can
+            // forward un-overridden calls cleanly to inner, while refusing ambiguous
+            // override binding and omitting any conflicting `super` base method.
+            method_specs.push(format!(
+                "{{ slot: {slot}, abiName: {}, name: {}, ambiguous: true, arity: {}, sig: () => {sig_expr} }}",
+                quote(&method.name),
+                quote(&method_name),
+                method.input_count,
+            ));
+            continue;
+        }
         base_slots.push(format!("    {slot}: {sig_expr}.bindSlot({slot}),"));
 
         // --- Reverse dispatch (native -> JS override) ---
@@ -1920,7 +1945,7 @@ pub(crate) fn project_overridable_interface(
         let mut js_params = Vec::new();
         let mut arg_decls = Vec::new();
         let mut arg_vars = Vec::new();
-        let mut temp_cleanups = Vec::new();
+        let mut has_owned_arg = false;
         for parameter in &method.parameters {
             if let Some(index) = parameter.input_index {
                 let fill = parameter.direction == ParamDirection::OutFill;
@@ -1939,18 +1964,20 @@ pub(crate) fn project_overridable_interface(
                 } else {
                     projector.write(&parameter.typ, &pname, &arg_label, None)
                 };
-                arg_decls.push(format!("const {arg_var} = {arg_expr};"));
-                arg_vars.push(arg_var.clone());
                 let may_allocate_owned =
                     fill || matches!(
                         parameter.typ.abi,
-                        ImplementationAbi::Array(_) | ImplementationAbi::Struct(_)
+                        ImplementationAbi::Array(_)
+                            | ImplementationAbi::Struct(_)
+                            | ImplementationAbi::HString
                     ) || ireference_inner_type(&parameter.typ.metadata).is_some();
                 if may_allocate_owned {
-                    temp_cleanups.push(format!(
-                        "if ({arg_var} !== {pname} && {arg_var} !== {pname}?._obj) {arg_var}.release?.();"
-                    ));
+                    has_owned_arg = true;
+                    arg_decls.push(format!("const {arg_var} = _own({arg_expr}, {pname});"));
+                } else {
+                    arg_decls.push(format!("const {arg_var} = {arg_expr};"));
                 }
+                arg_vars.push(arg_var);
             }
         }
 
@@ -2005,13 +2032,12 @@ pub(crate) fn project_overridable_interface(
         };
         let inner_body = if arg_decls.is_empty() {
             core_call
-        } else if temp_cleanups.is_empty() {
+        } else if !has_owned_arg {
             format!("{} {core_call}", arg_decls.join(" "))
         } else {
             format!(
-                "{} try {{ {core_call} }} finally {{ {} }}",
+                "const _owned = []; const _own = (v, src) => {{ if (v !== src && v !== src?._obj) _owned.push(v); return v; }}; try {{ {} {core_call} }} finally {{ for (let _i = _owned.length - 1; _i >= 0; _i--) {{ try {{ _owned[_i].release?.(); }} catch {{}} }} }}",
                 arg_decls.join(" "),
-                temp_cleanups.join(" ")
             )
         };
         let js_body = format!(
@@ -2029,16 +2055,22 @@ pub(crate) fn project_overridable_interface(
             projector.result_type(method, false)?,
         );
         methods.push(super::ir::ProjectedOverridableMethod {
+            interface_iid: plan.iid.clone(),
+            vtable_index: slot,
             name: method_name,
             js_body,
             dts_signature,
         });
     }
 
-    let base_slot_table = format!(
-        "let {base_cache};\nconst {base_getter} = () => ({base_cache} ??= {{\n{}\n}});\n",
-        base_slots.join("\n")
-    );
+    let base_slot_table = if base_slots.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "let {base_cache};\nconst {base_getter} = () => ({base_cache} ??= {{\n{}\n}});\n",
+            base_slots.join("\n")
+        )
+    };
     let check_field = if plan.delegates.is_empty() {
         String::new()
     } else {

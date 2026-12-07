@@ -2629,6 +2629,10 @@ console.log('CJS_BARREL_SUBCLASS_OK');
     assert!(String::from_utf8_lossy(&output.stdout).contains("CJS_BARREL_SUBCLASS_OK"));
 }
 
+fn require_js_test_hooks() -> bool {
+    std::env::var("DYNWINRT_REQUIRE_JS_TEST_HOOKS").as_deref() == Ok("1")
+}
+
 #[test]
 fn generated_js_composable_class_executes_against_real_com_fixture() {
     use dynwinrt_codegen::types::FieldMeta;
@@ -2640,6 +2644,11 @@ fn generated_js_composable_class_executes_against_real_com_fixture() {
         .join("dist");
     let winrt_js = runtime_dist.join("winrt.js");
     if !winrt_js.is_file() {
+        assert!(
+            !require_js_test_hooks(),
+            "DYNWINRT_REQUIRE_JS_TEST_HOOKS=1 requires built JS runtime at {}",
+            winrt_js.display()
+        );
         eprintln!(
             "Skipping generated JS composable runtime test: {} is not built",
             winrt_js.display()
@@ -2659,6 +2668,10 @@ fn generated_js_composable_class_executes_against_real_com_fixture() {
         .output()
         .expect("probe node addon");
     if !probe_hooks.status.success() {
+        assert!(
+            !require_js_test_hooks(),
+            "DYNWINRT_REQUIRE_JS_TEST_HOOKS=1 requires bindings/js addon built with --features test-hooks"
+        );
         eprintln!("Skipping generated JS composable runtime test: addon built without test-hooks");
         return;
     }
@@ -3334,6 +3347,11 @@ fn js_composable_edge_cases_fail_closed_and_generic_outer_works() {
         .join("dist");
     let winrt_js = runtime_dist.join("winrt.js");
     if !winrt_js.is_file() {
+        assert!(
+            !require_js_test_hooks(),
+            "DYNWINRT_REQUIRE_JS_TEST_HOOKS=1 requires built JS runtime at {}",
+            winrt_js.display()
+        );
         return;
     }
     let probe_hooks = Command::new("node")
@@ -3347,6 +3365,10 @@ fn js_composable_edge_cases_fail_closed_and_generic_outer_works() {
         .output()
         .expect("probe node addon");
     if !probe_hooks.status.success() {
+        assert!(
+            !require_js_test_hooks(),
+            "DYNWINRT_REQUIRE_JS_TEST_HOOKS=1 requires bindings/js addon built with --features test-hooks"
+        );
         return;
     }
 
@@ -3581,4 +3603,1091 @@ console.log('JS_COMPOSABLE_EDGES_OK');
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("JS_COMPOSABLE_EDGES_OK"));
+}
+
+#[test]
+fn non_composable_uri_and_lifetime_dts_compile_against_legacy_runtime_without_composition_exports()
+{
+    let Some(tsc) = support::resolve_tsc() else {
+        return;
+    };
+
+    assert!(
+        !javascript::lifetime::LIFETIME_MODULE_DTS.contains("DynWinRtCompositionOwner"),
+        "lifetime.d.ts must not import DynWinRtCompositionOwner from @microsoft/dynwinrt"
+    );
+
+    let uri = ClassMeta {
+        name: "Uri".into(),
+        namespace: "Windows.Foundation".into(),
+        full_name: "Windows.Foundation.Uri".into(),
+        default_interface: Some(InterfaceMeta {
+            name: "IUriRuntimeClass".into(),
+            namespace: "Windows.Foundation".into(),
+            iid: "9e365e57-48b2-4160-956f-c7385120bbfc".into(),
+            methods: vec![MethodMeta {
+                name: "get_Host".into(),
+                raw_name: "get_Host".into(),
+                vtable_index: 6,
+                is_property_getter: true,
+                return_type: Some(TypeMeta::String),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        factory_interfaces: vec![InterfaceMeta {
+            name: "IUriRuntimeClassFactory".into(),
+            namespace: "Windows.Foundation".into(),
+            iid: "44a9796f-723e-4fdf-a218-033e75b0c084".into(),
+            methods: vec![MethodMeta {
+                name: "CreateUri".into(),
+                raw_name: "CreateUri".into(),
+                vtable_index: 6,
+                params: vec![ParamMeta {
+                    name: "uri".into(),
+                    typ: TypeMeta::String,
+                    direction: ParamDirection::In,
+                }],
+                return_type: Some(TypeMeta::RuntimeClass {
+                    namespace: "Windows.Foundation".into(),
+                    name: "Uri".into(),
+                    default_interface: Some(Box::new(TypeMeta::Interface {
+                        namespace: "Windows.Foundation".into(),
+                        name: "IUriRuntimeClass".into(),
+                        iid: "9e365e57-48b2-4160-956f-c7385120bbfc".into(),
+                    })),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        constructors: vec![ConstructorMeta {
+            kind: ConstructorKind::FactoryActivation,
+            factory_interface: Some(TypeRef {
+                namespace: "Windows.Foundation".into(),
+                name: "IUriRuntimeClassFactory".into(),
+                kind: TypeKind::Interface,
+            }),
+        }],
+        ..Default::default()
+    };
+
+    let tmp = support::TempDir::new("legacy-runtime-uri-tsc");
+    support::write_node_globals_stub(tmp.path());
+    let package = tmp
+        .path()
+        .join("node_modules")
+        .join("@microsoft")
+        .join("dynwinrt");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"name":"@microsoft/dynwinrt","version":"0.0.0","types":"./index.d.ts","exports":{".":{"types":"./index.d.ts"}}}"#,
+    )
+    .unwrap();
+    // Deliberately omit DynWinRtCompositionOwner / invokeComposed / castBase / bindSlot.
+    std::fs::write(
+        package.join("index.d.ts"),
+        r#"export declare class WinGuid {
+  private constructor();
+  static parse(guidStr: string): WinGuid;
+}
+export declare class DynWinRtValue {
+  private constructor();
+  release(): void;
+}
+export interface DynWinRtObject {
+  readonly _obj: DynWinRtValue;
+}
+"#,
+    )
+    .unwrap();
+
+    let uri_dts = render_dts::render(&project::project_class(
+        &Default::default(),
+        &uri,
+        &HashSet::from(["Uri".into()]),
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    std::fs::write(
+        tmp.path().join("lifetime.d.ts"),
+        javascript::lifetime::LIFETIME_MODULE_DTS,
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("Uri.d.ts"), &uri_dts).unwrap();
+    std::fs::write(
+        tmp.path().join("consumer.ts"),
+        r#"import { Uri } from './Uri.js';
+import { createProjectedLifetimeScope, releaseProjected } from './lifetime.js';
+
+const scope = createProjectedLifetimeScope();
+const u = new Uri('https://example.com');
+const host: string = u.host;
+releaseProjected(u);
+scope.dispose();
+void host;
+"#,
+    )
+    .unwrap();
+
+    support::run_strict_tsc(&tsc, tmp.path());
+}
+
+#[test]
+fn mixed_public_and_protected_composable_constructors_preserve_both_in_dts_and_enforce_runtime() {
+    use std::process::Command;
+
+    let widget_type = TypeMeta::RuntimeClass {
+        namespace: "Contoso".into(),
+        name: "MixedPanel".into(),
+        default_interface: Some(Box::new(TypeMeta::Interface {
+            namespace: "Contoso".into(),
+            name: "IMixedPanel".into(),
+            iid: "11111111-1111-1111-1111-111111111101".into(),
+        })),
+    };
+    let class = ClassMeta {
+        name: "MixedPanel".into(),
+        namespace: "Contoso".into(),
+        full_name: "Contoso.MixedPanel".into(),
+        default_interface: Some(InterfaceMeta {
+            name: "IMixedPanel".into(),
+            namespace: "Contoso".into(),
+            iid: "11111111-1111-1111-1111-111111111101".into(),
+            ..Default::default()
+        }),
+        factory_interfaces: vec![
+            InterfaceMeta {
+                name: "IMixedPanelFactory".into(),
+                namespace: "Contoso".into(),
+                iid: "11111111-1111-1111-1111-111111111102".into(),
+                methods: vec![MethodMeta {
+                    name: "CreateInstance".into(),
+                    raw_name: "CreateInstance".into(),
+                    vtable_index: 6,
+                    params: vec![
+                        ParamMeta {
+                            name: "baseInterface".into(),
+                            typ: TypeMeta::Object,
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "innerInterface".into(),
+                            typ: TypeMeta::Object,
+                            direction: ParamDirection::Out,
+                        },
+                    ],
+                    return_type: Some(widget_type.clone()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            InterfaceMeta {
+                name: "IMixedPanelProtectedFactory".into(),
+                namespace: "Contoso".into(),
+                iid: "11111111-1111-1111-1111-111111111103".into(),
+                methods: vec![MethodMeta {
+                    name: "CreateWithName".into(),
+                    raw_name: "CreateWithName".into(),
+                    vtable_index: 6,
+                    params: vec![
+                        ParamMeta {
+                            name: "name".into(),
+                            typ: TypeMeta::String,
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "baseInterface".into(),
+                            typ: TypeMeta::Object,
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "innerInterface".into(),
+                            typ: TypeMeta::Object,
+                            direction: ParamDirection::Out,
+                        },
+                    ],
+                    return_type: Some(widget_type),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ],
+        constructors: vec![
+            ConstructorMeta {
+                kind: ConstructorKind::PublicComposition,
+                factory_interface: Some(TypeRef {
+                    namespace: "Contoso".into(),
+                    name: "IMixedPanelFactory".into(),
+                    kind: TypeKind::Interface,
+                }),
+            },
+            ConstructorMeta {
+                kind: ConstructorKind::ProtectedComposition,
+                factory_interface: Some(TypeRef {
+                    namespace: "Contoso".into(),
+                    name: "IMixedPanelProtectedFactory".into(),
+                    kind: TypeKind::Interface,
+                }),
+            },
+        ],
+        ..Default::default()
+    };
+
+    let projected = project::project_class(
+        &Default::default(),
+        &class,
+        &HashSet::from(["MixedPanel".into()]),
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    let js = render_js::render(&projected);
+    let dts = render_dts::render(&projected);
+
+    assert!(
+        dts.contains("constructor();") && dts.contains("constructor(name: string);"),
+        "Mixed public+protected composable class must keep both overloads in .d.ts:\n{dts}"
+    );
+    assert!(
+        dts.contains(
+            "Protected composable constructor: direct instantiation throws TypeError at runtime"
+        ),
+        "Protected overload must be clearly documented in .d.ts:\n{dts}"
+    );
+
+    if let Some(tsc) = support::resolve_tsc() {
+        let tmp = support::TempDir::new("mixed-ctor-tsc");
+        support::write_winrt_runtime_stub(tmp.path());
+        std::fs::write(
+            tmp.path().join("lifetime.d.ts"),
+            javascript::lifetime::LIFETIME_MODULE_DTS,
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("MixedPanel.d.ts"), &dts).unwrap();
+        std::fs::write(
+            tmp.path().join("consumer.ts"),
+            r#"import { MixedPanel } from './MixedPanel.js';
+
+const pub = new MixedPanel();
+pub.dispose();
+
+class NamedSub extends MixedPanel {
+  constructor(name: string) {
+    super(name);
+  }
+}
+const sub = new NamedSub('hero');
+sub.dispose();
+
+class BadSub extends MixedPanel {
+  constructor() {
+    // @ts-expect-error Protected overload expects string, not number.
+    super(42);
+  }
+}
+void BadSub;
+"#,
+        )
+        .unwrap();
+        support::run_strict_tsc(&tsc, tmp.path());
+    }
+
+    // Also verify runtime dispatch: new MixedPanel() works, new MixedPanel('x') throws TypeError,
+    // and subclass super('x') invokes invokeComposed!
+    let tmp_rt = support::TempDir::new("mixed-ctor-rt");
+    std::fs::write(
+        tmp_rt.path().join("lifetime.js"),
+        javascript::lifetime::LIFETIME_MODULE_JS,
+    )
+    .unwrap();
+    std::fs::write(tmp_rt.path().join("MixedPanel.js"), &js).unwrap();
+    let probe = tmp_rt.path().join("probe.cjs");
+    std::fs::write(
+        &probe,
+        r#"'use strict';
+const assert = require('node:assert/strict');
+const Module = require('node:module');
+let publicCalls = 0;
+let composedCalls = [];
+class FakeVal {
+    constructor(tag) { this.tag = tag; this.released = false; }
+    cast() { return new FakeVal(this.tag + ':cast'); }
+    release() { this.released = true; }
+    static activationFactory() { return new FakeVal('af'); }
+    static hstring(s) { return new FakeVal('hs:' + s); }
+    static nullValue() { return new FakeVal('null'); }
+}
+const fakeRuntime = {
+    WinGuid: { parse: (s) => s },
+    DynWinRtValue: FakeVal,
+    DynWinRtType: {
+        object: () => 'obj',
+        hstring: () => 'hstr',
+        interface: (id) => id,
+        runtimeClass: (n, d) => ({ n, d }),
+        registerInterface: (name) => ({
+            addMethod() { return this; },
+            method() {
+                return {
+                    invokeAll() { publicCalls++; return [new FakeVal('inner'), new FakeVal(name + ':pub')]; },
+                    invokeComposed(_f, args) { composedCalls.push([name, args.map(a => a.tag)]); return { value: new FakeVal(name + ':comp'), owner: null }; },
+                };
+            },
+        }),
+    },
+    DynWinRtMethodSig: class { addIn() { return this; } addOut() { return this; } },
+    DynWinRtInterfacePlan: { create() { return {}; } },
+};
+const origLoad = Module._load;
+Module._load = function (req, parent, isMain) {
+    if (req === '@microsoft/dynwinrt') return fakeRuntime;
+    return origLoad.apply(this, arguments);
+};
+const { MixedPanel } = require('./MixedPanel.js');
+const p = new MixedPanel();
+assert.equal(publicCalls, 1);
+assert.equal(p._obj.tag, 'IMixedPanelFactory:pub:cast');
+
+assert.throws(() => new MixedPanel('secret'), /cannot be constructed directly with this protected constructor/);
+
+class Sub extends MixedPanel {
+    constructor(name) { super(name); }
+}
+const s = new Sub('secret');
+assert.deepEqual(composedCalls, [['IMixedPanelProtectedFactory', ['hs:secret']]]);
+assert.equal(s._obj.tag, 'IMixedPanelProtectedFactory:comp:cast');
+console.log('MIXED_CTOR_OK');
+"#,
+    )
+    .unwrap();
+    let out = Command::new("node").arg(&probe).output().expect("run node");
+    assert!(
+        out.status.success(),
+        "Mixed ctor runtime probe failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("MIXED_CTOR_OK"));
+}
+
+#[test]
+fn cross_iid_overridable_method_name_collision_fails_closed_while_preserving_unambiguous_slots() {
+    use dynwinrt_codegen::types::FieldMeta;
+    use std::process::Command;
+
+    let size_struct = TypeMeta::Struct {
+        namespace: "Windows.Foundation".into(),
+        name: "Size".into(),
+        fields: vec![
+            FieldMeta {
+                name: "Width".into(),
+                typ: TypeMeta::F32,
+            },
+            FieldMeta {
+                name: "Height".into(),
+                typ: TypeMeta::F32,
+            },
+        ],
+    };
+    let panel_type = TypeMeta::RuntimeClass {
+        namespace: "Contoso".into(),
+        name: "DualOverridePanel".into(),
+        default_interface: Some(Box::new(TypeMeta::Interface {
+            namespace: "Contoso".into(),
+            name: "IDualOverridePanel".into(),
+            iid: "22222222-1111-1111-1111-111111111101".into(),
+        })),
+    };
+    let class = ClassMeta {
+        name: "DualOverridePanel".into(),
+        namespace: "Contoso".into(),
+        full_name: "Contoso.DualOverridePanel".into(),
+        default_interface: Some(InterfaceMeta {
+            name: "IDualOverridePanel".into(),
+            namespace: "Contoso".into(),
+            iid: "22222222-1111-1111-1111-111111111101".into(),
+            ..Default::default()
+        }),
+        factory_interfaces: vec![InterfaceMeta {
+            name: "IDualOverridePanelFactory".into(),
+            namespace: "Contoso".into(),
+            iid: "22222222-1111-1111-1111-111111111102".into(),
+            methods: vec![MethodMeta {
+                name: "CreateInstance".into(),
+                raw_name: "CreateInstance".into(),
+                vtable_index: 6,
+                params: vec![
+                    ParamMeta {
+                        name: "baseInterface".into(),
+                        typ: TypeMeta::Object,
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "innerInterface".into(),
+                        typ: TypeMeta::Object,
+                        direction: ParamDirection::Out,
+                    },
+                ],
+                return_type: Some(panel_type),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        overridable_interfaces: vec![
+            InterfaceMeta {
+                name: "IOverridesV1".into(),
+                namespace: "Contoso".into(),
+                iid: "22222222-1111-1111-1111-111111111103".into(),
+                methods: vec![
+                    MethodMeta {
+                        name: "MeasureOverride".into(),
+                        raw_name: "MeasureOverride".into(),
+                        vtable_index: 6,
+                        params: vec![ParamMeta {
+                            name: "availableSize".into(),
+                            typ: size_struct.clone(),
+                            direction: ParamDirection::In,
+                        }],
+                        return_type: Some(size_struct),
+                        ..Default::default()
+                    },
+                    MethodMeta {
+                        name: "OnApplyTemplate".into(),
+                        raw_name: "OnApplyTemplate".into(),
+                        vtable_index: 7,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            InterfaceMeta {
+                name: "IOverridesV2".into(),
+                namespace: "Contoso".into(),
+                iid: "22222222-1111-1111-1111-111111111104".into(),
+                methods: vec![
+                    MethodMeta {
+                        name: "MeasureOverride".into(),
+                        raw_name: "MeasureOverride".into(),
+                        vtable_index: 6,
+                        params: vec![ParamMeta {
+                            name: "limit".into(),
+                            typ: TypeMeta::I32,
+                            direction: ParamDirection::In,
+                        }],
+                        return_type: Some(TypeMeta::I32),
+                        ..Default::default()
+                    },
+                    MethodMeta {
+                        name: "OnLoaded".into(),
+                        raw_name: "OnLoaded".into(),
+                        vtable_index: 7,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        ],
+        constructors: vec![ConstructorMeta {
+            kind: ConstructorKind::ProtectedComposition,
+            factory_interface: Some(TypeRef {
+                namespace: "Contoso".into(),
+                name: "IDualOverridePanelFactory".into(),
+                kind: TypeKind::Interface,
+            }),
+        }],
+        ..Default::default()
+    };
+
+    let projected = project::project_class(
+        &Default::default(),
+        &class,
+        &HashSet::from(["DualOverridePanel".into()]),
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    let js = render_js::render(&projected);
+    let dts = render_dts::render(&projected);
+
+    assert!(
+        !dts.contains("measureOverride"),
+        "Colliding cross-IID override must not emit an ambiguous super method in .d.ts:\n{dts}"
+    );
+    assert!(
+        dts.contains("protected onApplyTemplate(): void;")
+            && dts.contains("protected onLoaded(): void;"),
+        "Unambiguous slots on both overridable interfaces must remain projected:\n{dts}"
+    );
+    assert!(
+        js.contains("ambiguous: true"),
+        "Colliding slot must be marked ambiguous in runtime override spec:\n{js}"
+    );
+
+    let tmp = support::TempDir::new("cross-iid-collision");
+    std::fs::write(
+        tmp.path().join("lifetime.js"),
+        javascript::lifetime::LIFETIME_MODULE_JS,
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("DualOverridePanel.js"), &js).unwrap();
+    let probe = tmp.path().join("probe.cjs");
+    std::fs::write(
+        &probe,
+        r#"'use strict';
+const assert = require('node:assert/strict');
+const Module = require('node:module');
+const receivedSpecs = [];
+class FakeVal {
+    constructor(tag) { this.tag = tag; }
+    cast() { return new FakeVal(this.tag + ':cast'); }
+    release() {}
+    static activationFactory() { return new FakeVal('af'); }
+}
+const fakeRuntime = {
+    WinGuid: { parse: (s) => s },
+    DynWinRtValue: FakeVal,
+    DynWinRtStruct: {},
+    DynWinRtType: {
+        object: () => 'obj',
+        i32: () => 'i32',
+        f32: () => 'f32',
+        structType: (n, f) => ({ n, f }),
+        interface: (id) => id,
+        runtimeClass: (n, d) => ({ n, d }),
+        registerInterface: () => ({
+            addMethod() { return this; },
+            method() {
+                return {
+                    invokeComposed(_f, _args, _oi, _ii, _inst, _ag, specs) {
+                        receivedSpecs.push(specs);
+                        return { value: new FakeVal('comp'), owner: null };
+                    },
+                };
+            },
+        }),
+    },
+    DynWinRtMethodSig: class { addIn() { return this; } addOut() { return this; } bindSlot(s) { return { slot: s }; } },
+    DynWinRtInterfacePlan: {
+        create(name, iid, methods) {
+            return { name, iid, slots: methods.map(m => m.vtableIndex) };
+        },
+    },
+};
+const origLoad = Module._load;
+Module._load = function (req, parent, isMain) {
+    if (req === '@microsoft/dynwinrt') return fakeRuntime;
+    return origLoad.apply(this, arguments);
+};
+const { DualOverridePanel } = require('./DualOverridePanel.js');
+
+// 1. Overriding the colliding cross-IID method name fails closed!
+class AmbiguousSub extends DualOverridePanel {
+    constructor() { super(); }
+    measureOverride(x) { return x; }
+}
+assert.throws(
+    () => new AmbiguousSub(),
+    /DualOverridePanel native override is ambiguous across multiple overridable interfaces: measureOverride/,
+);
+
+// 2. Overriding the unambiguous methods on both IIDs succeeds with complete contiguous plans
+//    and binds ONLY slot 7 on each IID (slot 6 stays un-overridden and forwards cleanly)!
+class CleanSub extends DualOverridePanel {
+    constructor() { super(); }
+    onApplyTemplate() {}
+    onLoaded() {}
+}
+new CleanSub();
+assert.equal(receivedSpecs.length, 1);
+assert.deepEqual(
+    receivedSpecs[0].map(s => ({ name: s.plan.name, planSlots: s.plan.slots, overridden: s.overriddenSlots })),
+    [
+        { name: 'Contoso.IOverridesV1', planSlots: [6, 7], overridden: [7] },
+        { name: 'Contoso.IOverridesV2', planSlots: [6, 7], overridden: [7] },
+    ],
+);
+console.log('CROSS_IID_COLLISION_OK');
+"#,
+    )
+    .unwrap();
+    let out = Command::new("node").arg(&probe).output().expect("run node");
+    assert!(
+        out.status.success(),
+        "Cross-IID collision probe failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("CROSS_IID_COLLISION_OK"));
+}
+
+#[test]
+fn super_base_method_releases_temporary_arguments_deterministically_on_partial_conversion_failure()
+{
+    use dynwinrt_codegen::types::FieldMeta;
+    use std::process::Command;
+
+    let point_struct = TypeMeta::Struct {
+        namespace: "Windows.Foundation".into(),
+        name: "Point".into(),
+        fields: vec![
+            FieldMeta {
+                name: "X".into(),
+                typ: TypeMeta::F32,
+            },
+            FieldMeta {
+                name: "Y".into(),
+                typ: TypeMeta::F32,
+            },
+        ],
+    };
+    let rect_struct = TypeMeta::Struct {
+        namespace: "Windows.Foundation".into(),
+        name: "Rect".into(),
+        fields: vec![
+            FieldMeta {
+                name: "X".into(),
+                typ: TypeMeta::F32,
+            },
+            FieldMeta {
+                name: "Y".into(),
+                typ: TypeMeta::F32,
+            },
+            FieldMeta {
+                name: "Width".into(),
+                typ: TypeMeta::F32,
+            },
+            FieldMeta {
+                name: "Height".into(),
+                typ: TypeMeta::F32,
+            },
+        ],
+    };
+    let panel_type = TypeMeta::RuntimeClass {
+        namespace: "Contoso".into(),
+        name: "HitPanel".into(),
+        default_interface: Some(Box::new(TypeMeta::Interface {
+            namespace: "Contoso".into(),
+            name: "IHitPanel".into(),
+            iid: "33333333-1111-1111-1111-111111111101".into(),
+        })),
+    };
+    let class = ClassMeta {
+        name: "HitPanel".into(),
+        namespace: "Contoso".into(),
+        full_name: "Contoso.HitPanel".into(),
+        default_interface: Some(InterfaceMeta {
+            name: "IHitPanel".into(),
+            namespace: "Contoso".into(),
+            iid: "33333333-1111-1111-1111-111111111101".into(),
+            ..Default::default()
+        }),
+        factory_interfaces: vec![InterfaceMeta {
+            name: "IHitPanelFactory".into(),
+            namespace: "Contoso".into(),
+            iid: "33333333-1111-1111-1111-111111111102".into(),
+            methods: vec![MethodMeta {
+                name: "CreateInstance".into(),
+                raw_name: "CreateInstance".into(),
+                vtable_index: 6,
+                params: vec![
+                    ParamMeta {
+                        name: "baseInterface".into(),
+                        typ: TypeMeta::Object,
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "innerInterface".into(),
+                        typ: TypeMeta::Object,
+                        direction: ParamDirection::Out,
+                    },
+                ],
+                return_type: Some(panel_type),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        overridable_interfaces: vec![InterfaceMeta {
+            name: "IHitPanelOverrides".into(),
+            namespace: "Contoso".into(),
+            iid: "33333333-1111-1111-1111-111111111103".into(),
+            methods: vec![MethodMeta {
+                name: "HitTest".into(),
+                raw_name: "HitTest".into(),
+                vtable_index: 6,
+                params: vec![
+                    ParamMeta {
+                        name: "point".into(),
+                        typ: point_struct,
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "boundingRect".into(),
+                        typ: rect_struct,
+                        direction: ParamDirection::In,
+                    },
+                ],
+                return_type: Some(TypeMeta::Bool),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        constructors: vec![ConstructorMeta {
+            kind: ConstructorKind::ProtectedComposition,
+            factory_interface: Some(TypeRef {
+                namespace: "Contoso".into(),
+                name: "IHitPanelFactory".into(),
+                kind: TypeKind::Interface,
+            }),
+        }],
+        ..Default::default()
+    };
+
+    let projected = project::project_class(
+        &Default::default(),
+        &class,
+        &HashSet::from(["HitPanel".into()]),
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    let js = render_js::render(&projected);
+
+    let tmp = support::TempDir::new("super-partial-arg-release");
+    std::fs::write(
+        tmp.path().join("lifetime.js"),
+        javascript::lifetime::LIFETIME_MODULE_JS,
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("HitPanel.js"), &js).unwrap();
+    let probe = tmp.path().join("probe.cjs");
+    std::fs::write(
+        &probe,
+        r#"'use strict';
+const assert = require('node:assert/strict');
+const Module = require('node:module');
+
+let structValuesCreated = 0;
+let structValuesReleased = 0;
+let structsCreated = 0;
+let structsReleased = 0;
+let baseCasts = 0;
+let baseReleases = 0;
+
+class FakeVal {
+    constructor(tag, track = false) {
+        this.tag = tag;
+        this.track = track;
+        this.released = false;
+        if (track) structValuesCreated++;
+    }
+    cast() { return new FakeVal(this.tag + ':cast'); }
+    castBase() { baseCasts++; return new FakeVal('base'); }
+    toBool() { return true; }
+    release() {
+        if (this.released) return;
+        this.released = true;
+        if (this.track) structValuesReleased++;
+        if (this.tag === 'base') baseReleases++;
+    }
+    static activationFactory() { return new FakeVal('af'); }
+}
+
+class FakeStruct {
+    constructor() { structsCreated++; this.released = false; }
+    setF32() {}
+    toValue() { return new FakeVal('structVal', true); }
+    release() { if (!this.released) { this.released = true; structsReleased++; } }
+    static create() { return new FakeStruct(); }
+}
+
+const fakeRuntime = {
+    WinGuid: { parse: (s) => s },
+    DynWinRtValue: FakeVal,
+    DynWinRtStruct: FakeStruct,
+    DynWinRtType: {
+        object: () => 'obj',
+        f32: () => 'f32',
+        boolType: () => 'bool',
+        structType: () => 'struct',
+        interface: (id) => id,
+        runtimeClass: (n, d) => ({ n, d }),
+        registerInterface: () => ({
+            addMethod() { return this; },
+            method() {
+                return {
+                    invokeComposed() { return { value: new FakeVal('comp'), owner: null }; },
+                };
+            },
+        }),
+    },
+    DynWinRtMethodSig: class {
+        addIn() { return this; }
+        addOut() { return this; }
+        bindSlot() { return { invokeAll() { return [new FakeVal('bool')]; } }; }
+    },
+    DynWinRtInterfacePlan: { create() { return {}; } },
+};
+const origLoad = Module._load;
+Module._load = function (req, parent, isMain) {
+    if (req === '@microsoft/dynwinrt') return fakeRuntime;
+    return origLoad.apply(this, arguments);
+};
+const { HitPanel } = require('./HitPanel.js');
+
+class Sub extends HitPanel {
+    constructor() { super(); }
+    testHit(p, r) { return super.hitTest(p, r); }
+}
+const s = new Sub();
+
+// Partial conversion failure: Point converts (creates 1 owned DynWinRtValue),
+// then Rect throws TypeError -> Point's temporary DynWinRtValue + struct + base MUST all release!
+assert.throws(() => s.testHit({ x: 1, y: 2 }, { x: 0 }), /missing data field/);
+assert.equal(structValuesCreated, 1, 'Point should have allocated 1 temporary DynWinRtValue');
+assert.equal(structValuesReleased, 1, 'Point temporary DynWinRtValue must be released deterministically on arg #2 throw');
+assert.equal(structsCreated, structsReleased, 'Every created DynWinRtStruct must be released');
+assert.equal(baseCasts, 1);
+assert.equal(baseReleases, 1);
+
+// Success path: both Point and Rect temporaries + base are released deterministically.
+assert.equal(s.testHit({ x: 1, y: 2 }, { x: 0, y: 0, width: 10, height: 20 }), true);
+assert.equal(structValuesCreated, 3);
+assert.equal(structValuesReleased, 3);
+assert.equal(structsCreated, structsReleased);
+assert.equal(baseCasts, 2);
+assert.equal(baseReleases, 2);
+console.log('SUPER_TEMP_RELEASE_OK');
+"#,
+    )
+    .unwrap();
+    let out = Command::new("node").arg(&probe).output().expect("run node");
+    assert!(
+        out.status.success(),
+        "Super temporary argument release probe failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("SUPER_TEMP_RELEASE_OK"));
+}
+
+#[test]
+fn closable_composable_symbol_dispose_closes_disconnects_and_releases_deterministically() {
+    use std::process::Command;
+
+    let panel_type = TypeMeta::RuntimeClass {
+        namespace: "Contoso".into(),
+        name: "ClosablePanel".into(),
+        default_interface: Some(Box::new(TypeMeta::Interface {
+            namespace: "Contoso".into(),
+            name: "IClosablePanel".into(),
+            iid: "44444444-1111-1111-1111-111111111101".into(),
+        })),
+    };
+    let class = ClassMeta {
+        name: "ClosablePanel".into(),
+        namespace: "Contoso".into(),
+        full_name: "Contoso.ClosablePanel".into(),
+        default_interface: Some(InterfaceMeta {
+            name: "IClosablePanel".into(),
+            namespace: "Contoso".into(),
+            iid: "44444444-1111-1111-1111-111111111101".into(),
+            ..Default::default()
+        }),
+        required_interfaces: vec![InterfaceMeta {
+            name: "IClosable".into(),
+            namespace: "Windows.Foundation".into(),
+            iid: "30d5a829-7fa4-4026-83bb-d75bae4ea99e".into(),
+            methods: vec![MethodMeta {
+                name: "Close".into(),
+                raw_name: "Close".into(),
+                vtable_index: 6,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        factory_interfaces: vec![InterfaceMeta {
+            name: "IClosablePanelFactory".into(),
+            namespace: "Contoso".into(),
+            iid: "44444444-1111-1111-1111-111111111102".into(),
+            methods: vec![MethodMeta {
+                name: "CreateInstance".into(),
+                raw_name: "CreateInstance".into(),
+                vtable_index: 6,
+                params: vec![
+                    ParamMeta {
+                        name: "baseInterface".into(),
+                        typ: TypeMeta::Object,
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "innerInterface".into(),
+                        typ: TypeMeta::Object,
+                        direction: ParamDirection::Out,
+                    },
+                ],
+                return_type: Some(panel_type),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        overridable_interfaces: vec![InterfaceMeta {
+            name: "IClosablePanelOverrides".into(),
+            namespace: "Contoso".into(),
+            iid: "44444444-1111-1111-1111-111111111103".into(),
+            methods: vec![MethodMeta {
+                name: "OnApplyTemplate".into(),
+                raw_name: "OnApplyTemplate".into(),
+                vtable_index: 6,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        constructors: vec![ConstructorMeta {
+            kind: ConstructorKind::ProtectedComposition,
+            factory_interface: Some(TypeRef {
+                namespace: "Contoso".into(),
+                name: "IClosablePanelFactory".into(),
+                kind: TypeKind::Interface,
+            }),
+        }],
+        ..Default::default()
+    };
+
+    let projected = project::project_class(
+        &Default::default(),
+        &class,
+        &HashSet::from(["ClosablePanel".into(), "IClosable".into()]),
+        &HashSet::new(),
+        &HashSet::from(["30d5a829-7fa4-4026-83bb-d75bae4ea99e".into()]),
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    let js = render_js::render(&projected);
+
+    let tmp = support::TempDir::new("closable-composable-dispose");
+    std::fs::write(
+        tmp.path().join("lifetime.js"),
+        javascript::lifetime::LIFETIME_MODULE_JS,
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("ClosablePanel.js"), &js).unwrap();
+    std::fs::write(
+        tmp.path().join("IClosable.js"),
+        r#"'use strict';
+exports.IID_IClosable = '30d5a829-7fa4-4026-83bb-d75bae4ea99e';
+exports.IClosable = class IClosable {
+    static from(v) { return { _obj: v, close() { v.closeAction(); } }; }
+};
+"#,
+    )
+    .unwrap();
+    let probe = tmp.path().join("probe.cjs");
+    std::fs::write(
+        &probe,
+        r#"'use strict';
+const assert = require('node:assert/strict');
+const Module = require('node:module');
+
+let closeCalls = 0;
+let closeShouldThrow = false;
+let ownerDisposes = 0;
+let objReleases = 0;
+
+class FakeVal {
+    constructor(tag, isPrimary = false) {
+        this.tag = tag;
+        this.isPrimary = isPrimary;
+        this.released = false;
+    }
+    cast() { return new FakeVal(this.tag + ':cast', this.tag === 'comp'); }
+    isNull() { return this.released; }
+    closeAction() {
+        closeCalls++;
+        if (closeShouldThrow) throw new Error('close-boom');
+    }
+    release() {
+        if (this.released) return;
+        this.released = true;
+        if (this.isPrimary) objReleases++;
+    }
+    static activationFactory() { return new FakeVal('af'); }
+}
+
+const fakeRuntime = {
+    WinGuid: { parse: (s) => s },
+    DynWinRtValue: FakeVal,
+    DynWinRtType: {
+        object: () => 'obj',
+        interface: (id) => id,
+        runtimeClass: (n, d) => ({ n, d }),
+        registerInterface: () => ({
+            addMethod() { return this; },
+            method() {
+                return {
+                    invoke(target) { target.closeAction(); },
+                    invokeComposed() {
+                        return {
+                            value: new FakeVal('comp'),
+                            owner: { dispose() { ownerDisposes++; } },
+                        };
+                    },
+                };
+            },
+        }),
+    },
+    DynWinRtMethodSig: class { addIn() { return this; } addOut() { return this; } bindSlot() { return {}; } },
+    DynWinRtInterfacePlan: { create() { return {}; } },
+};
+const origLoad = Module._load;
+Module._load = function (req, parent, isMain) {
+    if (req === '@microsoft/dynwinrt') return fakeRuntime;
+    return origLoad.apply(this, arguments);
+};
+const { ClosablePanel } = require('./ClosablePanel.js');
+const { createProjectedLifetimeScope } = require('./lifetime.js');
+
+class MyClosablePanel extends ClosablePanel {
+    constructor() { super(); }
+    onApplyTemplate() {}
+}
+
+// 1. Normal [Symbol.dispose](): Close=1, disconnect=1, release=1, idempotent on second call.
+const scope = createProjectedLifetimeScope();
+const p1 = new MyClosablePanel();
+p1[Symbol.dispose]();
+assert.equal(closeCalls, 1);
+assert.equal(ownerDisposes, 1);
+assert.equal(objReleases, 1);
+p1[Symbol.dispose]();
+assert.equal(closeCalls, 1, 'second [Symbol.dispose]() must be idempotent');
+assert.equal(ownerDisposes, 1);
+assert.equal(objReleases, 1);
+scope.dispose();
+
+// 2. Throwing close() inside [Symbol.dispose](): error propagates AND disconnect=1, release=1 still run!
+closeCalls = 0; ownerDisposes = 0; objReleases = 0; closeShouldThrow = true;
+const p2 = new MyClosablePanel();
+assert.throws(() => p2[Symbol.dispose](), /close-boom/);
+assert.equal(closeCalls, 1);
+assert.equal(ownerDisposes, 1);
+assert.equal(objReleases, 1);
+console.log('CLOSABLE_COMPOSABLE_DISPOSE_OK');
+"#,
+    )
+    .unwrap();
+    let out = Command::new("node").arg(&probe).output().expect("run node");
+    assert!(
+        out.status.success(),
+        "Closable composable dispose probe failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("CLOSABLE_COMPOSABLE_DISPOSE_OK"));
 }
