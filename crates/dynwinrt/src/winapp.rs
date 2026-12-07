@@ -359,11 +359,9 @@ fn shutdown_lease(expected: Option<(u64, u64)>) -> windows::core::Result<()> {
         (lease, is_final)
     };
 
-    if is_final {
-        // Release any cached FrameworkUdk reference before MddBootstrapShutdown().
-        crate::interop::clear_framework_udk_cache();
-    }
-    // Keep `lease.module` alive across the shutdown call, then FreeLibrary on drop.
+    let _udk_teardown = is_final.then(crate::interop::begin_framework_udk_teardown);
+    // Keep `lease._module` alive across the shutdown call, then FreeLibrary on drop.
+    // `_udk_teardown` suppresses FrameworkUdk cache publication until after shutdown returns.
     unsafe { (lease.shutdown_fn)() };
     drop(lease);
     Ok(())

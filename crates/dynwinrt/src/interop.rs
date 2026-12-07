@@ -81,13 +81,22 @@ struct FrameworkUdkInterop {
 
 struct FrameworkUdkCacheState {
     generation: u64,
+    active_shutdowns: usize,
     cached: Option<Arc<FrameworkUdkInterop>>,
 }
 
-static FRAMEWORK_UDK_CACHE: Mutex<FrameworkUdkCacheState> = Mutex::new(FrameworkUdkCacheState {
-    generation: 0,
-    cached: None,
-});
+impl FrameworkUdkCacheState {
+    const fn new() -> Self {
+        Self {
+            generation: 0,
+            active_shutdowns: 0,
+            cached: None,
+        }
+    }
+}
+
+static FRAMEWORK_UDK_CACHE: Mutex<FrameworkUdkCacheState> =
+    Mutex::new(FrameworkUdkCacheState::new());
 
 fn resolve_export(module: HMODULE, name: PCSTR, label: &str) -> Result<ExportFn> {
     unsafe { GetProcAddress(module, name) }
@@ -182,17 +191,20 @@ fn load_framework_udk() -> Result<Arc<FrameworkUdkInterop>> {
 }
 
 fn acquire_framework_udk() -> Result<Arc<FrameworkUdkInterop>> {
-    acquire_framework_udk_with(load_framework_udk)
+    acquire_framework_udk_in(&FRAMEWORK_UDK_CACHE, load_framework_udk)
 }
 
-fn acquire_framework_udk_with(
+fn acquire_framework_udk_in(
+    cache: &Mutex<FrameworkUdkCacheState>,
     loader: impl FnOnce() -> Result<Arc<FrameworkUdkInterop>>,
 ) -> Result<Arc<FrameworkUdkInterop>> {
     let observed_generation = {
-        let guard = FRAMEWORK_UDK_CACHE
+        let guard = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = guard.cached.as_ref() {
+        if guard.active_shutdowns == 0
+            && let Some(cached) = guard.cached.as_ref()
+        {
             return Ok(Arc::clone(cached));
         }
         guard.generation
@@ -202,12 +214,12 @@ fn acquire_framework_udk_with(
     // Failed loads are never cached so retrying after init_winappsdk() succeeds.
     let loaded = loader()?;
     let (winner, unused) = {
-        let mut guard = FRAMEWORK_UDK_CACHE
+        let mut guard = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.generation != observed_generation {
-            // `clear_framework_udk_cache()` ran while loading: refuse to publish a stale
-            // entry into the cache so subsequent calls re-probe after shutdown.
+        if guard.active_shutdowns > 0 || guard.generation != observed_generation {
+            // A final bootstrap teardown is active or completed while loading:
+            // refuse to publish a stale entry into the cache so subsequent calls re-probe.
             (loaded, None)
         } else if let Some(existing) = guard.cached.as_ref() {
             (Arc::clone(existing), Some(loaded))
@@ -221,21 +233,47 @@ fn acquire_framework_udk_with(
     Ok(winner)
 }
 
-/// Release the cached `Microsoft.Internal.FrameworkUdk.dll` reference and advance
-/// the cache generation so any concurrent cold load cannot publish a stale table.
-///
-/// Called by `winapp` when the final Windows App SDK bootstrap lease shuts down
-/// so our cache does not retain a module reference across `MddBootstrapShutdown`.
-/// In-flight calls retain their own `Arc` clone until they return.
-pub(crate) fn clear_framework_udk_cache() {
+/// RAII guard that invalidates the `FrameworkUdk` cache and suppresses new cache
+/// publication across the entire final `MddBootstrapShutdown()` teardown window.
+pub(crate) struct FrameworkUdkTeardownGuard<'a> {
+    cache: &'a Mutex<FrameworkUdkCacheState>,
+}
+
+impl Drop for FrameworkUdkTeardownGuard<'_> {
+    fn drop(&mut self) {
+        let old = {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.active_shutdowns = guard.active_shutdowns.saturating_sub(1);
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.cached.take()
+        };
+        drop(old);
+    }
+}
+
+fn begin_framework_udk_teardown_in(
+    cache: &Mutex<FrameworkUdkCacheState>,
+) -> FrameworkUdkTeardownGuard<'_> {
     let old = {
-        let mut guard = FRAMEWORK_UDK_CACHE
+        let mut guard = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.active_shutdowns = guard.active_shutdowns.saturating_add(1);
         guard.generation = guard.generation.wrapping_add(1);
         guard.cached.take()
     };
+    // Drop any evicted module handle outside the mutex before returning the guard.
     drop(old);
+    FrameworkUdkTeardownGuard { cache }
+}
+
+/// Release the cached `Microsoft.Internal.FrameworkUdk.dll` reference and suppress
+/// cache publication until the returned guard drops after `MddBootstrapShutdown()`.
+pub(crate) fn begin_framework_udk_teardown() -> FrameworkUdkTeardownGuard<'static> {
+    begin_framework_udk_teardown_in(&FRAMEWORK_UDK_CACHE)
 }
 
 fn get_window_id_from_window_with(table: &FrameworkUdkTable, hwnd: usize) -> Result<u64> {
@@ -611,17 +649,16 @@ mod tests {
     }
 
     #[test]
-    fn framework_udk_cache_refuses_stale_publication_when_cleared_during_cold_load() {
-        static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
-        let _lock = CACHE_TEST_LOCK.lock().unwrap();
-        clear_framework_udk_cache();
-
+    fn framework_udk_cache_refuses_stale_publication_during_and_across_teardown() {
+        // Isolated cache instance avoids racing with parallel live tests on global state.
+        let cache = Mutex::new(FrameworkUdkCacheState::new());
         let load_count = AtomicUsize::new(0);
-        // Simulate a concurrent `clear_framework_udk_cache()` running while a cold load
-        // is in flight: the result must NOT be published into the cache.
-        let first = acquire_framework_udk_with(|| {
+
+        // Case 1: Teardown begins and completes while a cold load is in flight.
+        let first = acquire_framework_udk_in(&cache, || {
             load_count.fetch_add(1, Ordering::SeqCst);
-            clear_framework_udk_cache();
+            let teardown = begin_framework_udk_teardown_in(&cache);
+            drop(teardown);
             Ok(Arc::new(FrameworkUdkInterop {
                 _module: None,
                 table: mock_udk_table(),
@@ -632,10 +669,31 @@ mod tests {
             get_window_id_from_window_with(&first.table, 0x1000c).unwrap(),
             0x1000c
         );
-        assert!(FRAMEWORK_UDK_CACHE.lock().unwrap().cached.is_none());
+        assert!(cache.lock().unwrap().cached.is_none());
 
-        // Subsequent acquisition must re-invoke the loader rather than using the stale entry.
-        let second = acquire_framework_udk_with(|| {
+        // Case 2: Cold load starts AND finishes while the teardown guard is held
+        // (simulating a load between pre-shutdown invalidation and MddBootstrapShutdown return).
+        {
+            let _teardown = begin_framework_udk_teardown_in(&cache);
+            let during = acquire_framework_udk_in(&cache, || {
+                load_count.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(FrameworkUdkInterop {
+                    _module: None,
+                    table: mock_udk_table(),
+                }))
+            })
+            .expect("load during teardown still returns its own Arc");
+            assert_eq!(
+                get_window_id_from_window_with(&during.table, 0x1000c).unwrap(),
+                0x1000c
+            );
+            assert!(cache.lock().unwrap().cached.is_none());
+        }
+        assert!(cache.lock().unwrap().cached.is_none());
+        assert_eq!(cache.lock().unwrap().active_shutdowns, 0);
+
+        // Case 3: Once teardown completes, a fresh load populates the cache and is reused.
+        let second = acquire_framework_udk_in(&cache, || {
             load_count.fetch_add(1, Ordering::SeqCst);
             Ok(Arc::new(FrameworkUdkInterop {
                 _module: None,
@@ -643,24 +701,24 @@ mod tests {
             }))
         })
         .expect("fresh load succeeds and populates cache");
-        assert_eq!(load_count.load(Ordering::SeqCst), 2);
-        assert!(FRAMEWORK_UDK_CACHE.lock().unwrap().cached.is_some());
+        assert_eq!(load_count.load(Ordering::SeqCst), 3);
+        assert!(cache.lock().unwrap().cached.is_some());
 
-        // Third acquisition hits the cache without calling the loader again.
-        let third = acquire_framework_udk_with(|| {
+        let third = acquire_framework_udk_in(&cache, || {
             load_count.fetch_add(1, Ordering::SeqCst);
             unreachable!("should hit cache");
         })
         .expect("cached lookup succeeds");
         assert!(Arc::ptr_eq(&second, &third));
-        assert_eq!(load_count.load(Ordering::SeqCst), 2);
+        assert_eq!(load_count.load(Ordering::SeqCst), 3);
 
-        clear_framework_udk_cache();
+        // Teardown evicts the cached entry cleanly.
+        drop(begin_framework_udk_teardown_in(&cache));
+        assert!(cache.lock().unwrap().cached.is_none());
     }
 
     #[test]
     fn live_interop_fails_closed_with_mod_not_found_when_winappsdk_uninitialized() {
-        clear_framework_udk_cache();
         let err = get_window_id_from_window(0x1000c).unwrap_err();
         assert_eq!(err.code(), HRESULT::from_win32(ERROR_MOD_NOT_FOUND.0));
         assert!(
