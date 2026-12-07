@@ -114,7 +114,9 @@ function resourcePath(config) {
   } catch (error) {
     if (error.code !== 'ENOENT') throw error
     throw new Error(
-      `Generated Windows App SDK bootstrap DLL is missing: ${path}. Reinstall the complete generated package.`,
+      `Generated Windows App SDK bootstrap DLL is missing: ${path}. Reinstall the complete generated package. ` +
+        `If you bundled the generated package with a JS bundler (esbuild/Vite/Rollup/webpack), externalize the ` +
+        `generated package or copy its _native/ directory next to the emitted bundle (${dirname(config.source)}).`,
       { cause: error },
     )
   }

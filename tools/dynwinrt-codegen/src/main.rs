@@ -727,6 +727,23 @@ fn run() -> Result<(), String> {
                             "--lang {lang} is not supported for flat Win32 DLL exports; use --lang js"
                         ));
                     }
+                    let win32_only = classes.is_empty()
+                        && requested_winrt_interfaces.is_empty()
+                        && requested_winrt_structs.is_empty()
+                        && com_interfaces.is_empty()
+                        && com_coclasses.is_empty()
+                        && !native_audio_completion;
+                    if win32_only
+                        && (!native_dll_path.is_empty()
+                            || (native_dlls.is_some() && !output_dir.join("index.js").is_file()))
+                    {
+                        return Err(
+                            "--native-dll-path bundles regfree WinRT component DLLs and requires \
+                             WinRT output; it is not supported for Classic COM-only or flat \
+                             Win32-only generation."
+                                .into(),
+                        );
+                    }
                     win32_output::generate(
                         output_dir,
                         &winmd,
@@ -735,15 +752,14 @@ fn run() -> Result<(), String> {
                         dry_run,
                         bootstrap.is_some(),
                     )?;
-                    if classes.is_empty()
-                        && requested_winrt_interfaces.is_empty()
-                        && requested_winrt_structs.is_empty()
-                        && com_interfaces.is_empty()
-                        && com_coclasses.is_empty()
-                        && !native_audio_completion
-                    {
-                        if !dry_run && let Some(bootstrap) = bootstrap {
-                            bootstrap.write(output_dir, pyi)?;
+                    if win32_only {
+                        if !dry_run {
+                            if let Some(bootstrap) = bootstrap {
+                                bootstrap.write(output_dir, pyi)?;
+                            }
+                            if let Some(native_dlls) = native_dlls {
+                                native_dlls.write(output_dir, pyi)?;
+                            }
                         }
                         if let Some(transaction) = output_transaction.take() {
                             transaction.commit()?;
@@ -797,6 +813,19 @@ fn run() -> Result<(), String> {
                     || !com_coclasses.is_empty()
                     || native_audio_completion
                 {
+                    if classes.is_empty()
+                        && requested_winrt_interfaces.is_empty()
+                        && requested_winrt_structs.is_empty()
+                        && (!native_dll_path.is_empty()
+                            || (native_dlls.is_some() && !output_dir.join("index.js").is_file()))
+                    {
+                        return Err(
+                            "--native-dll-path bundles regfree WinRT component DLLs and requires \
+                             WinRT output; it is not supported for Classic COM-only or flat \
+                             Win32-only generation."
+                                .into(),
+                        );
+                    }
                     let com_output_dir = output_dir.join("com");
                     let mut unsafe_metadata = None;
 
@@ -1063,8 +1092,13 @@ fn run() -> Result<(), String> {
                             }
                             return Err(no_callable_errors.join("\n"));
                         }
-                        if !dry_run && let Some(bootstrap) = bootstrap {
-                            bootstrap.write(output_dir, pyi)?;
+                        if !dry_run {
+                            if let Some(bootstrap) = bootstrap {
+                                bootstrap.write(output_dir, pyi)?;
+                            }
+                            if let Some(native_dlls) = native_dlls {
+                                native_dlls.write(output_dir, pyi)?;
+                            }
                         }
                         if let Some(transaction) = output_transaction.take() {
                             transaction.commit()?;
@@ -1190,6 +1224,16 @@ fn run() -> Result<(), String> {
                             "--lang {lang} is not supported for flat Win32 DLL exports; use --lang js"
                         ));
                     }
+                    if !native_dll_path.is_empty()
+                        || (native_dlls.is_some() && !output_dir.join("index.js").is_file())
+                    {
+                        return Err(
+                            "--native-dll-path bundles regfree WinRT component DLLs and requires \
+                             WinRT output; it is not supported for Classic COM-only or flat \
+                             Win32-only generation."
+                                .into(),
+                        );
+                    }
                     win32_output::generate(
                         output_dir,
                         &winmd,
@@ -1198,8 +1242,13 @@ fn run() -> Result<(), String> {
                         dry_run,
                         bootstrap.is_some(),
                     )?;
-                    if !dry_run && let Some(bootstrap) = bootstrap {
-                        bootstrap.write(output_dir, pyi)?;
+                    if !dry_run {
+                        if let Some(bootstrap) = bootstrap {
+                            bootstrap.write(output_dir, pyi)?;
+                        }
+                        if let Some(native_dlls) = native_dlls {
+                            native_dlls.write(output_dir, pyi)?;
+                        }
                     }
                     if let Some(transaction) = output_transaction.take() {
                         transaction.commit()?;

@@ -266,11 +266,18 @@ Use `--native-dll-path PATH` (repeatable; file or directory searched recursively
 without following links) with `--lang py` or `--lang js` to package x64/ARM64
 regfree WinRT component DLLs into `_native/components/<arch>/` alongside
 SHA-256 manifests (`_native_dlls.json`) and automatic registration hooks
-(`_native_dlls.py` for Python, `_native_dlls.cjs` for JavaScript). Generated
-JavaScript registrars resolve Electron `app.asar` -> `app.asar.unpacked` paths
-automatically and fail closed on missing, unpacked-missing, or tampered DLLs.
-When combined with `--winappsdk-bootstrap-path`, the target architecture set is
-the intersection of both bundles (disjoint architectures fail closed).
+(`_native_dlls.py` for Python, `_native_dlls.cjs` for JavaScript). `--native-dll-path`
+requires WinRT output and fails closed on Classic COM-only or flat Win32-only
+generation. Generated JavaScript registrars resolve real Electron `.asar`
+archive paths to `<archive>.asar.unpacked` automatically (without breaking
+ordinary directories named `*.asar`) and fail closed on missing, unpacked-missing,
+or tampered DLLs. When bundling a DLL-carrying generated JavaScript package with
+esbuild, Vite, Rollup, or webpack, either externalize the generated package
+(recommended) or copy its `_native/` directory next to the emitted bundle; pure-JS
+generated WinRT packages without bundled DLLs can be bundled directly while
+externalizing `@microsoft/dynwinrt`. When combined with
+`--winappsdk-bootstrap-path`, the target architecture set is the intersection of
+both bundles (disjoint architectures fail closed).
 
 ## Generated output
 

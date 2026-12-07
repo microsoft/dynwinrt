@@ -5,7 +5,7 @@
 
 const { createRequire } = require('node:module')
 const { dirname, join } = require('node:path')
-const { isExistingFile, isInsideAsar, toAsarUnpackedPath } = require('./asar.cjs')
+const { findAsarUnpackedPath, isExistingFile } = require('./asar.cjs')
 
 const ARCH_ADDON_FILES = Object.freeze({
   x64: 'dynwinrt.win32-x64-msvc.node',
@@ -46,7 +46,7 @@ function resolveNativeBinding(baseDir, options = {}) {
 
   const errors = []
   const tried = []
-  const insideAsar = isInsideAsar(baseDir)
+  const statFn = options.stat
 
   const tryLoad = (candidate) => {
     tried.push(candidate)
@@ -58,9 +58,11 @@ function resolveNativeBinding(baseDir, options = {}) {
     }
   }
 
-  // 1. Inside Electron ASAR, prefer the real unpacked `.node` file directly so
-  //    loading never depends on Electron extracting the addon to %TEMP%.
-  const unpackedDir = toAsarUnpackedPath(baseDir)
+  // 1. Inside an actual Electron ASAR archive file, prefer the real unpacked
+  //    `.node` file directly so loading never depends on Electron extracting
+  //    the addon to %TEMP%. Ordinary directories named `*.asar` are untouched.
+  const unpackedDir = findAsarUnpackedPath(baseDir, statFn)
+  const insideAsar = unpackedDir !== null
   if (unpackedDir) {
     const unpackedCandidate = join(unpackedDir, addonFile)
     if (fileExists(unpackedCandidate)) {
@@ -87,7 +89,7 @@ function resolveNativeBinding(baseDir, options = {}) {
       const pkgJson = loadModule.resolve('@microsoft/dynwinrt/package.json')
       const pkgDistDir = join(dirname(pkgJson), 'dist')
       if (pkgDistDir !== baseDir) {
-        const pkgUnpackedDir = toAsarUnpackedPath(pkgDistDir)
+        const pkgUnpackedDir = findAsarUnpackedPath(pkgDistDir, statFn)
         if (pkgUnpackedDir) {
           const pkgUnpackedCandidate = join(pkgUnpackedDir, addonFile)
           if (fileExists(pkgUnpackedCandidate)) {

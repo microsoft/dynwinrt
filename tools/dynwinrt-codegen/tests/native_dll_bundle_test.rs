@@ -8,7 +8,10 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
-use windows_metadata::{FieldAttributes, Type, TypeAttributes, Value, writer};
+use windows_metadata::{
+    FieldAttributes, MethodAttributes, MethodCallAttributes, MethodImplAttributes,
+    PInvokeAttributes, Signature, Type, TypeAttributes, Value, writer,
+};
 
 mod common;
 
@@ -746,10 +749,11 @@ fn native_dll_bundle_js_packages_dlls_verifies_hashes_and_handles_asar() {
     );
     assert_eq!(files(&fixture.output), before);
 
-    // Execute generated _native_dlls.cjs in Node: happy path, idempotency, digest mismatch, ASAR.
+    // Execute generated _native_dlls.cjs in Node: happy path, idempotency, real ASAR file vs physical *.asar dir, bundler contract, tampered DLL.
     let node_test = r#"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const Module = require('node:module');
 const path = require('node:path');
 const outputDir = process.argv[1];
 const mockRuntimePath = process.argv[2];
@@ -760,29 +764,61 @@ assert.deepEqual(mockRuntime.dirs, [expectedDir]);
 assert.equal(reg.registerNativeDlls(), expectedDir);
 assert.deepEqual(mockRuntime.dirs, [expectedDir]);
 
-// Simulated Electron app.asar -> app.asar.unpacked resolution.
+const registrarSrc = fs.readFileSync(path.join(outputDir, '_native_dlls.cjs'), 'utf8');
+const configJson = JSON.parse(fs.readFileSync(path.join(outputDir, '_native_dlls.json'), 'utf8'));
+function runVirtualModule(filename, extraRequire) {
+  const m = new Module(filename);
+  m.filename = filename;
+  m.paths = Module._nodeModulePaths(path.dirname(filename));
+  const origRequire = m.require.bind(m);
+  m.require = (id) => {
+    if (extraRequire && id in extraRequire) return extraRequire[id];
+    return origRequire(id);
+  };
+  m._compile(registrarSrc, filename);
+  return m.exports;
+}
+
+// 1. Real `.asar` archive FILE on disk -> resolves `<archive>.asar.unpacked`.
 const asarBase = path.join(path.dirname(outputDir), 'electron_test');
-const asarPkg = path.join(asarBase, 'app.asar', 'pkg');
+fs.mkdirSync(asarBase, { recursive: true });
+fs.writeFileSync(path.join(asarBase, 'app.asar'), 'ASAR-ARCHIVE-FILE');
 const unpackedDir = path.join(asarBase, 'app.asar.unpacked', 'pkg', '_native', 'components', process.arch);
-fs.mkdirSync(asarPkg, { recursive: true });
 fs.mkdirSync(unpackedDir, { recursive: true });
-fs.copyFileSync(path.join(outputDir, '_native_dlls.cjs'), path.join(asarPkg, '_native_dlls.cjs'));
-fs.copyFileSync(path.join(outputDir, '_native_dlls.json'), path.join(asarPkg, '_native_dlls.json'));
 for (const entry of fs.readdirSync(expectedDir)) {
   fs.copyFileSync(path.join(expectedDir, entry), path.join(unpackedDir, entry));
 }
-const asarReg = require(path.join(asarPkg, '_native_dlls.cjs'));
+const asarReg = runVirtualModule(path.join(asarBase, 'app.asar', 'pkg', '_native_dlls.cjs'), { './_native_dlls.json': configJson });
 assert.equal(asarReg.registerNativeDlls(), unpackedDir);
 assert.equal(mockRuntime.dirs[1], unpackedDir);
 
-// Missing unpacked directory under app.asar fails closed with asarUnpack guidance.
-const packedOnly = path.join(asarBase, 'packed_only.asar', 'pkg');
-fs.mkdirSync(packedOnly, { recursive: true });
-fs.copyFileSync(path.join(outputDir, '_native_dlls.cjs'), path.join(packedOnly, '_native_dlls.cjs'));
-fs.copyFileSync(path.join(outputDir, '_native_dlls.json'), path.join(packedOnly, '_native_dlls.json'));
-assert.throws(() => require(path.join(packedOnly, '_native_dlls.cjs')), /asarUnpack/);
+// 2. Real `.asar` archive FILE without `.asar.unpacked` fails closed with asarUnpack guidance.
+fs.writeFileSync(path.join(asarBase, 'packed_only.asar'), 'ASAR-ARCHIVE-FILE');
+assert.throws(
+  () => runVirtualModule(path.join(asarBase, 'packed_only.asar', 'pkg', '_native_dlls.cjs'), { './_native_dlls.json': configJson }),
+  /asarUnpack/,
+);
 
-// Tampered DLL fails closed with digest mismatch before registration.
+// 3. Ordinary physical directory named `staging.asar` on disk loads directly WITHOUT asarUnpack failure.
+const stagingPkg = path.join(asarBase, 'staging.asar', 'pkg');
+fs.cpSync(outputDir, stagingPkg, { recursive: true });
+const stagingReg = require(path.join(stagingPkg, '_native_dlls.cjs'));
+const expectedStagingDir = path.join(stagingPkg, '_native', 'components', process.arch);
+assert.equal(stagingReg.registerNativeDlls(), expectedStagingDir);
+assert.equal(mockRuntime.dirs[2], expectedStagingDir);
+
+// 4. Bundled output relocated without `_native/` gives explicit bundler guidance; copying `_native/` succeeds.
+const bundledOut = path.join(asarBase, 'bundled_out');
+fs.mkdirSync(bundledOut, { recursive: true });
+assert.throws(
+  () => runVirtualModule(path.join(bundledOut, 'main.cjs'), { './_native_dlls.json': configJson }),
+  /externalize the generated package or copy its _native\//,
+);
+fs.cpSync(path.join(outputDir, '_native'), path.join(bundledOut, '_native'), { recursive: true });
+const bundledReg = runVirtualModule(path.join(bundledOut, 'main.cjs'), { './_native_dlls.json': configJson });
+assert.equal(bundledReg.registerNativeDlls(), path.join(bundledOut, '_native', 'components', process.arch));
+
+// 5. Tampered DLL fails closed with digest mismatch before registration.
 const tamperedDir = path.join(asarBase, 'tampered');
 fs.cpSync(outputDir, tamperedDir, { recursive: true });
 fs.writeFileSync(path.join(tamperedDir, '_native', 'components', process.arch, 'Contoso.Helper.dll'), 'corrupted');
@@ -872,4 +908,230 @@ fn native_dll_bundle_js_combines_with_winappsdk_and_exposes_capability() {
         .unwrap();
     succeeded(caps.clone());
     assert!(String::from_utf8_lossy(&caps.stdout).contains("javascript.native-dll-bundle"));
+}
+
+#[test]
+fn native_dll_bundle_js_wires_nested_com_and_win32_winrt_namespaces() {
+    let fixture = Fixture::new();
+    let nested_winmd = fixture.root.join("NestedComWin32.winmd");
+    let mut file = writer::File::new("NestedComWin32");
+    let object = file.TypeRef("System", "Object");
+    file.TypeDef(
+        "Contoso.Com",
+        "Widget",
+        writer::TypeDefOrRef::TypeRef(object),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    file.TypeDef(
+        "Contoso.Win32",
+        "Helper",
+        writer::TypeDefOrRef::TypeRef(object),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    fs::write(&nested_winmd, file.into_stream()).unwrap();
+
+    let mock_runtime = fixture.root.join("mock_runtime.cjs");
+    fs::write(
+        &mock_runtime,
+        "const dirs = []; module.exports = { dirs, addComponentDllDirectory(d) { dirs.push(d); }, DynWinRtType: {}, DynWinRtMethodSig: class {}, DynWinRtValue: class {}, DynWinRtArray: class {}, DynWinRtDelegate: class {}, WinGuid: { parse: (s) => s } };\n",
+    )
+    .unwrap();
+
+    succeeded(
+        Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&nested_winmd)
+            .args(["--lang", "js", "--import-name"])
+            .arg(mock_runtime.to_string_lossy().as_ref())
+            .arg("--native-dll-path")
+            .arg(fixture.root.join("dlls"))
+            .arg("--output")
+            .arg(&fixture.output)
+            .output()
+            .unwrap(),
+    );
+
+    let com_widget = fs::read_to_string(fixture.output.join("contoso/com/Widget.js")).unwrap();
+    let win32_helper = fs::read_to_string(fixture.output.join("contoso/win32/Helper.js")).unwrap();
+    assert!(
+        com_widget.contains(
+            "require('../../_native_dlls.cjs'); // dynwinrt: native component DLL registration"
+        ),
+        "nested WinRT namespace Contoso.Com must receive _native_dlls.cjs hook:\n{com_widget}"
+    );
+    assert!(
+        win32_helper.contains(
+            "require('../../_native_dlls.cjs'); // dynwinrt: native component DLL registration"
+        ),
+        "nested WinRT namespace Contoso.Win32 must receive _native_dlls.cjs hook:\n{win32_helper}"
+    );
+
+    // Direct subpath import of `contoso/com/Widget.js` must auto-register the component DLL directory.
+    let node_out = Command::new("node")
+        .args([
+            "-e",
+            "const assert = require('node:assert/strict');\n\
+             const path = require('node:path');\n\
+             const runtime = require(process.argv[2]);\n\
+             require(path.join(process.argv[1], 'contoso', 'com', 'Widget.js'));\n\
+             assert.deepEqual(runtime.dirs, [path.join(process.argv[1], '_native', 'components', process.arch)]);\n\
+             console.log('nested-com-registered');",
+        ])
+        .arg(&fixture.output)
+        .arg(&mock_runtime)
+        .output()
+        .expect("run node");
+    assert!(
+        node_out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&node_out.stdout),
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&node_out.stdout).contains("nested-com-registered"));
+}
+
+#[test]
+fn native_dll_path_fails_closed_on_pure_classic_com_and_flat_win32_generation() {
+    let fixture = Fixture::new();
+    let native_winmd = fixture.root.join("NativeOnly.winmd");
+    let mut file = writer::File::new("NativeOnly");
+    let object = file.TypeRef("System", "Object");
+
+    // 1. Minimal Classic COM interface inheriting IUnknown.
+    let _iunknown = file.TypeDef(
+        "Windows.Win32.System.Com",
+        "IUnknown",
+        writer::TypeDefOrRef::default(),
+        TypeAttributes::Public | TypeAttributes::Abstract | TypeAttributes::Interface,
+    );
+    let com_iface = file.TypeDef(
+        "Windows.Win32.System.TestCom",
+        "ITestCom",
+        writer::TypeDefOrRef::default(),
+        TypeAttributes::Public | TypeAttributes::Abstract | TypeAttributes::Interface,
+    );
+    file.InterfaceImpl(
+        com_iface,
+        &Type::named("Windows.Win32.System.Com", "IUnknown"),
+    );
+    let guid_attr = file.TypeRef("Windows.Win32.Foundation.Metadata", "GuidAttribute");
+    let guid_ctor = file.MemberRef(
+        ".ctor",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![
+                Type::U32,
+                Type::U16,
+                Type::U16,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+            ],
+        },
+        writer::MemberRefParent::TypeRef(guid_attr),
+    );
+    file.Attribute(
+        writer::HasAttribute::TypeDef(com_iface),
+        writer::AttributeType::MemberRef(guid_ctor),
+        &[
+            Value::U32(0x12345678),
+            Value::U16(0x1234),
+            Value::U16(0x5678),
+            Value::U8(1),
+            Value::U8(2),
+            Value::U8(3),
+            Value::U8(4),
+            Value::U8(5),
+            Value::U8(6),
+            Value::U8(7),
+            Value::U8(8),
+        ]
+        .into_iter()
+        .map(|v| (String::new(), v))
+        .collect::<Vec<_>>(),
+    );
+
+    // 2. Minimal flat Win32 Apis container with a P/Invoke method.
+    let _apis = file.TypeDef(
+        "Windows.Win32.System.TestFlat",
+        "Apis",
+        writer::TypeDefOrRef::TypeRef(object),
+        TypeAttributes::Public | TypeAttributes::Abstract | TypeAttributes::Sealed,
+    );
+    let flat_method = file.MethodDef(
+        "GetTickCount",
+        &Signature {
+            flags: MethodCallAttributes::default(),
+            return_type: Type::U32,
+            types: vec![],
+        },
+        MethodAttributes::Public,
+        MethodImplAttributes::default(),
+    );
+    file.ImplMap(
+        flat_method,
+        PInvokeAttributes::CallConvPlatformapi,
+        "GetTickCount",
+        "KERNEL32.dll",
+    );
+    fs::write(&native_winmd, file.into_stream()).unwrap();
+
+    for (label, extra_args) in [
+        (
+            "pure Classic COM",
+            vec!["--class-name", "Windows.Win32.System.TestCom.ITestCom"],
+        ),
+        (
+            "pure Classic COM (dry-run)",
+            vec![
+                "--class-name",
+                "Windows.Win32.System.TestCom.ITestCom",
+                "--dry-run",
+            ],
+        ),
+        (
+            "pure flat Win32 (--class-name)",
+            vec!["--class-name", "Windows.Win32.System.TestFlat.Apis"],
+        ),
+        (
+            "pure flat Win32 (--namespace)",
+            vec!["--namespace", "Windows.Win32.System.TestFlat"],
+        ),
+        (
+            "pure flat Win32 (--namespace --dry-run)",
+            vec!["--namespace", "Windows.Win32.System.TestFlat", "--dry-run"],
+        ),
+    ] {
+        let out_dir = fixture
+            .root
+            .join(format!("fail_{}", label.replace([' ', '(', ')', '-'], "_")));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"));
+        cmd.args(["generate", "--winmd"])
+            .arg(&native_winmd)
+            .args(&extra_args)
+            .args(["--lang", "js", "--native-dll-path"])
+            .arg(fixture.dll("x64", "Contoso.ComponentTest.dll"))
+            .arg("--output")
+            .arg(&out_dir);
+        let output = cmd.output().unwrap();
+        assert!(
+            !output.status.success(),
+            "{label} must reject --native-dll-path"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("not supported for Classic COM-only or flat Win32-only"),
+            "{label}: unexpected stderr:\n{stderr}"
+        );
+        assert!(
+            !out_dir.exists(),
+            "{label} must not leave partial output directory behind"
+        );
+    }
 }

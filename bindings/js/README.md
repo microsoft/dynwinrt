@@ -276,16 +276,29 @@ Electron ASAR-aware and bundler-safe:
   files) cannot be loaded by Win32 `LoadLibrary`/`AddDllDirectory` from inside
   an `.asar` archive. Configure your packager's `asarUnpack` to unpack native
   binaries (for example `["**/*.node", "**/_native/**/*.dll"]`). When running
-  from `app.asar`, `@microsoft/dynwinrt` prefers the real filesystem path under
-  `app.asar.unpacked` directly and fails closed with an explicit error if a
-  bundled DLL remains packed inside `.asar`.
+  from a real `.asar` archive file, `@microsoft/dynwinrt` resolves the real
+  filesystem path under `<archive>.asar.unpacked` directly (using `original-fs`
+  in Electron so ordinary physical directories named `*.asar` are unaffected)
+  and fails closed with an explicit error if a bundled DLL remains packed inside
+  `.asar`.
 - **Bundlers (Vite / `electron-vite` / Rollup / esbuild / webpack)**:
-  Externalize `@microsoft/dynwinrt` and all of its subpaths (e.g.
-  `external: [/^@microsoft\/dynwinrt(?:\/.*)?$/, /\.node$/]`) in Electron main
-  process builds. `@microsoft/dynwinrt` uses Windows-only `createRequire` loading
-  without nonexistent cross-OS optional package requires, and generated WinRT
-  CommonJS barrels (`index.js`) use static `require('./...')` string literals so
-  bundlers can analyze generated bindings cleanly.
+  - Always externalize `@microsoft/dynwinrt` and all of its subpaths (e.g.
+    `external: [/^@microsoft\/dynwinrt(?:\/.*)?$/, /\.node$/]`) in Node and
+    Electron main-process builds. `@microsoft/dynwinrt` uses Windows-only
+    `createRequire` loading without nonexistent cross-OS optional package
+    requires.
+  - **Pure-JS generated WinRT packages** (generated without `--native-dll-path`
+    or `--winappsdk-bootstrap-path`): safe to bundle directly with esbuild,
+    Rollup, Vite, or webpack because generated WinRT CommonJS barrels
+    (`index.js`) use static `require('./...')` string literals.
+  - **DLL-carrying generated packages** (generated with `--native-dll-path`
+    and/or `--winappsdk-bootstrap-path`): externalize the generated package in
+    your bundler (recommended) **or** copy its `_native/` directory alongside
+    the emitted bundle (`<bundleDir>/_native/...`). Because `_native_dlls.cjs`
+    and `_winappsdk.cjs` resolve `_native/` relative to `__dirname` and verify
+    SHA-256 digests before registering or initializing DLLs, bundling those
+    modules into another directory without copying `_native/` fails closed with
+    an explicit bundler diagnostic.
 
 ### Standalone WinRT interface implementations
 
