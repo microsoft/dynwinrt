@@ -8,7 +8,6 @@ const { createRequire } = require('node:module')
 
 // Match an Electron `.asar` archive path segment (never `.asar.unpacked`).
 const ASAR_SEGMENT = /(^|[\\/])([^\\/]+\.asar)(?=[\\/]|$)/i
-const ASAR_SEGMENT_GLOBAL = /(^|[\\/])([^\\/]+\.asar)(?=[\\/]|$)/gi
 
 let cachedRealFs = null
 
@@ -44,9 +43,9 @@ function toAsarUnpackedPath(targetPath) {
 function findAsarUnpackedPath(targetPath, statFn) {
   if (typeof targetPath !== 'string') return null
   const stat = statFn || getRealFs().statSync
-  ASAR_SEGMENT_GLOBAL.lastIndex = 0
+  const pattern = /(^|[\\/])([^\\/]+\.asar)(?=[\\/]|$)/gi
   let match
-  while ((match = ASAR_SEGMENT_GLOBAL.exec(targetPath)) !== null) {
+  while ((match = pattern.exec(targetPath)) !== null) {
     const end = match.index + match[1].length + match[2].length
     const archivePath = targetPath.slice(0, end)
     try {

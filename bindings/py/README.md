@@ -1223,11 +1223,35 @@ does not select STA/MTA; the explicit apartment-first example follows Bootstrap'
 documented prerequisite for compatibility across its native implementation paths.
 This does not imply that the existing init-first examples fail on modern Windows.
 
-The result remains `WinAppSDKContext`, including `resource_pri_path()`. It is
-**not** a shutdown/RAII context: dropping it does not remove the native package
-graph or unload Bootstrap. Repeated calls retain the existing native behavior,
-and failed calls can be retried. Changing SDK deployment or replacing loaded
-binaries requires a new process.
+The result remains `WinAppSDKContext`, including `resource_pri_path()`,
+`shutdown()`, `is_shutdown`, and context-manager support (`__enter__`/`__exit__`).
+Dropping a `WinAppSDKContext` without entering a `with` block does **not**
+call `MddBootstrapShutdown()`, preserving process-lifetime behavior for existing
+callers and `dynwinrt.auto_init`. For scoped or explicit teardown, use
+`with init_winappsdk(...) as ctx:`, `ctx.shutdown()`, or `shutdown_winappsdk()`.
+
+`init_winappsdk` also accepts the full `MddBootstrapInitialize2` parameters as
+optional keyword arguments: `version_tag` (e.g. `"preview1"`), `min_version`
+(an unsigned 64-bit `PACKAGE_VERSION`, a `"major.minor.build.revision"` string,
+or a 4-tuple of `u16` components), and `options` (`WinAppSDKInitializeOptions`
+`IntFlag` bitmask: `NONE`, `ON_ERROR_DEBUG_BREAK`,
+`ON_ERROR_DEBUG_BREAK_IF_DEBUGGER_ATTACHED`, `ON_ERROR_FAIL_FAST`,
+`ON_NO_MATCH_SHOW_UI`, `ON_PACKAGE_IDENTITY_NOOP`).
+
+### Desktop & WinUI interop helpers
+
+- `initialize_with_window(obj, hwnd)` queries `IInitializeWithWindow`
+  (`3E68D4BD-7135-4D10-8018-9FB6D9F33FA1`) on a generated wrapper (`_obj`) or
+  raw `DynWinRTValue` and invokes `Initialize(hwnd)` (accepting any non-bool
+  `SupportsIndex` within pointer width).
+- `get_window_id_from_window(hwnd)`, `get_window_from_window_id(window_id)`,
+  `get_display_id_from_monitor(hmonitor)`, `get_monitor_from_display_id(display_id)`,
+  `get_icon_id_from_icon(hicon)`, and `get_icon_from_icon_id(icon_id)` dynamically
+  resolve `Microsoft.Internal.FrameworkUdk.dll` (matching `Microsoft.UI.Interop.h`),
+  returning `int` values and accepting either `int` or objects with an integer
+  `.value` attribute (such as generated `WindowId`/`DisplayId`/`IconId`). Calls
+  fail closed with `OSError` (`ERROR_MOD_NOT_FOUND`) if the Windows App SDK
+  runtime is not initialized.
 
 The bundled Bootstrap DLL is not the complete Windows App Runtime. Deployment
 of a matching Runtime and the SDK's redistribution terms remain the application

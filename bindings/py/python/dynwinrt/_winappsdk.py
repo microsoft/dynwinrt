@@ -4,6 +4,7 @@
 """Configuration discovery for the explicit Windows App SDK initializer."""
 
 from dataclasses import dataclass
+from enum import IntFlag
 import hashlib
 from importlib import import_module as _import_module
 from importlib.metadata import entry_points
@@ -152,24 +153,54 @@ def _resource_path(config: _Configuration) -> str:
     return str(path.resolve())
 
 
+class WinAppSDKInitializeOptions(IntFlag):
+    """Option flags for ``MddBootstrapInitialize2``."""
+
+    NONE = 0x0000
+    ON_ERROR_DEBUG_BREAK = 0x0001
+    ON_ERROR_DEBUG_BREAK_IF_DEBUGGER_ATTACHED = 0x0002
+    ON_ERROR_FAIL_FAST = 0x0004
+    ON_NO_MATCH_SHOW_UI = 0x0008
+    ON_PACKAGE_IDENTITY_NOOP = 0x0010
+
+
 def init_winappsdk(
     major=_MISSING,
     minor=_MISSING,
     *,
+    version_tag: str | None = None,
+    min_version: int | str | tuple[int, int, int, int] | None = None,
+    options: int = 0,
     bootstrap_dll_path: str | os.PathLike[str] | None = None,
 ) -> WinAppSDKContext:
     """Initialize explicitly, or discover a consistent installed generated SDK bundle.
 
-    This does not initialize COM, install the Runtime, or unload it on return.
+    This does not initialize COM or install the Runtime. Bare calls keep the
+    runtime active even if the returned ``WinAppSDKContext`` is discarded; use
+    ``with init_winappsdk(...) as ctx:`` or ``ctx.shutdown()`` /
+    ``shutdown_winappsdk()`` for explicit shutdown.
     Existing two-version-argument calls keep their native environment semantics.
     """
+    if not isinstance(options, int) or isinstance(options, bool):
+        raise TypeError(
+            "options must be an integer or WinAppSDKInitializeOptions flag, not "
+            f"{type(options).__name__}"
+        )
+    extra: dict[str, object] = {}
+    if version_tag is not None:
+        extra["version_tag"] = version_tag
+    if min_version is not None:
+        extra["min_version"] = min_version
+    if options != 0:
+        extra["options"] = options
+
     if major is not _MISSING or minor is not _MISSING:
         if major is _MISSING or minor is _MISSING:
             raise TypeError("init_winappsdk() requires both major and minor, or neither")
         if bootstrap_dll_path is None:
-            return _native.init_winappsdk(major, minor)
+            return _native.init_winappsdk(major, minor, **extra)
         return _native.init_winappsdk(
-            major, minor, bootstrap_dll_path=_explicit_path(bootstrap_dll_path)
+            major, minor, bootstrap_dll_path=_explicit_path(bootstrap_dll_path), **extra
         )
 
     config = _discover()
@@ -179,4 +210,4 @@ def init_winappsdk(
         else os.environ.get(_ENVIRONMENT)
     )
     path = _explicit_path(override) if override is not None else _resource_path(config)
-    return _native.init_winappsdk(config.major, config.minor, bootstrap_dll_path=path)
+    return _native.init_winappsdk(config.major, config.minor, bootstrap_dll_path=path, **extra)

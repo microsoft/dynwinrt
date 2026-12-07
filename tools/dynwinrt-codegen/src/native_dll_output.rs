@@ -970,7 +970,6 @@ fn javascript_registrar(runtime_import: &str) -> Result<String, String> {
          const runtime = require({import});\n\
          const config = require('./{CONFIG}');\n\
          \n\
-         const ASAR_SEGMENT_GLOBAL = /(^|[\\\\/])([^\\\\/]+\\.asar)(?=[\\\\/]|$)/gi;\n\
          let cachedRealFs = null;\n\
          let registeredDir = null;\n\
          \n\
@@ -989,9 +988,9 @@ fn javascript_registrar(runtime_import: &str) -> Result<String, String> {
          function findAsarUnpackedPath(targetPath) {{\n\
            if (typeof targetPath !== 'string') return null;\n\
            const stat = getRealFs().statSync;\n\
-           ASAR_SEGMENT_GLOBAL.lastIndex = 0;\n\
+           const pattern = /(^|[\\\\/])([^\\\\/]+\\.asar)(?=[\\\\/]|$)/gi;\n\
            let match;\n\
-           while ((match = ASAR_SEGMENT_GLOBAL.exec(targetPath)) !== null) {{\n\
+           while ((match = pattern.exec(targetPath)) !== null) {{\n\
              const end = match.index + match[1].length + match[2].length;\n\
              const archivePath = targetPath.slice(0, end);\n\
              try {{\n\

@@ -176,14 +176,34 @@ No-argument calls use the environment when set, otherwise the generated resource
 for `process.arch`; invalid overrides fail rather than falling back. Existing
 `initWinappsdk(major, minor)` calls do not consult registered packages.
 
-The native process-lifetime cache remains: matching versions return after a
-successful initialization; other versions fail. New explicit/generated DLL
-selections additionally retain their first successful payload digest, accepting
-byte-identical copies but rejecting a later different payload. A process first
-initialized through the legacy two-version-argument path has no recorded DLL
-digest; restart before switching it to explicit/generated DLL selection.
-Initialization failures are not cached. `getWinappsdkResourcePriPath()` remains
-available, and there is no automatic shutdown or Runtime installation.
+The native cache checks matching `major`, `minor`, `versionTag`, `minVersion`,
+`options`, and recorded DLL payload digest; `shutdownWinappsdk()` calls
+`MddBootstrapShutdown()` and clears the cached state so the runtime can be
+reinitialized. `initWinappsdk(options)` also accepts a `WinAppSdkBootstrapOptions`
+object (`{ major?, minor?, versionTag?, minVersion?, options?, bootstrapDllPath? }`)
+with `WinAppSdkInitializeOptions` flags (`None`, `OnErrorDebugBreak`,
+`OnErrorDebugBreakIfDebuggerAttached`, `OnErrorFailFast`, `OnNoMatchShowUi`,
+`OnPackageIdentityNoop`). For explicit scoped lifecycle (including `using`),
+call `enterWinappsdk(...)` to obtain a disposable `DynWinRtWinAppSdkContext`
+supporting `resourcePriPath()`, `shutdown()`, `dispose()`, `[Symbol.dispose]()`,
+and `disposed`.
+
+### Desktop & WinUI interop helpers
+
+- `initializeWithWindow(obj, hwnd)` queries `IInitializeWithWindow`
+  (`3E68D4BD-7135-4D10-8018-9FB6D9F33FA1`) on a generated wrapper (`{ _obj }`)
+  or raw `DynWinRtValue` and calls `Initialize(hwnd)`. `hwnd` accepts `bigint`,
+  a non-negative safe integer, or an Electron `Buffer`/`Uint8Array` of exact
+  pointer width (`4` bytes on x86, `8` bytes on x64/ARM64).
+- `getWindowIdFromWindow(hwnd)`, `getWindowFromWindowId(windowId)`,
+  `getDisplayIdFromMonitor(hmonitor)`, `getMonitorFromDisplayId(displayId)`,
+  `getIconIdFromIcon(hicon)`, and `getIconFromIconId(iconId)` dynamically resolve
+  `Microsoft.Internal.FrameworkUdk.dll` (matching `Microsoft.UI.Interop.h`).
+  Handle-to-ID helpers return structural `{ value: bigint }` objects matching
+  generated `WindowId`/`DisplayId`/`IconId`; ID-to-handle helpers accept
+  `{ value: bigint } | bigint | number` and return `bigint`. Calls fail closed
+  with `DynWinRtError` (`hresult = 0x8007007E | 0`) if the Windows App SDK
+  runtime is not initialized.
 
 Importing generated configuration does not initialize COM or Bootstrap, and
 `initWinappsdk` does not choose an apartment. The example's apartment-first order
