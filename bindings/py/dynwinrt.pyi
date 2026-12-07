@@ -1,3 +1,4 @@
+import sys
 from asyncio import AbstractEventLoop
 from collections.abc import Collection, Coroutine
 from datetime import datetime, timedelta
@@ -5,6 +6,11 @@ from os import PathLike
 from types import TracebackType
 from typing import Any, Awaitable, Callable, Final, Generic, List, Literal, Mapping, Optional, ParamSpec, Protocol, Sequence, TypeVar, Union, final, overload
 from uuid import UUID
+
+if sys.version_info >= (3, 12):
+    from collections.abc import Buffer as _Buffer
+else:
+    _Buffer = Any
 
 _T = TypeVar("_T", covariant=True)
 _P = TypeVar("_P", covariant=True)
@@ -45,6 +51,7 @@ __all__ = [
     "DynWinRTImplementationHandle",
     "DynWinRTDelegateMethod",
     "DynWinRTOverrideInterface",
+    "DynWinRTCompositionOwner",
     "DynWinRTXamlRegistration",
     "DynWinRTValue",
     "DynWinRTArray",
@@ -432,12 +439,28 @@ class DynWinRTImplementationHandle(Generic[_Projected_co]):
 
 @final
 class DynWinRTOverrideInterface:
+    @staticmethod
+    def from_plan(
+        plan: DynWinRTInterfacePlan,
+        overridden_slots: Sequence[int],
+        callback: Callable[[int, List[DynWinRTValue]], List[DynWinRTValue]],
+    ) -> DynWinRTOverrideInterface: ...
     def __new__(
         cls,
         iid: WinGUID,
         abi_shapes: Sequence[str],
         callbacks: Mapping[int, Callable[..., object]],
     ) -> DynWinRTOverrideInterface: ...
+
+
+@final
+class DynWinRTCompositionOwner:
+    def disconnect(self) -> None: ...
+    @property
+    def is_closed(self) -> bool: ...
+    @property
+    def is_alive(self) -> bool: ...
+    def take_error(self) -> Optional[str]: ...
 
 
 @final
@@ -470,6 +493,16 @@ class DynWinRTMethodHandle:
         agile: bool,
         override_interfaces: Sequence[DynWinRTOverrideInterface],
     ) -> DynWinRTValue: ...
+    def invoke_composed_with_plan(
+        self,
+        factory: DynWinRTValue,
+        args: Sequence[DynWinRTValue],
+        outer_index: int,
+        inner_output_index: int,
+        instance_output_index: int,
+        agile: bool,
+        override_interfaces: Sequence[DynWinRTOverrideInterface],
+    ) -> tuple[DynWinRTValue, Optional[DynWinRTCompositionOwner]]: ...
     def get_string(self, obj: DynWinRTValue) -> str: ...
     def get_i32(self, obj: DynWinRTValue) -> int: ...
     def get_bool(self, obj: DynWinRTValue) -> bool: ...
@@ -567,6 +600,7 @@ class DynWinRTValue:
     def as_raw(self) -> int: ...
     def identity_raw(self) -> int: ...
     def cast(self, iid: WinGUID) -> DynWinRTValue: ...
+    def cast_base(self, iid: WinGUID) -> DynWinRTValue: ...
     def invoke_delegate(
         self,
         iid: WinGUID,
@@ -672,6 +706,10 @@ class DynWinRTArray:
     def to_bytes(self) -> bytes: ...
     @staticmethod
     def from_bytes(data: Union[bytes, bytearray, memoryview]) -> DynWinRTArray: ...
+    @staticmethod
+    def from_buffer(obj: _Buffer, element_type: DynWinRTType) -> DynWinRTArray: ...
+    def __buffer__(self, flags: int, /) -> memoryview: ...
+    def __release_buffer__(self, buffer: memoryview, /) -> None: ...
     def to_value(self) -> DynWinRTValue: ...
     def __repr__(self) -> str: ...
 

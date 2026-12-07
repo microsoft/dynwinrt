@@ -261,14 +261,62 @@ with memoryview(winrt_buffer) as view:
 `from_bytes` and `to_bytes` copy exactly `Length` bytes; mutating the input or
 releasing the WinRT object does not change the returned `bytes`.
 
-`memoryview(buf)` (and `DynWinRTValue.as_memoryview()` on raw `IBuffer` values)
-exposes a live, writable, zero-copy 1D byte view (`format="B"`) over the
-initialized `Length` bytes (`0 <= Length <= Capacity`) via `IBufferByteAccess`.
-Each view snapshots `Length` at creation time, so updating `buf.length` later
-does not resize an existing `memoryview`.
+`memoryview(buf)` (and `DynWinRTValue.as_memoryview()` on raw `IBuffer`,
+`IMemoryBuffer`, or `IMemoryBufferReference` values) exposes a live, writable,
+zero-copy 1D byte view (`format="B"`) over the initialized `Length` bytes
+(`0 <= Length <= Capacity`) of an `IBuffer` via `IBufferByteAccess`, or over
+the `Capacity` bytes of an `IMemoryBuffer` / `IMemoryBufferReference` via
+`IMemoryBufferByteAccess`. Each `IBuffer` view snapshots `Length` at creation
+time, so updating `buf.length` later does not resize an existing `memoryview`.
 While any `memoryview` remains active, `release()`, `release_projected()`,
 `ProjectedLifetimeScope.close()`, and `RoApartment.close()` raise `BufferError`
 and retain ownership so cleanup can be retried after releasing the view.
+
+Generated `Windows.Foundation.IMemoryBuffer`, `IMemoryBufferReference`, and any
+runtime class implementing `IMemoryBuffer` (such as `MemoryBuffer`,
+`BitmapBuffer`, `AudioBuffer`, and AI `Tensor*` classes) also expose the Python
+Buffer Protocol directly:
+
+```python
+with MemoryBuffer(64) as mem:
+    with memoryview(mem) as mv:
+        mv[:4] = b"TEST"
+
+    with mem.create_reference() as ref:
+        with memoryview(ref) as mv:
+            assert bytes(mv[:4]) == b"TEST"
+```
+
+- Calling `memoryview(mem)` on an `IMemoryBuffer` creates a private
+  `IMemoryBufferReference` internally and closes it automatically when the
+  `memoryview` is released.
+- Calling `memoryview(ref)` on an existing `IMemoryBufferReference` borrows it
+  without closing it on view release.
+- Active `memoryview`s track their owner's canonical COM `IUnknown` identity,
+  so calling `close()` (including via `IClosable` or exiting a `with` block) on
+  an `IMemoryBuffer` or `IMemoryBufferReference` with an active view fails
+  closed with `BufferError` until all views are released. When an
+  `IMemoryBufferReference` was obtained through `dynwinrt` via
+  `create_reference()`, leasing it also guards the parent `IMemoryBuffer`
+  against `close()`; for externally obtained `IMemoryBufferReference`s (whose
+  parent cannot be queried via WinRT COM), only closing the reference itself is
+  guarded.
+
+`DynWinRTArray` also supports the Python Buffer Protocol (`readonly=True`) for
+all strictly-blittable element types (`bool`, `i8`–`u64`, `f32`, `f64`,
+`char16`, `HResult`, enums, `Guid`, and strictly-blittable structs using
+PEP 3118 `T{...}` format strings with explicit padding), sharing its contiguous
+`Arc`-backed storage with zero copies. Use `DynWinRTArray.from_buffer(obj, element_type)`
+for single-`memcpy` ingestion from any contiguous 1D Python buffer
+(`bytes`, `bytearray`, `memoryview`, `array.array`, `ctypes` arrays, or NumPy
+`ndarray`), validating contiguity, item size, little-endian PEP 3118 format,
+and struct field layout, and normalizing `bool` fields to `0`/`1`. On
+free-threaded Python (`3.14t`/`3.15t`), `from_buffer()` uses CPython critical
+sections around `PyBuffer_ToContiguous`; callers sharing a writable
+`memoryview` or NumPy buffer across threads must still synchronize concurrent
+mutations during `from_buffer()` (matching CPython's `PyBuffer_ToContiguous` /
+`bytes(mv)` semantics). Active `memoryview`s over a `DynWinRTArray` guard
+`release()` with `BufferError`.
 
 Byte conversion can be repeated in independent `RoApartment` scopes. Buffer
 creation uses a call-local activation factory, so it does not retain a stale
@@ -1241,25 +1289,43 @@ thread-level XAML/DispatcherQueue shutdown, guarantee repeated
 are gone when a window closes. The JavaScript and independent WinRT/COM
 lifetime policies are unchanged.
 
-Python subclasses of public composable controls preserve one COM identity for
-inherited properties and methods. Metadata-supported
-`measure_override`, `arrange_override`, and `on_apply_template` callbacks run
-synchronously on the creating UI apartment with the `contextvars` context
-captured during construction. Unsupported native override shapes fail during
-construction instead of falling back to an unsafe ABI.
+Python subclasses of both public and protected composable WinRT classes
+(for example `StackPanel`, `Button`, `Panel`, `FrameworkElement`, `Control`,
+and `AutomationPeer`) preserve one COM identity for inherited properties and
+methods. Direct instantiation of protected-only composable classes (such as
+`Panel()`) raises `TypeError`; subclass them and call `super().__init__(...)`
+instead.
 
-After creating the generated application, publicly composable controls can
+All metadata-validated `[Overridable]` virtual interfaces and slots (including
+interfaces with more than 8 slots and full WinRT signatures — structs such as
+`Size`, strings, booleans, interfaces, runtime classes, arrays, and explicit
+outputs) are supported via the shared reverse-call marshaler. Override callbacks
+run synchronously on the creating apartment with the `contextvars` context
+captured during construction, and can invoke base class implementations without
+recursion via `super().measure_override(...)` (which dispatches to the
+aggregated non-delegating `inner` via `DynWinRTValue.cast_base()`). Un-overridden
+slots on a hosted override interface forward bit-exactly to `inner`. Native
+references keep composed Python subclass instances alive while held by a native
+tree, and cyclic GC breaks standalone cycles automatically once native owners
+release them. Unsupported override contracts fail closed during construction.
+
+After creating the generated application, composable controls can
 register a Python subclass for activation by `XamlReader`:
 
 ```python
-from generated.microsoft.ui.xaml.controls import StackPanel
+from generated.microsoft.ui.xaml.controls import Panel
 from generated.microsoft.ui.xaml.markup import XamlReader
+from generated.windows.foundation import Size
 
-class PythonPanel(StackPanel):
-    def measure_override(self, available_size):
-        return available_size
+class PythonPanel(Panel):
+    def __init__(self) -> None:
+        super().__init__()
 
-registration = StackPanel.register_xaml_runtime_class(
+    def measure_override(self, available_size: Size) -> Size:
+        base = super().measure_override(available_size)
+        return Size(base.width + 10.0, base.height + 10.0)
+
+registration = Panel.register_xaml_runtime_class(
     "MyApp.Controls.PythonPanel",
     PythonPanel,
 )

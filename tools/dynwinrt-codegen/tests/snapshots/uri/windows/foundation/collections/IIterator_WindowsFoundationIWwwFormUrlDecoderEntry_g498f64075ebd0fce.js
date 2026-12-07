@@ -40,7 +40,12 @@ class IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce {
     }
 
     static from(obj) {
-        return Object.assign(Object.create(IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce.prototype), { _obj: (__get_castProjectedValueBorrowed())(obj, IID_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce, 'IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce') });
+        const _src = obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj;
+        return Object.assign(Object.create(IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce.prototype), { _obj: (__get_castProjectedValueBorrowed())(_src, IID_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce, 'IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce') });
+    }
+
+    static _fromNativeBorrowed(obj) {
+        return IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce.from(obj);
     }
 
     static implementation() { throw new TypeError("Windows.Foundation.Collections.IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce cannot be implemented: generic interface implementations are not supported"); }

@@ -90,7 +90,8 @@ pub(crate) fn collect_used_structs_from_class(class: &ClassMeta) -> Vec<TypeMeta
 }
 
 /// Structs used by a class, followed by structs that only the delegates its
-/// methods accept pass to Python callbacks.
+/// methods accept (or overridable interfaces of composable classes) pass to
+/// Python callbacks.
 pub(crate) fn collect_used_structs_from_class_and_callbacks(class: &ClassMeta) -> Vec<TypeMeta> {
     let mut result = collect_used_structs_from_class(class);
     let mut seen = result
@@ -105,6 +106,24 @@ pub(crate) fn collect_used_structs_from_class_and_callbacks(class: &ClassMeta) -
     for invoke in class.all_interfaces().flat_map(input_delegate_invokes) {
         for p in &invoke.params {
             collect_used_structs_from_type(&p.typ, &mut seen, &mut result);
+        }
+    }
+    if class.is_composable() {
+        for iface in &class.overridable_interfaces {
+            for m in iface.methods.iter().chain(
+                iface
+                    .implementation_metadata
+                    .delegates
+                    .iter()
+                    .map(|delegate| &delegate.invoke),
+            ) {
+                for p in &m.params {
+                    collect_used_structs_from_type(&p.typ, &mut seen, &mut result);
+                }
+                if let Some(ref rt) = m.return_type {
+                    collect_used_structs_from_type(rt, &mut seen, &mut result);
+                }
+            }
         }
     }
     result

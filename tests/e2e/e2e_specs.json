@@ -189,7 +189,7 @@
         { "kind": "static_uuid_input", "member": "create_guid", "langs": ["py"] },
         { "kind": "static_bytes_input", "member": "create_u_int8_array", "langs": ["py"] },
         { "kind": "static_sequence_input", "member": "create_int32_array", "langs": ["py"] },
-        { "kind": "object_value_roundtrip", "member": "create_uint8", "langs": ["py"] }
+        { "kind": "object_value_roundtrip", "member": "create_uint8", "langs": ["py", "ts"] }
       ]
     },
     {
@@ -371,7 +371,7 @@
       },
       "checks": [
         { "kind": "sequence_protocol", "member": "languages", "expected_size": 1 },
-        { "kind": "datetime_roundtrip", "member": "date_time", "langs": ["py"] },
+        { "kind": "datetime_roundtrip", "member": "date_time", "langs": ["py", "ts"] },
         { "kind": "calendar_comprehensive", "member": "self" },
         { "kind": "calendar_documented_overloads", "member": "month_as_string", "langs": ["py"] }
       ]
@@ -764,6 +764,7 @@
       "id": "memory_buffer_closed_event",
       "namespace": "Windows.Foundation",
       "class": "MemoryBuffer",
+      "extra_classes": ["IMemoryBuffer"],
       "langs": ["py", "ts"],
       "instantiate": {
         "kind": "static_factory",
@@ -772,7 +773,8 @@
       },
       "checks": [
         { "kind": "event_callback", "member": "create_reference", "event_name": "Closed", "trigger": "close" },
-        { "kind": "closable_context", "member": "context", "args": [32], "langs": ["py"] }
+        { "kind": "closable_context", "member": "context", "args": [32], "langs": ["py"] },
+        { "kind": "memory_buffer_memoryview", "member": "create_reference", "langs": ["py"] }
       ]
     },
     {

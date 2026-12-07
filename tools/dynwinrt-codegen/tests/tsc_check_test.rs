@@ -175,16 +175,18 @@ contactDate.day = "17";
     support::run_strict_tsc(&tsc, tmp.path());
 
     // Also verify `using` / `await using` with `ProjectedLifetimeScope`, `IClosable`,
+    // flattened standalone `IClosable` interfaces (`IRandomAccessStream`),
     // closable classes (`HttpClient`), and `enterRoApartment` when ESNext.Disposable is enabled.
     fs::write(
         tmp.path().join("using-scope.ts"),
-        r#"import { enterRoApartment, RO_INIT_MULTITHREADED } from "@microsoft/dynwinrt";
+        r#"import { DynWinRtValue, enterRoApartment, RO_INIT_MULTITHREADED } from "@microsoft/dynwinrt";
 import { createProjectedLifetimeScope } from "./lifetime.js";
 import { IClosable } from "./windows/foundation/IClosable.js";
 import { Uri } from "./windows/foundation/Uri.js";
+import { IRandomAccessStream } from "./windows/storage/streams/IRandomAccessStream.js";
 import { HttpClient } from "./windows/web/http/HttpClient.js";
 
-async function checkUsing(raw: unknown) {
+async function checkUsing(raw: DynWinRtValue) {
     using apartment = enterRoApartment(RO_INIT_MULTITHREADED);
     const _aptDisposed: boolean = apartment.disposed;
     using scope = createProjectedLifetimeScope();
@@ -198,6 +200,8 @@ async function checkUsing(raw: unknown) {
     op.cancel({ force: true });
     using closable = IClosable.from(raw);
     closable.close();
+    using stream = IRandomAccessStream.from(raw);
+    stream.close();
     // @ts-expect-error Native IClosable constructor remains private.
     new IClosable();
     // @ts-expect-error Uri does not implement IClosable and cannot be used with `using`.

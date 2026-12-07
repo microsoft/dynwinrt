@@ -16,6 +16,7 @@ struct ConstructorCandidate {
     params: Vec<ProjectedParam>,
     param_types: Vec<TypeMeta>,
     call_expr: String,
+    nullable: bool,
 }
 
 pub(super) fn default_activation_method_name(class: &ClassMeta) -> &'static str {
@@ -55,6 +56,7 @@ pub(super) fn project_constructor(
                         class.name,
                         default_activation_method_name(class)
                     ),
+                    nullable: false,
                 });
             }
             ConstructorKind::FactoryActivation => {
@@ -188,6 +190,19 @@ fn factory_candidate(
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
 ) -> ConstructorCandidate {
+    let class_meta_type = TypeMeta::RuntimeClass {
+        namespace: class.namespace.clone(),
+        name: class.name.clone(),
+        default_interface: None,
+    };
+    let nullable = crate::codegen::winrt::javascript::nullability::output_admits_null(
+        &class_meta_type,
+        crate::codegen::winrt::javascript::nullability::OutputSite::for_method(
+            method,
+            crate::codegen::winrt::javascript::nullability::OutputPosition::Activation,
+        ),
+        false,
+    );
     ConstructorCandidate {
         params: project_params(
             context,
@@ -201,6 +216,7 @@ fn factory_candidate(
             .map(|param| param.typ.clone())
             .collect(),
         call_expr: factory_call_expr(class, method, in_params, outer_index),
+        nullable,
     }
 }
 
@@ -225,7 +241,12 @@ fn factory_call_expr(
         })
         .collect::<Vec<_>>()
         .join(", ");
-    format!("{}.{}({})", class.name, to_camel_case(&method.name), args)
+    let callee = if method.raw_name.is_empty() {
+        &method.name
+    } else {
+        &method.raw_name
+    };
+    format!("{}.{}({})", class.name, to_camel_case(callee), args)
 }
 
 fn deduplicate_candidates(candidates: Vec<ConstructorCandidate>) -> Vec<ConstructorCandidate> {
@@ -321,7 +342,16 @@ fn constructor_dispatch(
             conditions.extend(candidate_type_conditions(candidate));
         }
         body.push(format!("if ({}) {{", conditions.join(" && ")));
-        body.push(format!("    this._obj = {}._obj;", candidate.call_expr));
+        if candidate.nullable {
+            body.push(format!("    const _inst = {};", candidate.call_expr));
+            body.push(format!(
+                "    if (_inst === null) throw new Error('Failed to construct {}: activation factory returned null');",
+                class.name
+            ));
+            body.push("    this._obj = _inst._obj;".into());
+        } else {
+            body.push(format!("    this._obj = {}._obj;", candidate.call_expr));
+        }
         body.push("    return;".into());
         body.push("}".into());
     }
@@ -399,23 +429,46 @@ fn js_type_condition(index: usize, typ: &TypeMeta) -> Option<String> {
         TypeMeta::RuntimeClass { name, .. } => {
             Some(format!("{} instanceof {}", arg, ref_marker(name)))
         }
-        TypeMeta::Array(inner) if matches!(inner.as_ref(), TypeMeta::U8) => Some(format!(
-            "({0} instanceof Uint8Array || Array.isArray({0}) || {0} instanceof DynWinRtArray)",
-            arg
-        )),
-        TypeMeta::Array(_) => Some(format!(
-            "(Array.isArray({0}) || {0} instanceof DynWinRtArray)",
-            arg
-        )),
+        TypeMeta::Array(inner) => {
+            if let Some(typed_array) = super::super::method::scalar_typed_array_name(inner) {
+                let is_typed = ref_marker("isTypedArray");
+                Some(format!(
+                    "({is_typed}({arg}, '{typed_array}') || Array.isArray({arg}) || {arg} instanceof DynWinRtArray)"
+                ))
+            } else {
+                Some(format!(
+                    "(Array.isArray({0}) || {0} instanceof DynWinRtArray)",
+                    arg
+                ))
+            }
+        }
         TypeMeta::Delegate { .. } => Some(format!("typeof {} === 'function'", arg)),
         TypeMeta::Object
         | TypeMeta::Interface { .. }
         | TypeMeta::Guid
-        | TypeMeta::Struct { .. }
-        | TypeMeta::Parameterized { .. } => Some(format!(
-            "({0} === null || (typeof {0} === 'object' && !Array.isArray({0})))",
+        | TypeMeta::Struct { .. } => Some(format!(
+            "({0} === null || (typeof {0} === 'object' && !Array.isArray({0}) && !ArrayBuffer.isView({0})))",
             arg
         )),
+        TypeMeta::Parameterized { .. } => {
+            if matches!(
+                super::super::input::CollectionInput::from_type(typ),
+                Some(
+                    super::super::input::CollectionInput::Vector(_)
+                        | super::super::input::CollectionInput::IterableMap(_, _, _)
+                )
+            ) {
+                Some(format!(
+                    "({0} === null || (typeof {0} === 'object' && !ArrayBuffer.isView({0})))",
+                    arg
+                ))
+            } else {
+                Some(format!(
+                    "({0} === null || (typeof {0} === 'object' && !Array.isArray({0}) && !ArrayBuffer.isView({0})))",
+                    arg
+                ))
+            }
+        }
         TypeMeta::AsyncAction
         | TypeMeta::AsyncActionWithProgress(_)
         | TypeMeta::AsyncOperation(_)
@@ -437,6 +490,7 @@ mod tests {
             }],
             param_types: vec![typ],
             call_expr: String::new(),
+            nullable: false,
         }
     }
 
@@ -509,5 +563,89 @@ mod tests {
             ),
             Some("args[0] instanceof __DWRT_REF__Widget__".into())
         );
+    }
+
+    #[test]
+    fn same_arity_constructors_recognize_all_scalar_typed_arrays_and_exclude_views_from_objects() {
+        let i32_arr = js_type_condition(0, &TypeMeta::Array(Box::new(TypeMeta::I32)))
+            .expect("i32 array predicate");
+        assert!(
+            i32_arr.contains("__DWRT_REF__isTypedArray__(args[0], 'Int32Array')"),
+            "{i32_arr}"
+        );
+        let f32_arr = js_type_condition(0, &TypeMeta::Array(Box::new(TypeMeta::F32)))
+            .expect("f32 array predicate");
+        assert!(
+            f32_arr.contains("__DWRT_REF__isTypedArray__(args[0], 'Float32Array')"),
+            "{f32_arr}"
+        );
+        assert_ne!(i32_arr, f32_arr);
+        let obj = js_type_condition(0, &TypeMeta::Object).expect("object predicate");
+        assert!(obj.contains("!ArrayBuffer.isView(args[0])"), "{obj}");
+    }
+
+    #[test]
+    fn same_arity_parameterized_collection_overloads_distinguish_array_inputs() {
+        let iterable_strings = TypeMeta::Parameterized {
+            namespace: "Windows.Foundation.Collections".into(),
+            name: "IIterable".into(),
+            piid: "faa585ea-6214-4217-afda-7f46de5869b3".into(),
+            args: vec![TypeMeta::String],
+        };
+        let iterable_kvp = TypeMeta::Parameterized {
+            namespace: "Windows.Foundation.Collections".into(),
+            name: "IIterable".into(),
+            piid: "faa585ea-6214-4217-afda-7f46de5869b3".into(),
+            args: vec![TypeMeta::Parameterized {
+                namespace: "Windows.Foundation.Collections".into(),
+                name: "IKeyValuePair".into(),
+                piid: "02b51929-c1c4-4a7e-8940-0312b5c18500".into(),
+                args: vec![TypeMeta::String, TypeMeta::String],
+            }],
+        };
+        let imap = TypeMeta::Parameterized {
+            namespace: "Windows.Foundation.Collections".into(),
+            name: "IMap".into(),
+            piid: "3c2925fe-8519-45c1-aa79-197b6718c1c1".into(),
+            args: vec![TypeMeta::String, TypeMeta::String],
+        };
+
+        let vec_cond = js_type_condition(0, &iterable_strings).expect("IIterable<String> guard");
+        assert!(!vec_cond.contains("!Array.isArray"), "{vec_cond}");
+        assert!(vec_cond.contains("!ArrayBuffer.isView"), "{vec_cond}");
+
+        let kvp_cond = js_type_condition(0, &iterable_kvp).expect("IIterable<IKeyValuePair> guard");
+        assert!(!kvp_cond.contains("!Array.isArray"), "{kvp_cond}");
+        assert!(kvp_cond.contains("!ArrayBuffer.isView"), "{kvp_cond}");
+
+        let map_cond = js_type_condition(0, &imap).expect("IMap<String, String> guard");
+        assert!(map_cond.contains("!Array.isArray"), "{map_cond}");
+        assert!(map_cond.contains("!ArrayBuffer.isView"), "{map_cond}");
+    }
+
+    #[test]
+    fn nullable_activation_factory_guards_constructor_against_null() {
+        let class = ClassMeta {
+            name: "Probe".into(),
+            namespace: "Contoso".into(),
+            full_name: "Contoso.Probe".into(),
+            ..Default::default()
+        };
+        let mut nullable_candidate = candidate("string", TypeMeta::String);
+        nullable_candidate.call_expr = "Probe.tryCreate(args[0])".into();
+        nullable_candidate.nullable = true;
+        let ctor = constructor_dispatch(&class, &[nullable_candidate], &[0]);
+        let body = ctor.body_lines.join("\n");
+        assert!(
+            body.contains("const _inst = Probe.tryCreate(args[0]);"),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "if (_inst === null) throw new Error('Failed to construct Probe: activation factory returned null');"
+            ),
+            "{body}"
+        );
+        assert!(body.contains("this._obj = _inst._obj;"), "{body}");
     }
 }

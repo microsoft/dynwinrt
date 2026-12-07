@@ -50,7 +50,7 @@ fn ts_param_type(context: &JavaScriptProjectionContext, typ: &TypeMeta) -> Strin
             args,
         } => context.projected_parameterized_name(namespace, name, piid, args),
         TypeMeta::Array(_) => "DynWinRtArray".to_string(),
-        TypeMeta::Object => "unknown".to_string(),
+        TypeMeta::Object => "DynWinRtObjectInput".to_string(),
         TypeMeta::Delegate { .. } => "DynWinRtValue".to_string(),
         TypeMeta::Struct { name, .. } if name == "HResult" => "number".to_string(),
         TypeMeta::Struct { name, .. } => name.clone(),
@@ -121,6 +121,25 @@ pub(crate) fn ts_notification_param_type(
     }
 }
 
+/// Matching JavaScript TypedArray name for a WinRT scalar array element, if
+/// the element maps directly to a native scalar TypedArray without enum or
+/// Char16/HResult semantic reinterpretation.
+pub(crate) fn scalar_typed_array_name(inner: &TypeMeta) -> Option<&'static str> {
+    match inner {
+        TypeMeta::I8 => Some("Int8Array"),
+        TypeMeta::U8 => Some("Uint8Array"),
+        TypeMeta::I16 => Some("Int16Array"),
+        TypeMeta::U16 => Some("Uint16Array"),
+        TypeMeta::I32 => Some("Int32Array"),
+        TypeMeta::U32 => Some("Uint32Array"),
+        TypeMeta::F32 => Some("Float32Array"),
+        TypeMeta::F64 => Some("Float64Array"),
+        TypeMeta::I64 => Some("BigInt64Array"),
+        TypeMeta::U64 => Some("BigUint64Array"),
+        _ => None,
+    }
+}
+
 /// Collection inputs also accept their JS-native equivalent and an absent reference.
 pub(crate) fn ts_param_type_dts_with_element(
     context: &JavaScriptProjectionContext,
@@ -129,11 +148,11 @@ pub(crate) fn ts_param_type_dts_with_element(
     element_input: impl Fn(&TypeMeta) -> String,
 ) -> String {
     // Array params: show as T[] in DTS (runtime uses DynWinRtArray but users pass arrays).
-    // For byte[] (U8) also advertise Uint8Array — far more memory-efficient than
-    // a boxed `Array<number>` of length N for large pixel buffers.
+    // For numeric scalar arrays also advertise the matching TypedArray for single-memcpy fast paths.
     if let TypeMeta::Array(inner) = typ {
-        if matches!(inner.as_ref(), TypeMeta::U8) {
-            return "Uint8Array | number[]".to_string();
+        if let Some(typed_array) = scalar_typed_array_name(inner) {
+            let elem_ts = element_input(inner);
+            return format!("{typed_array} | {}", ts_array_type(&elem_ts));
         }
         let elem_ts = element_input(inner);
         return ts_array_type(&elem_ts);
@@ -149,6 +168,18 @@ pub(crate) fn ts_param_type_dts_with_element(
                 let k_ts = element_input(key);
                 let v_ts = element_input(value);
                 format!("{} | Map<{}, {}> | null", base, k_ts, v_ts)
+            }
+            CollectionInput::IterableMap(key, value, pair) => {
+                let k_ts = element_input(key);
+                let v_ts = element_input(value);
+                let pair_ts = element_input(pair);
+                format!(
+                    "{} | Map<{}, {}> | {} | null",
+                    base,
+                    k_ts,
+                    v_ts,
+                    ts_array_type(&pair_ts)
+                )
             }
         };
     }
@@ -311,7 +342,7 @@ fn ts_return_type(
                 s
             };
         }
-        Some(TypeMeta::Object) => "unknown",
+        Some(TypeMeta::Object) => "DynWinRtValue | null",
         Some(TypeMeta::Delegate { .. }) => "DynWinRtValue",
         Some(TypeMeta::Struct { name, .. }) if name == "HResult" => "number",
         Some(TypeMeta::Struct { name, .. }) => {
@@ -402,8 +433,17 @@ mod tests {
     #[test]
     fn array_parameters_keep_byte_and_scalar_projections() {
         for (element, expected) in [
+            (TypeMeta::I8, "Int8Array | number[]"),
             (TypeMeta::U8, "Uint8Array | number[]"),
-            (TypeMeta::U32, "number[]"),
+            (TypeMeta::I16, "Int16Array | number[]"),
+            (TypeMeta::U16, "Uint16Array | number[]"),
+            (TypeMeta::I32, "Int32Array | number[]"),
+            (TypeMeta::U32, "Uint32Array | number[]"),
+            (TypeMeta::F32, "Float32Array | number[]"),
+            (TypeMeta::F64, "Float64Array | number[]"),
+            (TypeMeta::I64, "BigInt64Array | bigint[]"),
+            (TypeMeta::U64, "BigUint64Array | bigint[]"),
+            (TypeMeta::Bool, "boolean[]"),
             (TypeMeta::String, "string[]"),
         ] {
             assert_eq!(

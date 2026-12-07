@@ -3673,13 +3673,37 @@ fn wave3_4_iclosable_symbol_dispose_and_void_delegate_async_rejection() {
         ..Default::default()
     };
 
+    let flattened_closable_iface = InterfaceMeta {
+        namespace: "Tests".into(),
+        name: "IClosableStream".into(),
+        iid: "cc112233-4455-6677-8899-aabbccddeeff".into(),
+        methods: vec![MethodMeta {
+            name: "Flush".into(),
+            raw_name: "Flush".into(),
+            vtable_index: 6,
+            ..Default::default()
+        }],
+        implementation_metadata: dynwinrt_codegen::meta::InterfaceImplementationMetadata {
+            required_interfaces: vec![TypeMeta::Interface {
+                namespace: "Windows.Foundation".into(),
+                name: "IClosable".into(),
+                iid: ICLOSABLE_IID.into(),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
     let known = HashSet::from([
         "IClosable".into(),
         "ClosableHost".into(),
+        "IClosableStream".into(),
         "VoidNotifyHandler".into(),
     ]);
     let delegate_names = HashSet::from(["VoidNotifyHandler".into()]);
     let shared = HashSet::from([ICLOSABLE_IID.into()]);
+    let mut iface_lookup = HashMap::new();
+    iface_lookup.insert(closable_iface.type_identity(), &closable_iface);
 
     let closable_file = project::project_interface(
         &Default::default(),
@@ -3698,6 +3722,15 @@ fn wave3_4_iclosable_symbol_dispose_and_void_delegate_async_rejection() {
         &HashMap::new(),
         &HashMap::new(),
     );
+    let flattened_iface_file = project::project_interface_with_required(
+        &Default::default(),
+        &flattened_closable_iface,
+        &known,
+        &delegate_names,
+        &HashMap::new(),
+        &HashMap::new(),
+        &iface_lookup,
+    );
     let delegate_file = project::project_interface(
         &Default::default(),
         &void_delegate,
@@ -3709,7 +3742,19 @@ fn wave3_4_iclosable_symbol_dispose_and_void_delegate_async_rejection() {
 
     let closable_js = render_js::render(&closable_file);
     let host_js = render_js::render(&host_file);
+    let flattened_iface_js = render_js::render(&flattened_iface_file);
+    let flattened_iface_dts = render_dts::render(&flattened_iface_file);
     let delegate_js = render_js::render(&delegate_file);
+
+    assert!(
+        flattened_iface_dts
+            .contains("export declare class IClosableStream extends _WinRtDisposableBase {"),
+        "Flattened standalone IClosable interface must extend _WinRtDisposableBase in .d.ts:\n{flattened_iface_dts}"
+    );
+    assert!(
+        flattened_iface_dts.contains("close(): void;"),
+        "Flattened standalone IClosable interface must declare close(): void:\n{flattened_iface_dts}"
+    );
 
     run_node(&format!(
         r#"
@@ -3744,6 +3789,7 @@ const runtime = {{
 
 const closableMod = {{}};
 const hostMod = {{}};
+const flattenedMod = {{}};
 const delegateMod = {{}};
 const req = (id) => {{
   if (id === '@microsoft/dynwinrt') return runtime;
@@ -3754,10 +3800,15 @@ const req = (id) => {{
 
 new Function('exports', 'require', {})(closableMod, req);
 new Function('exports', 'require', {})(hostMod, req);
+new Function('exports', 'require', {})(flattenedMod, req);
 new Function('exports', 'require', {})(delegateMod, req);
 
 if (typeof Symbol.dispose === 'symbol') {{
-  const makeHandle = () => ({{ cast() {{ return {{ release() {{}} }}; }}, release() {{}} }});
+  const castIids = [];
+  const makeHandle = () => ({{
+    cast(iid) {{ castIids.push(iid); return makeHandle(); }},
+    release() {{}},
+  }});
   const ic = closableMod.IClosable.from(makeHandle());
   assert.equal(typeof ic[Symbol.dispose], 'function');
   ic[Symbol.dispose]();
@@ -3767,6 +3818,12 @@ if (typeof Symbol.dispose === 'symbol') {{
   assert.equal(typeof host[Symbol.dispose], 'function');
   host[Symbol.dispose]();
   assert.equal(closeInvocations, 2);
+
+  const stream = flattenedMod.IClosableStream.from(makeHandle());
+  assert.equal(typeof stream[Symbol.dispose], 'function');
+  stream[Symbol.dispose]();
+  assert.equal(closeInvocations, 3);
+  assert.equal(castIids[castIids.length - 1], '30d5a829-7fa4-4026-83bb-d75bae4ea99e');
 }}
 
 // Generated void delegate NameCreate must reject async/generator handlers synchronously.
@@ -3780,6 +3837,7 @@ assert.doesNotThrow(() => delegateMod.VoidNotifyHandlerCreate(() => {{}}));
         .unwrap(),
         serde_json::to_string(&closable_js).unwrap(),
         serde_json::to_string(&host_js).unwrap(),
+        serde_json::to_string(&flattened_iface_js).unwrap(),
         serde_json::to_string(&delegate_js).unwrap(),
     ));
 }

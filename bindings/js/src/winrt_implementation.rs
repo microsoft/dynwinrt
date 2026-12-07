@@ -348,12 +348,10 @@ pub(crate) fn reject_async_function(
   Ok(())
 }
 
-pub(crate) fn reject_promise_or_thenable(
+pub(crate) fn observe_rejected_promise(
   env: sys::napi_env,
   result: sys::napi_value,
-  label: &str,
-  expected: &str,
-) -> napi::Result<()> {
+) -> napi::Result<bool> {
   let mut promise = false;
   crate::napi_status("napi_is_promise(WinRT result)", unsafe {
     sys::napi_is_promise(env, result, &mut promise)
@@ -369,9 +367,21 @@ pub(crate) fn reject_promise_or_thenable(
       prototype.get_named_property("then")?;
     let ignore = env.create_function_from_closure("ignoreUnsupportedWinRtRejection", |_| Ok(()))?;
     then.apply(promise, ((), ignore).into())?;
-    return Err(napi::Error::from_reason(format!(
-      "{label} handlers must {expected}, not a Promise/thenable",
-    )));
+  }
+  Ok(promise)
+}
+
+pub(crate) fn reject_promise_or_thenable(
+  env: sys::napi_env,
+  result: sys::napi_value,
+  label: &str,
+  expected: &str,
+) -> napi::Result<()> {
+  if observe_rejected_promise(env, result)? {
+    return Err(napi::Error::new(
+      napi::Status::InvalidArg,
+      format!("{label} must return {expected}, not a Promise/thenable"),
+    ));
   }
   let mut typ = sys::ValueType::napi_undefined;
   crate::napi_status("napi_typeof(WinRT result)", unsafe {
@@ -390,9 +400,10 @@ pub(crate) fn reject_promise_or_thenable(
       sys::napi_typeof(env, then, &mut then_type)
     })?;
     if then_type == sys::ValueType::napi_function {
-      return Err(napi::Error::from_reason(format!(
-        "{label} handlers must {expected}, not a Promise/thenable",
-      )));
+      return Err(napi::Error::new(
+        napi::Status::InvalidArg,
+        format!("{label} must return {expected}, not a Promise/thenable"),
+      ));
     }
   }
   Ok(())
@@ -407,8 +418,8 @@ fn parse_outputs(
   reject_promise_or_thenable(
     env,
     result,
-    label,
-    "return synchronous DynWinRtValue[] results",
+    &format!("{label} handlers"),
+    "synchronous DynWinRtValue[] results",
   )?;
   let mut array = false;
   crate::napi_status("napi_is_array(WinRT outputs)", unsafe {

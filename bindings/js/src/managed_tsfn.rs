@@ -766,8 +766,8 @@ unsafe extern "C" fn call_js<T: Send + 'static>(
     if let Err(error) = crate::winrt_implementation::reject_promise_or_thenable(
       env,
       result,
-      label,
-      "return synchronously",
+      &format!("{label} handlers"),
+      "synchronously",
     ) {
       let mut pending = false;
       if unsafe { sys::napi_is_exception_pending(env, &mut pending) } == sys::Status::napi_ok

@@ -87,7 +87,12 @@ class IUriRuntimeClassWithAbsoluteCanonicalUri {
     }
 
     static from(obj) {
-        return Object.assign(Object.create(IUriRuntimeClassWithAbsoluteCanonicalUri.prototype), { _obj: (__get_castProjectedValueBorrowed())(obj, IID_IUriRuntimeClassWithAbsoluteCanonicalUri, 'IUriRuntimeClassWithAbsoluteCanonicalUri') });
+        const _src = obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj;
+        return Object.assign(Object.create(IUriRuntimeClassWithAbsoluteCanonicalUri.prototype), { _obj: (__get_castProjectedValueBorrowed())(_src, IID_IUriRuntimeClassWithAbsoluteCanonicalUri, 'IUriRuntimeClassWithAbsoluteCanonicalUri') });
+    }
+
+    static _fromNativeBorrowed(obj) {
+        return IUriRuntimeClassWithAbsoluteCanonicalUri.from(obj);
     }
 
     static implementation(handlers) {

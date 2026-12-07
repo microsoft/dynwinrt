@@ -150,6 +150,7 @@ fn render_esm(file: &ProjectedFile) -> String {
         "iterateWinRtMap",
         "projectOwnedDelegate",
         "projectOwnedDelegateArray",
+        "isTypedArray",
     ] {
         if body.contains(&ref_marker(symbol)) && !lifetime.contains(&symbol) {
             lifetime.push(symbol);
@@ -221,6 +222,7 @@ fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
         "releaseProjected",
         "projectOwnedDelegate",
         "projectOwnedDelegateArray",
+        "isTypedArray",
     ] {
         if body.contains(&ref_marker(symbol)) && !lifetime.contains(&symbol) {
             lifetime.push(symbol);
@@ -290,6 +292,7 @@ fn render_class_js(out: &mut String, class: &ProjectedClass) {
             )),
             ProjectedMember::Close { .. } => Some((false, "close".into())),
             ProjectedMember::AsCast => Some((false, "as".into())),
+            ProjectedMember::WithByteView => Some((false, "withByteView".into())),
             ProjectedMember::Property(p) => Some((p.is_static, p.name.clone())),
             _ => None,
         })
@@ -448,7 +451,7 @@ fn render_iface_js(out: &mut String, iface: &ProjectedIface, _file: &ProjectedFi
         let caster = ref_marker("castProjectedValueBorrowed");
         out.push('\n');
         out.push_str(&format!(
-            "    static from(obj) {{\n        return Object.assign(Object.create({0}.prototype), {{ _obj: {caster}(obj, IID_{0}, '{0}') }});\n    }}\n",
+            "    static from(obj) {{\n        const _src = obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj;\n        return Object.assign(Object.create({0}.prototype), {{ _obj: {caster}(_src, IID_{0}, '{0}') }});\n    }}\n\n    static _fromNativeBorrowed(obj) {{\n        return {0}.from(obj);\n    }}\n",
             iface.name
         ));
     }
@@ -478,7 +481,7 @@ fn render_required_iface_js(out: &mut String, ri: &ProjectedRequiredIface) {
     ));
     out.push_str("    }\n\n");
     out.push_str(&format!(
-        "    static from(obj) {{\n        return Object.assign(Object.create({0}.prototype), {{ _obj: {caster}(obj, IID_{0}, '{0}') }});\n    }}\n",
+        "    static from(obj) {{\n        const _src = obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj;\n        return Object.assign(Object.create({0}.prototype), {{ _obj: {caster}(_src, IID_{0}, '{0}') }});\n    }}\n\n    static _fromNativeBorrowed(obj) {{\n        return {0}.from(obj);\n    }}\n",
         ri.name
     ));
     let no_extras = std::collections::HashMap::new();
@@ -599,8 +602,10 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                         if let Some(guard) = &legacy.runtime_guard {
                             out.push_str(&format!("            {guard}\n"));
                         }
+                        let iid_ref = ref_marker(&format!("IID_{name}"));
+                        let param_types_ref = ref_marker(&format!("{name}_PARAM_TYPES"));
                         out.push_str(&format!(
-                            "            const owner = DynWinRtDelegate.create(IID_{name}, {name}_PARAM_TYPES, {});\n            try {{ __handlerValue = owner.toValue(); }} finally {{ owner.release(); }}\n        }} else {{\n            __handlerValue = {create}(callback);\n        }}\n",
+                            "            const owner = DynWinRtDelegate.create({iid_ref}, {param_types_ref}, {});\n            try {{ __handlerValue = owner.toValue(); }} finally {{ owner.release(); }}\n        }} else {{\n            __handlerValue = {create}(callback);\n        }}\n",
                             legacy.callback
                         ));
                     } else {
@@ -811,6 +816,11 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                 "    close() {{ const _v = {}.from(this._obj); try {{ _v.close(); }} finally {{ {release}(_v); }} }}\n",
                 ref_marker(interface_name)
             ));
+        }
+        ProjectedMember::WithByteView => {
+            out.push_str(
+                "    withByteView(callback) { return this._obj.withByteView(callback); }\n",
+            );
         }
     }
 }

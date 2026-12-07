@@ -449,11 +449,13 @@ pub(super) struct PreparedArray {
 impl Drop for PreparedArray {
     fn drop(&mut self) {
         if !self.data.is_null() {
-            drop(ArrayData::from_cotaskmem(
-                self.element_type.clone(),
-                self.data,
-                self.length as usize,
-            ));
+            unsafe {
+                crate::array::free_cotaskmem_buffer(
+                    &self.element_type,
+                    self.data,
+                    self.length as usize,
+                );
+            }
         }
     }
 }
@@ -531,6 +533,10 @@ impl MethodPlan {
             unsafe { output.commit() };
         }
         Ok(())
+    }
+
+    pub(crate) unsafe fn zero_outputs(&self, args: *const *const c_void) {
+        let _ = unsafe { self.initialize_outputs(args) };
     }
 
     pub(super) unsafe fn initialize_outputs(

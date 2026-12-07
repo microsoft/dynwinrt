@@ -49,6 +49,8 @@ mod tsfn_test_hooks;
 #[cfg(feature = "test-hooks")]
 mod winrt_implementation_test_hooks;
 
+mod byte_view;
+pub use byte_view::with_byte_view;
 mod initialization;
 pub use initialization::{
   enter_ro_apartment, get_winappsdk_resource_pri_path, init_winappsdk, ro_initialize,
@@ -60,7 +62,7 @@ mod native_class_ref;
 #[cfg(feature = "test-hooks")]
 mod native_class_test_hooks;
 mod property_value;
-pub use property_value::unbox_object;
+pub use property_value::{to_winrt_object, unbox_object};
 mod winrt_types;
 pub(crate) use winrt_types::TABLE;
 pub use winrt_types::{DynWinRTType, WinGUID};

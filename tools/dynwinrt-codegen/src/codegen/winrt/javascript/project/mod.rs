@@ -239,7 +239,7 @@ const PIID_IMAP_VIEW: &str = "e480ce40-a338-4ada-adcf-272272e48cb9";
 const ICLOSABLE_IID: &str = "30d5a829-7fa4-4026-83bb-d75bae4ea99e";
 const ISTRINGABLE_IID: &str = "96369f54-8eb6-48f0-abce-c1b211e627c3";
 
-fn project_ibuffer_members(projected_name: &str, from_buffer_expr: &str) -> [ProjectedMember; 2] {
+fn project_ibuffer_members(projected_name: &str, from_buffer_expr: &str) -> [ProjectedMember; 3] {
     let from_buffer = ProjectedMember::Method(ProjectedMethod {
         name: "fromBuffer".into(),
         doc: Some(DocInfo {
@@ -297,7 +297,7 @@ fn project_ibuffer_members(projected_name: &str, from_buffer_expr: &str) -> [Pro
         overload_of: None,
         target_cast_iid: None,
     });
-    [from_buffer, to_buffer]
+    [from_buffer, to_buffer, ProjectedMember::WithByteView]
 }
 
 fn project_winui_abi_types(types: &[WinUiAbiType]) -> String {
@@ -551,6 +551,7 @@ pub fn project_class(
         ]);
     }
     imports.push(runtime_import);
+    imports.push(build_runtime_dts_import(context));
 
     // Collection generics imports
     let mut imported_names: HashSet<String> = HashSet::new();
@@ -1517,14 +1518,37 @@ pub fn project_interface(
     delegate_sigs: &HashMap<String, String>,
     delegate_sig_refs: &HashMap<String, Vec<String>>,
 ) -> ProjectedFile {
-    let scoped = context.with_flags_scope(&iface.name, &[iface], known_types);
-    let context = &scoped;
+    let empty = HashMap::new();
+    project_interface_with_required(
+        context,
+        iface,
+        known_types,
+        delegate_type_names,
+        delegate_sigs,
+        delegate_sig_refs,
+        &empty,
+    )
+}
+
+/// Project a single interface into a ProjectedFile, flattening any resolved
+/// transitive required interfaces (such as `IMap<String, Object>` and
+/// `IObservableMap<String, Object>` on `IPropertySet`) via temporary QI casts.
+pub fn project_interface_with_required(
+    context: &JavaScriptProjectionContext,
+    iface: &InterfaceMeta,
+    known_types: &HashSet<String>,
+    delegate_type_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
+    delegate_sig_refs: &HashMap<String, Vec<String>>,
+    interface_lookup: &HashMap<crate::types::TypeIdentity, &InterfaceMeta>,
+) -> ProjectedFile {
     // Check if delegate
     let is_delegate = iface.methods.iter().any(|m| m.name == ".ctor")
         && iface.methods.iter().any(|m| m.name == "Invoke");
     if is_delegate {
+        let scoped = context.with_flags_scope(&iface.name, &[iface], known_types);
         return project_delegate_with_names(
-            context,
+            &scoped,
             iface,
             known_types,
             delegate_type_names,
@@ -1533,70 +1557,113 @@ pub fn project_interface(
         );
     }
 
-    let used_structs = collect_used_structs_from_iface(iface);
+    let mut seen_req_names: HashSet<String> = HashSet::from([iface.name.clone()]);
+    let mut required_ifaces: Vec<&InterfaceMeta> = Vec::new();
+    for req_type in &iface.implementation_metadata.required_interfaces {
+        if let Some(req_iface) = interface_lookup.get(&req_type.type_identity()) {
+            if !req_iface.is_delegate()
+                && (!req_iface.iid.is_empty() || req_iface.generic_piid.is_some())
+                && seen_req_names.insert(req_iface.name.clone())
+            {
+                required_ifaces.push(req_iface);
+            }
+        }
+    }
+
+    let mut scope_ifaces: Vec<&InterfaceMeta> = Vec::with_capacity(1 + required_ifaces.len());
+    scope_ifaces.push(iface);
+    scope_ifaces.extend(required_ifaces.iter().copied());
+    let scoped = context.with_flags_scope(&iface.name, &scope_ifaces, known_types);
+    let context = &scoped;
+
+    let mut used_structs = collect_used_structs_from_iface(iface);
+    let mut seen_struct_names: HashSet<String> = used_structs
+        .iter()
+        .filter_map(|s| match s {
+            TypeMeta::Struct { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    for req_iface in &required_ifaces {
+        for s in collect_used_structs_from_iface(req_iface) {
+            if let TypeMeta::Struct { ref name, .. } = s
+                && seen_struct_names.insert(name.clone())
+            {
+                used_structs.push(s);
+            }
+        }
+    }
     let has_structs = !used_structs.is_empty();
 
     let mut delegate_names: HashSet<String> = HashSet::new();
     let mut runtime_delegate_names: HashSet<String> = HashSet::new();
     let mut output_delegate_names: HashSet<String> = HashSet::new();
     let mut container_input_delegate_names: HashSet<String> = HashSet::new();
-    collect_known_delegate_names_from_methods(
-        context,
-        &iface.methods,
-        delegate_type_names,
-        &mut delegate_names,
-    );
-    collect_runtime_delegate_names_from_methods(
-        context,
-        &iface.methods,
-        delegate_type_names,
-        delegate_sigs,
-        &mut runtime_delegate_names,
-    );
-    collect_output_delegate_names_from_methods(
-        context,
-        &iface.methods,
-        delegate_type_names,
-        delegate_sigs,
-        &mut output_delegate_names,
-    );
-    collect_container_input_delegate_names_from_methods(
-        context,
-        &iface.methods,
-        delegate_type_names,
-        delegate_sigs,
-        &mut container_input_delegate_names,
-    );
-    for arg in &iface.generic_args {
-        collect_known_delegate_names_from_type(
+    for target_iface in std::iter::once(iface).chain(required_ifaces.iter().copied()) {
+        collect_known_delegate_names_from_methods(
             context,
-            arg,
+            &target_iface.methods,
             delegate_type_names,
             &mut delegate_names,
         );
-        collect_output_delegate_names_from_type(
+        collect_runtime_delegate_names_from_methods(
             context,
-            arg,
+            &target_iface.methods,
+            delegate_type_names,
+            delegate_sigs,
+            &mut runtime_delegate_names,
+        );
+        collect_output_delegate_names_from_methods(
+            context,
+            &target_iface.methods,
             delegate_type_names,
             delegate_sigs,
             &mut output_delegate_names,
         );
+        collect_container_input_delegate_names_from_methods(
+            context,
+            &target_iface.methods,
+            delegate_type_names,
+            delegate_sigs,
+            &mut container_input_delegate_names,
+        );
+        for arg in &target_iface.generic_args {
+            collect_known_delegate_names_from_type(
+                context,
+                arg,
+                delegate_type_names,
+                &mut delegate_names,
+            );
+            collect_output_delegate_names_from_type(
+                context,
+                arg,
+                delegate_type_names,
+                delegate_sigs,
+                &mut output_delegate_names,
+            );
+        }
     }
 
     // Build imports
     let mut imports = Vec::new();
     imports.push(build_runtime_import(context, has_structs));
+    imports.push(build_runtime_dts_import(context));
 
-    let collection_names = interface_generics(context, iface);
-    for cname in &collection_names {
-        if cname != &iface.name && !delegate_names.contains(cname) {
-            imports.push(ProjectedImport {
-                symbols: vec![cname.clone()],
-                from: format!("./{}.js", cname),
-                runtime_only: false,
-                dts_only: false,
-                is_runtime_package: false,
-            });
+    let mut seen_collection_imports: HashSet<String> = HashSet::new();
+    for target_iface in std::iter::once(iface).chain(required_ifaces.iter().copied()) {
+        for cname in interface_generics(context, target_iface) {
+            if cname != iface.name
+                && !delegate_names.contains(&cname)
+                && seen_collection_imports.insert(cname.clone())
+            {
+                imports.push(ProjectedImport {
+                    symbols: vec![cname.clone()],
+                    from: format!("./{}.js", cname),
+                    runtime_only: false,
+                    dts_only: false,
+                    is_runtime_package: false,
+                });
+            }
         }
     }
 
@@ -1658,15 +1725,31 @@ pub fn project_interface(
         });
     }
 
-    let type_imports = collect_iface_type_imports(iface);
+    let mut type_imports = collect_iface_type_imports(iface);
+    for req_iface in &required_ifaces {
+        type_imports.extend(
+            crate::codegen::winrt::shared::imports::collect_iface_type_imports_except(
+                req_iface,
+                &iface.name,
+            ),
+        );
+    }
     let mut sorted_type_imports: Vec<_> = type_imports.iter().collect();
     sorted_type_imports
         .sort_by(|a, b| (&a.namespace, &a.name, &a.kind).cmp(&(&b.namespace, &b.name, &b.kind)));
     let mut imported_names: HashSet<String> = HashSet::new();
+    let mut imported_iids: HashSet<String> = HashSet::new();
     for r in &sorted_type_imports {
-        if known_types.contains(&r.name) && !delegate_names.contains(&r.name) {
+        if known_types.contains(&r.name)
+            && !delegate_names.contains(&r.name)
+            && r.name != iface.name
+            && !imported_names.contains(&r.name)
+        {
             imports.push(format_type_import_projected(&r.name, r.kind));
             imported_names.insert(r.name.clone());
+            if r.kind == TypeKind::Interface {
+                imported_iids.insert(format!("IID_{}", r.name));
+            }
         }
     }
 
@@ -1694,20 +1777,37 @@ pub fn project_interface(
             exported: true,
         });
     }
+    let mut declared_iids = iid_consts
+        .iter()
+        .map(|constant| constant.name.clone())
+        .collect::<HashSet<_>>();
+    for req_iface in &required_ifaces {
+        let iid_name = format!("IID_{}", req_iface.name);
+        if !imported_iids.contains(&iid_name)
+            && declared_iids.insert(iid_name.clone())
+            && let Some(rhs) = interface_iid_rhs(context, req_iface)
+        {
+            let ty = infer_const_type(&iid_name, &rhs);
+            iid_consts.push(ProjectedIidConst {
+                name: iid_name,
+                rhs_expr: rhs,
+                ts_type: ty,
+                exported: false,
+            });
+        }
+    }
     let mut argument_iids = Vec::new();
-    for method in &iface.methods {
-        for parameter in &method.params {
-            if parameter.direction == ParamDirection::In {
-                collect_runtime_class_iid_consts(context, &parameter.typ, &mut argument_iids);
+    for target_iface in std::iter::once(iface).chain(required_ifaces.iter().copied()) {
+        for method in &target_iface.methods {
+            for parameter in &method.params {
+                if parameter.direction == ParamDirection::In {
+                    collect_runtime_class_iid_consts(context, &parameter.typ, &mut argument_iids);
+                }
             }
         }
     }
     argument_iids.sort();
     argument_iids.dedup();
-    let mut declared_iids = iid_consts
-        .iter()
-        .map(|constant| constant.name.clone())
-        .collect::<HashSet<_>>();
     for (name, iid_expr) in argument_iids {
         if declared_iids.insert(name.clone()) {
             iid_consts.push(ProjectedIidConst {
@@ -1725,6 +1825,13 @@ pub fn project_interface(
         iface,
         &format!("_{}", iface.name),
     )];
+    for req_iface in &required_ifaces {
+        registrations.push(generate_interface_registration(
+            context,
+            req_iface,
+            &format!("_{}", req_iface.name),
+        ));
+    }
 
     // Struct helpers
     let structs = project_struct_helpers(context, &used_structs, known_types);
@@ -1762,6 +1869,122 @@ pub fn project_interface(
         &mut registrations,
         InvokeTarget::Borrowed("this._obj"),
     );
+
+    // Flatten transitive required interfaces (e.g. IMap/IObservableMap on IPropertySet)
+    // using the same TemporaryCast + MapIterator-over-Iterator deduplication as classes.
+    if !required_ifaces.is_empty() {
+        let mut main_member_names: HashSet<String> = members
+            .iter()
+            .filter_map(|m| match m {
+                ProjectedMember::Property(pp) if !pp.is_static => Some(pp.name.clone()),
+                ProjectedMember::Event(pe) if !pe.is_static => {
+                    Some(if !pe.subscribe_name.is_empty() {
+                        pe.subscribe_name.clone()
+                    } else {
+                        pe.unsubscribe_name.clone()
+                    })
+                }
+                ProjectedMember::Symbol(ps) => Some(symbol_dedup_key(&ps.kind)),
+                ProjectedMember::Close { .. } => Some("close".into()),
+                ProjectedMember::AsCast => Some("as".into()),
+                ProjectedMember::WithByteView => Some("withByteView".into()),
+                _ => None,
+            })
+            .collect();
+        let mut main_method_signatures: HashSet<String> = members
+            .iter()
+            .filter_map(|m| match m {
+                ProjectedMember::Method(pm) => Some(pm.overload_signature_key()),
+                _ => None,
+            })
+            .collect();
+
+        for req_iface in &required_ifaces {
+            let reg_var = format!("_{}", req_iface.name);
+            let iid_const = format!("IID_{}", req_iface.name);
+            let temp_target = InvokeTarget::TemporaryCast {
+                iid_const: &iid_const,
+            };
+            let mut ri_members = Vec::new();
+            for method in &req_iface.methods {
+                if should_skip_raw_collection_method(req_iface, &method.name) {
+                    continue;
+                }
+                if let Some(m) = project_instance_method(
+                    context,
+                    &reg_var,
+                    temp_target,
+                    method,
+                    known_types,
+                    &delegate_names,
+                    Some(req_iface),
+                    delegate_sigs,
+                ) {
+                    ri_members.push(m);
+                }
+            }
+            project_collection_helpers(
+                context,
+                req_iface,
+                known_types,
+                &delegate_names,
+                delegate_sigs,
+                &mut ri_members,
+                &mut imports,
+                &mut registrations,
+                temp_target,
+            );
+
+            for member in ri_members {
+                let name = match &member {
+                    ProjectedMember::Method(pm) => pm.name.clone(),
+                    ProjectedMember::Property(pp) => pp.name.clone(),
+                    ProjectedMember::Event(pe) => {
+                        if !pe.subscribe_name.is_empty() {
+                            pe.subscribe_name.clone()
+                        } else {
+                            pe.unsubscribe_name.clone()
+                        }
+                    }
+                    ProjectedMember::Symbol(ps) => symbol_dedup_key(&ps.kind),
+                    ProjectedMember::Close { .. } => "close".into(),
+                    ProjectedMember::AsCast => "as".into(),
+                    ProjectedMember::WithByteView => "withByteView".into(),
+                    _ => continue,
+                };
+                if let ProjectedMember::Method(pm) = &member {
+                    if main_member_names.contains(&name) {
+                        continue;
+                    }
+                    if main_method_signatures.insert(pm.overload_signature_key()) {
+                        members.push(member);
+                    }
+                } else if matches!(
+                    &member,
+                    ProjectedMember::Symbol(ProjectedSymbol {
+                        kind: SymbolKind::MapIterator { .. },
+                        ..
+                    })
+                ) {
+                    if let Some(existing) = members.iter_mut().find(|m| {
+                        matches!(
+                            m,
+                            ProjectedMember::Symbol(ProjectedSymbol {
+                                kind: SymbolKind::Iterator { .. },
+                                ..
+                            })
+                        )
+                    }) {
+                        *existing = member;
+                    } else if main_member_names.insert(name) {
+                        members.push(member);
+                    }
+                } else if main_member_names.insert(name) {
+                    members.push(member);
+                }
+            }
+        }
+    }
 
     // Static create() for IVector / IMap
     project_collection_create(
@@ -1866,6 +2089,11 @@ pub fn project_interface(
         });
     }
 
+    let is_closable = iface.iid.eq_ignore_ascii_case(ICLOSABLE_IID)
+        || required_ifaces
+            .iter()
+            .any(|ri| ri.iid.eq_ignore_ascii_case(ICLOSABLE_IID));
+
     ProjectedFile {
         name: iface.name.clone(),
         flags_helper: context.flags_helper.clone(),
@@ -1883,7 +2111,7 @@ pub fn project_interface(
             has_parameterized_cast,
             members,
             is_delegate: false,
-            is_closable: iface.iid == ICLOSABLE_IID,
+            is_closable,
             implementation,
         }],
         delegates: vec![],
@@ -2037,6 +2265,7 @@ fn project_delegate_with_names(
             dts_only: false,
             is_runtime_package: true,
         },
+        build_runtime_dts_import(context),
         ProjectedImport {
             symbols: vec![
                 "DynWinRtMethodSig".into(),
@@ -2066,10 +2295,17 @@ fn project_delegate_with_names(
             && reference.name != iface.name
             && !delegate_sigs.contains_key(&reference.name)
         {
-            imports.push(format_type_import_projected(
-                &reference.name,
-                reference.kind,
-            ));
+            // Delegate modules never reference an imported interface's `IID_*`
+            // (all ABI signatures inline `WinGuid.parse(...)`). Importing only
+            // the class/interface symbol avoids eager top-level `require()`
+            // cycles with interfaces whose events depend on this delegate.
+            imports.push(ProjectedImport {
+                symbols: vec![reference.name.clone()],
+                from: format!("./{}.js", reference.name),
+                runtime_only: false,
+                dts_only: false,
+                is_runtime_package: false,
+            });
         }
     }
     for name in interface_generics(context, iface) {
@@ -2169,6 +2405,16 @@ fn build_runtime_import(
     }
 }
 
+fn build_runtime_dts_import(context: &JavaScriptProjectionContext) -> ProjectedImport {
+    ProjectedImport {
+        symbols: vec!["DynWinRtObject".into(), "DynWinRtObjectInput".into()],
+        from: context.runtime_import_name().into(),
+        runtime_only: false,
+        dts_only: true,
+        is_runtime_package: true,
+    }
+}
+
 fn add_legacy_event_imports<'a>(
     imports: &mut Vec<ProjectedImport>,
     members: impl Iterator<Item = &'a ProjectedMember>,
@@ -2253,6 +2499,11 @@ fn collect_container_input_delegate_names_from_methods(
                     ) => {
                         record(key);
                         record(value);
+                    }
+                    Some(CollectionInput::IterableMap(key, value, pair)) => {
+                        record(key);
+                        record(value);
+                        record(pair);
                     }
                     None => {}
                 },

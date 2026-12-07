@@ -38,8 +38,11 @@ from python_bindings.windows.devices.geolocation import (
 )
 from python_bindings.windows.data.xml.dom import XmlDocument, XmlLoadSettings
 from python_bindings.windows.foundation import (
+    IMemoryBuffer,
+    IMemoryBufferReference,
     IReference_UInt32,
     IWwwFormUrlDecoderEntry,
+    MemoryBuffer,
     Point,
     Uri,
 )
@@ -251,7 +254,21 @@ def check_ibuffer_bytes() -> None:
     runtime_buffer: WinRTBuffer = WinRTBuffer.from_bytes(b"\x01\x02")
     interface_bytes: bytes = interface_buffer.to_bytes()
     runtime_bytes: bytes = runtime_buffer.to_bytes()
-    _: Tuple[bytes, bytes] = (interface_bytes, runtime_bytes)
+    mem_buf: MemoryBuffer = MemoryBuffer(32)
+    mem_iface: IMemoryBuffer = mem_buf.as_interface(IMemoryBuffer)
+    mem_ref: IMemoryBufferReference = mem_buf.create_reference()
+    with memoryview(mem_buf) as mv_buf, memoryview(mem_iface) as mv_iface, memoryview(mem_ref) as mv_ref:
+        arr: DynWinRTArray = DynWinRTArray.from_buffer(mv_buf, DynWinRTType.u8_type())
+        with memoryview(arr) as mv_arr:
+            _: Tuple[bytes, bytes, memoryview, memoryview, memoryview, memoryview] = (
+                interface_bytes,
+                runtime_bytes,
+                mv_buf,
+                mv_iface,
+                mv_ref,
+                mv_arr,
+            )
+    DynWinRTArray.from_buffer(123, DynWinRTType.u8_type())  # type: ignore[arg-type]
 
 
 def check_object_value_views(

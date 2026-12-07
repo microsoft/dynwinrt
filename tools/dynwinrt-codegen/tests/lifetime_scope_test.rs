@@ -198,7 +198,7 @@ if (typeof Symbol.dispose === 'symbol') {
 const vm = require('node:vm');
 const fs = require('node:fs');
 const node18Lifetime = {};
-const FakeSymbol = Object.assign(() => Symbol(), { iterator: Symbol.iterator, for: Symbol.for });
+const FakeSymbol = Object.assign(() => Symbol(), { iterator: Symbol.iterator, for: Symbol.for, toStringTag: Symbol.toStringTag });
 vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
   exports: node18Lifetime,
   Promise,

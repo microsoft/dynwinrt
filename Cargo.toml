@@ -18,9 +18,14 @@ opt-level = 3
 lto = true
 codegen-units = 1
 
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.build-override]
+opt-level = 0
+
 [profile.coverage]
 inherits = "dev"
 incremental = false
 lto = false
-codegen-units = 1
 debug = 2

@@ -183,8 +183,8 @@ impl DynWinRtDelegate {
                   crate::winrt_implementation::reject_promise_or_thenable(
                     env,
                     result,
-                    "WinRT delegate",
-                    "return synchronously",
+                    "WinRT delegate handlers",
+                    "synchronously",
                   )
                 },
               );

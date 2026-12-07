@@ -5,6 +5,9 @@
 
 use super::*;
 use crate::codegen::winrt::javascript::JavaScriptProjectionContext;
+use crate::codegen::winrt::javascript::nullability::{
+    OutputPosition, OutputSite, apply_nullability, output_admits_null,
+};
 use crate::codegen::winrt::javascript::signature::ref_marker;
 
 fn projected_method_outputs(method: &MethodMeta) -> Vec<(usize, &TypeMeta)> {
@@ -35,23 +38,45 @@ pub(super) fn projected_ts_return_type(
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
 ) -> String {
+    projected_ts_return_type_at_site(
+        context,
+        typ,
+        is_async,
+        OutputSite::of(OutputPosition::Return),
+        known_types,
+        delegate_names,
+        delegate_sigs,
+    )
+}
+
+pub(super) fn projected_ts_return_type_at_site(
+    context: &JavaScriptProjectionContext,
+    typ: Option<&TypeMeta>,
+    is_async: bool,
+    site: OutputSite,
+    known_types: &HashSet<String>,
+    delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
+) -> String {
     match typ {
         Some(TypeMeta::AsyncOperation(inner)) => format!(
             "Promise<{}>",
-            projected_ts_return_type(
+            projected_ts_return_type_at_site(
                 context,
                 Some(inner),
                 false,
+                site.nested(OutputPosition::AsyncResult),
                 known_types,
                 delegate_names,
                 delegate_sigs,
             )
         ),
         Some(TypeMeta::AsyncOperationWithProgress(result, _)) => {
-            let inner = projected_ts_return_type(
+            let inner = projected_ts_return_type_at_site(
                 context,
                 Some(result),
                 false,
+                site.nested(OutputPosition::AsyncResult),
                 known_types,
                 delegate_names,
                 delegate_sigs,
@@ -88,7 +113,26 @@ pub(super) fn projected_ts_return_type(
                 projected
             }
         }
-        _ => ts_return_type_safe(context, typ, is_async, known_types),
+        Some(TypeMeta::AsyncAction) => "Promise<void>".to_string(),
+        Some(TypeMeta::AsyncActionWithProgress(_)) => {
+            ts_return_type_safe(context, typ, false, known_types)
+        }
+        Some(inner) => {
+            let effective_site = if is_async {
+                site.nested(OutputPosition::AsyncResult)
+            } else {
+                site
+            };
+            let nullable = output_admits_null(inner, effective_site, false);
+            if is_async {
+                let base = ts_return_type_safe(context, Some(inner), false, known_types);
+                format!("Promise<{}>", apply_nullability(base, nullable))
+            } else {
+                let base = ts_return_type_safe(context, Some(inner), false, known_types);
+                apply_nullability(base, nullable)
+            }
+        }
+        None => ts_return_type_safe(context, None, is_async, known_types),
     }
 }
 
@@ -242,6 +286,7 @@ fn setter_line(
 fn output_ts_type(
     context: &JavaScriptProjectionContext,
     typ: &TypeMeta,
+    site: OutputSite,
     known_types: &HashSet<String>,
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
@@ -250,20 +295,22 @@ fn output_ts_type(
         TypeMeta::Array(inner)
             if is_projected_delegate_type(context, Some(inner), delegate_names) =>
         {
-            projected_ts_return_type(
+            projected_ts_return_type_at_site(
                 context,
                 Some(typ),
                 false,
+                site,
                 known_types,
                 delegate_names,
                 delegate_sigs,
             )
         }
         TypeMeta::Array(inner) => ts_array_element_type(context, inner, known_types),
-        _ => projected_ts_return_type(
+        _ => projected_ts_return_type_at_site(
             context,
             Some(typ),
             false,
+            site,
             known_types,
             delegate_names,
             delegate_sigs,
@@ -324,14 +371,22 @@ fn project_multi_output(
 ) -> (String, String) {
     let outputs = projected_method_outputs(method);
     let return_type = match outputs.as_slice() {
-        [(_, typ)] => output_ts_type(context, typ, known_types, delegate_names, delegate_sigs),
+        [(idx, typ)] => output_ts_type(
+            context,
+            typ,
+            OutputSite::for_method_output(method, OutputPosition::OutParam, *idx),
+            known_types,
+            delegate_names,
+            delegate_sigs,
+        ),
         _ => format!(
             "[{}]",
             outputs
                 .iter()
-                .map(|(_, typ)| output_ts_type(
+                .map(|(idx, typ)| output_ts_type(
                     context,
                     typ,
+                    OutputSite::for_method_output(method, OutputPosition::OutParam, *idx),
                     known_types,
                     delegate_names,
                     delegate_sigs,
@@ -459,15 +514,35 @@ pub(super) fn project_factory_method(
     let sync_return_expr;
     let async_convert_v;
 
+    let activation_site = OutputSite::for_method(method, OutputPosition::Activation);
+    let class_meta_type = TypeMeta::RuntimeClass {
+        namespace: class.namespace.clone(),
+        name: class.name.clone(),
+        default_interface: None,
+    };
+    let nullable_activation = output_admits_null(&class_meta_type, activation_site, false);
+    let projected_class_return = apply_nullability(class.name.clone(), nullable_activation);
+
     if is_async {
-        return_type = format!("Promise<{}>", class.name);
-        async_kind = AsyncKind::Operation(class.name.clone());
+        return_type = format!("Promise<{}>", projected_class_return);
+        async_kind = AsyncKind::Operation(projected_class_return);
         sync_return_expr = None;
-        async_convert_v = Some(format!("{}._fromNative(_v)", class.name));
+        async_convert_v = Some(if nullable_activation {
+            format!("(_v.isNull() ? null : {}._fromNative(_v))", class.name)
+        } else {
+            format!("{}._fromNative(_v)", class.name)
+        });
     } else {
-        return_type = class.name.clone();
+        return_type = projected_class_return;
         async_kind = AsyncKind::None;
-        sync_return_expr = Some(format!("{}._fromNative({})", class.name, invoke_expr));
+        sync_return_expr = Some(if nullable_activation {
+            format!(
+                "((v) => v.isNull() ? null : {}._fromNative(v))({})",
+                class.name, invoke_expr
+            )
+        } else {
+            format!("{}._fromNative({})", class.name, invoke_expr)
+        });
         async_convert_v = None;
     }
 
@@ -630,6 +705,7 @@ pub(super) fn project_static_method(
         );
     }
 
+    let method_site = OutputSite::for_method(method, OutputPosition::Return);
     let mut ts_return = if let Some(elem) = array_out_elem {
         if let Some(name) = supported_delegate_name(context, elem, delegate_names, delegate_sigs) {
             let callable = context.delegate_helper_name(&name, "delegate-callable", "Callable");
@@ -640,12 +716,20 @@ pub(super) fn project_static_method(
             ts_array_element_type(context, elem, known_types)
         }
     } else if let Some(output) = single_out {
-        output_ts_type(context, output, known_types, delegate_names, delegate_sigs)
+        output_ts_type(
+            context,
+            output,
+            OutputSite::for_method_output(method, OutputPosition::OutParam, 0),
+            known_types,
+            delegate_names,
+            delegate_sigs,
+        )
     } else {
-        projected_ts_return_type(
+        projected_ts_return_type_at_site(
             context,
             return_type_meta,
             is_async,
+            method_site,
             known_types,
             delegate_names,
             delegate_sigs,
@@ -692,10 +776,11 @@ pub(super) fn project_static_method(
         };
         let progress_ts = progress_type
             .map(|p| {
-                projected_ts_return_type(
+                projected_ts_return_type_at_site(
                     context,
                     Some(p),
                     false,
+                    method_site.nested(OutputPosition::AsyncProgress),
                     known_types,
                     delegate_names,
                     delegate_sigs,
@@ -726,10 +811,11 @@ pub(super) fn project_static_method(
         if is_action {
             async_kind = AsyncKind::ActionWithProgress(progress_ts);
         } else {
-            let inner_ts = projected_ts_return_type(
+            let inner_ts = projected_ts_return_type_at_site(
                 context,
                 inner_type,
                 false,
+                method_site.nested(OutputPosition::AsyncResult),
                 known_types,
                 delegate_names,
                 delegate_sigs,
@@ -754,10 +840,11 @@ pub(super) fn project_static_method(
                 delegate_names,
                 delegate_sigs,
             );
-            let inner_ts = projected_ts_return_type(
+            let inner_ts = projected_ts_return_type_at_site(
                 context,
                 inner_type,
                 false,
+                method_site.nested(OutputPosition::AsyncResult),
                 known_types,
                 delegate_names,
                 delegate_sigs,
@@ -1036,6 +1123,7 @@ pub(super) fn project_instance_method(
         None
     };
 
+    let method_site = OutputSite::for_method(method, OutputPosition::Return);
     let mut ts_return = if let Some(elem) = array_out_elem {
         if let Some(name) =
             supported_delegate_name(context, elem, delegate_type_names, delegate_sigs)
@@ -1051,15 +1139,17 @@ pub(super) fn project_instance_method(
         output_ts_type(
             context,
             output,
+            OutputSite::for_method_output(method, OutputPosition::OutParam, 0),
             known_types,
             delegate_type_names,
             delegate_sigs,
         )
     } else {
-        projected_ts_return_type(
+        projected_ts_return_type_at_site(
             context,
             return_type_meta,
             is_async,
+            method_site,
             known_types,
             delegate_type_names,
             delegate_sigs,
@@ -1096,10 +1186,11 @@ pub(super) fn project_instance_method(
         };
         let progress_ts = progress_type
             .map(|p| {
-                projected_ts_return_type(
+                projected_ts_return_type_at_site(
                     context,
                     Some(p),
                     false,
+                    method_site.nested(OutputPosition::AsyncProgress),
                     known_types,
                     delegate_type_names,
                     delegate_sigs,
@@ -1129,10 +1220,11 @@ pub(super) fn project_instance_method(
         if is_action {
             async_kind = AsyncKind::ActionWithProgress(progress_ts);
         } else {
-            let inner_ts = projected_ts_return_type(
+            let inner_ts = projected_ts_return_type_at_site(
                 context,
                 inner_type,
                 false,
+                method_site.nested(OutputPosition::AsyncResult),
                 known_types,
                 delegate_type_names,
                 delegate_sigs,
@@ -1157,10 +1249,11 @@ pub(super) fn project_instance_method(
                 delegate_type_names,
                 delegate_sigs,
             );
-            let inner_ts = projected_ts_return_type(
+            let inner_ts = projected_ts_return_type_at_site(
                 context,
                 inner_type,
                 false,
+                method_site.nested(OutputPosition::AsyncResult),
                 known_types,
                 delegate_type_names,
                 delegate_sigs,
@@ -1337,10 +1430,11 @@ fn project_property_getter(
     let cast_iid = target.cast_iid();
     let return_type_meta = method.return_type.as_ref();
     let prop_name = to_camel_case(method.name.strip_prefix("get_").unwrap_or(&method.name));
-    let ts_return = projected_ts_return_type(
+    let ts_return = projected_ts_return_type_at_site(
         context,
         return_type_meta,
         false,
+        OutputSite::for_method(method, OutputPosition::Property),
         known_types,
         delegate_type_names,
         delegate_sigs,

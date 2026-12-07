@@ -11,8 +11,16 @@ import {
     DynWinRtStruct,
     DynWinRtType,
     DynWinRtValue,
+    PropertyType,
     WinGuid,
+    dateToWinrtDateTime,
+    msToWinrtTimeSpan,
+    objectValueView,
+    toWinrtObject,
+    typedPropertyValue,
     unboxObject,
+    winrtDateTimeToDate,
+    winrtTimeSpanToMs,
 } from '@microsoft/dynwinrt';
 import {
     Calendar,
@@ -166,11 +174,20 @@ function checkStructsAndEnums(raw: DynWinRtValue): void {
     PropertyValue.createRect(rect);
     PropertyValue.createUInt8Array(new Uint8Array([1, 2, 3]));
     PropertyValue.createInt32Array([1, 2, 3]);
+    PropertyValue.createInt32Array(new Int32Array([1, 2, 3]));
+    PropertyValue.createSingleArray(new Float32Array([1.5, 2.5]));
+    PropertyValue.createInt64Array(new BigInt64Array([1n, -2n]));
+    // @ts-expect-error Mismatched TypedArray kind is rejected for Int32Array parameter.
+    PropertyValue.createInt32Array(new Float32Array([1.5]));
 
     const calendar: Calendar = new Calendar();
     const calendarWithLanguages: Calendar = new Calendar(['en-US']);
     const dayOfWeek: DayOfWeek = calendar.dayOfWeek;
     const dt: DateTime = calendar.getDateTime();
+    const jsDate: Date = winrtDateTimeToDate(dt);
+    const roundtripDt: DateTime = dateToWinrtDateTime(jsDate);
+    const spanMs: number = winrtTimeSpanToMs(msToWinrtTimeSpan(250));
+    void [roundtripDt, spanMs];
     const monthShort: string = calendar.monthAsString(3);
     const monthFull: string = calendar.monthAsFullString();
     const completion: HttpCompletionOption = HttpCompletionOption.ResponseContentRead;
@@ -242,6 +259,7 @@ function checkCollections(
         void filterLen;
     }
 
+    const notifFromMap: NotificationData = new NotificationData(new Map([['phase', 'start']]));
     const notifValues = notification.values;
     if (notifValues !== null) {
         const chainedNotif = notifValues.set('phase', 'complete');
@@ -259,12 +277,26 @@ function checkCollections(
         void [phase, removed, notifKeys, notifVals, notifEntries];
     }
 
-    const chainedSet: ValueSet = valueSet.set('count', 42);
+    const boxedCount: DynWinRtValue = toWinrtObject(42, PropertyType.Int32);
+    const chainedSet: ValueSet = valueSet.set('count', boxedCount);
+    valueSet.set('nullKey', null);
+    valueSet.set('self', notifFromMap);
+    // @ts-expect-error Raw JS primitives are not valid WinRT Object inputs; box explicitly with toWinrtObject().
+    valueSet.set('badNumber', 42);
+    // @ts-expect-error Raw JS strings are not valid WinRT Object inputs; box explicitly with toWinrtObject().
+    valueSet.set('badString', 'hello');
+    const objView = objectValueView(valueSet);
+    objView.set('title', 'ready');
+    objView.set('port', 8080, PropertyType.UInt32);
+    objView.set('tagged', typedPropertyValue(PropertyType.Single, 1.5));
+    // @ts-expect-error Plain number requires explicit PropertyType on MutableObjectValueView.set().
+    objView.set('ambiguous', 123);
     const hasCount: boolean = chainedSet.has('count');
     const deletedCount: boolean = valueSet.delete('count');
     for (const [k, v] of valueSet) {
         const key: string = k;
-        void [key, v];
+        const val: DynWinRtValue | null = v;
+        void [key, val];
     }
     const unsubscribe = valueSet.onMapChanged((...args) => {
         void args;
@@ -272,7 +304,7 @@ function checkCollections(
     valueSet.offMapChanged(unsubscribe);
     unsubscribe();
 
-    void [unsafeSize, entries, hasCount, deletedCount];
+    void [unsafeSize, entries, hasCount, deletedCount, notifFromMap];
 }
 
 function checkInterfacesAndBuffers(raw: DynWinRtValue): void {
@@ -289,8 +321,11 @@ function checkInterfacesAndBuffers(raw: DynWinRtValue): void {
     const buf: WinRTBuffer = new WinRTBuffer(64);
     const fromBytes: WinRTBuffer = WinRTBuffer.fromBuffer(new Uint8Array([1, 2, 3]));
     const copied: Buffer = fromBytes.toBuffer();
+    const firstByte: number = fromBytes.withByteView((view: Uint8Array) => view[0] ?? 0);
     const ifaceBuf: IBuffer = IBuffer.fromBuffer(Buffer.from([4, 5]));
     const ifaceCopied: Buffer = ifaceBuf.toBuffer();
+    const ifaceLen: number = ifaceBuf.withByteView((view: Uint8Array) => view.byteLength);
+    void [firstByte, ifaceLen];
 
     const mem = new MemoryBuffer(32);
     const memRef: IMemoryBufferReference = mem.createReference();
@@ -410,20 +445,32 @@ async function checkAsyncOperations(
 function checkXmlAndLifetimeScope(doc: XmlDocument, settings: XmlLoadSettings, raw: DynWinRtValue): void {
     doc.loadXml('<root />');
     doc.loadXml('<root />', settings);
-    const tag: string = doc.documentElement.tagName;
+    // @ts-expect-error Documented nullable property requires null check under strictNullChecks.
+    const unsafeTag: string = doc.documentElement.tagName;
+    const tag: string = doc.documentElement !== null ? doc.documentElement.tagName : '';
 
     const scope: ProjectedLifetimeScope = createProjectedLifetimeScope();
     const disposed: boolean = scope.disposed;
     const projected: Uri = projectAs(raw, Uri);
+    const projectedIface: IStringable = projectAs(raw, IStringable);
+    const fromWrapper: IStringable = projectAs(projected, IStringable);
+    // @ts-expect-error projectAs rejects non-generated JS classes.
+    projectAs(raw, Date);
+    // @ts-expect-error projectAs rejects raw primitives.
+    projectAs(42, IStringable);
+    releaseProjected(fromWrapper);
+    releaseProjected(projectedIface);
     releaseProjected(projected);
     scope.dispose();
 
     // @ts-expect-error Scope disposed property is read-only.
     scope.disposed = true;
-    // @ts-expect-error releaseProjected requires an object wrapper.
+    // @ts-expect-error releaseProjected requires a generated WinRT wrapper.
     releaseProjected(42);
+    // @ts-expect-error releaseProjected rejects plain unbranded objects.
+    releaseProjected({});
 
-    void [tag, disposed];
+    void [unsafeTag, tag, disposed];
 }
 
 function checkStructCollectionInputs(): void {
@@ -432,13 +479,15 @@ function checkStructCollectionInputs(): void {
     const positions: BasicGeoposition[] = [{ latitude: 10, longitude: 20, altitude: 30 }];
     const path: Geopath = Geopath.create(positions);
     const bounds: GeoboundingBox | null = GeoboundingBox.tryCompute(positions);
+    // @ts-expect-error Try* method return requires null narrowing before assigning to non-null.
+    const nonNullBounds: GeoboundingBox = GeoboundingBox.tryCompute(positions);
 
     // @ts-expect-error BasicGeoposition requires latitude, longitude, and altitude.
     Geopath.create([{ latitude: 10 }]);
     // @ts-expect-error InkStrokeBuilder.createStroke requires Point items, not strings.
     builder.createStroke(['bad']);
 
-    void [stroke, path, bounds];
+    void [stroke, path, bounds, nonNullBounds];
 }
 
 void [

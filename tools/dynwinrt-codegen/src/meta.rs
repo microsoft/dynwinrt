@@ -410,6 +410,25 @@ impl ClassMeta {
             .any(|constructor| constructor.kind == ConstructorKind::DefaultActivation)
     }
 
+    /// Whether metadata declares at least one public composable constructor.
+    pub fn has_public_composition(&self) -> bool {
+        self.constructors
+            .iter()
+            .any(|constructor| constructor.kind == ConstructorKind::PublicComposition)
+    }
+
+    /// Whether metadata declares at least one protected composable constructor.
+    pub fn has_protected_composition(&self) -> bool {
+        self.constructors
+            .iter()
+            .any(|constructor| constructor.kind == ConstructorKind::ProtectedComposition)
+    }
+
+    /// Whether metadata declares any public or protected composable constructor.
+    pub fn is_composable(&self) -> bool {
+        self.has_public_composition() || self.has_protected_composition()
+    }
+
     /// Whether an interface is named by public activation/composition metadata.
     pub fn is_public_constructor_factory(&self, interface: &InterfaceMeta) -> bool {
         self.constructors.iter().any(|constructor| {
@@ -838,6 +857,7 @@ pub fn resolve_dependencies(
         existing_interfaces,
         existing_enums,
         false,
+        false,
         true,
         |_| Vec::new(),
     )
@@ -858,6 +878,7 @@ pub fn resolve_dependencies_with_projection(
         existing_enums,
         false,
         true,
+        true,
         projection_dependencies,
     )
 }
@@ -876,6 +897,7 @@ pub fn resolve_python_dependencies(
         existing_enums,
         true,
         true,
+        true,
         |_| Vec::new(),
     )
 }
@@ -885,7 +907,8 @@ fn resolve_dependencies_impl(
     classes: &[ClassMeta],
     existing_interfaces: &[InterfaceMeta],
     existing_enums: &[TypeMeta],
-    include_inheritance: bool,
+    include_class_bases: bool,
+    include_interface_bases: bool,
     preserve_semantic_identity: bool,
     projection_dependencies: fn(&InterfaceMeta) -> Vec<TypeMeta>,
 ) -> ResolvedDeps {
@@ -932,7 +955,7 @@ fn resolve_dependencies_impl(
         &known,
         &mut worklist,
         &mut param_worklist,
-        include_inheritance,
+        include_class_bases,
         preserve_semantic_identity,
     );
     collect_all_refs_from_interfaces(
@@ -940,7 +963,7 @@ fn resolve_dependencies_impl(
         &known,
         &mut worklist,
         &mut param_worklist,
-        include_inheritance,
+        include_interface_bases,
         preserve_semantic_identity,
     );
     param_worklist.extend(existing_interfaces.iter().flat_map(projection_dependencies));
@@ -1063,7 +1086,7 @@ fn resolve_dependencies_impl(
             &known,
             &mut worklist,
             &mut param_worklist,
-            include_inheritance,
+            include_class_bases,
             preserve_semantic_identity,
         );
         collect_all_refs_from_interfaces(
@@ -1071,7 +1094,7 @@ fn resolve_dependencies_impl(
             &known,
             &mut worklist,
             &mut param_worklist,
-            include_inheritance,
+            include_interface_bases,
             preserve_semantic_identity,
         );
         param_worklist.extend(new_interfaces.iter().flat_map(projection_dependencies));
@@ -1301,6 +1324,26 @@ fn collect_all_refs_from_classes(
                 param_out,
                 preserve_semantic_identity,
             );
+        }
+        if include_class_bases && c.is_composable() {
+            for iface in &c.overridable_interfaces {
+                collect_all_refs_from_methods(
+                    &iface.methods,
+                    known,
+                    named_out,
+                    param_out,
+                    preserve_semantic_identity,
+                );
+                for delegate in &iface.implementation_metadata.delegates {
+                    collect_all_refs_from_methods(
+                        std::slice::from_ref(&delegate.invoke),
+                        known,
+                        named_out,
+                        param_out,
+                        preserve_semantic_identity,
+                    );
+                }
+            }
         }
         // Required interfaces themselves may need to be resolved
         for iface in &c.required_interfaces {
@@ -3396,8 +3439,13 @@ mod tests {
         );
         assert!(py.contains("class AutomationPeer(_RuntimeClassBase):"));
         let class_body = py.split("class AutomationPeer(").nth(1).unwrap();
-        assert!(!class_body.contains("def __init__("));
-        assert!(pyi.contains("def __init__(self, _not_constructible: NoReturn) -> None: ..."));
+        assert!(class_body.contains("def __init__("));
+        assert!(class_body.contains(
+            "cannot be constructed directly; subclass it to use its protected constructor"
+        ));
+        assert!(class_body.contains("invoke_composed_with_plan("));
+        assert!(pyi.contains("Protected composable constructor"));
+        assert!(pyi.contains("def __init__(self) -> None: ..."));
     }
 
     #[test]
