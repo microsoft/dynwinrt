@@ -328,7 +328,21 @@ function checkInterfacesAndBuffers(raw: DynWinRtValue): void {
     void [firstByte, ifaceLen];
 
     const mem = new MemoryBuffer(32);
+    const memLen: number = mem.withByteView((view: Uint8Array) => view.byteLength);
     const memRef: IMemoryBufferReference = mem.createReference();
+    const memRefLen: number = memRef.withByteView((view: Uint8Array) => view.byteLength);
+    // @ts-expect-error MemoryBuffer.withByteView rejects async callbacks.
+    mem.withByteView(async (_view) => 1);
+    // @ts-expect-error IMemoryBufferReference.withByteView rejects Promise returns.
+    memRef.withByteView((_view) => Promise.resolve(1));
+    void [memLen, memRefLen];
+
+    const hexFromU8: string = CryptographicBuffer.encodeToHexString(new Uint8Array([0xde, 0xad]));
+    const hexFromNodeBuf: string = CryptographicBuffer.encodeToHexString(Buffer.from([0xbe, 0xef]));
+    // @ts-expect-error Plain number[] is rejected for IBuffer | Uint8Array inputs.
+    CryptographicBuffer.encodeToHexString([1, 2, 3]);
+    void [hexFromU8, hexFromNodeBuf];
+
     const stopClosed: () => void = memRef.onClosed((sender, args) => {
         const cap: number = sender.capacity;
         void [cap, args];
@@ -405,6 +419,8 @@ async function checkAsyncOperations(
 ): Promise<void> {
     const stored: number = await writer.storeAsync(signal);
     const writeOp = stream.writeAsync(buffer, signal);
+    const writeU8Op = stream.writeAsync(new Uint8Array([1, 2, 3]), signal);
+    void writeU8Op;
     const chained = writeOp.progress((progress: number) => {
         void progress;
     });

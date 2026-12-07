@@ -390,6 +390,7 @@ fn predicate_specificity(candidate: &ConstructorCandidate) -> usize {
         .iter()
         .map(|typ| match typ {
             TypeMeta::RuntimeClass { .. } | TypeMeta::Array(_) => 3,
+            typ if crate::codegen::winrt::is_ibuffer_type(typ) => 2,
             TypeMeta::String
             | TypeMeta::Bool
             | TypeMeta::I8
@@ -443,6 +444,13 @@ fn js_type_condition(index: usize, typ: &TypeMeta) -> Option<String> {
             }
         }
         TypeMeta::Delegate { .. } => Some(format!("typeof {} === 'function'", arg)),
+        typ if crate::codegen::winrt::is_ibuffer_type(typ) => {
+            let is_typed = ref_marker("isTypedArray");
+            Some(format!(
+                "({is_typed}({arg}, 'Uint8Array') || _canCast({arg}, WinGuid.parse('{}')))",
+                crate::codegen::winrt::IBUFFER_IID
+            ))
+        }
         TypeMeta::Object
         | TypeMeta::Interface { .. }
         | TypeMeta::Guid

@@ -639,8 +639,19 @@ fn render_member_dts(out: &mut String, member: &ProjectedMember) {
             out.push_str("    /** Release underlying WinRT resources (IClosable). */\n");
             out.push_str("    close(): void;\n");
         }
-        ProjectedMember::WithByteView => {
-            out.push_str("    /** Borrow this IBuffer's initialized bytes as a scoped zero-copy `Uint8Array` for the synchronous duration of `callback`. */\n");
+        ProjectedMember::WithByteView(kind) => {
+            let doc = match kind {
+                ByteViewKind::IBuffer => {
+                    "Borrow this IBuffer's initialized bytes as a scoped zero-copy `Uint8Array` for the synchronous duration of `callback`."
+                }
+                ByteViewKind::MemoryBuffer => {
+                    "Borrow this IMemoryBuffer's bytes as a scoped zero-copy `Uint8Array` for the synchronous duration of `callback`."
+                }
+                ByteViewKind::MemoryBufferReference => {
+                    "Borrow this IMemoryBufferReference's bytes as a scoped zero-copy `Uint8Array` for the synchronous duration of `callback`."
+                }
+            };
+            out.push_str(&format!("    /** {doc} */\n"));
             out.push_str("    withByteView<T>(callback: (view: Uint8Array) => T extends PromiseLike<unknown> ? never : T): T;\n");
         }
     }

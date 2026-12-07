@@ -97,6 +97,8 @@ pub(crate) fn ts_reference_input_type(
     let base = ts_param_type_safe(context, typ, known);
     if CollectionInput::from_type(typ).is_some() {
         format!("{base} | null")
+    } else if crate::codegen::winrt::is_ibuffer_type(typ) {
+        format!("{base} | Uint8Array")
     } else {
         base
     }
@@ -182,6 +184,10 @@ pub(crate) fn ts_param_type_dts_with_element(
                 )
             }
         };
+    }
+    if crate::codegen::winrt::is_ibuffer_type(typ) {
+        let base = ts_param_type_safe(context, typ, known);
+        return format!("{base} | Uint8Array");
     }
     ts_param_type_safe(context, typ, known)
 }

@@ -100,6 +100,16 @@ function withTemporaryCast(obj, iid, fn) {\n\
   try { return fn(target); }\n\
   finally { target.release(); }\n\
 }\n\
+function withOwnedInputs(fn) {\n\
+  const owned = [];\n\
+  const own = (value) => { owned.push(value); return value; };\n\
+  try { return fn(own); }\n\
+  finally {\n\
+    for (let i = owned.length - 1; i >= 0; i--) {\n\
+      try { owned[i].release(); } catch {}\n\
+    }\n\
+  }\n\
+}\n\
 const MAX_TIMEOUT_MS = 2147483647;\n\
 function nowMs() {\n\
   return typeof performance !== 'undefined' && typeof performance.now === 'function'\n\
@@ -619,6 +629,7 @@ exports.castProjectedValue = castProjectedValue;\n\
 exports.castProjectedValueOwned = castProjectedValueOwned;\n\
 exports.castProjectedValueBorrowed = castProjectedValueBorrowed;\n\
 exports.withTemporaryCast = withTemporaryCast;\n\
+exports.withOwnedInputs = withOwnedInputs;\n\
 exports.awaitAbortableAsync = awaitAbortableAsync;\n\
 exports.createProgressAsync = createProgressAsync;\n\
 exports.createEventUnsubscribe = createEventUnsubscribe;\n\
