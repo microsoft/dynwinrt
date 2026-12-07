@@ -200,6 +200,7 @@ test('package facades exactly partition native exports', (t) => {
     'WINRT_EPOCH_OFFSET_TICKS',
     'WINRT_TICKS_PER_MILLISECOND',
     'WINRT_TICKS_PER_SECOND',
+    'WinAppSdkInitializeOptions',
     'WinRtPropertyValue',
     'dateToWinrtDateTime',
     'isTypedPropertyValue',

@@ -8,6 +8,7 @@ mod async_runtime;
 mod delegate_method;
 mod errors;
 mod implementation;
+mod interop;
 mod object_value;
 mod runtime;
 mod values;
@@ -943,6 +944,26 @@ _Coroutine.register(_DynWinRTAsyncWithProgress)
             m
         )?)?;
         m.add_function(wrap_pyfunction!(super::runtime::init_winappsdk, m)?)?;
+        m.add_function(wrap_pyfunction!(super::runtime::shutdown_winappsdk, m)?)?;
+        m.add_function(wrap_pyfunction!(super::interop::initialize_with_window, m)?)?;
+        m.add_function(wrap_pyfunction!(
+            super::interop::get_window_id_from_window,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::interop::get_window_from_window_id,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::interop::get_display_id_from_monitor,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::interop::get_monitor_from_display_id,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(super::interop::get_icon_id_from_icon, m)?)?;
+        m.add_function(wrap_pyfunction!(super::interop::get_icon_from_icon_id, m)?)?;
         m.add_function(wrap_pyfunction!(super::runtime::ro_initialize, m)?)?;
         m.add_function(wrap_pyfunction!(super::runtime::ro_uninitialize, m)?)?;
         m.add_function(wrap_pyfunction!(

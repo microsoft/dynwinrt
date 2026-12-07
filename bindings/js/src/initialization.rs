@@ -2,12 +2,12 @@
 // Licensed under the MIT License.
 
 use napi::{
-  bindgen_prelude::{ClassInstance, JavaScriptClassExt},
-  sys, Env, JsValue,
+  bindgen_prelude::{Array, BigInt, ClassInstance, FromNapiValue, JavaScriptClassExt, Unknown},
+  sys, Env, JsValue, ValueType,
 };
 use napi_derive::napi;
 use sha2::{Digest, Sha256};
-use std::{cell::Cell, io::Read, path::Path, ptr, sync::OnceLock, thread::ThreadId};
+use std::{cell::Cell, io::Read, path::Path, ptr, sync::Mutex, thread::ThreadId};
 
 /// Single-threaded WinRT apartment (`RO_INIT_SINGLETHREADED`).
 #[napi]
@@ -17,14 +17,22 @@ pub const RO_INIT_SINGLETHREADED: i32 = 0;
 #[napi]
 pub const RO_INIT_MULTITHREADED: i32 = 1;
 
-struct InitializedWinAppSdk {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WinAppSdkRequestKey {
   major: u32,
   minor: u32,
+  version_tag: Option<String>,
+  min_version: Option<u64>,
+  options: u32,
   bootstrap_dll_digest: Option<[u8; 32]>,
+}
+
+struct InitializedWinAppSdk {
+  request: WinAppSdkRequestKey,
   context: dynwinrt::WinAppSdkContext,
 }
 
-static WINAPP_SDK: OnceLock<InitializedWinAppSdk> = OnceLock::new();
+static WINAPP_SDK: Mutex<Option<InitializedWinAppSdk>> = Mutex::new(None);
 
 thread_local! {
   static WINUI_DISPATCHER_LOOP_ACTIVE: Cell<bool> = const { Cell::new(false) };
@@ -41,14 +49,127 @@ pub(crate) fn winui_dispatcher_loop_exited() -> bool {
   WINUI_DISPATCHER_LOOP_ENTERED.with(Cell::get) && !winui_dispatcher_loop_active()
 }
 
-/// Add Windows App SDK to the process package graph without changing the calling thread's apartment.
-#[napi]
-pub fn init_winappsdk(
-  env: Env,
-  major: u32,
-  minor: u32,
+fn normalize_version_tag(tag: Option<String>) -> Option<String> {
+  tag.filter(|value| !value.is_empty())
+}
+
+fn parse_js_min_version(value: Option<Unknown<'_>>) -> napi::Result<Option<u64>> {
+  let Some(value) = value else {
+    return Ok(None);
+  };
+  match value.get_type()? {
+    ValueType::Undefined | ValueType::Null => Ok(None),
+    ValueType::BigInt => {
+      let bigint = unsafe { BigInt::from_napi_value(value.value().env, value.raw()) }?;
+      let (negative, bits, lossless) = bigint.get_u64();
+      if negative || !lossless {
+        return Err(napi::Error::new(
+          napi::Status::InvalidArg,
+          "minVersion: bigint must fit in an unsigned 64-bit PACKAGE_VERSION",
+        ));
+      }
+      Ok(Some(bits))
+    }
+    ValueType::Number => {
+      let mut number = 0.0;
+      napi::check_status!(
+        unsafe { sys::napi_get_value_double(value.value().env, value.raw(), &mut number) },
+        "minVersion: failed to read number"
+      )?;
+      if !number.is_finite()
+        || number < 0.0
+        || number.fract() != 0.0
+        || number > 9_007_199_254_740_991.0
+      {
+        return Err(napi::Error::new(
+          napi::Status::InvalidArg,
+          "minVersion: number must be a non-negative safe integer; use bigint for larger values",
+        ));
+      }
+      Ok(Some(number as u64))
+    }
+    ValueType::String => {
+      let text = unsafe { String::from_napi_value(value.value().env, value.raw()) }?;
+      dynwinrt::parse_package_version(&text)
+        .map(Some)
+        .map_err(|error| napi::Error::new(napi::Status::InvalidArg, error.message()))
+    }
+    ValueType::Object => {
+      let raw_env = value.value().env;
+      let mut is_array = false;
+      napi::check_status!(
+        unsafe { sys::napi_is_array(raw_env, value.raw(), &mut is_array) },
+        "minVersion: failed to inspect array"
+      )?;
+      if !is_array {
+        return Err(napi::Error::new(
+          napi::Status::InvalidArg,
+          "minVersion must be a bigint, number, 'major.minor.build.revision' string, or 4-element tuple",
+        ));
+      }
+      let array = unsafe { Array::from_napi_value(raw_env, value.raw()) }?;
+      if array.len() != 4 {
+        return Err(napi::Error::new(
+          napi::Status::InvalidArg,
+          "minVersion tuple must have exactly 4 components: [major, minor, build, revision]",
+        ));
+      }
+      let mut parts = [0u16; 4];
+      for (index, slot) in parts.iter_mut().enumerate() {
+        let elem: Unknown = array.get(index as u32)?.ok_or_else(|| {
+          napi::Error::new(
+            napi::Status::InvalidArg,
+            "minVersion tuple elements must be integers between 0 and 65535",
+          )
+        })?;
+        if elem.get_type()? != ValueType::Number {
+          return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "minVersion tuple elements must be integers between 0 and 65535",
+          ));
+        }
+        let mut number = 0.0;
+        napi::check_status!(
+          unsafe { sys::napi_get_value_double(raw_env, elem.raw(), &mut number) },
+          "minVersion: failed to read tuple element"
+        )?;
+        *slot = crate::js_numbers::js_u16(number, "minVersion")?;
+      }
+      Ok(Some(dynwinrt::pack_package_version(
+        parts[0], parts[1], parts[2], parts[3],
+      )))
+    }
+    _ => Err(napi::Error::new(
+      napi::Status::InvalidArg,
+      "minVersion must be a bigint, number, 'major.minor.build.revision' string, or 4-element tuple",
+    )),
+  }
+}
+
+fn parse_js_bootstrap_options(value: Option<Unknown<'_>>) -> napi::Result<u32> {
+  let Some(value) = value else {
+    return Ok(dynwinrt::WinAppSdkInitializeOptions::NONE);
+  };
+  match value.get_type()? {
+    ValueType::Undefined | ValueType::Null => Ok(dynwinrt::WinAppSdkInitializeOptions::NONE),
+    ValueType::Number => {
+      let mut number = 0.0;
+      napi::check_status!(
+        unsafe { sys::napi_get_value_double(value.value().env, value.raw(), &mut number) },
+        "options: failed to read flag mask"
+      )?;
+      crate::js_numbers::js_u32(number, "options")
+    }
+    _ => Err(napi::Error::new(
+      napi::Status::InvalidArg,
+      "options must be a non-negative 32-bit integer flag mask",
+    )),
+  }
+}
+
+fn resolve_bootstrap_dll_path(
   bootstrap_dll_path: Option<String>,
-) -> napi::Result<()> {
+) -> napi::Result<(Option<std::path::PathBuf>, Option<[u8; 32]>)> {
   let resolved_path = if let Some(path) = &bootstrap_dll_path {
     if path.trim().is_empty() || path.contains('\0') || !std::path::Path::new(path).is_file() {
       return Err(napi::Error::from_reason(
@@ -66,8 +187,41 @@ pub fn init_winappsdk(
     .map(bootstrap_digest)
     .transpose()
     .map_err(|error| napi::Error::from_reason(format!("Cannot read Bootstrap DLL: {error}")))?;
-  if let Some(initialized) = WINAPP_SDK.get() {
-    return ensure_winappsdk_request(initialized, major, minor, dll_digest.as_ref());
+  Ok((resolved_path, dll_digest))
+}
+
+/// Add Windows App SDK to the process package graph without changing the calling thread's apartment.
+#[napi]
+pub fn init_winappsdk(
+  env: Env,
+  major: u32,
+  minor: u32,
+  bootstrap_dll_path: Option<String>,
+  version_tag: Option<String>,
+  min_version: Option<Unknown>,
+  options: Option<Unknown>,
+) -> napi::Result<()> {
+  let version_tag = normalize_version_tag(version_tag);
+  let min_version = parse_js_min_version(min_version)?;
+  let options_flags = parse_js_bootstrap_options(options)?;
+  let (resolved_path, dll_digest) = resolve_bootstrap_dll_path(bootstrap_dll_path)?;
+
+  let request = WinAppSdkRequestKey {
+    major,
+    minor,
+    version_tag: version_tag.clone(),
+    min_version,
+    options: options_flags,
+    bootstrap_dll_digest: dll_digest,
+  };
+
+  {
+    let guard = WINAPP_SDK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(initialized) = guard.as_ref() {
+      return ensure_winappsdk_request(&initialized.request, &request);
+    }
   }
 
   let context = dynwinrt::initialize_winappsdk_with_options(dynwinrt::WinAppSdkBootstrapOptions {
@@ -75,24 +229,130 @@ pub fn init_winappsdk(
     minor_version: minor,
     build_version: 0,
     revision_version: 0,
+    version_tag,
+    min_version,
+    options: options_flags,
     bootstrap_dll_path: resolved_path
       .as_ref()
       .map(|path| path.to_string_lossy().into_owned()),
   })
   .map_err(|e| crate::winrt_error::throw_windows(env, e))?;
-  let initialized = InitializedWinAppSdk {
-    major,
-    minor,
-    bootstrap_dll_digest: dll_digest,
-    context,
-  };
 
-  match WINAPP_SDK.set(initialized) {
-    Ok(()) => Ok(()),
-    Err(_) => {
-      ensure_winappsdk_request(WINAPP_SDK.get().unwrap(), major, minor, dll_digest.as_ref())
-    }
+  let mut guard = WINAPP_SDK
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  if let Some(initialized) = guard.as_ref() {
+    let check = ensure_winappsdk_request(&initialized.request, &request);
+    drop(guard);
+    let _ = context.shutdown();
+    return check;
   }
+  *guard = Some(InitializedWinAppSdk { request, context });
+  Ok(())
+}
+
+/// Shut down the active Windows App SDK bootstrap initialization via `MddBootstrapShutdown()`.
+///
+/// Safe and idempotent when the Windows App SDK bootstrap is not currently initialized.
+#[napi]
+pub fn shutdown_winappsdk(env: Env) -> napi::Result<()> {
+  let existing = {
+    let mut guard = WINAPP_SDK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.take()
+  };
+  if let Some(initialized) = existing {
+    initialized
+      .context
+      .shutdown()
+      .map_err(|e| crate::winrt_error::throw_windows(env, e))?;
+  } else {
+    dynwinrt::shutdown_winappsdk().map_err(|e| crate::winrt_error::throw_windows(env, e))?;
+  }
+  Ok(())
+}
+
+native_class! {
+  /// Explicitly disposable lease for a Windows App SDK bootstrap initialization
+  /// entered via `enterWinappsdk()`.
+  ///
+  /// Call `shutdown()` / `dispose()` (or use `using ctx = enterWinappsdk(...)`)
+  /// to call `MddBootstrapShutdown()`. Disposal is explicit (not GC-driven).
+  pub struct DynWinRtWinAppSdkContext {
+    context: dynwinrt::WinAppSdkContext,
+  }
+}
+
+#[napi]
+impl DynWinRtWinAppSdkContext {
+  #[napi(getter)]
+  pub fn disposed(&self) -> bool {
+    self.context.is_shutdown()
+  }
+
+  #[napi]
+  pub fn resource_pri_path(&self, env: Env) -> napi::Result<String> {
+    self
+      .context
+      .resource_pri_path()
+      .map_err(|e| crate::winrt_error::throw_windows_with_message(env, &e, e.to_string()))
+  }
+
+  /// Shut down this Windows App SDK bootstrap lease via `MddBootstrapShutdown()`. Idempotent.
+  #[napi]
+  pub fn shutdown(&self, env: Env) -> napi::Result<()> {
+    self
+      .context
+      .shutdown()
+      .map_err(|e| crate::winrt_error::throw_windows(env, e))
+  }
+
+  /// Alias for `shutdown()` supporting explicit disposal and `[Symbol.dispose]()`.
+  #[napi]
+  pub fn dispose(&self, env: Env) -> napi::Result<()> {
+    self.shutdown(env)
+  }
+}
+
+/// Initialize the Windows App SDK bootstrap and return an explicitly disposable
+/// `DynWinRtWinAppSdkContext` supporting `shutdown()`, `dispose()`, and `[Symbol.dispose]()`.
+#[napi]
+pub fn enter_winappsdk<'env>(
+  env: &'env Env,
+  major: u32,
+  minor: u32,
+  bootstrap_dll_path: Option<String>,
+  version_tag: Option<String>,
+  min_version: Option<Unknown<'env>>,
+  options: Option<Unknown<'env>>,
+) -> napi::Result<ClassInstance<'env, DynWinRtWinAppSdkContext>> {
+  let version_tag = normalize_version_tag(version_tag);
+  let min_version = parse_js_min_version(min_version)?;
+  let options_flags = parse_js_bootstrap_options(options)?;
+  let (resolved_path, _dll_digest) = resolve_bootstrap_dll_path(bootstrap_dll_path)?;
+
+  let context = dynwinrt::initialize_winappsdk_with_options(dynwinrt::WinAppSdkBootstrapOptions {
+    major_version: major,
+    minor_version: minor,
+    build_version: 0,
+    revision_version: 0,
+    version_tag,
+    min_version,
+    options: options_flags,
+    bootstrap_dll_path: resolved_path
+      .as_ref()
+      .map(|path| path.to_string_lossy().into_owned()),
+  })
+  .map_err(|e| crate::winrt_error::throw_windows(*env, e))?;
+
+  let wrapper = DynWinRtWinAppSdkContext { context };
+  let instance = wrapper.into_instance(env)?;
+  if let Err(error) = attach_symbol_dispose(*env, instance.as_object(env).raw()) {
+    let _ = instance.context.shutdown();
+    return Err(error);
+  }
+  Ok(instance)
 }
 
 fn bootstrap_digest(path: &Path) -> std::io::Result<[u8; 32]> {
@@ -110,22 +370,35 @@ fn bootstrap_digest(path: &Path) -> std::io::Result<[u8; 32]> {
 }
 
 fn ensure_winappsdk_request(
-  initialized: &InitializedWinAppSdk,
-  major: u32,
-  minor: u32,
-  bootstrap_dll_digest: Option<&[u8; 32]>,
+  initialized: &WinAppSdkRequestKey,
+  requested: &WinAppSdkRequestKey,
 ) -> napi::Result<()> {
-  if initialized.major != major || initialized.minor != minor {
+  if initialized.major != requested.major || initialized.minor != requested.minor {
     return Err(napi::Error::from_reason(format!(
-      "Windows App SDK is already initialized for {}.{}; cannot reinitialize for {major}.{minor}",
-      initialized.major, initialized.minor
+      "Windows App SDK is already initialized for {}.{}; cannot reinitialize for {}.{}",
+      initialized.major, initialized.minor, requested.major, requested.minor
     )));
   }
-  if let Some(digest) = bootstrap_dll_digest {
+  if initialized.version_tag != requested.version_tag {
+    return Err(napi::Error::from_reason(
+      "Windows App SDK is already initialized with a different versionTag; call shutdownWinappsdk() first to reinitialize",
+    ));
+  }
+  if initialized.min_version.unwrap_or(0) != requested.min_version.unwrap_or(0) {
+    return Err(napi::Error::from_reason(
+      "Windows App SDK is already initialized with a different minVersion; call shutdownWinappsdk() first to reinitialize",
+    ));
+  }
+  if initialized.options != requested.options {
+    return Err(napi::Error::from_reason(
+      "Windows App SDK is already initialized with different options; call shutdownWinappsdk() first to reinitialize",
+    ));
+  }
+  if let Some(digest) = requested.bootstrap_dll_digest.as_ref() {
     if initialized.bootstrap_dll_digest.as_ref() != Some(digest) {
       return Err(napi::Error::from_reason(
         "Windows App SDK is already initialized with another Bootstrap DLL selection; \
-         restart the process to select an explicit/generated DLL path. \
+         call shutdownWinappsdk() or restart the process to select an explicit/generated DLL path. \
          Existing two-version-argument calls keep the original initialization.",
       ));
     }
@@ -136,7 +409,10 @@ fn ensure_winappsdk_request(
 /// Return the framework resources.pri path selected by initWinappsdk.
 #[napi]
 pub fn get_winappsdk_resource_pri_path(env: Env) -> napi::Result<String> {
-  let initialized = WINAPP_SDK.get().ok_or_else(|| {
+  let guard = WINAPP_SDK
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  let initialized = guard.as_ref().ok_or_else(|| {
     napi::Error::from_reason(
       "Windows App SDK is not initialized; call initWinappsdk before requesting its resources",
     )
@@ -402,30 +678,57 @@ pub(crate) fn set_winui_dispatcher_loop_active(active: bool) {
 mod bootstrap_tests {
   use super::*;
 
+  fn key(
+    major: u32,
+    minor: u32,
+    version_tag: Option<&str>,
+    min_version: Option<u64>,
+    options: u32,
+    bootstrap_dll_digest: Option<[u8; 32]>,
+  ) -> WinAppSdkRequestKey {
+    WinAppSdkRequestKey {
+      major,
+      minor,
+      version_tag: version_tag.map(str::to_owned),
+      min_version,
+      options,
+      bootstrap_dll_digest,
+    }
+  }
+
   #[test]
   fn explicit_dll_identity_cannot_bypass_the_native_success_cache() {
-    let initialized = InitializedWinAppSdk {
-      major: 2,
-      minor: 5,
-      bootstrap_dll_digest: Some([1; 32]),
-      context: dynwinrt::WinAppSdkContext {},
-    };
-    assert!(ensure_winappsdk_request(&initialized, 2, 5, Some(&[1; 32])).is_ok());
-    assert!(ensure_winappsdk_request(&initialized, 2, 5, Some(&[2; 32])).is_err());
-    assert!(ensure_winappsdk_request(&initialized, 2, 6, Some(&[1; 32])).is_err());
-    assert!(ensure_winappsdk_request(&initialized, 2, 5, None).is_ok());
+    let initialized = key(2, 5, None, None, 0, Some([1; 32]));
+    assert!(
+      ensure_winappsdk_request(&initialized, &key(2, 5, None, None, 0, Some([1; 32]))).is_ok()
+    );
+    assert!(
+      ensure_winappsdk_request(&initialized, &key(2, 5, None, None, 0, Some([2; 32]))).is_err()
+    );
+    assert!(
+      ensure_winappsdk_request(&initialized, &key(2, 6, None, None, 0, Some([1; 32]))).is_err()
+    );
+    assert!(ensure_winappsdk_request(
+      &initialized,
+      &key(2, 5, Some("preview1"), None, 0, Some([1; 32]))
+    )
+    .is_err());
+    assert!(
+      ensure_winappsdk_request(&initialized, &key(2, 5, None, Some(1), 0, Some([1; 32]))).is_err()
+    );
+    assert!(
+      ensure_winappsdk_request(&initialized, &key(2, 5, None, None, 0x10, Some([1; 32]))).is_err()
+    );
+    assert!(ensure_winappsdk_request(&initialized, &key(2, 5, None, None, 0, None)).is_ok());
   }
 
   #[test]
   fn legacy_calls_keep_version_only_cache_semantics() {
-    let initialized = InitializedWinAppSdk {
-      major: 2,
-      minor: 5,
-      bootstrap_dll_digest: None,
-      context: dynwinrt::WinAppSdkContext {},
-    };
-    assert!(ensure_winappsdk_request(&initialized, 2, 5, None).is_ok());
-    assert!(ensure_winappsdk_request(&initialized, 2, 6, None).is_err());
-    assert!(ensure_winappsdk_request(&initialized, 2, 5, Some(&[1; 32])).is_err());
+    let initialized = key(2, 5, None, None, 0, None);
+    assert!(ensure_winappsdk_request(&initialized, &key(2, 5, None, None, 0, None)).is_ok());
+    assert!(ensure_winappsdk_request(&initialized, &key(2, 6, None, None, 0, None)).is_err());
+    assert!(
+      ensure_winappsdk_request(&initialized, &key(2, 5, None, None, 0, Some([1; 32]))).is_err()
+    );
   }
 }

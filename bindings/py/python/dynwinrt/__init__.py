@@ -10,7 +10,10 @@ from ._contract import (
     _require_runtime_contract as _require_runtime_contract,
 )
 from ._events import AsyncEventScope as AsyncEventScope
-from ._winappsdk import init_winappsdk as init_winappsdk
+from ._winappsdk import (
+    WinAppSDKInitializeOptions as WinAppSDKInitializeOptions,
+    init_winappsdk as init_winappsdk,
+)
 
 __doc__ = dynwinrt.__doc__
 __all__ = [
@@ -18,4 +21,5 @@ __all__ = [
     "AsyncEventScope",
     "RUNTIME_ABI_VERSION",
     "RUNTIME_CAPABILITIES",
+    "WinAppSDKInitializeOptions",
 ]

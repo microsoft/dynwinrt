@@ -165,3 +165,37 @@ test('native failures preserve the original exception and do not poison retries'
   assert.equal(init(), undefined)
   assert.equal(calls, 2)
 })
+
+test('options object forwards full MddBootstrapInitialize2 parameters and rejects unknown keys', (t) => {
+  const { init, calls, registerConfig, WinAppSdkInitializeOptions } = runtime(t)
+  assert.equal(WinAppSdkInitializeOptions.None, 0x0000)
+  assert.equal(WinAppSdkInitializeOptions.OnErrorDebugBreak, 0x0001)
+  assert.equal(WinAppSdkInitializeOptions.OnErrorDebugBreakIfDebuggerAttached, 0x0002)
+  assert.equal(WinAppSdkInitializeOptions.OnErrorFailFast, 0x0004)
+  assert.equal(WinAppSdkInitializeOptions.OnNoMatchShowUi, 0x0008)
+  assert.equal(WinAppSdkInitializeOptions.OnPackageIdentityNoop, 0x0010)
+
+  const { root, source, config } = fixture(t)
+  registerConfig(source, config)
+  const explicit = join(root, 'explicit.dll')
+  writeFileSync(explicit, '')
+
+  init({
+    major: 1,
+    minor: 8,
+    bootstrapDllPath: explicit,
+    versionTag: 'preview1',
+    minVersion: '5001.70.1338.0',
+    options: WinAppSdkInitializeOptions.OnNoMatchShowUi | WinAppSdkInitializeOptions.OnPackageIdentityNoop,
+  })
+  init({
+    options: WinAppSdkInitializeOptions.OnPackageIdentityNoop,
+  })
+  assert.deepEqual(calls, [
+    [1, 8, explicit, 'preview1', '5001.70.1338.0', 0x0018],
+    [2, 5, join(root, '_native', 'winappsdk', process.arch, dllName), undefined, undefined, 0x0010],
+  ])
+
+  assert.throws(() => init({ major: 1 }), /both major and minor/)
+  assert.throws(() => init({ unknownOption: true }), /Unknown Windows App SDK bootstrap option/)
+})
