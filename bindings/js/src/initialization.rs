@@ -27,12 +27,37 @@ struct WinAppSdkRequestKey {
   bootstrap_dll_digest: Option<[u8; 32]>,
 }
 
-struct InitializedWinAppSdk {
-  request: WinAppSdkRequestKey,
-  context: dynwinrt::WinAppSdkContext,
+trait WinAppSdkLease {
+  fn shutdown(&self) -> windows::core::Result<()>;
 }
 
-static WINAPP_SDK: Mutex<Option<InitializedWinAppSdk>> = Mutex::new(None);
+impl WinAppSdkLease for dynwinrt::WinAppSdkContext {
+  fn shutdown(&self) -> windows::core::Result<()> {
+    self.shutdown()
+  }
+}
+
+struct GlobalWinAppSdk<L: WinAppSdkLease> {
+  request: WinAppSdkRequestKey,
+  leases: Vec<L>,
+}
+
+fn shutdown_global_winappsdk<L: WinAppSdkLease>(
+  slot: &Mutex<Option<GlobalWinAppSdk<L>>>,
+) -> windows::core::Result<()> {
+  let existing = {
+    let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.take()
+  };
+  if let Some(initialized) = existing {
+    for lease in initialized.leases {
+      lease.shutdown()?;
+    }
+  }
+  Ok(())
+}
+
+static WINAPP_SDK: Mutex<Option<GlobalWinAppSdk<dynwinrt::WinAppSdkContext>>> = Mutex::new(None);
 
 thread_local! {
   static WINUI_DISPATCHER_LOOP_ACTIVE: Cell<bool> = const { Cell::new(false) };
@@ -194,13 +219,15 @@ fn resolve_bootstrap_dll_path(
 #[napi]
 pub fn init_winappsdk(
   env: Env,
-  major: u32,
-  minor: u32,
+  major: f64,
+  minor: f64,
   bootstrap_dll_path: Option<String>,
   version_tag: Option<String>,
   min_version: Option<Unknown>,
   options: Option<Unknown>,
 ) -> napi::Result<()> {
+  let major = u32::from(crate::js_numbers::js_u16(major, "major")?);
+  let minor = u32::from(crate::js_numbers::js_u16(minor, "minor")?);
   let version_tag = normalize_version_tag(version_tag);
   let min_version = parse_js_min_version(min_version)?;
   let options_flags = parse_js_bootstrap_options(options)?;
@@ -247,30 +274,20 @@ pub fn init_winappsdk(
     let _ = context.shutdown();
     return check;
   }
-  *guard = Some(InitializedWinAppSdk { request, context });
+  *guard = Some(GlobalWinAppSdk {
+    request,
+    leases: vec![context],
+  });
   Ok(())
 }
 
-/// Shut down the active Windows App SDK bootstrap initialization via `MddBootstrapShutdown()`.
+/// Shut down the active global `initWinappsdk()` bootstrap lease via `MddBootstrapShutdown()`.
 ///
-/// Safe and idempotent when the Windows App SDK bootstrap is not currently initialized.
+/// Safe and idempotent when no global `initWinappsdk()` lease is active; never
+/// disposes scoped `DynWinRtWinAppSdkContext` leases created via `enterWinappsdk()`.
 #[napi]
 pub fn shutdown_winappsdk(env: Env) -> napi::Result<()> {
-  let existing = {
-    let mut guard = WINAPP_SDK
-      .lock()
-      .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.take()
-  };
-  if let Some(initialized) = existing {
-    initialized
-      .context
-      .shutdown()
-      .map_err(|e| crate::winrt_error::throw_windows(env, e))?;
-  } else {
-    dynwinrt::shutdown_winappsdk().map_err(|e| crate::winrt_error::throw_windows(env, e))?;
-  }
-  Ok(())
+  shutdown_global_winappsdk(&WINAPP_SDK).map_err(|e| crate::winrt_error::throw_windows(env, e))
 }
 
 native_class! {
@@ -280,7 +297,7 @@ native_class! {
   /// Call `shutdown()` / `dispose()` (or use `using ctx = enterWinappsdk(...)`)
   /// to call `MddBootstrapShutdown()`. Disposal is explicit (not GC-driven).
   pub struct DynWinRtWinAppSdkContext {
-    context: dynwinrt::WinAppSdkContext,
+    context: Mutex<Option<dynwinrt::WinAppSdkContext>>,
   }
 }
 
@@ -288,13 +305,27 @@ native_class! {
 impl DynWinRtWinAppSdkContext {
   #[napi(getter)]
   pub fn disposed(&self) -> bool {
-    self.context.is_shutdown()
+    let guard = self
+      .context
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+      .as_ref()
+      .is_none_or(dynwinrt::WinAppSdkContext::is_shutdown)
   }
 
   #[napi]
   pub fn resource_pri_path(&self, env: Env) -> napi::Result<String> {
-    self
+    let guard = self
       .context
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(context) = guard.as_ref() else {
+      return Err(napi::Error::from_reason(
+        "Windows App SDK bootstrap context has been shut down",
+      ));
+    };
+    context
       .resource_pri_path()
       .map_err(|e| crate::winrt_error::throw_windows_with_message(env, &e, e.to_string()))
   }
@@ -302,10 +333,19 @@ impl DynWinRtWinAppSdkContext {
   /// Shut down this Windows App SDK bootstrap lease via `MddBootstrapShutdown()`. Idempotent.
   #[napi]
   pub fn shutdown(&self, env: Env) -> napi::Result<()> {
-    self
-      .context
-      .shutdown()
-      .map_err(|e| crate::winrt_error::throw_windows(env, e))
+    let existing = {
+      let mut guard = self
+        .context
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      guard.take()
+    };
+    if let Some(context) = existing {
+      context
+        .shutdown()
+        .map_err(|e| crate::winrt_error::throw_windows(env, e))?;
+    }
+    Ok(())
   }
 
   /// Alias for `shutdown()` supporting explicit disposal and `[Symbol.dispose]()`.
@@ -320,13 +360,15 @@ impl DynWinRtWinAppSdkContext {
 #[napi]
 pub fn enter_winappsdk<'env>(
   env: &'env Env,
-  major: u32,
-  minor: u32,
+  major: f64,
+  minor: f64,
   bootstrap_dll_path: Option<String>,
   version_tag: Option<String>,
   min_version: Option<Unknown<'env>>,
   options: Option<Unknown<'env>>,
 ) -> napi::Result<ClassInstance<'env, DynWinRtWinAppSdkContext>> {
+  let major = u32::from(crate::js_numbers::js_u16(major, "major")?);
+  let minor = u32::from(crate::js_numbers::js_u16(minor, "minor")?);
   let version_tag = normalize_version_tag(version_tag);
   let min_version = parse_js_min_version(min_version)?;
   let options_flags = parse_js_bootstrap_options(options)?;
@@ -346,10 +388,12 @@ pub fn enter_winappsdk<'env>(
   })
   .map_err(|e| crate::winrt_error::throw_windows(*env, e))?;
 
-  let wrapper = DynWinRtWinAppSdkContext { context };
+  let wrapper = DynWinRtWinAppSdkContext {
+    context: Mutex::new(Some(context)),
+  };
   let instance = wrapper.into_instance(env)?;
   if let Err(error) = attach_symbol_dispose(*env, instance.as_object(env).raw()) {
-    let _ = instance.context.shutdown();
+    let _ = instance.shutdown(*env);
     return Err(error);
   }
   Ok(instance)
@@ -417,9 +461,13 @@ pub fn get_winappsdk_resource_pri_path(env: Env) -> napi::Result<String> {
       "Windows App SDK is not initialized; call initWinappsdk before requesting its resources",
     )
   })?;
+  let lease = initialized.leases.last().ok_or_else(|| {
+    napi::Error::from_reason(
+      "Windows App SDK is not initialized; call initWinappsdk before requesting its resources",
+    )
+  })?;
 
-  initialized
-    .context
+  lease
     .resource_pri_path()
     .map_err(|e| crate::winrt_error::throw_windows_with_message(env, &e, e.to_string()))
 }
@@ -730,5 +778,65 @@ mod bootstrap_tests {
     assert!(
       ensure_winappsdk_request(&initialized, &key(2, 5, None, None, 0, Some([1; 32]))).is_err()
     );
+  }
+
+  #[test]
+  fn global_shutdown_is_isolated_from_scoped_enter_winappsdk_leases() {
+    use std::sync::{
+      atomic::{AtomicBool, AtomicUsize, Ordering},
+      Arc,
+    };
+
+    #[derive(Clone)]
+    struct MockLease {
+      shutdown_flag: Arc<AtomicBool>,
+      shutdown_count: Arc<AtomicUsize>,
+    }
+
+    impl MockLease {
+      fn new() -> Self {
+        Self {
+          shutdown_flag: Arc::new(AtomicBool::new(false)),
+          shutdown_count: Arc::new(AtomicUsize::new(0)),
+        }
+      }
+
+      fn is_shutdown(&self) -> bool {
+        self.shutdown_flag.load(Ordering::Acquire)
+      }
+    }
+
+    impl WinAppSdkLease for MockLease {
+      fn shutdown(&self) -> windows::core::Result<()> {
+        if !self.shutdown_flag.swap(true, Ordering::AcqRel) {
+          self.shutdown_count.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+      }
+    }
+
+    let scoped = MockLease::new();
+    let global = MockLease::new();
+    let slot: Mutex<Option<GlobalWinAppSdk<MockLease>>> = Mutex::new(Some(GlobalWinAppSdk {
+      request: key(1, 8, None, None, 0, None),
+      leases: vec![global.clone()],
+    }));
+
+    // 1st global shutdown tears down ONLY the global lease.
+    shutdown_global_winappsdk(&slot).unwrap();
+    assert!(global.is_shutdown());
+    assert_eq!(global.shutdown_count.load(Ordering::SeqCst), 1);
+    assert!(!scoped.is_shutdown());
+    assert_eq!(scoped.shutdown_count.load(Ordering::SeqCst), 0);
+
+    // 2nd global shutdown is an idempotent no-op and must NOT touch the scoped lease.
+    shutdown_global_winappsdk(&slot).unwrap();
+    assert!(!scoped.is_shutdown());
+    assert_eq!(scoped.shutdown_count.load(Ordering::SeqCst), 0);
+
+    // Scoped lease shuts down only when its own dispose()/shutdown() runs.
+    scoped.shutdown().unwrap();
+    assert!(scoped.is_shutdown());
+    assert_eq!(scoped.shutdown_count.load(Ordering::SeqCst), 1);
   }
 }

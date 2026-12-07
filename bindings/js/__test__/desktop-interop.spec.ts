@@ -175,6 +175,19 @@ test('WinAppSDK bootstrap shutdown and option validation work cleanly without Wi
   const prev = process.env.WINAPPSDK_BOOTSTRAP_DLL_PATH
   delete process.env.WINAPPSDK_BOOTSTRAP_DLL_PATH
   try {
+    t.throws(() => initWinappsdk(1.5, 8), { message: /u16 range/ })
+    t.throws(() => initWinappsdk(1, Number.NaN), { message: /u16 range/ })
+    t.throws(() => initWinappsdk(Number.POSITIVE_INFINITY, 8), { message: /u16 range/ })
+    t.throws(() => initWinappsdk(-1, 8), { message: /u16 range/ })
+    t.throws(() => initWinappsdk(65536, 0), { message: /u16 range/ })
+    t.throws(() => enterWinappsdk(1.5, 8), { message: /u16 range/ })
+    t.throws(() => initWinappsdk({ major: 1, minor: 8, options: 1.5 }), { message: /u32 range/ })
+    t.throws(() => initWinappsdk({ major: 1, minor: 8, options: Number.NaN }), {
+      message: /u32 range/,
+    })
+    t.throws(() => initWinappsdk({ major: 1, minor: 8, options: Number.POSITIVE_INFINITY }), {
+      message: /u32 range/,
+    })
     t.throws(() => initWinappsdk({ major: 1, minor: 8, minVersion: '1.2.3' }), {
       message: /four dot-separated/,
     })
