@@ -315,7 +315,7 @@ fn constructor_dispatch(
         *arity_counts.entry(candidate.params.len()).or_insert(0usize) += 1;
     }
 
-    let overloads = supported
+    let overloads = indices
         .iter()
         .map(|&index| {
             let mut params = candidates[index].params.clone();
@@ -328,6 +328,31 @@ fn constructor_dispatch(
                             "{} | Omit<{}, never>",
                             delegate.delegate_name, delegate.callable_type
                         );
+                    }
+                }
+                // If a same-arity constructor accepts byte[] at slot `p` and no
+                // other slot distinguishes them, runtime dispatches Uint8Array
+                // to the byte[] constructor; narrow the shadowed IBuffer slot.
+                let cur_types = &candidates[index].param_types;
+                for p in 0..cur_types.len() {
+                    if !crate::codegen::winrt::is_ibuffer_type(&cur_types[p]) {
+                        continue;
+                    }
+                    let shadowed = indices.iter().any(|&other_idx| {
+                        if other_idx == index {
+                            return false;
+                        }
+                        let other_types = &candidates[other_idx].param_types;
+                        other_types.len() == cur_types.len()
+                            && matches!(&other_types[p], TypeMeta::Array(inner) if matches!(inner.as_ref(), TypeMeta::U8))
+                            && (0..cur_types.len()).all(|q| q == p || cur_types[q] == other_types[q])
+                    });
+                    if shadowed {
+                        params[p].ts_type = params[p]
+                            .ts_type
+                            .strip_suffix(" | Uint8Array")
+                            .unwrap_or(&params[p].ts_type)
+                            .to_string();
                     }
                 }
             }

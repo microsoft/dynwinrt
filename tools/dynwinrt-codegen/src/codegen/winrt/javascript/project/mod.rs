@@ -47,15 +47,17 @@ use crate::codegen::winrt::shared::structs::{
 use super::input::CollectionInput;
 use super::ir::*;
 use super::method::{
-    ts_array_element_type, ts_array_type, ts_param_type_dts_with_element, ts_param_type_safe,
-    ts_reference_input_type, ts_return_type_safe,
+    ts_array_element_type, ts_array_type, ts_identity_input_type, ts_param_type_dts_with_elements,
+    ts_param_type_safe, ts_reference_input_type, ts_return_type_safe,
 };
 use super::naming::{capitalize, infer_const_type, to_camel_case};
 use super::signature::{
-    build_args_expr, build_args_expr_owned, collect_runtime_class_iid_consts, convert_array_return,
-    convert_return, generate_interface_registration, js_argument_kind, normalize_unsigned_flags,
-    normalize_unsigned_flags_array, params_need_owned_inputs, ref_marker, ts_dynwinrt_type,
-    type_contains_ibuffer_input, wrap_arg, wrap_owned_arg,
+    build_args_expr, build_args_expr_for_method, build_args_expr_owned,
+    build_args_expr_owned_for_method, collect_runtime_class_iid_consts, convert_array_return,
+    convert_return, generate_interface_registration, is_identity_lookup_param, js_argument_kind,
+    normalize_unsigned_flags, normalize_unsigned_flags_array, params_need_owned_inputs,
+    params_need_owned_inputs_for_method, ref_marker, ts_dynwinrt_type, type_contains_ibuffer_input,
+    wrap_arg, wrap_identity_arg, wrap_owned_arg, wrap_owned_identity_arg,
 };
 
 fn visit_projected_generics(
@@ -419,6 +421,23 @@ pub(super) fn collection_input_ts(
     ts_reference_input_type(context, typ, known_types)
 }
 
+pub(super) fn collection_identity_input_ts(
+    context: &JavaScriptProjectionContext,
+    typ: &TypeMeta,
+    known_types: &HashSet<String>,
+    delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
+) -> String {
+    if let Some(name) = supported_delegate_name(context, typ, delegate_names, delegate_sigs) {
+        let callable = context.delegate_helper_name(&name, "delegate-callable", "Callable");
+        return format!("{callable} | DynWinRtValue | null");
+    }
+    if is_projected_delegate_type(context, Some(typ), delegate_names) {
+        return "DynWinRtValue | null".into();
+    }
+    ts_identity_input_type(context, typ, known_types)
+}
+
 pub(super) fn projected_param_type_dts(
     context: &JavaScriptProjectionContext,
     typ: &TypeMeta,
@@ -426,9 +445,15 @@ pub(super) fn projected_param_type_dts(
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
 ) -> String {
-    ts_param_type_dts_with_element(context, typ, known_types, |element| {
-        collection_input_ts(context, element, known_types, delegate_names, delegate_sigs)
-    })
+    ts_param_type_dts_with_elements(
+        context,
+        typ,
+        known_types,
+        |key| {
+            collection_identity_input_ts(context, key, known_types, delegate_names, delegate_sigs)
+        },
+        |element| collection_input_ts(context, element, known_types, delegate_names, delegate_sigs),
+    )
 }
 
 /// Build TypeScript callback signatures and referenced type names, both keyed by delegate name.
@@ -2870,16 +2895,47 @@ fn project_params(
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
 ) -> Vec<ProjectedParam> {
+    project_params_for_method(
+        context,
+        None,
+        None,
+        in_params,
+        known_types,
+        delegate_names,
+        delegate_sigs,
+    )
+}
+
+fn project_params_for_method(
+    context: &JavaScriptProjectionContext,
+    iface: Option<&InterfaceMeta>,
+    method: Option<&MethodMeta>,
+    in_params: &[&crate::meta::ParamMeta],
+    known_types: &HashSet<String>,
+    delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
+) -> Vec<ProjectedParam> {
     in_params
         .iter()
-        .map(|p| {
-            let mut ts = projected_param_type_dts(
-                context,
-                &p.typ,
-                known_types,
-                delegate_names,
-                delegate_sigs,
-            );
+        .enumerate()
+        .map(|(idx, p)| {
+            let mut ts = if method.is_some_and(|m| is_identity_lookup_param(iface, m, idx)) {
+                collection_identity_input_ts(
+                    context,
+                    &p.typ,
+                    known_types,
+                    delegate_names,
+                    delegate_sigs,
+                )
+            } else {
+                projected_param_type_dts(
+                    context,
+                    &p.typ,
+                    known_types,
+                    delegate_names,
+                    delegate_sigs,
+                )
+            };
             let mut delegate_wrap = None;
             if let Some(orig_name) =
                 supported_delegate_name(context, &p.typ, delegate_names, delegate_sigs)

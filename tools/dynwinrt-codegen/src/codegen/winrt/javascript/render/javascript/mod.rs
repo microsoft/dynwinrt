@@ -8,7 +8,7 @@
 //! ESM shapes) while giving consumers fast startup.
 
 pub(crate) mod commonjs;
-mod helpers;
+pub(crate) mod helpers;
 
 use crate::codegen::winrt::javascript::ir::*;
 use crate::codegen::winrt::javascript::signature::ref_marker;

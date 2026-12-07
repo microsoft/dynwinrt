@@ -19,10 +19,16 @@ use std::process::Command;
 
 use dynwinrt_codegen::codegen::javascript::JavaScriptProjectionContext;
 use dynwinrt_codegen::codegen::{project, render_dts, render_js};
-use dynwinrt_codegen::meta::{ClassMeta, InterfaceMeta};
+use dynwinrt_codegen::meta::{ClassMeta, InterfaceMeta, MethodMeta, ParamDirection, ParamMeta};
+use dynwinrt_codegen::types::TypeMeta;
 
 fn workspace_root() -> PathBuf {
     support::repo_root()
+}
+
+fn require_js_runtime() -> bool {
+    std::env::var_os("DYNWINRT_REQUIRE_JS_RUNTIME")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 fn generate_wave4_sdk_slice(winmd: &Path, out_dir: &Path) {
@@ -305,6 +311,10 @@ fn wave4_c07_and_c06_execute_live_windows_apis_and_release_temps_deterministical
     };
     let js_pkg = workspace_root().join("bindings").join("js");
     if !js_pkg.join("dist").join("winrt.js").is_file() {
+        assert!(
+            !require_js_runtime(),
+            "DYNWINRT_REQUIRE_JS_RUNTIME=1 but bindings/js/dist/winrt.js is missing"
+        );
         eprintln!("Skipping live Node execution: bindings/js/dist/winrt.js not built");
         return;
     }
@@ -808,7 +818,12 @@ void [uv, up];
 
     // 4. Live Node --trace-warnings CJS + ESM + subpath load and pack/unpack round-trips
     let js_pkg = workspace_root().join("bindings").join("js");
-    if js_pkg.join("dist").join("winrt.js").is_file() {
+    if !js_pkg.join("dist").join("winrt.js").is_file() {
+        assert!(
+            !require_js_runtime(),
+            "DYNWINRT_REQUIRE_JS_RUNTIME=1 but bindings/js/dist/winrt.js is missing"
+        );
+    } else {
         let scope_dir = full_dir.join("node_modules").join("@microsoft");
         let link_path = scope_dir.join("dynwinrt");
         if link_path.exists() {
@@ -892,4 +907,716 @@ console.log('A13_ESM_OK');
             String::from_utf8_lossy(&esm_out.stderr)
         );
     }
+}
+
+fn ibuffer_type() -> TypeMeta {
+    TypeMeta::Interface {
+        namespace: "Windows.Storage.Streams".into(),
+        name: "IBuffer".into(),
+        iid: "905a0fe0-bc53-11df-8c49-001e4fc686da".into(),
+    }
+}
+
+#[test]
+fn c06_com_identity_lookup_positions_keep_ibuffer_strict() {
+    let ibuf = ibuffer_type();
+    let imap_piid = "3c2925fe-8519-45c1-aa79-197b6718c1c1";
+    let imap_view_piid = "e480ce40-a338-4ada-adcf-272272e48cb9";
+    let ivector_piid = "913337e9-11a1-4345-a3a2-4e7f956e222d";
+
+    let imap_iface = InterfaceMeta {
+        name: "IMap_IBuffer_IBuffer".into(),
+        namespace: "Windows.Foundation.Collections".into(),
+        iid: "11111111-1111-1111-1111-111111111111".into(),
+        generic_piid: Some(imap_piid.into()),
+        generic_args: vec![ibuf.clone(), ibuf.clone()],
+        methods: vec![
+            MethodMeta {
+                name: "Lookup".into(),
+                raw_name: "Lookup".into(),
+                vtable_index: 6,
+                params: vec![ParamMeta {
+                    name: "key".into(),
+                    typ: ibuf.clone(),
+                    direction: ParamDirection::In,
+                }],
+                return_type: Some(ibuf.clone()),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "HasKey".into(),
+                raw_name: "HasKey".into(),
+                vtable_index: 8,
+                params: vec![ParamMeta {
+                    name: "key".into(),
+                    typ: ibuf.clone(),
+                    direction: ParamDirection::In,
+                }],
+                return_type: Some(TypeMeta::Bool),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "Insert".into(),
+                raw_name: "Insert".into(),
+                vtable_index: 10,
+                params: vec![
+                    ParamMeta {
+                        name: "key".into(),
+                        typ: ibuf.clone(),
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "value".into(),
+                        typ: ibuf.clone(),
+                        direction: ParamDirection::In,
+                    },
+                ],
+                return_type: Some(TypeMeta::Bool),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "Remove".into(),
+                raw_name: "Remove".into(),
+                vtable_index: 11,
+                params: vec![ParamMeta {
+                    name: "key".into(),
+                    typ: ibuf.clone(),
+                    direction: ParamDirection::In,
+                }],
+                return_type: None,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let imap_view_iface = InterfaceMeta {
+        name: "IMapView_IBuffer_String".into(),
+        namespace: "Windows.Foundation.Collections".into(),
+        iid: "22222222-2222-2222-2222-222222222222".into(),
+        generic_piid: Some(imap_view_piid.into()),
+        generic_args: vec![ibuf.clone(), TypeMeta::String],
+        methods: vec![
+            MethodMeta {
+                name: "Lookup".into(),
+                raw_name: "Lookup".into(),
+                vtable_index: 6,
+                params: vec![ParamMeta {
+                    name: "key".into(),
+                    typ: ibuf.clone(),
+                    direction: ParamDirection::In,
+                }],
+                return_type: Some(TypeMeta::String),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "HasKey".into(),
+                raw_name: "HasKey".into(),
+                vtable_index: 8,
+                params: vec![ParamMeta {
+                    name: "key".into(),
+                    typ: ibuf.clone(),
+                    direction: ParamDirection::In,
+                }],
+                return_type: Some(TypeMeta::Bool),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let ivector_iface = InterfaceMeta {
+        name: "IVector_IBuffer".into(),
+        namespace: "Windows.Foundation.Collections".into(),
+        iid: "333337e9-11a1-4345-a3a2-4e7f956e222d".into(),
+        generic_piid: Some(ivector_piid.into()),
+        generic_args: vec![ibuf.clone()],
+        methods: vec![
+            MethodMeta {
+                name: "GetAt".into(),
+                raw_name: "GetAt".into(),
+                vtable_index: 6,
+                params: vec![ParamMeta {
+                    name: "index".into(),
+                    typ: TypeMeta::U32,
+                    direction: ParamDirection::In,
+                }],
+                return_type: Some(ibuf.clone()),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "IndexOf".into(),
+                raw_name: "IndexOf".into(),
+                vtable_index: 9,
+                params: vec![
+                    ParamMeta {
+                        name: "value".into(),
+                        typ: ibuf.clone(),
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "index".into(),
+                        typ: TypeMeta::U32,
+                        direction: ParamDirection::Out,
+                    },
+                ],
+                return_type: Some(TypeMeta::Bool),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "SetAt".into(),
+                raw_name: "SetAt".into(),
+                vtable_index: 10,
+                params: vec![
+                    ParamMeta {
+                        name: "index".into(),
+                        typ: TypeMeta::U32,
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "value".into(),
+                        typ: ibuf.clone(),
+                        direction: ParamDirection::In,
+                    },
+                ],
+                return_type: None,
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "Append".into(),
+                raw_name: "Append".into(),
+                vtable_index: 13,
+                params: vec![ParamMeta {
+                    name: "value".into(),
+                    typ: ibuf.clone(),
+                    direction: ParamDirection::In,
+                }],
+                return_type: None,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let ctx = JavaScriptProjectionContext::default();
+    let known = HashSet::from([
+        "IBuffer".into(),
+        "IMap_IBuffer_IBuffer".into(),
+        "IMapView_IBuffer_String".into(),
+        "IVector_IBuffer".into(),
+    ]);
+    let empty_set = HashSet::new();
+    let empty_sigs = HashMap::new();
+    let empty_refs = HashMap::new();
+
+    // 1. IMap<IBuffer, IBuffer>: keys are strictly IBuffer, values accept IBuffer | Uint8Array.
+    let map_proj = project::project_interface(
+        &ctx,
+        &imap_iface,
+        &known,
+        &empty_set,
+        &empty_sigs,
+        &empty_refs,
+    );
+    let map_dts = render_dts::render(&map_proj);
+    let map_js = render_js::render(&map_proj);
+    assert!(
+        map_dts.contains("lookup(key: IBuffer): IBuffer;"),
+        "{map_dts}"
+    );
+    assert!(
+        map_dts.contains("hasKey(key: IBuffer): boolean;"),
+        "{map_dts}"
+    );
+    assert!(
+        map_dts.contains("insert(key: IBuffer, value: IBuffer | Uint8Array): boolean;"),
+        "{map_dts}"
+    );
+    assert!(map_dts.contains("remove(key: IBuffer): void;"), "{map_dts}");
+    assert!(
+        map_dts.contains("get(key: IBuffer): IBuffer | undefined;"),
+        "{map_dts}"
+    );
+    assert!(map_dts.contains("has(key: IBuffer): boolean;"), "{map_dts}");
+    assert!(
+        map_dts.contains("delete(key: IBuffer): boolean;"),
+        "{map_dts}"
+    );
+    assert!(
+        map_dts.contains("set(key: IBuffer, value: IBuffer | Uint8Array): this;"),
+        "{map_dts}"
+    );
+    assert!(
+        map_dts.contains("static create(entries: Map<IBuffer, IBuffer | Uint8Array>):"),
+        "{map_dts}"
+    );
+    assert!(
+        map_dts.contains("static create(keys: IBuffer[], values: (IBuffer | Uint8Array)[]):"),
+        "{map_dts}"
+    );
+    // Runtime key conversions must never call fromBuffer(key) or fromBuffer(k).
+    assert!(!map_js.contains("fromBuffer(key)"), "{map_js}");
+    assert!(!map_js.contains("fromBuffer(k)"), "{map_js}");
+    // Value conversions still accept Uint8Array with fromBuffer.
+    assert!(map_js.contains("fromBuffer(value)"), "{map_js}");
+    assert!(map_js.contains("fromBuffer(v)"), "{map_js}");
+
+    // 2. IMapView<IBuffer, String>: keys are strictly IBuffer.
+    let view_proj = project::project_interface(
+        &ctx,
+        &imap_view_iface,
+        &known,
+        &empty_set,
+        &empty_sigs,
+        &empty_refs,
+    );
+    let view_dts = render_dts::render(&view_proj);
+    let view_js = render_js::render(&view_proj);
+    assert!(
+        view_dts.contains("lookup(key: IBuffer): string;"),
+        "{view_dts}"
+    );
+    assert!(
+        view_dts.contains("hasKey(key: IBuffer): boolean;"),
+        "{view_dts}"
+    );
+    assert!(
+        view_dts.contains("get(key: IBuffer): string | undefined;"),
+        "{view_dts}"
+    );
+    assert!(
+        view_dts.contains("has(key: IBuffer): boolean;"),
+        "{view_dts}"
+    );
+    assert!(!view_js.contains("fromBuffer"), "{view_js}");
+
+    // 3. IVector<IBuffer>: indexOf is strictly IBuffer; mutations/create accept IBuffer | Uint8Array.
+    let vec_proj = project::project_interface(
+        &ctx,
+        &ivector_iface,
+        &known,
+        &empty_set,
+        &empty_sigs,
+        &empty_refs,
+    );
+    let vec_dts = render_dts::render(&vec_proj);
+    let vec_js = render_js::render(&vec_proj);
+    assert!(
+        vec_dts.contains("indexOf(value: IBuffer): number;"),
+        "{vec_dts}"
+    );
+    assert!(
+        vec_dts.contains("append(value: IBuffer | Uint8Array): void;"),
+        "{vec_dts}"
+    );
+    assert!(
+        vec_dts.contains("setAt(index: number, value: IBuffer | Uint8Array): void;"),
+        "{vec_dts}"
+    );
+    assert!(
+        vec_dts.contains("static create(items: (IBuffer | Uint8Array)[]):"),
+        "{vec_dts}"
+    );
+    // Extract indexOf body and assert it does NOT auto-wrap Uint8Array.
+    let idx_start = vec_js.find("indexOf(value)").expect("indexOf in JS");
+    let idx_end = vec_js[idx_start..].find("\n    }").unwrap() + idx_start;
+    assert!(
+        !vec_js[idx_start..idx_end].contains("fromBuffer"),
+        "indexOf must not auto-wrap Uint8Array:\n{}",
+        &vec_js[idx_start..idx_end]
+    );
+
+    // 4. Method taking IMap<IBuffer, IBuffer>: Map keys stay strictly IBuffer, values widen.
+    let map_param_type = TypeMeta::Parameterized {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IMap".into(),
+        piid: imap_piid.into(),
+        args: vec![ibuf.clone(), ibuf.clone()],
+    };
+    let consumer_iface = InterfaceMeta {
+        name: "IBufferMapConsumer".into(),
+        namespace: "Contoso".into(),
+        iid: "44444444-4444-4444-4444-444444444444".into(),
+        methods: vec![MethodMeta {
+            name: "AcceptMap".into(),
+            raw_name: "AcceptMap".into(),
+            vtable_index: 6,
+            params: vec![ParamMeta {
+                name: "entries".into(),
+                typ: map_param_type,
+                direction: ParamDirection::In,
+            }],
+            return_type: None,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let consumer_proj = project::project_interface(
+        &ctx,
+        &consumer_iface,
+        &known,
+        &empty_set,
+        &empty_sigs,
+        &empty_refs,
+    );
+    let consumer_dts = render_dts::render(&consumer_proj);
+    let consumer_js = render_js::render(&consumer_proj);
+    assert!(
+        consumer_dts.contains("Map<IBuffer, IBuffer | Uint8Array> | null"),
+        "{consumer_dts}"
+    );
+    assert!(!consumer_js.contains("fromBuffer(_k)"), "{consumer_js}");
+    assert!(consumer_js.contains("fromBuffer(_v)"), "{consumer_js}");
+
+    // 5. Verify strict tsc rejects Uint8Array for COM-identity keys & indexOf.
+    if let Some(tsc) = support::resolve_tsc() {
+        let temp = support::TempDir::new("wave4-c06-identity-strict");
+        let dir = temp.path();
+        support::write_winrt_runtime_stub(dir);
+        fs::write(
+            dir.join("IBuffer.d.ts"),
+            "import { DynWinRtValue } from '@microsoft/dynwinrt';\nexport declare class IBuffer { readonly _obj: DynWinRtValue; private constructor(); }\n",
+        )
+        .unwrap();
+        fs::write(dir.join("IMap_IBuffer_IBuffer.d.ts"), &map_dts).unwrap();
+        fs::write(dir.join("IVector_IBuffer.d.ts"), &vec_dts).unwrap();
+        fs::write(
+            dir.join("consumer.ts"),
+            r#"
+import { IBuffer } from './IBuffer.js';
+import { IMap_IBuffer_IBuffer } from './IMap_IBuffer_IBuffer.js';
+import { IVector_IBuffer } from './IVector_IBuffer.js';
+
+function check(m: IMap_IBuffer_IBuffer, v: IVector_IBuffer, key: IBuffer, bytes: Uint8Array): void {
+    m.set(key, bytes);
+    m.insert(key, bytes);
+    m.get(key);
+    m.has(key);
+    m.delete(key);
+    m.lookup(key);
+    m.hasKey(key);
+    m.remove(key);
+    IMap_IBuffer_IBuffer.create(new Map([[key, bytes]]));
+    IMap_IBuffer_IBuffer.create([key], [bytes]);
+
+    v.append(bytes);
+    v.setAt(0, bytes);
+    IVector_IBuffer.create([bytes, key]);
+    v.indexOf(key);
+
+    // @ts-expect-error IMap<IBuffer, _> key rejects Uint8Array (COM pointer identity lookup)
+    m.set(bytes, key);
+    // @ts-expect-error IMap<IBuffer, _> get key rejects Uint8Array
+    m.get(bytes);
+    // @ts-expect-error IMap<IBuffer, _> has key rejects Uint8Array
+    m.has(bytes);
+    // @ts-expect-error IMap<IBuffer, _> delete key rejects Uint8Array
+    m.delete(bytes);
+    // @ts-expect-error IMap<IBuffer, _> lookup key rejects Uint8Array
+    m.lookup(bytes);
+    // @ts-expect-error IMap<IBuffer, _> create(Map) key rejects Uint8Array
+    IMap_IBuffer_IBuffer.create(new Map([[bytes, key]]));
+    // @ts-expect-error IMap<IBuffer, _> create(keys, values) key rejects Uint8Array
+    IMap_IBuffer_IBuffer.create([bytes], [key]);
+    // @ts-expect-error IVector<IBuffer>.indexOf rejects Uint8Array (COM pointer identity)
+    v.indexOf(bytes);
+}
+void check;
+"#,
+        )
+        .unwrap();
+        support::run_strict_tsc(&tsc, dir);
+    }
+}
+
+#[test]
+fn c06_overlapping_ibuffer_and_byte_array_overloads_align_dts_and_runtime() {
+    let ibuf = ibuffer_type();
+    let byte_arr = TypeMeta::Array(Box::new(TypeMeta::U8));
+
+    // Deliberately declare the IBuffer overload FIRST and the byte[] overload SECOND
+    // with DISTINCT return types (string vs number) to catch any DTS/runtime mismatch!
+    let default_iface = InterfaceMeta {
+        name: "IOverloadCodec".into(),
+        namespace: "Contoso".into(),
+        iid: "55555555-5555-5555-5555-555555555555".into(),
+        methods: vec![
+            MethodMeta {
+                name: "ProcessBuffer".into(),
+                raw_name: "Process".into(),
+                vtable_index: 6,
+                params: vec![ParamMeta {
+                    name: "buffer".into(),
+                    typ: ibuf.clone(),
+                    direction: ParamDirection::In,
+                }],
+                return_type: Some(TypeMeta::String),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "ProcessBytes".into(),
+                raw_name: "Process".into(),
+                vtable_index: 7,
+                params: vec![ParamMeta {
+                    name: "bytes".into(),
+                    typ: byte_arr.clone(),
+                    direction: ParamDirection::In,
+                }],
+                return_type: Some(TypeMeta::I32),
+                ..Default::default()
+            },
+            // Multi-param lossless distinction: slot 1 (string vs number) keeps
+            // Uint8Array valid on the IBuffer overload!
+            MethodMeta {
+                name: "WriteBuffer".into(),
+                raw_name: "Write".into(),
+                vtable_index: 8,
+                params: vec![
+                    ParamMeta {
+                        name: "data".into(),
+                        typ: ibuf.clone(),
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "tag".into(),
+                        typ: TypeMeta::String,
+                        direction: ParamDirection::In,
+                    },
+                ],
+                return_type: Some(TypeMeta::String),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "WriteBytes".into(),
+                raw_name: "Write".into(),
+                vtable_index: 9,
+                params: vec![
+                    ParamMeta {
+                        name: "data".into(),
+                        typ: byte_arr.clone(),
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "count".into(),
+                        typ: TypeMeta::I32,
+                        direction: ParamDirection::In,
+                    },
+                ],
+                return_type: Some(TypeMeta::I32),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let class = ClassMeta {
+        name: "OverloadCodec".into(),
+        namespace: "Contoso".into(),
+        full_name: "Contoso.OverloadCodec".into(),
+        default_interface: Some(default_iface),
+        ..Default::default()
+    };
+
+    let ctx = JavaScriptProjectionContext::default();
+    let known = HashSet::from(["OverloadCodec".into(), "IBuffer".into()]);
+    let empty_set = HashSet::new();
+    let empty_sigs = HashMap::new();
+    let empty_refs = HashMap::new();
+
+    let projected = project::project_class(
+        &ctx,
+        &class,
+        &known,
+        &empty_set,
+        &empty_set,
+        &empty_sigs,
+        &empty_refs,
+    );
+    let dts = render_dts::render(&projected);
+    let js = render_js::render(&projected);
+
+    // 1. DTS must emit byte[] BEFORE narrowed IBuffer for `process`, and keep
+    //    `IBuffer | Uint8Array` for losslessly distinguished `write`.
+    let bytes_pos = dts
+        .find("process(bytes: Uint8Array | number[]): number;")
+        .expect("byte[] process overload in DTS");
+    let buf_pos = dts
+        .find("process(buffer: IBuffer): string;")
+        .expect("narrowed IBuffer process overload in DTS");
+    assert!(
+        bytes_pos < buf_pos,
+        "byte[] overload must precede IBuffer overload in DTS:\n{dts}"
+    );
+    assert!(
+        !dts.contains("process(buffer: IBuffer | Uint8Array): string;"),
+        "shadowed IBuffer overload must not claim Uint8Array in DTS:\n{dts}"
+    );
+    assert!(
+        dts.contains("write(data: IBuffer | Uint8Array, tag: string): string;"),
+        "losslessly distinguished IBuffer overload must keep Uint8Array:\n{dts}"
+    );
+    assert!(
+        dts.contains("write(data: Uint8Array | number[], count: number): number;"),
+        "byte[] write overload missing:\n{dts}"
+    );
+
+    let temp = support::TempDir::new("wave4-c06-overload-alignment");
+    let dir = temp.path();
+
+    // 2. Strict TypeScript check proving inferred return types match runtime dispatch!
+    if let Some(tsc) = support::resolve_tsc() {
+        support::write_winrt_runtime_stub(dir);
+        fs::write(
+            dir.join("IBuffer.d.ts"),
+            "import { DynWinRtValue } from '@microsoft/dynwinrt';\nexport declare class IBuffer { readonly _obj: DynWinRtValue; private constructor(); }\n",
+        )
+        .unwrap();
+        fs::write(dir.join("OverloadCodec.d.ts"), &dts).unwrap();
+        fs::write(
+            dir.join("consumer.ts"),
+            r#"
+import { IBuffer } from './IBuffer.js';
+import { OverloadCodec } from './OverloadCodec.js';
+
+function check(codec: OverloadCodec, ibuf: IBuffer, either: IBuffer | Uint8Array): void {
+    const rU8: number = codec.process(new Uint8Array([1, 2]));
+    const rBuf: number = codec.process(Buffer.from([1, 2]));
+    const rArr: number = codec.process([1, 2]);
+    const rIbuf: string = codec.process(ibuf);
+
+    // @ts-expect-error Uint8Array routes to byte[] overload (returns number, not string)
+    const wrongU8: string = codec.process(new Uint8Array([1, 2]));
+    // @ts-expect-error Union of IBuffer | Uint8Array has distinct return types and must be narrowed
+    codec.process(either);
+
+    // Multi-param lossless distinction preserves Uint8Array on IBuffer overload
+    const wBuf: string = codec.write(new Uint8Array([1, 2]), 'tag');
+    const wBytes: number = codec.write(new Uint8Array([1, 2]), 42);
+    // @ts-expect-error write(Uint8Array, string) returns string, not number
+    const wrongWrite: number = codec.write(new Uint8Array([1, 2]), 'tag');
+
+    void [rU8, rBuf, rArr, rIbuf, wrongU8, wBuf, wBytes, wrongWrite];
+}
+void check;
+"#,
+        )
+        .unwrap();
+        support::run_strict_tsc(&tsc, dir);
+    }
+
+    // 3. Live Node verification against a mock runtime proving runtime dispatch
+    //    matches the exact TypeScript-inferred return types!
+    let mock_dir = temp.path().join("mock_run");
+    fs::create_dir_all(mock_dir.join("node_modules/@microsoft/dynwinrt")).unwrap();
+    fs::write(
+        mock_dir.join("node_modules/@microsoft/dynwinrt/package.json"),
+        r#"{"name":"@microsoft/dynwinrt","main":"index.js"}"#,
+    )
+    .unwrap();
+    fs::write(
+        mock_dir.join("node_modules/@microsoft/dynwinrt/index.js"),
+        r#"
+'use strict';
+class MockVal {
+  constructor(kind, val) { this.kind = kind; this.val = val; this.released = false; }
+  cast() { return new MockVal(this.kind, this.val); }
+  release() { this.released = true; }
+  toString() { return String(this.val); }
+  toNumber() { return Number(this.val); }
+}
+const DynWinRtValue = {
+  fromBuffer: (b) => new MockVal('ibuf', b.length),
+  hstring: (s) => new MockVal('str', s),
+  i32: (n) => new MockVal('i32', n),
+  nullValue: () => new MockVal('null', null),
+};
+class DynWinRtArray {
+  constructor(vals) { this.vals = vals; }
+  static fromUint8Array(u8) { return new DynWinRtArray([...u8]); }
+  static fromU8Values(arr) { return new DynWinRtArray(arr); }
+  toValue() { return new MockVal('u8arr', this.vals.length); }
+}
+class DynWinRtMethodSig {
+  addIn() { return this; }
+  addOut() { return this; }
+}
+const DynWinRtType = {
+  registerInterface: () => ({
+    addMethod() { return this; },
+    method(slot) {
+      return {
+        invoke(_obj, args) {
+          if (slot === 6) return new MockVal('str', `ibuf:${args[0].kind}:${args[0].val}`);
+          if (slot === 7) return new MockVal('i32', 100 + args[0].val);
+          if (slot === 8) return new MockVal('str', `write-ibuf:${args[0].kind}:${args[1].val}`);
+          if (slot === 9) return new MockVal('i32', 200 + args[0].val + args[1].val);
+          throw new Error(`unexpected slot ${slot}`);
+        },
+      };
+    },
+  }),
+  interface: () => ({}),
+  arrayType: () => ({}),
+  u8: () => ({}),
+  i32: () => ({}),
+  hstring: () => ({}),
+};
+module.exports = {
+  DynWinRtType,
+  DynWinRtMethodSig,
+  DynWinRtValue,
+  DynWinRtArray,
+  DynWinRtDelegate: class {},
+  WinGuid: { parse: (s) => s },
+};
+"#,
+    )
+    .unwrap();
+    fs::write(
+        mock_dir.join("lifetime.js"),
+        dynwinrt_codegen::codegen::winrt::javascript::lifetime::LIFETIME_MODULE_JS,
+    )
+    .unwrap();
+    fs::write(
+        mock_dir.join("IBuffer.js"),
+        "class IBuffer { constructor(v) { this._obj = v; } } exports.IBuffer = IBuffer; exports.IID_IBuffer = '905a0fe0-bc53-11df-8c49-001e4fc686da';\n",
+    )
+    .unwrap();
+    fs::write(mock_dir.join("OverloadCodec.js"), &js).unwrap();
+    fs::write(
+        mock_dir.join("run.cjs"),
+        r#"
+'use strict';
+const assert = require('node:assert/strict');
+const { OverloadCodec } = require('./OverloadCodec.js');
+const { IBuffer } = require('./IBuffer.js');
+
+const codec = OverloadCodec._fromNative({ cast: () => ({ release() {} }), release() {} });
+const ibuf = new IBuffer({ kind: 'native-ibuf', val: 9, release() {} });
+
+// process(Uint8Array | Buffer | number[]) -> slot 7 -> number (matches TS!)
+assert.equal(codec.process(new Uint8Array([1, 2, 3])), 103);
+assert.equal(codec.process(Buffer.from([1, 2])), 102);
+assert.equal(codec.process([1, 2, 3, 4]), 104);
+// process(IBuffer) -> slot 6 -> string (matches TS!)
+assert.equal(codec.process(ibuf), 'ibuf:native-ibuf:9');
+
+// write(Uint8Array, string) -> slot 8 (IBuffer) -> string (matches TS!)
+assert.equal(codec.write(new Uint8Array([1, 2]), 'hello'), 'write-ibuf:ibuf:hello');
+// write(Uint8Array, number) -> slot 9 (byte[]) -> number (matches TS!)
+assert.equal(codec.write(new Uint8Array([1, 2]), 5), 207);
+"#,
+    )
+    .unwrap();
+    let node_out = Command::new("node")
+        .arg("run.cjs")
+        .current_dir(&mock_dir)
+        .output()
+        .expect("run overload alignment node check");
+    assert!(
+        node_out.status.success(),
+        "overload alignment runtime check failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&node_out.stdout),
+        String::from_utf8_lossy(&node_out.stderr)
+    );
 }

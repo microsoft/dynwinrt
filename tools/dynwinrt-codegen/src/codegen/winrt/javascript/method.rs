@@ -94,10 +94,27 @@ pub(crate) fn ts_reference_input_type(
     typ: &TypeMeta,
     known: &HashSet<String>,
 ) -> String {
+    ts_reference_input_type_impl(context, typ, known, true)
+}
+
+pub(crate) fn ts_identity_input_type(
+    context: &JavaScriptProjectionContext,
+    typ: &TypeMeta,
+    known: &HashSet<String>,
+) -> String {
+    ts_reference_input_type_impl(context, typ, known, false)
+}
+
+fn ts_reference_input_type_impl(
+    context: &JavaScriptProjectionContext,
+    typ: &TypeMeta,
+    known: &HashSet<String>,
+    allow_ibuffer_auto_wrap: bool,
+) -> String {
     let base = ts_param_type_safe(context, typ, known);
     if CollectionInput::from_type(typ).is_some() {
         format!("{base} | null")
-    } else if crate::codegen::winrt::is_ibuffer_type(typ) {
+    } else if allow_ibuffer_auto_wrap && crate::codegen::winrt::is_ibuffer_type(typ) {
         format!("{base} | Uint8Array")
     } else {
         base
@@ -143,10 +160,11 @@ pub(crate) fn scalar_typed_array_name(inner: &TypeMeta) -> Option<&'static str> 
 }
 
 /// Collection inputs also accept their JS-native equivalent and an absent reference.
-pub(crate) fn ts_param_type_dts_with_element(
+pub(crate) fn ts_param_type_dts_with_elements(
     context: &JavaScriptProjectionContext,
     typ: &TypeMeta,
     known: &HashSet<String>,
+    key_input: impl Fn(&TypeMeta) -> String,
     element_input: impl Fn(&TypeMeta) -> String,
 ) -> String {
     // Array params: show as T[] in DTS (runtime uses DynWinRtArray but users pass arrays).
@@ -167,12 +185,12 @@ pub(crate) fn ts_param_type_dts_with_element(
                 format!("{} | {} | null", base, ts_array_type(&elem_ts))
             }
             CollectionInput::Map(key, value) | CollectionInput::MapView(key, value) => {
-                let k_ts = element_input(key);
+                let k_ts = key_input(key);
                 let v_ts = element_input(value);
                 format!("{} | Map<{}, {}> | null", base, k_ts, v_ts)
             }
             CollectionInput::IterableMap(key, value, pair) => {
-                let k_ts = element_input(key);
+                let k_ts = key_input(key);
                 let v_ts = element_input(value);
                 let pair_ts = element_input(pair);
                 format!(
@@ -198,9 +216,13 @@ pub(crate) fn ts_param_type_dts(
     typ: &TypeMeta,
     known: &HashSet<String>,
 ) -> String {
-    ts_param_type_dts_with_element(context, typ, known, |element| {
-        ts_reference_input_type(context, element, known)
-    })
+    ts_param_type_dts_with_elements(
+        context,
+        typ,
+        known,
+        |key| ts_identity_input_type(context, key, known),
+        |element| ts_reference_input_type(context, element, known),
+    )
 }
 
 pub(crate) fn ts_return_type_safe(

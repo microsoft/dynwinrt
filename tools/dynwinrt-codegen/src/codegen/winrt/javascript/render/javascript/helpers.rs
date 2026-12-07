@@ -662,7 +662,10 @@ fn argument_kind_condition(
     }
 }
 
-fn kind_distinguishes(current: Option<&JsArgumentKind>, peer: Option<&JsArgumentKind>) -> bool {
+pub(crate) fn kind_distinguishes(
+    current: Option<&JsArgumentKind>,
+    peer: Option<&JsArgumentKind>,
+) -> bool {
     match (current, peer) {
         (None, None) => false,
         (Some(a), Some(b)) if a == b => false,
@@ -719,7 +722,10 @@ impl<'a> DispatchCandidate<'a> {
     }
 }
 
-fn is_lossy_distinction(current: Option<&JsArgumentKind>, peer: Option<&JsArgumentKind>) -> bool {
+pub(crate) fn is_lossy_distinction(
+    current: Option<&JsArgumentKind>,
+    peer: Option<&JsArgumentKind>,
+) -> bool {
     fn unwrap_ref(k: Option<&JsArgumentKind>) -> Option<&JsArgumentKind> {
         match k {
             Some(JsArgumentKind::Reference { inner, .. }) => Some(inner.as_ref()),

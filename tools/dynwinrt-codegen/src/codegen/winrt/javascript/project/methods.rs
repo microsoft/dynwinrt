@@ -1114,8 +1114,10 @@ pub(super) fn project_instance_method(
     }
 
     // Normal method
-    let params = project_params(
+    let params = project_params_for_method(
         context,
+        iface,
+        Some(method),
         &in_params,
         known_types,
         delegate_type_names,
@@ -1123,7 +1125,19 @@ pub(super) fn project_instance_method(
     );
     let mut argument_kinds = in_params
         .iter()
-        .map(|param| js_argument_kind(context, &param.typ, known_types, delegate_type_names))
+        .enumerate()
+        .map(|(idx, param)| {
+            let kind = js_argument_kind(context, &param.typ, known_types, delegate_type_names);
+            if is_identity_lookup_param(iface, method, idx)
+                && let Some(JsArgumentKind::Buffer { wrapper, iid_expr }) = kind
+            {
+                wrapper
+                    .map(|name| JsArgumentKind::NamedObject { name, iid_expr })
+                    .or(Some(JsArgumentKind::Object))
+            } else {
+                kind
+            }
+        })
         .collect::<Vec<_>>();
     let array_out_elem =
         if has_array_out && (return_type_meta.is_none() || fill_array_uses_retval_count(method)) {
@@ -1183,11 +1197,11 @@ pub(super) fn project_instance_method(
         )
     };
 
-    let needs_owned_inputs = params_need_owned_inputs(&in_params);
+    let needs_owned_inputs = params_need_owned_inputs_for_method(iface, method, &in_params);
     let args_expr = if needs_owned_inputs {
-        build_args_expr_owned(context, &in_params, "_own")
+        build_args_expr_owned_for_method(context, iface, method, &in_params, "_own")
     } else {
-        build_args_expr(context, &in_params)
+        build_args_expr_for_method(context, iface, method, &in_params)
     };
     let invoke = if is_multi_output {
         "invokeAll"

@@ -65,14 +65,20 @@ import {
     XmlDocument,
     XmlLoadSettings,
     createProjectedLifetimeScope,
+    packPlane,
     packPoint,
     packRect,
     packSize,
+    packVector3,
     projectAs,
     releaseProjected,
+    unpackPlane,
     unpackPoint,
     unpackRect,
     unpackSize,
+    unpackVector3,
+    type Plane,
+    type Vector3,
 } from '../e2e_generated/ts/index.js';
 import type {
     BasicGeoposition,
@@ -166,6 +172,15 @@ function checkStructsAndEnums(raw: DynWinRtValue): void {
     const packedPoint: DynWinRtStruct = packPoint(point);
     const packedSize: DynWinRtStruct = packSize(size);
     const packedRect: DynWinRtStruct = packRect(rect);
+    const v3: Vector3 = { x: 1, y: 2, z: 3 };
+    const plane: Plane = { normal: v3, d: 4 };
+    const packedV3: DynWinRtStruct = packVector3(v3);
+    const packedPlane: DynWinRtStruct = packPlane(plane);
+    const unpackedV3: Vector3 = unpackVector3(raw);
+    const unpackedPlane: Plane = unpackPlane(raw);
+    // @ts-expect-error Standalone Vector3 requires z field.
+    packVector3({ x: 1, y: 2 });
+    void [packedV3, packedPlane, unpackedV3, unpackedPlane];
     const unpackedPoint: Point = unpackPoint(raw);
     const unpackedSize: Size = unpackSize(raw);
     const unpackedRect: Rect = unpackRect(raw);

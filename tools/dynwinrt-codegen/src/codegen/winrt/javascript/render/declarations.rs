@@ -13,6 +13,9 @@
 
 use crate::codegen::winrt::javascript::ir::*;
 use crate::codegen::winrt::javascript::method::ts_array_type;
+use crate::codegen::winrt::javascript::render::javascript::helpers::{
+    is_lossy_distinction, kind_distinguishes,
+};
 
 /// Render a projected file as a `.d.ts` declaration.
 pub fn render(file: &ProjectedFile) -> String {
@@ -270,57 +273,7 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
         }
     }
 
-    // Track emitted method signatures to avoid duplicates
-    let mut emitted_method_sigs: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
-
-    for member in &class.members {
-        // Deduplicate method overloads by canonical signature (ignoring parameter names)
-        if let ProjectedMember::Method(method) = member
-            && !emitted_method_sigs.insert(method.overload_signature_key())
-        {
-            continue; // skip duplicate
-        }
-        render_member_dts(out, member);
-        // After each main class method, emit any additional overloads from required interfaces
-        if let ProjectedMember::Method(method) = member {
-            if let Some(overloads) =
-                extra_overloads.remove(&(method.is_static, method.name.clone()))
-            {
-                for overload in overloads {
-                    if let Some(ref doc) = overload.doc {
-                        out.push_str(&render_tsdoc(doc, "    "));
-                    }
-                    let params_str = overload
-                        .params
-                        .iter()
-                        .map(|p| {
-                            if p.optional {
-                                format!("{}?: {}", p.name, p.ts_type)
-                            } else {
-                                format!("{}: {}", p.name, p.ts_type)
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let static_kw = if overload.is_static { "static " } else { "" };
-                    let ret_type = match &overload.async_kind {
-                        AsyncKind::OperationWithProgress(inner, progress) => {
-                            format!("WinRTAsyncWithProgress<{}, {}>", inner, progress)
-                        }
-                        AsyncKind::ActionWithProgress(progress) => {
-                            format!("WinRTAsyncWithProgress<void, {}>", progress)
-                        }
-                        _ => overload.return_type.clone(),
-                    };
-                    out.push_str(&format!(
-                        "    {}{}({}): {};\n",
-                        static_kw, overload.name, params_str, ret_type
-                    ));
-                }
-            }
-        }
-    }
+    render_members_dts(out, &class.members, &extra_overloads, false);
 
     out.push_str("}\n");
 }
@@ -368,10 +321,8 @@ fn render_iface_dts(out: &mut String, iface: &ProjectedIface, file: &ProjectedFi
     }
 
     // Members
-    for member in &iface.members {
-        out.push('\n');
-        render_member_dts(out, member);
-    }
+    let no_extras = std::collections::HashMap::new();
+    render_members_dts(out, &iface.members, &no_extras, true);
 
     out.push_str("}\n");
 }
@@ -394,11 +345,217 @@ fn render_required_iface_dts(out: &mut String, ri: &ProjectedRequiredIface) {
         "    static from(obj: DynWinRtValue | DynWinRtObject): {};\n",
         ri.name
     ));
-    for member in &ri.members {
-        out.push('\n');
+    let no_extras = std::collections::HashMap::new();
+    render_members_dts(out, &ri.members, &no_extras, true);
+    out.push_str("}\n");
+}
+
+/// Align same-arity `(IBuffer)` vs `(byte[])` overload declarations with the
+/// runtime dispatcher (`helpers.rs`), where `ByteArray` (specificity 40) takes
+/// `Uint8Array` ahead of `Buffer` (specificity 30) whenever no other required
+/// parameter distinguishes the overloads losslessly.
+/// Returns `true` when any overload was narrowed or reordered.
+fn align_ibuffer_byte_array_overloads(methods: &mut [ProjectedMethod]) -> bool {
+    let required_counts: Vec<usize> = methods
+        .iter()
+        .map(|m| m.params.iter().filter(|p| !p.optional).count())
+        .collect();
+    fn kind_at(m: &ProjectedMethod, idx: usize) -> Option<&JsArgumentKind> {
+        m.argument_kinds.get(idx).and_then(|k| k.as_ref())
+    }
+
+    let mut shadowed_slots: Vec<Vec<usize>> = vec![Vec::new(); methods.len()];
+    let mut any_shadowed = false;
+    for i in 0..methods.len() {
+        let req_i = required_counts[i];
+        for p in 0..req_i {
+            if !matches!(kind_at(&methods[i], p), Some(JsArgumentKind::Buffer { .. })) {
+                continue;
+            }
+            let shadowed = (0..methods.len()).any(|j| {
+                if j == i || required_counts[j] != req_i {
+                    return false;
+                }
+                if !matches!(kind_at(&methods[j], p), Some(JsArgumentKind::ByteArray)) {
+                    return false;
+                }
+                (0..req_i).all(|q| {
+                    if q == p {
+                        return true;
+                    }
+                    let ki = kind_at(&methods[i], q);
+                    let kj = kind_at(&methods[j], q);
+                    !kind_distinguishes(ki, kj) || is_lossy_distinction(ki, kj)
+                })
+            });
+            if shadowed {
+                shadowed_slots[i].push(p);
+                any_shadowed = true;
+            }
+        }
+    }
+
+    if !any_shadowed {
+        return false;
+    }
+
+    for (i, slots) in shadowed_slots.iter().enumerate() {
+        for &p in slots {
+            if let Some(stripped) = methods[i].params[p].ts_type.strip_suffix(" | Uint8Array") {
+                methods[i].params[p].ts_type = stripped.to_string();
+            }
+        }
+    }
+
+    // Order ByteArray overloads ahead of shadowed Buffer overloads within the
+    // same required arity so TypeScript's first-match resolution agrees with
+    // runtime dispatch priority.
+    let mut indexed: Vec<(usize, usize, bool, ProjectedMethod)> = methods
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(orig_idx, method)| {
+            let req = required_counts[orig_idx];
+            let is_shadowed = !shadowed_slots[orig_idx].is_empty();
+            (orig_idx, req, is_shadowed, method)
+        })
+        .collect();
+    // Bubble any shadowed Buffer overload behind same-arity ByteArray peers
+    // while leaving unrelated overloads in their original order.
+    let len = indexed.len();
+    for i in 0..len {
+        for j in (i + 1)..len {
+            let (_, req_i, shadowed_i, _) = &indexed[i];
+            let (_, req_j, _, ref method_j) = indexed[j];
+            let j_has_byte_array = (0..req_j).any(|p| {
+                matches!(
+                    method_j.argument_kinds.get(p).and_then(|k| k.as_ref()),
+                    Some(JsArgumentKind::ByteArray)
+                )
+            });
+            if *shadowed_i && *req_i == req_j && j_has_byte_array {
+                indexed.swap(i, j);
+            }
+        }
+    }
+    for (slot, (_, _, _, method)) in methods.iter_mut().zip(indexed) {
+        *slot = method;
+    }
+    true
+}
+
+fn render_method_signature_dts(out: &mut String, method: &ProjectedMethod) {
+    if let Some(ref doc) = method.doc {
+        out.push_str(&render_tsdoc(doc, "    "));
+    }
+    let params_str = method
+        .params
+        .iter()
+        .map(|p| {
+            if p.optional {
+                format!("{}?: {}", p.name, p.ts_type)
+            } else {
+                format!("{}: {}", p.name, p.ts_type)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let static_kw = if method.is_static { "static " } else { "" };
+    let ret_type = match &method.async_kind {
+        AsyncKind::OperationWithProgress(inner, progress) => {
+            format!("WinRTAsyncWithProgress<{}, {}>", inner, progress)
+        }
+        AsyncKind::ActionWithProgress(progress) => {
+            format!("WinRTAsyncWithProgress<void, {}>", progress)
+        }
+        _ => method.return_type.clone(),
+    };
+    out.push_str(&format!(
+        "    {}{}({}): {};\n",
+        static_kw, method.name, params_str, ret_type
+    ));
+}
+
+fn render_members_dts(
+    out: &mut String,
+    members: &[ProjectedMember],
+    extra_overloads: &std::collections::HashMap<(bool, String), Vec<&ProjectedMethod>>,
+    leading_blank_line: bool,
+) {
+    // Only regroup overload sets that actually have shadowed (IBuffer vs byte[])
+    // collisions so all existing declaration ordering stays unchanged.
+    let mut candidate_groups: std::collections::HashMap<(bool, String), Vec<ProjectedMethod>> =
+        std::collections::HashMap::new();
+    let mut group_seen_sigs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for member in members {
+        if let ProjectedMember::Method(method) = member
+            && !method.js_only
+            && group_seen_sigs.insert(method.overload_signature_key())
+        {
+            candidate_groups
+                .entry((method.is_static, method.name.clone()))
+                .or_default()
+                .push(method.clone());
+        }
+    }
+    for (key, extras) in extra_overloads {
+        let entry = candidate_groups.entry(key.clone()).or_default();
+        for overload in extras {
+            if !overload.js_only && group_seen_sigs.insert(overload.overload_signature_key()) {
+                entry.push((*overload).clone());
+            }
+        }
+    }
+    let mut aligned_groups: std::collections::HashMap<(bool, String), Vec<ProjectedMethod>> =
+        std::collections::HashMap::new();
+    for (key, mut group) in candidate_groups {
+        if group.len() > 1 && align_ibuffer_byte_array_overloads(&mut group) {
+            aligned_groups.insert(key, group);
+        }
+    }
+
+    let mut emitted_method_sigs: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut emitted_aligned: std::collections::HashSet<(bool, String)> =
+        std::collections::HashSet::new();
+    let mut remaining_extras = extra_overloads.clone();
+
+    for member in members {
+        if let ProjectedMember::Method(method) = member {
+            if method.js_only {
+                continue;
+            }
+            let key = (method.is_static, method.name.clone());
+            if let Some(group) = aligned_groups.get(&key) {
+                if emitted_aligned.insert(key) {
+                    for (idx, overload) in group.iter().enumerate() {
+                        if leading_blank_line && idx == 0 {
+                            out.push('\n');
+                        }
+                        render_method_signature_dts(out, overload);
+                    }
+                }
+                continue;
+            }
+            if !emitted_method_sigs.insert(method.overload_signature_key()) {
+                continue;
+            }
+            if leading_blank_line {
+                out.push('\n');
+            }
+            render_method_signature_dts(out, method);
+            if let Some(overloads) = remaining_extras.remove(&key) {
+                for overload in overloads {
+                    render_method_signature_dts(out, overload);
+                }
+            }
+            continue;
+        }
+        if leading_blank_line {
+            out.push('\n');
+        }
         render_member_dts(out, member);
     }
-    out.push_str("}\n");
 }
 
 fn render_member_dts(out: &mut String, member: &ProjectedMember) {

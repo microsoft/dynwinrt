@@ -180,22 +180,9 @@ pub(super) fn project_collection_helpers(
                 .map(|m| m.vtable_index);
             let iface_var_ref = format!("_{}", iface.name);
             if let Some(idx) = index_of_vtable {
-                let needs_owned = type_contains_ibuffer_input(&iface.generic_args[0]);
-                let wrap_value = if needs_owned {
-                    wrap_owned_arg(context, "value", &iface.generic_args[0], "_own")
-                } else {
-                    wrap_arg(context, "value", &iface.generic_args[0])
-                };
-                let invoke_all_expr = if needs_owned {
-                    format!(
-                        "{}((_own) => {iface_var_ref}.method({idx}).invokeAll({object_expr}, [{wrap_value}]))",
-                        ref_marker("withOwnedInputs")
-                    )
-                } else {
-                    format!(
-                        "{iface_var_ref}.method({idx}).invokeAll({object_expr}, [{wrap_value}])"
-                    )
-                };
+                // IVector::IndexOf compares COM objects by IUnknown* identity,
+                // so never auto-wrap Uint8Array into a transient IBuffer here.
+                let wrap_value = wrap_identity_arg(context, "value", &iface.generic_args[0]);
                 members.push(ProjectedMember::Method(ProjectedMethod {
                     name: "indexOf".into(),
                     doc: Some(DocInfo {
@@ -204,7 +191,7 @@ pub(super) fn project_collection_helpers(
                     }),
                     params: vec![ProjectedParam {
                         name: "value".into(),
-                        ts_type: collection_input_ts(
+                        ts_type: collection_identity_input_ts(
                             context,
                             &iface.generic_args[0],
                             known_types,
@@ -220,7 +207,7 @@ pub(super) fn project_collection_helpers(
                     is_static: false,
                     invoke_expr: String::new(),
                     sync_return_expr: Some(format!(
-                        "(() => {{ const _r = {invoke_all_expr}; return _r[1].toBool() ? _r[0].toNumber() : -1; }})()"
+                        "(() => {{ const _r = {iface_var_ref}.method({idx}).invokeAll({object_expr}, [{wrap_value}]); return _r[1].toBool() ? _r[0].toNumber() : -1; }})()"
                     )),
                     async_convert_v: None,
                     is_void: false,
@@ -392,7 +379,8 @@ pub(super) fn project_collection_helpers(
             }));
         }
         PIID_IMAP | PIID_IMAP_VIEW if iface.generic_args.len() == 2 => {
-            let key_ts = collection_input_ts(
+            // Map keys compare by COM IUnknown* identity: keep IBuffer keys strict.
+            let key_ts = collection_identity_input_ts(
                 context,
                 &iface.generic_args[0],
                 known_types,
@@ -437,12 +425,7 @@ pub(super) fn project_collection_helpers(
                     .find(|m| m.name == "HasKey")
                     .map(|m| m.vtable_index),
             ) {
-                let key_owned = type_contains_ibuffer_input(&iface.generic_args[0]);
-                let key_wrap = if key_owned {
-                    wrap_owned_arg(context, "key", &iface.generic_args[0], "_own")
-                } else {
-                    wrap_arg(context, "key", &iface.generic_args[0])
-                };
+                let key_wrap = wrap_identity_arg(context, "key", &iface.generic_args[0]);
                 // Conversion failures must not be mistaken for missing entries.
                 let invoke =
                     format!("{iface_var}.method({lookup_idx}).invoke({object_expr}, [_key])");
@@ -454,16 +437,6 @@ pub(super) fn project_collection_helpers(
                     delegate_names,
                     delegate_sigs,
                 );
-                let sync_expr = if key_owned {
-                    format!(
-                        "{}((_own) => {{ const _key = {key_wrap}; if (!{iface_var}.method({has_idx}).invoke({object_expr}, [_key]).toBool()) return undefined; return {return_convert}; }})",
-                        ref_marker("withOwnedInputs")
-                    )
-                } else {
-                    format!(
-                        "(() => {{ const _key = {key_wrap}; if (!{iface_var}.method({has_idx}).invoke({object_expr}, [_key]).toBool()) return undefined; return {return_convert}; }})()"
-                    )
-                };
                 members.push(ProjectedMember::Method(ProjectedMethod {
                     name: "get".into(),
                     doc: Some(DocInfo {
@@ -483,7 +456,9 @@ pub(super) fn project_collection_helpers(
                     async_kind: AsyncKind::None,
                     is_static: false,
                     invoke_expr: String::new(),
-                    sync_return_expr: Some(sync_expr),
+                    sync_return_expr: Some(format!(
+                        "(() => {{ const _key = {key_wrap}; if (!{iface_var}.method({has_idx}).invoke({object_expr}, [_key]).toBool()) return undefined; return {return_convert}; }})()"
+                    )),
                     async_convert_v: None,
                     is_void: false,
                     array_return_expr: None,
@@ -501,17 +476,9 @@ pub(super) fn project_collection_helpers(
                 .find(|m| m.name == "HasKey")
                 .map(|m| m.vtable_index)
             {
-                let key_owned = type_contains_ibuffer_input(&iface.generic_args[0]);
-                let has_invoke = if key_owned {
-                    let key_wrap = wrap_owned_arg(context, "key", &iface.generic_args[0], "_own");
-                    format!(
-                        "{}((_own) => {iface_var}.method({has_idx}).invoke({object_expr}, [{key_wrap}]))",
-                        ref_marker("withOwnedInputs")
-                    )
-                } else {
-                    let key_wrap = wrap_arg(context, "key", &iface.generic_args[0]);
-                    format!("{iface_var}.method({has_idx}).invoke({object_expr}, [{key_wrap}])")
-                };
+                let key_wrap = wrap_identity_arg(context, "key", &iface.generic_args[0]);
+                let has_invoke =
+                    format!("{iface_var}.method({has_idx}).invoke({object_expr}, [{key_wrap}])");
                 members.push(ProjectedMember::Method(ProjectedMethod {
                     name: "has".into(),
                     doc: Some(DocInfo {
@@ -552,11 +519,10 @@ pub(super) fn project_collection_helpers(
                     .find(|m| m.name == "Insert")
                     .map(|m| m.vtable_index)
                 {
-                    let needs_owned = type_contains_ibuffer_input(&iface.generic_args[0])
-                        || type_contains_ibuffer_input(&iface.generic_args[1]);
-                    let set_expr = if needs_owned {
+                    let val_needs_owned = type_contains_ibuffer_input(&iface.generic_args[1]);
+                    let set_expr = if val_needs_owned {
                         let key_wrap =
-                            wrap_owned_arg(context, "key", &iface.generic_args[0], "_own");
+                            wrap_owned_identity_arg(context, "key", &iface.generic_args[0], "_own");
                         let val_wrap =
                             wrap_owned_arg(context, "value", &iface.generic_args[1], "_own");
                         format!(
@@ -564,7 +530,7 @@ pub(super) fn project_collection_helpers(
                             ref_marker("withOwnedInputs")
                         )
                     } else {
-                        let key_wrap = wrap_arg(context, "key", &iface.generic_args[0]);
+                        let key_wrap = wrap_identity_arg(context, "key", &iface.generic_args[0]);
                         let val_wrap = wrap_arg(context, "value", &iface.generic_args[1]);
                         format!(
                             "({iface_var}.method({insert_idx}).invoke({object_expr}, [{key_wrap}, {val_wrap}]), this)"
@@ -624,20 +590,7 @@ pub(super) fn project_collection_helpers(
                         .find(|m| m.name == "HasKey")
                         .map(|m| m.vtable_index),
                 ) {
-                    let key_owned = type_contains_ibuffer_input(&iface.generic_args[0]);
-                    let delete_expr = if key_owned {
-                        let key_wrap =
-                            wrap_owned_arg(context, "key", &iface.generic_args[0], "_own");
-                        format!(
-                            "{}((_own) => {{ const _key = {key_wrap}; if (!{iface_var}.method({has_idx}).invoke({object_expr}, [_key]).toBool()) return false; {iface_var}.method({remove_idx}).invoke({object_expr}, [_key]); return true; }})",
-                            ref_marker("withOwnedInputs")
-                        )
-                    } else {
-                        let key_wrap = wrap_arg(context, "key", &iface.generic_args[0]);
-                        format!(
-                            "(() => {{ const _key = {key_wrap}; if (!{iface_var}.method({has_idx}).invoke({object_expr}, [_key]).toBool()) return false; {iface_var}.method({remove_idx}).invoke({object_expr}, [_key]); return true; }})()"
-                        )
-                    };
+                    let key_wrap = wrap_identity_arg(context, "key", &iface.generic_args[0]);
                     members.push(ProjectedMember::Method(ProjectedMethod {
                         name: "delete".into(),
                         doc: Some(DocInfo {
@@ -657,7 +610,9 @@ pub(super) fn project_collection_helpers(
                         async_kind: AsyncKind::None,
                         is_static: false,
                         invoke_expr: String::new(),
-                        sync_return_expr: Some(delete_expr),
+                        sync_return_expr: Some(format!(
+                            "(() => {{ const _key = {key_wrap}; if (!{iface_var}.method({has_idx}).invoke({object_expr}, [_key]).toBool()) return false; {iface_var}.method({remove_idx}).invoke({object_expr}, [_key]); return true; }})()"
+                        )),
                         async_convert_v: None,
                         is_void: false,
                         array_return_expr: None,
@@ -899,9 +854,10 @@ pub(super) fn project_collection_create(
     } else if piid == PIID_IMAP && iface.generic_args.len() == 2 {
         let key_type = ts_dynwinrt_type(context, &iface.generic_args[0]);
         let val_type = ts_dynwinrt_type(context, &iface.generic_args[1]);
-        let key_wrap = wrap_owned_arg(context, "k", &iface.generic_args[0], "_own");
+        // Map keys compare by COM IUnknown* identity: keep IBuffer keys strict.
+        let key_wrap = wrap_owned_identity_arg(context, "k", &iface.generic_args[0], "_own");
         let val_wrap = wrap_owned_arg(context, "v", &iface.generic_args[1], "_own");
-        let key_ts = collection_input_ts(
+        let key_ts = collection_identity_input_ts(
             context,
             &iface.generic_args[0],
             known_types,
