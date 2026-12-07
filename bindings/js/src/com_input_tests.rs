@@ -91,7 +91,7 @@ fn com_arguments_reject_poisoned_objects_and_preexisting_aliases() {
     .reason
     .contains("poisoned"));
   // Identity and deterministic release are not ordinary input admission.
-  let mut queried = alias.cast(&WinGUID(MF_BUFFER)).unwrap();
+  let mut queried = alias.cast_native(&WinGUID(MF_BUFFER)).unwrap().unwrap();
   queried.release().unwrap();
 }
 
@@ -297,7 +297,7 @@ fn value_sidecar_is_deferred_until_com_and_cast_aliases_keep_their_own_reference
 
   value.bind_current_com_apartment().unwrap();
   let alive = value.input_bindings().unwrap().state_alive_probe();
-  let mut alias = value.cast(&WinGUID(TEST_IID)).unwrap();
+  let mut alias = value.cast_native(&WinGUID(TEST_IID)).unwrap().unwrap();
   assert!(value
     .com_binding()
     .unwrap()
@@ -328,7 +328,7 @@ fn unbound_winrt_bookkeeping_allows_cross_thread_use_and_frees_on_drop() {
   let object_alive = value.input_bindings().unwrap().state_alive_probe();
   let async_alive = async_value.input_bindings().unwrap().state_alive_probe();
   std::thread::spawn(move || {
-    let alias = value.cast(&WinGUID(TEST_IID)).unwrap();
+    let alias = value.cast_native(&WinGUID(TEST_IID)).unwrap().unwrap();
     let array =
       DynWinRTArray::from_object_values(vec![&alias], &DynWinRTType(TABLE.interface(TEST_IID)))
         .unwrap();
@@ -340,7 +340,8 @@ fn unbound_winrt_bookkeeping_allows_cross_thread_use_and_frees_on_drop() {
     let array_value = array.to_value().unwrap();
     let struct_value = structure.to_value().unwrap();
     let async_alias = async_value
-      .cast(&WinGUID(windows_future::IAsyncOperation::<i32>::IID))
+      .cast_native(&WinGUID(windows_future::IAsyncOperation::<i32>::IID))
+      .unwrap()
       .unwrap();
     let operation: windows_future::IAsyncOperation<i32> =
       async_alias.winrt().as_object().unwrap().cast().unwrap();

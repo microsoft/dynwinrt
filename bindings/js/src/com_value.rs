@@ -378,8 +378,8 @@ impl ComApartmentBinding {
 impl DynWinRTValue {
   pub(crate) fn new(value: dynwinrt::WinRTValue) -> Self {
     let inputs = com_input::winrt_has_interfaces(&value).then(com_input::InputBindings::deferred);
-    let async_progress_active = matches!(&value, dynwinrt::WinRTValue::Async(_))
-      .then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+    let async_state = matches!(&value, dynwinrt::WinRTValue::Async(_))
+      .then(|| std::sync::Arc::new(crate::async_promise::SharedJsAsyncState::new()));
     Self {
       winrt: value,
       storage: None,
@@ -387,7 +387,7 @@ impl DynWinRTValue {
         inputs,
         ..Default::default()
       },
-      async_progress_active,
+      async_state,
     }
   }
 
@@ -680,8 +680,8 @@ impl DynWinRTValue {
   }
 
   pub(crate) fn with_borrowed_pointer(value: dynwinrt::WinRTValue) -> Self {
-    let async_progress_active = matches!(&value, dynwinrt::WinRTValue::Async(_))
-      .then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+    let async_state = matches!(&value, dynwinrt::WinRTValue::Async(_))
+      .then(|| std::sync::Arc::new(crate::async_promise::SharedJsAsyncState::new()));
     Self {
       winrt: value,
       storage: None,
@@ -692,7 +692,7 @@ impl DynWinRTValue {
         },
         ..Default::default()
       },
-      async_progress_active,
+      async_state,
     }
   }
 

@@ -488,7 +488,7 @@ fn cleanup_start_promise(env: napi::sys::napi_env, promise: &StartPromise) {
 fn settle_start_promise(
   env: napi::sys::napi_env,
   promise: StartPromise,
-  result: Result<(), String>,
+  result: Result<(), crate::winrt_error::WinRtErrorPayload>,
 ) {
   let mut handle_scope = std::ptr::null_mut();
   let handle_status = unsafe { napi::sys::napi_open_handle_scope(env, &mut handle_scope) };
@@ -528,47 +528,38 @@ fn settle_start_promise(
           eprintln!("[dynwinrt] scheduled WinUI Start resolution failed: {settle_status:?}");
         }
       }
-      Err(reason) => {
+      Err(payload) => {
         let mut reject = std::ptr::null_mut();
         let ref_status =
           unsafe { napi::sys::napi_get_reference_value(env, promise.reject_ref, &mut reject) };
-        let mut message = std::ptr::null_mut();
-        let mut error = std::ptr::null_mut();
-        let message_status = if ref_status == napi::sys::Status::napi_ok {
-          unsafe {
-            napi::sys::napi_create_string_utf8(
-              env,
-              reason.as_ptr().cast(),
-              reason.len() as isize,
-              &mut message,
-            )
-          }
+        let error_result = if ref_status == napi::sys::Status::napi_ok {
+          crate::winrt_error::create_error_value(env, &payload)
         } else {
-          ref_status
-        };
-        let error_status = if message_status == napi::sys::Status::napi_ok {
-          unsafe { napi::sys::napi_create_error(env, std::ptr::null_mut(), message, &mut error) }
-        } else {
-          message_status
+          Err(napi::Error::from_reason(format!(
+            "Failed to read reject callback: {ref_status:?}"
+          )))
         };
         let mut ignored = std::ptr::null_mut();
-        let settle_status = if error_status == napi::sys::Status::napi_ok {
-          unsafe {
-            napi::sys::napi_make_callback(
-              env,
-              promise.async_context,
-              receiver,
-              reject,
-              1,
-              &error,
-              &mut ignored,
-            )
+        match error_result {
+          Ok(error) => {
+            let settle_status = unsafe {
+              napi::sys::napi_make_callback(
+                env,
+                promise.async_context,
+                receiver,
+                reject,
+                1,
+                &error,
+                &mut ignored,
+              )
+            };
+            if settle_status != napi::sys::Status::napi_ok {
+              eprintln!("[dynwinrt] scheduled WinUI Start rejection failed: {settle_status:?}");
+            }
           }
-        } else {
-          error_status
-        };
-        if settle_status != napi::sys::Status::napi_ok {
-          eprintln!("[dynwinrt] scheduled WinUI Start rejection failed: {settle_status:?}");
+          Err(error) => {
+            eprintln!("[dynwinrt] scheduled WinUI Start rejection failed: {error}");
+          }
         }
       }
     }
@@ -655,7 +646,8 @@ unsafe extern "C" fn run_scheduled_start(handle: *mut UvAsyncHandle) {
 
     if !env_can_run_scheduled_start(invocation.env) {
       cleanup_start_promise(invocation.env, &invocation.promise);
-      let _ = async_promise::unregister_winui_dispatcher_queue(Env::from_raw(invocation.env));
+      let _ =
+        async_promise::unregister_winui_dispatcher_queue_payload(Env::from_raw(invocation.env));
       return;
     }
 
@@ -666,17 +658,21 @@ unsafe extern "C" fn run_scheduled_start(handle: *mut UvAsyncHandle) {
         .method
         .invoke(object.as_raw(), &invocation.args)
         .map(|_| ())
-        .map_err(|error| error.message()),
-      _ => Err("Scheduled WinUI Start requires an Object target".to_string()),
+        .map_err(crate::winrt_error::WinRtErrorPayload::from_dynwinrt_async),
+      _ => Err(crate::winrt_error::WinRtErrorPayload::generic_async(
+        "Scheduled WinUI Start requires an Object target",
+      )),
     };
     drop(loop_guard);
 
     let env = Env::from_raw(invocation.env);
-    if let Err(error) = async_promise::unregister_winui_dispatcher_queue(env) {
+    if let Err(mut cleanup_error) = async_promise::unregister_winui_dispatcher_queue_payload(env) {
       if result.is_ok() {
-        result = Err(format!(
-          "Scheduled WinUI Start dispatcher cleanup failed: {error}"
-        ));
+        cleanup_error.message = format!(
+          "Scheduled WinUI Start dispatcher cleanup failed: {}",
+          cleanup_error.message
+        );
+        result = Err(cleanup_error);
       }
     }
     settle_start_promise(invocation.env, invocation.promise, result);

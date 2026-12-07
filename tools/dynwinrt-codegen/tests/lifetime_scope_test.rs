@@ -177,7 +177,431 @@ if (typeof Symbol.dispose === 'symbol') {
   if (!disposableScope.disposed || disposableValue.released !== 1) {
     throw new Error('[Symbol.dispose]() did not dispose idempotently');
   }
+
+  class ClosableSample {
+    constructor() { this.closed = 0; }
+    close() { this.closed += 1; }
+  }
+  lifetime.defineSymbolDispose(ClosableSample);
+  const sample = new ClosableSample();
+  if (typeof sample[Symbol.dispose] !== 'function') {
+    throw new Error('defineSymbolDispose did not attach [Symbol.dispose]');
+  }
+  if (Object.getOwnPropertyDescriptor(ClosableSample.prototype, Symbol.dispose).enumerable) {
+    throw new Error('[Symbol.dispose] should be non-enumerable');
+  }
+  sample[Symbol.dispose]();
+  if (sample.closed !== 1) throw new Error('[Symbol.dispose]() did not invoke close()');
 }
+
+// Simulated Node 18 realm where Symbol.dispose is undefined must not define prototype["undefined"].
+const vm = require('node:vm');
+const fs = require('node:fs');
+const node18Lifetime = {};
+const FakeSymbol = Object.assign(() => Symbol(), { iterator: Symbol.iterator, for: Symbol.for, toStringTag: Symbol.toStringTag });
+vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
+  exports: node18Lifetime,
+  Promise,
+  AbortSignal,
+  Symbol: FakeSymbol,
+});
+class Node18Closable { close() {} }
+node18Lifetime.defineSymbolDispose(Node18Closable);
+if (Object.prototype.hasOwnProperty.call(Node18Closable.prototype, 'undefined')) {
+  throw new Error('defineSymbolDispose polluted prototype["undefined"] when Symbol.dispose is absent');
+}
+
+// assertSyncCallback rejects async/generator callbacks and non-functions.
+for (const bad of [async () => {}, function* () {}, async function* () {}, 42, null]) {
+  let threw = false;
+  try { lifetime.assertSyncCallback(bad, 'TestEvent'); } catch (e) { threw = e instanceof TypeError; }
+  if (!threw) throw new Error('assertSyncCallback failed to reject invalid callback');
+}
+
+// ProjectedLifetimeScope.dispose() fails closed while a cancelled async op is unsettled,
+// and disposeAsync() drains then disposes cleanly.
+(async () => {
+  const drainScope = lifetime.createProjectedLifetimeScope();
+  const tracked = { released: 0, release() { this.released += 1; } };
+  lifetime.trackProjectedValue(tracked, 'TrackedDuringCancel');
+
+  let resolveTerminal;
+  const terminalPromise = new Promise((r) => { resolveTerminal = r; });
+  let opReleased = 0;
+  const op = lifetime.createProgressAsync(
+    undefined,
+    () => ({
+      toPromise() { return new Promise(() => {}); },
+      onProgress() {},
+      cancel() {},
+      waitTerminal(ms) {
+        if (ms !== undefined && ms <= 30) return new Promise((r) => setTimeout(() => r(false), ms));
+        return terminalPromise;
+      },
+      release() { opReleased += 1; },
+    }),
+  );
+  op.cancel({ force: true });
+  try { await op; } catch (error) {
+    if (error.code !== 'ERR_WINRT_CANCELED') throw new Error('unexpected force-cancel error');
+  }
+  if (opReleased !== 1) throw new Error('force-canceled op was not released after capturing waitTerminal');
+
+  let blocked = false;
+  try { drainScope.dispose(); } catch (error) { blocked = /cancelled WinRT async operation/.test(error.message); }
+  if (!blocked || drainScope.disposed || tracked.released !== 0) {
+    throw new Error('scope.dispose() did not fail closed for unsettled cancelled op');
+  }
+
+  let timedOut = false;
+  try { await drainScope.disposeAsync(20); } catch (error) { timedOut = /Timed out/.test(error.message); }
+  if (!timedOut || drainScope.disposed || tracked.released !== 0) {
+    throw new Error('scope.disposeAsync(timeout) did not time out cleanly');
+  }
+
+  setTimeout(() => resolveTerminal(true), 20);
+  if (typeof Symbol.asyncDispose === 'symbol') {
+    await drainScope[Symbol.asyncDispose]();
+  } else {
+    await drainScope.disposeAsync();
+  }
+  if (!drainScope.disposed || tracked.released !== 1) {
+    throw new Error('scope.disposeAsync() did not drain and dispose cleanly');
+  }
+
+  // Finding #2: force-cancel outside any scope must NOT invoke waitTerminal() or leak unhandled rejections.
+  let waitTerminalCalls = 0;
+  const unscopedOp = lifetime.createProgressAsync(
+    undefined,
+    () => ({
+      toPromise() { return new Promise(() => {}); },
+      onProgress() {},
+      cancel() {},
+      waitTerminal() { waitTerminalCalls += 1; return Promise.reject(new Error('should not be called')); },
+      release() {},
+    }),
+  );
+  unscopedOp.cancel({ force: true });
+  try { await unscopedOp; } catch {}
+  if (waitTerminalCalls !== 0) {
+    throw new Error('force-cancel without active scope must not start waitTerminal()');
+  }
+
+  // Finding #2: failing terminal observer inside scope must fail closed (never delete entry or dispose).
+  const failObserverScope = lifetime.createProjectedLifetimeScope();
+  const failTracked = { released: 0, release() { this.released += 1; } };
+  lifetime.trackProjectedValue(failTracked, 'FailObserverTracked');
+  let allowSucceed = false;
+  const failObsOp = lifetime.createProgressAsync(
+    undefined,
+    () => ({
+      toPromise() { return new Promise(() => {}); },
+      onProgress() {},
+      cancel() {},
+      isTerminal() { return allowSucceed; },
+      waitTerminal() {
+        return allowSucceed
+          ? Promise.resolve(true)
+          : Promise.reject(new Error('observer error'));
+      },
+      release() {},
+    }),
+  );
+  failObsOp.cancel({ force: true });
+  try { await failObsOp; } catch {}
+  let observerThrew = false;
+  try { await failObserverScope.disposeAsync(500); } catch (e) { observerThrew = /observer error/.test(e.message); }
+  if (!observerThrew || failObserverScope.disposed || failTracked.released !== 0) {
+    throw new Error('disposeAsync() must fail closed when terminal observer rejects');
+  }
+  allowSucceed = true;
+  failObserverScope.dispose();
+  if (!failObserverScope.disposed || failTracked.released !== 1) {
+    throw new Error('scope.dispose() should succeed once isTerminal() confirms settled');
+  }
+
+  // Finding #6: failed op.onProgress() must roll back so subsequent .progress() retries cleanly.
+  let progressAttempts = 0;
+  let capturedProgressCb = null;
+  let retryResolve;
+  const retryPromise = new Promise((r) => { retryResolve = r; });
+  const retryOp = lifetime.createProgressAsync(
+    undefined,
+    () => ({
+      toPromise() { return retryPromise; },
+      onProgress(cb) {
+        progressAttempts += 1;
+        if (progressAttempts === 1) throw new Error('transient SetProgress error');
+        capturedProgressCb = cb;
+      },
+      cancel() {},
+      release() {},
+    }),
+  );
+  const failedCalls = [];
+  const retriedCalls = [];
+  let threwFirst = false;
+  try { retryOp.progress((v) => failedCalls.push(v)); } catch (e) { threwFirst = /transient/.test(e.message); }
+  if (!threwFirst) throw new Error('expected first .progress() to propagate error');
+  retryOp.progress((v) => retriedCalls.push(v));
+  if (progressAttempts !== 2 || !capturedProgressCb) {
+    throw new Error('second .progress() must retry op.onProgress() after earlier failure');
+  }
+  capturedProgressCb(99);
+  if (failedCalls.length !== 0 || retriedCalls.length !== 1 || retriedCalls[0] !== 99) {
+    throw new Error('failed listener was retained or retried listener did not receive progress');
+  }
+  retryResolve(undefined);
+  await retryOp;
+
+  // Finding #7b: distinct AsyncLocalStorage contexts per .progress() listener.
+  const { AsyncLocalStorage } = require('node:async_hooks');
+  const als = new AsyncLocalStorage();
+  let alsProgressCb = null;
+  let alsResolve;
+  const alsPromise = new Promise((r) => { alsResolve = r; });
+  const alsOp = lifetime.createProgressAsync(
+    undefined,
+    () => ({
+      toPromise() { return alsPromise; },
+      onProgress(cb) { alsProgressCb = cb; },
+      cancel() {},
+      release() {},
+    }),
+  );
+  const seenAls = [];
+  als.run('ctx-A', () => alsOp.progress(() => seenAls.push(als.getStore())));
+  als.run('ctx-B', () => alsOp.progress(() => seenAls.push(als.getStore())));
+  alsProgressCb(1);
+  alsResolve(undefined);
+  await alsOp;
+  if (seenAls.length !== 2 || seenAls[0] !== 'ctx-A' || seenAls[1] !== 'ctx-B') {
+    throw new Error(`per-listener ALS mismatch: ${JSON.stringify(seenAls)}`);
+  }
+
+  // Finding #8: large valid timeout (>= 2**31 ms) must not clamp to 1ms and prematurely time out.
+  const bigTimeoutScope = lifetime.createProjectedLifetimeScope();
+  let resolveBig;
+  const bigPromise = new Promise((r) => { resolveBig = r; });
+  const bigOp = lifetime.createProgressAsync(
+    undefined,
+    () => ({
+      toPromise() { return bigPromise; },
+      onProgress() {},
+      cancel() {},
+      release() {},
+    }),
+  );
+  bigOp.cancel();
+  setTimeout(() => resolveBig(undefined), 25);
+  await bigTimeoutScope.disposeAsync(2 ** 31);
+  if (!bigTimeoutScope.disposed) {
+    throw new Error('disposeAsync(2**31) failed to wait for 25ms completion');
+  }
+
+  // Re-review Finding #1: unobservable cooperative cancel in BOTH awaitAbortableAsync and
+  // createProgressAsync must keep the pending ticket and block scope.dispose() (fail closed)
+  // when op.isTerminal() is still false after toPromise() rejects.
+  {
+    const unobsScope = lifetime.createProjectedLifetimeScope();
+    let parentReleased = false;
+    let opReleased = false;
+    unobsScope.track({ release() { parentReleased = true; } }, 'Parent');
+    const ac = new AbortController();
+    let opTerminal = false;
+    const p = lifetime.awaitAbortableAsync(
+      ac.signal,
+      () => ({
+        cancel() { throw new Error('attach failed'); },
+        isTerminal() { return opTerminal; },
+        waitTerminal() { return Promise.resolve(opTerminal); },
+        toPromise() { return Promise.reject(new Error('put_Completed failed')); },
+        release() { opReleased = true; },
+      }),
+    );
+    ac.abort(new Error('abort-unobs'));
+    await p.catch(() => {});
+    let blocked = false;
+    try { unobsScope.dispose(); } catch (e) { blocked = /still winding down/.test(e.message); }
+    if (!blocked || parentReleased || opReleased) {
+      throw new Error('awaitAbortableAsync failed open on unobservable cooperative cancel');
+    }
+    opTerminal = true;
+    unobsScope.dispose();
+    if (!parentReleased || !opReleased) {
+      throw new Error(`awaitAbortableAsync recovery failed: parentReleased=${parentReleased} opReleased=${opReleased}`);
+    }
+  }
+  {
+    const unobsScope2 = lifetime.createProjectedLifetimeScope();
+    let parentReleased2 = false;
+    let opReleased2 = false;
+    unobsScope2.track({ release() { parentReleased2 = true; } }, 'Parent');
+    let opTerminal2 = false;
+    const progOp = lifetime.createProgressAsync(
+      undefined,
+      () => ({
+        cancel() { throw new Error('attach failed'); },
+        isTerminal() { return opTerminal2; },
+        waitTerminal() { return Promise.resolve(opTerminal2); },
+        onProgress() {},
+        toPromise() { return Promise.reject(new Error('put_Completed failed')); },
+        release() { opReleased2 = true; },
+      }),
+    );
+    progOp.cancel();
+    await progOp.catch(() => {});
+    let blocked2 = false;
+    try { unobsScope2.dispose(); } catch (e) { blocked2 = /still winding down/.test(e.message); }
+    if (!blocked2 || parentReleased2 || opReleased2) {
+      throw new Error('createProgressAsync failed open on unobservable cooperative cancel');
+    }
+    opTerminal2 = true;
+    unobsScope2.dispose();
+    if (!parentReleased2 || !opReleased2) {
+      throw new Error(`createProgressAsync recovery failed: parentReleased=${parentReleased2} opReleased=${opReleased2}`);
+    }
+  }
+
+  // Re-review Finding #5: disposeAsync rejects timeoutMs > Number.MAX_SAFE_INTEGER.
+  {
+    const rangeScope = lifetime.createProjectedLifetimeScope();
+    let rejectedRange = false;
+    try { await rangeScope.disposeAsync(1e20); } catch (e) { rejectedRange = e instanceof RangeError; }
+    if (!rejectedRange) throw new Error('disposeAsync(1e20) must reject with RangeError');
+    rangeScope.dispose();
+  }
+
+  // Review #2 Medium #1: non-zero / untimed waitTerminal() before same-turn .progress(cb)
+  // must defer until microtask so onProgress runs before waitTerminal/toPromise;
+  // waitTerminal(0) stays synchronous.
+  for (const timeoutArg of [undefined, 500]) {
+    const order = [];
+    let resolveOp;
+    const rawP = new Promise((r) => { resolveOp = r; });
+    const progOp = lifetime.createProgressAsync(
+      undefined,
+      () => ({
+        onProgress() { order.push('onProgress'); },
+        toPromise() { order.push('toPromise'); return rawP; },
+        waitTerminal(ms) { order.push(`waitTerminal(${ms})`); return Promise.resolve(true); },
+        cancel() {},
+        release() {},
+      }),
+    );
+    const syncZero = progOp.waitTerminal(0);
+    order.push('after-zero');
+    const drain = timeoutArg === undefined ? progOp.waitTerminal() : progOp.waitTerminal(timeoutArg);
+    progOp.progress(() => {});
+    order.push('after-progress');
+    await syncZero;
+    await drain;
+    resolveOp(undefined);
+    await progOp;
+    const idxZero = order.indexOf('waitTerminal(0)');
+    const idxAfterZero = order.indexOf('after-zero');
+    const idxProgress = order.indexOf('onProgress');
+    const idxWait = order.indexOf(`waitTerminal(${timeoutArg})`);
+    const idxToPromise = order.indexOf('toPromise');
+    if (!(idxZero >= 0 && idxZero < idxAfterZero)) {
+      throw new Error(`waitTerminal(0) must run synchronously: ${JSON.stringify(order)}`);
+    }
+    if (!(idxProgress >= 0 && idxProgress < idxWait && idxProgress < idxToPromise)) {
+      throw new Error(`onProgress must run before waitTerminal(${timeoutArg}) and toPromise: ${JSON.stringify(order)}`);
+    }
+  }
+
+  // Review #2 Medium #3: cross-realm rejected Promise from a progress callback must be
+  // observed before throwing TypeError (zero unhandledRejection events).
+  {
+    const vm = require('node:vm');
+    let unhandled = 0;
+    const onUnhandled = () => { unhandled += 1; };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      let cbRef = null;
+      let resolveVm;
+      const vmP = new Promise((r) => { resolveVm = r; });
+      const vmOp = lifetime.createProgressAsync(
+        undefined,
+        () => ({
+          onProgress(cb) { cbRef = cb; },
+          toPromise() { return vmP; },
+          cancel() {},
+          release() {},
+        }),
+      );
+      vmOp.progress(() => vm.runInNewContext('Promise.reject(new Error("cross-realm"))'));
+      let threwTypeError = false;
+      try { cbRef(1); } catch (e) { threwTypeError = e instanceof TypeError; }
+      if (!threwTypeError) throw new Error('expected TypeError for cross-realm Promise');
+      resolveVm(undefined);
+      await vmOp;
+      await new Promise((r) => setTimeout(r, 20));
+      if (unhandled !== 0) {
+        throw new Error(`cross-realm rejected Promise caused ${unhandled} unhandledRejection(s)`);
+      }
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  }
+
+  // Review #2 Low #5: opening an inner scope while disposeAsync() is awaiting must fail
+  // with LIFO error BEFORE deleting pendingCancelled or releasing op.
+  {
+    const outer = lifetime.createProjectedLifetimeScope();
+    let resolveWait;
+    let opReleased = false;
+    let isTerminalFlag = false;
+    const op = lifetime.createProgressAsync(
+      undefined,
+      () => ({
+        onProgress() {},
+        toPromise() { return new Promise(() => {}); },
+        cancel() {},
+        isTerminal() { return isTerminalFlag; },
+        waitTerminal() { return new Promise((r) => { resolveWait = r; }); },
+        release() { opReleased = true; },
+      }),
+    );
+    op.cancel();
+    const disposing = outer.disposeAsync();
+    // Wait one tick so disposeAsync enters await entry.wait()
+    await Promise.resolve();
+    const inner = lifetime.createProjectedLifetimeScope();
+    resolveWait(true);
+    let lifoRejected = false;
+    try { await disposing; } catch (e) { lifoRejected = /LIFO order/.test(e.message); }
+    if (!lifoRejected || opReleased) {
+      throw new Error(`expected LIFO error without releasing op: lifoRejected=${lifoRejected} opReleased=${opReleased}`);
+    }
+    inner.dispose();
+    isTerminalFlag = true;
+    outer.dispose();
+    if (!opReleased) throw new Error('outer.dispose() must release op once inner is disposed');
+  }
+
+  // External review Medium #2: createOnceEvent must reject async/generator/non-function callbacks
+  // synchronously BEFORE invoking subscribeFn.
+  {
+    let subscribeCalls = 0;
+    const subscribe = () => { subscribeCalls += 1; return () => {}; };
+    for (const bad of [async () => {}, function* () {}, 42]) {
+      let threwTypeError = false;
+      try { lifetime.createOnceEvent(subscribe, bad, {}, 'Changed'); }
+      catch (e) { threwTypeError = e instanceof TypeError; }
+      if (!threwTypeError) {
+        throw new Error(`createOnceEvent must throw TypeError for ${String(bad)}`);
+      }
+    }
+    if (subscribeCalls !== 0) {
+      throw new Error(`createOnceEvent subscribed ${subscribeCalls} time(s) for invalid callback`);
+    }
+  }
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
 "#;
     let result = Command::new(node)
         .args(["-e", script])

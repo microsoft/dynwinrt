@@ -204,3 +204,37 @@ impl TestSlowCancelResource {
     })
   }
 }
+
+#[napi]
+pub fn test_live_async_promise_resource_count() -> u32 {
+  crate::async_promise::live_async_promise_resource_count() as u32
+}
+
+#[napi]
+pub fn test_async_waiter_count(value: &DynWinRTValue) -> u32 {
+  value.pending_waiter_count() as u32
+}
+
+#[napi]
+pub fn test_retained_cancelled_count() -> u32 {
+  crate::async_promise::retained_cancelled_op_count_for_current_thread() as u32
+}
+
+/// Test-only helper that attaches a competing WinRT `Completed` handler
+/// directly via `dynwinrt::AsyncCompletion::attach`, forcing a subsequent
+/// `SharedJsAsyncState::ensure_completion` to fail with
+/// `E_ILLEGAL_DELEGATE_ASSIGNMENT` (exercising the unobservable cancel path).
+#[napi]
+pub fn test_preattach_completed_handler(value: &DynWinRTValue) -> napi::Result<()> {
+  let async_info = match value.checked_winrt_value()? {
+    dynwinrt::WinRTValue::Async(info) => info,
+    _ => {
+      return Err(napi::Error::from_reason(
+        "testPreattachCompletedHandler: not an async value",
+      ))
+    }
+  };
+  let _ = dynwinrt::AsyncCompletion::attach(async_info)
+    .map_err(|error| napi::Error::from_reason(error.message()))?;
+  Ok(())
+}
