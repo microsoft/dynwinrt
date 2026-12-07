@@ -119,8 +119,58 @@ function resourcePath(config) {
   return path
 }
 
+const WinAppSdkInitializeOptions = Object.freeze({
+  None: 0x0000,
+  OnErrorDebugBreak: 0x0001,
+  OnErrorDebugBreakIfDebuggerAttached: 0x0002,
+  OnErrorFailFast: 0x0004,
+  OnNoMatchShowUi: 0x0008,
+  OnPackageIdentityNoop: 0x0010,
+})
+
+const validOptionKeys = new Set([
+  'major',
+  'minor',
+  'versionTag',
+  'minVersion',
+  'options',
+  'bootstrapDllPath',
+])
+
+function invokeWithExtra(initialize, major, minor, path, opts) {
+  const hasExtra =
+    opts.versionTag !== undefined || opts.minVersion !== undefined || opts.options !== undefined
+  if (!hasExtra) {
+    return path === undefined ? initialize(major, minor) : initialize(major, minor, path)
+  }
+  return initialize(major, minor, path, opts.versionTag, opts.minVersion, opts.options)
+}
+
 function createInitializer(initialize) {
   return function initWinappsdk(major, minor, bootstrapDllPath) {
+    if (arguments.length === 1 && major !== null && typeof major === 'object' && !Array.isArray(major)) {
+      const opts = major
+      for (const key of Object.keys(opts)) {
+        if (!validOptionKeys.has(key)) {
+          throw new TypeError(`Unknown Windows App SDK bootstrap option: ${key}`)
+        }
+      }
+      if (opts.major !== undefined || opts.minor !== undefined) {
+        if (opts.major === undefined || opts.minor === undefined) {
+          throw new TypeError('initWinappsdk() requires both major and minor, or neither')
+        }
+        const path =
+          opts.bootstrapDllPath === undefined ? undefined : explicitPath(opts.bootstrapDllPath)
+        return invokeWithExtra(initialize, opts.major, opts.minor, path, opts)
+      }
+      const config = discover()
+      const override =
+        opts.bootstrapDllPath !== undefined
+          ? opts.bootstrapDllPath
+          : process.env.WINAPPSDK_BOOTSTRAP_DLL_PATH
+      const path = override !== undefined ? explicitPath(override) : resourcePath(config)
+      return invokeWithExtra(initialize, config.major, config.minor, path, opts)
+    }
     if (arguments.length !== 0) {
       if (major === undefined || minor === undefined) {
         throw new TypeError('initWinappsdk() requires both major and minor, or neither')
@@ -137,3 +187,4 @@ function createInitializer(initialize) {
 
 module.exports.registerConfig = registerConfig
 module.exports.createInitializer = createInitializer
+module.exports.WinAppSdkInitializeOptions = WinAppSdkInitializeOptions

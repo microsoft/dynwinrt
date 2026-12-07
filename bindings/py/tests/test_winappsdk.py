@@ -257,10 +257,78 @@ def test_real_native_missing_input_errors_and_return_type_contract(monkeypatch, 
     finally:
         kernel.SetErrorMode(previous)
     assert hasattr(dynwinrt.WinAppSDKContext, "resource_pri_path")
-    assert not hasattr(dynwinrt.WinAppSDKContext, "__exit__")
+    assert hasattr(dynwinrt.WinAppSDKContext, "shutdown")
+    assert hasattr(dynwinrt.WinAppSDKContext, "is_shutdown")
+    assert hasattr(dynwinrt.WinAppSDKContext, "__enter__")
+    assert hasattr(dynwinrt.WinAppSDKContext, "__exit__")
     stub = (Path(dynwinrt.__file__).parent / "__init__.pyi").read_text(encoding="utf-8")
-    assert "def init_winappsdk(*, bootstrap_dll_path:" in stub
+    assert "def init_winappsdk(" in stub
+    assert "bootstrap_dll_path: str | PathLike[str] | None = ...," in stub
     assert ") -> WinAppSDKContext:" in stub
+    assert "def shutdown_winappsdk() -> None:" in stub
+
+
+def test_full_bootstrap_options_forward_and_validate(monkeypatch, tmp_path, native_calls):
+    opts = dynwinrt.WinAppSDKInitializeOptions
+    assert opts.NONE == 0x0000
+    assert opts.ON_ERROR_DEBUG_BREAK == 0x0001
+    assert opts.ON_ERROR_DEBUG_BREAK_IF_DEBUGGER_ATTACHED == 0x0002
+    assert opts.ON_ERROR_FAIL_FAST == 0x0004
+    assert opts.ON_NO_MATCH_SHOW_UI == 0x0008
+    assert opts.ON_PACKAGE_IDENTITY_NOOP == 0x0010
+
+    calls, result = native_calls
+    flags = opts.ON_NO_MATCH_SHOW_UI | opts.ON_PACKAGE_IDENTITY_NOOP
+    assert (
+        dynwinrt.init_winappsdk(
+            1,
+            8,
+            version_tag="preview1",
+            min_version="5001.70.1338.0",
+            options=flags,
+        )
+        is result
+    )
+    assert calls[-1] == (
+        (1, 8),
+        {
+            "version_tag": "preview1",
+            "min_version": "5001.70.1338.0",
+            "options": flags,
+        },
+    )
+
+    # Discovered configuration forwards explicit options too.
+    providers(monkeypatch, bundle(tmp_path / "pkg"))
+    assert dynwinrt.init_winappsdk(options=opts.ON_PACKAGE_IDENTITY_NOOP) is result
+    assert calls[-1][1]["options"] == opts.ON_PACKAGE_IDENTITY_NOOP
+
+    with pytest.raises(TypeError, match="not bool"):
+        dynwinrt.init_winappsdk(1, 8, options=True)
+
+
+def test_real_native_bootstrap_parameter_validation_and_idempotent_shutdown(monkeypatch):
+    monkeypatch.delenv(ENVIRONMENT, raising=False)
+    # Uninitialized shutdown_winappsdk() is an idempotent no-op.
+    dynwinrt.shutdown_winappsdk()
+    dynwinrt.shutdown_winappsdk()
+
+    with pytest.raises(ValueError, match="min_version"):
+        dynwinrt.init_winappsdk(1, 8, min_version="1.2.3")
+    with pytest.raises(ValueError, match="4 components"):
+        dynwinrt.init_winappsdk(1, 8, min_version=(1, 2, 3))
+    with pytest.raises(OverflowError):
+        dynwinrt.init_winappsdk(1, 8, min_version=-1)
+    with pytest.raises(OverflowError):
+        dynwinrt.init_winappsdk(1, 8, min_version=(65536, 0, 0, 0))
+    with pytest.raises(TypeError, match="bool"):
+        dynwinrt.init_winappsdk(1, 8, min_version=True)
+    with pytest.raises(TypeError, match="bool"):
+        dynwinrt.init_winappsdk(1, 8, options=False)
+    with pytest.raises(OverflowError):
+        dynwinrt.init_winappsdk(1, 8, options=-1)
+    with pytest.raises(OSError, match="NUL"):
+        dynwinrt.init_winappsdk(1, 8, version_tag="bad\0tag")
 
 
 @pytest.fixture
