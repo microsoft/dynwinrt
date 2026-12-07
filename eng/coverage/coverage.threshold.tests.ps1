@@ -16,6 +16,7 @@ function Assert-ExpectedFailure {
     try {
         & $Command
     } catch {
+        $global:LASTEXITCODE = 0
         if ($_.Exception.Message -like "*$ExpectedMessage*") {
             return
         }

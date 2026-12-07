@@ -909,6 +909,18 @@ jobs:
         with:
           path: ${{ runner.temp }}\decl-pyright
           key: decl-pyright-windows-1.1.408
+      - name: Configure pyright for E2E type checks
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $pyrightDir = Join-Path $env:RUNNER_TEMP 'decl-pyright'
+          $pyrightPath = Join-Path $pyrightDir 'node_modules\.bin\pyright.cmd'
+          if (-not (Test-Path -LiteralPath $pyrightPath -PathType Leaf)) {
+            npm install --prefix $pyrightDir --no-save --ignore-scripts --no-package-lock pyright@1.1.408
+          }
+          $pyright = (Resolve-Path -LiteralPath $pyrightPath).Path
+          "DYNWINRT_PYRIGHT=$pyright" >> $env:GITHUB_ENV
+          "DYNWINRT_REQUIRE_PYRIGHT=1" >> $env:GITHUB_ENV
       - name: Install prebuilt Python binding
         shell: pwsh
         run: |
@@ -923,15 +935,7 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $pyrightDir = Join-Path $env:RUNNER_TEMP 'decl-pyright'
-          $pyrightPath = Join-Path $pyrightDir 'node_modules\.bin\pyright.cmd'
-          if (-not (Test-Path -LiteralPath $pyrightPath -PathType Leaf)) {
-            npm install --prefix $pyrightDir --no-save --ignore-scripts --no-package-lock pyright@1.1.408
-          }
-          $pyright = (Resolve-Path -LiteralPath $pyrightPath).Path
           $env:DYNWINRT_TEST_PYTHON = (Resolve-Path .\bindings\py\.venv\Scripts\python.exe).Path
-          $env:DYNWINRT_PYRIGHT = $pyright
-          $env:DYNWINRT_REQUIRE_PYRIGHT = '1'
           $env:DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME = '1'
           $env:DYNWINRT_REQUIRE_MYPY = '1'
           $env:DYNWINRT_REQUIRE_XML_NULLABILITY = '1'

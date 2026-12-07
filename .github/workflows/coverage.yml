@@ -140,10 +140,46 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: rust-coverage-x64-codegen-v2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
           cache: pip
+      - name: Cache TypeScript compiler
+        id: tsc-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\decl-tsc
+          key: decl-tsc-windows-5.9.3
+      - name: Cache Pyright compiler
+        id: pyright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\decl-pyright
+          key: decl-pyright-windows-1.1.408
+      - name: Configure declaration test compilers
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tscDir = Join-Path $env:RUNNER_TEMP 'decl-tsc'
+          $tscPath = Join-Path $tscDir 'node_modules\typescript\bin\tsc'
+          if (-not (Test-Path -LiteralPath $tscPath -PathType Leaf)) {
+            npm install --prefix $tscDir --no-save --ignore-scripts --no-package-lock typescript@5.9.3
+          }
+          $tsc = (Resolve-Path -LiteralPath $tscPath).Path
+          "DYNWINRT_TSC=$tsc" >> $env:GITHUB_ENV
+          "DYNWINRT_REQUIRE_TSC=1" >> $env:GITHUB_ENV
+          $pyrightDir = Join-Path $env:RUNNER_TEMP 'decl-pyright'
+          $pyrightPath = Join-Path $pyrightDir 'node_modules\.bin\pyright.cmd'
+          if (-not (Test-Path -LiteralPath $pyrightPath -PathType Leaf)) {
+            npm install --prefix $pyrightDir --no-save --ignore-scripts --no-package-lock pyright@1.1.408
+          }
+          $pyright = (Resolve-Path -LiteralPath $pyrightPath).Path
+          "DYNWINRT_PYRIGHT=$pyright" >> $env:GITHUB_ENV
+          "DYNWINRT_REQUIRE_PYRIGHT=1" >> $env:GITHUB_ENV
+          "DYNWINRT_REQUIRE_MYPY=1" >> $env:GITHUB_ENV
       - name: Cache pinned Windows SDK corpus
         id: windows-corpus-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

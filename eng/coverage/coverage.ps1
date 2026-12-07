@@ -1449,8 +1449,11 @@ try {
                     $comCoverageExpected = $false
                 }
 
-                if ($stagedProfrawCount -gt 0 -and $collectedObjects.Count -gt 0) {
-                    if (Get-Command cargo-llvm-cov -ErrorAction SilentlyContinue) {
+                if ($collectorErrors.Count -eq 0) {
+                    if ($stagedProfrawCount -gt 0 -and $collectedObjects.Count -gt 0) {
+                        if (-not (Get-Command cargo-llvm-cov -ErrorAction SilentlyContinue)) {
+                            throw "cargo-llvm-cov 0.8.7 is required. Run: cargo install cargo-llvm-cov --version 0.8.7 --locked"
+                        }
                         try {
                             Invoke-RustCoverageReports `
                                 -ProfileDirectory $reportLlvmCovTarget `
@@ -1458,11 +1461,9 @@ try {
                         } catch {
                             $collectorErrors.Add($_.Exception.Message)
                         }
-                    } elseif ($collectorErrors.Count -eq 0) {
-                        throw "cargo-llvm-cov 0.8.7 is required. Run: cargo install cargo-llvm-cov --version 0.8.7 --locked"
+                    } else {
+                        $collectorErrors.Add("No instrumented Rust coverage data was found in collector inputs")
                     }
-                } elseif ($collectorErrors.Count -eq 0) {
-                    $collectorErrors.Add("No instrumented Rust coverage data was found in collector inputs")
                 }
 
                 if (-not (Test-Path -LiteralPath (Join-Path $pythonReport "coverage.json") -PathType Leaf)) {

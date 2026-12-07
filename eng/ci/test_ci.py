@@ -480,11 +480,24 @@ class WorkflowTests(unittest.TestCase):
                               "npm run test:generated-unsafe", "npm run test:native-completion",
                               "npm run test:borrowed-copy"):
                 self.assertNotIn(forbidden, commands)
-        py_codegen = "\n".join(step.get("run", "") for step in JOBS["e2e-python-codegen"]["steps"])
+        py_codegen_steps = JOBS["e2e-python-codegen"]["steps"]
+        py_codegen = "\n".join(step.get("run", "") for step in py_codegen_steps)
         self.assertIn("cargo test -p dynwinrt-codegen `", py_codegen)
         self.assertIn("--test implementation_naming_test", py_codegen)
         self.assertIn("--test python_overload_legacy_compat_test", py_codegen)
         self.assertIn("--test python_released_implementation_test", py_codegen)
+        pyright_index = next(
+            index for index, step in enumerate(py_codegen_steps)
+            if step.get("name") == "Configure pyright for E2E type checks"
+        )
+        first_cargo_test_index = next(
+            index for index, step in enumerate(py_codegen_steps)
+            if "cargo test" in step.get("run", "")
+        )
+        self.assertLess(pyright_index, first_cargo_test_index)
+        pyright_run = py_codegen_steps[pyright_index]["run"]
+        self.assertIn('"DYNWINRT_PYRIGHT=$pyright" >> $env:GITHUB_ENV', pyright_run)
+        self.assertIn('"DYNWINRT_REQUIRE_PYRIGHT=1" >> $env:GITHUB_ENV', pyright_run)
 
     def test_coverage_workflow_parallel_collectors_and_gate_contract(self):
         coverage = yaml.safe_load(
@@ -521,6 +534,31 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(len(uploads), 1)
             self.assertTrue(uploads[0]["with"]["name"].startswith("coverage-part-"))
             self.assertEqual(uploads[0]["if"], "always()")
+        codegen_test_steps = cov_jobs["coverage-rust-codegen-tests"]["steps"]
+        node_index = next(
+            index for index, step in enumerate(codegen_test_steps)
+            if step.get("uses", "").startswith("actions/setup-node@")
+        )
+        self.assertEqual(codegen_test_steps[node_index]["with"]["node-version"], 24)
+        compiler_index = next(
+            index for index, step in enumerate(codegen_test_steps)
+            if step.get("name") == "Configure declaration test compilers"
+        )
+        collect_index = next(
+            index for index, step in enumerate(codegen_test_steps)
+            if "-Phase RustCodegenTests" in step.get("run", "")
+        )
+        self.assertLess(node_index, compiler_index)
+        self.assertLess(compiler_index, collect_index)
+        compiler_run = codegen_test_steps[compiler_index]["run"]
+        for expected_env in (
+            '"DYNWINRT_TSC=$tsc" >> $env:GITHUB_ENV',
+            '"DYNWINRT_REQUIRE_TSC=1" >> $env:GITHUB_ENV',
+            '"DYNWINRT_PYRIGHT=$pyright" >> $env:GITHUB_ENV',
+            '"DYNWINRT_REQUIRE_PYRIGHT=1" >> $env:GITHUB_ENV',
+            '"DYNWINRT_REQUIRE_MYPY=1" >> $env:GITHUB_ENV',
+        ):
+            self.assertIn(expected_env, compiler_run)
         js_collect_step, = [
             step for step in cov_jobs["coverage-js"]["steps"]
             if "-Phase JavaScript" in step.get("run", "")
@@ -558,6 +596,12 @@ class WorkflowTests(unittest.TestCase):
             ]
             self.assertEqual(cache_step["with"]["shared-key"], f"rust-py-release-{arch}")
             self.assertEqual(cache_step["with"]["save-if"], "${{ matrix.python == '3.12' }}")
+        codegen_cache, = [
+            step for step in workflow["jobs"]["codegen-x64"]["steps"]
+            if step.get("uses", "").startswith("Swatinem/rust-cache@")
+        ]
+        self.assertEqual(codegen_cache["with"]["shared-key"], "rust-release-x64-codegen")
+        self.assertEqual(codegen_cache["with"]["save-if"], "${{ github.event_name != 'pull_request' }}")
 
     def test_release_notes_validated_in_lightweight_lane(self):
         steps = [
