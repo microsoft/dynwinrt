@@ -15,9 +15,35 @@ use crate::codegen::winrt::javascript::signature::ref_marker;
 
 use commonjs::convert_to_cjs_with_lazy;
 use helpers::{
-    emit_method_body, inject_can_cast, inject_unsigned_flags, inject_unwrap, render_jsdoc,
+    emit_method_body, inject_js_helpers, inject_unsigned_flags, render_jsdoc,
     render_overload_dispatcher_js, render_same_class_overload_with_extras_js,
 };
+
+fn collect_ref_markers(body: &str) -> std::collections::HashSet<&str> {
+    let prefix = crate::codegen::winrt::javascript::signature::REF_MARKER_PREFIX;
+    let suffix = crate::codegen::winrt::javascript::signature::REF_MARKER_SUFFIX;
+    let mut found = std::collections::HashSet::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = body[cursor..].find(prefix) {
+        let name_start = cursor + rel + prefix.len();
+        let rest = &body[name_start..];
+        let Some(suffix_pos) = rest.find(suffix) else {
+            break;
+        };
+        let name = &rest[..suffix_pos];
+        if !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+        {
+            found.insert(name);
+            cursor = name_start + suffix_pos + suffix.len();
+        } else {
+            cursor = name_start;
+        }
+    }
+    found
+}
 
 /// Render a projected file as CJS with lazy sibling requires.
 pub fn render(file: &ProjectedFile) -> String {
@@ -132,6 +158,7 @@ fn render_esm(file: &ProjectedFile) -> String {
     }
 
     let mut lifetime = Vec::new();
+    let body_markers = collect_ref_markers(&body);
     for symbol in [
         "assertSyncCallback",
         "defineSymbolDispose",
@@ -152,7 +179,7 @@ fn render_esm(file: &ProjectedFile) -> String {
         "projectOwnedDelegateArray",
         "isTypedArray",
     ] {
-        if body.contains(&ref_marker(symbol)) && !lifetime.contains(&symbol) {
+        if body_markers.contains(symbol) && !lifetime.contains(&symbol) {
             lifetime.push(symbol);
         }
     }
@@ -164,14 +191,8 @@ fn render_esm(file: &ProjectedFile) -> String {
     }
     out.push_str(&body);
 
-    // Inject _unwrap / _canCast if used
-    if file.needs_unwrap_helper {
-        out = inject_unwrap(out);
-    }
-    out = inject_can_cast(out);
-    out = inject_unsigned_flags(out, &file.flags_helper);
-
-    out
+    // Inject _unwrap / _canCast / unsigned flags helper in one pass.
+    inject_js_helpers(out, file.needs_unwrap_helper, &file.flags_helper)
 }
 
 fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
@@ -214,6 +235,7 @@ fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
     if file.delegates.iter().any(|d| d.projection.supported) {
         lifetime.push("castProjectedValueBorrowed");
     }
+    let body_markers = collect_ref_markers(&body);
     for symbol in [
         "castProjectedValueBorrowed",
         "castProjectedValueOwned",
@@ -224,7 +246,7 @@ fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
         "projectOwnedDelegateArray",
         "isTypedArray",
     ] {
-        if body.contains(&ref_marker(symbol)) && !lifetime.contains(&symbol) {
+        if body_markers.contains(symbol) && !lifetime.contains(&symbol) {
             lifetime.push(symbol);
         }
     }

@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::super::shared::implementation_symbols::{
-    HelperOwner, ImplementationHelper, allocate_helpers, interface_helpers,
+    HelperOwner, ImplementationHelper, allocate_helpers, allocate_single_owner_helpers,
+    interface_helpers,
 };
 use crate::meta::{InterfaceMeta, MethodMeta};
 use crate::types::{TypeIdentity, TypeIdentityKind, TypeKind, TypeMeta, TypeRef};
@@ -611,15 +612,24 @@ fn public_module_name_with_hash_input(
     )
 }
 
+#[derive(Clone, Debug, Default)]
+struct PythonSharedProjection {
+    projections: HashMap<PythonTypeIdentity, PythonProjection>,
+    aliases: HashMap<PythonTypeIdentity, PythonTypeIdentity>,
+    compatibility_counts: HashMap<String, usize>,
+    by_ns_and_projected_name: HashMap<(String, String), PythonTypeIdentity>,
+    known_named_types: HashSet<(String, String)>,
+    projected_name_set: HashSet<String>,
+}
+
 /// Explicit, immutable naming and lookup state for one Python projection.
 #[derive(Clone, Debug, Default)]
 pub struct PythonProjectionContext {
     packaged: bool,
     emit_runtime_xml_docs: bool,
-    projections: HashMap<PythonTypeIdentity, PythonProjection>,
-    aliases: HashMap<PythonTypeIdentity, PythonTypeIdentity>,
-    compatibility_counts: HashMap<String, usize>,
-    implementation_helpers: BTreeMap<String, Vec<ImplementationHelper>>,
+    shared: Arc<PythonSharedProjection>,
+    implementation_helpers: Arc<BTreeMap<String, Vec<ImplementationHelper>>>,
+    local_reference_overrides: HashMap<PythonTypeIdentity, String>,
     module_symbols: HashMap<(PythonTypeIdentity, PythonSymbol), String>,
     module_support_symbols: HashMap<PythonSupportSymbol, String>,
     module_argument_iids: HashMap<String, String>,
@@ -743,13 +753,34 @@ impl PythonProjectionContext {
             );
         }
 
+        let mut by_ns_and_projected_name = HashMap::with_capacity(projections.len());
+        let mut known_named_types = HashSet::with_capacity(projections.len());
+        let mut projected_name_set = HashSet::with_capacity(projections.len());
+        for (identity, projection) in &projections {
+            projected_name_set.insert(projection.projected_name.clone());
+            if let Some(namespace) = identity.namespace() {
+                by_ns_and_projected_name
+                    .entry((namespace.to_string(), projection.projected_name.clone()))
+                    .or_insert_with(|| identity.clone());
+                if let Some(name) = identity.definition_name() {
+                    known_named_types.insert((namespace.to_string(), name.to_string()));
+                }
+            }
+        }
+
         Ok(Self {
             packaged,
             emit_runtime_xml_docs: false,
-            projections,
-            aliases,
-            compatibility_counts,
-            implementation_helpers: BTreeMap::new(),
+            shared: Arc::new(PythonSharedProjection {
+                projections,
+                aliases,
+                compatibility_counts,
+                by_ns_and_projected_name,
+                known_named_types,
+                projected_name_set,
+            }),
+            implementation_helpers: Arc::default(),
+            local_reference_overrides: HashMap::new(),
             module_symbols: HashMap::new(),
             module_support_symbols: HashMap::new(),
             module_argument_iids: HashMap::new(),
@@ -955,9 +986,12 @@ impl PythonProjectionContext {
         for (identity, declaration_name) in declarations {
             let identity = self.normalize_identity(&identity);
             if self.reference_name(&identity) != declaration_name
-                && let Some(projection) = context.to_mut().projections.get_mut(&identity)
+                && self.shared.projections.contains_key(&identity)
             {
-                projection.reference_name = declaration_name;
+                context
+                    .to_mut()
+                    .local_reference_overrides
+                    .insert(identity, declaration_name);
             }
         }
         let mut symbols = BTreeMap::new();
@@ -1225,16 +1259,23 @@ impl PythonProjectionContext {
                 }
             })
             .collect::<Vec<_>>();
-        let reserved = self.projections.iter().flat_map(|(identity, projection)| {
-            [
-                projection.projected_name.clone(),
-                projection.reference_name.clone(),
-                legacy_projected_name(identity),
-                format!("IID_{}", projection.projected_name),
-            ]
-        });
-        self.implementation_helpers =
-            allocate_helpers(owners, reserved.chain(ambiguous_delegate_helpers), false);
+        let reserved = self
+            .shared
+            .projections
+            .iter()
+            .flat_map(|(identity, projection)| {
+                [
+                    projection.projected_name.clone(),
+                    projection.reference_name.clone(),
+                    legacy_projected_name(identity),
+                    format!("IID_{}", projection.projected_name),
+                ]
+            });
+        self.implementation_helpers = Arc::new(allocate_helpers(
+            owners,
+            reserved.chain(ambiguous_delegate_helpers),
+            false,
+        ));
     }
 
     pub fn implementation_helpers(&self, identity: &PythonTypeIdentity) -> &[ImplementationHelper] {
@@ -1346,16 +1387,11 @@ impl PythonProjectionContext {
         suffix: &str,
     ) -> String {
         let identity = self
-            .projections
-            .iter()
-            .find(|(identity, projection)| {
-                identity.namespace() == Some(interface.namespace.as_str())
-                    && projection.projected_name == interface.name
-            })
-            .map_or_else(
-                || interface.type_identity(),
-                |(identity, _)| identity.clone(),
-            );
+            .shared
+            .by_ns_and_projected_name
+            .get(&(interface.namespace.clone(), interface.name.clone()))
+            .cloned()
+            .unwrap_or_else(|| interface.type_identity());
         if let Some(helper) = self
             .implementation_helpers(&identity)
             .iter()
@@ -1363,24 +1399,23 @@ impl PythonProjectionContext {
         {
             return helper.name.clone();
         }
-        let names = allocate_helpers(
-            [HelperOwner {
+        let helpers = allocate_single_owner_helpers(
+            HelperOwner {
                 identity: identity.canonical_key(),
                 projected_name: interface.name.clone(),
                 qualified_name: semantic_qualifier(&identity),
                 helpers: interface_helpers(interface, true),
-            }],
-            self.projections
-                .values()
-                .map(|projection| projection.projected_name.clone()),
+            },
+            &self.shared.projected_name_set,
+            std::iter::empty(),
             false,
         );
-        names
-            .get(&identity.canonical_key())
-            .and_then(|helpers| helpers.iter().find(|helper| helper.key == key))
+        helpers
+            .into_iter()
+            .find(|helper| helper.key == key)
             .map_or_else(
                 || format!("{}{suffix}", interface.name),
-                |helper| helper.name.clone(),
+                |helper| helper.name,
             )
     }
 
@@ -1418,7 +1453,11 @@ impl PythonProjectionContext {
             }
             _ => identity.clone(),
         };
-        self.aliases.get(&identity).cloned().unwrap_or(identity)
+        self.shared
+            .aliases
+            .get(&identity)
+            .cloned()
+            .unwrap_or(identity)
     }
 
     pub fn identity_for_type(&self, typ: &TypeMeta) -> PythonTypeIdentity {
@@ -1426,7 +1465,8 @@ impl PythonProjectionContext {
     }
 
     pub fn contains_identity(&self, identity: &PythonTypeIdentity) -> bool {
-        self.projections
+        self.shared
+            .projections
             .contains_key(&self.normalize_identity(identity))
     }
 
@@ -1434,8 +1474,15 @@ impl PythonProjectionContext {
         self.contains_identity(&typ.type_identity())
     }
 
+    pub fn has_named_type(&self, namespace: &str, name: &str) -> bool {
+        self.shared
+            .known_named_types
+            .contains(&(namespace.to_string(), name.to_string()))
+    }
+
     pub fn known_full_names(&self) -> HashSet<String> {
-        self.projections
+        self.shared
+            .projections
             .keys()
             .filter_map(|identity| {
                 Some(format!(
@@ -1466,7 +1513,8 @@ impl PythonProjectionContext {
 
     pub fn projected_name(&self, identity: &PythonTypeIdentity) -> String {
         let identity = self.normalize_identity(identity);
-        self.projections
+        self.shared
+            .projections
             .get(&identity)
             .map(|projection| projection.projected_name.clone())
             .unwrap_or_else(|| legacy_projected_name(&identity))
@@ -1504,7 +1552,11 @@ impl PythonProjectionContext {
     }
 
     fn unaliased_reference_name(&self, identity: &PythonTypeIdentity) -> String {
-        self.projections
+        if let Some(override_name) = self.local_reference_overrides.get(identity) {
+            return override_name.clone();
+        }
+        self.shared
+            .projections
             .get(identity)
             .map(|projection| projection.reference_name.clone())
             .unwrap_or_else(|| self.projected_name(identity))
@@ -1516,7 +1568,8 @@ impl PythonProjectionContext {
 
     pub fn implementation_module(&self, identity: &PythonTypeIdentity) -> String {
         let identity = self.normalize_identity(identity);
-        self.projections
+        self.shared
+            .projections
             .get(&identity)
             .map(|projection| projection.implementation_module.clone())
             .unwrap_or_else(|| {
@@ -1565,6 +1618,7 @@ impl PythonProjectionContext {
         let identity = self.normalize_identity(identity);
         let mut segments = python_namespace_segments(identity.namespace().unwrap_or_default());
         let module = self
+            .shared
             .projections
             .get(&identity)
             .map(|projection| projection.public_module.clone())
@@ -1593,7 +1647,8 @@ impl PythonProjectionContext {
     }
 
     pub fn root_name_is_unambiguous(&self, identity: &PythonTypeIdentity) -> bool {
-        self.compatibility_counts
+        self.shared
+            .compatibility_counts
             .get(&legacy_projected_name(identity))
             .copied()
             .unwrap_or_default()

@@ -651,7 +651,9 @@ fn class_reserved_names(class: &ClassMeta, context: &PythonProjectionContext) ->
             "enqueue_with_priority_async".to_string(),
         ]);
     }
-    if winui::resolve_application_bootstrap(class, &context.known_full_names()).is_some() {
+    if winui::resolve_application_bootstrap_with(class, |ns, name| context.has_named_type(ns, name))
+        .is_some()
+    {
         names.extend([
             "create".to_string(),
             "create_with_metadata_provider".to_string(),

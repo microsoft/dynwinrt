@@ -172,6 +172,63 @@ mod generic_dependency_tests {
         assert_eq!(actual, expected);
         assert_eq!(actual.len(), 6);
     }
+
+    #[test]
+    fn delegate_projection_emits_deterministic_sorted_sibling_imports() {
+        let context = JavaScriptProjectionContext::default();
+        let make_class = |name: &str| TypeMeta::RuntimeClass {
+            namespace: "Example.Ui".into(),
+            name: name.into(),
+            default_interface: None,
+        };
+        let iface = InterfaceMeta {
+            namespace: "Example.Ui".into(),
+            name: "TwoArgHandler".into(),
+            iid: "11111111-1111-1111-1111-111111111111".into(),
+            methods: vec![
+                MethodMeta {
+                    name: ".ctor".into(),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "Invoke".into(),
+                    vtable_index: 3,
+                    params: vec![
+                        ParamMeta {
+                            name: "z".into(),
+                            typ: make_class("Zebra"),
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "a".into(),
+                            typ: make_class("Alpha"),
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "m".into(),
+                            typ: make_class("Middle"),
+                            direction: ParamDirection::In,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let known = HashSet::from(["Alpha".into(), "Middle".into(), "Zebra".into()]);
+        let expected = vec!["./Alpha.js", "./Middle.js", "./Zebra.js"];
+        for _ in 0..16 {
+            let projected =
+                project_delegate(&context, &iface, &known, &HashMap::new(), &HashMap::new());
+            let sibling_imports: Vec<&str> = projected
+                .imports
+                .iter()
+                .filter(|imp| !imp.is_runtime_package && !imp.dts_only)
+                .map(|imp| imp.from.as_str())
+                .collect();
+            assert_eq!(sibling_imports, expected);
+        }
+    }
 }
 
 fn collect_used_generics_from_class(
@@ -2323,7 +2380,11 @@ fn project_delegate_with_names(
         }
     }
 
-    for reference in collect_iface_type_imports(iface) {
+    let type_imports = collect_iface_type_imports(iface);
+    let mut sorted_imports: Vec<_> = type_imports.iter().collect();
+    sorted_imports
+        .sort_by(|a, b| (&a.namespace, &a.name, &a.kind).cmp(&(&b.namespace, &b.name, &b.kind)));
+    for reference in sorted_imports {
         if known_types.contains(&reference.name)
             && reference.name != iface.name
             && !delegate_sigs.contains_key(&reference.name)

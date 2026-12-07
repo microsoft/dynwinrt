@@ -20,12 +20,22 @@ pub struct MemberDoc {
     pub param_docs: HashMap<String, String>,
 }
 
+#[derive(Debug, Clone)]
+enum MethodPrefixEntry {
+    Unique(String),
+    Ambiguous,
+}
+
 /// In-memory store of all XML docs parsed from sibling `*.xml` files.
 #[derive(Debug, Default)]
 pub struct DocTable {
     /// All entries, keyed by the full member name verbatim from XML
     /// (e.g. `T:NS.Class`, `M:NS.Class.Method(sig)`).
     members: HashMap<String, MemberDoc>,
+    /// Secondary index mapping `M:NS.Type.Method` to the sole parameterized
+    /// overload key `M:NS.Type.Method(...)` or `Ambiguous` when multiple
+    /// overloads share that base name.
+    method_by_base: HashMap<String, MethodPrefixEntry>,
 }
 
 impl DocTable {
@@ -136,6 +146,7 @@ impl DocTable {
                         _ => {}
                     }
                 }
+                self.record_method_prefix(&name);
                 self.members.insert(name, md);
             }
         }
@@ -171,8 +182,35 @@ impl DocTable {
                         _ => {}
                     }
                 }
+                self.record_method_prefix(&name);
                 self.members.insert(name, md);
             }
+        }
+    }
+
+    fn record_method_prefix(&mut self, full_key: &str) {
+        if !full_key.starts_with("M:") {
+            return;
+        }
+        let Some(paren_idx) = full_key.find('(') else {
+            return;
+        };
+        let base = &full_key[..paren_idx];
+        match self.method_by_base.get_mut(base) {
+            None => {
+                self.method_by_base.insert(
+                    base.to_string(),
+                    MethodPrefixEntry::Unique(full_key.to_string()),
+                );
+            }
+            Some(entry @ MethodPrefixEntry::Unique(_)) => {
+                if let MethodPrefixEntry::Unique(existing) = entry
+                    && existing.as_str() != full_key
+                {
+                    *entry = MethodPrefixEntry::Ambiguous;
+                }
+            }
+            Some(MethodPrefixEntry::Ambiguous) => {}
         }
     }
 
@@ -193,17 +231,12 @@ impl DocTable {
         // generic/parameterized type encoding (e.g. IVectorView`1 vs IVectorView{T}).
         // Only used when exact match fails and there is exactly one candidate.
         .or_else(|| {
-            let prefix = format!("M:{}(", full_name);
-            let candidates: Vec<_> = self
-                .members
-                .iter()
-                .filter(|(k, _)| k.starts_with(&prefix))
-                .collect();
-            if candidates.len() == 1 {
-                Some(candidates[0].1)
+            let base = format!("M:{}", full_name);
+            if let Some(MethodPrefixEntry::Unique(key)) = self.method_by_base.get(&base) {
+                self.members.get(key)
             } else {
                 // Also try without signature at all
-                self.members.get(&format!("M:{}", full_name))
+                self.members.get(&base)
             }
         })
     }
@@ -637,5 +670,39 @@ mod tests {
     fn load_from_missing_path() {
         let t = DocTable::load_from_winmd_paths(&["C:/nonexistent/file.winmd".into()]);
         assert!(t.is_empty());
+    }
+
+    #[test]
+    fn lookup_method_prefix_fallback_and_overwrite_stability() {
+        let mut t = mk(r#"<doc><members>
+            <member name="M:A.B.Single(IVectorView{System.String})"><summary>Single overload.</summary></member>
+            <member name="M:A.B.Multi(System.Int32)"><summary>First.</summary></member>
+            <member name="M:A.B.Multi(System.String)"><summary>Second.</summary></member>
+            <member name="M:A.B.Multi"><summary>Unsignatured fallback.</summary></member>
+        </members></doc>"#);
+
+        // Unique prefix fallback matches when signature encoding differs.
+        assert_eq!(
+            t.lookup_method("A.B.Single", "(IVectorView`1)")
+                .and_then(|d| d.summary.as_deref()),
+            Some("Single overload.")
+        );
+
+        // Re-ingesting the same key must not mark the prefix ambiguous.
+        t.ingest_xml(r#"<doc><members>
+            <member name="M:A.B.Single(IVectorView{System.String})"><summary>Updated.</summary></member>
+        </members></doc>"#);
+        assert_eq!(
+            t.lookup_method("A.B.Single", "(IVectorView`1)")
+                .and_then(|d| d.summary.as_deref()),
+            Some("Updated.")
+        );
+
+        // Ambiguous overloads fall back to the unsignatured entry (or None if absent).
+        assert_eq!(
+            t.lookup_method("A.B.Multi", "(System.Double)")
+                .and_then(|d| d.summary.as_deref()),
+            Some("Unsignatured fallback.")
+        );
     }
 }

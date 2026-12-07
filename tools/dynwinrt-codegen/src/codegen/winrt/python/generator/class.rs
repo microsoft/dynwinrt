@@ -58,14 +58,26 @@ pub fn generate_class<'a>(
     let used_structs = collect_used_structs_from_class_and_callbacks(class);
     let context = context.for_class_module(class, &used_structs);
     let context = context.as_ref();
+    let plan = ClassMemberPlan::new(class, context);
+    generate_class_with_plan(context, class, shared_iids, &used_structs, &plan)
+}
+
+pub(crate) fn generate_class_with_plan<'a>(
+    context: &PythonProjectionContext,
+    class: &'a ClassMeta,
+    shared_iids: &HashSet<String>,
+    used_structs: &[TypeMeta],
+    plan: &ClassMemberPlan<'a>,
+) -> String {
     let collection_iface = class_interface(class);
     let collection_kind = collection_iface.and_then(interface_kind);
     let input_contract = CollectionInputContract::for_class(class);
     let non_null_json = collection_iface
         .zip(collection_kind)
         .and_then(|(iface, kind)| non_null_json_collection(kind, &iface.generic_args));
-    let known_full_names = context.known_full_names();
-    let winui_bootstrap = winui::resolve_application_bootstrap(class, &known_full_names);
+    let winui_bootstrap = winui::resolve_application_bootstrap_with(class, |ns, name| {
+        context.has_named_type(ns, name)
+    });
     let collection_uses_default = collection_iface.is_some_and(|collection_iface| {
         class
             .default_interface
@@ -81,7 +93,6 @@ pub fn generate_class<'a>(
     };
     let projectable = super::super::has_projectable_default_interface(class);
     let native_projectable = super::super::has_native_projector(class);
-    let plan = ClassMemberPlan::new(class, context);
     let ctor_candidates = build_ctor_candidates(context, class, &plan.statics);
     let has_composable_ctor = ctor_candidates
         .iter()
@@ -286,7 +297,7 @@ pub fn generate_class<'a>(
 
     // Struct helpers
     if !context.is_packaged() {
-        for s in &used_structs {
+        for s in used_structs {
             body.push_str(&generate_struct_helpers(context, s));
             body.push('\n');
         }

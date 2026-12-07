@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -447,194 +448,444 @@ impl ClassMeta {
     }
 }
 
-/// Collect every named type that appears in a WinRT method signature, including
-/// types nested inside arrays and parameterized types.
-pub fn method_signature_type_names(winmd_paths: &str) -> Result<HashSet<(String, String)>, String> {
-    fn collect(typ: &windows_metadata::Type, names: &mut HashSet<(String, String)>) {
-        match typ {
-            windows_metadata::Type::Name(name) => {
-                names.insert((name.namespace.clone(), name.name.clone()));
-                for generic in &name.generics {
-                    collect(generic, names);
-                }
-            }
-            windows_metadata::Type::Array(inner)
-            | windows_metadata::Type::ArrayRef(inner)
-            | windows_metadata::Type::ConstRef(inner)
-            | windows_metadata::Type::PtrMut(inner, _)
-            | windows_metadata::Type::PtrConst(inner, _)
-            | windows_metadata::Type::ArrayFixed(inner, _) => collect(inner, names),
-            _ => {}
+#[derive(Default)]
+struct ParseCaches {
+    interfaces: HashMap<(String, String), Option<InterfaceMeta>>,
+    parameterized_interfaces:
+        HashMap<(String, String, String, String, Vec<TypeMeta>), Option<InterfaceMeta>>,
+    named_types: HashMap<(String, String), TypeMeta>,
+    piids: HashMap<(String, String), String>,
+}
+
+#[derive(Clone, Copy)]
+struct ParseContext<'a> {
+    index: &'a reader::Index,
+    caches: Option<&'a RefCell<ParseCaches>>,
+}
+
+impl<'a> ParseContext<'a> {
+    fn uncached(index: &'a reader::Index) -> Self {
+        Self {
+            index,
+            caches: None,
+        }
+    }
+}
+
+/// Reusable WinMD metadata session that loads `windows_metadata::reader::Index`
+/// once, buckets TypeDefs by namespace, and memoizes repeated interface,
+/// parameterized-interface, struct, enum, and named-type parses across deep
+/// inheritance hierarchies and multi-namespace generation.
+pub struct MetadataSession {
+    index: reader::Index,
+    by_namespace: OnceCell<HashMap<String, Vec<String>>>,
+    ambiguous_named_types: OnceCell<HashSet<String>>,
+    method_signature_types: OnceCell<Result<HashSet<(String, String)>, String>>,
+    caches: RefCell<ParseCaches>,
+}
+
+impl MetadataSession {
+    pub fn open(winmd_paths: &str) -> Option<Self> {
+        load_index(winmd_paths).map(Self::from_index)
+    }
+
+    pub fn from_index(index: reader::Index) -> Self {
+        Self {
+            index,
+            by_namespace: OnceCell::new(),
+            ambiguous_named_types: OnceCell::new(),
+            method_signature_types: OnceCell::new(),
+            caches: RefCell::new(ParseCaches::default()),
         }
     }
 
-    let index = load_index(winmd_paths)
-        .ok_or_else(|| "Failed to load metadata method signatures".to_string())?;
-    let mut names = HashSet::new();
-    for def in index.all() {
-        if !def
-            .flags()
-            .contains(windows_metadata::TypeAttributes::WindowsRuntime)
-        {
-            continue;
-        }
-        let generics = def
-            .generic_params()
-            .enumerate()
-            .map(|(index, _)| {
-                u16::try_from(index)
-                    .map(windows_metadata::Type::Generic)
-                    .map_err(|_| {
-                        format!(
-                            "Generic parameter index exceeds u16 for {}.{}",
-                            def.namespace(),
-                            def.name()
-                        )
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        for method in def.methods() {
-            let signature = method.signature(&generics);
-            collect(&signature.return_type, &mut names);
-            for typ in &signature.types {
-                collect(typ, &mut names);
-            }
+    pub(crate) fn index(&self) -> &reader::Index {
+        &self.index
+    }
+
+    fn ctx(&self) -> ParseContext<'_> {
+        ParseContext {
+            index: &self.index,
+            caches: Some(&self.caches),
         }
     }
-    Ok(names)
+
+    fn namespace_buckets(&self) -> &HashMap<String, Vec<String>> {
+        self.by_namespace.get_or_init(|| {
+            let mut buckets: HashMap<String, HashSet<String>> = HashMap::new();
+            for def in self.index.all() {
+                let ns = def.namespace();
+                if ns.is_empty() {
+                    continue;
+                }
+                let key = def.name().split('`').next().unwrap_or(def.name());
+                buckets
+                    .entry(ns.to_string())
+                    .or_default()
+                    .insert(key.to_string());
+            }
+            buckets
+                .into_iter()
+                .map(|(ns, keys)| {
+                    let mut sorted: Vec<String> = keys.into_iter().collect();
+                    sorted.sort();
+                    (ns, sorted)
+                })
+                .collect()
+        })
+    }
+
+    pub(crate) fn defs_in_namespace(
+        &self,
+        namespace: &str,
+    ) -> impl Iterator<Item = reader::TypeDef<'_>> {
+        let keys = self
+            .namespace_buckets()
+            .get(namespace)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        keys.iter()
+            .flat_map(move |key| self.index.get(namespace, key))
+    }
+
+    pub fn list_namespaces(&self) -> Vec<String> {
+        let mut sorted: Vec<String> = self.namespace_buckets().keys().cloned().collect();
+        sorted.sort();
+        sorted
+    }
+
+    pub fn ambiguous_named_type_names(&self) -> &HashSet<String> {
+        self.ambiguous_named_types.get_or_init(|| {
+            let mut identities = HashMap::<String, HashSet<(String, TypeIdentityKind)>>::new();
+            for def in self.index.all() {
+                let namespace = def.namespace();
+                if namespace.is_empty() {
+                    continue;
+                }
+                let name = def.name().split('`').next().unwrap_or(def.name());
+                let kind = match def.extends() {
+                    Some(base) if base.namespace() == "System" && base.name() == "Enum" => {
+                        TypeIdentityKind::Enum
+                    }
+                    Some(base) if base.namespace() == "System" && base.name() == "ValueType" => {
+                        TypeIdentityKind::Struct
+                    }
+                    Some(base)
+                        if base.namespace() == "System"
+                            && matches!(base.name(), "Delegate" | "MulticastDelegate") =>
+                    {
+                        TypeIdentityKind::Delegate
+                    }
+                    Some(_) => TypeIdentityKind::Class,
+                    None => TypeIdentityKind::Interface,
+                };
+                identities
+                    .entry(name.to_string())
+                    .or_default()
+                    .insert((namespace.to_string(), kind));
+            }
+            identities
+                .into_iter()
+                .filter(|(_, identities)| identities.len() > 1)
+                .map(|(name, _)| name)
+                .collect()
+        })
+    }
+
+    pub fn method_signature_type_names(&self) -> Result<&HashSet<(String, String)>, String> {
+        let result = self.method_signature_types.get_or_init(|| {
+            fn collect(typ: &windows_metadata::Type, names: &mut HashSet<(String, String)>) {
+                match typ {
+                    windows_metadata::Type::Name(name) => {
+                        names.insert((name.namespace.clone(), name.name.clone()));
+                        for generic in &name.generics {
+                            collect(generic, names);
+                        }
+                    }
+                    windows_metadata::Type::Array(inner)
+                    | windows_metadata::Type::ArrayRef(inner)
+                    | windows_metadata::Type::ConstRef(inner)
+                    | windows_metadata::Type::PtrMut(inner, _)
+                    | windows_metadata::Type::PtrConst(inner, _)
+                    | windows_metadata::Type::ArrayFixed(inner, _) => collect(inner, names),
+                    _ => {}
+                }
+            }
+
+            let mut names = HashSet::new();
+            for def in self.index.all() {
+                if !def
+                    .flags()
+                    .contains(windows_metadata::TypeAttributes::WindowsRuntime)
+                {
+                    continue;
+                }
+                let generics = def
+                    .generic_params()
+                    .enumerate()
+                    .map(|(index, _)| {
+                        u16::try_from(index)
+                            .map(windows_metadata::Type::Generic)
+                            .map_err(|_| {
+                                format!(
+                                    "Generic parameter index exceeds u16 for {}.{}",
+                                    def.namespace(),
+                                    def.name()
+                                )
+                            })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                for method in def.methods() {
+                    let signature = method.signature(&generics);
+                    collect(&signature.return_type, &mut names);
+                    for typ in &signature.types {
+                        collect(typ, &mut names);
+                    }
+                }
+            }
+            Ok(names)
+        });
+        result.as_ref().map_err(Clone::clone)
+    }
+
+    pub fn is_runtime_class(&self, namespace: &str, name: &str) -> bool {
+        self.index
+            .get(namespace, name)
+            .any(|def| def.name() == name && is_runtime_class_def(&def))
+    }
+
+    pub fn parse_class(&self, namespace: &str, name: &str) -> Option<ClassMeta> {
+        parse_class_from_ctx(self.ctx(), namespace, name)
+    }
+
+    pub fn parse_namespace(&self, namespace: &str) -> Vec<ClassMeta> {
+        let ctx = self.ctx();
+        let mut classes = Vec::new();
+        for def in self.defs_in_namespace(namespace) {
+            if !is_runtime_class_def(&def) {
+                continue;
+            }
+            if let Some(class) = parse_class_from_ctx(ctx, namespace, def.name()) {
+                classes.push(class);
+            }
+        }
+        classes
+    }
+
+    pub fn parse_interfaces(&self, namespace: &str) -> Vec<InterfaceMeta> {
+        let ctx = self.ctx();
+        let mut interfaces = Vec::new();
+        for def in self.defs_in_namespace(namespace) {
+            if let Some(iface) = parse_public_interface_from_def(ctx, &def) {
+                interfaces.push(iface);
+            }
+        }
+        interfaces
+    }
+
+    pub fn parse_public_interface(&self, namespace: &str, name: &str) -> Option<InterfaceMeta> {
+        let def = self.index.get(namespace, name).next()?;
+        parse_public_interface_from_def(self.ctx(), &def)
+    }
+
+    pub fn parse_delegate(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<InterfaceMeta>, String> {
+        let Some(def) = self.index.get(namespace, name).next() else {
+            return Ok(None);
+        };
+        if !is_delegate_definition(&def) {
+            return Ok(None);
+        }
+        parse_delegate_from_def(self.ctx(), &def).map(Some)
+    }
+
+    pub fn parse_delegates(&self, namespace: &str) -> Result<Vec<InterfaceMeta>, String> {
+        let ctx = self.ctx();
+        self.defs_in_namespace(namespace)
+            .filter(|def| {
+                is_delegate_definition(def)
+                    && def
+                        .flags()
+                        .contains(windows_metadata::TypeAttributes::WindowsRuntime)
+                    && def
+                        .flags()
+                        .contains(windows_metadata::TypeAttributes::Public)
+                    && !def.flags().is_nested()
+                    && !def.name().starts_with('<')
+                    && def.generic_params().next().is_none()
+            })
+            .map(|def| parse_delegate_from_def(ctx, &def))
+            .collect()
+    }
+
+    pub fn parse_enums(&self, namespace: &str) -> Vec<TypeMeta> {
+        let mut enums = Vec::new();
+        for def in self.defs_in_namespace(namespace) {
+            if def.name().starts_with('<') {
+                continue;
+            }
+            if let Some(extends) = def.extends() {
+                if extends.namespace() == "System" && extends.name() == "Enum" {
+                    enums.push(parse_enum_def(&def));
+                }
+            }
+        }
+        enums
+    }
+
+    pub fn parse_structs(&self, namespace: &str) -> Vec<TypeMeta> {
+        let ctx = self.ctx();
+        let mut structs = Vec::new();
+        for def in self.defs_in_namespace(namespace) {
+            if !is_winrt_struct_def(&def) {
+                continue;
+            }
+            structs.push(parse_struct_def(ctx, &def));
+        }
+        structs.sort_by(|left, right| match (left, right) {
+            (TypeMeta::Struct { name: a, .. }, TypeMeta::Struct { name: b, .. }) => a.cmp(b),
+            _ => std::cmp::Ordering::Equal,
+        });
+        structs
+    }
+
+    pub fn parse_struct(&self, namespace: &str, name: &str) -> Option<TypeMeta> {
+        let def = self.index.get(namespace, name).next()?;
+        is_winrt_struct_def(&def).then(|| parse_struct_def(self.ctx(), &def))
+    }
+
+    pub fn resolve_dependencies(
+        &self,
+        classes: &[ClassMeta],
+        existing_interfaces: &[InterfaceMeta],
+        existing_enums: &[TypeMeta],
+    ) -> ResolvedDeps {
+        resolve_dependencies_with_session_impl(
+            self,
+            classes,
+            existing_interfaces,
+            existing_enums,
+            &[],
+            false,
+            false,
+            true,
+            |_| Vec::new(),
+        )
+    }
+
+    pub fn resolve_dependencies_with_projection(
+        &self,
+        classes: &[ClassMeta],
+        existing_interfaces: &[InterfaceMeta],
+        existing_enums: &[TypeMeta],
+        projection_dependencies: fn(&InterfaceMeta) -> Vec<TypeMeta>,
+    ) -> ResolvedDeps {
+        resolve_dependencies_with_session_impl(
+            self,
+            classes,
+            existing_interfaces,
+            existing_enums,
+            &[],
+            false,
+            true,
+            true,
+            projection_dependencies,
+        )
+    }
+
+    pub fn resolve_python_dependencies_with_structs(
+        &self,
+        classes: &[ClassMeta],
+        existing_interfaces: &[InterfaceMeta],
+        existing_enums: &[TypeMeta],
+        existing_structs: &[TypeMeta],
+    ) -> ResolvedDeps {
+        resolve_dependencies_with_session_impl(
+            self,
+            classes,
+            existing_interfaces,
+            existing_enums,
+            existing_structs,
+            true,
+            true,
+            true,
+            python_projection_dependencies,
+        )
+    }
+}
+
+fn is_runtime_class_def(def: &reader::TypeDef) -> bool {
+    // Skip CLR projection types (e.g. "<CLR>AdaptiveTextStyle") — .NET interop internals
+    if def.name().starts_with('<') {
+        return false;
+    }
+    let Some(extends) = def.extends() else {
+        return false;
+    };
+    // A WinRT runtime class either extends System.Object directly or extends
+    // another WinRT class (WinUI XAML classes: Button -> ButtonBase ->
+    // ContentControl -> ... -> UIElement -> DependencyObject). Filter out
+    // structs/enums/interfaces (which extend System.ValueType, System.Enum,
+    // or nothing) but keep any class that extends a real WinRT type.
+    let extends_system_object = extends.namespace() == "System" && extends.name() == "Object";
+    let extends_winrt_class = !matches!(
+        (extends.namespace(), extends.name()),
+        ("System", "Object")
+            | ("System", "ValueType")
+            | ("System", "Enum")
+            | ("System", "Delegate")
+            | ("System", "MulticastDelegate")
+            | ("System", _)
+    );
+    extends_system_object || extends_winrt_class
+}
+
+/// Collect every named type that appears in a WinRT method signature, including
+/// types nested inside arrays and parameterized types.
+pub fn method_signature_type_names(winmd_paths: &str) -> Result<HashSet<(String, String)>, String> {
+    let session = MetadataSession::open(winmd_paths)
+        .ok_or_else(|| "Failed to load metadata method signatures".to_string())?;
+    session.method_signature_type_names().cloned()
 }
 
 /// List all unique namespaces found in the given winmd files.
 pub fn list_namespaces(winmd_paths: &str) -> Vec<String> {
-    let index = match load_index(winmd_paths) {
-        Some(idx) => idx,
-        None => return Vec::new(),
-    };
-    let mut namespaces: HashSet<String> = HashSet::new();
-    for def in index.all() {
-        let ns = def.namespace();
-        if !ns.is_empty() {
-            namespaces.insert(ns.to_string());
-        }
-    }
-    let mut sorted: Vec<String> = namespaces.into_iter().collect();
-    sorted.sort();
-    sorted
+    MetadataSession::open(winmd_paths)
+        .map(|session| session.list_namespaces())
+        .unwrap_or_default()
 }
 
 /// Return named type short names that identify more than one semantic type in
 /// the loaded metadata graph.
 pub fn ambiguous_named_type_names(winmd_paths: &str) -> HashSet<String> {
-    let Some(index) = load_index(winmd_paths) else {
-        return HashSet::new();
-    };
-    let mut identities = HashMap::<String, HashSet<(String, TypeIdentityKind)>>::new();
-    for def in index.all() {
-        let namespace = def.namespace();
-        if namespace.is_empty() {
-            continue;
-        }
-        let name = def.name().split('`').next().unwrap_or(def.name());
-        let kind = match def.extends() {
-            Some(base) if base.namespace() == "System" && base.name() == "Enum" => {
-                TypeIdentityKind::Enum
-            }
-            Some(base) if base.namespace() == "System" && base.name() == "ValueType" => {
-                TypeIdentityKind::Struct
-            }
-            Some(base)
-                if base.namespace() == "System"
-                    && matches!(base.name(), "Delegate" | "MulticastDelegate") =>
-            {
-                TypeIdentityKind::Delegate
-            }
-            Some(_) => TypeIdentityKind::Class,
-            None => TypeIdentityKind::Interface,
-        };
-        identities
-            .entry(name.to_string())
-            .or_default()
-            .insert((namespace.to_string(), kind));
-    }
-    identities
-        .into_iter()
-        .filter(|(_, identities)| identities.len() > 1)
-        .map(|(name, _)| name)
-        .collect()
+    MetadataSession::open(winmd_paths)
+        .map(|session| session.ambiguous_named_type_names().clone())
+        .unwrap_or_default()
 }
 
 /// Parse a WinMD file and extract metadata for a single RuntimeClass.
 /// Accepts multiple winmd paths separated by ';'.
 pub fn parse_class(winmd_paths: &str, namespace: &str, name: &str) -> Option<ClassMeta> {
-    let index = load_index(winmd_paths)?;
-    parse_class_from_index(&index, namespace, name)
+    MetadataSession::open(winmd_paths)?.parse_class(namespace, name)
 }
 
 /// Parse all RuntimeClasses in a given namespace.
 pub fn parse_namespace(winmd_paths: &str, namespace: &str) -> Vec<ClassMeta> {
-    let index = match load_index(winmd_paths) {
-        Some(idx) => idx,
-        None => return Vec::new(),
-    };
-
-    let mut classes = Vec::new();
-    for def in index.all() {
-        if def.namespace() != namespace {
-            continue;
-        }
-        // Skip CLR projection types (e.g. "<CLR>AdaptiveTextStyle") — .NET interop internals
-        if def.name().starts_with('<') {
-            continue;
-        }
-        let extends = match def.extends() {
-            Some(e) => e,
-            None => continue,
-        };
-        // A WinRT runtime class either extends System.Object directly or extends
-        // another WinRT class (WinUI XAML classes: Button -> ButtonBase ->
-        // ContentControl -> ... -> UIElement -> DependencyObject). Filter out
-        // structs/enums/interfaces (which extend System.ValueType, System.Enum,
-        // or nothing) but keep any class that extends a real WinRT type.
-        let extends_system_object = extends.namespace() == "System" && extends.name() == "Object";
-        let extends_winrt_class = !matches!(
-            (extends.namespace(), extends.name()),
-            ("System", "Object")
-                | ("System", "ValueType")
-                | ("System", "Enum")
-                | ("System", "Delegate")
-                | ("System", "MulticastDelegate")
-                | ("System", _)
-        );
-        if !extends_system_object && !extends_winrt_class {
-            continue;
-        }
-
-        if let Some(class) = parse_class_from_index(&index, namespace, def.name()) {
-            classes.push(class);
-        }
-    }
-    classes
+    MetadataSession::open(winmd_paths)
+        .map(|session| session.parse_namespace(namespace))
+        .unwrap_or_default()
 }
 
 /// Parse public (non-exclusive) interfaces in a namespace.
 /// Exclusive interfaces (prefixed with I and paired with a RuntimeClass) are skipped
 /// since they are implementation details. We only generate public-facing interfaces.
 pub fn parse_interfaces(winmd_paths: &str, namespace: &str) -> Vec<InterfaceMeta> {
-    let index = match load_index(winmd_paths) {
-        Some(idx) => idx,
-        None => return Vec::new(),
-    };
-
-    let mut interfaces = Vec::new();
-    for def in index.all() {
-        if def.namespace() != namespace {
-            continue;
-        }
-        if let Some(iface) = parse_public_interface_from_def(&index, &def) {
-            interfaces.push(iface);
-        }
-    }
-    interfaces
+    MetadataSession::open(winmd_paths)
+        .map(|session| session.parse_interfaces(namespace))
+        .unwrap_or_default()
 }
 
 /// Parse one public interface without interpreting unrelated types in its namespace.
@@ -643,13 +894,11 @@ pub fn parse_public_interface(
     namespace: &str,
     name: &str,
 ) -> Option<InterfaceMeta> {
-    let index = load_index(winmd_paths)?;
-    let def = index.get(namespace, name).next()?;
-    parse_public_interface_from_def(&index, &def)
+    MetadataSession::open(winmd_paths)?.parse_public_interface(namespace, name)
 }
 
 fn parse_public_interface_from_def(
-    index: &reader::Index,
+    ctx: ParseContext<'_>,
     def: &reader::TypeDef,
 ) -> Option<InterfaceMeta> {
     if def.name().starts_with('<')
@@ -660,7 +909,7 @@ fn parse_public_interface_from_def(
     {
         return None;
     }
-    parse_interface(index, def.namespace(), def.name())
+    parse_interface(ctx, def.namespace(), def.name())
 }
 
 /// Parse a non-generic WinRT delegate root through the interface dependency pipeline.
@@ -670,38 +919,16 @@ pub fn parse_delegate(
     namespace: &str,
     name: &str,
 ) -> Result<Option<InterfaceMeta>, String> {
-    let index = load_index(winmd_paths)
+    let session = MetadataSession::open(winmd_paths)
         .ok_or_else(|| "Failed to load WinRT delegate metadata".to_string())?;
-    let Some(def) = index.get(namespace, name).next() else {
-        return Ok(None);
-    };
-    if !is_delegate_definition(&def) {
-        return Ok(None);
-    }
-    parse_delegate_from_def(&index, &def).map(Some)
+    session.parse_delegate(namespace, name)
 }
 
 /// Parse public, non-generic WinRT delegates selected by a namespace root.
 pub fn parse_delegates(winmd_paths: &str, namespace: &str) -> Result<Vec<InterfaceMeta>, String> {
-    let index = load_index(winmd_paths)
+    let session = MetadataSession::open(winmd_paths)
         .ok_or_else(|| "Failed to load WinRT delegate metadata".to_string())?;
-    index
-        .all()
-        .filter(|def| {
-            def.namespace() == namespace
-                && is_delegate_definition(def)
-                && def
-                    .flags()
-                    .contains(windows_metadata::TypeAttributes::WindowsRuntime)
-                && def
-                    .flags()
-                    .contains(windows_metadata::TypeAttributes::Public)
-                && !def.flags().is_nested()
-                && !def.name().starts_with('<')
-                && def.generic_params().next().is_none()
-        })
-        .map(|def| parse_delegate_from_def(&index, &def))
-        .collect()
+    session.parse_delegates(namespace)
 }
 
 fn is_delegate_definition(def: &reader::TypeDef) -> bool {
@@ -711,7 +938,7 @@ fn is_delegate_definition(def: &reader::TypeDef) -> bool {
 }
 
 fn parse_delegate_from_def(
-    index: &reader::Index,
+    ctx: ParseContext<'_>,
     def: &reader::TypeDef,
 ) -> Result<InterfaceMeta, String> {
     use windows_metadata::{Type, TypeAttributes, Value};
@@ -771,41 +998,23 @@ fn parse_delegate_from_def(
     let mut contract = InterfaceImplementationMetadata::default();
     collect_implementation_delegates(
         &Type::named(def.namespace(), def.name()),
-        index,
+        ctx,
         &[],
         &mut contract,
     );
     if !contract.diagnostics.is_empty() {
         return Err(invalid(&contract.diagnostics.join("; ")));
     }
-    parse_interface(index, def.namespace(), def.name())
+    parse_interface(ctx, def.namespace(), def.name())
         .filter(InterfaceMeta::is_delegate)
         .ok_or_else(|| invalid("could not parse delegate metadata"))
 }
 
 /// Parse enums in a namespace.
 pub fn parse_enums(winmd_paths: &str, namespace: &str) -> Vec<TypeMeta> {
-    let index = match load_index(winmd_paths) {
-        Some(idx) => idx,
-        None => return Vec::new(),
-    };
-
-    let mut enums = Vec::new();
-    for def in index.all() {
-        if def.namespace() != namespace {
-            continue;
-        }
-        // Skip CLR projection types
-        if def.name().starts_with('<') {
-            continue;
-        }
-        if let Some(extends) = def.extends() {
-            if extends.namespace() == "System" && extends.name() == "Enum" {
-                enums.push(parse_enum_def(&def));
-            }
-        }
-    }
-    enums
+    MetadataSession::open(winmd_paths)
+        .map(|session| session.parse_enums(namespace))
+        .unwrap_or_default()
 }
 
 fn is_winrt_struct_def(def: &reader::TypeDef) -> bool {
@@ -826,7 +1035,7 @@ fn is_winrt_struct_def(def: &reader::TypeDef) -> bool {
         .is_some_and(|base| base.namespace() == "System" && base.name() == "ValueType")
 }
 
-fn parse_struct_def(index: &reader::Index, def: &reader::TypeDef) -> TypeMeta {
+fn parse_struct_def(ctx: ParseContext<'_>, def: &reader::TypeDef) -> TypeMeta {
     let fields = def
         .fields()
         .filter(|field| {
@@ -836,7 +1045,7 @@ fn parse_struct_def(index: &reader::Index, def: &reader::TypeDef) -> TypeMeta {
         })
         .map(|field| crate::types::FieldMeta {
             name: field.name().to_string(),
-            typ: map_winmd_type(&field.ty(), index),
+            typ: map_winmd_type(&field.ty(), ctx),
         })
         .collect();
     TypeMeta::Struct {
@@ -849,30 +1058,14 @@ fn parse_struct_def(index: &reader::Index, def: &reader::TypeDef) -> TypeMeta {
 /// Parse public WinRT structs in a namespace (excluding API contract marker
 /// structs and `Windows.Foundation.HResult`).
 pub fn parse_structs(winmd_paths: &str, namespace: &str) -> Vec<TypeMeta> {
-    let index = match load_index(winmd_paths) {
-        Some(idx) => idx,
-        None => return Vec::new(),
-    };
-
-    let mut structs = Vec::new();
-    for def in index.all() {
-        if def.namespace() != namespace || !is_winrt_struct_def(&def) {
-            continue;
-        }
-        structs.push(parse_struct_def(&index, &def));
-    }
-    structs.sort_by(|left, right| match (left, right) {
-        (TypeMeta::Struct { name: a, .. }, TypeMeta::Struct { name: b, .. }) => a.cmp(b),
-        _ => std::cmp::Ordering::Equal,
-    });
-    structs
+    MetadataSession::open(winmd_paths)
+        .map(|session| session.parse_structs(namespace))
+        .unwrap_or_default()
 }
 
 /// Parse a single public WinRT struct by namespace and name.
 pub fn parse_struct(winmd_paths: &str, namespace: &str, name: &str) -> Option<TypeMeta> {
-    let index = load_index(winmd_paths)?;
-    let def = index.get(namespace, name).next()?;
-    is_winrt_struct_def(&def).then(|| parse_struct_def(&index, &def))
+    MetadataSession::open(winmd_paths)?.parse_struct(namespace, name)
 }
 
 /// Collect all type references from a class (both same-namespace and cross-namespace).
@@ -1026,16 +1219,39 @@ fn resolve_dependencies_impl(
     preserve_semantic_identity: bool,
     projection_dependencies: fn(&InterfaceMeta) -> Vec<TypeMeta>,
 ) -> ResolvedDeps {
-    let index = match load_index(winmd_paths) {
-        Some(idx) => idx,
-        None => {
-            return ResolvedDeps {
-                classes: vec![],
-                interfaces: vec![],
-                enums: vec![],
-            };
-        }
+    let Some(session) = MetadataSession::open(winmd_paths) else {
+        return ResolvedDeps {
+            classes: vec![],
+            interfaces: vec![],
+            enums: vec![],
+        };
     };
+    resolve_dependencies_with_session_impl(
+        &session,
+        classes,
+        existing_interfaces,
+        existing_enums,
+        existing_structs,
+        include_class_bases,
+        include_interface_bases,
+        preserve_semantic_identity,
+        projection_dependencies,
+    )
+}
+
+fn resolve_dependencies_with_session_impl(
+    session: &MetadataSession,
+    classes: &[ClassMeta],
+    existing_interfaces: &[InterfaceMeta],
+    existing_enums: &[TypeMeta],
+    existing_structs: &[TypeMeta],
+    include_class_bases: bool,
+    include_interface_bases: bool,
+    preserve_semantic_identity: bool,
+    projection_dependencies: fn(&InterfaceMeta) -> Vec<TypeMeta>,
+) -> ResolvedDeps {
+    let ctx = session.ctx();
+    let index = ctx.index;
 
     // Preserve semantic identities so namespace-distinct and closed generic
     // dependencies cannot collapse before either language projects a name.
@@ -1121,7 +1337,7 @@ fn resolve_dependencies_impl(
 
             match r.kind {
                 TypeKind::Interface => {
-                    if let Some(iface) = parse_interface(&index, &r.namespace, &r.name) {
+                    if let Some(iface) = parse_interface(ctx, &r.namespace, &r.name) {
                         new_interfaces.push(iface);
                     } else {
                         eprintln!(
@@ -1131,7 +1347,7 @@ fn resolve_dependencies_impl(
                     }
                 }
                 TypeKind::Class => {
-                    if let Some(class) = parse_class_from_index(&index, &r.namespace, &r.name) {
+                    if let Some(class) = parse_class_from_ctx(ctx, &r.namespace, &r.name) {
                         new_classes.push(class);
                     } else {
                         eprintln!(
@@ -1168,9 +1384,9 @@ fn resolve_dependencies_impl(
                 let resolved_args = args
                     .iter()
                     .map(|argument| {
-                        map_winmd_type_with_generics(
+                        map_winmd_type_with_generics_ctx(
                             &type_meta_to_winmd_type(argument),
-                            &index,
+                            ctx,
                             &[],
                         )
                     })
@@ -1195,7 +1411,7 @@ fn resolve_dependencies_impl(
                 known.insert(identity);
 
                 if let Some(iface) = parse_parameterized_interface(
-                    &index,
+                    ctx,
                     namespace,
                     name,
                     &concrete_name,
@@ -1641,7 +1857,8 @@ pub(crate) fn load_index(winmd_paths: &str) -> Option<reader::Index> {
     }
 }
 
-fn parse_class_from_index(index: &reader::Index, namespace: &str, name: &str) -> Option<ClassMeta> {
+fn parse_class_from_ctx(ctx: ParseContext<'_>, namespace: &str, name: &str) -> Option<ClassMeta> {
+    let index = ctx.index;
     let def = index.get(namespace, name).next()?;
     let full_name = format!("{}.{}", namespace, name);
     let base_class = def.extends().and_then(|base| {
@@ -1673,7 +1890,7 @@ fn parse_class_from_index(index: &reader::Index, namespace: &str, name: &str) ->
         };
 
         if iface_impl.has_attribute("OverridableAttribute") {
-            if let Some(iface_meta) = parse_interface_type(index, &iface_ty)
+            if let Some(iface_meta) = parse_interface_type(ctx, &iface_ty)
                 && !overridable_interfaces
                     .iter()
                     .any(|existing| same_interface_identity(existing, &iface_meta))
@@ -1683,14 +1900,14 @@ fn parse_class_from_index(index: &reader::Index, namespace: &str, name: &str) ->
             continue;
         }
         if iface_impl.has_attribute("DefaultAttribute") {
-            if let Some(iface_meta) = parse_interface_type(index, &iface_ty) {
+            if let Some(iface_meta) = parse_interface_type(ctx, &iface_ty) {
                 default_interface = Some(iface_meta);
             }
         } else if matches!(
             &iface_ty,
             windows_metadata::Type::Name(type_name) if !type_name.generics.is_empty()
         ) {
-            if let Some(iface_meta) = parse_interface_type(index, &iface_ty) {
+            if let Some(iface_meta) = parse_interface_type(ctx, &iface_ty) {
                 push_unique_interface(&mut generic_required_interfaces, iface_meta);
             }
         } else {
@@ -1729,7 +1946,7 @@ fn parse_class_from_index(index: &reader::Index, namespace: &str, name: &str) ->
         for iface_impl in parent_def.interface_impls() {
             let iface_ty = iface_impl.interface(&[]);
             if iface_impl.has_attribute("OverridableAttribute") {
-                if let Some(iface_meta) = parse_interface_type(index, &iface_ty)
+                if let Some(iface_meta) = parse_interface_type(ctx, &iface_ty)
                     && !overridable_interfaces
                         .iter()
                         .any(|existing| same_interface_identity(existing, &iface_meta))
@@ -1742,7 +1959,7 @@ fn parse_class_from_index(index: &reader::Index, namespace: &str, name: &str) ->
                 if !tn.generics.is_empty() {
                     // Do not fall back to the open generic definition: a failed
                     // resolution would register the wrong IID and method types.
-                    if let Some(iface_meta) = parse_interface_type(index, &iface_ty)
+                    if let Some(iface_meta) = parse_interface_type(ctx, &iface_ty)
                         && !default_interface
                             .as_ref()
                             .is_some_and(|default| same_interface_identity(default, &iface_meta))
@@ -1774,7 +1991,7 @@ fn parse_class_from_index(index: &reader::Index, namespace: &str, name: &str) ->
     // These contain instance methods accessible on the class, but on separate COM interfaces.
     let mut required_interfaces = Vec::new();
     for (ns, iname) in &required_iface_names {
-        if let Some(req_iface) = parse_interface(index, ns, iname) {
+        if let Some(req_iface) = parse_interface(ctx, ns, iname) {
             if !req_iface.methods.is_empty() {
                 push_unique_interface(&mut required_interfaces, req_iface);
             }
@@ -1799,7 +2016,7 @@ fn parse_class_from_index(index: &reader::Index, namespace: &str, name: &str) ->
                 Some((_, windows_metadata::Value::Utf8(iface_full_name))) => {
                     // Factory interface specified
                     if let Some((ns, n)) = split_full_name(iface_full_name) {
-                        if let Some(iface_meta) = parse_interface(index, ns, n) {
+                        if let Some(iface_meta) = parse_interface(ctx, ns, n) {
                             factory_interfaces.push(iface_meta);
                             push_unique_constructor(
                                 &mut constructors,
@@ -1842,7 +2059,7 @@ fn parse_class_from_index(index: &reader::Index, namespace: &str, name: &str) ->
         } else if attr_name == "StaticAttribute" {
             if let Some((_, windows_metadata::Value::Utf8(iface_full_name))) = values.first() {
                 if let Some((ns, n)) = split_full_name(iface_full_name) {
-                    if let Some(iface_meta) = parse_interface(index, ns, n) {
+                    if let Some(iface_meta) = parse_interface(ctx, ns, n) {
                         static_interfaces.push(iface_meta);
                     }
                 }
@@ -1851,7 +2068,7 @@ fn parse_class_from_index(index: &reader::Index, namespace: &str, name: &str) ->
             // Composable: project the exclusive factory as a regular factory.
             if let Some((_, windows_metadata::Value::Utf8(iface_full_name))) = values.first() {
                 if let Some((ns, n)) = split_full_name(iface_full_name) {
-                    if let Some(iface_meta) = parse_interface(index, ns, n) {
+                    if let Some(iface_meta) = parse_interface(ctx, ns, n) {
                         factory_interfaces.push(iface_meta);
                         push_unique_constructor(
                             &mut constructors,
@@ -1948,10 +2165,27 @@ fn split_full_name(full_name: &str) -> Option<(&str, &str)> {
     Some((&full_name[..dot_pos], &full_name[dot_pos + 1..]))
 }
 
-fn parse_interface(index: &reader::Index, namespace: &str, name: &str) -> Option<InterfaceMeta> {
-    let def = index.get(namespace, name).next()?;
-    let iid = extract_iid(&def);
-    parse_interface_methods(index, &def, name, namespace, &iid, &[])
+fn parse_interface(ctx: ParseContext<'_>, namespace: &str, name: &str) -> Option<InterfaceMeta> {
+    if let Some(caches) = ctx.caches {
+        if let Some(cached) = caches
+            .borrow()
+            .interfaces
+            .get(&(namespace.to_string(), name.to_string()))
+        {
+            return cached.clone();
+        }
+    }
+    let parsed = ctx.index.get(namespace, name).next().and_then(|def| {
+        let iid = extract_iid(&def);
+        parse_interface_methods(ctx, &def, name, namespace, &iid, &[])
+    });
+    if let Some(caches) = ctx.caches {
+        caches
+            .borrow_mut()
+            .interfaces
+            .insert((namespace.to_string(), name.to_string()), parsed.clone());
+    }
+    parsed
 }
 
 /// The parsed methods that the documentation lists under `namespace.name`:
@@ -1962,15 +2196,16 @@ pub(crate) fn documented_owner_methods(
     namespace: &str,
     name: &str,
 ) -> Vec<MethodMeta> {
+    let ctx = ParseContext::uncached(index);
     let Some(def) = index.get(namespace, name).next() else {
         return Vec::new();
     };
     if def.extends().is_none() {
-        return parse_interface(index, namespace, name)
+        return parse_interface(ctx, namespace, name)
             .map(|interface| interface.methods)
             .unwrap_or_default();
     }
-    parse_class_from_index(index, namespace, name)
+    parse_class_from_ctx(ctx, namespace, name)
         .map(|class| {
             class
                 .default_interface
@@ -1985,14 +2220,14 @@ pub(crate) fn documented_owner_methods(
 }
 
 fn parse_interface_type(
-    index: &reader::Index,
+    ctx: ParseContext<'_>,
     interface_type: &windows_metadata::Type,
 ) -> Option<InterfaceMeta> {
     let windows_metadata::Type::Name(type_name) = interface_type else {
         return None;
     };
     if type_name.generics.is_empty() {
-        return parse_interface(index, &type_name.namespace, &type_name.name);
+        return parse_interface(ctx, &type_name.namespace, &type_name.name);
     }
     if type_name.generics.iter().any(contains_open_generic) {
         return None;
@@ -2007,7 +2242,7 @@ fn parse_interface_type(
         &type_name.namespace,
         &type_name.name,
         &type_name.generics,
-        index,
+        ctx,
         &[],
     )
     else {
@@ -2017,7 +2252,7 @@ fn parse_interface_type(
         return None;
     }
     let concrete_name = make_parameterized_name(&name, &args);
-    parse_parameterized_interface(index, &namespace, &name, &concrete_name, &piid, &args)
+    parse_parameterized_interface(ctx, &namespace, &name, &concrete_name, &piid, &args)
 }
 
 fn contains_open_generic(typ: &windows_metadata::Type) -> bool {
@@ -2062,19 +2297,45 @@ fn is_resolved_generic_arg(typ: &TypeMeta) -> bool {
 /// substituting generic type parameters with concrete types.
 /// Returns an InterfaceMeta with a mangled name like "IVector_String".
 fn parse_parameterized_interface(
-    index: &reader::Index,
+    ctx: ParseContext<'_>,
     namespace: &str,
     generic_name: &str,
     concrete_name: &str,
     piid: &str,
     generic_args: &[TypeMeta],
 ) -> Option<InterfaceMeta> {
+    let cache_key = ctx.caches.map(|_| {
+        (
+            namespace.to_string(),
+            generic_name.to_string(),
+            concrete_name.to_string(),
+            piid.to_string(),
+            generic_args.to_vec(),
+        )
+    });
+    if let (Some(caches), Some(key)) = (ctx.caches, cache_key.as_ref()) {
+        if let Some(cached) = caches.borrow().parameterized_interfaces.get(key) {
+            return cached.clone();
+        }
+    }
     let trimmed_name = generic_name.split('`').next().unwrap_or(generic_name);
-    let def = index.get(namespace, trimmed_name).next()?;
-    let mut interface =
-        parse_interface_methods(index, &def, concrete_name, namespace, piid, generic_args)?;
-    interface.generic_name = Some(generic_name.to_string());
-    Some(interface)
+    let parsed = ctx
+        .index
+        .get(namespace, trimmed_name)
+        .next()
+        .and_then(|def| {
+            let mut interface =
+                parse_interface_methods(ctx, &def, concrete_name, namespace, piid, generic_args)?;
+            interface.generic_name = Some(generic_name.to_string());
+            Some(interface)
+        });
+    if let (Some(caches), Some(key)) = (ctx.caches, cache_key) {
+        caches
+            .borrow_mut()
+            .parameterized_interfaces
+            .insert(key, parsed.clone());
+    }
+    parsed
 }
 
 fn interface_meta_type_identity(typ: &TypeMeta) -> Option<(String, String)> {
@@ -2092,11 +2353,11 @@ fn interface_meta_type_identity(typ: &TypeMeta) -> Option<(String, String)> {
     }
 }
 
-fn parse_interface_meta_type(index: &reader::Index, typ: &TypeMeta) -> Option<InterfaceMeta> {
+fn parse_interface_meta_type(ctx: ParseContext<'_>, typ: &TypeMeta) -> Option<InterfaceMeta> {
     match typ {
         TypeMeta::Interface {
             namespace, name, ..
-        } => parse_interface(index, namespace, name),
+        } => parse_interface(ctx, namespace, name),
         TypeMeta::Parameterized {
             namespace,
             name,
@@ -2104,14 +2365,14 @@ fn parse_interface_meta_type(index: &reader::Index, typ: &TypeMeta) -> Option<In
             args,
         } => {
             let concrete_name = make_parameterized_name(name, args);
-            parse_parameterized_interface(index, namespace, name, &concrete_name, piid, args)
+            parse_parameterized_interface(ctx, namespace, name, &concrete_name, piid, args)
         }
         _ => None,
     }
 }
 
 fn collect_interface_base_closure(
-    index: &reader::Index,
+    ctx: ParseContext<'_>,
     interface: &InterfaceMeta,
     identities: &mut HashSet<(String, String)>,
 ) {
@@ -2120,22 +2381,23 @@ fn collect_interface_base_closure(
             continue;
         };
         if identities.insert(identity)
-            && let Some(base_interface) = parse_interface_meta_type(index, base)
+            && let Some(base_interface) = parse_interface_meta_type(ctx, base)
         {
-            collect_interface_base_closure(index, &base_interface, identities);
+            collect_interface_base_closure(ctx, &base_interface, identities);
         }
     }
 }
 
 /// Core interface parsing: extract methods from a TypeDef, optionally substituting generics.
 fn parse_interface_methods(
-    index: &reader::Index,
+    ctx: ParseContext<'_>,
     def: &reader::TypeDef,
     output_name: &str,
     namespace: &str,
     iid: &str,
     generic_args: &[TypeMeta],
 ) -> Option<InterfaceMeta> {
+    let index = ctx.index;
     let winmd_generics: Vec<windows_metadata::Type> =
         generic_args.iter().map(type_meta_to_winmd_type).collect();
     // The documentation lists interface members under the interface
@@ -2213,7 +2475,7 @@ fn parse_interface_methods(
             } else {
                 collect_implementation_delegates(
                     typ,
-                    index,
+                    ctx,
                     generic_args,
                     &mut implementation_metadata,
                 );
@@ -2232,7 +2494,7 @@ fn parse_interface_methods(
             } else {
                 collect_implementation_delegates(
                     &sig.return_type,
-                    index,
+                    ctx,
                     generic_args,
                     &mut implementation_metadata,
                 );
@@ -2262,7 +2524,7 @@ fn parse_interface_methods(
         for (j, param_def) in param_defs.iter().enumerate() {
             if j < sig.types.len() {
                 clr_sig_types.push(clr_type_name(&sig.types[j]));
-                let typ = map_winmd_type_with_generics(&sig.types[j], index, generic_args);
+                let typ = map_winmd_type_with_generics_ctx(&sig.types[j], ctx, generic_args);
                 let is_out = param_def
                     .flags()
                     .contains(windows_metadata::ParamAttributes::Out);
@@ -2305,9 +2567,9 @@ fn parse_interface_methods(
         let return_type = if sig.return_type == windows_metadata::Type::Void {
             None
         } else {
-            Some(map_winmd_type_with_generics(
+            Some(map_winmd_type_with_generics_ctx(
                 &sig.return_type,
-                index,
+                ctx,
                 generic_args,
             ))
         };
@@ -2355,7 +2617,7 @@ fn parse_interface_methods(
     let mut base_interfaces = Vec::new();
     for interface_impl in def.interface_impls() {
         let interface_type = interface_impl.interface(&winmd_generics);
-        let reference = match map_winmd_type_with_generics(&interface_type, index, generic_args) {
+        let reference = match map_winmd_type_with_generics_ctx(&interface_type, ctx, generic_args) {
             typ @ TypeMeta::Interface { .. } | typ @ TypeMeta::Parameterized { .. } => Some(typ),
             _ => None,
         };
@@ -2374,8 +2636,8 @@ fn parse_interface_methods(
         .iter()
         .map(|base| {
             let mut identities = HashSet::new();
-            if let Some(interface) = parse_interface_meta_type(index, base) {
-                collect_interface_base_closure(index, &interface, &mut identities);
+            if let Some(interface) = parse_interface_meta_type(ctx, base) {
+                collect_interface_base_closure(ctx, &interface, &mut identities);
             }
             identities
         })
@@ -2403,7 +2665,7 @@ fn parse_interface_methods(
                 .push("unknown required interface contract".into());
             continue;
         };
-        let typ = map_winmd_type_with_generics(&required, index, generic_args);
+        let typ = map_winmd_type_with_generics_ctx(&required, ctx, generic_args);
         if matches!(&typ, TypeMeta::Interface { iid, .. } if
             iid.eq_ignore_ascii_case("00000000-0000-0000-c000-000000000046")
                 || iid.eq_ignore_ascii_case("af86e2e0-b12d-4c6a-9c5a-d7aa65101e90"))
@@ -2448,18 +2710,19 @@ fn parse_interface_methods(
 
 fn collect_implementation_delegates(
     typ: &windows_metadata::Type,
-    index: &reader::Index,
+    ctx: ParseContext<'_>,
     generic_args: &[TypeMeta],
     output: &mut InterfaceImplementationMetadata,
 ) {
     use windows_metadata::Type;
+    let index = ctx.index;
     match typ {
         Type::Array(inner) | Type::ArrayRef(inner) => {
-            collect_implementation_delegates(inner, index, generic_args, output);
+            collect_implementation_delegates(inner, ctx, generic_args, output);
         }
         Type::Name(named) => {
             for argument in &named.generics {
-                collect_implementation_delegates(argument, index, generic_args, output);
+                collect_implementation_delegates(argument, ctx, generic_args, output);
             }
             let lookup_name = named.name.split('`').next().unwrap_or(&named.name);
             let Some(def) = index.get(&named.namespace, lookup_name).next() else {
@@ -2470,7 +2733,7 @@ fn collect_implementation_delegates(
                 .is_some_and(|base| base.namespace() == "System" && base.name() == "ValueType")
             {
                 for field in def.fields() {
-                    collect_implementation_delegates(&field.ty(), index, generic_args, output);
+                    collect_implementation_delegates(&field.ty(), ctx, generic_args, output);
                 }
                 return;
             }
@@ -2480,7 +2743,7 @@ fn collect_implementation_delegates(
             }) {
                 return;
             }
-            let delegate_type = map_winmd_type_with_generics(typ, index, generic_args);
+            let delegate_type = map_winmd_type_with_generics_ctx(typ, ctx, generic_args);
             if output
                 .delegates
                 .iter()
@@ -2544,7 +2807,7 @@ fn collect_implementation_delegates(
                     }
                     ParamMeta {
                         name: parameter.name().into(),
-                        typ: map_winmd_type_with_generics(typ, index, generic_args),
+                        typ: map_winmd_type_with_generics_ctx(typ, ctx, generic_args),
                         direction: if out {
                             if matches!(typ, Type::Array(_)) {
                                 ParamDirection::OutFill
@@ -2557,8 +2820,9 @@ fn collect_implementation_delegates(
                     }
                 })
                 .collect();
-            let return_type = (signature.return_type != Type::Void)
-                .then(|| map_winmd_type_with_generics(&signature.return_type, index, generic_args));
+            let return_type = (signature.return_type != Type::Void).then(|| {
+                map_winmd_type_with_generics_ctx(&signature.return_type, ctx, generic_args)
+            });
             output.delegates.push(ImplementationDelegateMeta {
                 typ: delegate_type,
                 invoke: MethodMeta {
@@ -2586,7 +2850,7 @@ fn collect_implementation_delegates(
                         named.namespace, named.name
                     ));
                 } else {
-                    collect_implementation_delegates(typ, index, generic_args, output);
+                    collect_implementation_delegates(typ, ctx, generic_args, output);
                 }
             }
         }
@@ -2868,7 +3132,7 @@ fn extract_u8(val: &windows_metadata::Value) -> u8 {
     }
 }
 
-fn find_default_interface_type(def: &reader::TypeDef, index: &reader::Index) -> Option<TypeMeta> {
+fn find_default_interface_type(def: &reader::TypeDef, ctx: ParseContext<'_>) -> Option<TypeMeta> {
     for iface_impl in def.interface_impls() {
         if !iface_impl.has_attribute("DefaultAttribute") {
             continue;
@@ -2879,7 +3143,7 @@ fn find_default_interface_type(def: &reader::TypeDef, index: &reader::Index) -> 
                 &tn.namespace,
                 &tn.name,
                 &tn.generics,
-                index,
+                ctx,
                 &[],
             ));
         }
@@ -2936,13 +3200,21 @@ fn parse_enum_def(def: &reader::TypeDef) -> TypeMeta {
     }
 }
 
-fn map_winmd_type(ty: &windows_metadata::Type, index: &reader::Index) -> TypeMeta {
-    map_winmd_type_with_generics(ty, index, &[])
+fn map_winmd_type(ty: &windows_metadata::Type, ctx: ParseContext<'_>) -> TypeMeta {
+    map_winmd_type_with_generics_ctx(ty, ctx, &[])
 }
 
 pub(crate) fn map_winmd_type_with_generics(
     ty: &windows_metadata::Type,
     index: &reader::Index,
+    generic_args: &[TypeMeta],
+) -> TypeMeta {
+    map_winmd_type_with_generics_ctx(ty, ParseContext::uncached(index), generic_args)
+}
+
+fn map_winmd_type_with_generics_ctx(
+    ty: &windows_metadata::Type,
+    ctx: ParseContext<'_>,
     generic_args: &[TypeMeta],
 ) -> TypeMeta {
     use windows_metadata::Type;
@@ -2972,11 +3244,11 @@ pub(crate) fn map_winmd_type_with_generics(
         }
 
         Type::Name(tn) => {
-            resolve_named_type(&tn.namespace, &tn.name, &tn.generics, index, generic_args)
+            resolve_named_type(&tn.namespace, &tn.name, &tn.generics, ctx, generic_args)
         }
 
         Type::Array(inner) | Type::ArrayRef(inner) => TypeMeta::Array(Box::new(
-            map_winmd_type_with_generics(inner, index, generic_args),
+            map_winmd_type_with_generics_ctx(inner, ctx, generic_args),
         )),
 
         _ => TypeMeta::Object,
@@ -2987,9 +3259,10 @@ fn resolve_named_type(
     namespace: &str,
     name: &str,
     generics: &[windows_metadata::Type],
-    index: &reader::Index,
+    ctx: ParseContext<'_>,
     outer_generic_args: &[TypeMeta],
 ) -> TypeMeta {
+    let index = ctx.index;
     // System.Guid — not in Windows.winmd, handle as primitive
     if namespace == "System" && name == "Guid" {
         return TypeMeta::Guid;
@@ -3000,29 +3273,27 @@ fn resolve_named_type(
         match name {
             "IAsyncAction" => return TypeMeta::AsyncAction,
             "IAsyncOperation`1" if generics.len() == 1 => {
-                return TypeMeta::AsyncOperation(Box::new(map_winmd_type_with_generics(
+                return TypeMeta::AsyncOperation(Box::new(map_winmd_type_with_generics_ctx(
                     &generics[0],
-                    index,
+                    ctx,
                     outer_generic_args,
                 )));
             }
             "IAsyncActionWithProgress`1" if generics.len() == 1 => {
-                return TypeMeta::AsyncActionWithProgress(Box::new(map_winmd_type_with_generics(
-                    &generics[0],
-                    index,
-                    outer_generic_args,
-                )));
+                return TypeMeta::AsyncActionWithProgress(Box::new(
+                    map_winmd_type_with_generics_ctx(&generics[0], ctx, outer_generic_args),
+                ));
             }
             "IAsyncOperationWithProgress`2" if generics.len() == 2 => {
                 return TypeMeta::AsyncOperationWithProgress(
-                    Box::new(map_winmd_type_with_generics(
+                    Box::new(map_winmd_type_with_generics_ctx(
                         &generics[0],
-                        index,
+                        ctx,
                         outer_generic_args,
                     )),
-                    Box::new(map_winmd_type_with_generics(
+                    Box::new(map_winmd_type_with_generics_ctx(
                         &generics[1],
-                        index,
+                        ctx,
                         outer_generic_args,
                     )),
                 );
@@ -3035,19 +3306,39 @@ fn resolve_named_type(
     if !generics.is_empty() {
         // Strip arity suffix (e.g. IVectorView`1 -> IVectorView) for winmd lookup
         let lookup_name = name.split('`').next().unwrap_or(name);
-        let piid = match index.get(namespace, lookup_name).next() {
-            Some(d) => extract_iid(&d),
-            None => {
-                eprintln!(
-                    "warning: parameterized type {}.{} not found in loaded winmd files (cannot resolve PIID)",
-                    namespace, name
-                );
-                String::new()
+        let piid = if let Some(caches) = ctx.caches {
+            let key = (namespace.to_string(), lookup_name.to_string());
+            if let Some(cached) = caches.borrow().piids.get(&key) {
+                cached.clone()
+            } else {
+                let resolved = match index.get(namespace, lookup_name).next() {
+                    Some(d) => extract_iid(&d),
+                    None => {
+                        eprintln!(
+                            "warning: parameterized type {}.{} not found in loaded winmd files (cannot resolve PIID)",
+                            namespace, name
+                        );
+                        String::new()
+                    }
+                };
+                caches.borrow_mut().piids.insert(key, resolved.clone());
+                resolved
+            }
+        } else {
+            match index.get(namespace, lookup_name).next() {
+                Some(d) => extract_iid(&d),
+                None => {
+                    eprintln!(
+                        "warning: parameterized type {}.{} not found in loaded winmd files (cannot resolve PIID)",
+                        namespace, name
+                    );
+                    String::new()
+                }
             }
         };
         let args = generics
             .iter()
-            .map(|generic| map_winmd_type_with_generics(generic, index, outer_generic_args))
+            .map(|generic| map_winmd_type_with_generics_ctx(generic, ctx, outer_generic_args))
             .collect();
         return TypeMeta::Parameterized {
             namespace: namespace.to_string(),
@@ -3057,63 +3348,88 @@ fn resolve_named_type(
         };
     }
 
-    let def = match index.get(namespace, name).next() {
-        Some(d) => d,
+    if let Some(caches) = ctx.caches {
+        if let Some(cached) = caches
+            .borrow()
+            .named_types
+            .get(&(namespace.to_string(), name.to_string()))
+        {
+            return cached.clone();
+        }
+    }
+
+    let resolved = match index.get(namespace, name).next() {
         None => {
             eprintln!(
                 "warning: type {}.{} not found in loaded winmd files (using empty IID)",
                 namespace, name
             );
-            return TypeMeta::Interface {
+            TypeMeta::Interface {
                 namespace: namespace.to_string(),
                 name: name.to_string(),
                 iid: String::new(),
-            };
+            }
+        }
+        Some(def) => {
+            if let Some(extends) = def.extends() {
+                if extends.namespace() == "System" && extends.name() == "ValueType" {
+                    parse_struct_def(ctx, &def)
+                } else if extends.namespace() == "System" && extends.name() == "Enum" {
+                    parse_enum_def(&def)
+                } else {
+                    // Any WinRT class extends System.Object directly, or extends another
+                    // WinRT class (WinUI XAML: Button -> ButtonBase -> ... -> DependencyObject).
+                    // Only structs/enums/delegates hit the branches above; everything else
+                    // with an Extends is a runtime class.
+                    let is_delegate = matches!(
+                        (extends.namespace(), extends.name()),
+                        ("System", "Delegate") | ("System", "MulticastDelegate")
+                    );
+                    if is_delegate {
+                        TypeMeta::Delegate {
+                            namespace: namespace.to_string(),
+                            name: name.to_string(),
+                            iid: extract_iid(&def),
+                        }
+                    } else {
+                        let default_interface = find_default_interface_type(&def, ctx);
+                        if let Some(default_type) = default_interface.as_ref() {
+                            if default_type.is_async() {
+                                default_type.clone()
+                            } else {
+                                TypeMeta::RuntimeClass {
+                                    namespace: namespace.to_string(),
+                                    name: name.to_string(),
+                                    default_interface: default_interface.map(Box::new),
+                                }
+                            }
+                        } else {
+                            TypeMeta::RuntimeClass {
+                                namespace: namespace.to_string(),
+                                name: name.to_string(),
+                                default_interface: None,
+                            }
+                        }
+                    }
+                }
+            } else {
+                let iid = extract_iid(&def);
+                TypeMeta::Interface {
+                    namespace: namespace.to_string(),
+                    name: name.to_string(),
+                    iid,
+                }
+            }
         }
     };
 
-    if let Some(extends) = def.extends() {
-        if extends.namespace() == "System" && extends.name() == "ValueType" {
-            return parse_struct_def(index, &def);
-        }
-        if extends.namespace() == "System" && extends.name() == "Enum" {
-            return parse_enum_def(&def);
-        }
-        // Any WinRT class extends System.Object directly, or extends another
-        // WinRT class (WinUI XAML: Button -> ButtonBase -> ... -> DependencyObject).
-        // Only structs/enums/delegates hit the branches above; everything else
-        // with an Extends is a runtime class.
-        let is_delegate = matches!(
-            (extends.namespace(), extends.name()),
-            ("System", "Delegate") | ("System", "MulticastDelegate")
-        );
-        if is_delegate {
-            return TypeMeta::Delegate {
-                namespace: namespace.to_string(),
-                name: name.to_string(),
-                iid: extract_iid(&def),
-            };
-        } else {
-            let default_interface = find_default_interface_type(&def, index);
-            if let Some(default_type) = default_interface.as_ref() {
-                if default_type.is_async() {
-                    return default_type.clone();
-                }
-            }
-            return TypeMeta::RuntimeClass {
-                namespace: namespace.to_string(),
-                name: name.to_string(),
-                default_interface: default_interface.map(Box::new),
-            };
-        }
+    if let Some(caches) = ctx.caches {
+        caches
+            .borrow_mut()
+            .named_types
+            .insert((namespace.to_string(), name.to_string()), resolved.clone());
     }
-
-    let iid = extract_iid(&def);
-    TypeMeta::Interface {
-        namespace: namespace.to_string(),
-        name: name.to_string(),
-        iid,
-    }
+    resolved
 }
 
 #[cfg(test)]
@@ -3783,19 +4099,40 @@ mod iface_tests {
     #[test]
     fn unresolved_parameterized_interface_types_fail_closed() {
         let index = reader::Index::read(WINDOWS_WINMD).unwrap();
+        let ctx = super::ParseContext::uncached(&index);
         let open_vector = windows_metadata::Type::Name(windows_metadata::TypeName {
             namespace: "Windows.Foundation.Collections".into(),
             name: "IVector`1".into(),
             generics: vec![windows_metadata::Type::Generic(0)],
         });
-        assert!(super::parse_interface_type(&index, &open_vector).is_none());
+        assert!(super::parse_interface_type(ctx, &open_vector).is_none());
 
         let unresolved_arg = windows_metadata::Type::Name(windows_metadata::TypeName {
             namespace: "Windows.Foundation.Collections".into(),
             name: "IVector`1".into(),
             generics: vec![windows_metadata::Type::named("Missing.Metadata", "Unknown")],
         });
-        assert!(super::parse_interface_type(&index, &unresolved_arg).is_none());
+        assert!(super::parse_interface_type(ctx, &unresolved_arg).is_none());
+    }
+
+    #[test]
+    fn metadata_session_memoizes_and_matches_uncached_parsing() {
+        let session = super::MetadataSession::open(WINDOWS_WINMD).expect("Windows.winmd");
+        let uri_first = session
+            .parse_class("Windows.Foundation", "Uri")
+            .expect("Uri class");
+        let uri_second = session
+            .parse_class("Windows.Foundation", "Uri")
+            .expect("Uri class");
+        assert_eq!(uri_first.full_name, uri_second.full_name);
+        assert_eq!(
+            uri_first.required_interfaces.len(),
+            uri_second.required_interfaces.len()
+        );
+        assert!(session.is_runtime_class("Windows.Foundation", "Uri"));
+        assert!(!session.is_runtime_class("Windows.Foundation", "IStringable"));
+        assert!(!session.caches.borrow().interfaces.is_empty());
+        assert!(!session.caches.borrow().named_types.is_empty());
     }
 
     #[test]

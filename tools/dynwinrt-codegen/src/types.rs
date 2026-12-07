@@ -215,7 +215,7 @@ pub struct TypeRef {
 }
 
 /// Describes a WinRT type as extracted from WinMD metadata.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TypeMeta {
     // Primitives
     Bool,
@@ -285,13 +285,13 @@ pub enum TypeMeta {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FieldMeta {
     pub name: String,
     pub typ: TypeMeta,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EnumMember {
     pub name: String,
     /// Raw 32-bit representation, interpreted using the enum's underlying type.
