@@ -16,6 +16,7 @@ use super::delegates::{
 use super::member_plan::{Candidate, LegacyPreservation, MethodGroup};
 use super::naming::{PythonProjectionContext, PythonSupportSymbol, to_snake_case};
 use super::nullability::AnnotationSurface;
+use super::shared::py_deprecated_decorator;
 use super::signature::{
     LegacyPreservationPredicate, py_convert_return, py_has_permissive_guard,
     py_interface_cast_guard, py_type_guard, py_wrap_arg, py_wrap_async,
@@ -390,6 +391,38 @@ fn emit_method_result(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeprecationMode {
+    Direct,
+    Delegated,
+    Suppressed,
+}
+
+fn format_method_deprecation(
+    context: &PythonProjectionContext,
+    method: &MethodMeta,
+    mode: DeprecationMode,
+) -> String {
+    match mode {
+        DeprecationMode::Direct => {
+            py_deprecated_decorator(context, "    ", method.deprecated.as_deref(), None)
+        }
+        DeprecationMode::Delegated => {
+            py_deprecated_decorator(context, "    ", method.deprecated.as_deref(), Some(2))
+        }
+        DeprecationMode::Suppressed => String::new(),
+    }
+}
+
+fn group_uniform_deprecation<'a>(group: &MethodGroup<'a>) -> Option<&'a str> {
+    let first = group.candidates.first()?.method.deprecated.as_deref()?;
+    group
+        .candidates
+        .iter()
+        .all(|candidate| candidate.method.deprecated.as_deref() == Some(first))
+        .then_some(first)
+}
+
 // ======================================================================
 // Method generation — Python call pattern
 fn generate_factory_method_invoke_named(
@@ -398,6 +431,7 @@ fn generate_factory_method_invoke_named(
     method: &MethodMeta,
     context: &PythonProjectionContext,
     name_override: Option<&str>,
+    deprecation: DeprecationMode,
 ) -> String {
     let in_params = get_in_params(method);
     let py_params = py_runtime_method_param_list(method, context);
@@ -415,6 +449,7 @@ fn generate_factory_method_invoke_named(
         .unwrap_or_else(|| to_snake_case(&method.name));
 
     out.push_str("    @staticmethod\n");
+    out.push_str(&format_method_deprecation(context, method, deprecation));
     if py_params.is_empty() {
         out.push_str(&format!(
             "    def {}() -> {}:\n",
@@ -474,7 +509,14 @@ pub(crate) fn generate_static_method_invoke(
     method: &MethodMeta,
     context: &PythonProjectionContext,
 ) -> String {
-    generate_static_method_invoke_named(class, iface, method, context, None)
+    generate_static_method_invoke_named(
+        class,
+        iface,
+        method,
+        context,
+        None,
+        DeprecationMode::Direct,
+    )
 }
 
 fn generate_static_method_invoke_named(
@@ -483,6 +525,7 @@ fn generate_static_method_invoke_named(
     method: &MethodMeta,
     context: &PythonProjectionContext,
     name_override: Option<&str>,
+    deprecation: DeprecationMode,
 ) -> String {
     let in_params = get_in_params(method);
     let py_params = py_runtime_method_param_list(method, context);
@@ -503,6 +546,7 @@ fn generate_static_method_invoke_named(
         let prop_name = to_snake_case(method.name.strip_prefix("get_").unwrap_or(&method.name));
         // Python doesn't have static properties directly; use classmethod
         out.push_str("    @classmethod\n");
+        out.push_str(&format_method_deprecation(context, method, deprecation));
         out.push_str(&format!(
             "    def get_{}(cls) -> {}:\n",
             prop_name, py_return
@@ -519,6 +563,7 @@ fn generate_static_method_invoke_named(
         emit_method_result(&mut out, &call_expr, method, context);
     } else {
         out.push_str("    @staticmethod\n");
+        out.push_str(&format_method_deprecation(context, method, deprecation));
         let method_name = name_override
             .map(str::to_string)
             .unwrap_or_else(|| to_snake_case(&method.name));
@@ -579,6 +624,15 @@ pub(crate) fn generate_instance_method_group<'a>(
     overload: impl Fn(&Candidate<'a>) -> InstanceOverload<'a>,
     context: &PythonProjectionContext,
 ) -> String {
+    generate_instance_method_group_with_alias_mode(group, overload, context, false)
+}
+
+pub(crate) fn generate_instance_method_group_with_alias_mode<'a>(
+    group: &MethodGroup<'a>,
+    overload: impl Fn(&Candidate<'a>) -> InstanceOverload<'a>,
+    context: &PythonProjectionContext,
+    suppress_dispatcher_deprecation: bool,
+) -> String {
     let overloads = group
         .candidates
         .iter()
@@ -592,9 +646,21 @@ pub(crate) fn generate_instance_method_group<'a>(
         .collect::<Vec<_>>();
     let mut out = String::new();
     let public_name = &group.name;
+    let uniform_dep = if overloads.len() > 1 && !suppress_dispatcher_deprecation {
+        group_uniform_deprecation(group)
+    } else {
+        None
+    };
+    let candidate_dep = if overloads.len() == 1 {
+        DeprecationMode::Direct
+    } else if uniform_dep.is_some() {
+        DeprecationMode::Suppressed
+    } else {
+        DeprecationMode::Delegated
+    };
     for (overload, attribute, define) in &overloads {
         if *define {
-            out.push_str(&generate_method_body(
+            out.push_str(&generate_method_body_with_deprecation(
                 &overload.iface_var,
                 &overload.obj_expr,
                 overload.method,
@@ -603,6 +669,7 @@ pub(crate) fn generate_instance_method_group<'a>(
                 overload.sibling_methods,
                 overload.property_has_getter,
                 overload.input_contract,
+                candidate_dep,
             ));
         }
         if overloads.len() == 1 {
@@ -616,6 +683,7 @@ pub(crate) fn generate_instance_method_group<'a>(
         }
     }
 
+    out.push_str(&py_deprecated_decorator(context, "    ", uniform_dep, None));
     out.push_str(&format!("    def {public_name}(self, *args, **kwargs):\n"));
     if context.emit_runtime_xml_docs() {
         let public_params = get_in_params(group.candidates[0].method);
@@ -704,6 +772,7 @@ pub(crate) fn generate_static_accessor(
             overload.method,
             context,
             None,
+            DeprecationMode::Direct,
         ),
         StaticOverloadKind::Static => {
             generate_static_method_invoke(overload.class, overload.iface, overload.method, context)
@@ -718,6 +787,15 @@ pub(crate) fn generate_static_method_group<'a>(
     overload: impl Fn(&Candidate<'a>) -> StaticOverload<'a>,
     context: &PythonProjectionContext,
 ) -> String {
+    generate_static_method_group_with_alias_mode(group, overload, context, false)
+}
+
+pub(crate) fn generate_static_method_group_with_alias_mode<'a>(
+    group: &MethodGroup<'a>,
+    overload: impl Fn(&Candidate<'a>) -> StaticOverload<'a>,
+    context: &PythonProjectionContext,
+    suppress_dispatcher_deprecation: bool,
+) -> String {
     let overloads = group
         .candidates
         .iter()
@@ -731,6 +809,18 @@ pub(crate) fn generate_static_method_group<'a>(
         .collect::<Vec<_>>();
     let mut out = String::new();
     let public_name = &group.name;
+    let uniform_dep = if overloads.len() > 1 && !suppress_dispatcher_deprecation {
+        group_uniform_deprecation(group)
+    } else {
+        None
+    };
+    let candidate_dep = if overloads.len() == 1 {
+        DeprecationMode::Direct
+    } else if uniform_dep.is_some() {
+        DeprecationMode::Suppressed
+    } else {
+        DeprecationMode::Delegated
+    };
     for (overload, attribute, define) in &overloads {
         if *define {
             out.push_str(&match overload.kind {
@@ -740,6 +830,7 @@ pub(crate) fn generate_static_method_group<'a>(
                     overload.method,
                     context,
                     Some(attribute),
+                    candidate_dep,
                 ),
                 StaticOverloadKind::Static => generate_static_method_invoke_named(
                     overload.class,
@@ -747,6 +838,7 @@ pub(crate) fn generate_static_method_group<'a>(
                     overload.method,
                     context,
                     Some(attribute),
+                    candidate_dep,
                 ),
             });
         }
@@ -762,6 +854,7 @@ pub(crate) fn generate_static_method_group<'a>(
     }
 
     out.push_str("    @staticmethod\n");
+    out.push_str(&py_deprecated_decorator(context, "    ", uniform_dep, None));
     out.push_str(&format!("    def {public_name}(*args, **kwargs):\n"));
     if context.emit_runtime_xml_docs() {
         let public_params = get_in_params(group.candidates[0].method);
@@ -811,10 +904,35 @@ pub(crate) fn generate_method_body(
     property_has_getter: bool,
     input_contract: CollectionInputContract,
 ) -> String {
+    generate_method_body_with_deprecation(
+        iface_var,
+        obj_expr,
+        method,
+        context,
+        name_override,
+        sibling_methods,
+        property_has_getter,
+        input_contract,
+        DeprecationMode::Direct,
+    )
+}
+
+fn generate_method_body_with_deprecation(
+    iface_var: &str,
+    obj_expr: &str,
+    method: &MethodMeta,
+    context: &PythonProjectionContext,
+    name_override: Option<&str>,
+    sibling_methods: Option<&[MethodMeta]>,
+    property_has_getter: bool,
+    input_contract: CollectionInputContract,
+    deprecation: DeprecationMode,
+) -> String {
     let in_params = get_in_params(method);
     let return_type = method.return_type.as_ref();
 
     let mut out = String::new();
+    let dep = format_method_deprecation(context, method, deprecation);
 
     // Event add: preserve the established token-returning API. When a
     // matching remove method is available, also emit subscribe_<event> and
@@ -837,6 +955,7 @@ pub(crate) fn generate_method_body(
         let input_signature = py_runtime_delegate_param_type();
         let callable_signature = py_runtime_delegate_callable_type();
 
+        out.push_str(&dep);
         out.push_str(&format!(
             "    def on_{}(self, callback: {}):\n",
             event_name, input_signature,
@@ -856,6 +975,7 @@ pub(crate) fn generate_method_body(
         // on_<event>/off_<event> source compatibility.
         if remove_idx.is_some() {
             out.push('\n');
+            out.push_str(&dep);
             out.push_str(&format!(
                 "    def subscribe_{}(self, callback: {}):\n",
                 event_name, input_signature,
@@ -867,6 +987,7 @@ pub(crate) fn generate_method_body(
             // once_<event>: clear the active flag before callback invocation
             // so same-thread reentrant delivery cannot invoke it twice.
             out.push('\n');
+            out.push_str(&dep);
             out.push_str(&format!(
                 "    def once_{}(self, callback: {}):\n",
                 event_name, callable_signature,
@@ -880,6 +1001,7 @@ pub(crate) fn generate_method_body(
     // Event remove
     if method.is_event_remove {
         let event_name = to_snake_case(method.name.strip_prefix("remove_").unwrap_or(&method.name));
+        out.push_str(&dep);
         out.push_str(&format!(
             "    def off_{}(self, token: 'DynWinRTValue'):\n",
             event_name
@@ -900,6 +1022,7 @@ pub(crate) fn generate_method_body(
             .map(|typ| py_property_type(method, typ, AnnotationSurface::Runtime, context))
             .unwrap_or_else(|| "None".to_string());
         out.push_str("    @_property\n");
+        out.push_str(&dep);
         out.push_str(&format!("    def {}(self) -> {}:\n", prop_name, py_return));
         if context.emit_runtime_xml_docs() {
             out.push_str(&method_pydoc(method, &in_params));
@@ -920,11 +1043,13 @@ pub(crate) fn generate_method_body(
             .unwrap_or_else(|| "object".to_string());
         if property_has_getter {
             out.push_str(&format!("    @{}.setter\n", prop_name));
+            out.push_str(&dep);
             out.push_str(&format!(
                 "    def {}(self, value: {}):\n",
                 prop_name, param_type
             ));
         } else {
+            out.push_str(&dep);
             out.push_str(&format!(
                 "    def set_{}(self, value: {}):\n",
                 prop_name, param_type
@@ -953,6 +1078,7 @@ pub(crate) fn generate_method_body(
         } else {
             format!("self, {}", py_params)
         };
+        out.push_str(&dep);
         out.push_str(&format!(
             "    def {}({}) -> {}:\n",
             method_name, self_and_params, py_return

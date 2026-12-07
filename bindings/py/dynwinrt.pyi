@@ -2,6 +2,7 @@ import sys
 from asyncio import AbstractEventLoop
 from collections.abc import Collection, Coroutine
 from datetime import datetime, timedelta
+from enum import IntEnum
 from os import PathLike
 from types import TracebackType
 from typing import Any, Awaitable, Callable, Final, Generic, List, Literal, Mapping, Optional, ParamSpec, Protocol, Sequence, TypeVar, Union, final, overload
@@ -34,6 +35,7 @@ class _DynWinRTRuntimeClass(_DynWinRTProjectableClass): ...
 
 __all__ = [
     "AsyncEventScope",
+    "AsyncStatus",
     "RUNTIME_ABI_VERSION",
     "RUNTIME_CAPABILITIES",
     "WinAppSDKContext",
@@ -632,7 +634,20 @@ class DynWinRTValue:
     def __str__(self) -> str: ...
 
 
+class AsyncStatus(IntEnum):
+    Started = 0
+    Completed = 1
+    Canceled = 2
+    Error = 3
+
+
 class WinRTAsync(Awaitable[_T], Protocol[_T]):
+    @property
+    def id(self) -> int: ...
+    @property
+    def status(self) -> AsyncStatus: ...
+    @property
+    def error_code(self) -> int: ...
     def wait(self) -> _T: ...
     def cancel(self) -> None: ...
     def release(self) -> None: ...

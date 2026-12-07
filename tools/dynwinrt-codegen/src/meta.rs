@@ -13,6 +13,9 @@ mod raw_signature;
 pub const WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE: &str = "Windows.Foundation.Collections";
 pub const PIID_IVECTOR: &str = "913337e9-11a1-4345-a3a2-4e7f956e222d";
 pub const PIID_IOBSERVABLE_VECTOR: &str = "5917eb53-50b4-4a0d-b309-65862b3f1dbc";
+pub const PIID_IMAP: &str = "3c2925fe-8519-45c1-aa79-197b6718c1c1";
+pub const PIID_IOBSERVABLE_MAP: &str = "65df2bf5-bf39-41b5-aebc-5a9d865e472b";
+pub const IID_IPROPERTY_SET: &str = "8a43ed9f-f4e6-4421-acf9-1dab2986820c";
 
 /// Direction of a method parameter at the ABI level.
 #[derive(Debug, Clone, PartialEq)]
@@ -805,6 +808,73 @@ pub fn parse_enums(winmd_paths: &str, namespace: &str) -> Vec<TypeMeta> {
     enums
 }
 
+fn is_winrt_struct_def(def: &reader::TypeDef) -> bool {
+    if def.name().starts_with('<')
+        || !def
+            .flags()
+            .contains(windows_metadata::TypeAttributes::WindowsRuntime)
+        || !def
+            .flags()
+            .contains(windows_metadata::TypeAttributes::Public)
+        || def.flags().is_nested()
+        || def.has_attribute("ApiContractAttribute")
+        || (def.namespace() == "Windows.Foundation" && def.name() == "HResult")
+    {
+        return false;
+    }
+    def.extends()
+        .is_some_and(|base| base.namespace() == "System" && base.name() == "ValueType")
+}
+
+fn parse_struct_def(index: &reader::Index, def: &reader::TypeDef) -> TypeMeta {
+    let fields = def
+        .fields()
+        .filter(|field| {
+            !field
+                .flags()
+                .contains(windows_metadata::FieldAttributes::Static)
+        })
+        .map(|field| crate::types::FieldMeta {
+            name: field.name().to_string(),
+            typ: map_winmd_type(&field.ty(), index),
+        })
+        .collect();
+    TypeMeta::Struct {
+        namespace: def.namespace().to_string(),
+        name: def.name().to_string(),
+        fields,
+    }
+}
+
+/// Parse public WinRT structs in a namespace (excluding API contract marker
+/// structs and `Windows.Foundation.HResult`).
+pub fn parse_structs(winmd_paths: &str, namespace: &str) -> Vec<TypeMeta> {
+    let index = match load_index(winmd_paths) {
+        Some(idx) => idx,
+        None => return Vec::new(),
+    };
+
+    let mut structs = Vec::new();
+    for def in index.all() {
+        if def.namespace() != namespace || !is_winrt_struct_def(&def) {
+            continue;
+        }
+        structs.push(parse_struct_def(&index, &def));
+    }
+    structs.sort_by(|left, right| match (left, right) {
+        (TypeMeta::Struct { name: a, .. }, TypeMeta::Struct { name: b, .. }) => a.cmp(b),
+        _ => std::cmp::Ordering::Equal,
+    });
+    structs
+}
+
+/// Parse a single public WinRT struct by namespace and name.
+pub fn parse_struct(winmd_paths: &str, namespace: &str, name: &str) -> Option<TypeMeta> {
+    let index = load_index(winmd_paths)?;
+    let def = index.get(namespace, name).next()?;
+    is_winrt_struct_def(&def).then(|| parse_struct_def(&index, &def))
+}
+
 /// Collect all type references from a class (both same-namespace and cross-namespace).
 /// Excludes the class itself.
 pub fn collect_imports(class: &ClassMeta) -> HashSet<(String, String)> {
@@ -856,6 +926,7 @@ pub fn resolve_dependencies(
         classes,
         existing_interfaces,
         existing_enums,
+        &[],
         false,
         false,
         true,
@@ -876,6 +947,7 @@ pub fn resolve_dependencies_with_projection(
         classes,
         existing_interfaces,
         existing_enums,
+        &[],
         false,
         true,
         true,
@@ -890,15 +962,56 @@ pub fn resolve_python_dependencies(
     existing_interfaces: &[InterfaceMeta],
     existing_enums: &[TypeMeta],
 ) -> ResolvedDeps {
+    resolve_python_dependencies_with_structs(
+        winmd_paths,
+        classes,
+        existing_interfaces,
+        existing_enums,
+        &[],
+    )
+}
+
+fn python_projection_dependencies(interface: &InterfaceMeta) -> Vec<TypeMeta> {
+    if interface.generic_piid.is_none()
+        && interface.namespace == WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE
+        && interface.iid.eq_ignore_ascii_case(IID_IPROPERTY_SET)
+    {
+        return vec![
+            TypeMeta::Parameterized {
+                namespace: WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE.into(),
+                name: "IObservableMap`2".into(),
+                piid: PIID_IOBSERVABLE_MAP.into(),
+                args: vec![TypeMeta::String, TypeMeta::Object],
+            },
+            TypeMeta::Parameterized {
+                namespace: WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE.into(),
+                name: "IMap`2".into(),
+                piid: PIID_IMAP.into(),
+                args: vec![TypeMeta::String, TypeMeta::Object],
+            },
+        ];
+    }
+    Vec::new()
+}
+
+/// Resolve Python dependencies including transitive references from standalone structs.
+pub fn resolve_python_dependencies_with_structs(
+    winmd_paths: &str,
+    classes: &[ClassMeta],
+    existing_interfaces: &[InterfaceMeta],
+    existing_enums: &[TypeMeta],
+    existing_structs: &[TypeMeta],
+) -> ResolvedDeps {
     resolve_dependencies_impl(
         winmd_paths,
         classes,
         existing_interfaces,
         existing_enums,
+        existing_structs,
         true,
         true,
         true,
-        |_| Vec::new(),
+        python_projection_dependencies,
     )
 }
 
@@ -907,6 +1020,7 @@ fn resolve_dependencies_impl(
     classes: &[ClassMeta],
     existing_interfaces: &[InterfaceMeta],
     existing_enums: &[TypeMeta],
+    existing_structs: &[TypeMeta],
     include_class_bases: bool,
     include_interface_bases: bool,
     preserve_semantic_identity: bool,
@@ -966,6 +1080,24 @@ fn resolve_dependencies_impl(
         include_interface_bases,
         preserve_semantic_identity,
     );
+    for typ in existing_structs {
+        let mut named = Vec::new();
+        let mut parameterized = Vec::new();
+        visit_type_refs(typ, &mut named, &mut parameterized);
+        for r in named {
+            if !known.contains(&type_ref_dependency_identity(
+                &r,
+                preserve_semantic_identity,
+            )) {
+                worklist.push(r);
+            }
+        }
+        for r in parameterized {
+            if !known.contains(&type_dependency_identity(&r, preserve_semantic_identity)) {
+                param_worklist.push(r);
+            }
+        }
+    }
     param_worklist.extend(existing_interfaces.iter().flat_map(projection_dependencies));
 
     // Fixpoint: keep resolving until no new types are discovered
@@ -1740,16 +1872,21 @@ fn parse_class_from_index(index: &reader::Index, namespace: &str, name: &str) ->
         }
     }
 
+    let class_deprecated = extract_deprecated(&def);
     for interface in default_interface
         .iter_mut()
         .chain(required_interfaces.iter_mut())
         .chain(factory_interfaces.iter_mut())
         .chain(static_interfaces.iter_mut())
     {
+        let iface_deprecated = interface.deprecated.clone();
         for method in &mut interface.methods {
             method.documented_null_result |= documentation_owners
                 .iter()
                 .any(|owner| crate::documented_nulls::documents_null_result(owner, method));
+            if class_deprecated.is_none() && method.deprecated.is_none() {
+                method.deprecated = iface_deprecated.clone();
+            }
         }
     }
 
@@ -1769,7 +1906,20 @@ fn parse_class_from_index(index: &reader::Index, namespace: &str, name: &str) ->
         is_referenced_as_value: false,
         is_agile,
         doc: None,
-        deprecated: None,
+        deprecated: class_deprecated,
+    })
+}
+
+fn extract_deprecated<'a>(item: &impl HasAttributes<'a>) -> Option<String> {
+    item.find_attribute("DeprecatedAttribute").map(|attr| {
+        attr.value()
+            .into_iter()
+            .next()
+            .and_then(|(_, val)| match val {
+                windows_metadata::Value::Utf8(s) if !s.is_empty() => Some(s),
+                _ => None,
+            })
+            .unwrap_or_else(|| "Deprecated".to_string())
     })
 }
 
@@ -2184,7 +2334,7 @@ fn parse_interface_methods(
             raw_name,
             raw_signature_key,
             doc: None,
-            deprecated: None,
+            deprecated: extract_deprecated(&method),
             param_docs: std::collections::HashMap::new(),
             returns_doc: None,
             documented_null_result: false,
@@ -2292,7 +2442,7 @@ fn parse_interface_methods(
         generic_args: generic_args_vec,
         implementation_metadata,
         doc: None,
-        deprecated: None,
+        deprecated: extract_deprecated(def),
     })
 }
 
@@ -2782,7 +2932,7 @@ fn parse_enum_def(def: &reader::TypeDef) -> TypeMeta {
         members,
         is_flags: def.has_attribute("FlagsAttribute"),
         doc: None,
-        deprecated: None,
+        deprecated: extract_deprecated(def),
     }
 }
 
@@ -2924,18 +3074,7 @@ fn resolve_named_type(
 
     if let Some(extends) = def.extends() {
         if extends.namespace() == "System" && extends.name() == "ValueType" {
-            let fields = def
-                .fields()
-                .map(|f| crate::types::FieldMeta {
-                    name: f.name().to_string(),
-                    typ: map_winmd_type(&f.ty(), index),
-                })
-                .collect();
-            return TypeMeta::Struct {
-                namespace: namespace.to_string(),
-                name: name.to_string(),
-                fields,
-            };
+            return parse_struct_def(index, &def);
         }
         if extends.namespace() == "System" && extends.name() == "Enum" {
             return parse_enum_def(&def);

@@ -10,9 +10,9 @@ use super::imports::{
 use super::structs::{generate_struct_helpers, generate_struct_imports_filtered};
 use super::*;
 use crate::codegen::winrt::python::collections::{
-    CollectionInputContract, CollectionKind, interface_kind, map_iterable_identity,
-    non_null_json_collection, observable_collection_identity, observable_map_identity,
-    observable_vector_identity, runtime_mixin,
+    CollectionInputContract, CollectionKind, interface_kind, map_dispatch_companion_identity,
+    map_iterable_identity, non_null_json_collection, observable_collection_identity,
+    observable_vector_identity, property_set_observable_map_identity, runtime_mixin,
 };
 use crate::codegen::winrt::python::member_plan::{PlannedMember, interface_member_plan};
 use crate::meta::CollectionInputRole;
@@ -34,9 +34,26 @@ pub fn generate_enum(context: &PythonProjectionContext, en: &TypeMeta) -> Option
 
     let mut out = String::new();
     out.push_str(HEADER);
-    let enum_base = if is_flags { "IntFlag" } else { "IntEnum" };
-    out.push_str(&format!("from enum import {enum_base}\n\n\n"));
-    out.push_str(&format!("class {}({enum_base}):\n", name));
+    if is_flags {
+        out.push_str("from enum import IntFlag, KEEP\n");
+    } else {
+        out.push_str("from enum import IntEnum\n");
+    }
+    if enum_dep.is_some() {
+        out.push_str(&format!(
+            "from ._runtime import {}\n",
+            context.support_symbol_import(PythonSupportSymbol::Deprecated)
+        ));
+    }
+    out.push_str("\n\n");
+    out.push_str(&super::super::shared::py_deprecated_decorator(
+        context, "", enum_dep, None,
+    ));
+    if is_flags {
+        out.push_str(&format!("class {}(IntFlag, boundary=KEEP):\n", name));
+    } else {
+        out.push_str(&format!("class {}(IntEnum):\n", name));
+    }
     let type_ds = if context.emit_runtime_xml_docs() {
         let type_doc = crate::codegen::winrt::shared::docs::DocText {
             summary: enum_doc,
@@ -100,7 +117,16 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
         iface.namespace == "Microsoft.UI.Xaml" && iface.name == "IElementFactory";
     let collection_kind = interface_kind(iface);
     let observable_vector = observable_vector_identity(iface);
-    let observable_map = observable_map_identity(iface);
+    let property_set_companion = property_set_observable_map_identity(iface)
+        .filter(|identity| context.contains_identity(identity));
+    let map_dispatch_companion = if property_set_observable_map_identity(iface).is_some() {
+        property_set_companion
+            .as_ref()
+            .and_then(|_| map_dispatch_companion_identity(iface))
+            .filter(|identity| context.contains_identity(identity))
+    } else {
+        map_dispatch_companion_identity(iface)
+    };
     let is_buffer =
         crate::codegen::winrt::is_ibuffer_interface(&iface.namespace, &iface.name, &iface.iid);
     let is_memory_buffer = crate::codegen::winrt::is_memory_buffer_interface(
@@ -159,22 +185,41 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
     } else {
         context.support_symbol_reference(PythonSupportSymbol::UnsupportedInterfaceBase)
     };
+    let iface_dep = super::super::shared::py_deprecated_decorator(
+        context,
+        "",
+        iface.deprecated.as_deref(),
+        None,
+    );
     if let Some(identity) = &observable_collection {
         let companion_name = context.projected_name(identity);
         body.push_str(&format!(
-            "\nclass {}({}):\n",
+            "\n{iface_dep}class {}({}):\n",
+            iface.name,
+            py_runtime_symbol(context, identity, &companion_name)
+        ));
+    } else if let Some(identity) = &property_set_companion {
+        let companion_name = context.projected_name(identity);
+        body.push_str(&format!(
+            "\n{iface_dep}class {}({}):\n",
             iface.name,
             py_runtime_symbol(context, identity, &companion_name)
         ));
     } else if let Some(mixin) = collection_kind.and_then(runtime_mixin) {
-        body.push_str(&format!("\nclass {}({mixin}, {iface_base}):\n", iface.name));
+        body.push_str(&format!(
+            "\n{iface_dep}class {}({mixin}, {iface_base}):\n",
+            iface.name
+        ));
     } else if has_buffer_protocol {
         body.push_str(&format!(
-            "\nclass {}(_DynWinRTBufferBase, {iface_base}):\n",
+            "\n{iface_dep}class {}(_DynWinRTBufferBase, {iface_base}):\n",
             iface.name
         ));
     } else {
-        body.push_str(&format!("\nclass {}({iface_base}):\n", iface.name));
+        body.push_str(&format!(
+            "\n{iface_dep}class {}({iface_base}):\n",
+            iface.name
+        ));
     }
     if context.emit_runtime_xml_docs() {
         let doc = crate::codegen::winrt::shared::docs::DocText {
@@ -205,22 +250,24 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
     if plan.closable_helpers.close {
         body.push_str("    _dynwinrt_closable = True\n");
     }
-    body.push_str(&super::super::collections::protocol_helper_methods(
-        iface,
-        &plan.collection_helpers,
-        &iface.name,
-        context,
-        super::super::nullability::AnnotationSurface::Runtime,
-        CollectionInputContract::General,
-        4,
-    ));
+    if property_set_companion.is_none() {
+        body.push_str(&super::super::collections::protocol_helper_methods(
+            iface,
+            &plan.collection_helpers,
+            &iface.name,
+            context,
+            super::super::nullability::AnnotationSurface::Runtime,
+            CollectionInputContract::General,
+            4,
+        ));
+    }
     body.push_str(&implementation.factory_body);
     if matches!(
         collection_kind,
         Some(CollectionKind::Mapping | CollectionKind::MutableMapping)
     ) {
         emit_map_dispatch(&mut body, &format!("IID_{}", iface.name), "_obj");
-    } else if let Some(identity) = &observable_map {
+    } else if let Some(identity) = &map_dispatch_companion {
         let companion_name = context.projected_name(identity);
         emit_map_dispatch(
             &mut body,
@@ -257,6 +304,17 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
              \x20       except BaseException:\n\
              \x20           _observable_obj.release()\n\
              \x20           raise\n\n"
+        ));
+    } else if let Some(identity) = &property_set_companion {
+        let companion_name = context.projected_name(identity);
+        let companion_expr = py_runtime_symbol(context, identity, &companion_name);
+        body.push_str("    def _set_native(self, obj: DynWinRTValue, *, cache=True, _iid=None):\n");
+        body.push_str(&format!(
+            "        _property_set_obj = obj.cast(IID_{})\n\
+             \x20       _property_set_obj.release()\n\
+             \x20       _companion = {companion_expr}\n\
+             \x20       _companion._set_native(self, obj, cache=cache)\n\n",
+            iface.name
         ));
     }
 
@@ -551,6 +609,9 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
             plan.closable_helpers.close,
         ));
     }
+    if super::super::collections::is_property_set(iface) {
+        body.push_str(&format!("\n{name}Like = {name}\n", name = iface.name));
+    }
 
     let used = collect_identifiers(&body);
 
@@ -679,7 +740,10 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
         && let Some(mixin) = collection_kind.and_then(runtime_mixin)
     {
         out.push_str(&format!("from dynwinrt.dynwinrt import {mixin}\n"));
-    } else if has_buffer_protocol && observable_collection.is_none() {
+    } else if has_buffer_protocol
+        && observable_collection.is_none()
+        && property_set_companion.is_none()
+    {
         out.push_str("from dynwinrt.dynwinrt import _DynWinRTBufferBase\n");
     }
     if methods_have_async_output(iface.methods.iter()) {
@@ -885,8 +949,8 @@ mod tests {
         };
 
         let code = generate_enum(&PythonProjectionContext::default(), &value).unwrap();
-        assert!(code.contains("from enum import IntFlag"));
-        assert!(code.contains("class Options(IntFlag):"));
+        assert!(code.contains("from enum import IntFlag, KEEP"));
+        assert!(code.contains("class Options(IntFlag, boundary=KEEP):"));
     }
 
     #[test]

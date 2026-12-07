@@ -12,10 +12,10 @@ use crate::errors::{
 };
 use crate::runtime::{
     DetachedValue, DynWinRTValue, NativeOwner, callback_native_argument,
-    current_native_owner_thread, detach_native, ensure_native_owner_thread,
-    ensure_python_callbacks_open, log_unsafe_native_owner_drop, must_quarantine_owner,
-    native_value_is_agile_core, track_native_owner, tracked_detached_value, with_python_callback,
-    wrap_python_callback_context,
+    current_native_owner_thread, detach_native, ensure_native_access_thread,
+    ensure_native_owner_thread, ensure_python_callbacks_open, log_unsafe_native_owner_drop,
+    must_quarantine_owner, native_value_is_agile_core, track_native_owner, tracked_detached_value,
+    with_python_callback, wrap_python_callback_context,
 };
 use dynwinrt::AsyncStatus;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -1934,6 +1934,23 @@ impl AsyncOperation {
         Ok(settled)
     }
 
+    fn id(&self, py: Python<'_>) -> PyResult<u32> {
+        let info = self.async_info()?;
+        detach_native(py, info, |info| info.id()).map_err(map_dynwinrt_error)
+    }
+
+    fn status(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let info = self.async_info()?;
+        let raw = detach_native(py, info, |info| info.status()).map_err(map_dynwinrt_error)?;
+        let enum_cls = py.import("dynwinrt.dynwinrt")?.getattr("AsyncStatus")?;
+        Ok(enum_cls.call1((raw.0,))?.unbind())
+    }
+
+    fn error_code(&self, py: Python<'_>) -> PyResult<i32> {
+        let info = self.async_info()?;
+        detach_native(py, info, |info| info.error_code().map(|hr| hr.0)).map_err(map_dynwinrt_error)
+    }
+
     fn get_results(&self, py: Python<'_>, status: i32) -> PyResult<Py<DynWinRTValue>> {
         if status == AsyncStatus::Canceled.0 {
             return Err(map_dynwinrt_error(dynwinrt::Error::Canceled));
@@ -2194,6 +2211,24 @@ impl DynWinRTAsync {
         self.coroutine.close(&operation, py)
     }
 
+    #[getter]
+    fn id(&self, py: Python<'_>) -> PyResult<u32> {
+        ensure_native_access_thread(self.owner_thread, self.release_any_thread, "_DynWinRTAsync")?;
+        self.operation()?.id(py)
+    }
+
+    #[getter]
+    fn status(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        ensure_native_access_thread(self.owner_thread, self.release_any_thread, "_DynWinRTAsync")?;
+        self.operation()?.status(py)
+    }
+
+    #[getter]
+    fn error_code(&self, py: Python<'_>) -> PyResult<i32> {
+        ensure_native_access_thread(self.owner_thread, self.release_any_thread, "_DynWinRTAsync")?;
+        self.operation()?.error_code(py)
+    }
+
     fn wait(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.operation()?.wait(py)
     }
@@ -2375,6 +2410,36 @@ impl DynWinRTAsyncWithProgress {
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         let operation = self.operation()?;
         self.coroutine.close(&operation, py)
+    }
+
+    #[getter]
+    fn id(&self, py: Python<'_>) -> PyResult<u32> {
+        ensure_native_access_thread(
+            self.owner_thread,
+            self.release_any_thread,
+            "_DynWinRTAsyncWithProgress",
+        )?;
+        self.operation()?.id(py)
+    }
+
+    #[getter]
+    fn status(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        ensure_native_access_thread(
+            self.owner_thread,
+            self.release_any_thread,
+            "_DynWinRTAsyncWithProgress",
+        )?;
+        self.operation()?.status(py)
+    }
+
+    #[getter]
+    fn error_code(&self, py: Python<'_>) -> PyResult<i32> {
+        ensure_native_access_thread(
+            self.owner_thread,
+            self.release_any_thread,
+            "_DynWinRTAsyncWithProgress",
+        )?;
+        self.operation()?.error_code(py)
     }
 
     fn wait(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {

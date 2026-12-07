@@ -465,7 +465,7 @@ fn runtime_class_vector_changed_events_import_observable_sender_and_arguments() 
     );
     assert!(
         py.contains(&format!(
-            "_dynwinrt_symbol('{arguments_module}', 'IVectorChangedEventArgs')(value))(__p1__)"
+            "_dynwinrt_symbol('{arguments_module}', 'IVectorChangedEventArgs')._from_native(value))(__p1__)"
         )),
         "{py}"
     );
