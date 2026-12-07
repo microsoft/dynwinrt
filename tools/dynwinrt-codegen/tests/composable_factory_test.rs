@@ -4316,25 +4316,46 @@ fn super_base_method_releases_temporary_arguments_deterministically_on_partial_c
             name: "IHitPanelOverrides".into(),
             namespace: "Contoso".into(),
             iid: "33333333-1111-1111-1111-111111111103".into(),
-            methods: vec![MethodMeta {
-                name: "HitTest".into(),
-                raw_name: "HitTest".into(),
-                vtable_index: 6,
-                params: vec![
-                    ParamMeta {
-                        name: "point".into(),
-                        typ: point_struct,
-                        direction: ParamDirection::In,
-                    },
-                    ParamMeta {
-                        name: "boundingRect".into(),
-                        typ: rect_struct,
-                        direction: ParamDirection::In,
-                    },
-                ],
-                return_type: Some(TypeMeta::Bool),
-                ..Default::default()
-            }],
+            methods: vec![
+                MethodMeta {
+                    name: "HitTest".into(),
+                    raw_name: "HitTest".into(),
+                    vtable_index: 6,
+                    params: vec![
+                        ParamMeta {
+                            name: "point".into(),
+                            typ: point_struct.clone(),
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "boundingRect".into(),
+                            typ: rect_struct,
+                            direction: ParamDirection::In,
+                        },
+                    ],
+                    return_type: Some(TypeMeta::Bool),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "HitTestPoints".into(),
+                    raw_name: "HitTestPoints".into(),
+                    vtable_index: 7,
+                    params: vec![
+                        ParamMeta {
+                            name: "points".into(),
+                            typ: TypeMeta::Array(Box::new(point_struct)),
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "objects".into(),
+                            typ: TypeMeta::Array(Box::new(TypeMeta::Object)),
+                            direction: ParamDirection::In,
+                        },
+                    ],
+                    return_type: Some(TypeMeta::Bool),
+                    ..Default::default()
+                },
+            ],
             ..Default::default()
         }],
         constructors: vec![ConstructorMeta {
@@ -4375,6 +4396,8 @@ const Module = require('node:module');
 
 let structValuesCreated = 0;
 let structValuesReleased = 0;
+let arrayValuesCreated = 0;
+let arrayValuesReleased = 0;
 let structsCreated = 0;
 let structsReleased = 0;
 let baseCasts = 0;
@@ -4385,7 +4408,8 @@ class FakeVal {
         this.tag = tag;
         this.track = track;
         this.released = false;
-        if (track) structValuesCreated++;
+        if (track === 'struct') structValuesCreated++;
+        if (track === 'array') arrayValuesCreated++;
     }
     cast() { return new FakeVal(this.tag + ':cast'); }
     castBase() { baseCasts++; return new FakeVal('base'); }
@@ -4393,29 +4417,39 @@ class FakeVal {
     release() {
         if (this.released) return;
         this.released = true;
-        if (this.track) structValuesReleased++;
+        if (this.track === 'struct') structValuesReleased++;
+        if (this.track === 'array') arrayValuesReleased++;
         if (this.tag === 'base') baseReleases++;
     }
     static activationFactory() { return new FakeVal('af'); }
+    static nullValue() { return new FakeVal('null'); }
 }
 
 class FakeStruct {
     constructor() { structsCreated++; this.released = false; }
     setF32() {}
-    toValue() { return new FakeVal('structVal', true); }
+    toValue() { return new FakeVal('structVal', 'struct'); }
     release() { if (!this.released) { this.released = true; structsReleased++; } }
     static create() { return new FakeStruct(); }
+}
+
+class FakeArray {
+    static fromObjectValues() {
+        return { toValue() { return new FakeVal('arrVal', 'array'); } };
+    }
 }
 
 const fakeRuntime = {
     WinGuid: { parse: (s) => s },
     DynWinRtValue: FakeVal,
     DynWinRtStruct: FakeStruct,
+    DynWinRtArray: FakeArray,
     DynWinRtType: {
         object: () => 'obj',
         f32: () => 'f32',
         boolType: () => 'bool',
         structType: () => 'struct',
+        arrayType: (el) => ['arr', el],
         interface: (id) => id,
         runtimeClass: (n, d) => ({ n, d }),
         registerInterface: () => ({
@@ -4444,11 +4478,12 @@ const { HitPanel } = require('./HitPanel.js');
 class Sub extends HitPanel {
     constructor() { super(); }
     testHit(p, r) { return super.hitTest(p, r); }
+    testHitPoints(pts, objs) { return super.hitTestPoints(pts, objs); }
 }
 const s = new Sub();
 
-// Partial conversion failure: Point converts (creates 1 owned DynWinRtValue),
-// then Rect throws TypeError -> Point's temporary DynWinRtValue + struct + base MUST all release!
+// 1. Partial arg conversion failure: Point converts (creates 1 owned DynWinRtValue),
+//    then Rect throws TypeError -> Point's temporary DynWinRtValue + struct + base MUST all release!
 assert.throws(() => s.testHit({ x: 1, y: 2 }, { x: 0 }), /missing data field/);
 assert.equal(structValuesCreated, 1, 'Point should have allocated 1 temporary DynWinRtValue');
 assert.equal(structValuesReleased, 1, 'Point temporary DynWinRtValue must be released deterministically on arg #2 throw');
@@ -4456,13 +4491,33 @@ assert.equal(structsCreated, structsReleased, 'Every created DynWinRtStruct must
 assert.equal(baseCasts, 1);
 assert.equal(baseReleases, 1);
 
-// Success path: both Point and Rect temporaries + base are released deterministically.
+// 2. Success path: both Point and Rect temporaries + base are released deterministically.
 assert.equal(s.testHit({ x: 1, y: 2 }, { x: 0, y: 0, width: 10, height: 20 }), true);
 assert.equal(structValuesCreated, 3);
 assert.equal(structValuesReleased, 3);
 assert.equal(structsCreated, structsReleased);
 assert.equal(baseCasts, 2);
 assert.equal(baseReleases, 2);
+
+// 3. Partial array-element conversion failure (Point[] where element #2 throws):
+//    element #1's already-created DynWinRtValue MUST be released deterministically (1/1)!
+assert.throws(() => s.testHitPoints([{ x: 1, y: 2 }, { x: 3 }], []), /missing data field/);
+assert.equal(structValuesCreated, 4, 'Element #1 should have allocated 1 temporary DynWinRtValue');
+assert.equal(structValuesReleased, 4, 'Element #1 temporary DynWinRtValue must be released on element #2 throw');
+assert.equal(structsCreated, structsReleased);
+assert.equal(baseCasts, 3);
+assert.equal(baseReleases, 3);
+
+// 4. Array conversion success: element temps + outer arrays are released, while borrowed Object handles are NOT!
+const borrowedObj = new FakeVal('borrowed');
+assert.equal(s.testHitPoints([{ x: 1, y: 2 }, { x: 3, y: 4 }], [borrowedObj, null]), true);
+assert.equal(structValuesCreated, 6);
+assert.equal(structValuesReleased, 6);
+assert.equal(arrayValuesCreated, 2);
+assert.equal(arrayValuesReleased, 2);
+assert.equal(borrowedObj.released, false, 'Borrowed reference elements must never be released');
+assert.equal(baseCasts, 4);
+assert.equal(baseReleases, 4);
 console.log('SUPER_TEMP_RELEASE_OK');
 "#,
     )
@@ -4676,6 +4731,47 @@ closeCalls = 0; ownerDisposes = 0; objReleases = 0; closeShouldThrow = true;
 const p2 = new MyClosablePanel();
 assert.throws(() => p2[Symbol.dispose](), /close-boom/);
 assert.equal(closeCalls, 1);
+assert.equal(ownerDisposes, 1);
+assert.equal(objReleases, 1);
+
+// 3. Throwing `close` getter on subclass still disconnects overrides + releases `_obj`!
+let getterCalls = 0;
+ownerDisposes = 0; objReleases = 0;
+class ThrowingGetterPanel extends ClosablePanel {
+    constructor() { super(); }
+    onApplyTemplate() {}
+    get close() {
+        getterCalls++;
+        throw new Error('close-getter-boom');
+    }
+}
+const p3 = new ThrowingGetterPanel();
+assert.throws(() => p3[Symbol.dispose](), /close-getter-boom/);
+assert.equal(getterCalls, 1);
+assert.equal(ownerDisposes, 1);
+assert.equal(objReleases, 1);
+// Second call is idempotent and does not re-enter the throwing getter.
+p3[Symbol.dispose]();
+assert.equal(getterCalls, 1);
+
+// 4. `throw undefined` from close() is preserved (not swallowed) while still disconnecting + releasing!
+ownerDisposes = 0; objReleases = 0;
+class ThrowUndefinedPanel extends ClosablePanel {
+    constructor() { super(); }
+    onApplyTemplate() {}
+    close() { throw undefined; }
+}
+const p4 = new ThrowUndefinedPanel();
+let threw = false;
+let thrown = Symbol('sentinel');
+try {
+    p4[Symbol.dispose]();
+} catch (err) {
+    threw = true;
+    thrown = err;
+}
+assert.equal(threw, true, 'throw undefined from close() must not be swallowed');
+assert.equal(thrown, undefined);
 assert.equal(ownerDisposes, 1);
 assert.equal(objReleases, 1);
 console.log('CLOSABLE_COMPOSABLE_DISPOSE_OK');

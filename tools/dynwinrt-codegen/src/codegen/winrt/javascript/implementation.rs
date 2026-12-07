@@ -780,14 +780,28 @@ impl Projector<'_> {
                     self.check_scalar(element, "v", &format!("{label}[]"))
                 )
             }
-            ImplementationAbi::Array(element) => format!(
-                "DynWinRtArray.fromObjectValues({array_fn}({value}, {}, {}, {}).map(v => {}), {}).toValue()",
-                quote(label),
-                element.metadata == TypeMeta::U8,
-                capacity.unwrap_or("undefined"),
-                self.write(element, "v", &format!("{label}[]"), None),
-                self.native(element)
-            ),
+            ImplementationAbi::Array(element) => {
+                if self.hoisted {
+                    let owned_array_fn = super::signature::ref_marker("ovrOwnedArray");
+                    format!(
+                        "{owned_array_fn}({value}, {}, {}, {}, {}, v => {}, DynWinRtArray)",
+                        quote(label),
+                        element.metadata == TypeMeta::U8,
+                        capacity.unwrap_or("undefined"),
+                        self.native(element),
+                        self.write(element, "v", &format!("{label}[]"), None),
+                    )
+                } else {
+                    format!(
+                        "DynWinRtArray.fromObjectValues({array_fn}({value}, {}, {}, {}).map(v => {}), {}).toValue()",
+                        quote(label),
+                        element.metadata == TypeMeta::U8,
+                        capacity.unwrap_or("undefined"),
+                        self.write(element, "v", &format!("{label}[]"), None),
+                        self.native(element)
+                    )
+                }
+            }
             ImplementationAbi::Struct(_) => format!(
                 "((s) => {{ try {{ return s.toValue(); }} finally {{ s.release?.(); }} }})({})",
                 self.write_struct_handle(typ, value, label)
@@ -849,10 +863,19 @@ impl Projector<'_> {
                 let label = format!("{label}.{field_name}");
                 let access = format!("{field_fn}(v, {}, {})", quote(&field_name), quote(&label));
                 let setter = match &field_typ.abi {
-                    ImplementationAbi::Reference => format!(
-                        "s.setObject({index}, {})",
-                        self.write(field_typ, &access, &label, None)
-                    ),
+                    ImplementationAbi::Reference => {
+                        if self.hoisted && ireference_inner_type(&field_typ.metadata).is_some() {
+                            format!(
+                                "{{ const _src = {access}; const _f = {}; try {{ s.setObject({index}, _f); }} finally {{ if (_src !== null && _f !== _src && _f !== _src?._obj) _f.release?.(); }} }}",
+                                self.write(field_typ, "_src", &label, None)
+                            )
+                        } else {
+                            format!(
+                                "s.setObject({index}, {})",
+                                self.write(field_typ, &access, &label, None)
+                            )
+                        }
+                    }
                     ImplementationAbi::Struct(_) => format!(
                         "{{ const _f = {}; try {{ s.setStruct({index}, _f); }} finally {{ _f.release?.(); }} }}",
                         self.write_struct_handle(field_typ, &access, &label)

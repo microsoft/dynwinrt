@@ -162,6 +162,7 @@ fn render_esm(file: &ProjectedFile) -> String {
         "ovrCheck",
         "ovrField",
         "ovrArray",
+        "ovrOwnedArray",
         "ovrReference",
         "ovrSync",
         "projectOwnedValues",

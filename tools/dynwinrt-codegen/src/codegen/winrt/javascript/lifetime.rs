@@ -625,36 +625,48 @@ function disposeCompositionOwner(value) {\n\
 const disposeComposition = disposeCompositionOwner;\n\
 function disposeComposedInstance(value) {\n\
   if (!isObjectLike(value)) return;\n\
+  let hasFirstError = false;\n\
   let firstError;\n\
   const owner = compositionOwners.get(value);\n\
   if (owner) {\n\
     compositionOwners.delete(value);\n\
     try { owner.dispose(); }\n\
-    catch (error) { firstError ??= error; }\n\
+    catch (error) { if (!hasFirstError) { hasFirstError = true; firstError = error; } }\n\
   }\n\
-  const obj = value._obj;\n\
-  if (isObjectLike(obj) && typeof obj.release === 'function') {\n\
-    try { obj.release(); untrackProjectedValue(obj); }\n\
-    catch (error) { firstError ??= error; }\n\
+  try {\n\
+    const obj = value._obj;\n\
+    if (isObjectLike(obj) && typeof obj.release === 'function') {\n\
+      obj.release();\n\
+      untrackProjectedValue(obj);\n\
+    }\n\
+  } catch (error) {\n\
+    if (!hasFirstError) { hasFirstError = true; firstError = error; }\n\
   }\n\
-  if (firstError !== undefined) throw firstError;\n\
+  if (hasFirstError) throw firstError;\n\
 }\n\
 const disposedClosableComposed = new WeakSet();\n\
 function disposeClosableComposedInstance(value) {\n\
   if (!isObjectLike(value)) return;\n\
+  let hasCloseError = false;\n\
   let closeError;\n\
-  const obj = value._obj;\n\
-  const objNull = isObjectLike(obj) && typeof obj.isNull === 'function' && obj.isNull();\n\
-  if (!disposedClosableComposed.has(value) && !objNull && typeof value.close === 'function') {\n\
-    disposedClosableComposed.add(value);\n\
-    try { value.close(); }\n\
-    catch (error) { closeError = error; }\n\
+  try {\n\
+    const obj = value._obj;\n\
+    const objNull = isObjectLike(obj) && typeof obj.isNull === 'function' && obj.isNull();\n\
+    if (!disposedClosableComposed.has(value) && !objNull) {\n\
+      disposedClosableComposed.add(value);\n\
+      const closeFn = value.close;\n\
+      if (typeof closeFn === 'function') closeFn.call(value);\n\
+    }\n\
+  } catch (error) {\n\
+    hasCloseError = true;\n\
+    closeError = error;\n\
   }\n\
+  let hasDisposeError = false;\n\
   let disposeError;\n\
   try { disposeComposedInstance(value); }\n\
-  catch (error) { disposeError = error; }\n\
-  if (closeError !== undefined) throw closeError;\n\
-  if (disposeError !== undefined) throw disposeError;\n\
+  catch (error) { hasDisposeError = true; disposeError = error; }\n\
+  if (hasCloseError) throw closeError;\n\
+  if (hasDisposeError) throw disposeError;\n\
 }\n\
 function withBaseCast(obj, iid, fn) {\n\
   const base = obj.castBase(iid);\n\
@@ -776,6 +788,22 @@ function ovrArray(value, label, bytes = false, capacity = undefined) {\n\
   if (capacity !== undefined && value.length !== capacity) throw new RangeError(`${label}: FillArray result must match capacity ${capacity}`);\n\
   return Array.from(value);\n\
 }\n\
+function ovrOwnedArray(value, label, bytes, capacity, elementType, writeElem, ArrayCtor) {\n\
+  const items = [];\n\
+  const temps = [];\n\
+  try {\n\
+    for (const v of ovrArray(value, label, bytes, capacity)) {\n\
+      const el = writeElem(v);\n\
+      if (v !== null && el !== v && el !== v?._obj) temps.push(el);\n\
+      items.push(el);\n\
+    }\n\
+    return ArrayCtor.fromObjectValues(items, elementType).toValue();\n\
+  } finally {\n\
+    for (let i = temps.length - 1; i >= 0; i--) {\n\
+      try { temps[i].release?.(); } catch {}\n\
+    }\n\
+  }\n\
+}\n\
 function ovrReference(value, label, ValueCtor) {\n\
   if (value === null) return ValueCtor.nullValue();\n\
   const raw = value instanceof ValueCtor ? value : value?._obj;\n\
@@ -847,6 +875,7 @@ exports.composeWinRtSubclass = composeWinRtSubclass;\n\
 exports.ovrCheck = ovrCheck;\n\
 exports.ovrField = ovrField;\n\
 exports.ovrArray = ovrArray;\n\
+exports.ovrOwnedArray = ovrOwnedArray;\n\
 exports.ovrReference = ovrReference;\n\
 exports.ovrSync = ovrSync;\n\
 exports.projectOwnedValues = projectOwnedValues;\n";
