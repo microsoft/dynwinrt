@@ -351,9 +351,19 @@ fn render_required_iface_dts(out: &mut String, ri: &ProjectedRequiredIface) {
 }
 
 /// Align same-arity `(IBuffer)` vs `(byte[])` overload declarations with the
-/// runtime dispatcher (`helpers.rs`), where `ByteArray` (specificity 40) takes
-/// `Uint8Array` ahead of `Buffer` (specificity 30) whenever no other required
-/// parameter distinguishes the overloads losslessly.
+/// runtime dispatcher (`helpers.rs`).
+///
+/// - When a same-arity `ByteArray` overload completely covers a `Buffer`
+///   overload at every other required slot (e.g. `(IBuffer)` vs `(byte[])`, or
+///   `(string, IBuffer)` vs `(string, byte[])`), `Uint8Array` at the colliding
+///   slot can never reach the `Buffer` overload at runtime; narrow that slot to
+///   `IBuffer` and emit the `ByteArray` overload first.
+/// - When two same-arity overloads cross-overlap on `(IBuffer, byte[])` vs
+///   `(byte[], IBuffer)`, do NOT strip `Uint8Array` (because passing `number[]`
+///   at the partner slot still reaches either overload); reorder them to match
+///   runtime bucket priority so `(Uint8Array, Uint8Array)` infers the same
+///   return type in TypeScript as runtime dispatch selects.
+///
 /// Returns `true` when any overload was narrowed or reordered.
 fn align_ibuffer_byte_array_overloads(methods: &mut [ProjectedMethod]) -> bool {
     let required_counts: Vec<usize> = methods
@@ -379,14 +389,11 @@ fn align_ibuffer_byte_array_overloads(methods: &mut [ProjectedMethod]) -> bool {
                 if !matches!(kind_at(&methods[j], p), Some(JsArgumentKind::ByteArray)) {
                     return false;
                 }
-                (0..req_i).all(|q| {
-                    if q == p {
-                        return true;
-                    }
-                    let ki = kind_at(&methods[i], q);
-                    let kj = kind_at(&methods[j], q);
-                    !kind_distinguishes(ki, kj) || is_lossy_distinction(ki, kj)
-                })
+                // Narrow only when peer `j` completely covers `i`'s parameter
+                // domain at every other required slot, so Uint8Array at `p` is
+                // genuinely unreachable for `i` across all valid other arguments.
+                (0..req_i)
+                    .all(|q| q == p || methods[i].params[q].ts_type == methods[j].params[q].ts_type)
             });
             if shadowed {
                 shadowed_slots[i].push(p);
@@ -395,7 +402,39 @@ fn align_ibuffer_byte_array_overloads(methods: &mut [ProjectedMethod]) -> bool {
         }
     }
 
-    if !any_shadowed {
+    // Detect cross-position `(IBuffer, byte[])` vs `(byte[], IBuffer)` same-arity
+    // pairs where neither completely covers the other (so Uint8Array stays valid
+    // on both), and align their declaration order with runtime bucket priority.
+    let mut has_cross_overlap = false;
+    for i in 0..methods.len() {
+        let req_i = required_counts[i];
+        if req_i < 2 {
+            continue;
+        }
+        for j in (i + 1)..methods.len() {
+            if required_counts[j] != req_i {
+                continue;
+            }
+            let has_buf_vs_bytes = (0..req_i).any(|p| {
+                matches!(kind_at(&methods[i], p), Some(JsArgumentKind::Buffer { .. }))
+                    && matches!(kind_at(&methods[j], p), Some(JsArgumentKind::ByteArray))
+            });
+            let has_bytes_vs_buf = (0..req_i).any(|p| {
+                matches!(kind_at(&methods[i], p), Some(JsArgumentKind::ByteArray))
+                    && matches!(kind_at(&methods[j], p), Some(JsArgumentKind::Buffer { .. }))
+            });
+            let lossless_other = (0..req_i).any(|q| {
+                let ki = kind_at(&methods[i], q);
+                let kj = kind_at(&methods[j], q);
+                kind_distinguishes(ki, kj) && !is_lossy_distinction(ki, kj)
+            });
+            if has_buf_vs_bytes && has_bytes_vs_buf && !lossless_other {
+                has_cross_overlap = true;
+            }
+        }
+    }
+
+    if !any_shadowed && !has_cross_overlap {
         return false;
     }
 
@@ -407,9 +446,6 @@ fn align_ibuffer_byte_array_overloads(methods: &mut [ProjectedMethod]) -> bool {
         }
     }
 
-    // Order ByteArray overloads ahead of shadowed Buffer overloads within the
-    // same required arity so TypeScript's first-match resolution agrees with
-    // runtime dispatch priority.
     let mut indexed: Vec<(usize, usize, bool, ProjectedMethod)> = methods
         .iter()
         .cloned()
@@ -420,20 +456,43 @@ fn align_ibuffer_byte_array_overloads(methods: &mut [ProjectedMethod]) -> bool {
             (orig_idx, req, is_shadowed, method)
         })
         .collect();
-    // Bubble any shadowed Buffer overload behind same-arity ByteArray peers
-    // while leaving unrelated overloads in their original order.
     let len = indexed.len();
     for i in 0..len {
         for j in (i + 1)..len {
-            let (_, req_i, shadowed_i, _) = &indexed[i];
-            let (_, req_j, _, ref method_j) = indexed[j];
+            let (orig_i, req_i, shadowed_i, ref method_i) = indexed[i];
+            let (orig_j, req_j, _, ref method_j) = indexed[j];
+            if req_i != req_j {
+                continue;
+            }
             let j_has_byte_array = (0..req_j).any(|p| {
                 matches!(
                     method_j.argument_kinds.get(p).and_then(|k| k.as_ref()),
                     Some(JsArgumentKind::ByteArray)
                 )
             });
-            if *shadowed_i && *req_i == req_j && j_has_byte_array {
+            if shadowed_i && j_has_byte_array {
+                indexed.swap(i, j);
+                continue;
+            }
+            // For cross-position (Buffer, ByteArray) vs (ByteArray, Buffer),
+            // runtime dispatch checks higher original_index first on equal
+            // specificity; mirror that tie-break order in .d.ts so
+            // (Uint8Array, Uint8Array) infers the same return type as runtime.
+            let cross_pair = req_i >= 2
+                && (0..req_i).any(|p| {
+                    matches!(kind_at(method_i, p), Some(JsArgumentKind::Buffer { .. }))
+                        && matches!(kind_at(method_j, p), Some(JsArgumentKind::ByteArray))
+                })
+                && (0..req_i).any(|p| {
+                    matches!(kind_at(method_i, p), Some(JsArgumentKind::ByteArray))
+                        && matches!(kind_at(method_j, p), Some(JsArgumentKind::Buffer { .. }))
+                })
+                && !(0..req_i).any(|q| {
+                    let ki = kind_at(method_i, q);
+                    let kj = kind_at(method_j, q);
+                    kind_distinguishes(ki, kj) && !is_lossy_distinction(ki, kj)
+                });
+            if cross_pair && orig_j > orig_i {
                 indexed.swap(i, j);
             }
         }

@@ -870,6 +870,91 @@ fn same_arity_condition_inner(
                 .map(|peer| peer.kind_at(param_index))
                 .collect();
             if let Some(kind) = current {
+                // Cross-position (IBuffer, byte[]) vs (byte[], IBuffer): a single
+                // lossy slot cannot safely separate the pair without checking the
+                // partner slot, because Uint8Array is valid at both slots while
+                // number[] is valid only at the ByteArray slot.
+                let cross_buffer_byte_partner = if allow_lossy
+                    && matches!(
+                        kind,
+                        JsArgumentKind::ByteArray | JsArgumentKind::Buffer { .. }
+                    )
+                    && distinguished
+                        .iter()
+                        .all(|peer| match (kind, peer.kind_at(param_index)) {
+                            (JsArgumentKind::ByteArray, Some(JsArgumentKind::Buffer { .. }))
+                            | (JsArgumentKind::Buffer { .. }, Some(JsArgumentKind::ByteArray)) => {
+                                true
+                            }
+                            _ => false,
+                        }) {
+                    (0..candidate.required_count).find(|&other_idx| {
+                        other_idx != param_index
+                            && !used_params.contains(&other_idx)
+                            && distinguished.iter().all(|peer| {
+                                match (kind, candidate.kind_at(other_idx), peer.kind_at(other_idx))
+                                {
+                                    (
+                                        JsArgumentKind::ByteArray,
+                                        Some(JsArgumentKind::Buffer { .. }),
+                                        Some(JsArgumentKind::ByteArray),
+                                    )
+                                    | (
+                                        JsArgumentKind::Buffer { .. },
+                                        Some(JsArgumentKind::ByteArray),
+                                        Some(JsArgumentKind::Buffer { .. }),
+                                    ) => true,
+                                    _ => false,
+                                }
+                            })
+                    })
+                } else {
+                    None
+                };
+
+                if let Some(other_idx) = cross_buffer_byte_partner {
+                    let (byte_slot, buf_slot) = if matches!(kind, JsArgumentKind::ByteArray) {
+                        (param_index, other_idx)
+                    } else {
+                        (other_idx, param_index)
+                    };
+                    let buf_kind = candidate
+                        .kind_at(buf_slot)
+                        .expect("cross-position Buffer kind");
+                    let byte_cond = argument_kind_condition(
+                        byte_slot,
+                        &JsArgumentKind::ByteArray,
+                        &[],
+                        allow_qi_probe,
+                    )
+                    .expect("ByteArray condition");
+                    // Pass an Object peer (not ByteArray) so the Buffer slot accepts
+                    // Uint8Array and instanceof IBuffer (plus _canCast in Pass 2)
+                    // while still rejecting plain JS number[] arrays.
+                    let buf_cond = argument_kind_condition(
+                        buf_slot,
+                        buf_kind,
+                        &[Some(&JsArgumentKind::Object)],
+                        allow_qi_probe,
+                    )
+                    .expect("Buffer condition");
+                    if allow_qi_probe && kind_qi_iid(Some(buf_kind)).is_some() {
+                        used_qi_probe = true;
+                    }
+                    let combined = if byte_slot < buf_slot {
+                        format!("({byte_cond} && {buf_cond})")
+                    } else {
+                        format!("({buf_cond} && {byte_cond})")
+                    };
+                    clauses.push(combined);
+                    used_params.push(param_index);
+                    used_param_peers.push(std::mem::take(&mut peer_kinds));
+                    used_params.push(other_idx);
+                    used_param_peers.push(Vec::new());
+                    unresolved.retain(|peer| !matches_pass(peer.kind_at(param_index)));
+                    continue;
+                }
+
                 if let Some(existing_pos) = used_params.iter().position(|&p| p == param_index) {
                     let mut combined_peers = used_param_peers[existing_pos].clone();
                     combined_peers.extend(peer_kinds);

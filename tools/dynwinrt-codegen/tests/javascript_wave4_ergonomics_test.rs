@@ -1405,6 +1405,86 @@ fn c06_overlapping_ibuffer_and_byte_array_overloads_align_dts_and_runtime() {
                 return_type: Some(TypeMeta::I32),
                 ..Default::default()
             },
+            // Same other-slot type `(string, IBuffer)` vs `(string, byte[])`:
+            // peer completely covers slot 0, so slot 1 of IBuffer is shadowed.
+            MethodMeta {
+                name: "TaggedBuffer".into(),
+                raw_name: "Tagged".into(),
+                vtable_index: 10,
+                params: vec![
+                    ParamMeta {
+                        name: "label".into(),
+                        typ: TypeMeta::String,
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "buffer".into(),
+                        typ: ibuf.clone(),
+                        direction: ParamDirection::In,
+                    },
+                ],
+                return_type: Some(TypeMeta::String),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "TaggedBytes".into(),
+                raw_name: "Tagged".into(),
+                vtable_index: 11,
+                params: vec![
+                    ParamMeta {
+                        name: "label".into(),
+                        typ: TypeMeta::String,
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "bytes".into(),
+                        typ: byte_arr.clone(),
+                        direction: ParamDirection::In,
+                    },
+                ],
+                return_type: Some(TypeMeta::I32),
+                ..Default::default()
+            },
+            // Cross-position `(IBuffer, byte[]) -> string` vs `(byte[], IBuffer) -> number`:
+            // NEITHER completely covers the other, so Uint8Array MUST stay valid on both!
+            MethodMeta {
+                name: "CrossBufferFirst".into(),
+                raw_name: "Cross".into(),
+                vtable_index: 12,
+                params: vec![
+                    ParamMeta {
+                        name: "first".into(),
+                        typ: ibuf.clone(),
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "second".into(),
+                        typ: byte_arr.clone(),
+                        direction: ParamDirection::In,
+                    },
+                ],
+                return_type: Some(TypeMeta::String),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "CrossBytesFirst".into(),
+                raw_name: "Cross".into(),
+                vtable_index: 13,
+                params: vec![
+                    ParamMeta {
+                        name: "first".into(),
+                        typ: byte_arr.clone(),
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "second".into(),
+                        typ: ibuf.clone(),
+                        direction: ParamDirection::In,
+                    },
+                ],
+                return_type: Some(TypeMeta::I32),
+                ..Default::default()
+            },
         ],
         ..Default::default()
     };
@@ -1459,6 +1539,24 @@ fn c06_overlapping_ibuffer_and_byte_array_overloads_align_dts_and_runtime() {
         dts.contains("write(data: Uint8Array | number[], count: number): number;"),
         "byte[] write overload missing:\n{dts}"
     );
+    // `(string, IBuffer)` vs `(string, byte[])`: peer completely covers slot 0 -> narrow slot 1.
+    assert!(
+        dts.contains("tagged(label: string, bytes: Uint8Array | number[]): number;"),
+        "byte[] tagged overload missing:\n{dts}"
+    );
+    assert!(
+        dts.contains("tagged(label: string, buffer: IBuffer): string;"),
+        "shadowed tagged IBuffer overload must narrow:\n{dts}"
+    );
+    // Cross-position `(IBuffer, byte[])` vs `(byte[], IBuffer)`: MUST NOT strip Uint8Array!
+    assert!(
+        dts.contains("cross(first: Uint8Array | number[], second: IBuffer | Uint8Array): number;"),
+        "cross byte[]-first overload must keep IBuffer | Uint8Array:\n{dts}"
+    );
+    assert!(
+        dts.contains("cross(first: IBuffer | Uint8Array, second: Uint8Array | number[]): string;"),
+        "cross IBuffer-first overload must keep IBuffer | Uint8Array:\n{dts}"
+    );
 
     let temp = support::TempDir::new("wave4-c06-overload-alignment");
     let dir = temp.path();
@@ -1495,7 +1593,33 @@ function check(codec: OverloadCodec, ibuf: IBuffer, either: IBuffer | Uint8Array
     // @ts-expect-error write(Uint8Array, string) returns string, not number
     const wrongWrite: number = codec.write(new Uint8Array([1, 2]), 'tag');
 
-    void [rU8, rBuf, rArr, rIbuf, wrongU8, wBuf, wBytes, wrongWrite];
+    // Same other-slot `(string, IBuffer)` vs `(string, byte[])`: Uint8Array routes to byte[] (number)
+    const tBytes: number = codec.tagged('k', new Uint8Array([1, 2]));
+    const tBuf: string = codec.tagged('k', ibuf);
+    // @ts-expect-error tagged(string, Uint8Array) returns number, not string
+    const wrongTagged: string = codec.tagged('k', new Uint8Array([1, 2]));
+
+    // Cross-position `(IBuffer, byte[]) -> string` vs `(byte[], IBuffer) -> number`:
+    // both accept Uint8Array when the partner slot is number[] or IBuffer, and
+    // `(Uint8Array, Uint8Array)` matches runtime tie-break (`number`).
+    const cArrU8: number = codec.cross([1, 2], new Uint8Array([3, 4]));
+    const cU8Arr: string = codec.cross(new Uint8Array([1, 2]), [3, 4]);
+    const cIbufU8: string = codec.cross(ibuf, new Uint8Array([3, 4]));
+    const cU8Ibuf: number = codec.cross(new Uint8Array([1, 2]), ibuf);
+    const cIbufArr: string = codec.cross(ibuf, [3, 4]);
+    const cArrIbuf: number = codec.cross([1, 2], ibuf);
+    const cBothU8: number = codec.cross(new Uint8Array([1, 2]), new Uint8Array([3, 4]));
+    // @ts-expect-error cross([1, 2], Uint8Array) returns number, not string
+    const wrongCross1: string = codec.cross([1, 2], new Uint8Array([3, 4]));
+    // @ts-expect-error cross(Uint8Array, [3, 4]) returns string, not number
+    const wrongCross2: number = codec.cross(new Uint8Array([1, 2]), [3, 4]);
+
+    void [
+        rU8, rBuf, rArr, rIbuf, wrongU8, wBuf, wBytes, wrongWrite,
+        tBytes, tBuf, wrongTagged,
+        cArrU8, cU8Arr, cIbufU8, cU8Ibuf, cIbufArr, cArrIbuf, cBothU8,
+        wrongCross1, wrongCross2,
+    ];
 }
 void check;
 "#,
@@ -1550,6 +1674,10 @@ const DynWinRtType = {
           if (slot === 7) return new MockVal('i32', 100 + args[0].val);
           if (slot === 8) return new MockVal('str', `write-ibuf:${args[0].kind}:${args[1].val}`);
           if (slot === 9) return new MockVal('i32', 200 + args[0].val + args[1].val);
+          if (slot === 10) return new MockVal('str', `tagged-ibuf:${args[0].val}:${args[1].val}`);
+          if (slot === 11) return new MockVal('i32', 300 + args[1].val);
+          if (slot === 12) return new MockVal('str', `cross-ibuf-first:${args[0].kind}:${args[0].val}:${args[1].kind}:${args[1].val}`);
+          if (slot === 13) return new MockVal('i32', 400 + args[0].val * 10 + args[1].val);
           throw new Error(`unexpected slot ${slot}`);
         },
       };
@@ -1605,6 +1733,26 @@ assert.equal(codec.process(ibuf), 'ibuf:native-ibuf:9');
 assert.equal(codec.write(new Uint8Array([1, 2]), 'hello'), 'write-ibuf:ibuf:hello');
 // write(Uint8Array, number) -> slot 9 (byte[]) -> number (matches TS!)
 assert.equal(codec.write(new Uint8Array([1, 2]), 5), 207);
+
+// tagged(string, Uint8Array) -> slot 11 (byte[]) -> number; tagged(string, IBuffer) -> slot 10 -> string
+assert.equal(codec.tagged('k', new Uint8Array([1, 2, 3])), 303);
+assert.equal(codec.tagged('k', ibuf), 'tagged-ibuf:k:9');
+
+// Cross-position `(IBuffer, byte[]) -> string` vs `(byte[], IBuffer) -> number`:
+// every single call shape matches TS's inferred return type!
+assert.equal(codec.cross([1, 2], new Uint8Array([3, 4, 5])), 423);
+assert.equal(codec.cross(new Uint8Array([1, 2]), [3, 4, 5]), 'cross-ibuf-first:ibuf:2:u8arr:3');
+assert.equal(codec.cross(ibuf, new Uint8Array([3, 4])), 'cross-ibuf-first:native-ibuf:9:u8arr:2');
+assert.equal(codec.cross(new Uint8Array([1, 2]), ibuf), 429);
+assert.equal(codec.cross(ibuf, [3, 4]), 'cross-ibuf-first:native-ibuf:9:u8arr:2');
+assert.equal(codec.cross([1, 2], ibuf), 429);
+assert.equal(codec.cross(new Uint8Array([1, 2]), new Uint8Array([3, 4, 5])), 423);
+// QI-only Buffer wrapper (not instanceof IBuffer) also dispatches cleanly across both slots!
+const qiOnlyBuf = { _obj: { kind: 'qi-ibuf', val: 7, cast() { return { release() {} }; }, release() {} } };
+assert.equal(codec.cross([1, 2], qiOnlyBuf), 427);
+assert.equal(codec.cross(new Uint8Array([1, 2]), qiOnlyBuf), 427);
+assert.equal(codec.cross(qiOnlyBuf, [3, 4]), 'cross-ibuf-first:qi-ibuf:7:u8arr:2');
+assert.equal(codec.cross(qiOnlyBuf, new Uint8Array([3, 4])), 'cross-ibuf-first:qi-ibuf:7:u8arr:2');
 "#,
     )
     .unwrap();
