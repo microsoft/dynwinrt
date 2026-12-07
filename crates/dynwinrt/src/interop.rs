@@ -75,11 +75,19 @@ impl Drop for OwnedModule {
 }
 
 struct FrameworkUdkInterop {
-    _module: OwnedModule,
+    _module: Option<OwnedModule>,
     table: FrameworkUdkTable,
 }
 
-static FRAMEWORK_UDK_CACHE: Mutex<Option<Arc<FrameworkUdkInterop>>> = Mutex::new(None);
+struct FrameworkUdkCacheState {
+    generation: u64,
+    cached: Option<Arc<FrameworkUdkInterop>>,
+}
+
+static FRAMEWORK_UDK_CACHE: Mutex<FrameworkUdkCacheState> = Mutex::new(FrameworkUdkCacheState {
+    generation: 0,
+    cached: None,
+});
 
 fn resolve_export(module: HMODULE, name: PCSTR, label: &str) -> Result<ExportFn> {
     unsafe { GetProcAddress(module, name) }
@@ -168,32 +176,43 @@ fn load_framework_udk() -> Result<Arc<FrameworkUdkInterop>> {
     };
 
     Ok(Arc::new(FrameworkUdkInterop {
-        _module: module,
+        _module: Some(module),
         table,
     }))
 }
 
 fn acquire_framework_udk() -> Result<Arc<FrameworkUdkInterop>> {
-    {
+    acquire_framework_udk_with(load_framework_udk)
+}
+
+fn acquire_framework_udk_with(
+    loader: impl FnOnce() -> Result<Arc<FrameworkUdkInterop>>,
+) -> Result<Arc<FrameworkUdkInterop>> {
+    let observed_generation = {
         let guard = FRAMEWORK_UDK_CACHE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = guard.as_ref() {
+        if let Some(cached) = guard.cached.as_ref() {
             return Ok(Arc::clone(cached));
         }
-    }
+        guard.generation
+    };
 
     // Never hold our mutex across LoadLibraryW / GetProcAddress.
     // Failed loads are never cached so retrying after init_winappsdk() succeeds.
-    let loaded = load_framework_udk()?;
+    let loaded = loader()?;
     let (winner, unused) = {
         let mut guard = FRAMEWORK_UDK_CACHE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = guard.as_ref() {
+        if guard.generation != observed_generation {
+            // `clear_framework_udk_cache()` ran while loading: refuse to publish a stale
+            // entry into the cache so subsequent calls re-probe after shutdown.
+            (loaded, None)
+        } else if let Some(existing) = guard.cached.as_ref() {
             (Arc::clone(existing), Some(loaded))
         } else {
-            *guard = Some(Arc::clone(&loaded));
+            guard.cached = Some(Arc::clone(&loaded));
             (loaded, None)
         }
     };
@@ -202,7 +221,8 @@ fn acquire_framework_udk() -> Result<Arc<FrameworkUdkInterop>> {
     Ok(winner)
 }
 
-/// Release the cached `Microsoft.Internal.FrameworkUdk.dll` reference.
+/// Release the cached `Microsoft.Internal.FrameworkUdk.dll` reference and advance
+/// the cache generation so any concurrent cold load cannot publish a stale table.
 ///
 /// Called by `winapp` when the final Windows App SDK bootstrap lease shuts down
 /// so our cache does not retain a module reference across `MddBootstrapShutdown`.
@@ -212,7 +232,8 @@ pub(crate) fn clear_framework_udk_cache() {
         let mut guard = FRAMEWORK_UDK_CACHE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.take()
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.cached.take()
     };
     drop(old);
 }
@@ -389,11 +410,10 @@ mod tests {
     #[test]
     fn initialize_with_window_forwards_exact_hwnd_bits_and_propagates_hresult() {
         let (mock, last_hwnd_ptr) = create_mock_init_with_window(S_OK);
-        let sample_hwnd = if cfg!(target_pointer_width = "64") {
-            0x0000_0001_0001_2345_usize
-        } else {
-            0x8001_2345_usize
-        };
+        #[cfg(target_pointer_width = "64")]
+        let sample_hwnd: usize = 0x0000_0001_0001_2345;
+        #[cfg(target_pointer_width = "32")]
+        let sample_hwnd: usize = 0x8001_2345;
         initialize_with_window(&mock, sample_hwnd).expect("mock Initialize should succeed");
         assert_eq!(
             unsafe { (*last_hwnd_ptr).load(Ordering::SeqCst) },
@@ -588,6 +608,54 @@ mod tests {
                 .code(),
             E_INVALIDARG
         );
+    }
+
+    #[test]
+    fn framework_udk_cache_refuses_stale_publication_when_cleared_during_cold_load() {
+        static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = CACHE_TEST_LOCK.lock().unwrap();
+        clear_framework_udk_cache();
+
+        let load_count = AtomicUsize::new(0);
+        // Simulate a concurrent `clear_framework_udk_cache()` running while a cold load
+        // is in flight: the result must NOT be published into the cache.
+        let first = acquire_framework_udk_with(|| {
+            load_count.fetch_add(1, Ordering::SeqCst);
+            clear_framework_udk_cache();
+            Ok(Arc::new(FrameworkUdkInterop {
+                _module: None,
+                table: mock_udk_table(),
+            }))
+        })
+        .expect("in-flight cold load still returns its own Arc");
+        assert_eq!(
+            get_window_id_from_window_with(&first.table, 0x1000c).unwrap(),
+            0x1000c
+        );
+        assert!(FRAMEWORK_UDK_CACHE.lock().unwrap().cached.is_none());
+
+        // Subsequent acquisition must re-invoke the loader rather than using the stale entry.
+        let second = acquire_framework_udk_with(|| {
+            load_count.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::new(FrameworkUdkInterop {
+                _module: None,
+                table: mock_udk_table(),
+            }))
+        })
+        .expect("fresh load succeeds and populates cache");
+        assert_eq!(load_count.load(Ordering::SeqCst), 2);
+        assert!(FRAMEWORK_UDK_CACHE.lock().unwrap().cached.is_some());
+
+        // Third acquisition hits the cache without calling the loader again.
+        let third = acquire_framework_udk_with(|| {
+            load_count.fetch_add(1, Ordering::SeqCst);
+            unreachable!("should hit cache");
+        })
+        .expect("cached lookup succeeds");
+        assert!(Arc::ptr_eq(&second, &third));
+        assert_eq!(load_count.load(Ordering::SeqCst), 2);
+
+        clear_framework_udk_cache();
     }
 
     #[test]

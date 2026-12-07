@@ -143,18 +143,24 @@ type MddBootstrapInitialize2Fn =
     unsafe extern "system" fn(u32, PCWSTR, PACKAGE_VERSION, u32) -> HRESULT;
 type MddBootstrapShutdownFn = unsafe extern "system" fn();
 
+struct BootstrapLease {
+    id: u64,
+    _module: Option<BootstrapModule>,
+    shutdown_fn: MddBootstrapShutdownFn,
+}
+
 struct ActiveBootstrap {
     generation: u64,
-    modules: Vec<BootstrapModule>,
-    shutdown_fn: MddBootstrapShutdownFn,
-    lease_count: usize,
+    leases: Vec<BootstrapLease>,
 }
 
 static ACTIVE_BOOTSTRAP: Mutex<Option<ActiveBootstrap>> = Mutex::new(None);
 static NEXT_BOOTSTRAP_GENERATION: AtomicU64 = AtomicU64::new(1);
+static NEXT_LEASE_ID: AtomicU64 = AtomicU64::new(1);
 
 struct ContextLeaseState {
     generation: u64,
+    lease_id: u64,
     shutdown: AtomicBool,
 }
 
@@ -251,27 +257,25 @@ fn initialize_with_fns(
     };
     hr.ok()?;
 
+    let lease_id = NEXT_LEASE_ID.fetch_add(1, Ordering::Relaxed);
+    let lease = BootstrapLease {
+        id: lease_id,
+        _module: module,
+        shutdown_fn,
+    };
+
     let generation = {
         let mut guard = ACTIVE_BOOTSTRAP
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(active) = guard.as_mut() {
-            active.lease_count = active.lease_count.saturating_add(1);
-            if let Some(module) = module {
-                active.modules.push(module);
-            }
+            active.leases.push(lease);
             active.generation
         } else {
             let generation = NEXT_BOOTSTRAP_GENERATION.fetch_add(1, Ordering::Relaxed);
-            let mut modules = Vec::new();
-            if let Some(module) = module {
-                modules.push(module);
-            }
             *guard = Some(ActiveBootstrap {
                 generation,
-                modules,
-                shutdown_fn,
-                lease_count: 1,
+                leases: vec![lease],
             });
             generation
         }
@@ -280,6 +284,7 @@ fn initialize_with_fns(
     Ok(WinAppSdkContext {
         state: Arc::new(ContextLeaseState {
             generation,
+            lease_id,
             shutdown: AtomicBool::new(false),
         }),
     })
@@ -320,37 +325,47 @@ pub fn winappsdk_resource_pri_path() -> windows::core::Result<String> {
     ))
 }
 
-fn shutdown_lease(expected_generation: Option<u64>) -> windows::core::Result<()> {
-    let (shutdown_fn, is_final, dropped_module) = {
+fn shutdown_lease(expected: Option<(u64, u64)>) -> windows::core::Result<()> {
+    let (lease, is_final) = {
         let mut guard = ACTIVE_BOOTSTRAP
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(active) = guard.as_mut() else {
             return Ok(());
         };
-        if let Some(generation) = expected_generation
-            && active.generation != generation
-        {
-            // A global shutdown already tore down this generation.
-            return Ok(());
-        }
-        let shutdown_fn = active.shutdown_fn;
-        active.lease_count = active.lease_count.saturating_sub(1);
-        let dropped_module = active.modules.pop();
-        let is_final = active.lease_count == 0;
+        let lease = match expected {
+            Some((generation, lease_id)) => {
+                if active.generation != generation {
+                    // A global shutdown already tore down this generation.
+                    return Ok(());
+                }
+                let Some(index) = active.leases.iter().position(|item| item.id == lease_id) else {
+                    return Ok(());
+                };
+                active.leases.remove(index)
+            }
+            None => {
+                let Some(lease) = active.leases.pop() else {
+                    *guard = None;
+                    return Ok(());
+                };
+                lease
+            }
+        };
+        let is_final = active.leases.is_empty();
         if is_final {
             *guard = None;
         }
-        (shutdown_fn, is_final, dropped_module)
+        (lease, is_final)
     };
 
     if is_final {
         // Release any cached FrameworkUdk reference before MddBootstrapShutdown().
         crate::interop::clear_framework_udk_cache();
     }
-    unsafe { shutdown_fn() };
-    // FreeLibrary only after MddBootstrapShutdown() returns.
-    drop(dropped_module);
+    // Keep `lease.module` alive across the shutdown call, then FreeLibrary on drop.
+    unsafe { (lease.shutdown_fn)() };
+    drop(lease);
     Ok(())
 }
 
@@ -363,7 +378,12 @@ impl WinAppSdkContext {
         let guard = ACTIVE_BOOTSTRAP
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        !matches!(guard.as_ref(), Some(active) if active.generation == self.state.generation)
+        !matches!(
+            guard.as_ref(),
+            Some(active)
+                if active.generation == self.state.generation
+                    && active.leases.iter().any(|lease| lease.id == self.state.lease_id)
+        )
     }
 
     /// Explicitly balance this bootstrap lease by calling `MddBootstrapShutdown()`.
@@ -373,7 +393,7 @@ impl WinAppSdkContext {
         if self.state.shutdown.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        shutdown_lease(Some(self.state.generation))
+        shutdown_lease(Some((self.state.generation, self.state.lease_id)))
     }
 
     /// Convert this context into an RAII guard whose [`Drop`] calls [`Self::shutdown`].
@@ -810,6 +830,61 @@ mod tests {
             "unexpected error: {}",
             err.message()
         );
+    }
+
+    #[test]
+    fn per_lease_shutdown_calls_exact_paired_provider_regardless_of_order() {
+        static SHUTDOWN_A: AtomicUsize = AtomicUsize::new(0);
+        static SHUTDOWN_B: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "system" fn shutdown_a() {
+            SHUTDOWN_A.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "system" fn shutdown_b() {
+            SHUTDOWN_B.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let _guard = MOCK_TEST_LOCK.lock().unwrap();
+        reset_mock_bootstrap();
+        SHUTDOWN_A.store(0, Ordering::SeqCst);
+        SHUTDOWN_B.store(0, Ordering::SeqCst);
+
+        let args_a = resolve_bootstrap_args(&WinAppSdkBootstrapOptions {
+            major_version: 1,
+            minor_version: 8,
+            ..Default::default()
+        })
+        .unwrap();
+        let args_b = resolve_bootstrap_args(&WinAppSdkBootstrapOptions {
+            major_version: 1,
+            minor_version: 8,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let ctx_a = initialize_with_fns(args_a, None, mock_bootstrap_init, shutdown_a).unwrap();
+        let ctx_b = initialize_with_fns(args_b, None, mock_bootstrap_init, shutdown_b).unwrap();
+
+        // Shut down A first (out of LIFO order): must invoke shutdown_a, leaving B live.
+        ctx_a.shutdown().unwrap();
+        assert!(ctx_a.is_shutdown());
+        assert!(!ctx_b.is_shutdown());
+        assert_eq!(SHUTDOWN_A.load(Ordering::SeqCst), 1);
+        assert_eq!(SHUTDOWN_B.load(Ordering::SeqCst), 0);
+
+        // Repeat shutdown on A is a no-op and must not touch B.
+        ctx_a.shutdown().unwrap();
+        assert!(!ctx_b.is_shutdown());
+        assert_eq!(SHUTDOWN_A.load(Ordering::SeqCst), 1);
+        assert_eq!(SHUTDOWN_B.load(Ordering::SeqCst), 0);
+
+        // Shut down B: must invoke shutdown_b exactly once.
+        ctx_b.shutdown().unwrap();
+        assert!(ctx_b.is_shutdown());
+        assert_eq!(SHUTDOWN_A.load(Ordering::SeqCst), 1);
+        assert_eq!(SHUTDOWN_B.load(Ordering::SeqCst), 1);
+
+        reset_mock_bootstrap();
     }
 
     #[test]

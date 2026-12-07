@@ -244,13 +244,36 @@ def bad(obj: object) -> None:
         )
         assert result.returncode == 0, f"{script.name}:\n{result.stdout}\n{result.stderr}"
 
-    # Verify with pyright when installed (or required via DYNWINRT_REQUIRE_PYRIGHT=1).
+    # Verify with pyright when available (DYNWINRT_PYRIGHT -> PATH -> python -m pyright),
+    # matching the repository's other Python typing tests.
     import importlib.util
     import os
+    from pathlib import Path
+    import shutil
 
-    if importlib.util.find_spec("pyright") is not None or os.environ.get("DYNWINRT_REQUIRE_PYRIGHT") == "1":
+    def _resolve_pyright_command() -> list[str] | None:
+        configured = os.environ.get("DYNWINRT_PYRIGHT")
+        if configured:
+            path = Path(configured)
+            if len(path.parts) > 1:
+                assert path.is_file(), f"Configured DYNWINRT_PYRIGHT does not exist: {path}"
+            return [configured]
+        for candidate in ("pyright.cmd", "pyright"):
+            found = shutil.which(candidate)
+            if found:
+                return [found]
+        if importlib.util.find_spec("pyright") is not None:
+            return [sys.executable, "-m", "pyright"]
+        return None
+
+    pyright_cmd = _resolve_pyright_command()
+    if pyright_cmd is None:
+        assert os.environ.get("DYNWINRT_REQUIRE_PYRIGHT") != "1", (
+            "pyright is required (DYNWINRT_REQUIRE_PYRIGHT=1); set DYNWINRT_PYRIGHT or install pyright"
+        )
+    else:
         pyright_pos = subprocess.run(
-            [sys.executable, "-m", "pyright", "--pythonpath", sys.executable, str(positive)],
+            [*pyright_cmd, "--pythonpath", sys.executable, str(positive)],
             capture_output=True,
             text=True,
             timeout=60,
@@ -275,7 +298,7 @@ def bad(obj: object) -> None:
             encoding="utf-8",
         )
         pyright_neg = subprocess.run(
-            [sys.executable, "-m", "pyright", "--pythonpath", sys.executable, str(negative_raw)],
+            [*pyright_cmd, "--pythonpath", sys.executable, str(negative_raw)],
             capture_output=True,
             text=True,
             timeout=60,

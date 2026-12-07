@@ -305,6 +305,10 @@ def test_full_bootstrap_options_forward_and_validate(monkeypatch, tmp_path, nati
 
     with pytest.raises(TypeError, match="not bool"):
         dynwinrt.init_winappsdk(1, 8, options=True)
+    with pytest.raises(TypeError, match="not float"):
+        dynwinrt.init_winappsdk(1, 8, options=0.0)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="not str"):
+        dynwinrt.init_winappsdk(1, 8, options="0")  # type: ignore[arg-type]
 
 
 def test_real_native_bootstrap_parameter_validation_and_idempotent_shutdown(monkeypatch):
