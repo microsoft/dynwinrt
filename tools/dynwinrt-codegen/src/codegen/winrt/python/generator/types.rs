@@ -119,8 +119,14 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
     let observable_vector = observable_vector_identity(iface);
     let property_set_companion = property_set_observable_map_identity(iface)
         .filter(|identity| context.contains_identity(identity));
-    let map_dispatch_companion = map_dispatch_companion_identity(iface)
-        .filter(|identity| context.contains_identity(identity));
+    let map_dispatch_companion = if property_set_observable_map_identity(iface).is_some() {
+        property_set_companion
+            .as_ref()
+            .and_then(|_| map_dispatch_companion_identity(iface))
+            .filter(|identity| context.contains_identity(identity))
+    } else {
+        map_dispatch_companion_identity(iface)
+    };
     let is_buffer =
         crate::codegen::winrt::is_ibuffer_interface(&iface.namespace, &iface.name, &iface.iid);
     let is_memory_buffer = crate::codegen::winrt::is_memory_buffer_interface(
