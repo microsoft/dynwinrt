@@ -119,7 +119,11 @@ than forcing every change through recent bug patterns.
   raw-pointer wrappers for thread affinity, aliasing, and drop-thread invariants.
 - **Cross-architecture portability (`x64` / `i686` / `arm64`):** Check `i686`
   `stdcall` calling conventions and pointer-width assumptions (`usize` vs
-  `u32`/`u64`, pointer/handle truncation or sign extension).
+  `u32`/`u64`, pointer/handle truncation or sign extension). Remember that
+  `if cfg!(target_pointer_width = "64")` still typechecks both branches on
+  `i686`—use `#[cfg(target_pointer_width = ...)]` for 64-bit `usize` literals
+  (including inside `#[cfg(test)]`, which plain
+  `cargo check --target i686-pc-windows-msvc` misses).
 - **Host C-API slot error contracts & finalization portability:** Verify raw
   C-API slots (e.g., CPython `bf_getbuffer`) initialize required output fields
   (such as `view->obj = NULL`) before *every* early return or failure path
@@ -365,14 +369,16 @@ than forcing every change through recent bug patterns.
   returning; and (c) enabling a local type-check gate neither introduces hidden
   network or internal-proxy dependencies (such as unisolated `pip install` or
   hardcoded internal registry URLs) nor assumes uniform `.js` vs `.cmd`/`.exe`
-  invocation without checking. When refactoring or splitting CI jobs/phases,
-  verify `GITHUB_ENV` vs step-local env-var propagation (`DYNWINRT_TSC`,
-  `DYNWINRT_PYRIGHT`, `DYNWINRT_REQUIRE_*`) and cached tool availability
-  (`tsc`, `pyright`, `mypy`, `node`) in every split job, inspect live CI logs
-  for silent `"Skipping:"` lines or suspiciously fast (`~0.01s`) skipped tests,
-  and ensure PowerShell negative-assertion harnesses reset
-  `$global:LASTEXITCODE = 0` when expected failures invoke native tools (such
-  as `cargo-llvm-cov`) installed locally.
+  invocation without checking. Python tests honoring
+  `DYNWINRT_REQUIRE_PYRIGHT=1` must resolve `DYNWINRT_PYRIGHT` (e.g., npm
+  `pyright.cmd` in CI) before falling back to `python -m pyright`. When
+  refactoring or splitting CI jobs/phases, verify `GITHUB_ENV` vs step-local
+  env-var propagation (`DYNWINRT_TSC`, `DYNWINRT_PYRIGHT`,
+  `DYNWINRT_REQUIRE_*`) and cached tool availability (`tsc`, `pyright`, `mypy`,
+  `node`) in every split job, inspect live CI logs for silent `"Skipping:"`
+  lines or suspiciously fast (`~0.01s`) skipped tests, and ensure PowerShell
+  negative-assertion harnesses reset `$global:LASTEXITCODE = 0` when expected
+  failures invoke native tools (such as `cargo-llvm-cov`) installed locally.
 - **Apartment-isolated tests:** Tests requiring a truly uninitialized COM
   apartment must run in a separate subprocess because in-process tests may
   retain a process-wide MTA.
