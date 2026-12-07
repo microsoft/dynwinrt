@@ -365,7 +365,14 @@ than forcing every change through recent bug patterns.
   returning; and (c) enabling a local type-check gate neither introduces hidden
   network or internal-proxy dependencies (such as unisolated `pip install` or
   hardcoded internal registry URLs) nor assumes uniform `.js` vs `.cmd`/`.exe`
-  invocation without checking.
+  invocation without checking. When refactoring or splitting CI jobs/phases,
+  verify `GITHUB_ENV` vs step-local env-var propagation (`DYNWINRT_TSC`,
+  `DYNWINRT_PYRIGHT`, `DYNWINRT_REQUIRE_*`) and cached tool availability
+  (`tsc`, `pyright`, `mypy`, `node`) in every split job, inspect live CI logs
+  for silent `"Skipping:"` lines or suspiciously fast (`~0.01s`) skipped tests,
+  and ensure PowerShell negative-assertion harnesses reset
+  `$global:LASTEXITCODE = 0` when expected failures invoke native tools (such
+  as `cargo-llvm-cov`) installed locally.
 - **Apartment-isolated tests:** Tests requiring a truly uninitialized COM
   apartment must run in a separate subprocess because in-process tests may
   retain a process-wide MTA.
