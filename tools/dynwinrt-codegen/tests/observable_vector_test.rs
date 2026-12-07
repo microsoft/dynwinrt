@@ -44,7 +44,7 @@ fn observable_vector_projects_mutable_create_helper() {
     );
     assert!(dts.contains("asVector(): IVector_Object;"));
     assert!(dts.contains(
-        "static create(items: unknown[]): IObservableVector_Object & IVector_Object;",
+        "static create(items: DynWinRtObjectInput[]): IObservableVector_Object & IVector_Object;",
     ));
 }
 

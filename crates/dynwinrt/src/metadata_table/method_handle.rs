@@ -57,6 +57,30 @@ impl MethodHandle {
         }
     }
 
+    /// Bind a private `MethodHandle` directly to vtable `slot` from a
+    /// `MethodSignature` without registering in the global IID table.
+    ///
+    /// Used when callers (such as composable `super()` base dispatch) require
+    /// exact WinMD parameter order independent of any prior first-wins
+    /// `MetadataTable::register_interface` registration for the same IID.
+    pub fn from_signature(
+        table: Arc<MetadataTable>,
+        slot: usize,
+        signature: crate::signature::MethodSignature,
+    ) -> Self {
+        signature.assert_parameter_owners(&table, "MethodHandle::from_signature");
+        let method = Arc::new(signature.build(slot));
+        MethodHandle {
+            _table: table,
+            interface_iid: windows_core::GUID::zeroed(),
+            vtable_index: slot,
+            is_closable_close: false,
+            is_memory_buffer_create_reference: false,
+            index: u32::MAX,
+            method,
+        }
+    }
+
     /// IID of the interface on which this method handle was registered.
     pub fn interface_iid(&self) -> windows_core::GUID {
         self.interface_iid

@@ -142,7 +142,12 @@ class IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635 {
     }
 
     static from(obj) {
-        return Object.assign(Object.create(IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635.prototype), { _obj: (__get_castProjectedValueBorrowed())(obj, IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635, 'IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635') });
+        const _src = obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj;
+        return Object.assign(Object.create(IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635.prototype), { _obj: (__get_castProjectedValueBorrowed())(_src, IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635, 'IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635') });
+    }
+
+    static _fromNativeBorrowed(obj) {
+        return IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635.from(obj);
     }
 
     getAt(index) {
@@ -197,7 +202,12 @@ class IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb {
     }
 
     static from(obj) {
-        return Object.assign(Object.create(IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb.prototype), { _obj: (__get_castProjectedValueBorrowed())(obj, IID_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb, 'IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb') });
+        const _src = obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj;
+        return Object.assign(Object.create(IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb.prototype), { _obj: (__get_castProjectedValueBorrowed())(_src, IID_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb, 'IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb') });
+    }
+
+    static _fromNativeBorrowed(obj) {
+        return IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb.from(obj);
     }
 
     first() {

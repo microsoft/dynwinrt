@@ -83,26 +83,9 @@ pub fn render(file: &ProjectedFile) -> String {
         render_enum_dts(&mut body, en);
     }
 
-    // Now emit only the imports whose symbols are actually used in the body
-    let mut seen_symbols: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for imp in &file.imports {
-        if imp.runtime_only {
-            continue;
-        }
-        let used: Vec<&str> = imp
-            .symbols
-            .iter()
-            .filter(|s| symbol_used_in_dts(s, &body) && seen_symbols.insert(s.to_string()))
-            .map(|s| s.as_str())
-            .collect();
-        if !used.is_empty() {
-            out.push_str(&format!(
-                "import {{ {} }} from '{}';\n",
-                used.join(", "),
-                imp.from
-            ));
-        }
-    }
+    // Now emit only the imports whose symbols are actually used in the body,
+    // merging multiple entries from the same module specifier.
+    emit_pruned_dts_imports(&mut out, &file.imports, &body);
     if !out.ends_with('\n') || out.len() > 50 {
         out.push('\n');
     }
@@ -111,49 +94,64 @@ pub fn render(file: &ProjectedFile) -> String {
     out
 }
 
-fn render_delegate_dts(out: &mut String, file: &ProjectedFile) {
-    // Import only non-runtime imports — deduplicate
+fn emit_pruned_dts_imports(out: &mut String, imports: &[ProjectedImport], body: &str) {
     let mut seen_symbols: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for imp in &file.imports {
+    let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
+    for imp in imports {
         if imp.runtime_only {
             continue;
         }
-        let deduped: Vec<&str> = imp
+        let used: Vec<String> = imp
             .symbols
             .iter()
-            .filter(|s| seen_symbols.insert(s.to_string()))
-            .map(|s| s.as_str())
+            .filter(|s| symbol_used_in_dts(s, body) && seen_symbols.insert((*s).clone()))
+            .cloned()
             .collect();
-        if !deduped.is_empty() {
-            out.push_str(&format!(
-                "import {{ {} }} from '{}';\n",
-                deduped.join(", "),
-                imp.from
-            ));
+        if used.is_empty() {
+            continue;
+        }
+        if let Some((_, existing)) = grouped.iter_mut().find(|(from, _)| from == &imp.from) {
+            existing.extend(used);
+        } else {
+            grouped.push((imp.from.clone(), used));
         }
     }
-    out.push('\n');
+    for (from, symbols) in grouped {
+        out.push_str(&format!(
+            "import {{ {} }} from '{}';\n",
+            symbols.join(", "),
+            from
+        ));
+    }
+}
+
+fn render_delegate_dts(out: &mut String, file: &ProjectedFile) {
+    let mut body = String::new();
     for structure in &file.structs {
-        render_struct_dts(out, structure);
+        render_struct_dts(&mut body, structure);
     }
     for d in &file.delegates {
         // Export a type alias so consumers can import the delegate name as a type
         if let Some(ref cb_type) = d.callback_type {
-            out.push_str(&format!("export type {} = {};\n", d.name, cb_type));
+            body.push_str(&format!("export type {} = {};\n", d.name, cb_type));
         }
-        out.push_str(&format!(
+        body.push_str(&format!(
             "export declare const IID_{}: {};\n",
             d.name, d.iid_ts_type
         ));
         if d.has_param_types {
-            out.push_str(&format!(
+            body.push_str(&format!(
                 "export declare const {}_PARAM_TYPES: {};\n",
                 d.name, d.param_types_ts_type,
             ));
         }
-        out.push_str(&d.projection.declarations);
-        out.push_str(&d.projection.factory_declarations);
+        body.push_str(&d.projection.declarations);
+        body.push_str(&d.projection.factory_declarations);
     }
+
+    emit_pruned_dts_imports(out, &file.imports, &body);
+    out.push('\n');
+    out.push_str(&body);
 }
 
 fn render_struct_dts(out: &mut String, s: &ProjectedStruct) {
@@ -206,6 +204,8 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
         out.push_str(&render_tsdoc(doc, ""));
     }
     out.push_str(&format!("export declare class {} {{\n", class.name));
+    out.push_str("    /** @internal */\n");
+    out.push_str("    readonly _obj: DynWinRtValue;\n");
 
     // Collect method names from main class for overload merging (instance vs static separately)
     let main_method_names: std::collections::HashSet<(bool, String)> = class
@@ -321,6 +321,8 @@ fn render_iface_dts(out: &mut String, iface: &ProjectedIface, file: &ProjectedFi
         out.push_str(&render_tsdoc(doc, ""));
     }
     out.push_str(&format!("export declare class {} {{\n", iface.name));
+    out.push_str("    /** @internal */\n");
+    out.push_str("    readonly _obj: DynWinRtValue;\n");
     // _obj is internal — not exposed in public declarations
 
     // Constructor — private (users should use static from() or factory methods)
@@ -330,8 +332,11 @@ fn render_iface_dts(out: &mut String, iface: &ProjectedIface, file: &ProjectedFi
     // static from() — internal, for advanced cross-interface casting
     if iface.has_static_from {
         out.push('\n');
-        out.push_str("    /** @internal Cast a raw WinRT object to this interface. */\n");
-        out.push_str(&format!("    static from(obj: any): {};\n", iface.name));
+        out.push_str("    /** @internal Cast a raw WinRT object or projected wrapper to this interface. */\n");
+        out.push_str(&format!(
+            "    static from(obj: DynWinRtValue | DynWinRtObject): {};\n",
+            iface.name
+        ));
     }
 
     // Members
@@ -345,10 +350,17 @@ fn render_iface_dts(out: &mut String, iface: &ProjectedIface, file: &ProjectedFi
 
 fn render_required_iface_dts(out: &mut String, ri: &ProjectedRequiredIface) {
     out.push_str(&format!("export declare class {} {{\n", ri.name));
+    out.push_str("    /** @internal */\n");
+    out.push_str("    readonly _obj: DynWinRtValue;\n");
     // _obj and constructor are internal
     out.push_str("    private constructor();\n\n");
-    out.push_str("    /** @internal Cast a raw WinRT object to this interface. */\n");
-    out.push_str(&format!("    static from(obj: any): {};\n", ri.name));
+    out.push_str(
+        "    /** @internal Cast a raw WinRT object or projected wrapper to this interface. */\n",
+    );
+    out.push_str(&format!(
+        "    static from(obj: DynWinRtValue | DynWinRtObject): {};\n",
+        ri.name
+    ));
     for member in &ri.members {
         out.push('\n');
         render_member_dts(out, member);
@@ -588,11 +600,15 @@ fn render_member_dts(out: &mut String, member: &ProjectedMember) {
         },
         ProjectedMember::AsCast => {
             out.push_str("    /** Cast this object to another WinRT interface. */\n");
-            out.push_str("    as<T>(InterfaceClass: { from(obj: any): T }): T;\n");
+            out.push_str("    as<T>(InterfaceClass: { from(obj: DynWinRtValue): T }): T;\n");
         }
         ProjectedMember::Close { .. } => {
             out.push_str("    /** Release underlying WinRT resources (IClosable). */\n");
             out.push_str("    close(): void;\n");
+        }
+        ProjectedMember::WithByteView => {
+            out.push_str("    /** Borrow this IBuffer's initialized bytes as a scoped zero-copy `Uint8Array` for the synchronous duration of `callback`. */\n");
+            out.push_str("    withByteView<T>(callback: (view: Uint8Array) => T extends PromiseLike<unknown> ? never : T): T;\n");
         }
     }
 }

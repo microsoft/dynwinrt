@@ -20,6 +20,7 @@ RUNTIME_CAPABILITIES: Final[frozenset[str]] = frozenset(
         "try-query-interface",
         "async-coroutine",
         "async-info",
+        "composable-overrides",
     }
 )
 

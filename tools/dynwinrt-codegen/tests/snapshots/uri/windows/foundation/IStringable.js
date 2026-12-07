@@ -85,7 +85,12 @@ class IStringable {
     }
 
     static from(obj) {
-        return Object.assign(Object.create(IStringable.prototype), { _obj: (__get_castProjectedValueBorrowed())(obj, IID_IStringable, 'IStringable') });
+        const _src = obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj;
+        return Object.assign(Object.create(IStringable.prototype), { _obj: (__get_castProjectedValueBorrowed())(_src, IID_IStringable, 'IStringable') });
+    }
+
+    static _fromNativeBorrowed(obj) {
+        return IStringable.from(obj);
     }
 
     static implementation(handlers) {

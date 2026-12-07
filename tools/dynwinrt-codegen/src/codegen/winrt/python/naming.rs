@@ -851,6 +851,13 @@ impl PythonProjectionContext {
         let owner = TypeIdentity::named(TypeIdentityKind::Class, &class.namespace, &class.name);
         let registrations = class
             .all_interfaces()
+            .chain(
+                class
+                    .is_composable()
+                    .then_some(class.overridable_interfaces.iter())
+                    .into_iter()
+                    .flatten(),
+            )
             .map(|interface| (interface.type_identity(), PythonSymbol::Registration));
         let argument_iids = argument_iid_names(
             class

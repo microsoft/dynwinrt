@@ -7,27 +7,51 @@ Python release matrix.
 
 ## Scheduling and artifacts
 
-After change classification and lightweight checks, full validation starts
-these lanes without waiting for the Rust tests:
+After change classification, full validation starts lightweight checks, Rust
+validation, and native package builds in parallel without blocking heavy lanes
+on `format` (`format` still strictly gates `test`, `e2e`, and `ci-success`):
 
-| Job                   | Responsibility                                                                                             |
-| --------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `test-rust`           | Existing Rust unit, ABI, codegen, census, determinism, cleanup and live i686 checks                        |
-| `build-codegen-x64`   | Release x64 generator                                                                                      |
-| `build-bindings-x64`  | Production release x64 JS distribution and CPython 3.12 x64 development-profile wheel                      |
-| `build-js-test-hooks` | Separate release x64 JS distribution with native test fixtures                                             |
-| `build-arm64`         | Release ARM64 generator/runtime and the ARM64 C-oracle compile check                                       |
-| `e2e-runtime`         | Production JS/Python tests, generated WinRT/COM/Win32/implementation E2E, long paths, and dispatcher smoke |
-| `e2e-native`          | TSFN, generated unsafe COM, native completion, borrowed copies, and Win32 cleanup fixtures                 |
+| Job                        | Responsibility                                                                                       |
+| -------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `format`                   | `cargo fmt --check`, CI/artifact contract tests, release notes, and Python package source metadata   |
+| `test-rust-core`           | Core contracts, `dynwinrt` x64/i686, `jswinrt_rs` Win32/C-oracle x64/i686, and COM cleanup contracts |
+| `test-rust-codegen-lib`    | `dynwinrt-codegen` unit (`--lib --bins`) and doc tests against pinned Windows and Win32 metadata     |
+| `test-rust-codegen-tests`  | `dynwinrt-codegen` integration test binaries via `cargo-nextest` with strict `tsc`/`mypy`/`pyright`  |
+| `test-census`              | Release `ci-codegen-x64` Win32/Classic COM coverage & capability determinism baselines               |
+| `test-native-collections`  | Release-profile collection/callback regressions natively on x64, i686, and ARM64 hosts               |
+| `build-codegen-x64`        | Release x64 generator                                                                                |
+| `build-bindings-x64`       | Production release x64 JS distribution and CPython 3.12 x64 development-profile wheel                |
+| `build-js-test-hooks`      | Separate release x64 JS distribution with native test fixtures                                       |
+| `build-arm64`              | Release ARM64 generator/runtime and the ARM64 C-oracle compile check                                 |
+| `e2e-runtime`              | Production JS/Python tests, generated WinRT/COM/Win32/implementation E2E, long paths, and dispatcher |
+| `e2e-python-codegen`       | Runtime-backed Python codegen integration tests and packaging/src-layout checks                      |
+| `e2e-native`               | TSFN, generated unsafe COM, native completion, borrowed copies, and Win32 cleanup fixtures           |
 
-The two E2E consumers depend only on their x64 producers, not the ARM64 lane or
-Rust tests. The original `test` and `e2e` check names aggregate their respective
-validation lanes; the `e2e` aggregate retains its Rust-test prerequisite without
-delaying either E2E consumer. `dynwinrt` and `dynwinrt-codegen` assemble the original
-dual-architecture final artifacts only after Rust, E2E and the relevant builds
-succeed. `ci-success` checks every job result, including final artifact
-verification. Failure, cancellation, a missing result or an unexpected skip
-fails these gates.
+The E2E consumers (`e2e-runtime`, `e2e-python-codegen`, `e2e-native`) depend
+only on their x64 producers, not the ARM64 lane or Rust test jobs. The `test`
+and `e2e` check names aggregate their respective validation lanes; the `e2e`
+aggregate retains its Rust-test prerequisite without delaying any E2E consumer.
+`dynwinrt` and `dynwinrt-codegen` assemble the dual-architecture final artifacts
+only after Rust, E2E and the relevant builds succeed. `ci-success` checks every
+job result and performs the cross-job download and verification of the final
+`dynwinrt` artifact (never downloading an artifact in the same job that uploaded
+it). Failure, cancellation, a missing result or an unexpected skip fails these
+gates.
+
+Shared `Swatinem/rust-cache` buckets cache third-party Cargo dependencies only
+(`cache-all-crates: false`) so workspace artifacts are never reused across runs.
+Pinned NuGet metadata (`Windows.Win32.winmd`, Windows SDK corpus, and
+`WinAppSDK.InteractiveExperiences`), npm packages, pip caches, and declaration
+compilers (`tsc`, `pyright`) are cached by immutable version or manifest hashes;
+`restore-windows-metadata.ps1` still verifies the corpus SHA256 on every run.
+
+The `Mixed-language coverage` workflow (`.github/workflows/coverage.yml`) runs
+five parallel collector jobs (`coverage-rust-core`, `coverage-rust-codegen-lib`,
+`coverage-rust-codegen-tests`, `coverage-python`, `coverage-js`) via
+`eng/coverage/coverage.ps1 -Phase ...`, then merges all `.profraw` data,
+instrumented binaries, Python reports, and JavaScript reports in the final
+`coverage` gate job (`-Phase Report`) while preserving local single-command
+`.\eng\coverage\coverage.ps1` execution.
 
 Intermediate `ci-*` artifacts are inputs, **not release-ready packages**.
 Downloads use the current workflow run. Each input includes a file-hash manifest

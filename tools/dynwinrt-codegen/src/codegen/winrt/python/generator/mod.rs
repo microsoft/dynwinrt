@@ -106,6 +106,8 @@ fn filtered_runtime_imports(
         "DynWinRTStruct".into(),
         "DynWinRtDelegate".into(),
         "DynWinRTOverrideInterface".into(),
+        "DynWinRTInterfacePlan".into(),
+        "DynWinRTImplementationMethod".into(),
         context.support_symbol_import(PythonSupportSymbol::ObjectInput),
         context.support_symbol_import(PythonSupportSymbol::MappingInput),
         context.support_symbol_import(PythonSupportSymbol::ProjectedBase),
@@ -157,10 +159,12 @@ fn filtered_runtime_imports(
         "_implementation_check".into(),
         "_implementation_field".into(),
         "_implementation_handler".into(),
+        "_implementation_plan_lock".into(),
         "_implementation_reference".into(),
         "_implementation_scalar".into(),
         "_implementation_sync".into(),
         "_implementation_void".into(),
+        "_override_make_interface".into(),
     ];
     candidates.extend(extra.iter().cloned());
     imports::format_filtered_from_import("._runtime", &candidates, used)
@@ -768,9 +772,24 @@ fn as_interface_method(context: &PythonProjectionContext) -> String {
     )
 }
 
+pub fn class_has_composable_constructor(class: &ClassMeta) -> bool {
+    super::stubs::class_has_composable_constructor(class)
+}
+
 pub fn generate_runtime_support_module() -> String {
+    generate_runtime_support_module_with_composable_overrides(false)
+}
+
+pub fn generate_runtime_support_module_with_composable_overrides(
+    require_composable_overrides: bool,
+) -> String {
     let required_caps = crate::codegen::package::PYTHON_REQUIRED_RUNTIME_CAPABILITIES
         .iter()
+        .copied()
+        .chain(
+            require_composable_overrides
+                .then_some(crate::codegen::package::PYTHON_COMPOSABLE_OVERRIDES_CAPABILITY),
+        )
         .map(|cap| format!("    '{cap}',\n"))
         .collect::<String>();
     let abi_constants = format!(

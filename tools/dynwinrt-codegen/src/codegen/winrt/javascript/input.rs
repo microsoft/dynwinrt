@@ -10,6 +10,9 @@ pub(crate) enum CollectionInput<'a> {
     Vector(&'a TypeMeta),
     Map(&'a TypeMeta, &'a TypeMeta),
     MapView(&'a TypeMeta, &'a TypeMeta),
+    /// `IIterable<IKeyValuePair<K, V>>`: accepts JS `Map<K, V>`, an array of
+    /// `IKeyValuePair<K, V>` wrappers, a WinRT map/iterable wrapper, or `null`.
+    IterableMap(&'a TypeMeta, &'a TypeMeta, &'a TypeMeta),
 }
 
 impl<'a> CollectionInput<'a> {
@@ -18,11 +21,23 @@ impl<'a> CollectionInput<'a> {
             return None;
         };
         match args.as_slice() {
+            [element] if piid.eq_ignore_ascii_case("faa585ea-6214-4217-afda-7f46de5869b3") => {
+                if let TypeMeta::Parameterized {
+                    piid: elem_piid,
+                    args: elem_args,
+                    ..
+                } = element
+                    && elem_piid.eq_ignore_ascii_case("02b51929-c1c4-4a7e-8940-0312b5c18500")
+                    && let [key, value] = elem_args.as_slice()
+                {
+                    return Some(Self::IterableMap(key, value, element));
+                }
+                Some(Self::Vector(element))
+            }
             [element]
                 if [
                     "913337e9-11a1-4345-a3a2-4e7f956e222d",
                     "bbe1fa4c-b0e3-4583-baef-1f1b2e483e56",
-                    "faa585ea-6214-4217-afda-7f46de5869b3",
                 ]
                 .iter()
                 .any(|expected| piid.eq_ignore_ascii_case(expected)) =>

@@ -117,8 +117,10 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
         iface.namespace == "Microsoft.UI.Xaml" && iface.name == "IElementFactory";
     let collection_kind = interface_kind(iface);
     let observable_vector = observable_vector_identity(iface);
-    let property_set_companion = property_set_observable_map_identity(iface);
-    let map_dispatch_companion = map_dispatch_companion_identity(iface);
+    let property_set_companion = property_set_observable_map_identity(iface)
+        .filter(|identity| context.contains_identity(identity));
+    let map_dispatch_companion = map_dispatch_companion_identity(iface)
+        .filter(|identity| context.contains_identity(identity));
     let is_buffer =
         crate::codegen::winrt::is_ibuffer_interface(&iface.namespace, &iface.name, &iface.iid);
     let is_memory_buffer = crate::codegen::winrt::is_memory_buffer_interface(
@@ -601,7 +603,7 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
             plan.closable_helpers.close,
         ));
     }
-    if property_set_companion.is_some() {
+    if super::super::collections::is_property_set(iface) {
         body.push_str(&format!("\n{name}Like = {name}\n", name = iface.name));
     }
 
