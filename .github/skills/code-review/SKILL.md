@@ -232,6 +232,12 @@ than forcing every change through recent bug patterns.
 - **Independent wrapper lifetimes:** Releasing a raw wrapper (e.g.,
   `DynWinRTValue`) must not disable an independently wrapped projection sharing
   the same native state.
+- **Post-call bookkeeping parity across fast paths:** Whenever post-call
+  ownership or parent-lifetime bookkeeping (such as `memory_buffer_parent`
+  attachment on `IMemoryBuffer::CreateReference`) is added to
+  `DynWinRTMethodHandle::invoke` / `invoke_all`, audit fast-path entrypoints
+  (`get_obj`, `invoke_i32`, `invoke_hstring`, `invoke_scheduled`) so fast paths
+  do not bypass the attachment.
 - **`ProjectedLifetimeScope` tracking atomicity, isolation & untrack sync:**
   Populate all native handles and fields on a wrapper before registering it with
   `ProjectedLifetimeScope` so partial initialization or tracking failures cannot
@@ -352,9 +358,14 @@ than forcing every change through recent bug patterns.
   `.js`/`.d.ts`/`.py`/`.pyi` files for correctness, imports, ergonomics, and
   backward compatibility, and run targeted typecheck (`tsc --strict`,
   `mypy --strict`, `pyright`) or runtime smoke checks when feasible. When
-  locally inspecting generated CommonJS JS bindings, also smoke-load
-  (`require()`) generated modules in Node (especially newly flattened standalone
-  interfaces and event-bearing delegate pairs) and watch for
+  reviewing JS codegen changes, scan all generated `.js` files for residual
+  `__DWRT_REF__` markers alongside `vm.Script` / `node --check` syntax checks
+  (fields like `DelegateWrapInfo::create_function` are already wrapped in
+  `ref_marker(...)`, and double-wrapping leaks `__DWRT_REF__(__get_X())__`
+  syntax errors on classes with delegate constructor params such as
+  `Windows.UI.Xaml.PropertyMetadata`). For generated CommonJS JS bindings, also
+  smoke-load (`require()`) generated modules in Node (especially newly flattened
+  standalone interfaces and event-bearing delegate pairs) and watch for
   circular-dependency warnings or top-level eager-destructured `IID_*` /
   `*_PARAM_TYPES` evaluating to `undefined` depending on module load order
   (e.g., unused `IID_*` imports causing eager bare `require()` cycles).
