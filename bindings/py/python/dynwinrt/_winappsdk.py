@@ -181,8 +181,11 @@ def init_winappsdk(
     ``shutdown_winappsdk()`` for explicit shutdown.
     Existing two-version-argument calls keep their native environment semantics.
     """
-    if type(options) is bool:
-        raise TypeError("options must be an integer or WinAppSDKInitializeOptions flag, not bool")
+    if not isinstance(options, int) or isinstance(options, bool):
+        raise TypeError(
+            "options must be an integer or WinAppSDKInitializeOptions flag, not "
+            f"{type(options).__name__}"
+        )
     extra: dict[str, object] = {}
     if version_tag is not None:
         extra["version_tag"] = version_tag
