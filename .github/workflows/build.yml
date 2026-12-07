@@ -1046,6 +1046,9 @@ jobs:
       - name: Test JS TSFN lifecycle and queue handling
         working-directory: bindings/js
         run: npx --no-install ava __test__/tsfn.spec.ts
+      - name: Test JS async cancel lifecycle and worker teardown
+        working-directory: bindings/js
+        run: npx --no-install ava __test__/async-cancel-lifecycle.spec.ts
       - name: Test actual generated unsafe COM companion
         working-directory: bindings/js
         run: npx --no-install ava __test__/generated-unsafe-companion.e2e.ts

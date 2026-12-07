@@ -133,6 +133,8 @@ fn render_esm(file: &ProjectedFile) -> String {
 
     let mut lifetime = Vec::new();
     for symbol in [
+        "assertSyncCallback",
+        "defineSymbolDispose",
         "castProjectedValueBorrowed",
         "castProjectedValueOwned",
         "trackProjectedValue",
@@ -332,6 +334,10 @@ fn render_class_js(out: &mut String, class: &ProjectedClass) {
 
     out.push('\n');
     render_members_with_overloads_js(out, &class.members, &class.name, &overloaded_methods, false);
+    if class.is_closable {
+        let define_dispose = ref_marker("defineSymbolDispose");
+        out.push_str(&format!("    static {{ {define_dispose}(this); }}\n"));
+    }
     out.push_str("}\n");
 }
 
@@ -455,6 +461,18 @@ fn render_iface_js(out: &mut String, iface: &ProjectedIface, _file: &ProjectedFi
     // Members (including same-name overload dispatch on standalone interfaces)
     let no_extras = std::collections::HashMap::new();
     render_members_with_overloads_js(out, &iface.members, &iface.name, &no_extras, true);
+    if iface.is_closable {
+        let define_dispose = ref_marker("defineSymbolDispose");
+        if let Some(ref direct) = iface.direct_closable_dispose {
+            let with_cast = ref_marker("withTemporaryCast");
+            out.push_str(&format!(
+                "\n    static {{ {define_dispose}(this, function () {{ {with_cast}(this._obj, {}, __target => {}.method({}).invoke(__target, [])); }}); }}\n",
+                direct.iid_const, direct.reg_var, direct.vtable_index
+            ));
+        } else {
+            out.push_str(&format!("\n    static {{ {define_dispose}(this); }}\n"));
+        }
+    }
 
     out.push_str("}\n");
 }
@@ -476,6 +494,10 @@ fn render_required_iface_js(out: &mut String, ri: &ProjectedRequiredIface) {
     ));
     let no_extras = std::collections::HashMap::new();
     render_members_with_overloads_js(out, &ri.members, &ri.name, &no_extras, true);
+    if ri.is_closable {
+        let define_dispose = ref_marker("defineSymbolDispose");
+        out.push_str(&format!("\n    static {{ {define_dispose}(this); }}\n"));
+    }
     out.push_str("}\n");
 }
 
@@ -579,7 +601,12 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                 if let Some(ref create) = event.delegate_create {
                     if let Some(legacy) = &event.legacy_callback {
                         let name = &legacy.delegate_name;
+                        let assert_sync = ref_marker("assertSyncCallback");
                         out.push_str("        let __handlerValue;\n        if (typeof callback === 'function' && !(callback._obj instanceof DynWinRtValue)) {\n");
+                        out.push_str(&format!(
+                            "            {assert_sync}(callback, '{class_name}.{}');\n",
+                            event.subscribe_name
+                        ));
                         if let Some(guard) = &legacy.runtime_guard {
                             out.push_str(&format!("            {guard}\n"));
                         }

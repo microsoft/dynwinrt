@@ -176,14 +176,7 @@ fn create_com_object_value(
     super::create_direct_callback_resources(env, raw_callback, b"dynwinrt.comSink")?;
   // COM sinks dispatch synchronously on the creating thread and never queue onto
   // this TSFN; keep it unref'd so cleanup/lifecycle tracking does not block exit.
-  let tsfn = super::managed_tsfn::ManagedTsfn::create(
-    env,
-    raw_callback,
-    1,
-    true,
-    |(), _env| Ok(Vec::new()),
-    Some(finalizer),
-  )?;
+  let tsfn = super::managed_tsfn::ManagedTsfn::<()>::create_cleanup(env, raw_callback, finalizer)?;
   let direct = std::sync::Arc::new(super::DirectJsCallback {
     env,
     callback_ref,
@@ -6180,7 +6173,7 @@ mod tests {
     let mut object = FakeComObject {
       vtable: vtable.as_ptr(),
     };
-    let factory = DynWinRTValue::activation_factory("Windows.Foundation.Uri".into()).unwrap();
+    let factory = DynWinRTValue::activation_factory_native("Windows.Foundation.Uri").unwrap();
 
     for descriptor_iid in [None, Some(windows::core::IUnknown::IID)] {
       let array = if let Some(iid) = descriptor_iid {
@@ -6544,7 +6537,7 @@ mod tests {
       let error = value
         .ensure_com_apartment()
         .expect_err("cross-thread COM use must fail");
-      let cast_error = match value.cast(&cross_thread_iid) {
+      let cast_error = match value.cast_native(&cross_thread_iid) {
         Ok(_) => panic!("QueryInterface must validate the source apartment first"),
         Err(error) => error,
       };

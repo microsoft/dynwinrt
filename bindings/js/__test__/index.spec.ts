@@ -2715,3 +2715,44 @@ test('strict numeric validation, float toNumber(), setI64 number support, and ca
   t.is(DynWinRtValue.guid(parsed).toString(), expectedLower)
   t.is(record.getGuid(1).toString(), expectedLower)
 })
+
+test('synchronous WinRT failures attach signed 32-bit .hresult and preserve .code and .message', (t) => {
+  roInitialize(1)
+  const missing = t.throws(() => DynWinRtValue.activationFactory('DynWinRT.Tests.NonExistentClass')) as winrtRuntime.DynWinRtError
+  t.is(missing.hresult, 0x80040154 | 0) // REGDB_E_CLASSNOTREG
+  t.is(missing.code, 'GenericFailure')
+  t.regex(missing.message, /ActivationFactory 'DynWinRT\.Tests\.NonExistentClass'/)
+
+  const factoryIid = WinGuid.parse('44a9796f-723e-4fdf-a218-033e75b0c084')
+  const unknownIid = WinGuid.parse('11111111-2222-3333-4444-555555555555')
+  const factory = DynWinRtValue.activationFactory('Windows.Foundation.Uri')
+  t.teardown(() => factory.release())
+
+  const qiErr = t.throws(() => factory.cast(unknownIid)) as winrtRuntime.DynWinRtError
+  t.is(qiErr.hresult, 0x80004002 | 0) // E_NOINTERFACE
+  t.is(qiErr.code, 'GenericFailure')
+  t.regex(qiErr.message, /QueryInterface failed: 0x80004002/i)
+
+  const uriFactory = factory.cast(factoryIid)
+  t.teardown(() => uriFactory.release())
+  const uriFactoryType = DynWinRtType.registerInterface('IUriFactoryHresultErrTest', factoryIid).addMethod(
+    'CreateUri',
+    new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.object()),
+  )
+  const invokeErr = t.throws(() =>
+    uriFactoryType.method(6).invoke(uriFactory, [DynWinRtValue.hstring('not a valid uri')]),
+  ) as winrtRuntime.DynWinRtError
+  t.is(invokeErr.hresult, 0x80070057 | 0) // E_INVALIDARG
+  t.is(invokeErr.code, 'GenericFailure')
+  t.regex(invokeErr.message, /0x80070057/i)
+})
+
+test('roInitialize reports RPC_E_CHANGED_MODE and enterRoApartment provides disposable apartment leases', async (t) => {
+  const child = spawnSync(
+    process.execPath,
+    [fileURLToPath(new URL('./ro-apartment-child.mjs', import.meta.url))],
+    { encoding: 'utf8', timeout: 15_000, windowsHide: true },
+  )
+  t.is(child.status, 0, `${child.stdout}\n${child.stderr}`)
+  t.regex(child.stdout, /ro-apartment-ok/)
+})

@@ -325,6 +325,8 @@ pub struct ProjectedRequiredIface {
     pub registration: Option<String>,
     pub has_static_from: bool,
     pub has_parameterized_cast: bool,
+    /// Whether this required interface is `Windows.Foundation.IClosable`.
+    pub is_closable: bool,
 }
 
 pub struct ProjectedStruct {
@@ -358,6 +360,14 @@ pub struct ProjectedClass {
     pub static_cache_fields: Vec<String>,
     /// Static factory/static interface accessor methods (JS only)
     pub static_accessors: Vec<String>,
+    /// Whether this class implements `Windows.Foundation.IClosable`.
+    pub is_closable: bool,
+}
+
+pub struct DirectClosableDispose {
+    pub iid_const: String,
+    pub reg_var: String,
+    pub vtable_index: usize,
 }
 
 pub struct ProjectedIface {
@@ -368,6 +378,11 @@ pub struct ProjectedIface {
     pub has_parameterized_cast: bool,
     pub members: Vec<ProjectedMember>,
     pub is_delegate: bool,
+    /// Whether this interface is or flattens `Windows.Foundation.IClosable`.
+    pub is_closable: bool,
+    /// When a flattened `IClosable` is shadowed by an own `close` member,
+    /// `[Symbol.dispose]()` dispatches directly to canonical `IClosable::Close`.
+    pub direct_closable_dispose: Option<DirectClosableDispose>,
     pub(crate) implementation: super::super::shared::implementation::ImplementationProjection,
 }
 

@@ -80,15 +80,21 @@ function nativeOperation() {
   });
   const state = {
     registrations: 0,
+    progressRegistrations: 0,
+    registrationOrder: [],
     results: 0,
     progress: 0,
     cancels: 0,
+    releases: 0,
     error: new Error('native cancellation'),
     toPromise() {
       assert.equal(++this.registrations, 1, 'native completion registered twice');
+      this.registrationOrder.push('toPromise');
       return promise;
     },
     onProgress(cb) {
+      this.progressRegistrations++;
+      this.registrationOrder.push('onProgress');
       callback = cb;
     },
     report(value) {
@@ -113,6 +119,9 @@ function nativeOperation() {
     cancel() {
       this.cancels++;
       reject(this.error);
+    },
+    release() {
+      this.releases++;
     },
   };
   return state;
@@ -157,15 +166,22 @@ async function main() {
     const op = start(observed.signal);
     assert.equal(invocations, before + 1);
     assert.equal(invokedSlot, slot);
-    assert.equal(native.registrations, 1, 'creation must start completion exactly once');
-    const progress = [];
-    const chained = op.progress((value) => progress.push(value));
-    assert.equal(chained, op);
-    const promise = chained.toPromise();
+    // Calling toPromise() before progress() in the same turn must still register
+    // native onProgress before native toPromise (fixing the WithProgress race).
+    const promise = op.toPromise();
     assert.equal(promise, op);
     assert.equal(op.toPromise(), promise);
     const detachedToPromise = op.toPromise;
     assert.equal(detachedToPromise(), promise);
+    assert.equal(native.registrations, 0, 'native toPromise defers to microtask so sync .progress() runs first');
+    const progress = [];
+    const progressSecond = [];
+    const chained = op
+      .progress((value) => progress.push(value))
+      .progress((value) => progressSecond.push(value));
+    assert.equal(chained, op);
+    assert.throws(() => op.progress(async () => {}), { name: 'TypeError', message: /async\/generator/ });
+    assert.equal(native.progressRegistrations, 1, 'multiple .progress() listeners register native onProgress once');
     const together = Promise.all([op, promise, op.then((value) => value), op.toPromise()]);
     native.report(9);
     native.complete();
@@ -173,12 +189,15 @@ async function main() {
     assert.equal(await op, action ? undefined : 42);
     assert.equal(await op.toPromise(), action ? undefined : 42);
     assert.equal(native.registrations, 1);
+    assert.deepEqual(native.registrationOrder, ['onProgress', 'toPromise']);
     assert.equal(native.results, action ? 0 : 1, 'project the final result only once');
-    assert.equal(native.progress, 1);
+    assert.equal(native.progress, 1, 'convert progress payload once across multiple listeners');
     assert.deepEqual(progress, [9]);
+    assert.deepEqual(progressSecond, [9]);
+    assert.equal(native.releases, 1, `${name}: release native op deterministically on settlement`);
     assert.deepEqual(observed.counts(), [1, 1], `${name}: remove the abort listener once`);
     op.cancel();
-    assert.equal(native.cancels, 1);
+    assert.equal(native.cancels, 0, 'post-settlement cancel() is a no-op and does not touch released op');
     assert.equal(await promise, action ? undefined : 42);
 
     for (const failure of ['native', 'cancel', 'progress-cancel', 'abort']) {
@@ -202,6 +221,7 @@ async function main() {
       assert.equal(native.registrations, 1);
       assert.equal(native.results, 0);
       assert.equal(native.cancels, failure === 'native' ? 0 : 1);
+      assert.equal(native.releases, 1, `${name} (${failure}): release native op on failure`);
       assert.deepEqual(observed.counts(), [1, 1]);
     }
 

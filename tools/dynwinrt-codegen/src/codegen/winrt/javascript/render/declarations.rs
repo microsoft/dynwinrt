@@ -50,9 +50,22 @@ pub fn render(file: &ProjectedFile) -> String {
         body.push_str("    progress(cb: (value: P) => void): WinRTAsyncWithProgress<T, P>;\n");
         body.push_str("    /** Get the same underlying Promise on every call (equivalent to awaiting directly). */\n");
         body.push_str("    toPromise(): Promise<T>;\n");
-        body.push_str("    /** Cancel the underlying WinRT async operation. */\n");
-        body.push_str("    cancel(): void;\n");
+        body.push_str("    /** Cancel the underlying WinRT async operation. Pass `{ force: true }` to detach immediately if native ignores cancellation. */\n");
+        body.push_str("    cancel(options?: { force?: boolean }): void;\n");
+        body.push_str("    /** Asynchronously wait until native completion and all progress callbacks finish; resolves `false` on timeout. */\n");
+        body.push_str("    waitTerminal(timeoutMs?: number): Promise<boolean>;\n");
         body.push_str("};\n\n");
+    }
+
+    if file_uses_closable(file) {
+        body.push_str("type _WinRtDisposable = SymbolConstructor extends {\n");
+        body.push_str("    readonly dispose: infer DisposeSymbol extends symbol;\n");
+        body.push_str("}\n");
+        body.push_str("    ? { [K in DisposeSymbol]: () => void }\n");
+        body.push_str("    : {};\n");
+        body.push_str(
+            "declare const _WinRtDisposableBase: abstract new () => _WinRtDisposable;\n\n",
+        );
     }
 
     // Struct interfaces + function signatures — deduplicate by name
@@ -203,7 +216,15 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
     if let Some(ref doc) = class.doc {
         out.push_str(&render_tsdoc(doc, ""));
     }
-    out.push_str(&format!("export declare class {} {{\n", class.name));
+    let extends = if class.is_closable {
+        " extends _WinRtDisposableBase"
+    } else {
+        ""
+    };
+    out.push_str(&format!(
+        "export declare class {}{} {{\n",
+        class.name, extends
+    ));
     out.push_str("    /** @internal */\n");
     out.push_str("    readonly _obj: DynWinRtValue;\n");
 
@@ -320,10 +341,17 @@ fn render_iface_dts(out: &mut String, iface: &ProjectedIface, file: &ProjectedFi
     if let Some(ref doc) = iface.doc {
         out.push_str(&render_tsdoc(doc, ""));
     }
-    out.push_str(&format!("export declare class {} {{\n", iface.name));
+    let extends = if iface.is_closable {
+        " extends _WinRtDisposableBase"
+    } else {
+        ""
+    };
+    out.push_str(&format!(
+        "export declare class {}{} {{\n",
+        iface.name, extends
+    ));
     out.push_str("    /** @internal */\n");
     out.push_str("    readonly _obj: DynWinRtValue;\n");
-    // _obj is internal — not exposed in public declarations
 
     // Constructor — private (users should use static from() or factory methods)
     out.push_str("    private constructor();\n");
@@ -349,7 +377,12 @@ fn render_iface_dts(out: &mut String, iface: &ProjectedIface, file: &ProjectedFi
 }
 
 fn render_required_iface_dts(out: &mut String, ri: &ProjectedRequiredIface) {
-    out.push_str(&format!("export declare class {} {{\n", ri.name));
+    let extends = if ri.is_closable {
+        " extends _WinRtDisposableBase"
+    } else {
+        ""
+    };
+    out.push_str(&format!("export declare class {}{} {{\n", ri.name, extends));
     out.push_str("    /** @internal */\n");
     out.push_str("    readonly _obj: DynWinRtValue;\n");
     // _obj and constructor are internal
@@ -694,6 +727,14 @@ fn file_uses_with_progress(file: &ProjectedFile) -> bool {
         }
     }
     false
+}
+
+/// Check if any class, interface, or required interface in the file implements `IClosable`.
+fn file_uses_closable(file: &ProjectedFile) -> bool {
+    file.classes
+        .iter()
+        .any(|c| c.is_closable || c.required_ifaces.iter().any(|ri| ri.is_closable))
+        || file.ifaces.iter().any(|i| i.is_closable)
 }
 
 /// Check if a symbol name is actually referenced in the DTS body text.

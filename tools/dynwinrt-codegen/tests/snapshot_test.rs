@@ -678,8 +678,8 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
         "Expected `__get_createProgressAsync` helper call in HttpClient.js"
     );
     assert!(
-        lifetime_js.contains("cancel() { try { op.cancel(); } catch {} }"),
-        "Expected `cancel()` impl on returned WithProgress wrapper in lifetime.js"
+        lifetime_js.contains("cancel(options) {"),
+        "Expected `cancel(options)` impl on returned WithProgress wrapper in lifetime.js"
     );
     assert!(
         lifetime_js.contains("if (signal?.aborted) throw signal.reason;"),
@@ -699,8 +699,9 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
         "Expected `Promise.reject(signal.reason)` in lifetime.js WithProgress fast-fail"
     );
     assert!(
-        lifetime_js.contains("progress(_cb) { return this; }"),
-        "Expected shaped fast-fail wrapper to expose `progress(_cb)` in lifetime.js"
+        lifetime_js
+            .contains("progress(cb) { assertSyncCallback(cb, 'WinRT progress'); return this; }"),
+        "Expected shaped fast-fail wrapper to expose `progress(cb)` with sync check in lifetime.js"
     );
 
     // ---- ESM extension rule: every relative import/export ends with .js ----

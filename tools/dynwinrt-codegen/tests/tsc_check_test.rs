@@ -106,6 +106,29 @@ fn generated_dts_passes_tsc_no_emit() {
         status4
     );
 
+    // Generate HttpClient (implements IClosable + WithProgress async operations)
+    let status5 = Command::new(exe)
+        .args([
+            "generate",
+            "--namespace",
+            "Windows.Web.Http",
+            "--class-name",
+            "HttpClient",
+            "--lang",
+            "js",
+            "--output",
+        ])
+        .arg(tmp.path())
+        .arg("--winmd")
+        .arg(&windows_winmd)
+        .status()
+        .expect("spawn dynwinrt-codegen");
+    assert!(
+        status5.success(),
+        "codegen failed (HttpClient): {:?}",
+        status5
+    );
+
     fs::write(
         tmp.path().join("constructor-usage.ts"),
         r#"import { Uri } from "./windows/foundation/Uri.js";
@@ -151,15 +174,41 @@ contactDate.day = "17";
     support::write_winrt_runtime_stub(tmp.path());
     support::run_strict_tsc(&tsc, tmp.path());
 
-    // Also verify `using` with `ProjectedLifetimeScope` when ESNext.Disposable is enabled.
+    // Also verify `using` / `await using` with `ProjectedLifetimeScope`, `IClosable`,
+    // flattened standalone `IClosable` interfaces (`IRandomAccessStream`),
+    // closable classes (`HttpClient`), and `enterRoApartment` when ESNext.Disposable is enabled.
     fs::write(
         tmp.path().join("using-scope.ts"),
-        r#"import { createProjectedLifetimeScope } from "./lifetime.js";
-{
+        r#"import { DynWinRtValue, enterRoApartment, RO_INIT_MULTITHREADED } from "@microsoft/dynwinrt";
+import { createProjectedLifetimeScope } from "./lifetime.js";
+import { IClosable } from "./windows/foundation/IClosable.js";
+import { Uri } from "./windows/foundation/Uri.js";
+import { IRandomAccessStream } from "./windows/storage/streams/IRandomAccessStream.js";
+import { HttpClient } from "./windows/web/http/HttpClient.js";
+
+async function checkUsing(raw: DynWinRtValue) {
+    using apartment = enterRoApartment(RO_INIT_MULTITHREADED);
+    const _aptDisposed: boolean = apartment.disposed;
     using scope = createProjectedLifetimeScope();
     const _disposed: boolean = scope.disposed;
-    void _disposed;
+    await using asyncScope = createProjectedLifetimeScope();
+    void asyncScope.disposeAsync(1000);
+    using client = new HttpClient();
+    client.close();
+    const op = client.getStringAsync(new Uri("https://example.com"));
+    op.cancel();
+    op.cancel({ force: true });
+    using closable = IClosable.from(raw);
+    closable.close();
+    using stream = IRandomAccessStream.from(raw);
+    stream.close();
+    // @ts-expect-error Native IClosable constructor remains private.
+    new IClosable();
+    // @ts-expect-error Uri does not implement IClosable and cannot be used with `using`.
+    using notClosable = new Uri("https://example.com");
+    void [_aptDisposed, _disposed, notClosable];
 }
+void checkUsing;
 "#,
     )
     .expect("write using-scope.ts");
@@ -169,7 +218,7 @@ contactDate.day = "17";
         r#"{
   "compilerOptions": {
     "target": "ESNext",
-    "lib": ["ESNext", "ESNext.Disposable"],
+    "lib": ["ESNext", "ESNext.Disposable", "DOM"],
     "module": "Node16",
     "moduleResolution": "Node16",
     "strict": true,
@@ -177,7 +226,7 @@ contactDate.day = "17";
     "skipLibCheck": false,
     "types": []
   },
-  "include": ["globals.d.ts", "lifetime.d.ts", "using-scope.ts"]
+  "include": ["globals.d.ts", "lifetime.d.ts", "windows/**/*.d.ts", "using-scope.ts"]
 }"#,
     )
     .expect("write esnext tsconfig");

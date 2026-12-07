@@ -65,7 +65,7 @@ ipcMain.handle("smtc:sessions", () => requireLoopback().listSessions());
 ipcMain.handle("smtc:validate", () => requireLoopback().validate());
 
 app.whenReady().then(async () => {
-  roInitialize(1);
+  roInitialize(0);
   const window = createWindow();
 
   if (validationMode || demoMode) {

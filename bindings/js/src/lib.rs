@@ -52,7 +52,10 @@ mod winrt_implementation_test_hooks;
 mod byte_view;
 pub use byte_view::with_byte_view;
 mod initialization;
-pub use initialization::{get_winappsdk_resource_pri_path, init_winappsdk, ro_initialize};
+pub use initialization::{
+  enter_ro_apartment, get_winappsdk_resource_pri_path, init_winappsdk, ro_initialize,
+  ro_uninitialize, DynWinRtApartment, RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED,
+};
 pub(crate) use initialization::{set_winui_dispatcher_loop_active, winui_dispatcher_loop_exited};
 mod js_numbers;
 mod native_class_ref;
@@ -87,3 +90,4 @@ mod winrt_element_factory;
 pub use winrt_element_factory::DynWinRtElementFactory;
 #[cfg(test)]
 mod js_boundary_tests;
+mod winrt_error;
