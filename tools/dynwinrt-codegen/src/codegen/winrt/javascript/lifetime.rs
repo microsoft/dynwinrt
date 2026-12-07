@@ -705,16 +705,24 @@ function composeWinRtSubclass(self, baseCtor, className, allNames, specs, PlanCt
   if (overridden.size > 0) {\n\
     const supported = new Set();\n\
     const ambiguous = new Set();\n\
+    const memberConflicts = new Set();\n\
     for (const spec of specs) {\n\
       for (const m of spec.methods) {\n\
         if (typeof m.name !== 'string') continue;\n\
-        if (m.ambiguous || supported.has(m.name)) {\n\
+        if (m.conflict === 'member') {\n\
+          memberConflicts.add(m.name);\n\
+          supported.delete(m.name);\n\
+        } else if (m.conflict === 'ambiguous' || m.ambiguous || supported.has(m.name)) {\n\
           ambiguous.add(m.name);\n\
           supported.delete(m.name);\n\
-        } else if (!ambiguous.has(m.name)) {\n\
+        } else if (!ambiguous.has(m.name) && !memberConflicts.has(m.name)) {\n\
           supported.add(m.name);\n\
         }\n\
       }\n\
+    }\n\
+    const memberColliding = [...overridden].filter(n => memberConflicts.has(n)).sort();\n\
+    if (memberColliding.length > 0) {\n\
+      throw new TypeError(`${className} native override conflicts with an existing class member: ${memberColliding.join(', ')}`);\n\
     }\n\
     const conflicting = [...overridden].filter(n => ambiguous.has(n)).sort();\n\
     if (conflicting.length > 0) {\n\
@@ -732,7 +740,7 @@ function composeWinRtSubclass(self, baseCtor, className, allNames, specs, PlanCt
       const slots = [];\n\
       const slotMap = new Map();\n\
       for (const m of spec.methods) {\n\
-        if (typeof m.name === 'string' && !m.ambiguous && overridden.has(m.name)) {\n\
+        if (typeof m.name === 'string' && !m.conflict && !m.ambiguous && overridden.has(m.name)) {\n\
           slots.push(m.slot);\n\
           slotMap.set(m.slot, m);\n\
         }\n\

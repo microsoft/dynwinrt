@@ -258,8 +258,8 @@ fn factory_candidate(
                 .map(|(index, param)| {
                     if let Some(ref wrap_info) = params[index].delegate_wrap {
                         format!(
-                            "_own({}(args[{index}]))",
-                            ref_marker(&wrap_info.create_function)
+                            "(args[{index}] == null ? _own(DynWinRtValue.nullValue()) : _own({}(args[{index}])))",
+                            wrap_info.create_function
                         )
                     } else {
                         wrap_owned_arg(context, &format!("args[{index}]"), &param.typ, "_own")

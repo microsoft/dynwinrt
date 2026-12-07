@@ -439,6 +439,12 @@ pub(crate) fn invoke_composed<'env>(
   let plan = ComposedOverridePlan::new(specs)
     .map_err(|error| crate::winrt_error::throw_windows(*env, error))?;
 
+  // Register ManagedTsfn's env cleanup hook BEFORE composition's hook so LIFO
+  // teardown disconnects native override controllers before aborting TSFNs, and
+  // fail early before allocating callback_ref / async_context resources.
+  ManagedTsfn::<()>::ensure_env_lifecycle(*env)?;
+  let environment = environment(*env)?;
+
   let id = NEXT_COMPOSITION_ID.fetch_add(1, Ordering::Relaxed);
   let env_key = env.raw() as usize;
   let (callback_ref, async_context, finalize_resources) = crate::create_direct_callback_resources(
@@ -452,8 +458,9 @@ pub(crate) fn invoke_composed<'env>(
     #[cfg(feature = "test-hooks")]
     FINALIZED_CALLBACKS.fetch_add(1, Ordering::Relaxed);
   });
+  // ManagedTsfn::create_cleanup takes ownership of `finalizer` and invokes it
+  // on every failure path (or on TSFN drop/teardown once created).
   let tsfn = ManagedTsfn::<()>::create_cleanup(env.raw(), callback.raw(), finalizer)?;
-  let environment = environment(*env)?;
   let direct = crate::DirectJsCallback {
     env: env.raw(),
     callback_ref,

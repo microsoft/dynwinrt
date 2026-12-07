@@ -1863,12 +1863,23 @@ pub(crate) fn project_overridable_interface(
         let label = format!("{}.{}", plan.name, method_name);
         let names = projector.output_names(method)?;
         let sig_expr = projector.signature(method);
-        if ambiguous_names.contains(&method_name) || existing_member_names.contains(&method_name) {
+        if ambiguous_names.contains(&method_name) {
             // Retain the complete contiguous vtable signature so DynamicOuter can
             // forward un-overridden calls cleanly to inner, while refusing ambiguous
             // override binding and omitting any conflicting `super` base method.
             method_specs.push(format!(
-                "{{ slot: {slot}, abiName: {}, name: {}, ambiguous: true, arity: {}, sig: () => {sig_expr} }}",
+                "{{ slot: {slot}, abiName: {}, name: {}, conflict: 'ambiguous', arity: {}, sig: () => {sig_expr} }}",
+                quote(&method.name),
+                quote(&method_name),
+                method.input_count,
+            ));
+            continue;
+        }
+        if existing_member_names.contains(&method_name) {
+            // Retain the contiguous vtable signature for inner forwarding while
+            // distinguishing class-member name collisions from cross-IID ambiguity.
+            method_specs.push(format!(
+                "{{ slot: {slot}, abiName: {}, name: {}, conflict: 'member', arity: {}, sig: () => {sig_expr} }}",
                 quote(&method.name),
                 quote(&method_name),
                 method.input_count,

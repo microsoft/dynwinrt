@@ -4011,6 +4011,12 @@ fn cross_iid_overridable_method_name_collision_fails_closed_while_preserving_una
             name: "IDualOverridePanel".into(),
             namespace: "Contoso".into(),
             iid: "22222222-1111-1111-1111-111111111101".into(),
+            methods: vec![MethodMeta {
+                name: "ExistingAction".into(),
+                raw_name: "ExistingAction".into(),
+                vtable_index: 6,
+                ..Default::default()
+            }],
             ..Default::default()
         }),
         factory_interfaces: vec![InterfaceMeta {
@@ -4060,6 +4066,12 @@ fn cross_iid_overridable_method_name_collision_fails_closed_while_preserving_una
                         name: "OnApplyTemplate".into(),
                         raw_name: "OnApplyTemplate".into(),
                         vtable_index: 7,
+                        ..Default::default()
+                    },
+                    MethodMeta {
+                        name: "ExistingAction".into(),
+                        raw_name: "ExistingAction".into(),
+                        vtable_index: 8,
                         ..Default::default()
                     },
                 ],
@@ -4125,8 +4137,8 @@ fn cross_iid_overridable_method_name_collision_fails_closed_while_preserving_una
         "Unambiguous slots on both overridable interfaces must remain projected:\n{dts}"
     );
     assert!(
-        js.contains("ambiguous: true"),
-        "Colliding slot must be marked ambiguous in runtime override spec:\n{js}"
+        js.contains("conflict: 'ambiguous'") && js.contains("conflict: 'member'"),
+        "Colliding slots must distinguish cross-IID ambiguity from class-member collisions:\n{js}"
     );
 
     let tmp = support::TempDir::new("cross-iid-collision");
@@ -4196,8 +4208,18 @@ assert.throws(
     /DualOverridePanel native override is ambiguous across multiple overridable interfaces: measureOverride/,
 );
 
-// 2. Overriding the unambiguous methods on both IIDs succeeds with complete contiguous plans
-//    and binds ONLY slot 7 on each IID (slot 6 stays un-overridden and forwards cleanly)!
+// 2. Overriding a slot colliding with an existing class member gives the distinct class-member diagnostic!
+class MemberCollisionSub extends DualOverridePanel {
+    constructor() { super(); }
+    existingAction() {}
+}
+assert.throws(
+    () => new MemberCollisionSub(),
+    /DualOverridePanel native override conflicts with an existing class member: existingAction/,
+);
+
+// 3. Overriding the unambiguous methods on both IIDs succeeds with complete contiguous plans
+//    and binds ONLY slot 7 on each IID (slots 6 and 8 stay un-overridden and forward cleanly)!
 class CleanSub extends DualOverridePanel {
     constructor() { super(); }
     onApplyTemplate() {}
@@ -4208,7 +4230,7 @@ assert.equal(receivedSpecs.length, 1);
 assert.deepEqual(
     receivedSpecs[0].map(s => ({ name: s.plan.name, planSlots: s.plan.slots, overridden: s.overriddenSlots })),
     [
-        { name: 'Contoso.IOverridesV1', planSlots: [6, 7], overridden: [7] },
+        { name: 'Contoso.IOverridesV1', planSlots: [6, 7, 8], overridden: [7] },
         { name: 'Contoso.IOverridesV2', planSlots: [6, 7], overridden: [7] },
     ],
 );
@@ -4786,4 +4808,299 @@ console.log('CLOSABLE_COMPOSABLE_DISPOSE_OK');
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("CLOSABLE_COMPOSABLE_DISPOSE_OK"));
+}
+
+#[test]
+fn composable_constructor_with_delegate_parameter_generates_valid_js_and_handles_null_and_callback()
+{
+    use std::process::Command;
+
+    let delegate_type = TypeMeta::Delegate {
+        namespace: "Contoso".into(),
+        name: "PropertyChangedCallback".into(),
+        iid: "55555555-1111-1111-1111-111111111101".into(),
+    };
+    let meta_type = TypeMeta::RuntimeClass {
+        namespace: "Contoso".into(),
+        name: "PropertyMetadata".into(),
+        default_interface: Some(Box::new(TypeMeta::Interface {
+            namespace: "Contoso".into(),
+            name: "IPropertyMetadata".into(),
+            iid: "55555555-1111-1111-1111-111111111102".into(),
+        })),
+    };
+    let class = ClassMeta {
+        name: "PropertyMetadata".into(),
+        namespace: "Contoso".into(),
+        full_name: "Contoso.PropertyMetadata".into(),
+        default_interface: Some(InterfaceMeta {
+            name: "IPropertyMetadata".into(),
+            namespace: "Contoso".into(),
+            iid: "55555555-1111-1111-1111-111111111102".into(),
+            ..Default::default()
+        }),
+        factory_interfaces: vec![InterfaceMeta {
+            name: "IPropertyMetadataFactory".into(),
+            namespace: "Contoso".into(),
+            iid: "55555555-1111-1111-1111-111111111103".into(),
+            methods: vec![
+                MethodMeta {
+                    name: "CreateInstanceWithDefaultValue".into(),
+                    raw_name: "CreateInstanceWithDefaultValue".into(),
+                    vtable_index: 6,
+                    params: vec![
+                        ParamMeta {
+                            name: "defaultValue".into(),
+                            typ: TypeMeta::Object,
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "baseInterface".into(),
+                            typ: TypeMeta::Object,
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "innerInterface".into(),
+                            typ: TypeMeta::Object,
+                            direction: ParamDirection::Out,
+                        },
+                    ],
+                    return_type: Some(meta_type.clone()),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "CreateInstanceWithDefaultValueAndCallback".into(),
+                    raw_name: "CreateInstanceWithDefaultValueAndCallback".into(),
+                    vtable_index: 7,
+                    params: vec![
+                        ParamMeta {
+                            name: "defaultValue".into(),
+                            typ: TypeMeta::Object,
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "propertyChangedCallback".into(),
+                            typ: delegate_type,
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "baseInterface".into(),
+                            typ: TypeMeta::Object,
+                            direction: ParamDirection::In,
+                        },
+                        ParamMeta {
+                            name: "innerInterface".into(),
+                            typ: TypeMeta::Object,
+                            direction: ParamDirection::Out,
+                        },
+                    ],
+                    return_type: Some(meta_type),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        constructors: vec![ConstructorMeta {
+            kind: ConstructorKind::PublicComposition,
+            factory_interface: Some(TypeRef {
+                namespace: "Contoso".into(),
+                name: "IPropertyMetadataFactory".into(),
+                kind: TypeKind::Interface,
+            }),
+        }],
+        ..Default::default()
+    };
+
+    let delegate_names = HashSet::from(["PropertyChangedCallback".into()]);
+    let delegate_sigs = HashMap::from([(
+        "PropertyChangedCallback".into(),
+        "(sender: DynWinRtValue | null) => void".into(),
+    )]);
+    let projected = project::project_class(
+        &Default::default(),
+        &class,
+        &HashSet::from(["PropertyMetadata".into()]),
+        &delegate_names,
+        &HashSet::new(),
+        &delegate_sigs,
+        &HashMap::new(),
+    );
+    let js = render_js::render(&projected);
+
+    assert!(
+        !js.contains("__DWRT_REF__"),
+        "Rendered JS must not contain unresolved __DWRT_REF__ markers:\n{js}"
+    );
+    assert!(
+        js.contains("(__get_PropertyChangedCallbackCreate())(args[1])"),
+        "Composed delegate constructor arg must invoke lazy getter cleanly without double ref_marker:\n{js}"
+    );
+
+    let tmp = support::TempDir::new("composable-delegate-ctor");
+    std::fs::write(
+        tmp.path().join("lifetime.js"),
+        javascript::lifetime::LIFETIME_MODULE_JS,
+    )
+    .unwrap();
+    let module_path = tmp.path().join("PropertyMetadata.js");
+    std::fs::write(&module_path, &js).unwrap();
+    std::fs::write(
+        tmp.path().join("PropertyChangedCallback.js"),
+        r#"'use strict';
+exports.PropertyChangedCallbackCreate = (fn) => {
+    if (typeof fn !== 'function') throw new TypeError('expected callback function, got ' + String(fn));
+    return globalThis.__makeCreatedDelegate(fn);
+};
+"#,
+    )
+    .unwrap();
+
+    // 1. node --check must pass with zero syntax errors.
+    let syntax = Command::new("node")
+        .args(["--check"])
+        .arg(&module_path)
+        .output()
+        .expect("run node --check");
+    assert!(
+        syntax.status.success(),
+        "node --check failed on PropertyMetadata.js:\n{}",
+        String::from_utf8_lossy(&syntax.stderr)
+    );
+
+    // 2. Execute subclass calling super(defaultValue, null) and super(defaultValue, cb),
+    //    verifying both pass expected args and release owned temporaries deterministically.
+    let probe = tmp.path().join("probe.cjs");
+    std::fs::write(
+        &probe,
+        r#"'use strict';
+const assert = require('node:assert/strict');
+const Module = require('node:module');
+
+let createdOwned = 0;
+let releasedOwned = 0;
+const calls = [];
+
+class FakeVal {
+    constructor(tag, owned = false) {
+        this.tag = tag;
+        this.owned = owned;
+        this.released = false;
+        if (owned) createdOwned++;
+    }
+    cast() { return new FakeVal(this.tag + ':cast'); }
+    release() {
+        if (this.released) return;
+        this.released = true;
+        if (this.owned) releasedOwned++;
+    }
+    static activationFactory() { return new FakeVal('af'); }
+    static nullValue() { return new FakeVal('null', true); }
+}
+globalThis.__makeCreatedDelegate = (fn) => new FakeVal('delegate:' + fn.name, true);
+
+const fakeRuntime = {
+    WinGuid: { parse: (s) => s },
+    DynWinRtValue: FakeVal,
+    DynWinRtType: {
+        object: () => 'obj',
+        delegate: (id) => ['del', id],
+        interface: (id) => id,
+        runtimeClass: (n, d) => ({ n, d }),
+        registerInterface: () => ({
+            addMethod() { return this; },
+            method() {
+                return {
+                    invokeComposed(_f, args) {
+                        calls.push(args.map(a => a.tag));
+                        return { value: new FakeVal('comp'), owner: null };
+                    },
+                };
+            },
+        }),
+    },
+    DynWinRtMethodSig: class { addIn() { return this; } addOut() { return this; } },
+    DynWinRtInterfacePlan: { create() { return {}; } },
+};
+const origLoad = Module._load;
+Module._load = function (req, parent, isMain) {
+    if (req === '@microsoft/dynwinrt') return fakeRuntime;
+    return origLoad.apply(this, arguments);
+};
+const { PropertyMetadata } = require('./PropertyMetadata.js');
+
+class SubMeta extends PropertyMetadata {
+    constructor(defaultValue, callback) {
+        super(defaultValue, callback);
+    }
+}
+const defaultVal = new FakeVal('default');
+function onPropChanged() {}
+
+new SubMeta(defaultVal, null);
+new SubMeta(defaultVal, onPropChanged);
+assert.deepEqual(calls, [
+    ['default', 'null'],
+    ['default', 'delegate:onPropChanged'],
+]);
+assert.equal(createdOwned, 2);
+assert.equal(releasedOwned, 2, 'Both nullValue and created delegate temps must be released in finally');
+assert.equal(defaultVal.released, false, 'Borrowed defaultValue must not be released');
+console.log('DELEGATE_CTOR_OK');
+"#,
+    )
+    .unwrap();
+    let out = Command::new("node").arg(&probe).output().expect("run node");
+    assert!(
+        out.status.success(),
+        "Delegate composable ctor probe failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("DELEGATE_CTOR_OK"));
+
+    // 3. Real Windows SDK Windows.UI.Xaml.PropertyMetadata generation + node --check!
+    if let Some(winmd) = support::resolve_windows_winmd() {
+        let sdk_tmp = support::TempDir::new("real-property-metadata");
+        let codegen_bin = env!("CARGO_BIN_EXE_dynwinrt-codegen");
+        let generated = Command::new(codegen_bin)
+            .args([
+                "generate",
+                "--winmd",
+                &winmd.to_string_lossy(),
+                "--namespace",
+                "Windows.UI.Xaml",
+                "--class-name",
+                "PropertyMetadata",
+                "--output",
+            ])
+            .arg(sdk_tmp.path())
+            .output()
+            .expect("run dynwinrt-codegen on Windows.UI.Xaml.PropertyMetadata");
+        assert!(
+            generated.status.success(),
+            "dynwinrt-codegen failed for Windows.UI.Xaml.PropertyMetadata:\n{}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+        let pm_js = sdk_tmp
+            .path()
+            .join("windows")
+            .join("ui")
+            .join("xaml")
+            .join("PropertyMetadata.js");
+        let pm_src = std::fs::read_to_string(&pm_js).expect("read generated PropertyMetadata.js");
+        assert!(
+            !pm_src.contains("__DWRT_REF__"),
+            "Generated PropertyMetadata.js still contains unresolved __DWRT_REF__ markers"
+        );
+        let check = Command::new("node")
+            .args(["--check"])
+            .arg(&pm_js)
+            .output()
+            .expect("run node --check on PropertyMetadata.js");
+        assert!(
+            check.status.success(),
+            "node --check failed on generated Windows.UI.Xaml.PropertyMetadata.js:\n{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
 }
