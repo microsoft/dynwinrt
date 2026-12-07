@@ -293,12 +293,15 @@ Electron ASAR-aware and bundler-safe:
     (`index.js`) use static `require('./...')` string literals.
   - **DLL-carrying generated packages** (generated with `--native-dll-path`
     and/or `--winappsdk-bootstrap-path`): externalize the generated package in
-    your bundler (recommended) **or** copy its `_native/` directory alongside
-    the emitted bundle (`<bundleDir>/_native/...`). Because `_native_dlls.cjs`
-    and `_winappsdk.cjs` resolve `_native/` relative to `__dirname` and verify
-    SHA-256 digests before registering or initializing DLLs, bundling those
-    modules into another directory without copying `_native/` fails closed with
-    an explicit bundler diagnostic.
+    your bundler (recommended, and **required for Node ESM bundles** because
+    bundling generated CommonJS registrars into ESM fails on `require()` /
+    `__dirname`). For **Node CJS bundles**, you may alternatively copy the
+    generated package's `_native/` directory alongside the emitted CJS bundle
+    (`<bundleDir>/_native/...`). Because `_native_dlls.cjs` and `_winappsdk.cjs`
+    resolve `_native/` relative to `__dirname` and verify SHA-256 digests before
+    registering or initializing DLLs, bundling those modules into another
+    directory without copying `_native/` fails closed with an explicit bundler
+    diagnostic.
 
 ### Standalone WinRT interface implementations
 

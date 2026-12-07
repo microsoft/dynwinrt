@@ -1048,7 +1048,8 @@ fn javascript_registrar(runtime_import: &str) -> Result<String, String> {
                  throw new Error(\n\
                    `Bundled native component DLL is missing: ${{dllPath}}. Reinstall the complete generated bindings package. ` +\n\
                      `If you bundled this generated package with a JS bundler (esbuild/Vite/Rollup/webpack), externalize the ` +\n\
-                     `generated package or copy its _native/ directory next to the emitted bundle (${{baseDir}}).`,\n\
+                     `generated package (required for Node ESM bundles), or for Node CJS bundles copy its _native/ directory ` +\n\
+                     `next to the emitted bundle (${{baseDir}}).`,\n\
                    {{ cause: error }},\n\
                  );\n\
                }}\n\

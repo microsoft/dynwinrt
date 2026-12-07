@@ -267,11 +267,11 @@ test('winappsdk runtime resolves unpacked Bootstrap DLLs from app.asar.unpacked,
   stagingHelpers.createInitializer((...args) => stagingCalls.push(args))()
   assert.deepEqual(stagingCalls, [[2, 5, stagingDll]])
 
-  // 3. Bundled consumer missing `_native/` next to bundle receives explicit bundler guidance.
+  // 3. Bundled consumer missing `_native/` next to bundle receives explicit CJS/ESM bundler guidance.
   rmSync(stagingDll)
   assert.throws(
     () => stagingHelpers.createInitializer(() => {})(),
-    /externalize the generated package or copy its _native\//,
+    /externalize the generated package \(required for Node ESM bundles\), or for Node CJS bundles copy its _native\//,
   )
 })
 
@@ -351,7 +351,7 @@ const bytes = (() => {
   try { return fs.readFileSync(join(dir, 'Contoso.Test.dll')); }
   catch (error) {
     if (error && error.code === 'ENOENT') {
-      throw new Error(\`Bundled native component DLL is missing: \${join(dir, 'Contoso.Test.dll')}. Reinstall the complete generated bindings package. If you bundled this generated package with a JS bundler (esbuild/Vite/Rollup/webpack), externalize the generated package or copy its _native/ directory next to the emitted bundle (\${baseDir}).\`, { cause: error });
+      throw new Error(\`Bundled native component DLL is missing: \${join(dir, 'Contoso.Test.dll')}. Reinstall the complete generated bindings package. If you bundled this generated package with a JS bundler (esbuild/Vite/Rollup/webpack), externalize the generated package (required for Node ESM bundles), or for Node CJS bundles copy its _native/ directory next to the emitted bundle (\${baseDir}).\`, { cause: error });
     }
     throw error;
   }
@@ -395,7 +395,10 @@ module.exports = { dir };
 
   const missingNative = runBundledDll()
   assert.notEqual(missingNative.status, 0)
-  assert.match(missingNative.stderr, /externalize the generated package or copy its _native\//)
+  assert.match(
+    missingNative.stderr,
+    /externalize the generated package \(required for Node ESM bundles\), or for Node CJS bundles copy its _native\//,
+  )
 
   cpSync(join(dllPkg, '_native'), join(root, 'out-dll', '_native'), { recursive: true })
   const withNative = runBundledDll()

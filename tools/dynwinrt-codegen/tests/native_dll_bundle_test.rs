@@ -807,12 +807,12 @@ const expectedStagingDir = path.join(stagingPkg, '_native', 'components', proces
 assert.equal(stagingReg.registerNativeDlls(), expectedStagingDir);
 assert.equal(mockRuntime.dirs[2], expectedStagingDir);
 
-// 4. Bundled output relocated without `_native/` gives explicit bundler guidance; copying `_native/` succeeds.
+// 4. Bundled output relocated without `_native/` gives explicit CJS/ESM bundler guidance; copying `_native/` succeeds.
 const bundledOut = path.join(asarBase, 'bundled_out');
 fs.mkdirSync(bundledOut, { recursive: true });
 assert.throws(
   () => runVirtualModule(path.join(bundledOut, 'main.cjs'), { './_native_dlls.json': configJson }),
-  /externalize the generated package or copy its _native\//,
+  /externalize the generated package \(required for Node ESM bundles\), or for Node CJS bundles copy its _native\//,
 );
 fs.cpSync(path.join(outputDir, '_native'), path.join(bundledOut, '_native'), { recursive: true });
 const bundledReg = runVirtualModule(path.join(bundledOut, 'main.cjs'), { './_native_dlls.json': configJson });

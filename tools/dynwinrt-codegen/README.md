@@ -272,10 +272,12 @@ generation. Generated JavaScript registrars resolve real Electron `.asar`
 archive paths to `<archive>.asar.unpacked` automatically (without breaking
 ordinary directories named `*.asar`) and fail closed on missing, unpacked-missing,
 or tampered DLLs. When bundling a DLL-carrying generated JavaScript package with
-esbuild, Vite, Rollup, or webpack, either externalize the generated package
-(recommended) or copy its `_native/` directory next to the emitted bundle; pure-JS
-generated WinRT packages without bundled DLLs can be bundled directly while
-externalizing `@microsoft/dynwinrt`. When combined with
+esbuild, Vite, Rollup, or webpack, externalize the generated package
+(recommended, and required for Node ESM bundles because bundling generated CJS
+into ESM fails on `require()` / `__dirname`); for Node CJS bundles you may
+alternatively copy its `_native/` directory next to the emitted bundle. Pure-JS
+generated WinRT packages without bundled DLLs can be bundled directly into Node
+CJS bundles while externalizing `@microsoft/dynwinrt`. When combined with
 `--winappsdk-bootstrap-path`, the target architecture set is the intersection of
 both bundles (disjoint architectures fail closed).
 

@@ -116,7 +116,8 @@ function resourcePath(config) {
     throw new Error(
       `Generated Windows App SDK bootstrap DLL is missing: ${path}. Reinstall the complete generated package. ` +
         `If you bundled the generated package with a JS bundler (esbuild/Vite/Rollup/webpack), externalize the ` +
-        `generated package or copy its _native/ directory next to the emitted bundle (${dirname(config.source)}).`,
+        `generated package (required for Node ESM bundles), or for Node CJS bundles copy its _native/ directory ` +
+        `next to the emitted bundle (${dirname(config.source)}).`,
       { cause: error },
     )
   }
