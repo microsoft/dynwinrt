@@ -179,9 +179,25 @@ fn collect_used_generics_from_class(
     class: &ClassMeta,
 ) -> Vec<String> {
     let mut names = HashSet::new();
+    let overridable_methods = class
+        .is_composable()
+        .then(|| {
+            class.overridable_interfaces.iter().flat_map(|iface| {
+                iface.methods.iter().chain(
+                    iface
+                        .implementation_metadata
+                        .delegates
+                        .iter()
+                        .map(|d| &d.invoke),
+                )
+            })
+        })
+        .into_iter()
+        .flatten();
     for method in class
         .all_interfaces()
         .flat_map(|interface| &interface.methods)
+        .chain(overridable_methods)
     {
         for parameter in &method.params {
             visit_projected_generics(context, &parameter.typ, &mut names);
@@ -727,7 +743,10 @@ pub fn project_class(
 
     // IID consts(private, for class-internal use)
     let mut iid_consts: Vec<ProjectedIidConst> = Vec::new();
-    let all_class_ifaces: Vec<&InterfaceMeta> = class.all_interfaces().collect();
+    let mut all_class_ifaces: Vec<&InterfaceMeta> = class.all_interfaces().collect();
+    if class.is_composable() {
+        all_class_ifaces.extend(class.overridable_interfaces.iter());
+    }
     let mut declared_iids: HashSet<String> = HashSet::new();
     for iface in &all_class_ifaces {
         let iid_name = format!("IID_{}", iface.name);
@@ -832,14 +851,10 @@ pub fn project_class(
     // Build class members
     let mut members = Vec::new();
 
-    // Public activation constructor, or an inaccessible constructor for system-returned classes.
-    members.push(ProjectedMember::Constructor(project_constructor(
-        context,
-        class,
-        known_types,
-        &delegate_names,
-        delegate_sigs,
-    )));
+    // Public activation constructor, protected composable constructor, or inaccessible constructor.
+    let (projected_ctor, has_composable_ctor) =
+        project_constructor(context, class, known_types, &delegate_names, delegate_sigs);
+    members.push(ProjectedMember::Constructor(projected_ctor));
     let tracker = ref_marker("trackProjectedValue");
     let owned_obj = if let Some(ref iface) = class.default_interface {
         if iface.iid.is_empty() {
@@ -1483,6 +1498,114 @@ pub fn project_class(
             .chain(required_ifaces.iter().flat_map(|iface| &iface.members)),
     );
 
+    let composable = if has_composable_ctor {
+        let mut all_class_member_names: HashSet<String> = members
+            .iter()
+            .filter_map(|m| match m {
+                ProjectedMember::Method(pm) if !pm.is_static => Some(pm.name.clone()),
+                ProjectedMember::Property(pp) if !pp.is_static => Some(pp.name.clone()),
+                ProjectedMember::Event(pe) if !pe.is_static => {
+                    if !pe.subscribe_name.is_empty() {
+                        Some(pe.subscribe_name.clone())
+                    } else {
+                        Some(pe.unsubscribe_name.clone())
+                    }
+                }
+                ProjectedMember::Symbol(ps) => Some(symbol_dedup_key(&ps.kind)),
+                ProjectedMember::Close { .. } => Some("close".into()),
+                ProjectedMember::AsCast => Some("as".into()),
+                ProjectedMember::WithByteView => Some("withByteView".into()),
+                _ => None,
+            })
+            .collect();
+        let mut all_override_names: Vec<String> = class
+            .overridable_interfaces
+            .iter()
+            .flat_map(|iface| iface.methods.iter())
+            .map(super::implementation::overridable_method_name)
+            .collect();
+        all_override_names.sort();
+        all_override_names.dedup();
+
+        let mut base_slot_tables = Vec::new();
+        let mut support_code = String::new();
+        let mut declarations = String::new();
+        let mut spec_exprs = Vec::new();
+        let mut base_methods = Vec::new();
+        let mut override_uses_structs = false;
+        let mut override_uses_arrays = false;
+
+        for iface in &class.overridable_interfaces {
+            let iid_var = format!("IID_{}", iface.name);
+            if let Ok(proj) = super::implementation::project_overridable_interface(
+                context,
+                iface,
+                known_types,
+                &all_delegate_names,
+                &iid_var,
+            ) {
+                base_slot_tables.push(proj.base_slot_table);
+                if !proj.support_code.is_empty() {
+                    support_code.push_str(&proj.support_code);
+                    support_code.push('\n');
+                }
+                if !proj.declarations.is_empty() {
+                    declarations.push_str(&proj.declarations);
+                }
+                spec_exprs.push(proj.spec_expr);
+                override_uses_structs |= proj.uses_structs;
+                override_uses_arrays |= proj.uses_arrays;
+                for method in proj.methods {
+                    if all_class_member_names.insert(method.name.clone()) {
+                        base_methods.push(method);
+                    }
+                }
+            }
+        }
+
+        for symbol in [
+            Some("DynWinRtInterfacePlan"),
+            override_uses_structs.then_some("DynWinRtStruct"),
+            override_uses_arrays.then_some("DynWinRtArray"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !imports[0].symbols.iter().any(|existing| existing == symbol) {
+                imports[0].symbols.push(symbol.into());
+            }
+        }
+
+        let all_override_list = all_override_names
+            .iter()
+            .map(|n| serde_json::to_string(n).expect("string serialization"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let override_tables = if spec_exprs.is_empty() {
+            format!(
+                "const __allOverrides_{cls} = [{all_override_list}];\nconst __overrideSpecs_{cls} = [];\n",
+                cls = class.name,
+            )
+        } else {
+            format!(
+                "const __allOverrides_{cls} = [{all_override_list}];\nconst __overrideSpecs_{cls} = [\n    {},\n];\n",
+                spec_exprs.join(",\n    "),
+                cls = class.name,
+            )
+        };
+        let emit_dispose_method = !is_closable && !all_class_member_names.contains("dispose");
+        Some(ProjectedComposableSupport {
+            base_slot_tables,
+            support_code,
+            declarations,
+            override_tables,
+            base_methods,
+            emit_dispose_method,
+        })
+    } else {
+        None
+    };
+
     let doc = build_doc_info(class.doc.as_deref(), class.deprecated.as_deref(), None, &[]);
 
     ProjectedFile {
@@ -1500,6 +1623,7 @@ pub fn project_class(
             static_cache_fields,
             static_accessors,
             is_closable,
+            composable,
         }],
         enums: vec![],
         ifaces: vec![],
@@ -2917,6 +3041,11 @@ fn check_needs_unwrap(members: &[ProjectedMember], req_ifaces: &[ProjectedRequir
 fn check_needs_unwrap_simple(members: &[ProjectedMember]) -> bool {
     for m in members {
         match m {
+            ProjectedMember::Constructor(pc) => {
+                if pc.body_lines.iter().any(|line| contains_unwrap(line)) {
+                    return true;
+                }
+            }
             ProjectedMember::Method(pm) => {
                 if contains_unwrap(&pm.invoke_expr) {
                     return true;

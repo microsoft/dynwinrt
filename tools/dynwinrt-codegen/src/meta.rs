@@ -1457,7 +1457,7 @@ fn collect_all_refs_from_classes(
                 preserve_semantic_identity,
             );
         }
-        if include_class_bases && c.is_composable() {
+        if c.is_composable() {
             for iface in &c.overridable_interfaces {
                 collect_all_refs_from_methods(
                     &iface.methods,

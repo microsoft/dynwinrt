@@ -132,8 +132,11 @@ pub struct DelegateWrapInfo {
 
 #[derive(Clone)]
 pub struct ProjectedConstructor {
-    /// Public TypeScript constructor overloads. Empty means the constructor is internal-only.
+    /// Public TypeScript constructor overloads. Empty means no public constructor.
     pub overloads: Vec<Vec<ProjectedParam>>,
+    /// Protected TypeScript constructor overloads (when a composable class has
+    /// protected composable constructors and no public constructors).
+    pub protected_overloads: Vec<Vec<ProjectedParam>>,
     /// Lines for the constructor body (JS only)
     pub body_lines: Vec<String>,
 }
@@ -351,6 +354,29 @@ pub struct ProjectedEnumMember {
     pub doc: Option<String>,
 }
 
+#[derive(Clone)]
+pub struct ProjectedOverridableMethod {
+    pub name: String,
+    pub js_body: String,
+    pub dts_signature: String,
+}
+
+#[derive(Clone)]
+pub struct ProjectedComposableSupport {
+    /// Lazy private-slot base method tables (`let __base_IFoo; const __getBase_IFoo = ...`)
+    pub base_slot_tables: Vec<String>,
+    /// Support code (e.g. embedded delegate wrappers for overridable interfaces)
+    pub support_code: String,
+    /// Declarations (e.g. embedded delegate types in `.d.ts`)
+    pub declarations: String,
+    /// Override spec and all-override-name tables emitted at module scope (JS only)
+    pub override_tables: String,
+    /// Base methods emitted on the class prototype (`protected` in `.d.ts`)
+    pub base_methods: Vec<ProjectedOverridableMethod>,
+    /// Emit `dispose(): void` on the class (composable, non-IClosable, non-colliding)
+    pub emit_dispose_method: bool,
+}
+
 pub struct ProjectedClass {
     pub name: String,
     pub doc: Option<DocInfo>,
@@ -362,6 +388,8 @@ pub struct ProjectedClass {
     pub static_accessors: Vec<String>,
     /// Whether this class implements `Windows.Foundation.IClosable`.
     pub is_closable: bool,
+    /// Composable subclassing and `[Overridable]` support (`None` for non-composable classes).
+    pub composable: Option<ProjectedComposableSupport>,
 }
 
 pub struct DirectClosableDispose {

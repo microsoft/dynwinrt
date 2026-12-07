@@ -44,19 +44,27 @@ mod winrt_implementation;
 pub use winrt_implementation::{
   DynWinRtImplementation, DynWinRtImplementationMethod, DynWinRtInterfacePlan,
 };
+mod winrt_composition;
+pub use winrt_composition::{
+  DynWinRtCompositionOwner, DynWinRtCompositionResult, DynWinRtOverrideInterfaceSpec,
+};
 #[cfg(feature = "test-hooks")]
 mod tsfn_test_hooks;
+#[cfg(feature = "test-hooks")]
+mod winrt_composition_test_hooks;
 #[cfg(feature = "test-hooks")]
 mod winrt_implementation_test_hooks;
 
 mod byte_view;
 pub use byte_view::with_byte_view;
 mod initialization;
+pub(crate) use initialization::{
+  attach_symbol_dispose, set_winui_dispatcher_loop_active, winui_dispatcher_loop_exited,
+};
 pub use initialization::{
   enter_ro_apartment, get_winappsdk_resource_pri_path, init_winappsdk, ro_initialize,
   ro_uninitialize, DynWinRtApartment, RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED,
 };
-pub(crate) use initialization::{set_winui_dispatcher_loop_active, winui_dispatcher_loop_exited};
 mod js_numbers;
 mod native_class_ref;
 #[cfg(feature = "test-hooks")]

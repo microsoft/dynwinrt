@@ -16,6 +16,8 @@ struct ConstructorCandidate {
     params: Vec<ProjectedParam>,
     param_types: Vec<TypeMeta>,
     call_expr: String,
+    composed_call_expr: Option<String>,
+    is_protected: bool,
     nullable: bool,
 }
 
@@ -39,9 +41,9 @@ pub(super) fn project_constructor(
     known_types: &HashSet<String>,
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
-) -> ProjectedConstructor {
+) -> (ProjectedConstructor, bool) {
     if winui::is_application(class) {
-        return inaccessible_constructor(class);
+        return (inaccessible_constructor(class), false);
     }
 
     let mut candidates = Vec::new();
@@ -56,6 +58,8 @@ pub(super) fn project_constructor(
                         class.name,
                         default_activation_method_name(class)
                     ),
+                    composed_call_expr: None,
+                    is_protected: false,
                     nullable: false,
                 });
             }
@@ -71,17 +75,20 @@ pub(super) fn project_constructor(
                     candidates.push(factory_candidate(
                         context,
                         class,
+                        factory,
                         method,
                         &in_params,
                         &in_params,
                         None,
+                        false,
                         known_types,
                         delegate_names,
                         delegate_sigs,
                     ));
                 }
             }
-            ConstructorKind::PublicComposition => {
+            ConstructorKind::PublicComposition | ConstructorKind::ProtectedComposition => {
+                let is_protected = constructor.kind == ConstructorKind::ProtectedComposition;
                 let Some(factory) = find_factory(class, constructor) else {
                     continue;
                 };
@@ -98,32 +105,40 @@ pub(super) fn project_constructor(
                     candidates.push(factory_candidate(
                         context,
                         class,
+                        factory,
                         method,
                         &public_params,
                         &in_params,
                         Some(outer_index),
+                        is_protected,
                         known_types,
                         delegate_names,
                         delegate_sigs,
                     ));
                 }
             }
-            ConstructorKind::ProtectedComposition => {}
         }
     }
 
     let candidates = deduplicate_candidates(candidates);
     let supported = supported_candidate_indices(&candidates);
     if supported.is_empty() {
-        return inaccessible_constructor(class);
+        return (inaccessible_constructor(class), false);
     }
 
-    constructor_dispatch(class, &candidates, &supported)
+    let has_composable = supported
+        .iter()
+        .any(|&index| candidates[index].composed_call_expr.is_some());
+    (
+        constructor_dispatch(class, &candidates, &supported),
+        has_composable,
+    )
 }
 
 fn inaccessible_constructor(class: &ClassMeta) -> ProjectedConstructor {
     ProjectedConstructor {
         overloads: Vec::new(),
+        protected_overloads: Vec::new(),
         body_lines: vec![format!(
             "throw new TypeError('{} cannot be constructed directly.');",
             class.name
@@ -182,10 +197,12 @@ fn split_composable_params<'a>(
 fn factory_candidate(
     context: &JavaScriptProjectionContext,
     class: &ClassMeta,
+    factory: &InterfaceMeta,
     method: &MethodMeta,
     public_params: &[&ParamMeta],
     in_params: &[&ParamMeta],
     outer_index: Option<usize>,
+    is_protected: bool,
     known_types: &HashSet<String>,
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
@@ -203,19 +220,70 @@ fn factory_candidate(
         ),
         false,
     );
+    let params = project_params(
+        context,
+        public_params,
+        known_types,
+        delegate_names,
+        delegate_sigs,
+    );
+    let composed_call_expr = outer_index.map(|outer_idx| {
+        let inner_output_index = method
+            .params
+            .iter()
+            .filter(|param| param.direction != ParamDirection::In)
+            .position(|param| param.name.to_ascii_lowercase().contains("inner"))
+            .expect("split_composable_params verified the inner output");
+        let instance_output_index = method
+            .params
+            .iter()
+            .filter(|param| param.direction != ParamDirection::In)
+            .count();
+        let agile_expr = if class.is_agile {
+            "overrides.length === 0"
+        } else {
+            "false"
+        };
+        if public_params.is_empty() {
+            format!(
+                "(overrides, dispatch) => _{factory_name}.method({vtable}).invokeComposed({cls}.f_{factory_name}(), [], {outer_idx}, {inner_output_index}, {instance_output_index}, {agile_expr}, overrides, dispatch)",
+                factory_name = factory.name,
+                vtable = method.vtable_index,
+                cls = class.name,
+            )
+        } else {
+            let wrapped_args = public_params
+                .iter()
+                .enumerate()
+                .map(|(index, param)| {
+                    if let Some(ref wrap_info) = params[index].delegate_wrap {
+                        format!(
+                            "_own({}(args[{index}]))",
+                            ref_marker(&wrap_info.create_function)
+                        )
+                    } else {
+                        wrap_owned_arg(context, &format!("args[{index}]"), &param.typ, "_own")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "(overrides, dispatch) => {{ const _owned = []; const _own = v => (_owned.push(v), v); try {{ return _{factory_name}.method({vtable}).invokeComposed({cls}.f_{factory_name}(), [{wrapped_args}], {outer_idx}, {inner_output_index}, {instance_output_index}, {agile_expr}, overrides, dispatch); }} finally {{ for (const _v of _owned) _v.release(); }} }}",
+                factory_name = factory.name,
+                vtable = method.vtable_index,
+                cls = class.name,
+            )
+        }
+    });
     ConstructorCandidate {
-        params: project_params(
-            context,
-            public_params,
-            known_types,
-            delegate_names,
-            delegate_sigs,
-        ),
+        params,
         param_types: public_params
             .iter()
             .map(|param| param.typ.clone())
             .collect(),
         call_expr: factory_call_expr(class, method, in_params, outer_index),
+        composed_call_expr,
+        is_protected,
         nullable,
     }
 }
@@ -250,19 +318,30 @@ fn factory_call_expr(
 }
 
 fn deduplicate_candidates(candidates: Vec<ConstructorCandidate>) -> Vec<ConstructorCandidate> {
-    let mut signatures = HashSet::new();
-    candidates
-        .into_iter()
-        .filter(|candidate| {
-            signatures.insert(
-                candidate
-                    .params
-                    .iter()
-                    .map(|param| param.ts_type.clone())
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect()
+    let mut result: Vec<ConstructorCandidate> = Vec::new();
+    let mut indices_by_sig: HashMap<Vec<String>, usize> = HashMap::new();
+    for candidate in candidates {
+        let key: Vec<String> = candidate
+            .params
+            .iter()
+            .map(|param| param.ts_type.clone())
+            .collect();
+        if let Some(&existing_index) = indices_by_sig.get(&key) {
+            let existing = &mut result[existing_index];
+            if existing.composed_call_expr.is_none() {
+                existing.composed_call_expr = candidate.composed_call_expr;
+            }
+            if existing.is_protected && !candidate.is_protected {
+                existing.is_protected = false;
+                existing.call_expr = candidate.call_expr;
+                existing.nullable = candidate.nullable;
+            }
+        } else {
+            indices_by_sig.insert(key, result.len());
+            result.push(candidate);
+        }
+    }
+    result
 }
 
 fn supported_candidate_indices(candidates: &[ConstructorCandidate]) -> Vec<usize> {
@@ -315,26 +394,75 @@ fn constructor_dispatch(
         *arity_counts.entry(candidate.params.len()).or_insert(0usize) += 1;
     }
 
-    let overloads = supported
+    let has_composable = supported
         .iter()
-        .map(|&index| {
-            let mut params = candidates[index].params.clone();
-            if arity_counts[&params.len()] > 1 {
-                // The dispatch predicate recognizes a function, not an arbitrary
-                // raw object. Named factories have no such ambiguity.
-                for param in &mut params {
-                    if let Some(delegate) = &param.delegate_wrap {
-                        param.ts_type = format!(
-                            "{} | Omit<{}, never>",
-                            delegate.delegate_name, delegate.callable_type
-                        );
-                    }
+        .any(|&index| candidates[index].composed_call_expr.is_some());
+    let has_public = supported
+        .iter()
+        .any(|&index| !candidates[index].is_protected);
+
+    let format_overload = |index: usize| {
+        let mut params = candidates[index].params.clone();
+        if arity_counts[&params.len()] > 1 {
+            // The dispatch predicate recognizes a function, not an arbitrary
+            // raw object. Named factories have no such ambiguity.
+            for param in &mut params {
+                if let Some(delegate) = &param.delegate_wrap {
+                    param.ts_type = format!(
+                        "{} | Omit<{}, never>",
+                        delegate.delegate_name, delegate.callable_type
+                    );
                 }
             }
-            params
-        })
-        .collect();
+        }
+        params
+    };
+
+    let (overloads, protected_overloads) = if has_public {
+        (
+            supported
+                .iter()
+                .copied()
+                .filter(|&index| !candidates[index].is_protected)
+                .map(format_overload)
+                .collect(),
+            Vec::new(),
+        )
+    } else {
+        (
+            Vec::new(),
+            supported.iter().copied().map(format_overload).collect(),
+        )
+    };
+
+    let project_obj_expr = if let Some(ref di) = class.default_interface
+        && !di.iid.is_empty()
+    {
+        format!(
+            "v => {}(v, IID_{}, '{}')",
+            ref_marker("castProjectedValueOwned"),
+            di.name,
+            class.name
+        )
+    } else {
+        format!(
+            "v => {}(v, '{}')",
+            ref_marker("trackProjectedValue"),
+            class.name
+        )
+    };
+    let compose_helper = ref_marker("composeWinRtSubclass");
+    let assert_no_overrides = ref_marker("assertNoNativeOverrides");
+
     let mut body = Vec::new();
+    if has_composable && !has_public {
+        body.push(format!("if (new.target === {}) {{", class.name));
+        body.push(format!(
+            "    throw new TypeError('{} cannot be constructed directly; subclass it to use its protected constructor.');",
+            class.name
+        ));
+        body.push("}".into());
+    }
     for index in indices {
         let candidate = &candidates[index];
         let mut conditions = vec![format!("args.length === {}", candidate.params.len())];
@@ -342,6 +470,37 @@ fn constructor_dispatch(
             conditions.extend(candidate_type_conditions(candidate));
         }
         body.push(format!("if ({}) {{", conditions.join(" && ")));
+        if candidate.is_protected && has_public {
+            body.push(format!("    if (new.target === {}) {{", class.name));
+            body.push(format!(
+                "        throw new TypeError('{} cannot be constructed directly with this protected constructor; subclass it to invoke via super().');",
+                class.name
+            ));
+            body.push("    }".into());
+        }
+        if let Some(ref composed_call) = candidate.composed_call_expr {
+            let compose_stmt = format!(
+                "{compose_helper}(this, {cls}, '{cls}', __allOverrides_{cls}, __overrideSpecs_{cls}, DynWinRtInterfacePlan, DynWinRtType, {composed_call}, {project_obj_expr});",
+                cls = class.name,
+            );
+            if candidate.is_protected {
+                body.push(format!("    {compose_stmt}"));
+                body.push("    return;".into());
+                body.push("}".into());
+                continue;
+            }
+            body.push(format!("    if (new.target !== {}) {{", class.name));
+            body.push(format!("        {compose_stmt}"));
+            body.push("        return;".into());
+            body.push("    }".into());
+        } else if has_composable {
+            body.push(format!("    if (new.target !== {}) {{", class.name));
+            body.push(format!(
+                "        {assert_no_overrides}(this, {cls}, '{cls}', __allOverrides_{cls});",
+                cls = class.name,
+            ));
+            body.push("    }".into());
+        }
         if candidate.nullable {
             body.push(format!("    const _inst = {};", candidate.call_expr));
             body.push(format!(
@@ -361,6 +520,7 @@ fn constructor_dispatch(
     ));
     ProjectedConstructor {
         overloads,
+        protected_overloads,
         body_lines: body,
     }
 }
@@ -490,6 +650,8 @@ mod tests {
             }],
             param_types: vec![typ],
             call_expr: String::new(),
+            composed_call_expr: None,
+            is_protected: false,
             nullable: false,
         }
     }

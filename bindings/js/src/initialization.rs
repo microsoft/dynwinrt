@@ -298,7 +298,7 @@ impl DynWinRtApartment {
   }
 }
 
-fn attach_symbol_dispose(env: Env, instance: sys::napi_value) -> napi::Result<()> {
+pub(crate) fn attach_symbol_dispose(env: Env, instance: sys::napi_value) -> napi::Result<()> {
   let raw_env = env.raw();
   let mut global = ptr::null_mut();
   crate::napi_status("napi_get_global(Symbol.dispose)", unsafe {

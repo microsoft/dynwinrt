@@ -380,6 +380,48 @@ native caller.
 Existing native WinRT async objects can be returned as native values; JavaScript
 promises are not converted to them.
 
+### Composable WinRT subclassing and protected constructors
+
+Generated JavaScript/TypeScript projections support WinRT composable runtime
+classes (`[Composable(..., Public | Protected)]`) and `[Overridable]` virtual
+interfaces:
+
+- **Protected constructors (`ProtectedComposition`)** emit `protected constructor(...)`
+  in `.d.ts` (blocking direct `new Base()` at compile time) and throw `TypeError`
+  at runtime when `new.target === Base`, while allowing subclasses to invoke
+  `super(...)`.
+- **Public composable classes (`PublicComposition`)** keep the zero-overhead
+  direct path (`outer = null`) for `new Base(...)`, and automatically aggregate
+  a native outer (`DynamicOuter` when overrides are present, or `GenericOuter`
+  otherwise) when subclassed via `class Sub extends Base`.
+- **Virtual method overrides & `super` base dispatch**: `[Overridable]` methods
+  are emitted as `protected` base methods on the generated class calling
+  `this._obj.castBase(IID_...)` with private `DynWinRtMethodSig.bindSlot(slot)`
+  handles (immune to global IID registration order). Subclasses may use
+  `protected override` or `override` and call `super.method(...)` across
+  single- or multi-level inheritance chains. Un-overridden slots forward
+  directly to the aggregated inner object via `libffi`.
+- **Threading & synchronous callback contracts**: Composed outers with JS
+  overrides are always owner-thread-only (`WinRtThreadingPolicy::OwnerThread`),
+  blocking `IAgileObject` and `IMarshal` and failing foreign-thread invocations
+  with `RPC_E_WRONG_THREAD`. Async functions, generators, accessors, Promises,
+  and thenables are rejected fail-closed.
+- **Deterministic disposal**: Override closures capture `this`, forming a
+  cross-runtime JS ↔ COM cycle not visible to V8's GC. Composable classes
+  expose `dispose()` (for non-`IClosable` classes without a colliding member)
+  and `[Symbol.dispose]()` (`using sub = new MyPanel()`), which disconnect
+  override callbacks (`RO_E_CLOSED`) and release `this._obj` deterministically.
+  `lifetime.js` also exports `getCompositionOwner(instance)` (diagnostics via
+  `isClosed`, `isAlive`, `takeError()`) and `disposeComposition(instance)`
+  (override-only disconnect). Environment / Worker cleanup hooks disconnect
+  all live composition controllers before TSFN teardown so Worker exit or
+  termination never UAFs or hangs Node's event loop.
+
+Low-level composition primitives: `DynWinRtMethodHandle.invokeComposed(...)`,
+`DynWinRtValue.castBase(iid)`, `DynWinRtMethodSig.bindSlot(vtableIndex)`, and
+`DynWinRtCompositionOwner` (`disconnect()`, `dispose()`, `[Symbol.dispose]()`,
+`isClosed`, `isAlive`, `takeError()`).
+
 Generated input-only void callbacks receive `Byte[]` as a Node `Buffer`, not
 a `DynWinRtArray`. An array of delegates, including closed generic delegates,
 arrives as `Array<DynWinRtValue | null>`. An `IReference<T>` argument is

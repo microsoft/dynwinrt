@@ -611,6 +611,180 @@ function createProjectedLifetimeScope() {\n\
   activeScope = scope;\n\
   return scope;\n\
 }\n\
+const compositionOwners = new WeakMap();\n\
+function getCompositionOwner(value) {\n\
+  return isObjectLike(value) ? (compositionOwners.get(value) ?? null) : null;\n\
+}\n\
+function disposeCompositionOwner(value) {\n\
+  if (!isObjectLike(value)) return;\n\
+  const owner = compositionOwners.get(value);\n\
+  if (!owner) return;\n\
+  compositionOwners.delete(value);\n\
+  owner.dispose();\n\
+}\n\
+const disposeComposition = disposeCompositionOwner;\n\
+function disposeComposedInstance(value) {\n\
+  if (!isObjectLike(value)) return;\n\
+  let firstError;\n\
+  const owner = compositionOwners.get(value);\n\
+  if (owner) {\n\
+    compositionOwners.delete(value);\n\
+    try { owner.dispose(); }\n\
+    catch (error) { firstError ??= error; }\n\
+  }\n\
+  const obj = value._obj;\n\
+  if (isObjectLike(obj) && typeof obj.release === 'function') {\n\
+    try { obj.release(); untrackProjectedValue(obj); }\n\
+    catch (error) { firstError ??= error; }\n\
+  }\n\
+  if (firstError !== undefined) throw firstError;\n\
+}\n\
+function withBaseCast(obj, iid, fn) {\n\
+  const base = obj.castBase(iid);\n\
+  try { return fn(base); }\n\
+  finally { base.release(); }\n\
+}\n\
+function collectNativeOverrides(targetProto, baseProto, allNames) {\n\
+  const overridden = new Set();\n\
+  let proto = targetProto;\n\
+  while (proto && proto !== baseProto && proto !== Object.prototype) {\n\
+    for (const name of allNames) {\n\
+      if (!overridden.has(name) && Object.hasOwn(proto, name)) {\n\
+        const desc = Object.getOwnPropertyDescriptor(proto, name);\n\
+        if (!desc || typeof desc.value !== 'function') {\n\
+          throw new TypeError(`${name}: WinRT override must be a synchronous method, not an accessor or non-function property`);\n\
+        }\n\
+        assertSyncCallback(desc.value, name);\n\
+        overridden.add(name);\n\
+      }\n\
+    }\n\
+    proto = Object.getPrototypeOf(proto);\n\
+  }\n\
+  return overridden;\n\
+}\n\
+function assertNoNativeOverrides(self, baseCtor, className, allNames) {\n\
+  if (!allNames || allNames.length === 0) return;\n\
+  const overridden = collectNativeOverrides(Object.getPrototypeOf(self), baseCtor.prototype, allNames);\n\
+  if (overridden.size > 0) {\n\
+    throw new TypeError(`${className} native overrides require composable construction: ${[...overridden].sort().join(', ')}`);\n\
+  }\n\
+}\n\
+function composeWinRtSubclass(self, baseCtor, className, allNames, specs, PlanCtor, TypeCtor, factoryCall, projectValue) {\n\
+  const overridden = allNames && allNames.length > 0\n\
+    ? collectNativeOverrides(Object.getPrototypeOf(self), baseCtor.prototype, allNames)\n\
+    : new Set();\n\
+  if (overridden.size > 0) {\n\
+    const supported = new Set();\n\
+    for (const spec of specs) {\n\
+      for (const m of spec.methods) supported.add(m.name);\n\
+    }\n\
+    const unsupported = [...overridden].filter(n => !supported.has(n)).sort();\n\
+    if (unsupported.length > 0) {\n\
+      throw new TypeError(`${className} native override ABI is unsupported: ${unsupported.join(', ')}`);\n\
+    }\n\
+  }\n\
+  const overrideSpecs = [];\n\
+  const dispatchers = [];\n\
+  if (overridden.size > 0) {\n\
+    for (const spec of specs) {\n\
+      const slots = [];\n\
+      const slotMap = new Map();\n\
+      for (const m of spec.methods) {\n\
+        if (overridden.has(m.name)) {\n\
+          slots.push(m.slot);\n\
+          slotMap.set(m.slot, m);\n\
+        }\n\
+      }\n\
+      if (slots.length === 0) continue;\n\
+      if (spec.check) spec.check();\n\
+      if (!spec.planBox[0]) {\n\
+        spec.planBox[0] = PlanCtor.create(\n\
+          spec.name,\n\
+          TypeCtor.interface(spec.iid),\n\
+          spec.methods.map(m => ({ name: m.abiName, vtableIndex: m.slot, signature: m.sig() })),\n\
+        );\n\
+      }\n\
+      overrideSpecs.push({ plan: spec.planBox[0], overriddenSlots: slots });\n\
+      dispatchers.push(slotMap);\n\
+    }\n\
+  }\n\
+  const dispatcher = overrideSpecs.length > 0\n\
+    ? (ifaceIndex, vtableIndex, args) => {\n\
+        const slotMap = dispatchers[ifaceIndex];\n\
+        const entry = slotMap?.get(vtableIndex);\n\
+        if (!entry) throw new RangeError(`Unknown override slot ${vtableIndex} on interface ${ifaceIndex}`);\n\
+        if (!Array.isArray(args) || args.length !== entry.arity) {\n\
+          throw new TypeError(`${entry.name}: override argument count mismatch`);\n\
+        }\n\
+        return entry.invoke(self, args);\n\
+      }\n\
+    : null;\n\
+  const result = factoryCall(overrideSpecs, dispatcher);\n\
+  try {\n\
+    self._obj = projectValue(result.value);\n\
+  } catch (error) {\n\
+    try { result.owner?.dispose(); } catch {}\n\
+    try { result.value?.release?.(); } catch {}\n\
+    throw error;\n\
+  }\n\
+  if (result.owner) {\n\
+    compositionOwners.set(self, result.owner);\n\
+  }\n\
+}\n\
+function ovrCheck(value, valid, label) {\n\
+  if (!valid) throw new TypeError(`${label}: invalid override value`);\n\
+  return value;\n\
+}\n\
+function ovrField(value, name, label) {\n\
+  if (value === null || typeof value !== 'object') throw new TypeError(`${label}: expected a named result object`);\n\
+  const field = Object.getOwnPropertyDescriptor(value, name);\n\
+  if (!field || !Object.hasOwn(field, 'value')) throw new TypeError(`${label}: missing data field ${name}`);\n\
+  return field.value;\n\
+}\n\
+function ovrArray(value, label, bytes = false, capacity = undefined) {\n\
+  if (!Array.isArray(value) && !(bytes && value instanceof Uint8Array)) throw new TypeError(`${label}: expected an array`);\n\
+  if (capacity !== undefined && value.length !== capacity) throw new RangeError(`${label}: FillArray result must match capacity ${capacity}`);\n\
+  return Array.from(value);\n\
+}\n\
+function ovrReference(value, label, ValueCtor) {\n\
+  if (value === null) return ValueCtor.nullValue();\n\
+  const raw = value instanceof ValueCtor ? value : value?._obj;\n\
+  if (!(raw instanceof ValueCtor)) throw new TypeError(`${label}: expected a managed WinRT value or null`);\n\
+  return raw;\n\
+}\n\
+function ovrSync(value, label) {\n\
+  rejectThenableResult(value, label);\n\
+  return value;\n\
+}\n\
+function projectOwnedValues(raw, ownedSlots, arraySlots, project, ValueCtor) {\n\
+  const values = raw.slice();\n\
+  const owners = new Set();\n\
+  const own = (value, read, adopt = true) => {\n\
+    owners.add(value);\n\
+    const item = read(value);\n\
+    const owner = adopt ? (item instanceof ValueCtor ? item : item?._obj) : undefined;\n\
+    if (owner !== value) {\n\
+      if (owner instanceof ValueCtor) owners.add(owner);\n\
+      value.release();\n\
+      owners.delete(value);\n\
+    }\n\
+    return item;\n\
+  };\n\
+  try {\n\
+    for (const slot of ownedSlots) owners.add(raw[slot]);\n\
+    for (const slot of arraySlots) {\n\
+      const elements = raw[slot].arrayValues();\n\
+      for (const element of elements) owners.add(element);\n\
+      values[slot] = elements;\n\
+    }\n\
+    return project(values, own);\n\
+  } catch (error) {\n\
+    for (const value of owners) { try { value.release(); } catch {} }\n\
+    throw error;\n\
+  } finally {\n\
+    for (const slot of arraySlots) { try { raw[slot].release(); } catch {} }\n\
+  }\n\
+}\n\
 exports.assertSyncCallback = assertSyncCallback;\n\
 exports.defineSymbolDispose = defineSymbolDispose;\n\
 exports.trackProjectedValue = trackProjectedValue;\n\
@@ -631,11 +805,24 @@ exports.projectOwnedDelegateArray = projectOwnedDelegateArray;\n\
 exports.projectAs = projectAs;\n\
 exports.releaseProjected = releaseProjected;\n\
 exports.createProjectedLifetimeScope = createProjectedLifetimeScope;\n\
-exports.isTypedArray = isTypedArray;\n";
+exports.isTypedArray = isTypedArray;\n\
+exports.getCompositionOwner = getCompositionOwner;\n\
+exports.disposeComposition = disposeComposition;\n\
+exports.disposeCompositionOwner = disposeCompositionOwner;\n\
+exports.disposeComposedInstance = disposeComposedInstance;\n\
+exports.withBaseCast = withBaseCast;\n\
+exports.assertNoNativeOverrides = assertNoNativeOverrides;\n\
+exports.composeWinRtSubclass = composeWinRtSubclass;\n\
+exports.ovrCheck = ovrCheck;\n\
+exports.ovrField = ovrField;\n\
+exports.ovrArray = ovrArray;\n\
+exports.ovrReference = ovrReference;\n\
+exports.ovrSync = ovrSync;\n\
+exports.projectOwnedValues = projectOwnedValues;\n";
 
 pub fn lifetime_module_dts(runtime_import: &str) -> String {
     format!(
-        "import type {{ DynWinRtObject, DynWinRtValue }} from '{runtime_import}';\n\
+        "import type {{ DynWinRtCompositionOwner, DynWinRtObject, DynWinRtValue }} from '{runtime_import}';\n\
 export declare function trackProjectedValue<T extends object>(value: T, typeName: string): T;\n\
 export declare function withoutProjectedLifetimeScope<T>(fn: () => T): T;\n\
 export declare function castProjectedValue<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
@@ -669,12 +856,22 @@ export type ProjectedLifetimeScope = {{\n\
   disposeAsync(timeoutMs?: number): Promise<void>;\n\
 }} & _DisposableProjectedLifetimeScope & _AsyncDisposableProjectedLifetimeScope;\n\
 export declare function createProjectedLifetimeScope(): ProjectedLifetimeScope;\n\
-export declare function isTypedArray(value: unknown, tag: string): boolean;\n"
+export declare function isTypedArray(value: unknown, tag: string): boolean;\n\
+/**\n\
+ * Return the composition owner controller for a composed WinRT subclass instance\n\
+ * with native overrides, or `null` if the instance has no active native overrides.\n\
+ */\n\
+export declare function getCompositionOwner(value: DynWinRtObject): DynWinRtCompositionOwner | null;\n\
+/**\n\
+ * Disconnect any active native override callbacks on a composed WinRT subclass instance\n\
+ * without releasing `value._obj`. Idempotent.\n\
+ */\n\
+export declare function disposeComposition(value: DynWinRtObject): void;\n"
     )
 }
 
 pub const LIFETIME_MODULE_DTS: &str = "\
-import type { DynWinRtObject, DynWinRtValue } from '@microsoft/dynwinrt';\n\
+import type { DynWinRtCompositionOwner, DynWinRtObject, DynWinRtValue } from '@microsoft/dynwinrt';\n\
 export declare function trackProjectedValue<T extends object>(value: T, typeName: string): T;\n\
 export declare function withoutProjectedLifetimeScope<T>(fn: () => T): T;\n\
 export declare function castProjectedValue<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
@@ -708,4 +905,14 @@ export type ProjectedLifetimeScope = {\n\
   disposeAsync(timeoutMs?: number): Promise<void>;\n\
 } & _DisposableProjectedLifetimeScope & _AsyncDisposableProjectedLifetimeScope;\n\
 export declare function createProjectedLifetimeScope(): ProjectedLifetimeScope;\n\
-export declare function isTypedArray(value: unknown, tag: string): boolean;\n";
+export declare function isTypedArray(value: unknown, tag: string): boolean;\n\
+/**\n\
+ * Return the composition owner controller for a composed WinRT subclass instance\n\
+ * with native overrides, or `null` if the instance has no active native overrides.\n\
+ */\n\
+export declare function getCompositionOwner(value: DynWinRtObject): DynWinRtCompositionOwner | null;\n\
+/**\n\
+ * Disconnect any active native override callbacks on a composed WinRT subclass instance\n\
+ * without releasing `value._obj`. Idempotent.\n\
+ */\n\
+export declare function disposeComposition(value: DynWinRtObject): void;\n";

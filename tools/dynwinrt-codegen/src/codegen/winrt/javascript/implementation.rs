@@ -8,10 +8,11 @@ use std::collections::HashSet;
 use crate::codegen::winrt::shared::implementation::{
     DelegateRuntime, ImplementationAbi, ImplementationHandlerKind, ImplementationMethod,
     ImplementationProjection, ImplementationType, WinRtImplementationPlan, delegate_runtime,
-    project_delegate as delegate_contract, project_implementation, validate_type,
+    project_delegate as delegate_contract, project_implementation,
+    project_overridable_interface as shared_overridable_interface, validate_type,
 };
 use crate::codegen::winrt::shared::imports::{NO_DEFERRED, ireference_inner_type};
-use crate::meta::{InterfaceMeta, ParamDirection};
+use crate::meta::{InterfaceMeta, MethodMeta, ParamDirection};
 use crate::types::TypeMeta;
 
 use super::JavaScriptProjectionContext;
@@ -191,6 +192,32 @@ fn quote(value: &str) -> String {
     serde_json::to_string(value).expect("string serialization")
 }
 
+pub(crate) fn overridable_method_name(method: &MethodMeta) -> String {
+    if method.is_property_getter {
+        format!(
+            "get{}",
+            capitalize(method.name.strip_prefix("get_").unwrap_or(&method.name))
+        )
+    } else if method.is_property_setter {
+        format!(
+            "set{}",
+            capitalize(method.name.strip_prefix("put_").unwrap_or(&method.name))
+        )
+    } else if method.is_event_add {
+        format!(
+            "add{}",
+            capitalize(method.name.strip_prefix("add_").unwrap_or(&method.name))
+        )
+    } else if method.is_event_remove {
+        format!(
+            "remove{}",
+            capitalize(method.name.strip_prefix("remove_").unwrap_or(&method.name))
+        )
+    } else {
+        to_camel_case(&method.name)
+    }
+}
+
 fn handler_name(method: &ImplementationMethod) -> String {
     let (prefix, raw) = match method.handler_kind {
         ImplementationHandlerKind::Method => return to_camel_case(&method.name),
@@ -231,9 +258,72 @@ struct Projector<'a> {
     delegate_type_names: &'a HashSet<String>,
     plan: &'a WinRtImplementationPlan,
     interface: &'a InterfaceMeta,
+    hoisted: bool,
 }
 
 impl Projector<'_> {
+    fn check_fn(&self) -> String {
+        if self.hoisted {
+            super::signature::ref_marker("ovrCheck")
+        } else {
+            "__implementationCheck".into()
+        }
+    }
+
+    fn field_fn(&self) -> String {
+        if self.hoisted {
+            super::signature::ref_marker("ovrField")
+        } else {
+            "__implementationField".into()
+        }
+    }
+
+    fn array_fn(&self) -> String {
+        if self.hoisted {
+            super::signature::ref_marker("ovrArray")
+        } else {
+            "__implementationArray".into()
+        }
+    }
+
+    fn reference_call(&self, value: &str, label: &str) -> String {
+        if self.hoisted {
+            format!(
+                "{}({value}, {}, DynWinRtValue)",
+                super::signature::ref_marker("ovrReference"),
+                quote(label)
+            )
+        } else {
+            format!("__implementationReference({value}, {})", quote(label))
+        }
+    }
+
+    fn sync_fn(&self) -> String {
+        if self.hoisted {
+            super::signature::ref_marker("ovrSync")
+        } else {
+            "__implementationSync".into()
+        }
+    }
+
+    fn project_values_call(
+        &self,
+        values: &str,
+        owned_slots: &[usize],
+        array_slots: &[usize],
+        expr: String,
+    ) -> String {
+        if owned_slots.is_empty() && array_slots.is_empty() {
+            expr
+        } else if self.hoisted {
+            format!(
+                "{}({values}, {owned_slots:?}, {array_slots:?}, ({values}, own) => ({expr}), DynWinRtValue)",
+                super::signature::ref_marker("projectOwnedValues")
+            )
+        } else {
+            project_values(values, owned_slots, array_slots, expr)
+        }
+    }
     fn delegate_name(&self, index: usize) -> String {
         self.context.implementation_helper_name(
             self.interface,
@@ -644,10 +734,8 @@ impl Projector<'_> {
             _ => unreachable!("validated scalar"),
             }
         };
-        format!(
-            "((v) => __implementationCheck(v, {check}, {}))({value})",
-            quote(label)
-        )
+        let check_fn = self.check_fn();
+        format!("((v) => {check_fn}(v, {check}, {}))({value})", quote(label))
     }
 
     fn write(
@@ -657,11 +745,12 @@ impl Projector<'_> {
         label: &str,
         capacity: Option<&str>,
     ) -> String {
+        let array_fn = self.array_fn();
         if let Some(inner) = ireference_inner_type(&typ.metadata) {
             let inner = validate_type(inner, false).expect("validated IReference");
             return format!(
-                "((v) => v === null ? DynWinRtValue.nullValue() : (v instanceof DynWinRtValue || v?._obj instanceof DynWinRtValue) ? __implementationReference(v, {}) : DynWinRtValue.boxReference({}, {}))({value})",
-                quote(label),
+                "((v) => v === null ? DynWinRtValue.nullValue() : (v instanceof DynWinRtValue || v?._obj instanceof DynWinRtValue) ? {} : DynWinRtValue.boxReference({}, {}))({value})",
+                self.reference_call("v", label),
                 self.write(&inner, "v", label, None),
                 self.native(&inner)
             );
@@ -669,21 +758,19 @@ impl Projector<'_> {
         match &typ.abi {
             // The native input/output plan (or typed struct setter) does QI and
             // owns the resulting reference. Never create a second JS owner here.
-            ImplementationAbi::Reference => {
-                format!("__implementationReference({value}, {})", quote(label))
-            }
+            ImplementationAbi::Reference => self.reference_call(value, label),
             ImplementationAbi::Array(element)
                 if matches!(element.abi, ImplementationAbi::HResult) =>
             {
                 format!(
-                    "DynWinRtArray.fromHresultValues(__implementationArray({value}, {}, false, {}).map(v => {})).toValue()",
+                    "DynWinRtArray.fromHresultValues({array_fn}({value}, {}, false, {}).map(v => {})).toValue()",
                     quote(label),
                     capacity.unwrap_or("undefined"),
                     self.check_scalar(element, "v", &format!("{label}[]"))
                 )
             }
             ImplementationAbi::Array(element) => format!(
-                "DynWinRtArray.fromObjectValues(__implementationArray({value}, {}, {}, {}).map(v => {}), {}).toValue()",
+                "DynWinRtArray.fromObjectValues({array_fn}({value}, {}, {}, {}).map(v => {}), {}).toValue()",
                 quote(label),
                 element.metadata == TypeMeta::U8,
                 capacity.unwrap_or("undefined"),
@@ -741,6 +828,7 @@ impl Projector<'_> {
         else {
             unreachable!()
         };
+        let field_fn = self.field_fn();
         let setters = metadata
             .iter()
             .zip(fields)
@@ -748,11 +836,7 @@ impl Projector<'_> {
             .map(|(index, (field, field_typ))| {
                 let field_name = to_camel_case(&field.name);
                 let label = format!("{label}.{field_name}");
-                let access = format!(
-                    "__implementationField(v, {}, {})",
-                    quote(&field_name),
-                    quote(&label)
-                );
+                let access = format!("{field_fn}(v, {}, {})", quote(&field_name), quote(&label));
                 let setter = match &field_typ.abi {
                     ImplementationAbi::Reference => format!(
                         "s.setObject({index}, {})",
@@ -809,7 +893,8 @@ impl Projector<'_> {
             && managed_array(typ)
         {
             return format!(
-                "__implementationArray({value}, {}, false, {}).map(v => {})",
+                "{}({value}, {}, false, {}).map(v => {})",
+                self.array_fn(),
                 quote(label),
                 capacity.unwrap_or("undefined"),
                 self.delegate_write(element, "v", label, None),
@@ -831,17 +916,14 @@ impl Projector<'_> {
         else {
             unreachable!()
         };
+        let field_fn = self.field_fn();
         let items = metadata
             .iter()
             .zip(fields)
             .map(|(field, field_typ)| {
                 let field_name = to_camel_case(&field.name);
                 let label = format!("{label}.{field_name}");
-                let access = format!(
-                    "__implementationField(v, {}, {})",
-                    quote(&field_name),
-                    quote(&label)
-                );
+                let access = format!("{field_fn}(v, {}, {})", quote(&field_name), quote(&label));
                 self.delegate_write(field_typ, &access, &label, None)
             })
             .collect::<Vec<_>>()
@@ -898,8 +980,9 @@ impl Projector<'_> {
         } else {
             self.default_value(element)
         };
+        let check_fn = self.check_fn();
         let items = format!(
-            "Array.from({{ length: __implementationCheck({capacity}, Number.isInteger({capacity}) && {capacity} >= 0 && {capacity} <= 4294967295, 'delegate capacity') }}, () => {default})"
+            "Array.from({{ length: {check_fn}({capacity}, Number.isInteger({capacity}) && {capacity} >= 0 && {capacity} <= 4294967295, 'delegate capacity') }}, () => {default})"
         );
         if managed_array(typ) {
             items
@@ -909,6 +992,25 @@ impl Projector<'_> {
                 self.native(element)
             )
         }
+    }
+
+    fn base_fill_input(&self, typ: &ImplementationType, capacity: &str, label: &str) -> String {
+        let ImplementationAbi::Array(element) = &typ.abi else {
+            unreachable!("validated FillArray")
+        };
+        let check_fn = self.check_fn();
+        if matches!(element.abi, ImplementationAbi::HResult) {
+            return format!(
+                "DynWinRtArray.fromHresultValues(Array.from({{ length: {check_fn}({capacity}, Number.isInteger({capacity}) && {capacity} >= 0 && {capacity} <= 4294967295, {}) }}, () => 0)).toValue()",
+                quote(label)
+            );
+        }
+        let default = self.default_value(element);
+        format!(
+            "DynWinRtArray.fromObjectValues(Array.from({{ length: {check_fn}({capacity}, Number.isInteger({capacity}) && {capacity} >= 0 && {capacity} <= 4294967295, {}) }}, () => {default}), {}).toValue()",
+            quote(label),
+            self.native(element)
+        )
     }
 
     fn delegate_call_body(
@@ -973,7 +1075,7 @@ impl Projector<'_> {
             "if (args.length !== {}) throw new TypeError('delegate argument count mismatch');{guards}\n        const result = {};\n        return {};",
             method.input_count,
             invoke(&inputs),
-            project_values("result", &owned_slots, &array_slots, result)
+            self.project_values_call("result", &owned_slots, &array_slots, result)
         ))
     }
 
@@ -1128,6 +1230,7 @@ pub(crate) fn delegate_callback_type(
         delegate_type_names,
         plan: &plan,
         interface: iface,
+        hoisted: false,
     };
     for delegate in &plan.delegates {
         projector.parameters(&delegate.invoke, true)?;
@@ -1386,6 +1489,7 @@ fn project_validated(
         delegate_type_names,
         plan,
         interface: iface,
+        hoisted: false,
     };
     let mut support = String::new();
     let mut declarations = String::new();
@@ -1598,5 +1702,361 @@ fn project_validated(
         factory_declarations,
         supported: true,
         exports,
+    })
+}
+
+pub(crate) struct ComposableOverrideProjection {
+    pub(crate) base_slot_table: String,
+    pub(crate) support_code: String,
+    pub(crate) declarations: String,
+    pub(crate) spec_expr: String,
+    pub(crate) methods: Vec<super::ir::ProjectedOverridableMethod>,
+    pub(crate) uses_structs: bool,
+    pub(crate) uses_arrays: bool,
+}
+
+fn type_uses_struct(typ: &ImplementationType) -> bool {
+    match &typ.abi {
+        ImplementationAbi::Struct(_) => true,
+        ImplementationAbi::Array(inner) => type_uses_struct(inner),
+        _ => false,
+    }
+}
+
+fn type_uses_array(typ: &ImplementationType) -> bool {
+    matches!(&typ.abi, ImplementationAbi::Array(_))
+}
+
+/// Project one `[Overridable]` interface of a composable runtime class into:
+/// - a lazy private-slot `bindSlot()` table for `super` base calls,
+/// - embedded delegate support code & `.d.ts` declarations (when needed),
+/// - a compact runtime override spec entry consumed by `composeWinRtSubclass`,
+/// - typed `protected` base methods invoking `this._obj.castBase(IID_...)`.
+pub(crate) fn project_overridable_interface(
+    context: &JavaScriptProjectionContext,
+    iface: &InterfaceMeta,
+    known: &HashSet<String>,
+    delegate_type_names: &HashSet<String>,
+    iid_var: &str,
+) -> Result<ComposableOverrideProjection, String> {
+    let plan = shared_overridable_interface(iface)?;
+    let projector = Projector {
+        context,
+        known,
+        delegate_type_names,
+        plan: &plan,
+        interface: iface,
+        hoisted: true,
+    };
+
+    let mut uses_structs = false;
+    let mut uses_arrays = false;
+    for method in plan
+        .methods
+        .iter()
+        .chain(plan.delegates.iter().map(|d| &d.invoke))
+    {
+        for typ in method
+            .parameters
+            .iter()
+            .map(|p| &p.typ)
+            .chain(method.return_type.iter())
+        {
+            uses_structs |= type_uses_struct(typ);
+            uses_arrays |= type_uses_array(typ);
+        }
+    }
+
+    let mut support = String::new();
+    let mut declarations = String::new();
+    for (index, delegate) in plan.delegates.iter().enumerate() {
+        let method = &delegate.invoke;
+        declarations.push_str(&format!(
+            "export type {} = (({}) => {}) & {{ readonly _obj: DynWinRtValue }};\n",
+            projector.delegate_name(index),
+            projector.parameters(method, true)?,
+            projector.result_type(method, false)?,
+        ));
+        let body = projector.delegate_call_body(method, |inputs| {
+            format!(
+                "value.invokeDelegate({}, {}, [{inputs}])",
+                projector.iid(&delegate.typ),
+                projector.signature(method),
+            )
+        })?;
+        support.push_str(&format!(
+            "function {name}(value, trackResult) {{\n    if (value.isNull()) return null;\n    trackResult?.(value, {label});\n    const callback = (...args) => {{\n        {body}\n    }};\n    Object.defineProperty(callback, '_obj', {{ value }});\n    return callback;\n}}\n",
+            name = projector.delegate_name(index),
+            label = quote(&projector.delegate_name(index)),
+        ));
+    }
+    let mut helper_prefix = String::new();
+    if support.contains("__requireDelegateArrays(") {
+        helper_prefix.push_str(REQUIRE_ARRAYS);
+    }
+    if support.contains("__requireDelegateStructs(") {
+        helper_prefix.push_str(REQUIRE_STRUCTS);
+    }
+    if !helper_prefix.is_empty() {
+        helper_prefix.push('\n');
+        support.insert_str(0, &helper_prefix);
+    }
+
+    let base_getter = format!("__getBase_{}", iface.name);
+    let base_cache = format!("__base_{}", iface.name);
+    let with_base_cast = super::signature::ref_marker("withBaseCast");
+    let without_scope = super::signature::ref_marker("withoutProjectedLifetimeScope");
+    let sync_fn = projector.sync_fn();
+    let field_fn = projector.field_fn();
+
+    let mut seen_names = HashSet::new();
+    let mut method_specs = Vec::with_capacity(plan.methods.len());
+    let mut methods = Vec::with_capacity(plan.methods.len());
+    let mut base_slots = Vec::with_capacity(plan.methods.len());
+
+    for method in &plan.methods {
+        let method_name = handler_name(method);
+        if !seen_names.insert(method_name.clone()) {
+            return Err(format!(
+                "{} cannot be overridden: colliding method name {method_name}",
+                plan.name
+            ));
+        }
+
+        let slot = method.vtable_index;
+        let label = format!("{}.{}", plan.name, method_name);
+        let names = projector.output_names(method)?;
+        let sig_expr = projector.signature(method);
+        base_slots.push(format!("    {slot}: {sig_expr}.bindSlot({slot}),"));
+
+        // --- Reverse dispatch (native -> JS override) ---
+        let mut owned_inputs = Vec::new();
+        let mut array_inputs = Vec::new();
+        let reverse_inputs = method
+            .parameters
+            .iter()
+            .filter_map(|parameter| {
+                parameter.input_index.map(|index| {
+                    let raw = format!("args[{index}]");
+                    if parameter.direction == ParamDirection::OutFill {
+                        format!("{raw}.toNumber()")
+                    } else {
+                        if managed_array(&parameter.typ) {
+                            array_inputs.push(index);
+                        } else if parameter.typ.carries_references() {
+                            owned_inputs.push(index);
+                        }
+                        projector.read_owned(&parameter.typ, &raw, ReadSite::CallbackArgument)
+                    }
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let target_call = if !owned_inputs.is_empty() || !array_inputs.is_empty() {
+            let projected = projector.project_values_call(
+                "args",
+                &owned_inputs,
+                &array_inputs,
+                format!("[{reverse_inputs}]"),
+            );
+            format!("target.{method_name}(...{without_scope}(() => {projected}))")
+        } else {
+            format!("target.{method_name}({reverse_inputs})")
+        };
+
+        let mut reverse_outputs = Vec::new();
+        for (index, (typ, fill)) in method
+            .parameters
+            .iter()
+            .filter(|p| p.output_index.is_some())
+            .map(|p| {
+                (
+                    &p.typ,
+                    if p.direction == ParamDirection::OutFill {
+                        p.input_index
+                    } else {
+                        None
+                    },
+                )
+            })
+            .chain(method.return_type.iter().map(|typ| (typ, None)))
+            .enumerate()
+        {
+            let value = if method.output_count == 1 {
+                "result".into()
+            } else {
+                format!(
+                    "{field_fn}(result, {}, {})",
+                    quote(&names[index]),
+                    quote(&label)
+                )
+            };
+            let capacity = fill.map(|index| format!("args[{index}].toNumber()"));
+            reverse_outputs.push(projector.write(
+                typ,
+                &value,
+                &format!("{label}.{}", names[index]),
+                capacity.as_deref(),
+            ));
+        }
+        let invoke_body = if reverse_outputs.is_empty() {
+            format!("{sync_fn}({target_call}, {}); return [];", quote(&label))
+        } else {
+            format!(
+                "const result = {sync_fn}({target_call}, {}); return [{}];",
+                quote(&label),
+                reverse_outputs.join(", ")
+            )
+        };
+        method_specs.push(format!(
+            "{{ slot: {slot}, abiName: {}, name: {}, arity: {}, sig: () => {sig_expr}, invoke: (target, args) => {{ {invoke_body} }} }}",
+            quote(&method.name),
+            quote(&method_name),
+            method.input_count,
+        ));
+
+        // --- Outbound base method (JS super.method(...) -> inner via castBase) ---
+        let mut param_names_set = HashSet::new();
+        let mut js_params = Vec::new();
+        let mut arg_decls = Vec::new();
+        let mut arg_vars = Vec::new();
+        let mut temp_cleanups = Vec::new();
+        for parameter in &method.parameters {
+            if let Some(index) = parameter.input_index {
+                let fill = parameter.direction == ParamDirection::OutFill;
+                let pname = input_name(&parameter.name, index, fill);
+                if !param_names_set.insert(pname.clone()) {
+                    return Err(format!(
+                        "{} has colliding parameter names in {}",
+                        plan.name, method.name
+                    ));
+                }
+                js_params.push(pname.clone());
+                let arg_var = format!("_a{index}");
+                let arg_label = format!("{label}.{pname}");
+                let arg_expr = if fill {
+                    projector.base_fill_input(&parameter.typ, &pname, &arg_label)
+                } else {
+                    projector.write(&parameter.typ, &pname, &arg_label, None)
+                };
+                arg_decls.push(format!("const {arg_var} = {arg_expr};"));
+                arg_vars.push(arg_var.clone());
+                let may_allocate_owned =
+                    fill || matches!(
+                        parameter.typ.abi,
+                        ImplementationAbi::Array(_) | ImplementationAbi::Struct(_)
+                    ) || ireference_inner_type(&parameter.typ.metadata).is_some();
+                if may_allocate_owned {
+                    temp_cleanups.push(format!(
+                        "if ({arg_var} !== {pname} && {arg_var} !== {pname}?._obj) {arg_var}.release?.();"
+                    ));
+                }
+            }
+        }
+
+        let mut owned_outputs = Vec::new();
+        let mut array_outputs = Vec::new();
+        let output_reads = method
+            .parameters
+            .iter()
+            .filter(|p| p.output_index.is_some())
+            .map(|p| &p.typ)
+            .chain(method.return_type.iter())
+            .enumerate()
+            .map(|(index, typ)| {
+                if managed_array(typ) {
+                    array_outputs.push(index);
+                } else if typ.carries_references() {
+                    owned_outputs.push(index);
+                }
+                projector.read_owned(typ, &format!("_res[{index}]"), ReadSite::DelegateResult)
+            })
+            .collect::<Vec<_>>();
+        let invoke_line = format!(
+            "{base_getter}()[{slot}].invokeAll(__base, [{}])",
+            arg_vars.join(", ")
+        );
+        let core_call = match output_reads.as_slice() {
+            [] => format!("{invoke_line};"),
+            [single] => {
+                let result_expr = projector.project_values_call(
+                    "_res",
+                    &owned_outputs,
+                    &array_outputs,
+                    single.clone(),
+                );
+                format!("const _res = {invoke_line}; return {result_expr};")
+            }
+            _ => {
+                let fields = names
+                    .iter()
+                    .zip(&output_reads)
+                    .map(|(name, expr)| format!("{name}: {expr}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let result_expr = projector.project_values_call(
+                    "_res",
+                    &owned_outputs,
+                    &array_outputs,
+                    format!("{{ {fields} }}"),
+                );
+                format!("const _res = {invoke_line}; return {result_expr};")
+            }
+        };
+        let inner_body = if arg_decls.is_empty() {
+            core_call
+        } else if temp_cleanups.is_empty() {
+            format!("{} {core_call}", arg_decls.join(" "))
+        } else {
+            format!(
+                "{} try {{ {core_call} }} finally {{ {} }}",
+                arg_decls.join(" "),
+                temp_cleanups.join(" ")
+            )
+        };
+        let js_body = format!(
+            "    {method_name}({}) {{\n        {} {with_base_cast}(this._obj, {iid_var}, __base => {{ {inner_body} }});\n    }}\n",
+            js_params.join(", "),
+            if method.output_count == 0 {
+                ""
+            } else {
+                "return"
+            },
+        );
+        let dts_signature = format!(
+            "    protected {method_name}({}): {};\n",
+            projector.parameters(method, false)?,
+            projector.result_type(method, false)?,
+        );
+        methods.push(super::ir::ProjectedOverridableMethod {
+            name: method_name,
+            js_body,
+            dts_signature,
+        });
+    }
+
+    let base_slot_table = format!(
+        "let {base_cache};\nconst {base_getter} = () => ({base_cache} ??= {{\n{}\n}});\n",
+        base_slots.join("\n")
+    );
+    let check_field = if plan.delegates.is_empty() {
+        String::new()
+    } else {
+        " check: () => { if (typeof DynWinRtValue.prototype.invokeDelegate !== 'function') throw new TypeError('this overridable interface requires WinRT delegate invocation support in the runtime'); },".into()
+    };
+    let spec_expr = format!(
+        "{{ name: {}, iid: {iid_var}, planBox: [null],{check_field} methods: [\n        {},\n    ] }}",
+        quote(&plan.name),
+        method_specs.join(",\n        "),
+    );
+
+    Ok(ComposableOverrideProjection {
+        base_slot_table,
+        support_code: support,
+        declarations,
+        spec_expr,
+        methods,
+        uses_structs,
+        uses_arrays,
     })
 }

@@ -113,7 +113,7 @@ pub struct DynWinRtImplementationMethod<'env> {
 native_class! {
   /// A standalone WinRT interface descriptor. Creation never registers a COM class
   /// or changes the outbound WinRT method registry.
-  pub struct DynWinRtInterfacePlan(WinRtInterfaceDefinition);
+  pub struct DynWinRtInterfacePlan(pub(crate) WinRtInterfaceDefinition);
 }
 
 #[napi]
@@ -409,7 +409,7 @@ pub(crate) fn reject_promise_or_thenable(
   Ok(())
 }
 
-fn parse_outputs(
+pub(crate) fn parse_outputs(
   env: sys::napi_env,
   result: sys::napi_value,
   label: &str,
@@ -478,13 +478,13 @@ fn callback_error(env: sys::napi_env, error: napi::Error) -> napi::Error {
   ))
 }
 
-struct CallbackHandleScope {
+pub(crate) struct CallbackHandleScope {
   env: sys::napi_env,
   scope: Option<sys::napi_handle_scope>,
 }
 
 impl CallbackHandleScope {
-  fn open(env: sys::napi_env) -> napi::Result<Self> {
+  pub(crate) fn open(env: sys::napi_env) -> napi::Result<Self> {
     let mut scope = ptr::null_mut();
     crate::napi_status("napi_open_handle_scope(WinRT callback)", unsafe {
       sys::napi_open_handle_scope(env, &mut scope)
@@ -495,7 +495,7 @@ impl CallbackHandleScope {
     })
   }
 
-  fn close(&mut self) -> napi::Result<()> {
+  pub(crate) fn close(&mut self) -> napi::Result<()> {
     if let Some(scope) = self.scope.take() {
       crate::napi_status("napi_close_handle_scope(WinRT callback)", unsafe {
         sys::napi_close_handle_scope(self.env, scope)
