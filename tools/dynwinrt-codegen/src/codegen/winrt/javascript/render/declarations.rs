@@ -92,8 +92,9 @@ pub fn render(file: &ProjectedFile) -> String {
     }
 
     // Classes
+    let mut reserved_dts_idents = collect_file_reserved_dts_identifiers(file);
     for class in &file.classes {
-        render_class_dts(&mut body, class, file);
+        render_class_dts(&mut body, class, file, &mut reserved_dts_idents);
         for ri in &class.required_ifaces {
             body.push('\n');
             render_required_iface_dts(&mut body, ri);
@@ -245,6 +246,128 @@ fn render_struct_dts(out: &mut String, s: &ProjectedStruct) {
     ));
 }
 
+fn collect_file_reserved_dts_identifiers(
+    file: &ProjectedFile,
+) -> std::collections::HashSet<String> {
+    let mut reserved = std::collections::HashSet::new();
+    for builtin in [
+        "WinRTAsyncWithProgress",
+        "_WinRtDisposable",
+        "_WinRtDisposableBase",
+    ] {
+        reserved.insert(builtin.to_string());
+    }
+    for imp in &file.imports {
+        if !imp.runtime_only {
+            for sym in &imp.symbols {
+                reserved.insert(sym.clone());
+            }
+        }
+    }
+    for iid in &file.iid_consts {
+        reserved.insert(iid.name.clone());
+    }
+    for s in &file.structs {
+        reserved.insert(s.name.clone());
+        reserved.insert(format!("unpack{}", s.name));
+        reserved.insert(format!("{}_Type", s.name));
+        reserved.insert(format!("pack{}", s.name));
+    }
+    for c in &file.classes {
+        reserved.insert(c.name.clone());
+        for ri in &c.required_ifaces {
+            reserved.insert(ri.name.clone());
+        }
+        if let Some(ref composable) = c.composable {
+            for ident in collect_dts_identifiers(&composable.declarations) {
+                reserved.insert(ident.to_string());
+            }
+        }
+    }
+    for iface in &file.ifaces {
+        reserved.insert(iface.name.clone());
+        for exp in &iface.implementation.exports {
+            reserved.insert(exp.clone());
+        }
+        for ident in collect_dts_identifiers(&iface.implementation.declarations) {
+            reserved.insert(ident.to_string());
+        }
+    }
+    for en in &file.enums {
+        reserved.insert(en.name.clone());
+    }
+    for d in &file.delegates {
+        reserved.insert(d.name.clone());
+    }
+    reserved
+}
+
+fn alloc_internal_dts_ident(
+    reserved: &mut std::collections::HashSet<String>,
+    base: String,
+) -> String {
+    if reserved.insert(base.clone()) {
+        return base;
+    }
+    let mut suffix = 1usize;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if reserved.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn promote_composable_self_type(ts_type: &str, class_name: &str) -> String {
+    let composable = format!("{class_name}.Composable");
+    if ts_type == class_name {
+        return composable;
+    }
+    if let Some(rest) = ts_type.strip_prefix(class_name)
+        && rest == " | null"
+    {
+        return format!("{composable} | null");
+    }
+    if let Some(inner) = ts_type
+        .strip_prefix("Promise<")
+        .and_then(|s| s.strip_suffix('>'))
+    {
+        let promoted = promote_composable_self_type(inner, class_name);
+        if promoted != inner {
+            return format!("Promise<{promoted}>");
+        }
+    }
+    ts_type.to_string()
+}
+
+fn promote_composable_static_member(member: &mut ProjectedMember, class_name: &str) {
+    match member {
+        ProjectedMember::Method(method) if method.is_static => {
+            method.return_type = promote_composable_self_type(&method.return_type, class_name);
+            match &mut method.async_kind {
+                AsyncKind::Operation(inner) => {
+                    *inner = promote_composable_self_type(inner, class_name);
+                }
+                AsyncKind::OperationWithProgress(inner, _) => {
+                    *inner = promote_composable_self_type(inner, class_name);
+                }
+                _ => {}
+            }
+        }
+        ProjectedMember::Property(prop) if prop.is_static => {
+            let promoted = promote_composable_self_type(&prop.ts_type, class_name);
+            if promoted != prop.ts_type {
+                if prop.setter_line.is_some() && prop.setter_ts_type.is_none() {
+                    prop.setter_ts_type = Some(prop.ts_type.clone());
+                }
+                prop.ts_type = promoted;
+            }
+        }
+        _ => {}
+    }
+}
+
 fn is_class_level_member(member: &ProjectedMember) -> bool {
     match member {
         ProjectedMember::Constructor(_) => true,
@@ -258,7 +381,12 @@ fn is_class_level_member(member: &ProjectedMember) -> bool {
     }
 }
 
-fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFile) {
+fn render_class_dts(
+    out: &mut String,
+    class: &ProjectedClass,
+    file: &ProjectedFile,
+    reserved_idents: &mut std::collections::HashSet<String>,
+) {
     // Exported IID constants (e.g. `IID_<ClassName>`) must appear in the .d.ts
     // so consumers importing them get a real type instead of "no exported member".
     for iid in &file.iid_consts {
@@ -328,27 +456,62 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
             .filter(|member| !is_class_level_member(member))
             .cloned()
             .collect();
-        let class_level_members: Vec<ProjectedMember> = class
+        let mut class_level_members: Vec<ProjectedMember> = class
             .members
             .iter()
             .filter(|member| is_class_level_member(member))
             .cloned()
             .collect();
+        for member in &mut class_level_members {
+            promote_composable_static_member(member, &class.name);
+        }
         let instance_extras: std::collections::HashMap<(bool, String), Vec<&ProjectedMethod>> =
             extra_overloads
                 .iter()
                 .filter(|((is_static, _), _)| !*is_static)
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-        let static_extras: std::collections::HashMap<(bool, String), Vec<&ProjectedMethod>> =
+        let static_extra_storage: std::collections::HashMap<(bool, String), Vec<ProjectedMethod>> =
             extra_overloads
                 .iter()
                 .filter(|((is_static, _), _)| *is_static)
-                .map(|(k, v)| (k.clone(), v.clone()))
+                .map(|(k, v)| {
+                    let promoted = v
+                        .iter()
+                        .map(|m| {
+                            let mut cloned = (*m).clone();
+                            cloned.return_type =
+                                promote_composable_self_type(&cloned.return_type, &class.name);
+                            match &mut cloned.async_kind {
+                                AsyncKind::Operation(inner) => {
+                                    *inner = promote_composable_self_type(inner, &class.name);
+                                }
+                                AsyncKind::OperationWithProgress(inner, _) => {
+                                    *inner = promote_composable_self_type(inner, &class.name);
+                                }
+                                _ => {}
+                            }
+                            cloned
+                        })
+                        .collect();
+                    (k.clone(), promoted)
+                })
+                .collect();
+        let static_extras: std::collections::HashMap<(bool, String), Vec<&ProjectedMethod>> =
+            static_extra_storage
+                .iter()
+                .map(|(k, v)| (k.clone(), v.iter().collect()))
                 .collect();
 
+        let members_ident =
+            alloc_internal_dts_ident(reserved_idents, format!("__{}Members", class.name));
+        let composable_ident =
+            alloc_internal_dts_ident(reserved_idents, format!("__{}Composable", class.name));
+
         if class.is_closable {
-            out.push_str(&format!("interface __{}Instance {{\n", class.name));
+            let instance_ident =
+                alloc_internal_dts_ident(reserved_idents, format!("__{}Instance", class.name));
+            out.push_str(&format!("interface {instance_ident} {{\n"));
             out.push_str("    /** @internal */\n");
             out.push_str("    readonly _obj: DynWinRtValue;\n");
             render_members_dts(out, &instance_members, &instance_extras, false);
@@ -357,11 +520,11 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
                 out.push_str(&render_tsdoc(doc, ""));
             }
             out.push_str(&format!(
-                "export type {0} = __{0}Instance & _WinRtDisposable;\n",
+                "export type {} = {instance_ident} & _WinRtDisposable;\n",
                 class.name
             ));
             out.push_str(&format!(
-                "declare const __{0}Members: abstract new () => {0};\n",
+                "declare const {members_ident}: abstract new () => {};\n",
                 class.name
             ));
         } else {
@@ -374,14 +537,13 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
             render_members_dts(out, &instance_members, &instance_extras, false);
             out.push_str("}\n");
             out.push_str(&format!(
-                "declare const __{0}Members: abstract new () => {0} & _WinRtDisposable;\n",
+                "declare const {members_ident}: abstract new () => {} & _WinRtDisposable;\n",
                 class.name
             ));
         }
 
         out.push_str(&format!(
-            "declare class __{0}Composable extends __{0}Members {{\n",
-            class.name
+            "declare class {composable_ident} extends {members_ident} {{\n",
         ));
         render_members_dts(out, &class_level_members, &static_extras, false);
         for method in &composable.base_methods {
@@ -393,14 +555,14 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
         }
         out.push_str("}\n");
         out.push_str(&format!(
-            "export declare namespace {0} {{\n    export type Composable = __{0}Composable;\n}}\n",
+            "export declare namespace {} {{\n    export type Composable = {composable_ident};\n}}\n",
             class.name
         ));
         if let Some(ref doc) = class.doc {
             out.push_str(&render_tsdoc(doc, ""));
         }
         out.push_str(&format!(
-            "export declare const {0}: typeof __{0}Composable;\n",
+            "export declare const {}: typeof {composable_ident};\n",
             class.name
         ));
         return;

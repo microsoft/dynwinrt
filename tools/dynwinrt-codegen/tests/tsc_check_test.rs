@@ -407,9 +407,11 @@ custom.dispose();
 
 {
   using _uBtn = new Button();
+  using _uBtnFactory = Button.createInstance(null);
   using _uPanel = new CustomPanel();
-  void [_uBtn, _uPanel];
+  void [_uBtn, _uBtnFactory, _uPanel];
 }
+Button.createInstance(null).dispose();
 
 // @ts-expect-error Protected composable constructor cannot be called directly.
 new DependencyObject();

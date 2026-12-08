@@ -484,7 +484,14 @@ interfaces:
   when `IClosable`) separately from the composable subclassing constructor
   (`export declare const Name: typeof __NameComposable`, which carries
   `protected` constructor/override signatures and composable `dispose()` /
-  `[Symbol.dispose]()`).
+  `[Symbol.dispose]()`). Constructors (`new Name(...)`) and static methods
+  returning `Name` (such as `createInstance(...)` or `fromValue(...)`) return
+  `Name.Composable` (or `Name.Composable | null`), preserving `dispose()` and
+  `using` while remaining structurally assignable to `Name` and all ancestor
+  interfaces. Explicit `const x: Name = new Name()` annotations type `x` as the
+  structural view without composable-only `.dispose()`; use inferred
+  `const x = new Name()`, `Name.Composable`, or `disposeComposition(x)` when
+  disposing directly.
 - **Protected constructors (`ProtectedComposition`)** emit `protected constructor(...)`
   in `.d.ts` (blocking direct `new Base()` at compile time) and throw `TypeError`
   at runtime when `new.target === Base`, while allowing subclasses to invoke

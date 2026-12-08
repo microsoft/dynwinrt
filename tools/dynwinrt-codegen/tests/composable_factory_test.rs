@@ -125,8 +125,8 @@ fn composable_factory_returns_public_instance() {
     assert!(dts.contains("declare class __WidgetComposable extends __WidgetMembers {"));
     assert!(dts.contains("export declare const Widget: typeof __WidgetComposable;"));
     assert!(
-        dts.contains("static createInstance(outer: DynWinRtObjectInput): Widget;"),
-        "factory declaration must return the runtime class:\n{dts}"
+        dts.contains("static createInstance(outer: DynWinRtObjectInput): Widget.Composable;"),
+        "factory declaration must return the composable runtime class:\n{dts}"
     );
 
     let py = common::generate_class(
@@ -302,7 +302,10 @@ fn composable_factory_returns_public_instance() {
             && protected_dts.contains("protected measureOverride(): void;"),
         "protected JS composable class .d.ts must emit protected constructor and overridable methods:\n{protected_dts}"
     );
-    assert!(protected_dts.contains("static createInstance(outer: DynWinRtObjectInput): Widget;"));
+    assert!(
+        protected_dts
+            .contains("static createInstance(outer: DynWinRtObjectInput): Widget.Composable;")
+    );
 
     let protected_py = common::generate_class(
         &protected,
@@ -5681,6 +5684,32 @@ fn flat_class_winui_hierarchy_subtyping_and_composable_subclassing_pass_strict_t
                 "IButtonFactory",
                 "10000003-0000-0000-0000-000000000006",
             )],
+            static_interfaces: vec![InterfaceMeta {
+                name: "IButtonStatics".into(),
+                namespace: "Microsoft.UI.Xaml.Controls".into(),
+                iid: "10000004-0000-0000-0000-000000000006".into(),
+                methods: vec![MethodMeta {
+                    name: "FromValue".into(),
+                    raw_name: "FromValue".into(),
+                    vtable_index: 6,
+                    params: vec![ParamMeta {
+                        name: "raw".into(),
+                        typ: TypeMeta::Object,
+                        direction: ParamDirection::In,
+                    }],
+                    return_type: Some(TypeMeta::RuntimeClass {
+                        namespace: "Microsoft.UI.Xaml.Controls".into(),
+                        name: "Button".into(),
+                        default_interface: Some(Box::new(TypeMeta::Interface {
+                            namespace: "Microsoft.UI.Xaml.Controls".into(),
+                            name: "IButton".into(),
+                            iid: i_button.iid.clone(),
+                        })),
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
             constructors: vec![ConstructorMeta {
                 kind: ConstructorKind::PublicComposition,
                 factory_interface: Some(TypeRef {
@@ -6090,19 +6119,34 @@ acceptCompBrush(myCompBrush);
 acceptCompObject(myCompBrush);
 myCompBrush.close();
 
-// Explicit `using` support on composable instances & IClosable classes
+// Explicit `using` support on composable instances, static factories, & IClosable classes
 {
   using _uBtn = new Button();
+  using _uBtnFactory = Button.createInstance(null);
+  using _uBtnFromVal = Button.fromValue(raw);
   using _uMica = new MicaBackdrop();
   using _uPanel = new CustomPanel();
   using _uComp = new CompositionColorBrush();
   using _uCompSub = new CustomCompBrush();
   using _uSurface = new LoadedImageSurface();
   using _uApiCompObj: CompositionObject = compColorBrush;
-  void [_uBtn, _uMica, _uPanel, _uComp, _uCompSub, _uSurface, _uApiCompObj];
+  void [_uBtn, _uBtnFactory, _uBtnFromVal, _uMica, _uPanel, _uComp, _uCompSub, _uSurface, _uApiCompObj];
 }
 
+// Static factory / lookup returns preserve `.dispose()` while staying assignable to `Button` & ancestors
+Button.createInstance(null).dispose();
+Button.fromValue(raw).dispose();
+const factoryAsButton: Button = Button.createInstance(null);
+const factoryAsFe: FrameworkElement = Button.createInstance(null);
+const fromValAsDep: DependencyObject = Button.fromValue(raw);
+const structuralView: Button = new Button();
+disposeComposition(structuralView);
+void [factoryAsButton, factoryAsFe, fromValAsDep];
+
 // --- Negative checks ---
+
+// @ts-expect-error Explicit structural interface view does not expose composable-only `.dispose()`.
+structuralView.dispose();
 
 // @ts-expect-error Protected composable base cannot be instantiated directly.
 new DependencyObject();
@@ -6147,6 +6191,7 @@ void BadOverride;
         r#"import { Brush, Button, DependencyObject, FrameworkElement, SolidColorBrush } from './index.js';
 
 export const sharedButton = new Button();
+export const sharedFactoryButton = Button.createInstance(null);
 export const sharedBrush: Brush = new SolidColorBrush();
 export function toDependencyObject(b: Brush): DependencyObject {
   return b;
@@ -6228,5 +6273,300 @@ export class ExportedPanel extends FrameworkElement {
         "strict tsc --declaration failed on exported composable consumer API!\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&decl_output.stdout),
         String::from_utf8_lossy(&decl_output.stderr)
+    );
+}
+
+#[test]
+fn composable_internal_helper_names_avoid_struct_and_type_collisions() {
+    use dynwinrt_codegen::types::FieldMeta;
+
+    let Some(tsc) = support::resolve_tsc() else {
+        return;
+    };
+
+    let colliding_composable_struct = TypeMeta::Struct {
+        namespace: "Contoso".into(),
+        name: "__WidgetComposable".into(),
+        fields: vec![FieldMeta {
+            name: "Value".into(),
+            typ: TypeMeta::I32,
+        }],
+    };
+    let colliding_members_struct = TypeMeta::Struct {
+        namespace: "Contoso".into(),
+        name: "__WidgetMembers".into(),
+        fields: vec![FieldMeta {
+            name: "Flag".into(),
+            typ: TypeMeta::Bool,
+        }],
+    };
+    let colliding_instance_struct = TypeMeta::Struct {
+        namespace: "Contoso".into(),
+        name: "__ClosableWidgetInstance".into(),
+        fields: vec![FieldMeta {
+            name: "Code".into(),
+            typ: TypeMeta::U32,
+        }],
+    };
+    let iclosable = InterfaceMeta {
+        name: "IClosable".into(),
+        namespace: "Windows.Foundation".into(),
+        iid: "30d5a829-7fa4-4026-83bb-d75bae4ea99e".into(),
+        methods: vec![MethodMeta {
+            name: "Close".into(),
+            raw_name: "Close".into(),
+            vtable_index: 6,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let widget_factory = InterfaceMeta {
+        name: "IWidgetFactory".into(),
+        namespace: "Contoso".into(),
+        iid: "44444444-1111-1111-1111-111111111111".into(),
+        methods: vec![MethodMeta {
+            name: "CreateInstance".into(),
+            raw_name: "CreateInstance".into(),
+            vtable_index: 6,
+            params: vec![
+                ParamMeta {
+                    name: "outer".into(),
+                    typ: TypeMeta::Object,
+                    direction: ParamDirection::In,
+                },
+                ParamMeta {
+                    name: "inner".into(),
+                    typ: TypeMeta::Object,
+                    direction: ParamDirection::Out,
+                },
+            ],
+            return_type: Some(TypeMeta::RuntimeClass {
+                namespace: "Contoso".into(),
+                name: "Widget".into(),
+                default_interface: Some(Box::new(TypeMeta::Interface {
+                    namespace: "Contoso".into(),
+                    name: "IWidget".into(),
+                    iid: "44444444-2222-2222-2222-222222222222".into(),
+                })),
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let widget = ClassMeta {
+        name: "Widget".into(),
+        namespace: "Contoso".into(),
+        full_name: "Contoso.Widget".into(),
+        default_interface: Some(InterfaceMeta {
+            name: "IWidget".into(),
+            namespace: "Contoso".into(),
+            iid: "44444444-2222-2222-2222-222222222222".into(),
+            methods: vec![
+                MethodMeta {
+                    name: "ReadComposableStruct".into(),
+                    raw_name: "ReadComposableStruct".into(),
+                    vtable_index: 6,
+                    return_type: Some(colliding_composable_struct),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "ReadMembersStruct".into(),
+                    raw_name: "ReadMembersStruct".into(),
+                    vtable_index: 7,
+                    return_type: Some(colliding_members_struct),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }),
+        factory_interfaces: vec![widget_factory],
+        overridable_interfaces: vec![InterfaceMeta {
+            name: "IWidgetOverrides".into(),
+            namespace: "Contoso".into(),
+            iid: "44444444-3333-3333-3333-333333333333".into(),
+            methods: vec![MethodMeta {
+                name: "OnMeasure".into(),
+                raw_name: "OnMeasure".into(),
+                vtable_index: 6,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        constructors: vec![ConstructorMeta {
+            kind: ConstructorKind::PublicComposition,
+            factory_interface: Some(TypeRef {
+                namespace: "Contoso".into(),
+                name: "IWidgetFactory".into(),
+                kind: TypeKind::Interface,
+            }),
+        }],
+        ..Default::default()
+    };
+
+    let closable_widget = ClassMeta {
+        name: "ClosableWidget".into(),
+        namespace: "Contoso".into(),
+        full_name: "Contoso.ClosableWidget".into(),
+        default_interface: Some(InterfaceMeta {
+            name: "IClosableWidget".into(),
+            namespace: "Contoso".into(),
+            iid: "55555555-2222-2222-2222-222222222222".into(),
+            methods: vec![MethodMeta {
+                name: "ReadInstanceStruct".into(),
+                raw_name: "ReadInstanceStruct".into(),
+                vtable_index: 6,
+                return_type: Some(colliding_instance_struct),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        required_interfaces: vec![iclosable.clone()],
+        factory_interfaces: vec![InterfaceMeta {
+            name: "IClosableWidgetFactory".into(),
+            namespace: "Contoso".into(),
+            iid: "55555555-1111-1111-1111-111111111111".into(),
+            methods: vec![MethodMeta {
+                name: "CreateInstance".into(),
+                raw_name: "CreateInstance".into(),
+                vtable_index: 6,
+                params: vec![
+                    ParamMeta {
+                        name: "outer".into(),
+                        typ: TypeMeta::Object,
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "inner".into(),
+                        typ: TypeMeta::Object,
+                        direction: ParamDirection::Out,
+                    },
+                ],
+                return_type: Some(TypeMeta::RuntimeClass {
+                    namespace: "Contoso".into(),
+                    name: "ClosableWidget".into(),
+                    default_interface: Some(Box::new(TypeMeta::Interface {
+                        namespace: "Contoso".into(),
+                        name: "IClosableWidget".into(),
+                        iid: "55555555-2222-2222-2222-222222222222".into(),
+                    })),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        constructors: vec![ConstructorMeta {
+            kind: ConstructorKind::PublicComposition,
+            factory_interface: Some(TypeRef {
+                namespace: "Contoso".into(),
+                name: "IClosableWidgetFactory".into(),
+                kind: TypeKind::Interface,
+            }),
+        }],
+        ..Default::default()
+    };
+
+    let known = HashSet::from(["Widget".into(), "ClosableWidget".into(), "IClosable".into()]);
+    let widget_dts = render_dts::render(&project::project_class(
+        &Default::default(),
+        &widget,
+        &known,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    let closable_dts = render_dts::render(&project::project_class(
+        &Default::default(),
+        &closable_widget,
+        &known,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    let iclosable_dts = render_dts::render(&project::project_interface(
+        &Default::default(),
+        &iclosable,
+        &known,
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+
+    assert!(
+        widget_dts.contains("export interface __WidgetComposable {")
+            && widget_dts
+                .contains("declare class __WidgetComposable_1 extends __WidgetMembers_1 {"),
+        "internal helper identifiers must disambiguate when structs share the same name:\n{widget_dts}"
+    );
+    assert!(
+        closable_dts.contains("export interface __ClosableWidgetInstance {")
+            && closable_dts.contains("interface __ClosableWidgetInstance_1 {"),
+        "internal instance helper identifier must disambiguate when a struct shares its name:\n{closable_dts}"
+    );
+
+    let tmp = support::TempDir::new("composable-internal-ident-collision");
+    support::write_winrt_runtime_stub(tmp.path());
+    std::fs::write(tmp.path().join("Widget.d.ts"), &widget_dts).unwrap();
+    std::fs::write(tmp.path().join("ClosableWidget.d.ts"), &closable_dts).unwrap();
+    std::fs::write(tmp.path().join("IClosable.d.ts"), &iclosable_dts).unwrap();
+    std::fs::write(
+        tmp.path().join("consumer.ts"),
+        r#"import { Widget, __WidgetComposable, __WidgetMembers } from './Widget.js';
+import { ClosableWidget, __ClosableWidgetInstance } from './ClosableWidget.js';
+
+class SubWidget extends Widget {
+  protected override onMeasure(): void {
+    super.onMeasure();
+  }
+}
+
+using w = Widget.createInstance(null);
+const s1: __WidgetComposable = w.readComposableStruct();
+const s2: __WidgetMembers = w.readMembersStruct();
+const sw = new SubWidget();
+sw.dispose();
+
+using cw = ClosableWidget.createInstance(null);
+const s3: __ClosableWidgetInstance = cw.readInstanceStruct();
+cw.close();
+void [s1.value, s2.flag, s3.code];
+"#,
+    )
+    .unwrap();
+
+    let tsconfig = serde_json::json!({
+        "compilerOptions": {
+            "target": "ESNext",
+            "lib": ["ESNext", "ESNext.Disposable"],
+            "module": "Node16",
+            "moduleResolution": "Node16",
+            "strict": true,
+            "noImplicitOverride": true,
+            "noEmit": true,
+            "skipLibCheck": false,
+            "types": []
+        },
+        "include": ["globals.d.ts", "*.d.ts", "consumer.ts"],
+        "exclude": ["node_modules"]
+    });
+    let tsconfig_path = tmp.path().join("tsconfig.json");
+    std::fs::write(
+        &tsconfig_path,
+        serde_json::to_vec_pretty(&tsconfig).unwrap(),
+    )
+    .unwrap();
+    let output = support::tsc_command(&tsc)
+        .args(["--noEmit", "-p"])
+        .arg(&tsconfig_path)
+        .current_dir(tmp.path())
+        .output()
+        .expect("spawn tsc");
+    assert!(
+        output.status.success(),
+        "strict tsc failed when WinMD structs collided with internal composable helper names!\nstdout:\n{}\nstderr:\n{}\nWidget.d.ts:\n{widget_dts}\nClosableWidget.d.ts:\n{closable_dts}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
 }
