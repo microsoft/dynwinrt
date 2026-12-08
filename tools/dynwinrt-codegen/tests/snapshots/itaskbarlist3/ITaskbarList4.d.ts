@@ -2,8 +2,12 @@
 import type { DynComImplementation, WinGuid } from '@microsoft/dynwinrt/com';
 import { TBPFLAG } from './TBPFLAG.js';
 import { STPFLAG } from './STPFLAG.js';
+import type { RECT } from '../../foundation/RECT.js';
+import type { THUMBBUTTON, THUMBBUTTONArray } from './THUMBBUTTON.js';
 import type { DynWinRtValue } from '@microsoft/dynwinrt/com';
-import type { DynComNativeStruct, DynComNativeStructArray } from '@microsoft/dynwinrt/com';
+
+export { createRECT, type RECT } from '../../foundation/RECT.js';
+export { createTHUMBBUTTON, type THUMBBUTTON, createTHUMBBUTTONArray, type THUMBBUTTONArray } from './THUMBBUTTON.js';
 
 /** Opaque Win32 handle value. Pass a raw pointer value as a `bigint` (full pointer width) or `number` (safe integer). */
 export type HICON = bigint | number;
@@ -13,15 +17,6 @@ export type HIMAGELIST = bigint | number;
 export type HWND = bigint | number;
 /** Win32 NUL-terminated string pointer. Pass a JS `string` (encoded automatically), or a `Buffer`/`Uint8Array` holding UTF-16LE bytes including the NUL terminator. Arbitrary numeric addresses require the explicit unsafe runtime. */
 export type PWSTR = string | Buffer | Uint8Array;
-
-/** Validated native POD bytes (Windows.Win32.Foundation-specific size selected at runtime). */
-export type RECT = DynComNativeStruct & { readonly __dynComNativeStructLayout: 'Windows.Win32.Foundation.RECT' };
-export declare function createRECT(bytes?: Buffer): RECT;
-/** Validated native POD bytes (Windows.Win32.UI.Shell-specific size selected at runtime). */
-export type THUMBBUTTON = DynComNativeStruct & { readonly __dynComNativeStructLayout: 'Windows.Win32.UI.Shell.THUMBBUTTON' };
-export declare function createTHUMBBUTTON(bytes?: Buffer): THUMBBUTTON;
-export type THUMBBUTTONArray = DynComNativeStructArray & { readonly __dynComNativeStructArrayLayout: 'Windows.Win32.UI.Shell.THUMBBUTTON' };
-export declare function createTHUMBBUTTONArray(bytes: Buffer): THUMBBUTTONArray;
 
 export interface ITaskbarList4Implementation {
     hrInit: () => void | number;
@@ -45,9 +40,16 @@ export interface ITaskbarList4Implementation {
     setTabProperties: (tab: HWND | Buffer | Uint8Array, stpFlags: STPFLAG) => void | number;
 }
 
+type _ComDisposable = SymbolConstructor extends {
+    readonly dispose: infer DisposeSymbol extends symbol;
+}
+    ? { [K in DisposeSymbol]: () => void }
+    : {};
+declare const _ComDisposableBase: abstract new () => _ComDisposable;
+
 export declare const IID_ITaskbarList4: WinGuid;
 
-export declare class ITaskbarList4 {
+export declare class ITaskbarList4 extends _ComDisposableBase {
     static readonly IID: typeof IID_ITaskbarList4;
     protected constructor(obj: unknown);
     /** Wrap an existing native COM pointer (for QueryInterface bridging). */

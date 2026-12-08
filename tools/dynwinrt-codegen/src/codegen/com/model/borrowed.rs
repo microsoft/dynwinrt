@@ -13,6 +13,7 @@ pub(in crate::codegen::com) struct ValidatedStorage {
 pub(in crate::codegen::com) fn validate(
     meta: &ComInterfaceMeta,
     paths: &str,
+    session: Option<&crate::meta::MetadataSession>,
 ) -> Result<Option<ValidatedStorage>, String> {
     if !evidence::is_audio_context(meta) && !evidence::is_bounded_copy(meta) {
         return Ok(None);
@@ -42,9 +43,16 @@ pub(in crate::codegen::com) fn validate(
         registry().admit(copy)?;
         for identity in &copy.dependencies {
             let record = registry().interface(identity)?;
-            let dependency =
+            let dependency = if let Some(session) = session {
+                crate::com_metadata::parse_com_interface_with_session(
+                    session,
+                    &record.namespace,
+                    &record.name,
+                )
+            } else {
                 crate::com_metadata::parse_com_interface(paths, &record.namespace, &record.name)
-                    .ok_or_else(|| format!("Borrowed-copy dependency {identity} is absent"))?;
+            }
+            .ok_or_else(|| format!("Borrowed-copy dependency {identity} is absent"))?;
             evidence::validate_interface(&dependency)?;
             for entry in evidence::catalog_entries(&dependency) {
                 dependencies.add_exact(entry.entry_id, entry.family_id, entry.contract_kind);

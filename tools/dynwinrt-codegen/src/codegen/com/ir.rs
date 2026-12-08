@@ -7,12 +7,10 @@
 //! can enter this IR only after its ABI shape, ownership, and projection have
 //! been validated by `project`.
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub(super) struct ProjectedNativeCompletion {
     #[serde(skip)]
     pub namespace: &'static str,
-    #[serde(skip)]
-    pub function_name: &'static str,
     pub version: u32,
     pub kind: &'static str,
     pub library: String,
@@ -25,7 +23,7 @@ pub(super) struct ProjectedNativeCompletion {
     pub allowed_targets: Vec<String>,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) enum NativeCompletionStartParameter {
     Utf16Path,
@@ -35,7 +33,7 @@ pub(super) enum NativeCompletionStartParameter {
     OwnedOperation,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub(super) struct NativeCompletionHandler {
     pub iid: String,
     pub root: &'static str,
@@ -44,7 +42,7 @@ pub(super) struct NativeCompletionHandler {
     pub return_type: &'static str,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub(super) struct NativeCompletionResult {
     pub iid: String,
     pub root: &'static str,
@@ -53,7 +51,7 @@ pub(super) struct NativeCompletionResult {
     pub return_type: &'static str,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) enum NativeCompletionResultParameter {
     Hresult,
@@ -536,54 +534,9 @@ pub(super) enum ProjectedComMethodKind {
     },
 }
 
-/// The JS runtime `typeof`/shape category a validated value uses at a call
-/// site. Only types with a single, unambiguous JS shape participate in
-/// overload dispatch — anything that can present as more than one shape (or
-/// that overlaps another candidate's shape, e.g. `Buffer` inputs being
-/// `typeof 'object'` just like a projected COM object) is deliberately left
-/// unclassified (`None` from `dispatch_shape`). The projection can emit explicit
-/// slot-named entries for validated ordinary methods, but never guesses an
-/// implicit dispatcher.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DispatchShape {
-    Boolean,
-    Number,
-    BigInt,
-    String,
-    Object,
-}
-
-/// How a single method within an overload group is selected at a call site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OverloadDispatch {
-    /// This method is the only overload with this argument count; dispatch by
-    /// `arguments.length` alone.
-    Arity,
-    /// Multiple overloads share this argument count; dispatch by inspecting
-    /// the JS shape of the argument at `key_param_index`.
-    ArityAndShape {
-        key_param_index: usize,
-        shape: DispatchShape,
-    },
-}
-
-/// Identifies a method as one branch of a same-name overload set, and how the
-/// public dispatcher routes to it. Built once during projection (see
-/// `project::group_overloads`) — the renderer only *renders* this decision,
-/// it never re-derives it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct OverloadInfo {
-    /// The public JS name shared by every method in the group (e.g. `setOpacity`).
-    pub(super) public_name: String,
-    /// The private per-branch implementation name (e.g. `_setOpacity_7`).
-    pub(super) impl_name: String,
-    pub(super) dispatch: OverloadDispatch,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ProjectedComMethod {
     pub(super) name: String,
-    pub(super) camel_name: String,
     pub(super) vtable_index: usize,
     pub(super) params: Vec<ProjectedComParam>,
     pub(super) return_convention: ComReturnConvention,
@@ -593,13 +546,12 @@ pub(super) struct ProjectedComMethod {
     pub(super) shared_counts: Vec<SharedCountPlan>,
     pub(super) kind: ProjectedComMethodKind,
     pub(super) doc: Option<String>,
-    pub(super) overload: Option<OverloadInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ProjectedComSinkMethod {
     pub(super) vtable_index: usize,
-    pub(super) handler_name: String,
+    pub(super) method_name: String,
     pub(super) return_convention: ComSinkReturnConvention,
     pub(super) output_count: usize,
 }
@@ -615,73 +567,6 @@ pub(super) enum ComSinkReturnConvention {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ComSinkPlan {
     pub(super) methods: Vec<ProjectedComSinkMethod>,
-}
-
-/// Classifies the JS runtime shape a validated `ComType` presents as, for
-/// overload-dispatch purposes. Returns `None` for any type whose JS
-/// representation is ambiguous or overlaps another candidate shape (pointer
-/// types accept `Buffer`/`bigint`/`number` in ways that collide with other
-/// categories), so overload grouping cannot invent an implicit dispatcher.
-pub(super) fn dispatch_shape(typ: &ComType) -> Option<DispatchShape> {
-    match typ {
-        ComType::Primitive(ComPrimitive::Bool) | ComType::Win32Bool => Some(DispatchShape::Boolean),
-        ComType::Primitive(
-            ComPrimitive::I8
-            | ComPrimitive::U8
-            | ComPrimitive::I16
-            | ComPrimitive::U16
-            | ComPrimitive::I32
-            | ComPrimitive::U32
-            | ComPrimitive::F32
-            | ComPrimitive::F64
-            | ComPrimitive::Char16,
-        )
-        | ComType::HResult => Some(DispatchShape::Number),
-        ComType::Primitive(ComPrimitive::I64 | ComPrimitive::U64)
-        | ComType::NativeIsize
-        | ComType::NativeUsize => Some(DispatchShape::BigInt),
-        ComType::Guid | ComType::HString => Some(DispatchShape::String),
-        ComType::Enum { underlying, .. } => match underlying {
-            ComEnumUnderlying::I64 | ComEnumUnderlying::U64 => Some(DispatchShape::BigInt),
-            _ => Some(DispatchShape::Number),
-        },
-        ComType::ScalarAlias { underlying, .. } => match underlying {
-            ComScalarRepr::Primitive(ComPrimitive::I64 | ComPrimitive::U64)
-            | ComScalarRepr::NativeIsize
-            | ComScalarRepr::NativeUsize => Some(DispatchShape::BigInt),
-            ComScalarRepr::Primitive(_) => Some(DispatchShape::Number),
-        },
-        ComType::ManagedInterface { .. }
-        | ComType::DispatchParams
-        | ComType::FormatEtc
-        | ComType::StgMedium
-        | ComType::AudioFormat => Some(DispatchShape::Object),
-        // Raw/aliased pointers and BSTR accept multiple overlapping JS input
-        // shapes (`bigint`, `number`, `Buffer`, `Uint8Array`, or `string`)
-        // depending on position, so they can collide with any other category
-        // and are never safe overload-dispatch keys.
-        ComType::RawPointer
-        | ComType::ExactNullPointer
-        | ComType::AllocatorPointer
-        | ComType::ConsumedAllocatorPointer
-        | ComType::InspectedAllocatorPointer
-        | ComType::GuidPointer
-        | ComType::PointerAlias { .. }
-        | ComType::NativePod { .. }
-        | ComType::NativePodPointer { .. }
-        | ComType::NativeUnionPointer { .. }
-        | ComType::Variant
-        | ComType::VariantByValue
-        | ComType::SafeArray { .. }
-        | ComType::PropVariant
-        | ComType::ExcepInfo
-        | ComType::StatStg
-        | ComType::Bstr
-        | ComType::CoTaskMemWideString
-        | ComType::StringArray { .. }
-        | ComType::TypedBuffer { .. }
-        | ComType::OwningArray { .. } => None,
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -749,8 +634,7 @@ pub(super) struct ProjectedBorrowedCopy {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ProjectedBorrowedOperation {
-    pub name: &'static str,
-    pub runtime_method: &'static str,
+    pub op: dynwinrt_com_contracts::OperationId,
     pub arguments: CopyArguments,
     pub result: CopyResult,
 }

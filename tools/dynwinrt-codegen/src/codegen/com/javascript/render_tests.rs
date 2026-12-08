@@ -3,9 +3,11 @@
 
 use super::*;
 use crate::codegen::com::ir::{
-    ComPrimitive, ComScalarRepr, ComSinkPlan, ComSinkReturnConvention, ProjectedComSinkMethod,
+    ComPrimitive, ComScalarRepr, ComSinkPlan, ComSinkReturnConvention, ProjectedComCoclass,
+    ProjectedComInterface, ProjectedComSinkMethod,
 };
 use crate::codegen::com::javascript::naming::{camel_case, strip_hungarian};
+use crate::codegen::com::javascript::overloads::{finalize_js_coclass, finalize_js_interface};
 use crate::codegen::com::project::{
     project_com_interface_for_test as project_com_interface, project_type_for_test as project_type,
 };
@@ -15,6 +17,16 @@ use crate::com_metadata::{
 use crate::types::TypeMeta;
 
 type HandleAliasKind = PointerAliasKind;
+
+fn render_com_interface(meta: &ProjectedComInterface) -> Result<super::ComGeneratedOutput, String> {
+    let js = finalize_js_interface(meta)?;
+    super::render_com_interface(&js)
+}
+
+fn render_com_coclass(meta: &ProjectedComCoclass) -> Result<super::ComGeneratedOutput, String> {
+    let js = finalize_js_coclass(meta)?;
+    super::render_com_coclass(&js)
+}
 
 fn generate_com_interface_files(
     meta: &ComInterfaceMeta,
@@ -52,14 +64,24 @@ fn renderer_api_accepts_only_projected_ir() {
             .dts
             .contains("export declare const IID_ITest: WinGuid;")
     );
-    assert!(output.js.contains("const cast = obj.cast(IID_ITest);"));
+    assert!(output.js.contains("_castAndBind(obj, IID_ITest)"));
+    assert!(output.js.contains(
+        "static _fromNative(obj) { return _wrapOwned(ITest.prototype, obj.cast(IID_ITest)); }"
+    ));
+    assert!(output.js.contains("_registerComClass(ITest, IID_ITest);"));
     assert!(
         output
-            .js
-            .contains("static _fromNative(obj) { return _wrapITestOwned(obj.cast(IID_ITest)); }")
+            .dts
+            .contains("export declare class ITest extends _ComDisposableBase")
     );
-    assert!(output.js.contains("function _wrapITestOwned(obj)"));
-    assert!(output.js.contains("DynCom.bindComObject"));
+    let runtime_js = output
+        .extra_files
+        .iter()
+        .find(|(path, _)| path == "_com_runtime.js")
+        .map(|(_, content)| content.as_str())
+        .expect("_com_runtime.js must be emitted");
+    assert!(runtime_js.contains("DynCom.bindComObject"));
+    assert!(runtime_js.contains("Symbol.dispose"));
 }
 
 #[test]
@@ -77,7 +99,6 @@ fn renderer_serializes_validated_com_sink_plan() {
     let methods = vec![
         ProjectedComMethod {
             name: "OnChanged".into(),
-            camel_name: "onChanged".into(),
             vtable_index: 3,
             params: vec![interface_param("sender")],
             return_convention: ComReturnConvention::HResult,
@@ -87,11 +108,9 @@ fn renderer_serializes_validated_com_sink_plan() {
             shared_counts: Vec::new(),
             kind: ProjectedComMethodKind::Normal,
             doc: None,
-            overload: None,
         },
         ProjectedComMethod {
             name: "OnDecision".into(),
-            camel_name: "onDecision".into(),
             vtable_index: 4,
             params: vec![
                 interface_param("sender"),
@@ -126,7 +145,6 @@ fn renderer_serializes_validated_com_sink_plan() {
             shared_counts: Vec::new(),
             kind: ProjectedComMethodKind::Normal,
             doc: None,
-            overload: None,
         },
     ];
     let projected = ProjectedComInterface {
@@ -147,13 +165,13 @@ fn renderer_serializes_validated_com_sink_plan() {
             methods: vec![
                 ProjectedComSinkMethod {
                     vtable_index: 3,
-                    handler_name: "onChanged".into(),
+                    method_name: "onChanged".into(),
                     return_convention: ComSinkReturnConvention::HResult,
                     output_count: 0,
                 },
                 ProjectedComSinkMethod {
                     vtable_index: 4,
-                    handler_name: "onDecision".into(),
+                    method_name: "onDecision".into(),
                     return_convention: ComSinkReturnConvention::HResult,
                     output_count: 1,
                 },
@@ -175,10 +193,20 @@ fn renderer_serializes_validated_com_sink_plan() {
             .js
             .contains("get nativeValue() { return this._obj; }")
     );
+    assert!(output.js.contains("_createImplementation('ITestSink'"));
     assert!(
         output
             .js
-            .contains("DynCom.createIUnknownSink(primary.interfaceType, primary.dispatch)")
+            .contains("_implementCom(ITestSink, IID_ITestSink, handlers, additional)")
+    );
+    let runtime_js = output
+        .extra_files
+        .iter()
+        .find(|(path, _)| path == "_com_runtime.js")
+        .map(|(_, content)| content.as_str())
+        .expect("_com_runtime.js must be emitted");
+    assert!(
+        runtime_js.contains("DynCom.createIUnknownSink(primary.interfaceType, primary.dispatch)")
     );
     assert!(
         output
@@ -208,7 +236,6 @@ fn renderer_serializes_validated_com_sink_plan() {
 fn nullable_audio_format_inputs_serialize_the_validated_contract() {
     let mut method = ProjectedComMethod {
         name: "UseFormat".into(),
-        camel_name: "useFormat".into(),
         vtable_index: 6,
         params: vec![ProjectedComParam {
             name: "format".into(),
@@ -225,7 +252,6 @@ fn nullable_audio_format_inputs_serialize_the_validated_contract() {
         shared_counts: Vec::new(),
         kind: ProjectedComMethodKind::Normal,
         doc: None,
-        overload: None,
     };
     assert_eq!(
         super::build_method_sig_js(&method),
@@ -260,7 +286,6 @@ fn storage_medium_result_rules_and_borrowing_are_serialized_from_ir() {
     };
     let mut method = ProjectedComMethod {
         name: "Normalize".into(),
-        camel_name: "normalize".into(),
         vtable_index: 6,
         params: vec![
             format_param("input", ComParamDirection::In),
@@ -287,7 +312,6 @@ fn storage_medium_result_rules_and_borrowing_are_serialized_from_ir() {
             output_param_index: 1,
         },
         doc: None,
-        overload: None,
     };
     assert_eq!(
         super::build_method_sig_js(&method),
@@ -297,7 +321,6 @@ fn storage_medium_result_rules_and_borrowing_are_serialized_from_ir() {
     assert!(!super::build_method_sig_js(&method).contains("canonicalFormatEtcResult"));
 
     method.name = "Fill".into();
-    method.camel_name = "fill".into();
     method.kind = ProjectedComMethodKind::PreservedStgMediumInOut {
         medium_param_index: 1,
     };
@@ -320,13 +343,18 @@ fn storage_medium_result_rules_and_borrowing_are_serialized_from_ir() {
         "new DynComMethodSig().addIn(DynCom.formatEtcType()).addInOut(DynCom.stgMediumType())"
     );
     let mut js = String::new();
-    emit_method_js(&mut js, &method, "_iface");
+    let js_method = JsProjectedMethod {
+        semantic: method.clone(),
+        js_name: "fill".into(),
+        doc: None,
+        overload: None,
+    };
+    emit_method_js(&mut js, &js_method, "_iface", ("Tests", "ITest"));
     assert!(js.contains("fill(input, medium)"));
     assert!(js.contains("return DynCom.takeStgMedium(_out);"), "{js}");
     assert_eq!(dts_return_type(&method), "DynComStgMedium");
 
     method.name = "Store".into();
-    method.camel_name = "store".into();
     method.kind = ProjectedComMethodKind::BorrowedStgMediumInput {
         release_param_index: 2,
     };
@@ -349,7 +377,13 @@ fn storage_medium_result_rules_and_borrowing_are_serialized_from_ir() {
     method.return_convention = ComReturnConvention::HResult;
     method.results.clear();
     let mut js = String::new();
-    emit_method_js(&mut js, &method, "_iface");
+    let js_method = JsProjectedMethod {
+        semantic: method.clone(),
+        js_name: "store".into(),
+        doc: None,
+        overload: None,
+    };
+    emit_method_js(&mut js, &js_method, "_iface", ("Tests", "ITest"));
     assert!(js.contains("store(input, medium)"));
     assert!(js.contains("DynCom.stgMedium(medium), DynCom.i32(0)"));
     assert!(!dts_params(&method).join(", ").contains("transfer"));
@@ -360,7 +394,6 @@ fn renderer_serializes_direct_and_void_com_sink_returns() {
     let methods = vec![
         ProjectedComMethod {
             name: "GetValue".into(),
-            camel_name: "getValue".into(),
             vtable_index: 3,
             params: Vec::new(),
             return_convention: ComReturnConvention::Direct(ComType::Primitive(ComPrimitive::I32)),
@@ -374,11 +407,9 @@ fn renderer_serializes_direct_and_void_com_sink_returns() {
             shared_counts: Vec::new(),
             kind: ProjectedComMethodKind::Normal,
             doc: None,
-            overload: None,
         },
         ProjectedComMethod {
             name: "Notify".into(),
-            camel_name: "notify".into(),
             vtable_index: 4,
             params: Vec::new(),
             return_convention: ComReturnConvention::Void,
@@ -388,7 +419,6 @@ fn renderer_serializes_direct_and_void_com_sink_returns() {
             shared_counts: Vec::new(),
             kind: ProjectedComMethodKind::Normal,
             doc: None,
-            overload: None,
         },
     ];
     let projected = ProjectedComInterface {
@@ -404,13 +434,13 @@ fn renderer_serializes_direct_and_void_com_sink_returns() {
             methods: vec![
                 ProjectedComSinkMethod {
                     vtable_index: 3,
-                    handler_name: "getValue".into(),
+                    method_name: "getValue".into(),
                     return_convention: ComSinkReturnConvention::Direct,
                     output_count: 0,
                 },
                 ProjectedComSinkMethod {
                     vtable_index: 4,
-                    handler_name: "notify".into(),
+                    method_name: "notify".into(),
                     return_convention: ComSinkReturnConvention::Void,
                     output_count: 0,
                 },
@@ -421,8 +451,12 @@ fn renderer_serializes_direct_and_void_com_sink_returns() {
     };
 
     let output = render_com_interface(&projected).unwrap();
-    assert!(output.js.contains("return DynCom.i32(result);"));
-    assert!(output.js.contains("return undefined;"));
+    assert!(
+        output
+            .js
+            .contains("[3, 'getValue', 3, 0, null, (v) => DynCom.i32(v)]")
+    );
+    assert!(output.js.contains("[4, 'notify', 2, 0, null, null]"));
     assert!(
         output
             .dts
@@ -440,7 +474,6 @@ fn callback_results_use_nullable_abi_wrappers() {
     );
     let method = |typ: ComType, conversion: ResultConversion| ProjectedComMethod {
         name: "GetOptional".into(),
-        camel_name: "getOptional".into(),
         vtable_index: 3,
         params: vec![ProjectedComParam {
             name: "value".into(),
@@ -461,7 +494,6 @@ fn callback_results_use_nullable_abi_wrappers() {
         shared_counts: Vec::new(),
         kind: ProjectedComMethodKind::Normal,
         doc: None,
-        overload: None,
     };
     let bstr = method(ComType::Bstr, ResultConversion::Bstr);
     assert_eq!(
@@ -495,7 +527,6 @@ fn renderer_projects_borrowed_hwnd_output_as_numeric_handle() {
         is_iunknown_rooted: true,
         methods: vec![ProjectedComMethod {
             name: "GetWindow".into(),
-            camel_name: "getWindow".into(),
             vtable_index: 3,
             params: vec![ProjectedComParam {
                 name: "phwnd".into(),
@@ -516,7 +547,6 @@ fn renderer_projects_borrowed_hwnd_output_as_numeric_handle() {
             shared_counts: Vec::new(),
             kind: ProjectedComMethodKind::Normal,
             doc: None,
-            overload: None,
         }],
         activation: ActivationPlan::None,
         referenced_enums: Vec::new(),
@@ -557,7 +587,7 @@ fn canonical_iunknown_arrays_use_managed_values_without_nominal_wrappers() {
     };
     assert_eq!(result_type_dts(&result), "DynWinRtValue[]");
     assert_eq!(
-        unwrap_result_js(&result, "_out"),
+        unwrap_result_js(&result, "_out", ("Tests", "IUnknownArray")),
         "Array.from(DynCom.takeComArray(_out))"
     );
 
@@ -569,7 +599,6 @@ fn canonical_iunknown_arrays_use_managed_values_without_nominal_wrappers() {
         is_iunknown_rooted: true,
         methods: vec![ProjectedComMethod {
             name: "GetValues".into(),
-            camel_name: "getValues".into(),
             vtable_index: 3,
             params: vec![ProjectedComParam {
                 name: "values".into(),
@@ -586,7 +615,6 @@ fn canonical_iunknown_arrays_use_managed_values_without_nominal_wrappers() {
             shared_counts: Vec::new(),
             kind: ProjectedComMethodKind::Normal,
             doc: None,
-            overload: None,
         }],
         activation: ActivationPlan::None,
         referenced_enums: Vec::new(),
@@ -612,7 +640,6 @@ fn renderer_projects_bstr_replacement_as_a_string_roundtrip() {
         is_iunknown_rooted: true,
         methods: vec![ProjectedComMethod {
             name: "Replace".into(),
-            camel_name: "replace".into(),
             vtable_index: 3,
             params: vec![ProjectedComParam {
                 name: "value".into(),
@@ -633,7 +660,6 @@ fn renderer_projects_bstr_replacement_as_a_string_roundtrip() {
             shared_counts: Vec::new(),
             kind: ProjectedComMethodKind::Normal,
             doc: None,
-            overload: None,
         }],
         activation: ActivationPlan::None,
         referenced_enums: Vec::new(),
@@ -665,7 +691,6 @@ fn renderer_allows_null_only_for_nullable_bstr_inputs() {
         is_iunknown_rooted: true,
         methods: vec![ProjectedComMethod {
             name: "SetOptional".into(),
-            camel_name: "setOptional".into(),
             vtable_index: 3,
             params: vec![ProjectedComParam {
                 name: "value".into(),
@@ -682,7 +707,6 @@ fn renderer_allows_null_only_for_nullable_bstr_inputs() {
             shared_counts: Vec::new(),
             kind: ProjectedComMethodKind::Normal,
             doc: None,
-            overload: None,
         }],
         activation: ActivationPlan::None,
         referenced_enums: Vec::new(),
@@ -760,7 +784,6 @@ fn renderer_keeps_dynamic_iid_native_order_and_all_results() {
     };
     let method = ProjectedComMethod {
         name: "Resolve".into(),
-        camel_name: "resolve".into(),
         vtable_index: 7,
         params: vec![
             input("context", ComType::Primitive(ComPrimitive::U32)),
@@ -796,7 +819,6 @@ fn renderer_keeps_dynamic_iid_native_order_and_all_results() {
             output_param_index: 3,
         },
         doc: None,
-        overload: None,
     };
     let output = render_com_interface(&ProjectedComInterface {
         name: "IResolve".into(),
@@ -843,7 +865,6 @@ fn renderer_emits_distinct_by_value_variant_inputs() {
         is_iunknown_rooted: true,
         methods: vec![ProjectedComMethod {
             name: "UseVariant".into(),
-            camel_name: "useVariant".into(),
             vtable_index: 3,
             params: vec![ProjectedComParam {
                 name: "value".into(),
@@ -860,7 +881,6 @@ fn renderer_emits_distinct_by_value_variant_inputs() {
             shared_counts: Vec::new(),
             kind: ProjectedComMethodKind::Normal,
             doc: None,
-            overload: None,
         }],
         activation: ActivationPlan::None,
         referenced_enums: Vec::new(),
@@ -897,7 +917,6 @@ fn typed_buffer_scalar_aliases_are_collected_for_declarations() {
         is_iunknown_rooted: true,
         methods: vec![ProjectedComMethod {
             name: "Resolve".into(),
-            camel_name: "resolve".into(),
             vtable_index: 3,
             params: vec![ProjectedComParam {
                 name: "values".into(),
@@ -916,7 +935,6 @@ fn typed_buffer_scalar_aliases_are_collected_for_declarations() {
             shared_counts: Vec::new(),
             kind: ProjectedComMethodKind::Normal,
             doc: None,
-            overload: None,
         }],
         activation: ActivationPlan::None,
         referenced_enums: Vec::new(),
@@ -926,7 +944,7 @@ fn typed_buffer_scalar_aliases_are_collected_for_declarations() {
     };
 
     assert_eq!(
-        collect_scalar_aliases(&projected),
+        collect_scalar_aliases(&finalize_js_interface(&projected).unwrap()),
         vec![("DISPID".into(), ComScalarRepr::Primitive(ComPrimitive::I32))]
     );
 }
@@ -944,7 +962,6 @@ fn renderer_serializes_fixed_capacity_bytes_from_projected_ir() {
         is_iunknown_rooted: true,
         methods: vec![ProjectedComMethod {
             name: "GetBlob".into(),
-            camel_name: "getBlob".into(),
             vtable_index: 15,
             params: vec![
                 ProjectedComParam {
@@ -1002,7 +1019,6 @@ fn renderer_serializes_fixed_capacity_bytes_from_projected_ir() {
                 guid_param_index: 0,
             },
             doc: None,
-            overload: None,
         }],
         activation: ActivationPlan::None,
         referenced_enums: Vec::new(),
@@ -1040,7 +1056,6 @@ fn parallel_arrays_use_semantic_element_counts_and_guid_conversion() {
         is_iunknown_rooted: true,
         methods: vec![ProjectedComMethod {
             name: "Copy".into(),
-            camel_name: "copy".into(),
             vtable_index: 3,
             params: vec![
                 ProjectedComParam {
@@ -1109,7 +1124,6 @@ fn parallel_arrays_use_semantic_element_counts_and_guid_conversion() {
             }],
             kind: ProjectedComMethodKind::Normal,
             doc: None,
-            overload: None,
         }],
         activation: ActivationPlan::None,
         referenced_enums: Vec::new(),
@@ -1174,7 +1188,6 @@ fn renderer_emits_tagged_unions_and_automation_runtime_transfers() {
         |name: &str, slot: usize, input: ComType, output: ComType, conversion: ResultConversion| {
             ProjectedComMethod {
                 name: name.into(),
-                camel_name: camel_case(name),
                 vtable_index: slot,
                 params: vec![
                     ProjectedComParam {
@@ -1205,7 +1218,6 @@ fn renderer_emits_tagged_unions_and_automation_runtime_transfers() {
                 shared_counts: Vec::new(),
                 kind: ProjectedComMethodKind::Normal,
                 doc: None,
-                overload: None,
             }
         };
     let projected = ProjectedComInterface {
@@ -1249,15 +1261,37 @@ fn renderer_emits_tagged_unions_and_automation_runtime_transfers() {
     };
 
     let output = render_com_interface(&projected).unwrap();
-    assert!(output.js.contains("createTaggedValue(activeField, bytes)"));
+    let union_js = output
+        .extra_files
+        .iter()
+        .find(|(path, _)| path.ends_with("/TaggedValue.js"))
+        .map(|(_, content)| content.as_str())
+        .expect("canonical TaggedValue.js must be emitted");
+    let union_dts = output
+        .extra_files
+        .iter()
+        .find(|(path, _)| path.ends_with("/TaggedValue.d.ts"))
+        .map(|(_, content)| content.as_str())
+        .expect("canonical TaggedValue.d.ts must be emitted");
+    assert!(union_js.contains("createTaggedValue(activeField, bytes)"));
+    assert!(
+        output
+            .js
+            .contains("exports.createTaggedValue = createTaggedValue;")
+    );
     assert!(output.js.contains("DynCom.nativeUnion("));
     assert!(output.js.contains("DynCom.variant("));
     assert!(output.js.contains("DynCom.safeArray("));
     assert!(output.js.contains("DynCom.takeVariant("));
     assert!(output.js.contains("DynCom.takeSafeArray("));
     assert!(output.js.contains("DynCom.takePropVariant("));
-    assert!(output.dts.contains("activeField: 'integer' | 'pointer'"));
-    assert!(output.dts.contains("DynComNativeUnion"));
+    assert!(union_dts.contains("activeField: 'integer' | 'pointer'"));
+    assert!(union_dts.contains("DynComNativeUnion"));
+    assert!(
+        output
+            .dts
+            .contains("export { createTaggedValue, type TaggedValue }")
+    );
     assert!(output.dts.contains("DynComVariant"));
     assert!(output.dts.contains("DynComSafeArray"));
     assert!(output.dts.contains("DynComPropVariant"));
@@ -1287,7 +1321,6 @@ fn renderer_emits_explicit_idispatch_invoke_options_and_compound_types() {
     };
     let method = ProjectedComMethod {
         name: "Invoke".into(),
-        camel_name: "invoke".into(),
         vtable_index: 6,
         params: vec![
             input("dispIdMember", ComType::Primitive(ComPrimitive::I32)),
@@ -1314,7 +1347,6 @@ fn renderer_emits_explicit_idispatch_invoke_options_and_compound_types() {
             arg_err_param_index: 7,
         },
         doc: None,
-        overload: None,
     };
     let output = render_com_interface(&ProjectedComInterface {
         name: "IDispatch".into(),
@@ -1606,12 +1638,20 @@ fn wrap_arg_js(typ: &TypeMeta, variable: &str) -> String {
 
 fn render_js(meta: &ComInterfaceMeta, _interop: Option<()>) -> String {
     let projected = project_com_interface(meta, "").unwrap();
-    super::render_js(&projected)
+    let js_projected = finalize_js_interface(&projected).unwrap();
+    let pods = collect_native_pods(&js_projected);
+    let pod_arrays = collect_native_pod_arrays(&js_projected);
+    let unions = collect_native_unions(&js_projected);
+    super::render_js(&js_projected, &pods, &pod_arrays, &unions)
 }
 
 fn render_dts(meta: &ComInterfaceMeta, _interop: Option<()>) -> String {
     let projected = project_com_interface(meta, "").unwrap();
-    super::render_dts(&projected)
+    let js_projected = finalize_js_interface(&projected).unwrap();
+    let pods = collect_native_pods(&js_projected);
+    let pod_arrays = collect_native_pod_arrays(&js_projected);
+    let unions = collect_native_unions(&js_projected);
+    super::render_dts(&js_projected, &pods, &pod_arrays, &unions)
 }
 
 fn build_method_sig_js(method: &MethodMeta) -> String {
@@ -2439,7 +2479,7 @@ fn generated_interface_exposes_release_iid_and_protected_constructor() {
         ".d.ts must make the interface non-publicly constructible while allowing generated coclass subclasses:\n{}",
         dts
     );
-    assert!(js.contains("Object.create(IHasOut.prototype)"));
+    assert!(js.contains("_wrapOwned(IHasOut.prototype, obj.cast(IID_IHasOut))"));
 }
 
 #[test]
@@ -2919,8 +2959,8 @@ fn out_string_buffer_allocates_decodes_and_returns_string() {
     let js = render_js(&com, None);
     let dts = render_dts(&com, None);
     assert!(
-        js.contains("function _normalizeStringBufferCount"),
-        ".js must emit string buffer validation helper:\n{}",
+        js.contains("_normalizeStringBufferCount") && js.contains("_com_runtime.js"),
+        ".js must import string buffer validation helper from _com_runtime.js:\n{}",
         js
     );
     assert!(

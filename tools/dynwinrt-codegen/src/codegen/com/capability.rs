@@ -566,19 +566,16 @@ pub fn generate_capability_report(
     let winmd_text = winmd
         .to_str()
         .ok_or_else(|| "Windows.Win32.winmd path is not valid UTF-8".to_string())?;
-    let interfaces =
-        crate::com_metadata::parse_all_com_interfaces(winmd_text).ok_or_else(|| {
-            format!(
-                "Failed to load Classic COM metadata from {}",
-                winmd.display()
-            )
-        })?;
+    let session = crate::meta::MetadataSession::open(winmd_text).ok_or_else(|| {
+        format!(
+            "Failed to load Classic COM metadata from {}",
+            winmd.display()
+        )
+    })?;
+    let interfaces = crate::com_metadata::parse_all_com_interfaces_with_session(&session);
     let parsed_interface_identities = interfaces.len();
     let typedefs = super::typedef_inventory::read_typedefs(winmd)?;
-    let addressable_type_definitions = crate::meta::load_index(winmd_text)
-        .ok_or_else(|| format!("Failed to load metadata index from {winmd_text}"))?
-        .all()
-        .count();
+    let addressable_type_definitions = session.index().all().count();
     let mut eligible = interfaces
         .into_iter()
         .filter(is_eligible_interface)
@@ -597,6 +594,7 @@ pub fn generate_capability_report(
     let report = build_report(
         &eligible,
         winmd_text,
+        Some(&session),
         metadata,
         parsed_interface_identities,
         typedefs,
@@ -622,6 +620,7 @@ fn interface_identity(interface: &ComInterfaceMeta) -> String {
 fn build_report(
     interfaces: &[ComInterfaceMeta],
     winmd: &str,
+    session: Option<&crate::meta::MetadataSession>,
     metadata: MetadataIdentity,
     parsed_interface_identities: usize,
     typedefs: Vec<super::typedef_inventory::TypeDefRecord>,
@@ -641,23 +640,15 @@ fn build_report(
         registered_entry_records.extend(crate::com_metadata::collect_exact_registry_entries(
             interface,
         )?);
-        let safe_result = super::generate_complete_com_interface_files(interface, winmd);
-        let safe_complete = safe_result.is_ok();
-        let safe_error = safe_result
-            .err()
-            .map(|error| normalize_safe_error(&error, winmd));
-        let evidence_dependencies = if safe_complete {
-            super::project::project_com_interface(interface, winmd)
-                .map_err(|error| {
-                    format!(
-                        "Safe-complete interface {}.{} failed evidence validation: {error}",
-                        interface.interface.namespace, interface.interface.name
-                    )
-                })?
-                .evidence_dependencies
-                .clone()
-        } else {
-            crate::contract_registry::EvidenceDependencies::default()
+        let safe_eval = super::evaluate_complete_js_interface(interface, winmd, session);
+        let safe_complete = safe_eval.is_ok();
+        let (safe_error, evidence_dependencies, safe_cleanup) = match safe_eval {
+            Ok(eval) => (None, eval.evidence_dependencies, Some(eval.cleanup)),
+            Err(error) => (
+                Some(normalize_safe_error(&error, winmd)),
+                crate::contract_registry::EvidenceDependencies::default(),
+                None,
+            ),
         };
         evidence_dependencies.validate_exact_ids()?;
         metadata_matched_entry_ids.extend(evidence_dependencies.exact_entry_ids.iter().cloned());
@@ -707,9 +698,6 @@ fn build_report(
                 citation: "https://learn.microsoft.com/windows/win32/api/oaidl/nf-oaidl-idispatch-invoke".into(),
             });
         }
-        let safe_cleanup = safe_complete
-            .then(|| super::safe_interface_cleanup_availability(interface, winmd))
-            .transpose()?;
         let mut targets = BTreeMap::new();
         for target in CensusTarget::ALL {
             let analyzed = analyze_interface(interface, target);
@@ -4620,9 +4608,11 @@ mod tests {
                     .contains(&"missing_interface_replacement_contract".into())
             );
         }
+        let session = crate::meta::MetadataSession::open(&winmd).unwrap();
         let report = build_report(
             &interfaces,
             &winmd,
+            Some(&session),
             MetadataIdentity {
                 package: "Microsoft.Windows.SDK.Win32Metadata".into(),
                 version: OFFICIAL_METADATA_VERSION.into(),
@@ -4632,7 +4622,7 @@ mod tests {
             },
             interfaces.len(),
             super::super::typedef_inventory::read_typedefs(Path::new(&winmd)).unwrap(),
-            crate::meta::load_index(&winmd).unwrap().all().count(),
+            session.index().all().count(),
         )
         .unwrap();
         assert_eq!(report.summary.eligible_interfaces, 7_929);

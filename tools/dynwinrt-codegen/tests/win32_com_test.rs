@@ -55,6 +55,12 @@ fn file_dialog_flags_accept_signed_js_bit_patterns_without_opening_a_dialog() {
     assert!(options.is_flags);
     assert_eq!(options.underlying, TypeMeta::U32);
     let generated = com::generate_com_interface_files(&interface, &win32_winmd()).unwrap();
+    let runtime_js = generated
+        .extra_files
+        .iter()
+        .find(|(path, _)| path == "_com_runtime.js")
+        .map(|(_, content)| content.as_str())
+        .expect("_com_runtime.js must be emitted");
     let script = format!(
         r#"
 const assert = require('node:assert/strict');
@@ -87,8 +93,10 @@ const runtime = {{
   DynComMethodSig: function() {{ return signature; }},
   WinGuid: {{parse: value => value}},
 }};
+const comRuntime = {{}};
+vm.runInNewContext({}, {{exports: comRuntime, require: (spec) => spec === 'node:util' ? require('node:util') : runtime}});
 const output = {{}};
-vm.runInNewContext({}, {{exports: output, require() {{ return runtime; }} }});
+vm.runInNewContext({}, {{exports: output, require: (spec) => spec.endsWith('_com_runtime.js') ? comRuntime : runtime}});
 const dialog = Object.create(output.IFileDialog.prototype);
 dialog._obj = {{}};
 for (const [input, expected] of [[0x80000000 | 0x40, 0x80000040], [0x80000040, 0x80000040], [-1, 0xffffffff], [1, 1]]) {{
@@ -104,6 +112,7 @@ const before = calls;
 assert.throws(() => dialog.setFileTypeIndex(-1), /strict UInt32/);
 assert.equal(calls, before);
 "#,
+        serde_json::to_string(runtime_js).unwrap(),
         serde_json::to_string(&generated.js).unwrap()
     );
     let mut child = Command::new("node")
@@ -245,9 +254,18 @@ fn file_dialog_events_and_drop_target_project_safe_javascript_sinks() {
     let output = com::generate_com_interface_files(&events, &win32_winmd()).unwrap();
     assert!(output.js.contains("static implementation(handlers)"));
     assert!(
-        output
-            .js
-            .contains("DynCom.createIUnknownSink(primary.interfaceType, primary.dispatch)")
+        output.js.contains(
+            "_implementCom(IFileDialogEvents, IID_IFileDialogEvents, handlers, additional)"
+        )
+    );
+    let runtime_js = output
+        .extra_files
+        .iter()
+        .find(|(path, _)| path == "_com_runtime.js")
+        .map(|(_, content)| content.as_str())
+        .expect("_com_runtime.js must be emitted");
+    assert!(
+        runtime_js.contains("DynCom.createIUnknownSink(primary.interfaceType, primary.dispatch)")
     );
     assert!(!output.js.contains("interface_in1"));
     assert!(
@@ -1327,11 +1345,10 @@ fn taskbarlist_coclass_generates_newable_class_and_interface_views() {
     assert!(out.js.contains("class TaskbarList extends ITaskbarList4"));
     assert!(out.js.contains("exports.TaskbarList = TaskbarList;"));
     assert!(
-        out.js
-            .contains("const obj = DynCom.coCreateInstance(CLSID_TaskbarList, IID_ITaskbarList4)")
+        out.js.contains(
+            "super(DynCom.coCreateInstance(CLSID_TaskbarList, IID_ITaskbarList4), _OWNED)"
+        )
     );
-    assert!(out.js.contains("super(obj)"));
-    assert!(out.js.contains("obj.release()"));
     assert!(out.js.contains("as(InterfaceClass)"));
     assert!(out.js.contains("DynCom.tryCast"));
     assert!(out.dts.contains("constructor();"));
@@ -2316,7 +2333,7 @@ fn endpoint_activation_projects_a_typed_null_parameter_factory() {
     assert!(
         output
             .js
-            .contains("__registerComProjection(IMMDevice, IID_IMMDevice)")
+            .contains("_registerComClass(IMMDevice, IID_IMMDevice)")
     );
     for mutation in 0..6 {
         let mut drift = interface.clone();
@@ -3320,7 +3337,8 @@ fn standard_enumerator_next_projects_partial_arrays_and_exact_interface_ownershi
         ) && output.js.contains("DynCom.takeComArray(_out[1])")
             && output
                 .js
-                .contains("return IConnectionPoint._fromNative(value);")
+                .contains("return _get_IConnectionPoint()._fromNative(value);")
+            && output.js.contains("require('./IConnectionPoint.js')")
             && output.js.contains("finally { value.release(); }")
             && output
                 .dts
@@ -4706,6 +4724,12 @@ fn shelllink_getpath_projects_validated_find_data_pod() {
             .expect("IShellLinkW must exist");
     let output = com::generate_com_interface_files(&interface, &win32_winmd())
         .expect("WIN32_FIND_DATAW has a complete validated POD layout");
+    let pod_js = output
+        .extra_files
+        .iter()
+        .find(|(path, _)| path == "windows/win32/storage/file-system/WIN32_FIND_DATAW.js")
+        .map(|(_, content)| content.as_str())
+        .expect("canonical WIN32_FIND_DATAW.js must be emitted");
     assert!(
         output
             .dts
@@ -4714,9 +4738,9 @@ fn shelllink_getpath_projects_validated_find_data_pod() {
             && output.js.contains("DynCom.nativeStructPointerType(")
             && output.js.contains("DynCom.nullNativeStructPointer()")
             && output.js.contains("DynCom.nativeStructBytes(")
-            && output.js.contains("\"size\":592")
-            && output.js.contains("\"count\":260")
-            && output.js.contains("Windows.Win32.Foundation.FILETIME"),
+            && pod_js.contains("\"size\":592")
+            && pod_js.contains("\"count\":260")
+            && pod_js.contains("Windows.Win32.Foundation.FILETIME"),
         "GetPath must render only the validated nested/fixed-array POD plan:\n{}",
         output.dts
     );
@@ -4737,31 +4761,54 @@ fn real_win32_pods_cover_value_pointer_out_and_inout_shapes() {
     .expect("IDropTarget must exist");
     let drop_output = com::generate_com_interface_files(&drop_target, &win32_winmd())
         .expect("POINTL by-value methods must project");
+    let pointl_js = drop_output
+        .extra_files
+        .iter()
+        .find(|(path, _)| path == "windows/win32/foundation/POINTL.js")
+        .map(|(_, content)| content.as_str())
+        .expect("canonical POINTL.js must be emitted");
+    let pointl_dts = drop_output
+        .extra_files
+        .iter()
+        .find(|(path, _)| path == "windows/win32/foundation/POINTL.d.ts")
+        .map(|(_, content)| content.as_str())
+        .expect("canonical POINTL.d.ts must be emitted");
     assert!(
-        drop_output
-            .dts
-            .contains("export type POINTL = DynComNativeStruct &")
+        pointl_dts.contains("export type POINTL = DynComNativeStruct &")
+            && drop_output
+                .dts
+                .contains("export { createPOINTL, type POINTL }")
     );
     assert!(
         drop_output
             .dts
             .contains("dragOver(grfKeyState: MODIFIERKEYS_FLAGS, pt: POINTL")
     );
-    assert!(
-        drop_output
-            .js
-            .contains("\"name\":\"Windows.Win32.Foundation.POINTL\",\"x86\":{\"size\":8")
-    );
+    assert!(pointl_js.contains("\"name\":\"Windows.Win32.Foundation.POINTL\",\"x86\":{\"size\":8"));
 
     let bind_ctx =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.System.Com", "IBindCtx")
             .expect("IBindCtx must exist");
     let bind_output = com::generate_com_interface_files(&bind_ctx, &win32_winmd())
         .expect("BIND_OPTS must project with an exact cbStruct initializer");
+    let bind_opts_js = bind_output
+        .extra_files
+        .iter()
+        .find(|(path, _)| path == "windows/win32/system/com/BIND_OPTS.js")
+        .map(|(_, content)| content.as_str())
+        .expect("canonical BIND_OPTS.js must be emitted");
+    let bind_opts_dts = bind_output
+        .extra_files
+        .iter()
+        .find(|(path, _)| path == "windows/win32/system/com/BIND_OPTS.d.ts")
+        .map(|(_, content)| content.as_str())
+        .expect("canonical BIND_OPTS.d.ts must be emitted");
     assert!(
-        bind_output
-            .dts
+        bind_opts_dts
             .contains("export declare function createBIND_OPTS(bytes?: Buffer): BIND_OPTS;")
+            && bind_output
+                .dts
+                .contains("export { createBIND_OPTS, type BIND_OPTS }")
             && bind_output
                 .dts
                 .contains("setBindOptions(pbindopts: BIND_OPTS): void;")
@@ -4772,8 +4819,7 @@ fn real_win32_pods_cover_value_pointer_out_and_inout_shapes() {
         bind_output.dts
     );
     assert!(
-        bind_output
-            .js
+        bind_opts_js
             .contains("\"initializers\":[{\"kind\":\"sizeOfLayout\",\"field\":\"cbStruct\"}]")
             && bind_output
                 .js
@@ -5233,8 +5279,13 @@ fn com_only_generation_emits_only_an_explicit_com_subpackage() {
     assert!(!output_dir.join("ITaskbarList3.js").exists());
     let com_index = fs::read_to_string(output_dir.join("com").join("index.js")).unwrap();
     assert!(
-        com_index
-            .contains("__exportLazy('ITaskbarList3', './windows/win32/ui/shell/ITaskbarList3.js')")
+        com_index.contains("() => require('./windows/win32/ui/shell/ITaskbarList3.js')")
+            && !com_index.contains("require(path)"),
+        "safe COM CJS barrel must use static require thunks for bundler compatibility:\n{com_index}"
+    );
+    assert!(
+        !com_index.contains("_com_runtime") && !com_index.contains("_nativeLayout_"),
+        "safe COM barrel must not leak internal runtime or POD layout symbols:\n{com_index}"
     );
     assert!(
         !com_index.contains("Unsafe"),
@@ -6760,5 +6811,295 @@ fn multi_interface_com_generation_does_not_leave_partial_output_on_projection_fa
     if output_dir.exists() {
         fs::remove_dir_all(&output_dir).expect("remove atomic COM test directory");
     }
+    remove_com_generation_lock(&output_dir);
+}
+
+#[test]
+fn shell_link_coclass_resolves_unicode_interface_and_generates_wrapper() {
+    if !win32_available() {
+        eprintln!("Skipping: Win32 winmd not available");
+        return;
+    }
+    let coclass =
+        com_metadata::parse_com_coclass(&win32_winmd(), "Windows.Win32.UI.Shell", "ShellLink")
+            .expect("ShellLink coclass metadata must parse")
+            .expect("ShellLink must be recognized as a COM coclass");
+    assert_eq!(coclass.clsid, "00021401-0000-0000-c000-000000000046");
+    assert_eq!(coclass.primary_interface.interface.name, "IShellLinkW");
+
+    let out = com::generate_com_coclass_files(&coclass, &win32_winmd())
+        .expect("ShellLink coclass must generate cleanly");
+    assert!(out.js.contains("class ShellLink extends IShellLinkW"));
+    assert!(
+        out.js
+            .contains("super(DynCom.coCreateInstance(CLSID_ShellLink, IID_IShellLinkW), _OWNED)")
+    );
+    assert!(
+        out.dts
+            .contains("export declare class ShellLink extends IShellLinkW")
+    );
+    assert!(
+        out.extra_files
+            .iter()
+            .any(|(path, _)| path == "windows/win32/storage/file-system/WIN32_FIND_DATAW.js")
+    );
+}
+
+#[test]
+fn generated_com_runtime_fixes_ref_leak_double_qi_dispose_and_async_sink_safety() {
+    use std::io::Write;
+
+    if !win32_available() {
+        eprintln!("Skipping: Win32 winmd not available");
+        return;
+    }
+    let coclass =
+        com_metadata::parse_com_coclass(&win32_winmd(), "Windows.Win32.UI.Shell", "TaskbarList")
+            .unwrap()
+            .unwrap();
+    let coclass_out = com::generate_com_coclass_files(&coclass, &win32_winmd()).unwrap();
+    let events = com_metadata::parse_com_interface(
+        &win32_winmd(),
+        "Windows.Win32.UI.Shell",
+        "IFileDialogEvents",
+    )
+    .unwrap();
+    let events_out = com::generate_com_interface_files(&events, &win32_winmd()).unwrap();
+
+    let runtime_js = coclass_out
+        .extra_files
+        .iter()
+        .find(|(path, _)| path == "_com_runtime.js")
+        .map(|(_, content)| content.as_str())
+        .expect("_com_runtime.js must be emitted");
+    let iface_js = coclass_out
+        .extra_files
+        .iter()
+        .find(|(path, _)| path == "windows/win32/ui/shell/ITaskbarList4.js")
+        .map(|(_, content)| content.as_str())
+        .expect("ITaskbarList4.js must be emitted");
+
+    let script = format!(
+        r#"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+
+let unhandled = 0;
+process.on('unhandledRejection', () => {{ unhandled++; }});
+
+let failBind = false;
+let coCreateCount = 0;
+let castCount = 0;
+let releaseCount = 0;
+let sinkDispatch = null;
+const signature = new Proxy({{}}, {{ get() {{ return () => signature; }} }});
+const fakeIface = {{
+  addBaseInterface() {{ return this; }},
+  addMethodAt() {{ return this; }},
+  method() {{ return {{ invoke() {{ return 0; }} }}; }},
+}};
+function makeHandle() {{
+  return {{
+    cast() {{ castCount++; return makeHandle(); }},
+    release() {{ releaseCount++; }},
+  }};
+}}
+const nativeRuntime = {{
+  __registerComProjection() {{}},
+  WinGuid: {{ parse: (v) => v }},
+  DynComMethodSig: function() {{ return signature; }},
+  DynCom: new Proxy({{
+    bindComObject() {{ if (failBind) throw new Error('bind-boom'); }},
+    coCreateInstance() {{ coCreateCount++; return makeHandle(); }},
+    registerIUnknownInterface: () => fakeIface,
+    createIUnknownSink(_iface, dispatch) {{ sinkDispatch = dispatch; return makeHandle(); }},
+  }}, {{ get(target, name) {{ return target[name] ?? (() => ({{}})); }} }}),
+}};
+
+const comRuntime = {{}};
+vm.runInNewContext({runtime_js}, {{
+  exports: comRuntime,
+  require: (spec) => spec === 'node:util' ? require('node:util') : nativeRuntime,
+}});
+const itb4 = {{}};
+vm.runInNewContext({iface_js}, {{
+  exports: itb4,
+  require: (spec) => spec.endsWith('_com_runtime.js') ? comRuntime : nativeRuntime,
+}});
+const tb = {{}};
+vm.runInNewContext({coclass_js}, {{
+  exports: tb,
+  require: (spec) => {{
+    if (spec.endsWith('_com_runtime.js')) return comRuntime;
+    if (spec.endsWith('ITaskbarList4.js')) return itb4;
+    return nativeRuntime;
+  }},
+}});
+const ev = {{}};
+vm.runInNewContext({events_js}, {{
+  exports: ev,
+  require: (spec) => spec.endsWith('_com_runtime.js') ? comRuntime : nativeRuntime,
+}});
+
+// 1. Coclass constructor performs single CoCreateInstance with ZERO redundant cast().
+coCreateCount = 0; castCount = 0; releaseCount = 0;
+const taskbar = new tb.TaskbarList();
+assert.equal(coCreateCount, 1);
+assert.equal(castCount, 0, 'coclass constructor must not double-QI');
+assert.equal(typeof taskbar[Symbol.dispose], 'function');
+taskbar[Symbol.dispose]();
+assert.equal(releaseCount, 1, 'Symbol.dispose must release underlying COM handle');
+
+// 2. Interface constructor still casts external handles and releases on bindComObject failure.
+castCount = 0; releaseCount = 0; failBind = true;
+assert.throws(() => new itb4.ITaskbarList4(makeHandle()), /bind-boom/);
+assert.equal(castCount, 1);
+assert.equal(releaseCount, 1, 'cast handle must be released when bindComObject throws in ctor');
+
+castCount = 0; releaseCount = 0;
+assert.throws(() => itb4.ITaskbarList4._fromNative(makeHandle()), /bind-boom/);
+assert.equal(castCount, 1);
+assert.equal(releaseCount, 1, 'cast handle must be released when bindComObject throws in _fromNative');
+
+castCount = 0; releaseCount = 0;
+assert.throws(() => tb.TaskbarList._fromNative(makeHandle()), /bind-boom/);
+assert.equal(castCount, 1);
+assert.equal(releaseCount, 1, 'cast handle must be released when bindComObject throws in coclass _fromNative');
+
+// 3. Interface wrapper [Symbol.dispose]() calls release().
+failBind = false; releaseCount = 0;
+const ifaceInst = itb4.ITaskbarList4._fromNative(makeHandle());
+assert.equal(typeof ifaceInst[Symbol.dispose], 'function');
+ifaceInst[Symbol.dispose]();
+assert.equal(releaseCount, 1);
+
+// 4. Generated implement() rejects async & generator handlers upfront.
+const baseHandlers = {{
+  onFileOk() {{ return 0; }},
+  onFolderChanging() {{ return 0; }},
+  onFolderChange() {{ return 0; }},
+  onSelectionChange() {{ return 0; }},
+  onShareViolation() {{ return 0; }},
+  onTypeChange() {{ return 0; }},
+  onOverwrite() {{ return 0; }},
+}};
+assert.throws(
+  () => ev.IFileDialogEvents.implementation({{ ...baseHandlers, onFileOk: async () => 0 }}),
+  {{ name: 'TypeError', message: /async\/generator/ }},
+);
+assert.throws(
+  () => ev.IFileDialogEvents.implementation({{ ...baseHandlers, onFileOk: function* () {{ yield 0; }} }}),
+  {{ name: 'TypeError', message: /async\/generator/ }},
+);
+assert.throws(
+  () => ev.IFileDialogEvents.implementation({{ ...baseHandlers, onFileOk: async function* () {{ yield 0; }} }}),
+  {{ name: 'TypeError', message: /async\/generator/ }},
+);
+
+// 5. Rejected native Promise & custom thenable returned synchronously are observed before throwing.
+let customObserved = false;
+ev.IFileDialogEvents.implement({{
+  ...baseHandlers,
+  onFileOk() {{ return Promise.reject(new Error('rejected-native-promise')); }},
+  onFolderChange() {{
+    return {{
+      then(_onFulfilled, onRejected) {{
+        customObserved = typeof onRejected === 'function';
+      }},
+    }};
+  }},
+}});
+assert.throws(() => sinkDispatch(3, {{}}), /must return synchronously/);
+assert.throws(() => sinkDispatch(5, {{}}), /must return synchronously/);
+assert.equal(customObserved, true, 'custom thenable rejection handler must be attached before throwing');
+
+setImmediate(() => {{
+  assert.equal(unhandled, 0, 'rejected Promise returned by sink handler must not trigger unhandledRejection');
+}});
+"#,
+        runtime_js = serde_json::to_string(runtime_js).unwrap(),
+        iface_js = serde_json::to_string(iface_js).unwrap(),
+        coclass_js = serde_json::to_string(&coclass_out.js).unwrap(),
+        events_js = serde_json::to_string(&events_out.js).unwrap(),
+    );
+    let mut child = Command::new("node")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn canonical_pod_dedup_across_interfaces_and_incremental_orders() {
+    if !win32_available() {
+        eprintln!("Skipping: Win32 winmd not available");
+        return;
+    }
+    let output_dir = std::env::temp_dir().join(format!(
+        "dynwinrt-codegen-com-pod-dedup-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&output_dir);
+    remove_com_generation_lock(&output_dir);
+
+    run_codegen_command(
+        &win32_winmd(),
+        Some("Windows.Win32.System.Ole"),
+        "IDropTarget",
+        &output_dir,
+    );
+    run_codegen_command(
+        &win32_winmd(),
+        Some("Windows.Win32.UI.Shell"),
+        "ITaskbarList3",
+        &output_dir,
+    );
+
+    let com_dir = output_dir.join("com");
+    assert!(com_dir.join("_com_runtime.js").is_file());
+    assert!(com_dir.join("windows/win32/foundation/POINTL.js").is_file());
+    assert!(com_dir.join("windows/win32/foundation/RECT.js").is_file());
+
+    let drop_target_js =
+        fs::read_to_string(com_dir.join("windows/win32/system/ole/IDropTarget.js")).unwrap();
+    assert!(!drop_target_js.contains("const _nativeLayout_POINTL = "));
+    assert!(drop_target_js.contains("exports.createPOINTL = createPOINTL;"));
+
+    let com_index_js = fs::read_to_string(com_dir.join("index.js")).unwrap();
+    assert!(com_index_js.contains("() => require('./windows/win32/foundation/POINTL.js')"));
+    assert!(com_index_js.contains("() => require('./windows/win32/foundation/RECT.js')"));
+    assert!(!com_index_js.contains("require(path)"));
+    assert!(!com_index_js.contains("_com_runtime"));
+    assert!(!com_index_js.contains("_nativeLayout_"));
+
+    let com_index_dts = fs::read_to_string(com_dir.join("index.d.ts")).unwrap();
+    let pointl_lines = com_index_dts
+        .lines()
+        .filter(|line| line.contains("createPOINTL"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        pointl_lines,
+        vec![
+            "export { createPOINTL, createPOINTLArray } from './windows/win32/foundation/POINTL.js';"
+        ],
+        "createPOINTL must be exported once from canonical POINTL module:\n{com_index_dts}"
+    );
+
+    fs::remove_dir_all(&output_dir).unwrap();
     remove_com_generation_lock(&output_dir);
 }

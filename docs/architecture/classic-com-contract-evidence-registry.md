@@ -731,8 +731,9 @@ manifest or runtime/API version change is needed for this data migration.
 
 Separately, PR1 raised the generated COM file-ownership manifest
 `com/.dynwinrt-com-manifest.json` from version 2 to version 3; borrowed-copy
-context effects introduced version 4, and version-2 typed copy recipes now
-require manifest version 5. This changes neither evidence IDs nor support
+context effects introduced version 4, version-2 typed copy recipes introduced
+version 5, and shared `_com_runtime.js` + canonical POD struct/union modules
+now require manifest version 6. This changes neither evidence IDs nor support
 counts. Generated safe
 classes must register descriptors for the public runtime `/com` `projectAs`
 entrypoint and typed `IMMDevice.activate` through private `/com/unsafe`

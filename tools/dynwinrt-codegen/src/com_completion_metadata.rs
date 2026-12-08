@@ -63,8 +63,20 @@ pub struct AudioCompletionFacts {
 }
 
 pub fn parse_audio_completion(winmd_paths: &str) -> Result<AudioCompletionFacts, String> {
-    let index = crate::meta::load_index(winmd_paths)
-        .ok_or("Cannot load metadata for native audio completion")?;
+    let index =
+        load_cached_index(winmd_paths).ok_or("Cannot load metadata for native audio completion")?;
+    parse_audio_completion_from_index(&index)
+}
+
+pub fn parse_audio_completion_with_session(
+    session: &crate::meta::MetadataSession,
+) -> Result<AudioCompletionFacts, String> {
+    parse_audio_completion_from_index(session.index())
+}
+
+fn parse_audio_completion_from_index(
+    index: &reader::Index,
+) -> Result<AudioCompletionFacts, String> {
     let definitions = index.get(AUDIO_NAMESPACE, "Apis").collect::<Vec<_>>();
     let candidates = definitions
         .iter()
@@ -96,7 +108,7 @@ pub fn parse_audio_completion(winmd_paths: &str) -> Result<AudioCompletionFacts,
             }
             Ok(RawComParam {
                 name: param.name().into(),
-                typ: map_raw_com_type(typ, &index),
+                typ: map_raw_com_type(typ, index),
                 direction: raw_param_direction(param.flags()),
                 optional: param
                     .flags()
@@ -111,7 +123,7 @@ pub fn parse_audio_completion(winmd_paths: &str) -> Result<AudioCompletionFacts,
         })
         .collect::<Result<Vec<_>, String>>()?;
     let interface = |name: &str, namespace: &str| {
-        parse_com_interface_from_index(&index, namespace, name)
+        parse_com_interface_from_index(index, namespace, name)
             .ok_or_else(|| format!("Missing native completion interface {namespace}.{name}"))
     };
     Ok(AudioCompletionFacts {
@@ -124,7 +136,7 @@ pub fn parse_audio_completion(winmd_paths: &str) -> Result<AudioCompletionFacts,
             calling_convention: method.calling_convention().into(),
             is_static: signature.flags == windows_metadata::MethodCallAttributes::default(),
             params,
-            return_type: map_raw_com_type(&signature.return_type, &index),
+            return_type: map_raw_com_type(&signature.return_type, index),
             semantic_hresult: method.has_attribute("CanReturnMultipleSuccessValuesAttribute"),
         },
         handler: interface(HANDLER_NAME, AUDIO_NAMESPACE)?,

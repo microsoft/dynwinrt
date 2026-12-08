@@ -35,8 +35,7 @@ pub(super) fn project(storage: ValidatedStorage) -> Result<ProjectedBorrowedStor
                 .operations
                 .iter()
                 .map(|op| ProjectedBorrowedOperation {
-                    name: op.api.name(),
-                    runtime_method: op.api.name(),
+                    op: op.api,
                     arguments: match op.arguments {
                         InputKind::None => CopyArguments::None,
                         InputKind::Bytes => CopyArguments::Bytes,
@@ -142,8 +141,11 @@ mod tests {
                 );
                 assert!(generate_complete_com_interface_files(&metadata, &paths).is_ok());
             }
-            let mut projected = super::super::project_com_interface(&metadata, &paths).unwrap();
-            let copy = projected
+            let projected = super::super::project_com_interface(&metadata, &paths).unwrap();
+            let mut js_projected =
+                crate::codegen::com::javascript::overloads::finalize_js_interface(&projected)
+                    .unwrap();
+            let copy = js_projected
                 .borrowed_storage
                 .as_mut()
                 .unwrap()
@@ -152,7 +154,8 @@ mod tests {
                 .unwrap();
             copy.operations[0].name = "renamedTransaction";
             let rendered =
-                crate::codegen::com::javascript::render::render_com_interface(&projected).unwrap();
+                crate::codegen::com::javascript::render::render_com_interface(&js_projected)
+                    .unwrap();
             assert!(rendered.js.contains(" renamedTransaction("));
             assert!(rendered.dts.contains(" renamedTransaction("));
             assert!(!rendered.js.contains("asPointerBigint"));

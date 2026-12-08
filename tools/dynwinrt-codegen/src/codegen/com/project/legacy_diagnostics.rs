@@ -9,13 +9,13 @@ use crate::com_metadata::{ComEnumValue, ComInterfaceMeta, MethodMeta, ParamDirec
 use crate::types::TypeMeta;
 
 use super::super::ir::{
-    ActivationPlan, ComParamDirection, ComReturnConvention, ComType, OverloadDispatch,
-    OverloadInfo, ProjectedComEnum, ProjectedComEnumMember, ProjectedComInterface,
-    ProjectedComMethod, ProjectedComMethodKind, ProjectedComParam, ProjectedComResult,
-    ProjectedEnumValue, ResultConversion, ResultSource, StringBufferPlan, StringEncoding,
-    UnsupportedComType, dispatch_shape,
+    ActivationPlan, ComParamDirection, ComReturnConvention, ComType, ProjectedComEnum,
+    ProjectedComEnumMember, ProjectedComInterface, ProjectedComMethod, ProjectedComMethodKind,
+    ProjectedComParam, ProjectedComResult, ProjectedEnumValue, ResultConversion, ResultSource,
+    StringBufferPlan, StringEncoding, UnsupportedComType,
 };
 use super::super::javascript::naming::camel_case;
+use super::super::javascript::overloads::dispatch_shape;
 use super::interop::resolve_projected_default_iid;
 use super::legacy_types::{
     is_scalar_in_out, is_supported_direct_return, project_enum_underlying, project_type,
@@ -24,15 +24,16 @@ use super::legacy_types::{
 fn project_legacy_interface(
     meta: &ComInterfaceMeta,
     winmd_paths: &str,
+    session: Option<&crate::meta::MetadataSession>,
 ) -> Result<ProjectedComInterface, String> {
-    let interop_target = detect_interop_target(meta, winmd_paths)?;
+    let interop_target = detect_interop_target(meta, winmd_paths, session)?;
     let methods = meta
         .interface
         .methods
         .iter()
         .map(|method| project_method(meta, method, interop_target.as_ref()))
         .collect::<Result<Vec<_>, _>>()?;
-    let methods = group_overloads(methods, &meta.interface.name)?;
+    validate_legacy_js_overloads(&methods, &meta.interface.name)?;
     let activation = if let Some((class_name, class_namespace, target_iid)) = interop_target {
         ActivationPlan::WinRtFactory {
             class_name,
@@ -93,8 +94,9 @@ fn project_legacy_interface(
 pub(super) fn diagnostic_preflight(
     meta: &ComInterfaceMeta,
     winmd_paths: &str,
+    session: Option<&crate::meta::MetadataSession>,
 ) -> Result<(), String> {
-    project_legacy_interface(meta, winmd_paths).map(drop)
+    project_legacy_interface(meta, winmd_paths, session).map(drop)
 }
 
 #[cfg(test)]
@@ -102,7 +104,7 @@ pub(in crate::codegen::com) fn project_com_interface_for_test(
     meta: &ComInterfaceMeta,
     winmd_paths: &str,
 ) -> Result<ProjectedComInterface, String> {
-    project_legacy_interface(meta, winmd_paths)
+    project_legacy_interface(meta, winmd_paths, None)
 }
 
 /// Counts the JS-surfaced ("input" direction) parameters of a method — this
@@ -131,27 +133,24 @@ fn input_arity(method: &ProjectedComMethod) -> usize {
 /// diagnostic naming the interface, method, and reason, rather than silently
 /// keeping only the last-declared overload (the pre-existing bug) or
 /// guessing at a heuristic disambiguation.
-fn group_overloads(
-    methods: Vec<ProjectedComMethod>,
+fn validate_legacy_js_overloads(
+    methods: &[ProjectedComMethod],
     interface_name: &str,
-) -> Result<Vec<ProjectedComMethod>, String> {
-    // Preserve first-seen order of each public name so `.d.ts`/`.js` render
-    // overload signatures contiguously even if metadata interleaves them with
-    // other members.
+) -> Result<(), String> {
     let mut order: Vec<String> = Vec::new();
     let mut groups: std::collections::HashMap<String, Vec<usize>> =
         std::collections::HashMap::new();
     for (index, method) in methods.iter().enumerate() {
+        let name = camel_case(&method.name);
         groups
-            .entry(method.camel_name.clone())
+            .entry(name.clone())
             .or_insert_with(|| {
-                order.push(method.camel_name.clone());
+                order.push(name);
                 Vec::new()
             })
             .push(index);
     }
 
-    let mut overloads: Vec<Option<OverloadInfo>> = vec![None; methods.len()];
     for name in &order {
         let indices = &groups[name];
         if indices.len() < 2 {
@@ -188,11 +187,6 @@ fn group_overloads(
 
         for (arity, bucket) in arity_buckets {
             if bucket.len() == 1 {
-                overloads[bucket[0]] = Some(OverloadInfo {
-                    public_name: name.clone(),
-                    impl_name: format!("_{name}_{}", methods[bucket[0]].vtable_index),
-                    dispatch: OverloadDispatch::Arity,
-                });
                 continue;
             }
             let key_param_index = (0..arity).find(|&key_index| {
@@ -216,30 +210,11 @@ fn group_overloads(
                     bucket.len()
                 ));
             };
-            for &index in &bucket {
-                let (_, param) = input_params_of(&methods[index])[key_param_index];
-                let shape =
-                    dispatch_shape(&param.typ).expect("validated distinguishable shape above");
-                overloads[index] = Some(OverloadInfo {
-                    public_name: name.clone(),
-                    impl_name: format!("_{name}_{}", methods[index].vtable_index),
-                    dispatch: OverloadDispatch::ArityAndShape {
-                        key_param_index,
-                        shape,
-                    },
-                });
-            }
+            let _ = key_param_index;
         }
     }
 
-    Ok(methods
-        .into_iter()
-        .zip(overloads)
-        .map(|(mut method, overload)| {
-            method.overload = overload;
-            method
-        })
-        .collect())
+    Ok(())
 }
 
 fn input_params_of(method: &ProjectedComMethod) -> Vec<(usize, &ProjectedComParam)> {
@@ -480,7 +455,6 @@ fn project_method(
 
     Ok(ProjectedComMethod {
         name: method.name.clone(),
-        camel_name: camel_case(&method.name),
         vtable_index: method.vtable_index,
         params,
         return_convention,
@@ -490,7 +464,6 @@ fn project_method(
         shared_counts: Vec::new(),
         kind,
         doc: method.doc.clone(),
-        overload: None,
     })
 }
 
@@ -762,6 +735,7 @@ fn dynamic_iid_param_indices(method: &MethodMeta) -> Option<(usize, usize)> {
 fn detect_interop_target(
     meta: &ComInterfaceMeta,
     winmd_paths: &str,
+    session: Option<&crate::meta::MetadataSession>,
 ) -> Result<Option<(String, String, String)>, String> {
     if !meta.interface.name.ends_with("Interop")
         || !meta.interface.methods.iter().any(|method| {
@@ -779,7 +753,9 @@ fn detect_interop_target(
         .strip_suffix("Interop")
         .unwrap_or(stripped_i)
         .to_string();
-    let Some((namespace, _, iid)) = resolve_projected_default_iid(winmd_paths, &class_name) else {
+    let Some((namespace, _, iid)) =
+        resolve_projected_default_iid(winmd_paths, session, &class_name)
+    else {
         return Err(format!(
             "Classic-COM interop generator: cannot resolve default IID for the projected \
              WinRT runtime class `{class_name}` (derived from `{}`). \
@@ -877,7 +853,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            project_legacy_interface(&interface(method), "")
+            project_legacy_interface(&interface(method), "", None)
                 .unwrap_err()
                 .contains("raw-pointer fallback is not allowed")
         );
@@ -907,7 +883,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            project_legacy_interface(&interface(method), "")
+            project_legacy_interface(&interface(method), "", None)
                 .unwrap_err()
                 .contains("untyped pointer output")
         );
@@ -934,7 +910,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            project_legacy_interface(&interface(method), "")
+            project_legacy_interface(&interface(method), "", None)
                 .unwrap_err()
                 .contains("BSTR output has no ownership projection")
         );

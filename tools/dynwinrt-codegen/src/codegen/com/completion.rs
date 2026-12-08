@@ -121,7 +121,6 @@ fn project(facts: &AudioCompletionFacts) -> Result<ProjectedNativeCompletion, St
     validate_audio_completion(facts)?;
     Ok(ProjectedNativeCompletion {
         namespace: AUDIO_NAMESPACE,
-        function_name: "activateAudioInterfaceAsync",
         version: 1,
         kind: "audio-activation",
         library: facts.start.dll.clone(),
@@ -163,14 +162,26 @@ fn project(facts: &AudioCompletionFacts) -> Result<ProjectedNativeCompletion, St
 }
 
 pub fn generate_audio_completion_files(winmd_paths: &str) -> Result<ComGeneratedOutput, String> {
-    let facts = parse_audio_completion(winmd_paths)?;
+    generate_audio_completion_files_with_session(winmd_paths, None)
+}
+
+pub fn generate_audio_completion_files_with_session(
+    winmd_paths: &str,
+    session: Option<&crate::meta::MetadataSession>,
+) -> Result<ComGeneratedOutput, String> {
+    let facts = if let Some(session) = session {
+        parse_audio_completion_with_session(session)?
+    } else {
+        parse_audio_completion(winmd_paths)?
+    };
     let projected = project(&facts)?;
-    let mut output = super::javascript::render::render_native_completion(&projected)?;
+    let js_projected = super::javascript::overloads::finalize_js_native_completion(projected);
+    let mut output = super::javascript::render::render_native_completion(&js_projected)?;
     // Validate and emit every method of each result projection. A partially
     // supported result type must not become a safe entry point.
     let mut extras = std::collections::BTreeMap::new();
     for target in &facts.targets {
-        let files = super::generate_com_interface_files(target, winmd_paths)?;
+        let files = super::generate_com_interface_files_with_session(target, winmd_paths, session)?;
         let module =
             super::canonical_module_path(&target.interface.namespace, &target.interface.name)?;
         extras.insert(format!("{module}.js"), files.js);
@@ -196,7 +207,6 @@ mod tests {
     fn native_completion_projection_and_rendering_have_explicit_roles() {
         let plan = ProjectedNativeCompletion {
             namespace: AUDIO_NAMESPACE,
-            function_name: "renamedActivation",
             version: 1,
             kind: "audio-activation",
             library: "MMDevAPI.dll".into(),
@@ -245,7 +255,11 @@ mod tests {
             serde_json::json!(["hresult", "nullable-owned-interface"])
         );
         assert!(descriptor.get("function_name").is_none());
-        let rendered = super::super::javascript::render::render_native_completion(&plan).unwrap();
+        let mut js_plan = super::super::javascript::overloads::finalize_js_native_completion(plan);
+        assert_eq!(js_plan.function_name, "activateAudioInterfaceAsync");
+        js_plan.function_name = "renamedActivation".into();
+        let rendered =
+            super::super::javascript::render::render_native_completion(&js_plan).unwrap();
         assert!(
             rendered
                 .js

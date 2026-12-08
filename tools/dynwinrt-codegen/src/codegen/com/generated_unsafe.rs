@@ -44,8 +44,9 @@ pub struct Stage2Coverage {
 
 pub fn measure_stage2_coverage(winmd_paths: &str) -> Result<Stage2Coverage, String> {
     let metadata = metadata_set_identity_for_paths(winmd_paths)?;
-    let mut interfaces = crate::com_metadata::parse_all_com_interfaces(winmd_paths)
-        .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd_paths}"))?
+    let session = crate::meta::MetadataSession::open(winmd_paths)
+        .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd_paths}"))?;
+    let mut interfaces = crate::com_metadata::parse_all_com_interfaces_with_session(&session)
         .into_iter()
         .filter(|interface| {
             (interface.is_iunknown_rooted || interface.interface.name.ends_with("Interop"))
@@ -68,7 +69,7 @@ pub fn measure_stage2_coverage(winmd_paths: &str) -> Result<Stage2Coverage, Stri
         runtime_blocked_methods: 0,
     };
     for interface in &interfaces {
-        if super::generate_complete_com_interface_files(interface, winmd_paths).is_ok() {
+        if super::evaluate_complete_js_interface(interface, winmd_paths, Some(&session)).is_ok() {
             continue;
         }
         let methods = classify_interface_methods(interface)?;
@@ -669,7 +670,7 @@ fn render_unsafe_class(
 ) -> Result<(String, String), String> {
     let raw_runtime_import = serde_json::to_string(
         &super::javascript::render::com_raw_runtime_import_name_for_depth(
-            super::canonical_namespace_depth(&meta.interface.namespace) + 1,
+            super::javascript::layout::canonical_namespace_depth(&meta.interface.namespace) + 1,
         ),
     )
     .map_err(|error| error.to_string())?;

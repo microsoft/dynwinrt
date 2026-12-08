@@ -1,7 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 use windows_metadata::{HasAttributes, reader};
@@ -608,12 +611,52 @@ pub struct ComEnumMeta {
     pub is_flags: bool,
 }
 
+type CachedIndexKey = Vec<(String, u64, Option<SystemTime>)>;
+
+fn index_cache_key(winmd_paths: &str) -> Option<CachedIndexKey> {
+    let mut key = Vec::new();
+    for raw in winmd_paths
+        .split(';')
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        let path = Path::new(raw);
+        let metadata = std::fs::metadata(path).ok()?;
+        let canonical = path
+            .canonicalize()
+            .map(|canonical| canonical.to_string_lossy().to_string())
+            .unwrap_or_else(|_| raw.to_string());
+        key.push((canonical, metadata.len(), metadata.modified().ok()));
+    }
+    (!key.is_empty()).then_some(key)
+}
+
+pub(crate) fn load_cached_index(winmd_paths: &str) -> Option<Arc<reader::Index>> {
+    static CACHE: OnceLock<Mutex<HashMap<CachedIndexKey, Arc<reader::Index>>>> = OnceLock::new();
+    let Some(key) = index_cache_key(winmd_paths) else {
+        return crate::meta::load_index(winmd_paths).map(Arc::new);
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(index) = guard.get(&key)
+    {
+        return Some(Arc::clone(index));
+    }
+    let loaded = Arc::new(crate::meta::load_index(winmd_paths)?);
+    if let Ok(mut guard) = cache.lock() {
+        return Some(Arc::clone(
+            guard.entry(key).or_insert_with(|| Arc::clone(&loaded)),
+        ));
+    }
+    Some(loaded)
+}
+
 pub fn parse_com_interface(
     winmd_paths: &str,
     namespace: &str,
     name: &str,
 ) -> Option<ComInterfaceMeta> {
-    let index = crate::meta::load_index(winmd_paths)?;
+    let index = load_cached_index(winmd_paths)?;
     parse_com_interface_from_index(&index, namespace, name)
 }
 
@@ -626,15 +669,23 @@ pub fn parse_com_interface_with_session(
 }
 
 pub fn parse_all_com_interfaces(winmd_paths: &str) -> Option<Vec<ComInterfaceMeta>> {
-    let index = crate::meta::load_index(winmd_paths)?;
-    Some(
-        index
-            .all()
-            .filter_map(|definition| {
-                parse_com_interface_from_index(&index, definition.namespace(), definition.name())
-            })
-            .collect(),
-    )
+    let index = load_cached_index(winmd_paths)?;
+    Some(parse_all_com_interfaces_from_index(&index))
+}
+
+pub fn parse_all_com_interfaces_with_session(
+    session: &crate::meta::MetadataSession,
+) -> Vec<ComInterfaceMeta> {
+    parse_all_com_interfaces_from_index(session.index())
+}
+
+fn parse_all_com_interfaces_from_index(index: &reader::Index) -> Vec<ComInterfaceMeta> {
+    index
+        .all()
+        .filter_map(|definition| {
+            parse_com_interface_from_index(index, definition.namespace(), definition.name())
+        })
+        .collect()
 }
 
 pub fn parse_com_coclass(
@@ -642,7 +693,7 @@ pub fn parse_com_coclass(
     namespace: &str,
     name: &str,
 ) -> Result<Option<ComCoclassMeta>, String> {
-    let Some(index) = crate::meta::load_index(winmd_paths) else {
+    let Some(index) = load_cached_index(winmd_paths) else {
         return Ok(None);
     };
     parse_com_coclass_from_index(&index, namespace, name)
@@ -657,7 +708,7 @@ pub fn parse_com_coclass_with_session(
 }
 
 pub fn parse_com_enum(winmd_paths: &str, namespace: &str, name: &str) -> Option<ComEnumMeta> {
-    let index = crate::meta::load_index(winmd_paths)?;
+    let index = load_cached_index(winmd_paths)?;
     let def = index.get(namespace, name).next()?;
     parse_com_enum_def(&def)
 }
@@ -916,6 +967,36 @@ fn parse_com_coclass_from_index(
                 .filter(|interface| interface.is_iunknown_rooted)
         })
         .collect::<Vec<_>>();
+    if associated_interfaces.is_empty() {
+        // Win32Metadata omits InterfaceImpl rows on coclasses and uses ANSI/Unicode
+        // sibling interfaces (for example `IShellLinkA` / `IShellLinkW` for `ShellLink`).
+        // Fall back to the Unicode `W` family only when metadata proves an actual
+        // `(I<Name>A, I<Name>W)` pair exists in the same namespace.
+        let ansi_sibling = format!("I{name}A");
+        let wide_base = format!("I{name}W");
+        let has_ansi_sibling = index.get(namespace, &ansi_sibling).any(|candidate| {
+            candidate
+                .flags()
+                .contains(windows_metadata::TypeAttributes::Interface)
+                && interface_is_classic_com_candidate(index, namespace, candidate.name())
+        });
+        if has_ansi_sibling {
+            associated_interfaces = index
+                .all()
+                .filter(|candidate| {
+                    candidate.namespace() == namespace
+                        && candidate
+                            .flags()
+                            .contains(windows_metadata::TypeAttributes::Interface)
+                        && unicode_pair_coclass_match(candidate.name(), &wide_base)
+                })
+                .filter_map(|candidate| {
+                    parse_com_interface_from_index(index, namespace, candidate.name())
+                        .filter(|interface| interface.is_iunknown_rooted)
+                })
+                .collect::<Vec<_>>();
+        }
+    }
     associated_interfaces.sort_by(|left, right| {
         left.own_methods_start
             .cmp(&right.own_methods_start)
@@ -933,6 +1014,12 @@ fn parse_com_coclass_from_index(
         primary_interface,
         associated_interfaces,
     }))
+}
+
+fn unicode_pair_coclass_match(interface_name: &str, wide_base: &str) -> bool {
+    interface_name
+        .strip_prefix(wide_base)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn select_primary_coclass_interface(
@@ -4273,6 +4360,17 @@ fn map_com_type(typ: &windows_metadata::Type, index: &reader::Index) -> TypeMeta
                     };
                 }
             }
+            if name.namespace.is_empty() && name.generics.is_empty() {
+                // Nested Win32 structs/unions (e.g. `_Anonymous_e__Union`) have an empty
+                // namespace in ECMA-335 metadata and are absent from top-level `index.get`.
+                // `map_raw_com_type` resolves nested layouts directly; return the identical
+                // fallback `TypeMeta` here without triggering noisy WinRT stderr warnings.
+                return TypeMeta::Interface {
+                    namespace: String::new(),
+                    name: name.name.clone(),
+                    iid: String::new(),
+                };
+            }
             crate::meta::map_winmd_type_with_generics(typ, index, &[])
         }
         _ => crate::meta::map_winmd_type_with_generics(typ, index, &[]),
@@ -4573,7 +4671,21 @@ pub fn find_runtime_class_default_iid(
     winmd_paths: &str,
     simple_name: &str,
 ) -> Option<(String, String, String)> {
-    let index = crate::meta::load_index(winmd_paths)?;
+    let index = load_cached_index(winmd_paths)?;
+    find_runtime_class_default_iid_from_index(&index, simple_name)
+}
+
+pub fn find_runtime_class_default_iid_with_session(
+    session: &crate::meta::MetadataSession,
+    simple_name: &str,
+) -> Option<(String, String, String)> {
+    find_runtime_class_default_iid_from_index(session.index(), simple_name)
+}
+
+fn find_runtime_class_default_iid_from_index(
+    index: &reader::Index,
+    simple_name: &str,
+) -> Option<(String, String, String)> {
     let mut found = None;
     let mut collision = false;
     for def in index.all() {

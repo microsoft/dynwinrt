@@ -349,7 +349,11 @@ pub(super) fn wrap_arg_js(typ: &ComType, variable: &str) -> String {
     }
 }
 
-pub(super) fn unwrap_result_js(result: &ProjectedComResult, expression: &str) -> String {
+pub(super) fn unwrap_result_js(
+    result: &ProjectedComResult,
+    expression: &str,
+    self_identity: (&str, &str),
+) -> String {
     match &result.conversion {
         ResultConversion::Bstr => format!("DynCom.takeBstr({expression})"),
         ResultConversion::CoTaskMemString(StringEncoding::Wide) => {
@@ -376,7 +380,7 @@ pub(super) fn unwrap_result_js(result: &ProjectedComResult, expression: &str) ->
             let ComType::TypedBuffer { element } = &result.typ else {
                 unreachable!("plain array result requires a typed-buffer result")
             };
-            unwrap_array_result_js(element, None, expression)
+            unwrap_array_result_js(element, None, expression, self_identity)
         }
         ResultConversion::EnumeratorArray { interface } => {
             let (element, projected_interface) = projected_array_parts(&result.typ);
@@ -384,6 +388,7 @@ pub(super) fn unwrap_result_js(result: &ProjectedComResult, expression: &str) ->
                 element,
                 interface.as_ref().or(projected_interface),
                 expression,
+                self_identity,
             )
         }
         ResultConversion::OwningArray { interface } => {
@@ -392,6 +397,7 @@ pub(super) fn unwrap_result_js(result: &ProjectedComResult, expression: &str) ->
                 element,
                 interface.as_ref().or(projected_interface),
                 expression,
+                self_identity,
             )
         }
         ResultConversion::Variant => format!("DynCom.takeVariant({expression})"),
@@ -526,11 +532,17 @@ fn unwrap_array_result_js(
     element: &ComType,
     interface: Option<&super::super::ir::ProjectedInterfaceRef>,
     expression: &str,
+    self_identity: (&str, &str),
 ) -> String {
     if let Some(interface) = interface {
+        let iface_expr =
+            if interface.namespace == self_identity.0 && interface.name == self_identity.1 {
+                interface.name.clone()
+            } else {
+                format!("_get_{}()", interface.name)
+            };
         return format!(
-            "Array.from(DynCom.takeComArray({expression}), value => {{ try {{ return {}._fromNative(value); }} finally {{ value.release(); }} }})",
-            interface.name
+            "Array.from(DynCom.takeComArray({expression}), value => {{ try {{ return {iface_expr}._fromNative(value); }} finally {{ value.release(); }} }})"
         );
     }
     match element {
