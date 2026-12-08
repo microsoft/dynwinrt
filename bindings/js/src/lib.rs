@@ -8,10 +8,11 @@ include!(concat!(env!("OUT_DIR"), "\\native_class_tag.rs"));
 
 mod com;
 pub use com::{
-  initialize_com, DynCom, DynComDispatchInvokeResult, DynComDispatchParams, DynComExcepInfo,
-  DynComInterface, DynComMethodHandle, DynComMethodSig, DynComNativeStruct,
-  DynComNativeStructArray, DynComNativeUnion, DynComPropVariant, DynComSafeArray,
-  DynComSafeArrayBound, DynComType, DynComUnsafe, DynComUnsafeInterface, DynComVariant,
+  co_uninitialize, enter_com_apartment, initialize_com, DynCom, DynComApartment,
+  DynComDispatchInvokeResult, DynComDispatchParams, DynComExcepInfo, DynComInterface,
+  DynComMethodHandle, DynComMethodSig, DynComNativeStruct, DynComNativeStructArray,
+  DynComNativeUnion, DynComPropVariant, DynComSafeArray, DynComSafeArrayBound, DynComSink,
+  DynComType, DynComUnsafe, DynComUnsafeInterface, DynComVariant,
 };
 mod com_raw;
 pub use com_raw::{
@@ -97,8 +98,8 @@ mod benchmarks;
 pub use benchmarks::{RustStaticBench, StaticObj, StaticUri};
 mod direct_callback;
 pub(crate) use direct_callback::{
-  create_direct_callback_resources, invoke_direct_js_callback, invoke_direct_js_callback_catching,
-  napi_status, DirectJsCallback,
+  create_direct_callback_resources, invoke_direct_js_callback_catching, napi_status,
+  DirectJsCallback,
 };
 mod winrt_delegate;
 pub use winrt_delegate::DynWinRtDelegate;

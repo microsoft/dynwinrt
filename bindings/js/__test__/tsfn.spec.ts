@@ -412,7 +412,7 @@ if (!hasTestHooks) {
     })
 
     t.is(code, 0, `${stdout}\n${stderr}`)
-    t.regex(stdout, /com-sink-uncaught:COM sink callback failure;hr:-2147467259/)
+    t.regex(stdout, /com-sink-caught:.*COM sink callback failure;hr:-2147467259/)
   })
 
   test.serial('same-thread delegate dispatch preserves AsyncLocalStorage context', async (t) => {
@@ -971,5 +971,46 @@ if (!hasTestHooks) {
     })
     t.is(exitCode, 0, stderr)
     t.regex(stdout, /element-factory-worker-ok/)
+  })
+
+  test.serial('test-hooks DynCom.createTestHwnd is thread-local and cleans up on Worker exit', async (t) => {
+    const { Worker } = await import('node:worker_threads')
+    const { DynWin32, DynWin32Function } = createRequire(import.meta.url)('../dist/win32-unsafe.js') as {
+      DynWin32: { handle(v: bigint): unknown; toNumber(v: unknown): number }
+      DynWin32Function: { bind(spec: unknown): { invoke(args: unknown[]): { returnValue: unknown } } }
+    }
+    const isWindow = DynWin32Function.bind({
+      dll: 'user32.dll',
+      entryPoint: 'IsWindow',
+      parameters: [{ type: 'handle', direction: 'in' }],
+      returnType: 'i32',
+    })
+    const runtimePath = fileURLToPath(new URL('../dist/index.js', import.meta.url))
+    const workerCode = `
+      const { parentPort, workerData } = require('node:worker_threads');
+      const native = require(workerData.runtimePath);
+      const hwnd = native.DynCom.createTestHwnd();
+      parentPort.postMessage(hwnd.toString());
+    `
+    const workerHwnd = await new Promise<bigint>((resolve, reject) => {
+      let hwndStr = '0'
+      const worker = new Worker(workerCode, { eval: true, workerData: { runtimePath } })
+      worker.once('message', (msg: string) => {
+        hwndStr = msg
+      })
+      worker.once('error', reject)
+      worker.once('exit', (code) => {
+        if (code !== 0) reject(new Error(`worker exited with ${code}`))
+        else resolve(BigInt(hwndStr))
+      })
+    })
+    t.not(workerHwnd, 0n)
+    t.is(DynWin32.toNumber(isWindow.invoke([DynWin32.handle(workerHwnd)]).returnValue), 0)
+
+    const native = runtime as { DynCom: { createTestHwnd(): bigint } }
+    const mainHwnd = native.DynCom.createTestHwnd()
+    t.not(mainHwnd, 0n)
+    t.not(mainHwnd, workerHwnd)
+    t.not(DynWin32.toNumber(isWindow.invoke([DynWin32.handle(mainHwnd)]).returnValue), 0)
   })
 }

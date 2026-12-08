@@ -100,7 +100,7 @@ fn com_argument_containers_pin_later_poison_after_originals_are_released() {
   let mut fixture = CopyFixture::default();
   let mut value = media(&fixture);
   let mut alias = media(&fixture);
-  let admission = admit_com_inputs(&[&alias]).unwrap();
+  let admission = admit_com_inputs(None, &[&alias]).unwrap();
   let containers = containers(&alias);
   let mut variant_only = DynComVariant::unknown(Some(&alias)).unwrap();
   let mut array_only = DynComSafeArray::unknown(vec![&alias], None).unwrap();
@@ -112,7 +112,11 @@ fn com_argument_containers_pin_later_poison_after_originals_are_released() {
   value.release().unwrap();
   alias.release().unwrap();
   fixture.release_owners();
-  assert!(admission.check().unwrap_err().reason.contains("poisoned"));
+  assert!(admission
+    .check(None)
+    .unwrap_err()
+    .reason
+    .contains("poisoned"));
   drop(admission);
   assert!(!fixture.events().contains(&"drop.media".to_string()));
   for container in &containers {

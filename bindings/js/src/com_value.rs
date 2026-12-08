@@ -16,6 +16,7 @@ pub(crate) struct ComValueState {
   payload: ComPayload,
   apartment: Option<ComApartmentBinding>,
   inputs: Option<com_input::InputBindings>,
+  sink_control: Option<std::sync::Arc<dynwinrt::com::ComSinkControl>>,
 }
 
 #[derive(Default)]
@@ -280,7 +281,7 @@ impl Drop for NativePointerOwner {
 pub(crate) struct ComApartmentBinding {
   owner_thread: std::thread::ThreadId,
   context: ComContextSlot,
-  identity_error: Option<String>,
+  identity_error: Option<(Option<i32>, String)>,
 }
 
 type ComContextSlot = std::rc::Rc<std::cell::RefCell<Option<dynwinrt::com::borrowed::Identity>>>;
@@ -293,6 +294,27 @@ thread_local! {
   static COM_CONTEXT_SLOTS: std::cell::RefCell<std::collections::HashMap<usize,
     std::rc::Weak<std::cell::RefCell<Option<dynwinrt::com::borrowed::Identity>>>>> =
     std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn throw_optional_hresult(
+  env: Option<napi::Env>,
+  hresult: Option<i32>,
+  message: String,
+) -> napi::Error {
+  match (env, hresult) {
+    (Some(env), Some(hr)) => crate::winrt_error::throw_payload(
+      env,
+      crate::winrt_error::WinRtErrorPayload::from_hresult(hr, message),
+    ),
+    _ => napi::Error::from_reason(message),
+  }
+}
+
+fn throw_dynwinrt_opt(env: Option<napi::Env>, error: dynwinrt::Error) -> napi::Error {
+  match env {
+    Some(env) => crate::winrt_error::throw_dynwinrt(env, error),
+    None => napi::Error::from_reason(error.message()),
+  }
 }
 
 impl ComApartmentBinding {
@@ -312,10 +334,13 @@ impl ComApartmentBinding {
       return Self {
         owner_thread,
         context: Default::default(),
-        identity_error: Some(format!(
-          "COM canonical identity is unavailable (HRESULT 0x{:08X}, null={})",
-          hr.0 as u32,
-          pointer.is_null()
+        identity_error: Some((
+          hr.is_err().then_some(hr.0),
+          format!(
+            "COM canonical identity is unavailable (HRESULT 0x{:08X}, null={})",
+            hr.0 as u32,
+            pointer.is_null()
+          ),
         )),
       };
     }
@@ -339,8 +364,12 @@ impl ComApartmentBinding {
   }
 
   pub(crate) fn ensure_identity(&self) -> napi::Result<()> {
-    if let Some(error) = &self.identity_error {
-      return Err(napi::Error::from_reason(error.clone()));
+    self.ensure_identity_opt(None)
+  }
+
+  pub(crate) fn ensure_identity_opt(&self, env: Option<napi::Env>) -> napi::Result<()> {
+    if let Some((hresult, message)) = &self.identity_error {
+      return Err(throw_optional_hresult(env, *hresult, message.clone()));
     }
     Ok(())
   }
@@ -359,17 +388,22 @@ impl ComApartmentBinding {
     Ok(())
   }
 
+  #[cfg(test)]
   pub(crate) fn ensure_idle(&self) -> napi::Result<()> {
+    self.ensure_idle_opt(None)
+  }
+
+  pub(crate) fn ensure_idle_opt(&self, env: Option<napi::Env>) -> napi::Result<()> {
     if self.owner_thread != std::thread::current().id() {
       return Err(napi::Error::from_reason(
         "Classic COM object used from a different apartment thread",
       ));
     }
-    self.ensure_identity()?;
+    self.ensure_identity_opt(env)?;
     if let Some(context) = self.context.borrow().as_ref() {
       context
         .ensure_idle()
-        .map_err(|error| napi::Error::from_reason(error.message()))?;
+        .map_err(|error| throw_dynwinrt_opt(env, error))?;
     }
     Ok(())
   }
@@ -433,8 +467,20 @@ impl DynWinRTValue {
     self.com.apartment = binding;
   }
 
+  pub(crate) fn com_sink_control(&self) -> Option<&std::sync::Arc<dynwinrt::com::ComSinkControl>> {
+    self.com.sink_control.as_ref()
+  }
+
+  pub(crate) fn set_com_sink_control(
+    &mut self,
+    control: Option<std::sync::Arc<dynwinrt::com::ComSinkControl>>,
+  ) {
+    self.com.sink_control = control;
+  }
+
   pub(crate) fn copy_com_bookkeeping_from(&mut self, source: &Self) {
     self.com.apartment = source.com.apartment.clone();
+    self.com.sink_control = source.com.sink_control.clone();
     self.com.inputs = source
       .com
       .inputs
@@ -542,11 +588,20 @@ impl DynWinRTValue {
     self.com.payload = ComPayload::None;
     self.com.apartment = None;
     self.com.inputs = None;
+    self.com.sink_control = None;
     self.memory_buffer_parent = None;
     Ok(())
   }
 
   pub(crate) fn bind_current_com_apartment(&mut self) -> napi::Result<()> {
+    self.bind_current_com_apartment_opt(None)
+  }
+
+  pub(crate) fn bind_current_com_apartment_in(&mut self, env: napi::Env) -> napi::Result<()> {
+    self.bind_current_com_apartment_opt(Some(env))
+  }
+
+  fn bind_current_com_apartment_opt(&mut self, env: Option<napi::Env>) -> napi::Result<()> {
     if !matches!(
       self.winrt,
       dynwinrt::WinRTValue::Object(_) | dynwinrt::WinRTValue::Async(_)
@@ -556,7 +611,7 @@ impl DynWinRTValue {
       ));
     }
     if let Some(inputs) = &self.com.inputs {
-      inputs.bind_current_apartment()?;
+      inputs.bind_current_apartment_opt(env)?;
     }
     let current = std::thread::current().id();
     if self
@@ -579,7 +634,7 @@ impl DynWinRTValue {
         &self.winrt.as_object().expect("checked COM object"),
       ));
     }
-    self.existing_com_context()?;
+    self.existing_com_context_opt(env)?;
     if let Some(inputs) = &self.com.inputs {
       inputs.attach(self.com.apartment.as_ref().expect("bound COM object"))?;
     }
@@ -612,10 +667,29 @@ impl DynWinRTValue {
     }
   }
 
+  #[cfg(test)]
   pub(crate) fn com_context(&self) -> napi::Result<dynwinrt::com::borrowed::Identity> {
+    self.com_context_opt(None)
+  }
+
+  pub(crate) fn com_context_opt_for_test(&self) -> napi::Result<dynwinrt::com::borrowed::Identity> {
+    self.com_context_opt(None)
+  }
+
+  pub(crate) fn com_context_in(
+    &self,
+    env: napi::Env,
+  ) -> napi::Result<dynwinrt::com::borrowed::Identity> {
+    self.com_context_opt(Some(env))
+  }
+
+  fn com_context_opt(
+    &self,
+    env: Option<napi::Env>,
+  ) -> napi::Result<dynwinrt::com::borrowed::Identity> {
     self.ensure_com_apartment()?;
     let binding = self.com.apartment.as_ref().expect("checked apartment");
-    binding.ensure_identity()?;
+    binding.ensure_identity_opt(env)?;
     if let Some(context) = binding.context.borrow().as_ref() {
       return Ok(context.clone());
     }
@@ -624,17 +698,18 @@ impl DynWinRTValue {
       .as_object()
       .ok_or_else(|| napi::Error::from_reason("COM object is released"))?;
     let context = dynwinrt::com::borrowed::Identity::for_object(&object)
-      .map_err(|error| napi::Error::from_reason(error.message()))?;
+      .map_err(|error| throw_dynwinrt_opt(env, error))?;
     *binding.context.borrow_mut() = Some(context.clone());
     Ok(context)
   }
 
-  pub(crate) fn existing_com_context(
+  fn existing_com_context_opt(
     &self,
+    env: Option<napi::Env>,
   ) -> napi::Result<Option<dynwinrt::com::borrowed::Identity>> {
     self.ensure_com_apartment()?;
     let binding = self.com.apartment.as_ref().expect("checked apartment");
-    binding.ensure_identity()?;
+    binding.ensure_identity_opt(env)?;
     let object = match &self.winrt {
       dynwinrt::WinRTValue::Object(object) => object,
       dynwinrt::WinRTValue::Async(value) => (&value.info).into(),
@@ -642,15 +717,28 @@ impl DynWinRTValue {
     };
     binding
       .refresh_context(object)
-      .map_err(|error| napi::Error::from_reason(error.message()))?;
+      .map_err(|error| throw_dynwinrt_opt(env, error))?;
     Ok(binding.context.borrow().clone())
   }
 
+  #[cfg(test)]
   pub(crate) fn ensure_tracked_com_idle(&self) -> napi::Result<()> {
-    if let Some(context) = self.existing_com_context()? {
+    self.ensure_tracked_com_idle_opt(None)
+  }
+
+  pub(crate) fn ensure_tracked_com_idle_opt_for_test(&self) -> napi::Result<()> {
+    self.ensure_tracked_com_idle_opt(None)
+  }
+
+  pub(crate) fn ensure_tracked_com_idle_in(&self, env: napi::Env) -> napi::Result<()> {
+    self.ensure_tracked_com_idle_opt(Some(env))
+  }
+
+  fn ensure_tracked_com_idle_opt(&self, env: Option<napi::Env>) -> napi::Result<()> {
+    if let Some(context) = self.existing_com_context_opt(env)? {
       context
         .ensure_idle()
-        .map_err(|error| napi::Error::from_reason(error.message()))?;
+        .map_err(|error| throw_dynwinrt_opt(env, error))?;
     }
     Ok(())
   }
@@ -803,11 +891,15 @@ impl DynWinRTValue {
   }
 
   pub(crate) fn check_com_input_state(&self) -> napi::Result<()> {
+    self.check_com_input_state_opt(None)
+  }
+
+  pub(crate) fn check_com_input_state_opt(&self, env: Option<napi::Env>) -> napi::Result<()> {
     if let Some(inputs) = &self.com.inputs {
-      inputs.ensure_idle()?;
+      inputs.ensure_idle_opt(env)?;
     }
     if let Some(binding) = &self.com.apartment {
-      binding.ensure_idle()?;
+      binding.ensure_idle_opt(env)?;
     }
     if let Some(automation) = self.automation() {
       automation.ensure_owner_thread()?;
@@ -816,19 +908,35 @@ impl DynWinRTValue {
   }
 
   pub(crate) fn admit_com_input(&self) -> napi::Result<()> {
-    self.check_com_input_state()?;
+    self.admit_com_input_opt(None)
+  }
+
+  pub(crate) fn admit_com_input_in(&self, env: napi::Env) -> napi::Result<()> {
+    self.admit_com_input_opt(Some(env))
+  }
+
+  pub(crate) fn admit_com_input_opt(&self, env: Option<napi::Env>) -> napi::Result<()> {
+    self.check_com_input_state_opt(env)?;
     self.ensure_existing_com_apartment()?;
     if let Some(inputs) = &self.com.inputs {
-      inputs.admit_winrt(&self.winrt)?;
+      inputs.admit_winrt_opt(&self.winrt, env)?;
     }
     if self.com.apartment.is_some() {
-      self.ensure_tracked_com_idle()?;
+      self.ensure_tracked_com_idle_opt(env)?;
     }
     Ok(())
   }
 
   pub(crate) fn to_com_value(&self) -> napi::Result<dynwinrt::com::Value> {
-    self.admit_com_input()?;
+    self.to_com_value_opt(None)
+  }
+
+  pub(crate) fn to_com_value_in(&self, env: napi::Env) -> napi::Result<dynwinrt::com::Value> {
+    self.to_com_value_opt(Some(env))
+  }
+
+  fn to_com_value_opt(&self, env: Option<napi::Env>) -> napi::Result<dynwinrt::com::Value> {
+    self.admit_com_input_opt(env)?;
     match &self.com.payload {
       ComPayload::Automation(value) => value.to_com_value(),
       ComPayload::Buffer(value) => Ok(dynwinrt::com::Value::Buffer(value.clone())),

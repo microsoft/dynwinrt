@@ -1,0 +1,431 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+import test from 'ava'
+import { spawnSync } from 'node:child_process'
+import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+
+import {
+  DynComAudioFormat,
+  DynComClsCtx,
+  DynComDispatchParams,
+  DynComError,
+  DynComFormatEtc,
+  DynComPropVariant,
+  DynComSafeArray,
+  DynComStgMedium,
+  DynComVariant,
+  WinGuid,
+  initializeCom,
+} from '../dist/com.js'
+import { DynCom, DynComMethodSig, DynComUnsafe } from '../dist/com-unsafe.js'
+import {
+  DynComRawCleanup,
+  DynComRawMemory,
+  DynComRawOwnedComPointer,
+  DynComRawPointer,
+  DynComRawStructLayout,
+  DynComRawUnionLayout,
+} from '../dist/com-unsafe-raw.js'
+
+const REGDB_E_CLASSNOTREG = 0x80040154 | 0
+const E_NOINTERFACE = 0x80004002 | 0
+const E_ACCESSDENIED = 0x80070005 | 0
+const E_FAIL = 0x80004005 | 0
+const CLSID_SHELL_LINK = '00021401-0000-0000-c000-000000000046'
+const IID_IUNKNOWN = WinGuid.parse('00000000-0000-0000-c000-000000000046')
+const IID_ISHELL_LINK_W = WinGuid.parse('000214f9-0000-0000-c000-000000000046')
+const IID_BOGUS = WinGuid.parse('bbbbbbbb-cccc-dddd-eeee-ffffffffffff')
+
+const POD_DESCRIPTOR = JSON.stringify({
+  name: 'Test.HardeningPod',
+  x86: {
+    size: 8,
+    alignment: 4,
+    fields: [
+      { name: 'a', offset: 0, count: 1, type: { kind: 'u32' } },
+      { name: 'b', offset: 4, count: 1, type: { kind: 'u32' } },
+    ],
+  },
+  x64: {
+    size: 8,
+    alignment: 4,
+    fields: [
+      { name: 'a', offset: 0, count: 1, type: { kind: 'u32' } },
+      { name: 'b', offset: 4, count: 1, type: { kind: 'u32' } },
+    ],
+  },
+  arm64: {
+    size: 8,
+    alignment: 4,
+    fields: [
+      { name: 'a', offset: 0, count: 1, type: { kind: 'u32' } },
+      { name: 'b', offset: 4, count: 1, type: { kind: 'u32' } },
+    ],
+  },
+})
+
+const UNION_DESCRIPTOR = JSON.stringify({
+  name: 'Test.HardeningUnion',
+  x86: {
+    size: 8,
+    alignment: 8,
+    fields: [
+      { name: 'u64Val', count: 1, type: { kind: 'u64' } },
+      { name: 'u32Val', count: 1, type: { kind: 'u32' } },
+    ],
+  },
+  x64: {
+    size: 8,
+    alignment: 8,
+    fields: [
+      { name: 'u64Val', count: 1, type: { kind: 'u64' } },
+      { name: 'u32Val', count: 1, type: { kind: 'u32' } },
+    ],
+  },
+  arm64: {
+    size: 8,
+    alignment: 8,
+    fields: [
+      { name: 'u64Val', count: 1, type: { kind: 'u64' } },
+      { name: 'u32Val', count: 1, type: { kind: 'u32' } },
+    ],
+  },
+})
+
+test.before(() => {
+  initializeCom(1)
+})
+
+test('Classic COM structured errors attach .hresult and .code while preserving .message', (t) => {
+  const bogusClsid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+
+  const coCreateErr = t.throws(() =>
+    DynCom.coCreateInstance(bogusClsid, IID_ISHELL_LINK_W),
+  ) as DynComError
+  t.is(coCreateErr.hresult, REGDB_E_CLASSNOTREG)
+  t.is(coCreateErr.code, 'GenericFailure')
+  t.regex(coCreateErr.message, /0x80040154/i)
+
+  const coFactoryErr = t.throws(() =>
+    DynCom.coGetClassObject(bogusClsid, IID_IUNKNOWN),
+  ) as DynComError
+  t.is(coFactoryErr.hresult, REGDB_E_CLASSNOTREG)
+  t.is(coFactoryErr.code, 'GenericFailure')
+
+  const unsafeCreateErr = t.throws(() =>
+    DynComUnsafe.coCreateInstance(bogusClsid, IID_ISHELL_LINK_W),
+  ) as DynComError
+  t.is(unsafeCreateErr.hresult, REGDB_E_CLASSNOTREG)
+
+  // Raw COM QI failure attaches E_NOINTERFACE .hresult.
+  const shellLink = DynCom.coCreateInstance(CLSID_SHELL_LINK, IID_ISHELL_LINK_W)
+  try {
+    const rawQiErr = t.throws(() =>
+      DynComRawOwnedComPointer.queryInterface(shellLink, IID_BOGUS),
+    ) as DynComError
+    t.is(rawQiErr.hresult, E_NOINTERFACE)
+    t.is(rawQiErr.code, 'GenericFailure')
+  } finally {
+    shellLink.release()
+  }
+
+  // Method invocation HRESULT error attaches .hresult.
+  const iid = WinGuid.parse('4905958a-4e28-4d6f-a39d-c549d294ef90')
+  const iface = DynCom.registerIUnknownInterface('Tests.IHResultInvoke', iid).addMethodAt(
+    3,
+    'Fail',
+    new DynComMethodSig(),
+  )
+  const sink = DynCom.createIUnknownSink(iface, () => E_ACCESSDENIED)
+  try {
+    const invokeErr = t.throws(() => iface.method(3).invoke(sink, [])) as DynComError
+    t.is(invokeErr.hresult, E_ACCESSDENIED)
+    t.is(invokeErr.code, 'GenericFailure')
+    t.regex(invokeErr.message, /0x80070005/i)
+  } finally {
+    sink.release()
+  }
+})
+
+test('configurable CLSCTX supports DynComClsCtx.All and rejects invalid masks', (t) => {
+  t.is(DynComClsCtx.InprocServer, 1)
+  t.is(DynComClsCtx.InprocHandler, 2)
+  t.is(DynComClsCtx.LocalServer, 4)
+  t.is(DynComClsCtx.RemoteServer, 16)
+  t.is(DynComClsCtx.All, 23)
+
+  const link = DynCom.coCreateInstance(CLSID_SHELL_LINK, IID_ISHELL_LINK_W, DynComClsCtx.All)
+  link.release()
+
+  const factory = DynCom.coGetClassObject(CLSID_SHELL_LINK, IID_IUNKNOWN, DynComClsCtx.InprocServer)
+  factory.release()
+
+  for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 0x1_0000_0000]) {
+    t.throws(() => DynCom.coCreateInstance(CLSID_SHELL_LINK, IID_ISHELL_LINK_W, invalid))
+    t.throws(() => DynCom.coGetClassObject(CLSID_SHELL_LINK, IID_IUNKNOWN, invalid))
+  }
+})
+
+test('enterComApartment and coUninitialize balance apartments and switch STA/MTA cleanly', (t) => {
+  const child = spawnSync(
+    process.execPath,
+    [fileURLToPath(new URL('./com-apartment-child.mjs', import.meta.url))],
+    { encoding: 'utf8', windowsHide: true },
+  )
+  t.is(child.status, 0, `${child.stdout}\n${child.stderr}`)
+  t.regex(child.stdout, /com-apartment-ok/)
+})
+
+test('strict numeric validation closes Classic COM coercion holes', (t) => {
+  // char16 rejects out-of-range, negative, fractional, and non-finite inputs.
+  t.is(DynCom.toNumber(DynCom.char16(0)), 0)
+  t.is(DynCom.toNumber(DynCom.char16(65535)), 65535)
+  for (const invalid of [-1, 65536, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    t.throws(() => DynCom.char16(invalid))
+  }
+
+  // DynComAudioFormat rejects fractional, negative, NaN, and out-of-range fields.
+  t.throws(() => DynComAudioFormat.pcm(2, 48000.9, 16))
+  t.throws(() => DynComAudioFormat.pcm(-1, 48000, 16))
+  t.throws(() => DynComAudioFormat.pcm(2, Number.NaN, 16))
+  t.throws(() => DynComAudioFormat.waveFormatEx(1.5, 2, 48000, 192000, 4, 16))
+  t.throws(() => DynComFormatEtc.hglobal(Number.NaN))
+  t.throws(() => DynComFormatEtc.hglobal(13, 1.5))
+  t.throws(() => DynComFormatEtc.hglobal(13, 1, -0.5))
+
+  // f32 factories reject finite overflow into Infinity.
+  t.throws(() => DynComVariant.f32(1e40))
+  t.throws(() => DynComPropVariant.f32(1e40))
+  t.throws(() => DynComPropVariant.f32Vector([1.0, 1e40]))
+  t.throws(() => DynComSafeArray.f32([1.0, 1e40]))
+  // IEEE specials remain preserved.
+  const infVar = DynComVariant.f32(Number.POSITIVE_INFINITY)
+  t.is(infVar.toNumber(), Number.POSITIVE_INFINITY)
+  infVar.dispose()
+
+  // Interface vtable slot validation rejects NaN, negative, fractional.
+  const iid = WinGuid.parse('03a5be1c-d7bb-461e-bd34-c29b3fc50c2b')
+  const iface = DynCom.registerIUnknownInterface('Tests.ISlotValidation', iid).addMethodAt(
+    3,
+    'Ping',
+    new DynComMethodSig(),
+  )
+  for (const invalid of [Number.NaN, -1, 3.5, Number.POSITIVE_INFINITY]) {
+    t.throws(() => iface.method(invalid))
+    t.throws(() => iface.addMethodAt(invalid, 'Bad', new DynComMethodSig()))
+  }
+})
+
+test('SharedArrayBuffer views are rejected and plain Uint8Array views are accepted across COM byte APIs', (t) => {
+  const sab = new SharedArrayBuffer(32)
+  const sabBuffer = Buffer.from(sab)
+  const sabU8 = new Uint8Array(sab)
+
+  const mem = DynComRawMemory.allocate(32, 8)
+  try {
+    t.throws(() => mem.writeBytes(0, sabBuffer), { message: /SharedArrayBuffer/ })
+    t.throws(() => mem.writeBytes(0, sabU8), { message: /SharedArrayBuffer/ })
+    mem.writeBytes(0, new Uint8Array([1, 2, 3, 4]))
+    t.deepEqual(mem.readBytes(0, 4), Buffer.from([1, 2, 3, 4]))
+  } finally {
+    mem.dispose()
+  }
+
+  t.throws(() => DynComStgMedium.hglobal(sabBuffer), { message: /SharedArrayBuffer/ })
+  t.throws(() => DynComStgMedium.hglobal(sabU8), { message: /SharedArrayBuffer/ })
+  const medium = DynComStgMedium.hglobal(new Uint8Array([9, 8, 7, 6]))
+  t.deepEqual(medium.toBuffer(), Buffer.from([9, 8, 7, 6]))
+
+  const pcmBytes = DynComAudioFormat.pcm(2, 48000, 16).toBuffer()
+  const sabAudio = Buffer.from(new SharedArrayBuffer(pcmBytes.length))
+  pcmBytes.copy(sabAudio)
+  t.throws(() => DynComAudioFormat.fromBuffer(sabAudio), { message: /SharedArrayBuffer/ })
+  const fromU8 = DynComAudioFormat.fromBuffer(new Uint8Array(pcmBytes))
+  t.is(fromU8.samplesPerSecond, 48000)
+  t.throws(() => DynComAudioFormat.waveFormatEx(1, 2, 48000, 192000, 4, 16, sabBuffer), {
+    message: /SharedArrayBuffer/,
+  })
+
+  t.throws(() => DynComPropVariant.blob(sabBuffer), { message: /SharedArrayBuffer/ })
+  const blobProp = DynComPropVariant.blob(new Uint8Array([5, 6, 7]))
+  t.deepEqual(blobProp.toBlob(), Buffer.from([5, 6, 7]))
+  blobProp.dispose()
+
+  const sab8 = Buffer.from(new SharedArrayBuffer(8))
+  t.throws(() => DynCom.createNativeStruct(POD_DESCRIPTOR, sab8), { message: /SharedArrayBuffer/ })
+  t.throws(() => DynCom.createNativeStructArray(POD_DESCRIPTOR, sab8), {
+    message: /SharedArrayBuffer/,
+  })
+  t.throws(() => DynCom.createNativeUnion(UNION_DESCRIPTOR, 'u64Val', sab8), {
+    message: /SharedArrayBuffer/,
+  })
+  const structU8 = DynCom.createNativeStruct(POD_DESCRIPTOR, new Uint8Array([1, 0, 0, 0, 2, 0, 0, 0]))
+  t.is(structU8.length, 8)
+
+  const rawStruct = DynComRawStructLayout.fromDescriptor(POD_DESCRIPTOR)
+  t.throws(() => rawStruct.createValue(sab8), { message: /SharedArrayBuffer/ })
+  const rawStructVal = rawStruct.createValue(new Uint8Array([3, 0, 0, 0, 4, 0, 0, 0]))
+  t.deepEqual(rawStruct.readValueBytes(rawStructVal), Buffer.from([3, 0, 0, 0, 4, 0, 0, 0]))
+
+  const rawUnion = DynComRawUnionLayout.fromDescriptor(UNION_DESCRIPTOR)
+  t.throws(() => rawUnion.createValue('u64Val', sab8), { message: /SharedArrayBuffer/ })
+  const rawUnionVal = rawUnion.createValue('u32Val', new Uint8Array([5, 0, 0, 0, 0, 0, 0, 0]))
+  t.is(rawUnion.readValueBytes(rawUnionVal).length, 8)
+})
+
+test('wideStringPointer and ansiStringPointer reject embedded NUL and accept odd-offset UTF-16 buffers', (t) => {
+  t.throws(() => DynCom.safeWideStringPointer('C:\\ok.txt\0evil'), { message: /NUL/ })
+  t.throws(() => DynCom.wideStringPointer('C:\\ok.txt\0evil'), { message: /NUL/ })
+  t.throws(() => DynCom.safeAnsiStringPointer('ok\0evil'), { message: /NUL/ })
+  t.throws(() => DynCom.ansiStringPointer('ok\0evil'), { message: /NUL/ })
+
+  // Construct an odd-offset UTF-16LE NUL-terminated Buffer slice and verify it works end-to-end.
+  const utf16 = Buffer.from('hello\0', 'utf16le')
+  const backing = Buffer.alloc(utf16.length + 2)
+  utf16.copy(backing, 1)
+  const oddSlice = backing.subarray(1, 1 + utf16.length)
+  const widePtr = DynCom.safeWideStringPointer(oddSlice)
+
+  const iid = WinGuid.parse('b35a1d9d-0c49-4138-9c35-b5bf2d2f49af')
+  const iface = DynCom.registerIUnknownInterface('Tests.IWideEcho', iid).addMethodAt(
+    3,
+    'Echo',
+    new DynComMethodSig().addIn(DynCom.pointerType()),
+  )
+  let received: string | null = null
+  const sink = DynCom.createIUnknownSink(iface, (_slot, ptrVal) => {
+    received = DynCom.copyCallbackWideString(ptrVal)
+    return 0
+  })
+  try {
+    iface.method(3).invoke(sink, [widePtr])
+    t.is(received as string | null, 'hello')
+  } finally {
+    sink.release()
+  }
+})
+
+test('COM sinks bind apartment directly, reject async/generator callbacks, and support DynComSink disposal', (t) => {
+  const iid = WinGuid.parse('f9b5e76d-619f-4086-98dc-e39b385f9937')
+  const iface = DynCom.registerIUnknownInterface('Tests.ISinkHardening', iid).addMethodAt(
+    3,
+    'Invoke',
+    new DynComMethodSig().addIn(DynCom.i32Type()),
+  )
+
+  // Eager rejection of async & generator callbacks.
+  t.throws(
+    () =>
+      DynCom.createIUnknownSink(iface, (async () => 0) as unknown as (v: number) => number),
+    { message: /synchronous/ },
+  )
+  t.throws(
+    () =>
+      DynCom.createIUnknownSink(
+        iface,
+        (function* () {
+          yield 0
+        }) as unknown as (v: number) => number,
+      ),
+    { message: /synchronous/ },
+  )
+
+  // Direct createIUnknownSink returns an immediately apartment-bound value.
+  let seen = 0
+  const directSink = DynCom.createIUnknownSink(iface, (_slot, arg) => {
+    seen = DynCom.toNumber(arg)
+    return 0
+  })
+  try {
+    iface.method(3).invoke(directSink, [DynCom.i32(123)])
+    t.is(seen, 123)
+  } finally {
+    directSink.release()
+  }
+
+  // DynComSink handle supports disconnect(), dispose(), [Symbol.dispose](), and takeError().
+  const handle = DynCom.createIUnknownSinkHandle(iface, () => {
+    throw Object.assign(new Error('sink-boom'), { hresult: E_ACCESSDENIED })
+  })
+  const obj = handle.toValue()
+  try {
+    const err = t.throws(() => iface.method(3).invoke(obj, [DynCom.i32(1)])) as DynComError
+    t.is(err.hresult, E_ACCESSDENIED)
+    t.regex(handle.takeError() ?? '', /sink-boom/)
+    t.is(handle.takeError(), null)
+    t.false(handle.isClosed)
+
+    if (typeof Symbol.dispose === 'symbol') {
+      ;(handle as unknown as { [Symbol.dispose](): void })[Symbol.dispose]()
+    } else {
+      handle.dispose()
+    }
+    t.true(handle.isClosed)
+    const closedErr = t.throws(() => iface.method(3).invoke(obj, [DynCom.i32(2)])) as DynComError
+    t.is(closedErr.hresult, E_FAIL)
+  } finally {
+    obj.release()
+  }
+})
+
+test('COM resources expose dispose() and [Symbol.dispose]()', (t) => {
+  const disposeSym = Symbol.dispose
+  const assertDisposable = (obj: { dispose(): void }) => {
+    t.is(typeof obj.dispose, 'function')
+    if (typeof disposeSym === 'symbol') {
+      t.is(typeof (obj as unknown as Record<symbol, unknown>)[disposeSym], 'function')
+      ;(obj as unknown as Record<symbol, () => void>)[disposeSym]()
+    } else {
+      obj.dispose()
+    }
+  }
+
+  const mem = DynComRawMemory.allocate(16, 8)
+  assertDisposable(mem)
+  t.true(mem.released)
+
+  const link = DynCom.coCreateInstance(CLSID_SHELL_LINK, IID_ISHELL_LINK_W)
+  try {
+    const ownedPtr = DynComRawOwnedComPointer.addRef(link)
+    assertDisposable(ownedPtr)
+    t.true(ownedPtr.released)
+  } finally {
+    link.release()
+  }
+
+  const variant = DynComVariant.i32(42)
+  assertDisposable(variant)
+  t.throws(() => variant.toNumber(), { message: /released/ })
+
+  const safeArray = DynComSafeArray.i32([1, 2, 3])
+  assertDisposable(safeArray)
+  t.throws(() => safeArray.toNumbers(), { message: /released/ })
+
+  const prop = DynComPropVariant.i32(7)
+  assertDisposable(prop)
+  t.throws(() => prop.toNumber(), { message: /released/ })
+
+  const v1 = DynComVariant.i32(1)
+  const params = new DynComDispatchParams([v1])
+  assertDisposable(params)
+  t.throws(() => params.argumentCount, { message: /released/ })
+  v1.dispose()
+
+  // Raw cleanup errors attach .hresult when Windows API fails.
+  const badHandle = DynComRawPointer.fromAddress(0xdeadbeefn)
+  const cleanupErr = t.throws(() => DynComRawCleanup.closeHandle(badHandle)) as DynComError
+  t.is(typeof cleanupErr.hresult, 'number')
+})
+
+test('DynCom.createTestHwnd is absent from production /com/unsafe builds', (t) => {
+  const require = createRequire(import.meta.url)
+  const native = require('../dist/index.js') as Record<string, unknown>
+  const hasTestHooks = typeof native.tsfnTestStartUnbounded === 'function'
+  if (!hasTestHooks) {
+    t.is((DynCom as unknown as Record<string, unknown>).createTestHwnd, undefined)
+  } else {
+    t.is(typeof (DynCom as unknown as Record<string, unknown>).createTestHwnd, 'function')
+  }
+})

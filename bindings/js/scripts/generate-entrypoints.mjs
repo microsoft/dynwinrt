@@ -17,6 +17,7 @@ if (nativeExports.length === 0) {
 }
 
 const comExports = new Set([
+  'DynComApartment',
   'DynComDispatchParams',
   'DynComAllocation',
   'DynComAudioFormat',
@@ -33,6 +34,8 @@ const comExports = new Set([
   'DynComVariant',
   'DynWinRtValue',
   'WinGuid',
+  'coUninitialize',
+  'enterComApartment',
   'initializeCom',
 ])
 const comTypeAliases = ['DynWinRTValue', 'WinGUID']
@@ -42,13 +45,49 @@ const comTypeExports = [
   ...comTypeAliases,
   'DynComSafeArrayBound',
 ]
+const disposableComClasses = [
+  'DynComApartment',
+  'DynComAllocation',
+  'DynComDispatchParams',
+  'DynComExcepInfo',
+  'DynComOwnedHandle',
+  'DynComPropVariant',
+  'DynComRawMemory',
+  'DynComRawOwnedComPointer',
+  'DynComSafeArray',
+  'DynComSink',
+  'DynComStatStg',
+  'DynComVariant',
+]
 const opaqueComDeclarations = [
+  '/** Structured COM error metadata attached to synchronous and asynchronous Classic COM failures. */',
+  'export interface DynComError extends Error {',
+  '  readonly hresult?: number',
+  '  readonly code?: string',
+  '  readonly stage?: string',
+  '}',
+  '/** `CLSCTX` activation flags accepted by `DynCom.coCreateInstance()` and `DynCom.coGetClassObject()`. */',
+  'export declare const DynComClsCtx: {',
+  '  readonly InprocServer: 1',
+  '  readonly InprocHandler: 2',
+  '  readonly LocalServer: 4',
+  '  readonly RemoteServer: 16',
+  '  readonly All: 23',
+  '}',
+  'export type DynComClsCtx = (typeof DynComClsCtx)[keyof typeof DynComClsCtx]',
+  'type _DisposableComResource = SymbolConstructor extends {',
+  '  readonly dispose: infer DisposeSymbol extends symbol',
+  '}',
+  '  ? { [K in DisposeSymbol]: () => void }',
+  '  : {}',
+  'declare const _DisposableComResourceBase: abstract new () => _DisposableComResource',
   'declare const dynComAllocationBrand: unique symbol',
   'declare const dynComImplementationBrand: unique symbol',
-  'export interface DynComAllocation {',
+  'export interface DynComAllocation extends _DisposableComResource {',
   '  readonly [dynComAllocationBrand]: never',
   '  readonly released: boolean',
   '  release(): void',
+  '  dispose(): void',
   '}',
   'export interface DynComImplementation {',
   '  readonly [dynComImplementationBrand]: never',
@@ -62,6 +101,7 @@ const comUnsafeExports = new Set([
   'DynComInterface',
   'DynComMethodHandle',
   'DynComMethodSig',
+  'DynComSink',
   'DynComType',
   'DynComUnsafe',
   'DynComUnsafeInterface',
@@ -116,7 +156,7 @@ const rawComDeclarations = [
   '  static destroyIcon(pointer: DynComRawPointer): void',
   '  static deleteObject(pointer: DynComRawPointer): void',
   '}',
-  'export declare class DynComRawMemory {',
+  'export declare class DynComRawMemory extends _DisposableComResourceBase {',
   '  private constructor()',
   '  static allocate(size: bigint | number, alignment?: bigint | number | null): DynComRawMemory',
   '  static fromUnsafeAddress(address: bigint | number, size: bigint | number, alignment: bigint | number): DynComRawMemory',
@@ -125,9 +165,10 @@ const rawComDeclarations = [
   '  readonly alignment: bigint',
   '  readonly released: boolean',
   '  release(): void',
+  '  dispose(): void',
   '  pointer(offset?: bigint | number | null): DynComRawPointer',
   '  readBytes(offset: bigint | number, length: bigint | number): Buffer',
-  '  writeBytes(offset: bigint | number, value: Buffer): void',
+  '  writeBytes(offset: bigint | number, value: Buffer | Uint8Array): void',
   '  readI8(offset: bigint | number): number',
   '  writeI8(offset: bigint | number, value: number): void',
   '  readU8(offset: bigint | number): number',
@@ -165,7 +206,7 @@ const rawComDeclarations = [
   '  offset(byteOffset: bigint | number): DynComRawPointer',
   "  toValue(): import('./index.js').DynWinRTValue",
   '}',
-  'export declare class DynComRawOwnedComPointer {',
+  'export declare class DynComRawOwnedComPointer extends _DisposableComResourceBase {',
   '  private constructor()',
   "  static addRef(value: import('./index.js').DynWinRTValue): DynComRawOwnedComPointer",
   "  static queryInterface(value: import('./index.js').DynWinRTValue, iid: import('./index.js').WinGuid): DynComRawOwnedComPointer",
@@ -177,6 +218,7 @@ const rawComDeclarations = [
   '  retain(): DynComRawOwnedComPointer',
   "  query(iid: import('./index.js').WinGuid): DynComRawOwnedComPointer",
   '  release(): void',
+  '  dispose(): void',
   '  detach(): DynComRawPointer',
   '  transferTo(memory: DynComRawMemory, offset?: bigint | number | null): void',
   "  intoManaged(iid?: import('./index.js').WinGuid | null): import('./index.js').DynWinRTValue",
@@ -190,7 +232,7 @@ const rawComDeclarations = [
   '  readonly alignment: bigint',
   "  byValueType(): import('./index.js').DynComType",
   "  pointerType(nullable?: boolean | null): import('./index.js').DynComType",
-  "  createValue(bytes?: Buffer | null): import('./index.js').DynWinRTValue",
+  "  createValue(bytes?: Buffer | Uint8Array | null): import('./index.js').DynWinRTValue",
   "  readValueBytes(value: import('./index.js').DynWinRTValue): Buffer",
   '}',
   'export declare class DynComRawUnionLayout {',
@@ -202,15 +244,20 @@ const rawComDeclarations = [
   '  readonly alignment: bigint',
   "  pointerType(nullable?: boolean | null): import('./index.js').DynComType",
   "  byValueType(): import('./index.js').DynComType",
-  "  createValue(activeField: string, bytes?: Buffer | null): import('./index.js').DynWinRTValue",
+  "  createValue(activeField: string, bytes?: Buffer | Uint8Array | null): import('./index.js').DynWinRTValue",
   "  readValueBytes(value: import('./index.js').DynWinRTValue): Buffer",
   "  assertActiveField(value: import('./index.js').DynWinRTValue, activeField: string): Buffer",
   '}',
 ]
 
+const comTopLevelFunctions = new Set([
+  'initializeCom',
+  'coUninitialize',
+  'enterComApartment',
+])
 const winrtExports = nativeExports.filter(
   (name) => !name.startsWith('DynCom') && !name.startsWith('DynWin32') &&
-    !name.startsWith('win32') && name !== 'initializeCom',
+    !name.startsWith('win32') && !comTopLevelFunctions.has(name),
 )
 const winrtValueHelpers = [
   'AsyncStatus',
@@ -760,7 +807,30 @@ const win32CleanupDeclarations = [
   '}',
 ]
 const carrierMarker = '// Win32 native carrier declarations (generated)'
-const nativeDeclaration = readFileSync(join(distDir, 'index.d.ts'), 'utf8')
+const disposableComDeclarationClasses = [
+  'DynComApartment',
+  'DynComAllocation',
+  'DynComDispatchParams',
+  'DynComExcepInfo',
+  'DynComOwnedHandle',
+  'DynComPropVariant',
+  'DynComRawMemory',
+  'DynComRawOwnedComPointer',
+  'DynComSafeArray',
+  'DynComSink',
+  'DynComStatStg',
+  'DynComVariant',
+]
+const disposableComBaseSnippet = [
+  'type _DisposableComResource = SymbolConstructor extends {',
+  '  readonly dispose: infer DisposeSymbol extends symbol',
+  '}',
+  '  ? { [K in DisposeSymbol]: () => void }',
+  '  : {}',
+  'declare const _DisposableComResourceBase: abstract new () => _DisposableComResource',
+].join('\n')
+
+let nativeDeclaration = readFileSync(join(distDir, 'index.d.ts'), 'utf8')
   .split(carrierMarker)[0]
   .replace(
     /export declare class WinGuid \{\n(?:  private constructor\(\)\n)?(?:  private readonly __WinGuidBrand: never\n)?  static parse\(guidStr: string\): WinGuid\n  toString\(\): string\n\}/,
@@ -782,6 +852,27 @@ const nativeDeclaration = readFileSync(join(distDir, 'index.d.ts'), 'utf8')
     /export declare class DynWinRtImplementation(?: extends _DisposableWinRtNativeBase)? \{/,
     'export declare class DynWinRtImplementation extends _DisposableWinRtNativeBase {',
   )
+  .replace(
+    /type _DisposableComResource = [\s\S]*?declare const _DisposableComResourceBase: abstract new \(\) => _DisposableComResource\n/,
+    '',
+  )
+nativeDeclaration = `${disposableComBaseSnippet}\n${nativeDeclaration}`
+const nonConstructibleComClasses = new Set(['DynComApartment', 'DynComSink'])
+for (const className of disposableComDeclarationClasses) {
+  const pattern = new RegExp(
+    `export declare class ${className}(?: extends _DisposableComResourceBase)? \\{\n(?:  private constructor\\(\\)\n)?`,
+  )
+  if (!pattern.test(nativeDeclaration)) {
+    throw new Error(
+      `generate-entrypoints: failed to inject Symbol.dispose onto dist/index.d.ts ${className}`,
+    )
+  }
+  const privateCtor = nonConstructibleComClasses.has(className) ? '  private constructor()\n' : ''
+  nativeDeclaration = nativeDeclaration.replace(
+    pattern,
+    `export declare class ${className} extends _DisposableComResourceBase {\n${privateCtor}`,
+  )
+}
 if (!nativeDeclaration.includes('private readonly __WinGuidBrand: never')) {
   throw new Error(
     'generate-entrypoints: failed to inject __WinGuidBrand into dist/index.d.ts WinGuid declaration',
@@ -870,6 +961,18 @@ writeFileSync(
     "'use strict'",
     "const { resolveNativeBinding } = require('./native-loader.cjs')",
     'const nativeBinding = resolveNativeBinding(__dirname)',
+    "if (typeof Symbol.dispose === 'symbol') {",
+    `  for (const name of ${JSON.stringify(disposableComClasses)}) {`,
+    '    const ctor = nativeBinding[name]',
+    "    if (ctor && ctor.prototype && typeof ctor.prototype.dispose === 'function' && !Object.prototype.hasOwnProperty.call(ctor.prototype, Symbol.dispose)) {",
+    '      Object.defineProperty(ctor.prototype, Symbol.dispose, {',
+    '        value: ctor.prototype.dispose,',
+    '        writable: true,',
+    '        configurable: true,',
+    '      })',
+    '    }',
+    '  }',
+    '}',
     ...nativeExports.map((name) => `module.exports.${name} = nativeBinding.${name}`),
     '',
   ].join('\n'),
@@ -945,6 +1048,7 @@ function writeFacade(
     ] : []),
     ...(comProjection ? [
       "const projection = require('./com-projection.js')",
+      'module.exports.DynComClsCtx = projection.DynComClsCtx',
       'module.exports.projectAs = projection.projectAs',
       ...(name === 'com' ? [] : [
         'module.exports.__registerComProjection = projection.registerProjection',
