@@ -381,7 +381,16 @@ than forcing every change through recent bug patterns.
   standalone interfaces and event-bearing delegate pairs) and watch for
   circular-dependency warnings or top-level eager-destructured `IID_*` /
   `*_PARAM_TYPES` evaluating to `undefined` depending on module load order
-  (e.g., unused `IID_*` imports causing eager bare `require()` cycles).
+  (e.g., unused `IID_*` imports causing eager bare `require()` cycles). When
+  reviewing TypeScript `.d.ts` codegen changes that introduce unexported ambient
+  helper declarations (such as `declare class __NameComposable`), run
+  `tsc --declaration` (not just `--noEmit`) against both non-colliding modules
+  and colliding modules with appended `export { Impl as Alias };` lines: adding
+  an explicit `export { ... }` clause disables TypeScript's implicit export of
+  top-level `.d.ts` declarations and causes downstream libraries with
+  `"declaration": true` to fail with `TS4094`/`TS4118` on inferred return types
+  unless the helper symbol has a type-only export
+  (`export type { __NameComposable };`).
 - **Fail-closed test gates & environment portability:** When adding or
   tightening `DYNWINRT_REQUIRE_*` gates, tool/metadata resolvers, or E2E
   scripts, verify: (a) explicitly configured tool or metadata paths
