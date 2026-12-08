@@ -421,17 +421,14 @@ fn with_context(py: Python<'_>, error: PyErr, context: &str) -> PyErr {
     wrapped
 }
 
-/// Borrow the native value of a `DynWinRTValue`.
-///
-/// Every native input, including nested elements, is read through here.
-fn live<'py>(
-    value: &Bound<'py, DynWinRTValue>,
+/// Snapshot the native value of a `DynWinRTValue` after validating liveness and
+/// thread affinity. Every native input, including nested elements, is read here.
+fn live(
+    value: &Bound<'_, DynWinRTValue>,
     operation: &str,
     slot: InputSlot,
-) -> PyResult<PyRef<'py, DynWinRTValue>> {
-    let value = value.try_borrow()?;
-    value.check_input(operation, slot)?;
-    Ok(value)
+) -> PyResult<WinRTValue> {
+    value.get().snapshot_input(operation, slot)
 }
 
 fn is_object(value: &WinRTValue) -> bool {
@@ -553,13 +550,13 @@ impl Reader<'_> {
         let py = raw.py();
         let pinned = {
             let native = live(raw, "unbox_object()", slot)?;
-            if native.0.is_null_object() {
+            if native.is_null_object() {
                 return Ok(py.None());
             }
-            if !matches!(&native.0, WinRTValue::Object(_) | WinRTValue::Async(_)) {
+            if !matches!(&native, WinRTValue::Object(_) | WinRTValue::Async(_)) {
                 return Ok(raw.clone().into_any().unbind());
             }
-            native.0.clone()
+            native
         };
         let result = detach_native(py, &pinned, dynwinrt::unbox_property_value)
             .map_err(map_dynwinrt_error)?;
@@ -937,10 +934,8 @@ impl Boxer<'_> {
             return Ok(Boxed::New(DetachedValue::scalar(WinRTValue::Null)));
         }
         if let Some(raw) = native_input(value)? {
-            let kind = {
-                let native = live(&raw, "to_winrt_object()", slot)?;
-                (!is_object(&native.0)).then(|| value_kind(&native.0))
-            };
+            let native = live(&raw, "to_winrt_object()", slot)?;
+            let kind = (!is_object(&native)).then(|| value_kind(&native));
             return match kind {
                 None => Ok(Boxed::Existing(raw)),
                 Some(kind) => Err(PyTypeError::new_err(format!(
@@ -1242,15 +1237,45 @@ impl Boxer<'_> {
                             .into(),
                     )));
                 }
+                let ticks = model
+                    .datetime_to_ticks
+                    .call1(py, (value,))
+                    .map_err(|error| {
+                        if error.is_instance_of::<PyOverflowError>(py) {
+                            PyOverflowError::new_err(with_label(
+                                label,
+                                format!("{} is out of range for WinRT DateTime", repr(value)),
+                            ))
+                        } else {
+                            error
+                        }
+                    })?;
                 Data::DateTime(DateTime {
-                    UniversalTime: model.datetime_to_ticks.call1(py, (value,))?.extract(py)?,
+                    UniversalTime: ticks.extract(py).map_err(|_| {
+                        PyOverflowError::new_err(with_label(
+                            label,
+                            format!("{} is out of range for WinRT DateTime", repr(value)),
+                        ))
+                    })?,
                 })
             }
             Element::TimeSpan => {
                 if !value.is_instance(model.timedelta.bind(py))? {
                     return Err(type_error("a datetime.timedelta"));
                 }
-                let ticks = model.timedelta_to_ticks.call1(py, (value,))?;
+                let ticks = model
+                    .timedelta_to_ticks
+                    .call1(py, (value,))
+                    .map_err(|error| {
+                        if error.is_instance_of::<PyOverflowError>(py) {
+                            PyOverflowError::new_err(with_label(
+                                label,
+                                format!("{} is out of range for WinRT TimeSpan", repr(value)),
+                            ))
+                        } else {
+                            error
+                        }
+                    })?;
                 Data::TimeSpan(TimeSpan {
                     Duration: ticks.extract(py).map_err(|_| {
                         PyOverflowError::new_err(with_label(
@@ -1460,11 +1485,7 @@ impl Boxer<'_> {
         Ok(
             match self.box_value(item, depth, InputSlot::Element(index))? {
                 Boxed::Existing(object) => {
-                    let pinned = {
-                        live(&object, "to_winrt_object()", InputSlot::Element(index))?
-                            .0
-                            .clone()
-                    };
+                    let pinned = live(&object, "to_winrt_object()", InputSlot::Element(index))?;
                     match &pinned {
                         WinRTValue::Object(obj) => (!obj.as_raw().is_null()).then(|| obj.clone()),
                         WinRTValue::Async(info) => {

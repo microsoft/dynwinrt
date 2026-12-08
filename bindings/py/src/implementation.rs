@@ -360,11 +360,12 @@ pub(crate) fn register_override_callback(
     Ok((cell, interpreter))
 }
 
-#[pyclass(weakref, module = "dynwinrt")]
+#[pyclass(frozen, weakref, module = "dynwinrt")]
 pub struct DynWinRTImplementation {
     native: Mutex<Option<WinRtImplementation>>,
     callback: Weak<CallbackCell>,
     interpreter: Arc<InterpreterState>,
+    agile: bool,
 }
 
 impl Drop for DynWinRTImplementation {
@@ -468,12 +469,16 @@ impl DynWinRTImplementation {
                 "cannot create a WinRT implementation while the interpreter is shutting down",
             ));
         }
+        let threading = WinRtThreadingPolicy::OwnerThread;
+        let agile = match threading {
+            WinRtThreadingPolicy::OwnerThread => false,
+        };
         let plan = WinRtImplementationPlan::new(
             interfaces
                 .into_iter()
                 .map(|interface| interface.0)
                 .collect(),
-            WinRtThreadingPolicy::OwnerThread,
+            threading,
         )
         .map_err(map_windows_error)?;
         let callback = module
@@ -497,6 +502,7 @@ impl DynWinRTImplementation {
                 native: Mutex::new(Some(native)),
                 callback: Arc::downgrade(&callback),
                 interpreter,
+                agile,
             },
         )?;
         track_native_owner(py, output.clone_ref(py).into_any())?;
@@ -509,7 +515,13 @@ impl DynWinRTImplementation {
                 .to_value()
                 .map_err(map_windows_error)
                 .and_then(|value| {
-                    tracked_detached_value(py, DetachedValue::with_known_agility(value, true))
+                    // WinRtImplementation's pure-Rust Host is atomically refcounted and
+                    // thread-safe to release from any thread, while method access follows
+                    // the implementation's WinRtThreadingPolicy (OwnerThread => non-agile).
+                    tracked_detached_value(
+                        py,
+                        DetachedValue::with_thread_policy(value, self.agile, true),
+                    )
                 })
         })
     }
@@ -584,7 +596,7 @@ impl DynWinRTImplementation {
 
     fn __clear__(slf: &Bound<'_, Self>) {
         // Recheck: a finalizer may have retained a native alias since traverse.
-        let result = (|| -> PyResult<()> { slf.try_borrow()?.disconnect_native(true, true) })();
+        let result = slf.get().disconnect_native(true, true);
         if let Err(error) = result {
             error.write_unraisable(slf.py(), Some(slf.as_any()));
         }
@@ -718,6 +730,7 @@ mod tests {
                     native: Mutex::new(Some(native)),
                     callback: Weak::new(),
                     interpreter: Arc::new(InterpreterState::default()),
+                    agile: false,
                 },
             )
             .unwrap();
@@ -812,6 +825,7 @@ mod tests {
                     native: Mutex::new(Some(native)),
                     callback: Arc::downgrade(&cell),
                     interpreter,
+                    agile: false,
                 },
             )
             .unwrap();
@@ -928,6 +942,7 @@ mod tests {
             native: Mutex::new(Some(native)),
             callback: Weak::new(),
             interpreter: Arc::new(InterpreterState::default()),
+            agile: false,
         };
         let cell = Arc::new(CallbackCell {
             callback: Mutex::new(Some(Python::attach(|py| {
@@ -944,5 +959,94 @@ mod tests {
         drop(owner);
         assert_eq!(dropped.load(Ordering::SeqCst), 0);
         println!("implementation-Py_FinalizeEx-safe");
+    }
+
+    #[test]
+    fn to_value_enforces_non_agile_owner_thread_affinity() {
+        Python::initialize();
+        let value = Python::attach(|py| {
+            let table = dynwinrt::MetadataTable::new();
+            let iid = windows::Foundation::IStringable::IID;
+            let signature = dynwinrt::MethodSignature::new(&table).add_out(table.hstring());
+            let typ = table
+                .register_interface("Windows.Foundation.IStringable", iid)
+                .add_method("ToString", signature.clone());
+            let plan = WinRtImplementationPlan::new(
+                vec![WinRtInterfaceDefinition {
+                    name: "Windows.Foundation.IStringable".into(),
+                    interface_type: typ,
+                    required_iids: vec![],
+                    methods: vec![WinRtMethodDefinition {
+                        name: "ToString".into(),
+                        vtable_index: 6,
+                        signature,
+                    }],
+                }],
+                WinRtThreadingPolicy::OwnerThread,
+            )
+            .unwrap();
+            let native = WinRtImplementation::new(
+                plan,
+                Arc::new(|_, _, _| Ok(vec![dynwinrt::WinRTValue::HString("ok".into())])),
+                None,
+            )
+            .unwrap();
+            let owner = Bound::new(
+                py,
+                DynWinRTImplementation {
+                    native: Mutex::new(Some(native)),
+                    callback: Weak::new(),
+                    interpreter: Arc::new(InterpreterState::default()),
+                    agile: false,
+                },
+            )
+            .unwrap();
+            let value = owner.get().to_value(py).unwrap();
+            assert!(!value.get().is_agile_flag());
+            assert!(value.get().has_owner_flag());
+            owner.get().dispose().unwrap();
+            value
+        });
+
+        let value = std::thread::spawn(move || {
+            Python::attach(|py| {
+                let access_err = value
+                    .get()
+                    .check_input("foreign access", crate::errors::InputSlot::Argument(0))
+                    .unwrap_err();
+                assert!(access_err.is_instance_of::<PyRuntimeError>(py));
+                assert!(
+                    access_err
+                        .to_string()
+                        .contains("owning COM apartment thread"),
+                    "{access_err}"
+                );
+                let cast_err = value
+                    .bind(py)
+                    .call_method1("cast", (WinGUID(windows::Foundation::IStringable::IID),))
+                    .unwrap_err();
+                assert!(cast_err.is_instance_of::<PyRuntimeError>(py));
+                assert!(
+                    cast_err.to_string().contains("owning COM apartment thread"),
+                    "{cast_err}"
+                );
+                // Releasing the pure-Rust Host on a foreign thread is safe and never leaks callbacks.
+                value.bind(py).call_method0("release").unwrap();
+            });
+            value
+        })
+        .join()
+        .unwrap();
+
+        Python::attach(|py| {
+            assert!(
+                value
+                    .bind(py)
+                    .call_method0("is_released")
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap()
+            );
+        });
     }
 }

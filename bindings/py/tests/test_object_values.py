@@ -238,19 +238,45 @@ def test_already_supported_arrays_keep_their_element_types():
     assert type(chars) is list and type(chars[0]) is str
 
 
-def test_datetime_and_timespan_truncate_to_microseconds():
-    assert unbox_object(created(21, DATE_TIME, ticks(DATE_TIME, 7))) == EPOCH
-    assert unbox_object(created(21, DATE_TIME, ticks(DATE_TIME, -7))) == EPOCH
-    assert unbox_object(created(22, TIME_SPAN, ticks(TIME_SPAN, -7))) == timedelta(0)
+def test_datetime_and_timespan_preserve_100ns_ticks():
+    dt_pos = unbox_object(created(21, DATE_TIME, ticks(DATE_TIME, 7)))
+    assert isinstance(dt_pos, dynwinrt.WinRTDateTime)
+    assert dt_pos == dynwinrt.WinRTDateTime(7) and dt_pos != EPOCH and dt_pos > EPOCH
+    assert unbox_object(to_winrt_object(dt_pos)) == dynwinrt.WinRTDateTime(7)
+
+    dt_neg = unbox_object(created(21, DATE_TIME, ticks(DATE_TIME, -7)))
+    assert isinstance(dt_neg, dynwinrt.WinRTDateTime)
+    assert dt_neg == dynwinrt.WinRTDateTime(-7) and dt_neg != EPOCH and dt_neg < EPOCH
+    assert (dt_neg.year, dt_neg.month, dt_neg.day, dt_neg.hour, dt_neg.minute, dt_neg.second, dt_neg.microsecond) == (
+        1600, 12, 31, 23, 59, 59, 999999
+    )
+    assert unbox_object(to_winrt_object(dt_neg)) == dynwinrt.WinRTDateTime(-7)
+
+    ts_neg = unbox_object(created(22, TIME_SPAN, ticks(TIME_SPAN, -7)))
+    assert isinstance(ts_neg, dynwinrt.WinRTTimeSpan)
+    assert ts_neg == dynwinrt.WinRTTimeSpan(-7) and ts_neg != timedelta(0) and ts_neg < timedelta(0)
+    assert bool(ts_neg) is True
+    assert unbox_object(to_winrt_object(ts_neg)) == dynwinrt.WinRTTimeSpan(-7)
+
     moment = datetime(2024, 5, 6, 7, 8, 9, 123456, tzinfo=timezone(timedelta(hours=2)))
     unboxed = unbox_object(to_winrt_object(moment))
+    assert type(unboxed) is datetime
     assert unboxed == moment and unboxed.tzinfo is UTC
 
 
-def test_datetime_outside_the_python_range_raises():
-    boxed = created(21, DATE_TIME, ticks(DATE_TIME, 2**62))
-    with pytest.raises(OverflowError, match="outside the range of datetime.datetime"):
-        unbox_object(boxed)
+def test_datetime_outside_python_range_returns_winrt_datetime_and_round_trips():
+    for sentinel_ticks in (2**62, (1 << 63) - 1, -(1 << 63)):
+        boxed = created(21, DATE_TIME, ticks(DATE_TIME, sentinel_ticks))
+        unboxed = unbox_object(boxed)
+        assert isinstance(unboxed, dynwinrt.WinRTDateTime)
+        assert isinstance(unboxed, datetime)
+        assert unboxed.out_of_range is True
+        assert unboxed.universal_time == sentinel_ticks
+        reboxed = to_winrt_object(unboxed)
+        reunboxed = unbox_object(reboxed)
+        assert isinstance(reunboxed, dynwinrt.WinRTDateTime)
+        assert reunboxed.universal_time == sentinel_ticks
+        assert reunboxed == unboxed
 
 
 def test_inspectable_arrays_unbox_their_elements_by_the_same_rules():

@@ -86,7 +86,7 @@ The E2E test framework validates the full pipeline: reading .winmd metadata → 
 
 These APIs are available on any Windows 10/11 machine without WinAppSDK:
 - `Windows.Foundation`: Uri, PropertyValue, WwwFormUrlDecoder, MemoryBuffer, Deferral
-- `Windows.Data.Xml.Dom`: XmlDocument (has circular import issue in Python codegen)
+- `Windows.Data.Xml.Dom`: XmlDocument
 - `Windows.Globalization`: Calendar, Language, GeographicRegion, CurrencyIdentifiers
 - `Windows.Devices.Geolocation`: Geopoint (factory with struct parameter)
 - `Windows.Storage.Streams`: Buffer

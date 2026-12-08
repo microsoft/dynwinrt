@@ -1016,6 +1016,7 @@ pub(crate) fn generate_class_with_plan<'a>(
             4,
         ));
     }
+    body.push_str(&format!("\n{class_name_str}Like = {class_name_str}\n"));
 
     let used = collect_identifiers(&body);
 

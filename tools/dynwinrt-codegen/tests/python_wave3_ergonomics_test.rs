@@ -1280,9 +1280,9 @@ assert dep_msgs == ["Deprecated constructible"], f"expected single warning, got 
 import pathlib
 runtime_src = pathlib.Path(sys.modules["dep_pkg._runtime"].__file__).read_text(encoding="utf-8")
 ns = {}
-# Force the else branch by shadowing _sys with a 3.11 version_info
+# Force the else branch by disabling the >=3.13 guard
 patched = runtime_src.replace(
-    "elif _sys.version_info >= (3, 13):",
+    "elif sys.version_info >= (3, 13):",
     "elif False:",
 )
 exec(compile(patched, "_runtime_311_sim.py", "exec"), ns)

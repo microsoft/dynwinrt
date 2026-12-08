@@ -217,3 +217,5 @@ class IStringable(_InterfaceBase):
 
     def to_string(self) -> str:
         return _IStringable.method(6).invoke(self._obj, []).to_string()
+
+UriLike = Uri
