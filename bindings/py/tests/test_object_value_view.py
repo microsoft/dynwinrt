@@ -843,11 +843,15 @@ def test_boxes_without_a_python_form_come_back_raw():
         properties["other"] = other
         properties["nested"] = to_winrt_object(values.InspectableArray([1, other]))
         properties["far"] = date_time_box(2**62)
-        for key in ("other", "nested", "far"):
+        for key in ("other", "nested"):
             read = view[key]
             assert isinstance(read, DynWinRTValue)
             assert read.identity_raw() == properties[key].identity_raw()
-        # Explicit unboxing still raises for the same values.
+        far_read = view["far"]
+        assert isinstance(far_read, dynwinrt.WinRTDateTime)
+        assert far_read.out_of_range is True
+        assert far_read.universal_time == 2**62
+        # Explicit unboxing still raises for unsupported PropertyTypes.
         with pytest.raises(OSError) as caught:
             unbox_object(properties["other"])
         assert type(caught.value) is OSError
@@ -858,8 +862,9 @@ def test_boxes_without_a_python_form_come_back_raw():
         )
         with pytest.raises(OSError, match="Unsupported WinRT IPropertyValue type"):
             unbox_object(properties["nested"])
-        with pytest.raises(OverflowError, match="outside the range of datetime.datetime"):
-            unbox_object(properties["far"])
+        unboxed_far = unbox_object(properties["far"])
+        assert isinstance(unboxed_far, dynwinrt.WinRTDateTime)
+        assert unboxed_far.universal_time == 2**62
         # One odd entry does not break iteration.
         converted = dict(object_value_view(properties, preserve_type=True))
         assert converted["count"] == 5 and set(converted) == {"count", "other", "nested", "far"}

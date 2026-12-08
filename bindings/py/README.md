@@ -720,9 +720,21 @@ remain intact. Boxed values map to Python values:
 
 - numbers, Boolean, string and character values use `int`, `float`, `bool`
   and `str`; GUIDs use `uuid.UUID`;
-- `DateTime` uses a timezone-aware UTC `datetime` and `TimeSpan` a
-  `timedelta`, truncated to microseconds like other positions; a `DateTime`
-  beyond `datetime.max` raises `OverflowError`;
+- `DateTime` uses a timezone-aware UTC `datetime` and `TimeSpan` a `timedelta`
+  for normal microsecond-aligned values; sub-microsecond 100ns values
+  (including `TimeSpan` sentinels such as `i64::MAX`) and out-of-range
+  `DateTime` sentinels (outside years `1..=9999`, such as `i64::MAX`) return
+  `WinRTDateTime` (`datetime` subclass with `.universal_time` and
+  `.out_of_range`) or `WinRTTimeSpan` (`timedelta` subclass with `.duration`)
+  so reading WinRT sentinels never crashes and round-trips exact 100ns ticks.
+  `WinRTTimeSpan` addition, subtraction, and unary operations (`+`, `-`, `abs`)
+  raise `OverflowError` if the result exceeds signed 64-bit ticks; because
+  CPython's `datetime` accepts `timedelta` subclasses directly, use
+  `WinRTDateTime.from_datetime(dt) ± ts` (or `.universal_time`/`.duration`
+  ticks) for exact 100ns arithmetic with a plain `datetime`. Unrelated
+  third-party sibling subclasses of `datetime`/`timedelta` placed on the
+  left-hand side of a comparison use CPython's inherited microsecond comparison
+  without delegating to `WinRTDateTime`/`WinRTTimeSpan`;
 - `Point`, `Size` and `Rect` use the immutable `dynwinrt.values` types;
 - `UInt8Array` uses `bytes`, other arrays use lists, and `InspectableArray`
   elements are unboxed recursively by the same rules.
@@ -813,7 +825,7 @@ sender. The returned view keeps `.raw is sender`; null entries still read as
   for a box. Where `unbox_object` raises for a box without a Python form, the
   view returns the box's `DynWinRTValue`, so `dict(view)` does not fail on one
   odd entry: an unsupported `PropertyType` such as `OtherType` anywhere inside
-  the box, or a `DateTime` outside the range of `datetime`. Other errors
+  the box. Other errors
   propagate, including the same HRESULT from a failing getter for an otherwise
   supported `PropertyType`. Each read returns a new `DynWinRTValue` for a
   runtime object, so compare those with `identity_raw()`.

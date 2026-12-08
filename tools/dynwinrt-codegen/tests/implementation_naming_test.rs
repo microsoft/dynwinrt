@@ -1873,3 +1873,93 @@ fn legacy_migration_reuses_records_already_present_without_their_metadata() {
             .all(|record| record["schema_version"] == 2)
     );
 }
+
+#[test]
+fn implementation_pair_types_scales_past_pyright_depth_limit_and_avoids_unused_never() {
+    let empty = python_stub::generate_implementation_pair_types(&[]);
+    assert!(empty.contains("from typing import Never, TypeAlias"));
+    assert!(empty.contains("_ImplementationPair: TypeAlias = Never"));
+
+    let single = python_stub::generate_implementation_pair_types(&["mod_0".into()]);
+    assert!(single.contains("from typing import TypeAlias\n"));
+    assert!(!single.contains("Never"));
+    assert!(!single.contains("Union"));
+    assert!(single.contains("_ImplementationPair: TypeAlias = _Pair0\n"));
+
+    let modules = (0..350).map(|i| format!("pair_{i}")).collect::<Vec<_>>();
+    let large = python_stub::generate_implementation_pair_types(&modules);
+    assert!(large.contains("from typing import TypeAlias, Union\n"));
+    assert!(!large.contains("Never"));
+    assert!(!large.contains(" | "));
+    assert!(large.contains("_ImplementationPair: TypeAlias = Union[\n"));
+    assert!(large.contains("    _Pair349,\n"));
+
+    let fixture = Fixture::new();
+    let pkg = fixture.0.join("large_pairs");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(pkg.join("__init__.py"), "").unwrap();
+    fs::write(pkg.join("py.typed"), "").unwrap();
+    for module in &modules {
+        fs::write(
+            pkg.join(format!("{module}.pyi")),
+            "from typing import TypeAlias\n_ImplementationPair: TypeAlias = tuple[int, str]\n",
+        )
+        .unwrap();
+    }
+    fs::write(pkg.join("_implementation_types.pyi"), &large).unwrap();
+    fs::write(
+        fixture.0.join("consumer.py"),
+        "from large_pairs._implementation_types import _ImplementationPair\n\
+         def accept(pair: _ImplementationPair) -> _ImplementationPair:\n\
+         \x20   return pair\n",
+    )
+    .unwrap();
+
+    if let Some(pyright) = common::resolve_pyright() {
+        fs::write(
+            fixture.0.join("pyrightconfig.json"),
+            serde_json::json!({
+                "extraPaths": [fixture.0],
+                "typeCheckingMode": "strict",
+                "reportUnusedImport": "error",
+                "reportPrivateUsage": "none",
+                "include": ["large_pairs/_implementation_types.pyi", "consumer.py"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let output = Command::new(&pyright)
+            .args(["--project", fixture.0.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "pyright strict failed on 350-pair _implementation_types.pyi:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    if let Some(python) = common::resolve_mypy() {
+        let output = Command::new(&python)
+            .args([
+                "-m",
+                "mypy",
+                "--strict",
+                "--no-incremental",
+                "--cache-dir",
+                fixture.0.join(".mypy-cache").to_str().unwrap(),
+            ])
+            .arg(pkg.join("_implementation_types.pyi"))
+            .arg(fixture.0.join("consumer.py"))
+            .env("MYPYPATH", &fixture.0)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mypy --strict failed on 350-pair _implementation_types.pyi:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

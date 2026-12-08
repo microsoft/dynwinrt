@@ -2517,7 +2517,413 @@ def test_winrt_datetime_normalizes_offsets_and_rejects_naive_values():
     ],
 )
 def test_winrt_timedelta_round_trip(value):
-    assert _dynwinrt_ticks_to_timedelta(_dynwinrt_timedelta_to_ticks(value)) == value
+    result = _dynwinrt_ticks_to_timedelta(_dynwinrt_timedelta_to_ticks(value))
+    assert type(result) is timedelta
+    assert result == value
+
+
+def test_winrt_datetime_and_timespan_sentinels_and_100ns_precision():
+    import pickle
+    from dynwinrt import WinRTDateTime, WinRTTimeSpan
+
+    i64_max = (1 << 63) - 1
+    i64_min = -(1 << 63)
+    dt_max_utc = datetime.max.replace(tzinfo=timezone.utc)
+    dt_min_utc = datetime.min.replace(tzinfo=timezone.utc)
+
+    # Normal microsecond-aligned values stay plain datetime / timedelta.
+    normal_dt = datetime(2024, 1, 2, 3, 4, 5, 678901, tzinfo=timezone.utc)
+    round_dt = _dynwinrt_ticks_to_datetime(_dynwinrt_datetime_to_ticks(normal_dt))
+    assert type(round_dt) is datetime and round_dt == normal_dt
+
+    # Non-UTC boundary near datetime.max must not overflow astimezone(utc).
+    near_max = datetime(9999, 12, 31, 23, 0, tzinfo=timezone(timedelta(hours=-2)))
+    near_max_ticks = _dynwinrt_datetime_to_ticks(near_max)
+    near_max_back = _dynwinrt_ticks_to_datetime(near_max_ticks)
+    assert isinstance(near_max_back, WinRTDateTime)
+    assert near_max_back.out_of_range is True
+    assert near_max_back.universal_time == near_max_ticks
+    assert near_max_back > dt_max_utc
+
+    # WinRT DateTime sentinels: i64::MAX ("never expires"), i64::MIN, and year 10000.
+    max_dt = _dynwinrt_ticks_to_datetime(i64_max)
+    min_dt = _dynwinrt_ticks_to_datetime(i64_min)
+    assert isinstance(max_dt, WinRTDateTime) and isinstance(max_dt, datetime)
+    assert max_dt.out_of_range is True and max_dt.universal_time == i64_max
+    assert max_dt == WinRTDateTime.MAX and min_dt == WinRTDateTime.MIN
+    assert max_dt > dt_max_utc and dt_max_utc < max_dt
+    assert max_dt != dt_max_utc and dt_max_utc != max_dt
+    assert min_dt < dt_min_utc and dt_min_utc > min_dt
+    assert min_dt != dt_min_utc and dt_min_utc != min_dt
+    assert hash(max_dt) == hash(WinRTDateTime.from_ticks(i64_max))
+    assert _dynwinrt_datetime_to_ticks(max_dt) == i64_max
+    assert _dynwinrt_datetime_to_ticks(min_dt) == i64_min
+    assert pickle.loads(pickle.dumps(max_dt)) == max_dt
+    assert pickle.loads(pickle.dumps(max_dt)).universal_time == i64_max
+
+    # Naive datetime comparison follows Python rules.
+    naive = datetime(2024, 1, 1)
+    assert (max_dt == naive) is False
+    assert (max_dt != naive) is True
+    with pytest.raises(TypeError):
+        _ = max_dt > naive
+
+    # Out-of-range isoformat/astimezone/replace fail explicitly instead of silently returning year 9999.
+    with pytest.raises(OverflowError):
+        max_dt.isoformat()
+    with pytest.raises(OverflowError):
+        max_dt.astimezone(timezone.utc)
+    with pytest.raises(OverflowError):
+        max_dt.replace(year=2025)
+
+    # Exact tick arithmetic across out-of-range DateTime values.
+    diff = max_dt - normal_dt
+    assert isinstance(diff, timedelta) and diff > timedelta(0)
+    assert (normal_dt - max_dt) == -diff
+    assert isinstance(max_dt - min_dt, timedelta)
+    just_over = _dynwinrt_ticks_to_datetime(2_650_467_744_000_000_000)
+    assert just_over.out_of_range is True
+    shifted_back = just_over - timedelta(days=1)
+    assert type(shifted_back) is datetime and shifted_back == datetime(9999, 12, 31, tzinfo=timezone.utc)
+
+    # Sub-microsecond 100ns DateTime & TimeSpan preserve exact ticks on round-trip
+    # and compare at exact 100ns precision (not truncated microseconds).
+    sub_dt = _dynwinrt_ticks_to_datetime(7)
+    assert isinstance(sub_dt, WinRTDateTime)
+    assert sub_dt.out_of_range is False
+    assert sub_dt != datetime(1601, 1, 1, tzinfo=timezone.utc)
+    assert sub_dt > datetime(1601, 1, 1, tzinfo=timezone.utc)
+    assert sub_dt == WinRTDateTime(7)
+    assert hash(sub_dt) == hash(WinRTDateTime(7))
+    assert sub_dt.universal_time == 7
+    assert _dynwinrt_datetime_to_ticks(sub_dt) == 7
+
+    max_ts = _dynwinrt_ticks_to_timedelta(i64_max)
+    min_ts = _dynwinrt_ticks_to_timedelta(i64_min)
+    assert isinstance(max_ts, WinRTTimeSpan) and isinstance(max_ts, timedelta)
+    assert max_ts.duration == i64_max and min_ts.duration == i64_min
+    assert max_ts == WinRTTimeSpan.MAX and min_ts == WinRTTimeSpan.MIN
+    assert _dynwinrt_timedelta_to_ticks(max_ts) == i64_max
+    assert _dynwinrt_timedelta_to_ticks(min_ts) == i64_min
+    assert pickle.loads(pickle.dumps(max_ts)).duration == i64_max
+
+    with pytest.raises(OverflowError, match="out of range for WinRT TimeSpan"):
+        _dynwinrt_timedelta_to_ticks(timedelta.max)
+    with pytest.raises(OverflowError, match="out of range for WinRT TimeSpan"):
+        _dynwinrt_timedelta_to_ticks(timedelta.min)
+
+
+def test_winrt_datetime_and_timespan_tick_exact_arithmetic_and_boundary_hashing():
+    from dynwinrt import WinRTDateTime, WinRTTimeSpan
+
+    epoch = datetime(1601, 1, 1, tzinfo=timezone.utc)
+
+    # Tick-exact WinRTDateTime +/- timedelta / WinRTTimeSpan (both operand orders).
+    dt1 = WinRTDateTime(1)
+    dt_plus = dt1 + timedelta(microseconds=1)
+    assert isinstance(dt_plus, WinRTDateTime) and dt_plus.universal_time == 11
+    dt_rplus = timedelta(microseconds=1) + dt1
+    assert isinstance(dt_rplus, WinRTDateTime) and dt_rplus.universal_time == 11
+    dt_minus = dt1 - timedelta(microseconds=1)
+    assert isinstance(dt_minus, WinRTDateTime) and dt_minus.universal_time == -9
+
+    # Tick-exact WinRTDateTime +/- WinRTTimeSpan in both operand orders.
+    dt_aligned = dt1 + WinRTTimeSpan(9)
+    assert type(dt_aligned) is datetime
+    assert dt_aligned == datetime(1601, 1, 1, 0, 0, 0, 1, tzinfo=timezone.utc)
+    dt_raligned = WinRTTimeSpan(9) + dt1
+    assert type(dt_raligned) is datetime
+    assert dt_raligned == datetime(1601, 1, 1, 0, 0, 0, 1, tzinfo=timezone.utc)
+    dt_sub_ts = WinRTDateTime(10) - WinRTTimeSpan(3)
+    assert isinstance(dt_sub_ts, WinRTDateTime) and dt_sub_ts.universal_time == 7
+    dt_from_plain = WinRTDateTime.from_datetime(epoch) + WinRTTimeSpan(1)
+    assert isinstance(dt_from_plain, WinRTDateTime) and dt_from_plain.universal_time == 1
+
+    # Tick-exact WinRTDateTime - datetime (both operand orders).
+    span_pos = WinRTDateTime(7) - epoch
+    assert isinstance(span_pos, WinRTTimeSpan) and span_pos.duration == 7
+    span_neg = epoch - WinRTDateTime(7)
+    assert isinstance(span_neg, WinRTTimeSpan) and span_neg.duration == -7
+    span_exact_us = WinRTDateTime(11) - WinRTDateTime(1)
+    assert type(span_exact_us) is timedelta and span_exact_us == timedelta(microseconds=1)
+
+    # Tick-exact WinRTTimeSpan arithmetic (both operand orders + unary ops).
+    ts2 = WinRTTimeSpan(1) + WinRTTimeSpan(1)
+    assert isinstance(ts2, WinRTTimeSpan) and ts2.duration == 2
+    ts_us = WinRTTimeSpan(4) + WinRTTimeSpan(6)
+    assert type(ts_us) is timedelta and ts_us == timedelta(microseconds=1)
+    ts_add = WinRTTimeSpan(1) + timedelta(microseconds=1)
+    assert isinstance(ts_add, WinRTTimeSpan) and ts_add.duration == 11
+    ts_radd = timedelta(microseconds=1) + WinRTTimeSpan(1)
+    assert isinstance(ts_radd, WinRTTimeSpan) and ts_radd.duration == 11
+    ts_sub = WinRTTimeSpan(1) - timedelta(microseconds=1)
+    assert isinstance(ts_sub, WinRTTimeSpan) and ts_sub.duration == -9
+    ts_rsub = timedelta(microseconds=1) - WinRTTimeSpan(1)
+    assert isinstance(ts_rsub, WinRTTimeSpan) and ts_rsub.duration == 9
+    assert isinstance(-WinRTTimeSpan(7), WinRTTimeSpan) and (-WinRTTimeSpan(7)).duration == -7
+    assert isinstance(+WinRTTimeSpan(7), WinRTTimeSpan) and (+WinRTTimeSpan(7)).duration == 7
+    assert isinstance(abs(WinRTTimeSpan(-7)), WinRTTimeSpan) and abs(WinRTTimeSpan(-7)).duration == 7
+
+    # Sentinel overflow handling raises OverflowError explicitly (no silent rounding).
+    with pytest.raises(OverflowError):
+        _ = -WinRTTimeSpan.MIN
+    with pytest.raises(OverflowError):
+        _ = abs(WinRTTimeSpan.MIN)
+    with pytest.raises(OverflowError):
+        _ = WinRTTimeSpan.MAX + WinRTTimeSpan(2)
+    with pytest.raises(OverflowError):
+        _ = WinRTTimeSpan.MAX + timedelta(seconds=1)
+    with pytest.raises(OverflowError):
+        _ = WinRTTimeSpan.MIN - WinRTTimeSpan(1)
+    with pytest.raises(OverflowError):
+        _ = WinRTDateTime.MAX + timedelta(seconds=1)
+    with pytest.raises(OverflowError):
+        _ = WinRTDateTime.MIN - timedelta(seconds=1)
+
+    # Near-boundary timezone-aware datetime.min / datetime.max hash & dict/set parity.
+    boundary_cases = [
+        datetime.min.replace(tzinfo=timezone(timedelta(hours=1))),
+        datetime(1, 1, 1, 1, 0, tzinfo=timezone(timedelta(hours=2))),
+        datetime.min.replace(tzinfo=timezone(timedelta(seconds=86399, microseconds=999999))),
+        datetime.max.replace(tzinfo=timezone(timedelta(hours=-1))),
+        datetime(9999, 12, 31, 22, 59, 59, 999999, tzinfo=timezone(timedelta(hours=-2))),
+        datetime.max.replace(tzinfo=timezone(-timedelta(seconds=86399, microseconds=999999))),
+    ]
+    for dt in boundary_cases:
+        wdt = WinRTDateTime.from_datetime(dt)
+        assert wdt.out_of_range is True
+        assert wdt == dt and dt == wdt
+        assert hash(wdt) == hash(dt)
+        assert {dt: "from_dt"}[wdt] == "from_dt"
+        assert {wdt: "from_wdt"}[dt] == "from_wdt"
+        assert wdt in {dt} and dt in {wdt}
+
+        # Sub-microsecond neighbor in the boundary strip must NOT compare equal to dt.
+        sub_neighbor = WinRTDateTime(wdt.universal_time - 1)
+        assert sub_neighbor != dt and dt != sub_neighbor
+
+    # Fold-dependent tzinfo (PEP 495) must NOT compare equal across zones to WinRTDateTime
+    # at either datetime.min or datetime.max, preserving a == b => hash(a) == hash(b).
+    from datetime import tzinfo as _tzinfo
+
+    class FoldTZ(_tzinfo):
+        def __init__(self, sign):
+            self._sign = sign
+
+        def utcoffset(self, dt):
+            hours = 2 if (dt is not None and dt.fold) else 1
+            return timedelta(hours=self._sign * hours)
+
+        def dst(self, dt):
+            return timedelta(0)
+
+        def tzname(self, dt):
+            return "FOLD"
+
+    for base_dt, sign in ((datetime.min, 1), (datetime.max, -1)):
+        tz = FoldTZ(sign)
+        for fold in (0, 1):
+            fold_dt = base_dt.replace(tzinfo=tz, fold=fold)
+            wdt = WinRTDateTime.from_datetime(fold_dt)
+            assert wdt.out_of_range is True
+            assert (wdt == fold_dt) is False
+            assert (fold_dt == wdt) is False
+            assert (wdt != fold_dt) is True
+            assert (fold_dt != wdt) is True
+            assert wdt not in {fold_dt}
+            assert fold_dt not in {wdt}
+            d = {fold_dt: "fold", wdt: "winrt"}
+            assert d[fold_dt] == "fold" and d[wdt] == "winrt"
+
+    # In-range fold-dependent tzinfo also respects PEP 495 cross-zone inequality.
+    in_range_tz = FoldTZ(1)
+    for fold in (0, 1):
+        in_range_fold = datetime(2024, 1, 1, 1, 0, tzinfo=in_range_tz, fold=fold)
+        wdt_in_range = WinRTDateTime.from_datetime(in_range_fold)
+        assert wdt_in_range.out_of_range is False
+        assert (wdt_in_range == in_range_fold) is False
+        assert (in_range_fold == wdt_in_range) is False
+        assert (wdt_in_range != in_range_fold) is True
+        assert (in_range_fold != wdt_in_range) is True
+
+    # Exact 100ns comparisons, truthiness, and hashing on WinRTTimeSpan (both operand orders).
+    assert WinRTTimeSpan(1) != WinRTTimeSpan(2)
+    assert not (WinRTTimeSpan(1) == WinRTTimeSpan(2))
+    assert WinRTTimeSpan(-1) != WinRTTimeSpan(9)
+    assert not (WinRTTimeSpan(-1) == WinRTTimeSpan(9))
+    assert WinRTTimeSpan(1) != timedelta(0)
+    assert timedelta(0) != WinRTTimeSpan(1)
+    assert not (WinRTTimeSpan(1) == timedelta(0))
+    assert not (timedelta(0) == WinRTTimeSpan(1))
+    trunc_max = timedelta(microseconds=922337203685477580)
+    assert WinRTTimeSpan.MAX != trunc_max
+    assert trunc_max != WinRTTimeSpan.MAX
+    assert WinRTTimeSpan.MAX > trunc_max and trunc_max < WinRTTimeSpan.MAX
+    assert WinRTTimeSpan(1) < WinRTTimeSpan(2) and WinRTTimeSpan(2) > WinRTTimeSpan(1)
+    assert WinRTTimeSpan(1) <= WinRTTimeSpan(2) and WinRTTimeSpan(2) >= WinRTTimeSpan(1)
+    assert WinRTTimeSpan(-1) < timedelta(0) < WinRTTimeSpan(1)
+    assert WinRTTimeSpan(1) > timedelta(0) > WinRTTimeSpan(-1)
+    assert WinRTTimeSpan(-1) <= timedelta(0) <= WinRTTimeSpan(1)
+    assert WinRTTimeSpan(1) >= timedelta(0) >= WinRTTimeSpan(-1)
+    assert WinRTTimeSpan.MAX < timedelta.max and timedelta.max > WinRTTimeSpan.MAX
+    assert WinRTTimeSpan.MIN > timedelta.min and timedelta.min < WinRTTimeSpan.MIN
+    assert bool(WinRTTimeSpan(0)) is False
+    assert bool(WinRTTimeSpan(1)) is True
+    assert bool(WinRTTimeSpan(-1)) is True
+    assert (WinRTTimeSpan(1) == 1) is False
+    assert (WinRTTimeSpan(1) != 1) is True
+    with pytest.raises(TypeError):
+        _ = WinRTTimeSpan(1) < 1
+
+    # Whole-microsecond WinRTTimeSpan matches plain timedelta hash & dict/set keys (pos, 0, neg).
+    for ticks, plain_td in (
+        (0, timedelta(0)),
+        (10, timedelta(microseconds=1)),
+        (-10, timedelta(microseconds=-1)),
+        (-10_000_000, timedelta(seconds=-1)),
+    ):
+        wts = WinRTTimeSpan(ticks)
+        assert wts == plain_td and plain_td == wts
+        assert hash(wts) == hash(plain_td)
+        assert {plain_td: "td"}[wts] == "td"
+        assert {wts: "wts"}[plain_td] == "wts"
+
+    # Sub-microsecond WinRTTimeSpan instances stay distinct dict/set keys from each other and timedelta(0).
+    ts_map = {timedelta(0): "zero", WinRTTimeSpan(1): "one", WinRTTimeSpan(2): "two", WinRTTimeSpan(-1): "neg"}
+    assert len(ts_map) == 4
+    assert ts_map[timedelta(0)] == "zero"
+    assert ts_map[WinRTTimeSpan(1)] == "one"
+    assert ts_map[WinRTTimeSpan(2)] == "two"
+    assert ts_map[WinRTTimeSpan(-1)] == "neg"
+
+    # Exact 100ns comparisons, negative floor calendar fields, and hashing on in-range WinRTDateTime.
+    assert WinRTDateTime(1) != WinRTDateTime(5)
+    assert not (WinRTDateTime(1) == WinRTDateTime(5))
+    assert WinRTDateTime(-9) != WinRTDateTime(9)
+    assert not (WinRTDateTime(-9) == WinRTDateTime(9))
+    assert WinRTDateTime(1) != epoch and epoch != WinRTDateTime(1)
+    assert not (WinRTDateTime(1) == epoch) and not (epoch == WinRTDateTime(1))
+    assert epoch < WinRTDateTime(1) < WinRTDateTime(5)
+    assert WinRTDateTime(5) > WinRTDateTime(1) > epoch
+    assert epoch <= WinRTDateTime(1) <= WinRTDateTime(5)
+    assert WinRTDateTime(5) >= WinRTDateTime(1) >= epoch
+    assert WinRTDateTime(-1) < epoch and epoch > WinRTDateTime(-1)
+    assert WinRTDateTime(-1) != epoch and epoch != WinRTDateTime(-1)
+
+    # Negative in-range sub-microsecond WinRTDateTime uses floor division for calendar fields.
+    dt_neg1 = WinRTDateTime(-1)
+    assert dt_neg1.out_of_range is False
+    assert dt_neg1.universal_time == -1
+    assert (dt_neg1.year, dt_neg1.month, dt_neg1.day, dt_neg1.hour, dt_neg1.minute, dt_neg1.second, dt_neg1.microsecond) == (
+        1600, 12, 31, 23, 59, 59, 999999
+    )
+    assert dt_neg1.tzinfo == timezone.utc
+    assert dt_neg1 > datetime(1600, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)
+    assert dt_neg1 != datetime(1600, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)
+
+    # Naive datetime comparisons with in-range WinRTDateTime follow Python rules.
+    naive_epoch = datetime(1601, 1, 1)
+    assert (WinRTDateTime(0) == naive_epoch) is False
+    assert (naive_epoch == WinRTDateTime(0)) is False
+    assert (WinRTDateTime(0) != naive_epoch) is True
+    assert (naive_epoch != WinRTDateTime(0)) is True
+    with pytest.raises(TypeError):
+        _ = WinRTDateTime(0) < naive_epoch
+    with pytest.raises(TypeError):
+        _ = naive_epoch < WinRTDateTime(0)
+    assert (WinRTDateTime(0) == "not-a-dt") is False
+    with pytest.raises(TypeError):
+        _ = WinRTDateTime(0) < "not-a-dt"
+
+    # Whole-microsecond WinRTDateTime matches plain datetime hash & dict/set keys; sub-microsecond stays distinct.
+    for ticks, plain_dt in (
+        (0, epoch),
+        (10, datetime(1601, 1, 1, 0, 0, 0, 1, tzinfo=timezone.utc)),
+        (-10, datetime(1600, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)),
+    ):
+        wdt = WinRTDateTime(ticks)
+        assert wdt == plain_dt and plain_dt == wdt
+        assert hash(wdt) == hash(plain_dt)
+        assert {plain_dt: "dt"}[wdt] == "dt"
+        assert {wdt: "wdt"}[plain_dt] == "wdt"
+
+    dt_map = {epoch: "epoch", WinRTDateTime(1): "one", WinRTDateTime(5): "five", WinRTDateTime(-1): "neg1"}
+    assert len(dt_map) == 4
+    assert dt_map[epoch] == "epoch"
+    assert dt_map[WinRTDateTime(1)] == "one"
+    assert dt_map[WinRTDateTime(5)] == "five"
+    assert dt_map[WinRTDateTime(-1)] == "neg1"
+
+    # Custom tzinfo returning WinRTTimeSpan(1) normalizes offset via raw CPython microsecond fields.
+    class SubTickOffsetTZ(_tzinfo):
+        def utcoffset(self, dt):
+            return WinRTTimeSpan(1)
+
+        def dst(self, dt):
+            return timedelta(0)
+
+        def tzname(self, dt):
+            return "SUBTICK"
+
+    dt_subtick_tz = datetime(1601, 1, 1, tzinfo=SubTickOffsetTZ())
+    wdt_subtick_tz = WinRTDateTime.from_datetime(dt_subtick_tz)
+    assert wdt_subtick_tz.universal_time == 0
+    assert wdt_subtick_tz == dt_subtick_tz and dt_subtick_tz == wdt_subtick_tz
+    assert hash(wdt_subtick_tz) == hash(dt_subtick_tz)
+    assert {dt_subtick_tz: "ok"}[wdt_subtick_tz] == "ok"
+    assert WinRTDateTime(-1) != dt_subtick_tz and dt_subtick_tz != WinRTDateTime(-1)
+
+
+def test_concurrent_agile_value_and_container_access_with_release():
+    from dynwinrt import DynWinRTStruct
+
+    factory = DynWinRTValue.activation_factory("Windows.Foundation.Uri")
+    iunknown = WinGUID.parse("00000000-0000-0000-c000-000000000046")
+    for _ in range(10):
+        val = factory.cast(iunknown)
+        arr = DynWinRTArray.from_i32_values([1, 2, 3])
+        st = DynWinRTStruct.create(DynWinRTType.struct_type("Tests.PyConcurrent", [DynWinRTType.i32_type()]))
+        barrier = threading.Barrier(4)
+        unexpected = []
+
+        def reader():
+            barrier.wait()
+            for _ in range(40):
+                try:
+                    c = val.cast(iunknown)
+                    c.release()
+                except RuntimeError as exc:
+                    if "Already borrowed" in str(exc):
+                        unexpected.append(exc)
+                try:
+                    _ = len(arr)
+                except RuntimeError as exc:
+                    if "Already borrowed" in str(exc):
+                        unexpected.append(exc)
+                try:
+                    _ = st.get_i32(0)
+                except RuntimeError as exc:
+                    if "Already borrowed" in str(exc):
+                        unexpected.append(exc)
+
+        def releaser():
+            barrier.wait()
+            try:
+                val.release()
+                arr.release()
+                st.release()
+            except RuntimeError as exc:
+                if "Already borrowed" in str(exc):
+                    unexpected.append(exc)
+
+        threads = [threading.Thread(target=reader) for _ in range(3)]
+        threads.append(threading.Thread(target=releaser))
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not unexpected, f"unexpected PyO3 borrow errors: {unexpected}"
+    factory.release()
 
 
 # ----------------------------------------------------------------------

@@ -1,3 +1,4 @@
+from abc import ABCMeta
 import sys
 from asyncio import AbstractEventLoop
 from collections.abc import Collection, Coroutine
@@ -5,7 +6,7 @@ from datetime import datetime, timedelta
 from enum import IntEnum, IntFlag
 from os import PathLike
 from types import TracebackType
-from typing import Any, Awaitable, Callable, Final, Generic, List, Literal, Mapping, Optional, ParamSpec, Protocol, Sequence, SupportsIndex, TypeVar, Union, final, overload
+from typing import Any, Awaitable, Callable, ClassVar, Final, Generic, List, Literal, Mapping, Optional, ParamSpec, Protocol, Self, Sequence, SupportsIndex, TypeVar, Union, final, overload
 from uuid import UUID
 
 if sys.version_info >= (3, 12):
@@ -65,6 +66,8 @@ __all__ = [
     "WinRTAsyncWithProgress",
     "WinRTCoroutine",
     "WinRTCoroutineWithProgress",
+    "WinRTDateTime",
+    "WinRTTimeSpan",
     "ProjectedLifetimeScope",
     "projected_lifetime_scope",
     "project_as",
@@ -682,8 +685,8 @@ class WinRTAsyncWithProgress(WinRTAsync[_T], Protocol[_T, _P]):
     def progress(self, callback: Callable[[_P], object]) -> None: ...
 
 
-class WinRTCoroutine(  # type: ignore[misc]
-    WinRTAsync[_T], Coroutine[Any, Any, _T], Protocol[_T]
+class WinRTCoroutine(
+    WinRTAsync[_T], Coroutine[Any, Any, _T], metaclass=ABCMeta
 ):
     def wait_terminal(self, timeout: Optional[float] = ...) -> bool: ...
 
@@ -691,8 +694,35 @@ class WinRTCoroutine(  # type: ignore[misc]
 class WinRTCoroutineWithProgress(
     WinRTAsyncWithProgress[_T, _P],
     WinRTCoroutine[_T],
-    Protocol[_T, _P],
+    metaclass=ABCMeta,
 ): ...
+
+
+class WinRTTimeSpan(timedelta):
+    MIN: ClassVar[WinRTTimeSpan]
+    MAX: ClassVar[WinRTTimeSpan]
+    def __new__(cls, duration: SupportsIndex = ...) -> Self: ...
+    @classmethod
+    def from_ticks(cls, ticks: SupportsIndex) -> Self: ...
+    @classmethod
+    def from_timedelta(cls, value: timedelta) -> Self: ...
+    @property
+    def duration(self) -> int: ...
+
+
+class WinRTDateTime(datetime):
+    MIN: ClassVar[WinRTDateTime]
+    MAX: ClassVar[WinRTDateTime]
+    def __new__(cls, universal_time: SupportsIndex = ...) -> Self: ...
+    @classmethod
+    def from_ticks(cls, ticks: SupportsIndex) -> Self: ...
+    @classmethod
+    def from_datetime(cls, value: datetime) -> Self: ...
+    @property
+    def universal_time(self) -> int: ...
+    @property
+    def out_of_range(self) -> bool: ...
+    def __rsub__(self, other: datetime) -> timedelta: ...
 
 
 @final
