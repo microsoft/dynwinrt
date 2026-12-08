@@ -268,6 +268,19 @@ pub(crate) fn collect_type_imports(class: &ClassMeta) -> HashSet<TypeRef> {
     for iface in class.all_interfaces() {
         collect_methods_type_imports(&iface.methods, &class.name, true, &mut imports);
     }
+    if class.is_composable() {
+        for iface in &class.overridable_interfaces {
+            collect_methods_type_imports(&iface.methods, &class.name, true, &mut imports);
+            for delegate in &iface.implementation_metadata.delegates {
+                collect_methods_type_imports(
+                    std::slice::from_ref(&delegate.invoke),
+                    &class.name,
+                    true,
+                    &mut imports,
+                );
+            }
+        }
+    }
     imports
 }
 

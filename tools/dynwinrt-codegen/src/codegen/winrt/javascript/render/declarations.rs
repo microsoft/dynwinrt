@@ -13,6 +13,9 @@
 
 use crate::codegen::winrt::javascript::ir::*;
 use crate::codegen::winrt::javascript::method::ts_array_type;
+use crate::codegen::winrt::javascript::render::javascript::helpers::{
+    is_lossy_distinction, kind_distinguishes,
+};
 
 /// Render a projected file as a `.d.ts` declaration.
 pub fn render(file: &ProjectedFile) -> String {
@@ -242,10 +245,16 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
             ));
         }
     }
+    if let Some(ref composable) = class.composable
+        && !composable.declarations.is_empty()
+    {
+        out.push_str(&composable.declarations);
+        out.push('\n');
+    }
     if let Some(ref doc) = class.doc {
         out.push_str(&render_tsdoc(doc, ""));
     }
-    let extends = if class.is_closable {
+    let extends = if class.is_closable || class.composable.is_some() {
         " extends _WinRtDisposableBase"
     } else {
         ""
@@ -299,55 +308,15 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
         }
     }
 
-    // Track emitted method signatures to avoid duplicates
-    let mut emitted_method_sigs: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    render_members_dts(out, &class.members, &extra_overloads, false);
 
-    for member in &class.members {
-        // Deduplicate method overloads by canonical signature (ignoring parameter names)
-        if let ProjectedMember::Method(method) = member
-            && !emitted_method_sigs.insert(method.overload_signature_key())
-        {
-            continue; // skip duplicate
+    if let Some(ref composable) = class.composable {
+        for method in &composable.base_methods {
+            out.push_str(&method.dts_signature);
         }
-        render_member_dts(out, member);
-        // After each main class method, emit any additional overloads from required interfaces
-        if let ProjectedMember::Method(method) = member {
-            if let Some(overloads) =
-                extra_overloads.remove(&(method.is_static, method.name.clone()))
-            {
-                for overload in overloads {
-                    if let Some(ref doc) = overload.doc {
-                        out.push_str(&render_tsdoc(doc, "    "));
-                    }
-                    let params_str = overload
-                        .params
-                        .iter()
-                        .map(|p| {
-                            if p.optional {
-                                format!("{}?: {}", p.name, p.ts_type)
-                            } else {
-                                format!("{}: {}", p.name, p.ts_type)
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let static_kw = if overload.is_static { "static " } else { "" };
-                    let ret_type = match &overload.async_kind {
-                        AsyncKind::OperationWithProgress(inner, progress) => {
-                            format!("WinRTAsyncWithProgress<{}, {}>", inner, progress)
-                        }
-                        AsyncKind::ActionWithProgress(progress) => {
-                            format!("WinRTAsyncWithProgress<void, {}>", progress)
-                        }
-                        _ => overload.return_type.clone(),
-                    };
-                    out.push_str(&format!(
-                        "    {}{}({}): {};\n",
-                        static_kw, overload.name, params_str, ret_type
-                    ));
-                }
-            }
+        if composable.emit_dispose_method {
+            out.push_str("    /** Disconnect any active native override callbacks and release this object's native handle. */\n");
+            out.push_str("    dispose(): void;\n");
         }
     }
 
@@ -397,10 +366,8 @@ fn render_iface_dts(out: &mut String, iface: &ProjectedIface, file: &ProjectedFi
     }
 
     // Members
-    for member in &iface.members {
-        out.push('\n');
-        render_member_dts(out, member);
-    }
+    let no_extras = std::collections::HashMap::new();
+    render_members_dts(out, &iface.members, &no_extras, true);
 
     out.push_str("}\n");
 }
@@ -423,33 +390,314 @@ fn render_required_iface_dts(out: &mut String, ri: &ProjectedRequiredIface) {
         "    static from(obj: DynWinRtValue | DynWinRtObject): {};\n",
         ri.name
     ));
-    for member in &ri.members {
-        out.push('\n');
+    let no_extras = std::collections::HashMap::new();
+    render_members_dts(out, &ri.members, &no_extras, true);
+    out.push_str("}\n");
+}
+
+/// Align same-arity `(IBuffer)` vs `(byte[])` overload declarations with the
+/// runtime dispatcher (`helpers.rs`).
+///
+/// - When a same-arity `ByteArray` overload completely covers a `Buffer`
+///   overload at every other required slot (e.g. `(IBuffer)` vs `(byte[])`, or
+///   `(string, IBuffer)` vs `(string, byte[])`), `Uint8Array` at the colliding
+///   slot can never reach the `Buffer` overload at runtime; narrow that slot to
+///   `IBuffer` and emit the `ByteArray` overload first.
+/// - When two same-arity overloads cross-overlap on `(IBuffer, byte[])` vs
+///   `(byte[], IBuffer)`, do NOT strip `Uint8Array` (because passing `number[]`
+///   at the partner slot still reaches either overload); reorder them to match
+///   runtime bucket priority so `(Uint8Array, Uint8Array)` infers the same
+///   return type in TypeScript as runtime dispatch selects.
+///
+/// Returns `true` when any overload was narrowed or reordered.
+fn align_ibuffer_byte_array_overloads(methods: &mut [ProjectedMethod]) -> bool {
+    let required_counts: Vec<usize> = methods
+        .iter()
+        .map(|m| m.params.iter().filter(|p| !p.optional).count())
+        .collect();
+    fn kind_at(m: &ProjectedMethod, idx: usize) -> Option<&JsArgumentKind> {
+        m.argument_kinds.get(idx).and_then(|k| k.as_ref())
+    }
+
+    let mut shadowed_slots: Vec<Vec<usize>> = vec![Vec::new(); methods.len()];
+    let mut any_shadowed = false;
+    for i in 0..methods.len() {
+        let req_i = required_counts[i];
+        for p in 0..req_i {
+            if !matches!(kind_at(&methods[i], p), Some(JsArgumentKind::Buffer { .. })) {
+                continue;
+            }
+            let shadowed = (0..methods.len()).any(|j| {
+                if j == i || required_counts[j] != req_i {
+                    return false;
+                }
+                if !matches!(kind_at(&methods[j], p), Some(JsArgumentKind::ByteArray)) {
+                    return false;
+                }
+                // Narrow only when peer `j` completely covers `i`'s parameter
+                // domain at every other required slot, so Uint8Array at `p` is
+                // genuinely unreachable for `i` across all valid other arguments.
+                (0..req_i)
+                    .all(|q| q == p || methods[i].params[q].ts_type == methods[j].params[q].ts_type)
+            });
+            if shadowed {
+                shadowed_slots[i].push(p);
+                any_shadowed = true;
+            }
+        }
+    }
+
+    // Detect cross-position `(IBuffer, byte[])` vs `(byte[], IBuffer)` same-arity
+    // pairs where neither completely covers the other (so Uint8Array stays valid
+    // on both), and align their declaration order with runtime bucket priority.
+    let mut has_cross_overlap = false;
+    for i in 0..methods.len() {
+        let req_i = required_counts[i];
+        if req_i < 2 {
+            continue;
+        }
+        for j in (i + 1)..methods.len() {
+            if required_counts[j] != req_i {
+                continue;
+            }
+            let has_buf_vs_bytes = (0..req_i).any(|p| {
+                matches!(kind_at(&methods[i], p), Some(JsArgumentKind::Buffer { .. }))
+                    && matches!(kind_at(&methods[j], p), Some(JsArgumentKind::ByteArray))
+            });
+            let has_bytes_vs_buf = (0..req_i).any(|p| {
+                matches!(kind_at(&methods[i], p), Some(JsArgumentKind::ByteArray))
+                    && matches!(kind_at(&methods[j], p), Some(JsArgumentKind::Buffer { .. }))
+            });
+            let lossless_other = (0..req_i).any(|q| {
+                let ki = kind_at(&methods[i], q);
+                let kj = kind_at(&methods[j], q);
+                kind_distinguishes(ki, kj) && !is_lossy_distinction(ki, kj)
+            });
+            if has_buf_vs_bytes && has_bytes_vs_buf && !lossless_other {
+                has_cross_overlap = true;
+            }
+        }
+    }
+
+    if !any_shadowed && !has_cross_overlap {
+        return false;
+    }
+
+    for (i, slots) in shadowed_slots.iter().enumerate() {
+        for &p in slots {
+            if let Some(stripped) = methods[i].params[p].ts_type.strip_suffix(" | Uint8Array") {
+                methods[i].params[p].ts_type = stripped.to_string();
+            }
+        }
+    }
+
+    let mut indexed: Vec<(usize, usize, bool, ProjectedMethod)> = methods
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(orig_idx, method)| {
+            let req = required_counts[orig_idx];
+            let is_shadowed = !shadowed_slots[orig_idx].is_empty();
+            (orig_idx, req, is_shadowed, method)
+        })
+        .collect();
+    let len = indexed.len();
+    for i in 0..len {
+        for j in (i + 1)..len {
+            let (orig_i, req_i, shadowed_i, ref method_i) = indexed[i];
+            let (orig_j, req_j, _, ref method_j) = indexed[j];
+            if req_i != req_j {
+                continue;
+            }
+            let j_has_byte_array = (0..req_j).any(|p| {
+                matches!(
+                    method_j.argument_kinds.get(p).and_then(|k| k.as_ref()),
+                    Some(JsArgumentKind::ByteArray)
+                )
+            });
+            if shadowed_i && j_has_byte_array {
+                indexed.swap(i, j);
+                continue;
+            }
+            // For cross-position (Buffer, ByteArray) vs (ByteArray, Buffer),
+            // runtime dispatch checks higher original_index first on equal
+            // specificity; mirror that tie-break order in .d.ts so
+            // (Uint8Array, Uint8Array) infers the same return type as runtime.
+            let cross_pair = req_i >= 2
+                && (0..req_i).any(|p| {
+                    matches!(kind_at(method_i, p), Some(JsArgumentKind::Buffer { .. }))
+                        && matches!(kind_at(method_j, p), Some(JsArgumentKind::ByteArray))
+                })
+                && (0..req_i).any(|p| {
+                    matches!(kind_at(method_i, p), Some(JsArgumentKind::ByteArray))
+                        && matches!(kind_at(method_j, p), Some(JsArgumentKind::Buffer { .. }))
+                })
+                && !(0..req_i).any(|q| {
+                    let ki = kind_at(method_i, q);
+                    let kj = kind_at(method_j, q);
+                    kind_distinguishes(ki, kj) && !is_lossy_distinction(ki, kj)
+                });
+            if cross_pair && orig_j > orig_i {
+                indexed.swap(i, j);
+            }
+        }
+    }
+    for (slot, (_, _, _, method)) in methods.iter_mut().zip(indexed) {
+        *slot = method;
+    }
+    true
+}
+
+fn render_method_signature_dts(out: &mut String, method: &ProjectedMethod) {
+    if let Some(ref doc) = method.doc {
+        out.push_str(&render_tsdoc(doc, "    "));
+    }
+    let params_str = method
+        .params
+        .iter()
+        .map(|p| {
+            if p.optional {
+                format!("{}?: {}", p.name, p.ts_type)
+            } else {
+                format!("{}: {}", p.name, p.ts_type)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let static_kw = if method.is_static { "static " } else { "" };
+    let ret_type = match &method.async_kind {
+        AsyncKind::OperationWithProgress(inner, progress) => {
+            format!("WinRTAsyncWithProgress<{}, {}>", inner, progress)
+        }
+        AsyncKind::ActionWithProgress(progress) => {
+            format!("WinRTAsyncWithProgress<void, {}>", progress)
+        }
+        _ => method.return_type.clone(),
+    };
+    out.push_str(&format!(
+        "    {}{}({}): {};\n",
+        static_kw, method.name, params_str, ret_type
+    ));
+}
+
+fn render_members_dts(
+    out: &mut String,
+    members: &[ProjectedMember],
+    extra_overloads: &std::collections::HashMap<(bool, String), Vec<&ProjectedMethod>>,
+    leading_blank_line: bool,
+) {
+    // Only regroup overload sets that actually have shadowed (IBuffer vs byte[])
+    // collisions so all existing declaration ordering stays unchanged.
+    let mut candidate_groups: std::collections::HashMap<(bool, String), Vec<ProjectedMethod>> =
+        std::collections::HashMap::new();
+    let mut group_seen_sigs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for member in members {
+        if let ProjectedMember::Method(method) = member
+            && !method.js_only
+            && group_seen_sigs.insert(method.overload_signature_key())
+        {
+            candidate_groups
+                .entry((method.is_static, method.name.clone()))
+                .or_default()
+                .push(method.clone());
+        }
+    }
+    for (key, extras) in extra_overloads {
+        let entry = candidate_groups.entry(key.clone()).or_default();
+        for overload in extras {
+            if !overload.js_only && group_seen_sigs.insert(overload.overload_signature_key()) {
+                entry.push((*overload).clone());
+            }
+        }
+    }
+    let mut aligned_groups: std::collections::HashMap<(bool, String), Vec<ProjectedMethod>> =
+        std::collections::HashMap::new();
+    for (key, mut group) in candidate_groups {
+        if group.len() > 1 && align_ibuffer_byte_array_overloads(&mut group) {
+            aligned_groups.insert(key, group);
+        }
+    }
+
+    let mut emitted_method_sigs: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut emitted_aligned: std::collections::HashSet<(bool, String)> =
+        std::collections::HashSet::new();
+    let mut remaining_extras = extra_overloads.clone();
+
+    for member in members {
+        if let ProjectedMember::Method(method) = member {
+            if method.js_only {
+                continue;
+            }
+            let key = (method.is_static, method.name.clone());
+            if let Some(group) = aligned_groups.get(&key) {
+                if emitted_aligned.insert(key) {
+                    for (idx, overload) in group.iter().enumerate() {
+                        if leading_blank_line && idx == 0 {
+                            out.push('\n');
+                        }
+                        render_method_signature_dts(out, overload);
+                    }
+                }
+                continue;
+            }
+            if !emitted_method_sigs.insert(method.overload_signature_key()) {
+                continue;
+            }
+            if leading_blank_line {
+                out.push('\n');
+            }
+            render_method_signature_dts(out, method);
+            if let Some(overloads) = remaining_extras.remove(&key) {
+                for overload in overloads {
+                    render_method_signature_dts(out, overload);
+                }
+            }
+            continue;
+        }
+        if leading_blank_line {
+            out.push('\n');
+        }
         render_member_dts(out, member);
     }
-    out.push_str("}\n");
 }
 
 fn render_member_dts(out: &mut String, member: &ProjectedMember) {
     match member {
         ProjectedMember::Constructor(ctor) => {
-            if ctor.overloads.is_empty() {
-                out.push_str("    private constructor();\n");
-            } else {
+            let format_params = |overload: &[ProjectedParam]| {
+                overload
+                    .iter()
+                    .map(|param| {
+                        if param.optional {
+                            format!("{}?: {}", param.name, param.ts_type)
+                        } else {
+                            format!("{}: {}", param.name, param.ts_type)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            if !ctor.overloads.is_empty() {
                 for overload in &ctor.overloads {
-                    let params = overload
-                        .iter()
-                        .map(|param| {
-                            if param.optional {
-                                format!("{}?: {}", param.name, param.ts_type)
-                            } else {
-                                format!("{}: {}", param.name, param.ts_type)
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    out.push_str(&format!("    constructor({});\n", params));
+                    out.push_str(&format!("    constructor({});\n", format_params(overload)));
                 }
+                if !ctor.protected_overloads.is_empty() {
+                    for overload in &ctor.protected_overloads {
+                        out.push_str("    /** Protected composable constructor: direct instantiation throws TypeError at runtime; subclass to invoke via `super()`. */\n");
+                        out.push_str(&format!("    constructor({});\n", format_params(overload)));
+                    }
+                }
+            } else if !ctor.protected_overloads.is_empty() {
+                out.push_str("    /** Protected composable constructor: direct instantiation throws TypeError; subclass to invoke via `super()`. */\n");
+                for overload in &ctor.protected_overloads {
+                    out.push_str(&format!(
+                        "    protected constructor({});\n",
+                        format_params(overload)
+                    ));
+                }
+            } else {
+                out.push_str("    private constructor();\n");
             }
         }
         ProjectedMember::Property(prop) => {
@@ -668,8 +916,19 @@ fn render_member_dts(out: &mut String, member: &ProjectedMember) {
             out.push_str("    /** Release underlying WinRT resources (IClosable). */\n");
             out.push_str("    close(): void;\n");
         }
-        ProjectedMember::WithByteView => {
-            out.push_str("    /** Borrow this IBuffer's initialized bytes as a scoped zero-copy `Uint8Array` for the synchronous duration of `callback`. */\n");
+        ProjectedMember::WithByteView(kind) => {
+            let doc = match kind {
+                ByteViewKind::IBuffer => {
+                    "Borrow this IBuffer's initialized bytes as a scoped zero-copy `Uint8Array` for the synchronous duration of `callback`."
+                }
+                ByteViewKind::MemoryBuffer => {
+                    "Borrow this IMemoryBuffer's bytes as a scoped zero-copy `Uint8Array` for the synchronous duration of `callback`."
+                }
+                ByteViewKind::MemoryBufferReference => {
+                    "Borrow this IMemoryBufferReference's bytes as a scoped zero-copy `Uint8Array` for the synchronous duration of `callback`."
+                }
+            };
+            out.push_str(&format!("    /** {doc} */\n"));
             out.push_str("    withByteView<T>(callback: (view: Uint8Array) => T extends PromiseLike<unknown> ? never : T): T;\n");
         }
     }
@@ -760,10 +1019,9 @@ fn file_uses_with_progress(file: &ProjectedFile) -> bool {
 
 /// Check if any class, interface, or required interface in the file implements `IClosable`.
 fn file_uses_closable(file: &ProjectedFile) -> bool {
-    file.classes
-        .iter()
-        .any(|c| c.is_closable || c.required_ifaces.iter().any(|ri| ri.is_closable))
-        || file.ifaces.iter().any(|i| i.is_closable)
+    file.classes.iter().any(|c| {
+        c.is_closable || c.composable.is_some() || c.required_ifaces.iter().any(|ri| ri.is_closable)
+    }) || file.ifaces.iter().any(|i| i.is_closable)
 }
 
 /// Check if a symbol name is actually referenced in the DTS body text.

@@ -65,14 +65,20 @@ import {
     XmlDocument,
     XmlLoadSettings,
     createProjectedLifetimeScope,
+    packPlane,
     packPoint,
     packRect,
     packSize,
+    packVector3,
     projectAs,
     releaseProjected,
+    unpackPlane,
     unpackPoint,
     unpackRect,
     unpackSize,
+    unpackVector3,
+    type Plane,
+    type Vector3,
 } from '../e2e_generated/ts/index.js';
 import type {
     BasicGeoposition,
@@ -166,6 +172,15 @@ function checkStructsAndEnums(raw: DynWinRtValue): void {
     const packedPoint: DynWinRtStruct = packPoint(point);
     const packedSize: DynWinRtStruct = packSize(size);
     const packedRect: DynWinRtStruct = packRect(rect);
+    const v3: Vector3 = { x: 1, y: 2, z: 3 };
+    const plane: Plane = { normal: v3, d: 4 };
+    const packedV3: DynWinRtStruct = packVector3(v3);
+    const packedPlane: DynWinRtStruct = packPlane(plane);
+    const unpackedV3: Vector3 = unpackVector3(raw);
+    const unpackedPlane: Plane = unpackPlane(raw);
+    // @ts-expect-error Standalone Vector3 requires z field.
+    packVector3({ x: 1, y: 2 });
+    void [packedV3, packedPlane, unpackedV3, unpackedPlane];
     const unpackedPoint: Point = unpackPoint(raw);
     const unpackedSize: Size = unpackSize(raw);
     const unpackedRect: Rect = unpackRect(raw);
@@ -328,7 +343,21 @@ function checkInterfacesAndBuffers(raw: DynWinRtValue): void {
     void [firstByte, ifaceLen];
 
     const mem = new MemoryBuffer(32);
+    const memLen: number = mem.withByteView((view: Uint8Array) => view.byteLength);
     const memRef: IMemoryBufferReference = mem.createReference();
+    const memRefLen: number = memRef.withByteView((view: Uint8Array) => view.byteLength);
+    // @ts-expect-error MemoryBuffer.withByteView rejects async callbacks.
+    mem.withByteView(async (_view) => 1);
+    // @ts-expect-error IMemoryBufferReference.withByteView rejects Promise returns.
+    memRef.withByteView((_view) => Promise.resolve(1));
+    void [memLen, memRefLen];
+
+    const hexFromU8: string = CryptographicBuffer.encodeToHexString(new Uint8Array([0xde, 0xad]));
+    const hexFromNodeBuf: string = CryptographicBuffer.encodeToHexString(Buffer.from([0xbe, 0xef]));
+    // @ts-expect-error Plain number[] is rejected for IBuffer | Uint8Array inputs.
+    CryptographicBuffer.encodeToHexString([1, 2, 3]);
+    void [hexFromU8, hexFromNodeBuf];
+
     const stopClosed: () => void = memRef.onClosed((sender, args) => {
         const cap: number = sender.capacity;
         void [cap, args];
@@ -405,6 +434,8 @@ async function checkAsyncOperations(
 ): Promise<void> {
     const stored: number = await writer.storeAsync(signal);
     const writeOp = stream.writeAsync(buffer, signal);
+    const writeU8Op = stream.writeAsync(new Uint8Array([1, 2, 3]), signal);
+    void writeU8Op;
     const chained = writeOp.progress((progress: number) => {
         void progress;
     });

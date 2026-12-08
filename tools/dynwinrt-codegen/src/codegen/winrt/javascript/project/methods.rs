@@ -253,6 +253,13 @@ fn setter_line(
             "{{ const delegate = value == null ? DynWinRtValue.nullValue() : {create}(value); try {{ {iface_var}.method({vtable_index}).invoke({obj_expr}, [delegate]); }} finally {{ delegate.release(); }} }}"
         );
     }
+    if typ.is_some_and(type_contains_ibuffer_input) {
+        let with_owned = ref_marker("withOwnedInputs");
+        let wrapped = wrap_owned_arg(context, "value", typ.expect("ibuffer typ"), "_own");
+        return format!(
+            "{with_owned}((_own) => {{ {iface_var}.method({vtable_index}).invoke({obj_expr}, [{wrapped}]); }});"
+        );
+    }
     let wrapped = typ
         .map(|typ| wrap_arg(context, "value", typ))
         .unwrap_or_else(|| "value".into());
@@ -479,7 +486,12 @@ pub(super) fn project_factory_method(
         .iter()
         .map(|param| js_argument_kind(context, &param.typ, known_types, delegate_names))
         .collect::<Vec<_>>();
-    let args_expr = build_args_expr(context, &in_params);
+    let needs_owned_inputs = params_need_owned_inputs(&in_params);
+    let args_expr = if needs_owned_inputs {
+        build_args_expr_owned(context, &in_params, "_own")
+    } else {
+        build_args_expr(context, &in_params)
+    };
     let out_count = method
         .params
         .iter()
@@ -489,7 +501,7 @@ pub(super) fn project_factory_method(
 
     let is_async = method.return_type.as_ref().is_some_and(|rt| rt.is_async());
 
-    let mut invoke_expr = if out_count > 1 {
+    let raw_invoke = if out_count > 1 {
         format!(
             "_{iface}.method({idx}).invokeAll({cls}.f_{iface}(), [{args}])[{result_index}]",
             iface = iface.name,
@@ -506,6 +518,11 @@ pub(super) fn project_factory_method(
             cls = class.name,
             args = args_expr
         )
+    };
+    let mut invoke_expr = if needs_owned_inputs {
+        format!("{}((_own) => {raw_invoke})", ref_marker("withOwnedInputs"))
+    } else {
+        raw_invoke
     };
     invoke_expr = rewrite_delegate_args_in_expr(&invoke_expr, &params);
 
@@ -746,16 +763,26 @@ pub(super) fn project_static_method(
         .iter()
         .map(|param| js_argument_kind(context, &param.typ, known_types, delegate_names))
         .collect::<Vec<_>>();
-    let args_expr = build_args_expr(context, &in_params);
+    let needs_owned_inputs = params_need_owned_inputs(&in_params);
+    let args_expr = if needs_owned_inputs {
+        build_args_expr_owned(context, &in_params, "_own")
+    } else {
+        build_args_expr(context, &in_params)
+    };
     let invoke = if is_multi_output {
         "invokeAll"
     } else {
         "invoke"
     };
-    let mut invoke_expr = format!(
+    let raw_invoke = format!(
         "_{}.method({}).{}({}, [{}])",
         iface.name, method.vtable_index, invoke, statics_call, args_expr
     );
+    let mut invoke_expr = if needs_owned_inputs {
+        format!("{}((_own) => {raw_invoke})", ref_marker("withOwnedInputs"))
+    } else {
+        raw_invoke
+    };
     invoke_expr = rewrite_delegate_args_in_expr(&invoke_expr, &params);
 
     let async_kind;
@@ -1087,8 +1114,10 @@ pub(super) fn project_instance_method(
     }
 
     // Normal method
-    let params = project_params(
+    let params = project_params_for_method(
         context,
+        iface,
+        Some(method),
         &in_params,
         known_types,
         delegate_type_names,
@@ -1096,7 +1125,19 @@ pub(super) fn project_instance_method(
     );
     let mut argument_kinds = in_params
         .iter()
-        .map(|param| js_argument_kind(context, &param.typ, known_types, delegate_type_names))
+        .enumerate()
+        .map(|(idx, param)| {
+            let kind = js_argument_kind(context, &param.typ, known_types, delegate_type_names);
+            if is_identity_lookup_param(iface, method, idx)
+                && let Some(JsArgumentKind::Buffer { wrapper, iid_expr }) = kind
+            {
+                wrapper
+                    .map(|name| JsArgumentKind::NamedObject { name, iid_expr })
+                    .or(Some(JsArgumentKind::Object))
+            } else {
+                kind
+            }
+        })
         .collect::<Vec<_>>();
     let array_out_elem =
         if has_array_out && (return_type_meta.is_none() || fill_array_uses_retval_count(method)) {
@@ -1156,16 +1197,26 @@ pub(super) fn project_instance_method(
         )
     };
 
-    let args_expr = build_args_expr(context, &in_params);
+    let needs_owned_inputs = params_need_owned_inputs_for_method(iface, method, &in_params);
+    let args_expr = if needs_owned_inputs {
+        build_args_expr_owned_for_method(context, iface, method, &in_params, "_own")
+    } else {
+        build_args_expr_for_method(context, iface, method, &in_params)
+    };
     let invoke = if is_multi_output {
         "invokeAll"
     } else {
         "invoke"
     };
-    let mut invoke_expr = format!(
+    let raw_invoke = format!(
         "{}.method({}).{}({}, [{}])",
         iface_var, method.vtable_index, invoke, obj_expr, args_expr
     );
+    let mut invoke_expr = if needs_owned_inputs {
+        format!("{}((_own) => {raw_invoke})", ref_marker("withOwnedInputs"))
+    } else {
+        raw_invoke
+    };
     invoke_expr = rewrite_delegate_args_in_expr(&invoke_expr, &params);
 
     let async_kind;
@@ -1474,6 +1525,7 @@ fn project_property_getter(
         known_types,
         delegate_type_names,
         delegate_sigs,
+        ts_return.ends_with("| null"),
     );
     let (setter_line, setter_ts_type) = match setter {
         Some((line, ts_type)) => (Some(line), ts_type),
@@ -1539,7 +1591,9 @@ fn project_property_setter(
         in_params
             .first()
             .map(|p| {
-                if CollectionInput::from_type(&p.typ).is_some() {
+                if CollectionInput::from_type(&p.typ).is_some()
+                    || type_contains_ibuffer_input(&p.typ)
+                {
                     projected_param_type_dts(
                         context,
                         &p.typ,
@@ -1775,6 +1829,7 @@ fn project_event_add(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_setter_for_property(
     context: &JavaScriptProjectionContext,
     getter: &MethodMeta,
@@ -1784,6 +1839,7 @@ fn find_setter_for_property(
     known_types: &HashSet<String>,
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
+    getter_nullable: bool,
 ) -> Option<(String, Option<String>)> {
     let prop_suffix = getter.name.strip_prefix("get_")?;
     let setter_name = format!("put_{}", prop_suffix);
@@ -1804,16 +1860,22 @@ fn find_setter_for_property(
         if is_projected_delegate_type(context, Some(&param.typ), delegate_names) {
             return Some("DynWinRtValue | null".into());
         }
-        (ireference_inner_type(&param.typ).is_some()
-            || CollectionInput::from_type(&param.typ).is_some())
-        .then(|| {
-            projected_param_type_dts(
+        let is_iref = ireference_inner_type(&param.typ).is_some();
+        let is_collection = CollectionInput::from_type(&param.typ).is_some();
+        let is_ibuffer = type_contains_ibuffer_input(&param.typ);
+        (is_iref || is_collection || is_ibuffer).then(|| {
+            let base = projected_param_type_dts(
                 context,
                 &param.typ,
                 known_types,
                 delegate_names,
                 delegate_sigs,
-            )
+            );
+            if is_ibuffer && !is_iref && !is_collection {
+                apply_nullability(base, getter_nullable)
+            } else {
+                base
+            }
         })
     });
     Some((

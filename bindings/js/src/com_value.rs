@@ -388,7 +388,21 @@ impl DynWinRTValue {
         ..Default::default()
       },
       async_state,
+      memory_buffer_parent: None,
     }
+  }
+
+  pub(crate) fn memory_buffer_parent(
+    &self,
+  ) -> Option<&std::sync::Arc<windows::core::Weak<IUnknown>>> {
+    self.memory_buffer_parent.as_ref()
+  }
+
+  pub(crate) fn set_memory_buffer_parent(
+    &mut self,
+    parent: Option<std::sync::Arc<windows::core::Weak<IUnknown>>>,
+  ) {
+    self.memory_buffer_parent = parent;
   }
 
   pub(crate) fn winrt(&self) -> &dynwinrt::WinRTValue {
@@ -528,6 +542,7 @@ impl DynWinRTValue {
     self.com.payload = ComPayload::None;
     self.com.apartment = None;
     self.com.inputs = None;
+    self.memory_buffer_parent = None;
     Ok(())
   }
 
@@ -693,6 +708,7 @@ impl DynWinRTValue {
         ..Default::default()
       },
       async_state,
+      memory_buffer_parent: None,
     }
   }
 
@@ -881,6 +897,9 @@ impl Drop for DynWinRTValue {
       if let Some(value) = self.take_com_buffer() {
         mem::forget(value);
       }
+      if let Some(parent) = self.memory_buffer_parent.take() {
+        mem::forget(parent);
+      }
       return;
     }
     // After Application.Start returns, XAML has already torn down its thread
@@ -899,6 +918,9 @@ impl Drop for DynWinRTValue {
       }
       if let Some(binding) = self.com.apartment.take() {
         mem::forget(binding);
+      }
+      if let Some(parent) = self.memory_buffer_parent.take() {
+        mem::forget(parent);
       }
     } else {
       let _ = self.release_native_pointer_output();

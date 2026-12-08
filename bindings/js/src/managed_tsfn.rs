@@ -489,6 +489,16 @@ impl<T: Send + 'static> ManagedTsfn<T> {
     })
   }
 
+  pub(crate) fn ensure_env_lifecycle(env: Env) -> napi::Result<()> {
+    let lifecycle = TsfnLifecycle::get_or_create(env)?;
+    if lifecycle.is_closing() {
+      return Err(napi::Error::from_reason(
+        "Cannot create a TSFN while the Node environment is closing",
+      ));
+    }
+    Ok(())
+  }
+
   pub(crate) fn lifecycle(&self) -> Arc<TsfnLifecycle> {
     self.handle.lifecycle.clone()
   }

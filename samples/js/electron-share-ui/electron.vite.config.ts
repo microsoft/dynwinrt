@@ -12,7 +12,7 @@ export default defineConfig({
         include: [/node_modules/, /generated/]
       },
       rollupOptions: {
-        external: [/^@microsoft\/dynwinrt(?:\/com)?$/, /\.node$/]
+        external: [/^@microsoft\/dynwinrt(?:\/.*)?$/, /\.node$/]
       }
     }
   },

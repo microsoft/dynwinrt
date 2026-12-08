@@ -18,6 +18,17 @@ pub(crate) fn is_ibuffer_interface(namespace: &str, name: &str, iid: &str) -> bo
         && iid.eq_ignore_ascii_case(IBUFFER_IID)
 }
 
+pub(crate) fn is_ibuffer_type(typ: &crate::types::TypeMeta) -> bool {
+    matches!(
+        typ,
+        crate::types::TypeMeta::Interface {
+            namespace,
+            name,
+            iid,
+        } if is_ibuffer_interface(namespace, name, iid)
+    )
+}
+
 pub(crate) fn is_buffer_class(namespace: &str, name: &str) -> bool {
     namespace == "Windows.Storage.Streams" && name == "Buffer"
 }

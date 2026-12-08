@@ -1,8 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use crate::{com_value, scheduled_start, DynWinRTType, DynWinRTValue, TABLE};
-use napi::{bindgen_prelude::PromiseRaw, Env};
+use crate::{
+  com_value, scheduled_start, winrt_composition, DynWinRTType, DynWinRTValue,
+  DynWinRtCompositionResult, DynWinRtOverrideInterfaceSpec, TABLE,
+};
+use napi::{
+  bindgen_prelude::{Function, PromiseRaw, Unknown},
+  Env,
+};
 use napi_derive::napi;
 use windows::core::{Interface, HSTRING};
 
@@ -35,6 +41,21 @@ impl DynWinRTMethodSig {
   #[napi]
   pub fn add_out_fill(&self, typ: &DynWinRTType) -> DynWinRTMethodSig {
     DynWinRTMethodSig(self.0.clone().add_out_fill(typ.0.clone()))
+  }
+
+  /// Bind a private MethodHandle directly to vtable `vtableIndex` from this
+  /// signature without modifying the global IID interface registry.
+  #[napi]
+  pub fn bind_slot(&self, vtable_index: f64) -> napi::Result<DynWinRTMethodHandle> {
+    let slot = crate::js_numbers::js_u32(vtable_index, "vtableIndex")? as usize;
+    if slot < 6 {
+      return Err(napi::Error::from_reason(format!(
+        "bindSlot: vtableIndex {slot} must be >= 6 (after IInspectable)"
+      )));
+    }
+    Ok(DynWinRTMethodHandle(
+      dynwinrt::MethodHandle::from_signature(std::sync::Arc::clone(&*TABLE), slot, self.0.clone()),
+    ))
   }
 }
 
@@ -70,6 +91,21 @@ fn checked_winrt_args(args: &[&DynWinRTValue]) -> napi::Result<Vec<dynwinrt::Win
     .collect()
 }
 
+fn attach_memory_buffer_parent(
+  is_create_ref: bool,
+  receiver_raw: *mut std::ffi::c_void,
+  result: &mut DynWinRTValue,
+) {
+  if !is_create_ref || result.winrt().as_object().is_none() {
+    return;
+  }
+  if let Some(receiver) = unsafe { windows::core::IUnknown::from_raw_borrowed(&receiver_raw) } {
+    if let Ok(weak) = receiver.downgrade() {
+      result.set_memory_buffer_parent(Some(std::sync::Arc::new(weak)));
+    }
+  }
+}
+
 #[napi]
 impl DynWinRTMethodHandle {
   /// Invoke this method on a COM object.
@@ -81,6 +117,7 @@ impl DynWinRTMethodHandle {
     args: Vec<&DynWinRTValue>,
   ) -> napi::Result<DynWinRTValue> {
     let raw = checked_object_raw(obj, "invoke() requires an Object value")?;
+    let is_create_ref = self.0.is_memory_buffer_create_reference();
     let _leases = com_value::collect_invocation_leases(&args)?;
     let wrt_args = checked_winrt_args(&args)?;
     let results = self
@@ -90,9 +127,14 @@ impl DynWinRTMethodHandle {
     if results.is_empty() {
       Ok(DynWinRTValue::new(dynwinrt::WinRTValue::I32(0)))
     } else {
-      Ok(DynWinRTValue::new(results.into_iter().next().ok_or_else(
-        || napi::Error::from_reason("invoke: method returned no results"),
-      )?))
+      let mut value = DynWinRTValue::new(
+        results
+          .into_iter()
+          .next()
+          .ok_or_else(|| napi::Error::from_reason("invoke: method returned no results"))?,
+      );
+      attach_memory_buffer_parent(is_create_ref, raw, &mut value);
+      Ok(value)
     }
   }
 
@@ -121,13 +163,51 @@ impl DynWinRTMethodHandle {
     args: Vec<&DynWinRTValue>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
     let raw = checked_object_raw(obj, "invoke_all() requires an Object value")?;
+    let is_create_ref = self.0.is_memory_buffer_create_reference();
     let _leases = com_value::collect_invocation_leases(&args)?;
     let wrt_args = checked_winrt_args(&args)?;
     let results = self
       .0
       .invoke(raw, &wrt_args)
       .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))?;
-    Ok(results.into_iter().map(DynWinRTValue::new).collect())
+    let mut wrapped: Vec<DynWinRTValue> = results.into_iter().map(DynWinRTValue::new).collect();
+    if let Some(first) = wrapped.first_mut() {
+      attach_memory_buffer_parent(is_create_ref, raw, first);
+    }
+    Ok(wrapped)
+  }
+
+  /// Invoke a WinRT composable factory with a runtime-provided outer host and
+  /// optional metadata-described local overrides.
+  #[napi]
+  #[allow(clippy::too_many_arguments)]
+  pub fn invoke_composed<'env>(
+    &self,
+    env: &'env Env,
+    factory: &DynWinRTValue,
+    args: Vec<&DynWinRTValue>,
+    outer_index: f64,
+    inner_output_index: f64,
+    instance_output_index: f64,
+    agile: Option<bool>,
+    overrides: Option<Vec<DynWinRtOverrideInterfaceSpec<'_>>>,
+    #[napi(
+      ts_arg_type = "((interfaceIndex: number, vtableIndex: number, args: DynWinRtValue[]) => DynWinRtValue[]) | null"
+    )]
+    callback: Option<Function<'_, (), Unknown<'_>>>,
+  ) -> napi::Result<DynWinRtCompositionResult<'env>> {
+    winrt_composition::invoke_composed(
+      env,
+      &self.0,
+      factory,
+      args,
+      outer_index,
+      inner_output_index,
+      instance_output_index,
+      agile,
+      overrides,
+      callback,
+    )
   }
 
   // --- Fast paths: skip Vec alloc + skip DynWinRTValue wrapping for result ---
@@ -167,11 +247,14 @@ impl DynWinRTMethodHandle {
   #[napi]
   pub fn get_obj(&self, env: Env, obj: &DynWinRTValue) -> napi::Result<DynWinRTValue> {
     let raw = checked_as_object_raw(obj, "get_obj: not an Object")?;
-    self
+    let is_create_ref = self.0.is_memory_buffer_create_reference();
+    let mut value = self
       .0
       .call_getter_object(raw)
       .map(DynWinRTValue::new)
-      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))
+      .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))?;
+    attach_memory_buffer_parent(is_create_ref, raw, &mut value);
+    Ok(value)
   }
 
   #[napi]

@@ -987,6 +987,13 @@ jobs:
             --test python_collection_member_collision_test -- --nocapture
           cargo test -p dynwinrt-codegen --test python_delegate_callback_test `
             nested_delegate_callback_argument_preserves_native_null -- --exact --nocapture
+      - name: Test generated JS Wave 4 live runtime ergonomics
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:DYNWINRT_REQUIRE_TSC = '1'
+          $env:DYNWINRT_REQUIRE_JS_RUNTIME = '1'
+          cargo test -p dynwinrt-codegen --test javascript_wave4_ergonomics_test
 
   e2e-native:
     if: needs.changes.outputs.docs_only == 'false'
@@ -994,6 +1001,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust-test-codegen-x64
+          save-if: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -1049,6 +1061,18 @@ jobs:
       - name: Test JS async cancel lifecycle and worker teardown
         working-directory: bindings/js
         run: npx --no-install ava __test__/async-cancel-lifecycle.spec.ts
+      - name: Test JS WinRT composable subclassing and worker teardown
+        working-directory: bindings/js
+        run: npx --no-install ava __test__/winrt-composition.spec.ts
+      - name: Test generated JS composable subclasses against live COM fixture
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:DYNWINRT_REQUIRE_TSC = '1'
+          $env:DYNWINRT_REQUIRE_JS_TEST_HOOKS = '1'
+          cargo test -p dynwinrt-codegen --test composable_factory_test -- `
+            generated_js_composable_class_executes_against_real_com_fixture `
+            js_composable_edge_cases_fail_closed_and_generic_outer_works
       - name: Test actual generated unsafe COM companion
         working-directory: bindings/js
         run: npx --no-install ava __test__/generated-unsafe-companion.e2e.ts

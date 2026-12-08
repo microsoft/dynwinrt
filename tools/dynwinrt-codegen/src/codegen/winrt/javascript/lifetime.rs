@@ -100,6 +100,16 @@ function withTemporaryCast(obj, iid, fn) {\n\
   try { return fn(target); }\n\
   finally { target.release(); }\n\
 }\n\
+function withOwnedInputs(fn) {\n\
+  const owned = [];\n\
+  const own = (value) => { owned.push(value); return value; };\n\
+  try { return fn(own); }\n\
+  finally {\n\
+    for (let i = owned.length - 1; i >= 0; i--) {\n\
+      try { owned[i].release(); } catch {}\n\
+    }\n\
+  }\n\
+}\n\
 const MAX_TIMEOUT_MS = 2147483647;\n\
 function nowMs() {\n\
   return typeof performance !== 'undefined' && typeof performance.now === 'function'\n\
@@ -611,6 +621,319 @@ function createProjectedLifetimeScope() {\n\
   activeScope = scope;\n\
   return scope;\n\
 }\n\
+function implementationCheck(value, valid, label) {\n\
+  if (!valid) throw new TypeError(`${label}: invalid implementation result`);\n\
+  return value;\n\
+}\n\
+function implementationField(value, name, label) {\n\
+  if (value === null || typeof value !== 'object') throw new TypeError(`${label}: expected a named result object`);\n\
+  const field = Object.getOwnPropertyDescriptor(value, name);\n\
+  if (!field || !Object.hasOwn(field, 'value')) throw new TypeError(`${label}: missing data field ${name}`);\n\
+  return field.value;\n\
+}\n\
+function implementationArray(value, label, bytes = false, capacity = undefined) {\n\
+  if (!Array.isArray(value) && !(bytes && value instanceof Uint8Array)) throw new TypeError(`${label}: expected an array`);\n\
+  if (capacity !== undefined && value.length !== capacity) throw new RangeError(`${label}: FillArray result must match capacity ${capacity}`);\n\
+  return Array.from(value);\n\
+}\n\
+function implementationReference(DynWinRtValue, value, label) {\n\
+  if (value === null) return DynWinRtValue.nullValue();\n\
+  const raw = value instanceof DynWinRtValue ? value : value?._obj;\n\
+  if (!(raw instanceof DynWinRtValue)) throw new TypeError(`${label}: expected a managed WinRT value or null`);\n\
+  return raw;\n\
+}\n\
+function implementationSync(value, label) {\n\
+  if (value !== null && (typeof value === 'object' || typeof value === 'function')) {\n\
+    if (isNativePromise(value)) {\n\
+      Promise.prototype.then.call(value, undefined, () => {});\n\
+    } else if (typeof value.then !== 'function') {\n\
+      return value;\n\
+    }\n\
+    throw new TypeError(`${label}: implementation callbacks must return synchronously, not a Promise or thenable`);\n\
+  }\n\
+  return value;\n\
+}\n\
+function implementationHandler(handlers, name, label) {\n\
+  if (handlers === null || (typeof handlers !== 'object' && typeof handlers !== 'function')) throw new TypeError(`${label}: expected a handler object`);\n\
+  let owner = handlers;\n\
+  while (owner && owner !== Object.prototype && owner !== Function.prototype) {\n\
+    const property = Object.getOwnPropertyDescriptor(owner, name);\n\
+    if (property) {\n\
+      const callback = property.value;\n\
+      if (typeof callback !== 'function') throw new TypeError(`${label}: missing synchronous handler ${name} (accessors are not handlers)`);\n\
+      if (Object.prototype.toString.call(callback) === '[object AsyncFunction]' || Object.prototype.toString.call(callback) === '[object AsyncGeneratorFunction]') {\n\
+        throw new TypeError(`${label}.${name}: async handlers are not supported`);\n\
+      }\n\
+      return callback.bind(handlers);\n\
+    }\n\
+    owner = Object.getPrototypeOf(owner);\n\
+  }\n\
+  throw new TypeError(`${label}: missing synchronous handler ${name}`);\n\
+}\n\
+function implementationCallable(callback, label) {\n\
+  if (typeof callback !== 'function') throw new TypeError(`${label}: expected a callback`);\n\
+  const tag = Object.prototype.toString.call(callback);\n\
+  if (tag === '[object AsyncFunction]' || tag === '[object AsyncGeneratorFunction]' || tag === '[object GeneratorFunction]') {\n\
+    throw new TypeError(`${label}: async/generator handlers are not supported`);\n\
+  }\n\
+  return callback;\n\
+}\n\
+function requireDelegateArrays(DynWinRtValue) {\n\
+  if (typeof DynWinRtValue.prototype.arrayValues !== 'function') throw new TypeError('Reference array handoff requires a matching dynwinrt runtime with arrayValues()');\n\
+}\n\
+function requireDelegateStructs(DynWinRtStruct) {\n\
+  if (typeof DynWinRtStruct.prototype.release !== 'function') throw new TypeError('Reference struct handoff requires a matching dynwinrt runtime with DynWinRtStruct.release()');\n\
+}\n\
+function projectDelegateValues(DynWinRtValue, raw, ownedSlots, arraySlots, project) {\n\
+  const values = raw.slice();\n\
+  const owners = new Set();\n\
+  const own = (value, read, adopt = true) => {\n\
+    owners.add(value);\n\
+    const item = read(value);\n\
+    const owner = adopt ? (item instanceof DynWinRtValue ? item : item?._obj) : undefined;\n\
+    if (owner !== value) {\n\
+      if (owner instanceof DynWinRtValue) owners.add(owner);\n\
+      value.release();\n\
+      owners.delete(value);\n\
+    }\n\
+    return item;\n\
+  };\n\
+  try {\n\
+    for (const slot of ownedSlots) owners.add(raw[slot]);\n\
+    for (const slot of arraySlots) {\n\
+      const elements = raw[slot].arrayValues();\n\
+      for (const element of elements) owners.add(element);\n\
+      values[slot] = elements;\n\
+    }\n\
+    return project(values, own);\n\
+  } catch (error) {\n\
+    for (const value of owners) { try { value.release(); } catch {} }\n\
+    throw error;\n\
+  } finally {\n\
+    for (const slot of arraySlots) { try { raw[slot].release(); } catch {} }\n\
+  }\n\
+}\n\
+function createImplementationDescriptor(plan, dispatch) {\n\
+  return Object.freeze({\n\
+    plan,\n\
+    dispatch(vtableIndex, args) {\n\
+      if (!Array.isArray(args)) throw new TypeError('implementation arguments must be an array');\n\
+      return dispatch(vtableIndex, args);\n\
+    },\n\
+  });\n\
+}\n\
+function implementInterface(DynWinRtImplementationHandle, iface, handlers, additional) {\n\
+  return DynWinRtImplementationHandle.create(\n\
+    {\n\
+      implementation: (h) => iface.implementation(h),\n\
+      fromImplementation: (owner) => withoutProjectedLifetimeScope(() => iface.fromImplementation(owner)),\n\
+    },\n\
+    handlers,\n\
+    additional,\n\
+    (view) => view._obj.release(),\n\
+  );\n\
+}\n\
+function fromImplementationOwner(DynWinRtImplementation, DynWinRtImplementationHandle, iface, owner) {\n\
+  if (!(owner instanceof DynWinRtImplementation) && !(owner instanceof DynWinRtImplementationHandle)) {\n\
+    throw new TypeError('fromImplementation requires a DynWinRtImplementation controller or handle');\n\
+  }\n\
+  const value = owner.toValue();\n\
+  try {\n\
+    return iface.from(value);\n\
+  } finally {\n\
+    value.release();\n\
+  }\n\
+}\n\
+const compositionOwners = new WeakMap();\n\
+function getCompositionOwner(value) {\n\
+  return isObjectLike(value) ? (compositionOwners.get(value) ?? null) : null;\n\
+}\n\
+function disposeCompositionOwner(value) {\n\
+  if (!isObjectLike(value)) return;\n\
+  const owner = compositionOwners.get(value);\n\
+  if (!owner) return;\n\
+  compositionOwners.delete(value);\n\
+  owner.dispose();\n\
+}\n\
+const disposeComposition = disposeCompositionOwner;\n\
+function disposeComposedInstance(value) {\n\
+  if (!isObjectLike(value)) return;\n\
+  let hasFirstError = false;\n\
+  let firstError;\n\
+  const owner = compositionOwners.get(value);\n\
+  if (owner) {\n\
+    compositionOwners.delete(value);\n\
+    try { owner.dispose(); }\n\
+    catch (error) { if (!hasFirstError) { hasFirstError = true; firstError = error; } }\n\
+  }\n\
+  try {\n\
+    const obj = value._obj;\n\
+    if (isObjectLike(obj) && typeof obj.release === 'function') {\n\
+      obj.release();\n\
+      untrackProjectedValue(obj);\n\
+    }\n\
+  } catch (error) {\n\
+    if (!hasFirstError) { hasFirstError = true; firstError = error; }\n\
+  }\n\
+  if (hasFirstError) throw firstError;\n\
+}\n\
+const disposedClosableComposed = new WeakSet();\n\
+function disposeClosableComposedInstance(value) {\n\
+  if (!isObjectLike(value)) return;\n\
+  let hasCloseError = false;\n\
+  let closeError;\n\
+  try {\n\
+    const obj = value._obj;\n\
+    const objNull = isObjectLike(obj) && typeof obj.isNull === 'function' && obj.isNull();\n\
+    if (!disposedClosableComposed.has(value) && !objNull) {\n\
+      disposedClosableComposed.add(value);\n\
+      const closeFn = value.close;\n\
+      if (typeof closeFn === 'function') closeFn.call(value);\n\
+    }\n\
+  } catch (error) {\n\
+    hasCloseError = true;\n\
+    closeError = error;\n\
+  }\n\
+  let hasDisposeError = false;\n\
+  let disposeError;\n\
+  try { disposeComposedInstance(value); }\n\
+  catch (error) { hasDisposeError = true; disposeError = error; }\n\
+  if (hasCloseError) throw closeError;\n\
+  if (hasDisposeError) throw disposeError;\n\
+}\n\
+function withBaseCast(obj, iid, fn) {\n\
+  const base = obj.castBase(iid);\n\
+  try { return fn(base); }\n\
+  finally { base.release(); }\n\
+}\n\
+function collectNativeOverrides(targetProto, baseProto, allNames) {\n\
+  const overridden = new Set();\n\
+  let proto = targetProto;\n\
+  while (proto && proto !== baseProto && proto !== Object.prototype) {\n\
+    for (const name of allNames) {\n\
+      if (!overridden.has(name) && Object.hasOwn(proto, name)) {\n\
+        const desc = Object.getOwnPropertyDescriptor(proto, name);\n\
+        if (!desc || typeof desc.value !== 'function') {\n\
+          throw new TypeError(`${name}: WinRT override must be a synchronous method, not an accessor or non-function property`);\n\
+        }\n\
+        assertSyncCallback(desc.value, name);\n\
+        overridden.add(name);\n\
+      }\n\
+    }\n\
+    proto = Object.getPrototypeOf(proto);\n\
+  }\n\
+  return overridden;\n\
+}\n\
+function assertNoNativeOverrides(self, baseCtor, className, allNames) {\n\
+  if (!allNames || allNames.length === 0) return;\n\
+  const overridden = collectNativeOverrides(Object.getPrototypeOf(self), baseCtor.prototype, allNames);\n\
+  if (overridden.size > 0) {\n\
+    throw new TypeError(`${className} native overrides require composable construction: ${[...overridden].sort().join(', ')}`);\n\
+  }\n\
+}\n\
+function composeWinRtSubclass(self, baseCtor, className, allNames, specs, PlanCtor, TypeCtor, factoryCall, projectValue) {\n\
+  const overridden = allNames && allNames.length > 0\n\
+    ? collectNativeOverrides(Object.getPrototypeOf(self), baseCtor.prototype, allNames)\n\
+    : new Set();\n\
+  if (overridden.size > 0) {\n\
+    const supported = new Set();\n\
+    const ambiguous = new Set();\n\
+    const memberConflicts = new Set();\n\
+    for (const spec of specs) {\n\
+      for (const m of spec.methods) {\n\
+        if (typeof m.name !== 'string') continue;\n\
+        if (m.conflict === 'member') {\n\
+          memberConflicts.add(m.name);\n\
+          supported.delete(m.name);\n\
+        } else if (m.conflict === 'ambiguous' || m.ambiguous || supported.has(m.name)) {\n\
+          ambiguous.add(m.name);\n\
+          supported.delete(m.name);\n\
+        } else if (!ambiguous.has(m.name) && !memberConflicts.has(m.name)) {\n\
+          supported.add(m.name);\n\
+        }\n\
+      }\n\
+    }\n\
+    const memberColliding = [...overridden].filter(n => memberConflicts.has(n)).sort();\n\
+    if (memberColliding.length > 0) {\n\
+      throw new TypeError(`${className} native override conflicts with an existing class member: ${memberColliding.join(', ')}`);\n\
+    }\n\
+    const conflicting = [...overridden].filter(n => ambiguous.has(n)).sort();\n\
+    if (conflicting.length > 0) {\n\
+      throw new TypeError(`${className} native override is ambiguous across multiple overridable interfaces: ${conflicting.join(', ')}`);\n\
+    }\n\
+    const unsupported = [...overridden].filter(n => !supported.has(n)).sort();\n\
+    if (unsupported.length > 0) {\n\
+      throw new TypeError(`${className} native override ABI is unsupported: ${unsupported.join(', ')}`);\n\
+    }\n\
+  }\n\
+  const overrideSpecs = [];\n\
+  const dispatchers = [];\n\
+  if (overridden.size > 0) {\n\
+    for (const spec of specs) {\n\
+      const slots = [];\n\
+      const slotMap = new Map();\n\
+      for (const m of spec.methods) {\n\
+        if (typeof m.name === 'string' && !m.conflict && !m.ambiguous && overridden.has(m.name)) {\n\
+          slots.push(m.slot);\n\
+          slotMap.set(m.slot, m);\n\
+        }\n\
+      }\n\
+      if (slots.length === 0) continue;\n\
+      if (spec.check) spec.check();\n\
+      if (!spec.planBox[0]) {\n\
+        spec.planBox[0] = PlanCtor.create(\n\
+          spec.name,\n\
+          TypeCtor.interface(spec.iid),\n\
+          spec.methods.map(m => ({ name: m.abiName, vtableIndex: m.slot, signature: m.sig() })),\n\
+        );\n\
+      }\n\
+      overrideSpecs.push({ plan: spec.planBox[0], overriddenSlots: slots });\n\
+      dispatchers.push(slotMap);\n\
+    }\n\
+  }\n\
+  const dispatcher = overrideSpecs.length > 0\n\
+    ? (ifaceIndex, vtableIndex, args) => {\n\
+        const slotMap = dispatchers[ifaceIndex];\n\
+        const entry = slotMap?.get(vtableIndex);\n\
+        if (!entry) throw new RangeError(`Unknown override slot ${vtableIndex} on interface ${ifaceIndex}`);\n\
+        if (!Array.isArray(args) || args.length !== entry.arity) {\n\
+          throw new TypeError(`${entry.name}: override argument count mismatch`);\n\
+        }\n\
+        return entry.invoke(self, args);\n\
+      }\n\
+    : null;\n\
+  const result = factoryCall(overrideSpecs, dispatcher);\n\
+  try {\n\
+    self._obj = projectValue(result.value);\n\
+  } catch (error) {\n\
+    try { result.owner?.dispose(); } catch {}\n\
+    try { result.value?.release?.(); } catch {}\n\
+    throw error;\n\
+  }\n\
+  if (result.owner) {\n\
+    compositionOwners.set(self, result.owner);\n\
+  }\n\
+}\n\
+function ovrOwnedArray(value, label, bytes, capacity, elementType, writeElem, ArrayCtor) {\n\
+  const items = [];\n\
+  const temps = [];\n\
+  try {\n\
+    for (const v of implementationArray(value, label, bytes, capacity)) {\n\
+      const el = writeElem(v);\n\
+      if (v !== null && el !== v && el !== v?._obj) temps.push(el);\n\
+      items.push(el);\n\
+    }\n\
+    return ArrayCtor.fromObjectValues(items, elementType).toValue();\n\
+  } finally {\n\
+    for (let i = temps.length - 1; i >= 0; i--) {\n\
+      try { temps[i].release?.(); } catch {}\n\
+    }\n\
+  }\n\
+}\n\
+function ovrSync(value, label) {\n\
+  rejectThenableResult(value, label);\n\
+  return value;\n\
+}\n\
 exports.assertSyncCallback = assertSyncCallback;\n\
 exports.defineSymbolDispose = defineSymbolDispose;\n\
 exports.trackProjectedValue = trackProjectedValue;\n\
@@ -619,6 +942,7 @@ exports.castProjectedValue = castProjectedValue;\n\
 exports.castProjectedValueOwned = castProjectedValueOwned;\n\
 exports.castProjectedValueBorrowed = castProjectedValueBorrowed;\n\
 exports.withTemporaryCast = withTemporaryCast;\n\
+exports.withOwnedInputs = withOwnedInputs;\n\
 exports.awaitAbortableAsync = awaitAbortableAsync;\n\
 exports.createProgressAsync = createProgressAsync;\n\
 exports.createEventUnsubscribe = createEventUnsubscribe;\n\
@@ -631,7 +955,32 @@ exports.projectOwnedDelegateArray = projectOwnedDelegateArray;\n\
 exports.projectAs = projectAs;\n\
 exports.releaseProjected = releaseProjected;\n\
 exports.createProjectedLifetimeScope = createProjectedLifetimeScope;\n\
-exports.isTypedArray = isTypedArray;\n";
+exports.isTypedArray = isTypedArray;\n\
+exports.getCompositionOwner = getCompositionOwner;\n\
+exports.disposeComposition = disposeComposition;\n\
+exports.disposeCompositionOwner = disposeCompositionOwner;\n\
+exports.disposeComposedInstance = disposeComposedInstance;\n\
+exports.disposeClosableComposedInstance = disposeClosableComposedInstance;\n\
+exports.withBaseCast = withBaseCast;\n\
+exports.assertNoNativeOverrides = assertNoNativeOverrides;\n\
+exports.composeWinRtSubclass = composeWinRtSubclass;\n\
+exports.ovrOwnedArray = ovrOwnedArray;\n\
+exports.ovrSync = ovrSync;\n\
+exports.impl = Object.freeze({\n\
+  check: implementationCheck,\n\
+  field: implementationField,\n\
+  array: implementationArray,\n\
+  ref: implementationReference,\n\
+  sync: implementationSync,\n\
+  handler: implementationHandler,\n\
+  callable: implementationCallable,\n\
+  reqArrays: requireDelegateArrays,\n\
+  reqStructs: requireDelegateStructs,\n\
+  project: projectDelegateValues,\n\
+  descriptor: createImplementationDescriptor,\n\
+  implement: implementInterface,\n\
+  fromOwner: fromImplementationOwner,\n\
+});\n";
 
 pub fn lifetime_module_dts(runtime_import: &str) -> String {
     format!(
@@ -669,7 +1018,28 @@ export type ProjectedLifetimeScope = {{\n\
   disposeAsync(timeoutMs?: number): Promise<void>;\n\
 }} & _DisposableProjectedLifetimeScope & _AsyncDisposableProjectedLifetimeScope;\n\
 export declare function createProjectedLifetimeScope(): ProjectedLifetimeScope;\n\
-export declare function isTypedArray(value: unknown, tag: string): boolean;\n"
+export declare function isTypedArray(value: unknown, tag: string): boolean;\n\
+/**\n\
+ * Non-owning lifecycle and diagnostics controller returned by `getCompositionOwner()`\n\
+ * for a composed WinRT subclass instance with active native overrides.\n\
+ */\n\
+export type ProjectedCompositionOwner = {{\n\
+  disconnect(): void;\n\
+  dispose(): void;\n\
+  readonly isClosed: boolean;\n\
+  readonly isAlive: boolean;\n\
+  takeError(): string | null;\n\
+}} & _DisposableProjectedLifetimeScope;\n\
+/**\n\
+ * Return the composition owner controller for a composed WinRT subclass instance\n\
+ * with native overrides, or `null` if the instance has no active native overrides.\n\
+ */\n\
+export declare function getCompositionOwner(value: DynWinRtObject): ProjectedCompositionOwner | null;\n\
+/**\n\
+ * Disconnect any active native override callbacks on a composed WinRT subclass instance\n\
+ * without releasing `value._obj`. Idempotent.\n\
+ */\n\
+export declare function disposeComposition(value: DynWinRtObject): void;\n"
     )
 }
 
@@ -708,4 +1078,25 @@ export type ProjectedLifetimeScope = {\n\
   disposeAsync(timeoutMs?: number): Promise<void>;\n\
 } & _DisposableProjectedLifetimeScope & _AsyncDisposableProjectedLifetimeScope;\n\
 export declare function createProjectedLifetimeScope(): ProjectedLifetimeScope;\n\
-export declare function isTypedArray(value: unknown, tag: string): boolean;\n";
+export declare function isTypedArray(value: unknown, tag: string): boolean;\n\
+/**\n\
+ * Non-owning lifecycle and diagnostics controller returned by `getCompositionOwner()`\n\
+ * for a composed WinRT subclass instance with active native overrides.\n\
+ */\n\
+export type ProjectedCompositionOwner = {\n\
+  disconnect(): void;\n\
+  dispose(): void;\n\
+  readonly isClosed: boolean;\n\
+  readonly isAlive: boolean;\n\
+  takeError(): string | null;\n\
+} & _DisposableProjectedLifetimeScope;\n\
+/**\n\
+ * Return the composition owner controller for a composed WinRT subclass instance\n\
+ * with native overrides, or `null` if the instance has no active native overrides.\n\
+ */\n\
+export declare function getCompositionOwner(value: DynWinRtObject): ProjectedCompositionOwner | null;\n\
+/**\n\
+ * Disconnect any active native override callbacks on a composed WinRT subclass instance\n\
+ * without releasing `value._obj`. Idempotent.\n\
+ */\n\
+export declare function disposeComposition(value: DynWinRtObject): void;\n";

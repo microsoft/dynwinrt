@@ -251,6 +251,7 @@ fn kind_specificity(kind: Option<&JsArgumentKind>) -> usize {
         Some(
             JsArgumentKind::Array
             | JsArgumentKind::NamedObject { .. }
+            | JsArgumentKind::Buffer { .. }
             | JsArgumentKind::Map { .. }
             | JsArgumentKind::IterableMap { .. }
             | JsArgumentKind::Vector { .. }
@@ -276,6 +277,7 @@ fn is_object_like_kind(kind: Option<&JsArgumentKind>) -> bool {
                 | JsArgumentKind::TypedArray(_)
                 | JsArgumentKind::Array
                 | JsArgumentKind::NamedObject { .. }
+                | JsArgumentKind::Buffer { .. }
                 | JsArgumentKind::Map { .. }
                 | JsArgumentKind::IterableMap { .. }
                 | JsArgumentKind::Vector { .. }
@@ -292,6 +294,7 @@ fn kind_accepts_null(kind: Option<&JsArgumentKind>) -> bool {
         kind,
         None | Some(
             JsArgumentKind::NamedObject { .. }
+                | JsArgumentKind::Buffer { .. }
                 | JsArgumentKind::Map { .. }
                 | JsArgumentKind::IterableMap { .. }
                 | JsArgumentKind::Vector { .. }
@@ -305,6 +308,7 @@ fn kind_qi_iid(kind: Option<&JsArgumentKind>) -> Option<&str> {
     match kind {
         Some(
             JsArgumentKind::NamedObject { iid_expr, .. }
+            | JsArgumentKind::Buffer { iid_expr, .. }
             | JsArgumentKind::Map { iid_expr, .. }
             | JsArgumentKind::IterableMap { iid_expr, .. }
             | JsArgumentKind::Vector { iid_expr, .. }
@@ -533,6 +537,40 @@ fn argument_kind_condition(
                 ))
             }
         }
+        JsArgumentKind::Buffer { wrapper, iid_expr } => {
+            let is_typed = ref_marker("isTypedArray");
+            let competes_with_byte_array = peer_kinds.iter().any(|peer| match peer {
+                Some(JsArgumentKind::ByteArray) => true,
+                Some(JsArgumentKind::Reference { inner, .. }) => {
+                    matches!(inner.as_ref(), JsArgumentKind::ByteArray)
+                }
+                _ => false,
+            });
+            let competes_with_object = peer_kinds.iter().any(|peer| is_object_like_kind(*peer));
+            if competes_with_object {
+                let mut parts = Vec::new();
+                if !competes_with_byte_array {
+                    parts.push(format!("{is_typed}({arg}, 'Uint8Array')"));
+                }
+                if let Some(name) = wrapper {
+                    parts.push(format!("{arg} instanceof {}", ref_marker(name)));
+                }
+                if allow_qi_probe && let Some(iid) = iid_expr {
+                    parts.push(format!("_canCast({arg}, {iid})"));
+                }
+                if parts.is_empty() {
+                    None
+                } else if parts.len() == 1 {
+                    Some(parts.pop().unwrap())
+                } else {
+                    Some(format!("({})", parts.join(" || ")))
+                }
+            } else {
+                Some(format!(
+                    "({arg} === null || typeof {arg} === 'object' || typeof {arg} === 'function')"
+                ))
+            }
+        }
         JsArgumentKind::Struct(fields) => {
             let has_non_struct_object_peer = peer_kinds.iter().any(|peer| {
                 is_object_like_kind(*peer) && !matches!(peer, Some(JsArgumentKind::Struct(_)))
@@ -599,7 +637,10 @@ fn argument_kind_condition(
     }
 }
 
-fn kind_distinguishes(current: Option<&JsArgumentKind>, peer: Option<&JsArgumentKind>) -> bool {
+pub(crate) fn kind_distinguishes(
+    current: Option<&JsArgumentKind>,
+    peer: Option<&JsArgumentKind>,
+) -> bool {
     match (current, peer) {
         (None, None) => false,
         (Some(a), Some(b)) if a == b => false,
@@ -656,7 +697,10 @@ impl<'a> DispatchCandidate<'a> {
     }
 }
 
-fn is_lossy_distinction(current: Option<&JsArgumentKind>, peer: Option<&JsArgumentKind>) -> bool {
+pub(crate) fn is_lossy_distinction(
+    current: Option<&JsArgumentKind>,
+    peer: Option<&JsArgumentKind>,
+) -> bool {
     fn unwrap_ref(k: Option<&JsArgumentKind>) -> Option<&JsArgumentKind> {
         match k {
             Some(JsArgumentKind::Reference { inner, .. }) => Some(inner.as_ref()),
@@ -682,6 +726,9 @@ fn is_lossy_distinction(current: Option<&JsArgumentKind>, peer: Option<&JsArgume
                         | JsArgumentKind::IterableMap { .. }
                 )
             ) | (
+                Some(JsArgumentKind::ByteArray),
+                Some(JsArgumentKind::Buffer { .. })
+            ) | (
                 Some(JsArgumentKind::IterableMap { .. }),
                 Some(
                     JsArgumentKind::Map { .. }
@@ -703,7 +750,17 @@ fn broad_fallback_condition(
     suffix_peers: &[&DispatchCandidate<'_>],
     exact_cond: Option<&str>,
 ) -> Option<String> {
-    let (suffix_cond, _) = same_arity_condition(candidate, suffix_peers, false)?;
+    let mut effective_suffix: Vec<&DispatchCandidate<'_>> = suffix_peers.to_vec();
+    for peer in earlier_peers {
+        let shadows_buffer_with_byte_array = (0..candidate.required_count).any(|idx| {
+            matches!(candidate.kind_at(idx), Some(JsArgumentKind::Buffer { .. }))
+                && matches!(peer.kind_at(idx), Some(JsArgumentKind::ByteArray))
+        });
+        if shadows_buffer_with_byte_array {
+            effective_suffix.push(*peer);
+        }
+    }
+    let (suffix_cond, _) = same_arity_condition(candidate, &effective_suffix, false)?;
     if suffix_cond.is_empty() || exact_cond == Some(suffix_cond.as_str()) {
         return None;
     }
@@ -751,8 +808,9 @@ fn same_arity_condition_inner(
         return Some((String::new(), false, Vec::new()));
     }
     let mut unresolved: Vec<&DispatchCandidate<'_>> = peers.to_vec();
-    let mut clauses = Vec::new();
-    let mut used_params = Vec::new();
+    let mut clauses: Vec<String> = Vec::new();
+    let mut used_params: Vec<usize> = Vec::new();
+    let mut used_param_peers: Vec<Vec<Option<&JsArgumentKind>>> = Vec::new();
     let mut used_qi_probe = false;
 
     // Pass 1: resolve peers using lossless parameter distinctions first so that
@@ -782,24 +840,128 @@ fn same_arity_condition_inner(
             if distinguished.is_empty() {
                 continue;
             }
-            let peer_kinds: Vec<Option<&JsArgumentKind>> = distinguished
+            let mut peer_kinds: Vec<Option<&JsArgumentKind>> = distinguished
                 .iter()
                 .map(|peer| peer.kind_at(param_index))
                 .collect();
             if let Some(kind) = current {
-                let Some(cond) =
-                    argument_kind_condition(param_index, kind, &peer_kinds, allow_qi_probe)
-                else {
-                    continue;
+                // Cross-position (IBuffer, byte[]) vs (byte[], IBuffer): a single
+                // lossy slot cannot safely separate the pair without checking the
+                // partner slot, because Uint8Array is valid at both slots while
+                // number[] is valid only at the ByteArray slot.
+                let cross_buffer_byte_partner = if allow_lossy
+                    && matches!(
+                        kind,
+                        JsArgumentKind::ByteArray | JsArgumentKind::Buffer { .. }
+                    )
+                    && distinguished
+                        .iter()
+                        .all(|peer| match (kind, peer.kind_at(param_index)) {
+                            (JsArgumentKind::ByteArray, Some(JsArgumentKind::Buffer { .. }))
+                            | (JsArgumentKind::Buffer { .. }, Some(JsArgumentKind::ByteArray)) => {
+                                true
+                            }
+                            _ => false,
+                        }) {
+                    (0..candidate.required_count).find(|&other_idx| {
+                        other_idx != param_index
+                            && !used_params.contains(&other_idx)
+                            && distinguished.iter().all(|peer| {
+                                match (kind, candidate.kind_at(other_idx), peer.kind_at(other_idx))
+                                {
+                                    (
+                                        JsArgumentKind::ByteArray,
+                                        Some(JsArgumentKind::Buffer { .. }),
+                                        Some(JsArgumentKind::ByteArray),
+                                    )
+                                    | (
+                                        JsArgumentKind::Buffer { .. },
+                                        Some(JsArgumentKind::ByteArray),
+                                        Some(JsArgumentKind::Buffer { .. }),
+                                    ) => true,
+                                    _ => false,
+                                }
+                            })
+                    })
+                } else {
+                    None
                 };
-                if allow_qi_probe
-                    && kind_qi_iid(Some(kind)).is_some()
-                    && peer_kinds.iter().any(|peer| is_object_like_kind(*peer))
-                {
-                    used_qi_probe = true;
+
+                if let Some(other_idx) = cross_buffer_byte_partner {
+                    let (byte_slot, buf_slot) = if matches!(kind, JsArgumentKind::ByteArray) {
+                        (param_index, other_idx)
+                    } else {
+                        (other_idx, param_index)
+                    };
+                    let buf_kind = candidate
+                        .kind_at(buf_slot)
+                        .expect("cross-position Buffer kind");
+                    let byte_cond = argument_kind_condition(
+                        byte_slot,
+                        &JsArgumentKind::ByteArray,
+                        &[],
+                        allow_qi_probe,
+                    )
+                    .expect("ByteArray condition");
+                    // Pass an Object peer (not ByteArray) so the Buffer slot accepts
+                    // Uint8Array and instanceof IBuffer (plus _canCast in Pass 2)
+                    // while still rejecting plain JS number[] arrays.
+                    let buf_cond = argument_kind_condition(
+                        buf_slot,
+                        buf_kind,
+                        &[Some(&JsArgumentKind::Object)],
+                        allow_qi_probe,
+                    )
+                    .expect("Buffer condition");
+                    if allow_qi_probe && kind_qi_iid(Some(buf_kind)).is_some() {
+                        used_qi_probe = true;
+                    }
+                    let combined = if byte_slot < buf_slot {
+                        format!("({byte_cond} && {buf_cond})")
+                    } else {
+                        format!("({buf_cond} && {byte_cond})")
+                    };
+                    clauses.push(combined);
+                    used_params.push(param_index);
+                    used_param_peers.push(std::mem::take(&mut peer_kinds));
+                    used_params.push(other_idx);
+                    used_param_peers.push(Vec::new());
+                    unresolved.retain(|peer| !matches_pass(peer.kind_at(param_index)));
+                    continue;
                 }
-                clauses.push(cond);
-                used_params.push(param_index);
+
+                if let Some(existing_pos) = used_params.iter().position(|&p| p == param_index) {
+                    let mut combined_peers = used_param_peers[existing_pos].clone();
+                    combined_peers.extend(peer_kinds);
+                    let Some(cond) =
+                        argument_kind_condition(param_index, kind, &combined_peers, allow_qi_probe)
+                    else {
+                        continue;
+                    };
+                    if allow_qi_probe
+                        && kind_qi_iid(Some(kind)).is_some()
+                        && combined_peers.iter().any(|peer| is_object_like_kind(*peer))
+                    {
+                        used_qi_probe = true;
+                    }
+                    clauses[existing_pos] = cond;
+                    used_param_peers[existing_pos] = combined_peers;
+                } else {
+                    let Some(cond) =
+                        argument_kind_condition(param_index, kind, &peer_kinds, allow_qi_probe)
+                    else {
+                        continue;
+                    };
+                    if allow_qi_probe
+                        && kind_qi_iid(Some(kind)).is_some()
+                        && peer_kinds.iter().any(|peer| is_object_like_kind(*peer))
+                    {
+                        used_qi_probe = true;
+                    }
+                    clauses.push(cond);
+                    used_params.push(param_index);
+                    used_param_peers.push(std::mem::take(&mut peer_kinds));
+                }
                 unresolved.retain(|peer| !matches_pass(peer.kind_at(param_index)));
             } else {
                 let mut negated_kinds: Vec<&JsArgumentKind> = Vec::new();
@@ -816,6 +978,7 @@ fn same_arity_condition_inner(
                     continue;
                 }
                 used_params.push(param_index);
+                used_param_peers.push(peer_kinds);
                 unresolved.retain(|peer| {
                     peer.kind_at(param_index)
                         .is_none_or(|kind| !negated_kinds.contains(&kind))
@@ -1244,6 +1407,187 @@ mod tests {
         assert!(!output.contains("typeof args[0] === 'bigint'"));
         assert!(output.contains("return this._setPresenter_2(args[0]);"));
         assert!(output.contains("return this._setPresenter_1(args[0]);"));
+    }
+
+    #[test]
+    fn same_arity_ibuffer_and_byte_array_dispatch_without_ambiguity() {
+        let ibuffer = method(
+            "buffer",
+            "IBuffer | Uint8Array",
+            "_ITest.method(6).invoke(this._obj, [buffer])",
+            JsArgumentKind::Buffer {
+                wrapper: Some("IBuffer".into()),
+                iid_expr: Some("WinGuid.parse('905a0fe0-bc53-11df-8c49-001e4fc686da')".into()),
+            },
+        );
+        let bytes = method(
+            "bytes",
+            "Uint8Array | number[]",
+            "_ITest.method(7).invoke(this._obj, [bytes])",
+            JsArgumentKind::ByteArray,
+        );
+        let mut output = String::new();
+
+        render_same_class_overload_js(&mut output, &ibuffer, &[&bytes]);
+
+        // ByteArray (specificity 40) takes Uint8Array, number[], and DynWinRtArray in Pass 1;
+        // IBuffer (specificity 30) is the fallthrough without stealing Uint8Array from ByteArray.
+        let dispatch_start = output.find("setPresenter(...args)").unwrap();
+        let dispatch = &output[dispatch_start..];
+        assert!(
+            dispatch.contains("isTypedArray__(args[0], 'Uint8Array') || Array.isArray(args[0])")
+        );
+        assert!(dispatch.contains("return this._setPresenter_2(args[0]);"));
+        assert!(dispatch.contains("return this._setPresenter_1(args[0]);"));
+
+        // 3-way same-arity overload: ByteArray vs IBuffer vs IInputStream.
+        // ByteArray owns Uint8Array + number[], IBuffer owns instanceof IBuffer + QI (no isTypedArray),
+        // and IInputStream owns instanceof IInputStream + QI.
+        let stream = method(
+            "stream",
+            "IInputStream",
+            "_ITest.method(8).invoke(this._obj, [stream])",
+            JsArgumentKind::NamedObject {
+                name: "IInputStream".into(),
+                iid_expr: Some("WinGuid.parse('905a0fe2-bc53-11df-8c49-001e4fc686da')".into()),
+            },
+        );
+        let mut three_way = String::new();
+        render_same_class_overload_js(&mut three_way, &stream, &[&bytes, &ibuffer]);
+        let three_dispatch = &three_way[three_way.find("setPresenter(...args)").unwrap()..];
+        assert!(three_dispatch.contains("args[0] instanceof __DWRT_REF__IBuffer__"));
+        assert!(three_dispatch.contains("args[0] instanceof __DWRT_REF__IInputStream__"));
+        assert!(
+            three_dispatch.contains(
+                "_canCast(args[0], WinGuid.parse('905a0fe0-bc53-11df-8c49-001e4fc686da'))"
+            )
+        );
+        // IBuffer branch must NOT claim isTypedArray when competing directly with ByteArray.
+        assert!(!three_dispatch.contains(
+            "(__DWRT_REF__isTypedArray__(args[0], 'Uint8Array') || args[0] instanceof __DWRT_REF__IBuffer__)"
+        ));
+    }
+
+    #[test]
+    fn same_arity_ibuffer_and_named_object_routes_uint8array_to_ibuffer() {
+        let stream = method(
+            "stream",
+            "IInputStream",
+            "_ITest.method(6).invoke(this._obj, [stream])",
+            JsArgumentKind::NamedObject {
+                name: "IInputStream".into(),
+                iid_expr: Some("WinGuid.parse('905a0fe2-bc53-11df-8c49-001e4fc686da')".into()),
+            },
+        );
+        let ibuffer = method(
+            "buffer",
+            "IBuffer | Uint8Array",
+            "_ITest.method(7).invoke(this._obj, [buffer])",
+            JsArgumentKind::Buffer {
+                wrapper: Some("IBuffer".into()),
+                iid_expr: Some("WinGuid.parse('905a0fe0-bc53-11df-8c49-001e4fc686da')".into()),
+            },
+        );
+        let mut output = String::new();
+
+        render_same_class_overload_js(&mut output, &stream, &[&ibuffer]);
+
+        let dispatch_start = output.find("setPresenter(...args)").unwrap();
+        let dispatch = &output[dispatch_start..];
+        assert!(dispatch.contains("(__DWRT_REF__isTypedArray__(args[0], 'Uint8Array') || args[0] instanceof __DWRT_REF__IBuffer__)"));
+        assert!(
+            dispatch.contains(
+                "_canCast(args[0], WinGuid.parse('905a0fe0-bc53-11df-8c49-001e4fc686da'))"
+            )
+        );
+        assert!(dispatch.contains("args[0] instanceof __DWRT_REF__IInputStream__"));
+    }
+
+    #[test]
+    fn multi_param_ibuffer_vs_byte_array_prefers_lossless_peer_param() {
+        let ibuffer_with_tag = ProjectedMethod {
+            name: "write".into(),
+            doc: None,
+            params: vec![
+                ProjectedParam {
+                    name: "data".into(),
+                    ts_type: "IBuffer | Uint8Array".into(),
+                    optional: false,
+                    delegate_wrap: None,
+                },
+                ProjectedParam {
+                    name: "tag".into(),
+                    ts_type: "string".into(),
+                    optional: false,
+                    delegate_wrap: None,
+                },
+            ],
+            argument_kinds: vec![
+                Some(JsArgumentKind::Buffer {
+                    wrapper: Some("IBuffer".into()),
+                    iid_expr: Some("WinGuid.parse('905a0fe0-bc53-11df-8c49-001e4fc686da')".into()),
+                }),
+                Some(JsArgumentKind::String),
+            ],
+            return_type: "void".into(),
+            async_kind: AsyncKind::None,
+            is_static: false,
+            invoke_expr: "_ITest.method(6).invoke(this._obj, [])".into(),
+            sync_return_expr: None,
+            async_convert_v: None,
+            progress_convert: None,
+            is_void: true,
+            array_return_expr: None,
+            delegate_wraps: Vec::new(),
+            js_only: false,
+            overload_of: None,
+            target_cast_iid: None,
+        };
+        let bytes_with_count = ProjectedMethod {
+            name: "write".into(),
+            doc: None,
+            params: vec![
+                ProjectedParam {
+                    name: "data".into(),
+                    ts_type: "Uint8Array | number[]".into(),
+                    optional: false,
+                    delegate_wrap: None,
+                },
+                ProjectedParam {
+                    name: "count".into(),
+                    ts_type: "number".into(),
+                    optional: false,
+                    delegate_wrap: None,
+                },
+            ],
+            argument_kinds: vec![
+                Some(JsArgumentKind::ByteArray),
+                Some(JsArgumentKind::Number),
+            ],
+            return_type: "void".into(),
+            async_kind: AsyncKind::None,
+            is_static: false,
+            invoke_expr: "_ITest.method(7).invoke(this._obj, [])".into(),
+            sync_return_expr: None,
+            async_convert_v: None,
+            progress_convert: None,
+            is_void: true,
+            array_return_expr: None,
+            delegate_wraps: Vec::new(),
+            js_only: false,
+            overload_of: None,
+            target_cast_iid: None,
+        };
+        let mut output = String::new();
+
+        render_same_class_overload_js(&mut output, &ibuffer_with_tag, &[&bytes_with_count]);
+
+        let dispatch_start = output.find("write(...args)").unwrap();
+        let dispatch = &output[dispatch_start..];
+        // Lossless param 1 (number vs string) must resolve the overloads so
+        // `write(new Uint8Array([1]), "hello")` routes to the IBuffer overload!
+        assert!(dispatch.contains("typeof args[1] === 'number'"));
+        assert!(!dispatch.contains("isTypedArray__"));
     }
 }
 

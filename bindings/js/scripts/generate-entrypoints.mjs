@@ -231,15 +231,28 @@ const winrtValueHelpers = [
 ]
 const customWinrtTypeExports = new Set([
   'initWinappsdk',
+  'enterWinappsdk',
+  'DynWinRtWinAppSdkContext',
+  'shutdownWinappsdk',
+  'initializeWithWindow',
+  'getWindowIdFromWindow',
+  'getWindowFromWindowId',
+  'getDisplayIdFromMonitor',
+  'getMonitorFromDisplayId',
+  'getIconIdFromIcon',
+  'getIconFromIconId',
   'unboxObject',
   'toWinrtObject',
   'DynWinRtApartment',
   'enterRoApartment',
+  'DynWinRtCompositionOwner',
 ])
 writeFacade('winrt', winrtExports, [
   ...winrtExports.filter((name) => !customWinrtTypeExports.has(name)),
   'DynWinRtImplementationMethod',
   'DynWinRtCancelOptions',
+  'DynWinRtOverrideInterfaceSpec',
+  'DynWinRtCompositionResult',
 ], [], [
   '/** Structural interface satisfied by generated WinRT classes, interfaces, callable delegates, and `_obj` adapters. */',
   'export interface DynWinRtObject {',
@@ -415,10 +428,57 @@ writeFacade('winrt', winrtExports, [
   '}',
   'export declare function objectValueView<K extends string, TRaw extends WinRtMutableObjectMap<K>>(mapping: TRaw, options?: UnboxObjectOptions): MutableObjectValueView<K, TRaw>',
   'export declare function objectValueView<K extends string, TRaw extends WinRtReadOnlyObjectMap<K>>(mapping: TRaw, options?: UnboxObjectOptions): ObjectValueView<K, TRaw>',
+  '/** Option flags for `MddBootstrapInitialize2` (`MddBootstrapInitializeOptions`). */',
+  'export declare const WinAppSdkInitializeOptions: {',
+  '  readonly None: 0',
+  '  readonly OnErrorDebugBreak: 1',
+  '  readonly OnErrorDebugBreakIfDebuggerAttached: 2',
+  '  readonly OnErrorFailFast: 4',
+  '  readonly OnNoMatchShowUi: 8',
+  '  readonly OnPackageIdentityNoop: 16',
+  '}',
+  'export type WinAppSdkInitializeOptions = number',
+  '/** Full parameter bag for `initWinappsdk(options)` and `enterWinappsdk(options)`. */',
+  'export interface WinAppSdkBootstrapOptions {',
+  '  readonly major?: number',
+  '  readonly minor?: number',
+  '  readonly versionTag?: string',
+  '  readonly minVersion?: bigint | number | string | readonly [number, number, number, number]',
+  '  readonly options?: number',
+  '  readonly bootstrapDllPath?: string',
+  '}',
   '/** Initialize from the imported generated SDK configuration; does not initialize COM. */',
   'export declare function initWinappsdk(): void',
   '/** Explicit versions keep the existing native/environment initialization behavior. */',
   'export declare function initWinappsdk(major: number, minor: number, bootstrapDllPath?: string): void',
+  '/** Initialize with full `MddBootstrapInitialize2` options. */',
+  'export declare function initWinappsdk(options: WinAppSdkBootstrapOptions): void',
+  '/** Balance one active Windows App SDK bootstrap initialization via `MddBootstrapShutdown()`. */',
+  'export declare function shutdownWinappsdk(): void',
+  '/** Accepted inputs for numeric Win32 handle parameters (`HMONITOR`, `HICON`). */',
+  'export type WinRtHandleInput = bigint | number',
+  '/** Accepted inputs for Win32 `HWND` parameters, including Electron `BrowserWindow.getNativeWindowHandle()` buffers. */',
+  'export type WinRtHwndInput = bigint | number | Buffer | Uint8Array',
+  '/** Structural shape of `Microsoft.UI.WindowId`. */',
+  'export interface WinRtWindowId { value: bigint }',
+  '/** Structural shape of `Microsoft.UI.DisplayId`. */',
+  'export interface WinRtDisplayId { value: bigint }',
+  '/** Structural shape of `Microsoft.UI.IconId`. */',
+  'export interface WinRtIconId { value: bigint }',
+  '/** Bind a WinRT desktop UI object to an owner `HWND` via `IInitializeWithWindow::Initialize`. */',
+  "export declare function initializeWithWindow(obj: import('./index.js').DynWinRtValue | DynWinRtObject, hwnd: WinRtHwndInput): void",
+  '/** Convert a Win32 `HWND` to a `Microsoft.UI.WindowId`. */',
+  'export declare function getWindowIdFromWindow(hwnd: WinRtHwndInput): WinRtWindowId',
+  '/** Convert a `Microsoft.UI.WindowId` (or raw integer) to a Win32 `HWND`. */',
+  'export declare function getWindowFromWindowId(windowId: WinRtWindowId | bigint | number): bigint',
+  '/** Convert a Win32 `HMONITOR` to a `Microsoft.UI.DisplayId`. */',
+  'export declare function getDisplayIdFromMonitor(hmonitor: WinRtHandleInput): WinRtDisplayId',
+  '/** Convert a `Microsoft.UI.DisplayId` (or raw integer) to a Win32 `HMONITOR`. */',
+  'export declare function getMonitorFromDisplayId(displayId: WinRtDisplayId | bigint | number): bigint',
+  '/** Convert a Win32 `HICON` to a `Microsoft.UI.IconId`. */',
+  'export declare function getIconIdFromIcon(hicon: WinRtHandleInput): WinRtIconId',
+  '/** Convert a `Microsoft.UI.IconId` (or raw integer) to a Win32 `HICON`. */',
+  'export declare function getIconFromIconId(iconId: WinRtIconId | bigint | number): bigint',
   '/** Structured WinRT error metadata attached to synchronous and asynchronous WinRT failures. */',
   'export interface DynWinRtError extends Error {',
   '  readonly hresult?: number',
@@ -430,6 +490,16 @@ writeFacade('winrt', winrtExports, [
   '  ? { [K in DisposeSymbol]: () => void }',
   '  : {}',
   'declare const _DisposableWinRtResourceBase: abstract new () => _DisposableWinRtResource',
+  'export declare class DynWinRtWinAppSdkContext extends _DisposableWinRtResourceBase {',
+  '  private constructor()',
+  '  readonly disposed: boolean',
+  '  resourcePriPath(): string',
+  '  shutdown(): void',
+  '  dispose(): void',
+  '}',
+  'export declare function enterWinappsdk(): DynWinRtWinAppSdkContext',
+  'export declare function enterWinappsdk(major: number, minor: number, bootstrapDllPath?: string): DynWinRtWinAppSdkContext',
+  'export declare function enterWinappsdk(options: WinAppSdkBootstrapOptions): DynWinRtWinAppSdkContext',
   'export declare class DynWinRtApartment extends _DisposableWinRtResourceBase {',
   '  private constructor()',
   '  readonly apartmentType: number',
@@ -437,6 +507,14 @@ writeFacade('winrt', winrtExports, [
   '  dispose(): void',
   '}',
   'export declare function enterRoApartment(apartmentType?: number | undefined | null): DynWinRtApartment',
+  'export declare class DynWinRtCompositionOwner extends _DisposableWinRtResourceBase {',
+  '  private constructor()',
+  '  disconnect(): void',
+  '  dispose(): void',
+  '  readonly isClosed: boolean',
+  '  readonly isAlive: boolean',
+  '  takeError(): string | null',
+  '}',
   '/** A generated interface plan and its synchronous, metadata-ordered dispatcher. */',
   'export interface DynWinRtImplementationDescriptor {',
   "  readonly plan: import('./index.js').DynWinRtInterfacePlan",
@@ -684,6 +762,10 @@ const nativeDeclaration = readFileSync(join(distDir, 'index.d.ts'), 'utf8')
     /  toBuffer\(\): Buffer\n(?:  withByteView<T>\(callback: \(view: Uint8Array\) => [^\n]+\): T\n)?  isNull\(\): boolean/,
     '  toBuffer(): Buffer\n  withByteView<T>(callback: (view: Uint8Array) => T extends PromiseLike<unknown> ? never : T): T\n  isNull(): boolean',
   )
+  .replace(
+    /(?:type _DisposableCompositionOwner = [\s\S]*?declare const _DisposableCompositionOwnerBase: abstract new \(\) => _DisposableCompositionOwner\n)?export declare class DynWinRtCompositionOwner(?: extends _DisposableCompositionOwnerBase)? \{/,
+    'type _DisposableCompositionOwner = SymbolConstructor extends {\n  readonly dispose: infer DisposeSymbol extends symbol\n}\n  ? { [K in DisposeSymbol]: () => void }\n  : {}\ndeclare const _DisposableCompositionOwnerBase: abstract new () => _DisposableCompositionOwner\nexport declare class DynWinRtCompositionOwner extends _DisposableCompositionOwnerBase {',
+  )
 if (!nativeDeclaration.includes('private readonly __WinGuidBrand: never')) {
   throw new Error(
     'generate-entrypoints: failed to inject __WinGuidBrand into dist/index.d.ts WinGuid declaration',
@@ -696,6 +778,15 @@ if (
 ) {
   throw new Error(
     'generate-entrypoints: failed to inject constrained withByteView declaration into dist/index.d.ts DynWinRtValue',
+  )
+}
+if (
+  !nativeDeclaration.includes(
+    'export declare class DynWinRtCompositionOwner extends _DisposableCompositionOwnerBase {',
+  )
+) {
+  throw new Error(
+    'generate-entrypoints: failed to inject Symbol.dispose onto dist/index.d.ts DynWinRtCompositionOwner',
   )
 }
 writeFileSync(join(distDir, 'index.d.ts'), [
@@ -734,6 +825,25 @@ for (const [file, names, safe] of [
   ].join('\n'))
 }
 
+writeFileSync(
+  join(distDir, 'asar.cjs'),
+  readFileSync(join(packageDir, 'runtime', 'asar.cjs'), 'utf8'),
+)
+writeFileSync(
+  join(distDir, 'native-loader.cjs'),
+  readFileSync(join(packageDir, 'runtime', 'native-loader.cjs'), 'utf8'),
+)
+writeFileSync(
+  join(distDir, 'index.js'),
+  [
+    '// Generated by scripts/generate-entrypoints.mjs - do not edit',
+    "'use strict'",
+    "const { resolveNativeBinding } = require('./native-loader.cjs')",
+    'const nativeBinding = resolveNativeBinding(__dirname)',
+    ...nativeExports.map((name) => `module.exports.${name} = nativeBinding.${name}`),
+    '',
+  ].join('\n'),
+)
 writeFileSync(
   join(distDir, 'winrt-implementation.cjs'),
   readFileSync(join(packageDir, 'runtime', 'winrt-implementation.cjs'), 'utf8'),
@@ -795,7 +905,10 @@ function writeFacade(
     "const native = require('./index.js')",
     ...exports.map((value) => `module.exports.${value} = native.${value}`),
     ...(name === 'winrt' ? [
-      "module.exports.initWinappsdk = require('./winappsdk-internal.cjs').createInitializer(native.initWinappsdk)",
+      "const winappsdkInternal = require('./winappsdk-internal.cjs')",
+      'module.exports.initWinappsdk = winappsdkInternal.createInitializer(native.initWinappsdk)',
+      'module.exports.enterWinappsdk = winappsdkInternal.createInitializer(native.enterWinappsdk)',
+      'module.exports.WinAppSdkInitializeOptions = winappsdkInternal.WinAppSdkInitializeOptions',
       "module.exports.DynWinRtImplementationHandle = require('./winrt-implementation.cjs').DynWinRtImplementationHandle",
       "const winrtValues = require('./winrt-values.cjs')",
       ...winrtValueHelpers.map((helper) => `module.exports.${helper} = winrtValues.${helper}`),

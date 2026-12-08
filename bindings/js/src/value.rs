@@ -69,6 +69,7 @@ native_class! {
     storage: Option<js_storage::CallStorage>,
     com: com_value::ComValueState,
     async_state: Option<std::sync::Arc<async_promise::SharedJsAsyncState>>,
+    memory_buffer_parent: Option<std::sync::Arc<windows::core::Weak<IUnknown>>>,
   }
 }
 // Unbound WinRT bookkeeping is thread-safe. Once COM ownership is established,
@@ -181,6 +182,23 @@ impl DynWinRTValue {
     Ok(checked.cast(&iid.0).map(|result| {
       let mut result = DynWinRTValue::new(result);
       result.copy_com_bookkeeping_from(self);
+      result.set_memory_buffer_parent(self.memory_buffer_parent().cloned());
+      result
+    }))
+  }
+
+  pub(crate) fn cast_base_native(
+    &self,
+    iid: &WinGUID,
+  ) -> napi::Result<Result<DynWinRTValue, windows::core::Error>> {
+    let checked = self.checked_winrt_value()?;
+    let object = checked.as_object().ok_or_else(|| {
+      napi::Error::from_reason("castBase() requires a non-null WinRT Object value")
+    })?;
+    Ok(dynwinrt::query_base_interface(&object, &iid.0).map(|base| {
+      let mut result = DynWinRTValue::new(dynwinrt::WinRTValue::Object(base));
+      result.copy_com_bookkeeping_from(self);
+      result.set_memory_buffer_parent(self.memory_buffer_parent().cloned());
       result
     }))
   }
@@ -217,11 +235,19 @@ impl DynWinRTValue {
   #[napi]
   pub fn from_buffer(
     env: Env,
-    #[napi(ts_arg_type = "Buffer | Uint8Array")] data: napi::bindgen_prelude::Uint8Array,
+    #[napi(ts_arg_type = "Buffer | Uint8Array")] data: Unknown<'_>,
   ) -> napi::Result<DynWinRTValue> {
-    dynwinrt::copy_to_ibuffer(&data)
-      .map(DynWinRTValue::new)
-      .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))
+    crate::winrt_array::read_typed_array_bytes::<u8, _>(
+      data,
+      napi::sys::TypedarrayType::uint8_array,
+      "Uint8Array",
+      "fromBuffer",
+      |bytes| {
+        dynwinrt::copy_to_ibuffer(bytes)
+          .map(DynWinRTValue::new)
+          .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))
+      },
+    )
   }
 
   /// Create a composed WinUI Application that forwards IXamlMetadataProvider
@@ -656,6 +682,15 @@ impl DynWinRTValue {
     self
       .cast_native(iid)?
       .map_err(|e| crate::winrt_error::throw_dynwinrt_context(env, e, "QueryInterface failed"))
+  }
+
+  /// Query the base-class implementation of `iid` for a composed WinRT object,
+  /// bypassing local override vtables so subclasses can call `super` methods.
+  #[napi]
+  pub fn cast_base(&self, env: Env, iid: &WinGUID) -> napi::Result<DynWinRTValue> {
+    self
+      .cast_base_native(iid)?
+      .map_err(|e| crate::winrt_error::throw_windows(env, e))
   }
 
   /// Invoke a metadata-described WinRT delegate at IUnknown slot 3.

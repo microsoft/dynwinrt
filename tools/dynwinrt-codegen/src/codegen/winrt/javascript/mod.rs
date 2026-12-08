@@ -36,6 +36,16 @@ pub fn resolve_dependencies(
     interfaces: &[InterfaceMeta],
     enums: &[TypeMeta],
 ) -> crate::meta::ResolvedDeps {
+    resolve_dependencies_with_structs(winmd_paths, classes, interfaces, enums, &[])
+}
+
+pub fn resolve_dependencies_with_structs(
+    winmd_paths: &str,
+    classes: &[ClassMeta],
+    interfaces: &[InterfaceMeta],
+    enums: &[TypeMeta],
+    structs: &[TypeMeta],
+) -> crate::meta::ResolvedDeps {
     let Some(session) = crate::meta::MetadataSession::open(winmd_paths) else {
         return crate::meta::ResolvedDeps {
             classes: vec![],
@@ -43,7 +53,7 @@ pub fn resolve_dependencies(
             enums: vec![],
         };
     };
-    resolve_dependencies_with_session(&session, classes, interfaces, enums)
+    resolve_dependencies_with_structs_session(&session, classes, interfaces, enums, structs)
 }
 
 pub fn resolve_dependencies_with_session(
@@ -52,17 +62,33 @@ pub fn resolve_dependencies_with_session(
     interfaces: &[InterfaceMeta],
     enums: &[TypeMeta],
 ) -> crate::meta::ResolvedDeps {
-    session.resolve_dependencies_with_projection(classes, interfaces, enums, |interface| {
-        let typ = TypeMeta::Parameterized {
-            namespace: interface.namespace.clone(),
-            name: interface.name.clone(),
-            piid: interface.generic_piid.clone().unwrap_or_default(),
-            args: interface.generic_args.clone(),
-        };
-        input::CollectionInput::map_view_source(&typ)
-            .into_iter()
-            .collect()
-    })
+    resolve_dependencies_with_structs_session(session, classes, interfaces, enums, &[])
+}
+
+pub fn resolve_dependencies_with_structs_session(
+    session: &crate::meta::MetadataSession,
+    classes: &[ClassMeta],
+    interfaces: &[InterfaceMeta],
+    enums: &[TypeMeta],
+    structs: &[TypeMeta],
+) -> crate::meta::ResolvedDeps {
+    session.resolve_dependencies_with_projection_and_structs(
+        classes,
+        interfaces,
+        enums,
+        structs,
+        |interface| {
+            let typ = TypeMeta::Parameterized {
+                namespace: interface.namespace.clone(),
+                name: interface.name.clone(),
+                piid: interface.generic_piid.clone().unwrap_or_default(),
+                args: interface.generic_args.clone(),
+            };
+            input::CollectionInput::map_view_source(&typ)
+                .into_iter()
+                .collect()
+        },
+    )
 }
 
 pub fn implementation_helper_records(interface: &InterfaceMeta) -> Vec<ImplementationHelper> {
@@ -125,6 +151,7 @@ pub enum JavaScriptTypeKind {
     Interface,
     Delegate,
     Enum,
+    Struct,
 }
 
 impl JavaScriptTypeKind {
@@ -134,6 +161,7 @@ impl JavaScriptTypeKind {
             Self::Interface => "interface",
             Self::Delegate => "delegate",
             Self::Enum => "enum",
+            Self::Struct => "struct",
         }
     }
 }
@@ -1201,6 +1229,10 @@ pub fn interface_abi_identity(interface: &InterfaceMeta) -> String {
     }
 }
 
+pub fn struct_abi_identity(typ: &TypeMeta) -> String {
+    JavaScriptSemanticTypeIdentity::from_type(typ, None).format(SemanticFormat::AbiIdentity)
+}
+
 pub fn parameterized_name(
     namespace: &str,
     generic_name: &str,
@@ -1702,6 +1734,16 @@ pub fn apply_javascript_projected_names(
     interfaces: &mut [InterfaceMeta],
     enums: &mut [TypeMeta],
 ) {
+    apply_javascript_projected_names_with_structs(context, classes, interfaces, enums, &mut []);
+}
+
+pub fn apply_javascript_projected_names_with_structs(
+    context: &JavaScriptProjectionContext,
+    classes: &mut [ClassMeta],
+    interfaces: &mut [InterfaceMeta],
+    enums: &mut [TypeMeta],
+    structs: &mut [TypeMeta],
+) {
     for class in classes {
         apply_projected_class_names(context, class);
     }
@@ -1711,11 +1753,32 @@ pub fn apply_javascript_projected_names(
     for en in enums {
         apply_projected_type_names(context, en);
     }
+    for structure in structs {
+        if let TypeMeta::Struct {
+            namespace,
+            name,
+            fields,
+        } = structure
+        {
+            *name = context.projected_name(namespace, name, JavaScriptTypeKind::Struct);
+            for field in fields {
+                apply_projected_type_names(context, &mut field.typ);
+            }
+        }
+    }
 }
 
 pub fn validate_struct_helper_identities(
     classes: &[ClassMeta],
     interfaces: &[InterfaceMeta],
+) -> Result<BTreeMap<String, String>, String> {
+    validate_struct_helper_identities_with_explicit(classes, interfaces, &[])
+}
+
+pub fn validate_struct_helper_identities_with_explicit(
+    classes: &[ClassMeta],
+    interfaces: &[InterfaceMeta],
+    explicit_structs: &[TypeMeta],
 ) -> Result<BTreeMap<String, String>, String> {
     fn validate(
         owner: &str,
@@ -1758,6 +1821,17 @@ pub fn validate_struct_helper_identities(
             collect_used_structs_from_iface(interface),
             &mut identities,
         )?;
+    }
+    for structure in explicit_structs {
+        let TypeMeta::Struct {
+            namespace, name, ..
+        } = structure
+        else {
+            continue;
+        };
+        let mut all = super::shared::structs::collect_used_structs_from_struct(structure);
+        all.push(structure.clone());
+        validate(&format!("{namespace}.{name}"), all, &mut identities)?;
     }
     Ok(identities
         .into_iter()

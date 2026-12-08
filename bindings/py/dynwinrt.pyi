@@ -2,10 +2,10 @@ import sys
 from asyncio import AbstractEventLoop
 from collections.abc import Collection, Coroutine
 from datetime import datetime, timedelta
-from enum import IntEnum
+from enum import IntEnum, IntFlag
 from os import PathLike
 from types import TracebackType
-from typing import Any, Awaitable, Callable, Final, Generic, List, Literal, Mapping, Optional, ParamSpec, Protocol, Sequence, TypeVar, Union, final, overload
+from typing import Any, Awaitable, Callable, Final, Generic, List, Literal, Mapping, Optional, ParamSpec, Protocol, Sequence, SupportsIndex, TypeVar, Union, final, overload
 from uuid import UUID
 
 if sys.version_info >= (3, 12):
@@ -39,6 +39,7 @@ __all__ = [
     "RUNTIME_ABI_VERSION",
     "RUNTIME_CAPABILITIES",
     "WinAppSDKContext",
+    "WinAppSDKInitializeOptions",
     "RoApartment",
     "RO_INIT_SINGLETHREADED",
     "RO_INIT_MULTITHREADED",
@@ -72,6 +73,14 @@ __all__ = [
     "to_winrt_object",
     "add_component_dll_directory",
     "init_winappsdk",
+    "shutdown_winappsdk",
+    "initialize_with_window",
+    "get_window_id_from_window",
+    "get_window_from_window_id",
+    "get_display_id_from_monitor",
+    "get_monitor_from_display_id",
+    "get_icon_id_from_icon",
+    "get_icon_from_icon_id",
     "ro_initialize",
     "ro_uninitialize",
     "retry_pending_apartment_close",
@@ -109,9 +118,25 @@ class AsyncEventScope:
         handler: Callable[_EventArgs, Awaitable[object]],
     ) -> Callable[[], None]: ...
 
+class WinAppSDKInitializeOptions(IntFlag):
+    NONE = 0x0000
+    ON_ERROR_DEBUG_BREAK = 0x0001
+    ON_ERROR_DEBUG_BREAK_IF_DEBUGGER_ATTACHED = 0x0002
+    ON_ERROR_FAIL_FAST = 0x0004
+    ON_NO_MATCH_SHOW_UI = 0x0008
+    ON_PACKAGE_IDENTITY_NOOP = 0x0010
+
+
 @final
 class WinAppSDKContext:
     def resource_pri_path(self) -> str: ...
+    @property
+    def is_shutdown(self) -> bool: ...
+    def shutdown(self) -> None: ...
+    def __enter__(self) -> WinAppSDKContext: ...
+    def __exit__(
+        self, exc_type: object, exc_value: object, traceback: object
+    ) -> Literal[False]: ...
 
 
 # apartment_type values for RoApartment(...) and ro_initialize(...);
@@ -800,17 +825,39 @@ class DynWinRtElementFactory:
     def __repr__(self) -> str: ...
 
 
+class _HasIntValue(Protocol):
+    @property
+    def value(self) -> int: ...
+
+
 def add_component_dll_directory(path: str | PathLike[str]) -> None: ...
 
 @overload
-def init_winappsdk(*, bootstrap_dll_path: str | PathLike[str] | None = ...) -> WinAppSDKContext: ...
+def init_winappsdk(
+    *,
+    version_tag: str | None = ...,
+    min_version: int | str | tuple[int, int, int, int] | None = ...,
+    options: int = ...,
+    bootstrap_dll_path: str | PathLike[str] | None = ...,
+) -> WinAppSDKContext: ...
 @overload
 def init_winappsdk(
     major: int,
     minor: int,
     *,
+    version_tag: str | None = ...,
+    min_version: int | str | tuple[int, int, int, int] | None = ...,
+    options: int = ...,
     bootstrap_dll_path: str | PathLike[str] | None = ...,
 ) -> WinAppSDKContext: ...
+def shutdown_winappsdk() -> None: ...
+def initialize_with_window(obj: object, hwnd: SupportsIndex) -> None: ...
+def get_window_id_from_window(hwnd: SupportsIndex) -> int: ...
+def get_window_from_window_id(window_id: SupportsIndex | _HasIntValue) -> int: ...
+def get_display_id_from_monitor(hmonitor: SupportsIndex) -> int: ...
+def get_monitor_from_display_id(display_id: SupportsIndex | _HasIntValue) -> int: ...
+def get_icon_id_from_icon(hicon: SupportsIndex) -> int: ...
+def get_icon_from_icon_id(icon_id: SupportsIndex | _HasIntValue) -> int: ...
 def ro_initialize(apartment_type: Optional[int]) -> None: ...
 def ro_uninitialize() -> None: ...
 def retry_pending_apartment_close() -> None: ...

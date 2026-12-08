@@ -13,7 +13,7 @@ mod methods;
 mod structs;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::codegen::winrt::extensions::winui::{self, WinUiAbiType};
 use crate::meta::{
@@ -41,19 +41,23 @@ use crate::codegen::winrt::shared::imports::{
 };
 use crate::codegen::winrt::shared::structs::{
     collect_used_structs_from_class, collect_used_structs_from_iface,
+    collect_used_structs_from_struct,
 };
 
 use super::input::CollectionInput;
 use super::ir::*;
 use super::method::{
-    ts_array_element_type, ts_array_type, ts_param_type_dts_with_element, ts_param_type_safe,
-    ts_reference_input_type, ts_return_type_safe,
+    ts_array_element_type, ts_array_type, ts_identity_input_type, ts_param_type_dts_with_elements,
+    ts_param_type_safe, ts_reference_input_type, ts_return_type_safe,
 };
 use super::naming::{capitalize, infer_const_type, to_camel_case};
 use super::signature::{
-    build_args_expr, collect_runtime_class_iid_consts, convert_array_return, convert_return,
-    generate_interface_registration, js_argument_kind, normalize_unsigned_flags,
-    normalize_unsigned_flags_array, ref_marker, ts_dynwinrt_type, wrap_arg, wrap_owned_arg,
+    build_args_expr, build_args_expr_for_method, build_args_expr_owned,
+    build_args_expr_owned_for_method, collect_runtime_class_iid_consts, convert_array_return,
+    convert_return, generate_interface_registration, is_identity_lookup_param, js_argument_kind,
+    normalize_unsigned_flags, normalize_unsigned_flags_array, params_need_owned_inputs,
+    params_need_owned_inputs_for_method, ref_marker, ts_dynwinrt_type, type_contains_ibuffer_input,
+    wrap_arg, wrap_identity_arg, wrap_owned_arg, wrap_owned_identity_arg,
 };
 
 fn visit_projected_generics(
@@ -236,9 +240,25 @@ fn collect_used_generics_from_class(
     class: &ClassMeta,
 ) -> Vec<String> {
     let mut names = HashSet::new();
+    let overridable_methods = class
+        .is_composable()
+        .then(|| {
+            class.overridable_interfaces.iter().flat_map(|iface| {
+                iface.methods.iter().chain(
+                    iface
+                        .implementation_metadata
+                        .delegates
+                        .iter()
+                        .map(|d| &d.invoke),
+                )
+            })
+        })
+        .into_iter()
+        .flatten();
     for method in class
         .all_interfaces()
         .flat_map(|interface| &interface.methods)
+        .chain(overridable_methods)
     {
         for parameter in &method.params {
             visit_projected_generics(context, &parameter.typ, &mut names);
@@ -354,7 +374,11 @@ fn project_ibuffer_members(projected_name: &str, from_buffer_expr: &str) -> [Pro
         overload_of: None,
         target_cast_iid: None,
     });
-    [from_buffer, to_buffer, ProjectedMember::WithByteView]
+    [
+        from_buffer,
+        to_buffer,
+        ProjectedMember::WithByteView(ByteViewKind::IBuffer),
+    ]
 }
 
 fn project_winui_abi_types(types: &[WinUiAbiType]) -> String {
@@ -470,6 +494,23 @@ pub(super) fn collection_input_ts(
     ts_reference_input_type(context, typ, known_types)
 }
 
+pub(super) fn collection_identity_input_ts(
+    context: &JavaScriptProjectionContext,
+    typ: &TypeMeta,
+    known_types: &HashSet<String>,
+    delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
+) -> String {
+    if let Some(name) = supported_delegate_name(context, typ, delegate_names, delegate_sigs) {
+        let callable = context.delegate_helper_name(&name, "delegate-callable", "Callable");
+        return format!("{callable} | DynWinRtValue | null");
+    }
+    if is_projected_delegate_type(context, Some(typ), delegate_names) {
+        return "DynWinRtValue | null".into();
+    }
+    ts_identity_input_type(context, typ, known_types)
+}
+
 pub(super) fn projected_param_type_dts(
     context: &JavaScriptProjectionContext,
     typ: &TypeMeta,
@@ -477,9 +518,15 @@ pub(super) fn projected_param_type_dts(
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
 ) -> String {
-    ts_param_type_dts_with_element(context, typ, known_types, |element| {
-        collection_input_ts(context, element, known_types, delegate_names, delegate_sigs)
-    })
+    ts_param_type_dts_with_elements(
+        context,
+        typ,
+        known_types,
+        |key| {
+            collection_identity_input_ts(context, key, known_types, delegate_names, delegate_sigs)
+        },
+        |element| collection_input_ts(context, element, known_types, delegate_names, delegate_sigs),
+    )
 }
 
 /// Build TypeScript callback signatures and referenced type names, both keyed by delegate name.
@@ -784,7 +831,10 @@ pub fn project_class(
 
     // IID consts(private, for class-internal use)
     let mut iid_consts: Vec<ProjectedIidConst> = Vec::new();
-    let all_class_ifaces: Vec<&InterfaceMeta> = class.all_interfaces().collect();
+    let mut all_class_ifaces: Vec<&InterfaceMeta> = class.all_interfaces().collect();
+    if class.is_composable() {
+        all_class_ifaces.extend(class.overridable_interfaces.iter());
+    }
     let mut declared_iids: HashSet<String> = HashSet::new();
     for iface in &all_class_ifaces {
         let iid_name = format!("IID_{}", iface.name);
@@ -889,14 +939,10 @@ pub fn project_class(
     // Build class members
     let mut members = Vec::new();
 
-    // Public activation constructor, or an inaccessible constructor for system-returned classes.
-    members.push(ProjectedMember::Constructor(project_constructor(
-        context,
-        class,
-        known_types,
-        &delegate_names,
-        delegate_sigs,
-    )));
+    // Public activation constructor, protected composable constructor, or inaccessible constructor.
+    let (projected_ctor, has_composable_ctor) =
+        project_constructor(context, class, known_types, &delegate_names, delegate_sigs);
+    members.push(ProjectedMember::Constructor(projected_ctor));
     let tracker = ref_marker("trackProjectedValue");
     let owned_obj = if let Some(ref iface) = class.default_interface {
         if iface.iid.is_empty() {
@@ -978,6 +1024,8 @@ pub fn project_class(
             &class.name,
             &format!("{}._fromNative(DynWinRtValue.fromBuffer(data))", class.name),
         ));
+    } else if crate::codegen::winrt::class_implements_memory_buffer(class) {
+        members.push(ProjectedMember::WithByteView(ByteViewKind::MemoryBuffer));
     }
 
     // Default constructor (static create/createDefault)
@@ -1343,6 +1391,7 @@ pub fn project_class(
             ProjectedMember::Symbol(ps) => Some(symbol_dedup_key(&ps.kind)),
             ProjectedMember::Close { .. } => Some("close".into()),
             ProjectedMember::AsCast => Some("as".into()),
+            ProjectedMember::WithByteView(_) => Some("withByteView".into()),
             _ => None,
         })
         .collect();
@@ -1455,6 +1504,7 @@ pub fn project_class(
                 ProjectedMember::Symbol(ps) => symbol_dedup_key(&ps.kind),
                 ProjectedMember::Close { .. } => "close".into(),
                 ProjectedMember::AsCast => "as".into(),
+                ProjectedMember::WithByteView(_) => "withByteView".into(),
                 _ => continue,
             };
             if let ProjectedMember::Method(pm) = member {
@@ -1540,6 +1590,147 @@ pub fn project_class(
             .chain(required_ifaces.iter().flat_map(|iface| &iface.members)),
     );
 
+    let composable = if has_composable_ctor {
+        let mut all_class_member_names: HashSet<String> = members
+            .iter()
+            .filter_map(|m| match m {
+                ProjectedMember::Method(pm) if !pm.is_static => Some(pm.name.clone()),
+                ProjectedMember::Property(pp) if !pp.is_static => Some(pp.name.clone()),
+                ProjectedMember::Event(pe) if !pe.is_static => {
+                    if !pe.subscribe_name.is_empty() {
+                        Some(pe.subscribe_name.clone())
+                    } else {
+                        Some(pe.unsubscribe_name.clone())
+                    }
+                }
+                ProjectedMember::Symbol(ps) => Some(symbol_dedup_key(&ps.kind)),
+                ProjectedMember::Close { .. } => Some("close".into()),
+                ProjectedMember::AsCast => Some("as".into()),
+                ProjectedMember::WithByteView(_) => Some("withByteView".into()),
+                _ => None,
+            })
+            .collect();
+        let existing_member_names = all_class_member_names.clone();
+        let mut override_name_interfaces: HashMap<String, HashSet<String>> = HashMap::new();
+        for (iface_idx, iface) in class.overridable_interfaces.iter().enumerate() {
+            let iface_key = if !iface.iid.is_empty() {
+                iface.iid.to_ascii_lowercase()
+            } else {
+                format!("#{iface_idx}:{}", iface.name)
+            };
+            for method in &iface.methods {
+                let name = super::implementation::overridable_method_name(method);
+                override_name_interfaces
+                    .entry(name)
+                    .or_default()
+                    .insert(iface_key.clone());
+            }
+        }
+        let ambiguous_override_names: HashSet<String> = override_name_interfaces
+            .into_iter()
+            .filter(|(_, ifaces)| ifaces.len() > 1)
+            .map(|(name, _)| name)
+            .collect();
+
+        let mut all_override_names: Vec<String> = class
+            .overridable_interfaces
+            .iter()
+            .flat_map(|iface| iface.methods.iter())
+            .map(super::implementation::overridable_method_name)
+            .collect();
+        all_override_names.sort();
+        all_override_names.dedup();
+
+        let mut base_slot_tables = Vec::new();
+        let mut support_code = String::new();
+        let mut declarations = String::new();
+        let mut spec_exprs = Vec::new();
+        let mut base_methods = Vec::new();
+        let mut emitted_base_slots: HashSet<(String, usize)> = HashSet::new();
+        let mut override_uses_structs = false;
+        let mut override_uses_arrays = false;
+
+        for iface in &class.overridable_interfaces {
+            let iid_var = format!("IID_{}", iface.name);
+            if let Ok(proj) = super::implementation::project_overridable_interface(
+                context,
+                iface,
+                known_types,
+                &all_delegate_names,
+                &iid_var,
+                &ambiguous_override_names,
+                &existing_member_names,
+            ) {
+                if !proj.base_slot_table.is_empty() {
+                    base_slot_tables.push(proj.base_slot_table);
+                }
+                if !proj.support_code.is_empty() {
+                    support_code.push_str(&proj.support_code);
+                    support_code.push('\n');
+                }
+                if !proj.declarations.is_empty() {
+                    declarations.push_str(&proj.declarations);
+                }
+                spec_exprs.push(proj.spec_expr);
+                override_uses_structs |= proj.uses_structs;
+                override_uses_arrays |= proj.uses_arrays;
+                for method in proj.methods {
+                    let slot_key = (
+                        method.interface_iid.to_ascii_lowercase(),
+                        method.vtable_index,
+                    );
+                    if emitted_base_slots.insert(slot_key)
+                        && all_class_member_names.insert(method.name.clone())
+                    {
+                        base_methods.push(method);
+                    }
+                }
+            }
+        }
+
+        for symbol in [
+            Some("DynWinRtInterfacePlan"),
+            override_uses_structs.then_some("DynWinRtStruct"),
+            override_uses_arrays.then_some("DynWinRtArray"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !imports[0].symbols.iter().any(|existing| existing == symbol) {
+                imports[0].symbols.push(symbol.into());
+            }
+        }
+
+        let all_override_list = all_override_names
+            .iter()
+            .map(|n| serde_json::to_string(n).expect("string serialization"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let override_tables = if spec_exprs.is_empty() {
+            format!(
+                "const __allOverrides_{cls} = [{all_override_list}];\nconst __overrideSpecs_{cls} = [];\n",
+                cls = class.name,
+            )
+        } else {
+            format!(
+                "const __allOverrides_{cls} = [{all_override_list}];\nconst __overrideSpecs_{cls} = [\n    {},\n];\n",
+                spec_exprs.join(",\n    "),
+                cls = class.name,
+            )
+        };
+        let emit_dispose_method = !is_closable && !all_class_member_names.contains("dispose");
+        Some(ProjectedComposableSupport {
+            base_slot_tables,
+            support_code,
+            declarations,
+            override_tables,
+            base_methods,
+            emit_dispose_method,
+        })
+    } else {
+        None
+    };
+
     let doc = build_doc_info(class.doc.as_deref(), class.deprecated.as_deref(), None, &[]);
 
     ProjectedFile {
@@ -1557,6 +1748,7 @@ pub fn project_class(
             static_cache_fields,
             static_accessors,
             is_closable,
+            composable,
         }],
         enums: vec![],
         ifaces: vec![],
@@ -1955,7 +2147,7 @@ pub fn project_interface_with_required(
                 ProjectedMember::Symbol(ps) => Some(symbol_dedup_key(&ps.kind)),
                 ProjectedMember::Close { .. } => Some("close".into()),
                 ProjectedMember::AsCast => Some("as".into()),
-                ProjectedMember::WithByteView => Some("withByteView".into()),
+                ProjectedMember::WithByteView(_) => Some("withByteView".into()),
                 _ => None,
             })
             .collect();
@@ -2018,7 +2210,7 @@ pub fn project_interface_with_required(
                     ProjectedMember::Symbol(ps) => symbol_dedup_key(&ps.kind),
                     ProjectedMember::Close { .. } => "close".into(),
                     ProjectedMember::AsCast => "as".into(),
-                    ProjectedMember::WithByteView => "withByteView".into(),
+                    ProjectedMember::WithByteView(_) => "withByteView".into(),
                     _ => continue,
                 };
                 if let ProjectedMember::Method(pm) = &member {
@@ -2077,6 +2269,28 @@ pub fn project_interface_with_required(
                 "Object.assign(Object.create({0}.prototype), {{ _obj: {caster}(DynWinRtValue.fromBuffer(data), IID_{0}, '{0}') }})",
                 iface.name
             ),
+        ));
+    } else if crate::codegen::winrt::is_imemory_buffer_interface(
+        &iface.namespace,
+        &iface.name,
+        &iface.iid,
+    ) || required_ifaces.iter().any(|ri| {
+        crate::codegen::winrt::is_imemory_buffer_interface(&ri.namespace, &ri.name, &ri.iid)
+    }) {
+        members.push(ProjectedMember::WithByteView(ByteViewKind::MemoryBuffer));
+    } else if crate::codegen::winrt::is_imemory_buffer_reference_interface(
+        &iface.namespace,
+        &iface.name,
+        &iface.iid,
+    ) || required_ifaces.iter().any(|ri| {
+        crate::codegen::winrt::is_imemory_buffer_reference_interface(
+            &ri.namespace,
+            &ri.name,
+            &ri.iid,
+        )
+    }) {
+        members.push(ProjectedMember::WithByteView(
+            ByteViewKind::MemoryBufferReference,
         ));
     }
 
@@ -2208,6 +2422,109 @@ pub fn project_interface_with_required(
         needs_unwrap_helper: needs_unwrap,
         needs_activation_factory: false,
     }
+}
+
+/// Project a standalone WinRT struct into a ProjectedFile.
+pub fn project_struct(
+    context: &JavaScriptProjectionContext,
+    structure: &TypeMeta,
+    known_types: &HashSet<String>,
+) -> Option<ProjectedFile> {
+    let TypeMeta::Struct { name, .. } = structure else {
+        return None;
+    };
+    if name == "HResult" {
+        return None;
+    }
+
+    let mut all_structs = collect_used_structs_from_struct(structure);
+    all_structs.push(structure.clone());
+
+    let scoped = context.with_flags_scope(name, &[], known_types);
+    let context = &scoped;
+
+    let mut imports = vec![ProjectedImport {
+        symbols: vec![
+            "DynWinRtType".into(),
+            "DynWinRtValue".into(),
+            "DynWinRtStruct".into(),
+            "WinGuid".into(),
+        ],
+        from: context.runtime_import_name().into(),
+        runtime_only: false,
+        dts_only: false,
+        is_runtime_package: true,
+    }];
+
+    let mut generic_names = HashSet::new();
+    let mut enum_names = BTreeSet::new();
+    fn collect_struct_field_enums(typ: &TypeMeta, out: &mut BTreeSet<String>) {
+        match typ {
+            TypeMeta::Enum { name, .. } => {
+                out.insert(name.clone());
+            }
+            TypeMeta::Parameterized { args, .. } => {
+                for arg in args {
+                    collect_struct_field_enums(arg, out);
+                }
+            }
+            TypeMeta::Struct { fields, .. } => {
+                for field in fields {
+                    collect_struct_field_enums(&field.typ, out);
+                }
+            }
+            TypeMeta::Array(inner) => collect_struct_field_enums(inner, out),
+            _ => {}
+        }
+    }
+
+    for s in &all_structs {
+        visit_projected_generics(context, s, &mut generic_names);
+        collect_struct_field_enums(s, &mut enum_names);
+    }
+
+    let mut sorted_generics: Vec<String> = generic_names.into_iter().collect();
+    sorted_generics.sort();
+    for gname in sorted_generics {
+        imports.push(ProjectedImport {
+            symbols: vec![gname.clone()],
+            from: format!("./{gname}.js"),
+            runtime_only: false,
+            dts_only: false,
+            is_runtime_package: false,
+        });
+    }
+    for ename in enum_names {
+        if known_types.contains(&ename) {
+            imports.push(ProjectedImport {
+                symbols: vec![ename.clone()],
+                from: format!("./{ename}.js"),
+                runtime_only: false,
+                dts_only: true,
+                is_runtime_package: false,
+            });
+        }
+    }
+
+    let structs = project_struct_helpers(context, &all_structs, known_types);
+    let needs_unwrap = structs
+        .iter()
+        .any(|s| s.pack_body.iter().any(|line| line.contains("_unwrap(")));
+
+    Some(ProjectedFile {
+        name: name.clone(),
+        flags_helper: context.flags_helper.clone(),
+        imports,
+        iid_consts: vec![],
+        registrations: vec![],
+        structs,
+        classes: vec![],
+        enums: vec![],
+        ifaces: vec![],
+        delegates: vec![],
+        needs_unwrap_helper: needs_unwrap,
+        needs_activation_factory: false,
+    })
 }
 
 /// Project an enum into a ProjectedFile.
@@ -2796,16 +3113,47 @@ fn project_params(
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
 ) -> Vec<ProjectedParam> {
+    project_params_for_method(
+        context,
+        None,
+        None,
+        in_params,
+        known_types,
+        delegate_names,
+        delegate_sigs,
+    )
+}
+
+fn project_params_for_method(
+    context: &JavaScriptProjectionContext,
+    iface: Option<&InterfaceMeta>,
+    method: Option<&MethodMeta>,
+    in_params: &[&crate::meta::ParamMeta],
+    known_types: &HashSet<String>,
+    delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
+) -> Vec<ProjectedParam> {
     in_params
         .iter()
-        .map(|p| {
-            let mut ts = projected_param_type_dts(
-                context,
-                &p.typ,
-                known_types,
-                delegate_names,
-                delegate_sigs,
-            );
+        .enumerate()
+        .map(|(idx, p)| {
+            let mut ts = if method.is_some_and(|m| is_identity_lookup_param(iface, m, idx)) {
+                collection_identity_input_ts(
+                    context,
+                    &p.typ,
+                    known_types,
+                    delegate_names,
+                    delegate_sigs,
+                )
+            } else {
+                projected_param_type_dts(
+                    context,
+                    &p.typ,
+                    known_types,
+                    delegate_names,
+                    delegate_sigs,
+                )
+            };
             let mut delegate_wrap = None;
             if let Some(orig_name) =
                 supported_delegate_name(context, &p.typ, delegate_names, delegate_sigs)
@@ -2978,6 +3326,11 @@ fn check_needs_unwrap(members: &[ProjectedMember], req_ifaces: &[ProjectedRequir
 fn check_needs_unwrap_simple(members: &[ProjectedMember]) -> bool {
     for m in members {
         match m {
+            ProjectedMember::Constructor(pc) => {
+                if pc.body_lines.iter().any(|line| contains_unwrap(line)) {
+                    return true;
+                }
+            }
             ProjectedMember::Method(pm) => {
                 if contains_unwrap(&pm.invoke_expr) {
                     return true;

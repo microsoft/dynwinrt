@@ -8,7 +8,7 @@
 //! ESM shapes) while giving consumers fast startup.
 
 pub(crate) mod commonjs;
-mod helpers;
+pub(crate) mod helpers;
 
 use crate::codegen::winrt::javascript::ir::*;
 use crate::codegen::winrt::javascript::signature::ref_marker;
@@ -168,6 +168,7 @@ fn render_esm(file: &ProjectedFile) -> String {
         "withoutProjectedLifetimeScope",
         "releaseProjected",
         "withTemporaryCast",
+        "withOwnedInputs",
         "awaitAbortableAsync",
         "createProgressAsync",
         "createEventUnsubscribe",
@@ -178,6 +179,17 @@ fn render_esm(file: &ProjectedFile) -> String {
         "projectOwnedDelegate",
         "projectOwnedDelegateArray",
         "isTypedArray",
+        "impl",
+        "getCompositionOwner",
+        "disposeComposition",
+        "disposeCompositionOwner",
+        "disposeComposedInstance",
+        "disposeClosableComposedInstance",
+        "withBaseCast",
+        "assertNoNativeOverrides",
+        "composeWinRtSubclass",
+        "ovrOwnedArray",
+        "ovrSync",
     ] {
         if body_markers.contains(symbol) && !lifetime.contains(&symbol) {
             lifetime.push(symbol);
@@ -245,6 +257,7 @@ fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
         "projectOwnedDelegate",
         "projectOwnedDelegateArray",
         "isTypedArray",
+        "impl",
     ] {
         if body_markers.contains(symbol) && !lifetime.contains(&symbol) {
             lifetime.push(symbol);
@@ -286,6 +299,20 @@ fn render_struct_js(out: &mut String, s: &ProjectedStruct) {
 }
 
 fn render_class_js(out: &mut String, class: &ProjectedClass) {
+    if let Some(ref composable) = class.composable {
+        if !composable.support_code.is_empty() {
+            out.push_str(&composable.support_code);
+            out.push('\n');
+        }
+        for table in &composable.base_slot_tables {
+            out.push_str(table);
+            out.push('\n');
+        }
+        if !composable.override_tables.is_empty() {
+            out.push_str(&composable.override_tables);
+            out.push('\n');
+        }
+    }
     // JSDoc for class
     if let Some(ref doc) = class.doc {
         out.push_str(&render_jsdoc(doc, ""));
@@ -314,7 +341,7 @@ fn render_class_js(out: &mut String, class: &ProjectedClass) {
             )),
             ProjectedMember::Close { .. } => Some((false, "close".into())),
             ProjectedMember::AsCast => Some((false, "as".into())),
-            ProjectedMember::WithByteView => Some((false, "withByteView".into())),
+            ProjectedMember::WithByteView(_) => Some((false, "withByteView".into())),
             ProjectedMember::Property(p) => Some((p.is_static, p.name.clone())),
             _ => None,
         })
@@ -356,9 +383,32 @@ fn render_class_js(out: &mut String, class: &ProjectedClass) {
 
     out.push('\n');
     render_members_with_overloads_js(out, &class.members, &class.name, &overloaded_methods, false);
-    if class.is_closable {
+    if let Some(ref composable) = class.composable {
+        for method in &composable.base_methods {
+            out.push_str(&method.js_body);
+        }
+        if composable.emit_dispose_method {
+            let dispose_composed = ref_marker("disposeComposedInstance");
+            out.push_str(&format!(
+                "    dispose() {{\n        {dispose_composed}(this);\n    }}\n"
+            ));
+        }
+    }
+    if class.is_closable && class.composable.is_some() {
+        let define_dispose = ref_marker("defineSymbolDispose");
+        let dispose_closable = ref_marker("disposeClosableComposedInstance");
+        out.push_str(&format!(
+            "    static {{ {define_dispose}(this, function () {{ {dispose_closable}(this); }}); }}\n"
+        ));
+    } else if class.is_closable {
         let define_dispose = ref_marker("defineSymbolDispose");
         out.push_str(&format!("    static {{ {define_dispose}(this); }}\n"));
+    } else if class.composable.is_some() {
+        let define_dispose = ref_marker("defineSymbolDispose");
+        let dispose_composed = ref_marker("disposeComposedInstance");
+        out.push_str(&format!(
+            "    static {{ {define_dispose}(this, function () {{ {dispose_composed}(this); }}); }}\n"
+        ));
     }
     out.push_str("}\n");
 }
@@ -526,7 +576,7 @@ fn render_required_iface_js(out: &mut String, ri: &ProjectedRequiredIface) {
 fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str) {
     match member {
         ProjectedMember::Constructor(ctor) => {
-            let params_str = if ctor.overloads.is_empty() {
+            let params_str = if ctor.overloads.is_empty() && ctor.protected_overloads.is_empty() {
                 ""
             } else {
                 "...args"
@@ -847,7 +897,7 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                 ref_marker(interface_name)
             ));
         }
-        ProjectedMember::WithByteView => {
+        ProjectedMember::WithByteView(_) => {
             out.push_str(
                 "    withByteView(callback) { return this._obj.withByteView(callback); }\n",
             );
