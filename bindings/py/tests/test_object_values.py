@@ -247,10 +247,19 @@ def test_datetime_and_timespan_truncate_to_microseconds():
     assert unboxed == moment and unboxed.tzinfo is UTC
 
 
-def test_datetime_outside_the_python_range_raises():
-    boxed = created(21, DATE_TIME, ticks(DATE_TIME, 2**62))
-    with pytest.raises(OverflowError, match="outside the range of datetime.datetime"):
-        unbox_object(boxed)
+def test_datetime_outside_python_range_returns_winrt_datetime_and_round_trips():
+    for sentinel_ticks in (2**62, (1 << 63) - 1, -(1 << 63)):
+        boxed = created(21, DATE_TIME, ticks(DATE_TIME, sentinel_ticks))
+        unboxed = unbox_object(boxed)
+        assert isinstance(unboxed, dynwinrt.WinRTDateTime)
+        assert isinstance(unboxed, datetime)
+        assert unboxed.out_of_range is True
+        assert unboxed.universal_time == sentinel_ticks
+        reboxed = to_winrt_object(unboxed)
+        reunboxed = unbox_object(reboxed)
+        assert isinstance(reunboxed, dynwinrt.WinRTDateTime)
+        assert reunboxed.universal_time == sentinel_ticks
+        assert reunboxed == unboxed
 
 
 def test_inspectable_arrays_unbox_their_elements_by_the_same_rules():

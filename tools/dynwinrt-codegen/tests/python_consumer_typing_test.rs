@@ -3243,3 +3243,113 @@ with RoApartment(1), projected_lifetime_scope():
         .unwrap();
     assert!(output.status.success(), "{}", diagnostics(&output));
 }
+
+#[test]
+fn no_pyi_generated_classes_emit_like_aliases_and_typecheck_cleanly() {
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let project = fixture.0.join("nopiy_json");
+    let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(&winmd)
+        .args([
+            "--namespace",
+            "Windows.Data.Json",
+            "--lang",
+            "py",
+            "--no-pyi",
+            "--output",
+        ])
+        .arg(&project)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", diagnostics(&output));
+
+    let pkg = common::python_package_dir(&project);
+    assert!(!pkg.join("py.typed").exists());
+    assert!(!pkg.join("_implementation_types.pyi").exists());
+    for (module, alias) in [
+        (
+            "windows__data__json__json_array.py",
+            "JsonArrayLike = JsonArray",
+        ),
+        (
+            "windows__data__json__json_object.py",
+            "JsonObjectLike = JsonObject",
+        ),
+        (
+            "windows__data__json__json_value.py",
+            "JsonValueLike = JsonValue",
+        ),
+    ] {
+        let source = fs::read_to_string(pkg.join(module)).unwrap();
+        assert!(
+            source.contains(alias),
+            "{module} missing {alias}:\n{source}"
+        );
+    }
+
+    let runtime_src = fs::read_to_string(pkg.join("_runtime.py")).unwrap();
+    assert!(runtime_src.contains("_dynwinrt_default_iid: 'WinGUID | None' = None"));
+    assert!(runtime_src.contains("_dynwinrt_collection_iid: 'WinGUID | None' = None"));
+    assert!(runtime_src.contains("_dynwinrt_interface_iid: 'WinGUID | None' = None"));
+
+    if let Some(py) = common::resolve_mypy() {
+        let cache = fixture.0.join(".mypy-cache");
+        let output = Command::new(&py)
+            .args([
+                "-m",
+                "mypy",
+                "--no-incremental",
+                "--cache-dir",
+                cache.to_str().unwrap(),
+            ])
+            .arg(&pkg)
+            .env(
+                "MYPYPATH",
+                common::python_fixture_mypy_path(&fixture.0, true),
+            )
+            .output()
+            .unwrap();
+        let text = diagnostics(&output);
+        assert!(
+            !text.contains("[attr-defined]")
+                && !text.contains("[name-defined]")
+                && !text.contains("Like"),
+            "mypy reported broken Like imports/names under --no-pyi:\n{text}"
+        );
+        assert!(
+            !text.contains("_dynwinrt_default_iid")
+                && !text.contains("_dynwinrt_collection_iid")
+                && !text.contains("_dynwinrt_interface_iid"),
+            "mypy reported base IID assignment errors under --no-pyi:\n{text}"
+        );
+    }
+
+    if let Some(pyright) = common::resolve_pyright() {
+        let mut paths = std::env::split_paths(&common::python_fixture_search_path(&fixture.0))
+            .collect::<Vec<_>>();
+        paths.push(common::python_binding_stubs_dir());
+        fs::write(
+            fixture.0.join("pyrightconfig.json"),
+            serde_json::json!({
+                "extraPaths": paths,
+                "include": ["nopiy_json/src"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let output = Command::new(&pyright)
+            .args(["--project", fixture.0.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let text = diagnostics(&output);
+        assert!(
+            !text.contains("Like\" is unknown import symbol")
+                && !text.contains("Like\" is not defined"),
+            "pyright reported broken Like imports/names under --no-pyi:\n{text}"
+        );
+    }
+}

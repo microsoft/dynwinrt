@@ -268,3 +268,5 @@ class IClosable(_InterfaceBase):
 
     def close(self) -> None:
         _IClosable.method(6).invoke(self._obj, [])
+
+DataWriterLike = DataWriter

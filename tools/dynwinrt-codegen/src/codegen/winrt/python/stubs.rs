@@ -178,23 +178,28 @@ pub fn generate_runtime_support_stub() -> String {
 /// every element of a Sequence. These imports are stub-only, never eager Python
 /// imports. The caller supplies only emitted, implementation-capable modules.
 pub fn generate_implementation_pair_types(modules: &[String]) -> String {
-    let mut out = format!("{HEADER}{FUTURE_ANNOTATIONS}from typing import Never, TypeAlias\n\n");
+    let typing_import = match modules.len() {
+        0 => "from typing import Never, TypeAlias\n",
+        1 => "from typing import TypeAlias\n",
+        _ => "from typing import TypeAlias, Union\n",
+    };
+    let mut out = format!("{HEADER}{FUTURE_ANNOTATIONS}{typing_import}\n");
     for (index, module) in modules.iter().enumerate() {
         out.push_str(&format!(
             "from .{module} import _ImplementationPair as _Pair{index}\n"
         ));
     }
-    let entries = (0..modules.len())
-        .map(|index| format!("_Pair{index}"))
-        .collect::<Vec<_>>();
-    out.push_str(&format!(
-        "\n_ImplementationPair: TypeAlias = {}\n",
-        if entries.is_empty() {
-            "Never".into()
-        } else {
-            entries.join(" | ")
+    match modules.len() {
+        0 => out.push_str("\n_ImplementationPair: TypeAlias = Never\n"),
+        1 => out.push_str("\n_ImplementationPair: TypeAlias = _Pair0\n"),
+        len => {
+            out.push_str("\n_ImplementationPair: TypeAlias = Union[\n");
+            for index in 0..len {
+                out.push_str(&format!("    _Pair{index},\n"));
+            }
+            out.push_str("]\n");
         }
-    ));
+    }
     out
 }
 

@@ -833,7 +833,7 @@ def _read(raw: DynWinRTValue | None, preserve_type: bool) -> WinRTObjectValue:
         if getattr(error, "_dynwinrt_unsupported_property_type", None) is None:
             raise
     except OverflowError:
-        # A DateTime outside the range of datetime.datetime.
+        # Fallback if a custom or future DateTime/TimeSpan conversion cannot be represented.
         pass
     return raw
 

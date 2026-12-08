@@ -2162,11 +2162,7 @@ impl DynWinRTAsync {
         value: &Bound<'_, DynWinRTValue>,
         result_converter: Py<PyAny>,
     ) -> PyResult<Py<Self>> {
-        let (native, shared) = {
-            let value = value.try_borrow()?;
-            ensure_async(&value.0)?;
-            (value.0.clone(), value.4.clone())
-        };
+        let (native, shared) = value.get().snapshot_async_checked(false)?;
         let operation = Arc::new(AsyncOperation::new(py, native, shared, result_converter)?);
         let release_any_thread = operation.shared.is_agile();
         let output = Py::new(
@@ -2357,16 +2353,7 @@ impl DynWinRTAsyncWithProgress {
         result_converter: Py<PyAny>,
         progress_converter: Py<PyAny>,
     ) -> PyResult<Py<Self>> {
-        let (native, shared) = {
-            let value = value.try_borrow()?;
-            let info = ensure_async(&value.0)?;
-            if info.progress_type().is_none() {
-                return Err(PyRuntimeError::new_err(
-                    "value is not a WinRT async operation with progress",
-                ));
-            }
-            (value.0.clone(), value.4.clone())
-        };
+        let (native, shared) = value.get().snapshot_async_checked(true)?;
         let operation = Arc::new(AsyncOperation::new(py, native, shared, result_converter)?);
         let release_any_thread = operation.shared.is_agile();
         let output = Py::new(
@@ -2744,7 +2731,8 @@ mod tests {
                 .eval(c"lambda value: value", None, None)
                 .unwrap()
                 .unbind();
-            AsyncOperation::new(py, value.0.clone(), value.4.clone(), converter).unwrap()
+            let (native, shared) = value.snapshot_async_checked(false).unwrap();
+            AsyncOperation::new(py, native, shared, converter).unwrap()
         });
         let held_guard = op.shared.progress_in_flight.enter();
         let started = Instant::now();
@@ -3431,7 +3419,8 @@ mod tests {
                 .eval(c"lambda value: value", None, None)
                 .unwrap()
                 .unbind();
-            Arc::new(AsyncOperation::new(py, value.0.clone(), value.4.clone(), converter).unwrap())
+            let (native, shared) = value.snapshot_async_checked(false).unwrap();
+            Arc::new(AsyncOperation::new(py, native, shared, converter).unwrap())
         });
         let observed = Arc::downgrade(&shared);
         let owner = DynWinRTAsync {

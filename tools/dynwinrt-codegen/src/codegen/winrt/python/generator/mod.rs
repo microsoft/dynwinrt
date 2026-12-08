@@ -627,8 +627,8 @@ def _dynwinrt_as_interface(native, interface_class):
 const RUNTIME_BASE_CLASSES: &str = "\
 class _ProjectedBase:
     _dynwinrt_full_name = ''
-    _dynwinrt_default_iid = None
-    _dynwinrt_collection_iid = None
+    _dynwinrt_default_iid: 'WinGUID | None' = None
+    _dynwinrt_collection_iid: 'WinGUID | None' = None
     _dynwinrt_closable = False
 
     def __new__(cls, *args, **kwargs):
@@ -668,7 +668,7 @@ class _RuntimeClassBase(_ProjectedBase):
 
 class _InterfaceBase:
     _dynwinrt_interface_type = True
-    _dynwinrt_interface_iid = None
+    _dynwinrt_interface_iid: 'WinGUID | None' = None
     _dynwinrt_full_name = ''
     _dynwinrt_closable = False
 

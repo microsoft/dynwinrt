@@ -2517,7 +2517,149 @@ def test_winrt_datetime_normalizes_offsets_and_rejects_naive_values():
     ],
 )
 def test_winrt_timedelta_round_trip(value):
-    assert _dynwinrt_ticks_to_timedelta(_dynwinrt_timedelta_to_ticks(value)) == value
+    result = _dynwinrt_ticks_to_timedelta(_dynwinrt_timedelta_to_ticks(value))
+    assert type(result) is timedelta
+    assert result == value
+
+
+def test_winrt_datetime_and_timespan_sentinels_and_100ns_precision():
+    import pickle
+    from dynwinrt import WinRTDateTime, WinRTTimeSpan
+
+    i64_max = (1 << 63) - 1
+    i64_min = -(1 << 63)
+    dt_max_utc = datetime.max.replace(tzinfo=timezone.utc)
+    dt_min_utc = datetime.min.replace(tzinfo=timezone.utc)
+
+    # Normal microsecond-aligned values stay plain datetime / timedelta.
+    normal_dt = datetime(2024, 1, 2, 3, 4, 5, 678901, tzinfo=timezone.utc)
+    round_dt = _dynwinrt_ticks_to_datetime(_dynwinrt_datetime_to_ticks(normal_dt))
+    assert type(round_dt) is datetime and round_dt == normal_dt
+
+    # Non-UTC boundary near datetime.max must not overflow astimezone(utc).
+    near_max = datetime(9999, 12, 31, 23, 0, tzinfo=timezone(timedelta(hours=-2)))
+    near_max_ticks = _dynwinrt_datetime_to_ticks(near_max)
+    near_max_back = _dynwinrt_ticks_to_datetime(near_max_ticks)
+    assert isinstance(near_max_back, WinRTDateTime)
+    assert near_max_back.out_of_range is True
+    assert near_max_back.universal_time == near_max_ticks
+    assert near_max_back > dt_max_utc
+
+    # WinRT DateTime sentinels: i64::MAX ("never expires"), i64::MIN, and year 10000.
+    max_dt = _dynwinrt_ticks_to_datetime(i64_max)
+    min_dt = _dynwinrt_ticks_to_datetime(i64_min)
+    assert isinstance(max_dt, WinRTDateTime) and isinstance(max_dt, datetime)
+    assert max_dt.out_of_range is True and max_dt.universal_time == i64_max
+    assert max_dt == WinRTDateTime.MAX and min_dt == WinRTDateTime.MIN
+    assert max_dt > dt_max_utc and dt_max_utc < max_dt
+    assert max_dt != dt_max_utc and dt_max_utc != max_dt
+    assert min_dt < dt_min_utc and dt_min_utc > min_dt
+    assert min_dt != dt_min_utc and dt_min_utc != min_dt
+    assert hash(max_dt) == hash(WinRTDateTime.from_ticks(i64_max))
+    assert _dynwinrt_datetime_to_ticks(max_dt) == i64_max
+    assert _dynwinrt_datetime_to_ticks(min_dt) == i64_min
+    assert pickle.loads(pickle.dumps(max_dt)) == max_dt
+    assert pickle.loads(pickle.dumps(max_dt)).universal_time == i64_max
+
+    # Naive datetime comparison follows Python rules.
+    naive = datetime(2024, 1, 1)
+    assert (max_dt == naive) is False
+    assert (max_dt != naive) is True
+    with pytest.raises(TypeError):
+        _ = max_dt > naive
+
+    # Out-of-range isoformat/astimezone/replace fail explicitly instead of silently returning year 9999.
+    with pytest.raises(OverflowError):
+        max_dt.isoformat()
+    with pytest.raises(OverflowError):
+        max_dt.astimezone(timezone.utc)
+    with pytest.raises(OverflowError):
+        max_dt.replace(year=2025)
+
+    # Exact tick arithmetic across out-of-range DateTime values.
+    diff = max_dt - normal_dt
+    assert isinstance(diff, timedelta) and diff > timedelta(0)
+    assert (normal_dt - max_dt) == -diff
+    assert isinstance(max_dt - min_dt, timedelta)
+    just_over = _dynwinrt_ticks_to_datetime(2_650_467_744_000_000_000)
+    assert just_over.out_of_range is True
+    shifted_back = just_over - timedelta(days=1)
+    assert type(shifted_back) is datetime and shifted_back == datetime(9999, 12, 31, tzinfo=timezone.utc)
+
+    # Sub-microsecond 100ns DateTime & TimeSpan preserve exact ticks on round-trip.
+    sub_dt = _dynwinrt_ticks_to_datetime(7)
+    assert isinstance(sub_dt, WinRTDateTime)
+    assert sub_dt.out_of_range is False
+    assert sub_dt == datetime(1601, 1, 1, tzinfo=timezone.utc)
+    assert hash(sub_dt) == hash(datetime(1601, 1, 1, tzinfo=timezone.utc))
+    assert sub_dt.universal_time == 7
+    assert _dynwinrt_datetime_to_ticks(sub_dt) == 7
+
+    max_ts = _dynwinrt_ticks_to_timedelta(i64_max)
+    min_ts = _dynwinrt_ticks_to_timedelta(i64_min)
+    assert isinstance(max_ts, WinRTTimeSpan) and isinstance(max_ts, timedelta)
+    assert max_ts.duration == i64_max and min_ts.duration == i64_min
+    assert max_ts == WinRTTimeSpan.MAX and min_ts == WinRTTimeSpan.MIN
+    assert _dynwinrt_timedelta_to_ticks(max_ts) == i64_max
+    assert _dynwinrt_timedelta_to_ticks(min_ts) == i64_min
+    assert pickle.loads(pickle.dumps(max_ts)).duration == i64_max
+
+    with pytest.raises(OverflowError, match="out of range for WinRT TimeSpan"):
+        _dynwinrt_timedelta_to_ticks(timedelta.max)
+    with pytest.raises(OverflowError, match="out of range for WinRT TimeSpan"):
+        _dynwinrt_timedelta_to_ticks(timedelta.min)
+
+
+def test_concurrent_agile_value_and_container_access_with_release():
+    from dynwinrt import DynWinRTStruct
+
+    factory = DynWinRTValue.activation_factory("Windows.Foundation.Uri")
+    iunknown = WinGUID.parse("00000000-0000-0000-c000-000000000046")
+    for _ in range(10):
+        val = factory.cast(iunknown)
+        arr = DynWinRTArray.from_i32_values([1, 2, 3])
+        st = DynWinRTStruct.create(DynWinRTType.struct_type("Tests.PyConcurrent", [DynWinRTType.i32_type()]))
+        barrier = threading.Barrier(4)
+        unexpected = []
+
+        def reader():
+            barrier.wait()
+            for _ in range(40):
+                try:
+                    c = val.cast(iunknown)
+                    c.release()
+                except RuntimeError as exc:
+                    if "Already borrowed" in str(exc):
+                        unexpected.append(exc)
+                try:
+                    _ = len(arr)
+                except RuntimeError as exc:
+                    if "Already borrowed" in str(exc):
+                        unexpected.append(exc)
+                try:
+                    _ = st.get_i32(0)
+                except RuntimeError as exc:
+                    if "Already borrowed" in str(exc):
+                        unexpected.append(exc)
+
+        def releaser():
+            barrier.wait()
+            try:
+                val.release()
+                arr.release()
+                st.release()
+            except RuntimeError as exc:
+                if "Already borrowed" in str(exc):
+                    unexpected.append(exc)
+
+        threads = [threading.Thread(target=reader) for _ in range(3)]
+        threads.append(threading.Thread(target=releaser))
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not unexpected, f"unexpected PyO3 borrow errors: {unexpected}"
+    factory.release()
 
 
 # ----------------------------------------------------------------------
