@@ -54,7 +54,9 @@ _WINRT_EPOCH_NAIVE = _datetime(1601, 1, 1)
 _WINRT_I64_MIN = -(1 << 63)
 _WINRT_I64_MAX = (1 << 63) - 1
 _WINRT_MIN_DATETIME_TICKS = -504_911_232_000_000_000
+_WINRT_MAX_DATETIME_WHOLE_TICKS = 2_650_467_743_999_999_990
 _WINRT_MAX_DATETIME_TICKS = 2_650_467_743_999_999_999
+_WINRT_MAX_TZ_OFFSET_TICKS = 863_999_999_990
 
 class AsyncStatus(_IntEnum):
     Started = 0
@@ -496,6 +498,18 @@ def _dynwinrt_ticks_to_microseconds(value):
 def _dynwinrt_raw_timedelta_ticks(value):
     return ((value.days * 86400 + value.seconds) * 1_000_000 + value.microseconds) * 10
 
+def _dynwinrt_span_ticks(value):
+    if isinstance(value, WinRTTimeSpan):
+        return value._duration
+    if isinstance(value, _timedelta):
+        return _dynwinrt_raw_timedelta_ticks(value)
+    return None
+
+def _dynwinrt_span_result(ticks):
+    if _WINRT_I64_MIN <= ticks <= _WINRT_I64_MAX:
+        return _dynwinrt_ticks_to_timedelta(ticks)
+    return _timedelta(microseconds=_dynwinrt_ticks_to_microseconds(ticks))
+
 class WinRTTimeSpan(_timedelta):
     __slots__ = ('_duration',)
 
@@ -516,6 +530,39 @@ class WinRTTimeSpan(_timedelta):
     @property
     def duration(self):
         return self._duration
+
+    def __add__(self, other):
+        other_ticks = _dynwinrt_span_ticks(other)
+        if other_ticks is None:
+            return NotImplemented
+        return _dynwinrt_span_result(self._duration + other_ticks)
+
+    def __radd__(self, other):
+        other_ticks = _dynwinrt_span_ticks(other)
+        if other_ticks is None:
+            return NotImplemented
+        return _dynwinrt_span_result(other_ticks + self._duration)
+
+    def __sub__(self, other):
+        other_ticks = _dynwinrt_span_ticks(other)
+        if other_ticks is None:
+            return NotImplemented
+        return _dynwinrt_span_result(self._duration - other_ticks)
+
+    def __rsub__(self, other):
+        other_ticks = _dynwinrt_span_ticks(other)
+        if other_ticks is None:
+            return NotImplemented
+        return _dynwinrt_span_result(other_ticks - self._duration)
+
+    def __neg__(self):
+        return _dynwinrt_span_result(-self._duration)
+
+    def __pos__(self):
+        return _dynwinrt_span_result(self._duration)
+
+    def __abs__(self):
+        return _dynwinrt_span_result(abs(self._duration))
 
     def __repr__(self):
         return f'WinRTTimeSpan({self._duration})'
@@ -645,7 +692,15 @@ class WinRTDateTime(_datetime):
 
     def __hash__(self):
         if self._out_of_range:
-            return hash(('WinRTDateTime', self._universal_time))
+            ticks = self._universal_time
+            if ticks % 10 == 0:
+                if _WINRT_MIN_DATETIME_TICKS - _WINRT_MAX_TZ_OFFSET_TICKS <= ticks < _WINRT_MIN_DATETIME_TICKS:
+                    offset = _timedelta(microseconds=(_WINRT_MIN_DATETIME_TICKS - ticks) // 10)
+                    return hash(_datetime(1, 1, 1, 0, 0, 0, 0, tzinfo=_timezone(offset)))
+                if _WINRT_MAX_DATETIME_WHOLE_TICKS < ticks <= _WINRT_MAX_DATETIME_WHOLE_TICKS + _WINRT_MAX_TZ_OFFSET_TICKS:
+                    offset = -_timedelta(microseconds=(ticks - _WINRT_MAX_DATETIME_WHOLE_TICKS) // 10)
+                    return hash(_datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=_timezone(offset)))
+            return hash(('WinRTDateTime', ticks))
         return _datetime.__hash__(self)
 
     def _plain_datetime(self):
@@ -674,45 +729,29 @@ class WinRTDateTime(_datetime):
         return self._plain_datetime().isoformat(sep, timespec)
 
     def __add__(self, other):
-        if not isinstance(other, _timedelta):
+        other_ticks = _dynwinrt_span_ticks(other)
+        if other_ticks is None:
             return NotImplemented
-        if not self._out_of_range:
-            return _datetime.__add__(self, other)
-        other_ticks = other._duration if isinstance(other, WinRTTimeSpan) else _dynwinrt_raw_timedelta_ticks(other)
         return _dynwinrt_ticks_to_datetime(self._universal_time + other_ticks)
 
     def __radd__(self, other):
         return self.__add__(other)
 
     def __sub__(self, other):
-        if isinstance(other, _timedelta):
-            if not self._out_of_range:
-                return _datetime.__sub__(self, other)
-            other_ticks = other._duration if isinstance(other, WinRTTimeSpan) else _dynwinrt_raw_timedelta_ticks(other)
+        other_ticks = _dynwinrt_span_ticks(other)
+        if other_ticks is not None:
             return _dynwinrt_ticks_to_datetime(self._universal_time - other_ticks)
         if isinstance(other, _datetime):
-            if not self._out_of_range and not (
-                isinstance(other, WinRTDateTime) and other._out_of_range
-            ):
-                return _datetime.__sub__(self, other)
             if other.utcoffset() is None:
                 raise TypeError(\"can't subtract offset-naive and offset-aware datetimes\")
-            diff = self._universal_time - _dynwinrt_datetime_to_ticks(other)
-            if diff < _WINRT_I64_MIN or diff > _WINRT_I64_MAX:
-                return _timedelta(microseconds=_dynwinrt_ticks_to_microseconds(diff))
-            return _dynwinrt_ticks_to_timedelta(diff)
+            return _dynwinrt_span_result(self._universal_time - _dynwinrt_datetime_to_ticks(other))
         return NotImplemented
 
     def __rsub__(self, other):
         if isinstance(other, _datetime):
-            if not self._out_of_range:
-                return _datetime.__sub__(other, self)
             if other.utcoffset() is None:
                 raise TypeError(\"can't subtract offset-naive and offset-aware datetimes\")
-            diff = _dynwinrt_datetime_to_ticks(other) - self._universal_time
-            if diff < _WINRT_I64_MIN or diff > _WINRT_I64_MAX:
-                return _timedelta(microseconds=_dynwinrt_ticks_to_microseconds(diff))
-            return _dynwinrt_ticks_to_timedelta(diff)
+            return _dynwinrt_span_result(_dynwinrt_datetime_to_ticks(other) - self._universal_time)
         return NotImplemented
 
     def __repr__(self):

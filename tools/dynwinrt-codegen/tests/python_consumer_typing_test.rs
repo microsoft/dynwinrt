@@ -3297,35 +3297,43 @@ fn no_pyi_generated_classes_emit_like_aliases_and_typecheck_cleanly() {
     assert!(runtime_src.contains("_dynwinrt_interface_iid: 'WinGUID | None' = None"));
 
     if let Some(py) = common::resolve_mypy() {
-        let cache = fixture.0.join(".mypy-cache");
-        let output = Command::new(&py)
-            .args([
+        for py_version in [None, Some("3.12")] {
+            let cache = fixture
+                .0
+                .join(format!(".mypy-cache-{}", py_version.unwrap_or("default")));
+            let mut cmd = Command::new(&py);
+            cmd.args([
                 "-m",
                 "mypy",
                 "--no-incremental",
                 "--cache-dir",
                 cache.to_str().unwrap(),
-            ])
-            .arg(&pkg)
-            .env(
-                "MYPYPATH",
-                common::python_fixture_mypy_path(&fixture.0, true),
-            )
-            .output()
-            .unwrap();
-        let text = diagnostics(&output);
-        assert!(
-            !text.contains("[attr-defined]")
-                && !text.contains("[name-defined]")
-                && !text.contains("Like"),
-            "mypy reported broken Like imports/names under --no-pyi:\n{text}"
-        );
-        assert!(
-            !text.contains("_dynwinrt_default_iid")
-                && !text.contains("_dynwinrt_collection_iid")
-                && !text.contains("_dynwinrt_interface_iid"),
-            "mypy reported base IID assignment errors under --no-pyi:\n{text}"
-        );
+            ]);
+            if let Some(version) = py_version {
+                cmd.args(["--python-version", version]);
+            }
+            let output = cmd
+                .arg(&pkg)
+                .env(
+                    "MYPYPATH",
+                    common::python_fixture_mypy_path(&fixture.0, true),
+                )
+                .output()
+                .unwrap();
+            let text = diagnostics(&output);
+            assert!(
+                !text.contains("[attr-defined]")
+                    && !text.contains("[name-defined]")
+                    && !text.contains("Like"),
+                "mypy ({py_version:?}) reported broken Like imports/names or attr errors under --no-pyi:\n{text}"
+            );
+            assert!(
+                !text.contains("_dynwinrt_default_iid")
+                    && !text.contains("_dynwinrt_collection_iid")
+                    && !text.contains("_dynwinrt_interface_iid"),
+                "mypy ({py_version:?}) reported base IID assignment errors under --no-pyi:\n{text}"
+            );
+        }
     }
 
     if let Some(pyright) = common::resolve_pyright() {

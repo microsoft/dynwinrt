@@ -2610,6 +2610,83 @@ def test_winrt_datetime_and_timespan_sentinels_and_100ns_precision():
         _dynwinrt_timedelta_to_ticks(timedelta.min)
 
 
+def test_winrt_datetime_and_timespan_tick_exact_arithmetic_and_boundary_hashing():
+    from dynwinrt import WinRTDateTime, WinRTTimeSpan
+
+    epoch = datetime(1601, 1, 1, tzinfo=timezone.utc)
+
+    # Tick-exact WinRTDateTime +/- timedelta / WinRTTimeSpan (both operand orders).
+    dt1 = WinRTDateTime(1)
+    dt_plus = dt1 + timedelta(microseconds=1)
+    assert isinstance(dt_plus, WinRTDateTime) and dt_plus.universal_time == 11
+    dt_rplus = timedelta(microseconds=1) + dt1
+    assert isinstance(dt_rplus, WinRTDateTime) and dt_rplus.universal_time == 11
+    dt_minus = dt1 - timedelta(microseconds=1)
+    assert isinstance(dt_minus, WinRTDateTime) and dt_minus.universal_time == -9
+
+    dt_aligned = dt1 + WinRTTimeSpan(9)
+    assert type(dt_aligned) is datetime
+    assert dt_aligned == datetime(1601, 1, 1, 0, 0, 0, 1, tzinfo=timezone.utc)
+    dt_raligned = WinRTTimeSpan(9) + dt1
+    assert type(dt_raligned) is datetime
+    assert dt_raligned == datetime(1601, 1, 1, 0, 0, 0, 1, tzinfo=timezone.utc)
+
+    # Tick-exact WinRTDateTime - datetime (both operand orders).
+    span_pos = WinRTDateTime(7) - epoch
+    assert isinstance(span_pos, WinRTTimeSpan) and span_pos.duration == 7
+    span_neg = epoch - WinRTDateTime(7)
+    assert isinstance(span_neg, WinRTTimeSpan) and span_neg.duration == -7
+    span_exact_us = WinRTDateTime(11) - WinRTDateTime(1)
+    assert type(span_exact_us) is timedelta and span_exact_us == timedelta(microseconds=1)
+
+    # Tick-exact WinRTTimeSpan arithmetic (both operand orders + unary ops).
+    ts2 = WinRTTimeSpan(1) + WinRTTimeSpan(1)
+    assert isinstance(ts2, WinRTTimeSpan) and ts2.duration == 2
+    ts_us = WinRTTimeSpan(4) + WinRTTimeSpan(6)
+    assert type(ts_us) is timedelta and ts_us == timedelta(microseconds=1)
+    ts_add = WinRTTimeSpan(1) + timedelta(microseconds=1)
+    assert isinstance(ts_add, WinRTTimeSpan) and ts_add.duration == 11
+    ts_radd = timedelta(microseconds=1) + WinRTTimeSpan(1)
+    assert isinstance(ts_radd, WinRTTimeSpan) and ts_radd.duration == 11
+    ts_sub = WinRTTimeSpan(1) - timedelta(microseconds=1)
+    assert isinstance(ts_sub, WinRTTimeSpan) and ts_sub.duration == -9
+    ts_rsub = timedelta(microseconds=1) - WinRTTimeSpan(1)
+    assert isinstance(ts_rsub, WinRTTimeSpan) and ts_rsub.duration == 9
+    assert isinstance(-WinRTTimeSpan(7), WinRTTimeSpan) and (-WinRTTimeSpan(7)).duration == -7
+    assert isinstance(+WinRTTimeSpan(7), WinRTTimeSpan) and (+WinRTTimeSpan(7)).duration == 7
+    assert isinstance(abs(WinRTTimeSpan(-7)), WinRTTimeSpan) and abs(WinRTTimeSpan(-7)).duration == 7
+
+    # Sentinel overflow handling on arithmetic.
+    assert isinstance(-WinRTTimeSpan.MIN, timedelta)
+    assert isinstance(WinRTTimeSpan.MAX + timedelta(seconds=1), timedelta)
+    with pytest.raises(OverflowError):
+        _ = WinRTDateTime.MAX + timedelta(seconds=1)
+    with pytest.raises(OverflowError):
+        _ = WinRTDateTime.MIN - timedelta(seconds=1)
+
+    # Near-boundary timezone-aware datetime.min / datetime.max hash & dict/set parity.
+    boundary_cases = [
+        datetime.min.replace(tzinfo=timezone(timedelta(hours=1))),
+        datetime(1, 1, 1, 1, 0, tzinfo=timezone(timedelta(hours=2))),
+        datetime.min.replace(tzinfo=timezone(timedelta(seconds=86399, microseconds=999999))),
+        datetime.max.replace(tzinfo=timezone(timedelta(hours=-1))),
+        datetime(9999, 12, 31, 22, 59, 59, 999999, tzinfo=timezone(timedelta(hours=-2))),
+        datetime.max.replace(tzinfo=timezone(-timedelta(seconds=86399, microseconds=999999))),
+    ]
+    for dt in boundary_cases:
+        wdt = WinRTDateTime.from_datetime(dt)
+        assert wdt.out_of_range is True
+        assert wdt == dt and dt == wdt
+        assert hash(wdt) == hash(dt)
+        assert {dt: "from_dt"}[wdt] == "from_dt"
+        assert {wdt: "from_wdt"}[dt] == "from_wdt"
+        assert wdt in {dt} and dt in {wdt}
+
+        # Sub-microsecond neighbor in the boundary strip must NOT compare equal to dt.
+        sub_neighbor = WinRTDateTime(wdt.universal_time - 1)
+        assert sub_neighbor != dt and dt != sub_neighbor
+
+
 def test_concurrent_agile_value_and_container_access_with_release():
     from dynwinrt import DynWinRTStruct
 

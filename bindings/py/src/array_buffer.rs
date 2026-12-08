@@ -633,18 +633,16 @@ pub(crate) unsafe fn export_array_to_py_buffer(
         ));
     }
 
-    let (lease, format, mut reserve) = slf.get().with_data(|data| {
-        if !data.is_strictly_blittable() {
-            return Err(PyBufferError::new_err(format!(
-                "DynWinRTArray with non-blittable element type {:?} does not support the buffer protocol",
-                data.element_type.kind()
-            )));
-        }
-        let format = pep3118_format_for_type(&data.element_type)?;
-        let lease = data.acquire_raw_lease().map_err(map_dynwinrt_error)?;
-        let exports = slf.get().increment_buffer_exports();
-        Ok((lease, format, ExportReserveGuard(Some(exports))))
-    })?;
+    let (data, exports) = slf.get().reserve_buffer_export()?;
+    let mut reserve = ExportReserveGuard(Some(exports));
+    if !data.is_strictly_blittable() {
+        return Err(PyBufferError::new_err(format!(
+            "DynWinRTArray with non-blittable element type {:?} does not support the buffer protocol",
+            data.element_type.kind()
+        )));
+    }
+    let format = pep3118_format_for_type(&data.element_type)?;
+    let lease = data.acquire_raw_lease().map_err(map_dynwinrt_error)?;
 
     let itemsize = pyo3::ffi::Py_ssize_t::try_from(lease.element_size()).map_err(|_| {
         PyBufferError::new_err(format!(
