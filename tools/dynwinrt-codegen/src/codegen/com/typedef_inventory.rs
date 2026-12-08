@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -34,6 +35,7 @@ impl RawTypeName for RawTypeDef {
     }
 }
 
+#[cfg(test)]
 pub(super) fn read_typedefs(path: &Path) -> Result<Vec<TypeDefRecord>, String> {
     let bytes = std::fs::read(path)
         .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;

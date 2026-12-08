@@ -609,13 +609,19 @@ pub struct ComEnumMeta {
     pub is_flags: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ComSessionFile {
+    pub file_name: String,
+    pub sha256: String,
+}
+
 /// Immutable command/session-scoped snapshot of loaded COM `.winmd` files.
 /// Reads each `.winmd` file once into memory and computes BOTH its SHA-256
 /// digest and `reader::Index` from those exact same bytes (no process-global
 /// mutable path/mtime cache).
 pub struct ComMetadataSession {
     index: reader::Index,
-    file_hashes: Vec<String>,
+    files: Vec<ComSessionFile>,
     sdk_winmd_index: OnceLock<Option<reader::Index>>,
 }
 
@@ -629,32 +635,61 @@ impl ComMetadataSession {
         if paths.is_empty() {
             return None;
         }
+        let mut seen_keys = std::collections::BTreeSet::new();
+        let mut reader_files = Vec::with_capacity(paths.len());
         let mut files = Vec::with_capacity(paths.len());
-        let mut file_hashes = Vec::with_capacity(paths.len());
         for path in &paths {
-            let bytes = std::fs::read(path).ok()?;
-            let hash = format!("{:X}", Sha256::digest(&bytes));
+            let canonical =
+                std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path));
+            let key = if cfg!(windows) {
+                canonical.to_string_lossy().to_ascii_lowercase()
+            } else {
+                canonical.to_string_lossy().into_owned()
+            };
+            if !seen_keys.insert(key) {
+                continue;
+            }
+            let bytes = std::fs::read(&canonical).ok()?;
+            let sha256 = format!("{:X}", Sha256::digest(&bytes));
+            let file_name = canonical
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(path)
+                .to_string();
             let file = reader::File::new(bytes)?;
-            files.push(file);
-            file_hashes.push(hash);
+            reader_files.push(file);
+            files.push(ComSessionFile { file_name, sha256 });
+        }
+        if reader_files.is_empty() {
+            return None;
         }
         Some(Self {
-            index: reader::Index::new(files),
-            file_hashes,
+            index: reader::Index::new(reader_files),
+            files,
             sdk_winmd_index: OnceLock::new(),
         })
     }
 
     pub fn from_single_bytes(bytes: Vec<u8>) -> Option<(Self, String)> {
-        let hash = format!("{:X}", Sha256::digest(&bytes));
+        Self::from_named_bytes("Windows.Win32.winmd", bytes)
+    }
+
+    pub fn from_named_bytes(
+        file_name: impl Into<String>,
+        bytes: Vec<u8>,
+    ) -> Option<(Self, String)> {
+        let sha256 = format!("{:X}", Sha256::digest(&bytes));
         let file = reader::File::new(bytes)?;
         Some((
             Self {
                 index: reader::Index::new(vec![file]),
-                file_hashes: vec![hash.clone()],
+                files: vec![ComSessionFile {
+                    file_name: file_name.into(),
+                    sha256: sha256.clone(),
+                }],
                 sdk_winmd_index: OnceLock::new(),
             },
-            hash,
+            sha256,
         ))
     }
 
@@ -662,8 +697,20 @@ impl ComMetadataSession {
         &self.index
     }
 
+    pub(crate) fn files(&self) -> &[ComSessionFile] {
+        &self.files
+    }
+
     pub fn has_sha256(&self, expected: &str) -> bool {
-        self.file_hashes.iter().any(|hash| hash == expected)
+        self.files.iter().any(|file| file.sha256 == expected)
+    }
+
+    pub fn has_flat_functions(&self, namespace: &str, class_name: &str) -> bool {
+        self.index.get(namespace, class_name).any(|definition| {
+            definition
+                .methods()
+                .any(|method| method.impl_map().is_some())
+        })
     }
 
     pub(crate) fn sdk_winmd_index(&self, winmd_paths: &str) -> Option<&reader::Index> {

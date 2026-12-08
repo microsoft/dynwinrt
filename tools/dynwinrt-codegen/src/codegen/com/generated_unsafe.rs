@@ -12,8 +12,8 @@ use crate::com_metadata::{
 
 use super::capability::{
     MetadataFileIdentity, MetadataSetIdentity, MethodCapability, RawClassification,
-    classify_interface_methods, metadata_set_identity_for_paths, parameter_manual_reasons,
-    parameter_pointee_layouts, raw_aggregate_descriptor,
+    classify_interface_methods, metadata_set_identity_for_paths, metadata_set_identity_for_session,
+    parameter_manual_reasons, parameter_pointee_layouts, raw_aggregate_descriptor,
 };
 use super::javascript::naming::{camel_case, escape_js_binding_name};
 
@@ -43,9 +43,9 @@ pub struct Stage2Coverage {
 }
 
 pub fn measure_stage2_coverage(winmd_paths: &str) -> Result<Stage2Coverage, String> {
-    let metadata = metadata_set_identity_for_paths(winmd_paths)?;
     let session = crate::com_metadata::ComMetadataSession::open(winmd_paths)
         .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd_paths}"))?;
+    let metadata = metadata_set_identity_for_session(&session)?;
     let mut interfaces = crate::com_metadata::parse_all_com_interfaces_with_com_session(&session)
         .into_iter()
         .filter(|interface| {

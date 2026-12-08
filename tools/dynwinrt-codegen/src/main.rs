@@ -672,16 +672,23 @@ fn run() -> Result<(), String> {
                 let mut com_coclasses: Vec<com_metadata::ComCoclassMeta> = Vec::new();
                 let mut native_audio_completion = false;
                 for (ns, cls) in &class_requests {
-                    if ns.starts_with("Windows.Win32.")
-                        && win32_type_index.has_flat_functions(ns, cls)?
-                    {
-                        if cls != "Apis" {
-                            return Err(format!(
-                                "Flat Win32 generation currently supports Apis containers, not {ns}.{cls}"
-                            ));
+                    if ns.starts_with("Windows.Win32.") {
+                        let has_flat = if cls == "Apis" && com_session_cell.get().is_none() {
+                            win32_type_index.has_flat_functions(ns, cls)?
+                        } else if let Some(com_session) = get_com_session() {
+                            com_session.has_flat_functions(ns, cls)
+                        } else {
+                            win32_type_index.has_flat_functions(ns, cls)?
+                        };
+                        if has_flat {
+                            if cls != "Apis" {
+                                return Err(format!(
+                                    "Flat Win32 generation currently supports Apis containers, not {ns}.{cls}"
+                                ));
+                            }
+                            win32_namespaces.insert(ns.clone());
+                            continue;
                         }
-                        win32_namespaces.insert(ns.clone());
-                        continue;
                     }
                     if ns == com_metadata::completion::AUDIO_NAMESPACE
                         && cls == com_metadata::completion::AUDIO_EXPORT
@@ -1001,9 +1008,10 @@ fn run() -> Result<(), String> {
                             }
                             Err(safe_error) => {
                                 if unsafe_metadata.is_none() {
-                                    unsafe_metadata = Some(
-                                        com::capability::metadata_set_identity_for_paths(&winmd)?,
-                                    );
+                                    unsafe_metadata =
+                                        Some(com::capability::metadata_set_identity_for_session(
+                                            com_session,
+                                        )?);
                                 }
                                 let unsafe_output =
                                     com::generate_unsafe_interface_files_with_metadata(

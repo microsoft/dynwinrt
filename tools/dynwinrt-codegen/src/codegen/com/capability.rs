@@ -227,6 +227,74 @@ impl MetadataSetIdentity {
     }
 }
 
+pub fn metadata_set_identity_for_session(
+    session: &crate::com_metadata::ComMetadataSession,
+) -> Result<MetadataSetIdentity, String> {
+    use windows_metadata::reader::AsRow;
+
+    if session.files().is_empty() {
+        return Err("No metadata file was loaded in ComMetadataSession".into());
+    }
+    let file_identities = session
+        .files()
+        .iter()
+        .map(|entry| {
+            let (package, version) = if entry.sha256 == OFFICIAL_METADATA_SHA256 {
+                (
+                    "Microsoft.Windows.SDK.Win32Metadata".to_string(),
+                    OFFICIAL_METADATA_VERSION.to_string(),
+                )
+            } else {
+                ("unknown".to_string(), "unknown".to_string())
+            };
+            MetadataFileIdentity {
+                file: entry.file_name.clone(),
+                package,
+                version,
+                sha256: entry.sha256.clone(),
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let mut files = file_identities.clone();
+    files.sort_by(|left, right| {
+        left.file
+            .to_ascii_lowercase()
+            .cmp(&right.file.to_ascii_lowercase())
+            .then_with(|| left.file.cmp(&right.file))
+            .then_with(|| left.sha256.cmp(&right.sha256))
+    });
+    files.dedup();
+
+    let canonical = serde_json::to_vec(&files)
+        .map_err(|error| format!("Failed to fingerprint metadata set: {error}"))?;
+    let set_sha256 = format!("{:X}", Sha256::digest(&canonical));
+
+    let mut definition_files = BTreeMap::<String, Vec<MetadataFileIdentity>>::new();
+    for def in session.index().all() {
+        let file_index = def.to_row().file;
+        if let Some(identity) = file_identities.get(file_index) {
+            definition_files
+                .entry(format!("{}.{}", def.namespace(), def.name()))
+                .or_default()
+                .push(identity.clone());
+        }
+    }
+    for identities in definition_files.values_mut() {
+        identities.sort_by(|left, right| {
+            left.file
+                .cmp(&right.file)
+                .then_with(|| left.sha256.cmp(&right.sha256))
+        });
+        identities.dedup();
+    }
+    Ok(MetadataSetIdentity {
+        set_sha256,
+        files,
+        definition_files,
+    })
+}
+
 pub fn metadata_set_identity_for_paths(winmd_paths: &str) -> Result<MetadataSetIdentity, String> {
     let mut canonical_paths = BTreeMap::<String, PathBuf>::new();
     for path in winmd_paths
@@ -267,37 +335,38 @@ pub fn metadata_set_identity_for_paths(winmd_paths: &str) -> Result<MetadataSetI
             } else {
                 ("unknown".to_string(), "unknown".to_string())
             };
+            let definitions = super::typedef_inventory::read_typedefs_from_bytes(&bytes).ok();
             Ok((
-                path,
                 MetadataFileIdentity {
                     file,
                     package,
                     version,
                     sha256,
                 },
+                definitions,
             ))
         })
         .collect::<Result<Vec<_>, String>>()?;
     entries.sort_by(|left, right| {
-        left.1
+        left.0
             .file
             .to_ascii_lowercase()
-            .cmp(&right.1.file.to_ascii_lowercase())
-            .then_with(|| left.1.file.cmp(&right.1.file))
-            .then_with(|| left.1.sha256.cmp(&right.1.sha256))
+            .cmp(&right.0.file.to_ascii_lowercase())
+            .then_with(|| left.0.file.cmp(&right.0.file))
+            .then_with(|| left.0.sha256.cmp(&right.0.sha256))
     });
-    entries.dedup_by(|left, right| left.1 == right.1);
+    entries.dedup_by(|left, right| left.0 == right.0);
 
     let files = entries
         .iter()
-        .map(|(_, identity)| identity.clone())
+        .map(|(identity, _)| identity.clone())
         .collect::<Vec<_>>();
     let canonical = serde_json::to_vec(&files)
         .map_err(|error| format!("Failed to fingerprint metadata set: {error}"))?;
     let set_sha256 = format!("{:X}", Sha256::digest(&canonical));
     let mut definition_files = BTreeMap::<String, Vec<MetadataFileIdentity>>::new();
-    for (path, identity) in entries {
-        if let Ok(definitions) = super::typedef_inventory::read_typedefs(&path) {
+    for (identity, definitions) in entries {
+        if let Some(definitions) = definitions {
             for definition in definitions {
                 definition_files
                     .entry(format!("{}.{}", definition.namespace, definition.name))
@@ -3726,6 +3795,68 @@ mod tests {
         assert_eq!(defining.version, "unknown");
         assert_eq!(identity.files, vec![defining]);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn unsafe_companion_metadata_identity_is_derived_from_open_com_session_without_disk_reread() {
+        let Ok(official) = std::env::var("DYNWINRT_WIN32_WINMD") else {
+            return;
+        };
+        if !Path::new(&official).is_file() {
+            return;
+        }
+        let mut bytes = fs::read(&official).unwrap();
+        // Append trailing bytes so the digest is distinct from the on-disk official
+        // Win32Metadata file while remaining a valid PE/CLI WinMD image.
+        bytes.extend_from_slice(b"SessionOnlyProvenanceFixture");
+        let (session, expected_sha256) = crate::com_metadata::ComMetadataSession::from_named_bytes(
+            "SessionOnly.Contoso.winmd",
+            bytes,
+        )
+        .unwrap();
+        assert_ne!(expected_sha256, OFFICIAL_METADATA_SHA256);
+
+        let identity = metadata_set_identity_for_session(&session).unwrap();
+        assert_eq!(identity.files.len(), 1);
+        assert_eq!(identity.files[0].file, "SessionOnly.Contoso.winmd");
+        assert_eq!(identity.files[0].sha256, expected_sha256);
+        assert_eq!(identity.files[0].package, "unknown");
+        assert_eq!(identity.files[0].version, "unknown");
+
+        // Parse an unsafe-fallback interface strictly from the in-memory session and
+        // confirm the generated *Unsafe support provenance comes from `session`.
+        let iface = crate::com_metadata::parse_com_interface_with_com_session(
+            &session,
+            "Windows.Win32.UI.Shell",
+            "IContextMenu",
+        )
+        .expect("parse IContextMenu from in-memory session");
+        let unsafe_output =
+            super::super::generate_unsafe_interface_files_with_metadata(&iface, &identity).unwrap();
+        assert_eq!(
+            unsafe_output.support.metadata.set_sha256,
+            identity.set_sha256
+        );
+        assert_eq!(unsafe_output.support.metadata.files, identity.files);
+        let defining = unsafe_output
+            .support
+            .metadata
+            .defining_file
+            .as_ref()
+            .expect("defining file derived from session index");
+        assert_eq!(defining.file, "SessionOnly.Contoso.winmd");
+        assert_eq!(defining.sha256, expected_sha256);
+
+        // Also confirm session-derived identity matches path-derived identity for official WinMD.
+        let official_session = crate::com_metadata::ComMetadataSession::open(&official).unwrap();
+        let from_session = metadata_set_identity_for_session(&official_session).unwrap();
+        let from_paths = metadata_set_identity_for_paths(&official).unwrap();
+        assert_eq!(from_session.set_sha256, from_paths.set_sha256);
+        assert_eq!(from_session.files, from_paths.files);
+        assert_eq!(
+            from_session.defining_file("Windows.Win32.UI.Shell", "IContextMenu"),
+            from_paths.defining_file("Windows.Win32.UI.Shell", "IContextMenu")
+        );
     }
 
     #[test]
