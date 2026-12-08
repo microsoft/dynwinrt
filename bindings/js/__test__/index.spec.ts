@@ -192,9 +192,17 @@ test('package facades exactly partition native exports', (t) => {
     nativeKeys.filter((name) => name.startsWith('win32') || name.startsWith('DynWin32')),
     [...win32NativeNames].sort(),
   )
+  const comTopLevelFunctions = new Set([
+    'initializeCom',
+    'coUninitialize',
+    'enterComApartment',
+  ])
   const expectedWinrt = [
     ...nativeKeys.filter(
-      (name) => !name.startsWith('DynCom') && name !== 'initializeCom' && !win32NativeNames.has(name),
+      (name) =>
+        !name.startsWith('DynCom') &&
+        !comTopLevelFunctions.has(name) &&
+        !win32NativeNames.has(name),
     ),
     'AsyncStatus',
     'DynWinRtImplementationHandle',
@@ -216,6 +224,7 @@ test('package facades exactly partition native exports', (t) => {
     'winrtTimeSpanToMs',
   ].sort()
   const safeComNames = new Set([
+    'DynComApartment',
     'DynComDispatchParams',
     'DynComAllocation',
     'DynComAudioFormat',
@@ -232,6 +241,8 @@ test('package facades exactly partition native exports', (t) => {
     'DynComVariant',
     'DynWinRtValue',
     'WinGuid',
+    'coUninitialize',
+    'enterComApartment',
     'initializeCom',
   ])
   const unsafeComNames = new Set([
@@ -242,6 +253,7 @@ test('package facades exactly partition native exports', (t) => {
     'DynComInterface',
     'DynComMethodHandle',
     'DynComMethodSig',
+    'DynComSink',
     'DynComType',
     'DynComUnsafe',
     'DynComUnsafeInterface',
@@ -260,15 +272,29 @@ test('package facades exactly partition native exports', (t) => {
   t.deepEqual(moduleKeys(winrtCjsRuntime), expectedWinrt)
   t.deepEqual(
     moduleKeys(comCjsRuntime),
-    [...nativeKeys.filter((name) => safeComNames.has(name)), 'projectAs'].sort(),
+    [...nativeKeys.filter((name) => safeComNames.has(name)), 'DynComClsCtx', 'projectAs'].sort(),
   )
   t.deepEqual(
     moduleKeys(unsafeComRuntime),
-    [...nativeKeys.filter((name) => unsafeComNames.has(name)), 'projectAs', '__registerComProjection', '__comProjectionIid', '__activateAudioInterfaceAsync'].sort(),
+    [
+      ...nativeKeys.filter((name) => unsafeComNames.has(name)),
+      'DynComClsCtx',
+      'projectAs',
+      '__registerComProjection',
+      '__comProjectionIid',
+      '__activateAudioInterfaceAsync',
+    ].sort(),
   )
   t.deepEqual(
     moduleKeys(rawComRuntime),
-    [...nativeKeys.filter((name) => rawComNames.has(name)), 'projectAs', '__registerComProjection', '__comProjectionIid', '__activateAudioInterfaceAsync'].sort(),
+    [
+      ...nativeKeys.filter((name) => rawComNames.has(name)),
+      'DynComClsCtx',
+      'projectAs',
+      '__registerComProjection',
+      '__comProjectionIid',
+      '__activateAudioInterfaceAsync',
+    ].sort(),
   )
   for (const facade of [winrtCjsRuntime, comCjsRuntime, unsafeComRuntime, rawComRuntime]) {
     for (const name of win32NativeNames) {

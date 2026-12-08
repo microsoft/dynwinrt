@@ -11,12 +11,16 @@ use std::{
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use napi::bindgen_prelude::{BigInt, Buffer, Either};
+use napi::bindgen_prelude::{BigInt, Buffer, Either, Unknown};
+use napi::Env;
 use napi_derive::napi;
 use windows::core::{IUnknown, Interface as _};
 
 use super::{
-  com::{native_struct_layout, native_union_layout, DynComType},
+  com::{
+    copy_optional_unshared_uint8_bytes, native_struct_layout, native_union_layout,
+    with_unshared_uint8_bytes, DynComType,
+  },
   DynWinRTValue, WinGUID,
 };
 use crate::com_value::NativePointerOwner;
@@ -520,7 +524,25 @@ fn clone_managed_com_value(value: &DynWinRTValue, context: &str) -> napi::Result
     .ok_or_else(|| napi::Error::from_reason(format!("{context}: expected a live interface object")))
 }
 
-fn query_owned_com_value(value: IUnknown, iid: &WinGUID) -> napi::Result<IUnknown> {
+fn throw_raw_windows_error(env: Option<Env>, error: windows::core::Error) -> napi::Error {
+  match env {
+    Some(env) => crate::winrt_error::throw_windows_with_message(env, &error, error.to_string()),
+    None => napi::Error::from_reason(error.to_string()),
+  }
+}
+
+fn throw_raw_dynwinrt_error(env: Option<Env>, error: dynwinrt::Error) -> napi::Error {
+  match env {
+    Some(env) => crate::winrt_error::throw_dynwinrt(env, error),
+    None => napi::Error::from_reason(error.message()),
+  }
+}
+
+fn query_owned_com_value(
+  env: Option<Env>,
+  value: IUnknown,
+  iid: &WinGUID,
+) -> napi::Result<IUnknown> {
   let mut queried = std::ptr::null_mut();
   let result = unsafe { value.query(&iid.0, &mut queried) };
   drop(value);
@@ -531,7 +553,7 @@ fn query_owned_com_value(value: IUnknown, iid: &WinGUID) -> napi::Result<IUnknow
     let error = result
       .ok()
       .expect_err("failing QueryInterface HRESULT must produce an error");
-    return Err(napi::Error::from_reason(error.to_string()));
+    return Err(throw_raw_windows_error(env, error));
   }
   if queried.is_null() {
     return Err(napi::Error::from_reason(
@@ -541,9 +563,12 @@ fn query_owned_com_value(value: IUnknown, iid: &WinGUID) -> napi::Result<IUnknow
   Ok(unsafe { IUnknown::from_raw(queried) })
 }
 
-fn managed_from_owned_com_value(value: IUnknown) -> napi::Result<DynWinRTValue> {
+fn managed_from_owned_com_value(env: Option<Env>, value: IUnknown) -> napi::Result<DynWinRTValue> {
   let mut value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(value));
-  value.bind_current_com_apartment()?;
+  match env {
+    Some(env) => value.bind_current_com_apartment_in(env)?,
+    None => value.bind_current_com_apartment()?,
+  }
   Ok(value)
 }
 
@@ -582,14 +607,182 @@ native_class! {
 }
 
 fn cleanup_external_ui_handle(
+  env: Option<Env>,
   pointer: &mut DynComRawPointer,
   operation: &str,
   cleanup: impl FnOnce(usize) -> windows::core::Result<()>,
 ) -> napi::Result<()> {
   let address = pointer.external_cleanup_address(operation)?;
-  cleanup(address).map_err(|error| napi::Error::from_reason(error.to_string()))?;
+  cleanup(address).map_err(|error| throw_raw_windows_error(env, error))?;
   pointer.consume_external_cleanup();
   Ok(())
+}
+
+impl DynComRawCleanup {
+  fn local_free_impl(env: Option<Env>, pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    let address = pointer.external_cleanup_address("localFree")?;
+    if address == 0 {
+      pointer.consume_external_cleanup();
+      return Ok(());
+    }
+    let result = unsafe {
+      windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+        std::ptr::with_exposed_provenance_mut(address),
+      )))
+    };
+    if !result.0.is_null() {
+      return Err(throw_raw_windows_error(
+        env,
+        windows::core::Error::from_thread(),
+      ));
+    }
+    pointer.consume_external_cleanup();
+    Ok(())
+  }
+
+  fn global_free_impl(env: Option<Env>, pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    let address = pointer.external_cleanup_address("globalFree")?;
+    if address == 0 {
+      pointer.consume_external_cleanup();
+      return Ok(());
+    }
+    let result =
+      unsafe { raw_global_free(std::ptr::with_exposed_provenance_mut::<c_void>(address)) };
+    if !result.is_null() {
+      return Err(throw_raw_windows_error(
+        env,
+        windows::core::Error::from_thread(),
+      ));
+    }
+    pointer.consume_external_cleanup();
+    Ok(())
+  }
+
+  fn safe_array_destroy_impl(env: Option<Env>, pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    let address = pointer.external_cleanup_address("safeArrayDestroy")?;
+    if address == 0 {
+      pointer.consume_external_cleanup();
+      return Ok(());
+    }
+    unsafe {
+      windows::Win32::System::Ole::SafeArrayDestroy(std::ptr::with_exposed_provenance::<
+        windows::Win32::System::Com::SAFEARRAY,
+      >(address))
+    }
+    .map_err(|error| throw_raw_windows_error(env, error))?;
+    pointer.consume_external_cleanup();
+    Ok(())
+  }
+
+  fn variant_clear_impl(
+    env: Option<Env>,
+    memory: &DynComRawMemory,
+    offset: Option<Either<BigInt, f64>>,
+  ) -> napi::Result<()> {
+    let offset = optional_offset(offset, "variantClear() offset")?;
+    memory
+      .allocation
+      .with_aligned_value::<windows::Win32::System::Variant::VARIANT, _>(offset, |value| {
+        unsafe { windows::Win32::System::Variant::VariantClear(value) }
+          .map_err(|error| throw_raw_windows_error(env, error))
+      })
+  }
+
+  fn prop_variant_clear_impl(
+    env: Option<Env>,
+    memory: &DynComRawMemory,
+    offset: Option<Either<BigInt, f64>>,
+  ) -> napi::Result<()> {
+    let offset = optional_offset(offset, "propVariantClear() offset")?;
+    memory
+      .allocation
+      .with_aligned_value::<windows::Win32::System::Com::StructuredStorage::PROPVARIANT, _>(
+        offset,
+        |value| {
+          unsafe { windows::Win32::System::Com::StructuredStorage::PropVariantClear(value) }
+            .map_err(|error| throw_raw_windows_error(env, error))
+        },
+      )
+  }
+
+  fn close_handle_impl(env: Option<Env>, pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    let address = pointer.external_cleanup_address("closeHandle")?;
+    unsafe {
+      windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
+        std::ptr::with_exposed_provenance_mut(address),
+      ))
+    }
+    .map_err(|error| throw_raw_windows_error(env, error))?;
+    pointer.consume_external_cleanup();
+    Ok(())
+  }
+
+  fn destroy_icon_impl(env: Option<Env>, pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    cleanup_external_ui_handle(env, pointer, "destroyIcon", |address| unsafe {
+      dynwinrt::system_helpers::destroy_icon(windows::Win32::UI::WindowsAndMessaging::HICON(
+        std::ptr::with_exposed_provenance_mut(address),
+      ))
+    })
+  }
+
+  fn delete_object_impl(env: Option<Env>, pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    cleanup_external_ui_handle(env, pointer, "deleteObject", |address| {
+      let deleter = dynwinrt::system_helpers::GdiObjectDeleter::resolve()?;
+      unsafe {
+        deleter
+          .delete(windows::Win32::Graphics::Gdi::HGDIOBJ(
+            std::ptr::with_exposed_provenance_mut(address),
+          ))
+          .ok()
+      }
+    })
+  }
+
+  #[cfg(test)]
+  fn local_free(pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    Self::local_free_impl(None, pointer)
+  }
+
+  #[cfg(test)]
+  fn global_free(pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    Self::global_free_impl(None, pointer)
+  }
+
+  #[cfg(test)]
+  fn safe_array_destroy(pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    Self::safe_array_destroy_impl(None, pointer)
+  }
+
+  #[cfg(test)]
+  fn variant_clear(
+    memory: &DynComRawMemory,
+    offset: Option<Either<BigInt, f64>>,
+  ) -> napi::Result<()> {
+    Self::variant_clear_impl(None, memory, offset)
+  }
+
+  #[cfg(test)]
+  fn prop_variant_clear(
+    memory: &DynComRawMemory,
+    offset: Option<Either<BigInt, f64>>,
+  ) -> napi::Result<()> {
+    Self::prop_variant_clear_impl(None, memory, offset)
+  }
+
+  #[cfg(test)]
+  fn close_handle(pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    Self::close_handle_impl(None, pointer)
+  }
+
+  #[cfg(test)]
+  fn destroy_icon(pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    Self::destroy_icon_impl(None, pointer)
+  }
+
+  #[cfg(test)]
+  fn delete_object(pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    Self::delete_object_impl(None, pointer)
+  }
 }
 
 #[napi]
@@ -607,43 +800,14 @@ impl DynComRawCleanup {
     Ok(())
   }
 
-  #[napi]
-  pub fn local_free(pointer: &mut DynComRawPointer) -> napi::Result<()> {
-    let address = pointer.external_cleanup_address("localFree")?;
-    if address == 0 {
-      pointer.consume_external_cleanup();
-      return Ok(());
-    }
-    let result = unsafe {
-      windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
-        std::ptr::with_exposed_provenance_mut(address),
-      )))
-    };
-    if !result.0.is_null() {
-      return Err(napi::Error::from_reason(
-        windows::core::Error::from_thread().to_string(),
-      ));
-    }
-    pointer.consume_external_cleanup();
-    Ok(())
+  #[napi(js_name = "localFree")]
+  pub fn local_free_js(env: Env, pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    Self::local_free_impl(Some(env), pointer)
   }
 
-  #[napi]
-  pub fn global_free(pointer: &mut DynComRawPointer) -> napi::Result<()> {
-    let address = pointer.external_cleanup_address("globalFree")?;
-    if address == 0 {
-      pointer.consume_external_cleanup();
-      return Ok(());
-    }
-    let result =
-      unsafe { raw_global_free(std::ptr::with_exposed_provenance_mut::<c_void>(address)) };
-    if !result.is_null() {
-      return Err(napi::Error::from_reason(
-        windows::core::Error::from_thread().to_string(),
-      ));
-    }
-    pointer.consume_external_cleanup();
-    Ok(())
+  #[napi(js_name = "globalFree")]
+  pub fn global_free_js(env: Env, pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    Self::global_free_impl(Some(env), pointer)
   }
 
   #[napi]
@@ -657,52 +821,27 @@ impl DynComRawCleanup {
     Ok(())
   }
 
-  #[napi]
-  pub fn safe_array_destroy(pointer: &mut DynComRawPointer) -> napi::Result<()> {
-    let address = pointer.external_cleanup_address("safeArrayDestroy")?;
-    if address == 0 {
-      pointer.consume_external_cleanup();
-      return Ok(());
-    }
-    unsafe {
-      windows::Win32::System::Ole::SafeArrayDestroy(std::ptr::with_exposed_provenance::<
-        windows::Win32::System::Com::SAFEARRAY,
-      >(address))
-    }
-    .map_err(|error| napi::Error::from_reason(error.to_string()))?;
-    pointer.consume_external_cleanup();
-    Ok(())
+  #[napi(js_name = "safeArrayDestroy")]
+  pub fn safe_array_destroy_js(env: Env, pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    Self::safe_array_destroy_impl(Some(env), pointer)
   }
 
-  #[napi]
-  pub fn variant_clear(
+  #[napi(js_name = "variantClear")]
+  pub fn variant_clear_js(
+    env: Env,
     memory: &DynComRawMemory,
     offset: Option<Either<BigInt, f64>>,
   ) -> napi::Result<()> {
-    let offset = optional_offset(offset, "variantClear() offset")?;
-    memory
-      .allocation
-      .with_aligned_value::<windows::Win32::System::Variant::VARIANT, _>(offset, |value| {
-        unsafe { windows::Win32::System::Variant::VariantClear(value) }
-          .map_err(|error| napi::Error::from_reason(error.to_string()))
-      })
+    Self::variant_clear_impl(Some(env), memory, offset)
   }
 
-  #[napi]
-  pub fn prop_variant_clear(
+  #[napi(js_name = "propVariantClear")]
+  pub fn prop_variant_clear_js(
+    env: Env,
     memory: &DynComRawMemory,
     offset: Option<Either<BigInt, f64>>,
   ) -> napi::Result<()> {
-    let offset = optional_offset(offset, "propVariantClear() offset")?;
-    memory
-      .allocation
-      .with_aligned_value::<windows::Win32::System::Com::StructuredStorage::PROPVARIANT, _>(
-        offset,
-        |value| {
-          unsafe { windows::Win32::System::Com::StructuredStorage::PropVariantClear(value) }
-            .map_err(|error| napi::Error::from_reason(error.to_string()))
-        },
-      )
+    Self::prop_variant_clear_impl(Some(env), memory, offset)
   }
 
   #[napi]
@@ -726,40 +865,19 @@ impl DynComRawCleanup {
       })
   }
 
-  #[napi]
-  pub fn close_handle(pointer: &mut DynComRawPointer) -> napi::Result<()> {
-    let address = pointer.external_cleanup_address("closeHandle")?;
-    unsafe {
-      windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
-        std::ptr::with_exposed_provenance_mut(address),
-      ))
-    }
-    .map_err(|error| napi::Error::from_reason(error.to_string()))?;
-    pointer.consume_external_cleanup();
-    Ok(())
+  #[napi(js_name = "closeHandle")]
+  pub fn close_handle_js(env: Env, pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    Self::close_handle_impl(Some(env), pointer)
   }
 
-  #[napi]
-  pub fn destroy_icon(pointer: &mut DynComRawPointer) -> napi::Result<()> {
-    cleanup_external_ui_handle(pointer, "destroyIcon", |address| unsafe {
-      dynwinrt::system_helpers::destroy_icon(windows::Win32::UI::WindowsAndMessaging::HICON(
-        std::ptr::with_exposed_provenance_mut(address),
-      ))
-    })
+  #[napi(js_name = "destroyIcon")]
+  pub fn destroy_icon_js(env: Env, pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    Self::destroy_icon_impl(Some(env), pointer)
   }
 
-  #[napi]
-  pub fn delete_object(pointer: &mut DynComRawPointer) -> napi::Result<()> {
-    cleanup_external_ui_handle(pointer, "deleteObject", |address| {
-      let deleter = dynwinrt::system_helpers::GdiObjectDeleter::resolve()?;
-      unsafe {
-        deleter
-          .delete(windows::Win32::Graphics::Gdi::HGDIOBJ(
-            std::ptr::with_exposed_provenance_mut(address),
-          ))
-          .ok()
-      }
-    })
+  #[napi(js_name = "deleteObject")]
+  pub fn delete_object_js(env: Env, pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    Self::delete_object_impl(Some(env), pointer)
   }
 }
 
@@ -775,31 +893,26 @@ impl Drop for DynComRawOwnedComPointer {
   }
 }
 
-#[napi]
 impl DynComRawOwnedComPointer {
-  #[napi(factory)]
-  pub fn add_ref(value: &DynWinRTValue) -> napi::Result<Self> {
-    clone_managed_com_value(value, "DynComRawOwnedComPointer.addRef()")
-      .map(RawComReference::new)
-      .map(|state| Self { state })
-  }
-
-  #[napi(factory)]
-  pub fn query_interface(value: &DynWinRTValue, iid: &WinGUID) -> napi::Result<Self> {
+  fn query_interface_impl(
+    env: Option<Env>,
+    value: &DynWinRTValue,
+    iid: &WinGUID,
+  ) -> napi::Result<Self> {
     let value = clone_managed_com_value(value, "DynComRawOwnedComPointer.queryInterface()")?;
-    query_owned_com_value(value, iid)
+    query_owned_com_value(env, value, iid)
       .map(RawComReference::new)
       .map(|state| Self { state })
   }
 
-  #[napi(factory)]
-  pub fn adopt_transferred(
+  fn adopt_transferred_impl(
+    env: Option<Env>,
     pointer: &mut DynComRawPointer,
     iid: Option<&WinGUID>,
   ) -> napi::Result<Self> {
     let value = pointer.take_detached_com_value()?;
     let value = match iid {
-      Some(iid) => query_owned_com_value(value, iid)?,
+      Some(iid) => query_owned_com_value(env, value, iid)?,
       None => value,
     };
     Ok(Self {
@@ -807,8 +920,8 @@ impl DynComRawOwnedComPointer {
     })
   }
 
-  #[napi(factory)]
-  pub fn assume_transferred(
+  fn assume_transferred_impl(
+    env: Option<Env>,
     pointer: &mut DynComRawPointer,
     iid: Option<&WinGUID>,
   ) -> napi::Result<Self> {
@@ -821,12 +934,84 @@ impl DynComRawOwnedComPointer {
     let value =
       unsafe { IUnknown::from_raw(std::ptr::with_exposed_provenance_mut::<c_void>(address)) };
     let value = match iid {
-      Some(iid) => query_owned_com_value(value, iid)?,
+      Some(iid) => query_owned_com_value(env, value, iid)?,
       None => value,
     };
     Ok(Self {
       state: RawComReference::new(value),
     })
+  }
+
+  fn into_managed_impl(
+    &self,
+    env: Option<Env>,
+    iid: Option<&WinGUID>,
+  ) -> napi::Result<DynWinRTValue> {
+    let value = self.state.take_value()?;
+    let value = match iid {
+      Some(iid) => query_owned_com_value(env, value, iid)?,
+      None => value,
+    };
+    managed_from_owned_com_value(env, value)
+  }
+
+  #[cfg(test)]
+  fn query_interface(value: &DynWinRTValue, iid: &WinGUID) -> napi::Result<Self> {
+    Self::query_interface_impl(None, value, iid)
+  }
+
+  #[cfg(test)]
+  fn adopt_transferred(
+    pointer: &mut DynComRawPointer,
+    iid: Option<&WinGUID>,
+  ) -> napi::Result<Self> {
+    Self::adopt_transferred_impl(None, pointer, iid)
+  }
+
+  #[cfg(test)]
+  fn assume_transferred(
+    pointer: &mut DynComRawPointer,
+    iid: Option<&WinGUID>,
+  ) -> napi::Result<Self> {
+    Self::assume_transferred_impl(None, pointer, iid)
+  }
+
+  #[cfg(test)]
+  fn into_managed(&self, iid: Option<&WinGUID>) -> napi::Result<DynWinRTValue> {
+    self.into_managed_impl(None, iid)
+  }
+}
+
+#[napi]
+impl DynComRawOwnedComPointer {
+  #[napi(factory)]
+  pub fn add_ref(value: &DynWinRTValue) -> napi::Result<Self> {
+    clone_managed_com_value(value, "DynComRawOwnedComPointer.addRef()")
+      .map(RawComReference::new)
+      .map(|state| Self { state })
+  }
+
+  #[napi(factory, js_name = "queryInterface")]
+  pub fn query_interface_js(env: Env, value: &DynWinRTValue, iid: &WinGUID) -> napi::Result<Self> {
+    Self::query_interface_impl(Some(env), value, iid)
+  }
+
+  #[napi(factory, js_name = "adoptTransferred")]
+  pub fn adopt_transferred_js(
+    env: Env,
+    pointer: &mut DynComRawPointer,
+    iid: Option<&WinGUID>,
+  ) -> napi::Result<Self> {
+    Self::adopt_transferred_impl(Some(env), pointer, iid)
+  }
+
+  #[napi(factory, js_name = "assumeTransferred")]
+  pub fn assume_transferred_js(
+    env: Env,
+    pointer: &mut DynComRawPointer,
+    iid: Option<&WinGUID>,
+  ) -> napi::Result<Self> {
+    Self::assume_transferred_impl(Some(env), pointer, iid)
   }
 
   #[napi(getter)]
@@ -851,8 +1036,8 @@ impl DynComRawOwnedComPointer {
   }
 
   #[napi]
-  pub fn query(&self, iid: &WinGUID) -> napi::Result<Self> {
-    query_owned_com_value(self.state.clone_value()?, iid)
+  pub fn query(&self, env: Env, iid: &WinGUID) -> napi::Result<Self> {
+    query_owned_com_value(Some(env), self.state.clone_value()?, iid)
       .map(RawComReference::new)
       .map(|state| Self { state })
   }
@@ -869,6 +1054,11 @@ impl DynComRawOwnedComPointer {
   #[napi]
   pub fn release(&self) -> napi::Result<()> {
     self.state.release()
+  }
+
+  #[napi]
+  pub fn dispose(&self) -> napi::Result<()> {
+    self.release()
   }
 
   #[napi]
@@ -889,14 +1079,9 @@ impl DynComRawOwnedComPointer {
     self.state.transfer_to_memory(&memory.allocation, offset)
   }
 
-  #[napi]
-  pub fn into_managed(&self, iid: Option<&WinGUID>) -> napi::Result<DynWinRTValue> {
-    let value = self.state.take_value()?;
-    let value = match iid {
-      Some(iid) => query_owned_com_value(value, iid)?,
-      None => value,
-    };
-    managed_from_owned_com_value(value)
+  #[napi(js_name = "intoManaged")]
+  pub fn into_managed_js(&self, env: Env, iid: Option<&WinGUID>) -> napi::Result<DynWinRTValue> {
+    self.into_managed_impl(Some(env), iid)
   }
 }
 
@@ -904,6 +1089,54 @@ native_class! {
   pub struct DynComRawStructLayout {
     descriptor: String,
     layout: Arc<dynwinrt::com::NativeStructLayout>,
+  }
+}
+
+impl DynComRawStructLayout {
+  fn by_value_type_impl(&self, env: Option<Env>) -> napi::Result<DynComType> {
+    validate_raw_by_value_descriptor(&self.descriptor, RawDescriptorKind::Struct)?;
+    dynwinrt::com::Type::raw_native_struct(self.layout.clone())
+      .map(DynComType)
+      .map_err(|error| throw_raw_dynwinrt_error(env, error))
+  }
+
+  fn create_value_bytes(
+    &self,
+    env: Option<Env>,
+    bytes: Option<Vec<u8>>,
+  ) -> napi::Result<DynWinRTValue> {
+    let value = match bytes {
+      Some(bytes) => {
+        if bytes.len() != self.layout.size() {
+          return Err(napi::Error::from_reason(format!(
+            "Raw struct value requires {} bytes, received {}",
+            self.layout.size(),
+            bytes.len()
+          )));
+        }
+        dynwinrt::com::NativeStructValue::new(self.layout.clone(), bytes)
+      }
+      None => dynwinrt::com::NativeStructValue::try_zeroed(self.layout.clone()),
+    }
+    .map_err(|error| throw_raw_dynwinrt_error(env, error))?;
+    Ok(DynWinRTValue::from_com_value(
+      dynwinrt::com::Value::NativeStruct(value),
+      dynwinrt::com::PointerOutputKind::None,
+    ))
+  }
+
+  #[cfg(test)]
+  fn by_value_type(&self) -> napi::Result<DynComType> {
+    self.by_value_type_impl(None)
+  }
+
+  #[cfg(test)]
+  fn create_value(&self, bytes: Option<Buffer>) -> napi::Result<DynWinRTValue> {
+    let bytes = bytes
+      .as_ref()
+      .map(|value| try_copy_buffer(value, "Raw struct value"))
+      .transpose()?;
+    self.create_value_bytes(None, bytes)
   }
 }
 
@@ -937,12 +1170,9 @@ impl DynComRawStructLayout {
     BigInt::from(self.layout.alignment() as u64)
   }
 
-  #[napi]
-  pub fn by_value_type(&self) -> napi::Result<DynComType> {
-    validate_raw_by_value_descriptor(&self.descriptor, RawDescriptorKind::Struct)?;
-    dynwinrt::com::Type::raw_native_struct(self.layout.clone())
-      .map(DynComType)
-      .map_err(|error| napi::Error::from_reason(error.message()))
+  #[napi(js_name = "byValueType")]
+  pub fn by_value_type_js(&self, env: Env) -> napi::Result<DynComType> {
+    self.by_value_type_impl(Some(env))
   }
 
   #[napi]
@@ -953,29 +1183,14 @@ impl DynComRawStructLayout {
     ))
   }
 
-  #[napi]
-  pub fn create_value(&self, bytes: Option<Buffer>) -> napi::Result<DynWinRTValue> {
-    let value = match bytes {
-      Some(bytes) => {
-        if bytes.len() != self.layout.size() {
-          return Err(napi::Error::from_reason(format!(
-            "Raw struct value requires {} bytes, received {}",
-            self.layout.size(),
-            bytes.len()
-          )));
-        }
-        dynwinrt::com::NativeStructValue::new(
-          self.layout.clone(),
-          try_copy_buffer(&bytes, "Raw struct value")?,
-        )
-      }
-      None => dynwinrt::com::NativeStructValue::try_zeroed(self.layout.clone()),
-    }
-    .map_err(|error| napi::Error::from_reason(error.message()))?;
-    Ok(DynWinRTValue::from_com_value(
-      dynwinrt::com::Value::NativeStruct(value),
-      dynwinrt::com::PointerOutputKind::None,
-    ))
+  #[napi(js_name = "createValue")]
+  pub fn create_value_js(
+    &self,
+    env: Env,
+    #[napi(ts_arg_type = "Buffer | Uint8Array | null | undefined")] bytes: Option<Unknown>,
+  ) -> napi::Result<DynWinRTValue> {
+    let bytes = copy_optional_unshared_uint8_bytes(bytes, "Raw struct value")?;
+    self.create_value_bytes(Some(env), bytes)
   }
 
   #[napi]
@@ -999,6 +1214,59 @@ native_class! {
   pub struct DynComRawUnionLayout {
     descriptor: String,
     layout: Arc<dynwinrt::com::NativeUnionLayout>,
+  }
+}
+
+impl DynComRawUnionLayout {
+  fn by_value_type_impl(&self, env: Option<Env>) -> napi::Result<DynComType> {
+    validate_raw_by_value_descriptor(&self.descriptor, RawDescriptorKind::Union)?;
+    dynwinrt::com::Type::raw_native_union(self.layout.clone())
+      .map(DynComType)
+      .map_err(|error| throw_raw_dynwinrt_error(env, error))
+  }
+
+  fn create_value_bytes(
+    &self,
+    env: Option<Env>,
+    active_field: String,
+    bytes: Option<Vec<u8>>,
+  ) -> napi::Result<DynWinRTValue> {
+    let value = match bytes {
+      Some(bytes) => {
+        if bytes.len() != self.layout.size() {
+          return Err(napi::Error::from_reason(format!(
+            "Raw union value requires {} bytes, received {}",
+            self.layout.size(),
+            bytes.len()
+          )));
+        }
+        dynwinrt::com::NativeUnionValue::new(self.layout.clone(), active_field, bytes)
+      }
+      None => dynwinrt::com::NativeUnionValue::zeroed(self.layout.clone(), active_field),
+    }
+    .map_err(|error| throw_raw_dynwinrt_error(env, error))?;
+    Ok(DynWinRTValue::from_com_value(
+      dynwinrt::com::Value::NativeUnion(value),
+      dynwinrt::com::PointerOutputKind::None,
+    ))
+  }
+
+  #[cfg(test)]
+  fn by_value_type(&self) -> napi::Result<DynComType> {
+    self.by_value_type_impl(None)
+  }
+
+  #[cfg(test)]
+  fn create_value(
+    &self,
+    active_field: String,
+    bytes: Option<Buffer>,
+  ) -> napi::Result<DynWinRTValue> {
+    let bytes = bytes
+      .as_ref()
+      .map(|value| try_copy_buffer(value, "Raw union value"))
+      .transpose()?;
+    self.create_value_bytes(None, active_field, bytes)
   }
 }
 
@@ -1040,42 +1308,20 @@ impl DynComRawUnionLayout {
     ))
   }
 
-  #[napi]
-  pub fn by_value_type(&self) -> napi::Result<DynComType> {
-    validate_raw_by_value_descriptor(&self.descriptor, RawDescriptorKind::Union)?;
-    dynwinrt::com::Type::raw_native_union(self.layout.clone())
-      .map(DynComType)
-      .map_err(|error| napi::Error::from_reason(error.message()))
+  #[napi(js_name = "byValueType")]
+  pub fn by_value_type_js(&self, env: Env) -> napi::Result<DynComType> {
+    self.by_value_type_impl(Some(env))
   }
 
-  #[napi]
-  pub fn create_value(
+  #[napi(js_name = "createValue")]
+  pub fn create_value_js(
     &self,
+    env: Env,
     active_field: String,
-    bytes: Option<Buffer>,
+    #[napi(ts_arg_type = "Buffer | Uint8Array | null | undefined")] bytes: Option<Unknown>,
   ) -> napi::Result<DynWinRTValue> {
-    let value = match bytes {
-      Some(bytes) => {
-        if bytes.len() != self.layout.size() {
-          return Err(napi::Error::from_reason(format!(
-            "Raw union value requires {} bytes, received {}",
-            self.layout.size(),
-            bytes.len()
-          )));
-        }
-        dynwinrt::com::NativeUnionValue::new(
-          self.layout.clone(),
-          active_field,
-          try_copy_buffer(&bytes, "Raw union value")?,
-        )
-      }
-      None => dynwinrt::com::NativeUnionValue::zeroed(self.layout.clone(), active_field),
-    }
-    .map_err(|error| napi::Error::from_reason(error.message()))?;
-    Ok(DynWinRTValue::from_com_value(
-      dynwinrt::com::Value::NativeUnion(value),
-      dynwinrt::com::PointerOutputKind::None,
-    ))
+    let bytes = copy_optional_unshared_uint8_bytes(bytes, "Raw union value")?;
+    self.create_value_bytes(Some(env), active_field, bytes)
   }
 
   #[napi]
@@ -1202,6 +1448,11 @@ impl DynComRawMemory {
   }
 
   #[napi]
+  pub fn dispose(&self) -> napi::Result<()> {
+    self.release()
+  }
+
+  #[napi]
   pub fn pointer(&self, offset: Option<Either<BigInt, f64>>) -> napi::Result<DynComRawPointer> {
     let offset = optional_offset(offset, "DynComRawMemory.pointer() offset")?;
     self.allocation.pointer_address(offset)?;
@@ -1224,14 +1475,18 @@ impl DynComRawMemory {
     self.allocation.read_bytes(offset, length).map(Buffer::from)
   }
 
-  #[napi]
-  pub fn write_bytes(&self, offset: Either<BigInt, f64>, value: Buffer) -> napi::Result<()> {
+  #[napi(js_name = "writeBytes")]
+  pub fn write_bytes_js(
+    &self,
+    offset: Either<BigInt, f64>,
+    #[napi(ts_arg_type = "Buffer | Uint8Array")] value: Unknown,
+  ) -> napi::Result<()> {
     let offset = js_usize(offset, "writeBytes() offset")?;
-    unsafe {
+    with_unshared_uint8_bytes(value, "DynComRawMemory.writeBytes()", |bytes| unsafe {
       self
         .allocation
-        .write_bytes_from_pointer(offset, value.as_ptr(), value.len())
-    }
+        .write_bytes_from_pointer(offset, bytes.as_ptr(), bytes.len())
+    })
   }
 
   #[napi]
@@ -2230,6 +2485,19 @@ unsafe fn raw_global_free(pointer: *mut c_void) -> *mut c_void {
   unsafe { GlobalFree(pointer) }
 }
 
+#[cfg(test)]
+impl DynComRawMemory {
+  fn write_bytes(&self, offset: Either<BigInt, f64>, value: Buffer) -> napi::Result<()> {
+    let offset = js_usize(offset, "writeBytes() offset")?;
+    unsafe {
+      self
+        .allocation
+        .write_bytes_from_pointer(offset, value.as_ptr(), value.len())
+    }
+  }
+}
+
+#[cfg(test)]
 fn try_copy_buffer(value: &Buffer, context: &str) -> napi::Result<Vec<u8>> {
   let mut bytes = Vec::new();
   bytes
@@ -2482,7 +2750,7 @@ mod tests {
       }
       RawComReentrantAction::IntoManaged => {
         let value = call.state.take_value().unwrap();
-        let mut managed = managed_from_owned_com_value(value).unwrap();
+        let mut managed = managed_from_owned_com_value(None, value).unwrap();
         managed.release().unwrap();
       }
       RawComReentrantAction::Finalize => {
@@ -6141,7 +6409,7 @@ mod tests {
   fn raw_ui_cleanup_resolution_failure_retains_provenance_for_retry() {
     for operation in ["destroyIcon", "deleteObject"] {
       let mut pointer = external_pointer(0x1234);
-      let error = cleanup_external_ui_handle(&mut pointer, operation, |_| {
+      let error = cleanup_external_ui_handle(None, &mut pointer, operation, |_| {
         Err(windows::core::Error::from_hresult(
           windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_PROC_NOT_FOUND.0),
         ))
@@ -6149,7 +6417,7 @@ mod tests {
       .unwrap_err();
       assert!(!error.reason.is_empty());
       assert_eq!(pointer.external_cleanup_address(operation).unwrap(), 0x1234);
-      cleanup_external_ui_handle(&mut pointer, operation, |address| {
+      cleanup_external_ui_handle(None, &mut pointer, operation, |address| {
         assert_eq!(address, 0x1234);
         Ok(())
       })

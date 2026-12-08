@@ -7,14 +7,19 @@ use std::cell::Cell;
 use std::{
     cell::{RefCell, UnsafeCell},
     collections::{BTreeMap, BTreeSet, HashSet},
+    marker::PhantomData,
     mem::{align_of, size_of},
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex, MutexGuard, RwLock, TryLockError},
+    sync::{
+        Arc, Mutex, MutexGuard, RwLock, TryLockError,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::ThreadId,
 };
 
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance,
-    CoGetClassObject, CoGetMalloc, CoInitializeEx, CoUninitialize,
+    CLSCTX_INPROC_SERVER as WIN_CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    COINIT_MULTITHREADED, CoGetMalloc, CoInitializeEx, CoUninitialize, IErrorInfo,
 };
 use windows_core::{GUID, HRESULT, IInspectable, IUnknown, Interface as WindowsInterface, PCWSTR};
 
@@ -44,7 +49,16 @@ pub use automation::{
     SafeArrayElementValue, SafeArrayValue, VariantData, VariantType, VariantValue,
 };
 
+#[cfg(test)]
 const RPC_E_CHANGED_MODE: windows_core::HRESULT = windows_core::HRESULT(0x80010106u32 as i32);
+const RPC_E_WRONG_THREAD: windows_core::HRESULT = windows_core::HRESULT(0x8001010Eu32 as i32);
+
+pub const CLSCTX_INPROC_SERVER: u32 = 0x1;
+pub const CLSCTX_INPROC_HANDLER: u32 = 0x2;
+pub const CLSCTX_LOCAL_SERVER: u32 = 0x4;
+pub const CLSCTX_REMOTE_SERVER: u32 = 0x10;
+pub const CLSCTX_ALL: u32 =
+    CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER | CLSCTX_LOCAL_SERVER | CLSCTX_REMOTE_SERVER;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InterfaceBase {
@@ -5012,6 +5026,8 @@ impl ComCallPlan {
 
         let mut guarded_buffer_allocations = BTreeSet::new();
         if let Some(hresult) = enumerator_hresult.filter(|value| value.is_err()) {
+            // Capture TLS IErrorInfo before cleanup releases any partially written slots.
+            let error = com_error_from_hresult(hresult);
             for (parameter_index, argument) in self.arguments.iter().enumerate() {
                 let Some(contract) = &argument.buffer else {
                     continue;
@@ -5036,11 +5052,7 @@ impl ComCallPlan {
                 direct_offset,
                 &guarded_buffer_allocations,
             );
-            return Err(result::Error::WindowsError(
-                hresult
-                    .ok()
-                    .expect_err("failed IEnum::Next HRESULT must produce an error"),
-            ));
+            return Err(result::Error::WindowsError(error));
         }
         let processed = (|| -> result::Result<Vec<Value>> {
             let mut values = Vec::with_capacity(self.results.len());
@@ -7403,6 +7415,74 @@ impl CallbackContract {
 pub type SinkCallback =
     Arc<dyn Fn(GUID, usize, &[Value], CallbackContract) -> SinkCallbackResult + Send + Sync>;
 
+/// Disconnectable controller for a dynamic COM sink or COM object.
+///
+/// Calling `disconnect()` drops the captured callback immediately even while
+/// native callers still hold COM references, breaking JS/host closure cycles
+/// and preventing callbacks into torn-down host environments.
+pub struct ComSinkControl {
+    owner_thread: Option<ThreadId>,
+    callback: RwLock<Option<SinkCallback>>,
+    closed: AtomicBool,
+    last_error: Mutex<Option<String>>,
+}
+
+impl ComSinkControl {
+    fn new(callback: SinkCallback, owner_thread: Option<ThreadId>) -> Arc<Self> {
+        Arc::new(Self {
+            owner_thread,
+            callback: RwLock::new(Some(callback)),
+            closed: AtomicBool::new(false),
+            last_error: Mutex::new(None),
+        })
+    }
+
+    pub fn disconnect(&self) {
+        self.closed.store(true, Ordering::Release);
+        let removed = self
+            .callback
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        drop(removed);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub fn record_error(&self, message: impl Into<String>) {
+        *self
+            .last_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message.into());
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    fn active_callback(&self) -> Result<SinkCallback, HRESULT> {
+        if self
+            .owner_thread
+            .is_some_and(|owner| owner != std::thread::current().id())
+        {
+            return Err(RPC_E_WRONG_THREAD);
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Err(SINK_E_FAIL);
+        }
+        self.callback
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(SINK_E_FAIL)
+    }
+}
+
 const SINK_E_FAIL: HRESULT = HRESULT(0x80004005u32 as i32);
 const SINK_E_NOINTERFACE: HRESULT = HRESULT(0x80004002u32 as i32);
 const SINK_E_OUTOFMEMORY: HRESULT = HRESULT(0x8007000Eu32 as i32);
@@ -7420,7 +7500,7 @@ struct DynamicComInterfaceView {
 struct DynamicComSink {
     vtable: *const windows_core::IUnknown_Vtbl,
     ref_count: windows_core::imp::RefCount,
-    callback: SinkCallback,
+    control: Arc<ComSinkControl>,
     // Each view must keep a stable address after its owner pointer is published.
     #[allow(clippy::vec_box)]
     interfaces: Vec<Box<DynamicComInterfaceView>>,
@@ -7527,6 +7607,15 @@ impl DynamicComSink {
         callback: SinkCallback,
         native_signal: bool,
     ) -> result::Result<IUnknown> {
+        let control = ComSinkControl::new(callback, None);
+        Self::create_with_control(interfaces, control, native_signal)
+    }
+
+    fn create_with_control(
+        interfaces: Vec<CallbackInterfaceDefinition>,
+        control: Arc<ComSinkControl>,
+        native_signal: bool,
+    ) -> result::Result<IUnknown> {
         if interfaces.is_empty() {
             return Err(invalid_argument(
                 "COM object requires at least one interface",
@@ -7598,7 +7687,7 @@ impl DynamicComSink {
         let mut sink = Box::new(Self {
             vtable: &Self::IDENTITY_VTABLE,
             ref_count: windows_core::imp::RefCount::new(1),
-            callback,
+            control,
             interfaces: views,
             iids,
             iid_map,
@@ -7747,7 +7836,10 @@ impl DynamicComSink {
             } else {
                 None
             };
-            let callback = sink.callback.clone();
+            let callback = match sink.control.active_callback() {
+                Ok(callback) => callback,
+                Err(hr) => return hr,
+            };
             let values = [unsafe { Self::borrowed_interface(value) }];
             let result = callback(
                 sink.iids[view.interface_index],
@@ -7773,7 +7865,10 @@ impl DynamicComSink {
         catch_unwind(AssertUnwindSafe(|| {
             let view = unsafe { Self::view_from_ptr(this) };
             let sink = unsafe { &*view.owner };
-            let callback = sink.callback.clone();
+            let callback = match sink.control.active_callback() {
+                Ok(callback) => callback,
+                Err(hr) => return hr,
+            };
             let values = [unsafe { Self::borrowed_interface(first) }, unsafe {
                 Self::borrowed_interface(second)
             }];
@@ -7806,7 +7901,10 @@ impl DynamicComSink {
         catch_unwind(AssertUnwindSafe(|| {
             let view = unsafe { Self::view_from_ptr(this) };
             let sink = unsafe { &*view.owner };
-            let callback = sink.callback.clone();
+            let callback = match sink.control.active_callback() {
+                Ok(callback) => callback,
+                Err(hr) => return hr,
+            };
             let values = [unsafe { Self::borrowed_interface(first) }, unsafe {
                 Self::borrowed_interface(second)
             }];
@@ -7865,7 +7963,7 @@ impl DynamicComSink {
                     return Err(SINK_E_FAIL);
                 };
                 (
-                    sink.callback.clone(),
+                    sink.control.active_callback()?,
                     plan.clone(),
                     sink.iids[view.interface_index],
                 )
@@ -7948,6 +8046,108 @@ pub fn create_object(interfaces: &[Interface], callback: SinkCallback) -> result
     DynamicComSink::create(interfaces, callback)
 }
 
+pub fn create_sink_handle(
+    interface: &Interface,
+    owner_thread: Option<ThreadId>,
+    make_callback: impl FnOnce(std::sync::Weak<ComSinkControl>) -> SinkCallback,
+) -> result::Result<(IUnknown, Arc<ComSinkControl>)> {
+    let (identity, control) =
+        create_object_handle(std::slice::from_ref(interface), owner_thread, make_callback)?;
+    let mut view = std::ptr::null_mut();
+    unsafe { identity.query(&interface.iid(), &mut view) }
+        .ok()
+        .map_err(result::Error::WindowsError)?;
+    if view.is_null() {
+        control.disconnect();
+        return Err(invalid_argument(
+            "COM object did not expose its registered sink interface",
+        ));
+    }
+    Ok((unsafe { IUnknown::from_raw(view) }, control))
+}
+
+pub fn create_object_handle(
+    interfaces: &[Interface],
+    owner_thread: Option<ThreadId>,
+    make_callback: impl FnOnce(std::sync::Weak<ComSinkControl>) -> SinkCallback,
+) -> result::Result<(IUnknown, Arc<ComSinkControl>)> {
+    let interfaces = interfaces
+        .iter()
+        .map(Interface::callback_backends)
+        .collect::<result::Result<Vec<_>>>()?;
+    let control = Arc::new(ComSinkControl {
+        owner_thread,
+        callback: RwLock::new(None),
+        closed: AtomicBool::new(false),
+        last_error: Mutex::new(None),
+    });
+    let callback = make_callback(Arc::downgrade(&control));
+    *control
+        .callback
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(callback);
+    let identity = match DynamicComSink::create_with_control(interfaces, control.clone(), false) {
+        Ok(identity) => identity,
+        Err(error) => {
+            control.disconnect();
+            return Err(error);
+        }
+    };
+    Ok((identity, control))
+}
+
+/// Convert a failing COM `HRESULT` into a `windows_core::Error`, capturing
+/// thread-local `IErrorInfo` (`GetSource` + `GetDescription`) BEFORE
+/// `windows_core::Error::from_hresult` / `HRESULT::ok()` consumes the TLS slot
+/// and discards `GetSource()`.
+pub(crate) fn com_error_from_hresult(hr: HRESULT) -> windows_core::Error {
+    if !hr.is_err() {
+        return windows_core::Error::from_hresult(hr);
+    }
+
+    windows_link::link!("oleaut32.dll" "system" fn GetErrorInfo(
+        reserved: u32,
+        error_info: *mut *mut c_void
+    ) -> windows_core::HRESULT);
+
+    let mut raw = std::ptr::null_mut();
+    let status = unsafe { GetErrorInfo(0, &mut raw) };
+    if status != HRESULT(0) || raw.is_null() {
+        return windows_core::Error::from_hresult(hr);
+    }
+    let unknown = unsafe { IUnknown::from_raw(raw) };
+    let Ok(info) = unknown.cast::<IErrorInfo>() else {
+        return windows_core::Error::from_hresult(hr);
+    };
+    let description = unsafe { info.GetDescription() }
+        .ok()
+        .and_then(|value| String::try_from(&value).ok())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let source = unsafe { info.GetSource() }
+        .ok()
+        .and_then(|value| String::try_from(&value).ok())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let detail = match (source, description) {
+        (Some(source), Some(description)) => format!("{source}: {description}"),
+        (None, Some(description)) => description,
+        (Some(source), None) => source,
+        (None, None) => return windows_core::Error::from_hresult(hr),
+    };
+    // TLS IErrorInfo has already been consumed above, so `from_hresult(hr)`
+    // formats the base Windows system message for `hr`.
+    let base = windows_core::Error::from_hresult(hr).message();
+    let enriched = if base.is_empty() {
+        detail
+    } else if base.contains(&detail) {
+        base
+    } else {
+        format!("{base} ({detail})")
+    };
+    windows_core::Error::new(hr, enriched)
+}
+
 fn invalid_argument(message: impl Into<String>) -> result::Error {
     let message = message.into();
     result::Error::WindowsError(windows_core::Error::new(
@@ -7971,67 +8171,248 @@ impl ApartmentType {
     }
 }
 
-struct ComApartment {
+/// Thread-pinned RAII Classic COM apartment lease created by `enter_com_apartment()`.
+///
+/// `!Send` and `!Sync` by construction so the lease cannot be moved off its
+/// owning OS thread before `CoUninitialize()` runs. Calls `CoUninitialize()`
+/// once on `dispose()` or `Drop`. Host bindings whose objects may finalize on
+/// arbitrary GC threads should convert it via `into_explicit()`.
+pub struct ComApartment {
     apartment_type: ApartmentType,
+    active: bool,
+    owner_thread: ThreadId,
+    _not_send_sync: PhantomData<*const ()>,
+}
+
+/// Explicitly disposable Classic COM apartment lease for host bindings where
+/// teardown must not run during arbitrary garbage collection.
+///
+/// `Drop` never calls `CoUninitialize()`; callers must invoke `dispose()` on
+/// the OS thread where `enter_com_apartment()` was called.
+pub struct ExplicitComApartment {
+    apartment_type: ApartmentType,
+    active: bool,
+    owner_thread: ThreadId,
+}
+
+impl ComApartment {
+    pub fn apartment_type(&self) -> ApartmentType {
+        self.apartment_type
+    }
+
+    pub fn is_disposed(&self) -> bool {
+        !self.active
+    }
+
+    /// Convert into an explicit-only lease that never calls `CoUninitialize()`
+    /// on `Drop` (used by GC-managed host bindings such as Node.js N-API).
+    pub fn into_explicit(mut self) -> ExplicitComApartment {
+        let active = std::mem::replace(&mut self.active, false);
+        ExplicitComApartment {
+            apartment_type: self.apartment_type,
+            active,
+            owner_thread: self.owner_thread,
+        }
+    }
+
+    pub fn dispose(&mut self) -> result::Result<()> {
+        if std::thread::current().id() != self.owner_thread {
+            return Err(result::Error::WindowsError(windows_core::Error::new(
+                RPC_E_WRONG_THREAD,
+                "ComApartment.dispose() must run on the OS thread where enter_com_apartment() was called",
+            )));
+        }
+        if borrowed::callbacks_suppressed() {
+            return Err(invalid_argument(
+                "ComApartment.dispose() cannot run during a native borrowed-copy transaction",
+            ));
+        }
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        unsafe { CoUninitialize() };
+        Ok(())
+    }
 }
 
 impl Drop for ComApartment {
     fn drop(&mut self) {
-        unsafe { CoUninitialize() };
+        if self.active
+            && std::thread::current().id() == self.owner_thread
+            && !borrowed::callbacks_suppressed()
+        {
+            self.active = false;
+            unsafe { CoUninitialize() };
+        }
     }
 }
 
-enum ComInitialization {
-    Uninitialized,
-    Owned(ComApartment),
+impl ExplicitComApartment {
+    pub fn apartment_type(&self) -> ApartmentType {
+        self.apartment_type
+    }
+
+    pub fn is_disposed(&self) -> bool {
+        !self.active
+    }
+
+    pub fn dispose(&mut self) -> result::Result<()> {
+        if std::thread::current().id() != self.owner_thread {
+            return Err(result::Error::WindowsError(windows_core::Error::new(
+                RPC_E_WRONG_THREAD,
+                "ComApartment.dispose() must run on the OS thread where enter_com_apartment() was called",
+            )));
+        }
+        if borrowed::callbacks_suppressed() {
+            return Err(invalid_argument(
+                "ComApartment.dispose() cannot run during a native borrowed-copy transaction",
+            ));
+        }
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        unsafe { CoUninitialize() };
+        Ok(())
+    }
+}
+
+struct ManualComInit {
+    count: usize,
+}
+
+impl Drop for ManualComInit {
+    fn drop(&mut self) {
+        while self.count > 0 {
+            self.count -= 1;
+            unsafe { CoUninitialize() };
+        }
+    }
 }
 
 thread_local! {
-    static COM_INITIALIZATION: RefCell<ComInitialization> =
-        const { RefCell::new(ComInitialization::Uninitialized) };
+    static COM_INITIALIZATION: RefCell<ManualComInit> =
+        const { RefCell::new(ManualComInit { count: 0 }) };
 }
 
 pub fn initialize_apartment(apartment_type: ApartmentType) -> result::Result<()> {
-    COM_INITIALIZATION.with(|state| {
-        if let ComInitialization::Owned(existing) = &*state.borrow() {
-            return if existing.apartment_type == apartment_type {
-                Ok(())
-            } else {
-                Err(result::Error::WindowsError(
-                    windows_core::Error::from_hresult(RPC_E_CHANGED_MODE),
-                ))
-            };
-        }
+    let hr = unsafe { CoInitializeEx(None, apartment_type.as_flag()) };
+    if hr.is_ok() {
+        COM_INITIALIZATION.with(|state| {
+            state.borrow_mut().count += 1;
+        });
+        Ok(())
+    } else {
+        Err(result::Error::WindowsError(
+            windows_core::Error::from_hresult(hr),
+        ))
+    }
+}
 
-        let hr = unsafe { CoInitializeEx(None, apartment_type.as_flag()) };
-        if hr.is_ok() {
-            *state.borrow_mut() = ComInitialization::Owned(ComApartment { apartment_type });
-            Ok(())
+pub fn co_uninitialize() -> result::Result<()> {
+    if borrowed::callbacks_suppressed() {
+        return Err(invalid_argument(
+            "co_uninitialize() cannot run during a native borrowed-copy transaction",
+        ));
+    }
+    let had_lease = COM_INITIALIZATION.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.count == 0 {
+            false
         } else {
-            Err(result::Error::WindowsError(
-                windows_core::Error::from_hresult(hr),
-            ))
+            state.count -= 1;
+            true
         }
-    })
+    });
+    if !had_lease {
+        return Err(invalid_argument(
+            "co_uninitialize() requires a matching successful initialize_apartment() on this thread",
+        ));
+    }
+    unsafe { CoUninitialize() };
+    Ok(())
+}
+
+pub fn enter_com_apartment(apartment_type: ApartmentType) -> result::Result<ComApartment> {
+    let hr = unsafe { CoInitializeEx(None, apartment_type.as_flag()) };
+    if hr.is_ok() {
+        Ok(ComApartment {
+            apartment_type,
+            active: true,
+            owner_thread: std::thread::current().id(),
+            _not_send_sync: PhantomData,
+        })
+    } else {
+        Err(result::Error::WindowsError(
+            windows_core::Error::from_hresult(hr),
+        ))
+    }
 }
 
 pub fn co_create_instance(clsid: GUID, iid: GUID) -> result::Result<WinRTValue> {
-    let unknown: IUnknown = unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER) }
-        .map_err(result::Error::WindowsError)?;
+    co_create_instance_with_clsctx(clsid, iid, WIN_CLSCTX_INPROC_SERVER.0)
+}
+
+pub fn co_create_instance_with_clsctx(
+    clsid: GUID,
+    iid: GUID,
+    clsctx: u32,
+) -> result::Result<WinRTValue> {
+    if clsctx == 0 {
+        return Err(invalid_argument("CLSCTX must be non-zero"));
+    }
+    windows_link::link!("ole32.dll" "system" fn CoCreateInstance(
+        rclsid: *const GUID,
+        punkouter: *mut c_void,
+        dwclscontext: u32,
+        riid: *const GUID,
+        ppv: *mut *mut c_void
+    ) -> windows_core::HRESULT);
+
     let mut result = std::ptr::null_mut();
-    unsafe { unknown.query(&iid, &mut result) }
-        .ok()
-        .map_err(result::Error::WindowsError)?;
+    let hr = unsafe { CoCreateInstance(&clsid, std::ptr::null_mut(), clsctx, &iid, &mut result) };
+    if hr.is_err() {
+        return Err(result::Error::WindowsError(com_error_from_hresult(hr)));
+    }
+    if result.is_null() {
+        return Err(invalid_argument(
+            "CoCreateInstance succeeded without returning an interface",
+        ));
+    }
     Ok(WinRTValue::Object(unsafe { IUnknown::from_raw(result) }))
 }
 
 pub fn co_get_class_object(clsid: GUID, iid: GUID) -> result::Result<WinRTValue> {
-    let unknown: IUnknown = unsafe { CoGetClassObject(&clsid, CLSCTX_INPROC_SERVER, None) }
-        .map_err(result::Error::WindowsError)?;
+    co_get_class_object_with_clsctx(clsid, iid, WIN_CLSCTX_INPROC_SERVER.0)
+}
+
+pub fn co_get_class_object_with_clsctx(
+    clsid: GUID,
+    iid: GUID,
+    clsctx: u32,
+) -> result::Result<WinRTValue> {
+    if clsctx == 0 {
+        return Err(invalid_argument("CLSCTX must be non-zero"));
+    }
+    windows_link::link!("ole32.dll" "system" fn CoGetClassObject(
+        rclsid: *const GUID,
+        dwclscontext: u32,
+        pvreserved: *const c_void,
+        riid: *const GUID,
+        ppv: *mut *mut c_void
+    ) -> windows_core::HRESULT);
+
     let mut result = std::ptr::null_mut();
-    unsafe { unknown.query(&iid, &mut result) }
-        .ok()
-        .map_err(result::Error::WindowsError)?;
+    let hr = unsafe { CoGetClassObject(&clsid, clsctx, std::ptr::null(), &iid, &mut result) };
+    if hr.is_err() {
+        return Err(result::Error::WindowsError(com_error_from_hresult(hr)));
+    }
+    if result.is_null() {
+        return Err(invalid_argument(
+            "CoGetClassObject succeeded without returning an interface",
+        ));
+    }
     Ok(WinRTValue::Object(unsafe { IUnknown::from_raw(result) }))
 }
 
@@ -16663,13 +17044,301 @@ mod tests {
                 GUID::from_u128(0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee),
                 IID_ISHELL_LINK_W,
             );
-            COM_INITIALIZATION
-                .with(|state| matches!(*state.borrow(), ComInitialization::Uninitialized))
+            COM_INITIALIZATION.with(|state| state.borrow().count == 0)
         })
         .join()
         .unwrap();
 
         assert!(remains_uninitialized);
+    }
+
+    #[test]
+    fn configurable_clsctx_supports_all_and_rejects_zero() -> result::Result<()> {
+        initialize_apartment(ApartmentType::MultiThreaded)?;
+
+        let zero_err =
+            co_create_instance_with_clsctx(CLSID_SHELL_LINK, IID_ISHELL_LINK_W, 0).unwrap_err();
+        match zero_err {
+            result::Error::WindowsError(err) => {
+                assert_eq!(err.code(), HRESULT(0x80070057u32 as i32));
+            }
+            other => panic!("expected E_INVALIDARG, got {other:?}"),
+        }
+
+        let zero_factory = co_get_class_object_with_clsctx(
+            CLSID_SHELL_LINK,
+            GUID::from_u128(0x00000001_0000_0000_c000_000000000046),
+            0,
+        )
+        .unwrap_err();
+        match zero_factory {
+            result::Error::WindowsError(err) => {
+                assert_eq!(err.code(), HRESULT(0x80070057u32 as i32));
+            }
+            other => panic!("expected E_INVALIDARG, got {other:?}"),
+        }
+
+        let instance =
+            co_create_instance_with_clsctx(CLSID_SHELL_LINK, IID_ISHELL_LINK_W, CLSCTX_ALL)?;
+        assert!(instance.as_object().is_some());
+
+        let factory = co_get_class_object_with_clsctx(
+            CLSID_SHELL_LINK,
+            GUID::from_u128(0x00000001_0000_0000_c000_000000000046),
+            CLSCTX_ALL,
+        )?;
+        assert!(factory.as_object().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn enter_com_apartment_and_co_uninitialize_balance_and_allow_mode_switch() {
+        std::thread::spawn(|| {
+            // Unmatched co_uninitialize fails before any initialize_apartment call.
+            assert!(co_uninitialize().is_err());
+
+            initialize_apartment(ApartmentType::SingleThreaded).unwrap();
+            initialize_apartment(ApartmentType::SingleThreaded).unwrap();
+            let err = initialize_apartment(ApartmentType::MultiThreaded).unwrap_err();
+            match err {
+                result::Error::WindowsError(err) => assert_eq!(err.code(), RPC_E_CHANGED_MODE),
+                other => panic!("expected RPC_E_CHANGED_MODE, got {other:?}"),
+            }
+            co_uninitialize().unwrap();
+            co_uninitialize().unwrap();
+            assert!(co_uninitialize().is_err());
+
+            // After full uninit, entering MTA via ComApartment lease succeeds.
+            let mut mta = enter_com_apartment(ApartmentType::MultiThreaded).unwrap();
+            assert_eq!(mta.apartment_type(), ApartmentType::MultiThreaded);
+            assert!(!mta.is_disposed());
+            // co_uninitialize must not tear down an enter_com_apartment lease.
+            assert!(co_uninitialize().is_err());
+            let mismatch = enter_com_apartment(ApartmentType::SingleThreaded)
+                .err()
+                .unwrap();
+            match mismatch {
+                result::Error::WindowsError(err) => assert_eq!(err.code(), RPC_E_CHANGED_MODE),
+                other => panic!("expected RPC_E_CHANGED_MODE, got {other:?}"),
+            }
+            mta.dispose().unwrap();
+            assert!(mta.is_disposed());
+            mta.dispose().unwrap(); // idempotent
+
+            // After disposing MTA lease, STA succeeds on the same thread and drops via RAII.
+            {
+                let sta = enter_com_apartment(ApartmentType::SingleThreaded).unwrap();
+                assert_eq!(sta.apartment_type(), ApartmentType::SingleThreaded);
+            }
+            let mut mta_again = enter_com_apartment(ApartmentType::MultiThreaded).unwrap();
+            mta_again.dispose().unwrap();
+        })
+        .join()
+        .expect("apartment thread must not panic");
+    }
+
+    #[test]
+    fn com_apartment_is_not_send_or_sync_and_explicit_lease_is_send_sync() {
+        struct TraitProbe<T>(PhantomData<T>);
+        trait FallbackSend {
+            fn is_send(&self) -> bool {
+                false
+            }
+        }
+        impl<T> FallbackSend for TraitProbe<T> {}
+        impl<T: Send> TraitProbe<T> {
+            fn is_send(&self) -> bool {
+                true
+            }
+        }
+
+        trait FallbackSync {
+            fn is_sync(&self) -> bool {
+                false
+            }
+        }
+        impl<T> FallbackSync for TraitProbe<T> {}
+        impl<T: Sync> TraitProbe<T> {
+            fn is_sync(&self) -> bool {
+                true
+            }
+        }
+
+        assert!(!TraitProbe::<ComApartment>(PhantomData).is_send());
+        assert!(!TraitProbe::<ComApartment>(PhantomData).is_sync());
+        assert!(TraitProbe::<ExplicitComApartment>(PhantomData).is_send());
+        assert!(TraitProbe::<ExplicitComApartment>(PhantomData).is_sync());
+    }
+
+    #[test]
+    fn failed_com_call_enriches_hresult_with_thread_local_ierrorinfo_description()
+    -> result::Result<()> {
+        use windows::Win32::System::Ole::ICreateErrorInfo;
+
+        initialize_apartment(ApartmentType::MultiThreaded)?;
+
+        const CUSTOM_HR: HRESULT = HRESULT(0x80070005u32 as i32); // E_ACCESSDENIED
+        let table = MetadataTable::new();
+
+        // Exercise BOTH fast-path (Direct0In0Out) and libffi COM dispatch paths so
+        // both capture TLS IErrorInfo Source + Description BEFORE HRESULT::ok().
+        let fast_iid = GUID::from_u128(0x3a64b60b_3ef0_49d5_b8a9_3c3c9f710d88);
+        let fast_iface = register_interface(
+            &table,
+            "Tests.IErrorInfoEnrichFast",
+            fast_iid,
+            InterfaceBase::IUnknown,
+        )
+        .add_method("FailWithInfo", MethodSignature::new(&table));
+
+        let libffi_iid = GUID::from_u128(0x7412b02f_59e2_4442_814f_4e75645e2e49);
+        let libffi_iface = register_interface(
+            &table,
+            "Tests.IErrorInfoEnrichLibffi",
+            libffi_iid,
+            InterfaceBase::IUnknown,
+        )
+        .add_method(
+            "FailWithInfoTwoArgs",
+            MethodSignature::new(&table)
+                .add_in(Type::winrt(table.i32_type()))
+                .add_in(Type::winrt(table.i32_type())),
+        );
+
+        let make_callback = |src: &'static str, desc: &'static str| -> SinkCallback {
+            Arc::new(move |_, _, _, _| {
+                let created = create_error_info().unwrap();
+                let creator: ICreateErrorInfo = created.as_object().unwrap().cast().unwrap();
+                let src_wide: Vec<u16> = src.encode_utf16().chain(Some(0)).collect();
+                let desc_wide: Vec<u16> = desc.encode_utf16().chain(Some(0)).collect();
+                unsafe {
+                    creator.SetSource(PCWSTR(src_wide.as_ptr())).unwrap();
+                    creator.SetDescription(PCWSTR(desc_wide.as_ptr())).unwrap();
+                }
+                set_error_info(Some(&created)).unwrap();
+                SinkCallbackResult::hresult(CUSTOM_HR)
+            })
+        };
+
+        let fast_sink = create_sink(
+            &fast_iface,
+            make_callback("DynWinRT.FastSource", "Fast-path COM IErrorInfo detail"),
+        )?;
+        let fast_err = unsafe {
+            fast_iface
+                .method(3)
+                .unwrap()
+                .invoke(fast_sink.as_raw(), &[])
+        }
+        .unwrap_err();
+        match fast_err {
+            result::Error::WindowsError(err) => {
+                assert_eq!(err.code(), CUSTOM_HR);
+                let msg = err.message();
+                assert!(
+                    msg.contains("DynWinRT.FastSource"),
+                    "expected IErrorInfo source in fast-path message: {msg}"
+                );
+                assert!(
+                    msg.contains("Fast-path COM IErrorInfo detail"),
+                    "expected IErrorInfo description in fast-path message: {msg}"
+                );
+            }
+            other => panic!("expected WindowsError, got {other:?}"),
+        }
+        assert!(get_error_info()?.is_none());
+
+        let libffi_sink = create_sink(
+            &libffi_iface,
+            make_callback("DynWinRT.LibffiSource", "Libffi COM IErrorInfo detail"),
+        )?;
+        let libffi_err = unsafe {
+            libffi_iface.method(3).unwrap().invoke(
+                libffi_sink.as_raw(),
+                &[WinRTValue::I32(1), WinRTValue::I32(2)],
+            )
+        }
+        .unwrap_err();
+        match libffi_err {
+            result::Error::WindowsError(err) => {
+                assert_eq!(err.code(), CUSTOM_HR);
+                let msg = err.message();
+                assert!(
+                    msg.contains("DynWinRT.LibffiSource"),
+                    "expected IErrorInfo source in libffi message: {msg}"
+                );
+                assert!(
+                    msg.contains("Libffi COM IErrorInfo detail"),
+                    "expected IErrorInfo description in libffi message: {msg}"
+                );
+            }
+            other => panic!("expected WindowsError, got {other:?}"),
+        }
+        assert!(get_error_info()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn com_sink_control_disconnects_and_checks_owner_thread() -> result::Result<()> {
+        let iid = GUID::from_u128(0x9b18f3d2_5168_42e1_a5df_7ab15de498c1);
+        let table = MetadataTable::new();
+        let iface = register_interface(
+            &table,
+            "Tests.IDisconnectSink",
+            iid,
+            InterfaceBase::IUnknown,
+        )
+        .add_method("Ping", MethodSignature::new(&table));
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let flag = DropFlag(dropped.clone());
+        let (sink, control) =
+            create_sink_handle(&iface, Some(std::thread::current().id()), move |weak| {
+                Arc::new(move |_, _, _, _| {
+                    let _keep = &flag;
+                    if let Some(ctrl) = weak.upgrade() {
+                        ctrl.record_error("recorded-msg");
+                    }
+                    SinkCallbackResult::hresult(HRESULT(0))
+                })
+            })?;
+
+        let method = iface.method(3).unwrap();
+        unsafe { method.invoke(sink.as_raw(), &[]) }?;
+        assert_eq!(control.take_error().as_deref(), Some("recorded-msg"));
+        assert_eq!(control.take_error(), None);
+
+        // Cross-thread call fails with RPC_E_WRONG_THREAD.
+        let raw_addr = sink.as_raw() as usize;
+        let method_clone = method.clone();
+        let cross_err = std::thread::spawn(move || {
+            unsafe { method_clone.invoke(raw_addr as *mut c_void, &[]) }.unwrap_err()
+        })
+        .join()
+        .unwrap();
+        match cross_err {
+            result::Error::WindowsError(err) => assert_eq!(err.code(), RPC_E_WRONG_THREAD),
+            other => panic!("expected RPC_E_WRONG_THREAD, got {other:?}"),
+        }
+
+        // Disconnecting drops the callback immediately even while `sink` is still retained.
+        assert!(!dropped.load(Ordering::SeqCst));
+        control.disconnect();
+        assert!(control.is_closed());
+        assert!(dropped.load(Ordering::SeqCst));
+
+        let disconnected_err = unsafe { method.invoke(sink.as_raw(), &[]) }.unwrap_err();
+        match disconnected_err {
+            result::Error::WindowsError(err) => assert_eq!(err.code(), SINK_E_FAIL),
+            other => panic!("expected E_FAIL after disconnect, got {other:?}"),
+        }
+        Ok(())
     }
 
     #[test]

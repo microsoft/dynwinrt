@@ -60,6 +60,15 @@ for (const [name, target] of Object.entries(manifest.exports)) {
 
 assert.equal(typeof modules.get('.').WinGuid.parse, 'function')
 assert.equal(typeof modules.get('./com').initializeCom, 'function')
+assert.equal(typeof modules.get('./com').enterComApartment, 'function')
+assert.equal(typeof modules.get('./com').coUninitialize, 'function')
+if (!testHooksAddon) {
+  assert.equal(
+    modules.get('./com/unsafe').DynCom.createTestHwnd,
+    undefined,
+    'Production /com/unsafe must not expose DynCom.createTestHwnd',
+  )
+}
 const { DynWin32, DynWin32Function } = modules.get('./win32/unsafe')
 const tickCount = DynWin32Function.bind({
   dll: 'kernel32.dll',

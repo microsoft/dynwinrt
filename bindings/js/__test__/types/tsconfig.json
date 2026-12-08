@@ -5,6 +5,6 @@
     "moduleResolution": "NodeNext",
     "noEmit": true
   },
-  "include": ["raw-constructibility.ts", "desktop-interop.ts"],
+  "include": ["raw-constructibility.ts", "desktop-interop.ts", "com-hardening.ts"],
   "exclude": []
 }

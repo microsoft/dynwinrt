@@ -19,6 +19,7 @@ use windows_core::{BOOL, Error, PCSTR, PCWSTR, Result, s, w};
 type Export = unsafe extern "system" fn() -> isize;
 type DeleteObjectFn = unsafe extern "system" fn(HGDIOBJ) -> BOOL;
 type DestroyIconFn = unsafe extern "system" fn(HICON) -> BOOL;
+type DestroyWindowFn = unsafe extern "system" fn(HWND) -> BOOL;
 type CreateWindowExWFn = unsafe extern "system" fn(
     WINDOW_EX_STYLE,
     PCWSTR,
@@ -94,6 +95,7 @@ macro_rules! export {
 
 static DELETE_OBJECT: OnceLock<GdiObjectDeleter> = OnceLock::new();
 static DESTROY_ICON: OnceLock<DestroyIconFn> = OnceLock::new();
+static DESTROY_WINDOW: OnceLock<DestroyWindowFn> = OnceLock::new();
 static CREATE_WINDOW: OnceLock<CreateWindowExWFn> = OnceLock::new();
 static DPI_API: OnceLock<DpiApi> = OnceLock::new();
 
@@ -149,6 +151,25 @@ pub unsafe fn destroy_icon(icon: HICON) -> Result<()> {
         |module| Ok(export!(module, "user32.dll", "DestroyIcon", DestroyIconFn)),
     )?;
     unsafe { destroy(icon).ok() }
+}
+
+/// # Safety
+/// `window` must be a valid HWND owned by the calling thread.
+pub unsafe fn destroy_window(window: HWND) -> Result<()> {
+    let destroy = resolve(
+        &DESTROY_WINDOW,
+        "user32.dll",
+        || load(w!("user32.dll")),
+        |module| {
+            Ok(export!(
+                module,
+                "user32.dll",
+                "DestroyWindow",
+                DestroyWindowFn
+            ))
+        },
+    )?;
+    unsafe { destroy(window).ok() }
 }
 
 /// # Safety
