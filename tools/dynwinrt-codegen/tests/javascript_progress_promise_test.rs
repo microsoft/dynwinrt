@@ -125,12 +125,16 @@ fn generated_progress_promise_declarations_pass_strict_tsc() {
     support::write_winrt_runtime_stub(directory.path());
     fs::write(
         directory.path().join("consumer.ts"),
-        r#"import { ProgressProbe } from './ProgressProbe.js';
+        r#"import type { AsyncStatus } from '@microsoft/dynwinrt';
+import { ProgressProbe } from './ProgressProbe.js';
 declare const probe: ProgressProbe;
 declare const signal: AbortSignal;
 
 async function consume() {
     const operation = probe.runOperation(signal);
+    const id: number = operation.id;
+    const status: AsyncStatus = operation.status;
+    const errorCode: number = operation.errorCode;
     const number: number = await operation;
     const promise: Promise<number> = operation.toPromise();
     const chained: typeof operation = operation.progress(value => { const n: number = value; void n; });
@@ -144,11 +148,17 @@ async function consume() {
     const cross: Promise<number> = probe.runCrossOperation(7, signal).toPromise();
     const crossAction: Promise<void> = probe.runCrossAction(7, signal).toPromise();
     operation.cancel();
+    // @ts-expect-error IAsyncInfo.id is read-only.
+    operation.id = 1;
+    // @ts-expect-error IAsyncInfo.status is read-only.
+    operation.status = 0;
+    // @ts-expect-error IAsyncInfo.errorCode is read-only.
+    operation.errorCode = 0;
     // @ts-expect-error Progress is projected to a number, not a raw native value.
     operation.progress((value: string) => { void value; });
     // @ts-expect-error Action-with-progress resolves to void.
     const invalid: Promise<number> = probe.runAction().toPromise();
-    void [number, together, nothing, short, long, shortAction, longAction, cross, crossAction, invalid];
+    void [id, status, errorCode, number, together, nothing, short, long, shortAction, longAction, cross, crossAction, invalid];
 }
 void consume;
 "#,

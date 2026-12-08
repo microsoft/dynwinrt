@@ -4,6 +4,7 @@
 import test from 'ava'
 
 import {
+  AsyncStatus,
   DynWinRtError,
   DynWinRtMethodSig,
   DynWinRtType,
@@ -17,6 +18,7 @@ import {
   getMonitorFromDisplayId,
   getWindowFromWindowId,
   getWindowIdFromWindow,
+  getWinappsdkResourcePriPath,
   initWinappsdk,
   initializeWithWindow,
   shutdownWinappsdk,
@@ -222,5 +224,78 @@ test('WinAppSDK bootstrap shutdown and option validation work cleanly without Wi
     )
   } finally {
     if (prev !== undefined) process.env.WINAPPSDK_BOOTSTRAP_DLL_PATH = prev
+  }
+})
+
+test('getWinappsdkResourcePriPath delegates to the Windows package graph instead of requiring global initWinappsdk', (t) => {
+  // Without any WinAppSDK initialization on an unpackaged process, the native
+  // package-graph query fails with a structured DynWinRtError (with HRESULT),
+  // never the legacy JS-global-slot error message.
+  const err = t.throws(() => getWinappsdkResourcePriPath()) as DynWinRtError
+  t.is(typeof err.hresult, 'number')
+  t.notRegex(err.message, /call initWinappsdk before requesting its resources/i)
+})
+
+test('DynWinRtValue exposes IAsyncInfo asyncId, asyncStatus, asyncErrorCode and AsyncStatus constants', async (t) => {
+  t.is(AsyncStatus.Started, 0)
+  t.is(AsyncStatus.Completed, 1)
+  t.is(AsyncStatus.Canceled, 2)
+  t.is(AsyncStatus.Error, 3)
+
+  // Non-async values fail cleanly with explicit errors.
+  const scalar = DynWinRtValue.i32(42)
+  t.throws(() => scalar.asyncId(), { message: /not an async value/i })
+  t.throws(() => scalar.asyncStatus(), { message: /not an async value/i })
+  t.throws(() => scalar.asyncErrorCode(), { message: /not an async value/i })
+
+  // Real WinRT IAsyncOperation<bool>: InMemoryRandomAccessStream.FlushAsync()
+  const activationIid = WinGuid.parse('00000035-0000-0000-C000-000000000046')
+  const outputIid = WinGuid.parse('905a0fe6-bc53-11df-8c49-001e4fc686da')
+  const closableIid = WinGuid.parse('30d5a829-7fa4-4026-83bb-d75bae4ea99e')
+  const activation = DynWinRtType.registerInterface('IActivationFactory', activationIid)
+    .addMethod('ActivateInstance', new DynWinRtMethodSig().addOut(DynWinRtType.object()))
+    .method(6)
+  const outputType = DynWinRtType.registerInterface('Windows.Storage.Streams.IOutputStream', outputIid)
+    .addMethod(
+      'WriteAsync',
+      new DynWinRtMethodSig()
+        .addIn(DynWinRtType.interface(WinGuid.parse('905a0fe0-bc53-11df-8c49-001e4fc686da')))
+        .addOut(DynWinRtType.iAsyncOperationWithProgress(DynWinRtType.u32(), DynWinRtType.u32())),
+    )
+    .addMethod(
+      'FlushAsync',
+      new DynWinRtMethodSig().addOut(DynWinRtType.iAsyncOperation(DynWinRtType.boolType())),
+    )
+  const closeMethod = DynWinRtType.registerInterface('Windows.Foundation.IClosable', closableIid)
+    .addMethod('Close', new DynWinRtMethodSig())
+    .method(6)
+
+  const rawFactory = DynWinRtValue.activationFactory('Windows.Storage.Streams.InMemoryRandomAccessStream')
+  const factory = rawFactory.cast(activationIid)
+  rawFactory.release()
+  const stream = activation.invoke(factory, [])
+  factory.release()
+  const output = stream.cast(outputIid)
+  const closable = stream.cast(closableIid)
+  stream.release()
+  try {
+    const op = outputType.method(7).invoke(output, [])
+    try {
+      const id = op.asyncId()
+      t.is(typeof id, 'number')
+      t.true(Number.isInteger(id) && id >= 0)
+      const beforeStatus = op.asyncStatus()
+      t.true(beforeStatus === AsyncStatus.Started || beforeStatus === AsyncStatus.Completed)
+      const result = await op.toPromise()
+      t.true(result.toBool())
+      t.is(op.asyncStatus(), AsyncStatus.Completed)
+      t.is(op.asyncErrorCode(), 0)
+    } finally {
+      op.release()
+    }
+  } finally {
+    closeMethod.invokeAll(closable, [])
+    closable.release()
+    output.release()
   }
 })

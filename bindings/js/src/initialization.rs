@@ -450,26 +450,18 @@ fn ensure_winappsdk_request(
   Ok(())
 }
 
-/// Return the framework resources.pri path selected by initWinappsdk.
+/// Return the active Windows App SDK framework `resources.pri` path from the
+/// current process package graph (works with both `initWinappsdk()` and `enterWinappsdk()`).
 #[napi]
 pub fn get_winappsdk_resource_pri_path(env: Env) -> napi::Result<String> {
-  let guard = WINAPP_SDK
-    .lock()
-    .unwrap_or_else(|poisoned| poisoned.into_inner());
-  let initialized = guard.as_ref().ok_or_else(|| {
-    napi::Error::from_reason(
-      "Windows App SDK is not initialized; call initWinappsdk before requesting its resources",
-    )
-  })?;
-  let lease = initialized.leases.last().ok_or_else(|| {
-    napi::Error::from_reason(
-      "Windows App SDK is not initialized; call initWinappsdk before requesting its resources",
-    )
-  })?;
-
-  lease
-    .resource_pri_path()
+  resolve_winappsdk_resource_pri_path_with(dynwinrt::winappsdk_resource_pri_path)
     .map_err(|e| crate::winrt_error::throw_windows_with_message(env, &e, e.to_string()))
+}
+
+fn resolve_winappsdk_resource_pri_path_with(
+  lookup: impl FnOnce() -> windows::core::Result<String>,
+) -> windows::core::Result<String> {
+  lookup()
 }
 
 /// Register a directory to search when resolving regfree WinRT component DLLs
@@ -861,5 +853,23 @@ mod bootstrap_tests {
     scoped.shutdown().unwrap();
     assert!(scoped.is_shutdown());
     assert_eq!(scoped.shutdown_count.load(Ordering::SeqCst), 1);
+  }
+
+  #[test]
+  fn resource_pri_path_lookup_does_not_require_global_init_winappsdk_slot() {
+    // Regression for W5-3: `enterWinappsdk()` does not insert into `WINAPP_SDK`,
+    // so `get_winappsdk_resource_pri_path()` must delegate directly to the core
+    // package-graph lookup instead of gating on `WINAPP_SDK`.
+    let guard = WINAPP_SDK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert!(guard.is_none());
+    drop(guard);
+
+    let pri = resolve_winappsdk_resource_pri_path_with(|| {
+      Ok(r"C:\Program Files\WindowsApps\Microsoft.WindowsAppRuntime.1.8\resources.pri".into())
+    })
+    .expect("scoped enterWinappsdk lookup should succeed without global WINAPP_SDK");
+    assert!(pri.ends_with("resources.pri"));
   }
 }

@@ -1591,9 +1591,7 @@ fn project_property_setter(
         in_params
             .first()
             .map(|p| {
-                if CollectionInput::from_type(&p.typ).is_some()
-                    || type_contains_ibuffer_input(&p.typ)
-                {
+                if property_setter_widens_input(&p.typ) || matches!(p.typ, TypeMeta::Array(_)) {
                     projected_param_type_dts(
                         context,
                         &p.typ,
@@ -1829,6 +1827,23 @@ fn project_event_add(
     })
 }
 
+fn property_setter_widens_input(typ: &TypeMeta) -> bool {
+    matches!(typ, TypeMeta::Object)
+        || ireference_inner_type(typ).is_some()
+        || CollectionInput::from_type(typ).is_some()
+        || type_contains_ibuffer_input(typ)
+        || matches!(
+            typ,
+            TypeMeta::Array(inner)
+                if matches!(inner.as_ref(), TypeMeta::Object)
+                    || crate::codegen::winrt::javascript::method::scalar_typed_array_name(inner)
+                        .is_some()
+                    || ireference_inner_type(inner).is_some()
+                    || CollectionInput::from_type(inner).is_some()
+                    || type_contains_ibuffer_input(inner)
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn find_setter_for_property(
     context: &JavaScriptProjectionContext,
@@ -1863,7 +1878,8 @@ fn find_setter_for_property(
         let is_iref = ireference_inner_type(&param.typ).is_some();
         let is_collection = CollectionInput::from_type(&param.typ).is_some();
         let is_ibuffer = type_contains_ibuffer_input(&param.typ);
-        (is_iref || is_collection || is_ibuffer).then(|| {
+        let is_array = matches!(param.typ, TypeMeta::Array(_));
+        property_setter_widens_input(&param.typ).then(|| {
             let base = projected_param_type_dts(
                 context,
                 &param.typ,
@@ -1871,7 +1887,7 @@ fn find_setter_for_property(
                 delegate_names,
                 delegate_sigs,
             );
-            if is_ibuffer && !is_iref && !is_collection {
+            if is_ibuffer && !is_iref && !is_collection && !is_array {
                 apply_nullability(base, getter_nullable)
             } else {
                 base
@@ -2009,5 +2025,161 @@ mod tests {
         assert!(static_expr.contains(".invokeAll("));
         assert!(static_expr.contains("_r[0].asArray().toF32Vec()"));
         assert!(static_expr.contains("_r[1].toBool()"));
+    }
+
+    #[test]
+    fn property_setters_widen_object_and_array_inputs_without_breaking_getters() {
+        let iface = InterfaceMeta {
+            name: "IContentHost".into(),
+            methods: vec![
+                MethodMeta {
+                    name: "get_Content".into(),
+                    raw_name: "get_Content".into(),
+                    vtable_index: 6,
+                    return_type: Some(TypeMeta::Object),
+                    is_property_getter: true,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "put_Content".into(),
+                    raw_name: "put_Content".into(),
+                    vtable_index: 7,
+                    params: vec![ParamMeta {
+                        name: "value".into(),
+                        typ: TypeMeta::Object,
+                        direction: ParamDirection::In,
+                    }],
+                    is_property_setter: true,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "get_Items".into(),
+                    raw_name: "get_Items".into(),
+                    vtable_index: 8,
+                    return_type: Some(TypeMeta::Array(Box::new(TypeMeta::Object))),
+                    is_property_getter: true,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "put_Items".into(),
+                    raw_name: "put_Items".into(),
+                    vtable_index: 9,
+                    params: vec![ParamMeta {
+                        name: "value".into(),
+                        typ: TypeMeta::Array(Box::new(TypeMeta::Object)),
+                        direction: ParamDirection::In,
+                    }],
+                    is_property_setter: true,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "get_Bytes".into(),
+                    raw_name: "get_Bytes".into(),
+                    vtable_index: 10,
+                    return_type: Some(TypeMeta::Array(Box::new(TypeMeta::U8))),
+                    is_property_getter: true,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "put_Bytes".into(),
+                    raw_name: "put_Bytes".into(),
+                    vtable_index: 11,
+                    params: vec![ParamMeta {
+                        name: "value".into(),
+                        typ: TypeMeta::Array(Box::new(TypeMeta::U8)),
+                        direction: ParamDirection::In,
+                    }],
+                    is_property_setter: true,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "put_WriteOnlyItems".into(),
+                    raw_name: "put_WriteOnlyItems".into(),
+                    vtable_index: 12,
+                    params: vec![ParamMeta {
+                        name: "value".into(),
+                        typ: TypeMeta::Array(Box::new(TypeMeta::Object)),
+                        direction: ParamDirection::In,
+                    }],
+                    is_property_setter: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let delegate_sigs = HashMap::new();
+        let known = HashSet::new();
+        let delegates = HashSet::new();
+
+        let ProjectedMember::Property(content) = project_instance_method(
+            "_IContentHost",
+            "this._obj",
+            &iface.methods[0],
+            &known,
+            &delegates,
+            Some(&iface),
+            &delegate_sigs,
+        )
+        .expect("content property") else {
+            panic!("expected property");
+        };
+        assert_eq!(content.ts_type, "DynWinRtValue | null");
+        assert_eq!(
+            content.setter_ts_type.as_deref(),
+            Some("DynWinRtObjectInput")
+        );
+
+        let ProjectedMember::Property(items) = project_instance_method(
+            "_IContentHost",
+            "this._obj",
+            &iface.methods[2],
+            &known,
+            &delegates,
+            Some(&iface),
+            &delegate_sigs,
+        )
+        .expect("items property") else {
+            panic!("expected property");
+        };
+        assert_eq!(items.ts_type, "Array<DynWinRtValue | null>");
+        assert_eq!(
+            items.setter_ts_type.as_deref(),
+            Some("DynWinRtObjectInput[]")
+        );
+
+        let ProjectedMember::Property(bytes) = project_instance_method(
+            "_IContentHost",
+            "this._obj",
+            &iface.methods[4],
+            &known,
+            &delegates,
+            Some(&iface),
+            &delegate_sigs,
+        )
+        .expect("bytes property") else {
+            panic!("expected property");
+        };
+        assert_eq!(bytes.ts_type, "Buffer");
+        assert_eq!(
+            bytes.setter_ts_type.as_deref(),
+            Some("Uint8Array | number[]")
+        );
+
+        let ProjectedMember::Property(write_only) = project_instance_method(
+            "_IContentHost",
+            "this._obj",
+            &iface.methods[6],
+            &known,
+            &delegates,
+            Some(&iface),
+            &delegate_sigs,
+        )
+        .expect("write-only items property") else {
+            panic!("expected property");
+        };
+        assert_eq!(
+            write_only.setter_ts_type.as_deref(),
+            Some("DynWinRtObjectInput[]")
+        );
     }
 }

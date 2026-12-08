@@ -585,6 +585,11 @@ impl JavaScriptProjectionContext {
         self.layout.targets.get(identity)
     }
 
+    pub(crate) fn has_standalone_struct(&self, projected_name: &str) -> bool {
+        self.output_target(projected_name)
+            .is_some_and(|target| target.identity.kind == JavaScriptTypeKind::Struct)
+    }
+
     pub fn metadata_type_name<'a>(&'a self, namespace: &str, output_name: &'a str) -> &'a str {
         self.layout
             .by_projected_name

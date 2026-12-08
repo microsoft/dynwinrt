@@ -102,4 +102,13 @@ class DynWinRtImplementationHandle {
   takeError() { return this.#owner.takeError() }
 }
 
+if (typeof Symbol !== 'undefined' && typeof Symbol.dispose === 'symbol') {
+  Object.defineProperty(DynWinRtImplementationHandle.prototype, Symbol.dispose, {
+    value() { this.dispose() },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  })
+}
+
 module.exports.DynWinRtImplementationHandle = DynWinRtImplementationHandle

@@ -461,6 +461,48 @@ impl DynWinRTValue {
     async_promise::to_promise(env, operation, self.async_state.clone())
   }
 
+  /// Return the native `IAsyncInfo::Id` identifier of this WinRT async operation.
+  #[napi]
+  pub fn async_id(&self, env: Env) -> napi::Result<u32> {
+    let async_info = match self.checked_winrt_value()? {
+      dynwinrt::WinRTValue::Async(a) => a,
+      _ => return Err(napi::Error::from_reason("asyncId: not an async value")),
+    };
+    async_info
+      .id()
+      .map_err(|e| crate::winrt_error::throw_dynwinrt_context(env, e, "asyncId"))
+  }
+
+  /// Return the native `IAsyncInfo::Status` (`0=Started, 1=Completed, 2=Canceled, 3=Error`).
+  #[napi]
+  pub fn async_status(&self, env: Env) -> napi::Result<i32> {
+    let async_info = match self.checked_winrt_value()? {
+      dynwinrt::WinRTValue::Async(a) => a,
+      _ => return Err(napi::Error::from_reason("asyncStatus: not an async value")),
+    };
+    async_info
+      .status()
+      .map(|status| status.0)
+      .map_err(|e| crate::winrt_error::throw_dynwinrt_context(env, e, "asyncStatus"))
+  }
+
+  /// Return the native `IAsyncInfo::ErrorCode` signed HRESULT (`0` on success).
+  #[napi]
+  pub fn async_error_code(&self, env: Env) -> napi::Result<i32> {
+    let async_info = match self.checked_winrt_value()? {
+      dynwinrt::WinRTValue::Async(a) => a,
+      _ => {
+        return Err(napi::Error::from_reason(
+          "asyncErrorCode: not an async value",
+        ))
+      }
+    };
+    async_info
+      .error_code()
+      .map(|hr| hr.0)
+      .map_err(|e| crate::winrt_error::throw_dynwinrt_context(env, e, "asyncErrorCode"))
+  }
+
   /// Cancel the underlying WinRT async operation (calls `IAsyncInfo::Cancel`).
   /// Safe to call multiple times or on already-completed operations.
   /// Pass `{ force: true }` to detach a pending Promise immediately when a
