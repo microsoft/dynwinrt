@@ -8,9 +8,10 @@
 //! or hard-linked into `stage_dir`, and every write/delete is isolated to
 //! `stage_dir` plus an in-memory tombstone table. On `commit()`, the transaction
 //! either applies the small delta into `backup_dir` (saving overwritten/deleted
-//! originals under `stage_dir/.dynwinrt-undo/` with a durable journal) or moves
-//! minimal disjoint untouched subtrees from `backup_dir` into `stage_dir`, then
-//! publishes via an atomic O(1) directory rename.
+//! originals under `stage_dir/.dynwinrt-undo/` with a process-crash-atomic
+//! temp-file `sync_all()` + rename journal) or moves minimal disjoint untouched
+//! subtrees from `backup_dir` into `stage_dir`, then publishes via an atomic
+//! O(1) directory rename.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -1457,7 +1458,7 @@ fn write_commit_sentinel(parent: &Path, leaf: &str, nonce: &str) -> Result<PathB
             Err(e) => return Err(format!("Failed to inspect {}: {e}", candidate.display())),
         }
     }
-    {
+    let write_res = (|| -> Result<(), String> {
         use std::io::Write;
         let mut file = fs::OpenOptions::new()
             .create_new(true)
@@ -1468,6 +1469,11 @@ fn write_commit_sentinel(parent: &Path, leaf: &str, nonce: &str) -> Result<PathB
             .map_err(|e| format!("Failed to write {}: {e}", tmp_path.display()))?;
         file.sync_all()
             .map_err(|e| format!("Failed to sync {}: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(fs_path(&tmp_path));
+        return Err(e);
     }
     if let Err(e) = rename_transaction_path(&tmp_path, &final_path) {
         let _ = fs::remove_file(fs_path(&tmp_path));
@@ -1512,6 +1518,8 @@ fn remove_commit_sentinel(path: &Path, nonce: &str) -> Result<(), String> {
 #[cfg(test)]
 thread_local! {
     pub(crate) static INJECTED_RENAME_FAILURE_SOURCE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+    static ON_FIRST_PUBLISH_AFTER_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -1609,10 +1617,16 @@ fn move_entry_with_parents(source: &Path, destination: &Path) -> Result<(), Stri
 }
 
 fn validate_journal_relative_path(raw: &str) -> Result<(), String> {
-    let path = Path::new(raw);
-    if raw.is_empty() {
-        return Err("Commit journal contains an empty relative path".into());
+    if raw.is_empty() || raw.contains('\\') {
+        return Err(format!(
+            "Commit journal contains an invalid relative path `{raw}`"
+        ));
     }
+    // Enforce the standard Windows relative-path contract (rejects traversal,
+    // drive letters, reserved device names, trailing dots/spaces, streams, etc.).
+    com::windows_relative_path_key(raw)
+        .map_err(|e| format!("Commit journal contains an invalid relative path `{raw}`: {e}"))?;
+    let path = Path::new(raw);
     let mut components = path.components();
     let Some(Component::Normal(first)) = components.next() else {
         return Err(format!(
@@ -1702,7 +1716,8 @@ fn write_commit_journal(dir: &Path, journal: &CommitJournal) -> Result<PathBuf, 
     }
     let content = serde_json::to_string(journal)
         .map_err(|e| format!("Failed to serialize commit journal: {e}"))?;
-    {
+    // Process-crash atomic journal publication: create_new temp file -> write -> sync_all -> rename.
+    let write_res = (|| -> Result<(), String> {
         use std::io::Write;
         let mut file = fs::OpenOptions::new()
             .create_new(true)
@@ -1713,6 +1728,11 @@ fn write_commit_journal(dir: &Path, journal: &CommitJournal) -> Result<PathBuf, 
             .map_err(|e| format!("Failed to write '{}': {e}", tmp_path.display()))?;
         file.sync_all()
             .map_err(|e| format!("Failed to sync '{}': {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(fs_path(&tmp_path));
+        return Err(e);
     }
     if let Err(e) = rename_transaction_path(&tmp_path, &final_path) {
         let _ = fs::remove_file(fs_path(&tmp_path));
@@ -2535,13 +2555,50 @@ fn validate_retained_links_with_scan(
     Ok(())
 }
 
+fn ensure_non_reparse_parent_components(root: &Path, relative: &Path) -> Result<(), String> {
+    ensure_non_reparse_dir(root)?;
+    let Some(parent) = relative.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let mut current = root.to_path_buf();
+    for component in parent.components() {
+        let Component::Normal(segment) = component else {
+            return Err(format!(
+                "Unsafe retained link parent path '{}'",
+                relative.display()
+            ));
+        };
+        current.push(segment);
+        match fs::symlink_metadata(fs_path(&current)) {
+            Ok(meta) => {
+                if is_link_or_reparse_point(&meta) || !meta.is_dir() {
+                    return Err(format!(
+                        "Refusing to traverse reparse or non-directory ancestor '{}'",
+                        current.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(format!("Failed to inspect '{}': {e}", current.display())),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn move_retained_links(
     source_root: &Path,
     destination_root: &Path,
     retained_links: &[RetainedLink],
     moved: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
+    ensure_non_reparse_dir(source_root)?;
+    ensure_non_reparse_dir(destination_root)?;
     for link in retained_links {
+        ensure_non_reparse_parent_components(source_root, &link.relative_path)?;
+        ensure_non_reparse_parent_components(destination_root, &link.relative_path)?;
         let source = source_root.join(&link.relative_path);
         let destination = destination_root.join(&link.relative_path);
         let metadata = fs::symlink_metadata(&source).map_err(|error| {
@@ -2587,7 +2644,11 @@ pub(crate) fn rollback_retained_links(
     destination_root: &Path,
     moved: &[PathBuf],
 ) -> Result<(), String> {
+    ensure_non_reparse_dir(source_root)?;
+    ensure_non_reparse_dir(destination_root)?;
     for relative in moved.iter().rev() {
+        ensure_non_reparse_parent_components(source_root, relative)?;
+        ensure_non_reparse_parent_components(destination_root, relative)?;
         let source = source_root.join(relative);
         let destination = destination_root.join(relative);
         if let Some(parent) = destination.parent() {
@@ -2613,6 +2674,8 @@ fn recover_retained_links_from_stage(stage_dir: &Path, backup_dir: &Path) -> Res
     if !path_entry_exists(stage_dir) {
         return Ok(());
     }
+    ensure_non_reparse_dir(stage_dir)?;
+    ensure_non_reparse_dir(backup_dir)?;
     let retained_links = discover_retained_links(stage_dir)?;
     let mut moved = Vec::new();
     move_retained_links(stage_dir, backup_dir, &retained_links, &mut moved)
@@ -3202,6 +3265,11 @@ impl OutputTransaction {
                     .map(|error| format!(". {error}"))
                     .unwrap_or_default());
             }
+            #[cfg(test)]
+            if let Some(hook) = ON_FIRST_PUBLISH_AFTER_RENAME.with(|slot| slot.borrow_mut().take())
+            {
+                hook(&self.final_dir);
+            }
             restore_cwd(&cwd_relative)?;
             remove_transaction_owner(&self.final_dir, &self.nonce)?;
             remove_commit_sentinel(&sentinel, &self.nonce)?;
@@ -3421,13 +3489,22 @@ impl OutputTransaction {
             ) {
                 Ok(path) => path,
                 Err(error) => {
-                    let rollback_error =
-                        rename_transaction_path(&self.backup_dir, &self.final_dir).err();
-                    if rollback_error.is_none() {
+                    // Clean up any temporary journal file in backup_dir before restoring
+                    // backup_dir -> final_dir; if cleanup fails, preserve both owner-marked
+                    // stage and backup directories so crash recovery finishes safely.
+                    let tmp_cleanup_error = remove_stale_journal_tmp(&self.backup_dir).err();
+                    let rollback_error = tmp_cleanup_error
+                        .is_none()
+                        .then(|| rename_transaction_path(&self.backup_dir, &self.final_dir).err())
+                        .flatten();
+                    if tmp_cleanup_error.is_none() && rollback_error.is_none() {
                         let _ = remove_transaction_owner(&self.final_dir, &self.nonce);
                     }
                     let restore_error = restore_cwd(&cwd_relative).err();
                     return Err(error
+                        + &tmp_cleanup_error
+                            .map(|e| format!(". Failed to clean temporary journal: {e}"))
+                            .unwrap_or_default()
                         + &rollback_error
                             .map(|e| format!(". Output rollback failed: {e}"))
                             .unwrap_or_default()
@@ -3645,12 +3722,23 @@ impl Drop for OutputTransaction {
             ) {
                 let sentinel = commit_sentinel_path(parent, leaf, &self.nonce);
                 if validate_commit_sentinel(&sentinel, &self.nonce).is_ok() {
-                    if self.final_dir.exists()
-                        && validate_transaction_owner(&self.final_dir, &self.nonce).is_ok()
-                    {
-                        let _ = remove_transaction_owner(&self.final_dir, &self.nonce);
+                    // Never delete the commit sentinel until final_dir's owner marker
+                    // is confirmed removed (or final_dir does not exist); if marker
+                    // removal fails (e.g. Windows sharing violation), keep the sentinel
+                    // so the next OutputTransaction::begin recovers automatically.
+                    let owner_cleared = if !self.final_dir.exists() {
+                        true
+                    } else {
+                        let marker = transaction_owner_path(&self.final_dir);
+                        match fs::symlink_metadata(fs_path(&marker)) {
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                            Ok(_) => remove_transaction_owner(&self.final_dir, &self.nonce).is_ok(),
+                            Err(_) => false,
+                        }
+                    };
+                    if owner_cleared {
+                        let _ = remove_commit_sentinel(&sentinel, &self.nonce);
                     }
-                    let _ = remove_commit_sentinel(&sentinel, &self.nonce);
                 }
             }
         }
@@ -4252,5 +4340,159 @@ mod tests {
             "{err}"
         );
         fs::remove_dir_all(&output3).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn first_publish_preserves_commit_sentinel_on_owner_marker_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::{Arc, Mutex};
+
+        let output = tx_test_dir("first-publish-marker-lock");
+        let parent = output.parent().unwrap().to_path_buf();
+        let leaf = output.file_name().unwrap().to_string_lossy().into_owned();
+        let tx = OutputTransaction::begin(&output).unwrap();
+        let nonce = tx.nonce.clone();
+        tx.view().write_str("published.js", "ok\n").unwrap();
+
+        let held_lock: Arc<Mutex<Option<fs::File>>> = Arc::new(Mutex::new(None));
+        let lock_capture = Arc::clone(&held_lock);
+        ON_FIRST_PUBLISH_AFTER_RENAME.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |final_dir: &Path| {
+                let marker = transaction_owner_path(final_dir);
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&marker)
+                    .expect("lock owner marker");
+                *lock_capture.lock().unwrap() = Some(file);
+            }));
+        });
+
+        let err = tx
+            .commit()
+            .expect_err("commit must fail while owner marker is locked");
+        assert!(err.contains(OUTPUT_TRANSACTION_OWNER), "{err}");
+
+        // After commit() failed and Drop ran while lock was still held, BOTH owner
+        // marker and commit sentinel must remain intact for recovery!
+        let sentinel = commit_sentinel_path(&parent, &leaf, &nonce);
+        assert!(
+            sentinel.is_file(),
+            "commit sentinel must be preserved while owner marker still exists"
+        );
+        assert!(transaction_owner_path(&output).is_file());
+
+        // Release sharing lock and confirm the next transaction recovers cleanly.
+        drop(held_lock.lock().unwrap().take());
+        let recovered = OutputTransaction::begin(&output).unwrap();
+        assert!(!sentinel.exists(), "recovery must remove commit sentinel");
+        assert!(
+            !transaction_owner_path(&output).exists(),
+            "recovery must remove owner marker"
+        );
+        assert_eq!(
+            recovered.view().read_to_string("published.js").unwrap(),
+            "ok\n"
+        );
+        drop(recovered);
+        fs::remove_dir_all(&output).unwrap();
+    }
+
+    #[test]
+    fn mode_b_journal_write_failure_cleans_tmp_and_keeps_final_dir_reusable() {
+        let output = tx_test_dir("mode-b-journal-fail");
+        fs::create_dir_all(output.join(".venv")).unwrap();
+        fs::write(output.join(".venv/pkg.py"), "venv\n").unwrap();
+        fs::write(output.join("manual.txt"), "keep\n").unwrap();
+        for i in 0..25 {
+            fs::write(output.join(format!("gen_{i}.py")), format!("gen {i}\n")).unwrap();
+        }
+        let before = snapshot_files(&output);
+
+        let tx = OutputTransaction::begin(&output).unwrap();
+        {
+            let view = tx.view();
+            for i in 0..25 {
+                view.remove_file(format!("gen_{i}.py")).unwrap();
+            }
+            view.write_str("fresh.py", "fresh\n").unwrap();
+        }
+        let tmp_journal = tx.backup_dir.join(OUTPUT_TRANSACTION_JOURNAL_TMP);
+        INJECTED_RENAME_FAILURE_SOURCE.with(|slot| *slot.borrow_mut() = Some(tmp_journal));
+        let err = tx
+            .commit()
+            .expect_err("injected journal publish failure must fail commit");
+        INJECTED_RENAME_FAILURE_SOURCE.with(|slot| *slot.borrow_mut() = None);
+        assert!(err.contains("Failed to publish commit journal"), "{err}");
+
+        assert!(!output.join(OUTPUT_TRANSACTION_JOURNAL_TMP).exists());
+        assert!(!output.join(OUTPUT_TRANSACTION_JOURNAL).exists());
+        assert_eq!(snapshot_files(&output), before);
+
+        // Next transaction must open cleanly without tripping over reserved control names.
+        let retry = OutputTransaction::begin(&output).unwrap();
+        retry.commit().unwrap();
+        assert_eq!(snapshot_files(&output), before);
+        fs::remove_dir_all(&output).unwrap();
+    }
+
+    #[test]
+    fn journal_validator_and_retained_link_recovery_reject_windows_hazards_and_reparse_ancestors() {
+        for bad in [
+            "",
+            "../escape.js",
+            r"a\b.js",
+            "C:drive.js",
+            "CON.js",
+            "trailing.",
+            "file.js:stream",
+            ".dynwinrt-transaction-owner",
+            ".DYNWINRT-UNDO/x.js",
+        ] {
+            assert!(
+                validate_journal_relative_path(bad).is_err(),
+                "expected rejection for `{bad}`"
+            );
+        }
+        assert!(validate_journal_relative_path("windows/foundation/Uri.js").is_ok());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::symlink_file;
+            let root = tx_test_dir("reparse-ancestor-link-recovery");
+            let src = root.join("src");
+            let dst = root.join("dst");
+            let outside = root.join("outside");
+            fs::create_dir_all(src.join("sub")).unwrap();
+            fs::create_dir_all(&dst).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            let target_file = outside.join("target.txt");
+            fs::write(&target_file, "target").unwrap();
+            let src_link = src.join("sub").join("link.txt");
+            if symlink_file(&target_file, &src_link).is_ok() {
+                let dst_sub_junction = dst.join("sub");
+                let status = std::process::Command::new("cmd")
+                    .args(["/c", "mklink", "/J"])
+                    .arg(&dst_sub_junction)
+                    .arg(&outside)
+                    .output()
+                    .unwrap();
+                if status.status.success() {
+                    let link = RetainedLink {
+                        relative_path: PathBuf::from("sub").join("link.txt"),
+                        display_path: "sub/link.txt".into(),
+                        windows_key: "sub/link.txt".into(),
+                    };
+                    let mut moved = Vec::new();
+                    let err = move_retained_links(&src, &dst, &[link], &mut moved)
+                        .expect_err("reparse ancestor in destination must be rejected");
+                    assert!(err.contains("reparse"), "{err}");
+                    assert!(src_link.exists());
+                    let _ = fs::remove_dir(&dst_sub_junction);
+                }
+            }
+            remove_path_no_follow(&root).unwrap();
+        }
     }
 }
