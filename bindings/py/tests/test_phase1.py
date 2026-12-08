@@ -2854,6 +2854,25 @@ def test_winrt_datetime_and_timespan_tick_exact_arithmetic_and_boundary_hashing(
     assert dt_map[WinRTDateTime(5)] == "five"
     assert dt_map[WinRTDateTime(-1)] == "neg1"
 
+    # Custom tzinfo returning WinRTTimeSpan(1) normalizes offset via raw CPython microsecond fields.
+    class SubTickOffsetTZ(_tzinfo):
+        def utcoffset(self, dt):
+            return WinRTTimeSpan(1)
+
+        def dst(self, dt):
+            return timedelta(0)
+
+        def tzname(self, dt):
+            return "SUBTICK"
+
+    dt_subtick_tz = datetime(1601, 1, 1, tzinfo=SubTickOffsetTZ())
+    wdt_subtick_tz = WinRTDateTime.from_datetime(dt_subtick_tz)
+    assert wdt_subtick_tz.universal_time == 0
+    assert wdt_subtick_tz == dt_subtick_tz and dt_subtick_tz == wdt_subtick_tz
+    assert hash(wdt_subtick_tz) == hash(dt_subtick_tz)
+    assert {dt_subtick_tz: "ok"}[wdt_subtick_tz] == "ok"
+    assert WinRTDateTime(-1) != dt_subtick_tz and dt_subtick_tz != WinRTDateTime(-1)
+
 
 def test_concurrent_agile_value_and_container_access_with_release():
     from dynwinrt import DynWinRTStruct

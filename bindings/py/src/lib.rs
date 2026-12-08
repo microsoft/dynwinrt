@@ -522,7 +522,9 @@ class WinRTTimeSpan(_timedelta):
     stay tick-exact and raise ``OverflowError`` if the result exceeds signed 64-bit ticks.
     Because CPython's ``datetime`` handles ``timedelta`` subclasses directly, use
     ``WinRTDateTime.from_datetime(dt) +/- ts`` (or ``.duration`` ticks) when exact 100ns
-    arithmetic with a plain ``datetime`` is needed.
+    arithmetic with a plain ``datetime`` is needed. Unrelated third-party sibling
+    subclasses of ``timedelta`` placed on the left-hand side of a comparison use
+    CPython's inherited microsecond comparison without delegating to ``WinRTTimeSpan``.
     '''
     __slots__ = ('_duration',)
 
@@ -638,7 +640,9 @@ class WinRTDateTime(_datetime):
 
     Represents sub-microsecond timestamps and out-of-range WinRT ``DateTime`` sentinels
     (outside Python years ``1..9999``). Use ``WinRTDateTime.from_datetime(dt) +/- ts`` for
-    tick-exact 100ns arithmetic with ``WinRTTimeSpan``.
+    tick-exact 100ns arithmetic with ``WinRTTimeSpan``. Unrelated third-party sibling
+    subclasses of ``datetime`` placed on the left-hand side of a comparison use
+    CPython's inherited microsecond comparison without delegating to ``WinRTDateTime``.
     '''
     __slots__ = ('_universal_time', '_out_of_range')
 
@@ -831,8 +835,9 @@ def _dynwinrt_datetime_to_ticks(value):
     offset = value.utcoffset()
     if offset is None:
         raise ValueError('requires a timezone-aware datetime.datetime object')
-    delta = (value.replace(tzinfo=None) - _WINRT_EPOCH_NAIVE) - offset
-    ticks = _dynwinrt_raw_timedelta_ticks(delta)
+    ticks = _dynwinrt_raw_timedelta_ticks(
+        value.replace(tzinfo=None) - _WINRT_EPOCH_NAIVE
+    ) - _dynwinrt_raw_timedelta_ticks(offset)
     if ticks < _WINRT_I64_MIN or ticks > _WINRT_I64_MAX:
         raise OverflowError(f'{value!r} is out of range for WinRT DateTime')
     return ticks

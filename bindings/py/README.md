@@ -731,7 +731,10 @@ remain intact. Boxed values map to Python values:
   raise `OverflowError` if the result exceeds signed 64-bit ticks; because
   CPython's `datetime` accepts `timedelta` subclasses directly, use
   `WinRTDateTime.from_datetime(dt) ± ts` (or `.universal_time`/`.duration`
-  ticks) for exact 100ns arithmetic with a plain `datetime`;
+  ticks) for exact 100ns arithmetic with a plain `datetime`. Unrelated
+  third-party sibling subclasses of `datetime`/`timedelta` placed on the
+  left-hand side of a comparison use CPython's inherited microsecond comparison
+  without delegating to `WinRTDateTime`/`WinRTTimeSpan`;
 - `Point`, `Size` and `Rect` use the immutable `dynwinrt.values` types;
 - `UInt8Array` uses `bytes`, other arrays use lists, and `InspectableArray`
   elements are unboxed recursively by the same rules.
