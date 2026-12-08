@@ -831,4 +831,198 @@ fn spec_mixed_winrt_com_and_win32_in_single_transaction() {
     );
     assert!(!py_fail.status.success());
     assert_eq!(sha256_tree(&output), before);
+
+    // Mixed WinRT + flat Win32 + report-only COM target (`MFASYNCRESULT`) in a batch
+    // MUST fail closed without committing any `com/`, `win32/`, or `package.json` changes!
+    let report_only_spec = scratch.path().join("report_only_batch.json");
+    fs::write(
+        &report_only_spec,
+        serde_json::json!({
+            "version": 1,
+            "namespaces": [
+                "Windows.Foundation.Numerics",
+                "Windows.Win32.System.SystemInformation"
+            ],
+            "classes": [
+                "Windows.Globalization.Calendar",
+                "Windows.Win32.Media.MediaFoundation.MFASYNCRESULT"
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let batch_fail_existing = run_codegen(
+        &[
+            "--winmd",
+            &metadata,
+            "--lang",
+            "js",
+            "--spec",
+            report_only_spec.to_str().unwrap(),
+        ],
+        &output,
+    );
+    assert!(
+        !batch_fail_existing.status.success(),
+        "batch containing report-only COM target must fail closed"
+    );
+    assert_eq!(
+        sha256_tree(&output),
+        before,
+        "batch failure with report-only COM target must leave existing output 100% untouched"
+    );
+
+    let fresh_out = scratch.path().join("fresh_report_only_batch");
+    let batch_fail_fresh = run_codegen(
+        &[
+            "--winmd",
+            &metadata,
+            "--lang",
+            "js",
+            "--spec",
+            report_only_spec.to_str().unwrap(),
+        ],
+        &fresh_out,
+    );
+    assert!(!batch_fail_fresh.status.success());
+    assert!(
+        !fresh_out.exists(),
+        "batch failure with report-only COM target must not publish a new output directory"
+    );
+}
+
+#[test]
+fn unknown_or_typoed_winrt_namespace_fails_closed_without_mutating_js_or_python_output() {
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        eprintln!("Skipping: Windows.winmd not found");
+        return;
+    };
+    let winmd = winmd.to_string_lossy().into_owned();
+    let scratch = TempDir::new("unknown-ns");
+
+    // 1. Python single-namespace & batch typo must fail closed WITHOUT wiping existing package files!
+    let py_out = scratch.path().join("py_existing");
+    assert_ok(&run_codegen(
+        &[
+            "--winmd",
+            &winmd,
+            "--lang",
+            "py",
+            "--namespace",
+            "Windows.Foundation.Numerics",
+        ],
+        &py_out,
+    ));
+    let py_before = sha256_tree(&py_out);
+    assert!(py_before.len() > 10);
+
+    let py_single_typo = run_codegen(
+        &[
+            "--winmd",
+            &winmd,
+            "--lang",
+            "py",
+            "--namespace",
+            "Windows.Foundation.TypoDoesNotExist",
+        ],
+        &py_out,
+    );
+    assert!(
+        !py_single_typo.status.success(),
+        "unknown single namespace must exit non-zero for Python"
+    );
+    assert!(
+        String::from_utf8_lossy(&py_single_typo.stderr).contains("not found in loaded metadata"),
+        "{}",
+        String::from_utf8_lossy(&py_single_typo.stderr)
+    );
+    assert_eq!(
+        sha256_tree(&py_out),
+        py_before,
+        "unknown namespace must not delete or modify existing Python output"
+    );
+
+    let py_batch_typo = run_codegen(
+        &[
+            "--winmd",
+            &winmd,
+            "--lang",
+            "py",
+            "--namespace",
+            "Windows.Globalization",
+            "--namespace",
+            "Windows.NoSuchNamespace",
+        ],
+        &py_out,
+    );
+    assert!(
+        !py_batch_typo.status.success(),
+        "batch with unknown namespace must fail closed for Python"
+    );
+    assert_eq!(sha256_tree(&py_out), py_before);
+
+    // 2. JS single-namespace & batch typo must also fail closed without mutating existing output!
+    let js_out = scratch.path().join("js_existing");
+    assert_ok(&run_codegen(
+        &[
+            "--winmd",
+            &winmd,
+            "--lang",
+            "js",
+            "--namespace",
+            "Windows.Foundation.Numerics",
+        ],
+        &js_out,
+    ));
+    let js_before = sha256_tree(&js_out);
+
+    let js_single_typo = run_codegen(
+        &[
+            "--winmd",
+            &winmd,
+            "--lang",
+            "js",
+            "--namespace",
+            "Windows.Foundation.TypoDoesNotExist",
+        ],
+        &js_out,
+    );
+    assert!(!js_single_typo.status.success());
+    assert_eq!(sha256_tree(&js_out), js_before);
+
+    let js_spec_typo = scratch.path().join("typo_spec.json");
+    fs::write(
+        &js_spec_typo,
+        r#"{"version":1,"namespaces":["Windows.Globalization","Windows.DoesNotExist"]}"#,
+    )
+    .unwrap();
+    let js_batch_typo = run_codegen(
+        &[
+            "--winmd",
+            &winmd,
+            "--lang",
+            "js",
+            "--spec",
+            js_spec_typo.to_str().unwrap(),
+        ],
+        &js_out,
+    );
+    assert!(!js_batch_typo.status.success());
+    assert_eq!(sha256_tree(&js_out), js_before);
+
+    // Fresh output dir must not even be created on unknown namespace!
+    let fresh_typo = scratch.path().join("fresh_typo_out");
+    let fresh_fail = run_codegen(
+        &[
+            "--winmd",
+            &winmd,
+            "--lang",
+            "js",
+            "--namespace",
+            "Windows.DoesNotExist",
+        ],
+        &fresh_typo,
+    );
+    assert!(!fresh_fail.status.success());
+    assert!(!fresh_typo.exists());
 }

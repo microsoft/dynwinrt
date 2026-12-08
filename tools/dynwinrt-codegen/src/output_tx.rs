@@ -30,7 +30,14 @@ use crate::{PYTHON_GENERATED_INVENTORY, parallel_map_indexed};
 
 pub(crate) const OUTPUT_TRANSACTION_OWNER: &str = ".dynwinrt-transaction-owner";
 const OUTPUT_TRANSACTION_JOURNAL: &str = ".dynwinrt-commit-journal.json";
+const OUTPUT_TRANSACTION_JOURNAL_TMP: &str = ".dynwinrt-commit-journal.tmp";
 const OUTPUT_TRANSACTION_UNDO_DIR: &str = ".dynwinrt-undo";
+const RESERVED_TRANSACTION_CONTROL_NAMES: &[&str] = &[
+    OUTPUT_TRANSACTION_OWNER,
+    OUTPUT_TRANSACTION_JOURNAL,
+    OUTPUT_TRANSACTION_JOURNAL_TMP,
+    OUTPUT_TRANSACTION_UNDO_DIR,
+];
 
 #[derive(Debug, Clone)]
 pub(crate) struct RetainedLink {
@@ -244,9 +251,30 @@ fn relative_windows_key(rel: &Path) -> Result<(String, String), String> {
 }
 
 fn is_reserved_transaction_entry(name: &std::ffi::OsStr) -> bool {
-    name == OUTPUT_TRANSACTION_OWNER
-        || name == OUTPUT_TRANSACTION_JOURNAL
-        || name == OUTPUT_TRANSACTION_UNDO_DIR
+    name.to_str().is_some_and(|s| {
+        RESERVED_TRANSACTION_CONTROL_NAMES
+            .iter()
+            .any(|reserved| s.eq_ignore_ascii_case(reserved))
+    })
+}
+
+fn is_reserved_root_control_key(windows_key: &str) -> bool {
+    !windows_key.contains('/')
+        && RESERVED_TRANSACTION_CONTROL_NAMES
+            .iter()
+            .any(|reserved| windows_key.eq_ignore_ascii_case(reserved))
+}
+
+fn reject_reserved_root_control_path(full_rel: &Path) -> Result<(), String> {
+    if let Some(Component::Normal(first)) = full_rel.components().next()
+        && is_reserved_transaction_entry(first)
+    {
+        return Err(format!(
+            "Refusing to access reserved transaction control path '{}'",
+            full_rel.display()
+        ));
+    }
+    Ok(())
 }
 
 impl<'a> OutputView<'a> {
@@ -790,6 +818,7 @@ impl<'a> OutputView<'a> {
     /// (in either `base_dir` or `stage_dir`) and is not a regular file.
     pub(crate) fn ensure_safe_parent(&self, rel: impl AsRef<Path>) -> Result<(), String> {
         let full_rel = normalize_relative_path(&self.prefix, rel.as_ref())?;
+        reject_reserved_root_control_path(&full_rel)?;
         let Some(parent) = full_rel.parent() else {
             return Ok(());
         };
@@ -849,6 +878,7 @@ impl<'a> OutputView<'a> {
 
     pub(crate) fn ensure_safe_destination(&self, rel: impl AsRef<Path>) -> Result<(), String> {
         let full_rel = normalize_relative_path(&self.prefix, rel.as_ref())?;
+        reject_reserved_root_control_path(&full_rel)?;
         self.ensure_safe_parent(rel.as_ref())?;
         match &self.inner {
             OutputViewInner::Direct(root) => {
@@ -888,6 +918,7 @@ impl<'a> OutputView<'a> {
             }
             return Ok(());
         }
+        reject_reserved_root_control_path(&full_rel)?;
         match &self.inner {
             OutputViewInner::Direct(root) => {
                 let target = root.join(&full_rel);
@@ -936,6 +967,7 @@ impl<'a> OutputView<'a> {
         if full_rel.as_os_str().is_empty() {
             return Err("Cannot write to output root as a file".into());
         }
+        reject_reserved_root_control_path(&full_rel)?;
         match &self.inner {
             OutputViewInner::Direct(root) => {
                 let target = root.join(&full_rel);
@@ -1027,6 +1059,7 @@ impl<'a> OutputView<'a> {
 
     pub(crate) fn remove_file(&self, rel: impl AsRef<Path>) -> Result<(), String> {
         let full_rel = normalize_relative_path(&self.prefix, rel.as_ref())?;
+        reject_reserved_root_control_path(&full_rel)?;
         match &self.inner {
             OutputViewInner::Direct(root) => {
                 let target = root.join(&full_rel);
@@ -1071,6 +1104,7 @@ impl<'a> OutputView<'a> {
         if full_rel.as_os_str().is_empty() {
             return Ok(false);
         }
+        reject_reserved_root_control_path(&full_rel)?;
         match &self.inner {
             OutputViewInner::Direct(root) => {
                 let target = root.join(&full_rel);
@@ -1122,6 +1156,8 @@ impl<'a> OutputView<'a> {
     ) -> Result<(), String> {
         let src_full = normalize_relative_path(&self.prefix, src_rel.as_ref())?;
         let dst_full = normalize_relative_path(&self.prefix, dst_rel.as_ref())?;
+        reject_reserved_root_control_path(&src_full)?;
+        reject_reserved_root_control_path(&dst_full)?;
         match &self.inner {
             OutputViewInner::Direct(root) => {
                 let src = root.join(&src_full);
@@ -1163,12 +1199,63 @@ pub(crate) fn transaction_owner_path(directory: &Path) -> PathBuf {
     directory.join(OUTPUT_TRANSACTION_OWNER)
 }
 
+fn ensure_non_reparse_dir(directory: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(fs_path(directory))
+        .map_err(|error| format!("Failed to inspect {}: {error}", directory.display()))?;
+    if is_link_or_reparse_point(&metadata) || !metadata.is_dir() {
+        return Err(format!(
+            "Invalid generated output transaction directory '{}'",
+            directory.display()
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_no_reparse_path_components(root: &Path, rel: &Path) -> Result<(), String> {
+    ensure_non_reparse_dir(root)?;
+    let mut current = root.to_path_buf();
+    for component in rel.components() {
+        let Component::Normal(segment) = component else {
+            return Err(format!(
+                "Unsafe transaction recovery path '{}'",
+                rel.display()
+            ));
+        };
+        current.push(segment);
+        match fs::symlink_metadata(fs_path(&current)) {
+            Ok(meta) if is_link_or_reparse_point(&meta) => {
+                return Err(format!(
+                    "Refusing to follow reparse entry '{}' during transaction recovery",
+                    current.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(format!("Failed to inspect '{}': {e}", current.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn write_transaction_owner(directory: &Path, nonce: &str) -> Result<(), String> {
+    ensure_non_reparse_dir(directory)?;
     let marker = transaction_owner_path(directory);
+    match fs::symlink_metadata(fs_path(&marker)) {
+        Ok(_) => {
+            return Err(format!(
+                "Refusing to overwrite existing transaction ownership marker '{}'",
+                marker.display()
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed to inspect {}: {e}", marker.display())),
+    }
     let mut file = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
-        .open(&marker)
+        .open(fs_path(&marker))
         .map_err(|error| format!("Failed to create {}: {error}", marker.display()))?;
     use std::io::Write;
     file.write_all(nonce.as_bytes())
@@ -1319,13 +1406,17 @@ pub(crate) fn remove_path_no_follow(path: &Path) -> io::Result<()> {
 fn ensure_no_orphaned_transaction_artifacts(parent: &Path, leaf: &str) -> Result<(), String> {
     let stage_prefix = format!(".{leaf}.dynwinrt-stage-").to_ascii_lowercase();
     let backup_prefix = format!(".{leaf}.dynwinrt-backup-").to_ascii_lowercase();
+    let commit_prefix = format!(".{leaf}.dynwinrt-commit-").to_ascii_lowercase();
     for entry in fs::read_dir(parent)
         .map_err(|error| format!("Failed to inspect {}: {error}", parent.display()))?
     {
         let entry =
             entry.map_err(|error| format!("Failed to inspect transaction entry: {error}"))?;
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if name.starts_with(&stage_prefix) || name.starts_with(&backup_prefix) {
+        if name.starts_with(&stage_prefix)
+            || name.starts_with(&backup_prefix)
+            || name.starts_with(&commit_prefix)
+        {
             return Err(format!(
                 "Incomplete generated output transaction artifact '{}' must be recovered or removed manually",
                 entry.path().display()
@@ -1339,6 +1430,83 @@ fn ensure_no_orphaned_transaction_artifacts(parent: &Path, leaf: &str) -> Result
 struct OutputTransactionResidue {
     stage: Option<PathBuf>,
     backup: Option<PathBuf>,
+    commit_sentinel: Option<PathBuf>,
+}
+
+fn commit_sentinel_path(parent: &Path, leaf: &str, nonce: &str) -> PathBuf {
+    parent.join(format!(".{leaf}.dynwinrt-commit-{nonce}"))
+}
+
+fn commit_sentinel_tmp_path(parent: &Path, leaf: &str, nonce: &str) -> PathBuf {
+    parent.join(format!(".{leaf}.dynwinrt-commit-{nonce}.tmp"))
+}
+
+fn write_commit_sentinel(parent: &Path, leaf: &str, nonce: &str) -> Result<PathBuf, String> {
+    ensure_non_reparse_dir(parent)?;
+    let final_path = commit_sentinel_path(parent, leaf, nonce);
+    let tmp_path = commit_sentinel_tmp_path(parent, leaf, nonce);
+    for candidate in [&final_path, &tmp_path] {
+        match fs::symlink_metadata(fs_path(candidate)) {
+            Ok(_) => {
+                return Err(format!(
+                    "Transaction commit sentinel '{}' already exists",
+                    candidate.display()
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Failed to inspect {}: {e}", candidate.display())),
+        }
+    }
+    {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(fs_path(&tmp_path))
+            .map_err(|e| format!("Failed to create {}: {e}", tmp_path.display()))?;
+        file.write_all(nonce.as_bytes())
+            .map_err(|e| format!("Failed to write {}: {e}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("Failed to sync {}: {e}", tmp_path.display()))?;
+    }
+    if let Err(e) = rename_transaction_path(&tmp_path, &final_path) {
+        let _ = fs::remove_file(fs_path(&tmp_path));
+        return Err(format!(
+            "Failed to publish commit sentinel '{}': {e}",
+            final_path.display()
+        ));
+    }
+    Ok(final_path)
+}
+
+fn validate_commit_sentinel(path: &Path, nonce: &str) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(fs_path(path)).map_err(|e| {
+        format!(
+            "Failed to inspect commit sentinel '{}': {e}",
+            path.display()
+        )
+    })?;
+    if is_link_or_reparse_point(&metadata) || !metadata.is_file() {
+        return Err(format!(
+            "Invalid transaction commit sentinel '{}'",
+            path.display()
+        ));
+    }
+    let actual = fs::read_to_string(fs_path(path))
+        .map_err(|e| format!("Failed to read commit sentinel '{}': {e}", path.display()))?;
+    if actual != nonce {
+        return Err(format!(
+            "Transaction commit sentinel '{}' does not match nonce `{nonce}`",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn remove_commit_sentinel(path: &Path, nonce: &str) -> Result<(), String> {
+    validate_commit_sentinel(path, nonce)?;
+    fs::remove_file(fs_path(path))
+        .map_err(|e| format!("Failed to remove commit sentinel '{}': {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -1440,24 +1608,138 @@ fn move_entry_with_parents(source: &Path, destination: &Path) -> Result<(), Stri
     }
 }
 
-fn read_commit_journal(path: &Path) -> Result<Option<CommitJournal>, String> {
-    match fs::read_to_string(path) {
-        Ok(content) => serde_json::from_str::<CommitJournal>(&content)
-            .map(Some)
-            .map_err(|e| format!("Invalid commit journal '{}': {e}", path.display())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!(
-            "Failed to read commit journal '{}': {e}",
-            path.display()
-        )),
+fn validate_journal_relative_path(raw: &str) -> Result<(), String> {
+    let path = Path::new(raw);
+    if raw.is_empty() {
+        return Err("Commit journal contains an empty relative path".into());
     }
+    let mut components = path.components();
+    let Some(Component::Normal(first)) = components.next() else {
+        return Err(format!(
+            "Commit journal contains an unsafe relative path `{raw}`"
+        ));
+    };
+    if is_reserved_transaction_entry(first) {
+        return Err(format!(
+            "Commit journal references reserved transaction control path `{raw}`"
+        ));
+    }
+    for component in components {
+        if !matches!(component, Component::Normal(_)) {
+            return Err(format!(
+                "Commit journal contains an unsafe relative path `{raw}`"
+            ));
+        }
+    }
+    Ok(())
 }
 
-fn write_commit_journal(path: &Path, journal: &CommitJournal) -> Result<(), String> {
+fn validate_commit_journal(journal: &CommitJournal) -> Result<(), String> {
+    match journal {
+        CommitJournal::DeltaIntoBackup(delta) => {
+            for rel in delta
+                .deleted_files
+                .iter()
+                .chain(&delta.deleted_dirs)
+                .chain(&delta.created_dirs)
+                .chain(&delta.created_files)
+            {
+                validate_journal_relative_path(rel)?;
+            }
+            for entry in &delta.replaced_entries {
+                validate_journal_relative_path(&entry.backup_rel)?;
+                validate_journal_relative_path(&entry.stage_rel)?;
+            }
+        }
+        CommitJournal::UntouchedIntoStage { moves } => {
+            for rel in moves {
+                validate_journal_relative_path(rel)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_commit_journal(path: &Path) -> Result<Option<CommitJournal>, String> {
+    match fs::symlink_metadata(fs_path(path)) {
+        Ok(meta) => {
+            if is_link_or_reparse_point(&meta) || !meta.is_file() {
+                return Err(format!("Invalid commit journal '{}'", path.display()));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "Failed to inspect commit journal '{}': {e}",
+                path.display()
+            ));
+        }
+    }
+    let content = fs::read_to_string(fs_path(path))
+        .map_err(|e| format!("Failed to read commit journal '{}': {e}", path.display()))?;
+    let journal: CommitJournal = serde_json::from_str(&content)
+        .map_err(|e| format!("Invalid commit journal '{}': {e}", path.display()))?;
+    validate_commit_journal(&journal)?;
+    Ok(Some(journal))
+}
+
+fn write_commit_journal(dir: &Path, journal: &CommitJournal) -> Result<PathBuf, String> {
+    ensure_non_reparse_dir(dir)?;
+    validate_commit_journal(journal)?;
+    let final_path = dir.join(OUTPUT_TRANSACTION_JOURNAL);
+    let tmp_path = dir.join(OUTPUT_TRANSACTION_JOURNAL_TMP);
+    for candidate in [&final_path, &tmp_path] {
+        match fs::symlink_metadata(fs_path(candidate)) {
+            Ok(_) => {
+                return Err(format!(
+                    "Refusing to overwrite existing commit journal artifact '{}'",
+                    candidate.display()
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Failed to inspect '{}': {e}", candidate.display())),
+        }
+    }
     let content = serde_json::to_string(journal)
         .map_err(|e| format!("Failed to serialize commit journal: {e}"))?;
-    fs::write(path, content)
-        .map_err(|e| format!("Failed to write commit journal '{}': {e}", path.display()))
+    {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(fs_path(&tmp_path))
+            .map_err(|e| format!("Failed to create '{}': {e}", tmp_path.display()))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("Failed to write '{}': {e}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("Failed to sync '{}': {e}", tmp_path.display()))?;
+    }
+    if let Err(e) = rename_transaction_path(&tmp_path, &final_path) {
+        let _ = fs::remove_file(fs_path(&tmp_path));
+        return Err(format!(
+            "Failed to publish commit journal '{}': {e}",
+            final_path.display()
+        ));
+    }
+    Ok(final_path)
+}
+
+fn remove_stale_journal_tmp(dir: &Path) -> Result<(), String> {
+    let tmp_path = dir.join(OUTPUT_TRANSACTION_JOURNAL_TMP);
+    match fs::symlink_metadata(fs_path(&tmp_path)) {
+        Ok(meta) => {
+            if is_link_or_reparse_point(&meta) || !meta.is_file() {
+                return Err(format!(
+                    "Invalid temporary commit journal '{}'",
+                    tmp_path.display()
+                ));
+            }
+            fs::remove_file(fs_path(&tmp_path))
+                .map_err(|e| format!("Failed to remove '{}': {e}", tmp_path.display()))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Failed to inspect '{}': {e}", tmp_path.display())),
+    }
 }
 
 fn rollback_delta_journal(
@@ -1465,21 +1747,37 @@ fn rollback_delta_journal(
     backup_dir: &Path,
     journal: &DeltaCommitJournal,
 ) -> Result<(), String> {
+    ensure_non_reparse_dir(stage_dir)?;
+    ensure_non_reparse_dir(backup_dir)?;
     let undo_dir = stage_dir.join(OUTPUT_TRANSACTION_UNDO_DIR);
+    if path_entry_exists(&undo_dir) {
+        ensure_non_reparse_dir(&undo_dir)?;
+    }
 
     for rel in journal.created_files.iter().rev() {
-        let src = backup_dir.join(rel);
-        let dst = stage_dir.join(rel);
+        let rel_path = Path::new(rel);
+        ensure_no_reparse_path_components(backup_dir, rel_path)?;
+        ensure_no_reparse_path_components(stage_dir, rel_path)?;
+        let src = backup_dir.join(rel_path);
+        let dst = stage_dir.join(rel_path);
         if path_entry_exists(&src) && !path_entry_exists(&dst) {
             move_entry_with_parents(&src, &dst)?;
         }
     }
 
     for entry in journal.replaced_entries.iter().rev() {
-        let undo = undo_dir.join(&entry.backup_rel);
-        let backup_new = backup_dir.join(&entry.stage_rel);
-        let backup_old = backup_dir.join(&entry.backup_rel);
-        let stage_new = stage_dir.join(&entry.stage_rel);
+        let backup_rel = Path::new(&entry.backup_rel);
+        let stage_rel = Path::new(&entry.stage_rel);
+        if path_entry_exists(&undo_dir) {
+            ensure_no_reparse_path_components(&undo_dir, backup_rel)?;
+        }
+        ensure_no_reparse_path_components(backup_dir, stage_rel)?;
+        ensure_no_reparse_path_components(backup_dir, backup_rel)?;
+        ensure_no_reparse_path_components(stage_dir, stage_rel)?;
+        let undo = undo_dir.join(backup_rel);
+        let backup_new = backup_dir.join(stage_rel);
+        let backup_old = backup_dir.join(backup_rel);
+        let stage_new = stage_dir.join(stage_rel);
         if path_entry_exists(&undo) {
             if path_entry_exists(&backup_new) && !path_entry_exists(&stage_new) {
                 move_entry_with_parents(&backup_new, &stage_new)?;
@@ -1491,7 +1789,9 @@ fn rollback_delta_journal(
     }
 
     for rel in journal.created_dirs.iter().rev() {
-        let dir = backup_dir.join(rel);
+        let rel_path = Path::new(rel);
+        ensure_no_reparse_path_components(backup_dir, rel_path)?;
+        let dir = backup_dir.join(rel_path);
         if dir.is_dir() {
             match fs::remove_dir(fs_path(&dir)) {
                 Ok(()) => {}
@@ -1511,7 +1811,9 @@ fn rollback_delta_journal(
     }
 
     for rel in journal.deleted_dirs.iter().rev() {
-        let dir = backup_dir.join(rel);
+        let rel_path = Path::new(rel);
+        ensure_no_reparse_path_components(backup_dir, rel_path)?;
+        let dir = backup_dir.join(rel_path);
         fs::create_dir_all(fs_path(&dir)).map_err(|e| {
             format!(
                 "Failed to restore deleted directory '{}' during rollback: {e}",
@@ -1521,8 +1823,13 @@ fn rollback_delta_journal(
     }
 
     for rel in journal.deleted_files.iter().rev() {
-        let undo = undo_dir.join(rel);
-        let dst = backup_dir.join(rel);
+        let rel_path = Path::new(rel);
+        if path_entry_exists(&undo_dir) {
+            ensure_no_reparse_path_components(&undo_dir, rel_path)?;
+        }
+        ensure_no_reparse_path_components(backup_dir, rel_path)?;
+        let undo = undo_dir.join(rel_path);
+        let dst = backup_dir.join(rel_path);
         if path_entry_exists(&undo) && !path_entry_exists(&dst) {
             move_entry_with_parents(&undo, &dst)?;
         }
@@ -1536,9 +1843,14 @@ fn rollback_untouched_journal(
     backup_dir: &Path,
     moves: &[String],
 ) -> Result<(), String> {
+    ensure_non_reparse_dir(stage_dir)?;
+    ensure_non_reparse_dir(backup_dir)?;
     for rel in moves.iter().rev() {
-        let src = stage_dir.join(rel);
-        let dst = backup_dir.join(rel);
+        let rel_path = Path::new(rel);
+        ensure_no_reparse_path_components(stage_dir, rel_path)?;
+        ensure_no_reparse_path_components(backup_dir, rel_path)?;
+        let src = stage_dir.join(rel_path);
+        let dst = backup_dir.join(rel_path);
         if path_entry_exists(&src) && !path_entry_exists(&dst) {
             move_entry_with_parents(&src, &dst)?;
         }
@@ -1550,6 +1862,10 @@ fn recover_journal_and_links_between_stage_and_backup(
     stage_dir: &Path,
     backup_dir: &Path,
 ) -> Result<(), String> {
+    ensure_non_reparse_dir(stage_dir)?;
+    ensure_non_reparse_dir(backup_dir)?;
+    remove_stale_journal_tmp(stage_dir)?;
+    remove_stale_journal_tmp(backup_dir)?;
     let stage_journal_path = stage_dir.join(OUTPUT_TRANSACTION_JOURNAL);
     if let Some(CommitJournal::DeltaIntoBackup(journal)) = read_commit_journal(&stage_journal_path)?
     {
@@ -1573,9 +1889,12 @@ fn recover_interrupted_output_transaction(
     final_dir: &Path,
     preflight: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
+    ensure_non_reparse_dir(parent)?;
     let stage_prefix = format!(".{leaf}.dynwinrt-stage-");
     let backup_prefix = format!(".{leaf}.dynwinrt-backup-");
+    let commit_prefix = format!(".{leaf}.dynwinrt-commit-");
     let mut residues = BTreeMap::<String, OutputTransactionResidue>::new();
+    let mut stale_commit_tmps: Vec<PathBuf> = Vec::new();
     for entry in fs::read_dir(parent)
         .map_err(|error| format!("Failed to inspect {}: {error}", parent.display()))?
     {
@@ -1583,24 +1902,44 @@ fn recover_interrupted_output_transaction(
             entry.map_err(|error| format!("Failed to inspect {}: {error}", parent.display()))?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let (nonce, is_stage) = if let Some(nonce) = name.strip_prefix(&stage_prefix) {
-            (nonce, true)
+        if let Some(nonce) = name.strip_prefix(&stage_prefix) {
+            let residue = residues.entry(nonce.to_string()).or_default();
+            if residue.stage.replace(entry.path()).is_some() {
+                return Err(format!(
+                    "Duplicate generated output transaction residue for nonce `{nonce}`"
+                ));
+            }
         } else if let Some(nonce) = name.strip_prefix(&backup_prefix) {
-            (nonce, false)
-        } else {
-            continue;
-        };
-        let residue = residues.entry(nonce.to_string()).or_default();
-        let slot = if is_stage {
-            &mut residue.stage
-        } else {
-            &mut residue.backup
-        };
-        if slot.replace(entry.path()).is_some() {
+            let residue = residues.entry(nonce.to_string()).or_default();
+            if residue.backup.replace(entry.path()).is_some() {
+                return Err(format!(
+                    "Duplicate generated output transaction residue for nonce `{nonce}`"
+                ));
+            }
+        } else if let Some(rest) = name.strip_prefix(&commit_prefix) {
+            if rest.ends_with(".tmp") {
+                stale_commit_tmps.push(entry.path());
+            } else {
+                let residue = residues.entry(rest.to_string()).or_default();
+                if residue.commit_sentinel.replace(entry.path()).is_some() {
+                    return Err(format!(
+                        "Duplicate generated output transaction residue for nonce `{rest}`"
+                    ));
+                }
+            }
+        }
+    }
+    for tmp in stale_commit_tmps {
+        let meta = fs::symlink_metadata(fs_path(&tmp))
+            .map_err(|e| format!("Failed to inspect {}: {e}", tmp.display()))?;
+        if is_link_or_reparse_point(&meta) || !meta.is_file() {
             return Err(format!(
-                "Duplicate generated output transaction residue for nonce `{nonce}`"
+                "Invalid temporary transaction commit sentinel '{}'",
+                tmp.display()
             ));
         }
+        fs::remove_file(fs_path(&tmp))
+            .map_err(|e| format!("Failed to remove {}: {e}", tmp.display()))?;
     }
     if residues.is_empty() {
         return preflight(final_dir);
@@ -1617,6 +1956,9 @@ fn recover_interrupted_output_transaction(
     }
     if let Some(backup) = &residue.backup {
         validate_transaction_owner(backup, &nonce)?;
+    }
+    if let Some(sentinel) = &residue.commit_sentinel {
+        validate_commit_sentinel(sentinel, &nonce)?;
     }
 
     let final_exists = path_entry_exists(final_dir);
@@ -1635,22 +1977,44 @@ fn recover_interrupted_output_transaction(
         final_owned,
         residue.stage.as_deref(),
         residue.backup.as_deref(),
+        residue.commit_sentinel.as_deref(),
     ) {
-        (true, false, Some(stage), None) => {
+        (true, false, Some(stage), None, sentinel) => {
             remove_owned_transaction_dir(stage, &nonce)?;
+            if let Some(sentinel) = sentinel {
+                remove_commit_sentinel(sentinel, &nonce)?;
+            }
         }
-        (true, false, None, Some(backup)) => {
+        (true, false, None, Some(backup), sentinel) => {
             remove_owned_transaction_dir(backup, &nonce)?;
+            if let Some(sentinel) = sentinel {
+                remove_commit_sentinel(sentinel, &nonce)?;
+            }
         }
-        (true, true, Some(stage), None) => {
+        (true, false, None, None, Some(sentinel)) => {
+            remove_commit_sentinel(sentinel, &nonce)?;
+        }
+        (true, true, Some(stage), None, sentinel) => {
             remove_transaction_owner(final_dir, &nonce)?;
             remove_owned_transaction_dir(stage, &nonce)?;
+            if let Some(sentinel) = sentinel {
+                remove_commit_sentinel(sentinel, &nonce)?;
+            }
         }
-        (true, true, None, Some(backup)) => {
+        (true, true, None, Some(backup), sentinel) => {
             remove_transaction_owner(final_dir, &nonce)?;
             remove_owned_transaction_dir(backup, &nonce)?;
+            if let Some(sentinel) = sentinel {
+                remove_commit_sentinel(sentinel, &nonce)?;
+            }
         }
-        (false, false, Some(stage), Some(backup)) => {
+        (true, true, None, None, Some(sentinel)) => {
+            // First publish crashed after rename(stage_dir, final_dir) and before
+            // removing final_dir/.dynwinrt-transaction-owner.
+            remove_transaction_owner(final_dir, &nonce)?;
+            remove_commit_sentinel(sentinel, &nonce)?;
+        }
+        (false, false, Some(stage), Some(backup), None) => {
             recover_journal_and_links_between_stage_and_backup(stage, backup)?;
             rename_transaction_path(backup, final_dir).map_err(|error| {
                 format!(
@@ -1662,12 +2026,30 @@ fn recover_interrupted_output_transaction(
             remove_transaction_owner(final_dir, &nonce)?;
             remove_owned_transaction_dir(stage, &nonce)?;
         }
-        (false, false, Some(stage), None) => {
+        (false, false, Some(stage), None, sentinel) => {
             remove_owned_transaction_dir(stage, &nonce)?;
+            if let Some(sentinel) = sentinel {
+                remove_commit_sentinel(sentinel, &nonce)?;
+            }
         }
-        (false, false, None, Some(backup)) => {
+        (false, false, None, Some(backup), None) => {
+            ensure_non_reparse_dir(backup)?;
+            remove_stale_journal_tmp(backup)?;
             let backup_journal_path = backup.join(OUTPUT_TRANSACTION_JOURNAL);
-            let _ = fs::remove_file(&backup_journal_path);
+            if path_entry_exists(&backup_journal_path) {
+                let meta = fs::symlink_metadata(fs_path(&backup_journal_path)).map_err(|e| {
+                    format!("Failed to inspect '{}': {e}", backup_journal_path.display())
+                })?;
+                if is_link_or_reparse_point(&meta) || !meta.is_file() {
+                    return Err(format!(
+                        "Invalid commit journal '{}'",
+                        backup_journal_path.display()
+                    ));
+                }
+                fs::remove_file(fs_path(&backup_journal_path)).map_err(|e| {
+                    format!("Failed to remove '{}': {e}", backup_journal_path.display())
+                })?;
+            }
             rename_transaction_path(backup, final_dir).map_err(|error| {
                 format!(
                     "Failed to restore interrupted output backup '{}' to '{}': {error}",
@@ -1676,6 +2058,9 @@ fn recover_interrupted_output_transaction(
                 )
             })?;
             remove_transaction_owner(final_dir, &nonce)?;
+        }
+        (false, false, None, None, Some(sentinel)) => {
+            remove_commit_sentinel(sentinel, &nonce)?;
         }
         _ => {
             return Err(format!(
@@ -1770,6 +2155,19 @@ fn scan_base_directory(root: &Path) -> Result<(BaseIndex, Vec<RetainedLink>), St
             })?;
             let display_path = relative_output_path(relative_path)?;
             let windows_key = com::windows_relative_path_key(&display_path)?;
+            if parent_key.is_empty() && is_reserved_root_control_key(&windows_key) {
+                if windows_key.eq_ignore_ascii_case(OUTPUT_TRANSACTION_OWNER) {
+                    return Err(format!(
+                        "Generated output '{}' contains a reserved transaction ownership marker",
+                        root.display()
+                    ));
+                }
+                return Err(format!(
+                    "Generated output '{}' contains a reserved transaction control entry '{}'",
+                    root.display(),
+                    display_path
+                ));
+            }
             let kind = if is_link_entry(&metadata) {
                 fs::read_link(fs_path(path)).map_err(|error| {
                     format!(
@@ -1919,10 +2317,22 @@ fn scan_stage_directory(root: &Path) -> Result<StageScan, String> {
             let path = entry.path();
             if directory == root {
                 let name = entry.file_name();
-                if name == OUTPUT_TRANSACTION_OWNER {
+                if name
+                    .to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(OUTPUT_TRANSACTION_OWNER))
+                {
+                    let meta = fs::symlink_metadata(fs_path(&path)).map_err(|error| {
+                        format!("Failed to inspect '{}': {error}", path.display())
+                    })?;
+                    if is_link_entry(&meta) || !meta.is_file() {
+                        return Err(format!(
+                            "Invalid transaction ownership marker '{}'",
+                            path.display()
+                        ));
+                    }
                     continue;
                 }
-                if name == OUTPUT_TRANSACTION_JOURNAL || name == OUTPUT_TRANSACTION_UNDO_DIR {
+                if is_reserved_transaction_entry(&name) {
                     return Err(format!(
                         "Generated stage contains reserved transaction artifact '{}'",
                         path.display()
@@ -2406,8 +2816,20 @@ fn apply_delta_journal(
     backup_dir: &Path,
     journal: &DeltaCommitJournal,
 ) -> Result<(), String> {
+    ensure_non_reparse_dir(stage_dir)?;
+    ensure_non_reparse_dir(backup_dir)?;
     let undo_dir = stage_dir.join(OUTPUT_TRANSACTION_UNDO_DIR);
-    fs::create_dir_all(&undo_dir).map_err(|e| {
+    match fs::symlink_metadata(fs_path(&undo_dir)) {
+        Ok(_) => {
+            return Err(format!(
+                "Refusing to reuse existing undo directory '{}'",
+                undo_dir.display()
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed to inspect '{}': {e}", undo_dir.display())),
+    }
+    fs::create_dir(fs_path(&undo_dir)).map_err(|e| {
         format!(
             "Failed to create undo directory '{}': {e}",
             undo_dir.display()
@@ -2757,7 +3179,20 @@ impl OutputTransaction {
         };
 
         if !had_existing_output {
+            let parent = self.final_dir.parent().unwrap_or_else(|| Path::new("."));
+            let leaf = self
+                .final_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| {
+                    format!(
+                        "Invalid generated output directory '{}'",
+                        self.final_dir.display()
+                    )
+                })?;
+            let sentinel = write_commit_sentinel(parent, leaf, &self.nonce)?;
             if let Err(error) = rename_transaction_path(&self.stage_dir, &self.final_dir) {
+                let _ = remove_commit_sentinel(&sentinel, &self.nonce);
                 let restore_error = restore_cwd(&cwd_relative).err();
                 return Err(format!(
                     "Failed to replace generated output directory '{}': {}",
@@ -2769,6 +3204,7 @@ impl OutputTransaction {
             }
             restore_cwd(&cwd_relative)?;
             remove_transaction_owner(&self.final_dir, &self.nonce)?;
+            remove_commit_sentinel(&sentinel, &self.nonce)?;
             self.committed = true;
             if let Err(error) = inject_output_transaction_failure("after_publish") {
                 return Err(format!(
@@ -2870,23 +3306,25 @@ impl OutputTransaction {
             }
 
             let journal = plan_delta_journal(&self.base_index, &stage_scan, &tombstones_snapshot);
-            let journal_path = self.stage_dir.join(OUTPUT_TRANSACTION_JOURNAL);
-            if let Err(error) = write_commit_journal(
-                &journal_path,
+            let journal_path = match write_commit_journal(
+                &self.stage_dir,
                 &CommitJournal::DeltaIntoBackup(journal.clone()),
             ) {
-                let rollback_error =
-                    rename_transaction_path(&self.backup_dir, &self.final_dir).err();
-                if rollback_error.is_none() {
-                    let _ = remove_transaction_owner(&self.final_dir, &self.nonce);
+                Ok(path) => path,
+                Err(error) => {
+                    let rollback_error =
+                        rename_transaction_path(&self.backup_dir, &self.final_dir).err();
+                    if rollback_error.is_none() {
+                        let _ = remove_transaction_owner(&self.final_dir, &self.nonce);
+                    }
+                    let restore_error = restore_cwd(&cwd_relative).err();
+                    return Err(error
+                        + &rollback_error
+                            .map(|e| format!(". Output rollback failed: {e}"))
+                            .unwrap_or_default()
+                        + &restore_error.map(|e| format!(". {e}")).unwrap_or_default());
                 }
-                let restore_error = restore_cwd(&cwd_relative).err();
-                return Err(error
-                    + &rollback_error
-                        .map(|e| format!(". Output rollback failed: {e}"))
-                        .unwrap_or_default()
-                    + &restore_error.map(|e| format!(". {e}")).unwrap_or_default());
-            }
+            };
 
             if let Err(error) = apply_delta_journal(&self.stage_dir, &self.backup_dir, &journal) {
                 let rollback_err =
@@ -2974,26 +3412,31 @@ impl OutputTransaction {
         // Mode B: UntouchedIntoStage (fresh/near-full replacement, e.g. Python clean).
         let untouched_moves =
             plan_untouched_moves_into_stage(&self.base_index, &stage_scan, &tombstones_snapshot);
-        let backup_journal_path = self.backup_dir.join(OUTPUT_TRANSACTION_JOURNAL);
-        if !untouched_moves.is_empty()
-            && let Err(error) = write_commit_journal(
-                &backup_journal_path,
+        let backup_journal_path = if !untouched_moves.is_empty() {
+            match write_commit_journal(
+                &self.backup_dir,
                 &CommitJournal::UntouchedIntoStage {
                     moves: untouched_moves.clone(),
                 },
-            )
-        {
-            let rollback_error = rename_transaction_path(&self.backup_dir, &self.final_dir).err();
-            if rollback_error.is_none() {
-                let _ = remove_transaction_owner(&self.final_dir, &self.nonce);
+            ) {
+                Ok(path) => path,
+                Err(error) => {
+                    let rollback_error =
+                        rename_transaction_path(&self.backup_dir, &self.final_dir).err();
+                    if rollback_error.is_none() {
+                        let _ = remove_transaction_owner(&self.final_dir, &self.nonce);
+                    }
+                    let restore_error = restore_cwd(&cwd_relative).err();
+                    return Err(error
+                        + &rollback_error
+                            .map(|e| format!(". Output rollback failed: {e}"))
+                            .unwrap_or_default()
+                        + &restore_error.map(|e| format!(". {e}")).unwrap_or_default());
+                }
             }
-            let restore_error = restore_cwd(&cwd_relative).err();
-            return Err(error
-                + &rollback_error
-                    .map(|e| format!(". Output rollback failed: {e}"))
-                    .unwrap_or_default()
-                + &restore_error.map(|e| format!(". {e}")).unwrap_or_default());
-        }
+        } else {
+            self.backup_dir.join(OUTPUT_TRANSACTION_JOURNAL)
+        };
 
         let mut moved_links = Vec::new();
         if let Err(error) = move_retained_links(
@@ -3195,6 +3638,20 @@ impl Drop for OutputTransaction {
             }
             if stage_safe_to_remove && self.stage_dir.exists() {
                 let _ = remove_owned_transaction_dir(&self.stage_dir, &self.nonce);
+            }
+            if let (Some(parent), Some(leaf)) = (
+                self.final_dir.parent(),
+                self.final_dir.file_name().and_then(|n| n.to_str()),
+            ) {
+                let sentinel = commit_sentinel_path(parent, leaf, &self.nonce);
+                if validate_commit_sentinel(&sentinel, &self.nonce).is_ok() {
+                    if self.final_dir.exists()
+                        && validate_transaction_owner(&self.final_dir, &self.nonce).is_ok()
+                    {
+                        let _ = remove_transaction_owner(&self.final_dir, &self.nonce);
+                    }
+                    let _ = remove_commit_sentinel(&sentinel, &self.nonce);
+                }
             }
         }
         drop(self.lock_file.take());
@@ -3481,11 +3938,7 @@ mod tests {
             }],
             created_files: vec!["brand_new/a.txt".into()],
         };
-        write_commit_journal(
-            &stage.join(OUTPUT_TRANSACTION_JOURNAL),
-            &CommitJournal::DeltaIntoBackup(journal.clone()),
-        )
-        .unwrap();
+        write_commit_journal(&stage, &CommitJournal::DeltaIntoBackup(journal.clone())).unwrap();
         apply_delta_journal(&stage, &backup, &journal).unwrap();
 
         // Simulate a partial rollback (run rollback once, verify calling it again via recovery is idempotent!)
@@ -3580,5 +4033,224 @@ mod tests {
             "payload"
         );
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn reserved_control_names_are_rejected_in_base_and_stage_including_case_and_links() {
+        // 1. Base directory containing any reserved root control name (case-insensitively,
+        // as file, directory, or symlink/reparse point) must fail closed on begin().
+        for name in [
+            OUTPUT_TRANSACTION_OWNER,
+            OUTPUT_TRANSACTION_JOURNAL,
+            ".DYNWINRT-COMMIT-JOURNAL.JSON",
+            OUTPUT_TRANSACTION_JOURNAL_TMP,
+            ".DynWinRT-Commit-Journal.TMP",
+            OUTPUT_TRANSACTION_UNDO_DIR,
+            ".DYNWINRT-UNDO",
+        ] {
+            let output = tx_test_dir("reserved-base-file");
+            fs::create_dir_all(&output).unwrap();
+            fs::write(output.join(name), "collision").unwrap();
+            let err = OutputTransaction::begin(&output)
+                .err()
+                .unwrap_or_else(|| panic!("expected rejection for base file `{name}`"));
+            assert!(
+                err.contains("reserved transaction"),
+                "unexpected error for `{name}`: {err}"
+            );
+            fs::remove_dir_all(&output).unwrap();
+
+            let output_dir = tx_test_dir("reserved-base-dir");
+            fs::create_dir_all(output_dir.join(name)).unwrap();
+            let err = OutputTransaction::begin(&output_dir)
+                .err()
+                .unwrap_or_else(|| panic!("expected rejection for base dir `{name}`"));
+            assert!(
+                err.contains("reserved transaction"),
+                "unexpected error for dir `{name}`: {err}"
+            );
+            fs::remove_dir_all(&output_dir).unwrap();
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::symlink_file;
+            let root = tx_test_dir("reserved-base-link");
+            let output = root.join("output");
+            let external = root.join("external.txt");
+            fs::create_dir_all(&output).unwrap();
+            fs::write(&external, "untouched-external").unwrap();
+            let link_path = output.join(OUTPUT_TRANSACTION_JOURNAL);
+            if symlink_file(&external, &link_path).is_ok() {
+                let err = OutputTransaction::begin(&output)
+                    .err()
+                    .expect("symlinked reserved journal name in base must fail closed");
+                assert!(err.contains("reserved transaction"), "{err}");
+                assert_eq!(fs::read_to_string(&external).unwrap(), "untouched-external");
+            }
+            // Directory junction named `.dynwinrt-undo` in base_dir must also fail closed!
+            let junc_output = root.join("junc_out");
+            let junc_target = root.join("junc_target");
+            fs::create_dir_all(&junc_output).unwrap();
+            fs::create_dir_all(&junc_target).unwrap();
+            fs::write(junc_target.join("keep.txt"), "keep").unwrap();
+            let junc = junc_output.join(OUTPUT_TRANSACTION_UNDO_DIR);
+            let status = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&junc)
+                .arg(&junc_target)
+                .output()
+                .unwrap();
+            if status.status.success() {
+                let err = OutputTransaction::begin(&junc_output)
+                    .err()
+                    .expect("junctioned reserved undo dir in base must fail closed");
+                assert!(err.contains("reserved transaction"), "{err}");
+                assert_eq!(
+                    fs::read_to_string(junc_target.join("keep.txt")).unwrap(),
+                    "keep"
+                );
+                let _ = fs::remove_dir(&junc);
+            }
+            remove_path_no_follow(&root).unwrap();
+        }
+
+        // 2. OutputView must refuse writes/mkdirs/removes/renames targeting reserved root names.
+        let output = tx_test_dir("reserved-stage-view");
+        fs::create_dir_all(&output).unwrap();
+        let tx = OutputTransaction::begin(&output).unwrap();
+        let view = tx.view();
+        for name in [
+            ".dynwinrt-transaction-owner",
+            ".DYNWINRT-TRANSACTION-OWNER",
+            ".dynwinrt-commit-journal.json",
+            ".dynwinrt-commit-journal.tmp",
+            ".dynwinrt-undo",
+            ".dynwinrt-undo/nested.txt",
+        ] {
+            assert!(view.write_str(name, "bad").is_err(), "write `{name}`");
+            assert!(view.create_dir_all(name).is_err(), "mkdir `{name}`");
+            assert!(view.remove_file(name).is_err(), "remove `{name}`");
+        }
+        drop(view);
+        drop(tx);
+        fs::remove_dir_all(&output).unwrap();
+    }
+
+    #[test]
+    fn truncated_temp_journal_recovers_cleanly_and_reparse_journal_is_rejected() {
+        // 1. Truncated `.dynwinrt-commit-journal.tmp` alongside intact backup_dir recovers cleanly.
+        let output = tx_test_dir("truncated-tmp-journal");
+        let parent = output.parent().unwrap();
+        let leaf = output.file_name().unwrap().to_string_lossy();
+        let nonce = "truncated-tmp";
+        let stage = parent.join(format!(".{leaf}.dynwinrt-stage-{nonce}"));
+        let backup = parent.join(format!(".{leaf}.dynwinrt-backup-{nonce}"));
+
+        fs::create_dir_all(&output).unwrap();
+        fs::write(output.join("existing.js"), "original-bytes\n").unwrap();
+        let before = snapshot_files(&output);
+
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(stage.join("existing.js"), "staged-bytes\n").unwrap();
+        write_transaction_owner(&stage, nonce).unwrap();
+        write_transaction_owner(&output, nonce).unwrap();
+        fs::rename(&output, &backup).unwrap();
+
+        // Simulate crash mid-journal-write: partial temp journal files exist, no final journal.
+        fs::write(
+            stage.join(OUTPUT_TRANSACTION_JOURNAL_TMP),
+            "{\"mode\":\"delta",
+        )
+        .unwrap();
+        fs::write(backup.join(OUTPUT_TRANSACTION_JOURNAL_TMP), "{\"mode\":").unwrap();
+
+        let recovered = OutputTransaction::begin(&output).unwrap();
+        assert!(!stage.exists());
+        assert!(!backup.exists());
+        drop(recovered);
+        assert_eq!(snapshot_files(&output), before);
+        assert!(!output.join(OUTPUT_TRANSACTION_JOURNAL_TMP).exists());
+
+        // 2. Journal containing unsafe or reserved paths fails closed during validation.
+        let bad_dir = tx_test_dir("bad-journal-paths");
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(
+            bad_dir.join(OUTPUT_TRANSACTION_JOURNAL),
+            r#"{"mode":"untouched_into_stage","moves":["../escape.txt"]}"#,
+        )
+        .unwrap();
+        assert!(read_commit_journal(&bad_dir.join(OUTPUT_TRANSACTION_JOURNAL)).is_err());
+
+        fs::write(
+            bad_dir.join(OUTPUT_TRANSACTION_JOURNAL),
+            r#"{"mode":"untouched_into_stage","moves":[".dynwinrt-transaction-owner"]}"#,
+        )
+        .unwrap();
+        assert!(read_commit_journal(&bad_dir.join(OUTPUT_TRANSACTION_JOURNAL)).is_err());
+
+        fs::remove_dir_all(&output).unwrap();
+        fs::remove_dir_all(&bad_dir).unwrap();
+    }
+
+    #[test]
+    fn first_publish_interrupt_windows_recover_cleanly_while_foreign_marker_fails_closed() {
+        // 1. Crash AFTER rename(stage_dir, final_dir) and BEFORE removing owner marker on first publish.
+        let output = tx_test_dir("first-publish-after-rename");
+        let parent = output.parent().unwrap();
+        let leaf = output.file_name().unwrap().to_string_lossy();
+        let nonce = "first-publish-crash";
+        fs::create_dir_all(&output).unwrap();
+        fs::write(output.join("published.js"), "complete-output\n").unwrap();
+        write_transaction_owner(&output, nonce).unwrap();
+        let sentinel = write_commit_sentinel(parent, &leaf, nonce).unwrap();
+
+        let tx = OutputTransaction::begin(&output).unwrap();
+        assert!(!sentinel.exists(), "commit sentinel must be cleaned up");
+        assert!(
+            !transaction_owner_path(&output).exists(),
+            "owner marker must be stripped on recovery"
+        );
+        assert_eq!(
+            tx.view().read_to_string("published.js").unwrap(),
+            "complete-output\n"
+        );
+        drop(tx);
+        assert_eq!(
+            fs::read_to_string(output.join("published.js")).unwrap(),
+            "complete-output\n"
+        );
+        fs::remove_dir_all(&output).unwrap();
+
+        // 2. Crash AFTER writing commit sentinel and BEFORE rename(stage_dir, final_dir).
+        let output2 = tx_test_dir("first-publish-before-rename");
+        let parent2 = output2.parent().unwrap();
+        let leaf2 = output2.file_name().unwrap().to_string_lossy();
+        let nonce2 = "first-publish-pre-rename";
+        let stage2 = parent2.join(format!(".{leaf2}.dynwinrt-stage-{nonce2}"));
+        fs::create_dir_all(&stage2).unwrap();
+        fs::write(stage2.join("uncommitted.js"), "not-published\n").unwrap();
+        write_transaction_owner(&stage2, nonce2).unwrap();
+        let sentinel2 = write_commit_sentinel(parent2, &leaf2, nonce2).unwrap();
+
+        let tx2 = OutputTransaction::begin(&output2).unwrap();
+        assert!(!stage2.exists());
+        assert!(!sentinel2.exists());
+        assert!(!output2.exists());
+        drop(tx2);
+
+        // 3. Foreign `.dynwinrt-transaction-owner` with NO matching sentinel MUST still fail closed!
+        let output3 = tx_test_dir("foreign-owner-marker");
+        fs::create_dir_all(&output3).unwrap();
+        fs::write(output3.join("data.js"), "user\n").unwrap();
+        write_transaction_owner(&output3, "foreign-nonce").unwrap();
+        let err = OutputTransaction::begin(&output3)
+            .err()
+            .expect("foreign owner marker without sentinel must fail closed");
+        assert!(
+            err.contains("reserved transaction ownership marker"),
+            "{err}"
+        );
+        fs::remove_dir_all(&output3).unwrap();
     }
 }

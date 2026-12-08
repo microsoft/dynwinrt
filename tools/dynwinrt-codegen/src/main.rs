@@ -399,6 +399,7 @@ enum BatchSelection {
         namespaces: Vec<String>,
         classes: Vec<(String, String)>,
         namespace_mode: bool,
+        from_spec: bool,
     },
 }
 
@@ -493,6 +494,7 @@ fn read_batch_spec_file(path: &str) -> Result<BatchSelection, String> {
         namespaces,
         classes,
         namespace_mode,
+        from_spec: true,
     })
 }
 
@@ -523,6 +525,7 @@ fn resolve_batch_selection(
                 namespaces: Vec::new(),
                 classes,
                 namespace_mode: false,
+                from_spec: false,
             })
         }
         ([], Some(cls_arg)) => {
@@ -535,12 +538,14 @@ fn resolve_batch_selection(
                 namespaces: Vec::new(),
                 classes,
                 namespace_mode: false,
+                from_spec: false,
             })
         }
         (_, None) => Ok(BatchSelection::Explicit {
             namespaces,
             classes: Vec::new(),
             namespace_mode: true,
+            from_spec: false,
         }),
     }
 }
@@ -836,35 +841,39 @@ fn run() -> Result<(), String> {
                 }
             }
             let mut python_namespace_summary = None;
-            let (requested_namespaces, class_requests, is_namespace_mode) = match batch_selection {
-                BatchSelection::AllNonWindowsNamespaces => {
-                    let all_ns = if let Some(session) = get_metadata_session() {
-                        session.list_namespaces()
-                    } else {
-                        meta::list_namespaces(&winmd)
-                    };
-                    let filtered: Vec<String> = all_ns
-                        .into_iter()
-                        .filter(|ns| !ns.starts_with("Windows.") && !ref_namespaces.contains(ns))
-                        .collect();
-                    if filtered.is_empty() {
-                        return Err(
-                            "No non-Windows namespaces found. Use --namespace to specify one."
-                                .into(),
-                        );
+            let (requested_namespaces, class_requests, is_namespace_mode, from_spec) =
+                match batch_selection {
+                    BatchSelection::AllNonWindowsNamespaces => {
+                        let all_ns = if let Some(session) = get_metadata_session() {
+                            session.list_namespaces()
+                        } else {
+                            meta::list_namespaces(&winmd)
+                        };
+                        let filtered: Vec<String> = all_ns
+                            .into_iter()
+                            .filter(|ns| {
+                                !ns.starts_with("Windows.") && !ref_namespaces.contains(ns)
+                            })
+                            .collect();
+                        if filtered.is_empty() {
+                            return Err(
+                                "No non-Windows namespaces found. Use --namespace to specify one."
+                                    .into(),
+                            );
+                        }
+                        eprintln!("Discovered {} namespace(s) to generate:", filtered.len());
+                        for ns in &filtered {
+                            eprintln!("  {}", ns);
+                        }
+                        (filtered, Vec::new(), true, false)
                     }
-                    eprintln!("Discovered {} namespace(s) to generate:", filtered.len());
-                    for ns in &filtered {
-                        eprintln!("  {}", ns);
-                    }
-                    (filtered, Vec::new(), true)
-                }
-                BatchSelection::Explicit {
-                    namespaces,
-                    classes,
-                    namespace_mode,
-                } => (namespaces, classes, namespace_mode),
-            };
+                    BatchSelection::Explicit {
+                        namespaces,
+                        classes,
+                        namespace_mode,
+                        from_spec,
+                    } => (namespaces, classes, namespace_mode, from_spec),
+                };
 
             let first_com_for_win32 = |ns: &str| {
                 if let Some(session) = get_metadata_session() {
@@ -894,6 +903,25 @@ fn run() -> Result<(), String> {
                         ));
                     }
                     winrt_namespaces.push(ns.clone());
+                }
+            }
+
+            // Fail closed on unknown/typoed WinRT namespaces before modifying or
+            // cleaning any existing output (covers all WinMD TypeDef namespaces,
+            // including pure-struct/enum/delegate/interface/class namespaces).
+            if !winrt_namespaces.is_empty() {
+                let known_namespaces: HashSet<String> =
+                    if let Some(session) = get_metadata_session() {
+                        session.list_namespaces().into_iter().collect()
+                    } else {
+                        meta::list_namespaces(&winmd).into_iter().collect()
+                    };
+                for ns in &winrt_namespaces {
+                    if !known_namespaces.contains(ns) {
+                        return Err(format!(
+                            "Namespace `{ns}` not found in loaded metadata ({winmd})"
+                        ));
+                    }
                 }
             }
 
@@ -1454,7 +1482,16 @@ fn run() -> Result<(), String> {
                     .iter()
                     .filter_map(|output| output.no_callable_error.clone())
                     .collect::<Vec<_>>();
-                if bootstrap.is_some() && !no_callable_errors.is_empty() {
+                // Preserve legacy single-target Classic COM report-only persistence ONLY
+                // when generating a single COM target without `--spec` or WinAppSDK
+                // bootstrap. In batch mode (`--spec` or multi-target invocations), fail
+                // closed without committing any partial output across domains.
+                let allow_report_only_com_commit = bootstrap.is_none()
+                    && !from_spec
+                    && !has_winrt_selection
+                    && win32_namespaces.is_empty()
+                    && class_requests.len() == 1;
+                if !no_callable_errors.is_empty() && !allow_report_only_com_commit {
                     return Err(no_callable_errors.join("\n"));
                 }
                 if !has_winrt_selection {
@@ -1483,17 +1520,6 @@ fn run() -> Result<(), String> {
                         transaction.commit()?;
                     }
                     return Ok(());
-                }
-                if !no_callable_errors.is_empty() {
-                    if !dry_run {
-                        finalize_com_generation_view(&output_view)?;
-                    }
-                    drop(com_view);
-                    drop(output_view);
-                    if let Some(transaction) = output_transaction.take() {
-                        transaction.commit()?;
-                    }
-                    return Err(no_callable_errors.join("\n"));
                 }
             }
 
