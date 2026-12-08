@@ -505,12 +505,24 @@ def _dynwinrt_span_ticks(value):
         return _dynwinrt_raw_timedelta_ticks(value)
     return None
 
-def _dynwinrt_span_result(ticks):
+def _dynwinrt_datetime_diff_result(ticks):
     if _WINRT_I64_MIN <= ticks <= _WINRT_I64_MAX:
         return _dynwinrt_ticks_to_timedelta(ticks)
     return _timedelta(microseconds=_dynwinrt_ticks_to_microseconds(ticks))
 
+def _dynwinrt_is_fold_ambiguous(value):
+    if type(value.tzinfo) is _timezone:
+        return False
+    return value.replace(fold=0).utcoffset() != value.replace(fold=1).utcoffset()
+
 class WinRTTimeSpan(_timedelta):
+    '''A ``datetime.timedelta`` subclass preserving exact signed 64-bit WinRT 100ns ticks.
+
+    Arithmetic on ``WinRTTimeSpan`` stays tick-exact and raises ``OverflowError``
+    if the result exceeds signed 64-bit ticks. Because CPython's ``datetime``
+    handles ``timedelta`` subclasses directly, use ``WinRTDateTime.from_datetime(dt) +/- ts``
+    (or ``.duration`` ticks) when exact 100ns arithmetic with a plain ``datetime`` is needed.
+    '''
     __slots__ = ('_duration',)
 
     def __new__(cls, duration=0):
@@ -535,34 +547,34 @@ class WinRTTimeSpan(_timedelta):
         other_ticks = _dynwinrt_span_ticks(other)
         if other_ticks is None:
             return NotImplemented
-        return _dynwinrt_span_result(self._duration + other_ticks)
+        return _dynwinrt_ticks_to_timedelta(self._duration + other_ticks)
 
     def __radd__(self, other):
         other_ticks = _dynwinrt_span_ticks(other)
         if other_ticks is None:
             return NotImplemented
-        return _dynwinrt_span_result(other_ticks + self._duration)
+        return _dynwinrt_ticks_to_timedelta(other_ticks + self._duration)
 
     def __sub__(self, other):
         other_ticks = _dynwinrt_span_ticks(other)
         if other_ticks is None:
             return NotImplemented
-        return _dynwinrt_span_result(self._duration - other_ticks)
+        return _dynwinrt_ticks_to_timedelta(self._duration - other_ticks)
 
     def __rsub__(self, other):
         other_ticks = _dynwinrt_span_ticks(other)
         if other_ticks is None:
             return NotImplemented
-        return _dynwinrt_span_result(other_ticks - self._duration)
+        return _dynwinrt_ticks_to_timedelta(other_ticks - self._duration)
 
     def __neg__(self):
-        return _dynwinrt_span_result(-self._duration)
+        return _dynwinrt_ticks_to_timedelta(-self._duration)
 
     def __pos__(self):
-        return _dynwinrt_span_result(self._duration)
+        return _dynwinrt_ticks_to_timedelta(self._duration)
 
     def __abs__(self):
-        return _dynwinrt_span_result(abs(self._duration))
+        return _dynwinrt_ticks_to_timedelta(abs(self._duration))
 
     def __repr__(self):
         return f'WinRTTimeSpan({self._duration})'
@@ -577,6 +589,12 @@ WinRTTimeSpan.MIN = WinRTTimeSpan(_WINRT_I64_MIN)
 WinRTTimeSpan.MAX = WinRTTimeSpan(_WINRT_I64_MAX)
 
 class WinRTDateTime(_datetime):
+    '''A UTC ``datetime.datetime`` subclass preserving exact signed 64-bit WinRT 100ns ticks.
+
+    Represents sub-microsecond timestamps and out-of-range WinRT ``DateTime`` sentinels
+    (outside Python years ``1..9999``). Use ``WinRTDateTime.from_datetime(dt) +/- ts`` for
+    tick-exact 100ns arithmetic with ``WinRTTimeSpan``.
+    '''
     __slots__ = ('_universal_time', '_out_of_range')
 
     def __new__(cls, universal_time=0):
@@ -643,6 +661,8 @@ class WinRTDateTime(_datetime):
         if pair == 'delegate':
             return _datetime.__eq__(self, other)
         if pair == 'naive':
+            return False
+        if not isinstance(other, WinRTDateTime) and _dynwinrt_is_fold_ambiguous(other):
             return False
         return pair[0] == pair[1]
 
@@ -744,14 +764,14 @@ class WinRTDateTime(_datetime):
         if isinstance(other, _datetime):
             if other.utcoffset() is None:
                 raise TypeError(\"can't subtract offset-naive and offset-aware datetimes\")
-            return _dynwinrt_span_result(self._universal_time - _dynwinrt_datetime_to_ticks(other))
+            return _dynwinrt_datetime_diff_result(self._universal_time - _dynwinrt_datetime_to_ticks(other))
         return NotImplemented
 
     def __rsub__(self, other):
         if isinstance(other, _datetime):
             if other.utcoffset() is None:
                 raise TypeError(\"can't subtract offset-naive and offset-aware datetimes\")
-            return _dynwinrt_span_result(_dynwinrt_datetime_to_ticks(other) - self._universal_time)
+            return _dynwinrt_datetime_diff_result(_dynwinrt_datetime_to_ticks(other) - self._universal_time)
         return NotImplemented
 
     def __repr__(self):

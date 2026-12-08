@@ -5794,11 +5794,26 @@ impl DynWinRTArray {
 
 const STRUCT_MUTATION_IN_PROGRESS_ERR: &str = "DynWinRTStruct cannot be accessed, mutated, or released while another field mutation is in progress";
 
-struct StructMutationGuard(Arc<AtomicBool>);
+struct StructMutationGuard {
+    state: Arc<Mutex<DynWinRTStructState>>,
+    armed: bool,
+}
+
+impl StructMutationGuard {
+    fn disarm(&mut self, state: &mut DynWinRTStructState) {
+        if self.armed {
+            state.mutation_in_progress = false;
+            self.armed = false;
+        }
+    }
+}
 
 impl Drop for StructMutationGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        if self.armed {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.mutation_in_progress = false;
+        }
     }
 }
 
@@ -5806,28 +5821,25 @@ struct DynWinRTStructState {
     data: Option<Arc<dynwinrt::ValueTypeData>>,
     owner: Option<NativeOwner>,
     release_any_thread: bool,
+    mutation_in_progress: bool,
 }
 
 #[pyclass(frozen, weakref)]
 pub struct DynWinRTStruct {
-    state: Mutex<DynWinRTStructState>,
-    mutating: Arc<AtomicBool>,
+    state: Arc<Mutex<DynWinRTStructState>>,
 }
 
-// Interior Mutex serializes state access cleanly across free-threaded Python
-// threads, detached field mutations hold an exclusive AtomicBool lease, and
-// non-agile COM field access stays on its creating thread; a foreign Drop
-// quarantines such fields without Release. Native payloads are held in an Arc
-// so COM AddRef/Release never execute while the Mutex is held.
+// Interior Mutex serializes state access and the mutation_in_progress lease
+// atomically across free-threaded Python threads; non-agile COM field access
+// stays on its creating thread and a foreign Drop quarantines such fields
+// without Release. Native payloads are held in an Arc so COM AddRef/Release
+// never execute while the Mutex is held.
 unsafe impl Send for DynWinRTStruct {}
 unsafe impl Sync for DynWinRTStruct {}
 
 impl Drop for DynWinRTStruct {
     fn drop(&mut self) {
-        let state = self
-            .state
-            .get_mut()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if state
             .data
             .as_ref()
@@ -5843,12 +5855,12 @@ impl Drop for DynWinRTStruct {
 impl DynWinRTStruct {
     fn new(data: Option<dynwinrt::ValueTypeData>, owner: Option<NativeOwner>, agile: bool) -> Self {
         Self {
-            state: Mutex::new(DynWinRTStructState {
+            state: Arc::new(Mutex::new(DynWinRTStructState {
                 data: data.map(Arc::new),
                 owner,
                 release_any_thread: agile,
-            }),
-            mutating: Arc::new(AtomicBool::new(false)),
+                mutation_in_progress: false,
+            })),
         }
     }
 
@@ -5858,23 +5870,28 @@ impl DynWinRTStruct {
             .map_err(|_| PyRuntimeError::new_err("DynWinRTStruct state is poisoned"))
     }
 
-    fn ensure_not_mutating(&self) -> PyResult<()> {
-        if self.mutating.load(Ordering::Acquire) {
+    fn ensure_not_mutating_state(state: &DynWinRTStructState) -> PyResult<()> {
+        if state.mutation_in_progress {
             return Err(PyRuntimeError::new_err(STRUCT_MUTATION_IN_PROGRESS_ERR));
         }
         Ok(())
     }
 
-    fn acquire_mutation_guard(&self) -> PyResult<StructMutationGuard> {
-        self.mutating
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| StructMutationGuard(Arc::clone(&self.mutating)))
-            .map_err(|_| PyRuntimeError::new_err(STRUCT_MUTATION_IN_PROGRESS_ERR))
+    fn acquire_mutation_guard_locked(
+        &self,
+        state: &mut DynWinRTStructState,
+    ) -> PyResult<StructMutationGuard> {
+        Self::ensure_not_mutating_state(state)?;
+        state.mutation_in_progress = true;
+        Ok(StructMutationGuard {
+            state: Arc::clone(&self.state),
+            armed: true,
+        })
     }
 
     fn snapshot_data(&self) -> PyResult<Arc<dynwinrt::ValueTypeData>> {
-        self.ensure_not_mutating()?;
         let state = self.lock_state()?;
+        Self::ensure_not_mutating_state(&state)?;
         ensure_native_access_thread(state.owner, state.release_any_thread, "DynWinRTStruct")?;
         state
             .data
@@ -5893,8 +5910,8 @@ impl DynWinRTStruct {
         f: impl FnOnce(&mut dynwinrt::ValueTypeData) -> PyResult<T>,
     ) -> PyResult<T> {
         let contended = {
-            self.ensure_not_mutating()?;
             let mut state = self.lock_state()?;
+            Self::ensure_not_mutating_state(&state)?;
             ensure_native_access_thread(state.owner, state.release_any_thread, "DynWinRTStruct")?;
             let arc = state
                 .data
@@ -5913,15 +5930,17 @@ impl DynWinRTStruct {
             }
             // COM-bearing struct with a concurrent reader holding an Arc snapshot: clone and
             // mutate outside the lock so COM AddRef/Release never run while holding the Mutex.
-            let guard = self.acquire_mutation_guard()?;
-            (Arc::clone(arc), guard)
+            let arc_clone = Arc::clone(arc);
+            let guard = self.acquire_mutation_guard_locked(&mut state)?;
+            (arc_clone, guard)
         };
-        let (arc, _guard) = contended;
+        let (arc, mut guard) = contended;
         let mut working = (*arc).clone();
         drop(arc);
         let output = f(&mut working)?;
         let old = {
             let mut state = self.lock_state()?;
+            guard.disarm(&mut state);
             if state.data.is_none() {
                 return Err(released_native_container_error("DynWinRTStruct"));
             }
@@ -5958,6 +5977,14 @@ impl DynWinRTStruct {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .release_any_thread
+    }
+
+    #[cfg(test)]
+    fn is_mutating_flag(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .mutation_in_progress
     }
 
     #[cfg(test)]
@@ -6180,17 +6207,17 @@ impl DynWinRTStruct {
         // `slf` as `value` does not trip `slf`'s own lease before validation.
         slf.get().with_data(|_| Ok(()))?;
         let nested = value.get().with_data(|data| Ok(data.clone()))?;
-        let (working_arc, foreign_thread, _mutation_guard) = {
+        let (working_arc, foreign_thread, mut mutation_guard) = {
             let receiver = slf.get();
-            receiver.ensure_not_mutating()?;
-            let state = receiver.lock_state()?;
+            let mut state = receiver.lock_state()?;
+            Self::ensure_not_mutating_state(&state)?;
             ensure_native_access_thread(state.owner, state.release_any_thread, "DynWinRTStruct")?;
             let data = state
                 .data
                 .as_ref()
                 .map(Arc::clone)
                 .ok_or_else(|| released_native_container_error("DynWinRTStruct"))?;
-            let guard = receiver.acquire_mutation_guard()?;
+            let guard = receiver.acquire_mutation_guard_locked(&mut state)?;
             let foreign = state
                 .owner
                 .is_some_and(|owner| owner != NativeOwner::current());
@@ -6228,6 +6255,7 @@ impl DynWinRTStruct {
         };
         let (old, result) = {
             let mut state = slf.get().lock_state()?;
+            mutation_guard.disarm(&mut state);
             if state.data.is_none() {
                 return Err(released_native_container_error("DynWinRTStruct"));
             }
@@ -6282,17 +6310,17 @@ impl DynWinRTStruct {
                 ));
             }
         };
-        let (working_arc, foreign_thread, _mutation_guard) = {
+        let (working_arc, foreign_thread, mut mutation_guard) = {
             let receiver = slf.get();
-            receiver.ensure_not_mutating()?;
-            let state = receiver.lock_state()?;
+            let mut state = receiver.lock_state()?;
+            Self::ensure_not_mutating_state(&state)?;
             ensure_native_access_thread(state.owner, state.release_any_thread, "DynWinRTStruct")?;
             let data = state
                 .data
                 .as_ref()
                 .map(Arc::clone)
                 .ok_or_else(|| released_native_container_error("DynWinRTStruct"))?;
-            let guard = receiver.acquire_mutation_guard()?;
+            let guard = receiver.acquire_mutation_guard_locked(&mut state)?;
             let foreign = state
                 .owner
                 .is_some_and(|owner| owner != NativeOwner::current());
@@ -6328,6 +6356,7 @@ impl DynWinRTStruct {
         };
         let (old, result) = {
             let mut state = slf.get().lock_state()?;
+            mutation_guard.disarm(&mut state);
             if state.data.is_none() {
                 return Err(released_native_container_error("DynWinRTStruct"));
             }
@@ -6362,8 +6391,8 @@ impl DynWinRTStruct {
 
     fn release(&self) -> PyResult<()> {
         let old = {
-            self.ensure_not_mutating()?;
             let mut state = self.lock_state()?;
+            Self::ensure_not_mutating_state(&state)?;
             ensure_native_owner_thread(state.owner, state.release_any_thread, "DynWinRTStruct")?;
             state.data.take()
         };
@@ -7778,7 +7807,7 @@ pub(crate) mod tests {
 
             Python::attach(|py| {
                 let bound = target.bind(py);
-                assert!(!bound.get().mutating.load(Ordering::Acquire));
+                assert!(!bound.get().is_mutating_flag());
                 assert_eq!(bound.get().get_i32(1).unwrap(), 7);
                 bound.get().set_i32(1, 99).unwrap();
                 assert_eq!(bound.get().get_i32(1).unwrap(), 99);
@@ -7855,7 +7884,7 @@ pub(crate) mod tests {
 
             Python::attach(|py| {
                 let bound = outer.bind(py);
-                assert!(!bound.get().mutating.load(Ordering::Acquire));
+                assert!(!bound.get().is_mutating_flag());
                 assert!(bound.get().is_agile_flag());
                 assert_eq!(bound.get().get_i32(1).unwrap(), 21);
                 bound.get().set_i32(1, 77).unwrap();
@@ -10843,6 +10872,75 @@ state = {
                 0,
                 "concurrent _attach_composition_gc + release must never leak linked_live_count"
             );
+        }
+    }
+
+    #[test]
+    fn struct_mutation_lease_excludes_fast_path_under_same_state_lock() {
+        use std::sync::Barrier;
+
+        Python::initialize();
+        let st_type = TABLE.struct_type(
+            "Tests.AtomicStructLease",
+            &[TABLE.object(), TABLE.i32_type()],
+        );
+        for iter in 0..32 {
+            let (st, null_val) = Python::attach(|py| {
+                let st = Py::new(
+                    py,
+                    DynWinRTStruct::new(Some(st_type.default_value()), None, true),
+                )
+                .unwrap();
+                st.get().set_i32(1, 100).unwrap();
+                let null_val = Py::new(py, DynWinRTValue::new(dynwinrt::WinRTValue::Null)).unwrap();
+                (st, null_val)
+            });
+
+            // Hold a real mutation guard acquired under the state lock and prove
+            // fast-path set_i32, get_i32, and release all fail closed atomically
+            // without losing updates when the lease is released.
+            let guard = {
+                let mut state = st.get().lock_state().unwrap();
+                st.get().acquire_mutation_guard_locked(&mut state).unwrap()
+            };
+            assert!(st.get().is_mutating_flag());
+            assert!(st.get().set_i32(1, 999).is_err());
+            assert!(st.get().get_i32(1).is_err());
+            assert!(st.get().release().is_err());
+            drop(guard);
+            assert!(!st.get().is_mutating_flag());
+            assert_eq!(st.get().get_i32(1).unwrap(), 100);
+
+            // Race fast-path set_i32 against detached set_object: if set_i32 returns Ok,
+            // it must either run strictly before set_object's snapshot or strictly after
+            // set_object's commit — never silently clobbered!
+            let (st_a, st_b, null_b) =
+                Python::attach(|py| (st.clone_ref(py), st.clone_ref(py), null_val.clone_ref(py)));
+            let barrier = Arc::new(Barrier::new(2));
+            let b1 = Arc::clone(&barrier);
+            let target_val = 200 + iter;
+            let t1 = std::thread::spawn(move || {
+                b1.wait();
+                st_a.get().set_i32(1, target_val).is_ok()
+            });
+            let b2 = Arc::clone(&barrier);
+            let t2 = std::thread::spawn(move || {
+                b2.wait();
+                Python::attach(|py| {
+                    DynWinRTStruct::set_object(st_b.bind(py), 0, null_b.bind(py)).is_ok()
+                })
+            });
+            let fast_ok = t1.join().unwrap();
+            let detached_ok = t2.join().unwrap();
+            assert!(fast_ok || detached_ok);
+            if fast_ok {
+                assert_eq!(
+                    st.get().get_i32(1).unwrap(),
+                    target_val,
+                    "successful fast-path set_i32 must never be clobbered by concurrent set_object"
+                );
+            }
+            st.get().release().unwrap();
         }
     }
 }

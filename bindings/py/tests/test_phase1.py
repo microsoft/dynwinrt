@@ -2624,12 +2624,17 @@ def test_winrt_datetime_and_timespan_tick_exact_arithmetic_and_boundary_hashing(
     dt_minus = dt1 - timedelta(microseconds=1)
     assert isinstance(dt_minus, WinRTDateTime) and dt_minus.universal_time == -9
 
+    # Tick-exact WinRTDateTime +/- WinRTTimeSpan in both operand orders.
     dt_aligned = dt1 + WinRTTimeSpan(9)
     assert type(dt_aligned) is datetime
     assert dt_aligned == datetime(1601, 1, 1, 0, 0, 0, 1, tzinfo=timezone.utc)
     dt_raligned = WinRTTimeSpan(9) + dt1
     assert type(dt_raligned) is datetime
     assert dt_raligned == datetime(1601, 1, 1, 0, 0, 0, 1, tzinfo=timezone.utc)
+    dt_sub_ts = WinRTDateTime(10) - WinRTTimeSpan(3)
+    assert isinstance(dt_sub_ts, WinRTDateTime) and dt_sub_ts.universal_time == 7
+    dt_from_plain = WinRTDateTime.from_datetime(epoch) + WinRTTimeSpan(1)
+    assert isinstance(dt_from_plain, WinRTDateTime) and dt_from_plain.universal_time == 1
 
     # Tick-exact WinRTDateTime - datetime (both operand orders).
     span_pos = WinRTDateTime(7) - epoch
@@ -2656,9 +2661,17 @@ def test_winrt_datetime_and_timespan_tick_exact_arithmetic_and_boundary_hashing(
     assert isinstance(+WinRTTimeSpan(7), WinRTTimeSpan) and (+WinRTTimeSpan(7)).duration == 7
     assert isinstance(abs(WinRTTimeSpan(-7)), WinRTTimeSpan) and abs(WinRTTimeSpan(-7)).duration == 7
 
-    # Sentinel overflow handling on arithmetic.
-    assert isinstance(-WinRTTimeSpan.MIN, timedelta)
-    assert isinstance(WinRTTimeSpan.MAX + timedelta(seconds=1), timedelta)
+    # Sentinel overflow handling raises OverflowError explicitly (no silent rounding).
+    with pytest.raises(OverflowError):
+        _ = -WinRTTimeSpan.MIN
+    with pytest.raises(OverflowError):
+        _ = abs(WinRTTimeSpan.MIN)
+    with pytest.raises(OverflowError):
+        _ = WinRTTimeSpan.MAX + WinRTTimeSpan(2)
+    with pytest.raises(OverflowError):
+        _ = WinRTTimeSpan.MAX + timedelta(seconds=1)
+    with pytest.raises(OverflowError):
+        _ = WinRTTimeSpan.MIN - WinRTTimeSpan(1)
     with pytest.raises(OverflowError):
         _ = WinRTDateTime.MAX + timedelta(seconds=1)
     with pytest.raises(OverflowError):
@@ -2685,6 +2698,39 @@ def test_winrt_datetime_and_timespan_tick_exact_arithmetic_and_boundary_hashing(
         # Sub-microsecond neighbor in the boundary strip must NOT compare equal to dt.
         sub_neighbor = WinRTDateTime(wdt.universal_time - 1)
         assert sub_neighbor != dt and dt != sub_neighbor
+
+    # Fold-dependent tzinfo (PEP 495) must NOT compare equal across zones to WinRTDateTime
+    # at either datetime.min or datetime.max, preserving a == b => hash(a) == hash(b).
+    from datetime import tzinfo as _tzinfo
+
+    class FoldTZ(_tzinfo):
+        def __init__(self, sign):
+            self._sign = sign
+
+        def utcoffset(self, dt):
+            hours = 2 if (dt is not None and dt.fold) else 1
+            return timedelta(hours=self._sign * hours)
+
+        def dst(self, dt):
+            return timedelta(0)
+
+        def tzname(self, dt):
+            return "FOLD"
+
+    for base_dt, sign in ((datetime.min, 1), (datetime.max, -1)):
+        tz = FoldTZ(sign)
+        for fold in (0, 1):
+            fold_dt = base_dt.replace(tzinfo=tz, fold=fold)
+            wdt = WinRTDateTime.from_datetime(fold_dt)
+            assert wdt.out_of_range is True
+            assert (wdt == fold_dt) is False
+            assert (fold_dt == wdt) is False
+            assert (wdt != fold_dt) is True
+            assert (fold_dt != wdt) is True
+            assert wdt not in {fold_dt}
+            assert fold_dt not in {wdt}
+            d = {fold_dt: "fold", wdt: "winrt"}
+            assert d[fold_dt] == "fold" and d[wdt] == "winrt"
 
 
 def test_concurrent_agile_value_and_container_access_with_release():
