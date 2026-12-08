@@ -59,8 +59,9 @@ package.
 | `--winmd PATH[;PATH...]` | Metadata file paths. Sibling `.winmd` files are discovered automatically. The Windows SDK is auto-detected when no input supplies `Windows.*` metadata. |
 | `--winmd-list FILE` | Newline-separated metadata paths to emit; blank lines and `#` comments are ignored. |
 | `--folder DIR` | Load every `.winmd` file directly inside a directory. |
-| `--namespace NS` | Generate one namespace. Without it, generate all non-`Windows.*` namespaces in the input. |
-| `--class-name NAME[,NAME...]` | Generate specific classes, public interfaces, non-generic WinRT delegates, or native `Apis` containers. Use fully qualified names, or unqualified names together with `--namespace`. |
+| `--namespace NS` | Generate one or more namespaces. Repeat `--namespace` (or pass a comma-separated list) to generate multiple namespaces in one batch invocation. Without `--namespace`, `--class-name`, or `--spec`, generate all non-`Windows.*` namespaces in the input. |
+| `--class-name NAME[,NAME...]` | Generate specific classes, public interfaces, non-generic WinRT delegates, or native `Apis` containers. Use fully qualified names, or unqualified names together with a single `--namespace`. Cannot be combined with multiple `--namespace` values. |
+| `--spec FILE` | Path to a JSON batch manifest (`{"version": 1, "namespaces": [...], "classes": [...]}`) selecting multiple namespaces and/or fully qualified classes in one shared-session, single-transaction invocation. Conflicts with `--namespace` and `--class-name`. |
 | `--ref PATH[;PATH...]` | Metadata used only for type resolution. Sibling discovery is disabled for references. |
 | `--ref-list FILE` | Newline-separated reference metadata paths; blank lines and `#` comments are ignored. |
 | `--lang js\|py` | `js` emits CommonJS `.js`, an ESM facade, and `.d.ts` files (default); `py` emits `.py`, `.pyi`, and `py.typed`. |
@@ -81,6 +82,32 @@ Generate two Windows SDK classes as JavaScript and TypeScript:
 dynwinrt-codegen generate `
   --namespace Windows.Storage `
   --class-name StorageFile,StorageFolder `
+  --output .\generated
+```
+
+Generate multiple Windows SDK namespaces in a single invocation (sharing one metadata session and one atomic output transaction):
+
+```powershell
+dynwinrt-codegen generate `
+  --namespace Windows.Foundation `
+  --namespace Windows.Storage `
+  --namespace Windows.Globalization `
+  --output .\generated
+```
+
+Or drive a multi-target batch (including mixed namespaces and fully qualified classes) from a JSON `--spec` file:
+
+```json
+{
+  "version": 1,
+  "namespaces": ["Windows.Foundation", "Windows.Storage"],
+  "classes": ["Windows.Data.Xml.Dom.XmlDocument"]
+}
+```
+
+```powershell
+dynwinrt-codegen generate `
+  --spec .\targets.json `
   --output .\generated
 ```
 
