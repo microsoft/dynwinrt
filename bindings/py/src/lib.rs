@@ -577,6 +577,50 @@ class WinRTTimeSpan(_timedelta):
     def __abs__(self):
         return _dynwinrt_ticks_to_timedelta(abs(self._duration))
 
+    def __bool__(self):
+        return self._duration != 0
+
+    def __eq__(self, other):
+        other_ticks = _dynwinrt_span_ticks(other)
+        if other_ticks is None:
+            return NotImplemented
+        return self._duration == other_ticks
+
+    def __ne__(self, other):
+        other_ticks = _dynwinrt_span_ticks(other)
+        if other_ticks is None:
+            return NotImplemented
+        return self._duration != other_ticks
+
+    def __lt__(self, other):
+        other_ticks = _dynwinrt_span_ticks(other)
+        if other_ticks is None:
+            return NotImplemented
+        return self._duration < other_ticks
+
+    def __le__(self, other):
+        other_ticks = _dynwinrt_span_ticks(other)
+        if other_ticks is None:
+            return NotImplemented
+        return self._duration <= other_ticks
+
+    def __gt__(self, other):
+        other_ticks = _dynwinrt_span_ticks(other)
+        if other_ticks is None:
+            return NotImplemented
+        return self._duration > other_ticks
+
+    def __ge__(self, other):
+        other_ticks = _dynwinrt_span_ticks(other)
+        if other_ticks is None:
+            return NotImplemented
+        return self._duration >= other_ticks
+
+    def __hash__(self):
+        if self._duration % 10 == 0:
+            return _timedelta.__hash__(self)
+        return hash(('WinRTTimeSpan', self._duration))
+
     def __repr__(self):
         return f'WinRTTimeSpan({self._duration})'
 
@@ -610,7 +654,7 @@ class WinRTDateTime(_datetime):
             obj._universal_time = ticks
             obj._out_of_range = True
             return obj
-        dt = _WINRT_EPOCH + _timedelta(microseconds=_dynwinrt_ticks_to_microseconds(ticks))
+        dt = _WINRT_EPOCH + _timedelta(microseconds=ticks // 10)
         obj = _datetime.__new__(
             cls,
             dt.year,
@@ -646,11 +690,7 @@ class WinRTDateTime(_datetime):
         if not isinstance(other, _datetime):
             return None
         if isinstance(other, WinRTDateTime):
-            if not self._out_of_range and not other._out_of_range:
-                return 'delegate'
             return (self._universal_time, other._universal_time)
-        if not self._out_of_range:
-            return 'delegate'
         if other.utcoffset() is None:
             return 'naive'
         return (self._universal_time, _dynwinrt_datetime_to_ticks(other))
@@ -659,8 +699,6 @@ class WinRTDateTime(_datetime):
         pair = self._compare_pair(other)
         if pair is None:
             return NotImplemented
-        if pair == 'delegate':
-            return _datetime.__eq__(self, other)
         if pair == 'naive':
             return False
         if not isinstance(other, WinRTDateTime) and _dynwinrt_is_fold_ambiguous(other):
@@ -675,8 +713,6 @@ class WinRTDateTime(_datetime):
         pair = self._compare_pair(other)
         if pair is None:
             return NotImplemented
-        if pair == 'delegate':
-            return _datetime.__lt__(self, other)
         if pair == 'naive':
             raise TypeError(\"can't compare offset-naive and offset-aware datetimes\")
         return pair[0] < pair[1]
@@ -685,8 +721,6 @@ class WinRTDateTime(_datetime):
         pair = self._compare_pair(other)
         if pair is None:
             return NotImplemented
-        if pair == 'delegate':
-            return _datetime.__le__(self, other)
         if pair == 'naive':
             raise TypeError(\"can't compare offset-naive and offset-aware datetimes\")
         return pair[0] <= pair[1]
@@ -695,8 +729,6 @@ class WinRTDateTime(_datetime):
         pair = self._compare_pair(other)
         if pair is None:
             return NotImplemented
-        if pair == 'delegate':
-            return _datetime.__gt__(self, other)
         if pair == 'naive':
             raise TypeError(\"can't compare offset-naive and offset-aware datetimes\")
         return pair[0] > pair[1]
@@ -705,22 +737,21 @@ class WinRTDateTime(_datetime):
         pair = self._compare_pair(other)
         if pair is None:
             return NotImplemented
-        if pair == 'delegate':
-            return _datetime.__ge__(self, other)
         if pair == 'naive':
             raise TypeError(\"can't compare offset-naive and offset-aware datetimes\")
         return pair[0] >= pair[1]
 
     def __hash__(self):
+        ticks = self._universal_time
+        if ticks % 10 != 0:
+            return hash(('WinRTDateTime', ticks))
         if self._out_of_range:
-            ticks = self._universal_time
-            if ticks % 10 == 0:
-                if _WINRT_MIN_DATETIME_TICKS - _WINRT_MAX_TZ_OFFSET_TICKS <= ticks < _WINRT_MIN_DATETIME_TICKS:
-                    offset = _timedelta(microseconds=(_WINRT_MIN_DATETIME_TICKS - ticks) // 10)
-                    return hash(_datetime(1, 1, 1, 0, 0, 0, 0, tzinfo=_timezone(offset)))
-                if _WINRT_MAX_DATETIME_WHOLE_TICKS < ticks <= _WINRT_MAX_DATETIME_WHOLE_TICKS + _WINRT_MAX_TZ_OFFSET_TICKS:
-                    offset = -_timedelta(microseconds=(ticks - _WINRT_MAX_DATETIME_WHOLE_TICKS) // 10)
-                    return hash(_datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=_timezone(offset)))
+            if _WINRT_MIN_DATETIME_TICKS - _WINRT_MAX_TZ_OFFSET_TICKS <= ticks < _WINRT_MIN_DATETIME_TICKS:
+                offset = _timedelta(microseconds=(_WINRT_MIN_DATETIME_TICKS - ticks) // 10)
+                return hash(_datetime(1, 1, 1, 0, 0, 0, 0, tzinfo=_timezone(offset)))
+            if _WINRT_MAX_DATETIME_WHOLE_TICKS < ticks <= _WINRT_MAX_DATETIME_WHOLE_TICKS + _WINRT_MAX_TZ_OFFSET_TICKS:
+                offset = -_timedelta(microseconds=(ticks - _WINRT_MAX_DATETIME_WHOLE_TICKS) // 10)
+                return hash(_datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=_timezone(offset)))
             return hash(('WinRTDateTime', ticks))
         return _datetime.__hash__(self)
 

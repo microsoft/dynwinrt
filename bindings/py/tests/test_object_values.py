@@ -238,12 +238,29 @@ def test_already_supported_arrays_keep_their_element_types():
     assert type(chars) is list and type(chars[0]) is str
 
 
-def test_datetime_and_timespan_truncate_to_microseconds():
-    assert unbox_object(created(21, DATE_TIME, ticks(DATE_TIME, 7))) == EPOCH
-    assert unbox_object(created(21, DATE_TIME, ticks(DATE_TIME, -7))) == EPOCH
-    assert unbox_object(created(22, TIME_SPAN, ticks(TIME_SPAN, -7))) == timedelta(0)
+def test_datetime_and_timespan_preserve_100ns_ticks():
+    dt_pos = unbox_object(created(21, DATE_TIME, ticks(DATE_TIME, 7)))
+    assert isinstance(dt_pos, dynwinrt.WinRTDateTime)
+    assert dt_pos == dynwinrt.WinRTDateTime(7) and dt_pos != EPOCH and dt_pos > EPOCH
+    assert unbox_object(to_winrt_object(dt_pos)) == dynwinrt.WinRTDateTime(7)
+
+    dt_neg = unbox_object(created(21, DATE_TIME, ticks(DATE_TIME, -7)))
+    assert isinstance(dt_neg, dynwinrt.WinRTDateTime)
+    assert dt_neg == dynwinrt.WinRTDateTime(-7) and dt_neg != EPOCH and dt_neg < EPOCH
+    assert (dt_neg.year, dt_neg.month, dt_neg.day, dt_neg.hour, dt_neg.minute, dt_neg.second, dt_neg.microsecond) == (
+        1600, 12, 31, 23, 59, 59, 999999
+    )
+    assert unbox_object(to_winrt_object(dt_neg)) == dynwinrt.WinRTDateTime(-7)
+
+    ts_neg = unbox_object(created(22, TIME_SPAN, ticks(TIME_SPAN, -7)))
+    assert isinstance(ts_neg, dynwinrt.WinRTTimeSpan)
+    assert ts_neg == dynwinrt.WinRTTimeSpan(-7) and ts_neg != timedelta(0) and ts_neg < timedelta(0)
+    assert bool(ts_neg) is True
+    assert unbox_object(to_winrt_object(ts_neg)) == dynwinrt.WinRTTimeSpan(-7)
+
     moment = datetime(2024, 5, 6, 7, 8, 9, 123456, tzinfo=timezone(timedelta(hours=2)))
     unboxed = unbox_object(to_winrt_object(moment))
+    assert type(unboxed) is datetime
     assert unboxed == moment and unboxed.tzinfo is UTC
 
 

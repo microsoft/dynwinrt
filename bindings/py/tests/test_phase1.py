@@ -2586,12 +2586,15 @@ def test_winrt_datetime_and_timespan_sentinels_and_100ns_precision():
     shifted_back = just_over - timedelta(days=1)
     assert type(shifted_back) is datetime and shifted_back == datetime(9999, 12, 31, tzinfo=timezone.utc)
 
-    # Sub-microsecond 100ns DateTime & TimeSpan preserve exact ticks on round-trip.
+    # Sub-microsecond 100ns DateTime & TimeSpan preserve exact ticks on round-trip
+    # and compare at exact 100ns precision (not truncated microseconds).
     sub_dt = _dynwinrt_ticks_to_datetime(7)
     assert isinstance(sub_dt, WinRTDateTime)
     assert sub_dt.out_of_range is False
-    assert sub_dt == datetime(1601, 1, 1, tzinfo=timezone.utc)
-    assert hash(sub_dt) == hash(datetime(1601, 1, 1, tzinfo=timezone.utc))
+    assert sub_dt != datetime(1601, 1, 1, tzinfo=timezone.utc)
+    assert sub_dt > datetime(1601, 1, 1, tzinfo=timezone.utc)
+    assert sub_dt == WinRTDateTime(7)
+    assert hash(sub_dt) == hash(WinRTDateTime(7))
     assert sub_dt.universal_time == 7
     assert _dynwinrt_datetime_to_ticks(sub_dt) == 7
 
@@ -2731,6 +2734,125 @@ def test_winrt_datetime_and_timespan_tick_exact_arithmetic_and_boundary_hashing(
             assert fold_dt not in {wdt}
             d = {fold_dt: "fold", wdt: "winrt"}
             assert d[fold_dt] == "fold" and d[wdt] == "winrt"
+
+    # In-range fold-dependent tzinfo also respects PEP 495 cross-zone inequality.
+    in_range_tz = FoldTZ(1)
+    for fold in (0, 1):
+        in_range_fold = datetime(2024, 1, 1, 1, 0, tzinfo=in_range_tz, fold=fold)
+        wdt_in_range = WinRTDateTime.from_datetime(in_range_fold)
+        assert wdt_in_range.out_of_range is False
+        assert (wdt_in_range == in_range_fold) is False
+        assert (in_range_fold == wdt_in_range) is False
+        assert (wdt_in_range != in_range_fold) is True
+        assert (in_range_fold != wdt_in_range) is True
+
+    # Exact 100ns comparisons, truthiness, and hashing on WinRTTimeSpan (both operand orders).
+    assert WinRTTimeSpan(1) != WinRTTimeSpan(2)
+    assert not (WinRTTimeSpan(1) == WinRTTimeSpan(2))
+    assert WinRTTimeSpan(-1) != WinRTTimeSpan(9)
+    assert not (WinRTTimeSpan(-1) == WinRTTimeSpan(9))
+    assert WinRTTimeSpan(1) != timedelta(0)
+    assert timedelta(0) != WinRTTimeSpan(1)
+    assert not (WinRTTimeSpan(1) == timedelta(0))
+    assert not (timedelta(0) == WinRTTimeSpan(1))
+    trunc_max = timedelta(microseconds=922337203685477580)
+    assert WinRTTimeSpan.MAX != trunc_max
+    assert trunc_max != WinRTTimeSpan.MAX
+    assert WinRTTimeSpan.MAX > trunc_max and trunc_max < WinRTTimeSpan.MAX
+    assert WinRTTimeSpan(1) < WinRTTimeSpan(2) and WinRTTimeSpan(2) > WinRTTimeSpan(1)
+    assert WinRTTimeSpan(1) <= WinRTTimeSpan(2) and WinRTTimeSpan(2) >= WinRTTimeSpan(1)
+    assert WinRTTimeSpan(-1) < timedelta(0) < WinRTTimeSpan(1)
+    assert WinRTTimeSpan(1) > timedelta(0) > WinRTTimeSpan(-1)
+    assert WinRTTimeSpan(-1) <= timedelta(0) <= WinRTTimeSpan(1)
+    assert WinRTTimeSpan(1) >= timedelta(0) >= WinRTTimeSpan(-1)
+    assert WinRTTimeSpan.MAX < timedelta.max and timedelta.max > WinRTTimeSpan.MAX
+    assert WinRTTimeSpan.MIN > timedelta.min and timedelta.min < WinRTTimeSpan.MIN
+    assert bool(WinRTTimeSpan(0)) is False
+    assert bool(WinRTTimeSpan(1)) is True
+    assert bool(WinRTTimeSpan(-1)) is True
+    assert (WinRTTimeSpan(1) == 1) is False
+    assert (WinRTTimeSpan(1) != 1) is True
+    with pytest.raises(TypeError):
+        _ = WinRTTimeSpan(1) < 1
+
+    # Whole-microsecond WinRTTimeSpan matches plain timedelta hash & dict/set keys (pos, 0, neg).
+    for ticks, plain_td in (
+        (0, timedelta(0)),
+        (10, timedelta(microseconds=1)),
+        (-10, timedelta(microseconds=-1)),
+        (-10_000_000, timedelta(seconds=-1)),
+    ):
+        wts = WinRTTimeSpan(ticks)
+        assert wts == plain_td and plain_td == wts
+        assert hash(wts) == hash(plain_td)
+        assert {plain_td: "td"}[wts] == "td"
+        assert {wts: "wts"}[plain_td] == "wts"
+
+    # Sub-microsecond WinRTTimeSpan instances stay distinct dict/set keys from each other and timedelta(0).
+    ts_map = {timedelta(0): "zero", WinRTTimeSpan(1): "one", WinRTTimeSpan(2): "two", WinRTTimeSpan(-1): "neg"}
+    assert len(ts_map) == 4
+    assert ts_map[timedelta(0)] == "zero"
+    assert ts_map[WinRTTimeSpan(1)] == "one"
+    assert ts_map[WinRTTimeSpan(2)] == "two"
+    assert ts_map[WinRTTimeSpan(-1)] == "neg"
+
+    # Exact 100ns comparisons, negative floor calendar fields, and hashing on in-range WinRTDateTime.
+    assert WinRTDateTime(1) != WinRTDateTime(5)
+    assert not (WinRTDateTime(1) == WinRTDateTime(5))
+    assert WinRTDateTime(-9) != WinRTDateTime(9)
+    assert not (WinRTDateTime(-9) == WinRTDateTime(9))
+    assert WinRTDateTime(1) != epoch and epoch != WinRTDateTime(1)
+    assert not (WinRTDateTime(1) == epoch) and not (epoch == WinRTDateTime(1))
+    assert epoch < WinRTDateTime(1) < WinRTDateTime(5)
+    assert WinRTDateTime(5) > WinRTDateTime(1) > epoch
+    assert epoch <= WinRTDateTime(1) <= WinRTDateTime(5)
+    assert WinRTDateTime(5) >= WinRTDateTime(1) >= epoch
+    assert WinRTDateTime(-1) < epoch and epoch > WinRTDateTime(-1)
+    assert WinRTDateTime(-1) != epoch and epoch != WinRTDateTime(-1)
+
+    # Negative in-range sub-microsecond WinRTDateTime uses floor division for calendar fields.
+    dt_neg1 = WinRTDateTime(-1)
+    assert dt_neg1.out_of_range is False
+    assert dt_neg1.universal_time == -1
+    assert (dt_neg1.year, dt_neg1.month, dt_neg1.day, dt_neg1.hour, dt_neg1.minute, dt_neg1.second, dt_neg1.microsecond) == (
+        1600, 12, 31, 23, 59, 59, 999999
+    )
+    assert dt_neg1.tzinfo == timezone.utc
+    assert dt_neg1 > datetime(1600, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)
+    assert dt_neg1 != datetime(1600, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)
+
+    # Naive datetime comparisons with in-range WinRTDateTime follow Python rules.
+    naive_epoch = datetime(1601, 1, 1)
+    assert (WinRTDateTime(0) == naive_epoch) is False
+    assert (naive_epoch == WinRTDateTime(0)) is False
+    assert (WinRTDateTime(0) != naive_epoch) is True
+    assert (naive_epoch != WinRTDateTime(0)) is True
+    with pytest.raises(TypeError):
+        _ = WinRTDateTime(0) < naive_epoch
+    with pytest.raises(TypeError):
+        _ = naive_epoch < WinRTDateTime(0)
+    assert (WinRTDateTime(0) == "not-a-dt") is False
+    with pytest.raises(TypeError):
+        _ = WinRTDateTime(0) < "not-a-dt"
+
+    # Whole-microsecond WinRTDateTime matches plain datetime hash & dict/set keys; sub-microsecond stays distinct.
+    for ticks, plain_dt in (
+        (0, epoch),
+        (10, datetime(1601, 1, 1, 0, 0, 0, 1, tzinfo=timezone.utc)),
+        (-10, datetime(1600, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)),
+    ):
+        wdt = WinRTDateTime(ticks)
+        assert wdt == plain_dt and plain_dt == wdt
+        assert hash(wdt) == hash(plain_dt)
+        assert {plain_dt: "dt"}[wdt] == "dt"
+        assert {wdt: "wdt"}[plain_dt] == "wdt"
+
+    dt_map = {epoch: "epoch", WinRTDateTime(1): "one", WinRTDateTime(5): "five", WinRTDateTime(-1): "neg1"}
+    assert len(dt_map) == 4
+    assert dt_map[epoch] == "epoch"
+    assert dt_map[WinRTDateTime(1)] == "one"
+    assert dt_map[WinRTDateTime(5)] == "five"
+    assert dt_map[WinRTDateTime(-1)] == "neg1"
 
 
 def test_concurrent_agile_value_and_container_access_with_release():
