@@ -138,6 +138,49 @@ pub(super) fn convert_to_cjs_with_lazy(
         false
     }
 
+    // Single-pass scan over `transformed_body` collecting:
+    //  * `bare_idents`: every maximal JS identifier token (`[A-Za-z0-9_$]+`)
+    //  * `marked_refs`: every symbol `X` inside a clean `__DWRT_REF__X__` token
+    //  * `has_glued_marker`: true only if a marker prefix appears embedded
+    //    inside a larger identifier token (defensive fallback).
+    let prefix = crate::codegen::winrt::javascript::signature::REF_MARKER_PREFIX;
+    let suffix = crate::codegen::winrt::javascript::signature::REF_MARKER_SUFFIX;
+    let mut bare_idents: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut marked_refs: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut has_glued_marker = false;
+    {
+        let bytes = transformed_body.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if is_js_ident_char(bytes[i]) {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && is_js_ident_char(bytes[i]) {
+                    i += 1;
+                }
+                let token = &transformed_body[start..i];
+                if let Some(rest) = token.strip_prefix(prefix) {
+                    if let Some(sym) = rest.strip_suffix(suffix)
+                        && !sym.is_empty()
+                        && !sym.contains(prefix)
+                    {
+                        marked_refs.insert(sym);
+                    } else {
+                        has_glued_marker = true;
+                        bare_idents.insert(token);
+                    }
+                } else {
+                    if token.contains(prefix) {
+                        has_glued_marker = true;
+                    }
+                    bare_idents.insert(token);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     // Track every lazy symbol across every sibling so the body rewrite pass
     // knows what identifiers to rewrap.
     let mut all_lazy_symbols: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -151,13 +194,22 @@ pub(super) fn convert_to_cjs_with_lazy(
         let mut lazy: Vec<&String> = Vec::new();
         for sym in symbols {
             if is_eager_symbol(sym) {
-                let marker = crate::codegen::winrt::javascript::signature::ref_marker(sym);
-                let has_marker = transformed_body.contains(&marker);
-                let has_bare = if has_marker {
-                    contains_ident(&transformed_body.replace(&marker, ""), sym)
-                } else {
-                    contains_ident(&transformed_body, sym)
-                };
+                let (has_marker, has_bare) =
+                    if !has_glued_marker && !sym.is_empty() && sym.bytes().all(is_js_ident_char) {
+                        (
+                            marked_refs.contains(sym.as_str()),
+                            bare_idents.contains(sym.as_str()),
+                        )
+                    } else {
+                        let marker = crate::codegen::winrt::javascript::signature::ref_marker(sym);
+                        let has_marker = transformed_body.contains(&marker);
+                        let has_bare = if has_marker {
+                            contains_ident(&transformed_body.replace(&marker, ""), sym)
+                        } else {
+                            contains_ident(&transformed_body, sym)
+                        };
+                        (has_marker, has_bare)
+                    };
                 // Symbols referenced exclusively via `ref_marker(...)` (such as
                 // event delegate `IID_*` and `*_PARAM_TYPES`) are evaluated
                 // inside method bodies at runtime rather than at module load

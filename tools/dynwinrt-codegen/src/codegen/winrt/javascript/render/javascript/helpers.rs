@@ -158,8 +158,11 @@ pub(super) fn render_jsdoc(doc: &DocInfo, indent: &str) -> String {
     crate::codegen::winrt::javascript::docs::format_jsdoc(&doc_text, indent)
 }
 
-pub(super) fn inject_unwrap(code: String) -> String {
-    if !code.contains("_unwrap(") {
+pub(super) fn inject_js_helpers(code: String, needs_unwrap: bool, flags_helper: &str) -> String {
+    let add_unwrap = needs_unwrap && code.contains("_unwrap(");
+    let add_can_cast = code.contains("_canCast(");
+    let add_flags = !flags_helper.is_empty() && code.contains(&format!("{flags_helper}("));
+    if !add_unwrap && !add_can_cast && !add_flags {
         return code;
     }
     let mut last_import_end: Option<usize> = None;
@@ -171,79 +174,51 @@ pub(super) fn inject_unwrap(code: String) -> String {
         }
         cursor += line.len();
     }
-    match last_import_end {
-        Some(insert_at) => {
-            let mut out = String::with_capacity(code.len() + 64);
-            out.push_str(&code[..insert_at]);
-            out.push_str("const _unwrap = (x) => x?._obj ?? x;\n");
-            out.push_str(&code[insert_at..]);
-            out
-        }
-        None => code,
-    }
-}
-
-pub(super) fn inject_can_cast(code: String) -> String {
-    if !code.contains("_canCast(") {
+    let Some(insert_at) = last_import_end else {
         return code;
-    }
-    let helper = "const _canCast = (x, iid) => {\n\
-    const raw = x?._obj ?? x;\n\
-    if (raw == null || typeof raw.cast !== 'function' || (typeof raw.isNull === 'function' && raw.isNull())) return false;\n\
-    try { const v = raw.cast(iid); if (typeof v?.release === 'function') v.release(); return true; } catch { return false; }\n\
-};\n";
-    let mut last_import_end: Option<usize> = None;
-    let mut cursor = 0usize;
-    for line in code.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("import ") || trimmed.starts_with("import{") {
-            last_import_end = Some(cursor + line.len());
-        }
-        cursor += line.len();
-    }
-    match last_import_end {
-        Some(insert_at) => {
-            let mut out = String::with_capacity(code.len() + helper.len());
-            out.push_str(&code[..insert_at]);
-            out.push_str(helper);
-            out.push_str(&code[insert_at..]);
-            out
-        }
-        None => code,
-    }
-}
-
-pub(super) fn inject_unsigned_flags(code: String, name: &str) -> String {
-    if name.is_empty() || !code.contains(&format!("{name}(")) {
-        return code;
-    }
-    let helper = format!(
-        "const {name} = (value) => {{\n\
+    };
+    let flags_code = if add_flags {
+        format!(
+            "const {flags_helper} = (value) => {{\n\
     if (typeof value !== 'number' || value % 1 !== 0 || value < -2147483648 || value > 4294967295) {{\n\
         throw new TypeError('UInt32 flags value must be an integer from -2147483648 through 4294967295');\n\
     }}\n\
     return value < 0 ? value + 4294967296 : value;\n\
 }};\n"
-    );
-    let mut last_import_end: Option<usize> = None;
-    let mut cursor = 0usize;
-    for line in code.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("import ") || trimmed.starts_with("import{") {
-            last_import_end = Some(cursor + line.len());
-        }
-        cursor += line.len();
+        )
+    } else {
+        String::new()
+    };
+    const CAN_CAST_HELPER: &str = "const _canCast = (x, iid) => {\n\
+    const raw = x?._obj ?? x;\n\
+    if (raw == null || typeof raw.cast !== 'function' || (typeof raw.isNull === 'function' && raw.isNull())) return false;\n\
+    try { const v = raw.cast(iid); if (typeof v?.release === 'function') v.release(); return true; } catch { return false; }\n\
+};\n";
+    const UNWRAP_HELPER: &str = "const _unwrap = (x) => x?._obj ?? x;\n";
+
+    // Preserve exact insertion order from sequential inject_unwrap ->
+    // inject_can_cast -> inject_unsigned_flags at `last_import_end`:
+    // flags first, then _canCast, then _unwrap.
+    let extra_len = flags_code.len()
+        + usize::from(add_can_cast) * CAN_CAST_HELPER.len()
+        + usize::from(add_unwrap) * UNWRAP_HELPER.len();
+    let mut out = String::with_capacity(code.len() + extra_len);
+    out.push_str(&code[..insert_at]);
+    if add_flags {
+        out.push_str(&flags_code);
     }
-    match last_import_end {
-        Some(insert_at) => {
-            let mut out = String::with_capacity(code.len() + helper.len());
-            out.push_str(&code[..insert_at]);
-            out.push_str(&helper);
-            out.push_str(&code[insert_at..]);
-            out
-        }
-        None => code,
+    if add_can_cast {
+        out.push_str(CAN_CAST_HELPER);
     }
+    if add_unwrap {
+        out.push_str(UNWRAP_HELPER);
+    }
+    out.push_str(&code[insert_at..]);
+    out
+}
+
+pub(super) fn inject_unsigned_flags(code: String, name: &str) -> String {
+    inject_js_helpers(code, false, name)
 }
 
 pub(super) fn emit_delegate_wraps(out: &mut String, method: &ProjectedMethod) {

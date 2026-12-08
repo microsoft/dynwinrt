@@ -24,7 +24,9 @@ use crate::types::{TypeKind, TypeMeta, TypeRef};
 use serde::{Deserialize, Serialize};
 
 use self::ir::ProjectedFile;
-use super::shared::implementation_symbols::{HelperOwner, allocate_helpers};
+use super::shared::implementation_symbols::{
+    HelperOwner, allocate_helpers, allocate_single_owner_helpers,
+};
 pub use super::shared::implementation_symbols::{ImplementationHelper, interface_helpers};
 use super::shared::structs::{collect_used_structs_from_class, collect_used_structs_from_iface};
 
@@ -44,8 +46,33 @@ pub fn resolve_dependencies_with_structs(
     enums: &[TypeMeta],
     structs: &[TypeMeta],
 ) -> crate::meta::ResolvedDeps {
-    crate::meta::resolve_dependencies_with_projection_and_structs(
-        winmd_paths,
+    let Some(session) = crate::meta::MetadataSession::open(winmd_paths) else {
+        return crate::meta::ResolvedDeps {
+            classes: vec![],
+            interfaces: vec![],
+            enums: vec![],
+        };
+    };
+    resolve_dependencies_with_structs_session(&session, classes, interfaces, enums, structs)
+}
+
+pub fn resolve_dependencies_with_session(
+    session: &crate::meta::MetadataSession,
+    classes: &[ClassMeta],
+    interfaces: &[InterfaceMeta],
+    enums: &[TypeMeta],
+) -> crate::meta::ResolvedDeps {
+    resolve_dependencies_with_structs_session(session, classes, interfaces, enums, &[])
+}
+
+pub fn resolve_dependencies_with_structs_session(
+    session: &crate::meta::MetadataSession,
+    classes: &[ClassMeta],
+    interfaces: &[InterfaceMeta],
+    enums: &[TypeMeta],
+    structs: &[TypeMeta],
+) -> crate::meta::ResolvedDeps {
+    session.resolve_dependencies_with_projection_and_structs(
         classes,
         interfaces,
         enums,
@@ -294,6 +321,21 @@ pub struct JavaScriptOutputTarget {
 struct JavaScriptModuleLayout {
     targets: BTreeMap<JavaScriptTypeIdentity, JavaScriptOutputTarget>,
     by_projected_name: HashMap<String, JavaScriptTypeIdentity>,
+    delegates_by_projected_name: HashMap<String, JavaScriptTypeIdentity>,
+    lowercase_projected_names: std::collections::HashSet<String>,
+    flags_u32_conflicts: BTreeSet<String>,
+}
+
+fn reserve_flags_u32_conflicts(names: &mut BTreeSet<String>, name: &str) {
+    // Only identifiers whose exact, camelCase, or `_`-prefixed spelling starts
+    // with `_flagsU32` can collide with `_flagsU32` or `_flagsU32_<n>`.
+    let candidate = name.strip_prefix('.').unwrap_or(name);
+    if !(candidate.starts_with("_flagsU32") || candidate.starts_with("flagsU32")) {
+        return;
+    }
+    names.insert(name.into());
+    names.insert(naming::to_camel_case(name));
+    names.insert(format!("_{name}"));
 }
 
 /// Immutable naming and import configuration for one JavaScript WinRT projection.
@@ -306,6 +348,7 @@ pub struct JavaScriptProjectionContext {
     layout: Arc<JavaScriptModuleLayout>,
     runtime_import_name: String,
     implementation_helpers: Arc<BTreeMap<String, Vec<ImplementationHelper>>>,
+    helper_flags_u32_conflicts: Arc<BTreeSet<String>>,
     pub(crate) flags_helper: String,
 }
 
@@ -324,22 +367,16 @@ impl JavaScriptProjectionContext {
         interfaces: &[&InterfaceMeta],
         known: &std::collections::HashSet<String>,
     ) -> Self {
-        fn reserve(names: &mut BTreeSet<String>, name: &str) {
-            names.insert(name.into());
-            names.insert(naming::to_camel_case(name));
-            names.insert(format!("_{name}"));
-            names.insert(format!("_{name}Cache"));
-        }
         fn visit(names: &mut BTreeSet<String>, typ: &TypeMeta) {
             match typ {
                 TypeMeta::Struct { name, fields, .. } => {
-                    reserve(names, name);
+                    reserve_flags_u32_conflicts(names, name);
                     for field in fields {
                         visit(names, &field.typ);
                     }
                 }
                 TypeMeta::Parameterized { name, args, .. } => {
-                    reserve(names, name);
+                    reserve_flags_u32_conflicts(names, name);
                     for arg in args {
                         visit(names, arg);
                     }
@@ -355,24 +392,24 @@ impl JavaScriptProjectionContext {
                 | TypeMeta::Interface { name, .. }
                 | TypeMeta::RuntimeClass { name, .. }
                 | TypeMeta::Delegate { name, .. } => {
-                    reserve(names, name);
+                    reserve_flags_u32_conflicts(names, name);
                 }
                 _ => {}
             }
         }
         let mut names = BTreeSet::new();
-        reserve(&mut names, owner);
+        if !self.layout.flags_u32_conflicts.is_empty() {
+            names.extend(self.layout.flags_u32_conflicts.iter().cloned());
+        }
+        if !self.helper_flags_u32_conflicts.is_empty() {
+            names.extend(self.helper_flags_u32_conflicts.iter().cloned());
+        }
+        reserve_flags_u32_conflicts(&mut names, owner);
         for name in known {
-            reserve(&mut names, name);
-        }
-        for target in self.output_targets() {
-            reserve(&mut names, &target.projected_name);
-        }
-        for helper in self.implementation_helpers.values().flatten() {
-            reserve(&mut names, &helper.name);
+            reserve_flags_u32_conflicts(&mut names, name);
         }
         for iface in interfaces {
-            reserve(&mut names, &iface.name);
+            reserve_flags_u32_conflicts(&mut names, &iface.name);
             for method in iface.methods.iter().chain(
                 iface
                     .implementation_metadata
@@ -381,7 +418,7 @@ impl JavaScriptProjectionContext {
                     .map(|delegate| &delegate.invoke),
             ) {
                 for param in &method.params {
-                    reserve(&mut names, &param.name);
+                    reserve_flags_u32_conflicts(&mut names, &param.name);
                     visit(&mut names, &param.typ);
                 }
                 if let Some(typ) = &method.return_type {
@@ -420,7 +457,7 @@ impl JavaScriptProjectionContext {
                 format!("{}_PARAM_TYPES", target.projected_name),
             ]
         });
-        self.implementation_helpers = Arc::new(allocate_helpers(
+        let allocated = allocate_helpers(
             owners,
             reserved.chain(
                 records
@@ -428,7 +465,13 @@ impl JavaScriptProjectionContext {
                     .flat_map(|record| record.reserved_symbols.iter().cloned()),
             ),
             true,
-        ));
+        );
+        let mut helper_conflicts = BTreeSet::new();
+        for helper in allocated.values().flatten() {
+            reserve_flags_u32_conflicts(&mut helper_conflicts, &helper.name);
+        }
+        self.implementation_helpers = Arc::new(allocated);
+        self.helper_flags_u32_conflicts = Arc::new(helper_conflicts);
     }
 
     pub fn implementation_helpers(
@@ -441,13 +484,11 @@ impl JavaScriptProjectionContext {
     }
 
     pub(crate) fn delegate_helper_name(&self, name: &str, key: &str, suffix: &str) -> String {
-        self.output_targets()
-            .find(|target| {
-                target.identity.kind == JavaScriptTypeKind::Delegate
-                    && target.projected_name == name
-            })
-            .and_then(|target| {
-                self.implementation_helpers(&target.identity)
+        self.layout
+            .delegates_by_projected_name
+            .get(name)
+            .and_then(|identity| {
+                self.implementation_helpers(identity)
                     .iter()
                     .find(|helper| helper.key == key)
             })
@@ -470,10 +511,7 @@ impl JavaScriptProjectionContext {
             _ => return None,
         };
         (matches!(typ, TypeMeta::Delegate { .. })
-            || self.output_targets().any(|target| {
-                target.identity.kind == JavaScriptTypeKind::Delegate
-                    && target.projected_name == name
-            }))
+            || self.layout.delegates_by_projected_name.contains_key(&name))
         .then_some(name)
     }
 
@@ -506,22 +544,18 @@ impl JavaScriptProjectionContext {
                         qualified_name: disambiguated_projected_name(&identity),
                         helpers: interface_helpers(interface, false),
                     };
-                    let names = allocate_helpers(
-                        [owner],
-                        self.identities()
-                            .map(|id| self.projected_name(&id.namespace, &id.name, id.kind))
-                            .chain(implementation_reserved_symbols(
-                                &[],
-                                std::slice::from_ref(interface),
-                            )),
+                    let helpers = allocate_single_owner_helpers(
+                        owner,
+                        &self.layout.lowercase_projected_names,
+                        implementation_reserved_symbols(&[], std::slice::from_ref(interface)),
                         true,
                     );
-                    names
-                        .get(&identity.to_inventory_line())
-                        .and_then(|helpers| helpers.iter().find(|helper| helper.key == key))
+                    helpers
+                        .into_iter()
+                        .find(|helper| helper.key == key)
                         .map_or_else(
                             || format!("{}{suffix}", interface.name),
-                            |helper| helper.name.clone(),
+                            |helper| helper.name,
                         )
                 },
                 |helper| helper.name.clone(),
@@ -1495,6 +1529,18 @@ pub fn create_javascript_projection_context_with_records(
         };
         targets.insert(identity, target);
     }
+    let mut delegates_by_projected_name = HashMap::new();
+    let mut lowercase_projected_names = std::collections::HashSet::with_capacity(targets.len());
+    let mut flags_u32_conflicts = BTreeSet::new();
+    for (identity, target) in &targets {
+        lowercase_projected_names.insert(target.projected_name.to_ascii_lowercase());
+        reserve_flags_u32_conflicts(&mut flags_u32_conflicts, &target.projected_name);
+        if identity.kind == JavaScriptTypeKind::Delegate {
+            delegates_by_projected_name
+                .entry(target.projected_name.clone())
+                .or_insert_with(|| identity.clone());
+        }
+    }
     let projected_owners = projected_names
         .into_iter()
         .map(|(identity, projected)| (projected, identity))
@@ -1504,9 +1550,13 @@ pub fn create_javascript_projection_context_with_records(
         layout: Arc::new(JavaScriptModuleLayout {
             targets,
             by_projected_name: projected_owners,
+            delegates_by_projected_name,
+            lowercase_projected_names,
+            flags_u32_conflicts,
         }),
         runtime_import_name: runtime_import_name.into(),
         implementation_helpers: Arc::new(BTreeMap::new()),
+        helper_flags_u32_conflicts: Arc::new(BTreeSet::new()),
         flags_helper: "_flagsU32".into(),
     };
     context
@@ -1630,6 +1680,28 @@ fn apply_projected_interface_names(
 fn apply_projected_type_ref_name(context: &JavaScriptProjectionContext, reference: &mut TypeRef) {
     reference.name =
         context.projected_name(&reference.namespace, &reference.name, reference.kind.into());
+}
+
+#[cfg(test)]
+mod flags_scope_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn with_flags_scope_avoids_direct_and_underscore_prefixed_collisions() {
+        let context = JavaScriptProjectionContext::default();
+        assert_eq!(
+            context
+                .with_flags_scope("Widget", &[], &HashSet::new())
+                .flags_helper,
+            "_flagsU32"
+        );
+        let known = HashSet::from(["flagsU32".to_string(), "_flagsU32_1".to_string()]);
+        assert_eq!(
+            context.with_flags_scope("Widget", &[], &known).flags_helper,
+            "_flagsU32_2"
+        );
+    }
 }
 
 fn apply_projected_class_names(context: &JavaScriptProjectionContext, class: &mut ClassMeta) {

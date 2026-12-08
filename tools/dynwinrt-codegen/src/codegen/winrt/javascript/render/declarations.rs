@@ -110,7 +110,28 @@ pub fn render(file: &ProjectedFile) -> String {
     out
 }
 
+fn collect_dts_identifiers(body: &str) -> std::collections::HashSet<&str> {
+    let mut idents = std::collections::HashSet::new();
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            idents.insert(&body[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+    idents
+}
+
 fn emit_pruned_dts_imports(out: &mut String, imports: &[ProjectedImport], body: &str) {
+    let used_idents = collect_dts_identifiers(body);
     let mut seen_symbols: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
     for imp in imports {
@@ -120,7 +141,15 @@ fn emit_pruned_dts_imports(out: &mut String, imports: &[ProjectedImport], body: 
         let used: Vec<String> = imp
             .symbols
             .iter()
-            .filter(|s| symbol_used_in_dts(s, body) && seen_symbols.insert((*s).clone()))
+            .filter(|s| {
+                let is_used =
+                    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        used_idents.contains(s.as_str())
+                    } else {
+                        symbol_used_in_dts(s, body)
+                    };
+                is_used && seen_symbols.insert((*s).clone())
+            })
             .cloned()
             .collect();
         if used.is_empty() {

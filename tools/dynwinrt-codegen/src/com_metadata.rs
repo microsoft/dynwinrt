@@ -617,6 +617,14 @@ pub fn parse_com_interface(
     parse_com_interface_from_index(&index, namespace, name)
 }
 
+pub fn parse_com_interface_with_session(
+    session: &crate::meta::MetadataSession,
+    namespace: &str,
+    name: &str,
+) -> Option<ComInterfaceMeta> {
+    parse_com_interface_from_index(session.index(), namespace, name)
+}
+
 pub fn parse_all_com_interfaces(winmd_paths: &str) -> Option<Vec<ComInterfaceMeta>> {
     let index = crate::meta::load_index(winmd_paths)?;
     Some(
@@ -640,6 +648,14 @@ pub fn parse_com_coclass(
     parse_com_coclass_from_index(&index, namespace, name)
 }
 
+pub fn parse_com_coclass_with_session(
+    session: &crate::meta::MetadataSession,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<ComCoclassMeta>, String> {
+    parse_com_coclass_from_index(session.index(), namespace, name)
+}
+
 pub fn parse_com_enum(winmd_paths: &str, namespace: &str, name: &str) -> Option<ComEnumMeta> {
     let index = crate::meta::load_index(winmd_paths)?;
     let def = index.get(namespace, name).next()?;
@@ -650,22 +666,70 @@ pub fn first_classic_com_interface_in_namespace(
     winmd_paths: &str,
     namespace: &str,
 ) -> Option<String> {
-    let index = crate::meta::load_index(winmd_paths)?;
-    let names = index
-        .all()
+    let session = crate::meta::MetadataSession::open(winmd_paths)?;
+    first_classic_com_interface_in_namespace_with_session(&session, namespace)
+}
+
+pub fn first_classic_com_interface_in_namespace_with_session(
+    session: &crate::meta::MetadataSession,
+    namespace: &str,
+) -> Option<String> {
+    let index = session.index();
+    let names = session
+        .defs_in_namespace(namespace)
         .filter(|def| {
-            def.namespace() == namespace
-                && def
-                    .flags()
-                    .contains(windows_metadata::TypeAttributes::Interface)
+            def.flags()
+                .contains(windows_metadata::TypeAttributes::Interface)
         })
         .map(|def| def.name().to_string())
         .collect::<Vec<_>>();
     names.into_iter().find(|name| {
-        parse_com_interface_from_index(&index, namespace, name).is_some_and(|interface| {
+        if !interface_is_classic_com_candidate(index, namespace, name) {
+            return false;
+        }
+        parse_com_interface_from_index(index, namespace, name).is_some_and(|interface| {
             interface.is_iunknown_rooted || interface.interface.name.ends_with("Interop")
         })
     })
+}
+
+fn interface_is_classic_com_candidate(index: &reader::Index, namespace: &str, name: &str) -> bool {
+    let Some(def) = index.get(namespace, name).next() else {
+        return false;
+    };
+    if !def
+        .flags()
+        .contains(windows_metadata::TypeAttributes::Interface)
+    {
+        return false;
+    }
+    let Some((is_iunknown_rooted, _, _)) =
+        resolve_com_base_chain(namespace, name, |current_namespace, current_name| {
+            let current_def = index.get(current_namespace, current_name).next()?;
+            current_def
+                .interface_impls()
+                .map(|implementation| match implementation.interface(&[]) {
+                    windows_metadata::Type::Name(name) => {
+                        let method_count =
+                            if matches!(name.name.as_str(), "IUnknown" | "IInspectable") {
+                                0
+                            } else {
+                                index
+                                    .get(&name.namespace, &name.name)
+                                    .next()?
+                                    .methods()
+                                    .count()
+                            };
+                        Some((name.namespace, name.name, method_count))
+                    }
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+    else {
+        return false;
+    };
+    is_iunknown_rooted || name.ends_with("Interop")
 }
 
 fn parse_com_interface_from_index(
