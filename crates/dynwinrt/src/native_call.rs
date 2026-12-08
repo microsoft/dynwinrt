@@ -1924,12 +1924,19 @@ impl Method {
                 mark_dispatched()?;
                 let hr = call::call_winrt_method_1(self.info.index, obj, out.out_ptr());
                 if hr.is_err() {
-                    let err = self.check_hresult(hr).unwrap_err();
+                    if self.com_error_info {
+                        let err = crate::com::com_error_from_hresult(hr);
+                        if let WinRTValue::RawPtr(ptr) = &mut out {
+                            unsafe { param.cleanup_failed_pointer(*ptr) };
+                            *ptr = std::ptr::null_mut();
+                        }
+                        return Err(err);
+                    }
                     if let WinRTValue::RawPtr(ptr) = &mut out {
                         unsafe { param.cleanup_failed_pointer(*ptr) };
                         *ptr = std::ptr::null_mut();
                     }
-                    return Err(err);
+                    hr.ok()?;
                 }
                 // COM pointer types use RawPtr(null) as buffer to avoid IUnknown::from_raw(null) UB.
                 // After COM writes the pointer, convert via from_out.
@@ -1956,12 +1963,19 @@ impl Method {
                 let hr =
                     call::call_1in_1out(self.info.index, obj, args.get_value(0), out.out_ptr());
                 if hr.is_err() {
-                    let err = self.check_hresult(hr).unwrap_err();
+                    if self.com_error_info {
+                        let err = crate::com::com_error_from_hresult(hr);
+                        if let WinRTValue::RawPtr(ptr) = &mut out {
+                            unsafe { out_param.cleanup_failed_pointer(*ptr) };
+                            *ptr = std::ptr::null_mut();
+                        }
+                        return Err(err);
+                    }
                     if let WinRTValue::RawPtr(ptr) = &mut out {
                         unsafe { out_param.cleanup_failed_pointer(*ptr) };
                         *ptr = std::ptr::null_mut();
                     }
-                    return Err(err);
+                    hr.ok()?;
                 }
                 if let WinRTValue::RawPtr(raw_ptr) = out {
                     out = out_param.typ.from_out(raw_ptr).map_err(|e| {
@@ -1989,7 +2003,9 @@ impl Method {
                     method(obj, &mut length, &mut data_ptr)
                 };
                 if hr.is_err() {
-                    let err = self.check_hresult(hr).unwrap_err();
+                    let com_err = self
+                        .com_error_info
+                        .then(|| crate::com::com_error_from_hresult(hr));
                     // Callee may have allocated a buffer before returning failure.
                     // Free without reading/normalizing uninitialized blittable bytes.
                     if !data_ptr.is_null() {
@@ -2001,7 +2017,10 @@ impl Method {
                             );
                         }
                     }
-                    return Err(err);
+                    if let Some(err) = com_err {
+                        return Err(err);
+                    }
+                    hr.ok()?;
                 }
                 let array = if data_ptr.is_null() || length == 0 {
                     if !data_ptr.is_null() {
@@ -2059,12 +2078,19 @@ impl Method {
                     method(obj, length, buffer.as_ptr(), out.out_ptr())
                 };
                 if hr.is_err() {
-                    let err = self.check_hresult(hr).unwrap_err();
+                    if self.com_error_info {
+                        let err = crate::com::com_error_from_hresult(hr);
+                        if let WinRTValue::RawPtr(ptr) = &mut out {
+                            unsafe { out_param.cleanup_failed_pointer(*ptr) };
+                            *ptr = std::ptr::null_mut();
+                        }
+                        return Err(err);
+                    }
                     if let WinRTValue::RawPtr(ptr) = &mut out {
                         unsafe { out_param.cleanup_failed_pointer(*ptr) };
                         *ptr = std::ptr::null_mut();
                     }
-                    return Err(err);
+                    hr.ok()?;
                 }
                 if let WinRTValue::RawPtr(raw_ptr) = out {
                     out = out_param.typ.from_out(raw_ptr).map_err(|e| {

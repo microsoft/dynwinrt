@@ -1654,18 +1654,18 @@ where
         }
     }
     if let Some(hr) = native_hresult.filter(|hr| hr.is_err()) {
-        // Capture TLS IErrorInfo before cleanup_failed_outputs or HRESULT::ok()
-        // can clear or lose GetSource().
-        let error = excep_info_error.unwrap_or_else(|| {
-            if com_error_info {
-                crate::com::com_error_from_hresult(hr)
-            } else {
-                hr.ok()
-                    .expect_err("a failing HRESULT must produce a windows-core error")
-            }
-        });
+        if com_error_info {
+            // Capture TLS IErrorInfo before cleanup_failed_outputs or HRESULT::ok()
+            // can clear or lose GetSource().
+            let error = excep_info_error.unwrap_or_else(|| crate::com::com_error_from_hresult(hr));
+            cleanup_failed_outputs(parameters, &mut out_values);
+            return Err(error);
+        }
         cleanup_failed_outputs(parameters, &mut out_values);
-        return Err(error);
+        return Err(excep_info_error.unwrap_or_else(|| {
+            hr.ok()
+                .expect_err("a failing HRESULT must produce a windows-core error")
+        }));
     }
     if let Some(error) = excep_info_error {
         cleanup_failed_outputs(parameters, &mut out_values);

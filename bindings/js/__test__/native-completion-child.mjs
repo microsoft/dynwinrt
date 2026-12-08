@@ -258,8 +258,24 @@ if (scenario === 'render-smoke') {
   native.comCompletionTestCloseOwner()
   assert.equal(stats().pending, 0)
   assert.equal(stats().resultCalls, 0)
-  // A new owner record in the same env must not receive the abandoned token.
-  const value = await activateAudioInterfaceAsync(path, IAudioClient)
+  // A new owner record in the same env must not receive the abandoned token,
+  // and fresh intrinsic %Promise% discovery must still succeed even if
+  // globalThis.Promise has already been replaced.
+  const OriginalPromise = globalThis.Promise
+  let value
+  try {
+    globalThis.Promise = class CustomAwaitable {
+      constructor(executor) {
+        this._inner = new OriginalPromise(executor)
+      }
+      then(onFulfilled, onRejected) {
+        return this._inner.then(onFulfilled, onRejected)
+      }
+    }
+    value = await activateAudioInterfaceAsync(path, IAudioClient)
+  } finally {
+    globalThis.Promise = OriginalPromise
+  }
   value.release()
   await clean(1)
   assert.equal(stats().startCalls, 2)
