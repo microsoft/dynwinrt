@@ -186,4 +186,64 @@ mod tests {
             assert!(generate_com_interface_files(&metadata, &paths).is_err());
         }
     }
+
+    #[test]
+    fn single_com_session_shares_root_parse_dependencies_and_sha256_without_disk_fallback() {
+        let Ok(paths) = std::env::var("DYNWINRT_WIN32_WINMD") else {
+            return;
+        };
+        let bytes = std::fs::read(&paths).unwrap();
+        let (session, _hash) =
+            crate::com_metadata::ComMetadataSession::from_single_bytes(bytes).unwrap();
+        let render_client = crate::com_metadata::parse_com_interface_with_com_session(
+            &session,
+            evidence::AUDIO,
+            "IAudioRenderClient",
+        )
+        .expect("parse IAudioRenderClient from ComMetadataSession");
+
+        // Root parse, transitive dependency lookup (IAudioClient), and pinned SHA-256
+        // verification must all succeed strictly from `session`'s in-memory bytes without
+        // touching `winmd_paths` on disk.
+        let output = crate::codegen::com::generate_com_interface_files_with_session(
+            &render_client,
+            "Z:\\nonexistent\\must_not_be_read.winmd",
+            &session,
+        )
+        .expect("single ComMetadataSession must not fall back to disk reads");
+        assert!(output.js.contains(" writeFramesCopy("));
+
+        // Passing `session = None` alongside the valid on-disk Win32Metadata path must
+        // fail closed rather than falling back to re-reading `paths` from disk.
+        let no_session_err =
+            super::super::project_com_interface_with_session(&render_client, &paths, None)
+                .unwrap_err();
+        assert!(
+            no_session_err.contains("ComMetadataSession"),
+            "unexpected error: {no_session_err}"
+        );
+
+        // Passing a different session's unpinned bytes alongside the valid on-disk path
+        // must also fail closed on SHA-256 mismatch without reading `paths` from disk.
+        let mut synthetic = windows_metadata::writer::File::new("Unpinned.winmd");
+        synthetic.TypeDef(
+            "Unpinned",
+            "Dummy",
+            windows_metadata::writer::TypeDefOrRef::default(),
+            windows_metadata::TypeAttributes::Public,
+        );
+        let (unpinned_session, _) =
+            crate::com_metadata::ComMetadataSession::from_single_bytes(synthetic.into_stream())
+                .unwrap();
+        let mismatch_err = crate::codegen::com::generate_com_interface_files_with_session(
+            &render_client,
+            &paths,
+            &unpinned_session,
+        )
+        .unwrap_err();
+        assert!(
+            mismatch_err.contains("SHA256"),
+            "unexpected error: {mismatch_err}"
+        );
+    }
 }

@@ -12,17 +12,15 @@ pub(in crate::codegen::com) struct ValidatedStorage {
 
 pub(in crate::codegen::com) fn validate(
     meta: &ComInterfaceMeta,
-    paths: &str,
     session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<Option<ValidatedStorage>, String> {
     if !evidence::is_audio_context(meta) && !evidence::is_bounded_copy(meta) {
         return Ok(None);
     }
-    if let Some(session) = session {
-        evidence::require_session_metadata_hash(session)?;
-    } else {
-        evidence::require_metadata_hash(paths)?;
-    }
+    let session = session.ok_or_else(|| {
+        "Borrowed-copy plans require an open ComMetadataSession pinned to Win32Metadata 71.0.14-preview SHA256".to_string()
+    })?;
+    evidence::require_session_metadata_hash(session)?;
     evidence::validate_interface(meta)?;
     let mut dependencies = crate::com_metadata::collect_evidence_dependencies(meta);
     let effects = meta
@@ -47,15 +45,11 @@ pub(in crate::codegen::com) fn validate(
         registry().admit(copy)?;
         for identity in &copy.dependencies {
             let record = registry().interface(identity)?;
-            let dependency = if let Some(session) = session {
-                crate::com_metadata::parse_com_interface_with_com_session(
-                    session,
-                    &record.namespace,
-                    &record.name,
-                )
-            } else {
-                crate::com_metadata::parse_com_interface(paths, &record.namespace, &record.name)
-            }
+            let dependency = crate::com_metadata::parse_com_interface_with_com_session(
+                session,
+                &record.namespace,
+                &record.name,
+            )
             .ok_or_else(|| format!("Borrowed-copy dependency {identity} is absent"))?;
             evidence::validate_interface(&dependency)?;
             for entry in evidence::catalog_entries(&dependency) {

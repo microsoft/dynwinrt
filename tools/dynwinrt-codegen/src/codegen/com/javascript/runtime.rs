@@ -11,6 +11,12 @@
 
 pub(super) const COM_RUNTIME_FILE: &str = "_com_runtime.js";
 
+// Note: `_rejectThenableResult` performs best-effort rejection observation on
+// genuine native Promises via `Promise.prototype.then.call` before throwing so
+// ordinary rejected Promises do not fire `unhandledRejection` (a poisoned
+// native Promise whose `constructor`/`Symbol.species` getter throws before the
+// handler attaches is caught and still rejected synchronously). Non-native
+// custom thenables throw immediately without invoking `.then()`.
 pub(super) fn render_com_runtime_js(runtime_import: &str) -> String {
     let runtime_import_literal =
         serde_json::to_string(runtime_import).expect("serializing JS module specifier cannot fail");

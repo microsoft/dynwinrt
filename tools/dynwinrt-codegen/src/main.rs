@@ -323,8 +323,9 @@ fn main() {
 }
 
 fn run_com_census(winmd: &str, json: bool) -> Result<(), String> {
-    let interfaces = com_metadata::parse_all_com_interfaces(winmd)
+    let session = com_metadata::ComMetadataSession::open(winmd)
         .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd}"))?;
+    let interfaces = com_metadata::parse_all_com_interfaces_with_com_session(&session);
     let eligible = interfaces
         .into_iter()
         .filter(|interface| {
@@ -335,7 +336,10 @@ fn run_com_census(winmd: &str, json: bool) -> Result<(), String> {
         .collect::<Vec<_>>();
     let complete = eligible
         .iter()
-        .filter(|interface| com::generate_complete_com_interface_files(interface, winmd).is_ok())
+        .filter(|interface| {
+            com::generate_complete_com_interface_files_with_session(interface, winmd, &session)
+                .is_ok()
+        })
         .count();
     let result = ComCensusResult {
         metadata: winmd.to_string(),
@@ -546,7 +550,20 @@ fn run() -> Result<(), String> {
 
             // Auto-discover sibling .winmd files in the same directories
             let winmd = meta::expand_winmd_paths(&winmd_joined);
-            let metadata_session = meta::MetadataSession::open(&winmd);
+            let metadata_session_cell: std::cell::OnceCell<Option<meta::MetadataSession>> =
+                std::cell::OnceCell::new();
+            let get_metadata_session = || {
+                metadata_session_cell
+                    .get_or_init(|| meta::MetadataSession::open(&winmd))
+                    .as_ref()
+            };
+            let com_session_cell: std::cell::OnceCell<Option<com_metadata::ComMetadataSession>> =
+                std::cell::OnceCell::new();
+            let get_com_session = || {
+                com_session_cell
+                    .get_or_init(|| com_metadata::ComMetadataSession::open(&winmd))
+                    .as_ref()
+            };
             let mut win32_type_index = win32::FlatFunctionIndex::new(&winmd);
 
             // Build XML doc table from sibling .xml files of each winmd.
@@ -672,25 +689,79 @@ fn run() -> Result<(), String> {
                         native_audio_completion = true;
                         continue;
                     }
-                    let com_iface_opt = if let Some(session) = metadata_session.as_ref() {
-                        com_metadata::parse_com_interface_with_session(session, ns, cls)
-                    } else {
-                        com_metadata::parse_com_interface(&winmd, ns, cls)
-                    };
-                    if let Some(com_iface) = com_iface_opt {
-                        // Route through classic-COM path when:
-                        //   1) The interface is IUnknown-rooted (base +3), OR
-                        //   2) It is a `*Interop` bridge (name ends with "Interop") — even
-                        //      if IInspectable-rooted (base +6), because the emitter
-                        //      handles that via `registerInterface`.
-                        if com_iface.is_iunknown_rooted || cls.ends_with("Interop") {
-                            com_interfaces.push(com_iface);
-                            continue;
+                    let mut is_non_classic_com_interface = false;
+                    if ns.starts_with("Windows.Win32.") || com_session_cell.get().is_some() {
+                        if let Some(com_session) = get_com_session() {
+                            if let Some(com_iface) =
+                                com_metadata::parse_com_interface_with_com_session(
+                                    com_session,
+                                    ns,
+                                    cls,
+                                )
+                            {
+                                // Route through classic-COM path when:
+                                //   1) The interface is IUnknown-rooted (base +3), OR
+                                //   2) It is a `*Interop` bridge (name ends with "Interop") — even
+                                //      if IInspectable-rooted (base +6), because the emitter
+                                //      handles that via `registerInterface`.
+                                if com_iface.is_iunknown_rooted || cls.ends_with("Interop") {
+                                    com_interfaces.push(com_iface);
+                                    continue;
+                                }
+                                is_non_classic_com_interface = true;
+                            } else if let Some(coclass) =
+                                com_metadata::parse_com_coclass_with_com_session(
+                                    com_session,
+                                    ns,
+                                    cls,
+                                )?
+                            {
+                                com_coclasses.push(coclass);
+                                continue;
+                            }
                         }
+                    } else if let Some(session) = get_metadata_session() {
+                        match com_metadata::classify_com_request_with_metadata_session(
+                            session, ns, cls,
+                        ) {
+                            com_metadata::ComRequestKind::ClassicComInterface => {
+                                if let Some(com_session) = get_com_session()
+                                    && let Some(com_iface) =
+                                        com_metadata::parse_com_interface_with_com_session(
+                                            com_session,
+                                            ns,
+                                            cls,
+                                        )
+                                    && (com_iface.is_iunknown_rooted || cls.ends_with("Interop"))
+                                {
+                                    com_interfaces.push(com_iface);
+                                    continue;
+                                }
+                            }
+                            com_metadata::ComRequestKind::ComCoclass => {
+                                if let Some(com_session) = get_com_session()
+                                    && let Some(coclass) =
+                                        com_metadata::parse_com_coclass_with_com_session(
+                                            com_session,
+                                            ns,
+                                            cls,
+                                        )?
+                                {
+                                    com_coclasses.push(coclass);
+                                    continue;
+                                }
+                            }
+                            com_metadata::ComRequestKind::NonClassicComInterface => {
+                                is_non_classic_com_interface = true;
+                            }
+                            com_metadata::ComRequestKind::None => {}
+                        }
+                    }
+                    if is_non_classic_com_interface {
                         // Public IInspectable-rooted interfaces use the WinRT projection
                         // pipeline directly. `parse_class` intentionally accepts a raw
                         // TypeDef and cannot distinguish this case on its own.
-                        let is_runtime_class = if let Some(session) = metadata_session.as_ref() {
+                        let is_runtime_class = if let Some(session) = get_metadata_session() {
                             session.is_runtime_class(ns, cls)
                         } else {
                             meta::parse_namespace(&winmd, ns)
@@ -698,7 +769,7 @@ fn run() -> Result<(), String> {
                                 .any(|class| class.name == cls.as_str())
                         };
                         if !is_runtime_class {
-                            let iface_opt = if let Some(session) = metadata_session.as_ref() {
+                            let iface_opt = if let Some(session) = get_metadata_session() {
                                 session.parse_public_interface(ns, cls)
                             } else {
                                 meta::parse_public_interface(&winmd, ns, cls)
@@ -714,16 +785,7 @@ fn run() -> Result<(), String> {
                             ));
                         }
                     }
-                    let coclass_opt = if let Some(session) = metadata_session.as_ref() {
-                        com_metadata::parse_com_coclass_with_session(session, ns, cls)?
-                    } else {
-                        com_metadata::parse_com_coclass(&winmd, ns, cls)?
-                    };
-                    if let Some(coclass) = coclass_opt {
-                        com_coclasses.push(coclass);
-                        continue;
-                    }
-                    let delegate_opt = if let Some(session) = metadata_session.as_ref() {
+                    let delegate_opt = if let Some(session) = get_metadata_session() {
                         session.parse_delegate(ns, cls)?
                     } else {
                         meta::parse_delegate(&winmd, ns, cls)?
@@ -732,7 +794,7 @@ fn run() -> Result<(), String> {
                         requested_winrt_interfaces.push(delegate);
                         continue;
                     }
-                    let public_iface_opt = if let Some(session) = metadata_session.as_ref() {
+                    let public_iface_opt = if let Some(session) = get_metadata_session() {
                         session.parse_public_interface(ns, cls)
                     } else {
                         meta::parse_public_interface(&winmd, ns, cls)
@@ -741,7 +803,7 @@ fn run() -> Result<(), String> {
                         requested_winrt_interfaces.push(interface);
                         continue;
                     }
-                    let struct_opt = if let Some(session) = metadata_session.as_ref() {
+                    let struct_opt = if let Some(session) = get_metadata_session() {
                         session.parse_struct(ns, cls)
                     } else {
                         meta::parse_struct(&winmd, ns, cls)
@@ -750,7 +812,7 @@ fn run() -> Result<(), String> {
                         requested_winrt_structs.push(structure);
                         continue;
                     }
-                    let parsed_class = if let Some(session) = metadata_session.as_ref() {
+                    let parsed_class = if let Some(session) = get_metadata_session() {
                         session.parse_class(ns, cls)
                     } else {
                         meta::parse_class(&winmd, ns, cls)
@@ -872,7 +934,9 @@ fn run() -> Result<(), String> {
                     }
                     let com_output_dir = output_dir.join("com");
                     let mut unsafe_metadata = None;
-                    let com_session = com_metadata::ComMetadataSession::open(&winmd);
+                    let com_session = get_com_session().ok_or_else(|| {
+                        format!("Failed to load Classic COM metadata from {winmd}")
+                    })?;
 
                     // Project every requested COM interface into memory FIRST,
                     // before writing anything. A later interface's projection
@@ -885,10 +949,8 @@ fn run() -> Result<(), String> {
                     let mut generated =
                         Vec::with_capacity(com_interfaces.len() + com_coclasses.len());
                     if native_audio_completion {
-                        let out = com::generate_audio_completion_files_with_session(
-                            &winmd,
-                            com_session.as_ref(),
-                        )?;
+                        let out =
+                            com::generate_audio_completion_files_with_session(&winmd, com_session)?;
                         let module = com::canonical_module_path(
                             com_metadata::completion::AUDIO_NAMESPACE,
                             com_metadata::completion::AUDIO_EXPORT,
@@ -916,7 +978,7 @@ fn run() -> Result<(), String> {
                         match com::generate_com_interface_files_with_session(
                             com_iface,
                             &winmd,
-                            com_session.as_ref(),
+                            com_session,
                         ) {
                             Ok(out) => {
                                 let module = com::canonical_module_path(
@@ -1009,7 +1071,7 @@ fn run() -> Result<(), String> {
                         let out = com::generate_com_coclass_files_with_session(
                             coclass,
                             &winmd,
-                            com_session.as_ref(),
+                            com_session,
                         )
                         .map_err(|e| {
                             format!(
@@ -1172,20 +1234,22 @@ fn run() -> Result<(), String> {
                     }
                 }
 
-                if let Some(session) = metadata_session.as_ref() {
-                    winui::add_implicit_classes_with_session(session, &mut classes);
-                } else {
-                    winui::add_implicit_classes(&winmd, &mut classes);
-                }
+                let has_winrt_roots = !classes.is_empty()
+                    || !requested_winrt_interfaces.is_empty()
+                    || !requested_winrt_structs.is_empty();
                 let mut implicit_interfaces = requested_winrt_interfaces;
-                if let Some(session) = metadata_session.as_ref() {
-                    winui::add_implicit_interfaces_with_session(
-                        session,
-                        &classes,
-                        &mut implicit_interfaces,
-                    );
-                } else {
-                    winui::add_implicit_interfaces(&winmd, &classes, &mut implicit_interfaces);
+                if !classes.is_empty() {
+                    if let Some(session) = get_metadata_session() {
+                        winui::add_implicit_classes_with_session(session, &mut classes);
+                        winui::add_implicit_interfaces_with_session(
+                            session,
+                            &classes,
+                            &mut implicit_interfaces,
+                        );
+                    } else {
+                        winui::add_implicit_classes(&winmd, &mut classes);
+                        winui::add_implicit_interfaces(&winmd, &classes, &mut implicit_interfaces);
+                    }
                 }
                 let existing_python_identities = if lang == "py" && !dry_run {
                     read_python_type_inventory(output_dir)?
@@ -1196,7 +1260,11 @@ fn run() -> Result<(), String> {
                     Vec::new()
                 };
                 let summary = generate_for_types_with_structs_session(
-                    metadata_session.as_ref(),
+                    if has_winrt_roots {
+                        get_metadata_session()
+                    } else {
+                        None
+                    },
                     &winmd,
                     output_dir,
                     final_output_dir,
@@ -1216,7 +1284,7 @@ fn run() -> Result<(), String> {
                 if !dry_run && lang == "py" {
                     if let Some(py_index) = summary.python_index {
                         let ambiguous_owned;
-                        let ambiguous = if let Some(session) = metadata_session.as_ref() {
+                        let ambiguous = if let Some(session) = get_metadata_session() {
                             session.ambiguous_named_type_names()
                         } else {
                             ambiguous_owned = meta::ambiguous_named_type_names(&winmd);
@@ -1237,7 +1305,7 @@ fn run() -> Result<(), String> {
                 }
             } else {
                 let first_com_for_win32 = |ns: &str| {
-                    if let Some(session) = metadata_session.as_ref() {
+                    if let Some(session) = get_metadata_session() {
                         com_metadata::first_classic_com_interface_in_namespace_with_session(
                             session, ns,
                         )
@@ -1294,7 +1362,7 @@ fn run() -> Result<(), String> {
                 let namespaces = match namespace {
                     Some(ref ns) => vec![ns.clone()],
                     None => {
-                        let all_ns = if let Some(session) = metadata_session.as_ref() {
+                        let all_ns = if let Some(session) = get_metadata_session() {
                             session.list_namespaces()
                         } else {
                             meta::list_namespaces(&winmd)
@@ -1324,7 +1392,7 @@ fn run() -> Result<(), String> {
                 let mut selected_enums = Vec::new();
                 let mut selected_structs = Vec::new();
                 for ns in &namespaces {
-                    let classic_com_iface = if let Some(session) = metadata_session.as_ref() {
+                    let classic_com_iface = if let Some(session) = get_metadata_session() {
                         com_metadata::first_classic_com_interface_in_namespace_with_session(
                             session, ns,
                         )
@@ -1339,7 +1407,7 @@ fn run() -> Result<(), String> {
                              Classic-COM ABI pipeline."
                         ));
                     }
-                    if let Some(session) = metadata_session.as_ref() {
+                    if let Some(session) = get_metadata_session() {
                         selected_classes.extend(session.parse_namespace(ns));
                         selected_interfaces.extend(session.parse_interfaces(ns));
                         selected_interfaces.extend(session.parse_delegates(ns)?);
@@ -1353,7 +1421,7 @@ fn run() -> Result<(), String> {
                         selected_structs.extend(meta::parse_structs(&winmd, ns));
                     }
                 }
-                if let Some(session) = metadata_session.as_ref() {
+                if let Some(session) = get_metadata_session() {
                     winui::add_implicit_classes_with_session(session, &mut selected_classes);
                     winui::add_implicit_interfaces_with_session(
                         session,
@@ -1369,7 +1437,7 @@ fn run() -> Result<(), String> {
                     );
                 }
                 let summary = generate_for_types_with_structs_session(
-                    metadata_session.as_ref(),
+                    get_metadata_session(),
                     &winmd,
                     output_dir,
                     final_output_dir,
@@ -1398,7 +1466,7 @@ fn run() -> Result<(), String> {
                 {
                     if let Some(py_index) = summary.python_index {
                         let ambiguous_owned;
-                        let ambiguous = if let Some(session) = metadata_session.as_ref() {
+                        let ambiguous = if let Some(session) = get_metadata_session() {
                             session.ambiguous_named_type_names()
                         } else {
                             ambiguous_owned = meta::ambiguous_named_type_names(&winmd);
@@ -1611,28 +1679,32 @@ fn generate_for_types_with_structs_session(
     doc_table: &DocTable,
     existing_python_identities: &[python::PythonTypeIdentity],
 ) -> Result<GeneratedTypesSummary, String> {
-    let owned_session = if session.is_none() {
+    let has_inputs =
+        !classes.is_empty() || !interfaces.is_empty() || !enums.is_empty() || !structs.is_empty();
+    let owned_session = if has_inputs && session.is_none() {
         meta::MetadataSession::open(winmd)
     } else {
         None
     };
     let session = session.or(owned_session.as_ref());
-    let deps = resolve_dependencies_for_lang_with_session(
-        session,
-        winmd,
-        &classes,
-        &interfaces,
-        &enums,
-        &structs,
-        lang,
-    );
     let mut all_classes = classes;
     let mut all_interfaces = interfaces;
     let mut all_enums = enums;
     let mut all_structs = structs;
-    all_classes.extend(deps.classes);
-    all_interfaces.extend(deps.interfaces);
-    all_enums.extend(deps.enums);
+    if has_inputs {
+        let deps = resolve_dependencies_for_lang_with_session(
+            session,
+            winmd,
+            &all_classes,
+            &all_interfaces,
+            &all_enums,
+            &all_structs,
+            lang,
+        );
+        all_classes.extend(deps.classes);
+        all_interfaces.extend(deps.interfaces);
+        all_enums.extend(deps.enums);
+    }
     let previous_javascript_inventory = if lang != "py" {
         if dry_run {
             check_javascript_layout_inventory(output_dir)?;

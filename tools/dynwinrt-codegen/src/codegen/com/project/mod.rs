@@ -43,7 +43,12 @@ pub(super) fn project_com_interface(
     meta: &ComInterfaceMeta,
     winmd_paths: &str,
 ) -> Result<ProjectedComInterface, String> {
-    project_com_interface_with_session(meta, winmd_paths, None)
+    let owned_session = if !winmd_paths.is_empty() {
+        crate::com_metadata::ComMetadataSession::open(winmd_paths)
+    } else {
+        None
+    };
+    project_com_interface_with_session(meta, winmd_paths, owned_session.as_ref())
 }
 
 pub(super) fn project_com_interface_with_session(
@@ -51,7 +56,7 @@ pub(super) fn project_com_interface_with_session(
     winmd_paths: &str,
     session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<ProjectedComInterface, String> {
-    let storage = model::borrowed::validate(meta, winmd_paths, session)?
+    let storage = model::borrowed::validate(meta, session)?
         .map(borrowed::project)
         .transpose()?;
     if storage.as_ref().is_some_and(|storage| storage.copy_only) {

@@ -18,6 +18,14 @@ use super::project;
 pub(super) fn generate_com_interface_files_with_session(
     meta: &ComInterfaceMeta,
     winmd_paths: &str,
+    session: &crate::com_metadata::ComMetadataSession,
+) -> Result<render::ComGeneratedOutput, String> {
+    generate_com_interface_files_with_optional_session(meta, winmd_paths, Some(session))
+}
+
+pub(super) fn generate_com_interface_files_with_optional_session(
+    meta: &ComInterfaceMeta,
+    winmd_paths: &str,
     session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<render::ComGeneratedOutput, String> {
     let owned_session = if session.is_none() && !winmd_paths.is_empty() {
@@ -46,16 +54,18 @@ pub(super) fn render_projected_interface_closure(
             continue;
         }
 
-        let referenced = if let Some(session) = session {
-            crate::com_metadata::parse_com_interface_with_com_session(session, &namespace, &name)
-        } else {
-            crate::com_metadata::parse_com_interface(winmd_paths, &namespace, &name)
-        }
-        .ok_or_else(|| {
-            format!("owning array element interface {namespace}.{name} could not be resolved")
+        let session = session.ok_or_else(|| {
+            format!(
+                "owning array element interface {namespace}.{name} requires an open ComMetadataSession"
+            )
         })?;
+        let referenced =
+            crate::com_metadata::parse_com_interface_with_com_session(session, &namespace, &name)
+                .ok_or_else(|| {
+                format!("owning array element interface {namespace}.{name} could not be resolved")
+            })?;
         let referenced_projected =
-            project::project_com_interface_with_session(&referenced, winmd_paths, session)
+            project::project_com_interface_with_session(&referenced, winmd_paths, Some(session))
                 .or_else(|_| project::project_com_reference_interface(&referenced))?;
         pending.extend(super::enumerator_interface_refs(&referenced_projected));
         let js_referenced = overloads::finalize_js_interface(&referenced_projected)?;
@@ -79,6 +89,14 @@ pub(super) fn render_projected_interface_closure(
 }
 
 pub(super) fn generate_com_coclass_files_with_session(
+    meta: &ComCoclassMeta,
+    winmd_paths: &str,
+    session: &crate::com_metadata::ComMetadataSession,
+) -> Result<render::ComGeneratedOutput, String> {
+    generate_com_coclass_files_with_optional_session(meta, winmd_paths, Some(session))
+}
+
+pub(super) fn generate_com_coclass_files_with_optional_session(
     meta: &ComCoclassMeta,
     winmd_paths: &str,
     session: Option<&crate::com_metadata::ComMetadataSession>,

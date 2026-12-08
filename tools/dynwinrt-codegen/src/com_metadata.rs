@@ -693,12 +693,67 @@ pub fn parse_com_interface(
     parse_com_interface_from_index(&index, namespace, name)
 }
 
-pub fn parse_com_interface_with_session(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComRequestKind {
+    ClassicComInterface,
+    NonClassicComInterface,
+    ComCoclass,
+    None,
+}
+
+/// Lightweight classifier used during CLI request partitioning to decide whether
+/// a non-`Windows.Win32.*` request targets Classic COM without constructing any
+/// `ComInterfaceMeta` / `ComCoclassMeta` from `MetadataSession`.
+pub fn classify_com_request_with_metadata_session(
     session: &crate::meta::MetadataSession,
     namespace: &str,
     name: &str,
-) -> Option<ComInterfaceMeta> {
-    parse_com_interface_from_index(session.index(), namespace, name)
+) -> ComRequestKind {
+    let index = session.index();
+    let Some(def) = index.get(namespace, name).next() else {
+        return ComRequestKind::None;
+    };
+    if def
+        .flags()
+        .contains(windows_metadata::TypeAttributes::Interface)
+    {
+        if interface_is_classic_com_candidate(index, namespace, name) {
+            return ComRequestKind::ClassicComInterface;
+        }
+        let has_com_base_chain =
+            resolve_com_base_chain(namespace, name, |current_namespace, current_name| {
+                let current_def = index.get(current_namespace, current_name).next()?;
+                current_def
+                    .interface_impls()
+                    .map(|implementation| match implementation.interface(&[]) {
+                        windows_metadata::Type::Name(name) => {
+                            let method_count =
+                                if matches!(name.name.as_str(), "IUnknown" | "IInspectable") {
+                                    0
+                                } else {
+                                    index
+                                        .get(&name.namespace, &name.name)
+                                        .next()?
+                                        .methods()
+                                        .count()
+                                };
+                            Some((name.namespace, name.name, method_count))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .is_some();
+        return if has_com_base_chain {
+            ComRequestKind::NonClassicComInterface
+        } else {
+            ComRequestKind::None
+        };
+    }
+    if is_com_coclass(&def) {
+        return ComRequestKind::ComCoclass;
+    }
+    ComRequestKind::None
 }
 
 pub fn parse_com_interface_with_com_session(
@@ -738,14 +793,6 @@ pub fn parse_com_coclass(
         return Ok(None);
     };
     parse_com_coclass_from_index(&index, namespace, name)
-}
-
-pub fn parse_com_coclass_with_session(
-    session: &crate::meta::MetadataSession,
-    namespace: &str,
-    name: &str,
-) -> Result<Option<ComCoclassMeta>, String> {
-    parse_com_coclass_from_index(session.index(), namespace, name)
 }
 
 pub fn parse_com_coclass_with_com_session(

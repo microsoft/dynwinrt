@@ -69,7 +69,7 @@ pub fn measure_stage2_coverage(winmd_paths: &str) -> Result<Stage2Coverage, Stri
         runtime_blocked_methods: 0,
     };
     for interface in &interfaces {
-        if super::evaluate_complete_js_interface(interface, winmd_paths, Some(&session)).is_ok() {
+        if super::evaluate_complete_js_interface(interface, winmd_paths, &session).is_ok() {
             continue;
         }
         let methods = classify_interface_methods(interface)?;

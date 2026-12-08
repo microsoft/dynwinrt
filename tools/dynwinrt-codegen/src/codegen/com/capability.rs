@@ -557,6 +557,7 @@ pub fn generate_capability_report(
 ) -> Result<CapabilityReport, String> {
     let bytes =
         fs::read(winmd).map_err(|error| format!("Failed to read {}: {error}", winmd.display()))?;
+    let typedefs = super::typedef_inventory::read_typedefs_from_bytes(&bytes)?;
     let (session, hash) = crate::com_metadata::ComMetadataSession::from_single_bytes(bytes)
         .ok_or_else(|| {
             format!(
@@ -574,7 +575,6 @@ pub fn generate_capability_report(
         .ok_or_else(|| "Windows.Win32.winmd path is not valid UTF-8".to_string())?;
     let interfaces = crate::com_metadata::parse_all_com_interfaces_with_com_session(&session);
     let parsed_interface_identities = interfaces.len();
-    let typedefs = super::typedef_inventory::read_typedefs(winmd)?;
     let addressable_type_definitions = session.index().all().count();
     let mut eligible = interfaces
         .into_iter()
@@ -594,7 +594,7 @@ pub fn generate_capability_report(
     let report = build_report(
         &eligible,
         winmd_text,
-        Some(&session),
+        &session,
         metadata,
         parsed_interface_identities,
         typedefs,
@@ -620,7 +620,7 @@ fn interface_identity(interface: &ComInterfaceMeta) -> String {
 fn build_report(
     interfaces: &[ComInterfaceMeta],
     winmd: &str,
-    session: Option<&crate::com_metadata::ComMetadataSession>,
+    session: &crate::com_metadata::ComMetadataSession,
     metadata: MetadataIdentity,
     parsed_interface_identities: usize,
     typedefs: Vec<super::typedef_inventory::TypeDefRecord>,
@@ -4612,7 +4612,7 @@ mod tests {
         let report = build_report(
             &interfaces,
             &winmd,
-            Some(&session),
+            &session,
             MetadataIdentity {
                 package: "Microsoft.Windows.SDK.Win32Metadata".into(),
                 version: OFFICIAL_METADATA_VERSION.into(),

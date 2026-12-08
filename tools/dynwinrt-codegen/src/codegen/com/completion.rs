@@ -162,24 +162,16 @@ fn project(facts: &AudioCompletionFacts) -> Result<ProjectedNativeCompletion, St
 }
 
 pub fn generate_audio_completion_files(winmd_paths: &str) -> Result<ComGeneratedOutput, String> {
-    generate_audio_completion_files_with_session(winmd_paths, None)
+    let session = crate::com_metadata::ComMetadataSession::open(winmd_paths)
+        .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd_paths}"))?;
+    generate_audio_completion_files_with_session(winmd_paths, &session)
 }
 
 pub fn generate_audio_completion_files_with_session(
     winmd_paths: &str,
-    session: Option<&crate::com_metadata::ComMetadataSession>,
+    session: &crate::com_metadata::ComMetadataSession,
 ) -> Result<ComGeneratedOutput, String> {
-    let owned_session = if session.is_none() && !winmd_paths.is_empty() {
-        crate::com_metadata::ComMetadataSession::open(winmd_paths)
-    } else {
-        None
-    };
-    let effective_session = session.or(owned_session.as_ref());
-    let facts = if let Some(session) = effective_session {
-        parse_audio_completion_with_session(session)?
-    } else {
-        parse_audio_completion(winmd_paths)?
-    };
+    let facts = parse_audio_completion_with_session(session)?;
     let projected = project(&facts)?;
     let js_projected = super::javascript::overloads::finalize_js_native_completion(projected);
     let mut output = super::javascript::render::render_native_completion(&js_projected)?;
@@ -187,11 +179,7 @@ pub fn generate_audio_completion_files_with_session(
     // supported result type must not become a safe entry point.
     let mut extras = std::collections::BTreeMap::new();
     for target in &facts.targets {
-        let files = super::generate_com_interface_files_with_session(
-            target,
-            winmd_paths,
-            effective_session,
-        )?;
+        let files = super::generate_com_interface_files_with_session(target, winmd_paths, session)?;
         let module =
             super::canonical_module_path(&target.interface.namespace, &target.interface.name)?;
         extras.insert(format!("{module}.js"), files.js);
