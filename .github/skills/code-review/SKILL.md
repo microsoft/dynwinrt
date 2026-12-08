@@ -210,7 +210,12 @@ than forcing every change through recent bug patterns.
   longer serialized by the GIL and require explicit synchronization. In Node
   bindings, verify long-lived TSFNs use `weak`/unref semantics where appropriate
   so they do not keep the event loop alive, and register
-  `napi_add_env_cleanup_hook` for worker/env teardown.
+  `napi_add_env_cleanup_hook` for worker/env teardown. In JS N-API factories
+  that register controllers in thread-local env cleanup maps (`ENVIRONMENTS` /
+  `COM_SINK_ENVIRONMENTS`), register the env cleanup hook in LIFO order before
+  allocating callback refs and insert the live handle into the env map only
+  after `into_instance(env)` and `attach_symbol_dispose` succeed
+  (disposing/disconnecting on failure).
 - **Host↔Rust GC cycles & post-apartment drops:** Trace host↔Rust retention
   cycles (e.g., Python exception `__traceback__` -> frame locals -> `#[pyclass]`
   `Arc` -> `Py<PyAny>` without `__traverse__`/`__clear__`), which leak COM
@@ -297,6 +302,14 @@ than forcing every change through recent bug patterns.
     explicit boxing/unboxing (never guessing a WinRT type).
   - `IBuffer` creation uses call-local factories rather than static caches that
     break across apartment teardown.
+- **Full-precision host value-type subclasses:** When a Python binding
+  subclasses a CPython C-struct builtin (`datetime`, `timedelta`) to extend
+  precision or range (e.g., 100ns `WinRTDateTime` / `WinRTTimeSpan`), verify
+  that `__eq__`/`__ne__`, ordering (`__lt__`/`__le__`/`__gt__`/`__ge__`),
+  `__hash__`, and `__bool__` all operate on the full-precision
+  representation—never delegate in-range sub-microsecond instances back to base
+  C-struct comparison or truthiness (which breaks `a == b => (a - b) == 0`,
+  `bool(non_zero)`, and hash consistency).
 - **Flat Win32 contracts:** Preserve Flat Win32's separate contract registry,
   `GetLastError()` / status-return contracts, and synchronized resource leases
   and consuming-call semantics.
