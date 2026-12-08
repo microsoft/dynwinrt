@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
-import { AsyncLocalStorage } from 'node:async_hooks'
+import { AsyncLocalStorage, createHook } from 'node:async_hooks'
 import { Worker } from 'node:worker_threads'
 
 const require = createRequire(import.meta.url)
@@ -115,10 +115,19 @@ if (scenario === 'render-smoke') {
   endpoint.release()
   await clean(1)
 
-  // Replacing globalThis.Promise with a custom awaitable wrapper must not break
-  // napi_create_promise or AsyncLocalStorage propagation.
+  // Replacing globalThis.Promise, poisoning Promise.prototype.constructor and
+  // Promise.prototype.then with throwing getters, and defining an
+  // Object.prototype.then throwing setter must not break intrinsic %Promise%
+  // creation, microtask capture, native settlement, or AsyncLocalStorage.
   const OriginalPromise = globalThis.Promise
+  const originalCtorDesc = Object.getOwnPropertyDescriptor(OriginalPromise.prototype, 'constructor')
+  const originalThenDesc = Object.getOwnPropertyDescriptor(OriginalPromise.prototype, 'then')
   const customContext = new AsyncLocalStorage()
+  const rawDescriptorSource = readFileSync(
+    join(generatedRoot, 'com', 'windows', 'win32', 'media', 'audio', 'ActivateAudioInterfaceAsync.js'),
+    'utf8',
+  )
+  const rawDescriptorJson = JSON.parse(rawDescriptorSource.match(/const descriptor = (.+);/)[1])
   try {
     globalThis.Promise = class CustomAwaitable {
       constructor(executor) {
@@ -128,6 +137,15 @@ if (scenario === 'render-smoke') {
         return this._inner.then(onFulfilled, onRejected)
       }
     }
+    Object.defineProperty(Object.prototype, 'then', {
+      configurable: true,
+      get() {
+        return undefined
+      },
+      set() {
+        throw new Error('Object.prototype.then setter must not be invoked')
+      },
+    })
     configure('mta')
     await customContext.run({ tag: 'custom-promise-host' }, async () => {
       const client = await activateAudioInterfaceAsync(path, IAudioClient)
@@ -136,7 +154,72 @@ if (scenario === 'render-smoke') {
       assert.equal(client.getBufferSize(), 384)
       client.release()
     })
+    await clean(1)
+
+    // Keep Promise.prototype.constructor and Promise.prototype.then poisoned
+    // across native creation, the then-capture microtask, and TSFN settlement.
+    configure('mta')
+    const { rawPromise } = await new OriginalPromise((resolveTest, rejectTest) => {
+      const restoreProto = () => {
+        if (originalCtorDesc) {
+          Object.defineProperty(OriginalPromise.prototype, 'constructor', originalCtorDesc)
+        }
+        if (originalThenDesc) {
+          Object.defineProperty(OriginalPromise.prototype, 'then', originalThenDesc)
+        }
+      }
+      setImmediate(() => {
+        try {
+          Object.defineProperty(OriginalPromise.prototype, 'constructor', {
+            configurable: true,
+            get() {
+              throw new Error('Promise.prototype.constructor must not be accessed')
+            },
+          })
+          Object.defineProperty(OriginalPromise.prototype, 'then', {
+            configurable: true,
+            get() {
+              throw new Error('Promise.prototype.then must not be accessed')
+            },
+          })
+          const beforeResults = stats().resultCalls
+          const pending = customContext.run({ tag: 'tampered-proto' }, () =>
+            native.DynComAsync.activateAudioInterface(rawDescriptorJson, path, IAudioClient.IID),
+          )
+          assert.equal(Object.getPrototypeOf(pending), OriginalPromise.prototype)
+          const poll = () => {
+            try {
+              if (stats().resultCalls > beforeResults) {
+                restoreProto()
+                resolveTest({ rawPromise: pending })
+              } else {
+                setTimeout(poll, 5)
+              }
+            } catch (error) {
+              restoreProto()
+              rejectTest(error)
+            }
+          }
+          setTimeout(poll, 5)
+        } catch (error) {
+          restoreProto()
+          rejectTest(error)
+        }
+      })
+    })
+    const rawValue = await rawPromise
+    const projected = com.projectAs(rawValue, IAudioClient)
+    assert.equal(projected.getBufferSize(), 384)
+    projected.release()
+    rawValue.release()
   } finally {
+    delete Object.prototype.then
+    if (originalCtorDesc) {
+      Object.defineProperty(OriginalPromise.prototype, 'constructor', originalCtorDesc)
+    }
+    if (originalThenDesc) {
+      Object.defineProperty(OriginalPromise.prototype, 'then', originalThenDesc)
+    }
     globalThis.Promise = OriginalPromise
   }
   await clean(1)
@@ -259,10 +342,35 @@ if (scenario === 'render-smoke') {
   assert.equal(stats().pending, 0)
   assert.equal(stats().resultCalls, 0)
   // A new owner record in the same env must not receive the abandoned token,
-  // and fresh intrinsic %Promise% discovery must still succeed even if
-  // globalThis.Promise has already been replaced.
+  // fresh intrinsic %Promise% creation must survive globalThis.Promise +
+  // Promise.prototype.constructor + Promise.prototype.then +
+  // Object.prototype.then tampering, and an async_hooks PROMISE/init hook
+  // re-entering native activateAudioInterface mid-call during first-call
+  // OwnerEnv initialization must not overwrite or strand either completion.
+  const source = readFileSync(
+    join(generatedRoot, 'com', 'windows', 'win32', 'media', 'audio', 'ActivateAudioInterfaceAsync.js'),
+    'utf8',
+  )
+  const descriptorJson = JSON.parse(source.match(/const descriptor = (.+);/)[1])
   const OriginalPromise = globalThis.Promise
-  let value
+  const originalCtorDesc = Object.getOwnPropertyDescriptor(OriginalPromise.prototype, 'constructor')
+  const originalThenDesc = Object.getOwnPropertyDescriptor(OriginalPromise.prototype, 'then')
+  const reentrantContext = new AsyncLocalStorage()
+  let armReentry = false
+  let reentered = false
+  let innerPromise
+  const hook = createHook({
+    init(_asyncId, type) {
+      if (type === 'PROMISE' && armReentry && !reentered) {
+        reentered = true
+        innerPromise = reentrantContext.run({ tag: 'inner-reentrant' }, () =>
+          native.DynComAsync.activateAudioInterface(descriptorJson, path, IAudioEndpointVolume.IID),
+        )
+      }
+    },
+  })
+  let outerRaw
+  let innerRaw
   try {
     globalThis.Promise = class CustomAwaitable {
       constructor(executor) {
@@ -272,14 +380,98 @@ if (scenario === 'render-smoke') {
         return this._inner.then(onFulfilled, onRejected)
       }
     }
-    value = await activateAudioInterfaceAsync(path, IAudioClient)
+    Object.defineProperty(Object.prototype, 'then', {
+      configurable: true,
+      get() {
+        return undefined
+      },
+      set() {
+        throw new Error('Object.prototype.then setter must not be invoked')
+      },
+    })
+    const { outerPromise } = await new OriginalPromise((resolveTest, rejectTest) => {
+      const restoreProto = () => {
+        hook.disable()
+        if (originalCtorDesc) {
+          Object.defineProperty(OriginalPromise.prototype, 'constructor', originalCtorDesc)
+        }
+        if (originalThenDesc) {
+          Object.defineProperty(OriginalPromise.prototype, 'then', originalThenDesc)
+        }
+      }
+      setImmediate(() => {
+        try {
+          Object.defineProperty(OriginalPromise.prototype, 'constructor', {
+            configurable: true,
+            get() {
+              throw new Error('Promise.prototype.constructor must not be accessed')
+            },
+          })
+          Object.defineProperty(OriginalPromise.prototype, 'then', {
+            configurable: true,
+            get() {
+              throw new Error('Promise.prototype.then must not be accessed')
+            },
+          })
+          const beforeResults = stats().resultCalls
+          hook.enable()
+          const outer = reentrantContext.run({ tag: 'outer-reentrant' }, () => {
+            armReentry = true
+            try {
+              return native.DynComAsync.activateAudioInterface(descriptorJson, path, IAudioClient.IID)
+            } finally {
+              armReentry = false
+            }
+          })
+          assert.equal(reentered, true, 'PROMISE/init hook must have re-entered activateAudioInterface')
+          assert.ok(innerPromise, 're-entrant inner completion promise must have been created')
+          const poll = () => {
+            try {
+              if (stats().resultCalls >= beforeResults + 2) {
+                restoreProto()
+                resolveTest({ outerPromise: outer })
+              } else {
+                setTimeout(poll, 5)
+              }
+            } catch (error) {
+              restoreProto()
+              rejectTest(error)
+            }
+          }
+          setTimeout(poll, 5)
+        } catch (error) {
+          restoreProto()
+          rejectTest(error)
+        }
+      })
+    })
+    await reentrantContext.run({ tag: 'outer-await' }, async () => {
+      outerRaw = await outerPromise
+      assert.equal(reentrantContext.getStore().tag, 'outer-await')
+    })
+    innerRaw = await innerPromise
+    const outerClient = com.projectAs(outerRaw, IAudioClient)
+    const innerEndpoint = com.projectAs(innerRaw, IAudioEndpointVolume)
+    assert.equal(outerClient.getBufferSize(), 384)
+    assert.equal(innerEndpoint.getChannelCount(), 2)
+    outerClient.release()
+    innerEndpoint.release()
   } finally {
+    hook.disable()
+    delete Object.prototype.then
+    if (originalCtorDesc) {
+      Object.defineProperty(OriginalPromise.prototype, 'constructor', originalCtorDesc)
+    }
+    if (originalThenDesc) {
+      Object.defineProperty(OriginalPromise.prototype, 'then', originalThenDesc)
+    }
     globalThis.Promise = OriginalPromise
   }
-  value.release()
-  await clean(1)
-  assert.equal(stats().startCalls, 2)
-  assert.equal(stats().resultCalls, 1)
+  outerRaw.release()
+  innerRaw.release()
+  await clean(2)
+  assert.equal(stats().startCalls, 3)
+  assert.equal(stats().resultCalls, 2)
 } else if (scenario.startsWith('teardown-')) {
   native.initializeCom(1)
   const worker = new Worker(new URL('./native-completion-worker.mjs', import.meta.url), {

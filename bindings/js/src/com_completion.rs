@@ -6,9 +6,10 @@ use std::{
   collections::HashMap,
   ffi::c_void,
   ptr,
+  rc::{Rc, Weak},
   sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc,
   },
 };
 
@@ -42,8 +43,9 @@ thread_local! {
 
 struct OwnerEnv {
   env: sys::napi_env,
-  promise_ctor_ref: sys::napi_ref,
+  promise_factory_ref: Option<sys::napi_ref>,
   records: HashMap<u64, OwnerRecord>,
+  delivering_microtasks: HashMap<u64, Rc<RefCell<ResolverState>>>,
 }
 
 impl Drop for OwnerEnv {
@@ -56,84 +58,218 @@ impl Drop for OwnerEnv {
       }
     }
     self.records.clear();
-    if !self.env.is_null() && !self.promise_ctor_ref.is_null() {
-      let _ = unsafe { sys::napi_delete_reference(self.env, self.promise_ctor_ref) };
-      self.promise_ctor_ref = ptr::null_mut();
+    for state in self.delivering_microtasks.drain().map(|(_, state)| state) {
+      state.borrow_mut().abandon();
+    }
+    if !self.env.is_null() {
+      if let Some(factory_ref) = self.promise_factory_ref.take() {
+        if !factory_ref.is_null() {
+          let _ = unsafe { sys::napi_delete_reference(self.env, factory_ref) };
+        }
+      }
     }
   }
 }
 
-/// Obtain a retained reference to the intrinsic `%Promise%` constructor without
-/// reading mutable `globalThis.Promise`.
+/// Compile the pure async arrow function `(async (t) => t)` once per env.
 ///
-/// Allocates a probe Promise via `napi_create_promise`, immediately concludes
-/// its `napi_deferred` with `undefined` so zero deferreds ever leak, and reads
-/// `%Promise.prototype%.constructor`.
-fn resolve_intrinsic_promise_ctor_ref(env: sys::napi_env) -> napi::Result<sys::napi_ref> {
-  let mut undef = ptr::null_mut();
-  status("Read undefined for probe Promise", unsafe {
-    sys::napi_get_undefined(env, &mut undef)
+/// Invoking it runs ECMA-262 `AsyncFunctionStart` -> `NewPromiseCapability(%Promise%)`,
+/// allocating a genuine intrinsic `%Promise%` with zero `napi_deferred` handles and
+/// 100% immunity to `globalThis.Promise`, `Promise.prototype.constructor`, and
+/// `Promise.prototype.then` tampering. Compiling a pure function literal via
+/// `napi_run_script` executes zero user code and works even under
+/// `--disallow-code-generation-from-strings`.
+fn create_intrinsic_promise_factory_ref(env: sys::napi_env) -> napi::Result<sys::napi_ref> {
+  const SOURCE: &[u8] = b"(async (t) => t)";
+  let mut script = ptr::null_mut();
+  status("Create intrinsic Promise factory script", unsafe {
+    sys::napi_create_string_utf8(
+      env,
+      SOURCE.as_ptr().cast(),
+      SOURCE.len() as isize,
+      &mut script,
+    )
   })?;
-  let mut probe_deferred = ptr::null_mut();
-  let mut probe_promise = ptr::null_mut();
-  status("Create probe Promise for intrinsic constructor", unsafe {
-    sys::napi_create_promise(env, &mut probe_deferred, &mut probe_promise)
+  let mut factory = ptr::null_mut();
+  status("Compile intrinsic Promise factory", unsafe {
+    sys::napi_run_script(env, script, &mut factory)
   })?;
-  // Always conclude the probe deferred immediately before any subsequent fallible step.
-  status("Conclude probe Promise for intrinsic constructor", unsafe {
-    sys::napi_resolve_deferred(env, probe_deferred, undef)
+  let mut factory_type = sys::ValueType::napi_undefined;
+  status("Inspect intrinsic Promise factory", unsafe {
+    sys::napi_typeof(env, factory, &mut factory_type)
   })?;
-  let mut proto = ptr::null_mut();
-  status("Read intrinsic Promise prototype", unsafe {
-    sys::napi_get_prototype(env, probe_promise, &mut proto)
-  })?;
-  let mut ctor = ptr::null_mut();
-  status("Read intrinsic Promise constructor", unsafe {
-    sys::napi_get_named_property(env, proto, c"constructor".as_ptr(), &mut ctor)
-  })?;
-  let mut ctor_type = sys::ValueType::napi_undefined;
-  status("Inspect intrinsic Promise constructor", unsafe {
-    sys::napi_typeof(env, ctor, &mut ctor_type)
-  })?;
-  if ctor_type != sys::ValueType::napi_function {
+  if factory_type != sys::ValueType::napi_function {
     return Err(napi::Error::from_reason(
-      "Intrinsic Promise prototype constructor is not a function",
+      "Intrinsic Promise factory did not evaluate to a function",
     ));
   }
-  let mut ctor_ref = ptr::null_mut();
-  status("Retain intrinsic Promise constructor", unsafe {
-    sys::napi_create_reference(env, ctor, 1, &mut ctor_ref)
+  let mut factory_ref = ptr::null_mut();
+  status("Retain intrinsic Promise factory", unsafe {
+    sys::napi_create_reference(env, factory, 1, &mut factory_ref)
   })?;
-  Ok(ctor_ref)
+  Ok(factory_ref)
 }
 
-struct CapturedResolvers {
-  sealed: bool,
-  resolve_ref: sys::napi_ref,
-  reject_ref: sys::napi_ref,
-  status: sys::napi_status,
+struct PendingOutcome {
+  is_resolve: bool,
+  value_ref: sys::napi_ref,
 }
 
-unsafe impl Send for CapturedResolvers {}
+enum ResolverPhase {
+  WaitingForCapture {
+    pending: Option<PendingOutcome>,
+  },
+  Captured {
+    resolve_ref: sys::napi_ref,
+    reject_ref: sys::napi_ref,
+  },
+  Done,
+}
 
-unsafe extern "C" fn finalize_captured_resolvers(
+struct ResolverState {
+  env: sys::napi_env,
+  resource_ref: sys::napi_ref,
+  async_context: sys::napi_async_context,
+  phase: ResolverPhase,
+}
+
+struct DetachedResolverResources {
+  env: sys::napi_env,
+  resource_ref: sys::napi_ref,
+  async_context: sys::napi_async_context,
+  refs: [sys::napi_ref; 2],
+}
+
+impl Drop for DetachedResolverResources {
+  fn drop(&mut self) {
+    if self.env.is_null() {
+      return;
+    }
+    if !self.async_context.is_null() {
+      let _ = unsafe { sys::napi_async_destroy(self.env, self.async_context) };
+      self.async_context = ptr::null_mut();
+    }
+    if !self.resource_ref.is_null() {
+      let _ = unsafe { sys::napi_delete_reference(self.env, self.resource_ref) };
+      self.resource_ref = ptr::null_mut();
+    }
+    for reference in &mut self.refs {
+      if !reference.is_null() {
+        let _ = unsafe { sys::napi_delete_reference(self.env, *reference) };
+        *reference = ptr::null_mut();
+      }
+    }
+    self.env = ptr::null_mut();
+  }
+}
+
+impl ResolverState {
+  fn abandon(&mut self) {
+    let phase = std::mem::replace(&mut self.phase, ResolverPhase::Done);
+    let env = std::mem::replace(&mut self.env, ptr::null_mut());
+    let resource_ref = std::mem::replace(&mut self.resource_ref, ptr::null_mut());
+    let async_context = std::mem::replace(&mut self.async_context, ptr::null_mut());
+    let refs = match phase {
+      ResolverPhase::WaitingForCapture {
+        pending: Some(outcome),
+      } => [outcome.value_ref, ptr::null_mut()],
+      ResolverPhase::Captured {
+        resolve_ref,
+        reject_ref,
+      } => [resolve_ref, reject_ref],
+      ResolverPhase::WaitingForCapture { pending: None } | ResolverPhase::Done => {
+        [ptr::null_mut(), ptr::null_mut()]
+      }
+    };
+    drop(DetachedResolverResources {
+      env,
+      resource_ref,
+      async_context,
+      refs,
+    });
+  }
+}
+
+impl Drop for ResolverState {
+  fn drop(&mut self) {
+    self.abandon();
+  }
+}
+
+struct ThenCallbackData {
+  token: u64,
+  state: Weak<RefCell<ResolverState>>,
+}
+
+unsafe extern "C" fn finalize_then_callback_data(
   _env: sys::napi_env,
   finalize_data: *mut c_void,
   _finalize_hint: *mut c_void,
 ) {
   if !finalize_data.is_null() {
-    unsafe {
-      drop(Arc::from_raw(
-        finalize_data.cast::<Mutex<CapturedResolvers>>(),
-      ))
-    };
+    unsafe { drop(Box::from_raw(finalize_data.cast::<ThenCallbackData>())) };
   }
 }
 
-unsafe extern "C" fn capture_promise_resolvers(
+struct CallbackScopeGuard {
+  env: sys::napi_env,
+  scope: sys::napi_callback_scope,
+}
+
+impl Drop for CallbackScopeGuard {
+  fn drop(&mut self) {
+    if !self.env.is_null() && !self.scope.is_null() {
+      let _ = unsafe { sys::napi_close_callback_scope(self.env, self.scope) };
+    }
+  }
+}
+
+fn invoke_resolver_fn(
+  env: sys::napi_env,
+  resource_ref: sys::napi_ref,
+  async_context: sys::napi_async_context,
+  fn_val: sys::napi_value,
+  arg: sys::napi_value,
+) -> napi::Result<()> {
+  let mut resource = ptr::null_mut();
+  status("Read async resource for native completion", unsafe {
+    sys::napi_get_reference_value(env, resource_ref, &mut resource)
+  })?;
+  let mut scope = ptr::null_mut();
+  status("Open callback scope for native completion", unsafe {
+    sys::napi_open_callback_scope(env, resource, async_context, &mut scope)
+  })?;
+  let _guard = CallbackScopeGuard { env, scope };
+
+  let mut global = ptr::null_mut();
+  status("Read global object for native completion", unsafe {
+    sys::napi_get_global(env, &mut global)
+  })?;
+  let mut ignored = ptr::null_mut();
+  let call_status = unsafe { sys::napi_call_function(env, global, fn_val, 1, &arg, &mut ignored) };
+  if call_status != sys::Status::napi_ok {
+    let mut pending = false;
+    if unsafe { sys::napi_is_exception_pending(env, &mut pending) } == sys::Status::napi_ok
+      && pending
+    {
+      let mut exc = ptr::null_mut();
+      let _ = unsafe { sys::napi_get_and_clear_last_exception(env, &mut exc) };
+    }
+    return Err(napi::Error::from_reason(format!(
+      "Settle native completion promise: {}",
+      Status::from(call_status)
+    )));
+  }
+  Ok(())
+}
+
+unsafe extern "C" fn then_capture_callback(
   env: sys::napi_env,
   info: sys::napi_callback_info,
 ) -> sys::napi_value {
+  let mut undef = ptr::null_mut();
+  let _ = unsafe { sys::napi_get_undefined(env, &mut undef) };
+
   let mut argc = 2usize;
   let mut argv = [ptr::null_mut(); 2];
   let mut data = ptr::null_mut();
@@ -147,159 +283,157 @@ unsafe extern "C" fn capture_promise_resolvers(
       &mut data,
     )
   };
-  if !data.is_null() {
-    let slot_mutex = unsafe { &*data.cast::<Mutex<CapturedResolvers>>() };
-    let mut slot = slot_mutex
-      .lock()
-      .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !slot.sealed && slot.resolve_ref.is_null() && slot.reject_ref.is_null() {
-      slot.sealed = true;
-      if cb_status != sys::Status::napi_ok {
-        slot.status = cb_status;
-      } else if argc < 2 {
-        slot.status = sys::Status::napi_invalid_arg;
-      } else {
-        let mut t0 = sys::ValueType::napi_undefined;
-        let mut t1 = sys::ValueType::napi_undefined;
-        let ts0 = unsafe { sys::napi_typeof(env, argv[0], &mut t0) };
-        let ts1 = unsafe { sys::napi_typeof(env, argv[1], &mut t1) };
-        if ts0 != sys::Status::napi_ok || ts1 != sys::Status::napi_ok {
-          slot.status = if ts0 != sys::Status::napi_ok {
-            ts0
-          } else {
-            ts1
-          };
-        } else if t0 != sys::ValueType::napi_function || t1 != sys::ValueType::napi_function {
-          slot.status = sys::Status::napi_function_expected;
-        } else {
-          let s0 = unsafe { sys::napi_create_reference(env, argv[0], 1, &mut slot.resolve_ref) };
-          if s0 != sys::Status::napi_ok {
-            slot.status = s0;
-          } else {
-            slot.status =
-              unsafe { sys::napi_create_reference(env, argv[1], 1, &mut slot.reject_ref) };
-          }
+  if cb_status != sys::Status::napi_ok || argc < 2 || data.is_null() {
+    return undef;
+  }
+  let mut t0 = sys::ValueType::napi_undefined;
+  let mut t1 = sys::ValueType::napi_undefined;
+  if unsafe { sys::napi_typeof(env, argv[0], &mut t0) } != sys::Status::napi_ok
+    || unsafe { sys::napi_typeof(env, argv[1], &mut t1) } != sys::Status::napi_ok
+    || t0 != sys::ValueType::napi_function
+    || t1 != sys::ValueType::napi_function
+  {
+    return undef;
+  }
+
+  let cb_data = unsafe { &*data.cast::<ThenCallbackData>() };
+  let Some(state_rc) = cb_data.state.upgrade() else {
+    return undef;
+  };
+  let token = cb_data.token;
+
+  enum Action {
+    None,
+    Deliver {
+      is_resolve: bool,
+      value_ref: sys::napi_ref,
+      resources: DetachedResolverResources,
+    },
+  }
+
+  let action = {
+    let mut state = state_rc.borrow_mut();
+    match std::mem::replace(&mut state.phase, ResolverPhase::Done) {
+      ResolverPhase::WaitingForCapture {
+        pending: Some(outcome),
+      } => {
+        let state_env = std::mem::replace(&mut state.env, ptr::null_mut());
+        let resource_ref = std::mem::replace(&mut state.resource_ref, ptr::null_mut());
+        let async_context = std::mem::replace(&mut state.async_context, ptr::null_mut());
+        Action::Deliver {
+          is_resolve: outcome.is_resolve,
+          value_ref: outcome.value_ref,
+          resources: DetachedResolverResources {
+            env: state_env,
+            resource_ref,
+            async_context,
+            refs: [outcome.value_ref, ptr::null_mut()],
+          },
         }
       }
+      ResolverPhase::WaitingForCapture { pending: None } => {
+        let mut resolve_ref = ptr::null_mut();
+        let mut reject_ref = ptr::null_mut();
+        let s0 = unsafe { sys::napi_create_reference(env, argv[0], 1, &mut resolve_ref) };
+        let s1 = if s0 == sys::Status::napi_ok {
+          unsafe { sys::napi_create_reference(env, argv[1], 1, &mut reject_ref) }
+        } else {
+          s0
+        };
+        if s0 == sys::Status::napi_ok && s1 == sys::Status::napi_ok {
+          state.phase = ResolverPhase::Captured {
+            resolve_ref,
+            reject_ref,
+          };
+        } else {
+          if !resolve_ref.is_null() {
+            let _ = unsafe { sys::napi_delete_reference(env, resolve_ref) };
+          }
+          if !reject_ref.is_null() {
+            let _ = unsafe { sys::napi_delete_reference(env, reject_ref) };
+          }
+          state.abandon();
+        }
+        Action::None
+      }
+      other => {
+        state.phase = other;
+        Action::None
+      }
     }
+  };
+
+  if let Action::Deliver {
+    is_resolve,
+    value_ref,
+    resources,
+  } = action
+  {
+    // Remove from OwnerEnv before invoking JS so continuations can reenter OWNERS.
+    OWNERS.with(|owners| {
+      if let Some(owner) = owners.borrow_mut().get_mut(&(env as usize)) {
+        owner.delivering_microtasks.remove(&token);
+      }
+    });
+    let mut val = ptr::null_mut();
+    if unsafe { sys::napi_get_reference_value(env, value_ref, &mut val) } == sys::Status::napi_ok {
+      let resolver_fn = if is_resolve { argv[0] } else { argv[1] };
+      if let Err(error) = invoke_resolver_fn(
+        env,
+        resources.resource_ref,
+        resources.async_context,
+        resolver_fn,
+        val,
+      ) {
+        eprintln!("[dynwinrt] native completion microtask settlement failed: {error}");
+      }
+    }
+    drop(resources);
   }
-  let mut undef = ptr::null_mut();
-  let _ = unsafe { sys::napi_get_undefined(env, &mut undef) };
+
   undef
 }
 
-/// RAII wrapper around `napi_ref`s to a native Promise's `(resolve, reject)`
-/// functions plus its `napi_async_context`.
+/// RAII handle to a genuine intrinsic `%Promise%` created via `(async (t) => t)`
+/// with zero `napi_deferred` handles allocated.
 ///
-/// Constructed via the cached intrinsic `%Promise%` (never `globalThis.Promise`)
-/// so host overrides cannot break it, and never holds an unsettled
-/// `napi_deferred` so stale-token / owner-close / Worker teardown frees every
-/// reference via `napi_delete_reference` with zero JS execution and zero leaks.
+/// Dropping an unsettled `OwnedPromiseResolver` (stale-token, owner-close,
+/// `reservation.publish()` error, or Worker `env_cleanup_hook` teardown)
+/// transitions the shared `ResolverState` to `Done` and deletes every `napi_ref`
+/// and `napi_async_context` with zero JS execution and zero leaks.
 struct OwnedPromiseResolver {
-  env: sys::napi_env,
-  resolve_ref: sys::napi_ref,
-  reject_ref: sys::napi_ref,
-  resource_ref: sys::napi_ref,
-  async_context: sys::napi_async_context,
+  token: u64,
+  state: Rc<RefCell<ResolverState>>,
+  settled: bool,
 }
 
 impl OwnedPromiseResolver {
   fn create(
     env: sys::napi_env,
-    promise_ctor_ref: sys::napi_ref,
+    token: u64,
+    promise_factory_ref: sys::napi_ref,
   ) -> napi::Result<(sys::napi_value, Self)> {
-    let mut resolver = Self {
-      env,
-      resolve_ref: ptr::null_mut(),
-      reject_ref: ptr::null_mut(),
-      resource_ref: ptr::null_mut(),
-      async_context: ptr::null_mut(),
-    };
-
-    let mut promise_ctor = ptr::null_mut();
-    status("Read cached intrinsic Promise constructor", unsafe {
-      sys::napi_get_reference_value(env, promise_ctor_ref, &mut promise_ctor)
-    })?;
-
-    let captured = Arc::new(Mutex::new(CapturedResolvers {
-      sealed: false,
-      resolve_ref: ptr::null_mut(),
-      reject_ref: ptr::null_mut(),
-      status: sys::Status::napi_generic_failure,
-    }));
-    let raw_captured = Arc::into_raw(captured.clone());
-    let mut executor = ptr::null_mut();
-    let fn_status = unsafe {
-      sys::napi_create_function(
-        env,
-        c"dynwinrtComCompletionExecutor".as_ptr(),
-        29,
-        Some(capture_promise_resolvers),
-        raw_captured.cast_mut().cast(),
-        &mut executor,
-      )
-    };
-    if fn_status != sys::Status::napi_ok {
-      unsafe { drop(Arc::from_raw(raw_captured)) };
-      return Err(napi::Error::from_reason(format!(
-        "Create COM completion promise executor: {}",
-        Status::from(fn_status)
-      )));
-    }
-    let fin_status = unsafe {
-      sys::napi_add_finalizer(
-        env,
-        executor,
-        raw_captured.cast_mut().cast(),
-        Some(finalize_captured_resolvers),
-        ptr::null_mut(),
-        ptr::null_mut(),
-      )
-    };
-    if fin_status != sys::Status::napi_ok {
-      unsafe { drop(Arc::from_raw(raw_captured)) };
-      return Err(napi::Error::from_reason(format!(
-        "Attach COM completion executor finalizer: {}",
-        Status::from(fin_status)
-      )));
-    }
-
-    let mut promise = ptr::null_mut();
-    let new_status =
-      unsafe { sys::napi_new_instance(env, promise_ctor, 1, &executor, &mut promise) };
-    let (resolve_ref, reject_ref, capture_status) = {
-      let mut slot = captured
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-      slot.sealed = true;
-      let r = slot.resolve_ref;
-      let j = slot.reject_ref;
-      let s = slot.status;
-      slot.resolve_ref = ptr::null_mut();
-      slot.reject_ref = ptr::null_mut();
-      (r, j, s)
-    };
-    resolver.resolve_ref = resolve_ref;
-    resolver.reject_ref = reject_ref;
-    status("Create native completion promise", new_status)?;
-    status("Retain native completion promise callbacks", capture_status)?;
-    let mut is_promise = false;
-    status("Validate native completion promise", unsafe {
-      sys::napi_is_promise(env, promise, &mut is_promise)
-    })?;
-    if !is_promise {
-      return Err(napi::Error::from_reason(
-        "Intrinsic Promise constructor did not return a native Promise",
-      ));
-    }
-
     let mut resource = ptr::null_mut();
     status("Create native completion async resource", unsafe {
       sys::napi_create_object(env, &mut resource)
     })?;
+    let mut resource_ref = ptr::null_mut();
     status("Retain native completion async resource", unsafe {
-      sys::napi_create_reference(env, resource, 1, &mut resolver.resource_ref)
+      sys::napi_create_reference(env, resource, 1, &mut resource_ref)
     })?;
+
+    let state = Rc::new(RefCell::new(ResolverState {
+      env,
+      resource_ref,
+      async_context: ptr::null_mut(),
+      phase: ResolverPhase::WaitingForCapture { pending: None },
+    }));
+    let resolver = Self {
+      token,
+      state: state.clone(),
+      settled: false,
+    };
+
     let mut resource_name = ptr::null_mut();
     let name = b"dynwinrt.comCompletion";
     status("Create native completion resource name", unsafe {
@@ -310,101 +444,227 @@ impl OwnedPromiseResolver {
         &mut resource_name,
       )
     })?;
+    let mut async_context = ptr::null_mut();
     status("Initialize native completion async context", unsafe {
-      sys::napi_async_init(env, resource, resource_name, &mut resolver.async_context)
+      sys::napi_async_init(env, resource, resource_name, &mut async_context)
     })?;
+    state.borrow_mut().async_context = async_context;
+
+    // Build a fresh thenable whose own `then` property is installed via
+    // `napi_define_properties` (bypassing any `Object.prototype.then` setter).
+    let cb_data = Box::into_raw(Box::new(ThenCallbackData {
+      token,
+      state: Rc::downgrade(&state),
+    }));
+    let mut then_fn = ptr::null_mut();
+    let fn_status = unsafe {
+      sys::napi_create_function(
+        env,
+        c"then".as_ptr(),
+        4,
+        Some(then_capture_callback),
+        cb_data.cast(),
+        &mut then_fn,
+      )
+    };
+    if fn_status != sys::Status::napi_ok {
+      unsafe { drop(Box::from_raw(cb_data)) };
+      return Err(napi::Error::from_reason(format!(
+        "Create native completion thenable callback: {}",
+        Status::from(fn_status)
+      )));
+    }
+    let fin_status = unsafe {
+      sys::napi_add_finalizer(
+        env,
+        then_fn,
+        cb_data.cast(),
+        Some(finalize_then_callback_data),
+        ptr::null_mut(),
+        ptr::null_mut(),
+      )
+    };
+    if fin_status != sys::Status::napi_ok {
+      unsafe { drop(Box::from_raw(cb_data)) };
+      return Err(napi::Error::from_reason(format!(
+        "Attach native completion thenable finalizer: {}",
+        Status::from(fin_status)
+      )));
+    }
+
+    let mut thenable = ptr::null_mut();
+    status("Create native completion thenable", unsafe {
+      sys::napi_create_object(env, &mut thenable)
+    })?;
+    let descriptor = sys::napi_property_descriptor {
+      utf8name: c"then".as_ptr(),
+      name: ptr::null_mut(),
+      method: None,
+      getter: None,
+      setter: None,
+      value: then_fn,
+      attributes: sys::PropertyAttributes::default,
+      data: ptr::null_mut(),
+    };
+    status("Define native completion thenable property", unsafe {
+      sys::napi_define_properties(env, thenable, 1, &descriptor)
+    })?;
+
+    let mut factory_fn = ptr::null_mut();
+    status("Read cached intrinsic Promise factory", unsafe {
+      sys::napi_get_reference_value(env, promise_factory_ref, &mut factory_fn)
+    })?;
+    let mut undef = ptr::null_mut();
+    status(
+      "Read undefined receiver for intrinsic Promise factory",
+      unsafe { sys::napi_get_undefined(env, &mut undef) },
+    )?;
+    let mut promise = ptr::null_mut();
+    status("Create native completion promise", unsafe {
+      sys::napi_call_function(env, undef, factory_fn, 1, &thenable, &mut promise)
+    })?;
+    let mut is_promise = false;
+    status("Validate native completion promise", unsafe {
+      sys::napi_is_promise(env, promise, &mut is_promise)
+    })?;
+    if !is_promise {
+      return Err(napi::Error::from_reason(
+        "Intrinsic Promise factory did not return a native Promise",
+      ));
+    }
 
     Ok((promise, resolver))
   }
 
-  fn cleanup(&mut self) {
-    if self.env.is_null() {
-      return;
+  fn settle(&mut self, is_resolve: bool, arg: sys::napi_value) -> napi::Result<()> {
+    enum Delivery {
+      Done,
+      Immediate {
+        env: sys::napi_env,
+        fn_ref: sys::napi_ref,
+        resources: DetachedResolverResources,
+      },
+      QueuedForMicrotask {
+        env: sys::napi_env,
+      },
     }
-    if !self.async_context.is_null() {
-      let _ = unsafe { sys::napi_async_destroy(self.env, self.async_context) };
-      self.async_context = ptr::null_mut();
-    }
-    for reference in [
-      &mut self.resource_ref,
-      &mut self.resolve_ref,
-      &mut self.reject_ref,
-    ] {
-      if !reference.is_null() {
-        let _ = unsafe { sys::napi_delete_reference(self.env, *reference) };
-        *reference = ptr::null_mut();
-      }
-    }
-    self.env = ptr::null_mut();
-  }
 
-  fn invoke(&mut self, is_resolve: bool, arg: sys::napi_value) -> napi::Result<()> {
-    let env = self.env;
-    if env.is_null() {
-      return Ok(());
-    }
-    let reference = if is_resolve {
-      self.resolve_ref
-    } else {
-      self.reject_ref
-    };
-    let result = (|| {
-      let mut fn_val = ptr::null_mut();
-      status("Read native completion promise callback", unsafe {
-        sys::napi_get_reference_value(env, reference, &mut fn_val)
-      })?;
-      let mut global = ptr::null_mut();
-      status("Read global object for native completion", unsafe {
-        sys::napi_get_global(env, &mut global)
-      })?;
-      let mut ignored = ptr::null_mut();
-      let call_status = unsafe {
-        sys::napi_make_callback(
-          env,
-          self.async_context,
-          global,
-          fn_val,
-          1,
-          &arg,
-          &mut ignored,
-        )
-      };
-      if call_status != sys::Status::napi_ok {
-        let mut pending = false;
-        if unsafe { sys::napi_is_exception_pending(env, &mut pending) } == sys::Status::napi_ok
-          && pending
-        {
-          let mut exc = ptr::null_mut();
-          let _ = unsafe { sys::napi_get_and_clear_last_exception(env, &mut exc) };
-        }
-        return Err(napi::Error::from_reason(format!(
-          "Settle native completion promise: {}",
-          Status::from(call_status)
-        )));
+    let delivery = {
+      let mut state = self.state.borrow_mut();
+      let env = state.env;
+      if env.is_null() {
+        return Ok(());
       }
-      Ok(())
-    })();
-    self.cleanup();
-    result
+      match std::mem::replace(&mut state.phase, ResolverPhase::Done) {
+        ResolverPhase::Captured {
+          resolve_ref,
+          reject_ref,
+        } => {
+          state.env = ptr::null_mut();
+          let resource_ref = std::mem::replace(&mut state.resource_ref, ptr::null_mut());
+          let async_context = std::mem::replace(&mut state.async_context, ptr::null_mut());
+          let fn_ref = if is_resolve { resolve_ref } else { reject_ref };
+          Delivery::Immediate {
+            env,
+            fn_ref,
+            resources: DetachedResolverResources {
+              env,
+              resource_ref,
+              async_context,
+              refs: [resolve_ref, reject_ref],
+            },
+          }
+        }
+        ResolverPhase::WaitingForCapture { pending: None } => {
+          let mut value_ref = ptr::null_mut();
+          let ref_status = unsafe { sys::napi_create_reference(env, arg, 1, &mut value_ref) };
+          if ref_status != sys::Status::napi_ok {
+            state.abandon();
+            return Err(napi::Error::from_reason(format!(
+              "Retain native completion outcome: {}",
+              Status::from(ref_status)
+            )));
+          }
+          state.phase = ResolverPhase::WaitingForCapture {
+            pending: Some(PendingOutcome {
+              is_resolve,
+              value_ref,
+            }),
+          };
+          Delivery::QueuedForMicrotask { env }
+        }
+        other => {
+          state.phase = other;
+          Delivery::Done
+        }
+      }
+    };
+
+    match delivery {
+      Delivery::Done => Ok(()),
+      Delivery::Immediate {
+        env,
+        fn_ref,
+        resources,
+      } => {
+        self.settled = true;
+        let mut fn_val = ptr::null_mut();
+        status("Read native completion promise callback", unsafe {
+          sys::napi_get_reference_value(env, fn_ref, &mut fn_val)
+        })?;
+        invoke_resolver_fn(
+          env,
+          resources.resource_ref,
+          resources.async_context,
+          fn_val,
+          arg,
+        )
+      }
+      Delivery::QueuedForMicrotask { env } => {
+        // Keep `ResolverState` alive in `OwnerEnv.delivering_microtasks` until
+        // the `then` microtask delivers the outcome or env teardown abandons it.
+        let stored = OWNERS.with(|owners| {
+          if let Some(owner) = owners.borrow_mut().get_mut(&(env as usize)) {
+            owner
+              .delivering_microtasks
+              .insert(self.token, self.state.clone());
+            true
+          } else {
+            false
+          }
+        });
+        if stored {
+          self.settled = true;
+          Ok(())
+        } else {
+          self.state.borrow_mut().abandon();
+          Err(napi::Error::from_reason(
+            "Native COM completion environment closed during settlement",
+          ))
+        }
+      }
+    }
   }
 
   fn resolve(&mut self, value: sys::napi_value) -> napi::Result<()> {
-    self.invoke(true, value)
+    self.settle(true, value)
   }
 
   fn reject_error(&mut self, error: CompletionError) -> napi::Result<()> {
-    let env = self.env;
+    let env = self.state.borrow().env;
     if env.is_null() {
       return Ok(());
     }
     let value = create_completion_error_value(env, &error)?;
-    self.invoke(false, value)
+    self.settle(false, value)
   }
 }
 
 impl Drop for OwnedPromiseResolver {
   fn drop(&mut self) {
-    self.cleanup();
+    if !self.settled {
+      self.state.borrow_mut().abandon();
+    }
   }
 }
 
@@ -602,32 +862,57 @@ impl Drop for PendingCompletion {
 
 fn ensure_owner_environment(env: Env) -> napi::Result<sys::napi_ref> {
   let key = env.raw() as usize;
-  if let Some(ctor_ref) = OWNERS.with(|owners| {
+  if let Some(factory_ref) = OWNERS.with(|owners| {
     owners
       .borrow()
       .get(&key)
-      .map(|owner| owner.promise_ctor_ref)
+      .and_then(|owner| owner.promise_factory_ref)
   }) {
-    return Ok(ctor_ref);
+    return Ok(factory_ref);
   }
-  let promise_ctor_ref = resolve_intrinsic_promise_ctor_ref(env.raw())?;
-  if let Err(error) = env.add_env_cleanup_hook(key, |key| {
-    close_owner_environment(key);
-  }) {
-    let _ = unsafe { sys::napi_delete_reference(env.raw(), promise_ctor_ref) };
-    return Err(error);
-  }
-  OWNERS.with(|owners| {
-    owners.borrow_mut().insert(
-      key,
-      OwnerEnv {
+  // Insert OwnerEnv and register env cleanup BEFORE compiling the script so
+  // reentrant callers cannot overwrite an already-inserted OwnerEnv.
+  let already_registered = OWNERS.with(|owners| owners.borrow().contains_key(&key));
+  if !already_registered {
+    env.add_env_cleanup_hook(key, |key| {
+      close_owner_environment(key);
+    })?;
+    OWNERS.with(|owners| {
+      owners.borrow_mut().entry(key).or_insert_with(|| OwnerEnv {
         env: env.raw(),
-        promise_ctor_ref,
+        promise_factory_ref: None,
         records: HashMap::new(),
-      },
-    );
+        delivering_microtasks: HashMap::new(),
+      });
+    });
+  }
+  let factory_ref = create_intrinsic_promise_factory_ref(env.raw())?;
+  let chosen = OWNERS.with(|owners| {
+    let mut owners = owners.borrow_mut();
+    let Some(owner) = owners.get_mut(&key) else {
+      return None;
+    };
+    match owner.promise_factory_ref {
+      Some(existing) => Some((existing, true)),
+      None => {
+        owner.promise_factory_ref = Some(factory_ref);
+        Some((factory_ref, false))
+      }
+    }
   });
-  Ok(promise_ctor_ref)
+  match chosen {
+    Some((existing, true)) => {
+      let _ = unsafe { sys::napi_delete_reference(env.raw(), factory_ref) };
+      Ok(existing)
+    }
+    Some((stored, false)) => Ok(stored),
+    None => {
+      let _ = unsafe { sys::napi_delete_reference(env.raw(), factory_ref) };
+      Err(napi::Error::from_reason(
+        "Native COM completion environment closed during initialization",
+      ))
+    }
+  }
 }
 
 fn close_owner_environment(key: usize) {
@@ -740,16 +1025,18 @@ pub(crate) fn start_with_plan<'env>(
   path: &str,
   target: GUID,
 ) -> napi::Result<PromiseRaw<'env, DynWinRTValue>> {
-  let promise_ctor_ref = ensure_owner_environment(env)?;
+  let promise_factory_ref = ensure_owner_environment(env)?;
   let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-  // Reserve before entering COM, which can reenter the caller's apartment.
+  // Reserve before entering COM or creating the Promise (which triggers
+  // async_hooks PROMISE/init), since either can reenter start_with_plan.
   let reservation = StartReservation::reserve(env, token)?;
   let tsfn = ManagedTsfn::create_native_dispatch(
     env.raw(),
     dispatch,
     Some(Box::new(move |env| finalized(token, env))),
   )?;
-  let (promise, mut resolver) = OwnedPromiseResolver::create(env.raw(), promise_ctor_ref)?;
+  let (promise, mut resolver) =
+    OwnedPromiseResolver::create(env.raw(), token, promise_factory_ref)?;
   let signal = CompletionSignal::new(move || {
     let result = tsfn.call(token);
     if result != Status::Ok && result != Status::Closing {
@@ -815,7 +1102,9 @@ pub(crate) fn pending_count(env: Env) -> usize {
     owners
       .borrow()
       .get(&(env.raw() as usize))
-      .map_or(0, |owner| owner.records.len())
+      .map_or(0, |owner| {
+        owner.records.len() + owner.delivering_microtasks.len()
+      })
   })
 }
 
