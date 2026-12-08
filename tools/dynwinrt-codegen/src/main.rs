@@ -1,12 +1,15 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+mod com_output_js;
 mod native_dll_output;
 mod python_output_paths;
 mod python_wheel;
 mod win32_census;
 mod win32_output;
 mod winappsdk_output;
+
+use com_output_js::*;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -303,76 +306,6 @@ enum Commands {
     },
 }
 
-const COM_MANIFEST_FILE: &str = ".dynwinrt-com-manifest.json";
-const COM_MANIFEST_VERSION: u32 = 5;
-
-#[derive(Debug, Default, Deserialize, Serialize)]
-struct ComGenerationManifest {
-    version: u32,
-    roots: BTreeMap<String, BTreeSet<String>>,
-}
-
-#[derive(Debug)]
-struct ComManifestUpdate {
-    manifest: ComGenerationManifest,
-    stale_files: BTreeSet<String>,
-}
-
-struct PlannedComRoot {
-    root: String,
-    name: String,
-    files: Vec<(String, String)>,
-    unsafe_support: Option<com::UnsafeInterfaceSupport>,
-    summary: Option<(usize, usize, usize)>,
-    no_callable_error: Option<String>,
-}
-
-fn collect_planned_com_files(
-    generated: &[PlannedComRoot],
-) -> Result<(BTreeMap<String, String>, BTreeMap<String, BTreeSet<String>>), String> {
-    let mut planned_files = BTreeMap::new();
-    let mut root_files = BTreeMap::new();
-    for output in generated {
-        root_files.entry(output.root.clone()).or_default();
-        for (file_name, content) in &output.files {
-            root_files
-                .entry(output.root.clone())
-                .or_insert_with(BTreeSet::new)
-                .insert(file_name.clone());
-            insert_planned_com_file(&mut planned_files, file_name.clone(), content.clone())?;
-        }
-    }
-    Ok((planned_files, root_files))
-}
-
-fn insert_planned_com_file(
-    planned_files: &mut BTreeMap<String, String>,
-    file_name: String,
-    content: String,
-) -> Result<(), String> {
-    let key = com::windows_relative_path_key(&file_name)?;
-    for (existing_path, existing_content) in planned_files.iter() {
-        if com::windows_relative_path_key(existing_path)? != key {
-            continue;
-        }
-        if existing_path != &file_name {
-            return Err(format!(
-                "Classic-COM paths `{existing_path}` and `{file_name}` collide on \
-                 case-insensitive Windows path key `{key}`"
-            ));
-        }
-        if existing_content != &content {
-            return Err(format!(
-                "Classic-COM generation produced conflicting `{file_name}` outputs across roots; \
-                 only byte-identical shared files may have multiple owners"
-            ));
-        }
-        return Ok(());
-    }
-    planned_files.insert(file_name, content);
-    Ok(())
-}
-
 #[derive(Debug, Serialize)]
 struct ComCensusResult {
     metadata: String,
@@ -390,8 +323,9 @@ fn main() {
 }
 
 fn run_com_census(winmd: &str, json: bool) -> Result<(), String> {
-    let interfaces = com_metadata::parse_all_com_interfaces(winmd)
+    let session = com_metadata::ComMetadataSession::open(winmd)
         .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd}"))?;
+    let interfaces = com_metadata::parse_all_com_interfaces_with_com_session(&session);
     let eligible = interfaces
         .into_iter()
         .filter(|interface| {
@@ -402,7 +336,10 @@ fn run_com_census(winmd: &str, json: bool) -> Result<(), String> {
         .collect::<Vec<_>>();
     let complete = eligible
         .iter()
-        .filter(|interface| com::generate_complete_com_interface_files(interface, winmd).is_ok())
+        .filter(|interface| {
+            com::generate_complete_com_interface_files_with_session(interface, winmd, &session)
+                .is_ok()
+        })
         .count();
     let result = ComCensusResult {
         metadata: winmd.to_string(),
@@ -613,7 +550,20 @@ fn run() -> Result<(), String> {
 
             // Auto-discover sibling .winmd files in the same directories
             let winmd = meta::expand_winmd_paths(&winmd_joined);
-            let metadata_session = meta::MetadataSession::open(&winmd);
+            let metadata_session_cell: std::cell::OnceCell<Option<meta::MetadataSession>> =
+                std::cell::OnceCell::new();
+            let get_metadata_session = || {
+                metadata_session_cell
+                    .get_or_init(|| meta::MetadataSession::open(&winmd))
+                    .as_ref()
+            };
+            let com_session_cell: std::cell::OnceCell<Option<com_metadata::ComMetadataSession>> =
+                std::cell::OnceCell::new();
+            let get_com_session = || {
+                com_session_cell
+                    .get_or_init(|| com_metadata::ComMetadataSession::open(&winmd))
+                    .as_ref()
+            };
             let mut win32_type_index = win32::FlatFunctionIndex::new(&winmd);
 
             // Build XML doc table from sibling .xml files of each winmd.
@@ -722,16 +672,23 @@ fn run() -> Result<(), String> {
                 let mut com_coclasses: Vec<com_metadata::ComCoclassMeta> = Vec::new();
                 let mut native_audio_completion = false;
                 for (ns, cls) in &class_requests {
-                    if ns.starts_with("Windows.Win32.")
-                        && win32_type_index.has_flat_functions(ns, cls)?
-                    {
-                        if cls != "Apis" {
-                            return Err(format!(
-                                "Flat Win32 generation currently supports Apis containers, not {ns}.{cls}"
-                            ));
+                    if ns.starts_with("Windows.Win32.") {
+                        let has_flat = if cls == "Apis" && com_session_cell.get().is_none() {
+                            win32_type_index.has_flat_functions(ns, cls)?
+                        } else if let Some(com_session) = get_com_session() {
+                            com_session.has_flat_functions(ns, cls)
+                        } else {
+                            win32_type_index.has_flat_functions(ns, cls)?
+                        };
+                        if has_flat {
+                            if cls != "Apis" {
+                                return Err(format!(
+                                    "Flat Win32 generation currently supports Apis containers, not {ns}.{cls}"
+                                ));
+                            }
+                            win32_namespaces.insert(ns.clone());
+                            continue;
                         }
-                        win32_namespaces.insert(ns.clone());
-                        continue;
                     }
                     if ns == com_metadata::completion::AUDIO_NAMESPACE
                         && cls == com_metadata::completion::AUDIO_EXPORT
@@ -739,25 +696,79 @@ fn run() -> Result<(), String> {
                         native_audio_completion = true;
                         continue;
                     }
-                    let com_iface_opt = if let Some(session) = metadata_session.as_ref() {
-                        com_metadata::parse_com_interface_with_session(session, ns, cls)
-                    } else {
-                        com_metadata::parse_com_interface(&winmd, ns, cls)
-                    };
-                    if let Some(com_iface) = com_iface_opt {
-                        // Route through classic-COM path when:
-                        //   1) The interface is IUnknown-rooted (base +3), OR
-                        //   2) It is a `*Interop` bridge (name ends with "Interop") — even
-                        //      if IInspectable-rooted (base +6), because the emitter
-                        //      handles that via `registerInterface`.
-                        if com_iface.is_iunknown_rooted || cls.ends_with("Interop") {
-                            com_interfaces.push(com_iface);
-                            continue;
+                    let mut is_non_classic_com_interface = false;
+                    if ns.starts_with("Windows.Win32.") || com_session_cell.get().is_some() {
+                        if let Some(com_session) = get_com_session() {
+                            if let Some(com_iface) =
+                                com_metadata::parse_com_interface_with_com_session(
+                                    com_session,
+                                    ns,
+                                    cls,
+                                )
+                            {
+                                // Route through classic-COM path when:
+                                //   1) The interface is IUnknown-rooted (base +3), OR
+                                //   2) It is a `*Interop` bridge (name ends with "Interop") — even
+                                //      if IInspectable-rooted (base +6), because the emitter
+                                //      handles that via `registerInterface`.
+                                if com_iface.is_iunknown_rooted || cls.ends_with("Interop") {
+                                    com_interfaces.push(com_iface);
+                                    continue;
+                                }
+                                is_non_classic_com_interface = true;
+                            } else if let Some(coclass) =
+                                com_metadata::parse_com_coclass_with_com_session(
+                                    com_session,
+                                    ns,
+                                    cls,
+                                )?
+                            {
+                                com_coclasses.push(coclass);
+                                continue;
+                            }
                         }
+                    } else if let Some(session) = get_metadata_session() {
+                        match com_metadata::classify_com_request_with_metadata_session(
+                            session, ns, cls,
+                        ) {
+                            com_metadata::ComRequestKind::ClassicComInterface => {
+                                if let Some(com_session) = get_com_session()
+                                    && let Some(com_iface) =
+                                        com_metadata::parse_com_interface_with_com_session(
+                                            com_session,
+                                            ns,
+                                            cls,
+                                        )
+                                    && (com_iface.is_iunknown_rooted || cls.ends_with("Interop"))
+                                {
+                                    com_interfaces.push(com_iface);
+                                    continue;
+                                }
+                            }
+                            com_metadata::ComRequestKind::ComCoclass => {
+                                if let Some(com_session) = get_com_session()
+                                    && let Some(coclass) =
+                                        com_metadata::parse_com_coclass_with_com_session(
+                                            com_session,
+                                            ns,
+                                            cls,
+                                        )?
+                                {
+                                    com_coclasses.push(coclass);
+                                    continue;
+                                }
+                            }
+                            com_metadata::ComRequestKind::NonClassicComInterface => {
+                                is_non_classic_com_interface = true;
+                            }
+                            com_metadata::ComRequestKind::None => {}
+                        }
+                    }
+                    if is_non_classic_com_interface {
                         // Public IInspectable-rooted interfaces use the WinRT projection
                         // pipeline directly. `parse_class` intentionally accepts a raw
                         // TypeDef and cannot distinguish this case on its own.
-                        let is_runtime_class = if let Some(session) = metadata_session.as_ref() {
+                        let is_runtime_class = if let Some(session) = get_metadata_session() {
                             session.is_runtime_class(ns, cls)
                         } else {
                             meta::parse_namespace(&winmd, ns)
@@ -765,7 +776,7 @@ fn run() -> Result<(), String> {
                                 .any(|class| class.name == cls.as_str())
                         };
                         if !is_runtime_class {
-                            let iface_opt = if let Some(session) = metadata_session.as_ref() {
+                            let iface_opt = if let Some(session) = get_metadata_session() {
                                 session.parse_public_interface(ns, cls)
                             } else {
                                 meta::parse_public_interface(&winmd, ns, cls)
@@ -781,16 +792,7 @@ fn run() -> Result<(), String> {
                             ));
                         }
                     }
-                    let coclass_opt = if let Some(session) = metadata_session.as_ref() {
-                        com_metadata::parse_com_coclass_with_session(session, ns, cls)?
-                    } else {
-                        com_metadata::parse_com_coclass(&winmd, ns, cls)?
-                    };
-                    if let Some(coclass) = coclass_opt {
-                        com_coclasses.push(coclass);
-                        continue;
-                    }
-                    let delegate_opt = if let Some(session) = metadata_session.as_ref() {
+                    let delegate_opt = if let Some(session) = get_metadata_session() {
                         session.parse_delegate(ns, cls)?
                     } else {
                         meta::parse_delegate(&winmd, ns, cls)?
@@ -799,7 +801,7 @@ fn run() -> Result<(), String> {
                         requested_winrt_interfaces.push(delegate);
                         continue;
                     }
-                    let public_iface_opt = if let Some(session) = metadata_session.as_ref() {
+                    let public_iface_opt = if let Some(session) = get_metadata_session() {
                         session.parse_public_interface(ns, cls)
                     } else {
                         meta::parse_public_interface(&winmd, ns, cls)
@@ -808,7 +810,7 @@ fn run() -> Result<(), String> {
                         requested_winrt_interfaces.push(interface);
                         continue;
                     }
-                    let struct_opt = if let Some(session) = metadata_session.as_ref() {
+                    let struct_opt = if let Some(session) = get_metadata_session() {
                         session.parse_struct(ns, cls)
                     } else {
                         meta::parse_struct(&winmd, ns, cls)
@@ -817,7 +819,7 @@ fn run() -> Result<(), String> {
                         requested_winrt_structs.push(structure);
                         continue;
                     }
-                    let parsed_class = if let Some(session) = metadata_session.as_ref() {
+                    let parsed_class = if let Some(session) = get_metadata_session() {
                         session.parse_class(ns, cls)
                     } else {
                         meta::parse_class(&winmd, ns, cls)
@@ -939,6 +941,9 @@ fn run() -> Result<(), String> {
                     }
                     let com_output_dir = output_dir.join("com");
                     let mut unsafe_metadata = None;
+                    let com_session = get_com_session().ok_or_else(|| {
+                        format!("Failed to load Classic COM metadata from {winmd}")
+                    })?;
 
                     // Project every requested COM interface into memory FIRST,
                     // before writing anything. A later interface's projection
@@ -951,7 +956,8 @@ fn run() -> Result<(), String> {
                     let mut generated =
                         Vec::with_capacity(com_interfaces.len() + com_coclasses.len());
                     if native_audio_completion {
-                        let out = com::generate_audio_completion_files(&winmd)?;
+                        let out =
+                            com::generate_audio_completion_files_with_session(&winmd, com_session)?;
                         let module = com::canonical_module_path(
                             com_metadata::completion::AUDIO_NAMESPACE,
                             com_metadata::completion::AUDIO_EXPORT,
@@ -976,7 +982,11 @@ fn run() -> Result<(), String> {
                             com_iface.interface.namespace, com_iface.interface.name
                         );
                         let name = com_iface.interface.name.clone();
-                        match com::generate_com_interface_files(com_iface, &winmd) {
+                        match com::generate_com_interface_files_with_session(
+                            com_iface,
+                            &winmd,
+                            com_session,
+                        ) {
                             Ok(out) => {
                                 let module = com::canonical_module_path(
                                     &com_iface.interface.namespace,
@@ -998,9 +1008,10 @@ fn run() -> Result<(), String> {
                             }
                             Err(safe_error) => {
                                 if unsafe_metadata.is_none() {
-                                    unsafe_metadata = Some(
-                                        com::capability::metadata_set_identity_for_paths(&winmd)?,
-                                    );
+                                    unsafe_metadata =
+                                        Some(com::capability::metadata_set_identity_for_session(
+                                            com_session,
+                                        )?);
                                 }
                                 let unsafe_output =
                                     com::generate_unsafe_interface_files_with_metadata(
@@ -1065,13 +1076,17 @@ fn run() -> Result<(), String> {
                         }
                     }
                     for coclass in &com_coclasses {
-                        let out =
-                            com::generate_com_coclass_files(coclass, &winmd).map_err(|e| {
-                                format!(
-                                    "Classic-COM coclass codegen for {} failed: {}",
-                                    coclass.name, e
-                                )
-                            })?;
+                        let out = com::generate_com_coclass_files_with_session(
+                            coclass,
+                            &winmd,
+                            com_session,
+                        )
+                        .map_err(|e| {
+                            format!(
+                                "Classic-COM coclass codegen for {} failed: {}",
+                                coclass.name, e
+                            )
+                        })?;
                         let module = com::canonical_module_path(&coclass.namespace, &coclass.name)?;
                         let mut files = vec![
                             (format!("{module}.js"), out.js),
@@ -1227,20 +1242,22 @@ fn run() -> Result<(), String> {
                     }
                 }
 
-                if let Some(session) = metadata_session.as_ref() {
-                    winui::add_implicit_classes_with_session(session, &mut classes);
-                } else {
-                    winui::add_implicit_classes(&winmd, &mut classes);
-                }
+                let has_winrt_roots = !classes.is_empty()
+                    || !requested_winrt_interfaces.is_empty()
+                    || !requested_winrt_structs.is_empty();
                 let mut implicit_interfaces = requested_winrt_interfaces;
-                if let Some(session) = metadata_session.as_ref() {
-                    winui::add_implicit_interfaces_with_session(
-                        session,
-                        &classes,
-                        &mut implicit_interfaces,
-                    );
-                } else {
-                    winui::add_implicit_interfaces(&winmd, &classes, &mut implicit_interfaces);
+                if !classes.is_empty() {
+                    if let Some(session) = get_metadata_session() {
+                        winui::add_implicit_classes_with_session(session, &mut classes);
+                        winui::add_implicit_interfaces_with_session(
+                            session,
+                            &classes,
+                            &mut implicit_interfaces,
+                        );
+                    } else {
+                        winui::add_implicit_classes(&winmd, &mut classes);
+                        winui::add_implicit_interfaces(&winmd, &classes, &mut implicit_interfaces);
+                    }
                 }
                 let existing_python_identities = if lang == "py" && !dry_run {
                     read_python_type_inventory(output_dir)?
@@ -1251,7 +1268,11 @@ fn run() -> Result<(), String> {
                     Vec::new()
                 };
                 let summary = generate_for_types_with_structs_session(
-                    metadata_session.as_ref(),
+                    if has_winrt_roots {
+                        get_metadata_session()
+                    } else {
+                        None
+                    },
                     &winmd,
                     output_dir,
                     final_output_dir,
@@ -1271,7 +1292,7 @@ fn run() -> Result<(), String> {
                 if !dry_run && lang == "py" {
                     if let Some(py_index) = summary.python_index {
                         let ambiguous_owned;
-                        let ambiguous = if let Some(session) = metadata_session.as_ref() {
+                        let ambiguous = if let Some(session) = get_metadata_session() {
                             session.ambiguous_named_type_names()
                         } else {
                             ambiguous_owned = meta::ambiguous_named_type_names(&winmd);
@@ -1292,7 +1313,7 @@ fn run() -> Result<(), String> {
                 }
             } else {
                 let first_com_for_win32 = |ns: &str| {
-                    if let Some(session) = metadata_session.as_ref() {
+                    if let Some(session) = get_metadata_session() {
                         com_metadata::first_classic_com_interface_in_namespace_with_session(
                             session, ns,
                         )
@@ -1349,7 +1370,7 @@ fn run() -> Result<(), String> {
                 let namespaces = match namespace {
                     Some(ref ns) => vec![ns.clone()],
                     None => {
-                        let all_ns = if let Some(session) = metadata_session.as_ref() {
+                        let all_ns = if let Some(session) = get_metadata_session() {
                             session.list_namespaces()
                         } else {
                             meta::list_namespaces(&winmd)
@@ -1379,7 +1400,7 @@ fn run() -> Result<(), String> {
                 let mut selected_enums = Vec::new();
                 let mut selected_structs = Vec::new();
                 for ns in &namespaces {
-                    let classic_com_iface = if let Some(session) = metadata_session.as_ref() {
+                    let classic_com_iface = if let Some(session) = get_metadata_session() {
                         com_metadata::first_classic_com_interface_in_namespace_with_session(
                             session, ns,
                         )
@@ -1394,7 +1415,7 @@ fn run() -> Result<(), String> {
                              Classic-COM ABI pipeline."
                         ));
                     }
-                    if let Some(session) = metadata_session.as_ref() {
+                    if let Some(session) = get_metadata_session() {
                         selected_classes.extend(session.parse_namespace(ns));
                         selected_interfaces.extend(session.parse_interfaces(ns));
                         selected_interfaces.extend(session.parse_delegates(ns)?);
@@ -1408,7 +1429,7 @@ fn run() -> Result<(), String> {
                         selected_structs.extend(meta::parse_structs(&winmd, ns));
                     }
                 }
-                if let Some(session) = metadata_session.as_ref() {
+                if let Some(session) = get_metadata_session() {
                     winui::add_implicit_classes_with_session(session, &mut selected_classes);
                     winui::add_implicit_interfaces_with_session(
                         session,
@@ -1424,7 +1445,7 @@ fn run() -> Result<(), String> {
                     );
                 }
                 let summary = generate_for_types_with_structs_session(
-                    metadata_session.as_ref(),
+                    get_metadata_session(),
                     &winmd,
                     output_dir,
                     final_output_dir,
@@ -1453,7 +1474,7 @@ fn run() -> Result<(), String> {
                 {
                     if let Some(py_index) = summary.python_index {
                         let ambiguous_owned;
-                        let ambiguous = if let Some(session) = metadata_session.as_ref() {
+                        let ambiguous = if let Some(session) = get_metadata_session() {
                             session.ambiguous_named_type_names()
                         } else {
                             ambiguous_owned = meta::ambiguous_named_type_names(&winmd);
@@ -1666,28 +1687,32 @@ fn generate_for_types_with_structs_session(
     doc_table: &DocTable,
     existing_python_identities: &[python::PythonTypeIdentity],
 ) -> Result<GeneratedTypesSummary, String> {
-    let owned_session = if session.is_none() {
+    let has_inputs =
+        !classes.is_empty() || !interfaces.is_empty() || !enums.is_empty() || !structs.is_empty();
+    let owned_session = if has_inputs && session.is_none() {
         meta::MetadataSession::open(winmd)
     } else {
         None
     };
     let session = session.or(owned_session.as_ref());
-    let deps = resolve_dependencies_for_lang_with_session(
-        session,
-        winmd,
-        &classes,
-        &interfaces,
-        &enums,
-        &structs,
-        lang,
-    );
     let mut all_classes = classes;
     let mut all_interfaces = interfaces;
     let mut all_enums = enums;
     let mut all_structs = structs;
-    all_classes.extend(deps.classes);
-    all_interfaces.extend(deps.interfaces);
-    all_enums.extend(deps.enums);
+    if has_inputs {
+        let deps = resolve_dependencies_for_lang_with_session(
+            session,
+            winmd,
+            &all_classes,
+            &all_interfaces,
+            &all_enums,
+            &all_structs,
+            lang,
+        );
+        all_classes.extend(deps.classes);
+        all_interfaces.extend(deps.interfaces);
+        all_enums.extend(deps.enums);
+    }
     let previous_javascript_inventory = if lang != "py" {
         if dry_run {
             check_javascript_layout_inventory(output_dir)?;
@@ -4325,450 +4350,8 @@ fn write_js_barrel_and_manifest_with_runtime(
     Ok(())
 }
 
-fn prepare_com_generation_manifest(
-    com_output_dir: &Path,
-    updated_roots: &BTreeMap<String, BTreeSet<String>>,
-    planned_files: &BTreeMap<String, String>,
-) -> Result<ComManifestUpdate, String> {
-    let path = com_output_dir.join(COM_MANIFEST_FILE);
-    let existing_manifest = read_com_generation_manifest(com_output_dir)?;
-    if existing_manifest.is_none() && com_output_dir.join("index.d.ts").is_file() {
-        return Err(format!(
-            "Existing COM bindings in '{}' have no version {} generation manifest; delete and regenerate the complete bindings directory",
-            com_output_dir.display(),
-            COM_MANIFEST_VERSION
-        ));
-    }
-    let mut manifest = existing_manifest.unwrap_or_else(|| ComGenerationManifest {
-        version: COM_MANIFEST_VERSION,
-        roots: BTreeMap::new(),
-    });
-    if manifest.version != COM_MANIFEST_VERSION {
-        return Err(format!(
-            "Unsupported COM generation manifest version {} in {}; delete and regenerate the complete bindings directory",
-            manifest.version,
-            path.display()
-        ));
-    }
-
-    let mut retained_paths = BTreeMap::<String, (String, BTreeSet<String>)>::new();
-    for (root, files) in &manifest.roots {
-        for file in files {
-            let key = com::windows_relative_path_key(file).map_err(|error| {
-                format!("Invalid retained COM manifest path `{file}` for root `{root}`: {error}")
-            })?;
-            if let Some((existing, owners)) = retained_paths.get_mut(&key) {
-                if existing != file {
-                    return Err(format!(
-                        "Retained COM manifest paths `{existing}` and `{file}` collide on \
-                         case-insensitive Windows path key `{key}`"
-                    ));
-                }
-                owners.insert(root.clone());
-            } else {
-                retained_paths.insert(key, (file.clone(), BTreeSet::from([root.clone()])));
-            }
-        }
-    }
-    let updated = updated_roots.keys().cloned().collect::<BTreeSet<_>>();
-    for (file, content) in planned_files {
-        let key = com::windows_relative_path_key(file)?;
-        let Some((retained_path, owners)) = retained_paths.get(&key) else {
-            continue;
-        };
-        let outside_owners = owners.difference(&updated).collect::<Vec<_>>();
-        if outside_owners.is_empty() {
-            continue;
-        }
-        if retained_path != file {
-            return Err(format!(
-                "Planned COM path `{file}` collides with retained path `{retained_path}` \
-                 owned by {}",
-                outside_owners
-                    .iter()
-                    .map(|owner| owner.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-        let staged_path = com_output_dir.join(retained_path);
-        if !staged_path.is_file() {
-            return Err(format!(
-                "Cannot share planned COM path `{file}` with retained root ownership {}: \
-                 staged file is missing",
-                outside_owners
-                    .iter()
-                    .map(|owner| owner.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-        let existing = fs::read(&staged_path)
-            .map_err(|error| format!("Failed to read {}: {error}", staged_path.display()))?;
-        if existing != content.as_bytes() {
-            return Err(format!(
-                "Cannot overwrite shared COM path `{file}` owned by {}: planned bytes differ \
-                 from the staged public identity",
-                outside_owners
-                    .iter()
-                    .map(|owner| owner.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-    }
-
-    let previous_files = updated_roots
-        .keys()
-        .filter_map(|root| manifest.roots.get(root))
-        .flatten()
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    for (root, files) in updated_roots {
-        manifest.roots.insert(root.clone(), files.clone());
-    }
-    let retained_files = manifest
-        .roots
-        .values()
-        .flatten()
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let stale_files = previous_files
-        .difference(&retained_files)
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    for stale in &stale_files {
-        com::windows_relative_path_key(stale)
-            .map_err(|error| format!("Invalid stale COM manifest path `{stale}`: {error}"))?;
-        let relative = Path::new(stale);
-        let components = relative.components().collect::<Vec<_>>();
-        let all_normal = components
-            .iter()
-            .all(|component| matches!(component, std::path::Component::Normal(_)));
-        let safe_location = all_normal && !components.is_empty();
-        if !safe_location || !(stale.ends_with(".js") || stale.ends_with(".d.ts")) {
-            return Err(format!(
-                "Refusing unsafe path `{stale}` in COM generation manifest {}",
-                path.display()
-            ));
-        }
-    }
-    Ok(ComManifestUpdate {
-        manifest,
-        stale_files,
-    })
-}
-
-fn apply_com_generation_manifest(
-    com_output_dir: &Path,
-    update: ComManifestUpdate,
-) -> Result<(), String> {
-    let output_dir = com_output_dir.parent().unwrap_or(com_output_dir);
-    let path = com_output_dir.join(COM_MANIFEST_FILE);
-    for stale in &update.stale_files {
-        let stale_path = com_output_dir.join(stale);
-        ensure_safe_generated_destination(output_dir, &stale_path)?;
-        if stale_path.exists() {
-            fs::remove_file(&stale_path)
-                .map_err(|error| format!("Failed to remove {}: {error}", stale_path.display()))?;
-            remove_empty_com_parents(stale_path.parent(), com_output_dir)?;
-        }
-    }
-
-    let content = serde_json::to_string_pretty(&update.manifest)
-        .map_err(|error| format!("Failed to serialize COM generation manifest: {error}"))?;
-    ensure_safe_generated_destination(output_dir, &path)?;
-    fs::write(&path, format!("{content}\n"))
-        .map_err(|error| format!("Failed to write {}: {error}", path.display()))
-}
-
-fn read_com_generation_manifest(
-    com_output_dir: &Path,
-) -> Result<Option<ComGenerationManifest>, String> {
-    let path = com_output_dir.join(COM_MANIFEST_FILE);
-    if !path.exists() {
-        return Ok(None);
-    }
-    let content = fs::read_to_string(&path)
-        .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
-    serde_json::from_str::<ComGenerationManifest>(&content)
-        .map(Some)
-        .map_err(|error| {
-            format!(
-                "Invalid COM generation manifest {}: {error}",
-                path.display()
-            )
-        })
-}
-
-fn remove_empty_com_parents(
-    mut current: Option<&Path>,
-    com_output_dir: &Path,
-) -> Result<(), String> {
-    while let Some(directory) = current {
-        if directory == com_output_dir {
-            break;
-        }
-        match fs::remove_dir(directory) {
-            Ok(()) => current = directory.parent(),
-            Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => break,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                current = directory.parent();
-            }
-            Err(error) => {
-                return Err(format!(
-                    "Failed to remove empty COM output directory {}: {error}",
-                    directory.display()
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-const GENERATED_UNSAFE_PACKAGE_FILES: [&str; 7] = [
-    "unsafe/index.js",
-    "unsafe/index.mjs",
-    "unsafe/index.d.ts",
-    "unsafe/package.json",
-    "unsafe/support.json",
-    "unsafe/runtime.js",
-    "unsafe/runtime.d.ts",
-];
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct GeneratedUnsafePackagePlan {
-    files: Vec<(String, String)>,
-    remove_existing: bool,
-}
-
-fn remove_generated_unsafe_package_files(com_output_dir: &Path) -> Result<(), String> {
-    for relative in GENERATED_UNSAFE_PACKAGE_FILES {
-        let path = com_output_dir.join(relative);
-        if path.exists() {
-            fs::remove_file(&path)
-                .map_err(|error| format!("Failed to remove {}: {error}", path.display()))?;
-        }
-    }
-    Ok(())
-}
-
-fn prepare_generated_unsafe_package(
-    com_output_dir: &Path,
-    outputs: &[PlannedComRoot],
-) -> Result<GeneratedUnsafePackagePlan, String> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct ExistingSupport {
-        schema_version: u32,
-        interfaces: Vec<com::UnsafeInterfaceSupport>,
-    }
-
-    let support_path = com_output_dir.join("unsafe").join("support.json");
-    let mut supports = if support_path.exists() {
-        let content = fs::read_to_string(&support_path)
-            .map_err(|error| format!("Failed to read {}: {error}", support_path.display()))?;
-        let existing: ExistingSupport = serde_json::from_str(&content)
-            .map_err(|error| format!("Invalid {}: {error}", support_path.display()))?;
-        if existing.schema_version != com::UNSAFE_SUPPORT_SCHEMA_VERSION {
-            return Err(format!(
-                "Unsupported generated unsafe support schema {} (expected {}); delete and regenerate the complete bindings directory",
-                existing.schema_version,
-                com::UNSAFE_SUPPORT_SCHEMA_VERSION
-            ));
-        }
-        existing.interfaces
-    } else {
-        Vec::new()
-    };
-    let updated = outputs
-        .iter()
-        .map(|output| output.root.as_str())
-        .collect::<BTreeSet<_>>();
-    supports.retain(|support| !updated.contains(support.interface_name.as_str()));
-    supports.extend(
-        outputs
-            .iter()
-            .filter_map(|output| output.unsafe_support.clone()),
-    );
-    supports.sort_by(|left, right| left.interface_name.cmp(&right.interface_name));
-    if supports.is_empty() {
-        return Ok(GeneratedUnsafePackagePlan {
-            files: Vec::new(),
-            remove_existing: support_path.exists(),
-        });
-    }
-    Ok(GeneratedUnsafePackagePlan {
-        files: com::render_unsafe_package_files(&supports)?,
-        remove_existing: false,
-    })
-}
-
-fn write_com_js_barrel(com_output_dir: &Path) -> Result<(), String> {
-    let output_dir = com_output_dir.parent().unwrap_or(com_output_dir);
-    ensure_safe_generated_parent(output_dir, &com_output_dir.join(".dynwinrt-write-check"))?;
-    let mut modules: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut contents: BTreeMap<String, String> = BTreeMap::new();
-    collect_com_barrel_modules(com_output_dir, com_output_dir, &mut modules, &mut contents)?;
-    deduplicate_com_barrel_exports(&mut modules, &contents)?;
-    modules.retain(|_, exports| !exports.is_empty());
-
-    let mut index = String::from("// Generated by dynwinrt-codegen - do not edit\n");
-    for (module, exports) in &modules {
-        index.push_str(&format!(
-            "export {{ {} }} from './{module}.js';\n",
-            exports.iter().cloned().collect::<Vec<_>>().join(", ")
-        ));
-    }
-    let cjs_index = typescript::esm_index_to_cjs_getter(&index);
-    let esm_index = typescript::esm_index_to_esm(&index);
-    let index_js = com_output_dir.join("index.js");
-    let index_mjs = com_output_dir.join("index.mjs");
-    let index_dts = com_output_dir.join("index.d.ts");
-    let package_json = com_output_dir.join("package.json");
-    for path in [&index_js, &index_mjs, &index_dts, &package_json] {
-        ensure_safe_generated_destination(output_dir, path)?;
-    }
-    fs::write(&index_js, &cjs_index)
-        .map_err(|error| format!("Failed to write COM index.js: {error}"))?;
-    fs::write(&index_mjs, &esm_index)
-        .map_err(|error| format!("Failed to write COM index.mjs: {error}"))?;
-    fs::write(&index_dts, &index)
-        .map_err(|error| format!("Failed to write COM index.d.ts: {error}"))?;
-
-    let package = "{\n  \"type\": \"commonjs\",\n  \"sideEffects\": false\n}\n";
-    fs::write(&package_json, package)
-        .map_err(|error| format!("Failed to write COM package boundary: {error}"))?;
-    Ok(())
-}
-
-fn deduplicate_com_barrel_exports(
-    modules: &mut BTreeMap<String, BTreeSet<String>>,
-    contents: &BTreeMap<String, String>,
-) -> Result<(), String> {
-    let mut owners = BTreeMap::<String, Vec<(String, Option<String>)>>::new();
-    for (module, exports) in modules.iter() {
-        let content = &contents[module];
-        for name in exports {
-            owners
-                .entry(name.clone())
-                .or_default()
-                .push((module.clone(), native_pod_factory_signature(content, name)));
-        }
-    }
-    for (name, owners) in owners {
-        if owners.len() < 2 {
-            continue;
-        }
-        let shared_factory = owners[0].1.is_some()
-            && owners
-                .iter()
-                .all(|(_, signature)| signature == &owners[0].1);
-        for (index, (module, _)) in owners.into_iter().enumerate() {
-            if !shared_factory || index > 0 {
-                modules
-                    .get_mut(&module)
-                    .expect("barrel module exists")
-                    .remove(&name);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn collect_com_barrel_modules(
-    com_output_dir: &Path,
-    current: &Path,
-    modules: &mut BTreeMap<String, BTreeSet<String>>,
-    contents: &mut BTreeMap<String, String>,
-) -> Result<(), String> {
-    let mut entries = fs::read_dir(current)
-        .map_err(|error| {
-            format!(
-                "Failed to read COM output directory {}: {error}",
-                current.display()
-            )
-        })?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| {
-            format!(
-                "Failed to read COM output directory {}: {error}",
-                current.display()
-            )
-        })?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)
-            .map_err(|error| format!("Failed to inspect {}: {error}", path.display()))?;
-        if is_link_or_reparse_point(&metadata) {
-            continue;
-        }
-        if metadata.is_dir() {
-            if current == com_output_dir && entry.file_name() == std::ffi::OsStr::new("unsafe") {
-                continue;
-            }
-            collect_com_barrel_modules(com_output_dir, &path, modules, contents)?;
-            continue;
-        }
-        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if file_name == "index.js" || !file_name.ends_with(".js") {
-            continue;
-        }
-        let relative = path
-            .strip_prefix(com_output_dir)
-            .expect("recursive COM path remains under output root");
-        let module = relative
-            .to_string_lossy()
-            .replace('\\', "/")
-            .strip_suffix(".js")
-            .expect("JavaScript suffix checked")
-            .to_string();
-        let content = fs::read_to_string(&path)
-            .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
-        let exports = collect_com_cjs_exports(&content);
-        if !exports.is_empty() {
-            modules.insert(module.clone(), exports);
-            contents.insert(module, content);
-        }
-    }
-    Ok(())
-}
-
-fn native_pod_factory_signature(content: &str, export_name: &str) -> Option<String> {
-    let pod_name = export_name.strip_prefix("create")?;
-    if pod_name.is_empty() {
-        return None;
-    }
-    let pod_name = pod_name.strip_suffix("Array").unwrap_or(pod_name);
-    [
-        format!("const _nativeLayout_{pod_name} = "),
-        format!("const _nativeUnionLayout_{pod_name} = "),
-    ]
-    .into_iter()
-    .find_map(|prefix| {
-        content
-            .lines()
-            .find(|line| line.starts_with(&prefix))
-            .map(str::to_string)
-    })
-}
-
 fn finalize_com_generation(output_dir: &Path) -> Result<(), String> {
     write_bindings_manifest(output_dir)
-}
-
-fn collect_com_index_modules(index: &str) -> BTreeSet<String> {
-    index
-        .lines()
-        .filter_map(|line| {
-            let (_, module) = line.split_once(" from './")?;
-            let module = module.strip_suffix(".js';")?;
-            (!module.is_empty() && !module.contains('\\')).then(|| module.to_string())
-        })
-        .collect()
 }
 
 fn has_winrt_root(output_dir: &Path) -> bool {
@@ -4807,45 +4390,6 @@ fn write_bindings_manifest_with_plan(
     ensure_safe_generated_destination(output_dir, &path)?;
     fs::write(&path, content)
         .map_err(|error| format!("Failed to write {}: {error}", path.display()))
-}
-
-fn has_com_output(com_output_dir: &Path) -> Result<bool, String> {
-    if let Some(manifest) = read_com_generation_manifest(com_output_dir)? {
-        if manifest.version != COM_MANIFEST_VERSION {
-            return Err(format!(
-                "Unsupported COM generation manifest version {} in {}; delete and regenerate the complete bindings directory",
-                manifest.version,
-                com_output_dir.join(COM_MANIFEST_FILE).display()
-            ));
-        }
-        return Ok(!manifest.roots.is_empty());
-    }
-    let index_path = com_output_dir.join("index.d.ts");
-    if index_path.is_file() {
-        return Err(format!(
-            "Existing COM bindings in '{}' have no version {} generation manifest; delete and regenerate the complete bindings directory",
-            com_output_dir.display(),
-            COM_MANIFEST_VERSION
-        ));
-    }
-    Ok(false)
-}
-
-fn collect_com_cjs_exports(content: &str) -> BTreeSet<String> {
-    content
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim_start();
-            let rest = line.strip_prefix("exports.")?;
-            let name = rest
-                .chars()
-                .take_while(|character| {
-                    character.is_ascii_alphanumeric() || *character == '_' || *character == '$'
-                })
-                .collect::<String>();
-            (!name.is_empty() && rest[name.len()..].trim_start().starts_with('=')).then_some(name)
-        })
-        .collect()
 }
 
 #[cfg(test)]

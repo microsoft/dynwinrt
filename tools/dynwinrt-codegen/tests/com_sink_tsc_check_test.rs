@@ -24,7 +24,7 @@ fn generated_com_sink_dts_passes_tsc_no_emit() {
             "--namespace",
             "Windows.Win32.UI.Shell",
             "--class-name",
-            "FileOpenDialog,IFileDialogEvents,TaskbarList",
+            "FileOpenDialog,IFileDialogEvents,TaskbarList,ShellLink",
             "--output",
         ])
         .arg(tmp.path())
@@ -51,6 +51,7 @@ fn generated_com_sink_dts_passes_tsc_no_emit() {
     fs::write(
         com_dir.join("sink-usage.ts"),
         r#"import { FileOpenDialog } from "./windows/win32/ui/shell/FileOpenDialog.js";
+import { ShellLink } from "./windows/win32/ui/shell/ShellLink.js";
 import {
           DROPEFFECT,
           FDE_OVERWRITE_RESPONSE,
@@ -65,6 +66,10 @@ import {
   type IDropTargetImplementation,
   type POINTL,
 } from "./windows/win32/system/ole/IDropTarget.js";
+
+const shellLink = new ShellLink();
+shellLink.setPath("C:\\Windows\\notepad.exe");
+shellLink.release();
 
 const dialog = new FileOpenDialog();
 const eventHandlers: IFileDialogEventsImplementation = {
@@ -134,4 +139,54 @@ IFileDialogEvents.implement(42);
     .expect("write COM sink usage");
     support::write_com_runtime_stub(tmp.path());
     support::run_strict_tsc(&tsc, tmp.path());
+
+    // Also verify ESNext.Disposable (`using`) compatibility on generated COM interfaces & coclasses.
+    fs::write(
+        com_dir.join("disposable-usage.ts"),
+        r#"import { FileOpenDialog } from "./windows/win32/ui/shell/FileOpenDialog.js";
+import { ShellLink } from "./windows/win32/ui/shell/ShellLink.js";
+import { IDropTarget } from "./windows/win32/system/ole/IDropTarget.js";
+
+declare const dropTarget: IDropTarget;
+const disposableIface: Disposable = dropTarget;
+const disposableCoclass: Disposable = new FileOpenDialog();
+const disposableShellLink: Disposable = new ShellLink();
+disposableIface[Symbol.dispose]();
+disposableCoclass[Symbol.dispose]();
+disposableShellLink[Symbol.dispose]();
+"#,
+    )
+    .expect("write COM disposable usage");
+    let disposable_tsconfig = tmp.path().join("tsconfig.disposable.json");
+    fs::write(
+        &disposable_tsconfig,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "compilerOptions": {
+                "target": "ES2022",
+                "lib": ["ES2022", "ESNext.Disposable"],
+                "module": "Node16",
+                "moduleResolution": "Node16",
+                "strict": true,
+                "noEmit": true,
+                "skipLibCheck": false,
+                "types": []
+            },
+            "include": ["**/*.d.ts", "**/*.ts"],
+            "exclude": ["node_modules"]
+        }))
+        .unwrap(),
+    )
+    .expect("write disposable tsconfig");
+    let output = support::tsc_command(&tsc)
+        .args(["--noEmit", "-p"])
+        .arg(&disposable_tsconfig)
+        .current_dir(tmp.path())
+        .output()
+        .expect("spawn tsc with ESNext.Disposable");
+    assert!(
+        output.status.success(),
+        "tsc --noEmit --strict with ESNext.Disposable failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

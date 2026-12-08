@@ -113,6 +113,14 @@ pub(crate) fn catalog_entries(meta: &ComInterfaceMeta) -> Vec<ExactRegistryEntry
         .collect()
 }
 
+pub fn require_session_metadata_hash(session: &super::ComMetadataSession) -> Result<(), String> {
+    if session.has_sha256(METADATA_SHA256) {
+        Ok(())
+    } else {
+        Err("Borrowed-copy plans require the pinned Win32Metadata 71.0.14-preview SHA256".into())
+    }
+}
+
 pub fn require_metadata_hash(paths: &str) -> Result<(), String> {
     let matching = paths
         .split(';')

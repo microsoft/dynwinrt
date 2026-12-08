@@ -14,9 +14,16 @@ export interface ITaskbarList2Implementation {
     markFullscreenWindow: (hwnd: HWND | Buffer | Uint8Array, fFullscreen: boolean) => void | number;
 }
 
+type _ComDisposable = SymbolConstructor extends {
+    readonly dispose: infer DisposeSymbol extends symbol;
+}
+    ? { [K in DisposeSymbol]: () => void }
+    : {};
+declare const _ComDisposableBase: abstract new () => _ComDisposable;
+
 export declare const IID_ITaskbarList2: WinGuid;
 
-export declare class ITaskbarList2 {
+export declare class ITaskbarList2 extends _ComDisposableBase {
     static readonly IID: typeof IID_ITaskbarList2;
     protected constructor(obj: unknown);
     /** Wrap an existing native COM pointer (for QueryInterface bridging). */

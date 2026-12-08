@@ -25,6 +25,35 @@ fn packaged_borrowed_copy_recipes_are_typed_and_admitted() {
 }
 
 #[test]
+fn operation_id_names_preserve_camel_and_snake_spellings() {
+    let cases = [
+        (
+            OperationId::WriteFramesCopy,
+            "writeFramesCopy",
+            "write_frames_copy",
+        ),
+        (OperationId::WriteSilence, "writeSilence", "write_silence"),
+        (
+            OperationId::ReadPacketCopy,
+            "readPacketCopy",
+            "read_packet_copy",
+        ),
+        (
+            OperationId::ReadLockedBgra8Copy,
+            "readLockedBgra8Copy",
+            "read_locked_bgra8_copy",
+        ),
+        (OperationId::ReadCopy, "readCopy", "read_copy"),
+        (OperationId::ReplaceCopy, "replaceCopy", "replace_copy"),
+    ];
+    for (op, camel, snake) in cases {
+        assert_eq!(op.name(), camel);
+        assert_eq!(op.snake_name(), snake);
+        assert_eq!(serde_json::to_string(&op).unwrap(), format!("\"{camel}\""));
+    }
+}
+
+#[test]
 fn borrowed_copy_rejects_wrong_native_cells_and_reference_units() {
     reject(
         CopyKind::MediaBuffer,

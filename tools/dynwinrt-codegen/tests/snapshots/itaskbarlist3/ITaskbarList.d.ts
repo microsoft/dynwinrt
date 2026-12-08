@@ -13,9 +13,16 @@ export interface ITaskbarListImplementation {
     setActiveAlt: (hwnd: HWND | Buffer | Uint8Array) => void | number;
 }
 
+type _ComDisposable = SymbolConstructor extends {
+    readonly dispose: infer DisposeSymbol extends symbol;
+}
+    ? { [K in DisposeSymbol]: () => void }
+    : {};
+declare const _ComDisposableBase: abstract new () => _ComDisposable;
+
 export declare const IID_ITaskbarList: WinGuid;
 
-export declare class ITaskbarList {
+export declare class ITaskbarList extends _ComDisposableBase {
     static readonly IID: typeof IID_ITaskbarList;
     protected constructor(obj: unknown);
     /** Wrap an existing native COM pointer (for QueryInterface bridging). */

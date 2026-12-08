@@ -5,9 +5,16 @@ import type { DynWinRtValue } from '@microsoft/dynwinrt/com';
 /** Opaque Win32 handle value. Pass a raw pointer value as a `bigint` (full pointer width) or `number` (safe integer). */
 export type HWND = bigint | number;
 
+type _ComDisposable = SymbolConstructor extends {
+    readonly dispose: infer DisposeSymbol extends symbol;
+}
+    ? { [K in DisposeSymbol]: () => void }
+    : {};
+declare const _ComDisposableBase: abstract new () => _ComDisposable;
+
 export declare const IID_IDataTransferManagerInterop: WinGuid;
 
-export declare class IDataTransferManagerInterop {
+export declare class IDataTransferManagerInterop extends _ComDisposableBase {
     static readonly IID: typeof IID_IDataTransferManagerInterop;
     protected constructor(obj: unknown);
     /** Activate the projected WinRT class and QI to the interop.

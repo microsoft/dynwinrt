@@ -12,8 +12,8 @@ use crate::com_metadata::{
 
 use super::capability::{
     MetadataFileIdentity, MetadataSetIdentity, MethodCapability, RawClassification,
-    classify_interface_methods, metadata_set_identity_for_paths, parameter_manual_reasons,
-    parameter_pointee_layouts, raw_aggregate_descriptor,
+    classify_interface_methods, metadata_set_identity_for_paths, metadata_set_identity_for_session,
+    parameter_manual_reasons, parameter_pointee_layouts, raw_aggregate_descriptor,
 };
 use super::javascript::naming::{camel_case, escape_js_binding_name};
 
@@ -43,9 +43,10 @@ pub struct Stage2Coverage {
 }
 
 pub fn measure_stage2_coverage(winmd_paths: &str) -> Result<Stage2Coverage, String> {
-    let metadata = metadata_set_identity_for_paths(winmd_paths)?;
-    let mut interfaces = crate::com_metadata::parse_all_com_interfaces(winmd_paths)
-        .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd_paths}"))?
+    let session = crate::com_metadata::ComMetadataSession::open(winmd_paths)
+        .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd_paths}"))?;
+    let metadata = metadata_set_identity_for_session(&session)?;
+    let mut interfaces = crate::com_metadata::parse_all_com_interfaces_with_com_session(&session)
         .into_iter()
         .filter(|interface| {
             (interface.is_iunknown_rooted || interface.interface.name.ends_with("Interop"))
@@ -68,7 +69,7 @@ pub fn measure_stage2_coverage(winmd_paths: &str) -> Result<Stage2Coverage, Stri
         runtime_blocked_methods: 0,
     };
     for interface in &interfaces {
-        if super::generate_complete_com_interface_files(interface, winmd_paths).is_ok() {
+        if super::evaluate_complete_js_interface(interface, winmd_paths, &session).is_ok() {
             continue;
         }
         let methods = classify_interface_methods(interface)?;
@@ -669,7 +670,7 @@ fn render_unsafe_class(
 ) -> Result<(String, String), String> {
     let raw_runtime_import = serde_json::to_string(
         &super::javascript::render::com_raw_runtime_import_name_for_depth(
-            super::canonical_namespace_depth(&meta.interface.namespace) + 1,
+            super::javascript::layout::canonical_namespace_depth(&meta.interface.namespace) + 1,
         ),
     )
     .map_err(|error| error.to_string())?;
