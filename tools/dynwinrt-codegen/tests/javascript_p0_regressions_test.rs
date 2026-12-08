@@ -887,6 +887,7 @@ fn b11_overload_dispatch_handles_classes_structs_uint8array_bigint_and_cross_int
             static_cache_fields: vec![],
             static_accessors: vec![],
             is_closable: false,
+            composable: None,
         }],
         enums: vec![],
         ifaces: vec![],

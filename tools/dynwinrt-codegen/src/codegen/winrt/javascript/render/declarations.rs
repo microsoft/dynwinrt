@@ -216,10 +216,16 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
             ));
         }
     }
+    if let Some(ref composable) = class.composable
+        && !composable.declarations.is_empty()
+    {
+        out.push_str(&composable.declarations);
+        out.push('\n');
+    }
     if let Some(ref doc) = class.doc {
         out.push_str(&render_tsdoc(doc, ""));
     }
-    let extends = if class.is_closable {
+    let extends = if class.is_closable || class.composable.is_some() {
         " extends _WinRtDisposableBase"
     } else {
         ""
@@ -274,6 +280,16 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
     }
 
     render_members_dts(out, &class.members, &extra_overloads, false);
+
+    if let Some(ref composable) = class.composable {
+        for method in &composable.base_methods {
+            out.push_str(&method.dts_signature);
+        }
+        if composable.emit_dispose_method {
+            out.push_str("    /** Disconnect any active native override callbacks and release this object's native handle. */\n");
+            out.push_str("    dispose(): void;\n");
+        }
+    }
 
     out.push_str("}\n");
 }
@@ -620,23 +636,39 @@ fn render_members_dts(
 fn render_member_dts(out: &mut String, member: &ProjectedMember) {
     match member {
         ProjectedMember::Constructor(ctor) => {
-            if ctor.overloads.is_empty() {
-                out.push_str("    private constructor();\n");
-            } else {
+            let format_params = |overload: &[ProjectedParam]| {
+                overload
+                    .iter()
+                    .map(|param| {
+                        if param.optional {
+                            format!("{}?: {}", param.name, param.ts_type)
+                        } else {
+                            format!("{}: {}", param.name, param.ts_type)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            if !ctor.overloads.is_empty() {
                 for overload in &ctor.overloads {
-                    let params = overload
-                        .iter()
-                        .map(|param| {
-                            if param.optional {
-                                format!("{}?: {}", param.name, param.ts_type)
-                            } else {
-                                format!("{}: {}", param.name, param.ts_type)
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    out.push_str(&format!("    constructor({});\n", params));
+                    out.push_str(&format!("    constructor({});\n", format_params(overload)));
                 }
+                if !ctor.protected_overloads.is_empty() {
+                    for overload in &ctor.protected_overloads {
+                        out.push_str("    /** Protected composable constructor: direct instantiation throws TypeError at runtime; subclass to invoke via `super()`. */\n");
+                        out.push_str(&format!("    constructor({});\n", format_params(overload)));
+                    }
+                }
+            } else if !ctor.protected_overloads.is_empty() {
+                out.push_str("    /** Protected composable constructor: direct instantiation throws TypeError; subclass to invoke via `super()`. */\n");
+                for overload in &ctor.protected_overloads {
+                    out.push_str(&format!(
+                        "    protected constructor({});\n",
+                        format_params(overload)
+                    ));
+                }
+            } else {
+                out.push_str("    private constructor();\n");
             }
         }
         ProjectedMember::Property(prop) => {
@@ -958,10 +990,9 @@ fn file_uses_with_progress(file: &ProjectedFile) -> bool {
 
 /// Check if any class, interface, or required interface in the file implements `IClosable`.
 fn file_uses_closable(file: &ProjectedFile) -> bool {
-    file.classes
-        .iter()
-        .any(|c| c.is_closable || c.required_ifaces.iter().any(|ri| ri.is_closable))
-        || file.ifaces.iter().any(|i| i.is_closable)
+    file.classes.iter().any(|c| {
+        c.is_closable || c.composable.is_some() || c.required_ifaces.iter().any(|ri| ri.is_closable)
+    }) || file.ifaces.iter().any(|i| i.is_closable)
 }
 
 /// Check if a symbol name is actually referenced in the DTS body text.

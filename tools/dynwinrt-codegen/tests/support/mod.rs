@@ -382,8 +382,19 @@ export declare class DynWinRtMethodSig {
   addIn(typ: DynWinRtType): DynWinRtMethodSig;
   addOut(typ: DynWinRtType): DynWinRtMethodSig;
   addOutFill(typ: DynWinRtType): DynWinRtMethodSig;
+  bindSlot(vtableIndex: number): DynWinRtMethodHandle;
 }
 export type DynWinRTMethodSig = DynWinRtMethodSig;
+
+export interface DynWinRtOverrideInterfaceSpec {
+  plan: DynWinRtInterfacePlan;
+  overriddenSlots: Array<number>;
+}
+
+export interface DynWinRtCompositionResult {
+  value: DynWinRtValue;
+  owner: DynWinRtCompositionOwner | null;
+}
 
 export declare class DynWinRtMethodHandle {
   private constructor();
@@ -391,6 +402,16 @@ export declare class DynWinRtMethodHandle {
   invoke(obj: DynWinRtValue, args: Array<DynWinRtValue>): DynWinRtValue;
   invokeScheduled(obj: DynWinRtValue, args: Array<DynWinRtValue>): Promise<undefined>;
   invokeAll(obj: DynWinRtValue, args: Array<DynWinRtValue>): Array<DynWinRtValue>;
+  invokeComposed(
+    factory: DynWinRtValue,
+    args: Array<DynWinRtValue>,
+    outerIndex: number,
+    innerOutputIndex: number,
+    instanceOutputIndex: number,
+    agile?: boolean | undefined | null,
+    overrides?: Array<DynWinRtOverrideInterfaceSpec> | undefined | null,
+    callback?: ((interfaceIndex: number, vtableIndex: number, args: DynWinRtValue[]) => DynWinRtValue[]) | undefined | null,
+  ): DynWinRtCompositionResult;
   getString(obj: DynWinRtValue): string;
   getI32(obj: DynWinRtValue): number;
   getBool(obj: DynWinRtValue): boolean;
@@ -621,6 +642,15 @@ export declare class DynWinRtApartment extends _DisposableWinRtResourceBase {
 export declare function enterRoApartment(
   apartmentType?: number | undefined | null,
 ): DynWinRtApartment;
+export declare class DynWinRtCompositionOwner extends _DisposableWinRtResourceBase {
+  private constructor();
+  private readonly __dynWinRtCompositionOwnerBrand: never;
+  disconnect(): void;
+  dispose(): void;
+  readonly isClosed: boolean;
+  readonly isAlive: boolean;
+  takeError(): string | null;
+}
 
 export declare class DynWinRtValue {
   private constructor();
@@ -666,6 +696,7 @@ export declare class DynWinRtValue {
   onProgress(callback: (progress: DynWinRtValue) => void): void;
   toString(): string;
   cast(iid: WinGuid): DynWinRtValue;
+  castBase(iid: WinGuid): DynWinRtValue;
   invokeDelegate(
     iid: WinGuid,
     signature: DynWinRtMethodSig,

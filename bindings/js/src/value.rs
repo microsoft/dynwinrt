@@ -187,6 +187,22 @@ impl DynWinRTValue {
     }))
   }
 
+  pub(crate) fn cast_base_native(
+    &self,
+    iid: &WinGUID,
+  ) -> napi::Result<Result<DynWinRTValue, windows::core::Error>> {
+    let checked = self.checked_winrt_value()?;
+    let object = checked.as_object().ok_or_else(|| {
+      napi::Error::from_reason("castBase() requires a non-null WinRT Object value")
+    })?;
+    Ok(dynwinrt::query_base_interface(&object, &iid.0).map(|base| {
+      let mut result = DynWinRTValue::new(dynwinrt::WinRTValue::Object(base));
+      result.copy_com_bookkeeping_from(self);
+      result.set_memory_buffer_parent(self.memory_buffer_parent().cloned());
+      result
+    }))
+  }
+
   pub(crate) fn identity_raw_native(&self) -> napi::Result<Result<i64, windows::core::Error>> {
     match self.checked_winrt_value()? {
       dynwinrt::WinRTValue::Object(object) => Ok(
@@ -666,6 +682,15 @@ impl DynWinRTValue {
     self
       .cast_native(iid)?
       .map_err(|e| crate::winrt_error::throw_dynwinrt_context(env, e, "QueryInterface failed"))
+  }
+
+  /// Query the base-class implementation of `iid` for a composed WinRT object,
+  /// bypassing local override vtables so subclasses can call `super` methods.
+  #[napi]
+  pub fn cast_base(&self, env: Env, iid: &WinGUID) -> napi::Result<DynWinRTValue> {
+    self
+      .cast_base_native(iid)?
+      .map_err(|e| crate::winrt_error::throw_windows(env, e))
   }
 
   /// Invoke a metadata-described WinRT delegate at IUnknown slot 3.
