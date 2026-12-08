@@ -2,12 +2,13 @@
 // Licensed under the MIT License.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
 use dynwinrt_codegen::codegen::{com, win32};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::output_tx::OutputView;
 
 const MANIFEST: &str = ".dynwinrt-win32-manifest.json";
 const VERSION: u32 = 2;
@@ -139,28 +140,39 @@ fn validate(manifest: &Manifest) -> Result<(), String> {
     Ok(())
 }
 
-fn read_file(root: &Path, relative: &Path) -> Result<Option<Vec<u8>>, String> {
-    let mut path = root.to_path_buf();
+fn read_file(output: &OutputView<'_>, relative: &Path) -> Result<Option<Vec<u8>>, String> {
+    let mut acc = std::path::PathBuf::new();
     for component in relative.components() {
         let std::path::Component::Normal(segment) = component else {
             return Err(format!("Unsafe Win32 output path {}", relative.display()));
         };
-        path.push(segment);
-        match fs::symlink_metadata(&path) {
+        acc.push(segment);
+        match output.symlink_metadata(&acc) {
             Ok(metadata) if super::is_link_or_reparse_point(&metadata) => {
-                return Err(format!("Refusing linked Win32 output {}", path.display()));
+                return Err(format!(
+                    "Refusing linked Win32 output {}",
+                    output.display_path(&acc).display()
+                ));
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("Failed to inspect {}: {error}", path.display())),
+            Err(error) => {
+                return Err(format!(
+                    "Failed to inspect {}: {error}",
+                    output.display_path(&acc).display()
+                ));
+            }
         }
     }
-    fs::read(&path)
-        .map(Some)
-        .map_err(|error| format!("Failed to read {}: {error}", path.display()))
+    output.read(relative).map(Some).map_err(|error| {
+        format!(
+            "Failed to read {}: {error}",
+            output.display_path(relative).display()
+        )
+    })
 }
 
-fn read_manifest(output: &Path) -> Result<Option<Manifest>, String> {
+fn read_manifest(output: &OutputView<'_>) -> Result<Option<Manifest>, String> {
     let Some(bytes) = read_file(output, &Path::new("win32").join(MANIFEST))? else {
         return Ok(None);
     };
@@ -194,7 +206,7 @@ fn read_manifest(output: &Path) -> Result<Option<Manifest>, String> {
     Ok(Some(manifest))
 }
 
-pub(super) fn namespace_paths(output: &Path) -> Result<BTreeSet<String>, String> {
+pub(super) fn namespace_paths(output: &OutputView<'_>) -> Result<BTreeSet<String>, String> {
     let Some(manifest) = read_manifest(output)? else {
         return Ok(BTreeSet::new());
     };
@@ -222,11 +234,11 @@ fn runtime_import(import_name: &str, directory: &str) -> String {
     }
 }
 
-fn write_javascript(output: &Path, relative: &Path, content: &str) -> Result<(), String> {
-    super::write_generated_javascript_file(output, &output.join(relative), content)
+fn write_javascript(output: &OutputView<'_>, relative: &Path, content: &str) -> Result<(), String> {
+    super::write_generated_javascript_file_view(output, relative, content)
 }
 
-pub(super) fn wire_winappsdk_registration(output: &Path) -> Result<(), String> {
+pub(super) fn wire_winappsdk_registration(output: &OutputView<'_>) -> Result<(), String> {
     let Some(mut manifest) = read_manifest(output)? else {
         return Ok(());
     };
@@ -257,7 +269,7 @@ pub(super) fn wire_winappsdk_registration(output: &Path) -> Result<(), String> {
 }
 
 pub(super) fn generate(
-    output: &Path,
+    output: &OutputView<'_>,
     winmd: &str,
     namespaces: &BTreeSet<String>,
     import_name: &str,
@@ -265,16 +277,7 @@ pub(super) fn generate(
     winappsdk: bool,
 ) -> Result<(), String> {
     let existing = read_manifest(output)?;
-    let root = output.join("win32");
-    if existing.is_none()
-        && root.exists()
-        && fs::read_dir(&root)
-            .map_err(|error| format!("Failed to inspect {}: {error}", root.display()))?
-            .next()
-            .transpose()
-            .map_err(|error| format!("Failed to inspect {}: {error}", root.display()))?
-            .is_some()
-    {
+    if existing.is_none() && output.exists("win32") && !output.read_dir("win32")?.is_empty() {
         return Err(
             "Existing win32 output has no generation manifest; use a fresh output directory".into(),
         );
@@ -390,30 +393,29 @@ pub(super) fn generate(
         );
     }
     for relative in stale_files {
-        let path = output.join(relative);
-        super::ensure_safe_generated_destination(output, &path)?;
-        fs::remove_file(&path).map_err(|error| {
+        output.ensure_safe_destination(&relative)?;
+        output.remove_file(&relative).map_err(|error| {
             format!(
                 "Failed to remove stale Win32 output {}: {error}",
-                path.display()
+                output.display_path(&relative).display()
             )
         })?;
     }
     write_indexes(output, &manifest)?;
     write_manifest(output, &manifest)?;
-    super::write_bindings_manifest(output)
+    super::write_bindings_manifest_view(output)
 }
 
-fn write_manifest(output: &Path, manifest: &Manifest) -> Result<(), String> {
-    let path = output.join("win32").join(MANIFEST);
-    super::ensure_safe_generated_destination(output, &path)?;
+fn write_manifest(output: &OutputView<'_>, manifest: &Manifest) -> Result<(), String> {
+    let rel = Path::new("win32").join(MANIFEST);
+    output.ensure_safe_destination(&rel)?;
     let content = serde_json::to_string_pretty(manifest)
         .map_err(|error| format!("Failed to serialize Win32 generation manifest: {error}"))?;
-    fs::write(&path, format!("{content}\n"))
-        .map_err(|error| format!("Failed to write {}: {error}", path.display()))
+    output.write_str(&rel, &format!("{content}\n"))?;
+    Ok(())
 }
 
-fn write_indexes(output: &Path, manifest: &Manifest) -> Result<(), String> {
+fn write_indexes(output: &OutputView<'_>, manifest: &Manifest) -> Result<(), String> {
     let mut root_js = HEADER.to_string();
     let mut root_mjs = HEADER.to_string();
     let mut root_dts = HEADER.to_string();

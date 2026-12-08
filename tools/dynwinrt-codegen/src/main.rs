@@ -3,6 +3,7 @@
 
 mod com_output_js;
 mod native_dll_output;
+mod output_tx;
 mod python_output_paths;
 mod python_wheel;
 mod win32_census;
@@ -10,13 +11,14 @@ mod win32_output;
 mod winappsdk_output;
 
 use com_output_js::*;
+use output_tx::*;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::hash::{BuildHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::Ordering;
+#[cfg(test)]
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -51,6 +53,10 @@ use dynwinrt_codegen::xml_doc::DocTable;
     dynwinrt-codegen generate --folder C:\\Users\\you\\.winapp\\packages\\Microsoft.WindowsAppSDK.AI.1.8.39\\metadata\n\n\
     # Generate a single namespace (siblings auto-discovered)\n\
     dynwinrt-codegen generate --winmd path\\to\\Microsoft.Windows.AI.Imaging.winmd --namespace Microsoft.Windows.AI.Imaging\n\n\
+    # Generate multiple namespaces in one invocation\n\
+    dynwinrt-codegen generate --namespace Windows.Foundation --namespace Windows.Storage --output ./generated\n\n\
+    # Generate a batch from a JSON specification file\n\
+    dynwinrt-codegen generate --spec ./targets.json --output ./generated\n\n\
     # Generate a single class\n\
     dynwinrt-codegen generate --namespace Windows.Foundation --class-name Uri\n\n\
     # Custom output directory\n\
@@ -223,17 +229,25 @@ enum Commands {
         #[arg(long, value_name = "DIR")]
         folder: Option<String>,
 
-        /// Generate only this namespace (e.g. "Microsoft.Windows.AI.Imaging").
-        /// If omitted, generates all non-Windows namespaces found in the winmd files.
-        #[arg(long, value_name = "NS")]
-        namespace: Option<String>,
+        /// Generate one or more namespaces (e.g. "Microsoft.Windows.AI.Imaging").
+        /// Repeat `--namespace` (or pass a comma-separated list) to generate multiple
+        /// namespaces in a single batch invocation. If omitted (along with `--class-name`
+        /// and `--spec`), generates all non-Windows namespaces found in the winmd files.
+        #[arg(long, value_name = "NS", num_args = 1, action = clap::ArgAction::Append)]
+        namespace: Vec<String>,
 
         /// Generate specific classes, public interfaces, or non-generic WinRT delegates,
         /// comma-separated.
-        /// Names may be qualified, or unqualified when --namespace is supplied.
+        /// Names may be qualified, or unqualified when a single --namespace is supplied.
         /// E.g. --class-name Uri or --class-name Windows.Foundation.Uri
         #[arg(long, name = "class", value_name = "NAME")]
         class_name: Option<String>,
+
+        /// Path to a JSON batch specification file selecting multiple namespaces and/or
+        /// fully qualified classes in one invocation.
+        /// Schema: {"version": 1, "namespaces": [...], "classes": [...]}.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["namespace", "class"])]
+        spec: Option<String>,
 
         /// Additional .winmd files for type resolution only (no code generated).
         /// Paths separated by ';'. Sibling .winmd files are NOT auto-discovered.
@@ -367,6 +381,170 @@ fn run_com_census(winmd: &str, json: bool) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenerateBatchSpec {
+    version: u32,
+    #[serde(default)]
+    namespaces: Vec<String>,
+    #[serde(default)]
+    classes: Vec<String>,
+}
+
+const GENERATE_BATCH_SPEC_VERSION: u32 = 1;
+
+enum BatchSelection {
+    AllNonWindowsNamespaces,
+    Explicit {
+        namespaces: Vec<String>,
+        classes: Vec<(String, String)>,
+        namespace_mode: bool,
+    },
+}
+
+fn validate_namespace_name(raw: &str, source: &str) -> Result<String, String> {
+    let ns = raw.trim();
+    if ns.is_empty() {
+        return Err(format!("{source} contains an empty namespace entry"));
+    }
+    if ns.chars().any(char::is_whitespace) || ns.contains([';', ',']) {
+        return Err(format!("Invalid namespace `{ns}` in {source}"));
+    }
+    if ns.split('.').any(|segment| segment.is_empty()) {
+        return Err(format!("Invalid namespace `{ns}` in {source}"));
+    }
+    Ok(ns.to_string())
+}
+
+fn parse_namespace_args(args: &[String]) -> Result<Vec<String>, String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for arg in args {
+        if arg.trim().is_empty() {
+            return Err("--namespace cannot be empty".into());
+        }
+        for segment in arg.split(',') {
+            let ns = validate_namespace_name(segment, "--namespace")?;
+            if seen.insert(ns.clone()) {
+                out.push(ns);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_qualified_spec_class(raw: &str) -> Result<(String, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.contains([',', ';'])
+    {
+        return Err(format!("Invalid class target `{raw}` in --spec"));
+    }
+    let Some((ns, cls)) = trimmed.rsplit_once('.') else {
+        return Err(format!(
+            "--spec class target `{trimmed}` must be a fully qualified metadata name (e.g. `Windows.Foundation.Uri`)"
+        ));
+    };
+    let ns = validate_namespace_name(ns, "--spec class target")?;
+    if cls.is_empty() {
+        return Err(format!(
+            "Invalid qualified class name in --spec: `{trimmed}`"
+        ));
+    }
+    Ok((ns, cls.to_string()))
+}
+
+fn read_batch_spec_file(path: &str) -> Result<BatchSelection, String> {
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read --spec file '{}': {e}", path))?;
+    let spec: GenerateBatchSpec = serde_json::from_str(&content)
+        .map_err(|e| format!("Invalid --spec JSON in '{}': {e}", path))?;
+    if spec.version != GENERATE_BATCH_SPEC_VERSION {
+        return Err(format!(
+            "Unsupported --spec version {} in '{}' (expected {})",
+            spec.version, path, GENERATE_BATCH_SPEC_VERSION
+        ));
+    }
+    let mut seen_ns = HashSet::new();
+    let mut namespaces = Vec::with_capacity(spec.namespaces.len());
+    for raw in &spec.namespaces {
+        let ns = validate_namespace_name(raw, "--spec namespaces")?;
+        if seen_ns.insert(ns.clone()) {
+            namespaces.push(ns);
+        }
+    }
+    let mut seen_cls = HashSet::new();
+    let mut classes = Vec::with_capacity(spec.classes.len());
+    for raw in &spec.classes {
+        let pair = parse_qualified_spec_class(raw)?;
+        if seen_cls.insert(pair.clone()) {
+            classes.push(pair);
+        }
+    }
+    if namespaces.is_empty() && classes.is_empty() {
+        return Err(format!(
+            "--spec file '{}' must specify at least one entry in `namespaces` or `classes`",
+            path
+        ));
+    }
+    let namespace_mode = !namespaces.is_empty();
+    Ok(BatchSelection::Explicit {
+        namespaces,
+        classes,
+        namespace_mode,
+    })
+}
+
+fn resolve_batch_selection(
+    namespace_args: &[String],
+    class_name: Option<&str>,
+    spec_path: Option<&str>,
+) -> Result<BatchSelection, String> {
+    if let Some(path) = spec_path {
+        return read_batch_spec_file(path);
+    }
+    let namespaces = parse_namespace_args(namespace_args)?;
+    match (namespaces.as_slice(), class_name) {
+        ([], None) => Ok(BatchSelection::AllNonWindowsNamespaces),
+        ([_, _, ..], Some(_)) => Err(
+            "Cannot combine multiple --namespace values with --class-name; pass either multiple \
+             --namespace values, a comma-separated list of qualified names to --class-name, or a \
+             --spec manifest file for mixed namespace and class targets."
+                .into(),
+        ),
+        ([single_ns], Some(cls_arg)) => {
+            let mut seen = HashSet::new();
+            let classes = parse_class_requests(cls_arg, Some(single_ns))?
+                .into_iter()
+                .filter(|pair| seen.insert(pair.clone()))
+                .collect();
+            Ok(BatchSelection::Explicit {
+                namespaces: Vec::new(),
+                classes,
+                namespace_mode: false,
+            })
+        }
+        ([], Some(cls_arg)) => {
+            let mut seen = HashSet::new();
+            let classes = parse_class_requests(cls_arg, None)?
+                .into_iter()
+                .filter(|pair| seen.insert(pair.clone()))
+                .collect();
+            Ok(BatchSelection::Explicit {
+                namespaces: Vec::new(),
+                classes,
+                namespace_mode: false,
+            })
+        }
+        (_, None) => Ok(BatchSelection::Explicit {
+            namespaces,
+            classes: Vec::new(),
+            namespace_mode: true,
+        }),
+    }
+}
+
 fn parse_class_requests(
     class_names: &str,
     default_namespace: Option<&str>,
@@ -430,6 +608,7 @@ fn run() -> Result<(), String> {
             folder,
             namespace,
             class_name,
+            spec,
             ref_winmd,
             ref_list,
             lang,
@@ -449,6 +628,8 @@ fn run() -> Result<(), String> {
             if lang != "py" && emit_wheel {
                 return Err("--emit-wheel requires --lang py".into());
             }
+            let batch_selection =
+                resolve_batch_selection(&namespace, class_name.as_deref(), spec.as_deref())?;
             let pyi = lang == "py" && !no_pyi;
             let bootstrap_inputs = winappsdk_output::parse_inputs(
                 winappsdk_version.as_deref(),
@@ -605,16 +786,15 @@ fn run() -> Result<(), String> {
             if lang == "py" && dry_run {
                 validate_python_generator_version(final_output_dir)?;
             }
-            let effective_output_dir = output_transaction
+            let output_view = output_transaction
                 .as_ref()
-                .map(|transaction| transaction.stage_dir().to_path_buf())
-                .unwrap_or_else(|| final_output_dir.to_path_buf());
-            let output_dir = effective_output_dir.as_path();
+                .map(|transaction| transaction.view())
+                .unwrap_or_else(|| OutputView::direct(final_output_dir));
             if lang == "py" && !dry_run {
-                prepare_python_output_layout(output_dir, final_output_dir)?;
+                prepare_python_output_layout_view(&output_view, final_output_dir)?;
             }
             let bootstrap = winappsdk_output::prepare(
-                output_dir,
+                &output_view,
                 &lang,
                 if lang == "py" {
                     "dynwinrt"
@@ -624,7 +804,7 @@ fn run() -> Result<(), String> {
                 bootstrap_inputs,
             )?;
             let native_dlls = native_dll_output::prepare(
-                output_dir,
+                &output_view,
                 &lang,
                 if lang == "py" {
                     "dynwinrt"
@@ -647,373 +827,454 @@ fn run() -> Result<(), String> {
                 project::set_import_name(&import_name);
             }
             if !dry_run {
-                fs::create_dir_all(output_dir).map_err(|e| {
+                output_view.create_dir_all("").map_err(|e| {
                     format!("Failed to create output directory '{}': {}", output, e)
                 })?;
                 if bootstrap.is_some() && lang == "js" {
-                    win32_output::wire_winappsdk_registration(output_dir)?;
-                    winappsdk_output::wire_existing_com_files(output_dir)?;
+                    win32_output::wire_winappsdk_registration(&output_view)?;
+                    winappsdk_output::wire_existing_com_files(&output_view)?;
                 }
             }
-            if lang == "py" && !dry_run && !pyi && class_name.is_some() {
-                remove_all_generated_python_stubs(output_dir)?;
+            let mut python_namespace_summary = None;
+            let (requested_namespaces, class_requests, is_namespace_mode) = match batch_selection {
+                BatchSelection::AllNonWindowsNamespaces => {
+                    let all_ns = if let Some(session) = get_metadata_session() {
+                        session.list_namespaces()
+                    } else {
+                        meta::list_namespaces(&winmd)
+                    };
+                    let filtered: Vec<String> = all_ns
+                        .into_iter()
+                        .filter(|ns| !ns.starts_with("Windows.") && !ref_namespaces.contains(ns))
+                        .collect();
+                    if filtered.is_empty() {
+                        return Err(
+                            "No non-Windows namespaces found. Use --namespace to specify one."
+                                .into(),
+                        );
+                    }
+                    eprintln!("Discovered {} namespace(s) to generate:", filtered.len());
+                    for ns in &filtered {
+                        eprintln!("  {}", ns);
+                    }
+                    (filtered, Vec::new(), true)
+                }
+                BatchSelection::Explicit {
+                    namespaces,
+                    classes,
+                    namespace_mode,
+                } => (namespaces, classes, namespace_mode),
+            };
+
+            let first_com_for_win32 = |ns: &str| {
+                if let Some(session) = get_metadata_session() {
+                    com_metadata::first_classic_com_interface_in_namespace_with_session(session, ns)
+                } else {
+                    com_metadata::first_classic_com_interface_in_namespace(&winmd, ns)
+                }
+            };
+
+            // Partition ALL requested targets (namespaces + explicit classes) across
+            // native domains before writing any files so any invalid target fails closed.
+            let mut win32_namespaces = BTreeSet::new();
+            let mut winrt_namespaces = Vec::new();
+            for ns in &requested_namespaces {
+                if ns.starts_with("Windows.Win32.")
+                    && first_com_for_win32(ns).is_none()
+                    && win32_type_index.has_flat_functions(ns, "Apis")?
+                {
+                    win32_namespaces.insert(ns.clone());
+                } else {
+                    if let Some(interface) = first_com_for_win32(ns) {
+                        return Err(format!(
+                            "classic-COM namespace projection is not supported because `{ns}` \
+                             contains `{interface}`. Use `--class-name {interface}` (or a \
+                             comma-separated class list) so each interface is validated by the \
+                             Classic-COM ABI pipeline."
+                        ));
+                    }
+                    winrt_namespaces.push(ns.clone());
+                }
             }
 
-            let mut python_namespace_summary = None;
-            if let Some(ref cls_arg) = class_name {
-                let class_requests = parse_class_requests(cls_arg, namespace.as_deref())?;
-
-                // Partition the native domains before language projection.
-                let mut classes = Vec::new();
-                let mut win32_namespaces = BTreeSet::new();
-                let mut requested_winrt_interfaces = Vec::new();
-                let mut requested_winrt_structs = Vec::new();
-                let mut com_interfaces: Vec<com_metadata::ComInterfaceMeta> = Vec::new();
-                let mut com_coclasses: Vec<com_metadata::ComCoclassMeta> = Vec::new();
-                let mut native_audio_completion = false;
-                for (ns, cls) in &class_requests {
-                    if ns.starts_with("Windows.Win32.") {
-                        let has_flat = if cls == "Apis" && com_session_cell.get().is_none() {
-                            win32_type_index.has_flat_functions(ns, cls)?
-                        } else if let Some(com_session) = get_com_session() {
-                            com_session.has_flat_functions(ns, cls)
-                        } else {
-                            win32_type_index.has_flat_functions(ns, cls)?
-                        };
-                        if has_flat {
-                            if cls != "Apis" {
-                                return Err(format!(
-                                    "Flat Win32 generation currently supports Apis containers, not {ns}.{cls}"
-                                ));
+            let mut classes = Vec::new();
+            let mut requested_winrt_interfaces = Vec::new();
+            let mut requested_winrt_enums = Vec::new();
+            let mut requested_winrt_structs = Vec::new();
+            let mut com_interfaces: Vec<com_metadata::ComInterfaceMeta> = Vec::new();
+            let mut com_coclasses: Vec<com_metadata::ComCoclassMeta> = Vec::new();
+            let mut native_audio_completion = false;
+            for (ns, cls) in &class_requests {
+                if ns.starts_with("Windows.Win32.") {
+                    let has_flat = if cls == "Apis" && com_session_cell.get().is_none() {
+                        win32_type_index.has_flat_functions(ns, cls)?
+                    } else if let Some(com_session) = get_com_session() {
+                        com_session.has_flat_functions(ns, cls)
+                    } else {
+                        win32_type_index.has_flat_functions(ns, cls)?
+                    };
+                    if has_flat {
+                        if cls != "Apis" {
+                            return Err(format!(
+                                "Flat Win32 generation currently supports Apis containers, not {ns}.{cls}"
+                            ));
+                        }
+                        win32_namespaces.insert(ns.clone());
+                        continue;
+                    }
+                }
+                if ns == com_metadata::completion::AUDIO_NAMESPACE
+                    && cls == com_metadata::completion::AUDIO_EXPORT
+                {
+                    native_audio_completion = true;
+                    continue;
+                }
+                let mut is_non_classic_com_interface = false;
+                if ns.starts_with("Windows.Win32.") || com_session_cell.get().is_some() {
+                    if let Some(com_session) = get_com_session() {
+                        if let Some(com_iface) =
+                            com_metadata::parse_com_interface_with_com_session(com_session, ns, cls)
+                        {
+                            // Route through classic-COM path when:
+                            //   1) The interface is IUnknown-rooted (base +3), OR
+                            //   2) It is a `*Interop` bridge (name ends with "Interop") — even
+                            //      if IInspectable-rooted (base +6), because the emitter
+                            //      handles that via `registerInterface`.
+                            if com_iface.is_iunknown_rooted || cls.ends_with("Interop") {
+                                com_interfaces.push(com_iface);
+                                continue;
                             }
-                            win32_namespaces.insert(ns.clone());
+                            is_non_classic_com_interface = true;
+                        } else if let Some(coclass) =
+                            com_metadata::parse_com_coclass_with_com_session(com_session, ns, cls)?
+                        {
+                            com_coclasses.push(coclass);
                             continue;
                         }
                     }
-                    if ns == com_metadata::completion::AUDIO_NAMESPACE
-                        && cls == com_metadata::completion::AUDIO_EXPORT
+                } else if let Some(session) = get_metadata_session() {
+                    match com_metadata::classify_com_request_with_metadata_session(session, ns, cls)
                     {
-                        native_audio_completion = true;
-                        continue;
-                    }
-                    let mut is_non_classic_com_interface = false;
-                    if ns.starts_with("Windows.Win32.") || com_session_cell.get().is_some() {
-                        if let Some(com_session) = get_com_session() {
-                            if let Some(com_iface) =
-                                com_metadata::parse_com_interface_with_com_session(
-                                    com_session,
-                                    ns,
-                                    cls,
-                                )
+                        com_metadata::ComRequestKind::ClassicComInterface => {
+                            if let Some(com_session) = get_com_session()
+                                && let Some(com_iface) =
+                                    com_metadata::parse_com_interface_with_com_session(
+                                        com_session,
+                                        ns,
+                                        cls,
+                                    )
+                                && (com_iface.is_iunknown_rooted || cls.ends_with("Interop"))
                             {
-                                // Route through classic-COM path when:
-                                //   1) The interface is IUnknown-rooted (base +3), OR
-                                //   2) It is a `*Interop` bridge (name ends with "Interop") — even
-                                //      if IInspectable-rooted (base +6), because the emitter
-                                //      handles that via `registerInterface`.
-                                if com_iface.is_iunknown_rooted || cls.ends_with("Interop") {
-                                    com_interfaces.push(com_iface);
-                                    continue;
-                                }
-                                is_non_classic_com_interface = true;
-                            } else if let Some(coclass) =
-                                com_metadata::parse_com_coclass_with_com_session(
-                                    com_session,
-                                    ns,
-                                    cls,
-                                )?
+                                com_interfaces.push(com_iface);
+                                continue;
+                            }
+                        }
+                        com_metadata::ComRequestKind::ComCoclass => {
+                            if let Some(com_session) = get_com_session()
+                                && let Some(coclass) =
+                                    com_metadata::parse_com_coclass_with_com_session(
+                                        com_session,
+                                        ns,
+                                        cls,
+                                    )?
                             {
                                 com_coclasses.push(coclass);
                                 continue;
                             }
                         }
-                    } else if let Some(session) = get_metadata_session() {
-                        match com_metadata::classify_com_request_with_metadata_session(
-                            session, ns, cls,
-                        ) {
-                            com_metadata::ComRequestKind::ClassicComInterface => {
-                                if let Some(com_session) = get_com_session()
-                                    && let Some(com_iface) =
-                                        com_metadata::parse_com_interface_with_com_session(
-                                            com_session,
-                                            ns,
-                                            cls,
-                                        )
-                                    && (com_iface.is_iunknown_rooted || cls.ends_with("Interop"))
-                                {
-                                    com_interfaces.push(com_iface);
-                                    continue;
-                                }
-                            }
-                            com_metadata::ComRequestKind::ComCoclass => {
-                                if let Some(com_session) = get_com_session()
-                                    && let Some(coclass) =
-                                        com_metadata::parse_com_coclass_with_com_session(
-                                            com_session,
-                                            ns,
-                                            cls,
-                                        )?
-                                {
-                                    com_coclasses.push(coclass);
-                                    continue;
-                                }
-                            }
-                            com_metadata::ComRequestKind::NonClassicComInterface => {
-                                is_non_classic_com_interface = true;
-                            }
-                            com_metadata::ComRequestKind::None => {}
+                        com_metadata::ComRequestKind::NonClassicComInterface => {
+                            is_non_classic_com_interface = true;
                         }
+                        com_metadata::ComRequestKind::None => {}
                     }
-                    if is_non_classic_com_interface {
-                        // Public IInspectable-rooted interfaces use the WinRT projection
-                        // pipeline directly. `parse_class` intentionally accepts a raw
-                        // TypeDef and cannot distinguish this case on its own.
-                        let is_runtime_class = if let Some(session) = get_metadata_session() {
-                            session.is_runtime_class(ns, cls)
+                }
+                if is_non_classic_com_interface {
+                    // Public IInspectable-rooted interfaces use the WinRT projection
+                    // pipeline directly. `parse_class` intentionally accepts a raw
+                    // TypeDef and cannot distinguish this case on its own.
+                    let is_runtime_class = if let Some(session) = get_metadata_session() {
+                        session.is_runtime_class(ns, cls)
+                    } else {
+                        meta::parse_namespace(&winmd, ns)
+                            .iter()
+                            .any(|class| class.name == cls.as_str())
+                    };
+                    if !is_runtime_class {
+                        let iface_opt = if let Some(session) = get_metadata_session() {
+                            session.parse_public_interface(ns, cls)
                         } else {
-                            meta::parse_namespace(&winmd, ns)
-                                .iter()
-                                .any(|class| class.name == cls.as_str())
+                            meta::parse_public_interface(&winmd, ns, cls)
                         };
-                        if !is_runtime_class {
-                            let iface_opt = if let Some(session) = get_metadata_session() {
-                                session.parse_public_interface(ns, cls)
-                            } else {
-                                meta::parse_public_interface(&winmd, ns, cls)
-                            };
-                            if let Some(interface) = iface_opt {
-                                requested_winrt_interfaces.push(interface);
-                                continue;
-                            }
-                            return Err(format!(
-                                "{}.{} is an exclusive IInspectable interface, not a public runtime \
-                                 class or standalone WinRT interface.",
-                                ns, cls
-                            ));
+                        if let Some(interface) = iface_opt {
+                            requested_winrt_interfaces.push(interface);
+                            continue;
                         }
-                    }
-                    let delegate_opt = if let Some(session) = get_metadata_session() {
-                        session.parse_delegate(ns, cls)?
-                    } else {
-                        meta::parse_delegate(&winmd, ns, cls)?
-                    };
-                    if let Some(delegate) = delegate_opt {
-                        requested_winrt_interfaces.push(delegate);
-                        continue;
-                    }
-                    let public_iface_opt = if let Some(session) = get_metadata_session() {
-                        session.parse_public_interface(ns, cls)
-                    } else {
-                        meta::parse_public_interface(&winmd, ns, cls)
-                    };
-                    if let Some(interface) = public_iface_opt {
-                        requested_winrt_interfaces.push(interface);
-                        continue;
-                    }
-                    let struct_opt = if let Some(session) = get_metadata_session() {
-                        session.parse_struct(ns, cls)
-                    } else {
-                        meta::parse_struct(&winmd, ns, cls)
-                    };
-                    if let Some(structure) = struct_opt {
-                        requested_winrt_structs.push(structure);
-                        continue;
-                    }
-                    let parsed_class = if let Some(session) = get_metadata_session() {
-                        session.parse_class(ns, cls)
-                    } else {
-                        meta::parse_class(&winmd, ns, cls)
-                    };
-                    match parsed_class {
-                        Some(mut c) => {
-                            doc_table.apply_to_class(&mut c);
-                            classes.push(c);
-                        }
-                        None => {
-                            return Err(format!("Class {}.{} not found in {}", ns, cls, winmd));
-                        }
-                    }
-                }
-                if !win32_namespaces.is_empty() {
-                    if lang != "js" {
                         return Err(format!(
-                            "--lang {lang} is not supported for flat Win32 DLL exports; use --lang js"
+                            "{}.{} is an exclusive IInspectable interface, not a public runtime \
+                                 class or standalone WinRT interface.",
+                            ns, cls
                         ));
-                    }
-                    let win32_only = classes.is_empty()
-                        && requested_winrt_interfaces.is_empty()
-                        && requested_winrt_structs.is_empty()
-                        && com_interfaces.is_empty()
-                        && com_coclasses.is_empty()
-                        && !native_audio_completion;
-                    if win32_only
-                        && (!native_dll_path.is_empty()
-                            || (native_dlls.is_some() && !output_dir.join("index.js").is_file()))
-                    {
-                        return Err(
-                            "--native-dll-path bundles regfree WinRT component DLLs and requires \
-                             WinRT output; it is not supported for Classic COM-only or flat \
-                             Win32-only generation."
-                                .into(),
-                        );
-                    }
-                    win32_output::generate(
-                        output_dir,
-                        &winmd,
-                        &win32_namespaces,
-                        &import_name,
-                        dry_run,
-                        bootstrap.is_some(),
-                    )?;
-                    if win32_only {
-                        if !dry_run {
-                            if let Some(bootstrap) = bootstrap {
-                                bootstrap.write(output_dir, pyi)?;
-                            }
-                            if let Some(native_dlls) = native_dlls {
-                                native_dlls.write(output_dir, pyi)?;
-                            }
-                        }
-                        if let Some(transaction) = output_transaction.take() {
-                            transaction.commit()?;
-                        }
-                        return Ok(());
                     }
                 }
-                // Fail loud: classic-COM codegen only emits `.js` + `.d.ts`
-                // today. If the user asked for a different language
-                // (e.g. `--lang py`) but any of the requested `--class-name`
-                // inputs resolved to a classic-COM interface, silently writing
-                // JS files into a Python output directory would produce the
-                // wrong artifact types with no diagnostic. Reject the
-                // combination up front.
-                if lang != "js"
-                    && (!com_interfaces.is_empty()
-                        || !com_coclasses.is_empty()
-                        || native_audio_completion)
-                {
-                    let mut offenders: Vec<String> = Vec::new();
-                    if native_audio_completion {
-                        offenders.push("Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync (native COM completion)".into());
+                let delegate_opt = if let Some(session) = get_metadata_session() {
+                    session.parse_delegate(ns, cls)?
+                } else {
+                    meta::parse_delegate(&winmd, ns, cls)?
+                };
+                if let Some(delegate) = delegate_opt {
+                    requested_winrt_interfaces.push(delegate);
+                    continue;
+                }
+                let public_iface_opt = if let Some(session) = get_metadata_session() {
+                    session.parse_public_interface(ns, cls)
+                } else {
+                    meta::parse_public_interface(&winmd, ns, cls)
+                };
+                if let Some(interface) = public_iface_opt {
+                    requested_winrt_interfaces.push(interface);
+                    continue;
+                }
+                let struct_opt = if let Some(session) = get_metadata_session() {
+                    session.parse_struct(ns, cls)
+                } else {
+                    meta::parse_struct(&winmd, ns, cls)
+                };
+                if let Some(structure) = struct_opt {
+                    requested_winrt_structs.push(structure);
+                    continue;
+                }
+                let parsed_class = if let Some(session) = get_metadata_session() {
+                    session.parse_class(ns, cls)
+                } else {
+                    meta::parse_class(&winmd, ns, cls)
+                };
+                match parsed_class {
+                    Some(mut c) => {
+                        doc_table.apply_to_class(&mut c);
+                        classes.push(c);
                     }
-                    for ci in &com_interfaces {
-                        offenders.push(format!(
-                            "{}.{} (classic-COM interface)",
-                            ci.interface.namespace, ci.interface.name
-                        ));
+                    None => {
+                        return Err(format!("Class {}.{} not found in {}", ns, cls, winmd));
                     }
-                    for coclass in &com_coclasses {
-                        offenders.push(format!(
-                            "{}.{} (classic-COM coclass)",
-                            coclass.namespace, coclass.name
-                        ));
+                }
+            }
+            // Parse all requested WinRT namespaces and merge/deduplicate with any
+            // explicitly requested WinRT classes, interfaces, or structs.
+            if !winrt_namespaces.is_empty() {
+                let mut ns_classes = Vec::new();
+                let mut ns_interfaces = Vec::new();
+                let mut ns_enums = Vec::new();
+                let mut ns_structs = Vec::new();
+                for ns in &winrt_namespaces {
+                    if let Some(session) = get_metadata_session() {
+                        ns_classes.extend(session.parse_namespace(ns));
+                        ns_interfaces.extend(session.parse_interfaces(ns));
+                        ns_interfaces.extend(session.parse_delegates(ns)?);
+                        ns_enums.extend(session.parse_enums(ns));
+                        ns_structs.extend(session.parse_structs(ns));
+                    } else {
+                        ns_classes.extend(meta::parse_namespace(&winmd, ns));
+                        ns_interfaces.extend(meta::parse_interfaces(&winmd, ns));
+                        ns_interfaces.extend(meta::parse_delegates(&winmd, ns)?);
+                        ns_enums.extend(meta::parse_enums(&winmd, ns));
+                        ns_structs.extend(meta::parse_structs(&winmd, ns));
                     }
-                    return Err(format!(
-                        "`--lang {}` is not supported for classic-COM interfaces \
+                }
+                let mut seen_classes: HashSet<(String, String)> = HashSet::new();
+                let mut merged_classes = Vec::with_capacity(ns_classes.len() + classes.len());
+                for class in ns_classes.into_iter().chain(classes) {
+                    if seen_classes.insert((class.namespace.clone(), class.name.clone())) {
+                        merged_classes.push(class);
+                    }
+                }
+                classes = merged_classes;
+
+                let mut seen_ifaces: HashSet<TypeIdentity> = HashSet::new();
+                let mut merged_ifaces =
+                    Vec::with_capacity(ns_interfaces.len() + requested_winrt_interfaces.len());
+                for iface in ns_interfaces.into_iter().chain(requested_winrt_interfaces) {
+                    if seen_ifaces.insert(iface.type_identity()) {
+                        merged_ifaces.push(iface);
+                    }
+                }
+                requested_winrt_interfaces = merged_ifaces;
+
+                let mut seen_enums: HashSet<TypeIdentity> = HashSet::new();
+                for en in ns_enums {
+                    if seen_enums.insert(en.type_identity()) {
+                        requested_winrt_enums.push(en);
+                    }
+                }
+
+                let mut seen_structs: HashSet<TypeIdentity> = HashSet::new();
+                let mut merged_structs =
+                    Vec::with_capacity(ns_structs.len() + requested_winrt_structs.len());
+                for st in ns_structs.into_iter().chain(requested_winrt_structs) {
+                    if seen_structs.insert(st.type_identity()) {
+                        merged_structs.push(st);
+                    }
+                }
+                requested_winrt_structs = merged_structs;
+            }
+
+            let has_winrt_selection = !winrt_namespaces.is_empty()
+                || !classes.is_empty()
+                || !requested_winrt_interfaces.is_empty()
+                || !requested_winrt_enums.is_empty()
+                || !requested_winrt_structs.is_empty();
+            let has_com_selection =
+                !com_interfaces.is_empty() || !com_coclasses.is_empty() || native_audio_completion;
+
+            if !win32_namespaces.is_empty() && lang != "js" {
+                return Err(format!(
+                    "--lang {lang} is not supported for flat Win32 DLL exports; use --lang js"
+                ));
+            }
+            // Fail loud: classic-COM codegen only emits `.js` + `.d.ts`
+            // today. If the user asked for a different language
+            // (e.g. `--lang py`) but any requested target resolved to a
+            // classic-COM interface, reject the combination up front.
+            if lang != "js" && has_com_selection {
+                let mut offenders: Vec<String> = Vec::new();
+                if native_audio_completion {
+                    offenders.push("Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync (native COM completion)".into());
+                }
+                for ci in &com_interfaces {
+                    offenders.push(format!(
+                        "{}.{} (classic-COM interface)",
+                        ci.interface.namespace, ci.interface.name
+                    ));
+                }
+                for coclass in &com_coclasses {
+                    offenders.push(format!(
+                        "{}.{} (classic-COM coclass)",
+                        coclass.namespace, coclass.name
+                    ));
+                }
+                return Err(format!(
+                    "`--lang {}` is not supported for classic-COM interfaces \
                          (they emit only `.js` + `.d.ts` today). \
                          Offending inputs: {}. Re-run with `--lang js`, or split the \
                          invocation so the WinRT classes are generated with `--lang {}` and \
                          the COM classes with `--lang js`.",
-                        lang,
-                        offenders.join(", "),
-                        lang
-                    ));
+                    lang,
+                    offenders.join(", "),
+                    lang
+                ));
+            }
+
+            if !has_winrt_selection
+                && (!native_dll_path.is_empty()
+                    || (native_dlls.is_some() && !output_view.is_file("index.js")))
+            {
+                return Err(
+                    "--native-dll-path bundles regfree WinRT component DLLs and requires \
+                         WinRT output; it is not supported for Classic COM-only or flat \
+                         Win32-only generation."
+                        .into(),
+                );
+            }
+
+            if !win32_namespaces.is_empty() {
+                win32_output::generate(
+                    &output_view,
+                    &winmd,
+                    &win32_namespaces,
+                    &import_name,
+                    dry_run,
+                    bootstrap.is_some(),
+                )?;
+                if !has_winrt_selection && !has_com_selection {
+                    if !dry_run {
+                        if let Some(bootstrap) = bootstrap {
+                            bootstrap.write(&output_view, pyi)?;
+                        }
+                        if let Some(native_dlls) = native_dlls {
+                            native_dlls.write(&output_view, pyi)?;
+                        }
+                    }
+                    drop(output_view);
+                    if let Some(transaction) = output_transaction.take() {
+                        transaction.commit()?;
+                    }
+                    return Ok(());
                 }
+            }
 
-                // Classic COM occupies its own ESM subpackage so its symbols
-                // cannot collide with or leak into the WinRT root barrel.
-                if !com_interfaces.is_empty()
-                    || !com_coclasses.is_empty()
-                    || native_audio_completion
-                {
-                    if classes.is_empty()
-                        && requested_winrt_interfaces.is_empty()
-                        && requested_winrt_structs.is_empty()
-                        && (!native_dll_path.is_empty()
-                            || (native_dlls.is_some() && !output_dir.join("index.js").is_file()))
-                    {
-                        return Err(
-                            "--native-dll-path bundles regfree WinRT component DLLs and requires \
-                             WinRT output; it is not supported for Classic COM-only or flat \
-                             Win32-only generation."
-                                .into(),
-                        );
-                    }
-                    let com_output_dir = output_dir.join("com");
-                    let mut unsafe_metadata = None;
-                    let com_session = get_com_session().ok_or_else(|| {
-                        format!("Failed to load Classic COM metadata from {winmd}")
-                    })?;
+            // Classic COM occupies its own ESM subpackage so its symbols
+            // cannot collide with or leak into the WinRT root barrel.
+            if has_com_selection {
+                let com_view = output_view.scoped("com");
+                let mut unsafe_metadata = None;
+                let com_session = get_com_session()
+                    .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd}"))?;
 
-                    // Project every requested COM interface into memory FIRST,
-                    // before writing anything. A later interface's projection
-                    // failure (e.g. an unsupported native struct) must not
-                    // leave an earlier interface's files newly written on
-                    // disk — this batch is all-or-nothing. Pre-existing files
-                    // from a prior, separate invocation (incremental
-                    // generation) are untouched either way, since we never
-                    // delete anything here.
-                    let mut generated =
-                        Vec::with_capacity(com_interfaces.len() + com_coclasses.len());
-                    if native_audio_completion {
-                        let out =
-                            com::generate_audio_completion_files_with_session(&winmd, com_session)?;
-                        let module = com::canonical_module_path(
-                            com_metadata::completion::AUDIO_NAMESPACE,
-                            com_metadata::completion::AUDIO_EXPORT,
-                        )?;
-                        let mut files = vec![
-                            (format!("{module}.js"), out.js),
-                            (format!("{module}.d.ts"), out.dts),
-                        ];
-                        files.extend(out.extra_files);
-                        generated.push(PlannedComRoot {
-                            root: "Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync".into(),
-                            name: com_metadata::completion::AUDIO_EXPORT.into(),
-                            files,
-                            unsafe_support: None,
-                            summary: None,
-                            no_callable_error: None,
-                        });
-                    }
-                    for com_iface in &com_interfaces {
-                        let root = format!(
-                            "{}.{}",
-                            com_iface.interface.namespace, com_iface.interface.name
-                        );
-                        let name = com_iface.interface.name.clone();
-                        match com::generate_com_interface_files_with_session(
-                            com_iface,
-                            &winmd,
-                            com_session,
-                        ) {
-                            Ok(out) => {
-                                let module = com::canonical_module_path(
-                                    &com_iface.interface.namespace,
-                                    &name,
-                                )?;
-                                let mut files = vec![
-                                    (format!("{module}.js"), out.js),
-                                    (format!("{module}.d.ts"), out.dts),
-                                ];
-                                files.extend(out.extra_files);
-                                generated.push(PlannedComRoot {
-                                    root,
-                                    name,
-                                    files,
-                                    unsafe_support: None,
-                                    summary: None,
-                                    no_callable_error: None,
-                                });
+                // Project every requested COM interface into memory FIRST,
+                // before writing anything. A later interface's projection
+                // failure (e.g. an unsupported native struct) must not
+                // leave an earlier interface's files newly written on
+                // disk — this batch is all-or-nothing. Pre-existing files
+                // from a prior, separate invocation (incremental
+                // generation) are untouched either way, since we never
+                // delete anything here.
+                let mut generated = Vec::with_capacity(com_interfaces.len() + com_coclasses.len());
+                if native_audio_completion {
+                    let out =
+                        com::generate_audio_completion_files_with_session(&winmd, com_session)?;
+                    let module = com::canonical_module_path(
+                        com_metadata::completion::AUDIO_NAMESPACE,
+                        com_metadata::completion::AUDIO_EXPORT,
+                    )?;
+                    let mut files = vec![
+                        (format!("{module}.js"), out.js),
+                        (format!("{module}.d.ts"), out.dts),
+                    ];
+                    files.extend(out.extra_files);
+                    generated.push(PlannedComRoot {
+                        root: "Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync".into(),
+                        name: com_metadata::completion::AUDIO_EXPORT.into(),
+                        files,
+                        unsafe_support: None,
+                        summary: None,
+                        no_callable_error: None,
+                    });
+                }
+                for com_iface in &com_interfaces {
+                    let root = format!(
+                        "{}.{}",
+                        com_iface.interface.namespace, com_iface.interface.name
+                    );
+                    let name = com_iface.interface.name.clone();
+                    match com::generate_com_interface_files_with_session(
+                        com_iface,
+                        &winmd,
+                        com_session,
+                    ) {
+                        Ok(out) => {
+                            let module =
+                                com::canonical_module_path(&com_iface.interface.namespace, &name)?;
+                            let mut files = vec![
+                                (format!("{module}.js"), out.js),
+                                (format!("{module}.d.ts"), out.dts),
+                            ];
+                            files.extend(out.extra_files);
+                            generated.push(PlannedComRoot {
+                                root,
+                                name,
+                                files,
+                                unsafe_support: None,
+                                summary: None,
+                                no_callable_error: None,
+                            });
+                        }
+                        Err(safe_error) => {
+                            if unsafe_metadata.is_none() {
+                                unsafe_metadata =
+                                    Some(com::capability::metadata_set_identity_for_session(
+                                        com_session,
+                                    )?);
                             }
-                            Err(safe_error) => {
-                                if unsafe_metadata.is_none() {
-                                    unsafe_metadata =
-                                        Some(com::capability::metadata_set_identity_for_session(
-                                            com_session,
-                                        )?);
-                                }
-                                let unsafe_output =
+                            let unsafe_output =
                                     com::generate_unsafe_interface_files_with_metadata(
                                         com_iface,
                                         unsafe_metadata.as_ref().unwrap(),
@@ -1023,22 +1284,20 @@ fn run() -> Result<(), String> {
                                             "Classic-COM unsafe codegen for {name} failed after safe projection failed ({safe_error}): {error}"
                                         )
                                     })?;
-                                let files = match (
-                                    unsafe_output.js.clone(),
-                                    unsafe_output.dts.clone(),
-                                ) {
-                                    (Some(js), Some(dts)) => vec![
-                                        (format!("unsafe/{}.js", unsafe_output.module_path), js),
-                                        (format!("unsafe/{}.d.ts", unsafe_output.module_path), dts),
-                                    ],
-                                    (None, None) => Vec::new(),
-                                    _ => {
-                                        return Err(format!(
-                                            "Classic-COM unsafe codegen for {name} produced an incomplete class"
-                                        ));
-                                    }
-                                };
-                                let no_callable_error = (unsafe_output.metadata_complete_methods
+                            let files = match (unsafe_output.js.clone(), unsafe_output.dts.clone())
+                            {
+                                (Some(js), Some(dts)) => vec![
+                                    (format!("unsafe/{}.js", unsafe_output.module_path), js),
+                                    (format!("unsafe/{}.d.ts", unsafe_output.module_path), dts),
+                                ],
+                                (None, None) => Vec::new(),
+                                _ => {
+                                    return Err(format!(
+                                        "Classic-COM unsafe codegen for {name} produced an incomplete class"
+                                    ));
+                                }
+                            };
+                            let no_callable_error = (unsafe_output.metadata_complete_methods
                                     + unsafe_output.manual_methods
                                     == 0)
                                     .then(|| {
@@ -1060,440 +1319,273 @@ fn run() -> Result<(), String> {
                                                 .expect("serializing string reasons cannot fail")
                                         )
                                     });
-                                generated.push(PlannedComRoot {
-                                    root,
-                                    name,
-                                    files,
-                                    unsafe_support: Some(unsafe_output.support),
-                                    summary: Some((
-                                        unsafe_output.metadata_complete_methods,
-                                        unsafe_output.manual_methods,
-                                        unsafe_output.blocked_methods,
-                                    )),
-                                    no_callable_error,
-                                });
-                            }
+                            generated.push(PlannedComRoot {
+                                root,
+                                name,
+                                files,
+                                unsafe_support: Some(unsafe_output.support),
+                                summary: Some((
+                                    unsafe_output.metadata_complete_methods,
+                                    unsafe_output.manual_methods,
+                                    unsafe_output.blocked_methods,
+                                )),
+                                no_callable_error,
+                            });
                         }
                     }
-                    for coclass in &com_coclasses {
-                        let out = com::generate_com_coclass_files_with_session(
-                            coclass,
-                            &winmd,
-                            com_session,
-                        )
-                        .map_err(|e| {
-                            format!(
-                                "Classic-COM coclass codegen for {} failed: {}",
-                                coclass.name, e
-                            )
-                        })?;
-                        let module = com::canonical_module_path(&coclass.namespace, &coclass.name)?;
-                        let mut files = vec![
-                            (format!("{module}.js"), out.js),
-                            (format!("{module}.d.ts"), out.dts),
-                        ];
-                        files.extend(out.extra_files);
-                        generated.push(PlannedComRoot {
-                            root: format!("{}.{}", coclass.namespace, coclass.name),
-                            name: coclass.name.clone(),
-                            files,
-                            unsafe_support: None,
-                            summary: None,
-                            no_callable_error: None,
-                        });
+                }
+                for coclass in &com_coclasses {
+                    let out =
+                        com::generate_com_coclass_files_with_session(coclass, &winmd, com_session)
+                            .map_err(|e| {
+                                format!(
+                                    "Classic-COM coclass codegen for {} failed: {}",
+                                    coclass.name, e
+                                )
+                            })?;
+                    let module = com::canonical_module_path(&coclass.namespace, &coclass.name)?;
+                    let mut files = vec![
+                        (format!("{module}.js"), out.js),
+                        (format!("{module}.d.ts"), out.dts),
+                    ];
+                    files.extend(out.extra_files);
+                    generated.push(PlannedComRoot {
+                        root: format!("{}.{}", coclass.namespace, coclass.name),
+                        name: coclass.name.clone(),
+                        files,
+                        unsafe_support: None,
+                        summary: None,
+                        no_callable_error: None,
+                    });
+                }
+
+                let (mut planned_files, mut root_files) = collect_planned_com_files(&generated)?;
+
+                if !dry_run {
+                    com_view.ensure_safe_parent(".dynwinrt-write-check")?;
+                    let unsafe_package =
+                        prepare_generated_unsafe_package_view(&com_view, &generated)?;
+                    for (file_name, content) in unsafe_package.files {
+                        insert_planned_com_file(&mut planned_files, file_name, content)?;
                     }
-
-                    let (mut planned_files, mut root_files) =
-                        collect_planned_com_files(&generated)?;
-
-                    if !dry_run {
-                        ensure_safe_generated_parent(
-                            output_dir,
-                            &com_output_dir.join(".dynwinrt-write-check"),
-                        )?;
-                        let unsafe_package =
-                            prepare_generated_unsafe_package(&com_output_dir, &generated)?;
-                        for (file_name, content) in unsafe_package.files {
-                            insert_planned_com_file(&mut planned_files, file_name, content)?;
+                    for output in generated
+                        .iter()
+                        .filter(|output| output.unsafe_support.is_some())
+                    {
+                        let files = root_files.entry(output.root.clone()).or_default();
+                        files.insert("unsafe/runtime.js".into());
+                        files.insert("unsafe/runtime.d.ts".into());
+                    }
+                    if bootstrap.is_some() {
+                        for (file, content) in &mut planned_files {
+                            *content = winappsdk_output::javascript_registration(
+                                &Path::new("com").join(file),
+                                content,
+                            );
                         }
-                        for output in generated
-                            .iter()
-                            .filter(|output| output.unsafe_support.is_some())
-                        {
-                            let files = root_files.entry(output.root.clone()).or_default();
-                            files.insert("unsafe/runtime.js".into());
-                            files.insert("unsafe/runtime.d.ts".into());
-                        }
-                        if bootstrap.is_some() {
-                            for (file, content) in &mut planned_files {
-                                *content = winappsdk_output::javascript_registration(
-                                    &Path::new("com").join(file),
-                                    content,
+                    }
+                    let manifest_update = prepare_com_generation_manifest_view(
+                        &com_view,
+                        &root_files,
+                        &planned_files,
+                    )?;
+                    apply_com_generation_manifest_view(&com_view, manifest_update)?;
+                    for (file_name, content) in &planned_files {
+                        com_view.ensure_safe_destination(file_name)?;
+                        com_view
+                            .write_str(file_name, content)
+                            .map_err(|e| format!("Failed to write {}: {}", file_name, e))?;
+                    }
+                    if unsafe_package.remove_existing {
+                        remove_generated_unsafe_package_files_view(&com_view)?;
+                    }
+                    write_com_js_barrel_view(&com_view)?;
+                }
+                for output in &generated {
+                    if dry_run {
+                        if let Some((metadata_complete, manual, blocked)) = output.summary {
+                            if output.no_callable_error.is_some() {
+                                let reasons = output
+                                    .unsafe_support
+                                    .as_ref()
+                                    .into_iter()
+                                    .flat_map(|support| &support.methods)
+                                    .flat_map(|method| method.reasons.iter().cloned())
+                                    .collect::<BTreeSet<_>>();
+                                println!(
+                                    "[dry-run] Report-only {}Unsafe {{\"metadataComplete\":{metadata_complete},\"manual\":{manual},\"blocked\":{blocked},\"reasons\":{}}}",
+                                    output.name,
+                                    serde_json::to_string(&reasons)
+                                        .expect("serializing string reasons cannot fail")
                                 );
-                            }
-                        }
-                        let manifest_update = prepare_com_generation_manifest(
-                            &com_output_dir,
-                            &root_files,
-                            &planned_files,
-                        )?;
-                        apply_com_generation_manifest(&com_output_dir, manifest_update)?;
-                        for (file_name, content) in &planned_files {
-                            let path = com_output_dir.join(file_name);
-                            ensure_safe_generated_destination(output_dir, &path)?;
-                            fs::write(&path, content)
-                                .map_err(|e| format!("Failed to write {}: {}", file_name, e))?;
-                        }
-                        if unsafe_package.remove_existing {
-                            remove_generated_unsafe_package_files(&com_output_dir)?;
-                        }
-                        write_com_js_barrel(&com_output_dir)?;
-                    }
-                    for output in &generated {
-                        if dry_run {
-                            if let Some((metadata_complete, manual, blocked)) = output.summary {
-                                if output.no_callable_error.is_some() {
-                                    let reasons = output
-                                        .unsafe_support
-                                        .as_ref()
-                                        .into_iter()
-                                        .flat_map(|support| &support.methods)
-                                        .flat_map(|method| method.reasons.iter().cloned())
-                                        .collect::<BTreeSet<_>>();
-                                    println!(
-                                        "[dry-run] Report-only {}Unsafe {{\"metadataComplete\":{metadata_complete},\"manual\":{manual},\"blocked\":{blocked},\"reasons\":{}}}",
-                                        output.name,
-                                        serde_json::to_string(&reasons)
-                                            .expect("serializing string reasons cannot fail")
-                                    );
-                                } else {
-                                    println!(
-                                        "[dry-run] Would generate {}Unsafe (metadata-complete: {metadata_complete}, manual: {manual}, blocked: {blocked})",
-                                        output.name
-                                    );
-                                }
-                            } else {
-                                println!("[dry-run] Would generate {}", output.name);
-                            }
-                        } else {
-                            if let Some((metadata_complete, manual, blocked)) = output.summary {
-                                if output.no_callable_error.is_some() {
-                                    println!(
-                                        "Generated {}Unsafe support report (raw metadata-complete: {metadata_complete}, manual: {manual}, blocked: {blocked}; no callable class)",
-                                        output.name
-                                    );
-                                } else {
-                                    println!(
-                                        "Generated {}Unsafe (raw metadata-complete: {metadata_complete}, manual executable: {manual}, blocked omitted: {blocked})",
-                                        output.name
-                                    );
-                                }
                             } else {
                                 println!(
-                                    "Generated {} ({} .js/.d.ts + {} extras)",
-                                    output.name,
-                                    2,
-                                    output.files.len().saturating_sub(2)
+                                    "[dry-run] Would generate {}Unsafe (metadata-complete: {metadata_complete}, manual: {manual}, blocked: {blocked})",
+                                    output.name
                                 );
                             }
+                        } else {
+                            println!("[dry-run] Would generate {}", output.name);
+                        }
+                    } else {
+                        if let Some((metadata_complete, manual, blocked)) = output.summary {
+                            if output.no_callable_error.is_some() {
+                                println!(
+                                    "Generated {}Unsafe support report (raw metadata-complete: {metadata_complete}, manual: {manual}, blocked: {blocked}; no callable class)",
+                                    output.name
+                                );
+                            } else {
+                                println!(
+                                    "Generated {}Unsafe (raw metadata-complete: {metadata_complete}, manual executable: {manual}, blocked omitted: {blocked})",
+                                    output.name
+                                );
+                            }
+                        } else {
+                            println!(
+                                "Generated {} ({} .js/.d.ts + {} extras)",
+                                output.name,
+                                2,
+                                output.files.len().saturating_sub(2)
+                            );
                         }
                     }
-                    let no_callable_errors = generated
-                        .iter()
-                        .filter_map(|output| output.no_callable_error.clone())
-                        .collect::<Vec<_>>();
-                    if bootstrap.is_some() && !no_callable_errors.is_empty() {
-                        return Err(no_callable_errors.join("\n"));
-                    }
-                    if classes.is_empty()
-                        && requested_winrt_interfaces.is_empty()
-                        && requested_winrt_structs.is_empty()
-                    {
-                        if !dry_run {
-                            finalize_com_generation(output_dir)?;
-                        }
-                        if !no_callable_errors.is_empty() {
-                            if let Some(transaction) = output_transaction.take() {
-                                transaction.commit()?;
-                            }
-                            return Err(no_callable_errors.join("\n"));
-                        }
-                        if !dry_run {
-                            if let Some(bootstrap) = bootstrap {
-                                bootstrap.write(output_dir, pyi)?;
-                            }
-                            if let Some(native_dlls) = native_dlls {
-                                native_dlls.write(output_dir, pyi)?;
-                            }
-                        }
-                        if let Some(transaction) = output_transaction.take() {
-                            transaction.commit()?;
-                        }
-                        return Ok(());
+                }
+                let no_callable_errors = generated
+                    .iter()
+                    .filter_map(|output| output.no_callable_error.clone())
+                    .collect::<Vec<_>>();
+                if bootstrap.is_some() && !no_callable_errors.is_empty() {
+                    return Err(no_callable_errors.join("\n"));
+                }
+                if !has_winrt_selection {
+                    if !dry_run {
+                        finalize_com_generation_view(&output_view)?;
                     }
                     if !no_callable_errors.is_empty() {
-                        if !dry_run {
-                            finalize_com_generation(output_dir)?;
-                        }
+                        drop(com_view);
+                        drop(output_view);
                         if let Some(transaction) = output_transaction.take() {
                             transaction.commit()?;
                         }
                         return Err(no_callable_errors.join("\n"));
                     }
-                }
-
-                let has_winrt_roots = !classes.is_empty()
-                    || !requested_winrt_interfaces.is_empty()
-                    || !requested_winrt_structs.is_empty();
-                let mut implicit_interfaces = requested_winrt_interfaces;
-                if !classes.is_empty() {
-                    if let Some(session) = get_metadata_session() {
-                        winui::add_implicit_classes_with_session(session, &mut classes);
-                        winui::add_implicit_interfaces_with_session(
-                            session,
-                            &classes,
-                            &mut implicit_interfaces,
-                        );
-                    } else {
-                        winui::add_implicit_classes(&winmd, &mut classes);
-                        winui::add_implicit_interfaces(&winmd, &classes, &mut implicit_interfaces);
-                    }
-                }
-                let existing_python_identities = if lang == "py" && !dry_run {
-                    read_python_type_inventory(output_dir)?
-                        .into_iter()
-                        .map(|typ| typ.identity)
-                        .collect::<Vec<_>>()
-                } else {
-                    Vec::new()
-                };
-                let summary = generate_for_types_with_structs_session(
-                    if has_winrt_roots {
-                        get_metadata_session()
-                    } else {
-                        None
-                    },
-                    &winmd,
-                    output_dir,
-                    final_output_dir,
-                    classes,
-                    implicit_interfaces,
-                    Vec::new(),
-                    requested_winrt_structs,
-                    dry_run,
-                    &lang,
-                    &import_name,
-                    pyi,
-                    &doc_table,
-                    &existing_python_identities,
-                )?;
-
-                // Write (or append to) the index file for the output directory
-                if !dry_run && lang == "py" {
-                    if let Some(py_index) = summary.python_index {
-                        let ambiguous_owned;
-                        let ambiguous = if let Some(session) = get_metadata_session() {
-                            session.ambiguous_named_type_names()
-                        } else {
-                            ambiguous_owned = meta::ambiguous_named_type_names(&winmd);
-                            &ambiguous_owned
-                        };
-                        write_python_package_indexes_with_structs(
-                            output_dir,
-                            &py_index.classes,
-                            &py_index.interfaces,
-                            &py_index.enums,
-                            &py_index.explicit_structs,
-                            ambiguous,
-                            pyi,
-                            true,
-                        )?;
-                    }
-                    record_python_supplemental_types(output_dir, &summary.shared_interfaces)?;
-                }
-            } else {
-                let first_com_for_win32 = |ns: &str| {
-                    if let Some(session) = get_metadata_session() {
-                        com_metadata::first_classic_com_interface_in_namespace_with_session(
-                            session, ns,
-                        )
-                    } else {
-                        com_metadata::first_classic_com_interface_in_namespace(&winmd, ns)
-                    }
-                };
-                if let Some(ns) = namespace
-                    .as_deref()
-                    .filter(|ns| ns.starts_with("Windows.Win32."))
-                    && first_com_for_win32(ns).is_none()
-                    && win32_type_index.has_flat_functions(ns, "Apis")?
-                {
-                    if lang != "js" {
-                        return Err(format!(
-                            "--lang {lang} is not supported for flat Win32 DLL exports; use --lang js"
-                        ));
-                    }
-                    if !native_dll_path.is_empty()
-                        || (native_dlls.is_some() && !output_dir.join("index.js").is_file())
-                    {
-                        return Err(
-                            "--native-dll-path bundles regfree WinRT component DLLs and requires \
-                             WinRT output; it is not supported for Classic COM-only or flat \
-                             Win32-only generation."
-                                .into(),
-                        );
-                    }
-                    win32_output::generate(
-                        output_dir,
-                        &winmd,
-                        &BTreeSet::from([ns.to_string()]),
-                        &import_name,
-                        dry_run,
-                        bootstrap.is_some(),
-                    )?;
                     if !dry_run {
                         if let Some(bootstrap) = bootstrap {
-                            bootstrap.write(output_dir, pyi)?;
+                            bootstrap.write(&output_view, pyi)?;
                         }
                         if let Some(native_dlls) = native_dlls {
-                            native_dlls.write(output_dir, pyi)?;
+                            native_dlls.write(&output_view, pyi)?;
                         }
                     }
+                    drop(com_view);
+                    drop(output_view);
                     if let Some(transaction) = output_transaction.take() {
                         transaction.commit()?;
                     }
                     return Ok(());
                 }
-                if lang == "py" && !dry_run {
-                    clean_python_generated_output(output_dir)?;
-                }
-                // Determine which namespaces to generate
-                let namespaces = match namespace {
-                    Some(ref ns) => vec![ns.clone()],
-                    None => {
-                        let all_ns = if let Some(session) = get_metadata_session() {
-                            session.list_namespaces()
-                        } else {
-                            meta::list_namespaces(&winmd)
-                        };
-                        let filtered: Vec<String> = all_ns
-                            .into_iter()
-                            .filter(|ns| {
-                                !ns.starts_with("Windows.") && !ref_namespaces.contains(ns)
-                            })
-                            .collect();
-                        if filtered.is_empty() {
-                            return Err(
-                                "No non-Windows namespaces found. Use --namespace to specify one."
-                                    .into(),
-                            );
-                        }
-                        eprintln!("Discovered {} namespace(s) to generate:", filtered.len());
-                        for ns in &filtered {
-                            eprintln!("  {}", ns);
-                        }
-                        filtered
+                if !no_callable_errors.is_empty() {
+                    if !dry_run {
+                        finalize_com_generation_view(&output_view)?;
                     }
-                };
+                    drop(com_view);
+                    drop(output_view);
+                    if let Some(transaction) = output_transaction.take() {
+                        transaction.commit()?;
+                    }
+                    return Err(no_callable_errors.join("\n"));
+                }
+            }
 
-                let mut selected_classes = Vec::new();
-                let mut selected_interfaces = Vec::new();
-                let mut selected_enums = Vec::new();
-                let mut selected_structs = Vec::new();
-                for ns in &namespaces {
-                    let classic_com_iface = if let Some(session) = get_metadata_session() {
-                        com_metadata::first_classic_com_interface_in_namespace_with_session(
-                            session, ns,
-                        )
-                    } else {
-                        com_metadata::first_classic_com_interface_in_namespace(&winmd, ns)
-                    };
-                    if let Some(interface) = classic_com_iface {
-                        return Err(format!(
-                            "classic-COM namespace projection is not supported because `{ns}` \
-                             contains `{interface}`. Use `--class-name {interface}` (or a \
-                             comma-separated class list) so each interface is validated by the \
-                             Classic-COM ABI pipeline."
-                        ));
-                    }
-                    if let Some(session) = get_metadata_session() {
-                        selected_classes.extend(session.parse_namespace(ns));
-                        selected_interfaces.extend(session.parse_interfaces(ns));
-                        selected_interfaces.extend(session.parse_delegates(ns)?);
-                        selected_enums.extend(session.parse_enums(ns));
-                        selected_structs.extend(session.parse_structs(ns));
-                    } else {
-                        selected_classes.extend(meta::parse_namespace(&winmd, ns));
-                        selected_interfaces.extend(meta::parse_interfaces(&winmd, ns));
-                        selected_interfaces.extend(meta::parse_delegates(&winmd, ns)?);
-                        selected_enums.extend(meta::parse_enums(&winmd, ns));
-                        selected_structs.extend(meta::parse_structs(&winmd, ns));
-                    }
+            if lang == "py" && !dry_run {
+                if is_namespace_mode {
+                    clean_python_generated_output_view(&output_view)?;
+                } else if !pyi {
+                    remove_all_generated_python_stubs_view(&output_view)?;
                 }
+            }
+
+            let has_winrt_roots = !classes.is_empty()
+                || !requested_winrt_interfaces.is_empty()
+                || !requested_winrt_enums.is_empty()
+                || !requested_winrt_structs.is_empty();
+            let mut implicit_interfaces = requested_winrt_interfaces;
+            if !classes.is_empty() {
                 if let Some(session) = get_metadata_session() {
-                    winui::add_implicit_classes_with_session(session, &mut selected_classes);
+                    winui::add_implicit_classes_with_session(session, &mut classes);
                     winui::add_implicit_interfaces_with_session(
                         session,
-                        &selected_classes,
-                        &mut selected_interfaces,
+                        &classes,
+                        &mut implicit_interfaces,
                     );
                 } else {
-                    winui::add_implicit_classes(&winmd, &mut selected_classes);
-                    winui::add_implicit_interfaces(
-                        &winmd,
-                        &selected_classes,
-                        &mut selected_interfaces,
-                    );
+                    winui::add_implicit_classes(&winmd, &mut classes);
+                    winui::add_implicit_interfaces(&winmd, &classes, &mut implicit_interfaces);
                 }
-                let summary = generate_for_types_with_structs_session(
-                    get_metadata_session(),
-                    &winmd,
-                    output_dir,
-                    final_output_dir,
-                    selected_classes,
-                    selected_interfaces,
-                    selected_enums,
-                    selected_structs,
-                    dry_run,
-                    &lang,
-                    &import_name,
-                    pyi,
-                    &doc_table,
-                    &[],
-                )?;
-                let total_classes = summary.total_classes;
-                let total_interfaces = summary.total_interfaces;
-                let total_enums = summary.total_enums;
-                let total_structs = summary.total_structs;
+            }
+            let existing_python_identities = if lang == "py" && !dry_run && !is_namespace_mode {
+                read_python_type_inventory_view(&output_view)?
+                    .into_iter()
+                    .map(|typ| typ.identity)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let summary = generate_for_types_with_structs_session_view(
+                if has_winrt_roots || is_namespace_mode {
+                    get_metadata_session()
+                } else {
+                    None
+                },
+                &winmd,
+                &output_view,
+                final_output_dir,
+                classes,
+                implicit_interfaces,
+                requested_winrt_enums,
+                requested_winrt_structs,
+                dry_run,
+                &lang,
+                &import_name,
+                pyi,
+                &doc_table,
+                &existing_python_identities,
+            )?;
+            let total_classes = summary.total_classes;
+            let total_interfaces = summary.total_interfaces;
+            let total_enums = summary.total_enums;
+            let total_structs = summary.total_structs;
 
-                // Generate index file combining everything (Python only; JS barrels
-                // are already emitted inside `generate_for_types_with_structs_session`).
-                if !dry_run
-                    && lang == "py"
-                    && !namespaces.is_empty()
-                    && (total_classes + total_interfaces + total_enums + total_structs) > 0
-                {
-                    if let Some(py_index) = summary.python_index {
-                        let ambiguous_owned;
-                        let ambiguous = if let Some(session) = get_metadata_session() {
-                            session.ambiguous_named_type_names()
-                        } else {
-                            ambiguous_owned = meta::ambiguous_named_type_names(&winmd);
-                            &ambiguous_owned
-                        };
-                        write_python_package_indexes_with_structs(
-                            output_dir,
-                            &py_index.classes,
-                            &py_index.interfaces,
-                            &py_index.enums,
-                            &py_index.explicit_structs,
-                            ambiguous,
-                            pyi,
-                            false,
-                        )?;
-                    }
-                    record_python_supplemental_types(output_dir, &summary.shared_interfaces)?;
+            // Write (or append to) the index file for Python (JS barrels are
+            // already emitted inside `generate_for_types_with_structs_session_view`).
+            if !dry_run
+                && lang == "py"
+                && (!is_namespace_mode
+                    || (total_classes + total_interfaces + total_enums + total_structs) > 0)
+            {
+                if let Some(py_index) = summary.python_index {
+                    let ambiguous_owned;
+                    let ambiguous = if let Some(session) = get_metadata_session() {
+                        session.ambiguous_named_type_names()
+                    } else {
+                        ambiguous_owned = meta::ambiguous_named_type_names(&winmd);
+                        &ambiguous_owned
+                    };
+                    write_python_package_indexes_with_structs_view(
+                        &output_view,
+                        &py_index.classes,
+                        &py_index.interfaces,
+                        &py_index.enums,
+                        &py_index.explicit_structs,
+                        ambiguous,
+                        pyi,
+                        !is_namespace_mode,
+                    )?;
                 }
+                record_python_supplemental_types_view(&output_view, &summary.shared_interfaces)?;
+            }
 
+            if is_namespace_mode {
                 if dry_run {
                     if total_structs > 0 {
                         println!(
@@ -1531,20 +1623,21 @@ fn run() -> Result<(), String> {
 
             if !dry_run {
                 if let Some(bootstrap) = bootstrap {
-                    bootstrap.write(output_dir, pyi)?;
+                    bootstrap.write(&output_view, pyi)?;
                 }
                 if let Some(native_dlls) = native_dlls {
-                    native_dlls.write(output_dir, pyi)?;
+                    native_dlls.write(&output_view, pyi)?;
                 }
             }
             let mut emitted_wheel: Option<PathBuf> = None;
             if lang == "py" && !dry_run {
-                write_python_pyinstaller_hooks(output_dir, final_output_dir)?;
-                write_python_package_manifest(output_dir, final_output_dir)?;
-                let previous_emitted_wheel = read_python_emitted_wheel(output_dir)?;
+                write_python_pyinstaller_hooks_view(&output_view, final_output_dir)?;
+                write_python_package_manifest_view(&output_view, final_output_dir)?;
+                let previous_emitted_wheel = read_python_emitted_wheel_view(&output_view)?;
                 let mut recorded_emitted_wheel = previous_emitted_wheel.clone();
                 if emit_wheel {
-                    let metadata = python_distribution_metadata(output_dir, final_output_dir)?;
+                    let metadata =
+                        python_distribution_metadata_view(&output_view, final_output_dir)?;
                     if let Some(transaction) = output_transaction.as_ref() {
                         let src_key = com::windows_relative_path_key("src")?;
                         let pkg_key = com::windows_relative_path_key(&format!(
@@ -1566,30 +1659,28 @@ fn run() -> Result<(), String> {
                             }
                         }
                     }
-                    let staged_wheel = python_wheel::emit_wheel(
-                        output_dir,
+                    let wheel_rel = python_wheel::emit_wheel(
+                        &output_view,
                         &metadata,
                         previous_emitted_wheel.as_deref(),
                     )?;
-                    if let Some(name) = staged_wheel.file_name().and_then(|n| n.to_str()) {
+                    if let Some(name) = wheel_rel.file_name().and_then(|n| n.to_str()) {
                         recorded_emitted_wheel = Some(name.to_string());
                     }
-                    let relative = staged_wheel
-                        .strip_prefix(output_dir)
-                        .unwrap_or(&staged_wheel);
-                    emitted_wheel = Some(final_output_dir.join(relative));
+                    emitted_wheel = Some(final_output_dir.join(&wheel_rel));
                 }
-                write_python_generator_metadata(output_dir, recorded_emitted_wheel)?;
+                write_python_generator_metadata_view(&output_view, recorded_emitted_wheel)?;
                 let all_freshly_written = output_transaction
                     .as_ref()
                     .is_some_and(|transaction| !transaction.had_existing_output);
-                let files = write_python_generated_inventory_with_freshness(
-                    output_dir,
+                let files = write_python_generated_inventory_with_freshness_view(
+                    &output_view,
                     pyi,
                     all_freshly_written,
                 )?;
                 python_output_paths::warn(final_output_dir, &files)?;
             }
+            drop(output_view);
             if let Some(transaction) = output_transaction.take() {
                 transaction.commit()?;
             }
@@ -1647,10 +1738,10 @@ fn generate_for_types(
     doc_table: &DocTable,
     existing_python_identities: &[python::PythonTypeIdentity],
 ) -> Result<(usize, usize, usize, Vec<meta::InterfaceMeta>), String> {
-    let summary = generate_for_types_with_structs_session(
+    let summary = generate_for_types_with_structs_session_view(
         None,
         winmd,
-        output_dir,
+        &OutputView::direct(output_dir),
         final_output_dir,
         classes,
         interfaces,
@@ -1671,10 +1762,11 @@ fn generate_for_types(
     ))
 }
 
-fn generate_for_types_with_structs_session(
+#[allow(clippy::too_many_arguments)]
+fn generate_for_types_with_structs_session_view(
     session: Option<&meta::MetadataSession>,
     winmd: &str,
-    output_dir: &Path,
+    output: &OutputView<'_>,
     final_output_dir: &Path,
     classes: Vec<meta::ClassMeta>,
     interfaces: Vec<meta::InterfaceMeta>,
@@ -1713,15 +1805,15 @@ fn generate_for_types_with_structs_session(
         all_interfaces.extend(deps.interfaces);
         all_enums.extend(deps.enums);
     }
-    let previous_javascript_inventory = if lang != "py" {
+    let (previous_javascript_inventory, cached_retained_struct_helpers) = if lang != "py" {
         if dry_run {
-            check_javascript_layout_inventory(output_dir)?;
+            check_javascript_layout_inventory_view(output)?;
         } else {
-            ensure_javascript_layout_inventory(output_dir)?;
+            ensure_javascript_layout_inventory_view(output)?;
         }
-        read_javascript_type_inventory(output_dir)?
+        read_javascript_type_inventory_view(output)?
     } else {
-        JavaScriptTypeInventory::default()
+        (JavaScriptTypeInventory::default(), BTreeMap::new())
     };
     let previous_javascript_records = previous_javascript_inventory.records;
 
@@ -1796,13 +1888,17 @@ fn generate_for_types_with_structs_session(
             &all_interfaces,
             &all_structs,
         )?;
-        validate_generated_struct_helper_identities_against(
+        let retained_cache =
+            (!previous_javascript_records.is_empty()).then_some(&cached_retained_struct_helpers);
+        validate_generated_struct_helper_identities_with_plan_view(
             &context,
-            output_dir,
+            output,
             &current_struct_helpers,
+            None,
+            retained_cache,
         )?;
-        if !output_dir.join(JAVASCRIPT_TYPE_INVENTORY).is_file() {
-            ensure_uninventoried_javascript_targets_absent(&context, output_dir)?;
+        if !output.is_file(JAVASCRIPT_TYPE_INVENTORY) {
+            ensure_uninventoried_javascript_targets_absent_view(&context, output)?;
         }
         javascript::apply_javascript_projected_names_with_structs(
             &context,
@@ -2038,10 +2134,10 @@ fn generate_for_types_with_structs_session(
     if !dry_run {
         if lang == "py" {
             let upgrades = if pyi {
-                migrate_python_implementation_inventory_with_session(
+                migrate_python_implementation_inventory_with_session_view(
                     session,
                     winmd,
-                    output_dir,
+                    output,
                     &all_classes,
                     &emittable_interfaces,
                     &shared_interfaces,
@@ -2070,11 +2166,11 @@ fn generate_for_types_with_structs_session(
             } else {
                 None
             };
-            generate_py_files_with_precomputed_structs(
+            generate_py_files_with_precomputed_structs_view(
                 python_context
                     .as_ref()
                     .expect("Python generation context must be available"),
-                output_dir,
+                output,
                 &all_classes,
                 &python_interfaces,
                 &all_enums,
@@ -2096,8 +2192,8 @@ fn generate_for_types_with_structs_session(
                     ambiguous_owned = meta::ambiguous_named_type_names(winmd);
                     &ambiguous_owned
                 };
-                write_python_package_indexes(
-                    output_dir,
+                write_python_package_indexes_view(
+                    output,
                     &[],
                     &public_upgrades,
                     &[],
@@ -2107,9 +2203,9 @@ fn generate_for_types_with_structs_session(
                 )?;
             }
         } else {
-            let mut plan = generate_js_files_with_structs(
+            let mut plan = generate_js_files_with_structs_view(
                 javascript_context.as_ref().expect("JavaScript context"),
-                output_dir,
+                output,
                 &all_classes,
                 &all_interfaces,
                 &all_enums,
@@ -2122,28 +2218,31 @@ fn generate_for_types_with_structs_session(
                 &delegate_sig_refs,
             )?;
             let context = javascript_context.as_ref().expect("JavaScript context");
-            write_retained_javascript_projected_aliases(
+            write_retained_javascript_projected_aliases_view(
                 context,
-                output_dir,
+                output,
                 &retained_javascript_renames,
             )?;
-            validate_generated_struct_helper_identities_with_plan(
+            let retained_cache = (!previous_javascript_records.is_empty())
+                .then_some(&cached_retained_struct_helpers);
+            validate_generated_struct_helper_identities_with_plan_view(
                 context,
-                output_dir,
+                output,
                 &BTreeMap::new(),
                 Some(&plan.modules),
+                retained_cache,
             )?;
-            write_javascript_type_inventory(
-                output_dir,
-                &emitted_javascript_type_records(
+            write_javascript_type_inventory_view(
+                output,
+                &emitted_javascript_type_records_view(
                     context,
-                    output_dir,
+                    output,
                     &previous_javascript_records,
                     &current_javascript_records,
                 )?,
             )?;
-            write_js_barrel_and_manifest_with_runtime(
-                output_dir,
+            write_js_barrel_and_manifest_with_runtime_view(
+                output,
                 &mut plan,
                 context.runtime_import_name(),
             )?;
@@ -2352,46 +2451,39 @@ struct JavaScriptTypeInventory {
     records: Vec<javascript::JavaScriptTypeLayoutRecord>,
 }
 
-fn ensure_javascript_layout_inventory(output_dir: &Path) -> Result<(), String> {
-    if !output_dir.is_dir() {
+fn ensure_javascript_layout_inventory_view(output: &OutputView<'_>) -> Result<(), String> {
+    if !output.is_dir("") {
         return Ok(());
     }
-    check_javascript_layout_inventory(output_dir)
+    check_javascript_layout_inventory_view(output)
 }
 
-fn check_javascript_layout_inventory(output_dir: &Path) -> Result<(), String> {
-    if !output_dir.is_dir() {
+fn check_javascript_layout_inventory_view(output: &OutputView<'_>) -> Result<(), String> {
+    if !output.is_dir("") {
         return Ok(());
     }
-    if output_dir.join(JAVASCRIPT_TYPE_INVENTORY).is_file() {
+    if output.is_file(JAVASCRIPT_TYPE_INVENTORY) {
         return Ok(());
     }
-    fn contains_generated_implementation(root: &Path, current: &Path) -> bool {
-        let Ok(entries) = fs::read_dir(current) else {
+    fn contains_generated_implementation(output: &OutputView<'_>, current: &Path) -> bool {
+        let Ok(entries) = output.read_dir(current) else {
             return false;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(metadata) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if is_link_or_reparse_point(&metadata) {
+        let at_root = current.as_os_str().is_empty();
+        for entry in entries {
+            if entry.is_link {
                 continue;
             }
-            if metadata.is_dir() {
-                if current == root
-                    && path
-                        .file_name()
-                        .is_some_and(|name| name == "com" || name == "win32")
-                {
+            if entry.is_dir {
+                if at_root && (entry.file_name == "com" || entry.file_name == "win32") {
                     continue;
                 }
-                if contains_generated_implementation(root, &path) {
+                if contains_generated_implementation(output, &entry.relative_path) {
                     return true;
                 }
                 continue;
             }
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            let Some(name) = entry.file_name.to_str() else {
                 continue;
             };
             if matches!(
@@ -2408,7 +2500,8 @@ fn check_javascript_layout_inventory(output_dir: &Path) -> Result<(), String> {
                 continue;
             }
             if (name.ends_with(".js") || name.ends_with(".d.ts"))
-                && fs::read_to_string(&path)
+                && output
+                    .read_to_string(&entry.relative_path)
                     .map(|content| content.starts_with("// Generated by dynwinrt-codegen"))
                     .unwrap_or(false)
             {
@@ -2418,12 +2511,12 @@ fn check_javascript_layout_inventory(output_dir: &Path) -> Result<(), String> {
         false
     }
 
-    if contains_generated_implementation(output_dir, output_dir) {
+    if contains_generated_implementation(output, Path::new("")) {
         return Err(format!(
             "Existing JavaScript bindings in '{}' use the legacy flat layout and cannot be \
              updated incrementally without type identities. Remove that generated directory \
              and regenerate it once to migrate to the namespace layout.",
-            output_dir.display()
+            output.logical_root().display()
         ));
     }
     Ok(())
@@ -2619,45 +2712,76 @@ fn javascript_interface_kind(interface: &meta::InterfaceMeta) -> javascript::Jav
     }
 }
 
+#[cfg(test)]
 fn read_javascript_type_inventory(output_dir: &Path) -> Result<JavaScriptTypeInventory, String> {
-    if output_dir.is_dir() && !output_contains_current_directory(output_dir)? {
-        ensure_generated_tree_has_no_links(output_dir)?;
+    Ok(read_javascript_type_inventory_view(&OutputView::direct(output_dir))?.0)
+}
+
+type RetainedStructHelperCache = BTreeMap<String, Vec<(String, String)>>;
+
+fn read_javascript_type_inventory_view(
+    output: &OutputView<'_>,
+) -> Result<(JavaScriptTypeInventory, RetainedStructHelperCache), String> {
+    if output.is_dir("") {
+        if let Some(tx) = output.transaction() {
+            // `OutputTransaction::begin` already scanned `final_dir` for all
+            // links/reparse points; O(1) check avoids a redundant full-tree walk.
+            if let Some(link) = tx.retained_links().first() {
+                return Err(format!(
+                    "Generated JavaScript output contains linked path '{}'",
+                    output.display_path(&link.relative_path).display()
+                ));
+            }
+        } else {
+            let root = output.logical_root();
+            if !output_contains_current_directory(&root)? {
+                ensure_generated_tree_has_no_links(&root)?;
+            }
+        }
     }
-    let path = output_dir.join(JAVASCRIPT_TYPE_INVENTORY);
-    if !path.is_file() {
-        return Ok(JavaScriptTypeInventory::default());
+    if !output.is_file(JAVASCRIPT_TYPE_INVENTORY) {
+        return Ok((JavaScriptTypeInventory::default(), BTreeMap::new()));
     }
-    let content = fs::read_to_string(&path)
-        .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+    let content = output
+        .read_to_string(JAVASCRIPT_TYPE_INVENTORY)
+        .map_err(|error| {
+            format!(
+                "Failed to read {}: {error}",
+                output.display_path(JAVASCRIPT_TYPE_INVENTORY).display()
+            )
+        })?;
     let mut inventory =
         serde_json::from_str::<JavaScriptTypeInventory>(&content).map_err(|error| {
             format!(
                 "Invalid JavaScript type inventory {}: {error}",
-                path.display()
+                output.display_path(JAVASCRIPT_TYPE_INVENTORY).display()
             )
         })?;
     if inventory.version != JAVASCRIPT_TYPE_INVENTORY_VERSION {
         return Err(format!(
             "Unsupported or invalid JavaScript type inventory in {}",
-            path.display()
+            output.display_path(JAVASCRIPT_TYPE_INVENTORY).display()
         ));
     }
     validate_javascript_type_layout_records(&inventory.records, &[])?;
-    validate_javascript_inventory_files(output_dir, &inventory.records)?;
-    hydrate_legacy_javascript_helpers(output_dir, &mut inventory.records)?;
-    Ok(inventory)
+    let cached_helpers = validate_javascript_inventory_files_view(output, &inventory.records)?;
+    hydrate_legacy_javascript_helpers_view(output, &mut inventory.records)?;
+    Ok((inventory, cached_helpers))
 }
 
-fn hydrate_legacy_javascript_helpers(
-    output_dir: &Path,
+fn hydrate_legacy_javascript_helpers_view(
+    output: &OutputView<'_>,
     records: &mut [javascript::JavaScriptTypeLayoutRecord],
 ) -> Result<(), String> {
-    let path = output_dir.join("index.d.ts");
-    if !path.is_file() {
+    if !output.is_file("index.d.ts") {
         return Ok(());
     }
-    let index = fs::read_to_string(&path)
-        .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+    let index = output.read_to_string("index.d.ts").map_err(|error| {
+        format!(
+            "Failed to read {}: {error}",
+            output.display_path("index.d.ts").display()
+        )
+    })?;
     let context = javascript::create_javascript_projection_context(
         records.iter().map(|record| record.identity.clone()),
     )?;
@@ -2690,7 +2814,7 @@ fn hydrate_legacy_javascript_helpers(
             .ok_or_else(|| {
                 format!(
                     "Unknown retained implementation helper {symbol} in {}",
-                    path.display()
+                    output.display_path("index.d.ts").display()
                 )
             })?;
             record.implementation_helpers.push(helper);
@@ -2699,10 +2823,10 @@ fn hydrate_legacy_javascript_helpers(
     Ok(())
 }
 
-fn validate_javascript_inventory_files(
-    output_dir: &Path,
+fn validate_javascript_inventory_files_view(
+    output: &OutputView<'_>,
     records: &[javascript::JavaScriptTypeLayoutRecord],
-) -> Result<(), String> {
+) -> Result<RetainedStructHelperCache, String> {
     let context = javascript::create_javascript_projection_context_with_records(
         records.iter().map(|record| record.identity.clone()),
         records.iter().cloned(),
@@ -2737,12 +2861,13 @@ fn validate_javascript_inventory_files(
         .iter()
         .map(|target| target.canonical_module.clone())
         .collect::<BTreeSet<_>>();
-    let shared_output = output_contains_current_directory(output_dir)?;
+    let shared_output = output_contains_current_directory(&output.logical_root())?;
     let expected_namespace_roots = expected_canonical
         .iter()
         .filter_map(|module| module.split('/').next().map(str::to_string))
         .collect::<BTreeSet<_>>();
-    let classic_com_modules = fs::read_to_string(output_dir.join("com").join("index.d.ts"))
+    let classic_com_modules = output
+        .read_to_string("com/index.d.ts")
         .map(|index| {
             collect_com_index_modules(&index)
                 .into_iter()
@@ -2750,53 +2875,54 @@ fn validate_javascript_inventory_files(
                 .collect::<BTreeSet<_>>()
         })
         .unwrap_or_default();
-    let mut actual_canonical = BTreeSet::new();
 
-    fn visit(
-        root: &Path,
+    // Collect all candidate `.js` files once, then read + validate headers,
+    // implementation exports, and struct helper identities in a single parallel pass.
+    let mut js_candidates: Vec<(String, PathBuf)> = Vec::new();
+    fn collect_js_candidates(
+        output: &OutputView<'_>,
         current: &Path,
-        actual_canonical: &mut BTreeSet<String>,
+        candidates: &mut Vec<(String, PathBuf)>,
         shared_output: bool,
         expected_namespace_roots: &BTreeSet<String>,
         classic_com_modules: &BTreeSet<String>,
     ) {
-        let Ok(entries) = fs::read_dir(current) else {
+        let Ok(entries) = output.read_dir(current) else {
             return;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if current == root
-                    && path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| {
-                            matches!(name, "com" | "win32")
-                                && !expected_namespace_roots.contains(name)
-                        })
+        let at_root = current.as_os_str().is_empty();
+        for entry in entries {
+            if entry.is_dir {
+                if at_root
+                    && entry.file_name.to_str().is_some_and(|name| {
+                        matches!(name, "com" | "win32") && !expected_namespace_roots.contains(name)
+                    })
                 {
                     continue;
                 }
                 if shared_output
-                    && current == root
-                    && path
-                        .file_name()
-                        .and_then(|name| name.to_str())
+                    && at_root
+                    && entry
+                        .file_name
+                        .to_str()
                         .is_none_or(|name| !expected_namespace_roots.contains(name))
                 {
                     continue;
                 }
-                visit(
-                    root,
-                    &path,
-                    actual_canonical,
+                collect_js_candidates(
+                    output,
+                    &entry.relative_path,
+                    candidates,
                     shared_output,
                     expected_namespace_roots,
                     classic_com_modules,
                 );
                 continue;
             }
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            if !entry.is_file {
+                continue;
+            }
+            let Some(name) = entry.file_name.to_str() else {
                 continue;
             };
             if !name.ends_with(".js")
@@ -2807,30 +2933,96 @@ fn validate_javascript_inventory_files(
             {
                 continue;
             }
-            let Ok(content) = fs::read_to_string(&path) else {
-                continue;
-            };
-            if content.starts_with("// Generated by dynwinrt-codegen")
-                && let Ok(relative) = path.strip_prefix(root)
-            {
-                let canonical = relative
-                    .with_extension("")
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                if !classic_com_modules.contains(&canonical) {
-                    actual_canonical.insert(canonical);
-                }
+            let canonical = entry
+                .relative_path
+                .with_extension("")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if !classic_com_modules.contains(&canonical) {
+                candidates.push((canonical, entry.relative_path));
             }
         }
     }
-    visit(
-        output_dir,
-        output_dir,
-        &mut actual_canonical,
+    collect_js_candidates(
+        output,
+        Path::new(""),
+        &mut js_candidates,
         shared_output,
         &expected_namespace_roots,
         &classic_com_modules,
     );
+
+    let records_by_identity = records
+        .iter()
+        .map(|record| (&record.identity, record))
+        .collect::<HashMap<_, _>>();
+    let expected_export_by_canonical: HashMap<&str, (&str, String)> = targets
+        .iter()
+        .map(|target| {
+            let record = records_by_identity[&target.identity];
+            let export = if target.identity.kind == javascript::JavaScriptTypeKind::Delegate {
+                format!("exports.IID_{} =", record.implementation_name)
+            } else if target.identity.kind == javascript::JavaScriptTypeKind::Struct {
+                format!("exports.pack{} =", record.implementation_name)
+            } else {
+                format!("exports.{} =", record.implementation_name)
+            };
+            (
+                target.canonical_module.as_str(),
+                (record.implementation_name.as_str(), export),
+            )
+        })
+        .collect();
+
+    struct ScannedJsModule {
+        canonical: String,
+        rel_path: PathBuf,
+        is_generated: bool,
+        export_present: bool,
+        struct_helpers: Vec<(String, String)>,
+    }
+
+    let scanned = parallel_map_indexed(&js_candidates, |(canonical, rel_path)| {
+        let Ok(content) = output.read_to_string(rel_path) else {
+            return ScannedJsModule {
+                canonical: canonical.clone(),
+                rel_path: rel_path.clone(),
+                is_generated: false,
+                export_present: false,
+                struct_helpers: Vec::new(),
+            };
+        };
+        let is_generated = content.starts_with("// Generated by dynwinrt-codegen");
+        if !is_generated {
+            return ScannedJsModule {
+                canonical: canonical.clone(),
+                rel_path: rel_path.clone(),
+                is_generated: false,
+                export_present: false,
+                struct_helpers: Vec::new(),
+            };
+        }
+        let export_present = expected_export_by_canonical
+            .get(canonical.as_str())
+            .is_none_or(|(_, export)| content.contains(export.as_str()));
+        let struct_helpers = generated_struct_helper_identities(&content);
+        ScannedJsModule {
+            canonical: canonical.clone(),
+            rel_path: rel_path.clone(),
+            is_generated: true,
+            export_present,
+            struct_helpers,
+        }
+    });
+
+    let mut actual_canonical = BTreeSet::new();
+    let mut scan_by_canonical = HashMap::with_capacity(scanned.len());
+    for item in scanned {
+        if item.is_generated {
+            actual_canonical.insert(item.canonical.clone());
+            scan_by_canonical.insert(item.canonical.clone(), item);
+        }
+    }
 
     if actual_canonical != expected_canonical {
         let summarize =
@@ -2838,7 +3030,7 @@ fn validate_javascript_inventory_files(
         return Err(format!(
             "JavaScript generated type inventory does not match '{}' (missing canonical: [{}]; \
              unexpected canonical: [{}])",
-            output_dir.display(),
+            output.logical_root().display(),
             summarize(
                 expected_canonical
                     .difference(&actual_canonical)
@@ -2853,14 +3045,12 @@ fn validate_javascript_inventory_files(
             ),
         ));
     }
-    let records_by_identity = records
-        .iter()
-        .map(|record| (&record.identity, record))
-        .collect::<HashMap<_, _>>();
-    for target in targets {
+
+    let mut cached_helpers = BTreeMap::new();
+    for target in &targets {
         for suffix in ["js", "d.ts"] {
-            let canonical = output_dir.join(format!("{}.{suffix}", target.canonical_module));
-            if !canonical.is_file() {
+            let rel = format!("{}.{suffix}", target.canonical_module);
+            if !output.is_file(&rel) {
                 return Err(format!(
                     "JavaScript generated type inventory references missing files for `{}.{}`",
                     target.identity.namespace, target.identity.name
@@ -2868,40 +3058,54 @@ fn validate_javascript_inventory_files(
             }
         }
         let record = records_by_identity[&target.identity];
-        let js_path = output_dir.join(format!("{}.js", target.canonical_module));
-        let js = fs::read_to_string(&js_path)
-            .map_err(|error| format!("Failed to read {}: {error}", js_path.display()))?;
-        let implementation_export =
-            if target.identity.kind == javascript::JavaScriptTypeKind::Delegate {
-                format!("exports.IID_{} =", record.implementation_name)
-            } else if target.identity.kind == javascript::JavaScriptTypeKind::Struct {
-                format!("exports.pack{} =", record.implementation_name)
-            } else {
-                format!("exports.{} =", record.implementation_name)
-            };
-        if !js.contains(&implementation_export) {
-            return Err(format!(
-                "JavaScript type inventory implementation `{}` is missing from '{}'",
-                record.implementation_name,
-                js_path.display()
-            ));
+        if let Some(scanned) = scan_by_canonical.remove(&target.canonical_module) {
+            if !scanned.export_present {
+                return Err(format!(
+                    "JavaScript type inventory implementation `{}` is missing from '{}'",
+                    record.implementation_name,
+                    output.display_path(&scanned.rel_path).display()
+                ));
+            }
+            if !scanned.struct_helpers.is_empty() {
+                cached_helpers.insert(target.canonical_module.clone(), scanned.struct_helpers);
+            }
+        } else {
+            let js_rel = format!("{}.js", target.canonical_module);
+            let js = output.read_to_string(&js_rel).map_err(|error| {
+                format!(
+                    "Failed to read {}: {error}",
+                    output.display_path(&js_rel).display()
+                )
+            })?;
+            let (_, export) = &expected_export_by_canonical[target.canonical_module.as_str()];
+            if !js.contains(export.as_str()) {
+                return Err(format!(
+                    "JavaScript type inventory implementation `{}` is missing from '{}'",
+                    record.implementation_name,
+                    output.display_path(&js_rel).display()
+                ));
+            }
+            let helpers = generated_struct_helper_identities(&js);
+            if !helpers.is_empty() {
+                cached_helpers.insert(target.canonical_module.clone(), helpers);
+            }
         }
     }
-    Ok(())
+    Ok(cached_helpers)
 }
 
-fn ensure_uninventoried_javascript_targets_absent(
+fn ensure_uninventoried_javascript_targets_absent_view(
     context: &javascript::JavaScriptProjectionContext,
-    output_dir: &Path,
+    output: &OutputView<'_>,
 ) -> Result<(), String> {
     for target in context.output_targets() {
         for suffix in ["js", "d.ts"] {
-            let path = output_dir.join(format!("{}.{suffix}", target.canonical_module));
-            if path.exists() {
+            let rel = format!("{}.{suffix}", target.canonical_module);
+            if output.exists(&rel) {
                 return Err(format!(
                     "Existing JavaScript canonical module '{}' has no type inventory. Remove the \
                      incomplete generated output and regenerate it.",
-                    path.display()
+                    output.display_path(&rel).display()
                 ));
             }
         }
@@ -2947,9 +3151,9 @@ fn validate_javascript_type_layout_records(
     Ok(())
 }
 
-fn write_retained_javascript_projected_aliases(
+fn write_retained_javascript_projected_aliases_view(
     context: &javascript::JavaScriptProjectionContext,
-    output_dir: &Path,
+    output: &OutputView<'_>,
     renamed: &[javascript::JavaScriptTypeLayoutRecord],
 ) -> Result<(), String> {
     // Retained modules have no metadata to re-render, so their historical
@@ -2974,12 +3178,20 @@ fn write_retained_javascript_projected_aliases(
                 record.identity.namespace, record.identity.name
             )
         })?;
-        let js_path = output_dir.join(format!("{}.js", target.canonical_module));
-        let dts_path = output_dir.join(format!("{}.d.ts", target.canonical_module));
-        let mut js = fs::read_to_string(&js_path)
-            .map_err(|error| format!("Failed to read {}: {error}", js_path.display()))?;
-        let mut dts = fs::read_to_string(&dts_path)
-            .map_err(|error| format!("Failed to read {}: {error}", dts_path.display()))?;
+        let js_rel = format!("{}.js", target.canonical_module);
+        let dts_rel = format!("{}.d.ts", target.canonical_module);
+        let mut js = output.read_to_string(&js_rel).map_err(|error| {
+            format!(
+                "Failed to read {}: {error}",
+                output.display_path(&js_rel).display()
+            )
+        })?;
+        let mut dts = output.read_to_string(&dts_rel).map_err(|error| {
+            format!(
+                "Failed to read {}: {error}",
+                output.display_path(&dts_rel).display()
+            )
+        })?;
         let implementation = &record.implementation_name;
         let new = &target.projected_name;
         if target.projected_name != record.implementation_name
@@ -2988,7 +3200,7 @@ fn write_retained_javascript_projected_aliases(
             if !js.contains(&format!("exports.IID_{implementation} =")) {
                 return Err(format!(
                     "Retained delegate module '{}' does not export IID_{implementation}",
-                    js_path.display()
+                    output.display_path(&js_rel).display()
                 ));
             }
             append(
@@ -3012,7 +3224,7 @@ fn write_retained_javascript_projected_aliases(
             if !js.contains(&format!("exports.pack{implementation} =")) {
                 return Err(format!(
                     "Retained struct module '{}' does not export `pack{implementation}`",
-                    js_path.display()
+                    output.display_path(&js_rel).display()
                 ));
             }
             append(
@@ -3036,7 +3248,7 @@ fn write_retained_javascript_projected_aliases(
             if !js.contains(&format!("exports.{implementation} =")) {
                 return Err(format!(
                     "Retained JavaScript module '{}' does not export `{implementation}`",
-                    js_path.display()
+                    output.display_path(&js_rel).display()
                 ));
             }
             append(
@@ -3092,18 +3304,16 @@ fn write_retained_javascript_projected_aliases(
                 );
             }
         }
-        ensure_safe_generated_destination(output_dir, &js_path)?;
-        ensure_safe_generated_destination(output_dir, &dts_path)?;
-        fs::write(&js_path, js)
-            .map_err(|error| format!("Failed to write {}: {error}", js_path.display()))?;
-        fs::write(&dts_path, dts)
-            .map_err(|error| format!("Failed to write {}: {error}", dts_path.display()))?;
+        output.ensure_safe_destination(&js_rel)?;
+        output.ensure_safe_destination(&dts_rel)?;
+        output.write_str(&js_rel, &js)?;
+        output.write_str(&dts_rel, &dts)?;
     }
     Ok(())
 }
 
-fn write_javascript_type_inventory(
-    output_dir: &Path,
+fn write_javascript_type_inventory_view(
+    output: &OutputView<'_>,
     records: &[javascript::JavaScriptTypeLayoutRecord],
 ) -> Result<(), String> {
     let inventory = JavaScriptTypeInventory {
@@ -3112,14 +3322,14 @@ fn write_javascript_type_inventory(
     };
     let content = serde_json::to_string_pretty(&inventory)
         .map_err(|error| format!("Failed to serialize JavaScript type inventory: {error}"))?;
-    let path = output_dir.join(JAVASCRIPT_TYPE_INVENTORY);
-    ensure_safe_generated_destination(output_dir, &path)?;
-    write_file(&path, &format!("{content}\n"))
+    output.ensure_safe_destination(JAVASCRIPT_TYPE_INVENTORY)?;
+    output.write_str(JAVASCRIPT_TYPE_INVENTORY, &format!("{content}\n"))?;
+    Ok(())
 }
 
-fn emitted_javascript_type_records(
+fn emitted_javascript_type_records_view(
     context: &javascript::JavaScriptProjectionContext,
-    output_dir: &Path,
+    output: &OutputView<'_>,
     previous: &[javascript::JavaScriptTypeLayoutRecord],
     current: &[javascript::JavaScriptTypeLayoutRecord],
 ) -> Result<Vec<javascript::JavaScriptTypeLayoutRecord>, String> {
@@ -3147,12 +3357,8 @@ fn emitted_javascript_type_records(
         .output_targets()
         .into_iter()
         .filter(|target| {
-            output_dir
-                .join(format!("{}.js", target.canonical_module))
-                .is_file()
-                && output_dir
-                    .join(format!("{}.d.ts", target.canonical_module))
-                    .is_file()
+            output.is_file(format!("{}.js", target.canonical_module))
+                && output.is_file(format!("{}.d.ts", target.canonical_module))
         })
         .map(|target| {
             let abi_identity = identities.get(&target.identity).cloned().ok_or_else(|| {
@@ -3211,13 +3417,14 @@ fn generated_struct_helper_identities(content: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn validate_generated_struct_helper_identities_with_plan(
+fn validate_generated_struct_helper_identities_with_plan_view(
     context: &javascript::JavaScriptProjectionContext,
-    output_dir: &Path,
+    output: &OutputView<'_>,
     current: &BTreeMap<String, String>,
     in_memory_modules: Option<
         &BTreeMap<String, dynwinrt_codegen::codegen::projected::GeneratedModule>,
     >,
+    cached_retained_helpers: Option<&RetainedStructHelperCache>,
 ) -> Result<(), String> {
     let mut owners = current
         .iter()
@@ -3229,22 +3436,30 @@ fn validate_generated_struct_helper_identities_with_plan(
         })
         .collect::<HashMap<_, _>>();
     for target in context.output_targets() {
-        let content_owned;
-        let content: &str = if let Some(js) = in_memory_modules
+        let helpers: Vec<(String, String)> = if let Some(js) = in_memory_modules
             .and_then(|modules| modules.get(&target.canonical_module))
             .and_then(|module| module.javascript.as_deref())
         {
-            js
+            generated_struct_helper_identities(js)
+        } else if let Some(cache) = cached_retained_helpers {
+            cache
+                .get(&target.canonical_module)
+                .cloned()
+                .unwrap_or_default()
         } else {
-            let path = output_dir.join(format!("{}.js", target.canonical_module));
-            if !path.is_file() {
+            let rel = format!("{}.js", target.canonical_module);
+            if !output.is_file(&rel) {
                 continue;
             }
-            content_owned = fs::read_to_string(&path)
-                .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
-            &content_owned
+            let content = output.read_to_string(&rel).map_err(|error| {
+                format!(
+                    "Failed to read {}: {error}",
+                    output.display_path(&rel).display()
+                )
+            })?;
+            generated_struct_helper_identities(&content)
         };
-        for (name, identity) in generated_struct_helper_identities(content) {
+        for (name, identity) in helpers {
             if let Some((existing, existing_module)) = owners.insert(
                 name.clone(),
                 (identity.clone(), target.canonical_module.clone()),
@@ -3262,23 +3477,16 @@ fn validate_generated_struct_helper_identities_with_plan(
     Ok(())
 }
 
-fn validate_generated_struct_helper_identities_against(
-    context: &javascript::JavaScriptProjectionContext,
-    output_dir: &Path,
-    current: &BTreeMap<String, String>,
-) -> Result<(), String> {
-    validate_generated_struct_helper_identities_with_plan(context, output_dir, current, None)
-}
-
 #[cfg(test)]
 fn validate_generated_struct_helper_identities(
     context: &javascript::JavaScriptProjectionContext,
     output_dir: &Path,
 ) -> Result<(), String> {
-    validate_generated_struct_helper_identities_with_plan(
+    validate_generated_struct_helper_identities_with_plan_view(
         context,
-        output_dir,
+        &OutputView::direct(output_dir),
         &BTreeMap::new(),
+        None,
         None,
     )
 }
@@ -3303,9 +3511,9 @@ fn validate_unique_class_output_names(classes: &[meta::ClassMeta]) -> Result<(),
     Ok(())
 }
 
-fn load_effective_generation_plan(
+fn load_effective_generation_plan_view(
     context: &javascript::JavaScriptProjectionContext,
-    output_dir: &Path,
+    output: &OutputView<'_>,
     regenerated_modules: &HashSet<String>,
 ) -> Result<dynwinrt_codegen::codegen::projected::GenerationPlan, String> {
     use dynwinrt_codegen::codegen::projected::{GeneratedModule, GenerationPlan};
@@ -3313,12 +3521,8 @@ fn load_effective_generation_plan(
     let mut plan = GenerationPlan::default();
     let mut retained_public_modules = BTreeSet::new();
     for target in context.output_targets() {
-        if output_dir
-            .join(format!("{}.js", target.canonical_module))
-            .is_file()
-            && output_dir
-                .join(format!("{}.d.ts", target.canonical_module))
-                .is_file()
+        if output.is_file(format!("{}.js", target.canonical_module))
+            && output.is_file(format!("{}.d.ts", target.canonical_module))
         {
             plan.insert(GeneratedModule::retained(&target.canonical_module))?;
             if target.identity.kind != javascript::JavaScriptTypeKind::Delegate
@@ -3332,11 +3536,14 @@ fn load_effective_generation_plan(
     // Incremental generation may retain modules from the previous inventory.
     // Their user-facing exports are loaded only from the previous root metadata;
     // newly rendered JavaScript is never parsed.
-    let index_path = output_dir.join("index.d.ts");
     let mut indexed_modules = BTreeSet::new();
-    if index_path.is_file() {
-        let index = fs::read_to_string(&index_path)
-            .map_err(|error| format!("Failed to read {}: {error}", index_path.display()))?;
+    if output.is_file("index.d.ts") {
+        let index = output.read_to_string("index.d.ts").map_err(|error| {
+            format!(
+                "Failed to read {}: {error}",
+                output.display_path("index.d.ts").display()
+            )
+        })?;
         for line in index.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with("//") {
@@ -3351,7 +3558,7 @@ fn load_effective_generation_plan(
             let (names, module) = parse_root_export_metadata(&metadata_line).ok_or_else(|| {
                 format!(
                     "Invalid retained JavaScript root export metadata in {}: `{line}`",
-                    index_path.display()
+                    output.display_path("index.d.ts").display()
                 )
             })?;
             // COM subpaths are planned independently from the `com/` manifest.
@@ -3378,13 +3585,13 @@ fn load_effective_generation_plan(
     } else if !retained_public_modules.is_empty() {
         return Err(format!(
             "Retained JavaScript modules require root export metadata in {}",
-            index_path.display()
+            output.display_path("index.d.ts").display()
         ));
     }
     if let Some(module) = retained_public_modules.difference(&indexed_modules).next() {
         return Err(format!(
             "Retained JavaScript module `{module}` is missing root export metadata in {}",
-            index_path.display()
+            output.display_path("index.d.ts").display()
         ));
     }
     for target in context.output_targets() {
@@ -3426,7 +3633,7 @@ fn load_effective_generation_plan(
                 return Err(format!(
                     "Retained JavaScript struct module `{}` does not export `{pack_name}` in {}",
                     target.canonical_module,
-                    index_path.display()
+                    output.display_path("index.d.ts").display()
                 ));
             }
             module.primary_exports.insert(pack_name);
@@ -3456,7 +3663,7 @@ fn load_effective_generation_plan(
                     "Retained JavaScript module `{}` does not export its projected type `{}` in {}",
                     target.canonical_module,
                     target.projected_name,
-                    index_path.display()
+                    output.display_path("index.d.ts").display()
                 ));
             }
             module.primary_export = Some(target.projected_name.clone());
@@ -3501,25 +3708,27 @@ fn parse_root_export_metadata(line: &str) -> Option<(Vec<String>, String)> {
     (!names.is_empty()).then_some((names, module))
 }
 
-fn write_generation_plan_modules(
-    output_dir: &Path,
+fn write_generation_plan_modules_view(
+    output: &OutputView<'_>,
     plan: &dynwinrt_codegen::codegen::projected::GenerationPlan,
 ) -> Result<(), String> {
-    let mut verified_dirs = VerifiedOutputDirs::new(output_dir)?;
+    let mut verified_parents = HashSet::<PathBuf>::new();
     let mut tasks: Vec<(PathBuf, PathBuf, &str, &str)> = Vec::new();
     for module in plan.modules.values() {
         let (Some(js), Some(dts)) = (&module.javascript, &module.declarations) else {
             continue;
         };
-        let js_path = output_dir.join(format!("{}.js", module.canonical_module));
-        let dts_path = output_dir.join(format!("{}.d.ts", module.canonical_module));
-        verified_dirs.verify_parent(&js_path)?;
-        verified_dirs.verify_parent(&dts_path)?;
-        tasks.push((js_path, dts_path, js.as_str(), dts.as_str()));
+        let js_rel = PathBuf::from(format!("{}.js", module.canonical_module));
+        let dts_rel = PathBuf::from(format!("{}.d.ts", module.canonical_module));
+        let parent = js_rel.parent().map(Path::to_path_buf).unwrap_or_default();
+        if verified_parents.insert(parent) {
+            output.ensure_safe_parent(&js_rel)?;
+        }
+        tasks.push((js_rel, dts_rel, js.as_str(), dts.as_str()));
     }
-    let results = parallel_map_indexed(&tasks, |(js_path, dts_path, js, dts)| {
-        write_generated_javascript_file_verified_parent(js_path, js)?;
-        write_generated_javascript_file_verified_parent(dts_path, dts)?;
+    let results = parallel_map_indexed(&tasks, |(js_rel, dts_rel, js, dts)| {
+        write_generated_javascript_file_verified_parent_view(output, js_rel, js)?;
+        write_generated_javascript_file_verified_parent_view(output, dts_rel, dts)?;
         Ok::<(), String>(())
     });
     for result in results {
@@ -3527,12 +3736,12 @@ fn write_generation_plan_modules(
     }
     if !tasks.is_empty() {
         let mut lines = String::new();
-        for (js_path, _, _, _) in &tasks {
+        for (js_rel, _, _, _) in &tasks {
             if !lines.is_empty() {
                 lines.push('\n');
             }
             lines.push_str("Generated ");
-            lines.push_str(&js_path.display().to_string());
+            lines.push_str(&output.stage_path(js_rel).display().to_string());
         }
         println!("{lines}");
     }
@@ -3838,17 +4047,6 @@ fn ensure_safe_generated_parent(output_dir: &Path, destination: &Path) -> Result
     dirs.verify_parent(destination)
 }
 
-fn is_link_or_reparse_point(metadata: &fs::Metadata) -> bool {
-    let mut is_link = metadata.file_type().is_symlink();
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        is_link |= metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-    }
-    is_link
-}
-
 fn ensure_generated_tree_has_no_links(output_dir: &Path) -> Result<(), String> {
     fn visit(current: &Path) -> Result<(), String> {
         let entries = fs::read_dir(current)
@@ -3890,26 +4088,34 @@ fn ensure_safe_generated_destination(output_dir: &Path, destination: &Path) -> R
     }
 }
 
-fn write_generated_javascript_file_verified_parent(
-    path: &Path,
+fn write_generated_javascript_file_verified_parent_view(
+    output: &OutputView<'_>,
+    rel: &Path,
     content: &str,
 ) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
+    match output.symlink_metadata(rel) {
         Ok(metadata) if is_link_or_reparse_point(&metadata) => {
             return Err(format!(
                 "Refusing to write generated JavaScript through linked file '{}'",
-                path.display()
+                output.display_path(rel).display()
             ));
         }
         Ok(metadata) if metadata.is_file() => {
-            if !fs::read_to_string(path)
-                .map(|existing| existing.starts_with("// Generated by dynwinrt-codegen"))
-                .unwrap_or(false)
+            let existing = output.read_to_string(rel).ok();
+            if !existing
+                .as_deref()
+                .is_some_and(|existing| existing.starts_with("// Generated by dynwinrt-codegen"))
             {
                 return Err(format!(
                     "Refusing to overwrite non-generated JavaScript binding '{}'",
-                    path.display()
+                    output.display_path(rel).display()
                 ));
+            }
+            if existing.as_deref() == Some(content) && output.transaction().is_some() {
+                // Exact match already exists in overlay (stage or base); invoke write_str
+                // so any tombstone is cleared cleanly with zero unnecessary disk write.
+                output.write_str(rel, content)?;
+                return Ok(());
             }
         }
         Ok(_) => {}
@@ -3917,21 +4123,21 @@ fn write_generated_javascript_file_verified_parent(
         Err(error) => {
             return Err(format!(
                 "Failed to inspect generated JavaScript destination {}: {error}",
-                path.display()
+                output.display_path(rel).display()
             ));
         }
     }
-    write_file(path, content)
+    output.write_str(rel, content)?;
+    Ok(())
 }
 
-#[allow(dead_code)]
-fn write_generated_javascript_file(
-    output_dir: &Path,
-    path: &Path,
+pub(crate) fn write_generated_javascript_file_view(
+    output: &OutputView<'_>,
+    rel: &Path,
     content: &str,
 ) -> Result<(), String> {
-    ensure_safe_generated_parent(output_dir, path)?;
-    write_generated_javascript_file_verified_parent(path, content)
+    output.ensure_safe_parent(rel)?;
+    write_generated_javascript_file_verified_parent_view(output, rel, content)
 }
 
 #[cfg(test)]
@@ -3949,9 +4155,9 @@ fn generate_js_files(
     delegate_sigs: &HashMap<String, String>,
     delegate_sig_refs: &HashMap<String, Vec<String>>,
 ) -> Result<dynwinrt_codegen::codegen::projected::GenerationPlan, String> {
-    generate_js_files_with_structs(
+    generate_js_files_with_structs_view(
         context,
-        output_dir,
+        &OutputView::direct(output_dir),
         all_classes,
         all_interfaces,
         all_enums,
@@ -3966,9 +4172,9 @@ fn generate_js_files(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn generate_js_files_with_structs(
+fn generate_js_files_with_structs_view(
     context: &javascript::JavaScriptProjectionContext,
-    output_dir: &Path,
+    output: &OutputView<'_>,
     all_classes: &[meta::ClassMeta],
     all_interfaces: &[meta::InterfaceMeta],
     all_enums: &[TypeMeta],
@@ -4037,7 +4243,7 @@ fn generate_js_files_with_structs(
             .flatten()
             .map(|target| target.canonical_module.clone())
     }));
-    let mut plan = load_effective_generation_plan(context, output_dir, &regenerated_modules)?;
+    let mut plan = load_effective_generation_plan_view(context, output, &regenerated_modules)?;
     let mut interface_lookup: HashMap<dynwinrt_codegen::types::TypeIdentity, &meta::InterfaceMeta> =
         HashMap::new();
     for iface in shared_interfaces.iter().chain(all_interfaces.iter()) {
@@ -4250,7 +4456,7 @@ fn generate_js_files_with_structs(
     }
 
     plan.validate_dependencies()?;
-    write_generation_plan_modules(output_dir, &plan)?;
+    write_generation_plan_modules_view(output, &plan)?;
     Ok(plan)
 }
 
@@ -4274,21 +4480,21 @@ fn write_js_barrel_and_manifest(
     output_dir: &Path,
     plan: &mut dynwinrt_codegen::codegen::projected::GenerationPlan,
 ) -> Result<(), String> {
-    write_js_barrel_and_manifest_with_runtime(output_dir, plan, "@microsoft/dynwinrt")
+    write_js_barrel_and_manifest_with_runtime_view(
+        &OutputView::direct(output_dir),
+        plan,
+        "@microsoft/dynwinrt",
+    )
 }
 
-fn write_js_barrel_and_manifest_with_runtime(
-    output_dir: &Path,
+fn write_js_barrel_and_manifest_with_runtime_view(
+    output: &OutputView<'_>,
     plan: &mut dynwinrt_codegen::codegen::projected::GenerationPlan,
     runtime_import: &str,
 ) -> Result<(), String> {
     use dynwinrt_codegen::codegen::projected::GeneratedModule;
 
-    let js_path = output_dir.join("index.js");
-    let mjs_path = output_dir.join("index.mjs");
-    let proxy_path = output_dir.join("index.proxy.js");
-    let dts_path = output_dir.join("index.d.ts");
-    write_lifetime_module_with_runtime(output_dir, runtime_import)?;
+    write_lifetime_module_with_runtime_view(output, runtime_import)?;
     let lifetime = plan
         .modules
         .entry("lifetime".into())
@@ -4305,79 +4511,71 @@ fn write_js_barrel_and_manifest_with_runtime(
     );
 
     // Clean up any stale `.index.ts` cache from older codegen versions.
-    let stale = output_dir.join(".index.ts");
-    if stale.exists() {
-        ensure_safe_generated_destination(output_dir, &stale)?;
-        fs::remove_file(&stale)
-            .map_err(|error| format!("Failed to remove {}: {error}", stale.display()))?;
+    if output.exists(".index.ts") {
+        output.ensure_safe_destination(".index.ts")?;
+        output.remove_file(".index.ts")?;
     }
 
     // Remove the previous opt-in getter barrel name if it exists from older
     // generated output. `index.js` is now the getter barrel and
     // `index.proxy.js` is the explicit compatibility path.
-    let stale_getter = output_dir.join("index.getter.js");
-    if stale_getter.exists() {
-        ensure_safe_generated_destination(output_dir, &stale_getter)?;
-        fs::remove_file(&stale_getter)
-            .map_err(|error| format!("Failed to remove {}: {error}", stale_getter.display()))?;
+    if output.exists("index.getter.js") {
+        output.ensure_safe_destination("index.getter.js")?;
+        output.remove_file("index.getter.js")?;
     }
 
     plan.validate_dependencies()?;
     let index_content = plan.render_root_index();
 
     let js_content = typescript::esm_index_to_cjs_static_getter(&index_content);
-    ensure_safe_generated_destination(output_dir, &js_path)?;
-    fs::write(&js_path, &js_content)
-        .map_err(|e| format!("Failed to write {}: {}", js_path.display(), e))?;
+    output.ensure_safe_destination("index.js")?;
+    output.write_str("index.js", &js_content)?;
 
     let mjs_content = typescript::esm_index_to_esm(&index_content);
-    ensure_safe_generated_destination(output_dir, &mjs_path)?;
-    fs::write(&mjs_path, &mjs_content)
-        .map_err(|e| format!("Failed to write {}: {}", mjs_path.display(), e))?;
+    output.ensure_safe_destination("index.mjs")?;
+    output.write_str("index.mjs", &mjs_content)?;
 
     let proxy_content = typescript::esm_index_to_cjs_lazy(&index_content);
-    ensure_safe_generated_destination(output_dir, &proxy_path)?;
-    fs::write(&proxy_path, &proxy_content)
-        .map_err(|e| format!("Failed to write {}: {}", proxy_path.display(), e))?;
+    output.ensure_safe_destination("index.proxy.js")?;
+    output.write_str("index.proxy.js", &proxy_content)?;
 
-    ensure_safe_generated_destination(output_dir, &dts_path)?;
-    fs::write(&dts_path, &index_content)
-        .map_err(|e| format!("Failed to write {}: {}", dts_path.display(), e))?;
+    output.ensure_safe_destination("index.d.ts")?;
+    output.write_str("index.d.ts", &index_content)?;
 
-    write_bindings_manifest_with_plan(output_dir, Some(plan))?;
+    write_bindings_manifest_with_plan_view(output, Some(plan))?;
 
-    println!("Generated {}", js_path.display());
+    println!("Generated {}", output.stage_path("index.js").display());
     Ok(())
 }
 
-fn finalize_com_generation(output_dir: &Path) -> Result<(), String> {
-    write_bindings_manifest(output_dir)
+fn finalize_com_generation_view(output: &OutputView<'_>) -> Result<(), String> {
+    write_bindings_manifest_view(output)
 }
 
-fn has_winrt_root(output_dir: &Path) -> bool {
+fn has_winrt_root_view(output: &OutputView<'_>) -> bool {
     ["index.mjs", "index.proxy.js", "lifetime.js"]
         .iter()
-        .any(|name| output_dir.join(name).is_file())
+        .any(|name| output.is_file(name))
 }
 
-fn write_bindings_manifest(output_dir: &Path) -> Result<(), String> {
-    write_bindings_manifest_with_plan(output_dir, None)
+pub(crate) fn write_bindings_manifest_view(output: &OutputView<'_>) -> Result<(), String> {
+    write_bindings_manifest_with_plan_view(output, None)
 }
 
-fn write_bindings_manifest_with_plan(
-    output_dir: &Path,
+fn write_bindings_manifest_with_plan_view(
+    output: &OutputView<'_>,
     plan: Option<&dynwinrt_codegen::codegen::projected::GenerationPlan>,
 ) -> Result<(), String> {
-    let has_winrt_root = has_winrt_root(output_dir);
+    let has_winrt_root = has_winrt_root_view(output);
     let winrt_subpath_names = if let Some(plan) = plan {
         plan.package_subpaths()
     } else if has_winrt_root {
-        collect_subpath_names_from_dir(output_dir)?
+        collect_subpath_names_from_dir_view(output)?
     } else {
         BTreeSet::new()
     };
-    let has_com_output = has_com_output(&output_dir.join("com"))?;
-    let win32_namespaces = win32_output::namespace_paths(output_dir)?;
+    let has_com_output = has_com_output_view(&output.scoped("com"))?;
+    let win32_namespaces = win32_output::namespace_paths(output)?;
     let content = package::render_bindings_package_json_with_win32(
         &package::BindingsPackageManifestInput {
             has_winrt_root,
@@ -4386,42 +4584,43 @@ fn write_bindings_manifest_with_plan(
         },
         &win32_namespaces,
     );
-    let path = output_dir.join("package.json");
-    ensure_safe_generated_destination(output_dir, &path)?;
-    fs::write(&path, content)
-        .map_err(|error| format!("Failed to write {}: {error}", path.display()))
+    output.ensure_safe_destination("package.json")?;
+    output.write_str("package.json", &content)?;
+    Ok(())
 }
 
 #[cfg(test)]
 fn write_lifetime_module(output_dir: &Path) -> Result<(), String> {
-    write_lifetime_module_with_runtime(output_dir, "@microsoft/dynwinrt")
+    write_lifetime_module_with_runtime_view(&OutputView::direct(output_dir), "@microsoft/dynwinrt")
 }
 
-fn write_lifetime_module_with_runtime(
-    output_dir: &Path,
+fn write_lifetime_module_with_runtime_view(
+    output: &OutputView<'_>,
     runtime_import: &str,
 ) -> Result<(), String> {
-    let js_path = output_dir.join("lifetime.js");
-    let dts_path = output_dir.join("lifetime.d.ts");
-    ensure_safe_generated_destination(output_dir, &js_path)?;
-    ensure_safe_generated_destination(output_dir, &dts_path)?;
-    fs::write(&js_path, javascript::lifetime::LIFETIME_MODULE_JS)
+    output.ensure_safe_destination("lifetime.js")?;
+    output.ensure_safe_destination("lifetime.d.ts")?;
+    output
+        .write_str("lifetime.js", javascript::lifetime::LIFETIME_MODULE_JS)
         .map_err(|e| format!("Failed to write lifetime.js: {e}"))?;
-    fs::write(
-        &dts_path,
-        javascript::lifetime::lifetime_module_dts(runtime_import),
-    )
-    .map_err(|e| format!("Failed to write lifetime.d.ts: {e}"))?;
+    output
+        .write_str(
+            "lifetime.d.ts",
+            &javascript::lifetime::lifetime_module_dts(runtime_import),
+        )
+        .map_err(|e| format!("Failed to write lifetime.d.ts: {e}"))?;
     Ok(())
 }
 
 /// Enumerate generated `.js` modules recursively and return package subpaths
 /// without extensions. Excludes root/nested barrels and the domain-specific
 /// Classic COM tree, which is added separately.
-fn collect_subpath_names_from_dir(output_dir: &Path) -> Result<BTreeSet<String>, String> {
+fn collect_subpath_names_from_dir_view(
+    output: &OutputView<'_>,
+) -> Result<BTreeSet<String>, String> {
     const BARREL_STEMS: &[&str] = &["index", "index.getter", "index.proxy"];
-    if output_dir.join(JAVASCRIPT_TYPE_INVENTORY).is_file() {
-        let records = read_javascript_type_inventory(output_dir)?.records;
+    if output.is_file(JAVASCRIPT_TYPE_INVENTORY) {
+        let records = read_javascript_type_inventory_view(output)?.0.records;
         let context = javascript::create_javascript_projection_context_with_records(
             records.iter().map(|record| record.identity.clone()),
             records.iter().cloned(),
@@ -4432,7 +4631,7 @@ fn collect_subpath_names_from_dir(output_dir: &Path) -> Result<BTreeSet<String>,
             .into_iter()
             .map(|target| target.canonical_module.clone())
             .collect::<BTreeSet<_>>();
-        if output_dir.join("lifetime.js").is_file() {
+        if output.is_file("lifetime.js") {
             names.insert("lifetime".into());
         }
         return Ok(names);
@@ -4442,17 +4641,12 @@ fn collect_subpath_names_from_dir(output_dir: &Path) -> Result<BTreeSet<String>,
     // root files; never recurse into an application tree or dependencies when
     // `--output .` is used.
     let mut names = BTreeSet::new();
-    let entries = fs::read_dir(output_dir)
-        .map_err(|error| format!("Failed to read {}: {error}", output_dir.display()))?;
+    let entries = output.read_dir("")?;
     for entry in entries {
-        let entry = entry.map_err(|error| format!("Failed to read directory entry: {error}"))?;
-        let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)
-            .map_err(|error| format!("Failed to inspect {}: {error}", path.display()))?;
-        if is_link_or_reparse_point(&metadata) || !metadata.is_file() {
+        if entry.is_link || !entry.is_file {
             continue;
         }
-        let Some(fname) = path.file_name().and_then(|name| name.to_str()) else {
+        let Some(fname) = entry.file_name.to_str() else {
             continue;
         };
         let Some(stem) = fname.strip_suffix(".js") else {
@@ -4461,7 +4655,8 @@ fn collect_subpath_names_from_dir(output_dir: &Path) -> Result<BTreeSet<String>,
         if BARREL_STEMS.iter().any(|barrel| stem == *barrel) {
             continue;
         }
-        let generated = fs::read_to_string(&path)
+        let generated = output
+            .read_to_string(&entry.relative_path)
             .map(|content| content.starts_with("// Generated by dynwinrt-codegen"))
             .unwrap_or(false);
         if generated || stem == "lifetime" {
@@ -4471,6 +4666,7 @@ fn collect_subpath_names_from_dir(output_dir: &Path) -> Result<BTreeSet<String>,
     Ok(names)
 }
 
+#[cfg(test)]
 #[allow(dead_code)]
 fn generate_py_files(
     context: &python::PythonProjectionContext,
@@ -4482,37 +4678,13 @@ fn generate_py_files(
     shared_iids: &HashSet<String>,
     pyi: bool,
 ) -> Result<(), String> {
-    generate_py_files_with_structs(
+    generate_py_files_with_precomputed_structs_view(
         context,
-        output_dir,
+        &OutputView::direct(output_dir),
         all_classes,
         all_interfaces,
         all_enums,
         &[],
-        shared_interfaces,
-        shared_iids,
-        pyi,
-    )
-}
-
-fn generate_py_files_with_structs(
-    context: &python::PythonProjectionContext,
-    output_dir: &Path,
-    all_classes: &[meta::ClassMeta],
-    all_interfaces: &[meta::InterfaceMeta],
-    all_enums: &[TypeMeta],
-    all_structs: &[TypeMeta],
-    shared_interfaces: &[meta::InterfaceMeta],
-    shared_iids: &HashSet<String>,
-    pyi: bool,
-) -> Result<(), String> {
-    generate_py_files_with_precomputed_structs(
-        context,
-        output_dir,
-        all_classes,
-        all_interfaces,
-        all_enums,
-        all_structs,
         shared_interfaces,
         None,
         shared_iids,
@@ -4520,9 +4692,10 @@ fn generate_py_files_with_structs(
     )
 }
 
-fn generate_py_files_with_precomputed_structs(
+#[allow(clippy::too_many_arguments)]
+fn generate_py_files_with_precomputed_structs_view(
     context: &python::PythonProjectionContext,
-    output_dir: &Path,
+    output: &OutputView<'_>,
     all_classes: &[meta::ClassMeta],
     all_interfaces: &[meta::InterfaceMeta],
     all_enums: &[TypeMeta],
@@ -4534,11 +4707,11 @@ fn generate_py_files_with_precomputed_structs(
 ) -> Result<(), String> {
     use dynwinrt_codegen::codegen::python_stub;
 
-    let previous = read_python_type_inventory(output_dir)?;
-    let layout = python_output_layout(output_dir)?;
-    let package_root = layout.package_root();
-    ensure_safe_generated_parent(output_dir, &package_root.join("__init__.py"))?;
-    let output_dir = package_root.as_path();
+    let previous = read_python_type_inventory_view(output)?;
+    let layout = python_output_layout_view(output)?;
+    let pkg_prefix = layout.package_prefix();
+    output.ensure_safe_parent(pkg_prefix.join("__init__.py"))?;
+    let pkg_view = output.scoped(&pkg_prefix);
     let mut struct_interfaces = all_interfaces.to_vec();
     struct_interfaces.extend_from_slice(shared_interfaces);
     let owned_structs;
@@ -4597,12 +4770,10 @@ fn generate_py_files_with_precomputed_structs(
             .iter()
             .filter(|typ| !current_identities.contains(&typ.identity))
             .filter(|typ| {
-                !output_dir
-                    .join(format!(
-                        "{}.pyi",
-                        context.implementation_module(&typ.identity)
-                    ))
-                    .is_file()
+                !pkg_view.is_file(format!(
+                    "{}.pyi",
+                    context.implementation_module(&typ.identity)
+                ))
             })
             .map(|typ| python::python_identity_display_name(&typ.identity))
             .collect::<Vec<_>>();
@@ -4614,9 +4785,9 @@ fn generate_py_files_with_precomputed_structs(
         }
     }
     update_python_helper_layout(context, &mut types, &current_identities);
-    reconcile_retained_python_helpers(
+    reconcile_retained_python_helpers_view(
         context,
-        output_dir,
+        &pkg_view,
         &previous,
         &types,
         &current_identities,
@@ -4624,19 +4795,19 @@ fn generate_py_files_with_precomputed_structs(
     )?;
 
     let requires_composable_overrides = types.iter().any(|typ| typ.composable_overrides);
-    write_file(
-        &output_dir.join("_runtime.py"),
+    pkg_view.write_str(
+        "_runtime.py",
         &python::generate_runtime_support_module_with_composable_overrides(
             requires_composable_overrides,
         ),
     )?;
     if pyi {
-        write_file(
-            &output_dir.join("_runtime.pyi"),
+        pkg_view.write_str(
+            "_runtime.pyi",
             &python_stub::generate_runtime_support_stub(),
         )?;
-        write_file(
-            &output_dir.join("_typing.pyi"),
+        pkg_view.write_str(
+            "_typing.pyi",
             &python_stub::generate_typing_support_module(),
         )?;
     }
@@ -4719,45 +4890,44 @@ fn generate_py_files_with_precomputed_structs(
     let results = parallel_map_indexed(&tasks, |task| match task {
         PyModuleTask::Class { class, module } => {
             let (code, stub) = python::generate_class_pair(context, class, shared_iids, pyi);
-            let filepath = output_dir.join(format!("{module}.py"));
-            write_file(&filepath, &code)?;
+            let rel = format!("{module}.py");
+            pkg_view.write_str(&rel, &code)?;
             if let Some(stub) = stub {
-                write_file(&output_dir.join(format!("{module}.pyi")), &stub)?;
+                pkg_view.write_str(format!("{module}.pyi"), &stub)?;
             }
-            Ok::<Option<PathBuf>, String>(Some(filepath))
+            Ok::<Option<PathBuf>, String>(Some(pkg_view.stage_path(&rel)))
         }
         PyModuleTask::Enum { en, module } => {
             let mut written = None;
             if let Some(code) = python::generate_enum(context, en) {
-                let filepath = output_dir.join(format!("{module}.py"));
-                write_file(&filepath, &code)?;
-                written = Some(filepath);
+                let rel = format!("{module}.py");
+                pkg_view.write_str(&rel, &code)?;
+                written = Some(pkg_view.stage_path(&rel));
             }
             if pyi && let Some(stub) = python_stub::generate_enum_stub(context, en) {
-                let p = output_dir.join(format!("{module}.pyi"));
-                write_file(&p, &stub)?;
+                pkg_view.write_str(format!("{module}.pyi"), &stub)?;
             }
             Ok(written)
         }
         PyModuleTask::Interface { iface, module } => {
             let code = python::generate_interface(context, iface);
-            let filepath = output_dir.join(format!("{module}.py"));
-            write_file(&filepath, &code)?;
+            let rel = format!("{module}.py");
+            pkg_view.write_str(&rel, &code)?;
             if pyi {
                 let stub = python_stub::generate_interface_stub(context, iface);
-                write_file(&output_dir.join(format!("{module}.pyi")), &stub)?;
+                pkg_view.write_str(format!("{module}.pyi"), &stub)?;
             }
-            Ok(Some(filepath))
+            Ok(Some(pkg_view.stage_path(&rel)))
         }
         PyModuleTask::Struct { typ, module } => {
             let mut written = None;
             if let Some(code) = python::generate_struct(context, typ) {
-                let filepath = output_dir.join(format!("{module}.py"));
-                write_file(&filepath, &code)?;
-                written = Some(filepath);
+                let rel = format!("{module}.py");
+                pkg_view.write_str(&rel, &code)?;
+                written = Some(pkg_view.stage_path(&rel));
             }
             if pyi && let Some(stub) = python_stub::generate_struct_stub(context, typ) {
-                write_file(&output_dir.join(format!("{module}.pyi")), &stub)?;
+                pkg_view.write_str(format!("{module}.pyi"), &stub)?;
             }
             Ok(written)
         }
@@ -4780,17 +4950,16 @@ fn generate_py_files_with_precomputed_structs(
         println!("{lines}");
     }
     if pyi {
-        write_python_implementation_pair_types(output_dir, &types)?;
-        let marker = output_dir.join("py.typed");
-        write_file(&marker, "")?;
+        write_python_implementation_pair_types_view(&pkg_view, &types)?;
+        pkg_view.write_str("py.typed", "")?;
     }
-    reconcile_python_implementation_root_exports(context, output_dir, &previous, &types, pyi)?;
-    write_python_type_inventory(&layout.project_root, &types)?;
+    reconcile_python_implementation_root_exports_view(context, &pkg_view, &previous, &types, pyi)?;
+    write_python_type_inventory_view(output, &types)?;
     Ok(())
 }
 
-fn write_python_implementation_pair_types(
-    output_dir: &Path,
+fn write_python_implementation_pair_types_view(
+    pkg_view: &OutputView<'_>,
     types: &[PythonGeneratedType],
 ) -> Result<(), String> {
     let modules = types
@@ -4799,12 +4968,13 @@ fn write_python_implementation_pair_types(
         .filter(|item| item.pair_eligible)
         .map(|item| item.module.clone())
         .collect::<BTreeSet<_>>();
-    write_file(
-        &output_dir.join("_implementation_types.pyi"),
+    pkg_view.write_str(
+        "_implementation_types.pyi",
         &dynwinrt_codegen::codegen::python_stub::generate_implementation_pair_types(
             &modules.into_iter().collect::<Vec<_>>(),
         ),
-    )
+    )?;
+    Ok(())
 }
 
 #[derive(Default)]
@@ -4906,18 +5076,17 @@ fn update_python_helper_layout(
     }
 }
 
-fn migrate_python_implementation_inventory_with_session(
+fn migrate_python_implementation_inventory_with_session_view(
     session: Option<&meta::MetadataSession>,
     winmd: &str,
-    output_dir: &Path,
+    output: &OutputView<'_>,
     classes: &[meta::ClassMeta],
     interfaces: &[meta::InterfaceMeta],
     supplemental: &[meta::InterfaceMeta],
 ) -> Result<Vec<(meta::InterfaceMeta, bool)>, String> {
-    let mut types = read_python_type_inventory(output_dir)?;
-    let layout = python_output_layout(output_dir)?;
-    let package_root = layout.package_root();
-    let output_dir = package_root.as_path();
+    let mut types = read_python_type_inventory_view(output)?;
+    let layout = python_output_layout_view(output)?;
+    let pkg_view = output.scoped(layout.package_prefix());
     let class_names = classes
         .iter()
         .map(|class| (class.namespace.clone(), class.name.clone()))
@@ -4994,8 +5163,8 @@ fn migrate_python_implementation_inventory_with_session(
             if let Some(interface) = available.get(&typ.identity) {
                 let facade = context
                     .public_qualified_module(&typ.identity)
-                    .replace('.', "\\");
-                let public = output_dir.join(format!("{facade}.py")).is_file();
+                    .replace('.', "/");
+                let public = pkg_view.is_file(format!("{facade}.py"));
                 upgrades.push((interface.clone(), public));
                 typ.implementation = python_interface_implementation_inventory(&context, interface);
                 if let Some(item) = &mut typ.implementation {
@@ -5021,13 +5190,13 @@ fn migrate_python_implementation_inventory_with_session(
             missing.join(", ")
         ));
     }
-    write_python_type_inventory(&layout.project_root, &types)?;
+    write_python_type_inventory_view(output, &types)?;
     Ok(upgrades)
 }
 
-fn reconcile_retained_python_helpers(
+fn reconcile_retained_python_helpers_view(
     context: &python::PythonProjectionContext,
-    output_dir: &Path,
+    pkg_view: &OutputView<'_>,
     previous: &[PythonGeneratedType],
     current: &[PythonGeneratedType],
     regenerated: &HashSet<TypeIdentity>,
@@ -5055,9 +5224,13 @@ fn reconcile_retained_python_helpers(
             continue;
         }
         for extension in if pyi { &["py", "pyi"][..] } else { &["py"][..] } {
-            let path = output_dir.join(format!("{}.{}", item.module, extension));
-            let mut source = fs::read_to_string(&path)
-                .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+            let rel = format!("{}.{}", item.module, extension);
+            let mut source = pkg_view.read_to_string(&rel).map_err(|error| {
+                format!(
+                    "Failed to read {}: {error}",
+                    pkg_view.display_path(&rel).display()
+                )
+            })?;
             for helper in &item.helpers {
                 let Some(original) = old.helpers.iter().find(|old| old.key == helper.key) else {
                     continue;
@@ -5069,16 +5242,16 @@ fn reconcile_retained_python_helpers(
                     }
                 }
             }
-            write_file(&path, &source)?;
+            pkg_view.write_str(&rel, &source)?;
         }
         if !item.pair_eligible && !item.is_delegate() {
             continue;
         }
         let namespace = typ.identity.namespace().expect("named interface");
         let segments = python::python_namespace_segments(namespace);
-        let mut directory = output_dir.to_path_buf();
+        let mut directory_rel = PathBuf::new();
         for segment in &segments {
-            directory.push(segment);
+            directory_rel.push(segment);
         }
         let value_export = if item.is_delegate() {
             format!("{}_PARAM_TYPES", item.interface_export)
@@ -5096,9 +5269,10 @@ fn reconcile_retained_python_helpers(
                 .collect::<String>()
         );
         let mut runtime_exports = Vec::new();
-        write_python_facade(
+        write_python_facade_view(
             context,
-            &directory,
+            pkg_view,
+            &directory_rel,
             &segments,
             &typ.identity,
             &item.interface_export,
@@ -5108,9 +5282,10 @@ fn reconcile_retained_python_helpers(
         )?;
         let mut stub_exports = Vec::new();
         if pyi {
-            write_python_facade(
+            write_python_facade_view(
                 context,
-                &directory,
+                pkg_view,
+                &directory_rel,
                 &segments,
                 &typ.identity,
                 &item.interface_export,
@@ -5119,15 +5294,17 @@ fn reconcile_retained_python_helpers(
                 &mut stub_exports,
             )?;
         }
-        write_python_lazy_root_index(
-            &directory.join("__init__.py"),
+        write_python_lazy_root_index_view(
+            pkg_view,
+            &directory_rel.join("__init__.py"),
             &format!("{GENERATED_PYTHON_HEADER}{}", runtime_exports.join("\n")),
             true,
             &HashSet::new(),
         )?;
         if pyi {
-            write_python_index(
-                &directory.join("__init__.pyi"),
+            write_python_index_view(
+                pkg_view,
+                &directory_rel.join("__init__.pyi"),
                 &format!("{GENERATED_PYTHON_HEADER}{}", stub_exports.join("\n")),
                 true,
                 &HashSet::new(),
@@ -5137,9 +5314,9 @@ fn reconcile_retained_python_helpers(
     Ok(())
 }
 
-fn reconcile_python_implementation_root_exports(
+fn reconcile_python_implementation_root_exports_view(
     context: &python::PythonProjectionContext,
-    output_dir: &Path,
+    pkg_view: &OutputView<'_>,
     previous: &[PythonGeneratedType],
     current: &[PythonGeneratedType],
     pyi: bool,
@@ -5191,10 +5368,14 @@ fn reconcile_python_implementation_root_exports(
     // Visibility is independent of helper spelling. An empty set removes
     // an owner's old root exports without touching its namespace facade.
     for extension in if pyi { &["py", "pyi"][..] } else { &["py"][..] } {
-        let path = output_dir.join(format!("__init__.{extension}"));
-        let existing = if path.is_file() {
-            fs::read_to_string(&path)
-                .map_err(|error| format!("Failed to read {}: {error}", path.display()))?
+        let rel = format!("__init__.{extension}");
+        let existing = if pkg_view.is_file(&rel) {
+            pkg_view.read_to_string(&rel).map_err(|error| {
+                format!(
+                    "Failed to read {}: {error}",
+                    pkg_view.display_path(&rel).display()
+                )
+            })?
         } else {
             GENERATED_PYTHON_HEADER.to_string()
         };
@@ -5213,11 +5394,12 @@ fn reconcile_python_implementation_root_exports(
                 &replaced_modules,
             )
         };
-        write_file(&path, &content)?;
+        pkg_view.write_str(&rel, &content)?;
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn write_python_package_indexes(
     output_dir: &Path,
     classes: &[meta::ClassMeta],
@@ -5227,8 +5409,8 @@ fn write_python_package_indexes(
     pyi: bool,
     append: bool,
 ) -> Result<(), String> {
-    write_python_package_indexes_with_structs(
-        output_dir,
+    write_python_package_indexes_with_structs_view(
+        &OutputView::direct(output_dir),
         classes,
         interfaces,
         enums,
@@ -5239,8 +5421,31 @@ fn write_python_package_indexes(
     )
 }
 
-fn write_python_package_indexes_with_structs(
-    output_dir: &Path,
+#[allow(clippy::too_many_arguments)]
+fn write_python_package_indexes_view(
+    output: &OutputView<'_>,
+    classes: &[meta::ClassMeta],
+    interfaces: &[meta::InterfaceMeta],
+    enums: &[TypeMeta],
+    ambiguous_named_types: &HashSet<String>,
+    pyi: bool,
+    append: bool,
+) -> Result<(), String> {
+    write_python_package_indexes_with_structs_view(
+        output,
+        classes,
+        interfaces,
+        enums,
+        &[],
+        ambiguous_named_types,
+        pyi,
+        append,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_python_package_indexes_with_structs_view(
+    output: &OutputView<'_>,
     classes: &[meta::ClassMeta],
     interfaces: &[meta::InterfaceMeta],
     enums: &[TypeMeta],
@@ -5264,14 +5469,14 @@ fn write_python_package_indexes_with_structs(
         .map(|typ| typ.identity.clone())
         .collect();
     let mut all_types = if append {
-        read_python_type_inventory(output_dir)?
+        read_python_type_inventory_view(output)?
     } else {
         Vec::new()
     };
-    let layout = python_output_layout(output_dir)?;
-    let package_root = layout.package_root();
-    ensure_safe_generated_parent(output_dir, &package_root.join("__init__.py"))?;
-    let output_dir = package_root.as_path();
+    let layout = python_output_layout_view(output)?;
+    let pkg_prefix = layout.package_prefix();
+    output.ensure_safe_parent(pkg_prefix.join("__init__.py"))?;
+    let pkg_view = output.scoped(&pkg_prefix);
     all_types = merge_python_generated_types(all_types, current_types);
 
     let module_identities = all_types
@@ -5347,8 +5552,9 @@ fn write_python_package_indexes_with_structs(
     let requires_composable_overrides =
         classes.iter().any(python::class_has_composable_constructor)
             || all_types.iter().any(|typ| typ.composable_overrides);
-    write_python_lazy_root_index_with_composable_overrides(
-        &output_dir.join("__init__.py"),
+    write_python_lazy_root_index_with_composable_overrides_view(
+        &pkg_view,
+        Path::new("__init__.py"),
         &root_index,
         append,
         &suppressed_root_names,
@@ -5366,13 +5572,14 @@ fn write_python_package_indexes_with_structs(
                 .strip_prefix(GENERATED_PYTHON_HEADER)
                 .unwrap_or_default(),
         );
-        write_python_index(
-            &output_dir.join("__init__.pyi"),
+        write_python_index_view(
+            &pkg_view,
+            Path::new("__init__.pyi"),
             &root_stub,
             append,
             &suppressed_root_names,
         )?;
-        write_file(&output_dir.join("py.typed"), "")?;
+        pkg_view.write_str("py.typed", "")?;
     }
 
     let mut groups = BTreeMap::<String, PythonNamespaceGroup>::new();
@@ -5419,23 +5626,22 @@ fn write_python_package_indexes_with_structs(
         if segments.is_empty() {
             continue;
         }
-        let mut package_dir = output_dir.to_path_buf();
+        let mut package_dir_rel = PathBuf::new();
         for segment in &segments {
-            package_dir.push(segment);
-            fs::create_dir_all(&package_dir)
-                .map_err(|e| format!("Failed to create {}: {}", package_dir.display(), e))?;
-            let runtime_init = package_dir.join("__init__.py");
-            if !runtime_init.exists() {
-                write_file(&runtime_init, GENERATED_PYTHON_HEADER)?;
+            package_dir_rel.push(segment);
+            pkg_view.create_dir_all(&package_dir_rel)?;
+            let runtime_init = package_dir_rel.join("__init__.py");
+            if !pkg_view.exists(&runtime_init) {
+                pkg_view.write_str(&runtime_init, GENERATED_PYTHON_HEADER)?;
             }
             if pyi {
-                let stub_init = package_dir.join("__init__.pyi");
-                if !stub_init.exists() {
-                    write_file(&stub_init, GENERATED_PYTHON_HEADER)?;
+                let stub_init = package_dir_rel.join("__init__.pyi");
+                if !pkg_view.exists(&stub_init) {
+                    pkg_view.write_str(&stub_init, GENERATED_PYTHON_HEADER)?;
                 }
             }
         }
-        group_entries.push((namespace, package_dir, segments, group));
+        group_entries.push((namespace, package_dir_rel, segments, group));
     }
 
     // Phase B: plan all facade files and final `__init__` updates across all
@@ -5443,25 +5649,35 @@ fn write_python_package_indexes_with_structs(
     let mut pending_writes: Vec<(PathBuf, String)> = Vec::new();
     let planned_groups = parallel_map_indexed(
         &group_entries,
-        |(_namespace, package_dir, segments, group)| {
-            plan_python_namespace_group_writes(&context, package_dir, segments, group, pyi, append)
+        |(_namespace, package_dir_rel, segments, group)| {
+            plan_python_namespace_group_writes_view(
+                &context,
+                &pkg_view,
+                package_dir_rel,
+                segments,
+                group,
+                pyi,
+                append,
+            )
         },
     );
     for result in planned_groups {
         pending_writes.extend(result?);
     }
-    let write_results =
-        parallel_map_indexed(&pending_writes, |(path, content)| write_file(path, content));
+    let write_results = parallel_map_indexed(&pending_writes, |(rel, content)| {
+        pkg_view.write_str(rel, content).map(|_| ())
+    });
     for result in write_results {
         result?;
     }
-    write_python_type_inventory(&layout.project_root, &all_types)?;
+    write_python_type_inventory_view(output, &all_types)?;
     Ok(())
 }
 
-fn plan_python_namespace_group_writes(
+fn plan_python_namespace_group_writes_view(
     context: &python::PythonProjectionContext,
-    package_dir: &Path,
+    pkg_view: &OutputView<'_>,
+    package_dir_rel: &Path,
     segments: &[String],
     group: &PythonNamespaceGroup,
     pyi: bool,
@@ -5487,7 +5703,7 @@ fn plan_python_namespace_group_writes(
         let runtime = python::generate_index(context, std::slice::from_ref(class), &[], &[]);
         writes.push(build_python_facade(
             context,
-            package_dir,
+            package_dir_rel,
             segments,
             &identity,
             &type_name,
@@ -5500,7 +5716,7 @@ fn plan_python_namespace_group_writes(
                 python_stub::generate_index_stub(context, std::slice::from_ref(class), &[], &[]);
             writes.push(build_python_facade(
                 context,
-                package_dir,
+                package_dir_rel,
                 segments,
                 &identity,
                 &type_name,
@@ -5519,7 +5735,7 @@ fn plan_python_namespace_group_writes(
         let runtime = python::generate_index(context, &[], std::slice::from_ref(interface), &[]);
         writes.push(build_python_facade(
             context,
-            package_dir,
+            package_dir_rel,
             segments,
             &identity,
             &type_name,
@@ -5536,7 +5752,7 @@ fn plan_python_namespace_group_writes(
             );
             writes.push(build_python_facade(
                 context,
-                package_dir,
+                package_dir_rel,
                 segments,
                 &identity,
                 &type_name,
@@ -5558,7 +5774,7 @@ fn plan_python_namespace_group_writes(
         let runtime = python::generate_index(context, &[], &[], std::slice::from_ref(typ));
         writes.push(build_python_facade(
             context,
-            package_dir,
+            package_dir_rel,
             segments,
             &identity,
             &type_name,
@@ -5571,7 +5787,7 @@ fn plan_python_namespace_group_writes(
                 python_stub::generate_index_stub(context, &[], &[], std::slice::from_ref(typ));
             writes.push(build_python_facade(
                 context,
-                package_dir,
+                package_dir_rel,
                 segments,
                 &identity,
                 &type_name,
@@ -5594,7 +5810,7 @@ fn plan_python_namespace_group_writes(
         if runtime.lines().any(|line| line.starts_with("from .")) {
             writes.push(build_python_facade(
                 context,
-                package_dir,
+                package_dir_rel,
                 segments,
                 &identity,
                 &type_name,
@@ -5608,7 +5824,7 @@ fn plan_python_namespace_group_writes(
             if stub.lines().any(|line| line.starts_with("from .")) {
                 writes.push(build_python_facade(
                     context,
-                    package_dir,
+                    package_dir_rel,
                     segments,
                     &identity,
                     &type_name,
@@ -5626,10 +5842,15 @@ fn plan_python_namespace_group_writes(
         .classes
         .iter()
         .any(python::class_has_composable_constructor);
-    let runtime_init_path = package_dir.join("__init__.py");
-    let existing_runtime = if append && runtime_init_path.exists() {
-        fs::read_to_string(&runtime_init_path)
-            .map_err(|e| format!("Failed to read {}: {}", runtime_init_path.display(), e))?
+    let runtime_init_rel = package_dir_rel.join("__init__.py");
+    let existing_runtime = if append && pkg_view.exists(&runtime_init_rel) {
+        pkg_view.read_to_string(&runtime_init_rel).map_err(|e| {
+            format!(
+                "Failed to read {}: {}",
+                pkg_view.display_path(&runtime_init_rel).display(),
+                e
+            )
+        })?
     } else {
         GENERATED_PYTHON_HEADER.to_string()
     };
@@ -5640,18 +5861,23 @@ fn plan_python_namespace_group_writes(
         &HashSet::new(),
         subpkg_composable,
     );
-    writes.push((runtime_init_path, runtime_content));
+    writes.push((runtime_init_rel, runtime_content));
     if pyi {
         let stub_index = format!("{}{}", GENERATED_PYTHON_HEADER, stub_exports.join("\n"));
-        let stub_init_path = package_dir.join("__init__.pyi");
-        let stub_content = if append && stub_init_path.exists() {
-            let existing = fs::read_to_string(&stub_init_path)
-                .map_err(|e| format!("Failed to read {}: {}", stub_init_path.display(), e))?;
+        let stub_init_rel = package_dir_rel.join("__init__.pyi");
+        let stub_content = if append && pkg_view.exists(&stub_init_rel) {
+            let existing = pkg_view.read_to_string(&stub_init_rel).map_err(|e| {
+                format!(
+                    "Failed to read {}: {}",
+                    pkg_view.display_path(&stub_init_rel).display(),
+                    e
+                )
+            })?;
             merge_python_indexes(&existing, &stub_index, &suppressed_root_names)
         } else {
             merge_python_indexes(GENERATED_PYTHON_HEADER, &stub_index, &suppressed_root_names)
         };
-        writes.push((stub_init_path, stub_content));
+        writes.push((stub_init_rel, stub_content));
     }
     Ok(writes)
 }
@@ -5759,9 +5985,11 @@ fn build_python_facade(
     Ok((facade_path, facade))
 }
 
-fn write_python_facade(
+#[allow(clippy::too_many_arguments)]
+fn write_python_facade_view(
     context: &python::PythonProjectionContext,
-    package_dir: &Path,
+    pkg_view: &OutputView<'_>,
+    package_dir_rel: &Path,
     namespace_segments: &[String],
     identity: &python::PythonTypeIdentity,
     type_name: &str,
@@ -5769,9 +5997,9 @@ fn write_python_facade(
     extension: &str,
     package_exports: &mut Vec<String>,
 ) -> Result<(), String> {
-    let (path, facade) = build_python_facade(
+    let (rel, facade) = build_python_facade(
         context,
-        package_dir,
+        package_dir_rel,
         namespace_segments,
         identity,
         type_name,
@@ -5779,33 +6007,43 @@ fn write_python_facade(
         extension,
         package_exports,
     )?;
-    write_file(&path, &facade)
+    pkg_view.write_str(&rel, &facade)?;
+    Ok(())
 }
 
-fn write_python_index(
-    path: &Path,
+fn write_python_index_view(
+    pkg_view: &OutputView<'_>,
+    rel: &Path,
     generated: &str,
     append: bool,
     suppressed_names: &HashSet<String>,
 ) -> Result<(), String> {
-    let content = if append && path.exists() {
-        let existing = fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+    let content = if append && pkg_view.exists(rel) {
+        let existing = pkg_view.read_to_string(rel).map_err(|e| {
+            format!(
+                "Failed to read {}: {}",
+                pkg_view.display_path(rel).display(),
+                e
+            )
+        })?;
         merge_python_indexes(&existing, generated, suppressed_names)
     } else {
         merge_python_indexes(GENERATED_PYTHON_HEADER, generated, suppressed_names)
     };
-    write_file(path, &content)
+    pkg_view.write_str(rel, &content)?;
+    Ok(())
 }
 
-fn write_python_lazy_root_index(
-    path: &Path,
+fn write_python_lazy_root_index_view(
+    pkg_view: &OutputView<'_>,
+    rel: &Path,
     generated: &str,
     append: bool,
     suppressed_names: &HashSet<String>,
 ) -> Result<(), String> {
-    write_python_lazy_root_index_with_composable_overrides(
-        path,
+    write_python_lazy_root_index_with_composable_overrides_view(
+        pkg_view,
+        rel,
         generated,
         append,
         suppressed_names,
@@ -5813,15 +6051,22 @@ fn write_python_lazy_root_index(
     )
 }
 
-fn write_python_lazy_root_index_with_composable_overrides(
-    path: &Path,
+fn write_python_lazy_root_index_with_composable_overrides_view(
+    pkg_view: &OutputView<'_>,
+    rel: &Path,
     generated: &str,
     append: bool,
     suppressed_names: &HashSet<String>,
     require_composable_overrides: bool,
 ) -> Result<(), String> {
-    let existing = if append && path.exists() {
-        fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {}", path.display(), e))?
+    let existing = if append && pkg_view.exists(rel) {
+        pkg_view.read_to_string(rel).map_err(|e| {
+            format!(
+                "Failed to read {}: {}",
+                pkg_view.display_path(rel).display(),
+                e
+            )
+        })?
     } else {
         GENERATED_PYTHON_HEADER.to_string()
     };
@@ -5832,7 +6077,8 @@ fn write_python_lazy_root_index_with_composable_overrides(
         &HashSet::new(),
         require_composable_overrides,
     );
-    write_file(path, &content)
+    pkg_view.write_str(rel, &content)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -6163,13 +6409,26 @@ fn python_interface_implementation_inventory(
     })
 }
 
+#[cfg(test)]
 fn read_python_type_inventory(output_dir: &Path) -> Result<Vec<PythonGeneratedType>, String> {
-    let path = output_dir.join(PYTHON_TYPE_INVENTORY);
-    if !path.is_file() {
+    read_python_type_inventory_view(&OutputView::direct(output_dir))
+}
+
+fn read_python_type_inventory_view(
+    output: &OutputView<'_>,
+) -> Result<Vec<PythonGeneratedType>, String> {
+    if !output.is_file(PYTHON_TYPE_INVENTORY) {
         return Ok(Vec::new());
     }
-    fs::read_to_string(&path)
-        .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?
+    output
+        .read_to_string(PYTHON_TYPE_INVENTORY)
+        .map_err(|e| {
+            format!(
+                "Failed to read {}: {}",
+                output.display_path(PYTHON_TYPE_INVENTORY).display(),
+                e
+            )
+        })?
         .lines()
         .filter(|line| !line.is_empty())
         .map(|line| {
@@ -6226,8 +6485,8 @@ fn read_python_type_inventory(output_dir: &Path) -> Result<Vec<PythonGeneratedTy
         .collect()
 }
 
-fn write_python_type_inventory(
-    output_dir: &Path,
+fn write_python_type_inventory_view(
+    output: &OutputView<'_>,
     types: &[PythonGeneratedType],
 ) -> Result<(), String> {
     let mut lines = types
@@ -6239,23 +6498,21 @@ fn write_python_type_inventory(
         .collect::<Result<Vec<_>, _>>()?;
     lines.sort();
     lines.dedup();
-    write_file(
-        &output_dir.join(PYTHON_TYPE_INVENTORY),
-        &format!("{}\n", lines.join("\n")),
-    )
+    output.write_str(PYTHON_TYPE_INVENTORY, &format!("{}\n", lines.join("\n")))?;
+    Ok(())
 }
 
-fn record_python_supplemental_types(
-    output_dir: &Path,
+fn record_python_supplemental_types_view(
+    output: &OutputView<'_>,
     interfaces: &[meta::InterfaceMeta],
 ) -> Result<(), String> {
     if interfaces.is_empty() {
         return Ok(());
     }
-    let existing = read_python_type_inventory(output_dir)?;
+    let existing = read_python_type_inventory_view(output)?;
     let types =
         merge_python_generated_types(python_generated_types(&[], interfaces, &[]), existing);
-    write_python_type_inventory(output_dir, &types)
+    write_python_type_inventory_view(output, &types)
 }
 
 #[cfg(test)]
@@ -6365,1215 +6622,35 @@ fn output_contains_current_directory(output_dir: &Path) -> Result<bool, String> 
     Ok(current.starts_with(output))
 }
 
-struct OutputTransaction {
-    final_dir: PathBuf,
-    stage_dir: PathBuf,
-    backup_dir: PathBuf,
-    nonce: String,
-    had_existing_output: bool,
-    retained_links: Vec<RetainedLink>,
-    lock_file: Option<fs::File>,
-    committed: bool,
-}
-
-#[derive(Debug, Clone)]
-struct RetainedLink {
-    relative_path: PathBuf,
-    display_path: String,
-    windows_key: String,
-}
-
-const OUTPUT_TRANSACTION_OWNER: &str = ".dynwinrt-transaction-owner";
-
-fn transaction_nonce(final_dir: &Path) -> String {
-    static NEXT_NONCE: AtomicU64 = AtomicU64::new(0);
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let sequence = NEXT_NONCE.fetch_add(1, Ordering::Relaxed);
-    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-    final_dir.hash(&mut hasher);
-    timestamp.hash(&mut hasher);
-    std::process::id().hash(&mut hasher);
-    sequence.hash(&mut hasher);
-    format!("{timestamp:032x}{:016x}", hasher.finish())
-}
-
-fn transaction_owner_path(directory: &Path) -> PathBuf {
-    directory.join(OUTPUT_TRANSACTION_OWNER)
-}
-
-fn write_transaction_owner(directory: &Path, nonce: &str) -> Result<(), String> {
-    let marker = transaction_owner_path(directory);
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&marker)
-        .map_err(|error| format!("Failed to create {}: {error}", marker.display()))?;
-    use std::io::Write;
-    file.write_all(nonce.as_bytes())
-        .map_err(|error| format!("Failed to write {}: {error}", marker.display()))
-}
-
-fn validate_transaction_owner(directory: &Path, nonce: &str) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(directory)
-        .map_err(|error| format!("Failed to inspect {}: {error}", directory.display()))?;
-    if is_link_or_reparse_point(&metadata) || !metadata.is_dir() {
-        return Err(format!(
-            "Invalid generated output transaction directory '{}'",
-            directory.display()
-        ));
-    }
-    let marker = transaction_owner_path(directory);
-    let metadata = fs::symlink_metadata(&marker)
-        .map_err(|error| format!("Missing ownership marker '{}': {error}", marker.display()))?;
-    if is_link_or_reparse_point(&metadata) || !metadata.is_file() {
-        return Err(format!(
-            "Invalid transaction ownership marker '{}'",
-            marker.display()
-        ));
-    }
-    let actual = fs::read_to_string(&marker)
-        .map_err(|error| format!("Failed to read {}: {error}", marker.display()))?;
-    if actual != nonce {
-        return Err(format!(
-            "Transaction ownership marker '{}' does not match the active transaction",
-            marker.display()
-        ));
-    }
-    Ok(())
-}
-
-fn remove_transaction_owner(directory: &Path, nonce: &str) -> Result<(), String> {
-    validate_transaction_owner(directory, nonce)?;
-    let marker = transaction_owner_path(directory);
-    fs::remove_file(&marker)
-        .map_err(|error| format!("Failed to remove {}: {error}", marker.display()))
-}
-
-fn remove_owned_transaction_dir(directory: &Path, nonce: &str) -> Result<(), String> {
-    if !directory.exists() {
-        return Ok(());
-    }
-    validate_transaction_owner(directory, nonce)?;
-    let marker = transaction_owner_path(directory);
-    let mut entries = fs::read_dir(directory)
-        .map_err(|error| format!("Failed to inspect {}: {error}", directory.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("Failed to inspect {}: {error}", directory.display()))?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        if entry.path() == marker {
-            continue;
-        }
-        remove_path_no_follow(&entry.path())
-            .map_err(|error| format!("Failed to remove {}: {error}", entry.path().display()))?;
-    }
-    fs::remove_file(&marker)
-        .map_err(|error| format!("Failed to remove {}: {error}", marker.display()))?;
-    if let Err(error) = fs::remove_dir(directory) {
-        let marker_error = write_transaction_owner(directory, nonce).err();
-        return Err(format!(
-            "Failed to remove {} after clearing its ownership marker: {error}{}",
-            directory.display(),
-            marker_error
-                .map(|error| format!(". Failed to restore ownership marker: {error}"))
-                .unwrap_or_default()
-        ));
-    }
-    Ok(())
-}
-
-fn ensure_no_orphaned_transaction_artifacts(parent: &Path, leaf: &str) -> Result<(), String> {
-    let stage_prefix = format!(".{leaf}.dynwinrt-stage-").to_ascii_lowercase();
-    let backup_prefix = format!(".{leaf}.dynwinrt-backup-").to_ascii_lowercase();
-    for entry in fs::read_dir(parent)
-        .map_err(|error| format!("Failed to inspect {}: {error}", parent.display()))?
-    {
-        let entry =
-            entry.map_err(|error| format!("Failed to inspect transaction entry: {error}"))?;
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if name.starts_with(&stage_prefix) || name.starts_with(&backup_prefix) {
-            return Err(format!(
-                "Incomplete generated output transaction artifact '{}' must be recovered or removed manually",
-                entry.path().display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-#[derive(Default)]
-struct OutputTransactionResidue {
-    stage: Option<PathBuf>,
-    backup: Option<PathBuf>,
-}
-
-#[cfg(test)]
-thread_local! {
-    static INJECTED_RENAME_FAILURE_SOURCE: std::cell::RefCell<Option<PathBuf>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-fn rename_transaction_path(source: &Path, destination: &Path) -> std::io::Result<()> {
-    #[cfg(test)]
-    if INJECTED_RENAME_FAILURE_SOURCE.with(|path| path.borrow().as_deref() == Some(source)) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "injected terminal transaction rename failure",
-        ));
-    }
-    const TIMEOUT: Duration = Duration::from_secs(10);
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        match fs::rename(source, destination) {
-            Ok(()) => return Ok(()),
-            Err(error)
-                if error.kind() == std::io::ErrorKind::PermissionDenied
-                    || error.kind() == std::io::ErrorKind::WouldBlock
-                    || matches!(error.raw_os_error(), Some(5 | 32 | 33)) =>
-            {
-                if Instant::now() >= deadline {
-                    return Err(error);
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-fn recover_interrupted_output_transaction(
-    parent: &Path,
-    leaf: &str,
-    final_dir: &Path,
-    preflight: impl FnOnce(&Path) -> Result<(), String>,
-) -> Result<(), String> {
-    let stage_prefix = format!(".{leaf}.dynwinrt-stage-");
-    let backup_prefix = format!(".{leaf}.dynwinrt-backup-");
-    let mut residues = BTreeMap::<String, OutputTransactionResidue>::new();
-    for entry in fs::read_dir(parent)
-        .map_err(|error| format!("Failed to inspect {}: {error}", parent.display()))?
-    {
-        let entry =
-            entry.map_err(|error| format!("Failed to inspect {}: {error}", parent.display()))?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let (nonce, is_stage) = if let Some(nonce) = name.strip_prefix(&stage_prefix) {
-            (nonce, true)
-        } else if let Some(nonce) = name.strip_prefix(&backup_prefix) {
-            (nonce, false)
-        } else {
-            continue;
-        };
-        let residue = residues.entry(nonce.to_string()).or_default();
-        let slot = if is_stage {
-            &mut residue.stage
-        } else {
-            &mut residue.backup
-        };
-        if slot.replace(entry.path()).is_some() {
-            return Err(format!(
-                "Duplicate generated output transaction residue for nonce `{nonce}`"
-            ));
-        }
-    }
-    if residues.is_empty() {
-        return preflight(final_dir);
-    }
-    if residues.len() != 1 {
-        return Err(format!(
-            "Multiple generated output transaction residues exist for '{}'",
-            final_dir.display()
-        ));
-    }
-    let (nonce, residue) = residues.into_iter().next().unwrap();
-    if let Some(stage) = &residue.stage {
-        validate_transaction_owner(stage, &nonce)?;
-    }
-    if let Some(backup) = &residue.backup {
-        validate_transaction_owner(backup, &nonce)?;
-    }
-
-    let final_exists = path_entry_exists(final_dir);
-    let final_owned = final_exists && transaction_owner_path(final_dir).exists();
-    if final_owned {
-        validate_transaction_owner(final_dir, &nonce)?;
-    }
-    preflight(if final_exists {
-        final_dir
-    } else {
-        residue.backup.as_deref().unwrap_or(final_dir)
-    })?;
-
-    match (
-        final_exists,
-        final_owned,
-        residue.stage.as_deref(),
-        residue.backup.as_deref(),
-    ) {
-        (true, false, Some(stage), None) => {
-            remove_owned_transaction_dir(stage, &nonce)?;
-        }
-        (true, false, None, Some(backup)) => {
-            remove_owned_transaction_dir(backup, &nonce)?;
-        }
-        (true, true, Some(stage), None) => {
-            remove_transaction_owner(final_dir, &nonce)?;
-            remove_owned_transaction_dir(stage, &nonce)?;
-        }
-        (true, true, None, Some(backup)) => {
-            remove_transaction_owner(final_dir, &nonce)?;
-            remove_owned_transaction_dir(backup, &nonce)?;
-        }
-        (false, false, Some(stage), Some(backup)) => {
-            recover_retained_links_from_stage(stage, backup)?;
-            rename_transaction_path(backup, final_dir).map_err(|error| {
-                format!(
-                    "Failed to restore interrupted output backup '{}' to '{}': {error}",
-                    backup.display(),
-                    final_dir.display()
-                )
-            })?;
-            remove_transaction_owner(final_dir, &nonce)?;
-            remove_owned_transaction_dir(stage, &nonce)?;
-        }
-        (false, false, Some(stage), None) => {
-            remove_owned_transaction_dir(stage, &nonce)?;
-        }
-        (false, false, None, Some(backup)) => {
-            rename_transaction_path(backup, final_dir).map_err(|error| {
-                format!(
-                    "Failed to restore interrupted output backup '{}' to '{}': {error}",
-                    backup.display(),
-                    final_dir.display()
-                )
-            })?;
-            remove_transaction_owner(final_dir, &nonce)?;
-        }
-        _ => {
-            return Err(format!(
-                "Ambiguous generated output transaction residue for '{}'",
-                final_dir.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn inject_output_transaction_failure(point: &str) -> Result<(), String> {
-    if std::env::var("DYNWINRT_CODEGEN_TEST_FAIL_OUTPUT_COMMIT").as_deref() == Ok(point) {
-        Err(format!("Injected output transaction failure at `{point}`"))
-    } else {
-        Ok(())
-    }
-}
-
-fn remove_committed_backup(path: &Path, nonce: &str) -> Result<(), String> {
-    if std::env::var("DYNWINRT_CODEGEN_TEST_FAIL_BACKUP_CLEANUP").as_deref() == Ok("partial") {
-        validate_transaction_owner(path, nonce)?;
-        let mut entries = fs::read_dir(path)
-            .map_err(|error| format!("Failed to inspect {}: {error}", path.display()))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| format!("Failed to inspect {}: {error}", path.display()))?;
-        entries.sort_by_key(|entry| entry.file_name());
-        if let Some(entry) = entries
-            .iter()
-            .find(|entry| entry.file_name() != OUTPUT_TRANSACTION_OWNER)
-        {
-            remove_path_no_follow(&entry.path())
-                .map_err(|error| format!("Failed to remove {}: {error}", entry.path().display()))?;
-        }
-        return Err("injected partial backup cleanup failure".into());
-    }
-    remove_owned_transaction_dir(path, nonce)
-}
-
-impl OutputTransaction {
-    const LOCK_TIMEOUT: Duration = Duration::from_secs(120);
-
-    fn begin(requested_final_dir: &Path) -> Result<Self, String> {
-        Self::begin_with_preflight(requested_final_dir, |_| Ok(()))
-    }
-
-    fn begin_with_preflight(
-        requested_final_dir: &Path,
-        preflight: impl FnOnce(&Path) -> Result<(), String>,
-    ) -> Result<Self, String> {
-        let absolute = if requested_final_dir.is_absolute() {
-            requested_final_dir.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map_err(|e| format!("Failed to resolve current directory: {e}"))?
-                .join(requested_final_dir)
-        };
-        let final_dir = if absolute.exists() {
-            let metadata = fs::symlink_metadata(&absolute)
-                .map_err(|e| format!("Failed to inspect {}: {}", absolute.display(), e))?;
-            if is_link_or_reparse_point(&metadata) {
-                return Err(format!(
-                    "Generated output path '{}' cannot be a linked directory",
-                    requested_final_dir.display()
-                ));
-            }
-            fs::canonicalize(&absolute)
-                .map_err(|e| format!("Failed to resolve {}: {}", absolute.display(), e))?
-        } else {
-            let leaf = absolute.file_name().ok_or_else(|| {
-                format!(
-                    "Invalid generated output directory '{}'",
-                    requested_final_dir.display()
-                )
-            })?;
-            let parent = absolute.parent().unwrap_or_else(|| Path::new("."));
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
-            fs::canonicalize(parent)
-                .map_err(|e| format!("Failed to resolve {}: {}", parent.display(), e))?
-                .join(leaf)
-        };
-        let parent = final_dir.parent().unwrap_or_else(|| Path::new("."));
-        let leaf = final_dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| {
-                format!(
-                    "Invalid generated output directory '{}'",
-                    requested_final_dir.display()
-                )
-            })?;
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
-
-        let lock_path = parent.join(format!(".{}.dynwinrt-lock", leaf));
-        if lock_path.exists() {
-            let metadata = fs::symlink_metadata(&lock_path)
-                .map_err(|error| format!("Failed to inspect {}: {error}", lock_path.display()))?;
-            if is_link_or_reparse_point(&metadata) || !metadata.is_file() {
-                return Err(format!(
-                    "Invalid generated output lock '{}'",
-                    lock_path.display()
-                ));
-            }
-        }
-        let lock_file = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|error| {
-                format!(
-                    "Failed to open generated output lock '{}': {error}",
-                    lock_path.display()
-                )
-            })?;
-        let deadline = Instant::now() + Self::LOCK_TIMEOUT;
-        loop {
-            match lock_file.try_lock() {
-                Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    if Instant::now() >= deadline {
-                        return Err(format!(
-                            "Timed out after {} seconds waiting for generated output lock '{}'",
-                            Self::LOCK_TIMEOUT.as_secs(),
-                            lock_path.display()
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(std::fs::TryLockError::Error(error)) => {
-                    return Err(format!(
-                        "Failed to acquire generated output lock '{}': {error}",
-                        lock_path.display()
-                    ));
-                }
-            }
-        }
-        if let Ok(marker) = std::env::var("DYNWINRT_CODEGEN_TEST_OUTPUT_LOCK_MARKER") {
-            fs::write(&marker, b"locked").map_err(|error| {
-                format!("Failed to write output-lock marker '{marker}': {error}")
-            })?;
-        }
-        if let Ok(delay) = std::env::var("DYNWINRT_CODEGEN_TEST_HOLD_OUTPUT_LOCK_MS") {
-            let delay = delay
-                .parse::<u64>()
-                .map_err(|error| format!("Invalid output-lock delay '{delay}': {error}"))?;
-            std::thread::sleep(Duration::from_millis(delay));
-        }
-
-        recover_interrupted_output_transaction(parent, leaf, &final_dir, preflight)?;
-        ensure_no_orphaned_transaction_artifacts(parent, leaf)?;
-        let nonce = transaction_nonce(&final_dir);
-        let stage_dir = parent.join(format!(".{leaf}.dynwinrt-stage-{nonce}"));
-        let backup_dir = parent.join(format!(".{leaf}.dynwinrt-backup-{nonce}"));
-        if stage_dir.exists() || backup_dir.exists() {
-            return Err("Generated output transaction nonce collision".into());
-        }
-        fs::create_dir(&stage_dir)
-            .map_err(|error| format!("Failed to create {}: {error}", stage_dir.display()))?;
-        if let Err(error) = write_transaction_owner(&stage_dir, &nonce) {
-            let _ = fs::remove_dir(&stage_dir);
-            return Err(error);
-        }
-        let had_existing_output = final_dir.exists();
-        let mut retained_links = Vec::new();
-        if had_existing_output {
-            if !final_dir.is_dir() {
-                let _ = remove_owned_transaction_dir(&stage_dir, &nonce);
-                return Err(format!(
-                    "Generated output path '{}' is not a directory",
-                    final_dir.display()
-                ));
-            }
-            if transaction_owner_path(&final_dir).exists() {
-                let _ = remove_owned_transaction_dir(&stage_dir, &nonce);
-                return Err(format!(
-                    "Generated output '{}' contains a reserved transaction ownership marker",
-                    final_dir.display()
-                ));
-            }
-            if let Err(error) = snapshot_directory(&final_dir, &stage_dir, &mut retained_links) {
-                let _ = remove_owned_transaction_dir(&stage_dir, &nonce);
-                return Err(error);
-            }
-        }
-
-        Ok(Self {
-            final_dir,
-            stage_dir,
-            backup_dir,
-            nonce,
-            had_existing_output,
-            retained_links,
-            lock_file: Some(lock_file),
-            committed: false,
-        })
-    }
-
-    fn stage_dir(&self) -> &Path {
-        &self.stage_dir
-    }
-
-    fn retained_links(&self) -> &[RetainedLink] {
-        &self.retained_links
-    }
-
-    fn commit(mut self) -> Result<(), String> {
-        validate_transaction_owner(&self.stage_dir, &self.nonce)?;
-        validate_retained_links(&self.stage_dir, &self.retained_links)?;
-        inject_output_transaction_failure("before_publish")?;
-        let had_existing_output = self.had_existing_output;
-        let mut moved_links = Vec::new();
-        let cwd_relative = std::env::current_dir()
-            .ok()
-            .and_then(|cwd| fs::canonicalize(cwd).ok())
-            .and_then(|cwd| {
-                cwd.strip_prefix(&self.final_dir)
-                    .ok()
-                    .map(Path::to_path_buf)
-            });
-        if cwd_relative.is_some() {
-            let parent = self.final_dir.parent().unwrap_or_else(|| Path::new("."));
-            std::env::set_current_dir(parent).map_err(|e| {
-                format!(
-                    "Failed to leave generated output directory '{}' before replacement: {}",
-                    self.final_dir.display(),
-                    e
-                )
-            })?;
-        }
-        let cwd_output_dir = self.final_dir.clone();
-        let restore_cwd = |relative: &Option<PathBuf>| -> Result<(), String> {
-            if let Some(relative) = relative {
-                let destination = cwd_output_dir.join(relative);
-                std::env::set_current_dir(&destination).map_err(|e| {
-                    format!(
-                        "Failed to restore current directory '{}': {}",
-                        destination.display(),
-                        e
-                    )
-                })?;
-            }
-            Ok(())
-        };
-        if had_existing_output {
-            write_transaction_owner(&self.final_dir, &self.nonce)?;
-            if let Err(error) = rename_transaction_path(&self.final_dir, &self.backup_dir) {
-                let _ = remove_transaction_owner(&self.final_dir, &self.nonce);
-                let restore_error = restore_cwd(&cwd_relative).err();
-                return Err(format!(
-                    "Failed to stage existing output '{}' for replacement: {}",
-                    self.final_dir.display(),
-                    error
-                ) + &restore_error
-                    .map(|error| format!(". {error}"))
-                    .unwrap_or_default());
-            }
-            if let Err(error) = inject_output_transaction_failure("after_backup_rename") {
-                let rollback_error =
-                    rename_transaction_path(&self.backup_dir, &self.final_dir).err();
-                if rollback_error.is_none() {
-                    let _ = remove_transaction_owner(&self.final_dir, &self.nonce);
-                }
-                let restore_error = restore_cwd(&cwd_relative).err();
-                return Err(error
-                    + &rollback_error
-                        .map(|error| {
-                            format!(
-                                ". Failed to restore output directory '{}': {error}. The original output remains at '{}'",
-                                self.final_dir.display(),
-                                self.backup_dir.display()
-                            )
-                        })
-                        .unwrap_or_default()
-                    + &restore_error
-                        .map(|error| format!(". {error}"))
-                        .unwrap_or_default());
-            }
-            if let Err(error) = move_retained_links(
-                &self.backup_dir,
-                &self.stage_dir,
-                &self.retained_links,
-                &mut moved_links,
-            ) {
-                let link_rollback_error =
-                    rollback_retained_links(&self.stage_dir, &self.backup_dir, &moved_links).err();
-                let output_rollback_error = link_rollback_error
-                    .is_none()
-                    .then(|| rename_transaction_path(&self.backup_dir, &self.final_dir).err())
-                    .flatten();
-                if link_rollback_error.is_none() && output_rollback_error.is_none() {
-                    let _ = remove_transaction_owner(&self.final_dir, &self.nonce);
-                }
-                let restore_error = restore_cwd(&cwd_relative).err();
-                return Err(format!(
-                    "Failed to retain linked filesystem entries while replacing '{}': {}",
-                    self.final_dir.display(),
-                    error
-                ) + &link_rollback_error
-                    .map(|error| format!(". Link rollback failed: {error}"))
-                    .unwrap_or_default()
-                    + if self.final_dir.exists() {
-                        ""
-                    } else {
-                        ". Owner-marked stage and backup residue was preserved for the next locked recovery"
-                    }
-                    + &output_rollback_error
-                        .map(|error| {
-                            format!(
-                                ". Output rollback failed: {error}. The original output remains at '{}'",
-                                self.backup_dir.display()
-                            )
-                        })
-                        .unwrap_or_default()
-                    + &restore_error
-                        .map(|error| format!(". {error}"))
-                        .unwrap_or_default());
-            }
-            if let Err(error) = inject_output_transaction_failure("after_link_move") {
-                let link_rollback_error =
-                    rollback_retained_links(&self.stage_dir, &self.backup_dir, &moved_links).err();
-                let output_rollback_error = link_rollback_error
-                    .is_none()
-                    .then(|| rename_transaction_path(&self.backup_dir, &self.final_dir).err())
-                    .flatten();
-                if link_rollback_error.is_none() && output_rollback_error.is_none() {
-                    let _ = remove_transaction_owner(&self.final_dir, &self.nonce);
-                }
-                let restore_error = restore_cwd(&cwd_relative).err();
-                return Err(error
-                    + &link_rollback_error
-                        .map(|error| format!(". Link rollback failed: {error}"))
-                        .unwrap_or_default()
-                    + if self.final_dir.exists() {
-                        ""
-                    } else {
-                        ". Owner-marked stage and backup residue was preserved for the next locked recovery"
-                    }
-                    + &output_rollback_error
-                        .map(|error| {
-                            format!(
-                                ". Output rollback failed: {error}. The original output remains at '{}'",
-                                self.backup_dir.display()
-                            )
-                        })
-                        .unwrap_or_default()
-                    + &restore_error
-                        .map(|error| format!(". {error}"))
-                        .unwrap_or_default());
-            }
-        }
-
-        if let Err(error) = rename_transaction_path(&self.stage_dir, &self.final_dir) {
-            if had_existing_output {
-                rollback_retained_links(&self.stage_dir, &self.backup_dir, &moved_links)?;
-                if let Err(rollback_error) =
-                    rename_transaction_path(&self.backup_dir, &self.final_dir)
-                {
-                    return Err(format!(
-                        "Failed to replace generated output directory '{}': {}. Rollback also failed: \
-                         {}. The original output remains at '{}'",
-                        self.final_dir.display(),
-                        error,
-                        rollback_error,
-                        self.backup_dir.display()
-                    ));
-                }
-                let _ = remove_transaction_owner(&self.final_dir, &self.nonce);
-            }
-            let restore_error = restore_cwd(&cwd_relative).err();
-            return Err(format!(
-                "Failed to replace generated output directory '{}': {}",
-                self.final_dir.display(),
-                error
-            ) + &restore_error
-                .map(|error| format!(". {error}"))
-                .unwrap_or_default());
-        }
-
-        restore_cwd(&cwd_relative)?;
-        remove_transaction_owner(&self.final_dir, &self.nonce)?;
-        self.committed = true;
-        let post_publish_error = inject_output_transaction_failure("after_publish").err();
-        if had_existing_output
-            && let Err(error) = remove_committed_backup(&self.backup_dir, &self.nonce)
-        {
-            eprintln!(
-                "warning: output committed, but backup cleanup failed for '{}': {error}. \
-                 The complete new output remains published; the residue will be retried on the next locked generation.",
-                self.backup_dir.display()
-            );
-        }
-        if let Some(error) = post_publish_error {
-            return Err(format!(
-                "{error}. The complete output remains committed at '{}'",
-                self.final_dir.display()
-            ));
-        }
-        Ok(())
-    }
-}
-
-impl Drop for OutputTransaction {
-    fn drop(&mut self) {
-        if !self.committed {
-            let mut stage_safe_to_remove = true;
-            if self.backup_dir.exists() {
-                if self.final_dir.exists() {
-                    if validate_transaction_owner(&self.final_dir, &self.nonce).is_ok()
-                        && validate_transaction_owner(&self.backup_dir, &self.nonce).is_ok()
-                    {
-                        let _ = remove_owned_transaction_dir(&self.backup_dir, &self.nonce);
-                        let _ = remove_transaction_owner(&self.final_dir, &self.nonce);
-                    }
-                } else {
-                    stage_safe_to_remove = false;
-                    if validate_transaction_owner(&self.backup_dir, &self.nonce).is_ok()
-                        && recover_retained_links_from_stage(&self.stage_dir, &self.backup_dir)
-                            .is_ok()
-                    {
-                        stage_safe_to_remove = true;
-                        if rename_transaction_path(&self.backup_dir, &self.final_dir).is_ok() {
-                            let _ = remove_transaction_owner(&self.final_dir, &self.nonce);
-                        }
-                    }
-                }
-            }
-            if stage_safe_to_remove && self.stage_dir.exists() {
-                let _ = remove_owned_transaction_dir(&self.stage_dir, &self.nonce);
-            }
-        }
-        drop(self.lock_file.take());
-    }
-}
-
-fn snapshot_directory(
-    source: &Path,
-    destination: &Path,
-    retained_links: &mut Vec<RetainedLink>,
-) -> Result<(), String> {
-    let mut seen_paths = BTreeMap::new();
-    snapshot_directory_inner(source, destination, source, retained_links, &mut seen_paths)
-}
-
-fn snapshot_directory_inner(
-    source: &Path,
-    destination: &Path,
-    root: &Path,
-    retained_links: &mut Vec<RetainedLink>,
-    seen_paths: &mut BTreeMap<String, String>,
-) -> Result<(), String> {
-    fs::create_dir_all(destination)
-        .map_err(|e| format!("Failed to create {}: {}", destination.display(), e))?;
-    for entry in
-        fs::read_dir(source).map_err(|e| format!("Failed to read {}: {}", source.display(), e))?
-    {
-        let entry =
-            entry.map_err(|e| format!("Failed to read entry in {}: {}", source.display(), e))?;
-        let source_path = entry.path();
-        let destination_path = destination.join(entry.file_name());
-        let metadata = fs::symlink_metadata(&source_path)
-            .map_err(|e| format!("Failed to inspect {}: {}", source_path.display(), e))?;
-        let relative_path = source_path.strip_prefix(root).map_err(|error| {
-            format!(
-                "Failed to make '{}' relative to '{}': {error}",
-                source_path.display(),
-                root.display()
-            )
-        })?;
-        let display_path = relative_output_path(relative_path)?;
-        let windows_key = com::windows_relative_path_key(&display_path)?;
-        if let Some(existing) = seen_paths.insert(windows_key.clone(), display_path.clone()) {
-            if existing != display_path {
-                return Err(format!(
-                    "Output contains case-insensitive Windows path aliases: '{existing}' and '{display_path}'"
-                ));
-            }
-        }
-        if is_link_entry(&metadata) {
-            fs::read_link(&source_path).map_err(|error| {
-                format!(
-                    "Unsupported reparse entry '{}': {error}. Only filesystem links understood by std::fs::read_link are retained",
-                    source_path.display()
-                )
-            })?;
-            retained_links.push(RetainedLink {
-                relative_path: relative_path.to_path_buf(),
-                display_path,
-                windows_key,
-            });
-        } else if metadata.file_type().is_dir() {
-            snapshot_directory_inner(
-                &source_path,
-                &destination_path,
-                root,
-                retained_links,
-                seen_paths,
-            )?;
-        } else if metadata.file_type().is_file() {
-            fs::copy(&source_path, &destination_path).map_err(|e| {
-                format!(
-                    "Failed to copy {} to {}: {}",
-                    source_path.display(),
-                    destination_path.display(),
-                    e
-                )
-            })?;
-        } else {
-            return Err(format!(
-                "Unsupported filesystem entry in output: {}",
-                source_path.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn path_entry_exists(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => true,
-    }
-}
-
-fn is_link_entry(metadata: &fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::{FileTypeExt, MetadataExt};
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        metadata.file_type().is_symlink_dir()
-            || metadata.file_type().is_symlink_file()
-            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
-
-fn relative_output_path(path: &Path) -> Result<String, String> {
-    path.components()
-        .map(|component| {
-            let std::path::Component::Normal(segment) = component else {
-                return Err(format!(
-                    "Output entry has a non-relative path component: '{}'",
-                    path.display()
-                ));
-            };
-            segment.to_str().map(str::to_owned).ok_or_else(|| {
-                format!(
-                    "Output entry path is not valid Unicode: '{}'",
-                    path.display()
-                )
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(|segments| segments.join("/"))
-}
-
-#[derive(Debug)]
-struct StageEntry {
-    windows_key: String,
-    is_directory: bool,
-}
-
-fn collect_stage_entries(root: &Path) -> Result<Vec<StageEntry>, String> {
-    fn collect_paths(directory: &Path, paths: &mut Vec<PathBuf>) -> Result<(), String> {
-        for entry in fs::read_dir(directory).map_err(|error| {
-            format!(
-                "Failed to read staged directory '{}': {error}",
-                directory.display()
-            )
-        })? {
-            let entry = entry.map_err(|error| {
-                format!(
-                    "Failed to read staged entry in '{}': {error}",
-                    directory.display()
-                )
-            })?;
-            let path = entry.path();
-            paths.push(path.clone());
-            if entry
-                .file_type()
-                .map_err(|error| {
-                    format!(
-                        "Failed to inspect staged entry '{}': {error}",
-                        path.display()
-                    )
-                })?
-                .is_dir()
-            {
-                let metadata = fs::symlink_metadata(&path).map_err(|error| {
-                    format!(
-                        "Failed to inspect staged entry '{}': {error}",
-                        path.display()
-                    )
-                })?;
-                if is_link_entry(&metadata) {
-                    return Err(format!(
-                        "Generated stage contains an unsupported reparse entry: '{}'",
-                        path.display()
-                    ));
-                }
-                collect_paths(&path, paths)?;
-            }
-        }
-        Ok(())
-    }
-
-    let mut paths = Vec::new();
-    collect_paths(root, &mut paths)?;
-    let results = parallel_map_indexed(&paths, |path| {
-        let metadata = fs::symlink_metadata(path).map_err(|error| {
-            format!(
-                "Failed to inspect staged entry '{}': {error}",
-                path.display()
-            )
-        })?;
-        if is_link_entry(&metadata) {
-            return Err(format!(
-                "Generated stage contains an unsupported reparse entry: '{}'",
-                path.display()
-            ));
-        }
-        let relative = path.strip_prefix(root).map_err(|error| {
-            format!(
-                "Failed to make staged path '{}' relative to '{}': {error}",
-                path.display(),
-                root.display()
-            )
-        })?;
-        let display = relative_output_path(relative)?;
-        Ok::<StageEntry, String>(StageEntry {
-            windows_key: com::windows_relative_path_key(&display)?,
-            is_directory: metadata.file_type().is_dir(),
-        })
-    });
-    results.into_iter().collect()
-}
-
-fn validate_retained_links(
-    stage_dir: &Path,
-    retained_links: &[RetainedLink],
-) -> Result<(), String> {
-    let stage_entries = collect_stage_entries(stage_dir)?;
-    let mut retained_keys = BTreeMap::new();
-    let mut manifest_paths = BTreeSet::new();
-    let com_manifest = stage_dir.join("com").join(COM_MANIFEST_FILE);
-    if com_manifest.is_file() {
-        let content = fs::read_to_string(&com_manifest)
-            .map_err(|error| format!("Failed to read '{}': {error}", com_manifest.display()))?;
-        let manifest: ComGenerationManifest = serde_json::from_str(&content)
-            .map_err(|error| format!("Invalid '{}': {error}", com_manifest.display()))?;
-        for file in manifest.roots.values().flatten() {
-            manifest_paths.insert(com::windows_relative_path_key(&format!("com/{file}"))?);
-        }
-    }
-    let python_inventory = stage_dir.join(PYTHON_GENERATED_INVENTORY);
-    if python_inventory.is_file() {
-        let content = fs::read_to_string(&python_inventory)
-            .map_err(|error| format!("Failed to read '{}': {error}", python_inventory.display()))?;
-        for file in content.lines().filter(|line| !line.trim().is_empty()) {
-            manifest_paths.insert(com::windows_relative_path_key(file.trim())?);
-        }
-    }
-
-    for link in retained_links {
-        if let Some(existing) =
-            retained_keys.insert(link.windows_key.clone(), link.display_path.clone())
-        {
-            return Err(format!(
-                "Retained links use the same case-insensitive Windows path: '{existing}' and '{}'",
-                link.display_path
-            ));
-        }
-        if link.display_path.split('/').any(|segment| {
-            segment.ends_with(".dynwinrt-stage")
-                || segment.ends_with(".dynwinrt-backup")
-                || segment.ends_with(".dynwinrt-failed-output")
-                || segment.ends_with(".dynwinrt-generation.lock")
-        }) {
-            return Err(format!(
-                "Retained link conflicts with transaction lock/residue naming: '{}'",
-                link.display_path
-            ));
-        }
-        for entry in &stage_entries {
-            if entry.windows_key == link.windows_key
-                || entry
-                    .windows_key
-                    .starts_with(&format!("{}/", link.windows_key))
-                || (!entry.is_directory
-                    && link
-                        .windows_key
-                        .starts_with(&format!("{}/", entry.windows_key)))
-            {
-                return Err(format!(
-                    "Retained link '{}' conflicts with generated stage path '{}'",
-                    link.display_path, entry.windows_key
-                ));
-            }
-        }
-        for managed in &manifest_paths {
-            if managed == &link.windows_key
-                || managed.starts_with(&format!("{}/", link.windows_key))
-                || link.windows_key.starts_with(&format!("{managed}/"))
-            {
-                return Err(format!(
-                    "Retained link '{}' conflicts with manifest-owned path '{}'",
-                    link.display_path, managed
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn move_retained_links(
-    source_root: &Path,
-    destination_root: &Path,
-    retained_links: &[RetainedLink],
-    moved: &mut Vec<PathBuf>,
-) -> Result<(), String> {
-    for link in retained_links {
-        let source = source_root.join(&link.relative_path);
-        let destination = destination_root.join(&link.relative_path);
-        let metadata = fs::symlink_metadata(&source).map_err(|error| {
-            format!(
-                "Failed to inspect retained link '{}' before move: {error}",
-                source.display()
-            )
-        })?;
-        if !is_link_entry(&metadata) || fs::read_link(&source).is_err() {
-            return Err(format!(
-                "Retained reparse entry changed or became unsupported before commit: '{}'",
-                source.display()
-            ));
-        }
-        if path_entry_exists(&destination) {
-            return Err(format!(
-                "Retained link destination already exists in stage: '{}'",
-                destination.display()
-            ));
-        }
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                format!(
-                    "Failed to create retained link parent '{}': {error}",
-                    parent.display()
-                )
-            })?;
-        }
-        rename_transaction_path(&source, &destination).map_err(|error| {
-            format!(
-                "Failed to move retained link '{}' to '{}': {error}",
-                source.display(),
-                destination.display()
-            )
-        })?;
-        moved.push(link.relative_path.clone());
-    }
-    Ok(())
-}
-
-fn rollback_retained_links(
-    source_root: &Path,
-    destination_root: &Path,
-    moved: &[PathBuf],
-) -> Result<(), String> {
-    for relative in moved.iter().rev() {
-        let source = source_root.join(relative);
-        let destination = destination_root.join(relative);
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                format!(
-                    "Failed to recreate retained link parent '{}': {error}",
-                    parent.display()
-                )
-            })?;
-        }
-        rename_transaction_path(&source, &destination).map_err(|error| {
-            format!(
-                "Failed to roll retained link '{}' back to '{}': {error}",
-                source.display(),
-                destination.display()
-            )
-        })?;
-    }
-    Ok(())
-}
-
-fn recover_retained_links_from_stage(stage_dir: &Path, backup_dir: &Path) -> Result<(), String> {
-    if !path_entry_exists(stage_dir) {
-        return Ok(());
-    }
-    let retained_links = discover_retained_links(stage_dir)?;
-    let mut moved = Vec::new();
-    move_retained_links(stage_dir, backup_dir, &retained_links, &mut moved)
-}
-
-fn discover_retained_links(root: &Path) -> Result<Vec<RetainedLink>, String> {
-    let mut links = Vec::new();
-    let mut seen = BTreeMap::new();
-    discover_retained_links_inner(root, root, &mut links, &mut seen)?;
-    Ok(links)
-}
-
-fn discover_retained_links_inner(
-    root: &Path,
-    directory: &Path,
-    links: &mut Vec<RetainedLink>,
-    seen: &mut BTreeMap<String, String>,
-) -> Result<(), String> {
-    for entry in fs::read_dir(directory).map_err(|error| {
-        format!(
-            "Failed to read transaction stage '{}': {error}",
-            directory.display()
-        )
-    })? {
-        let entry = entry.map_err(|error| {
-            format!(
-                "Failed to read transaction stage entry in '{}': {error}",
-                directory.display()
-            )
-        })?;
-        let path = entry.path();
-        let metadata = fs::symlink_metadata(&path).map_err(|error| {
-            format!(
-                "Failed to inspect transaction stage entry '{}': {error}",
-                path.display()
-            )
-        })?;
-        let relative = path.strip_prefix(root).map_err(|error| {
-            format!(
-                "Failed to make transaction stage entry '{}' relative to '{}': {error}",
-                path.display(),
-                root.display()
-            )
-        })?;
-        let display_path = relative_output_path(relative)?;
-        let windows_key = com::windows_relative_path_key(&display_path)?;
-        if let Some(existing) = seen.insert(windows_key.clone(), display_path.clone()) {
-            if existing != display_path {
-                return Err(format!(
-                    "Transaction stage contains case-insensitive Windows path aliases: '{existing}' and '{display_path}'"
-                ));
-            }
-        }
-        if is_link_entry(&metadata) {
-            fs::read_link(&path).map_err(|error| {
-                format!(
-                    "Unsupported reparse entry in transaction stage '{}': {error}",
-                    path.display()
-                )
-            })?;
-            links.push(RetainedLink {
-                relative_path: relative.to_path_buf(),
-                display_path,
-                windows_key,
-            });
-        } else if metadata.file_type().is_dir() {
-            discover_retained_links_inner(root, &path, links, seen)?;
-        }
-    }
-    Ok(())
-}
-
-fn remove_path_no_follow(path: &Path) -> std::io::Result<()> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    if is_link_entry(&metadata) {
-        return fs::remove_file(path).or_else(|_| fs::remove_dir(path));
-    }
-    if metadata.file_type().is_dir() {
-        for entry in fs::read_dir(path)? {
-            remove_path_no_follow(&entry?.path())?;
-        }
-        fs::remove_dir(path)
-    } else {
-        fs::remove_file(path)
-    }
-}
-
-fn write_python_pyinstaller_hooks(
-    output_dir: &Path,
+fn write_python_pyinstaller_hooks_view(
+    output: &OutputView<'_>,
     final_output_dir: &Path,
 ) -> Result<(), String> {
-    let layout = PythonOutputLayout::new(output_dir, final_output_dir)?;
-    let package_root = layout.package_root();
-    if !package_root.is_dir() {
+    let layout = PythonOutputLayout::new(&output.logical_root(), final_output_dir)?;
+    let pkg_prefix = layout.package_prefix();
+    if !output.is_dir(&pkg_prefix) {
         return Ok(());
     }
     let import_name = &layout.import_name;
     let distribution_name = import_name.replace('_', "-");
-    let hook_dir = package_root.join("_pyinstaller");
-    ensure_safe_generated_parent(output_dir, &hook_dir.join("__init__.py"))?;
+    let hook_dir_rel = pkg_prefix.join("_pyinstaller");
+    output.ensure_safe_parent(hook_dir_rel.join("__init__.py"))?;
     let expected_hook = format!("hook-{import_name}.py");
-    if hook_dir.is_dir() {
-        for entry in fs::read_dir(&hook_dir)
-            .map_err(|error| format!("Failed to read {}: {error}", hook_dir.display()))?
-        {
-            let entry =
-                entry.map_err(|error| format!("Failed to read hook directory entry: {error}"))?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
+    if output.is_dir(&hook_dir_rel) {
+        for entry in output.read_dir(&hook_dir_rel)? {
+            let name = entry.file_name.to_string_lossy();
             if name.starts_with("hook-") && name.ends_with(".py") && name != expected_hook {
-                let path = entry.path();
-                if path.is_file()
-                    && fs::read_to_string(&path)
+                if entry.is_file
+                    && output
+                        .read_to_string(&entry.relative_path)
                         .map(|content| content.starts_with(GENERATED_PYTHON_HEADER))
                         .unwrap_or(false)
                 {
-                    fs::remove_file(&path).map_err(|error| {
-                        format!("Failed to remove stale hook {}: {error}", path.display())
+                    output.remove_file(&entry.relative_path).map_err(|error| {
+                        format!(
+                            "Failed to remove stale hook {}: {error}",
+                            output.display_path(&entry.relative_path).display()
+                        )
                     })?;
                 }
             }
@@ -7627,14 +6704,14 @@ def _collect() -> tuple[list[str], list[tuple[str, str]]]:\n\
 \n\
 hiddenimports, datas = _collect()\n"
     );
-    write_file(&hook_dir.join("__init__.py"), &init_content)?;
-    write_file(&hook_dir.join(&expected_hook), &hook_content)?;
+    output.write_str(hook_dir_rel.join("__init__.py"), &init_content)?;
+    output.write_str(hook_dir_rel.join(&expected_hook), &hook_content)?;
     Ok(())
 }
 
-fn effective_python_platform_tags(output_dir: &Path) -> Result<Vec<String>, String> {
-    let winappsdk_tags = winappsdk_output::python_platform_tags(output_dir)?;
-    let native_tags = native_dll_output::python_platform_tags(output_dir)?;
+fn effective_python_platform_tags_view(output: &OutputView<'_>) -> Result<Vec<String>, String> {
+    let winappsdk_tags = winappsdk_output::python_platform_tags(output)?;
+    let native_tags = native_dll_output::python_platform_tags(output)?;
     match (winappsdk_tags.is_empty(), native_tags.is_empty()) {
         (true, true) => Ok(Vec::new()),
         (false, true) => Ok(winappsdk_tags),
@@ -7656,21 +6733,22 @@ fn effective_python_platform_tags(output_dir: &Path) -> Result<Vec<String>, Stri
     }
 }
 
-fn python_distribution_metadata(
-    output_dir: &Path,
+fn python_distribution_metadata_view(
+    output: &OutputView<'_>,
     final_output_dir: &Path,
 ) -> Result<package::PythonDistributionMetadata, String> {
-    let layout = PythonOutputLayout::new(output_dir, final_output_dir)?;
+    let layout = PythonOutputLayout::new(&output.logical_root(), final_output_dir)?;
     let import_name = &layout.import_name;
     let distribution_name = import_name.replace('_', "-");
     let version = env!("CARGO_PKG_VERSION");
-    let namespace_packages = if layout.package_root().is_dir() {
-        collect_python_namespace_packages(&layout.package_root())?
+    let pkg_prefix = layout.package_prefix();
+    let namespace_packages = if output.is_dir(&pkg_prefix) {
+        collect_python_namespace_packages_view(&output.scoped(&pkg_prefix))?
     } else {
         Vec::new()
     };
-    let winappsdk = output_dir.join(winappsdk_output::MANIFEST).is_file();
-    let platform_tags = effective_python_platform_tags(output_dir)?;
+    let winappsdk = output.is_file(winappsdk_output::MANIFEST);
+    let platform_tags = effective_python_platform_tags_view(output)?;
     Ok(package::PythonDistributionMetadata::new(
         &package::PythonPackageManifestInput {
             distribution_name: &distribution_name,
@@ -7684,31 +6762,39 @@ fn python_distribution_metadata(
     ))
 }
 
-fn cleanup_legacy_python_packaging_files(output_dir: &Path) -> Result<(), String> {
+fn cleanup_legacy_python_packaging_files_view(output: &OutputView<'_>) -> Result<(), String> {
     let legacy_paths = ["setup.cfg", "MANIFEST.in", "src/_dynwinrt_build/wheel.py"];
     let mut removed_legacy_wheel_hook = false;
     for rel in legacy_paths {
         let rel_path = Path::new(rel);
-        let full = output_dir.join(rel_path);
-        let metadata = match fs::symlink_metadata(&full) {
+        let metadata = match output.symlink_metadata(rel_path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(format!("Failed to inspect {}: {error}", full.display())),
+            Err(error) => {
+                return Err(format!(
+                    "Failed to inspect {}: {error}",
+                    output.display_path(rel_path).display()
+                ));
+            }
         };
         if is_link_or_reparse_point(&metadata) || !metadata.is_file() {
             continue;
         }
-        let tracked = python_inventory_contains(output_dir, rel_path)?;
+        let tracked = python_inventory_contains_view(output, rel_path)?;
         if !tracked {
             continue;
         }
-        let content = fs::read_to_string(&full)
-            .map_err(|error| format!("Failed to read {}: {error}", full.display()))?;
+        let content = output.read_to_string(rel_path).map_err(|error| {
+            format!(
+                "Failed to read {}: {error}",
+                output.display_path(rel_path).display()
+            )
+        })?;
         if content.starts_with(GENERATED_PYTHON_HEADER) {
-            fs::remove_file(&full).map_err(|error| {
+            output.remove_file(rel_path).map_err(|error| {
                 format!(
                     "Failed to remove legacy generated {}: {error}",
-                    full.display()
+                    output.display_path(rel_path).display()
                 )
             })?;
             if rel == "src/_dynwinrt_build/wheel.py" {
@@ -7717,37 +6803,35 @@ fn cleanup_legacy_python_packaging_files(output_dir: &Path) -> Result<(), String
         }
     }
     if removed_legacy_wheel_hook {
-        let legacy_build_dir = output_dir.join("src").join("_dynwinrt_build");
-        if let Ok(meta) = fs::symlink_metadata(&legacy_build_dir)
-            && !is_link_or_reparse_point(&meta)
-            && meta.is_dir()
-        {
-            let _ = fs::remove_dir(&legacy_build_dir);
-        }
+        let _ = output.remove_dir_if_empty("src/_dynwinrt_build");
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn write_python_package_manifest(output_dir: &Path, final_output_dir: &Path) -> Result<(), String> {
-    let manifest_path = output_dir.join("pyproject.toml");
-    let backend_path = output_dir.join("_dynwinrt_build.py");
-    for (path, name) in [
-        (&manifest_path, "pyproject.toml"),
-        (&backend_path, "_dynwinrt_build.py"),
-    ] {
-        if path.exists() && !python_inventory_contains(output_dir, Path::new(name))? {
+    write_python_package_manifest_view(&OutputView::direct(output_dir), final_output_dir)
+}
+
+fn write_python_package_manifest_view(
+    output: &OutputView<'_>,
+    final_output_dir: &Path,
+) -> Result<(), String> {
+    for name in ["pyproject.toml", "_dynwinrt_build.py"] {
+        if output.exists(name) && !python_inventory_contains_view(output, Path::new(name))? {
             return Err(format!(
                 "Refusing to overwrite existing non-generated manifest '{}'",
                 final_output_dir.join(name).display()
             ));
         }
     }
-    cleanup_legacy_python_packaging_files(output_dir)?;
-    let metadata = python_distribution_metadata(output_dir, final_output_dir)?;
+    cleanup_legacy_python_packaging_files_view(output)?;
+    let metadata = python_distribution_metadata_view(output, final_output_dir)?;
     let manifest = metadata.render_pyproject();
     let backend = package::render_python_build_backend();
-    write_file(&manifest_path, &manifest)?;
-    write_file(&backend_path, &backend)
+    output.write_str("pyproject.toml", &manifest)?;
+    output.write_str("_dynwinrt_build.py", &backend)?;
+    Ok(())
 }
 
 const PYTHON_GENERATED_INVENTORY: &str = ".dynwinrt-generated-files";
@@ -7809,50 +6893,69 @@ impl PythonOutputLayout {
     }
 }
 
-fn python_output_layout(output_dir: &Path) -> Result<PythonOutputLayout, String> {
-    let path = output_dir.join(PYTHON_GENERATOR_METADATA);
-    match fs::read_to_string(&path) {
+pub(crate) fn python_output_layout_view(
+    output: &OutputView<'_>,
+) -> Result<PythonOutputLayout, String> {
+    let root = output.logical_root();
+    match output.read_to_string(PYTHON_GENERATOR_METADATA) {
         Ok(content) => {
-            let metadata: PythonGeneratorMetadata = serde_json::from_str(&content)
-                .map_err(|error| format!("Invalid {}: {error}", path.display()))?;
+            let metadata: PythonGeneratorMetadata =
+                serde_json::from_str(&content).map_err(|error| {
+                    format!(
+                        "Invalid {}: {error}",
+                        output.display_path(PYTHON_GENERATOR_METADATA).display()
+                    )
+                })?;
             let layout = metadata.layout.ok_or_else(|| {
-                python_regeneration_error(
-                    output_dir,
-                    "Python output predates the src package layout",
-                )
+                python_regeneration_error(&root, "Python output predates the src package layout")
             })?;
             if layout.version != 1
                 || layout.import_name.is_empty()
                 || normalize_python_package_name(&layout.import_name) != layout.import_name
             {
                 return Err(python_regeneration_error(
-                    output_dir,
+                    &root,
                     "Invalid Python src package layout",
                 ));
             }
             Ok(PythonOutputLayout {
-                project_root: output_dir.into(),
+                project_root: root,
                 import_name: layout.import_name,
             })
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            PythonOutputLayout::new(output_dir, output_dir)
+            PythonOutputLayout::new(&root, &root)
         }
-        Err(error) => Err(format!("Failed to read {}: {error}", path.display())),
+        Err(error) => Err(format!(
+            "Failed to read {}: {error}",
+            output.display_path(PYTHON_GENERATOR_METADATA).display()
+        )),
     }
 }
 
-fn prepare_python_output_layout(output_dir: &Path, final_output: &Path) -> Result<(), String> {
-    let layout = PythonOutputLayout::new(output_dir, final_output)?;
-    if output_dir.join(PYTHON_GENERATOR_METADATA).is_file() {
-        let previous = python_output_layout(output_dir)?;
+fn python_output_layout(output_dir: &Path) -> Result<PythonOutputLayout, String> {
+    python_output_layout_view(&OutputView::direct(output_dir))
+}
+
+fn prepare_python_output_layout_view(
+    output: &OutputView<'_>,
+    final_output: &Path,
+) -> Result<(), String> {
+    let layout = PythonOutputLayout::new(&output.logical_root(), final_output)?;
+    if output.is_file(PYTHON_GENERATOR_METADATA) {
+        let previous = python_output_layout_view(output)?;
         if previous.import_name != layout.import_name {
             // Validate retained resources before relocating their ownership records.
-            winappsdk_output::prepare(output_dir, "py", "dynwinrt", None)?;
-            native_dll_output::prepare(output_dir, "py", "dynwinrt", None)?;
-            let inventory = output_dir.join(PYTHON_GENERATED_INVENTORY);
-            let content = fs::read_to_string(&inventory)
-                .map_err(|error| format!("Failed to read {}: {error}", inventory.display()))?;
+            winappsdk_output::prepare(output, "py", "dynwinrt", None)?;
+            native_dll_output::prepare(output, "py", "dynwinrt", None)?;
+            let content = output
+                .read_to_string(PYTHON_GENERATED_INVENTORY)
+                .map_err(|error| {
+                    format!(
+                        "Failed to read {}: {error}",
+                        output.display_path(PYTHON_GENERATED_INVENTORY).display()
+                    )
+                })?;
             let mut relocated = Vec::new();
             let mut moves = Vec::new();
             for line in content.lines() {
@@ -7862,15 +6965,15 @@ fn prepare_python_output_layout(output_dir: &Path, final_output: &Path) -> Resul
                 }
                 if let Ok(suffix) = relative.strip_prefix(previous.package_prefix()) {
                     let target = layout.package_prefix().join(suffix);
-                    if !is_generator_owned_python_source_file(output_dir, relative)?
-                        || path_entry_exists(&output_dir.join(&target))
+                    if !is_generator_owned_python_source_file_view(output, relative)?
+                        || output.exists(&target)
                     {
                         return Err(format!(
                             "Cannot relocate generated Python file `{line}` to '{}': source is not owned or destination already exists",
                             target.display()
                         ));
                     }
-                    ensure_safe_generated_destination(output_dir, &output_dir.join(&target))?;
+                    output.ensure_safe_destination(&target)?;
                     moves.push((relative.to_path_buf(), target.clone()));
                     relocated.push(target);
                 } else {
@@ -7878,13 +6981,12 @@ fn prepare_python_output_layout(output_dir: &Path, final_output: &Path) -> Resul
                 }
             }
             for (source, target) in &moves {
-                fs::rename(output_dir.join(source), output_dir.join(target))
-                    .map_err(|error| format!("Failed to relocate {}: {error}", source.display()))?;
+                output.rename_file(source, target)?;
             }
-            winappsdk_output::relocate_python_package(output_dir, &previous, &layout)?;
-            native_dll_output::relocate_python_package(output_dir, &previous, &layout)?;
-            write_file(
-                &inventory,
+            winappsdk_output::relocate_python_package(output, &previous, &layout)?;
+            native_dll_output::relocate_python_package(output, &previous, &layout)?;
+            output.write_str(
+                PYTHON_GENERATED_INVENTORY,
                 &format!(
                     "{}\n",
                     relocated
@@ -7905,27 +7007,17 @@ fn prepare_python_output_layout(output_dir: &Path, final_output: &Path) -> Resul
                 .collect::<Vec<_>>();
             directories.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
             for relative in directories {
-                let path = output_dir.join(relative);
-                match fs::remove_dir(&path) {
-                    Ok(()) => {}
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
-                        ) => {}
-                    Err(error) => {
-                        return Err(format!(
-                            "Failed to remove old package directory {}: {error}",
-                            path.display()
-                        ));
-                    }
-                }
+                output.remove_dir_if_empty(&relative).map_err(|error| {
+                    format!(
+                        "Failed to remove old package directory {}: {error}",
+                        output.display_path(&relative).display()
+                    )
+                })?;
             }
         }
     }
-    fs::create_dir_all(output_dir)
-        .map_err(|error| format!("Failed to create {}: {error}", output_dir.display()))?;
-    write_python_layout_metadata(&layout)
+    output.create_dir_all("")?;
+    write_python_layout_metadata_view(output, &layout)
 }
 
 fn python_regeneration_error(output_dir: &Path, reason: &str) -> String {
@@ -8009,40 +7101,60 @@ fn validate_python_generator_version_against(
     Ok(())
 }
 
-fn read_python_emitted_wheel(output_dir: &Path) -> Result<Option<String>, String> {
-    let path = output_dir.join(PYTHON_GENERATOR_METADATA);
-    match fs::read_to_string(&path) {
+fn read_python_emitted_wheel_view(output: &OutputView<'_>) -> Result<Option<String>, String> {
+    match output.read_to_string(PYTHON_GENERATOR_METADATA) {
         Ok(content) => {
-            let metadata: PythonGeneratorMetadata = serde_json::from_str(&content)
-                .map_err(|error| format!("Invalid {}: {error}", path.display()))?;
+            let metadata: PythonGeneratorMetadata =
+                serde_json::from_str(&content).map_err(|error| {
+                    format!(
+                        "Invalid {}: {error}",
+                        output.display_path(PYTHON_GENERATOR_METADATA).display()
+                    )
+                })?;
             if let Some(ref name) = metadata.emitted_wheel
                 && !python_wheel::is_safe_wheel_filename(name)
             {
                 return Err(python_regeneration_error(
-                    output_dir,
+                    &output.logical_root(),
                     &format!("Invalid recorded emitted_wheel filename {name:?}"),
                 ));
             }
             Ok(metadata.emitted_wheel)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("Failed to read {}: {error}", path.display())),
+        Err(error) => Err(format!(
+            "Failed to read {}: {error}",
+            output.display_path(PYTHON_GENERATOR_METADATA).display()
+        )),
     }
 }
 
-fn write_python_generator_metadata(
-    output_dir: &Path,
+fn write_python_generator_metadata_view(
+    output: &OutputView<'_>,
     emitted_wheel: Option<String>,
 ) -> Result<(), String> {
-    write_python_layout_metadata_with_wheel(&python_output_layout(output_dir)?, emitted_wheel)
+    write_python_layout_metadata_with_wheel_view(
+        output,
+        &python_output_layout_view(output)?,
+        emitted_wheel,
+    )
 }
 
+#[cfg(test)]
 fn write_python_layout_metadata(layout: &PythonOutputLayout) -> Result<(), String> {
-    let preserved_wheel = read_python_emitted_wheel(&layout.project_root)?;
-    write_python_layout_metadata_with_wheel(layout, preserved_wheel)
+    write_python_layout_metadata_view(&OutputView::direct(&layout.project_root), layout)
 }
 
-fn write_python_layout_metadata_with_wheel(
+fn write_python_layout_metadata_view(
+    output: &OutputView<'_>,
+    layout: &PythonOutputLayout,
+) -> Result<(), String> {
+    let preserved_wheel = read_python_emitted_wheel_view(output)?;
+    write_python_layout_metadata_with_wheel_view(output, layout, preserved_wheel)
+}
+
+fn write_python_layout_metadata_with_wheel_view(
+    output: &OutputView<'_>,
     layout: &PythonOutputLayout,
     emitted_wheel: Option<String>,
 ) -> Result<(), String> {
@@ -8056,29 +7168,47 @@ fn write_python_layout_metadata_with_wheel(
     };
     let content = serde_json::to_string_pretty(&metadata)
         .map_err(|error| format!("Failed to serialize Python generator metadata: {error}"))?;
-    write_file(
-        &layout.project_root.join(PYTHON_GENERATOR_METADATA),
-        &format!("{content}\n"),
-    )
+    output.write_str(PYTHON_GENERATOR_METADATA, &format!("{content}\n"))?;
+    Ok(())
 }
 
-fn python_inventory_contains(output_dir: &Path, relative_path: &Path) -> Result<bool, String> {
-    let inventory_path = output_dir.join(PYTHON_GENERATED_INVENTORY);
-    if !inventory_path.is_file() {
+fn python_inventory_contains_view(
+    output: &OutputView<'_>,
+    relative_path: &Path,
+) -> Result<bool, String> {
+    if !output.is_file(PYTHON_GENERATED_INVENTORY) {
         return Ok(false);
     }
-    Ok(fs::read_to_string(&inventory_path)
-        .map_err(|e| format!("Failed to read {}: {}", inventory_path.display(), e))?
+    Ok(output
+        .read_to_string(PYTHON_GENERATED_INVENTORY)
+        .map_err(|e| {
+            format!(
+                "Failed to read {}: {}",
+                output.display_path(PYTHON_GENERATED_INVENTORY).display(),
+                e
+            )
+        })?
         .lines()
         .map(Path::new)
         .any(|path| path == relative_path))
 }
 
+#[cfg(test)]
 fn remove_all_generated_python_stubs(output_dir: &Path) -> Result<(), String> {
-    let inventory_path = output_dir.join(PYTHON_GENERATED_INVENTORY);
-    if inventory_path.is_file() {
-        for relative in fs::read_to_string(&inventory_path)
-            .map_err(|e| format!("Failed to read {}: {}", inventory_path.display(), e))?
+    remove_all_generated_python_stubs_view(&OutputView::direct(output_dir))
+}
+
+fn remove_all_generated_python_stubs_view(output: &OutputView<'_>) -> Result<(), String> {
+    if output.is_file(PYTHON_GENERATED_INVENTORY) {
+        for relative in output
+            .read_to_string(PYTHON_GENERATED_INVENTORY)
+            .map_err(|e| {
+                format!(
+                    "Failed to read {}: {}",
+                    output.display_path(PYTHON_GENERATED_INVENTORY).display(),
+                    e
+                )
+            })?
             .lines()
             .map(PathBuf::from)
         {
@@ -8086,71 +7216,95 @@ fn remove_all_generated_python_stubs(output_dir: &Path) -> Result<(), String> {
                 return Err(format!(
                     "Invalid path `{}` in {}",
                     relative.display(),
-                    inventory_path.display()
+                    output.display_path(PYTHON_GENERATED_INVENTORY).display()
                 ));
             }
             let is_stub = relative
                 .extension()
                 .is_some_and(|extension| extension == "pyi")
                 || relative.file_name().is_some_and(|name| name == "py.typed");
-            let path = output_dir.join(&relative);
             if is_stub
-                && path.is_file()
-                && is_generator_owned_python_source_file(output_dir, &relative)?
+                && output.is_file(&relative)
+                && is_generator_owned_python_source_file_view(output, &relative)?
             {
-                fs::remove_file(&path)
-                    .map_err(|e| format!("Failed to remove {}: {}", path.display(), e))?;
+                output.remove_file(&relative).map_err(|e| {
+                    format!(
+                        "Failed to remove {}: {}",
+                        output.display_path(&relative).display(),
+                        e
+                    )
+                })?;
             }
         }
         return Ok(());
     }
 
-    fn visit(current: &Path) -> Result<(), String> {
-        for entry in fs::read_dir(current)
-            .map_err(|e| format!("Failed to inspect {}: {}", current.display(), e))?
-        {
-            let entry = entry
-                .map_err(|e| format!("Failed to inspect entry in {}: {}", current.display(), e))?;
-            let path = entry.path();
-            let file_type = entry
-                .file_type()
-                .map_err(|e| format!("Failed to inspect {}: {}", path.display(), e))?;
-            if file_type.is_dir() {
-                if is_generated_python_namespace(&path)? {
-                    visit(&path)?;
+    fn visit(output: &OutputView<'_>, current: &Path) -> Result<(), String> {
+        for entry in output.read_dir(current)? {
+            if entry.is_dir {
+                if is_generated_python_namespace_view(output, &entry.relative_path)? {
+                    visit(output, &entry.relative_path)?;
                 }
-            } else if file_type.is_file()
-                && path.extension().is_some_and(|extension| extension == "pyi")
+            } else if entry.is_file
+                && entry
+                    .relative_path
+                    .extension()
+                    .is_some_and(|extension| extension == "pyi")
             {
-                let generated = fs::read_to_string(&path)
-                    .map_err(|e| format!("Failed to inspect {}: {}", path.display(), e))?
+                let generated = output
+                    .read_to_string(&entry.relative_path)
+                    .map_err(|e| {
+                        format!(
+                            "Failed to inspect {}: {}",
+                            output.display_path(&entry.relative_path).display(),
+                            e
+                        )
+                    })?
                     .starts_with("# Generated by dynwinrt-codegen");
                 if generated {
-                    fs::remove_file(&path)
-                        .map_err(|e| format!("Failed to remove {}: {}", path.display(), e))?;
+                    output.remove_file(&entry.relative_path).map_err(|e| {
+                        format!(
+                            "Failed to remove {}: {}",
+                            output.display_path(&entry.relative_path).display(),
+                            e
+                        )
+                    })?;
                 }
             }
         }
         Ok(())
     }
-    visit(output_dir)?;
-    let package_root = python_output_layout(output_dir)?.package_root();
-    if package_root.is_dir() {
-        visit(&package_root)?;
+    if output.is_dir("") {
+        visit(output, Path::new(""))?;
+    }
+    let pkg_prefix = python_output_layout_view(output)?.package_prefix();
+    if output.is_dir(&pkg_prefix) {
+        visit(output, &pkg_prefix)?;
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn clean_python_generated_output(output_dir: &Path) -> Result<(), String> {
-    let inventory_path = output_dir.join(PYTHON_GENERATED_INVENTORY);
-    let files = if inventory_path.is_file() {
-        fs::read_to_string(&inventory_path)
-            .map_err(|e| format!("Failed to read {}: {}", inventory_path.display(), e))?
+    clean_python_generated_output_view(&OutputView::direct(output_dir))
+}
+
+fn clean_python_generated_output_view(output: &OutputView<'_>) -> Result<(), String> {
+    let files = if output.is_file(PYTHON_GENERATED_INVENTORY) {
+        output
+            .read_to_string(PYTHON_GENERATED_INVENTORY)
+            .map_err(|e| {
+                format!(
+                    "Failed to read {}: {}",
+                    output.display_path(PYTHON_GENERATED_INVENTORY).display(),
+                    e
+                )
+            })?
             .lines()
             .map(PathBuf::from)
             .collect::<Vec<_>>()
     } else {
-        collect_generated_python_files(output_dir, false, false)?
+        collect_generated_python_files_with_utf8_trust_view(output, false, false, false)?
     };
 
     let files = files
@@ -8160,10 +7314,10 @@ fn clean_python_generated_output(output_dir: &Path) -> Result<(), String> {
                 return Err(format!(
                     "Invalid path `{}` in {}",
                     relative.display(),
-                    inventory_path.display()
+                    output.display_path(PYTHON_GENERATED_INVENTORY).display()
                 ));
             }
-            let owned = is_generator_owned_python_source_file(output_dir, &relative)?;
+            let owned = is_generator_owned_python_source_file_view(output, &relative)?;
             Ok((relative, owned))
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -8173,43 +7327,39 @@ fn clean_python_generated_output(output_dir: &Path) -> Result<(), String> {
         if !owned || relative == Path::new(PYTHON_GENERATOR_METADATA) {
             continue;
         }
-        let path = output_dir.join(&relative);
-        if path.is_file() {
-            fs::remove_file(&path)
-                .map_err(|e| format!("Failed to remove stale {}: {}", path.display(), e))?;
+        if output.is_file(&relative) {
+            output.remove_file(&relative).map_err(|e| {
+                format!(
+                    "Failed to remove stale {}: {}",
+                    output.display_path(&relative).display(),
+                    e
+                )
+            })?;
         }
-        if let Some(parent) = relative.parent() {
-            if !parent.as_os_str().is_empty() {
-                parent_dirs.insert(parent.to_path_buf());
-            }
+        if let Some(parent) = relative.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            parent_dirs.insert(parent.to_path_buf());
         }
     }
-    if inventory_path.is_file() {
-        fs::remove_file(&inventory_path)
-            .map_err(|e| format!("Failed to remove {}: {}", inventory_path.display(), e))?;
+    if output.is_file(PYTHON_GENERATED_INVENTORY) {
+        output.remove_file(PYTHON_GENERATED_INVENTORY)?;
     }
-    let type_inventory = output_dir.join(PYTHON_TYPE_INVENTORY);
-    if type_inventory.is_file() {
-        fs::remove_file(&type_inventory)
-            .map_err(|e| format!("Failed to remove {}: {}", type_inventory.display(), e))?;
+    if output.is_file(PYTHON_TYPE_INVENTORY) {
+        output.remove_file(PYTHON_TYPE_INVENTORY)?;
     }
 
     let mut parent_dirs = parent_dirs.into_iter().collect::<Vec<_>>();
     parent_dirs.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
     for relative in parent_dirs {
-        let path = output_dir.join(relative);
-        if path.is_dir() {
-            match fs::remove_dir(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
-                Err(error) => {
-                    return Err(format!(
-                        "Failed to remove stale package directory {}: {}",
-                        path.display(),
-                        error
-                    ));
-                }
-            }
+        if output.is_dir(&relative) {
+            output.remove_dir_if_empty(&relative).map_err(|error| {
+                format!(
+                    "Failed to remove stale package directory {}: {}",
+                    output.display_path(&relative).display(),
+                    error
+                )
+            })?;
         }
     }
     Ok(())
@@ -8217,41 +7367,27 @@ fn clean_python_generated_output(output_dir: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 fn write_python_generated_inventory(output_dir: &Path, pyi: bool) -> Result<Vec<PathBuf>, String> {
-    write_python_generated_inventory_with_freshness(output_dir, pyi, false)
+    write_python_generated_inventory_with_freshness_view(
+        &OutputView::direct(output_dir),
+        pyi,
+        false,
+    )
 }
 
-fn write_python_generated_inventory_with_freshness(
-    output_dir: &Path,
+fn write_python_generated_inventory_with_freshness_view(
+    output: &OutputView<'_>,
     pyi: bool,
     trust_fresh_utf8: bool,
 ) -> Result<Vec<PathBuf>, String> {
     let files =
-        collect_generated_python_files_with_utf8_trust(output_dir, true, pyi, trust_fresh_utf8)?;
+        collect_generated_python_files_with_utf8_trust_view(output, true, pyi, trust_fresh_utf8)?;
     let content = files
         .iter()
         .map(|path| path.to_string_lossy())
         .collect::<Vec<_>>()
         .join("\n");
-    write_file(
-        &output_dir.join(PYTHON_GENERATED_INVENTORY),
-        &format!("{content}\n"),
-    )?;
+    output.write_str(PYTHON_GENERATED_INVENTORY, &format!("{content}\n"))?;
     Ok(files)
-}
-
-fn file_starts_with(path: &Path, prefix: &[u8]) -> std::io::Result<bool> {
-    use std::io::Read;
-    let mut file = fs::File::open(path)?;
-    let mut buf = vec![0u8; prefix.len()];
-    let mut read_total = 0;
-    while read_total < buf.len() {
-        let n = file.read(&mut buf[read_total..])?;
-        if n == 0 {
-            return Ok(false);
-        }
-        read_total += n;
-    }
-    Ok(buf.as_slice() == prefix)
 }
 
 fn collect_generated_python_files(
@@ -8259,47 +7395,40 @@ fn collect_generated_python_files(
     include_root_manifest: bool,
     include_root_marker: bool,
 ) -> Result<Vec<PathBuf>, String> {
-    collect_generated_python_files_with_utf8_trust(
-        output_dir,
+    collect_generated_python_files_with_utf8_trust_view(
+        &OutputView::direct(output_dir),
         include_root_manifest,
         include_root_marker,
         false,
     )
 }
 
-fn collect_generated_python_files_with_utf8_trust(
-    output_dir: &Path,
+fn collect_generated_python_files_with_utf8_trust_view(
+    output: &OutputView<'_>,
     include_root_manifest: bool,
     include_root_marker: bool,
     trust_fresh_utf8: bool,
 ) -> Result<Vec<PathBuf>, String> {
     fn visit(
-        root: &Path,
+        output: &OutputView<'_>,
         current: &Path,
-        package_root: &Path,
+        package_prefix: &Path,
         include_root_manifest: bool,
         include_root_marker: bool,
         files: &mut Vec<PathBuf>,
-        header_candidates: &mut Vec<(PathBuf, PathBuf)>,
+        header_candidates: &mut Vec<PathBuf>,
     ) -> Result<(), String> {
-        for entry in fs::read_dir(current)
-            .map_err(|e| format!("Failed to inspect {}: {}", current.display(), e))?
-        {
-            let entry = entry
-                .map_err(|e| format!("Failed to inspect entry in {}: {}", current.display(), e))?;
-            let path = entry.path();
-            let file_type = entry
-                .file_type()
-                .map_err(|e| format!("Failed to inspect {}: {}", path.display(), e))?;
-            if file_type.is_dir() {
-                if path == package_root
-                    || is_generated_python_namespace(&path)?
-                    || (current == root && entry.file_name() == "src")
+        let at_root = current.as_os_str().is_empty();
+        for entry in output.read_dir(current)? {
+            if entry.is_dir {
+                if entry.relative_path == package_prefix
+                    || is_generated_python_namespace_view(output, &entry.relative_path)?
+                    || (at_root && entry.file_name == "src")
                 {
                     visit(
-                        root,
-                        &path,
-                        package_root,
+                        output,
+                        &entry.relative_path,
+                        package_prefix,
                         include_root_manifest,
                         include_root_marker,
                         files,
@@ -8308,29 +7437,28 @@ fn collect_generated_python_files_with_utf8_trust(
                 }
                 continue;
             }
-            if !file_type.is_file() || entry.file_name() == PYTHON_GENERATED_INVENTORY {
+            if !entry.is_file || entry.file_name == PYTHON_GENERATED_INVENTORY {
                 continue;
             }
 
-            match entry.file_name().to_str() {
+            match entry.file_name.to_str() {
                 Some("py.typed") => {
-                    if include_root_marker && (current == root || current == package_root) {
-                        files.push(path.strip_prefix(root).unwrap().to_path_buf());
+                    if include_root_marker && (at_root || current == package_prefix) {
+                        files.push(entry.relative_path);
                     }
                 }
                 Some("pyproject.toml" | "_dynwinrt_build.py") => {
-                    if include_root_manifest && current == root {
-                        files.push(path.strip_prefix(root).unwrap().to_path_buf());
+                    if include_root_manifest && at_root {
+                        files.push(entry.relative_path);
                     }
                 }
                 Some(PYTHON_GENERATOR_METADATA) => {
-                    if include_root_manifest && current == root {
-                        files.push(path.strip_prefix(root).unwrap().to_path_buf());
+                    if include_root_manifest && at_root {
+                        files.push(entry.relative_path);
                     }
                 }
                 Some(name) if name.ends_with(".py") || name.ends_with(".pyi") => {
-                    let rel = path.strip_prefix(root).unwrap().to_path_buf();
-                    header_candidates.push((path, rel));
+                    header_candidates.push(entry.relative_path);
                 }
                 _ => {}
             }
@@ -8340,23 +7468,39 @@ fn collect_generated_python_files_with_utf8_trust(
 
     let mut files = Vec::new();
     let mut header_candidates = Vec::new();
-    visit(
-        output_dir,
-        output_dir,
-        &python_output_layout(output_dir)?.package_root(),
-        include_root_manifest,
-        include_root_marker,
-        &mut files,
-        &mut header_candidates,
-    )?;
+    if output.is_dir("") {
+        visit(
+            output,
+            Path::new(""),
+            &python_output_layout_view(output)?.package_prefix(),
+            include_root_manifest,
+            include_root_marker,
+            &mut files,
+            &mut header_candidates,
+        )?;
+    }
     let prefix = "# Generated by dynwinrt-codegen";
-    let header_checks = parallel_map_indexed(&header_candidates, |(path, rel)| {
+    let header_checks = parallel_map_indexed(&header_candidates, |rel| {
         let matched = if trust_fresh_utf8 {
-            file_starts_with(path, prefix.as_bytes())
-                .map_err(|e| format!("Failed to inspect {}: {}", path.display(), e))?
+            output
+                .file_starts_with(rel, prefix.as_bytes())
+                .map_err(|e| {
+                    format!(
+                        "Failed to inspect {}: {}",
+                        output.display_path(rel).display(),
+                        e
+                    )
+                })?
         } else {
-            fs::read_to_string(path)
-                .map_err(|e| format!("Failed to inspect {}: {}", path.display(), e))?
+            output
+                .read_to_string(rel)
+                .map_err(|e| {
+                    format!(
+                        "Failed to inspect {}: {}",
+                        output.display_path(rel).display(),
+                        e
+                    )
+                })?
                 .starts_with(prefix)
         };
         Ok::<Option<PathBuf>, String>(matched.then(|| rel.clone()))
@@ -8366,8 +7510,8 @@ fn collect_generated_python_files_with_utf8_trust(
             files.push(rel);
         }
     }
-    files.extend(winappsdk_output::owned_files(output_dir)?);
-    files.extend(native_dll_output::owned_files(output_dir)?);
+    files.extend(winappsdk_output::owned_files(output)?);
+    files.extend(native_dll_output::owned_files(output)?);
     files.sort();
     files.dedup();
     Ok(files)
@@ -8380,33 +7524,39 @@ fn is_safe_relative_path(path: &Path) -> bool {
             .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
 
-fn is_generated_python_namespace(path: &Path) -> Result<bool, String> {
-    let init = path.join("__init__.py");
-    if !init.is_file() {
+fn is_generated_python_namespace_view(
+    output: &OutputView<'_>,
+    rel_dir: &Path,
+) -> Result<bool, String> {
+    let init = rel_dir.join("__init__.py");
+    if !output.is_file(&init) {
         return Ok(false);
     }
-    Ok(fs::read_to_string(&init)
-        .map_err(|error| format!("Failed to inspect {}: {error}", init.display()))?
+    Ok(output
+        .read_to_string(&init)
+        .map_err(|error| {
+            format!(
+                "Failed to inspect {}: {error}",
+                output.display_path(&init).display()
+            )
+        })?
         .starts_with(GENERATED_PYTHON_HEADER))
 }
 
-fn is_generator_owned_python_source_file(
-    output_dir: &Path,
+fn is_generator_owned_python_source_file_view(
+    output: &OutputView<'_>,
     relative: &Path,
 ) -> Result<bool, String> {
     if !is_safe_relative_path(relative) {
         return Ok(false);
     }
-    let path = output_dir.join(relative);
-    if !path.is_file() {
+    if !output.is_file(relative) {
         return Ok(false);
     }
-    if winappsdk_output::owns(output_dir, relative)?
-        || native_dll_output::owns(output_dir, relative)?
-    {
+    if winappsdk_output::owns(output, relative)? || native_dll_output::owns(output, relative)? {
         return Ok(true);
     }
-    let package_prefix = python_output_layout(output_dir)?.package_prefix();
+    let package_prefix = python_output_layout_view(output)?.package_prefix();
     if relative == package_prefix.join("py.typed") {
         return Ok(true);
     }
@@ -8434,15 +7584,27 @@ fn is_generator_owned_python_source_file(
             .is_some_and(|name| matches!(name.to_str(), Some("setup.cfg" | "MANIFEST.in"))))
         || relative == Path::new("src/_dynwinrt_build/wheel.py")
     {
-        return Ok(fs::read_to_string(&path)
-            .map_err(|error| format!("Failed to inspect {}: {error}", path.display()))?
+        return Ok(output
+            .read_to_string(relative)
+            .map_err(|error| {
+                format!(
+                    "Failed to inspect {}: {error}",
+                    output.display_path(relative).display()
+                )
+            })?
             .starts_with(GENERATED_PYTHON_HEADER));
     }
     if !relative
         .extension()
         .is_some_and(|extension| extension == "py" || extension == "pyi")
-        || !fs::read_to_string(&path)
-            .map_err(|error| format!("Failed to inspect {}: {error}", path.display()))?
+        || !output
+            .read_to_string(relative)
+            .map_err(|error| {
+                format!(
+                    "Failed to inspect {}: {error}",
+                    output.display_path(relative).display()
+                )
+            })?
             .starts_with(GENERATED_PYTHON_HEADER)
     {
         return Ok(false);
@@ -8450,57 +7612,52 @@ fn is_generator_owned_python_source_file(
     let Some(parent) = parent else {
         return Ok(true);
     };
-    let mut current = output_dir.to_path_buf();
+    let mut current = PathBuf::new();
     for component in parent.components() {
         let std::path::Component::Normal(component) = component else {
             return Ok(false);
         };
         current.push(component);
-        if current == output_dir.join("src") || current == output_dir.join(&package_prefix) {
+        if current == Path::new("src") || current == package_prefix {
             continue;
         }
-        if !is_generated_python_namespace(&current)? {
+        if !is_generated_python_namespace_view(output, &current)? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-fn collect_python_namespace_packages(output_dir: &Path) -> Result<Vec<String>, String> {
-    fn visit(root: &Path, current: &Path, packages: &mut Vec<String>) -> Result<(), String> {
-        for entry in fs::read_dir(current)
-            .map_err(|e| format!("Failed to inspect {}: {}", current.display(), e))?
-        {
-            let entry = entry
-                .map_err(|e| format!("Failed to inspect entry in {}: {}", current.display(), e))?;
-            if !entry
-                .file_type()
-                .map_err(|e| format!("Failed to inspect {}: {}", entry.path().display(), e))?
-                .is_dir()
-            {
+fn collect_python_namespace_packages_view(
+    pkg_view: &OutputView<'_>,
+) -> Result<Vec<String>, String> {
+    fn visit(
+        pkg_view: &OutputView<'_>,
+        current: &Path,
+        packages: &mut Vec<String>,
+    ) -> Result<(), String> {
+        for entry in pkg_view.read_dir(current)? {
+            if !entry.is_dir {
                 continue;
             }
-            let path = entry.path();
-            if !is_generated_python_namespace(&path)? {
+            if !is_generated_python_namespace_view(pkg_view, &entry.relative_path)? {
                 continue;
             }
-            let relative = path.strip_prefix(root).map_err(|e| {
-                format!("Failed to normalize package path {}: {}", path.display(), e)
-            })?;
             packages.push(
-                relative
+                entry
+                    .relative_path
                     .components()
                     .map(|component| component.as_os_str().to_string_lossy())
                     .collect::<Vec<_>>()
                     .join("."),
             );
-            visit(root, &path, packages)?;
+            visit(pkg_view, &entry.relative_path, packages)?;
         }
         Ok(())
     }
 
     let mut packages = Vec::new();
-    visit(output_dir, output_dir, &mut packages)?;
+    visit(pkg_view, Path::new(""), &mut packages)?;
     packages.sort();
     Ok(packages)
 }
@@ -8521,11 +7678,6 @@ fn normalize_python_package_name(name: &str) -> String {
     normalized
 }
 
-/// Write content to a file with a descriptive error message on failure.
-fn write_file(path: &Path, content: &str) -> Result<(), String> {
-    fs::write(path, content).map_err(|e| format!("Failed to write {}: {}", path.display(), e))
-}
-
 fn print_capabilities() {
     for capability in [
         "generate",
@@ -8541,7 +7693,9 @@ fn print_capabilities() {
         "input.ref",
         "input.winmd-list",
         "input.ref-list",
+        "input.spec",
         "selector.namespace-class",
+        "selector.multi-namespace",
     ] {
         println!("{}", capability);
     }
@@ -8613,6 +7767,93 @@ fn find_windows_sdk_winmd() -> Option<String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn ensure_javascript_layout_inventory(output_dir: &Path) -> Result<(), String> {
+        ensure_javascript_layout_inventory_view(&OutputView::direct(output_dir))
+    }
+
+    fn check_javascript_layout_inventory(output_dir: &Path) -> Result<(), String> {
+        check_javascript_layout_inventory_view(&OutputView::direct(output_dir))
+    }
+
+    fn ensure_uninventoried_javascript_targets_absent(
+        context: &javascript::JavaScriptProjectionContext,
+        output_dir: &Path,
+    ) -> Result<(), String> {
+        ensure_uninventoried_javascript_targets_absent_view(
+            context,
+            &OutputView::direct(output_dir),
+        )
+    }
+
+    fn write_retained_javascript_projected_aliases(
+        context: &javascript::JavaScriptProjectionContext,
+        output_dir: &Path,
+        renamed: &[javascript::JavaScriptTypeLayoutRecord],
+    ) -> Result<(), String> {
+        write_retained_javascript_projected_aliases_view(
+            context,
+            &OutputView::direct(output_dir),
+            renamed,
+        )
+    }
+
+    fn write_javascript_type_inventory(
+        output_dir: &Path,
+        records: &[javascript::JavaScriptTypeLayoutRecord],
+    ) -> Result<(), String> {
+        write_javascript_type_inventory_view(&OutputView::direct(output_dir), records)
+    }
+
+    fn emitted_javascript_type_records(
+        context: &javascript::JavaScriptProjectionContext,
+        output_dir: &Path,
+        previous: &[javascript::JavaScriptTypeLayoutRecord],
+        current: &[javascript::JavaScriptTypeLayoutRecord],
+    ) -> Result<Vec<javascript::JavaScriptTypeLayoutRecord>, String> {
+        emitted_javascript_type_records_view(
+            context,
+            &OutputView::direct(output_dir),
+            previous,
+            current,
+        )
+    }
+
+    fn load_effective_generation_plan(
+        context: &javascript::JavaScriptProjectionContext,
+        output_dir: &Path,
+        regenerated_modules: &HashSet<String>,
+    ) -> Result<dynwinrt_codegen::codegen::projected::GenerationPlan, String> {
+        load_effective_generation_plan_view(
+            context,
+            &OutputView::direct(output_dir),
+            regenerated_modules,
+        )
+    }
+
+    fn write_generated_javascript_file(
+        output_dir: &Path,
+        path: &Path,
+        content: &str,
+    ) -> Result<(), String> {
+        let view = OutputView::direct(output_dir);
+        let rel = view.to_relative(path)?;
+        write_generated_javascript_file_view(&view, &rel, content)
+    }
+
+    fn write_python_type_inventory(
+        output_dir: &Path,
+        types: &[PythonGeneratedType],
+    ) -> Result<(), String> {
+        write_python_type_inventory_view(&OutputView::direct(output_dir), types)
+    }
+
+    fn record_python_supplemental_types(
+        output_dir: &Path,
+        interfaces: &[meta::InterfaceMeta],
+    ) -> Result<(), String> {
+        record_python_supplemental_types_view(&OutputView::direct(output_dir), interfaces)
+    }
 
     fn test_directory(name: &str) -> PathBuf {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
@@ -11634,10 +10875,8 @@ mod tests {
         fs::rename(&output, &backup).unwrap();
 
         let transaction = OutputTransaction::begin(&output).unwrap();
-        assert_eq!(
-            fs::read_to_string(transaction.stage_dir().join("state")).unwrap(),
-            "old"
-        );
+        assert_eq!(transaction.view().read_to_string("state").unwrap(), "old");
+        assert!(!transaction.stage_dir().join("state").exists());
         assert!(!stage.exists());
         assert!(!backup.exists());
         drop(transaction);
@@ -11661,10 +10900,8 @@ mod tests {
         write_transaction_owner(&backup, nonce).unwrap();
 
         let transaction = OutputTransaction::begin(&output).unwrap();
-        assert_eq!(
-            fs::read_to_string(transaction.stage_dir().join("state")).unwrap(),
-            "new"
-        );
+        assert_eq!(transaction.view().read_to_string("state").unwrap(), "new");
+        assert!(!transaction.stage_dir().join("state").exists());
         assert!(!backup.exists());
         drop(transaction);
         assert_eq!(fs::read_to_string(output.join("state")).unwrap(), "new");
@@ -12276,16 +11513,20 @@ mod tests {
         fs::write(output.join("existing.py"), "existing\n").unwrap();
 
         let transaction = OutputTransaction::begin(&output).unwrap();
-        assert!(transaction.stage_dir().join("existing.py").exists());
+        let view = transaction.view();
+        assert!(view.is_file("existing.py"));
+        assert!(!transaction.stage_dir().join("existing.py").exists());
         for relative in &user_directories {
+            assert!(view.is_file(relative.join("cached.py")));
             assert!(
-                transaction
+                !transaction
                     .stage_dir()
                     .join(relative)
                     .join("cached.py")
                     .exists()
             );
         }
+        drop(view);
         transaction.commit().unwrap();
 
         for relative in &user_directories {

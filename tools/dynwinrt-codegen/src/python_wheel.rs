@@ -7,7 +7,6 @@
 //! generated Python package directory without invoking Python or any external build frontend.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use miniz_oxide::deflate::compress_to_vec;
@@ -15,23 +14,7 @@ use sha2::{Digest, Sha256};
 
 use dynwinrt_codegen::codegen::package::{PythonDistributionMetadata, normalize_pep440_version};
 
-#[cfg(windows)]
-fn fs_path(path: &Path) -> PathBuf {
-    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let text = abs.to_string_lossy();
-    if text.len() >= 240 && !text.starts_with(r"\\?\") {
-        if let Some(unc) = text.strip_prefix(r"\\") {
-            return PathBuf::from(format!(r"\\?\UNC\{unc}"));
-        }
-        return PathBuf::from(format!(r"\\?\{text}"));
-    }
-    abs
-}
-
-#[cfg(not(windows))]
-fn fs_path(path: &Path) -> PathBuf {
-    path.to_path_buf()
-}
+use crate::output_tx::OutputView;
 
 pub(crate) fn is_safe_wheel_filename(name: &str) -> bool {
     !name.is_empty()
@@ -41,12 +24,13 @@ pub(crate) fn is_safe_wheel_filename(name: &str) -> bool {
         && name.ends_with(".whl")
 }
 
-/// Write `{dist}-{version}-{tag}.whl` into `<project_root>/dist/` and return its path.
+/// Write `{dist}-{version}-{tag}.whl` into `<project_root>/dist/` and return its
+/// relative path (`dist/<wheel_name>`).
 /// If `previous_emitted_wheel` is supplied and differs from the newly emitted wheel name,
 /// removes only that previously generator-owned wheel file without touching arbitrary
 /// user or other-version wheels in `dist/`.
 pub(crate) fn emit_wheel(
-    project_root: &Path,
+    project_root: &OutputView<'_>,
     metadata: &PythonDistributionMetadata,
     previous_emitted_wheel: Option<&str>,
 ) -> Result<PathBuf, String> {
@@ -70,34 +54,34 @@ pub(crate) fn emit_wheel(
         )
     };
 
-    let src_dir = project_root.join("src");
-    let package_root = src_dir.join(&metadata.import_name);
-    for dir in [&src_dir, &package_root] {
-        let dir_fs = fs_path(dir);
-        let meta = fs::symlink_metadata(&dir_fs).map_err(|error| {
+    let src_rel = PathBuf::from("src");
+    let package_rel = src_rel.join(&metadata.import_name);
+    for dir in [&src_rel, &package_rel] {
+        let meta = project_root.symlink_metadata(dir).map_err(|error| {
             format!(
                 "Cannot emit wheel: generated package directory '{}' cannot be inspected: {error}",
-                dir.display()
+                project_root.display_path(dir).display()
             )
         })?;
         if super::is_link_or_reparse_point(&meta) {
             return Err(format!(
                 "Refusing to emit wheel from linked directory '{}'",
-                dir.display()
+                project_root.display_path(dir).display()
             ));
         }
         if !meta.is_dir() {
             return Err(format!(
                 "Cannot emit wheel: generated package directory '{}' does not exist",
-                dir.display()
+                project_root.display_path(dir).display()
             ));
         }
     }
 
     let mut files = BTreeMap::<String, Vec<u8>>::new();
     collect_package_files(
-        &package_root,
-        &package_root,
+        project_root,
+        &package_rel,
+        &package_rel,
         &metadata.import_name,
         &mut files,
     )?;
@@ -146,38 +130,38 @@ pub(crate) fn emit_wheel(
     entries.push((format!("{dist_info}/RECORD"), record.into_bytes()));
 
     let zip_bytes = build_zip(&entries)?;
-    let dist_dir = project_root.join("dist");
-    let dist_dir_fs = fs_path(&dist_dir);
+    let dist_rel = PathBuf::from("dist");
     let wheel_name = format!("{dist}-{version}-{file_tag}.whl");
-    let wheel_path = dist_dir.join(&wheel_name);
-    let wheel_path_fs = fs_path(&wheel_path);
+    let wheel_rel = dist_rel.join(&wheel_name);
 
-    match fs::symlink_metadata(&dist_dir_fs) {
+    match project_root.symlink_metadata(&dist_rel) {
         Ok(meta) => {
             if super::is_link_or_reparse_point(&meta) {
                 return Err(format!(
                     "Refusing to emit wheel into linked dist directory '{}'",
-                    dist_dir.display()
+                    project_root.display_path(&dist_rel).display()
                 ));
             }
             if !meta.is_dir() {
                 return Err(format!(
                     "Cannot emit wheel: '{}' exists and is not a directory",
-                    dist_dir.display()
+                    project_root.display_path(&dist_rel).display()
                 ));
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
-            return Err(format!("Failed to inspect {}: {error}", dist_dir.display()));
+            return Err(format!(
+                "Failed to inspect {}: {error}",
+                project_root.display_path(&dist_rel).display()
+            ));
         }
     }
 
     // Validate all destination components against symlinks/junctions before writing.
-    super::ensure_safe_generated_destination(&fs_path(project_root), &wheel_path_fs)?;
-    if !dist_dir_fs.is_dir() {
-        fs::create_dir_all(&dist_dir_fs)
-            .map_err(|error| format!("Failed to create {}: {error}", dist_dir.display()))?;
+    project_root.ensure_safe_destination(&wheel_rel)?;
+    if !project_root.is_dir(&dist_rel) {
+        project_root.create_dir_all(&dist_rel)?;
     }
 
     // Remove only the previously recorded generator-owned wheel (for example when
@@ -191,21 +175,20 @@ pub(crate) fn emit_wheel(
                 "Invalid recorded emitted_wheel filename {prev_name:?}"
             ));
         }
-        let prev_path = dist_dir.join(prev_name);
-        let prev_path_fs = fs_path(&prev_path);
-        match fs::symlink_metadata(&prev_path_fs) {
+        let prev_rel = dist_rel.join(prev_name);
+        match project_root.symlink_metadata(&prev_rel) {
             Ok(prev_meta) => {
                 if super::is_link_or_reparse_point(&prev_meta) {
                     return Err(format!(
                         "Refusing to remove linked wheel entry '{}'",
-                        prev_path.display()
+                        project_root.display_path(&prev_rel).display()
                     ));
                 }
                 if prev_meta.is_file() {
-                    fs::remove_file(&prev_path_fs).map_err(|error| {
+                    project_root.remove_file(&prev_rel).map_err(|error| {
                         format!(
                             "Failed to remove previously emitted wheel {}: {error}",
-                            prev_path.display()
+                            project_root.display_path(&prev_rel).display()
                         )
                     })?;
                 }
@@ -214,53 +197,47 @@ pub(crate) fn emit_wheel(
             Err(error) => {
                 return Err(format!(
                     "Failed to inspect previously emitted wheel {}: {error}",
-                    prev_path.display()
+                    project_root.display_path(&prev_rel).display()
                 ));
             }
         }
     }
 
-    fs::write(&wheel_path_fs, zip_bytes)
-        .map_err(|error| format!("Failed to write {}: {error}", wheel_path.display()))?;
-    Ok(wheel_path)
+    project_root.write_bytes(&wheel_rel, &zip_bytes)?;
+    Ok(wheel_rel)
 }
 
 fn collect_package_files(
-    root: &Path,
+    project_root: &OutputView<'_>,
+    package_root: &Path,
     current: &Path,
     import_name: &str,
     out: &mut BTreeMap<String, Vec<u8>>,
 ) -> Result<(), String> {
-    let current_fs = fs_path(current);
-    let mut entries = fs::read_dir(&current_fs)
-        .map_err(|error| format!("Failed to read {}: {error}", current.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("Failed to read entry in {}: {error}", current.display()))?;
-    entries.sort_by_key(|entry| entry.file_name());
+    let entries = project_root.read_dir(current)?;
     for entry in entries {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        let logical_path = current.join(&name);
-        let entry_fs = fs_path(&logical_path);
-        let metadata = fs::symlink_metadata(&entry_fs)
-            .map_err(|error| format!("Failed to inspect {}: {error}", logical_path.display()))?;
-        if super::is_link_or_reparse_point(&metadata) {
+        let name_str = entry.file_name.to_string_lossy();
+        let logical_rel = &entry.relative_path;
+        if entry.is_link {
             return Err(format!(
                 "Refusing to package linked entry '{}' into wheel",
-                logical_path.display()
+                project_root.display_path(logical_rel).display()
             ));
         }
-        if metadata.is_dir() {
+        if entry.is_dir {
             if name_str == "__pycache__" {
                 continue;
             }
-            collect_package_files(root, &logical_path, import_name, out)?;
-        } else if metadata.is_file() {
+            collect_package_files(project_root, package_root, logical_rel, import_name, out)?;
+        } else if entry.is_file {
             if name_str.ends_with(".pyc") || name_str.ends_with(".pyo") {
                 continue;
             }
-            let relative = logical_path.strip_prefix(root).map_err(|error| {
-                format!("Failed to normalize {}: {error}", logical_path.display())
+            let relative = logical_rel.strip_prefix(package_root).map_err(|error| {
+                format!(
+                    "Failed to normalize {}: {error}",
+                    project_root.display_path(logical_rel).display()
+                )
             })?;
             let rel_posix = relative
                 .components()
@@ -268,8 +245,12 @@ fn collect_package_files(
                 .collect::<Vec<_>>()
                 .join("/");
             let arcname = format!("{import_name}/{rel_posix}");
-            let data = fs::read(&entry_fs)
-                .map_err(|error| format!("Failed to read {}: {error}", logical_path.display()))?;
+            let data = project_root.read(logical_rel).map_err(|error| {
+                format!(
+                    "Failed to read {}: {error}",
+                    project_root.display_path(logical_rel).display()
+                )
+            })?;
             out.insert(arcname, data);
         }
     }
@@ -429,6 +410,7 @@ fn build_zip(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     use dynwinrt_codegen::codegen::package::PythonPackageManifestInput;
+    use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_TEST: AtomicU64 = AtomicU64::new(0);
@@ -462,21 +444,22 @@ mod tests {
     #[test]
     fn emit_wheel_rejects_invalid_pep440_versions_and_normalizes_prerelease_tags() {
         let root = temp_project("ver");
-        let bad = emit_wheel(&root, &demo_metadata("0.1.0-foo.1"), None);
+        let view = OutputView::direct(&root);
+        let bad = emit_wheel(&view, &demo_metadata("0.1.0-foo.1"), None);
         assert!(bad.is_err(), "expected error for invalid PEP 440 version");
         assert!(
             bad.unwrap_err().contains("Invalid PEP 440 version"),
             "expected clear PEP 440 error"
         );
 
-        let dev_whl = emit_wheel(&root, &demo_metadata("0.1.0-dev.1"), None).unwrap();
+        let dev_whl = emit_wheel(&view, &demo_metadata("0.1.0-dev.1"), None).unwrap();
         assert_eq!(
             dev_whl.file_name().unwrap().to_string_lossy(),
             "demo_pkg-0.1.0.dev1-py3-none-any.whl"
         );
 
         let post_whl = emit_wheel(
-            &root,
+            &view,
             &demo_metadata("0.1.0-1"),
             Some("demo_pkg-0.1.0.dev1-py3-none-any.whl"),
         )
@@ -485,7 +468,10 @@ mod tests {
             post_whl.file_name().unwrap().to_string_lossy(),
             "demo_pkg-0.1.0.post1-py3-none-any.whl"
         );
-        assert!(!dev_whl.exists(), "previous owned wheel should be removed");
+        assert!(
+            !root.join(&dev_whl).exists(),
+            "previous owned wheel should be removed"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -493,6 +479,7 @@ mod tests {
     #[test]
     fn emit_wheel_refuses_linked_entries_inside_package_source_nontransactional() {
         let root = temp_project("link");
+        let view = OutputView::direct(&root);
         let outside_dir = std::env::temp_dir().join(format!(
             "dynwinrt-wheel-outside-{}-{}",
             std::process::id(),
@@ -505,7 +492,7 @@ mod tests {
 
         let file_link = root.join("src").join("demo_pkg").join("linked_file.py");
         if std::os::windows::fs::symlink_file(&outside_file, &file_link).is_ok() {
-            let err = emit_wheel(&root, &demo_metadata("0.1.0"), None).unwrap_err();
+            let err = emit_wheel(&view, &demo_metadata("0.1.0"), None).unwrap_err();
             assert!(
                 err.contains("Refusing to package linked entry"),
                 "unexpected error: {err}"
@@ -525,7 +512,7 @@ mod tests {
             "mklink /J failed: {}",
             String::from_utf8_lossy(&status.stderr)
         );
-        let err = emit_wheel(&root, &demo_metadata("0.1.0"), None).unwrap_err();
+        let err = emit_wheel(&view, &demo_metadata("0.1.0"), None).unwrap_err();
         assert!(
             err.contains("Refusing to package linked entry"),
             "unexpected error: {err}"
