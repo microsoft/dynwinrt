@@ -540,6 +540,10 @@ fn two_pass_incremental_cross_namespace_collision_passes_strict_tsc() {
         !index_dts.contains("export { CompositionTarget }"),
         "index.d.ts must not export ambiguous short name:\n{index_dts}"
     );
+    assert!(
+        !index_dts.contains("Composable"),
+        "index.d.ts must not leak internal composable helper identifiers:\n{index_dts}"
+    );
 
     fs::write(
         tmp.path().join("multipass-consumer.ts"),

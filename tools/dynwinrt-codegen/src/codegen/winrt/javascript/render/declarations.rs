@@ -567,6 +567,7 @@ fn render_class_dts(
             out.push_str("    dispose(): void;\n");
         }
         out.push_str("}\n");
+        out.push_str(&format!("export type {{ {composable_ident} }};\n"));
         out.push_str(&format!(
             "export declare namespace {} {{\n    export type Composable = {composable_ident};\n}}\n",
             class.name

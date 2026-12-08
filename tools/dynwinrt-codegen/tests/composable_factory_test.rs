@@ -5922,10 +5922,22 @@ fn flat_class_winui_hierarchy_subtyping_and_composable_subclassing_pass_strict_t
         ));
         if class.name == "FrameworkElement" {
             dts.push_str("\nexport { FrameworkElement as XamlFrameworkElement };\n");
+        } else if class.name == "Button" {
+            dts.push_str("\nexport { Button as XamlControlsButton };\n");
+        } else if class.name == "CompositionBrush" {
+            dts.push_str("\nexport { CompositionBrush as CompBrushAlias };\n");
         }
         std::fs::write(tmp.path().join(format!("{}.d.ts", class.name)), &dts).unwrap();
         index_lines.push_str(&format!("export {{ {0} }} from './{0}.js';\n", class.name));
     }
+    index_lines.push_str("export { XamlControlsButton } from './Button.js';\n");
+    index_lines.push_str("export { CompBrushAlias } from './CompositionBrush.js';\n");
+    assert!(
+        !index_lines.contains("__ButtonComposable")
+            && !index_lines.contains("__CompositionBrushComposable")
+            && !index_lines.contains("__FrameworkElementComposable"),
+        "root index.d.ts must never re-export internal composable helper classes"
+    );
     std::fs::write(tmp.path().join("index.d.ts"), &index_lines).unwrap();
 
     std::fs::write(
@@ -6185,13 +6197,28 @@ void BadOverride;
     )
     .unwrap();
 
-    // Consumer exported declarations test (`declaration: true`) to ensure no TS4023/TS4020.
+    // Consumer exported declarations test (`declaration: true`) to ensure no TS4023/TS4020/TS4094/TS4118,
+    // including colliding composable classes (both non-IClosable and IClosable) with `export { Name as Alias };`.
     std::fs::write(
         tmp.path().join("exported-api.ts"),
-        r#"import { Brush, Button, DependencyObject, FrameworkElement, SolidColorBrush } from './index.js';
+        r#"import {
+  Brush,
+  Button,
+  CompBrushAlias,
+  DependencyObject,
+  FrameworkElement,
+  SolidColorBrush,
+  XamlControlsButton,
+} from './index.js';
+import { Button as SubpathButton, XamlControlsButton as SubpathAliasButton } from './Button.js';
+import { CompositionBrush as SubpathCompBrush, CompBrushAlias as SubpathCompBrushAlias } from './CompositionBrush.js';
 
 export const sharedButton = new Button();
+export const sharedAliasButton = new XamlControlsButton();
+export const sharedSubpathButton = new SubpathButton();
+export const sharedSubpathAliasButton = new SubpathAliasButton();
 export const sharedFactoryButton = Button.createInstance(null);
+export const sharedAliasFactoryButton = XamlControlsButton.createInstance(null);
 export const sharedBrush: Brush = new SolidColorBrush();
 export function toDependencyObject(b: Brush): DependencyObject {
   return b;
@@ -6201,6 +6228,23 @@ export class ExportedPanel extends FrameworkElement {
     return super.measureOverride(availableSize);
   }
 }
+export class ExportedCollidedButton extends XamlControlsButton {
+  protected override onApplyTemplate(): void {
+    super.onApplyTemplate();
+  }
+}
+export class ExportedClosableCollided extends CompBrushAlias {
+  constructor() {
+    super();
+  }
+  protected override onPropertyChanged(propertyName: string): void {
+    super.onPropertyChanged(propertyName);
+  }
+}
+export const sharedClosableSub = new ExportedClosableCollided();
+export const sharedClosableFactory = CompBrushAlias.createInstance(null);
+export const sharedSubpathClosableFactory = SubpathCompBrush.createInstance(null);
+export const sharedSubpathClosableAliasFactory = SubpathCompBrushAlias.createInstance(null);
 "#,
     )
     .unwrap();
@@ -6497,30 +6541,45 @@ fn composable_internal_helper_names_avoid_struct_and_type_collisions() {
     assert!(
         widget_dts.contains("export interface __WidgetComposable {")
             && widget_dts
-                .contains("declare class __WidgetComposable_1 extends __WidgetMembers_1 {"),
+                .contains("declare class __WidgetComposable_1 extends __WidgetMembers_1 {")
+            && widget_dts.contains("export type { __WidgetComposable_1 };"),
         "internal helper identifiers must disambiguate when structs share the same name:\n{widget_dts}"
     );
     assert!(
         closable_dts.contains("export interface __ClosableWidgetInstance {")
-            && closable_dts.contains("interface __ClosableWidgetInstance_1 {"),
+            && closable_dts.contains("interface __ClosableWidgetInstance_1 {")
+            && closable_dts.contains("export type { __ClosableWidgetComposable };"),
         "internal instance helper identifier must disambiguate when a struct shares its name:\n{closable_dts}"
     );
 
+    let mut widget_dts_aliased = widget_dts.clone();
+    widget_dts_aliased.push_str("\nexport { Widget as ContosoWidget };\n");
+    let mut closable_dts_aliased = closable_dts.clone();
+    closable_dts_aliased.push_str("\nexport { ClosableWidget as ContosoClosableWidget };\n");
+
     let tmp = support::TempDir::new("composable-internal-ident-collision");
     support::write_winrt_runtime_stub(tmp.path());
-    std::fs::write(tmp.path().join("Widget.d.ts"), &widget_dts).unwrap();
-    std::fs::write(tmp.path().join("ClosableWidget.d.ts"), &closable_dts).unwrap();
+    std::fs::write(tmp.path().join("Widget.d.ts"), &widget_dts_aliased).unwrap();
+    std::fs::write(
+        tmp.path().join("ClosableWidget.d.ts"),
+        &closable_dts_aliased,
+    )
+    .unwrap();
     std::fs::write(tmp.path().join("IClosable.d.ts"), &iclosable_dts).unwrap();
     std::fs::write(
         tmp.path().join("consumer.ts"),
-        r#"import { Widget, __WidgetComposable, __WidgetMembers } from './Widget.js';
-import { ClosableWidget, __ClosableWidgetInstance } from './ClosableWidget.js';
+        r#"import { Widget, ContosoWidget, __WidgetComposable, __WidgetMembers } from './Widget.js';
+import { ClosableWidget, ContosoClosableWidget, __ClosableWidgetInstance } from './ClosableWidget.js';
 
-class SubWidget extends Widget {
+export class SubWidget extends ContosoWidget {
   protected override onMeasure(): void {
     super.onMeasure();
   }
 }
+
+export const exportedWidget = new Widget();
+export const exportedAliasedWidget = new ContosoWidget();
+export const exportedClosableWidget = new ContosoClosableWidget();
 
 using w = Widget.createInstance(null);
 const s1: __WidgetComposable = w.readComposableStruct();
@@ -6544,12 +6603,14 @@ void [s1.value, s2.flag, s3.code];
             "moduleResolution": "Node16",
             "strict": true,
             "noImplicitOverride": true,
-            "noEmit": true,
+            "declaration": true,
+            "emitDeclarationOnly": true,
+            "outDir": "./decl-out",
             "skipLibCheck": false,
             "types": []
         },
         "include": ["globals.d.ts", "*.d.ts", "consumer.ts"],
-        "exclude": ["node_modules"]
+        "exclude": ["node_modules", "decl-out"]
     });
     let tsconfig_path = tmp.path().join("tsconfig.json");
     std::fs::write(
@@ -6558,7 +6619,7 @@ void [s1.value, s2.flag, s3.code];
     )
     .unwrap();
     let output = support::tsc_command(&tsc)
-        .args(["--noEmit", "-p"])
+        .args(["-p"])
         .arg(&tsconfig_path)
         .current_dir(tmp.path())
         .output()
