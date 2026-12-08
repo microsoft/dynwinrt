@@ -518,10 +518,11 @@ def _dynwinrt_is_fold_ambiguous(value):
 class WinRTTimeSpan(_timedelta):
     '''A ``datetime.timedelta`` subclass preserving exact signed 64-bit WinRT 100ns ticks.
 
-    Arithmetic on ``WinRTTimeSpan`` stays tick-exact and raises ``OverflowError``
-    if the result exceeds signed 64-bit ticks. Because CPython's ``datetime``
-    handles ``timedelta`` subclasses directly, use ``WinRTDateTime.from_datetime(dt) +/- ts``
-    (or ``.duration`` ticks) when exact 100ns arithmetic with a plain ``datetime`` is needed.
+    Addition, subtraction, and unary operations (``+``, ``-``, ``abs``) on ``WinRTTimeSpan``
+    stay tick-exact and raise ``OverflowError`` if the result exceeds signed 64-bit ticks.
+    Because CPython's ``datetime`` handles ``timedelta`` subclasses directly, use
+    ``WinRTDateTime.from_datetime(dt) +/- ts`` (or ``.duration`` ticks) when exact 100ns
+    arithmetic with a plain ``datetime`` is needed.
     '''
     __slots__ = ('_duration',)
 

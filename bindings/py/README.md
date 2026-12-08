@@ -727,11 +727,11 @@ remain intact. Boxed values map to Python values:
   `WinRTDateTime` (`datetime` subclass with `.universal_time` and
   `.out_of_range`) or `WinRTTimeSpan` (`timedelta` subclass with `.duration`)
   so reading WinRT sentinels never crashes and round-trips exact 100ns ticks.
-  `WinRTTimeSpan` arithmetic raises `OverflowError` if the result exceeds
-  signed 64-bit ticks; because CPython's `datetime` accepts `timedelta`
-  subclasses directly, use `WinRTDateTime.from_datetime(dt) ± ts` (or
-  `.universal_time`/`.duration` ticks) for exact 100ns arithmetic with a plain
-  `datetime`;
+  `WinRTTimeSpan` addition, subtraction, and unary operations (`+`, `-`, `abs`)
+  raise `OverflowError` if the result exceeds signed 64-bit ticks; because
+  CPython's `datetime` accepts `timedelta` subclasses directly, use
+  `WinRTDateTime.from_datetime(dt) ± ts` (or `.universal_time`/`.duration`
+  ticks) for exact 100ns arithmetic with a plain `datetime`;
 - `Point`, `Size` and `Rect` use the immutable `dynwinrt.values` types;
 - `UInt8Array` uses `bytes`, other arrays use lists, and `InspectableArray`
   elements are unboxed recursively by the same rules.
