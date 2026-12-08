@@ -475,6 +475,16 @@ Generated JavaScript/TypeScript projections support WinRT composable runtime
 classes (`[Composable(..., Public | Protected)]`) and `[Overridable]` virtual
 interfaces:
 
+- **Structural subtyping across flat WinRT hierarchies**: Generated JS/TS
+  classes are flat (they do not `extends` their WinRT base class). To keep
+  every subclass (sealed, non-composable, composable, or `IClosable`)
+  structurally assignable to every composable ancestor in TypeScript, `.d.ts`
+  for composable classes emits a structural public instance type
+  (`export interface Name`, or `export type Name = __NameInstance & _WinRtDisposable`
+  when `IClosable`) separately from the composable subclassing constructor
+  (`export declare const Name: typeof __NameComposable`, which carries
+  `protected` constructor/override signatures and composable `dispose()` /
+  `[Symbol.dispose]()`).
 - **Protected constructors (`ProtectedComposition`)** emit `protected constructor(...)`
   in `.d.ts` (blocking direct `new Base()` at compile time) and throw `TypeError`
   at runtime when `new.target === Base`, while allowing subclasses to invoke

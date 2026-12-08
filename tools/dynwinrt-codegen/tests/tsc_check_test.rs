@@ -297,3 +297,275 @@ void required;
         "expected strictNullChecks error (TS2322), got:\n{diagnostics}"
     );
 }
+
+#[test]
+fn real_xaml_hierarchy_flat_class_subtyping_and_composable_subclassing_pass_strict_tsc() {
+    let Some(windows_winmd) = support::resolve_windows_winmd() else {
+        return;
+    };
+    let Some(tsc) = support::resolve_tsc() else {
+        return;
+    };
+
+    let exe = env!("CARGO_BIN_EXE_dynwinrt-codegen");
+    let tmp = support::TempDir::new("tsc-xaml-hierarchy");
+    let classes = [
+        "Windows.UI.Xaml.DependencyObject",
+        "Windows.UI.Xaml.UIElement",
+        "Windows.UI.Xaml.FrameworkElement",
+        "Windows.UI.Xaml.Controls.TextBlock",
+        "Windows.UI.Xaml.Controls.Button",
+        "Windows.UI.Xaml.Controls.Panel",
+        "Windows.UI.Xaml.Controls.StackPanel",
+        "Windows.UI.Xaml.Media.Brush",
+        "Windows.UI.Xaml.Media.SolidColorBrush",
+        "Windows.UI.Xaml.Automation.AutomationProperties",
+    ]
+    .join(",");
+
+    let output = Command::new(exe)
+        .args([
+            "generate",
+            "--lang",
+            "js",
+            "--class-name",
+            &classes,
+            "--output",
+        ])
+        .arg(tmp.path())
+        .arg("--winmd")
+        .arg(&windows_winmd)
+        .output()
+        .expect("spawn dynwinrt-codegen");
+    assert!(
+        output.status.success(),
+        "codegen failed for Windows.UI.Xaml hierarchy:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    fs::write(
+        tmp.path().join("xaml-hierarchy-consumer.ts"),
+        r#"import {
+  AutomationProperties,
+  Brush,
+  Button,
+  DependencyObject,
+  FrameworkElement,
+  Panel,
+  SolidColorBrush,
+  StackPanel,
+  TextBlock,
+  UIElement,
+} from './index.js';
+import { disposeComposition } from './lifetime.js';
+
+const tb = new TextBlock();
+const btn = new Button();
+const brush = new SolidColorBrush();
+const sp = new StackPanel();
+
+// Sealed & composable subclasses passed to composable base APIs
+AutomationProperties.setName(tb, 'Hello');
+AutomationProperties.setName(btn, 'Click');
+AutomationProperties.setName(sp, 'Stack');
+AutomationProperties.setName(brush, 'Brush');
+
+tb.foreground = brush;
+btn.foreground = brush;
+btn.background = brush;
+sp.children.append(tb);
+sp.children.append(btn);
+
+const asBrush: Brush = brush;
+const asFe1: FrameworkElement = tb;
+const asFe2: FrameworkElement = btn;
+const asFe3: FrameworkElement = sp;
+const asUi1: UIElement = tb;
+const asUi2: UIElement = btn;
+const asDep1: DependencyObject = tb;
+const asDep2: DependencyObject = btn;
+const asDep3: DependencyObject = brush;
+const asDep4: DependencyObject = asUi1;
+void [asBrush, asFe1, asFe2, asFe3, asUi1, asUi2, asDep1, asDep2, asDep3, asDep4];
+
+class CustomPanel extends Panel {
+  constructor() {
+    super();
+  }
+
+  protected override measureOverride(availableSize: { width: number; height: number }): { width: number; height: number } {
+    return super.measureOverride(availableSize);
+  }
+}
+
+const custom = new CustomPanel();
+sp.children.append(custom);
+AutomationProperties.setName(custom, 'Custom');
+disposeComposition(custom);
+custom.dispose();
+
+{
+  using _uBtn = new Button();
+  using _uPanel = new CustomPanel();
+  void [_uBtn, _uPanel];
+}
+
+// @ts-expect-error Protected composable constructor cannot be called directly.
+new DependencyObject();
+// @ts-expect-error Protected composable constructor cannot be called directly.
+new FrameworkElement();
+// @ts-expect-error Protected composable constructor cannot be called directly.
+new Brush();
+// @ts-expect-error Sealed non-IClosable TextBlock cannot be used with `using`.
+{ using _badTb = new TextBlock(); void _badTb; }
+// @ts-expect-error Sealed non-IClosable SolidColorBrush cannot be used with `using`.
+{ using _badBrush = new SolidColorBrush(); void _badBrush; }
+// @ts-expect-error Overridable method is not callable on public FrameworkElement type.
+asFe2.measureOverride({ width: 1, height: 2 });
+"#,
+    )
+    .expect("write xaml-hierarchy-consumer.ts");
+
+    support::write_winrt_runtime_stub(tmp.path());
+    let tsconfig = tmp.path().join("tsconfig.xaml.json");
+    fs::write(
+        &tsconfig,
+        r#"{
+  "compilerOptions": {
+    "target": "ESNext",
+    "lib": ["ESNext", "ESNext.Disposable", "DOM"],
+    "module": "Node16",
+    "moduleResolution": "Node16",
+    "strict": true,
+    "noImplicitOverride": true,
+    "noEmit": true,
+    "skipLibCheck": false,
+    "types": []
+  },
+  "include": ["globals.d.ts", "lifetime.d.ts", "index.d.ts", "windows/**/*.d.ts", "xaml-hierarchy-consumer.ts"]
+}"#,
+    )
+    .expect("write xaml tsconfig");
+    let tsc_out = support::tsc_command(&tsc)
+        .args(["--noEmit", "-p"])
+        .arg(&tsconfig)
+        .current_dir(tmp.path())
+        .output()
+        .expect("spawn tsc");
+    assert!(
+        tsc_out.status.success(),
+        "strict tsc failed on real Windows.UI.Xaml hierarchy!\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&tsc_out.stdout),
+        String::from_utf8_lossy(&tsc_out.stderr)
+    );
+}
+
+#[test]
+fn two_pass_incremental_cross_namespace_collision_passes_strict_tsc() {
+    let Some(windows_winmd) = support::resolve_windows_winmd() else {
+        return;
+    };
+    let Some(tsc) = support::resolve_tsc() else {
+        return;
+    };
+
+    let exe = env!("CARGO_BIN_EXE_dynwinrt-codegen");
+    let tmp = support::TempDir::new("tsc-multipass-collision");
+
+    // Pass 1: Windows.UI.Composition.CompositionTarget (no collision yet)
+    let pass1 = Command::new(exe)
+        .args([
+            "generate",
+            "--lang",
+            "js",
+            "--namespace",
+            "Windows.UI.Composition",
+            "--class-name",
+            "CompositionTarget",
+            "--output",
+        ])
+        .arg(tmp.path())
+        .arg("--winmd")
+        .arg(&windows_winmd)
+        .output()
+        .expect("spawn dynwinrt-codegen pass 1");
+    assert!(
+        pass1.status.success(),
+        "Pass 1 codegen failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&pass1.stdout),
+        String::from_utf8_lossy(&pass1.stderr)
+    );
+
+    // Pass 2: Windows.UI.Xaml.Media.CompositionTarget into the SAME --output directory
+    let pass2 = Command::new(exe)
+        .args([
+            "generate",
+            "--lang",
+            "js",
+            "--namespace",
+            "Windows.UI.Xaml.Media",
+            "--class-name",
+            "CompositionTarget",
+            "--output",
+        ])
+        .arg(tmp.path())
+        .arg("--winmd")
+        .arg(&windows_winmd)
+        .output()
+        .expect("spawn dynwinrt-codegen pass 2");
+    assert!(
+        pass2.status.success(),
+        "Pass 2 incremental collision codegen failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&pass2.stdout),
+        String::from_utf8_lossy(&pass2.stderr)
+    );
+
+    let index_dts = fs::read_to_string(tmp.path().join("index.d.ts")).expect("read index.d.ts");
+    assert!(
+        index_dts.contains(
+            "export { UICompositionCompositionTarget } from './windows/ui/composition/CompositionTarget.js';"
+        ),
+        "index.d.ts missing retained colliding export:\n{index_dts}"
+    );
+    assert!(
+        index_dts.contains(
+            "export { UIXamlMediaCompositionTarget } from './windows/ui/xaml/media/CompositionTarget.js';"
+        ),
+        "index.d.ts missing new colliding export:\n{index_dts}"
+    );
+    assert!(
+        !index_dts.contains("export { CompositionTarget }"),
+        "index.d.ts must not export ambiguous short name:\n{index_dts}"
+    );
+
+    fs::write(
+        tmp.path().join("multipass-consumer.ts"),
+        r#"import {
+  UICompositionCompositionTarget,
+  UIXamlMediaCompositionTarget,
+} from './index.js';
+import {
+  CompositionTarget as CompSubpathTarget,
+  UICompositionCompositionTarget as CompSubpathQualified,
+} from './windows/ui/composition/CompositionTarget.js';
+import {
+  CompositionTarget as XamlSubpathTarget,
+  UIXamlMediaCompositionTarget as XamlSubpathQualified,
+} from './windows/ui/xaml/media/CompositionTarget.js';
+
+declare const compTarget: UICompositionCompositionTarget;
+const sameComp1: CompSubpathTarget = compTarget;
+const sameComp2: CompSubpathQualified = sameComp1;
+const _comment: string = sameComp2.comment;
+
+const xamlOnRendered: typeof UIXamlMediaCompositionTarget.onRendered = XamlSubpathTarget.onRendered;
+const xamlOnRendering: typeof XamlSubpathQualified.onRendering = UIXamlMediaCompositionTarget.onRendering;
+void [_comment, xamlOnRendered, xamlOnRendering];
+"#,
+    )
+    .expect("write multipass-consumer.ts");
+
+    support::write_winrt_runtime_stub(tmp.path());
+    support::run_strict_tsc(&tsc, tmp.path());
+}

@@ -3395,19 +3395,25 @@ fn load_effective_generation_plan(
             continue;
         };
         if target.identity.kind == javascript::JavaScriptTypeKind::Struct {
+            let mut removed_native_struct = false;
             if target.collides {
-                module
+                let removed_pack = module
                     .public_exports
                     .remove(&format!("pack{}", target.identity.name));
-                module
+                let removed_unpack = module
                     .public_exports
                     .remove(&format!("unpack{}", target.identity.name));
-                module.public_type_exports.remove(&target.identity.name);
+                let _ = module.public_type_exports.remove(&target.identity.name);
+                removed_native_struct = removed_pack
+                    && removed_unpack
+                    && target.previous_projected_name.as_deref()
+                        == Some(target.identity.name.as_str());
             }
-            let retained_struct_alias = target.compatibility_aliases.iter().any(|alias| {
-                module.public_exports.contains(&format!("pack{alias}"))
-                    || module.public_type_exports.contains(alias)
-            });
+            let retained_struct_alias = removed_native_struct
+                || target.compatibility_aliases.iter().any(|alias| {
+                    module.public_exports.contains(&format!("pack{alias}"))
+                        || module.public_type_exports.contains(alias)
+                });
             for alias in &target.compatibility_aliases {
                 module.public_exports.remove(&format!("pack{alias}"));
                 module.public_exports.remove(&format!("unpack{alias}"));
@@ -3437,13 +3443,17 @@ fn load_effective_generation_plan(
             module.compatibility_aliases = target.compatibility_aliases.clone();
             continue;
         }
-        if target.collides {
-            module.public_exports.remove(&target.identity.name);
-        }
-        let retained_projected_alias = target
-            .compatibility_aliases
-            .iter()
-            .any(|alias| module.public_exports.contains(alias));
+        let removed_native = if target.collides {
+            module.public_exports.remove(&target.identity.name)
+        } else {
+            false
+        };
+        let retained_projected_alias = (removed_native
+            && target.previous_projected_name.as_deref() == Some(target.identity.name.as_str()))
+            || target
+                .compatibility_aliases
+                .iter()
+                .any(|alias| module.public_exports.contains(alias));
         for alias in &target.compatibility_aliases {
             module.public_exports.remove(alias);
         }
@@ -9443,6 +9453,246 @@ mod tests {
                 .into_iter()
                 .map(str::to_string)
                 .collect()
+        );
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn incremental_javascript_first_collision_promotes_retained_non_colliding_class() {
+        let mut windows_target = synthetic_javascript_class(
+            "Windows.UI.Composition",
+            "11111111-1111-1111-1111-111111111111",
+        );
+        windows_target.name = "CompositionTarget".into();
+        windows_target.full_name = "Windows.UI.Composition.CompositionTarget".into();
+        windows_target.default_interface.as_mut().unwrap().name = "ICompositionTarget".into();
+
+        let mut xaml_target = synthetic_javascript_class(
+            "Microsoft.UI.Xaml.Media",
+            "22222222-2222-2222-2222-222222222222",
+        );
+        xaml_target.name = "CompositionTarget".into();
+        xaml_target.full_name = "Microsoft.UI.Xaml.Media.CompositionTarget".into();
+        xaml_target.default_interface.as_mut().unwrap().name = "IXamlCompositionTarget".into();
+
+        let unrelated =
+            synthetic_javascript_class("Contoso", "33333333-3333-3333-3333-333333333333");
+
+        let output = test_directory("javascript-first-collision-retained-class");
+
+        // Pass 1: single non-colliding CompositionTarget
+        assert!(
+            generate_test_javascript_stage(&output, std::slice::from_ref(&windows_target))
+                .unwrap()
+                .is_empty()
+        );
+        let pass1_index = fs::read_to_string(output.join("index.d.ts")).unwrap();
+        assert!(
+            pass1_index.contains(
+                "export { CompositionTarget } from './windows/ui/composition/CompositionTarget.js';"
+            ),
+            "{pass1_index}"
+        );
+
+        // Pass 2: introduce cross-namespace short-name collision on retained module
+        let renames =
+            generate_test_javascript_stage(&output, std::slice::from_ref(&xaml_target)).unwrap();
+        assert_eq!(renames.len(), 1);
+        assert_eq!(renames[0].identity.namespace, "Windows.UI.Composition");
+        assert_eq!(renames[0].projected_name, "CompositionTarget");
+
+        let retained_js =
+            fs::read_to_string(output.join("windows/ui/composition/CompositionTarget.js")).unwrap();
+        let retained_dts =
+            fs::read_to_string(output.join("windows/ui/composition/CompositionTarget.d.ts"))
+                .unwrap();
+        assert!(
+            retained_js.contains("exports.CompositionTarget = CompositionTarget;")
+                && retained_js.contains(
+                    "exports.UICompositionCompositionTarget = exports.CompositionTarget;"
+                ),
+            "{retained_js}"
+        );
+        assert!(
+            retained_dts
+                .contains("export { CompositionTarget as UICompositionCompositionTarget };"),
+            "{retained_dts}"
+        );
+
+        let new_js =
+            fs::read_to_string(output.join("microsoft/ui/xaml/media/CompositionTarget.js"))
+                .unwrap();
+        let new_dts =
+            fs::read_to_string(output.join("microsoft/ui/xaml/media/CompositionTarget.d.ts"))
+                .unwrap();
+        assert!(
+            new_js.contains("exports.CompositionTarget = XamlMediaCompositionTarget;"),
+            "{new_js}"
+        );
+        assert!(
+            new_dts.contains("export { XamlMediaCompositionTarget as CompositionTarget };"),
+            "{new_dts}"
+        );
+
+        let pass2_index = fs::read_to_string(output.join("index.d.ts")).unwrap();
+        assert!(
+            pass2_index.contains(
+                "export { UICompositionCompositionTarget } from './windows/ui/composition/CompositionTarget.js';"
+            ),
+            "{pass2_index}"
+        );
+        assert!(
+            pass2_index.contains(
+                "export { XamlMediaCompositionTarget } from './microsoft/ui/xaml/media/CompositionTarget.js';"
+            ),
+            "{pass2_index}"
+        );
+        assert!(
+            !pass2_index.contains("export { CompositionTarget }"),
+            "root barrel must not re-export ambiguous short name:\n{pass2_index}"
+        );
+
+        // Pass 3: subsequent incremental pass must validate retained inventory cleanly
+        assert!(
+            generate_test_javascript_stage(&output, std::slice::from_ref(&unrelated))
+                .unwrap()
+                .is_empty()
+        );
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn incremental_javascript_first_collision_promotes_retained_non_colliding_struct() {
+        let contoso_point = javascript::JavaScriptTypeIdentity::new(
+            "Contoso",
+            "Point",
+            javascript::JavaScriptTypeKind::Struct,
+        );
+        let windows_point = javascript::JavaScriptTypeIdentity::new(
+            "Windows.Foundation",
+            "Point",
+            javascript::JavaScriptTypeKind::Struct,
+        );
+        let previous = javascript::JavaScriptTypeLayoutRecord::new(
+            contoso_point.clone(),
+            "Point",
+            "struct(Contoso.Point)",
+        );
+        let context = javascript::create_javascript_projection_context_with_records(
+            [contoso_point, windows_point],
+            [previous.clone()],
+            "@microsoft/dynwinrt",
+        )
+        .unwrap();
+
+        let output = test_directory("javascript-first-collision-retained-struct");
+        let js = output.join("contoso/Point.js");
+        let dts = output.join("contoso/Point.d.ts");
+        fs::create_dir_all(js.parent().unwrap()).unwrap();
+        fs::write(
+            &js,
+            "// Generated by dynwinrt-codegen — do not edit\n\
+             exports.packPoint = packPoint;\n\
+             exports.unpackPoint = unpackPoint;\n\
+             exports.Point_Type = Point_Type;\n",
+        )
+        .unwrap();
+        fs::write(
+            &dts,
+            "// Generated by dynwinrt-codegen — do not edit\n\
+             export interface Point { x: number; }\n\
+             export declare function packPoint(v: Point): unknown;\n\
+             export declare function unpackPoint(v: unknown): Point;\n\
+             export declare const Point_Type: unknown;\n",
+        )
+        .unwrap();
+        fs::write(
+            output.join("index.d.ts"),
+            "// Generated by dynwinrt-codegen — do not edit\n\
+             export { packPoint, unpackPoint } from './contoso/Point.js';\n\
+             export type { Point } from './contoso/Point.js';\n",
+        )
+        .unwrap();
+
+        let plan = load_effective_generation_plan(&context, &output, &HashSet::new()).unwrap();
+        write_retained_javascript_projected_aliases(&context, &output, &[previous]).unwrap();
+
+        let retained = &plan.modules["contoso/Point"];
+        assert_eq!(
+            retained.public_exports,
+            ["packContosoPoint", "unpackContosoPoint"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        );
+        assert_eq!(
+            retained.public_type_exports,
+            ["ContosoPoint"].into_iter().map(str::to_string).collect()
+        );
+        assert!(
+            fs::read_to_string(&js)
+                .unwrap()
+                .contains("exports.packContosoPoint = exports.packPoint;")
+        );
+        assert!(
+            fs::read_to_string(&dts)
+                .unwrap()
+                .contains("export type ContosoPoint = Point;")
+        );
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn retained_already_colliding_module_with_tampered_native_index_fails_closed() {
+        let windows = javascript::JavaScriptTypeIdentity::new(
+            "Windows.Foundation",
+            "Widget",
+            javascript::JavaScriptTypeKind::Class,
+        );
+        let contoso = javascript::JavaScriptTypeIdentity::new(
+            "Contoso",
+            "Widget",
+            javascript::JavaScriptTypeKind::Class,
+        );
+        let previous = javascript::JavaScriptTypeLayoutRecord::new(
+            windows.clone(),
+            "FoundationWidget",
+            "type",
+        );
+        let context = javascript::create_javascript_projection_context_with_records(
+            [windows, contoso],
+            [previous],
+            "@microsoft/dynwinrt",
+        )
+        .unwrap();
+        let output = test_directory("javascript-tampered-native-index");
+        let js = output.join("windows/foundation/Widget.js");
+        let dts = output.join("windows/foundation/Widget.d.ts");
+        fs::create_dir_all(js.parent().unwrap()).unwrap();
+        fs::write(
+            &js,
+            "// Generated by dynwinrt-codegen — do not edit\nexports.FoundationWidget = FoundationWidget;\n",
+        )
+        .unwrap();
+        fs::write(
+            &dts,
+            "// Generated by dynwinrt-codegen — do not edit\nexport declare class FoundationWidget {}\n",
+        )
+        .unwrap();
+        // Tampered index exports bare `Widget` even though previous_projected_name was already `FoundationWidget`.
+        fs::write(
+            output.join("index.d.ts"),
+            "// Generated by dynwinrt-codegen — do not edit\n\
+             export { Widget } from './windows/foundation/Widget.js';\n",
+        )
+        .unwrap();
+
+        let err = load_effective_generation_plan(&context, &output, &HashSet::new())
+            .err()
+            .expect("tampered index for already-colliding retained module must fail closed");
+        assert!(
+            err.contains("does not export its projected type `FoundationWidget`"),
+            "{err}"
         );
         fs::remove_dir_all(output).unwrap();
     }
