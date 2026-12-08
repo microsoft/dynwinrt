@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+import vm from 'node:vm'
 import test, { type ExecutionContext } from 'ava'
 import {
   DynWinRtArray,
@@ -451,6 +452,186 @@ test('IBuffer withByteView provides zero-copy read/write, detaches on exit, and 
   })
   const nonBuf = own(t, DynWinRtValue.u8Value(1))
   t.throws(() => nonBuf.withByteView(() => {}))
+})
+
+test('IMemoryBuffer and IMemoryBufferReference withByteView share storage and enforce close guards', (t) => {
+  const factoryIid = WinGuid.parse('fbc4dd2b-245b-11e4-af98-689423260cf8')
+  const memoryBufferIid = WinGuid.parse('fbc4dd2a-245b-11e4-af98-689423260cf8')
+  const closableIid = WinGuid.parse('30d5a829-7fa4-4026-83bb-d75bae4ea99e')
+
+  const createMemoryBuffer = DynWinRtType.registerInterface('IMemoryBufferFactoryByteViewTest', factoryIid)
+    .addMethod('Create', new DynWinRtMethodSig().addIn(DynWinRtType.u32()).addOut(DynWinRtType.object()))
+    .method(6)
+  const createReference = DynWinRtType.registerInterface('IMemoryBufferByteViewTest', memoryBufferIid)
+    .addMethod('CreateReference', new DynWinRtMethodSig().addOut(DynWinRtType.object()))
+    .method(6)
+  const closableClose = DynWinRtType.registerInterface('IClosableByteViewTest', closableIid)
+    .addMethod('Close', new DynWinRtMethodSig())
+    .method(6)
+
+  const activationFactory = own(t, DynWinRtValue.activationFactory('Windows.Foundation.MemoryBuffer'))
+  const factory = own(t, activationFactory.cast(factoryIid))
+  const mb = own(t, createMemoryBuffer.invoke(factory, [own(t, DynWinRtValue.u32(16))]))
+  const mbView = own(t, mb.cast(memoryBufferIid))
+  const mbClosable = own(t, mb.cast(closableIid))
+  const ref = own(t, createReference.invoke(mbView, []))
+  const refClosable = own(t, ref.cast(closableIid))
+
+  // Zero-copy write via IMemoryBuffer is immediately visible via IMemoryBufferReference.
+  let leakedMb: Uint8Array | undefined
+  const total = mb.withByteView((view) => {
+    leakedMb = view
+    t.is(view.byteLength, 16)
+    view[0] = 0xde
+    view[15] = 0xad
+    // IClosable::Close() on the MemoryBuffer must fail closed while leased.
+    t.throws(() => closableClose.invoke(mbClosable, []), { message: /active|in use|memory buffer/i })
+    return view[0] + view[15]
+  })
+  t.is(total, 0xde + 0xad)
+  t.true((leakedMb!.buffer as ArrayBuffer).detached)
+
+  // IMemoryBufferReference.withByteView() sees the written bytes and blocks Close() on BOTH ref and parent mb!
+  let leakedRef: Uint8Array | undefined
+  const observed = ref.withByteView((view) => {
+    leakedRef = view
+    t.is(view.byteLength, 16)
+    t.is(view[0], 0xde)
+    t.is(view[15], 0xad)
+    view[1] = 0x42
+    t.throws(() => closableClose.invoke(refClosable, []), { message: /active|in use|memory buffer/i })
+    t.throws(() => closableClose.invoke(mbClosable, []), { message: /active|in use|memory buffer/i })
+    return view[1]
+  })
+  t.is(observed, 0x42)
+  t.true((leakedRef!.buffer as ArrayBuffer).detached)
+
+  // Verify the write via ref persisted back to mb.
+  t.is(mb.withByteView((view) => view[1]), 0x42)
+
+  // Fast-path getObj() on IMemoryBuffer::CreateReference must also attach the parent
+  // close guard so ref.withByteView() blocks parent mb.close().
+  const refViaGetObj = own(t, createReference.getObj(mbView))
+  const refViaGetObjClosable = own(t, refViaGetObj.cast(closableIid))
+  const observedViaGetObj = refViaGetObj.withByteView((view) => {
+    t.is(view[0], 0xde)
+    t.is(view[1], 0x42)
+    t.throws(() => closableClose.invoke(refViaGetObjClosable, []), {
+      message: /active|in use|memory buffer/i,
+    })
+    t.throws(() => closableClose.invoke(mbClosable, []), {
+      message: /active|in use|memory buffer/i,
+    })
+    return view[1]
+  })
+  t.is(observedViaGetObj, 0x42)
+  closableClose.invoke(refViaGetObjClosable, [])
+
+  // Callback exceptions preserve the original Error, detach, and release the close guard.
+  const sentinel = new TypeError('memory buffer view boom')
+  let leakedOnThrow: Uint8Array | undefined
+  const thrown = t.throws(() =>
+    ref.withByteView((view) => {
+      leakedOnThrow = view
+      throw sentinel
+    }),
+  )
+  t.is(thrown, sentinel)
+  t.true((leakedOnThrow!.buffer as ArrayBuffer).detached)
+
+  // After exit, closing both ref and mb succeeds!
+  closableClose.invoke(refClosable, [])
+  closableClose.invoke(mbClosable, [])
+
+  // Zero-length MemoryBuffer works, detaches on exit, and blocks Close() during callback.
+  const zeroMb = own(t, createMemoryBuffer.invoke(factory, [own(t, DynWinRtValue.u32(0))]))
+  const zeroClosable = own(t, zeroMb.cast(closableIid))
+  let zeroLeaked: Uint8Array | undefined
+  t.is(
+    zeroMb.withByteView((view) => {
+      zeroLeaked = view
+      t.throws(() => closableClose.invoke(zeroClosable, []), { message: /active|in use|memory buffer/i })
+      return view.byteLength
+    }),
+    0,
+  )
+  t.true((zeroLeaked!.buffer as ArrayBuffer).detached)
+  closableClose.invoke(zeroClosable, [])
+
+  // Re-entrant release() inside callback is safe (lease holds its own COM refs).
+  const transient = createMemoryBuffer.invoke(factory, [own(t, DynWinRtValue.u32(4))])
+  const afterRelease = transient.withByteView((view) => {
+    view[0] = 7
+    transient.release()
+    return view[0]
+  })
+  t.is(afterRelease, 7)
+
+  // ArrayBuffer.prototype.transfer() fails closed without UAF.
+  const transferMb = own(t, createMemoryBuffer.invoke(factory, [own(t, DynWinRtValue.u32(4))]))
+  transferMb.withByteView((view) => {
+    view.set([11, 22, 33, 44])
+  })
+  let transferred: ArrayBuffer | undefined
+  t.throws(
+    () =>
+      transferMb.withByteView((view) => {
+        transferred = (view.buffer as ArrayBuffer).transfer()
+      }),
+    { message: /detached or transferred/ },
+  )
+  t.truthy(transferred)
+  t.deepEqual([...new Uint8Array(transferred!)], [11, 22, 33, 44])
+
+  // Async / Promise callbacks are rejected.
+  // @ts-expect-error async callback rejected at compile time
+  t.throws(() => transferMb.withByteView(async () => 1), { message: /synchronous function/ })
+  // @ts-expect-error Promise-returning callback rejected at compile time
+  t.throws(() => transferMb.withByteView(() => Promise.resolve(1)), { message: /Promise\/thenable/ })
+})
+
+test('DynWinRtValue.fromBuffer handles subarrays, Node Buffers, cross-realm Uint8Array, and rejects invalid views', (t) => {
+  // Subarray byteOffset + byteLength accuracy on Uint8Array
+  const backing = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7])
+  const sub = backing.subarray(2, 6)
+  t.deepEqual(own(t, DynWinRtValue.fromBuffer(sub)).toBuffer(), Buffer.from([2, 3, 4, 5]))
+
+  // Pooled Node Buffer and Buffer.subarray
+  const nodeBuf = Buffer.from([10, 20, 30, 40, 50]).subarray(1, 4)
+  t.deepEqual(own(t, DynWinRtValue.fromBuffer(nodeBuf)).toBuffer(), Buffer.from([20, 30, 40]))
+
+  // Cross-realm Uint8Array & cross-realm subarray via node:vm
+  const crossRealm = vm.runInNewContext('new Uint8Array([0xca, 0xfe, 0xba, 0xbe])') as Uint8Array
+  t.deepEqual(own(t, DynWinRtValue.fromBuffer(crossRealm)).toBuffer(), Buffer.from([0xca, 0xfe, 0xba, 0xbe]))
+  const crossRealmSub = vm.runInNewContext(
+    'new Uint8Array(new Uint8Array([9, 8, 7, 6, 5]).buffer, 1, 3)',
+  ) as Uint8Array
+  t.deepEqual(own(t, DynWinRtValue.fromBuffer(crossRealmSub)).toBuffer(), Buffer.from([8, 7, 6]))
+
+  // Empty subarray
+  t.deepEqual(own(t, DynWinRtValue.fromBuffer(backing.subarray(3, 3))).toBuffer(), Buffer.alloc(0))
+
+  // Reject SharedArrayBuffer, detached ArrayBuffer, non-Uint8Array views, and plain arrays
+  const shared = new Uint8Array(new SharedArrayBuffer(4))
+  t.throws(() => DynWinRtValue.fromBuffer(shared), { message: /SharedArrayBuffer/ })
+
+  const ab = new ArrayBuffer(4)
+  const detachedView = new Uint8Array(ab)
+  ab.transfer()
+  t.throws(() => DynWinRtValue.fromBuffer(detachedView), { message: /detached/ })
+
+  t.throws(() => DynWinRtValue.fromBuffer(new Uint8ClampedArray([1, 2]) as unknown as Uint8Array), {
+    message: /Uint8Array/,
+  })
+  t.throws(() => DynWinRtValue.fromBuffer(new Int8Array([1, 2]) as unknown as Uint8Array), {
+    message: /Uint8Array/,
+  })
+  t.throws(() => DynWinRtValue.fromBuffer(new DataView(new ArrayBuffer(4)) as unknown as Uint8Array), {
+    message: /Uint8Array/,
+  })
+  t.throws(() => DynWinRtValue.fromBuffer([1, 2, 3] as unknown as Uint8Array), {
+    message: /Uint8Array/,
+  })
 })
 
 test('toWinrtObject and unboxObject round-trip all 37 PropertyTypes with strict non-guessing rules', (t) => {

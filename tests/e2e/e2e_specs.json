@@ -774,7 +774,18 @@
       "checks": [
         { "kind": "event_callback", "member": "create_reference", "event_name": "Closed", "trigger": "close" },
         { "kind": "closable_context", "member": "context", "args": [32], "langs": ["py"] },
-        { "kind": "memory_buffer_memoryview", "member": "create_reference", "langs": ["py"] }
+        { "kind": "memory_buffer_memoryview", "member": "create_reference", "langs": ["py", "ts"] }
+      ]
+    },
+    {
+      "id": "numerics_standalone_structs",
+      "namespace": "Windows.Foundation.Numerics",
+      "class": "Vector3",
+      "extra_classes": ["Plane"],
+      "langs": ["ts"],
+      "instantiate": { "kind": "none" },
+      "checks": [
+        { "kind": "standalone_struct_roundtrip", "member": "Vector3" }
       ]
     },
     {
