@@ -4014,3 +4014,322 @@ assert.doesNotThrow(() => delegateMod.VoidNotifyHandlerCreate(() => {{}}));
         serde_json::to_string(&delegate_js).unwrap(),
     ));
 }
+
+#[test]
+fn w5_3_object_and_array_property_setters_emit_input_types_and_unwrap_at_runtime() {
+    let widget = ClassMeta {
+        namespace: "Tests.W53".into(),
+        name: "Widget".into(),
+        full_name: "Tests.W53.Widget".into(),
+        default_interface: Some(InterfaceMeta {
+            namespace: "Tests.W53".into(),
+            name: "IWidget".into(),
+            iid: "77770000-0000-0000-0000-000000000001".into(),
+            methods: vec![],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let host = ClassMeta {
+        namespace: "Tests.W53".into(),
+        name: "ContentHost".into(),
+        full_name: "Tests.W53.ContentHost".into(),
+        default_interface: Some(InterfaceMeta {
+            namespace: "Tests.W53".into(),
+            name: "IContentHost".into(),
+            iid: "77770000-0000-0000-0000-000000000002".into(),
+            methods: vec![
+                MethodMeta {
+                    name: "get_Content".into(),
+                    raw_name: "get_Content".into(),
+                    vtable_index: 6,
+                    return_type: Some(TypeMeta::Object),
+                    is_property_getter: true,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "put_Content".into(),
+                    raw_name: "put_Content".into(),
+                    vtable_index: 7,
+                    params: vec![param("value", TypeMeta::Object)],
+                    is_property_setter: true,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "get_Items".into(),
+                    raw_name: "get_Items".into(),
+                    vtable_index: 8,
+                    return_type: Some(TypeMeta::Array(Box::new(TypeMeta::Object))),
+                    is_property_getter: true,
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "put_Items".into(),
+                    raw_name: "put_Items".into(),
+                    vtable_index: 9,
+                    params: vec![param("value", TypeMeta::Array(Box::new(TypeMeta::Object)))],
+                    is_property_setter: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let known = HashSet::from(["Widget".into(), "ContentHost".into()]);
+    let widget_proj = project::project_class(
+        &Default::default(),
+        &widget,
+        &known,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    let host_proj = project::project_class(
+        &Default::default(),
+        &host,
+        &known,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    let host_js = render_js::render(&host_proj);
+    let host_dts = render_dts::render(&host_proj);
+    let widget_dts = render_dts::render(&widget_proj);
+
+    assert!(
+        host_dts.contains("get content(): DynWinRtValue | null;"),
+        "{host_dts}"
+    );
+    assert!(
+        host_dts.contains("set content(value: DynWinRtObjectInput);"),
+        "{host_dts}"
+    );
+    assert!(
+        host_dts.contains("get items(): Array<DynWinRtValue | null>;"),
+        "{host_dts}"
+    );
+    assert!(
+        host_dts.contains("set items(value: DynWinRtObjectInput[]);"),
+        "{host_dts}"
+    );
+
+    // Runtime check: setting projected wrapper, raw DynWinRtValue, and null all work cleanly.
+    run_node(&format!(
+        r#"
+const assert = require('node:assert/strict');
+class MockVal {{
+  constructor(tag) {{ this.tag = tag; }}
+  isNull() {{ return this.tag === 'null'; }}
+  static nullValue() {{ return new MockVal('null'); }}
+}}
+let storedContent = new MockVal('null');
+let storedItems = [];
+const sig = {{ addIn() {{ return this; }}, addOut() {{ return this; }} }};
+const runtime = {{
+  WinGuid: {{ parse: v => v }},
+  DynWinRtType: {{
+    object() {{ return 'obj'; }},
+    arrayType() {{ return 'arr'; }},
+    registerInterface() {{
+      return {{
+        addMethod() {{ return this; }},
+        method(slot) {{
+          if (slot === 6) return {{ getObj() {{ return storedContent; }}, invoke() {{ return storedContent; }} }};
+          if (slot === 7) return {{ invoke(_o, [v]) {{ storedContent = v; }} }};
+          if (slot === 8) return {{ invoke() {{ return {{ asArray: () => ({{ toValues: () => storedItems }}) }}; }} }};
+          if (slot === 9) return {{ invoke(_o, [v]) {{ storedItems = v.items; }} }};
+          throw new Error('unexpected slot ' + slot);
+        }},
+      }};
+    }},
+  }},
+  DynWinRtMethodSig: function() {{ return sig; }},
+  DynWinRtValue: MockVal,
+  DynWinRtArray: {{
+    fromObjectValues(items) {{ return {{ toValue: () => ({{ items }}) }}; }},
+  }},
+}};
+const mod = {{}};
+new Function('exports', 'require', {})(mod, (id) =>
+  id === '@microsoft/dynwinrt' ? runtime : __realLifetime
+);
+const host = Object.assign(Object.create(mod.ContentHost.prototype), {{ _obj: {{}} }});
+const raw = new MockVal('raw-child');
+const projected = {{ _obj: new MockVal('projected-widget') }};
+
+assert.equal(host.content, null);
+host.content = projected;
+assert.equal(host.content, projected._obj);
+host.content = raw;
+assert.equal(host.content, raw);
+host.content = null;
+assert.equal(host.content, null);
+
+host.items = [projected, raw, null];
+assert.deepEqual(host.items, [projected._obj, raw, null]);
+"#,
+        serde_json::to_string(&host_js).unwrap(),
+    ));
+
+    if let Some(tsc) = support::resolve_tsc() {
+        let tmp = support::TempDir::new("w5-3-object-setters");
+        fs::write(tmp.path().join("Widget.d.ts"), &widget_dts).unwrap();
+        fs::write(tmp.path().join("ContentHost.d.ts"), &host_dts).unwrap();
+        fs::write(
+            tmp.path().join("consumer.ts"),
+            r#"import type { DynWinRtObjectInput, DynWinRtValue } from '@microsoft/dynwinrt';
+import { ContentHost } from './ContentHost.js';
+import { Widget } from './Widget.js';
+
+declare const host: ContentHost;
+declare const widget: Widget;
+declare const raw: DynWinRtValue;
+
+const gotContent: DynWinRtValue | null = host.content;
+host.content = widget;
+host.content = raw;
+host.content = null;
+const inputVal: DynWinRtObjectInput = widget;
+host.content = inputVal;
+
+const gotItems: Array<DynWinRtValue | null> = host.items;
+host.items = [widget, raw, null];
+host.items = gotItems;
+
+// @ts-expect-error Object getter is nullable and cannot be assigned directly to DynWinRtValue.
+const nonNullContent: DynWinRtValue = host.content;
+// @ts-expect-error Object setter rejects raw strings.
+host.content = 'raw-string';
+// @ts-expect-error Object setter rejects plain objects without _obj.
+host.content = { notAWinRtObject: true };
+// @ts-expect-error Object[] setter rejects raw string elements.
+host.items = ['bad'];
+
+void [gotContent, nonNullContent];
+"#,
+        )
+        .unwrap();
+        support::write_winrt_runtime_stub(tmp.path());
+        support::run_strict_tsc(&tsc, tmp.path());
+    }
+}
+
+#[test]
+fn w5_3_standalone_structs_in_geolocation_pass_strict_tsc_without_ts2440_or_dead_loaders() {
+    let Some(winmd) = support::resolve_windows_winmd() else {
+        eprintln!("Skipping: Windows.winmd not found");
+        return;
+    };
+
+    let tmp = support::TempDir::new("w5-3-geolocation-ts2440");
+    let out = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(&winmd)
+        .args([
+            "--namespace",
+            "Windows.Devices.Geolocation",
+            "--lang",
+            "js",
+            "--output",
+        ])
+        .arg(tmp.path())
+        .output()
+        .expect("run dynwinrt-codegen on Windows.Devices.Geolocation");
+    assert!(
+        out.status.success(),
+        "Windows.Devices.Geolocation codegen failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert!(
+        tmp.path()
+            .join("windows/devices/geolocation/BasicGeoposition.d.ts")
+            .is_file(),
+        "expected standalone BasicGeoposition.d.ts"
+    );
+
+    // Every generated file referencing BasicGeoposition outside BasicGeoposition.* must NOT
+    // redeclare `export interface BasicGeoposition` inline or emit dead `__get_BasicGeoposition` loaders.
+    let mut checked_parameterized = 0usize;
+    for dir in [
+        tmp.path().join("windows/foundation"),
+        tmp.path().join("windows/foundation/collections"),
+        tmp.path().join("windows/devices/geolocation"),
+    ] {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name == "BasicGeoposition.d.ts" || name == "BasicGeoposition.js" {
+                continue;
+            }
+            if name.ends_with(".d.ts") {
+                let dts = fs::read_to_string(&path).expect("read generated d.ts");
+                assert!(
+                    !dts.contains("export interface BasicGeoposition {"),
+                    "standalone struct BasicGeoposition must not be redeclared inline in {}:\n{dts}",
+                    path.display()
+                );
+                if name.contains("BasicGeoposition") {
+                    checked_parameterized += 1;
+                    assert!(
+                        dts.contains("BasicGeoposition.js';"),
+                        "parameterized interface {} must import BasicGeoposition from its standalone module:\n{dts}",
+                        path.display()
+                    );
+                }
+            } else if name.ends_with(".js") {
+                let js = fs::read_to_string(&path).expect("read generated js");
+                assert!(
+                    !js.contains("__get_BasicGeoposition"),
+                    "dead __get_BasicGeoposition loader found in {}:\n{js}",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert!(
+        checked_parameterized >= 4,
+        "expected at least 4 parameterized BasicGeoposition interfaces, found {checked_parameterized}"
+    );
+
+    if let Some(tsc) = support::resolve_tsc() {
+        support::write_winrt_runtime_stub(tmp.path());
+        fs::write(
+            tmp.path().join("consumer.ts"),
+            r#"import {
+    GeoboundingBox,
+    Geopath,
+    Geopoint,
+    packBasicGeoposition,
+    unpackBasicGeoposition,
+    type BasicGeoposition,
+} from './index.js';
+
+const pos: BasicGeoposition = { latitude: 47.6, longitude: -122.3, altitude: 10 };
+const pt: Geopoint = new Geopoint(pos);
+const readPos: BasicGeoposition = pt.position;
+const path: Geopath = new Geopath([pos]);
+const bbox: GeoboundingBox = new GeoboundingBox(pos, pos);
+const packed = packBasicGeoposition(pos);
+const unpacked: BasicGeoposition = unpackBasicGeoposition(packed.toValue());
+
+// @ts-expect-error BasicGeoposition requires altitude.
+const badPos: BasicGeoposition = { latitude: 1, longitude: 2 };
+
+void [readPos, path, bbox, unpacked, badPos];
+"#,
+        )
+        .unwrap();
+        support::run_strict_tsc(&tsc, tmp.path());
+    }
+}

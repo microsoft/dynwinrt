@@ -5,6 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod support;
+
 const WINDOWS_WINMD: &str =
     r"C:\Program Files (x86)\Windows Kits\10\UnionMetadata\10.0.26100.0\Windows.winmd";
 const VS_NODE: &str = r"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\MSBuild\Microsoft\VisualStudio\NodeJs\node.exe";
@@ -598,6 +600,213 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
       throw new Error(`createOnceEvent subscribed ${subscribeCalls} time(s) for invalid callback`);
     }
   }
+
+  // W5-3 H9: Concurrent overlapping async scopes via withProjectedLifetimeScope must not
+  // clobber each other, must not release foreign handles prematurely, and must allow
+  // out-of-order completion without LIFO errors.
+  {
+    const a1 = { released: 0, release() { this.released += 1; } };
+    const a2 = { released: 0, release() { this.released += 1; } };
+    const b1 = { released: 0, release() { this.released += 1; } };
+    const b2 = { released: 0, release() { this.released += 1; } };
+
+    const taskA = lifetime.withProjectedLifetimeScope(async () => {
+      lifetime.trackProjectedValue(a1, 'A1');
+      await new Promise((r) => setTimeout(r, 35));
+      if (a1.released !== 0) throw new Error('Task A handle was prematurely released by Task B');
+      lifetime.trackProjectedValue(a2, 'A2');
+      return 'doneA';
+    });
+    const taskB = lifetime.withProjectedLifetimeScope(async () => {
+      lifetime.trackProjectedValue(b1, 'B1');
+      await new Promise((r) => setTimeout(r, 10));
+      lifetime.trackProjectedValue(b2, 'B2');
+      return 'doneB';
+    });
+
+    const [resA, resB] = await Promise.all([taskA, taskB]);
+    if (resA !== 'doneA' || resB !== 'doneB') throw new Error('withProjectedLifetimeScope lost return values');
+    if (a1.released !== 1 || a2.released !== 1 || b1.released !== 1 || b2.released !== 1) {
+      throw new Error(`concurrent scope release mismatch: a=${a1.released},${a2.released} b=${b1.released},${b2.released}`);
+    }
+  }
+
+  // W5-3 H9: Independent async continuations using createProjectedLifetimeScope() stay isolated via AsyncLocalStorage.
+  {
+    const x = { released: 0, release() { this.released += 1; } };
+    const y = { released: 0, release() { this.released += 1; } };
+    const runIsolated = (delayMs, val) => new Promise((resolve, reject) => {
+      setTimeout(async () => {
+        try {
+          const s = lifetime.createProjectedLifetimeScope();
+          try {
+            lifetime.trackProjectedValue(val, 'Iso');
+            await new Promise((r) => setTimeout(r, delayMs));
+            if (val.released !== 0) throw new Error('isolated handle released early');
+          } finally {
+            await s.disposeAsync();
+          }
+          resolve();
+        } catch (err) {
+          reject(err);
+        }
+      }, 0);
+    });
+    await Promise.all([runIsolated(30, x), runIsolated(10, y)]);
+    if (x.released !== 1 || y.released !== 1) {
+      throw new Error(`isolated createProjectedLifetimeScope release mismatch: x=${x.released} y=${y.released}`);
+    }
+  }
+
+  // W5-3 H9: awaitAbortableAsync & createProgressAsync track converted results in ownerScope
+  // even when a different scope is active at settlement time.
+  {
+    let resolveAb;
+    const abVal = { released: 0, release() { this.released += 1; } };
+    let abPromise;
+    await lifetime.withProjectedLifetimeScope(async (ownerScope) => {
+      abPromise = lifetime.awaitAbortableAsync(
+        undefined,
+        () => ({ toPromise: () => new Promise((r) => { resolveAb = r; }), cancel() {}, release() {} }),
+        () => { lifetime.trackProjectedValue(abVal, 'AbResult'); return abVal; },
+      );
+      await lifetime.withProjectedLifetimeScope(async () => {
+        resolveAb({});
+        await abPromise;
+        // ownerScope is still active; inner scope must NOT have captured abVal.
+      });
+      if (abVal.released !== 0) throw new Error('awaitAbortableAsync result tracked into foreign inner scope');
+      if (ownerScope.disposed) throw new Error('ownerScope disposed prematurely');
+    });
+    if (abVal.released !== 1) throw new Error('awaitAbortableAsync result was not released by ownerScope');
+  }
+
+  // W5-3 H9: Throwing release() inside dispose() must restore activeScope immediately
+  // so subsequent scopes do not wedge or fail LIFO, while remaining retryable on the failed scope.
+  {
+    const broken = lifetime.createProjectedLifetimeScope();
+    let failOnce = true;
+    const badVal = {
+      releases: 0,
+      release() {
+        this.releases += 1;
+        if (failOnce) {
+          failOnce = false;
+          throw new Error('broken release');
+        }
+      },
+    };
+    lifetime.trackProjectedValue(badVal, 'Bad');
+    let threw = false;
+    try { broken.dispose(); } catch (e) { threw = e.message === 'broken release'; }
+    if (!threw) throw new Error('expected throwing release() to propagate');
+    if (broken.disposed) throw new Error('broken scope must not be marked disposed before retry succeeds');
+
+    // Subsequent scope creation & disposal must succeed cleanly (activeScope was restored).
+    const freshVal = { released: 0, release() { this.released += 1; } };
+    const nextScope = lifetime.createProjectedLifetimeScope();
+    lifetime.trackProjectedValue(freshVal, 'Fresh');
+    nextScope.dispose();
+    if (!nextScope.disposed || freshVal.released !== 1) {
+      throw new Error('subsequent scope failed after throwing dispose()');
+    }
+
+    // Retrying broken.dispose() releases the remaining failed item without LIFO error.
+    broken.dispose();
+    if (!broken.disposed || badVal.releases !== 2) {
+      throw new Error('retried dispose() on broken scope did not finish cleanly');
+    }
+  }
+
+  // W5-3 M12: createProgressAsync releases rawProgress deterministically for converted/dropped/throwing
+  // payloads while preserving pass-through and wrapper-owned handles.
+  {
+    // 1. Struct/primitive conversion releases rawProgress; settled drops release rawProgress.
+    let cb;
+    let resolveP;
+    const p1Promise = new Promise((r) => { resolveP = r; });
+    const raw1 = { released: 0, release() { this.released += 1; } };
+    const rawPostSettle = { released: 0, release() { this.released += 1; } };
+    const rawThrow = { released: 0, release() { this.released += 1; } };
+    const seen = [];
+    const p1 = lifetime.createProgressAsync(
+      undefined,
+      () => ({
+        onProgress(fn) { cb = fn; },
+        toPromise() { return p1Promise; },
+        cancel() {},
+        release() {},
+      }),
+      undefined,
+      (raw) => {
+        if (raw === rawThrow) throw new Error('bad progress');
+        return { unpacked: true };
+      },
+    );
+    p1.progress((v) => seen.push(v));
+    cb(raw1);
+    if (raw1.released !== 1 || seen.length !== 1) {
+      throw new Error(`converted rawProgress was not released once: released=${raw1.released}`);
+    }
+    let convertThrew = false;
+    try { cb(rawThrow); } catch (e) { convertThrew = e.message === 'bad progress'; }
+    if (!convertThrew || rawThrow.released !== 1) {
+      throw new Error(`throwing convertProgress leaked rawProgress: released=${rawThrow.released}`);
+    }
+    resolveP(undefined);
+    await p1;
+    cb(rawPostSettle);
+    if (rawPostSettle.released !== 1) {
+      throw new Error(`post-settlement rawProgress was not released: released=${rawPostSettle.released}`);
+    }
+
+    // 2. Pass-through (value === rawProgress) and wrapper-owned (value._obj === rawProgress) must NOT release rawProgress.
+    let cbPass;
+    let resolvePass;
+    const pPassPromise = new Promise((r) => { resolvePass = r; });
+    const rawPass = { released: 0, release() { this.released += 1; } };
+    const pPass = lifetime.createProgressAsync(
+      undefined,
+      () => ({
+        onProgress(fn) { cbPass = fn; },
+        toPromise() { return pPassPromise; },
+        cancel() {},
+        release() {},
+      }),
+    );
+    let receivedPass = null;
+    pPass.progress((v) => { receivedPass = v; });
+    cbPass(rawPass);
+    if (receivedPass !== rawPass || rawPass.released !== 0) {
+      throw new Error('pass-through rawProgress was prematurely released');
+    }
+    resolvePass(undefined);
+    await pPass;
+
+    let cbWrap;
+    let resolveWrap;
+    const pWrapPromise = new Promise((r) => { resolveWrap = r; });
+    const rawWrap = { released: 0, release() { this.released += 1; } };
+    const pWrap = lifetime.createProgressAsync(
+      undefined,
+      () => ({
+        onProgress(fn) { cbWrap = fn; },
+        toPromise() { return pWrapPromise; },
+        cancel() {},
+        release() {},
+      }),
+      undefined,
+      (raw) => ({ _obj: raw }),
+    );
+    let receivedWrap = null;
+    pWrap.progress((v) => { receivedWrap = v; });
+    cbWrap(rawWrap);
+    if (receivedWrap?._obj !== rawWrap || rawWrap.released !== 0) {
+      throw new Error('wrapper-owned rawProgress was prematurely released');
+    }
+    resolveWrap(undefined);
+    await pWrap;
+  }
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;
@@ -608,11 +817,44 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
         .arg(output.join("lifetime.js"))
         .output()
         .expect("run lifetime scope test");
-    let _ = fs::remove_dir_all(&output);
     assert!(
         result.status.success(),
         "lifetime scope script failed:\n{}{}",
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
+
+    if let Some(tsc) = support::resolve_tsc() {
+        support::write_winrt_runtime_stub(&output);
+        fs::write(
+            output.join("consumer_lifetime.ts"),
+            r#"import {
+    createProjectedLifetimeScope,
+    withProjectedLifetimeScope,
+} from './index.js';
+import type { ProjectedLifetimeScope } from './lifetime.js';
+
+const syncVal: number = withProjectedLifetimeScope((scope: ProjectedLifetimeScope) => {
+    const _d: boolean = scope.disposed;
+    void _d;
+    return 42;
+});
+const asyncVal: Promise<string> = withProjectedLifetimeScope(async (scope) => {
+    await scope.disposeAsync();
+    return 'ok';
+});
+const manualScope: ProjectedLifetimeScope = createProjectedLifetimeScope();
+
+// @ts-expect-error Sync callback returns number, not string.
+const badSync: string = withProjectedLifetimeScope(() => 123);
+// @ts-expect-error Async callback returns Promise<string>, not string.
+const badAsync: string = withProjectedLifetimeScope(async () => 'ok');
+
+void [syncVal, asyncVal, manualScope, badSync, badAsync];
+"#,
+        )
+        .unwrap();
+        support::run_strict_tsc(&tsc, &output);
+    }
+    let _ = fs::remove_dir_all(&output);
 }

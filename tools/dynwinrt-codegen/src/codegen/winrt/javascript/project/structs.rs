@@ -10,6 +10,51 @@ use crate::codegen::winrt::javascript::JavaScriptProjectionContext;
 // Struct projection
 // ======================================================================
 
+/// Partition `used_structs` into standalone target-namespace struct imports and
+/// inline helper projections. When a struct has its own canonical module (and
+/// is not the module currently being projected), consumers import its type
+/// (`dts_only`) and lazy `pack*`/`unpack*` helpers (`runtime_only`) instead of
+/// redeclaring `export interface <Struct>` inline (which triggers TS2440).
+pub(super) fn project_structs_or_imports(
+    context: &JavaScriptProjectionContext,
+    current_name: &str,
+    used_structs: &[TypeMeta],
+    known_types: &HashSet<String>,
+    imports: &mut Vec<ProjectedImport>,
+) -> Vec<ProjectedStruct> {
+    let mut inline_structs = Vec::new();
+    let mut imported_struct_names = HashSet::new();
+    for s in used_structs {
+        let TypeMeta::Struct { name, .. } = s else {
+            continue;
+        };
+        if name == "HResult" {
+            continue;
+        }
+        if name != current_name && context.has_standalone_struct(name) {
+            if imported_struct_names.insert(name.as_str()) {
+                imports.push(ProjectedImport {
+                    symbols: vec![name.clone()],
+                    from: format!("./{name}.js"),
+                    runtime_only: false,
+                    dts_only: true,
+                    is_runtime_package: false,
+                });
+                imports.push(ProjectedImport {
+                    symbols: vec![format!("pack{name}"), format!("unpack{name}")],
+                    from: format!("./{name}.js"),
+                    runtime_only: true,
+                    dts_only: false,
+                    is_runtime_package: false,
+                });
+            }
+        } else {
+            inline_structs.push(s.clone());
+        }
+    }
+    project_struct_helpers(context, &inline_structs, known_types)
+}
+
 pub(super) fn project_struct_helpers(
     context: &JavaScriptProjectionContext,
     used_structs: &[TypeMeta],

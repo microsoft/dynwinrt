@@ -25,6 +25,17 @@ const PROPERTY_VALUE_BRAND = Symbol.for('dynwinrt.propertyValue')
 const UNSUPPORTED_PROPERTY_TYPE = Symbol.for('dynwinrt.unsupportedPropertyType')
 
 // ======================================================================
+// Windows.Foundation.AsyncStatus
+// ======================================================================
+
+const AsyncStatus = Object.freeze({
+  Started: 0,
+  Completed: 1,
+  Canceled: 2,
+  Error: 3,
+})
+
+// ======================================================================
 // Windows.Foundation.PropertyType
 // ======================================================================
 
@@ -495,6 +506,7 @@ function objectValueView(mapping, options) {
 }
 
 module.exports = {
+  AsyncStatus,
   PropertyType,
   WinRtPropertyValue,
   typedPropertyValue,

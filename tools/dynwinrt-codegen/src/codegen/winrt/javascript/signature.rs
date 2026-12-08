@@ -607,9 +607,14 @@ fn mark_owned(expr: String, own_fn: Option<&str>) -> String {
     }
 }
 
-fn pack_struct_to_value(struct_name: &str, value_expr: &str) -> String {
+fn pack_struct_to_value(
+    context: &JavaScriptProjectionContext,
+    struct_name: &str,
+    value_expr: &str,
+) -> String {
+    let pack = super::structs::struct_pack_expr(context, struct_name);
     format!(
-        "((_s) => {{ try {{ return _s.toValue(); }} finally {{ _s.release(); }} }})(_pack{struct_name}({value_expr}))"
+        "((_s) => {{ try {{ return _s.toValue(); }} finally {{ _s.release(); }} }})({pack}({value_expr}))"
     )
 }
 
@@ -868,7 +873,7 @@ fn wrap_arg_impl(
         }
         TypeMeta::Struct {
             name: struct_name, ..
-        } => mark_owned(pack_struct_to_value(struct_name, name), own_fn),
+        } => mark_owned(pack_struct_to_value(context, struct_name, name), own_fn),
         _ => name.to_string(),
     }
 }
@@ -902,7 +907,7 @@ fn wrap_reference_value(
         } if struct_name == "HResult" => format!("DynWinRtValue.hresult({})", name),
         TypeMeta::Struct {
             name: struct_name, ..
-        } => pack_struct_to_value(struct_name, name),
+        } => pack_struct_to_value(context, struct_name, name),
         _ => panic!("unsupported IReference inner type: {:?}", typ),
     }
 }
@@ -956,7 +961,7 @@ fn vector_item_wrap_expr_impl(
             mark_owned(format!("DynWinRtValue.hresult({})", var), own_fn)
         }
         TypeMeta::Struct { name, .. } if name != "HResult" => {
-            mark_owned(pack_struct_to_value(name, var), own_fn)
+            mark_owned(pack_struct_to_value(context, name, var), own_fn)
         }
         TypeMeta::String => mark_owned(format!("DynWinRtValue.hstring({})", var), own_fn),
         TypeMeta::Bool => mark_owned(format!("DynWinRtValue.boolValue({})", var), own_fn),
@@ -1129,7 +1134,8 @@ pub(crate) fn convert_array_return(
         TypeMeta::Guid => format!("{}.toValues().map(v => v.toString())", arr_expr),
         TypeMeta::Struct { name, .. } if name == "HResult" => format!("{}.toI32Vec()", arr_expr),
         TypeMeta::Struct { name, .. } => {
-            format!("{}.toValues().map(v => _unpack{}(v))", arr_expr, name)
+            let unpack = super::structs::struct_unpack_expr(context, name);
+            format!("{}.toValues().map(v => {}(v))", arr_expr, unpack)
         }
         TypeMeta::RuntimeClass { name, .. } if known_types.contains(name) => {
             let r = resolve_type_name(name, deferred);
@@ -1219,7 +1225,10 @@ pub(crate) fn convert_return(
             wrap_nullable_class_return(expr, &r)
         }
         Some(TypeMeta::Struct { name, .. }) if name == "HResult" => format!("{}.toNumber()", expr),
-        Some(TypeMeta::Struct { name, .. }) => format!("_unpack{}({})", name, expr),
+        Some(TypeMeta::Struct { name, .. }) => {
+            let unpack = super::structs::struct_unpack_expr(context, name);
+            format!("{}({})", unpack, expr)
+        }
         Some(TypeMeta::Object | TypeMeta::Delegate { .. }) => unwrap_nullable_return(expr),
         Some(TypeMeta::Interface { name, .. }) if known_types.contains(name) => {
             let r = resolve_type_name(name, deferred);

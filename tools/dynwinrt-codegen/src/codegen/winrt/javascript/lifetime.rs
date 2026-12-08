@@ -4,9 +4,39 @@
 //! Shared runtime support module emitted as `lifetime.js` and `lifetime.d.ts`.
 
 pub const LIFETIME_MODULE_JS: &str = "'use strict';\n\
-let activeScope = null;\n\
+const scopeStorage = (() => {\n\
+  try {\n\
+    if (typeof require === 'function') {\n\
+      const { AsyncLocalStorage } = require('node:async_hooks');\n\
+      if (typeof AsyncLocalStorage === 'function') return new AsyncLocalStorage();\n\
+    }\n\
+  } catch {}\n\
+  return null;\n\
+})();\n\
+let fallbackScope = null;\n\
 const trackedScopes = new WeakMap();\n\
 const scopePendingCancelled = new WeakMap();\n\
+function getActiveScope() {\n\
+  return scopeStorage ? (scopeStorage.getStore() ?? null) : fallbackScope;\n\
+}\n\
+function setActiveScope(scope) {\n\
+  if (scopeStorage) scopeStorage.enterWith(scope);\n\
+  else fallbackScope = scope;\n\
+}\n\
+function runInScope(scope, fn) {\n\
+  const target = scope && !scope.disposed && !scope._closed ? scope : null;\n\
+  if (scopeStorage) return scopeStorage.run(target, fn);\n\
+  const previousScope = fallbackScope;\n\
+  fallbackScope = target;\n\
+  try { return fn(); }\n\
+  finally { fallbackScope = previousScope; }\n\
+}\n\
+function combineDisposeErrors(bodyError, disposeError) {\n\
+  if (typeof SuppressedError === 'function') {\n\
+    return new SuppressedError(disposeError, bodyError, 'An error occurred while disposing a projection lifetime scope.');\n\
+  }\n\
+  return bodyError;\n\
+}\n\
 function assertSyncCallback(callback, label) {\n\
   if (typeof callback !== 'function') {\n\
     throw new TypeError(`${label}: expected a callback function`);\n\
@@ -48,14 +78,15 @@ function defineSymbolDispose(ctor, disposeFn) {\n\
   }\n\
 }\n\
 function trackProjectedValue(value, typeName) {\n\
-  activeScope?.track(value, typeName);\n\
+  getActiveScope()?.track(value, typeName);\n\
   return value;\n\
 }\n\
 function withoutProjectedLifetimeScope(fn) {\n\
-  const previousScope = activeScope;\n\
-  activeScope = null;\n\
+  if (scopeStorage) return scopeStorage.run(null, fn);\n\
+  const previousScope = fallbackScope;\n\
+  fallbackScope = null;\n\
   try { return fn(); }\n\
-  finally { activeScope = previousScope; }\n\
+  finally { fallbackScope = previousScope; }\n\
 }\n\
 function isObjectLike(value) {\n\
   return value !== null && (typeof value === 'object' || typeof value === 'function');\n\
@@ -163,7 +194,7 @@ function raceWithTimeout(promise, ms) {\n\
 }\n\
 async function awaitAbortableAsync(signal, startOp, convertResult) {\n\
   if (signal?.aborted) throw signal.reason;\n\
-  const ownerScope = activeScope;\n\
+  const ownerScope = getActiveScope();\n\
   const op = startOp();\n\
   let settled = false;\n\
   let released = false;\n\
@@ -199,7 +230,7 @@ async function awaitAbortableAsync(signal, startOp, convertResult) {\n\
   try {\n\
     if (onAbort) { signal.addEventListener('abort', onAbort, { once: true }); if (signal.aborted) onAbort(); }\n\
     const value = await op.toPromise();\n\
-    return convertResult ? convertResult(value) : undefined;\n\
+    return convertResult ? runInScope(ownerScope, () => convertResult(value)) : undefined;\n\
   } catch (error) {\n\
     if (signal?.aborted) throw signal.reason;\n\
     throw error;\n\
@@ -218,14 +249,20 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
   if (signal?.aborted) {\n\
     const rej = Promise.reject(signal.reason);\n\
     rej.catch(() => {});\n\
-    return Object.assign(rej, {\n\
+    const abortedAsync = Object.assign(rej, {\n\
       progress(cb) { assertSyncCallback(cb, 'WinRT progress'); return this; },\n\
       toPromise() { return rej; },\n\
       cancel() {},\n\
       waitTerminal() { return Promise.resolve(true); },\n\
     });\n\
+    Object.defineProperties(abortedAsync, {\n\
+      id: { get: () => 0, enumerable: true, configurable: true },\n\
+      status: { get: () => 2, enumerable: true, configurable: true },\n\
+      errorCode: { get: () => -2147467260, enumerable: true, configurable: true },\n\
+    });\n\
+    return abortedAsync;\n\
   }\n\
-  const ownerScope = activeScope;\n\
+  const ownerScope = getActiveScope();\n\
   const op = startOp();\n\
   let settled = false;\n\
   let released = false;\n\
@@ -233,11 +270,56 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
   let cancelFailed = false;\n\
   let nativeProgressRegistered = false;\n\
   let cancelEntry = null;\n\
+  let cachedId;\n\
+  let cachedStatus;\n\
+  let cachedErrorCode;\n\
   const listeners = [];\n\
   let resolvePromise, rejectPromise;\n\
   const promise = new Promise((res, rej) => { resolvePromise = res; rejectPromise = rej; });\n\
-  const releaseOp = () => {\n\
+  const snapshotAsyncInfo = (fallbackStatus, fallbackErrorCode) => {\n\
+    if (cachedId === undefined) {\n\
+      if (!released && typeof op?.asyncId === 'function') {\n\
+        try { cachedId = op.asyncId(); } catch { cachedId = 0; }\n\
+      } else {\n\
+        cachedId = 0;\n\
+      }\n\
+    }\n\
+    if (cachedStatus === undefined) {\n\
+      if (!released && typeof op?.asyncStatus === 'function') {\n\
+        try { cachedStatus = op.asyncStatus(); } catch { cachedStatus = fallbackStatus; }\n\
+      } else if (fallbackStatus !== undefined) {\n\
+        cachedStatus = fallbackStatus;\n\
+      }\n\
+    }\n\
+    if (cachedErrorCode === undefined) {\n\
+      if (!released && typeof op?.asyncErrorCode === 'function') {\n\
+        try { cachedErrorCode = op.asyncErrorCode(); } catch { cachedErrorCode = fallbackErrorCode; }\n\
+      } else if (fallbackErrorCode !== undefined) {\n\
+        cachedErrorCode = fallbackErrorCode;\n\
+      }\n\
+    }\n\
+  };\n\
+  const readAsyncId = () => {\n\
+    if (!released && typeof op?.asyncId === 'function') {\n\
+      try { return (cachedId = op.asyncId()); } catch {}\n\
+    }\n\
+    return cachedId ?? 0;\n\
+  };\n\
+  const readAsyncStatus = () => {\n\
+    if (!released && typeof op?.asyncStatus === 'function') {\n\
+      try { return (cachedStatus = op.asyncStatus()); } catch {}\n\
+    }\n\
+    return cachedStatus ?? (settled ? 1 : 0);\n\
+  };\n\
+  const readAsyncErrorCode = () => {\n\
+    if (!released && typeof op?.asyncErrorCode === 'function') {\n\
+      try { return (cachedErrorCode = op.asyncErrorCode()); } catch {}\n\
+    }\n\
+    return cachedErrorCode ?? 0;\n\
+  };\n\
+  const releaseOp = (fallbackStatus, fallbackErrorCode) => {\n\
     if (released) return;\n\
+    snapshotAsyncInfo(fallbackStatus, fallbackErrorCode);\n\
     released = true;\n\
     if (typeof op?.release === 'function') { try { op.release(); } catch {} }\n\
   };\n\
@@ -260,7 +342,7 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
       wait: typeof op?.waitTerminal === 'function'\n\
         ? (ms) => (ms === undefined ? op.waitTerminal() : op.waitTerminal(ms))\n\
         : (ms) => raceWithTimeout(promise.then(() => !cancelFailed, () => !cancelFailed), ms),\n\
-      release: releaseOp,\n\
+      release: () => releaseOp(2, -2147467260),\n\
     };\n\
     set.add(cancelEntry);\n\
   };\n\
@@ -274,7 +356,7 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
     removeAbortListener();\n\
     if (!cancelEntry || isOpConfirmedTerminal(op, cancelFailed)) {\n\
       clearCancelled();\n\
-      releaseOp();\n\
+      releaseOp(3, typeof error?.hresult === 'number' ? error.hresult : -2147467259);\n\
     }\n\
     throw error;\n\
   }\n\
@@ -289,7 +371,7 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
       removeAbortListener();\n\
       if (!cancelEntry || isOpConfirmedTerminal(op, cancelFailed)) {\n\
         clearCancelled();\n\
-        releaseOp();\n\
+        releaseOp(3, typeof error?.hresult === 'number' ? error.hresult : -2147467259);\n\
       }\n\
       rejectPromise(error);\n\
       return;\n\
@@ -302,11 +384,11 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
         const terminal = !cancelEntry || isOpConfirmedTerminal(op, cancelFailed);\n\
         if (terminal) clearCancelled();\n\
         try {\n\
-          const converted = convertResult ? convertResult(v) : undefined;\n\
-          if (terminal) releaseOp();\n\
+          const converted = convertResult ? runInScope(ownerScope, () => convertResult(v)) : undefined;\n\
+          if (terminal) releaseOp(1, 0);\n\
           resolvePromise(converted);\n\
         } catch (error) {\n\
-          if (terminal) releaseOp();\n\
+          if (terminal) releaseOp(3, typeof error?.hresult === 'number' ? error.hresult : -2147467259);\n\
           rejectPromise(error);\n\
         }\n\
       },\n\
@@ -314,24 +396,40 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
         if (settled) return;\n\
         settled = true;\n\
         removeAbortListener();\n\
+        const fallbackStatus = signal?.aborted || cancelEntry ? 2 : 3;\n\
+        const fallbackHr = fallbackStatus === 2 ? -2147467260 : (typeof e?.hresult === 'number' ? e.hresult : -2147467259);\n\
         if (!cancelEntry || isOpConfirmedTerminal(op, cancelFailed)) {\n\
           clearCancelled();\n\
-          releaseOp();\n\
+          releaseOp(fallbackStatus, fallbackHr);\n\
         }\n\
         rejectPromise(signal?.aborted ? signal.reason : e);\n\
       },\n\
     );\n\
   };\n\
   Promise.resolve().then(attach);\n\
-  return Object.assign(promise, {\n\
+  const asyncObj = Object.assign(promise, {\n\
     progress(cb) {\n\
       assertSyncCallback(cb, 'WinRT progress');\n\
       if (settled) return this;\n\
       const bound = bindAls(cb);\n\
       if (!nativeProgressRegistered) {\n\
         op.onProgress((rawProgress) => {\n\
-          if (settled) return;\n\
-          const value = convertProgress ? convertProgress(rawProgress) : rawProgress;\n\
+          if (settled) {\n\
+            if (typeof rawProgress?.release === 'function') { try { rawProgress.release(); } catch {} }\n\
+            return;\n\
+          }\n\
+          let value;\n\
+          let releaseRaw = true;\n\
+          try {\n\
+            value = convertProgress ? runInScope(ownerScope, () => convertProgress(rawProgress)) : rawProgress;\n\
+            if (value === rawProgress || (isObjectLike(value) && value._obj === rawProgress)) {\n\
+              releaseRaw = false;\n\
+            }\n\
+          } finally {\n\
+            if (releaseRaw && typeof rawProgress?.release === 'function') {\n\
+              try { rawProgress.release(); } catch {}\n\
+            }\n\
+          }\n\
           for (const listener of [...listeners]) rejectThenableResult(listener(value), 'WinRT progress');\n\
         });\n\
         nativeProgressRegistered = true;\n\
@@ -364,7 +462,7 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
         }\n\
         settled = true;\n\
         removeAbortListener();\n\
-        if (cancelSucceeded) releaseOp();\n\
+        if (cancelSucceeded) releaseOp(2, -2147467260);\n\
         const err = signal?.aborted\n\
           ? signal.reason\n\
           : Object.assign(\n\
@@ -377,6 +475,12 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
       try { op.cancel(); } catch { cancelFailed = true; }\n\
     },\n\
   });\n\
+  Object.defineProperties(asyncObj, {\n\
+    id: { get: readAsyncId, enumerable: true, configurable: true },\n\
+    status: { get: readAsyncStatus, enumerable: true, configurable: true },\n\
+    errorCode: { get: readAsyncErrorCode, enumerable: true, configurable: true },\n\
+  });\n\
+  return asyncObj;\n\
 }\n\
 const eventUnsubscribeSymbol = Symbol.for('dynwinrt.eventUnsubscribe');\n\
 function createEventUnsubscribe(removeFn, token, target, eventName) {\n\
@@ -537,15 +641,22 @@ function releaseProjected(value) {\n\
   projected.release();\n\
   untrackProjectedValue(projected);\n\
 }\n\
-function createProjectedLifetimeScope() {\n\
-  const previousScope = activeScope;\n\
+function createProjectedLifetimeScopeImpl(activate) {\n\
+  const previousScope = activate ? getActiveScope() : null;\n\
+  const managed = !activate;\n\
   const registry = new Map();\n\
   const pendingCancelled = new Set();\n\
   let disposed = false;\n\
+  let closed = false;\n\
+  let childCount = 0;\n\
+  let parentTracked = false;\n\
   const scope = {\n\
     get disposed() { return disposed; },\n\
+    get _closed() { return closed; },\n\
+    _addChild() { childCount += 1; },\n\
+    _removeChild() { if (childCount > 0) childCount -= 1; },\n\
     track(value, typeName) {\n\
-      if (disposed) throw new Error('Cannot track values in a disposed projection scope.');\n\
+      if (disposed || closed) throw new Error('Cannot track values in a disposed projection scope.');\n\
       if (registry.has(value)) return;\n\
       registry.set(value, typeName);\n\
       let scopes = trackedScopes.get(value);\n\
@@ -558,7 +669,7 @@ function createProjectedLifetimeScope() {\n\
     },\n\
     dispose() {\n\
       if (disposed) return;\n\
-      if (activeScope !== scope) throw new Error('Projection lifetime scopes must be disposed in LIFO order.');\n\
+      if (!managed && !closed && (getActiveScope() !== scope || childCount > 0)) throw new Error('Projection lifetime scopes must be disposed in LIFO order.');\n\
       for (const entry of [...pendingCancelled]) {\n\
         let done = false;\n\
         try { done = entry.isSettled() === true; } catch { done = false; }\n\
@@ -570,6 +681,14 @@ function createProjectedLifetimeScope() {\n\
       if (pendingCancelled.size > 0) {\n\
         throw new Error('Cannot dispose projection lifetime scope while a cancelled WinRT async operation is still winding down; await completion or disposeAsync() and retry.');\n\
       }\n\
+      if (!closed) {\n\
+        closed = true;\n\
+        if (parentTracked) {\n\
+          parentTracked = false;\n\
+          previousScope._removeChild();\n\
+        }\n\
+        if (!managed && getActiveScope() === scope) setActiveScope(previousScope);\n\
+      }\n\
       let firstError;\n\
       for (const [value] of [...registry].reverse()) {\n\
         try { value.release(); scope.untrack(value); }\n\
@@ -577,11 +696,10 @@ function createProjectedLifetimeScope() {\n\
       }\n\
       if (firstError !== undefined) throw firstError;\n\
       disposed = true;\n\
-      activeScope = previousScope;\n\
     },\n\
     async disposeAsync(timeoutMs) {\n\
       if (disposed) return;\n\
-      if (activeScope !== scope) throw new Error('Projection lifetime scopes must be disposed in LIFO order.');\n\
+      if (!managed && !closed && (getActiveScope() !== scope || childCount > 0)) throw new Error('Projection lifetime scopes must be disposed in LIFO order.');\n\
       if (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > Number.MAX_SAFE_INTEGER)) {\n\
         throw new RangeError('disposeAsync: timeoutMs must be a non-negative finite number <= Number.MAX_SAFE_INTEGER.');\n\
       }\n\
@@ -598,7 +716,7 @@ function createProjectedLifetimeScope() {\n\
           }\n\
           const remaining = deadline === undefined ? undefined : Math.max(0, deadline - nowMs());\n\
           const settled = await entry.wait(remaining);\n\
-          if (activeScope !== scope) {\n\
+          if (!managed && !closed && (getActiveScope() !== scope || childCount > 0)) {\n\
             throw new Error('Projection lifetime scopes must be disposed in LIFO order.');\n\
           }\n\
           if (settled !== true) {\n\
@@ -618,8 +736,57 @@ function createProjectedLifetimeScope() {\n\
   if (typeof Symbol !== 'undefined' && typeof Symbol.asyncDispose === 'symbol') {\n\
     scope[Symbol.asyncDispose] = () => scope.disposeAsync();\n\
   }\n\
-  activeScope = scope;\n\
+  if (activate) {\n\
+    if (previousScope && !previousScope._closed) {\n\
+      previousScope._addChild();\n\
+      parentTracked = true;\n\
+    }\n\
+    setActiveScope(scope);\n\
+  }\n\
   return scope;\n\
+}\n\
+function createProjectedLifetimeScope() {\n\
+  return createProjectedLifetimeScopeImpl(true);\n\
+}\n\
+function withProjectedLifetimeScope(fn) {\n\
+  if (typeof fn !== 'function') {\n\
+    throw new TypeError('withProjectedLifetimeScope: expected a callback function');\n\
+  }\n\
+  const scope = createProjectedLifetimeScopeImpl(false);\n\
+  let result;\n\
+  let failed = false;\n\
+  let bodyError;\n\
+  try {\n\
+    result = scopeStorage ? scopeStorage.run(scope, () => fn(scope)) : (() => {\n\
+      const previousScope = fallbackScope;\n\
+      fallbackScope = scope;\n\
+      try { return fn(scope); }\n\
+      finally { fallbackScope = previousScope; }\n\
+    })();\n\
+  } catch (error) {\n\
+    failed = true;\n\
+    bodyError = error;\n\
+  }\n\
+  if (failed) {\n\
+    try { scope.dispose(); }\n\
+    catch (disposeError) { throw combineDisposeErrors(bodyError, disposeError); }\n\
+    throw bodyError;\n\
+  }\n\
+  if (result !== null && (typeof result === 'object' || typeof result === 'function') && (isNativePromise(result) || typeof result.then === 'function')) {\n\
+    return Promise.resolve(result).then(\n\
+      async (value) => {\n\
+        await scope.disposeAsync();\n\
+        return value;\n\
+      },\n\
+      async (error) => {\n\
+        try { await scope.disposeAsync(); }\n\
+        catch (disposeError) { throw combineDisposeErrors(error, disposeError); }\n\
+        throw error;\n\
+      },\n\
+    );\n\
+  }\n\
+  scope.dispose();\n\
+  return result;\n\
 }\n\
 function implementationCheck(value, valid, label) {\n\
   if (!valid) throw new TypeError(`${label}: invalid implementation result`);\n\
@@ -955,6 +1122,7 @@ exports.projectOwnedDelegateArray = projectOwnedDelegateArray;\n\
 exports.projectAs = projectAs;\n\
 exports.releaseProjected = releaseProjected;\n\
 exports.createProjectedLifetimeScope = createProjectedLifetimeScope;\n\
+exports.withProjectedLifetimeScope = withProjectedLifetimeScope;\n\
 exports.isTypedArray = isTypedArray;\n\
 exports.getCompositionOwner = getCompositionOwner;\n\
 exports.disposeComposition = disposeComposition;\n\
@@ -1018,6 +1186,8 @@ export type ProjectedLifetimeScope = {{\n\
   disposeAsync(timeoutMs?: number): Promise<void>;\n\
 }} & _DisposableProjectedLifetimeScope & _AsyncDisposableProjectedLifetimeScope;\n\
 export declare function createProjectedLifetimeScope(): ProjectedLifetimeScope;\n\
+export declare function withProjectedLifetimeScope<T>(fn: (scope: ProjectedLifetimeScope) => Promise<T>): Promise<T>;\n\
+export declare function withProjectedLifetimeScope<T>(fn: (scope: ProjectedLifetimeScope) => T): T;\n\
 export declare function isTypedArray(value: unknown, tag: string): boolean;\n\
 /**\n\
  * Non-owning lifecycle and diagnostics controller returned by `getCompositionOwner()`\n\
@@ -1078,6 +1248,8 @@ export type ProjectedLifetimeScope = {\n\
   disposeAsync(timeoutMs?: number): Promise<void>;\n\
 } & _DisposableProjectedLifetimeScope & _AsyncDisposableProjectedLifetimeScope;\n\
 export declare function createProjectedLifetimeScope(): ProjectedLifetimeScope;\n\
+export declare function withProjectedLifetimeScope<T>(fn: (scope: ProjectedLifetimeScope) => Promise<T>): Promise<T>;\n\
+export declare function withProjectedLifetimeScope<T>(fn: (scope: ProjectedLifetimeScope) => T): T;\n\
 export declare function isTypedArray(value: unknown, tag: string): boolean;\n\
 /**\n\
  * Non-owning lifecycle and diagnostics controller returned by `getCompositionOwner()`\n\

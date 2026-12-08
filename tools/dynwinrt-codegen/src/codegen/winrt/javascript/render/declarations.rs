@@ -47,6 +47,14 @@ pub fn render(file: &ProjectedFile) -> String {
         body.push_str(" * - `op.cancel()` — cancel the underlying WinRT operation\n");
         body.push_str(" */\n");
         body.push_str("type WinRTAsyncWithProgress<T, P = unknown> = Promise<T> & {\n");
+        body.push_str("    /** Native WinRT `IAsyncInfo.Id` identifier for this operation. */\n");
+        body.push_str("    readonly id: number;\n");
+        body.push_str("    /** Native WinRT `IAsyncInfo.Status` (`Started`, `Completed`, `Canceled`, or `Error`). */\n");
+        body.push_str("    readonly status: AsyncStatus;\n");
+        body.push_str(
+            "    /** Native WinRT `IAsyncInfo.ErrorCode` signed HRESULT (`0` on success). */\n",
+        );
+        body.push_str("    readonly errorCode: number;\n");
         body.push_str(
             "    /** Register a callback for progress updates. Returns `this` for chaining. */\n",
         );

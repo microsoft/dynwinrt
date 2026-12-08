@@ -465,7 +465,14 @@ export type DynWinRtImplementationOptions<T extends readonly DynWinRtImplementat
   };
 };
 
-export declare class DynWinRtImplementation {
+type _DisposableWinRtResource = SymbolConstructor extends {
+  readonly dispose: infer DisposeSymbol extends symbol;
+}
+  ? { [K in DisposeSymbol]: () => void }
+  : {};
+declare const _DisposableWinRtResourceBase: abstract new () => _DisposableWinRtResource;
+
+export declare class DynWinRtImplementation extends _DisposableWinRtResourceBase {
   private constructor();
   private readonly __dynWinRtImplementationBrand: never;
   static create(
@@ -481,7 +488,7 @@ export declare class DynWinRtImplementation {
   takeError(): string | null;
 }
 
-export declare class DynWinRtImplementationHandle<T> {
+export declare class DynWinRtImplementationHandle<T> extends _DisposableWinRtResourceBase {
   private constructor();
   private readonly __dynWinRtImplementationHandleBrand: never;
   readonly value: T;
@@ -613,6 +620,14 @@ export declare class DynWinRtDelegateMethod {
   ): Array<DynWinRtValue>;
 }
 
+export declare const AsyncStatus: {
+  readonly Started: 0;
+  readonly Completed: 1;
+  readonly Canceled: 2;
+  readonly Error: 3;
+};
+export type AsyncStatus = (typeof AsyncStatus)[keyof typeof AsyncStatus];
+
 export interface DynWinRtCancelOptions {
   force?: boolean;
 }
@@ -626,12 +641,6 @@ export declare const RO_INIT_SINGLETHREADED: number;
 export declare const RO_INIT_MULTITHREADED: number;
 export declare function roInitialize(apartmentType?: number | undefined | null): void;
 export declare function roUninitialize(): void;
-type _DisposableWinRtResource = SymbolConstructor extends {
-  readonly dispose: infer DisposeSymbol extends symbol;
-}
-  ? { [K in DisposeSymbol]: () => void }
-  : {};
-declare const _DisposableWinRtResourceBase: abstract new () => _DisposableWinRtResource;
 export declare class DynWinRtApartment extends _DisposableWinRtResourceBase {
   private constructor();
   private readonly __dynWinRtApartmentBrand: never;
@@ -690,6 +699,9 @@ export declare class DynWinRtValue {
     valueType: DynWinRtType,
   ): DynWinRtValue;
   toPromise(): Promise<DynWinRtValue>;
+  asyncId(): number;
+  asyncStatus(): AsyncStatus;
+  asyncErrorCode(): number;
   cancel(options?: DynWinRtCancelOptions | undefined | null): void;
   isTerminal(): boolean;
   waitTerminal(timeoutMs?: number | undefined | null): Promise<boolean>;

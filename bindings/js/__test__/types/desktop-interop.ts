@@ -2,6 +2,9 @@
 // Licensed under the MIT License.
 
 import {
+  AsyncStatus,
+  DynWinRtImplementation,
+  DynWinRtImplementationHandle,
   DynWinRtObject,
   DynWinRtValue,
   DynWinRtWinAppSdkContext,
@@ -66,6 +69,20 @@ function positiveUsage(value: DynWinRtValue, wrapper: DynWinRtObject, hwndBuf: B
   ctx.shutdown()
   ctx.dispose()
 
+  const asyncId: number = value.asyncId()
+  const asyncStatus: AsyncStatus = value.asyncStatus()
+  const asyncErrorCode: number = value.asyncErrorCode()
+  const startedStatus: AsyncStatus = AsyncStatus.Started
+
+  function checkDisposable(
+    impl: DynWinRtImplementation,
+    handle: DynWinRtImplementationHandle<DynWinRtObject>,
+  ): void {
+    const _d1: Disposable = impl
+    const _d2: Disposable = handle
+    void [_d1, _d2]
+  }
+
   void [
     widFromNum,
     widFromBigInt,
@@ -80,10 +97,18 @@ function positiveUsage(value: DynWinRtValue, wrapper: DynWinRtObject, hwndBuf: B
     hicon2,
     _disposed,
     _pri,
+    asyncId,
+    asyncStatus,
+    asyncErrorCode,
+    startedStatus,
+    checkDisposable,
   ]
 }
 
 function negativeUsage(value: DynWinRtValue, buf: Buffer): void {
+  // @ts-expect-error AsyncStatus only allows 0 | 1 | 2 | 3
+  const _badStatus: AsyncStatus = 99
+  void _badStatus
   // @ts-expect-error initializeWithWindow rejects string HWND
   initializeWithWindow(value, '0x10000')
   // @ts-expect-error initializeWithWindow rejects null receiver

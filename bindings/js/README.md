@@ -342,8 +342,10 @@ try {
 
 `.value` is a stable, lazily created typed primary view, managed by the handle.
 `release()` releases its primary view and owner without disconnecting other
-native references; `dispose()` additionally disconnects the object. Neither
-allows `.value` to recreate a view afterward. The common pattern does not need
+native references; `dispose()` (and `[Symbol.dispose]()` on both
+`DynWinRtImplementationHandle` and `DynWinRtImplementation`) additionally
+disconnects the object for deterministic `using` cleanup. Neither allows
+`.value` to recreate a view afterward. The common pattern does not need
 `releaseProjected(impl.value)`.
 `GeneratedInterface.fromImplementation(impl)` remains the advanced,
 independently owned view path; positional descriptors and raw native owners
@@ -714,15 +716,20 @@ Opt-in `DateTime` and `TimeSpan` helpers (`dateToWinrtDateTime`,
 JavaScript `Date`/milliseconds and the lossless 100ns-tick struct shapes
 `{ universalTime: bigint }` / `{ duration: bigint }`.
 
-Generated packages export `createProjectedLifetimeScope()`. WinUI/XAML hosts
-and callers needing deterministic bulk release can create a scope and dispose it
-(or use `using scope = createProjectedLifetimeScope()` on Node.js 24+ /
-TypeScript 5.2+ via `[Symbol.dispose]()`), for example before the native window
-and XAML core are destroyed. Active scopes retain projected native values
-strongly for deterministic LIFO release; `releaseProjected()` removes an
-individually released wrapper from its scope. Projects that never create a
-scope do not retain projected values. Direct runtime users can release an
-individual `DynWinRtValue` with `value.release()`.
+Generated packages export `createProjectedLifetimeScope()` and
+`withProjectedLifetimeScope(fn)` (backed by Node.js `AsyncLocalStorage`).
+Prefer `withProjectedLifetimeScope(async (scope) => { ... })` for overlapping
+concurrent async tasks so each async execution tree owns an isolated scope and
+disposes via `disposeAsync()` on exit; WinUI/XAML hosts and synchronous callers
+can also use `createProjectedLifetimeScope()` (or `using scope =
+createProjectedLifetimeScope()` / `await using scope =
+createProjectedLifetimeScope()` via `[Symbol.dispose]()` /
+`[Symbol.asyncDispose]()`), for example before the native window and XAML core
+are destroyed. Active scopes retain projected native values strongly for
+deterministic LIFO release; `releaseProjected()` removes an individually
+released wrapper from its scope. Projects that never create a scope do not
+retain projected values. Direct runtime users can release an individual
+`DynWinRtValue` with `value.release()`.
 `projectAs(value, Type)` is the public conversion for APIs whose metadata
 returns `Object`/`IInspectable` even though the application knows the concrete
 runtime class or interface. It accepts either a raw projected value or an
@@ -907,7 +914,11 @@ work has finished. For non-cooperative native operations that ignore `Cancel()`,
 native COM ownership alive until completion and letting
 `op.waitTerminal(timeoutMs?)` (accepting finite `0 <= timeoutMs <= Number.MAX_SAFE_INTEGER`)
 track native completion without blocking the event loop; releasing an unobserved
-async handle fails closed (`isTerminal() === false`).
+async handle fails closed (`isTerminal() === false`). `DynWinRtValue` also
+exposes `asyncId()`, `asyncStatus()` (matching exported `AsyncStatus`:
+`Started`, `Completed`, `Canceled`, `Error`), and `asyncErrorCode()`, and
+generated `WinRTAsyncWithProgress` operations expose read-only `id`, `status`,
+and `errorCode` getters (cached across post-settlement release).
 `ProjectedLifetimeScope.dispose()` and final apartment teardown fail closed
 while a cancelled operation is still winding down (use
 `await scope.disposeAsync(timeoutMs?)` or `await using scope = createProjectedLifetimeScope()`

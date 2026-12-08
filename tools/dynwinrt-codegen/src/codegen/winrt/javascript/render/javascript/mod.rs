@@ -75,30 +75,8 @@ fn render_esm(file: &ProjectedFile) -> String {
         return inject_unsigned_flags(out, &file.flags_helper);
     }
 
-    // Imports (all, including runtime_only, but skip dts_only) — deduplicate symbols
-    let mut seen_symbols: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for imp in &file.imports {
-        if imp.dts_only {
-            continue;
-        }
-        let deduped: Vec<&str> = imp
-            .symbols
-            .iter()
-            .filter(|s| seen_symbols.insert(s.to_string()))
-            .map(|s| s.as_str())
-            .collect();
-        if !deduped.is_empty() {
-            out.push_str(&format!(
-                "import {{ {} }} from '{}';\n",
-                deduped.join(", "),
-                imp.from
-            ));
-        }
-    }
-    out.push('\n');
-
-    // Render the body first so we only import owned-delegate lifetime helpers
-    // when referenced, keeping non-delegate modules unchanged.
+    // Render the body first so we only import lifetime helpers and lazy
+    // standalone struct pack/unpack helpers that are actually referenced.
     let mut body = String::new();
 
     // IID consts
@@ -157,8 +135,41 @@ fn render_esm(file: &ProjectedFile) -> String {
         render_enum_js(&mut body, en);
     }
 
-    let mut lifetime = Vec::new();
     let body_markers = collect_ref_markers(&body);
+
+    // Imports (all, including runtime_only, but skip dts_only) — deduplicate symbols
+    // and prune standalone struct pack*/unpack* helpers not referenced in body.
+    let mut seen_symbols: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for imp in &file.imports {
+        if imp.dts_only {
+            continue;
+        }
+        let deduped: Vec<&str> = imp
+            .symbols
+            .iter()
+            .filter(|s| {
+                if imp.runtime_only
+                    && !imp.is_runtime_package
+                    && (s.starts_with("pack") || s.starts_with("unpack"))
+                    && !body_markers.contains(s.as_str())
+                {
+                    return false;
+                }
+                seen_symbols.insert(s.to_string())
+            })
+            .map(|s| s.as_str())
+            .collect();
+        if !deduped.is_empty() {
+            out.push_str(&format!(
+                "import {{ {} }} from '{}';\n",
+                deduped.join(", "),
+                imp.from
+            ));
+        }
+    }
+    out.push('\n');
+
+    let mut lifetime = Vec::new();
     for symbol in [
         "assertSyncCallback",
         "defineSymbolDispose",
@@ -208,26 +219,6 @@ fn render_esm(file: &ProjectedFile) -> String {
 }
 
 fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
-    // Import — deduplicate, skip dts_only
-    let mut seen_symbols: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for imp in &file.imports {
-        if imp.dts_only {
-            continue;
-        }
-        let deduped: Vec<&str> = imp
-            .symbols
-            .iter()
-            .filter(|s| seen_symbols.insert(s.to_string()))
-            .map(|s| s.as_str())
-            .collect();
-        if !deduped.is_empty() {
-            out.push_str(&format!(
-                "import {{ {} }} from '{}';\n",
-                deduped.join(", "),
-                imp.from
-            ));
-        }
-    }
     let mut body = String::new();
     for structure in &file.structs {
         render_struct_js(&mut body, structure);
@@ -243,11 +234,41 @@ fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
         body.push_str(&d.projection.support_code);
         body.push_str(&d.projection.factory_body);
     }
+    let body_markers = collect_ref_markers(&body);
+
+    // Import — deduplicate, skip dts_only, and prune unreferenced struct pack*/unpack* helpers
+    let mut seen_symbols: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for imp in &file.imports {
+        if imp.dts_only {
+            continue;
+        }
+        let deduped: Vec<&str> = imp
+            .symbols
+            .iter()
+            .filter(|s| {
+                if imp.runtime_only
+                    && !imp.is_runtime_package
+                    && (s.starts_with("pack") || s.starts_with("unpack"))
+                    && !body_markers.contains(s.as_str())
+                {
+                    return false;
+                }
+                seen_symbols.insert(s.to_string())
+            })
+            .map(|s| s.as_str())
+            .collect();
+        if !deduped.is_empty() {
+            out.push_str(&format!(
+                "import {{ {} }} from '{}';\n",
+                deduped.join(", "),
+                imp.from
+            ));
+        }
+    }
     let mut lifetime = Vec::new();
     if file.delegates.iter().any(|d| d.projection.supported) {
         lifetime.push("castProjectedValueBorrowed");
     }
-    let body_markers = collect_ref_markers(&body);
     for symbol in [
         "castProjectedValueBorrowed",
         "castProjectedValueOwned",
