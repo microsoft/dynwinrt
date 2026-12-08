@@ -17,7 +17,9 @@ let fallbackScope = null;\n\
 const trackedScopes = new WeakMap();\n\
 const scopePendingCancelled = new WeakMap();\n\
 function getActiveScope() {\n\
-  return scopeStorage ? (scopeStorage.getStore() ?? null) : fallbackScope;\n\
+  let scope = scopeStorage ? (scopeStorage.getStore() ?? null) : fallbackScope;\n\
+  while (scope && scope._closed) scope = scope._parent;\n\
+  return scope;\n\
 }\n\
 function setActiveScope(scope) {\n\
   if (scopeStorage) scopeStorage.enterWith(scope);\n\
@@ -276,7 +278,7 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
   const listeners = [];\n\
   let resolvePromise, rejectPromise;\n\
   const promise = new Promise((res, rej) => { resolvePromise = res; rejectPromise = rej; });\n\
-  const snapshotAsyncInfo = (fallbackStatus, fallbackErrorCode) => {\n\
+  const snapshotAsyncInfo = (fallbackStatus, fallbackErrorCode, forceDetach) => {\n\
     if (cachedId === undefined) {\n\
       if (!released && typeof op?.asyncId === 'function') {\n\
         try { cachedId = op.asyncId(); } catch { cachedId = 0; }\n\
@@ -284,42 +286,46 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
         cachedId = 0;\n\
       }\n\
     }\n\
-    if (cachedStatus === undefined) {\n\
-      if (!released && typeof op?.asyncStatus === 'function') {\n\
-        try { cachedStatus = op.asyncStatus(); } catch { cachedStatus = fallbackStatus; }\n\
-      } else if (fallbackStatus !== undefined) {\n\
-        cachedStatus = fallbackStatus;\n\
-      }\n\
+    let liveStatus;\n\
+    if (!released && typeof op?.asyncStatus === 'function') {\n\
+      try { liveStatus = op.asyncStatus(); } catch {}\n\
     }\n\
-    if (cachedErrorCode === undefined) {\n\
-      if (!released && typeof op?.asyncErrorCode === 'function') {\n\
-        try { cachedErrorCode = op.asyncErrorCode(); } catch { cachedErrorCode = fallbackErrorCode; }\n\
-      } else if (fallbackErrorCode !== undefined) {\n\
-        cachedErrorCode = fallbackErrorCode;\n\
-      }\n\
+    let liveErrorCode;\n\
+    if (!released && typeof op?.asyncErrorCode === 'function') {\n\
+      try { liveErrorCode = op.asyncErrorCode(); } catch {}\n\
     }\n\
+    if (forceDetach && (liveStatus === undefined || liveStatus === 0)) {\n\
+      cachedStatus = fallbackStatus;\n\
+      cachedErrorCode = fallbackErrorCode;\n\
+      return;\n\
+    }\n\
+    if (liveStatus !== undefined) cachedStatus = liveStatus;\n\
+    else if (fallbackStatus !== undefined) cachedStatus = fallbackStatus;\n\
+    if (liveErrorCode !== undefined) cachedErrorCode = liveErrorCode;\n\
+    else if (fallbackErrorCode !== undefined) cachedErrorCode = fallbackErrorCode;\n\
   };\n\
   const readAsyncId = () => {\n\
+    if (cachedId !== undefined) return cachedId;\n\
     if (!released && typeof op?.asyncId === 'function') {\n\
       try { return (cachedId = op.asyncId()); } catch {}\n\
     }\n\
-    return cachedId ?? 0;\n\
+    return 0;\n\
   };\n\
   const readAsyncStatus = () => {\n\
     if (!released && typeof op?.asyncStatus === 'function') {\n\
-      try { return (cachedStatus = op.asyncStatus()); } catch {}\n\
+      try { return op.asyncStatus(); } catch {}\n\
     }\n\
     return cachedStatus ?? (settled ? 1 : 0);\n\
   };\n\
   const readAsyncErrorCode = () => {\n\
     if (!released && typeof op?.asyncErrorCode === 'function') {\n\
-      try { return (cachedErrorCode = op.asyncErrorCode()); } catch {}\n\
+      try { return op.asyncErrorCode(); } catch {}\n\
     }\n\
     return cachedErrorCode ?? 0;\n\
   };\n\
-  const releaseOp = (fallbackStatus, fallbackErrorCode) => {\n\
+  const releaseOp = (fallbackStatus, fallbackErrorCode, forceDetach = false) => {\n\
     if (released) return;\n\
-    snapshotAsyncInfo(fallbackStatus, fallbackErrorCode);\n\
+    snapshotAsyncInfo(fallbackStatus, fallbackErrorCode, forceDetach);\n\
     released = true;\n\
     if (typeof op?.release === 'function') { try { op.release(); } catch {} }\n\
   };\n\
@@ -462,7 +468,7 @@ function createProgressAsync(signal, startOp, convertResult, convertProgress) {\
         }\n\
         settled = true;\n\
         removeAbortListener();\n\
-        if (cancelSucceeded) releaseOp(2, -2147467260);\n\
+        if (cancelSucceeded) releaseOp(2, -2147467260, true);\n\
         const err = signal?.aborted\n\
           ? signal.reason\n\
           : Object.assign(\n\
@@ -653,6 +659,7 @@ function createProjectedLifetimeScopeImpl(activate) {\n\
   const scope = {\n\
     get disposed() { return disposed; },\n\
     get _closed() { return closed; },\n\
+    get _parent() { return previousScope; },\n\
     _addChild() { childCount += 1; },\n\
     _removeChild() { if (childCount > 0) childCount -= 1; },\n\
     track(value, typeName) {\n\
@@ -682,12 +689,13 @@ function createProjectedLifetimeScopeImpl(activate) {\n\
         throw new Error('Cannot dispose projection lifetime scope while a cancelled WinRT async operation is still winding down; await completion or disposeAsync() and retry.');\n\
       }\n\
       if (!closed) {\n\
+        const wasActive = getActiveScope() === scope;\n\
         closed = true;\n\
         if (parentTracked) {\n\
           parentTracked = false;\n\
           previousScope._removeChild();\n\
         }\n\
-        if (!managed && getActiveScope() === scope) setActiveScope(previousScope);\n\
+        if (!managed && wasActive) setActiveScope(previousScope);\n\
       }\n\
       let firstError;\n\
       for (const [value] of [...registry].reverse()) {\n\
@@ -754,15 +762,43 @@ function withProjectedLifetimeScope(fn) {\n\
   }\n\
   const scope = createProjectedLifetimeScopeImpl(false);\n\
   let result;\n\
+  let assimilated = null;\n\
+  let isAsync = false;\n\
   let failed = false;\n\
   let bodyError;\n\
+  const invoke = () => {\n\
+    result = fn(scope);\n\
+    if (result !== null && (typeof result === 'object' || typeof result === 'function')) {\n\
+      if (isNativePromise(result)) {\n\
+        isAsync = true;\n\
+        if (!scopeStorage) {\n\
+          try { Promise.prototype.then.call(result, undefined, () => {}); } catch {}\n\
+          throw new TypeError('withProjectedLifetimeScope: async/thenable callbacks require Node.js AsyncLocalStorage (node:async_hooks)');\n\
+        }\n\
+        assimilated = result;\n\
+      } else {\n\
+        const then = result.then;\n\
+        if (typeof then === 'function') {\n\
+          isAsync = true;\n\
+          if (!scopeStorage) {\n\
+            throw new TypeError('withProjectedLifetimeScope: async/thenable callbacks require Node.js AsyncLocalStorage (node:async_hooks)');\n\
+          }\n\
+          assimilated = new Promise((resolve, reject) => {\n\
+            then.call(result, resolve, reject);\n\
+          });\n\
+        }\n\
+      }\n\
+    }\n\
+  };\n\
   try {\n\
-    result = scopeStorage ? scopeStorage.run(scope, () => fn(scope)) : (() => {\n\
+    if (scopeStorage) {\n\
+      scopeStorage.run(scope, invoke);\n\
+    } else {\n\
       const previousScope = fallbackScope;\n\
       fallbackScope = scope;\n\
-      try { return fn(scope); }\n\
+      try { invoke(); }\n\
       finally { fallbackScope = previousScope; }\n\
-    })();\n\
+    }\n\
   } catch (error) {\n\
     failed = true;\n\
     bodyError = error;\n\
@@ -772,8 +808,8 @@ function withProjectedLifetimeScope(fn) {\n\
     catch (disposeError) { throw combineDisposeErrors(bodyError, disposeError); }\n\
     throw bodyError;\n\
   }\n\
-  if (result !== null && (typeof result === 'object' || typeof result === 'function') && (isNativePromise(result) || typeof result.then === 'function')) {\n\
-    return Promise.resolve(result).then(\n\
+  if (isAsync) {\n\
+    return Promise.resolve(assimilated).then(\n\
       async (value) => {\n\
         await scope.disposeAsync();\n\
         return value;\n\
@@ -1186,7 +1222,7 @@ export type ProjectedLifetimeScope = {{\n\
   disposeAsync(timeoutMs?: number): Promise<void>;\n\
 }} & _DisposableProjectedLifetimeScope & _AsyncDisposableProjectedLifetimeScope;\n\
 export declare function createProjectedLifetimeScope(): ProjectedLifetimeScope;\n\
-export declare function withProjectedLifetimeScope<T>(fn: (scope: ProjectedLifetimeScope) => Promise<T>): Promise<T>;\n\
+export declare function withProjectedLifetimeScope<T>(fn: (scope: ProjectedLifetimeScope) => PromiseLike<T>): Promise<T>;\n\
 export declare function withProjectedLifetimeScope<T>(fn: (scope: ProjectedLifetimeScope) => T): T;\n\
 export declare function isTypedArray(value: unknown, tag: string): boolean;\n\
 /**\n\
@@ -1248,7 +1284,7 @@ export type ProjectedLifetimeScope = {\n\
   disposeAsync(timeoutMs?: number): Promise<void>;\n\
 } & _DisposableProjectedLifetimeScope & _AsyncDisposableProjectedLifetimeScope;\n\
 export declare function createProjectedLifetimeScope(): ProjectedLifetimeScope;\n\
-export declare function withProjectedLifetimeScope<T>(fn: (scope: ProjectedLifetimeScope) => Promise<T>): Promise<T>;\n\
+export declare function withProjectedLifetimeScope<T>(fn: (scope: ProjectedLifetimeScope) => PromiseLike<T>): Promise<T>;\n\
 export declare function withProjectedLifetimeScope<T>(fn: (scope: ProjectedLifetimeScope) => T): T;\n\
 export declare function isTypedArray(value: unknown, tag: string): boolean;\n\
 /**\n\

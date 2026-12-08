@@ -202,6 +202,10 @@ async function main() {
     assert.equal(chained, op);
     assert.throws(() => op.progress(async () => {}), { name: 'TypeError', message: /async\/generator/ });
     assert.equal(native.progressRegistrations, 1, 'multiple .progress() listeners register native onProgress once');
+    // Reading status/errorCode mid-flight must return live Started/0 without poisoning post-settlement snapshot.
+    assert.equal(op.id, 77);
+    assert.equal(op.status, 0);
+    assert.equal(op.errorCode, 0);
     const together = Promise.all([op, promise, op.then((value) => value), op.toPromise()]);
     native.report(9);
     native.complete();
@@ -229,6 +233,9 @@ async function main() {
       const observed = trackedSignal();
       const reason = new Error(failure);
       const op = start(observed.signal);
+      // Read mid-flight status/errorCode before failure/cancel to verify no stale Started/0 caching.
+      assert.equal(op.status, 0);
+      assert.equal(op.errorCode, 0);
       const consumers = Promise.allSettled([op, op.toPromise(), op.toPromise(), op.then((value) => value)]);
       if (failure === 'native') native.fail(reason);
       if (failure === 'cancel') op.cancel();
@@ -242,6 +249,12 @@ async function main() {
         assert.equal(result.status, 'rejected');
         assert.equal(result.reason, expected);
       }
+      assert.equal(op.status, failure === 'native' ? 3 : 2, `${name} (${failure}): post-failure status updated`);
+      assert.equal(
+        op.errorCode,
+        failure === 'native' ? -2147467259 : -2147467260,
+        `${name} (${failure}): post-failure errorCode updated`,
+      );
       assert.equal(native.registrations, 1);
       assert.equal(native.results, 0);
       assert.equal(native.cancels, failure === 'native' ? 0 : 1);

@@ -43,7 +43,8 @@ fn projected_lifetime_scope_is_inactive_until_created() {
 global.WeakRef = class {
   constructor() { throw new Error('Projection scopes must retain strong references.'); }
 };
-const lifetime = require(process.argv[1]);
+const lifetimePath = process.argv[2];
+const lifetime = require(lifetimePath);
 const unscoped = { release() { throw new Error('unscoped release'); } };
 lifetime.trackProjectedValue(unscoped, 'Unscoped');
 
@@ -201,7 +202,7 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const node18Lifetime = {};
 const FakeSymbol = Object.assign(() => Symbol(), { iterator: Symbol.iterator, for: Symbol.for, toStringTag: Symbol.toStringTag });
-vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
+vm.runInNewContext(fs.readFileSync(lifetimePath, 'utf8'), {
   exports: node18Lifetime,
   Promise,
   AbortSignal,
@@ -807,16 +808,243 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
     resolveWrap(undefined);
     await pWrap;
   }
+
+  // Review Finding #1 (High): await child.disposeAsync() must not leave caller ALS
+  // pointing at the disposed child; subsequent projections must track in parent and
+  // parent.dispose() must pass LIFO checks.
+  {
+    const parent = lifetime.createProjectedLifetimeScope();
+    const p1 = { released: 0, release() { this.released += 1; } };
+    lifetime.trackProjectedValue(p1, 'ParentBeforeChild');
+
+    const child = lifetime.createProjectedLifetimeScope();
+    const c1 = { released: 0, release() { this.released += 1; } };
+    lifetime.trackProjectedValue(c1, 'ChildVal');
+
+    let resolveChildTerm;
+    const childTermPromise = new Promise((r) => { resolveChildTerm = r; });
+    const childOp = lifetime.createProgressAsync(
+      undefined,
+      () => ({
+        toPromise() { return new Promise(() => {}); },
+        onProgress() {},
+        cancel() {},
+        isTerminal() { return false; },
+        waitTerminal() { return childTermPromise; },
+        release() {},
+      }),
+    );
+    childOp.cancel({ force: true });
+    await childOp.catch(() => {});
+
+    setTimeout(() => resolveChildTerm(true), 15);
+    await child.disposeAsync();
+    if (!child.disposed || c1.released !== 1) {
+      throw new Error(`child.disposeAsync() failed: disposed=${child.disposed} c1=${c1.released}`);
+    }
+
+    // Subsequent allocation in caller after await child.disposeAsync() must track in parent!
+    const p2 = { released: 0, release() { this.released += 1; } };
+    lifetime.trackProjectedValue(p2, 'ParentAfterChild');
+    if (p1.released !== 0 || p2.released !== 0) {
+      throw new Error('parent values released prematurely');
+    }
+    parent.dispose();
+    if (!parent.disposed || p1.released !== 1 || p2.released !== 1) {
+      throw new Error(`parent.dispose() failed after child.disposeAsync(): disposed=${parent.disposed} p1=${p1.released} p2=${p2.released}`);
+    }
+  }
+
+  // Review Finding #2 (Medium): reading status/errorCode mid-flight must not freeze stale
+  // Started/0 across failure or cancel({ force: true }).
+  {
+    // 1. Mid-flight read followed by failure
+    let rejectFail;
+    const failPromise = new Promise((_, rej) => { rejectFail = rej; });
+    let failStatus = 0;
+    let failHr = 0;
+    const failOp = lifetime.createProgressAsync(
+      undefined,
+      () => ({
+        asyncId() { return 501; },
+        asyncStatus() { return failStatus; },
+        asyncErrorCode() { return failHr; },
+        toPromise() { return failPromise; },
+        onProgress() {},
+        cancel() {},
+        release() {},
+      }),
+    );
+    if (failOp.id !== 501 || failOp.status !== 0 || failOp.errorCode !== 0) {
+      throw new Error(`unexpected mid-flight state: id=${failOp.id} status=${failOp.status} hr=${failOp.errorCode}`);
+    }
+    failStatus = 3;
+    failHr = -2147024891;
+    rejectFail(Object.assign(new Error('access denied'), { hresult: -2147024891 }));
+    await failOp.catch(() => {});
+    if (failOp.status !== 3 || failOp.errorCode !== -2147024891) {
+      throw new Error(`stale status/errorCode after failure: status=${failOp.status} hr=${failOp.errorCode}`);
+    }
+
+    // 2. Mid-flight read followed by force-cancel while native is still Started (0)
+    const forceOp = lifetime.createProgressAsync(
+      undefined,
+      () => ({
+        asyncId() { return 502; },
+        asyncStatus() { return 0; },
+        asyncErrorCode() { return 0; },
+        toPromise() { return new Promise(() => {}); },
+        onProgress() {},
+        cancel() {},
+        release() {},
+      }),
+    );
+    if (forceOp.status !== 0 || forceOp.errorCode !== 0) {
+      throw new Error('forceOp should start Started/0');
+    }
+    forceOp.cancel({ force: true });
+    await forceOp.catch(() => {});
+    if (forceOp.status !== 2 || forceOp.errorCode !== -2147467260) {
+      throw new Error(`force-cancel froze stale status/errorCode: status=${forceOp.status} hr=${forceOp.errorCode}`);
+    }
+
+    // 3. Mid-flight read followed by force-cancel when native already reached Error (3)
+    let nativeErrStatus = 0;
+    let nativeErrCode = 0;
+    const forceTerminalOp = lifetime.createProgressAsync(
+      undefined,
+      () => ({
+        asyncId() { return 503; },
+        asyncStatus() { return nativeErrStatus; },
+        asyncErrorCode() { return nativeErrCode; },
+        toPromise() { return new Promise(() => {}); },
+        onProgress() {},
+        cancel() { nativeErrStatus = 3; nativeErrCode = -2147024891; },
+        release() {},
+      }),
+    );
+    if (forceTerminalOp.status !== 0) throw new Error('expected Started before force cancel');
+    forceTerminalOp.cancel({ force: true });
+    await forceTerminalOp.catch(() => {});
+    if (forceTerminalOp.status !== 3 || forceTerminalOp.errorCode !== -2147024891) {
+      throw new Error(`force-cancel lost terminal native error: status=${forceTerminalOp.status} hr=${forceTerminalOp.errorCode}`);
+    }
+  }
+
+  // Review Finding #3 (Medium): withProjectedLifetimeScope must dispose on throwing .then getter,
+  // read .then at most once, and assimilate custom thenables inside the scope.
+  {
+    const leakCheck = { released: 0, release() { this.released += 1; } };
+    let getterThrew = false;
+    try {
+      lifetime.withProjectedLifetimeScope(() => {
+        lifetime.trackProjectedValue(leakCheck, 'BeforeThrowingThen');
+        return { get then() { throw new Error('then-getter-boom'); } };
+      });
+    } catch (e) {
+      getterThrew = e.message === 'then-getter-boom';
+    }
+    if (!getterThrew || leakCheck.released !== 1) {
+      throw new Error(`throwing .then getter leaked scope: threw=${getterThrew} released=${leakCheck.released}`);
+    }
+
+    const syncH = { released: 0, release() { this.released += 1; } };
+    const thenSyncH = { released: 0, release() { this.released += 1; } };
+    const thenAsyncH = { released: 0, release() { this.released += 1; } };
+    let thenReads = 0;
+    const customResult = await lifetime.withProjectedLifetimeScope(() => {
+      lifetime.trackProjectedValue(syncH, 'SyncH');
+      return {
+        get then() {
+          thenReads += 1;
+          return (resolve) => {
+            lifetime.trackProjectedValue(thenSyncH, 'ThenSyncH');
+            setTimeout(() => {
+              lifetime.trackProjectedValue(thenAsyncH, 'ThenAsyncH');
+              resolve('thenable-ok');
+            }, 10);
+          };
+        },
+      };
+    });
+    if (customResult !== 'thenable-ok' || thenReads !== 1 || syncH.released !== 1 || thenSyncH.released !== 1 || thenAsyncH.released !== 1) {
+      throw new Error(`custom thenable assimilation failed: result=${customResult} reads=${thenReads} released=${syncH.released},${thenSyncH.released},${thenAsyncH.released}`);
+    }
+  }
+
+  // Review Finding #4 (Low): vm fallback without node:async_hooks must support sync
+  // withProjectedLifetimeScope and fail closed on async/thenable returns after releasing sync handles.
+  {
+    const vm = require('node:vm');
+    const fs = require('node:fs');
+    const vmLifetime = {};
+    let unhandled = 0;
+    const onUnhandled = () => { unhandled += 1; };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      vm.runInNewContext(fs.readFileSync(lifetimePath, 'utf8'), {
+        exports: vmLifetime,
+        Promise,
+        AbortSignal,
+        Symbol,
+      });
+      const vmSync = { released: 0, release() { this.released += 1; } };
+      const syncRes = vmLifetime.withProjectedLifetimeScope(() => {
+        vmLifetime.trackProjectedValue(vmSync, 'VmSync');
+        return 123;
+      });
+      if (syncRes !== 123 || vmSync.released !== 1) {
+        throw new Error(`vm sync withProjectedLifetimeScope failed: res=${syncRes} released=${vmSync.released}`);
+      }
+
+      const vmPromiseSync = { released: 0, release() { this.released += 1; } };
+      let rejectedNative = false;
+      try {
+        vmLifetime.withProjectedLifetimeScope(() => {
+          vmLifetime.trackProjectedValue(vmPromiseSync, 'VmPromiseSync');
+          return Promise.reject(new Error('ignored-without-als'));
+        });
+      } catch (e) {
+        rejectedNative = e?.name === 'TypeError' && /AsyncLocalStorage/.test(e.message);
+      }
+      if (!rejectedNative || vmPromiseSync.released !== 1) {
+        throw new Error(`vm async Promise did not fail closed cleanly: rejected=${rejectedNative} released=${vmPromiseSync.released}`);
+      }
+
+      const vmThenableSync = { released: 0, release() { this.released += 1; } };
+      let rejectedThenable = false;
+      try {
+        vmLifetime.withProjectedLifetimeScope(() => {
+          vmLifetime.trackProjectedValue(vmThenableSync, 'VmThenableSync');
+          return { then(r) { r(1); } };
+        });
+      } catch (e) {
+        rejectedThenable = e?.name === 'TypeError' && /AsyncLocalStorage/.test(e.message);
+      }
+      if (!rejectedThenable || vmThenableSync.released !== 1) {
+        throw new Error(`vm custom thenable did not fail closed cleanly: rejected=${rejectedThenable} released=${vmThenableSync.released}`);
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      if (unhandled !== 0) {
+        throw new Error(`vm rejected Promise caused ${unhandled} unhandledRejection(s)`);
+      }
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  }
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });
 "#;
+    let script_path = output.join("_lifetime_test.cjs");
+    fs::write(&script_path, script).expect("write lifetime test script");
     let result = Command::new(node)
-        .args(["-e", script])
+        .arg(&script_path)
         .arg(output.join("lifetime.js"))
         .output()
         .expect("run lifetime scope test");
+    let _ = fs::remove_file(&script_path);
     assert!(
         result.status.success(),
         "lifetime scope script failed:\n{}{}",
@@ -843,6 +1071,13 @@ const asyncVal: Promise<string> = withProjectedLifetimeScope(async (scope) => {
     await scope.disposeAsync();
     return 'ok';
 });
+const thenableVal: Promise<number> = withProjectedLifetimeScope(
+    (): PromiseLike<number> => ({
+        then(onfulfilled) {
+            return Promise.resolve(onfulfilled ? onfulfilled(7) : (undefined as never));
+        },
+    }),
+);
 const manualScope: ProjectedLifetimeScope = createProjectedLifetimeScope();
 
 // @ts-expect-error Sync callback returns number, not string.
@@ -850,7 +1085,7 @@ const badSync: string = withProjectedLifetimeScope(() => 123);
 // @ts-expect-error Async callback returns Promise<string>, not string.
 const badAsync: string = withProjectedLifetimeScope(async () => 'ok');
 
-void [syncVal, asyncVal, manualScope, badSync, badAsync];
+void [syncVal, asyncVal, thenableVal, manualScope, badSync, badAsync];
 "#,
         )
         .unwrap();
