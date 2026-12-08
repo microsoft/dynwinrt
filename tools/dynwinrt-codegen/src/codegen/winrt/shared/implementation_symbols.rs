@@ -136,6 +136,64 @@ pub struct HelperOwner {
     pub helpers: Vec<ImplementationHelper>,
 }
 
+pub fn allocate_single_owner_helpers(
+    owner: HelperOwner,
+    reserved: &std::collections::HashSet<String>,
+    extra_reserved: impl IntoIterator<Item = String>,
+    case_insensitive: bool,
+) -> Vec<ImplementationHelper> {
+    let normalize = |s: &str| -> String {
+        if case_insensitive {
+            s.to_ascii_lowercase()
+        } else {
+            s.into()
+        }
+    };
+    let mut local_occupied = extra_reserved
+        .into_iter()
+        .map(|s| normalize(&s))
+        .collect::<std::collections::HashSet<_>>();
+    let mut helpers = owner.helpers;
+    let mut preferred_counts = BTreeMap::<String, usize>::new();
+    for helper in &helpers {
+        *preferred_counts
+            .entry(normalize(&format!(
+                "{}{}",
+                owner.projected_name, helper.suffix
+            )))
+            .or_default() += 1;
+    }
+    helpers.sort_by(|a, b| a.key.cmp(&b.key));
+    helpers.dedup_by(|a, b| a.key == b.key);
+    let is_occupied = |candidate: &str,
+                       reserved: &std::collections::HashSet<String>,
+                       local: &std::collections::HashSet<String>| {
+        let key = normalize(candidate);
+        reserved.contains(&key) || local.contains(&key)
+    };
+    for helper in &mut helpers {
+        let preferred = format!("{}{}", owner.projected_name, helper.suffix);
+        let mut name = preferred;
+        if preferred_counts[&normalize(&name)] > 1 || is_occupied(&name, reserved, &local_occupied)
+        {
+            name = format!("{}{}Helper", owner.qualified_name, helper.suffix);
+        }
+        if is_occupied(&name, reserved, &local_occupied) {
+            let mut hash = 0xcbf29ce484222325u64;
+            for byte in format!("{}|{}", owner.identity, helper.key).bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+            }
+            name = format!("{name}_{hash:016x}");
+            while is_occupied(&name, reserved, &local_occupied) {
+                name.push('_');
+            }
+        }
+        local_occupied.insert(normalize(&name));
+        helper.name = name;
+    }
+    helpers
+}
+
 pub fn allocate_helpers(
     owners: impl IntoIterator<Item = HelperOwner>,
     reserved: impl IntoIterator<Item = String>,

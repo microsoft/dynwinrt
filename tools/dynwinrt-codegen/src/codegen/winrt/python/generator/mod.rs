@@ -890,6 +890,7 @@ fn generate_static_compatibility_aliases<'a>(
 }
 
 pub use class::generate_class;
+pub(crate) use class::generate_class_with_plan;
 pub use index::{
     append_to_index, generate_index, generate_public_index, generate_public_struct_index,
     generate_struct_index,

@@ -965,11 +965,23 @@ pub fn generate_class_stub<'a>(
     let used_structs = collect_used_structs_from_class_and_callbacks(class);
     let context = context.for_class_module(class, &used_structs);
     let context = context.as_ref();
+    let plan = ClassMemberPlan::new(class, context);
+    generate_class_stub_with_plan(context, class, shared_iids, &used_structs, &plan)
+}
+
+pub(crate) fn generate_class_stub_with_plan<'a>(
+    context: &PythonProjectionContext,
+    class: &'a ClassMeta,
+    shared_iids: &HashSet<String>,
+    used_structs: &[TypeMeta],
+    plan: &ClassMemberPlan<'a>,
+) -> String {
     let collection_iface = class_interface(class);
     let collection_kind = collection_iface.and_then(interface_kind);
     let input_contract = CollectionInputContract::for_class(class);
-    let known_full_names = context.known_full_names();
-    let winui_bootstrap = winui::resolve_application_bootstrap(class, &known_full_names);
+    let winui_bootstrap = winui::resolve_application_bootstrap_with(class, |ns, name| {
+        context.has_named_type(ns, name)
+    });
     let has_composable_ctor = class_has_composable_constructor(class);
     let has_xaml_registration = has_composable_ctor
         && class
@@ -983,7 +995,6 @@ pub fn generate_class_stub<'a>(
     let projectable = super::has_projectable_default_interface(class);
     let native_projectable = super::has_native_projector(class);
     let supports_interface_projection = projectable || !class.required_interfaces.is_empty();
-    let plan = ClassMemberPlan::new(class, context);
 
     let mut relative_imports = Vec::new();
     let mut shared_required_imports = Vec::new();
@@ -1212,7 +1223,7 @@ pub fn generate_class_stub<'a>(
     out.push('\n');
 
     if !context.is_packaged() {
-        for s in &used_structs {
+        for s in used_structs {
             out.push_str(&emit_struct_stub(context, s));
             out.push('\n');
         }

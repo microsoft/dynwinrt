@@ -20,6 +20,40 @@ pub(crate) mod type_helpers;
 
 pub use super::shared::implementation_symbols::ImplementationHelper;
 pub use generator::*;
+
+/// Generate a runtime class `.py` module and optional `.pyi` stub while sharing
+/// struct discovery, module naming context, and `ClassMemberPlan` computation.
+pub fn generate_class_pair(
+    context: &PythonProjectionContext,
+    class: &crate::meta::ClassMeta,
+    shared_iids: &std::collections::HashSet<String>,
+    pyi: bool,
+) -> (String, Option<String>) {
+    let used_structs =
+        crate::codegen::winrt::shared::structs::collect_used_structs_from_class_and_callbacks(
+            class,
+        );
+    let module_context = context.for_class_module(class, &used_structs);
+    let module_context = module_context.as_ref();
+    let plan = member_plan::ClassMemberPlan::new(class, module_context);
+    let code = generator::generate_class_with_plan(
+        module_context,
+        class,
+        shared_iids,
+        &used_structs,
+        &plan,
+    );
+    let stub = pyi.then(|| {
+        stubs::generate_class_stub_with_plan(
+            module_context,
+            class,
+            shared_iids,
+            &used_structs,
+            &plan,
+        )
+    });
+    (code, stub)
+}
 pub fn implementation_helper_records(
     context: &PythonProjectionContext,
     interface: &crate::meta::InterfaceMeta,

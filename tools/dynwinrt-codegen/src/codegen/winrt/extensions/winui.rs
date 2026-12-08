@@ -88,17 +88,46 @@ pub fn resolve_application_bootstrap(
     class: &ClassMeta,
     known_types: &HashSet<String>,
 ) -> Option<ResolvedWinUiBootstrap> {
+    resolve_application_bootstrap_with(class, |ns, name| {
+        known_types.contains(&format!("{ns}.{name}"))
+    })
+}
+
+pub fn resolve_application_bootstrap_with(
+    class: &ClassMeta,
+    mut has_type: impl FnMut(&str, &str) -> bool,
+) -> Option<ResolvedWinUiBootstrap> {
     let spec = &APPLICATION_BOOTSTRAP;
-    (is_application(class)
-        && known_types.contains(&spec.metadata_provider.full_name())
-        && known_types.contains(&spec.controls_resources.full_name()))
+    if !is_application(class) {
+        return None;
+    }
+    (has_type(
+        spec.metadata_provider.namespace,
+        spec.metadata_provider.name,
+    ) && has_type(
+        spec.controls_resources.namespace,
+        spec.controls_resources.name,
+    ))
     .then(|| ResolvedWinUiBootstrap {
         spec,
-        supports_unpackaged_resources: known_types.contains(&spec.resource_manager.full_name()),
+        supports_unpackaged_resources: has_type(
+            spec.resource_manager.namespace,
+            spec.resource_manager.name,
+        ),
     })
 }
 
 pub fn add_implicit_classes(winmd: &str, classes: &mut Vec<ClassMeta>) {
+    let Some(session) = crate::meta::MetadataSession::open(winmd) else {
+        return;
+    };
+    add_implicit_classes_with_session(&session, classes);
+}
+
+pub fn add_implicit_classes_with_session(
+    session: &crate::meta::MetadataSession,
+    classes: &mut Vec<ClassMeta>,
+) {
     let spec = &APPLICATION_BOOTSTRAP;
     let mut references = Vec::new();
     if classes.iter().any(is_application) {
@@ -119,7 +148,7 @@ pub fn add_implicit_classes(winmd: &str, classes: &mut Vec<ClassMeta>) {
         if classes.iter().any(|class| class.full_name == full_name) {
             continue;
         }
-        if let Some(class) = crate::meta::parse_class(winmd, reference.namespace, reference.name) {
+        if let Some(class) = session.parse_class(reference.namespace, reference.name) {
             classes.push(class);
         }
     }
@@ -140,9 +169,29 @@ pub fn add_implicit_interfaces(
     {
         return;
     }
-    if let Some(interface) = crate::meta::parse_interfaces(winmd, ELEMENT_FACTORY.namespace)
-        .into_iter()
-        .find(|interface| interface.name == ELEMENT_FACTORY.name)
+    let Some(session) = crate::meta::MetadataSession::open(winmd) else {
+        return;
+    };
+    add_implicit_interfaces_with_session(&session, classes, interfaces);
+}
+
+pub fn add_implicit_interfaces_with_session(
+    session: &crate::meta::MetadataSession,
+    classes: &[ClassMeta],
+    interfaces: &mut Vec<InterfaceMeta>,
+) {
+    if !classes
+        .iter()
+        .any(|class| class.full_name == ITEMS_REPEATER.full_name())
+        || interfaces.iter().any(|interface| {
+            interface.namespace == ELEMENT_FACTORY.namespace
+                && interface.name == ELEMENT_FACTORY.name
+        })
+    {
+        return;
+    }
+    if let Some(interface) =
+        session.parse_public_interface(ELEMENT_FACTORY.namespace, ELEMENT_FACTORY.name)
     {
         interfaces.push(interface);
     }
