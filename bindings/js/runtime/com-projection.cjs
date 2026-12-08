@@ -60,4 +60,18 @@ async function activateAudioInterfaceAsync(descriptor, deviceInterfacePath, type
   }
 }
 
-module.exports = { projectAs, registerProjection, projectionIid, activateAudioInterfaceAsync }
+const DynComClsCtx = Object.freeze({
+  InprocServer: 0x1,
+  InprocHandler: 0x2,
+  LocalServer: 0x4,
+  RemoteServer: 0x10,
+  All: 0x17,
+})
+
+module.exports = {
+  DynComClsCtx,
+  projectAs,
+  registerProjection,
+  projectionIid,
+  activateAudioInterfaceAsync,
+}

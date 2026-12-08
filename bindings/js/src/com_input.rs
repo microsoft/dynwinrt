@@ -34,12 +34,50 @@ pub(super) fn winrt_has_interfaces(value: &dynwinrt::WinRTValue) -> bool {
   }
 }
 
+struct StoredError {
+  hresult: Option<i32>,
+  message: String,
+}
+
+impl StoredError {
+  fn from_message(message: impl Into<String>) -> Self {
+    Self {
+      hresult: None,
+      message: message.into(),
+    }
+  }
+
+  fn from_dynwinrt(error: dynwinrt::Error) -> Self {
+    match error {
+      dynwinrt::Error::WindowsError(err) => {
+        let hresult = Some(err.code().0);
+        let message = dynwinrt::Error::WindowsError(err).message();
+        Self { hresult, message }
+      }
+      other => Self {
+        hresult: None,
+        message: other.message(),
+      },
+    }
+  }
+
+  fn into_napi(&self, env: Option<napi::Env>) -> napi::Error {
+    match (env, self.hresult) {
+      (Some(env), Some(hr)) => crate::winrt_error::throw_payload(
+        env,
+        crate::winrt_error::WinRtErrorPayload::from_hresult(hr, self.message.clone()),
+      ),
+      _ => napi::Error::from_reason(self.message.clone()),
+    }
+  }
+}
+
 struct State {
   owner: Arc<OnceLock<ThreadId>>,
   bindings: ManuallyDrop<Vec<ComApartmentBinding>>,
   children: Vec<InputBindings>,
   initialized: bool,
-  error: Option<String>,
+  error: Option<StoredError>,
 }
 
 // Before claiming an owner, this state contains only thread-safe bookkeeping.
@@ -75,7 +113,7 @@ impl InputBindings {
     Self::with_children(Vec::new(), None)
   }
 
-  fn with_children(children: Vec<InputBindings>, error: Option<String>) -> Self {
+  fn with_children(children: Vec<InputBindings>, error: Option<StoredError>) -> Self {
     let owner = Arc::new(OnceLock::new());
     let mut apartment_tokens = vec![owner.clone()];
     for child in &children {
@@ -99,7 +137,7 @@ impl InputBindings {
   pub(super) fn capture(value: &dynwinrt::com::Value) -> Self {
     let result = Self::deferred();
     if let Err(error) = result.initialize(value) {
-      return Self::with_children(vec![result], Some(error.reason.clone()));
+      return Self::with_children(vec![result], Some(StoredError::from_message(error.reason)));
     }
     result
   }
@@ -151,10 +189,14 @@ impl InputBindings {
   }
 
   pub(super) fn bind_current_apartment(&self) -> napi::Result<()> {
+    self.bind_current_apartment_opt(None)
+  }
+
+  pub(super) fn bind_current_apartment_opt(&self, env: Option<napi::Env>) -> napi::Result<()> {
     let children = {
       let state = self.locked()?;
       if let Some(error) = &state.error {
-        return Err(napi::Error::from_reason(error.clone()));
+        return Err(error.into_napi(env));
       }
       state.owner.get_or_init(|| std::thread::current().id());
       self.ensure_owner()?;
@@ -165,7 +207,7 @@ impl InputBindings {
         .collect::<napi::Result<Vec<_>>>()?
     };
     for child in children {
-      child.bind_current_apartment()?;
+      child.bind_current_apartment_opt(env)?;
     }
     Ok(())
   }
@@ -208,7 +250,7 @@ impl InputBindings {
   }
 
   fn failed_copy(&self, error: napi::Error) -> Self {
-    let mut result = Self::with_children(Vec::new(), Some(error.reason.clone()));
+    let mut result = Self::with_children(Vec::new(), Some(StoredError::from_message(error.reason)));
     result
       .apartment_tokens
       .extend(self.apartment_tokens.iter().cloned());
@@ -266,7 +308,7 @@ impl InputBindings {
     state.bindings.extend(bindings);
     state.initialized = true;
     if let Err(error) = result {
-      state.error = Some(error.message());
+      state.error = Some(StoredError::from_dynwinrt(error));
     }
     self.state.contains_interfaces.store(
       !state.bindings.is_empty() || state.error.is_some(),
@@ -302,10 +344,8 @@ impl InputBindings {
     };
     let result = if let dynwinrt::WinRTValue::Array(array) = value {
       (0..array.len()).try_for_each(|index| {
-        let value = array
-          .try_get(index)
-          .map_err(|error| napi::Error::from_reason(error.message()))?;
-        initialize_child(index, value)
+        let value = array.try_get(index).map_err(StoredError::from_dynwinrt)?;
+        initialize_child(index, value).map_err(|e| StoredError::from_message(e.reason))
       })
     } else if let dynwinrt::WinRTValue::Struct(value) = value {
       let typ = value.type_handle();
@@ -314,18 +354,18 @@ impl InputBindings {
         let value = if field.kind().is_com_pointer() {
           value
             .get_field_object(index)
-            .map_err(|error| napi::Error::from_reason(error.message()))?
+            .map_err(StoredError::from_dynwinrt)?
             .map_or(dynwinrt::WinRTValue::Null, dynwinrt::WinRTValue::Object)
         } else if matches!(field.kind(), dynwinrt::TypeKind::Struct(_)) {
           dynwinrt::WinRTValue::Struct(
             value
               .get_field_struct_checked(index)
-              .map_err(|error| napi::Error::from_reason(error.message()))?,
+              .map_err(StoredError::from_dynwinrt)?,
           )
         } else {
           dynwinrt::WinRTValue::Null
         };
-        initialize_child(index, value)
+        initialize_child(index, value).map_err(|e| StoredError::from_message(e.reason))
       })
     } else {
       dynwinrt::com::visit_winrt_interfaces(value, &mut |object| {
@@ -334,14 +374,14 @@ impl InputBindings {
         bindings.push(binding);
         Ok(())
       })
-      .map_err(|error| napi::Error::from_reason(error.message()))
+      .map_err(StoredError::from_dynwinrt)
     };
     let mut state = self.locked()?;
     state.bindings.extend(bindings);
     let old_children = std::mem::replace(&mut state.children, children);
     state.initialized = true;
     if let Err(error) = result {
-      state.error = Some(error.reason.clone());
+      state.error = Some(error);
     }
     self.state.contains_interfaces.store(
       !state.bindings.is_empty()
@@ -354,21 +394,29 @@ impl InputBindings {
     Ok(())
   }
 
-  pub(super) fn admit_winrt(&self, value: &dynwinrt::WinRTValue) -> napi::Result<()> {
-    self.ensure_idle()?;
+  pub(super) fn admit_winrt_opt(
+    &self,
+    value: &dynwinrt::WinRTValue,
+    env: Option<napi::Env>,
+  ) -> napi::Result<()> {
+    self.ensure_idle_opt(env)?;
     let initialized = self.locked()?.initialized;
     if !initialized {
       // The COM boundary, not normal WinRT construction, resolves identities.
       self.initialize_winrt(value)?;
     }
-    self.ensure_idle()
+    self.ensure_idle_opt(env)
   }
 
   pub(super) fn ensure_idle(&self) -> napi::Result<()> {
+    self.ensure_idle_opt(None)
+  }
+
+  pub(super) fn ensure_idle_opt(&self, env: Option<napi::Env>) -> napi::Result<()> {
     let (children, bindings) = {
       let state = self.locked()?;
       if let Some(error) = &state.error {
-        return Err(napi::Error::from_reason(error.clone()));
+        return Err(error.into_napi(env));
       }
       (
         state
@@ -380,10 +428,10 @@ impl InputBindings {
       )
     };
     for child in children {
-      child.ensure_idle()?;
+      child.ensure_idle_opt(env)?;
     }
     for binding in bindings {
-      binding.ensure_idle()?;
+      binding.ensure_idle_opt(env)?;
     }
     Ok(())
   }

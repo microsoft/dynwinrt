@@ -3,6 +3,7 @@
 
 use dynwinrt::com::borrowed::{contracts, BorrowedCopyContract, BorrowedCopyPlan, ContextEffect};
 use napi::bindgen_prelude::{BigInt, Buffer, Unknown};
+use napi::Env;
 use napi_derive::napi;
 use serde::Deserialize;
 
@@ -12,8 +13,8 @@ fn invalid(message: impl Into<String>) -> napi::Error {
   napi::Error::from_reason(message)
 }
 
-fn native_error(error: dynwinrt::Error) -> napi::Error {
-  invalid(error.message())
+fn native_error(env: Env, error: dynwinrt::Error) -> napi::Error {
+  crate::winrt_error::throw_dynwinrt(env, error)
 }
 
 #[derive(Deserialize)]
@@ -77,10 +78,10 @@ pub struct DynComBitmapCopy {
 #[napi]
 impl DynComBorrowedCopyPlan {
   #[napi]
-  pub fn prepare(descriptor: String) -> napi::Result<Self> {
+  pub fn prepare(env: Env, descriptor: String) -> napi::Result<Self> {
     BorrowedCopyPlan::prepare(&TABLE, parse_contract(&descriptor)?)
       .map(Self)
-      .map_err(native_error)
+      .map_err(|error| native_error(env, error))
   }
 }
 
@@ -114,18 +115,24 @@ impl DynComBorrowedCopyTestFixture {
   }
 
   #[napi]
-  pub fn object(&self, kind: String) -> napi::Result<DynWinRTValue> {
+  pub fn object(&self, env: Env, kind: String) -> napi::Result<DynWinRTValue> {
     self.check()?;
-    let object = self.fixture.object(&kind).map_err(native_error)?;
+    let object = self
+      .fixture
+      .object(&kind)
+      .map_err(|error| native_error(env, error))?;
     let mut value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(object));
-    value.bind_current_com_apartment()?;
+    value.bind_current_com_apartment_in(env)?;
     Ok(value)
   }
 
   #[napi]
-  pub fn configure(&self, key: String, value: u32) -> napi::Result<()> {
+  pub fn configure(&self, env: Env, key: String, value: u32) -> napi::Result<()> {
     self.check()?;
-    self.fixture.configure(&key, value).map_err(native_error)
+    self
+      .fixture
+      .configure(&key, value)
+      .map_err(|error| native_error(env, error))
   }
 
   #[napi]
@@ -148,7 +155,7 @@ impl DynComBorrowedCopyTestFixture {
   }
 
   #[napi]
-  pub fn install_callback_probe(&self, object: &DynWinRTValue) -> napi::Result<()> {
+  pub fn install_callback_probe(&self, env: Env, object: &DynWinRTValue) -> napi::Result<()> {
     self.check()?;
     object.ensure_com_apartment()?;
     let object = object
@@ -158,7 +165,7 @@ impl DynComBorrowedCopyTestFixture {
     self
       .fixture
       .install_callback_probe(object)
-      .map_err(native_error)
+      .map_err(|error| native_error(env, error))
   }
 }
 
@@ -167,11 +174,12 @@ impl DynComBorrowedCopyPlan {
   #[napi]
   pub fn write_frames_copy(
     &self,
+    env: Env,
     object: &DynWinRTValue,
     #[napi(ts_arg_type = "Buffer | Uint8Array")] data: Unknown,
   ) -> napi::Result<()> {
     let bytes = com::stage_copy_bytes(data)?;
-    let context = object.com_context()?;
+    let context = object.com_context_in(env)?;
     let view = object
       .winrt()
       .as_object()
@@ -180,15 +188,13 @@ impl DynComBorrowedCopyPlan {
     self
       .0
       .write_frames_copy(&context, &view, &bytes)
-      .map_err(native_error)
+      .map_err(|error| native_error(env, error))
   }
 
   #[napi]
-  pub fn write_silence(&self, object: &DynWinRTValue, frames: f64) -> napi::Result<()> {
-    if !frames.is_finite() || frames < 0.0 || frames > u32::MAX as f64 || frames.fract() != 0.0 {
-      return Err(invalid("Silence frame count must be a u32 integer"));
-    }
-    let context = object.com_context()?;
+  pub fn write_silence(&self, env: Env, object: &DynWinRTValue, frames: f64) -> napi::Result<()> {
+    let frames = crate::js_numbers::js_u32(frames, "Silence frame count")?;
+    let context = object.com_context_in(env)?;
     let view = object
       .winrt()
       .as_object()
@@ -196,16 +202,17 @@ impl DynComBorrowedCopyPlan {
       .clone();
     self
       .0
-      .write_silence(&context, &view, frames as u32)
-      .map_err(native_error)
+      .write_silence(&context, &view, frames)
+      .map_err(|error| native_error(env, error))
   }
 
   #[napi]
   pub fn read_packet_copy(
     &self,
+    env: Env,
     object: &DynWinRTValue,
   ) -> napi::Result<Option<DynComCapturePacketCopy>> {
-    let context = object.com_context()?;
+    let context = object.com_context_in(env)?;
     let view = object
       .winrt()
       .as_object()
@@ -230,12 +237,12 @@ impl DynComBorrowedCopyPlan {
           qpc_position: packet.qpc_position.map(BigInt::from),
         })
       })
-      .map_err(native_error)
+      .map_err(|error| native_error(env, error))
   }
 
   #[napi]
-  pub fn read_copy(&self, object: &DynWinRTValue) -> napi::Result<Buffer> {
-    let context = object.com_context()?;
+  pub fn read_copy(&self, env: Env, object: &DynWinRTValue) -> napi::Result<Buffer> {
+    let context = object.com_context_in(env)?;
     let view = object
       .winrt()
       .as_object()
@@ -245,17 +252,18 @@ impl DynComBorrowedCopyPlan {
       .0
       .read_copy(&context, &view)
       .map(Buffer::from)
-      .map_err(native_error)
+      .map_err(|error| native_error(env, error))
   }
 
   #[napi]
   pub fn replace_copy(
     &self,
+    env: Env,
     object: &DynWinRTValue,
     #[napi(ts_arg_type = "Buffer | Uint8Array")] data: Unknown,
   ) -> napi::Result<()> {
     let bytes = com::stage_copy_bytes(data)?;
-    let context = object.com_context()?;
+    let context = object.com_context_in(env)?;
     let view = object
       .winrt()
       .as_object()
@@ -264,31 +272,28 @@ impl DynComBorrowedCopyPlan {
     self
       .0
       .replace_copy(&context, &view, &bytes)
-      .map_err(native_error)
+      .map_err(|error| native_error(env, error))
   }
 
   #[napi]
   pub fn read_locked_bgra8_copy(
     &self,
+    env: Env,
     object: &DynWinRTValue,
     rect: Vec<f64>,
   ) -> napi::Result<DynComBitmapCopy> {
-    if rect.len() != 4
-      || rect
-        .iter()
-        .any(|v| !v.is_finite() || v.fract() != 0.0 || *v < i32::MIN as f64 || *v > i32::MAX as f64)
-    {
+    if rect.len() != 4 {
       return Err(invalid(
         "Bitmap rectangle requires exactly four i32 integers",
       ));
     }
     let rect = [
-      rect[0] as i32,
-      rect[1] as i32,
-      rect[2] as i32,
-      rect[3] as i32,
+      crate::js_numbers::js_i32(rect[0], "Bitmap rectangle")?,
+      crate::js_numbers::js_i32(rect[1], "Bitmap rectangle")?,
+      crate::js_numbers::js_i32(rect[2], "Bitmap rectangle")?,
+      crate::js_numbers::js_i32(rect[3], "Bitmap rectangle")?,
     ];
-    let context = object.com_context()?;
+    let context = object.com_context_in(env)?;
     let view = object
       .winrt()
       .as_object()
@@ -302,6 +307,6 @@ impl DynComBorrowedCopyPlan {
         width: copy.width,
         height: copy.height,
       })
-      .map_err(native_error)
+      .map_err(|error| native_error(env, error))
   }
 }

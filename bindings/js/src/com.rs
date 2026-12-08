@@ -1,8 +1,22 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use napi::bindgen_prelude::{BigInt, Buffer, FromNapiValue, Function, ToNapiValue, Unknown};
-use napi::JsValue;
+use std::{
+  cell::{Cell, RefCell},
+  collections::HashMap,
+  ptr,
+  rc::Rc,
+  sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+  },
+  thread::ThreadId,
+};
+
+use napi::bindgen_prelude::{
+  BigInt, Buffer, ClassInstance, FromNapiValue, Function, JavaScriptClassExt, ToNapiValue, Unknown,
+};
+use napi::{sys, Env, JsValue};
 use napi_derive::napi;
 #[cfg(test)]
 use windows::core::GUID;
@@ -15,6 +29,111 @@ use crate::js_storage::{self, CallStorage, RetainedTypedBuffer, RetainedUint8Arr
 #[cfg(all(test, feature = "test-hooks"))]
 #[path = "com_input_tests.rs"]
 mod input_tests;
+
+static NEXT_COM_SINK_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+  // N-API owns these sink controllers on the environment thread. Native
+  // callbacks never touch this table; LIFO env cleanup disconnects every sink
+  // before ManagedTsfn teardown runs.
+  static COM_SINK_ENVIRONMENTS: RefCell<HashMap<usize, Rc<ComSinkEnvironment>>> =
+    RefCell::new(HashMap::new());
+}
+
+struct ComSinkEnvironment {
+  closed: Cell<bool>,
+  sinks: RefCell<HashMap<u64, std::sync::Weak<dynwinrt::com::ComSinkControl>>>,
+}
+
+fn com_sink_environment(env: Env) -> napi::Result<Rc<ComSinkEnvironment>> {
+  let key = env.raw() as usize;
+  if let Some(environment) =
+    COM_SINK_ENVIRONMENTS.with(|entries| entries.borrow().get(&key).cloned())
+  {
+    if environment.closed.get() {
+      return Err(napi::Error::from_reason(
+        "Cannot create a COM sink while the Node environment is closing",
+      ));
+    }
+    return Ok(environment);
+  }
+  let environment = Rc::new(ComSinkEnvironment {
+    closed: Cell::new(false),
+    sinks: RefCell::new(HashMap::new()),
+  });
+  // Installed after ManagedTsfn's hook. Node runs env cleanup hooks in LIFO
+  // (reverse registration) order, so every COM sink disconnects before TSFN
+  // teardown runs.
+  let _hook = env.add_env_cleanup_hook((key, environment.clone()), |(key, environment)| {
+    environment.closed.set(true);
+    COM_SINK_ENVIRONMENTS.with(|entries| entries.borrow_mut().remove(&key));
+    let controls = environment
+      .sinks
+      .borrow_mut()
+      .drain()
+      .filter_map(|(_, control)| control.upgrade())
+      .collect::<Vec<_>>();
+    for control in controls {
+      control.disconnect();
+    }
+  })?;
+  COM_SINK_ENVIRONMENTS.with(|entries| entries.borrow_mut().insert(key, environment.clone()));
+  Ok(environment)
+}
+
+fn forget_com_sink(env_key: usize, id: u64) {
+  let environment = COM_SINK_ENVIRONMENTS.with(|entries| entries.borrow().get(&env_key).cloned());
+  if let Some(environment) = environment {
+    let removed = environment.sinks.borrow_mut().remove(&id);
+    drop(removed);
+  }
+}
+
+fn com_error_in(env: Env, error: dynwinrt::Error) -> napi::Error {
+  crate::winrt_error::throw_dynwinrt(env, error)
+}
+
+fn com_error_opt(env: Option<Env>, error: dynwinrt::Error) -> napi::Error {
+  match env {
+    Some(env) => crate::winrt_error::throw_dynwinrt(env, error),
+    None => napi::Error::from_reason(error.message()),
+  }
+}
+
+fn com_windows_error_opt(env: Option<Env>, error: windows::core::Error) -> napi::Error {
+  match env {
+    Some(env) => crate::winrt_error::throw_windows_with_message(env, &error, error.to_string()),
+    None => napi::Error::from_reason(error.to_string()),
+  }
+}
+
+fn parse_apartment_type(
+  apartment_type: Option<f64>,
+) -> napi::Result<(dynwinrt::com::ApartmentType, i32)> {
+  match apartment_type {
+    None => Ok((dynwinrt::com::ApartmentType::MultiThreaded, 1)),
+    Some(value) => match crate::js_numbers::js_i32(value, "apartmentType")? {
+      0 => Ok((dynwinrt::com::ApartmentType::SingleThreaded, 0)),
+      1 => Ok((dynwinrt::com::ApartmentType::MultiThreaded, 1)),
+      other => Err(napi::Error::from_reason(format!(
+        "apartmentType must be 0 (STA) or 1 (MTA), received {other}",
+      ))),
+    },
+  }
+}
+
+fn parse_clsctx(clsctx: Option<f64>) -> napi::Result<u32> {
+  match clsctx {
+    None => Ok(dynwinrt::com::CLSCTX_INPROC_SERVER),
+    Some(value) => {
+      let flags = crate::js_numbers::js_u32(value, "clsctx")?;
+      if flags == 0 {
+        return Err(napi::Error::from_reason("clsctx must be non-zero"));
+      }
+      Ok(flags)
+    }
+  }
+}
 
 fn parse_clsid(clsid: &str) -> napi::Result<windows::core::GUID> {
   windows::core::GUID::try_from(clsid)
@@ -66,6 +185,12 @@ fn parse_sink_callback_result(
   value: napi::sys::napi_value,
   contract: dynwinrt::com::CallbackContract,
 ) -> napi::Result<dynwinrt::com::SinkCallbackResult> {
+  crate::winrt_implementation::reject_promise_or_thenable(
+    env,
+    value,
+    "COM sink callback",
+    "a synchronous result",
+  )?;
   if contract.return_kind == dynwinrt::com::CallbackReturnKind::HResult
     && contract.output_count == 0
   {
@@ -152,138 +277,440 @@ fn callback_com_value(
   }
 }
 
-fn create_iunknown_sink(
-  interface: &DynComInterface,
-  callback: Function<'static, Vec<DynWinRTValue>, ()>,
-) -> napi::Result<DynWinRTValue> {
-  create_com_object_value(vec![interface], callback, false)
+struct SinkCallbackFailure {
+  hresult: windows::core::HRESULT,
+  message: String,
 }
 
-fn create_com_object_value(
+fn extract_failing_hresult(env: sys::napi_env, exception: sys::napi_value) -> Option<i32> {
+  let mut exc_type = sys::ValueType::napi_undefined;
+  if unsafe { sys::napi_typeof(env, exception, &mut exc_type) } != sys::Status::napi_ok
+    || !matches!(
+      exc_type,
+      sys::ValueType::napi_object | sys::ValueType::napi_function
+    )
+  {
+    return None;
+  }
+  let mut raw_hr = ptr::null_mut();
+  if unsafe { sys::napi_get_named_property(env, exception, c"hresult".as_ptr(), &mut raw_hr) }
+    != sys::Status::napi_ok
+  {
+    let mut ignored = ptr::null_mut();
+    let _ = unsafe { sys::napi_get_and_clear_last_exception(env, &mut ignored) };
+    return None;
+  }
+  let mut hr_type = sys::ValueType::napi_undefined;
+  if unsafe { sys::napi_typeof(env, raw_hr, &mut hr_type) } != sys::Status::napi_ok
+    || hr_type != sys::ValueType::napi_number
+  {
+    return None;
+  }
+  let mut number = 0.0;
+  if unsafe { sys::napi_get_value_double(env, raw_hr, &mut number) } != sys::Status::napi_ok {
+    return None;
+  }
+  if !number.is_finite()
+    || number.fract() != 0.0
+    || number < f64::from(i32::MIN)
+    || number > f64::from(i32::MAX)
+  {
+    return None;
+  }
+  let hr = number as i32;
+  // A thrown JS exception must never convert into a success HRESULT.
+  (hr < 0).then_some(hr)
+}
+
+fn capture_com_sink_exception(env: sys::napi_env, fallback: napi::Error) -> SinkCallbackFailure {
+  const E_FAIL: windows::core::HRESULT = windows::core::HRESULT(0x80004005u32 as i32);
+  let mut pending = false;
+  if unsafe { sys::napi_is_exception_pending(env, &mut pending) } != sys::Status::napi_ok
+    || !pending
+  {
+    return SinkCallbackFailure {
+      hresult: E_FAIL,
+      message: fallback.reason,
+    };
+  }
+  let mut exception = ptr::null_mut();
+  if unsafe { sys::napi_get_and_clear_last_exception(env, &mut exception) } != sys::Status::napi_ok
+  {
+    return SinkCallbackFailure {
+      hresult: E_FAIL,
+      message: fallback.reason,
+    };
+  }
+  let hresult = extract_failing_hresult(env, exception)
+    .map(windows::core::HRESULT)
+    .unwrap_or(E_FAIL);
+  let mut message_val = ptr::null_mut();
+  if unsafe { sys::napi_coerce_to_string(env, exception, &mut message_val) } == sys::Status::napi_ok
+  {
+    if let Ok(message) = unsafe { String::from_napi_value(env, message_val) } {
+      return SinkCallbackFailure { hresult, message };
+    }
+  }
+  let mut ignored = ptr::null_mut();
+  let _ = unsafe { sys::napi_get_and_clear_last_exception(env, &mut ignored) };
+  SinkCallbackFailure {
+    hresult,
+    message: format!(
+      "JavaScript COM sink handler threw an exception (message unavailable): {}",
+      fallback.reason
+    ),
+  }
+}
+
+fn invoke_com_sink_callback<R>(
+  direct: &super::DirectJsCallback,
+  build_args: impl FnOnce(sys::napi_env) -> napi::Result<Vec<sys::napi_value>>,
+  parse_result: impl FnOnce(sys::napi_env, sys::napi_value) -> napi::Result<R>,
+) -> Result<R, SinkCallbackFailure> {
+  const E_FAIL: windows::core::HRESULT = windows::core::HRESULT(0x80004005u32 as i32);
+  if dynwinrt::com::borrowed::callbacks_suppressed() {
+    return Err(SinkCallbackFailure {
+      hresult: E_FAIL,
+      message: "COM sink callbacks are forbidden during a native borrowed-copy transaction".into(),
+    });
+  }
+  if direct.lifecycle.is_closing() {
+    return Err(SinkCallbackFailure {
+      hresult: E_FAIL,
+      message: "COM sink's Node environment is closing".into(),
+    });
+  }
+
+  let env = direct.env;
+  let mut scope = crate::direct_callback::CallbackHandleScope::open(env).map_err(|error| {
+    SinkCallbackFailure {
+      hresult: E_FAIL,
+      message: error.reason,
+    }
+  })?;
+  let result = (|| {
+    let mut function = ptr::null_mut();
+    super::napi_status("napi_get_reference_value(COM sink)", unsafe {
+      sys::napi_get_reference_value(env, direct.callback_ref, &mut function)
+    })?;
+    let args = build_args(env)?;
+    let mut receiver = ptr::null_mut();
+    super::napi_status("napi_get_global(COM sink)", unsafe {
+      sys::napi_get_global(env, &mut receiver)
+    })?;
+    let mut result = ptr::null_mut();
+    super::napi_status("napi_make_callback(COM sink)", unsafe {
+      sys::napi_make_callback(
+        env,
+        direct.async_context,
+        receiver,
+        function,
+        args.len(),
+        args.as_ptr(),
+        &mut result,
+      )
+    })?;
+    parse_result(env, result)
+  })()
+  .map_err(|error| capture_com_sink_exception(env, error));
+  let close = scope.close();
+  match result {
+    Err(failure) => Err(failure),
+    Ok(value) => close.map(|()| value).map_err(|error| SinkCallbackFailure {
+      hresult: E_FAIL,
+      message: error.reason,
+    }),
+  }
+}
+
+fn create_com_object_core(
+  env: Env,
   interfaces: Vec<&DynComInterface>,
   callback: Function<'static, Vec<DynWinRTValue>, ()>,
   include_iid: bool,
-) -> napi::Result<DynWinRTValue> {
+) -> napi::Result<(DynWinRTValue, Arc<dynwinrt::com::ComSinkControl>, u64)> {
   if interfaces.is_empty() {
     return Err(napi::Error::from_reason(
       "COM object requires at least one interface",
     ));
   }
   let owner_thread = std::thread::current().id();
-  let env = callback.value().env;
+  let raw_env = env.raw();
   let raw_callback = napi::JsValue::raw(&callback);
-  let (callback_ref, async_context, finalizer) =
-    super::create_direct_callback_resources(env, raw_callback, b"dynwinrt.comSink")?;
+  crate::winrt_implementation::reject_async_function(raw_env, raw_callback, "COM sink")?;
+
+  let id = NEXT_COM_SINK_ID.fetch_add(1, Ordering::Relaxed);
+  let env_key = raw_env as usize;
+  let (callback_ref, async_context, finalize_resources) =
+    super::create_direct_callback_resources(raw_env, raw_callback, b"dynwinrt.comSink")?;
+  let finalizer = Box::new(move |env| {
+    forget_com_sink(env_key, id);
+    finalize_resources(env);
+  });
   // COM sinks dispatch synchronously on the creating thread and never queue onto
   // this TSFN; keep it unref'd so cleanup/lifecycle tracking does not block exit.
-  let tsfn = super::managed_tsfn::ManagedTsfn::<()>::create_cleanup(env, raw_callback, finalizer)?;
-  let direct = std::sync::Arc::new(super::DirectJsCallback {
-    env,
+  let tsfn =
+    super::managed_tsfn::ManagedTsfn::<()>::create_cleanup(raw_env, raw_callback, finalizer)?;
+  let sink_env = com_sink_environment(env)?;
+  let direct = Arc::new(super::DirectJsCallback {
+    env: raw_env,
     callback_ref,
     async_context,
     lifecycle: tsfn.lifecycle(),
   });
-  let sink_callback: dynwinrt::com::SinkCallback =
-    std::sync::Arc::new(move |iid, vtable_index, values, output| {
-      let _keep_callback_resources_alive = &tsfn;
-      if std::thread::current().id() != owner_thread {
-        return dynwinrt::com::SinkCallbackResult::hresult(windows::core::HRESULT(
-          0x8001010Eu32 as i32,
-        ));
-      }
-      let js_values = values
-        .iter()
-        .cloned()
-        .map(|value| DynWinRTValue::from_com_value(value, dynwinrt::com::PointerOutputKind::None))
-        .collect::<Vec<_>>();
-      let result = super::invoke_direct_js_callback(
-        &direct,
-        |env| {
-          let mut slot = std::ptr::null_mut();
-          super::napi_status("napi_create_uint32(COM sink slot)", unsafe {
-            napi::sys::napi_create_uint32(env, vtable_index as u32, &mut slot)
-          })?;
-          let mut args = Vec::with_capacity(js_values.len() + 1);
-          if include_iid {
-            args.push(unsafe { String::to_napi_value(env, format!("{iid:?}")) }?);
-          }
-          args.push(slot);
-          for value in js_values {
-            args.push(unsafe { DynWinRTValue::to_napi_value(env, value) }?);
-          }
-          Ok(args)
-        },
-        |env, value| parse_sink_callback_result(env, value, output),
-      );
-      result.unwrap_or_else(|error| {
-        eprintln!("[dynwinrt] COM sink callback failed: {error}");
-        dynwinrt::com::SinkCallbackResult::hresult(windows::core::HRESULT(0x80004005u32 as i32))
-      })
-    });
 
   let interfaces = interfaces
     .into_iter()
     .map(|interface| interface.0.clone())
     .collect::<Vec<_>>();
-  let result = if include_iid {
-    dynwinrt::com::create_object(&interfaces, sink_callback)
-  } else {
-    dynwinrt::com::create_sink(&interfaces[0], sink_callback)
+  let make_callback = move |weak_control: std::sync::Weak<dynwinrt::com::ComSinkControl>| {
+    let sink_callback: dynwinrt::com::SinkCallback =
+      Arc::new(move |iid, vtable_index, values, output| {
+        let _keep_callback_resources_alive = &tsfn;
+        if std::thread::current().id() != owner_thread {
+          return dynwinrt::com::SinkCallbackResult::hresult(windows::core::HRESULT(
+            0x8001010Eu32 as i32,
+          ));
+        }
+        let js_values = values
+          .iter()
+          .cloned()
+          .map(|value| DynWinRTValue::from_com_value(value, dynwinrt::com::PointerOutputKind::None))
+          .collect::<Vec<_>>();
+        let result = invoke_com_sink_callback(
+          &direct,
+          |env| {
+            let mut slot = std::ptr::null_mut();
+            super::napi_status("napi_create_uint32(COM sink slot)", unsafe {
+              napi::sys::napi_create_uint32(env, vtable_index as u32, &mut slot)
+            })?;
+            let mut args = Vec::with_capacity(js_values.len() + 1);
+            if include_iid {
+              args.push(unsafe { String::to_napi_value(env, format!("{iid:?}")) }?);
+            }
+            args.push(slot);
+            for value in js_values {
+              args.push(unsafe { DynWinRTValue::to_napi_value(env, value) }?);
+            }
+            Ok(args)
+          },
+          |env, value| parse_sink_callback_result(env, value, output),
+        );
+        result.unwrap_or_else(|failure| {
+          if let Some(control) = weak_control.upgrade() {
+            control.record_error(failure.message.clone());
+          }
+          eprintln!("[dynwinrt] COM sink callback failed: {}", failure.message);
+          dynwinrt::com::SinkCallbackResult::hresult(failure.hresult)
+        })
+      });
+    sink_callback
   };
-  result
-    .map(|value| DynWinRTValue::new(dynwinrt::WinRTValue::Object(value)))
-    .map_err(|error| napi::Error::from_reason(error.message()))
+
+  let (object, control) = if include_iid {
+    dynwinrt::com::create_object_handle(&interfaces, Some(owner_thread), make_callback)
+  } else {
+    dynwinrt::com::create_sink_handle(&interfaces[0], Some(owner_thread), make_callback)
+  }
+  .map_err(|error| com_error_in(env, error))?;
+
+  let mut value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(object));
+  if let Err(error) = value.bind_current_com_apartment_in(env) {
+    control.disconnect();
+    return Err(error);
+  }
+  value.set_com_sink_control(Some(control.clone()));
+  sink_env
+    .sinks
+    .borrow_mut()
+    .insert(id, Arc::downgrade(&control));
+  Ok((value, control, id))
 }
 
-fn bind_com_result(result: dynwinrt::Result<dynwinrt::WinRTValue>) -> napi::Result<DynWinRTValue> {
+fn create_iunknown_sink(
+  env: Env,
+  interface: &DynComInterface,
+  callback: Function<'static, Vec<DynWinRTValue>, ()>,
+) -> napi::Result<DynWinRTValue> {
+  create_com_object_core(env, vec![interface], callback, false).map(|(value, _, _)| value)
+}
+
+fn create_com_object_value(
+  env: Env,
+  interfaces: Vec<&DynComInterface>,
+  callback: Function<'static, Vec<DynWinRTValue>, ()>,
+  include_iid: bool,
+) -> napi::Result<DynWinRTValue> {
+  create_com_object_core(env, interfaces, callback, include_iid).map(|(value, _, _)| value)
+}
+
+native_class! {
+  /// Explicitly disposable handle for a synchronous Classic COM sink/object.
+  ///
+  /// `dispose()` / `[Symbol.dispose]()` disconnects callbacks immediately,
+  /// releases the handle's COM reference, and breaks JS<->native cycles.
+  pub struct DynComSink {
+    env_key: usize,
+    id: u64,
+    owner_thread: ThreadId,
+    object: Option<IUnknown>,
+    control: Arc<dynwinrt::com::ComSinkControl>,
+  }
+}
+
+impl Drop for DynComSink {
+  fn drop(&mut self) {
+    if std::thread::current().id() != self.owner_thread || super::winui_dispatcher_loop_exited() {
+      if let Some(object) = self.object.take() {
+        std::mem::forget(object);
+      }
+    }
+  }
+}
+
+unsafe impl Send for DynComSink {}
+unsafe impl Sync for DynComSink {}
+
+#[napi]
+impl DynComSink {
+  #[napi]
+  pub fn to_value(&self, env: Env) -> napi::Result<DynWinRTValue> {
+    if std::thread::current().id() != self.owner_thread {
+      return Err(napi::Error::from_reason(
+        "DynComSink used from a different apartment thread",
+      ));
+    }
+    let object = self
+      .object
+      .as_ref()
+      .ok_or_else(|| napi::Error::from_reason("COM sink handle has been released or disposed"))?
+      .clone();
+    let mut value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(object));
+    value.bind_current_com_apartment_in(env)?;
+    value.set_com_sink_control(Some(self.control.clone()));
+    Ok(value)
+  }
+
+  #[napi]
+  pub fn release(&mut self) -> napi::Result<()> {
+    if std::thread::current().id() != self.owner_thread {
+      return Err(napi::Error::from_reason(
+        "DynComSink used from a different apartment thread",
+      ));
+    }
+    self.object = None;
+    Ok(())
+  }
+
+  #[napi]
+  pub fn disconnect(&self) {
+    self.control.disconnect();
+    if std::thread::current().id() == self.owner_thread {
+      forget_com_sink(self.env_key, self.id);
+    }
+  }
+
+  #[napi]
+  pub fn dispose(&mut self) -> napi::Result<()> {
+    if std::thread::current().id() != self.owner_thread {
+      return Err(napi::Error::from_reason(
+        "DynComSink.dispose() must run on the creating apartment thread",
+      ));
+    }
+    self.control.disconnect();
+    forget_com_sink(self.env_key, self.id);
+    self.object = None;
+    Ok(())
+  }
+
+  #[napi(getter)]
+  pub fn is_closed(&self) -> bool {
+    self.control.is_closed()
+  }
+
+  #[napi]
+  pub fn take_error(&self) -> Option<String> {
+    self.control.take_error()
+  }
+}
+
+fn bind_com_result(
+  env: Option<Env>,
+  result: dynwinrt::Result<dynwinrt::WinRTValue>,
+) -> napi::Result<DynWinRTValue> {
   let mut value = result
     .map(DynWinRTValue::new)
-    .map_err(|error| napi::Error::from_reason(error.message()))?;
-  value.bind_current_com_apartment()?;
+    .map_err(|error| com_error_opt(env, error))?;
+  match env {
+    Some(env) => value.bind_current_com_apartment_in(env)?,
+    None => value.bind_current_com_apartment()?,
+  }
   Ok(value)
 }
 
+fn co_create_instance_impl(
+  env: Option<Env>,
+  clsid: String,
+  iid: &WinGUID,
+  clsctx: Option<f64>,
+) -> napi::Result<DynWinRTValue> {
+  let clsctx = parse_clsctx(clsctx)?;
+  bind_com_result(
+    env,
+    dynwinrt::com::co_create_instance_with_clsctx(parse_clsid(&clsid)?, iid.0, clsctx),
+  )
+}
+
+#[cfg(test)]
 fn co_create_instance(clsid: String, iid: &WinGUID) -> napi::Result<DynWinRTValue> {
-  bind_com_result(dynwinrt::com::co_create_instance(
-    parse_clsid(&clsid)?,
-    iid.0,
-  ))
+  co_create_instance_impl(None, clsid, iid, None)
 }
 
-fn co_get_class_object(clsid: String, iid: &WinGUID) -> napi::Result<DynWinRTValue> {
-  bind_com_result(dynwinrt::com::co_get_class_object(
-    parse_clsid(&clsid)?,
-    iid.0,
-  ))
+fn co_get_class_object_impl(
+  env: Option<Env>,
+  clsid: String,
+  iid: &WinGUID,
+  clsctx: Option<f64>,
+) -> napi::Result<DynWinRTValue> {
+  let clsctx = parse_clsctx(clsctx)?;
+  bind_com_result(
+    env,
+    dynwinrt::com::co_get_class_object_with_clsctx(parse_clsid(&clsid)?, iid.0, clsctx),
+  )
 }
 
-fn co_get_malloc() -> napi::Result<DynWinRTValue> {
-  bind_com_result(dynwinrt::com::co_get_malloc())
+fn co_get_malloc_impl(env: Option<Env>) -> napi::Result<DynWinRTValue> {
+  bind_com_result(env, dynwinrt::com::co_get_malloc())
 }
 
-fn create_error_info() -> napi::Result<DynWinRTValue> {
-  bind_com_result(dynwinrt::com::create_error_info())
+fn create_error_info_impl(env: Option<Env>) -> napi::Result<DynWinRTValue> {
+  bind_com_result(env, dynwinrt::com::create_error_info())
 }
 
-fn set_error_info(value: Option<&DynWinRTValue>) -> napi::Result<()> {
+fn set_error_info_impl(env: Option<Env>, value: Option<&DynWinRTValue>) -> napi::Result<()> {
   if let Some(value) = value {
     value.ensure_existing_com_apartment()?;
   }
-  dynwinrt::com::set_error_info(value.map(|value| value.winrt())).map_err(com_error)
+  dynwinrt::com::set_error_info(value.map(|value| value.winrt()))
+    .map_err(|error| com_error_opt(env, error))
 }
 
-fn get_error_info() -> napi::Result<Option<DynWinRTValue>> {
+fn get_error_info_impl(env: Option<Env>) -> napi::Result<Option<DynWinRTValue>> {
   dynwinrt::com::get_error_info()
-    .map_err(com_error)?
+    .map_err(|error| com_error_opt(env, error))?
     .map(|value| {
       let mut value = DynWinRTValue::new(value);
-      value.bind_current_com_apartment()?;
+      match env {
+        Some(env) => value.bind_current_com_apartment_in(env)?,
+        None => value.bind_current_com_apartment()?,
+      }
       Ok(value)
     })
     .transpose()
 }
 
-pub(super) fn try_cast(
+pub(super) fn try_cast_impl(
+  env: Option<Env>,
   value: &DynWinRTValue,
   iid: &WinGUID,
 ) -> napi::Result<Option<DynWinRTValue>> {
@@ -293,51 +720,96 @@ pub(super) fn try_cast(
   match value.winrt().cast(&iid.0) {
     Ok(value) => {
       let mut value = DynWinRTValue::new(value);
-      value.bind_current_com_apartment()?;
+      match env {
+        Some(env) => value.bind_current_com_apartment_in(env)?,
+        None => value.bind_current_com_apartment()?,
+      }
       Ok(Some(value))
     }
     Err(dynwinrt::Error::WindowsError(error)) if error.code() == E_NOINTERFACE => Ok(None),
-    Err(error) => Err(napi::Error::from_reason(error.message())),
+    Err(error) => Err(com_error_opt(env, error)),
   }
 }
 
+pub(super) fn try_cast(
+  value: &DynWinRTValue,
+  iid: &WinGUID,
+) -> napi::Result<Option<DynWinRTValue>> {
+  try_cast_impl(None, value, iid)
+}
+
+#[cfg(feature = "test-hooks")]
 pub(crate) fn apartment_bound_com_object(value: IUnknown) -> napi::Result<DynWinRTValue> {
+  apartment_bound_com_object_opt(None, value)
+}
+
+fn apartment_bound_com_object_opt(
+  env: Option<Env>,
+  value: IUnknown,
+) -> napi::Result<DynWinRTValue> {
   let mut value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(value));
-  value.bind_current_com_apartment()?;
+  match env {
+    Some(env) => value.bind_current_com_apartment_in(env)?,
+    None => value.bind_current_com_apartment()?,
+  }
   Ok(value)
 }
 
-fn create_test_hwnd() -> napi::Result<BigInt> {
-  use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "test-hooks")]
+struct ThreadTestHwnd(windows::Win32::Foundation::HWND);
+
+#[cfg(feature = "test-hooks")]
+impl Drop for ThreadTestHwnd {
+  fn drop(&mut self) {
+    if !self.0.is_invalid() {
+      let _ = unsafe { dynwinrt::system_helpers::destroy_window(self.0) };
+    }
+  }
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+  static THREAD_TEST_HWND: RefCell<Option<ThreadTestHwnd>> = const { RefCell::new(None) };
+}
+
+#[cfg(feature = "test-hooks")]
+fn create_test_hwnd(env: Env) -> napi::Result<BigInt> {
   use windows::Win32::UI::WindowsAndMessaging::{WINDOW_EX_STYLE, WS_POPUP};
 
-  static CACHED_HWND: AtomicUsize = AtomicUsize::new(0);
-  let cached = CACHED_HWND.load(Ordering::Acquire);
-  if cached != 0 {
-    return Ok(BigInt::from(cached as u64));
-  }
-  let class_name: Vec<u16> = "STATIC".encode_utf16().chain(Some(0)).collect();
-  let title: Vec<u16> = "dynwinrt-test-hwnd\0".encode_utf16().collect();
-  let hwnd = unsafe {
-    dynwinrt::system_helpers::create_window_ex(
-      WINDOW_EX_STYLE(0),
-      windows::core::PCWSTR(class_name.as_ptr()),
-      windows::core::PCWSTR(title.as_ptr()),
-      WS_POPUP,
-      0,
-      0,
-      1,
-      1,
-      None,
-      None,
-      None,
-      None,
-    )
-  }
-  .map_err(|error| napi::Error::from_reason(format!("CreateWindowExW: {error}")))?;
-  let bits = hwnd.0 as usize;
-  CACHED_HWND.store(bits, Ordering::Release);
-  Ok(BigInt::from(bits as u64))
+  THREAD_TEST_HWND.with(|slot| {
+    let mut slot = slot.borrow_mut();
+    if let Some(existing) = slot.as_ref() {
+      return Ok(BigInt::from(existing.0 .0 as usize as u64));
+    }
+    let class_name: Vec<u16> = "STATIC".encode_utf16().chain(Some(0)).collect();
+    let title: Vec<u16> = "dynwinrt-test-hwnd\0".encode_utf16().collect();
+    let hwnd = unsafe {
+      dynwinrt::system_helpers::create_window_ex(
+        WINDOW_EX_STYLE(0),
+        windows::core::PCWSTR(class_name.as_ptr()),
+        windows::core::PCWSTR(title.as_ptr()),
+        WS_POPUP,
+        0,
+        0,
+        1,
+        1,
+        None,
+        None,
+        None,
+        None,
+      )
+    }
+    .map_err(|error| {
+      crate::winrt_error::throw_windows_with_message(
+        env,
+        &error,
+        format!("CreateWindowExW: {error}"),
+      )
+    })?;
+    let bits = hwnd.0 as usize as u64;
+    *slot = Some(ThreadTestHwnd(hwnd));
+    Ok(BigInt::from(bits))
+  })
 }
 
 const SHARED_STORAGE_ERROR: &str =
@@ -360,10 +832,64 @@ pub(super) fn stage_copy_bytes(value: Unknown) -> napi::Result<Vec<u8>> {
   js_storage::stage_copy_bytes(value, &BUFFER_MESSAGES)
 }
 
-fn com_buffer(value: Unknown) -> napi::Result<DynWinRTValue> {
+pub(super) fn with_unshared_uint8_bytes<R>(
+  value: Unknown,
+  context: &str,
+  action: impl FnOnce(&[u8]) -> napi::Result<R>,
+) -> napi::Result<R> {
   let env = value.value().env;
   let raw = value.value().value;
-  let storage = RetainedTypedBuffer::new(env, raw, &BUFFER_MESSAGES)?;
+  let Some(array) = uint8_array_info(env, raw)? else {
+    return Err(napi::Error::from_reason(format!(
+      "{context}: expected Buffer or Uint8Array",
+    )));
+  };
+  if array.length != 0 && array.pointer.is_null() {
+    return Err(napi::Error::from_reason(format!(
+      "{context}: Buffer/Uint8Array backing storage is null",
+    )));
+  }
+  let bytes = unsafe { array.bytes() };
+  action(bytes)
+}
+
+pub(super) fn copy_unshared_uint8_bytes(value: Unknown, context: &str) -> napi::Result<Vec<u8>> {
+  with_unshared_uint8_bytes(value, context, |bytes| {
+    let mut copy = Vec::new();
+    copy
+      .try_reserve_exact(bytes.len())
+      .map_err(|_| napi::Error::from_reason(format!("{context} byte allocation failed")))?;
+    copy.extend_from_slice(bytes);
+    Ok(copy)
+  })
+}
+
+pub(super) fn copy_optional_unshared_uint8_bytes(
+  value: Option<Unknown>,
+  context: &str,
+) -> napi::Result<Option<Vec<u8>>> {
+  let Some(value) = value else {
+    return Ok(None);
+  };
+  let env = value.value().env;
+  let raw = value.value().value;
+  let mut value_type = sys::ValueType::napi_undefined;
+  super::napi_status("napi_typeof(optional COM bytes)", unsafe {
+    sys::napi_typeof(env, raw, &mut value_type)
+  })?;
+  if matches!(
+    value_type,
+    sys::ValueType::napi_null | sys::ValueType::napi_undefined
+  ) {
+    return Ok(None);
+  }
+  copy_unshared_uint8_bytes(value, context).map(Some)
+}
+
+fn com_buffer(env: Env, value: Unknown) -> napi::Result<DynWinRTValue> {
+  let raw_env = value.value().env;
+  let raw = value.value().value;
+  let storage = RetainedTypedBuffer::new(raw_env, raw, &BUFFER_MESSAGES)?;
   let info = storage.info();
   let buffer = unsafe {
     dynwinrt::com::ComBufferValue::borrowed(
@@ -374,20 +900,24 @@ fn com_buffer(value: Unknown) -> napi::Result<DynWinRTValue> {
       true,
     )
   }
-  .map_err(|error| napi::Error::from_reason(error.message()))?;
+  .map_err(|error| com_error_in(env, error))?;
   Ok(DynWinRTValue::with_com_buffer(
     buffer,
     CallStorage::TypedBuffer(storage),
   ))
 }
 
-fn take_array_bytes(value: &mut DynWinRTValue, width: usize) -> napi::Result<Vec<u8>> {
+fn take_array_bytes(
+  env: Option<Env>,
+  value: &mut DynWinRTValue,
+  width: usize,
+) -> napi::Result<Vec<u8>> {
   let buffer = value
     .com_buffer()
     .ok_or_else(|| napi::Error::from_reason("Value is not an owned COM array result"))?;
   let bytes = buffer
     .snapshot_bytes()
-    .map_err(com_error)?
+    .map_err(|error| com_error_opt(env, error))?
     .ok_or_else(|| napi::Error::from_reason("Borrowed COM arrays cannot be consumed"))?;
   if width == 0 || bytes.len() % width != 0 {
     return Err(napi::Error::from_reason(
@@ -554,6 +1084,11 @@ fn wide_string_pointer(value: Unknown) -> napi::Result<DynWinRTValue> {
   unsafe { sys::napi_typeof(env, raw, &mut value_type) };
   if value_type == sys::ValueType::napi_string {
     let text = unsafe { String::from_napi_value(env, raw) }?;
+    if text.contains('\0') {
+      return Err(napi::Error::from_reason(
+        "wideStringPointer(): string must not contain embedded NUL characters",
+      ));
+    }
     let mut storage = text
       .encode_utf16()
       .chain(std::iter::once(0))
@@ -566,13 +1101,26 @@ fn wide_string_pointer(value: Unknown) -> napi::Result<DynWinRTValue> {
     ));
   }
   if let Some(array) = uint8_array_info(env, raw)? {
-    if !array.is_aligned(std::mem::align_of::<u16>()) {
-      return Err(napi::Error::from_reason(
-        "wideStringPointer(): Buffer/Uint8Array backing address must be aligned for UTF-16",
-      ));
-    }
     let bytes = unsafe { array.bytes() };
     validate_wide_string_bytes(bytes)?;
+    if !array.is_aligned(std::mem::align_of::<u16>()) {
+      // Node.js pooled Buffer slices may start at an odd byte offset. Copy
+      // validated UTF-16LE bytes into aligned call-local storage rather than
+      // failing unpredictably on allocator alignment.
+      let mut words = Vec::new();
+      words.try_reserve_exact(bytes.len() / 2).map_err(|_| {
+        napi::Error::from_reason("wideStringPointer(): UTF-16 copy allocation failed")
+      })?;
+      for chunk in bytes.chunks_exact(2) {
+        words.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+      }
+      let mut storage = words.into_boxed_slice();
+      let ptr = storage.as_mut_ptr().cast();
+      return Ok(DynWinRTValue::with_call_storage(
+        dynwinrt::WinRTValue::RawPtr(ptr),
+        CallStorage::Words(storage),
+      ));
+    }
   }
   pointer(value)
 }
@@ -586,6 +1134,11 @@ fn ansi_string_pointer(value: Unknown) -> napi::Result<DynWinRTValue> {
   unsafe { sys::napi_typeof(env, raw, &mut value_type) };
   if value_type == sys::ValueType::napi_string {
     let text = unsafe { String::from_napi_value(env, raw) }?;
+    if text.contains('\0') {
+      return Err(napi::Error::from_reason(
+        "ansiStringPointer(): string must not contain embedded NUL characters",
+      ));
+    }
     if !text.is_ascii() {
       return Err(napi::Error::from_reason(
         "ansiStringPointer(): non-ASCII strings require an explicitly encoded NUL-terminated Buffer/Uint8Array",
@@ -703,6 +1256,7 @@ fn handle_value(value: Unknown) -> napi::Result<BigInt> {
 }
 
 fn adopt_com_pointer(
+  env: Env,
   value: &mut DynWinRTValue,
   iid: Option<&WinGUID>,
 ) -> napi::Result<DynWinRTValue> {
@@ -719,9 +1273,9 @@ fn adopt_com_pointer(
     Some(iid) => adopted
       .cast(&iid.0)
       .map(DynWinRTValue::new)
-      .map_err(|error| napi::Error::from_reason(error.message()))
+      .map_err(|error| com_error_in(env, error))
       .and_then(|mut value| {
-        value.bind_current_com_apartment()?;
+        value.bind_current_com_apartment_in(env)?;
         if binding.is_some() {
           value.set_com_binding(binding);
         }
@@ -729,7 +1283,7 @@ fn adopt_com_pointer(
       }),
     None => {
       let mut value = DynWinRTValue::new(adopted);
-      value.bind_current_com_apartment()?;
+      value.bind_current_com_apartment_in(env)?;
       if binding.is_some() {
         value.set_com_binding(binding);
       }
@@ -739,12 +1293,13 @@ fn adopt_com_pointer(
 }
 
 fn project_winrt_async(
+  env: Env,
   value: &DynWinRTValue,
   async_type: &DynWinRTType,
 ) -> napi::Result<DynWinRTValue> {
   dynwinrt::com::project_winrt_async(value.winrt(), async_type.type_handle())
     .map(DynWinRTValue::new)
-    .map_err(|error| napi::Error::from_reason(error.message()))
+    .map_err(|error| com_error_in(env, error))
 }
 
 fn explicit_raw_com_pointer(
@@ -766,12 +1321,17 @@ fn explicit_raw_com_pointer(
   }
 }
 
-fn unsafe_adopt_owned_com_pointer(value: Unknown, iid: &WinGUID) -> napi::Result<DynWinRTValue> {
+fn unsafe_adopt_owned_com_pointer(
+  env: Env,
+  value: Unknown,
+  iid: &WinGUID,
+) -> napi::Result<DynWinRTValue> {
   let ptr = explicit_raw_com_pointer(value, "adoptOwnedComPointer")?;
-  adopt_owned_com_pointer_bits(ptr, iid)
+  adopt_owned_com_pointer_bits(Some(env), ptr, iid)
 }
 
 fn adopt_owned_com_pointer_bits(
+  env: Option<Env>,
   ptr: *mut std::ffi::c_void,
   iid: &WinGUID,
 ) -> napi::Result<DynWinRTValue> {
@@ -781,19 +1341,27 @@ fn adopt_owned_com_pointer_bits(
   unsafe { dynwinrt::com::adopt_com_pointer(ptr) }
     .cast(&iid.0)
     .map(DynWinRTValue::new)
-    .map_err(|error| napi::Error::from_reason(error.message()))
+    .map_err(|error| com_error_opt(env, error))
     .and_then(|mut value| {
-      value.bind_current_com_apartment()?;
+      match env {
+        Some(env) => value.bind_current_com_apartment_in(env)?,
+        None => value.bind_current_com_apartment()?,
+      }
       Ok(value)
     })
 }
 
-fn unsafe_borrow_com_pointer(value: Unknown, iid: &WinGUID) -> napi::Result<DynWinRTValue> {
+fn unsafe_borrow_com_pointer(
+  env: Env,
+  value: Unknown,
+  iid: &WinGUID,
+) -> napi::Result<DynWinRTValue> {
   let ptr = explicit_raw_com_pointer(value, "borrowComPointer")?;
-  borrow_com_pointer_bits(ptr, iid)
+  borrow_com_pointer_bits(Some(env), ptr, iid)
 }
 
 fn borrow_com_pointer_bits(
+  env: Option<Env>,
   ptr: *mut std::ffi::c_void,
   iid: &WinGUID,
 ) -> napi::Result<DynWinRTValue> {
@@ -805,9 +1373,12 @@ fn borrow_com_pointer_bits(
   dynwinrt::WinRTValue::Object(borrowed.clone())
     .cast(&iid.0)
     .map(DynWinRTValue::new)
-    .map_err(|error| napi::Error::from_reason(error.message()))
+    .map_err(|error| com_error_opt(env, error))
     .and_then(|mut value| {
-      value.bind_current_com_apartment()?;
+      match env {
+        Some(env) => value.bind_current_com_apartment_in(env)?,
+        None => value.bind_current_com_apartment()?,
+      }
       Ok(value)
     })
 }
@@ -911,7 +1482,7 @@ pub(super) fn with_com_invocation_args<T>(
   args: &[&DynWinRTValue],
   invoke: impl FnOnce(&[dynwinrt::com::Value]) -> napi::Result<T>,
 ) -> napi::Result<T> {
-  with_com_invocation_args_guarded(args, |args, _| invoke(args))
+  with_com_invocation_args_guarded(None, args, |args, _| invoke(args))
 }
 
 struct ComInputGuard {
@@ -920,10 +1491,10 @@ struct ComInputGuard {
 }
 
 impl ComInputGuard {
-  fn pin(args: &[&DynWinRTValue]) -> napi::Result<Self> {
+  fn pin(env: Option<Env>, args: &[&DynWinRTValue]) -> napi::Result<Self> {
     // Admit the whole batch before cloning even its first interface reference.
     for arg in args {
-      arg.check_com_input_state()?;
+      arg.check_com_input_state_opt(env)?;
     }
     Ok(Self {
       pins: args
@@ -938,18 +1509,18 @@ impl ComInputGuard {
     })
   }
 
-  fn check(&self) -> napi::Result<()> {
+  fn check(&self, env: Option<Env>) -> napi::Result<()> {
     for pin in &self.pins {
-      pin.ensure_idle()?;
+      pin.ensure_idle_opt(env)?;
     }
     for binding in &self.bindings {
-      binding.ensure_idle()?;
+      binding.ensure_idle_opt(env)?;
     }
     Ok(())
   }
 
   fn check_native(&self) -> windows::core::Result<()> {
-    self.check().map_err(|error| {
+    self.check(None).map_err(|error| {
       windows::core::Error::new(
         windows::core::HRESULT(0x80070057u32 as i32),
         error.reason.as_str(),
@@ -958,12 +1529,12 @@ impl ComInputGuard {
   }
 }
 
-fn admit_com_inputs(args: &[&DynWinRTValue]) -> napi::Result<ComInputGuard> {
-  let guard = ComInputGuard::pin(args)?;
+fn admit_com_inputs(env: Option<Env>, args: &[&DynWinRTValue]) -> napi::Result<ComInputGuard> {
+  let guard = ComInputGuard::pin(env, args)?;
   for arg in args {
-    arg.admit_com_input()?;
+    arg.admit_com_input_opt(env)?;
   }
-  guard.check()?;
+  guard.check(env)?;
   Ok(guard)
 }
 
@@ -971,26 +1542,30 @@ pub(super) fn with_win32_input_leases<T>(
   args: &[&DynWinRTValue],
   invoke: impl FnOnce(&dyn Fn() -> napi::Result<()>) -> napi::Result<T>,
 ) -> napi::Result<T> {
-  let guard = admit_com_inputs(args)?;
+  let guard = admit_com_inputs(None, args)?;
   let _leases = crate::com_value::collect_invocation_leases(args)?;
-  guard.check()?;
-  invoke(&|| guard.check())
+  guard.check(None)?;
+  invoke(&|| guard.check(None))
 }
 
 fn with_com_invocation_args_guarded<T>(
+  env: Option<Env>,
   args: &[&DynWinRTValue],
   invoke: impl FnOnce(
     &[dynwinrt::com::Value],
     &dyn Fn() -> windows::core::Result<()>,
   ) -> napi::Result<T>,
 ) -> napi::Result<T> {
-  let guard = admit_com_inputs(args)?;
+  let guard = admit_com_inputs(env, args)?;
   let _leases = crate::com_value::collect_invocation_leases(args)?;
   let converted = args
     .iter()
-    .map(|arg| arg.to_com_value())
+    .map(|arg| match env {
+      Some(env) => arg.to_com_value_in(env),
+      None => arg.to_com_value(),
+    })
     .collect::<napi::Result<Vec<_>>>()?;
-  guard.check()?;
+  guard.check(env)?;
   invoke(&converted, &|| guard.check_native())
 }
 
@@ -1632,11 +2207,16 @@ impl DynComMethodSig {
   #[napi]
   pub fn add_input_buffer(
     &self,
+    env: Env,
     element_type: &DynComType,
-    count_param_index: u32,
-    actual_length_param_index: Option<u32>,
+    count_param_index: f64,
+    actual_length_param_index: Option<f64>,
     count_in_bytes: bool,
   ) -> napi::Result<Self> {
+    let count_param_index = crate::js_numbers::js_u32(count_param_index, "countParamIndex")?;
+    let actual_length_param_index = actual_length_param_index
+      .map(|index| crate::js_numbers::js_u32(index, "actualLengthParamIndex"))
+      .transpose()?;
     self
       .0
       .clone()
@@ -1651,11 +2231,17 @@ impl DynComMethodSig {
         },
       )
       .map(Self)
-      .map_err(|error| napi::Error::from_reason(error.message()))
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi]
-  pub fn add_input_string_array(&self, wide: bool, count_param_index: u32) -> napi::Result<Self> {
+  pub fn add_input_string_array(
+    &self,
+    env: Env,
+    wide: bool,
+    count_param_index: f64,
+  ) -> napi::Result<Self> {
+    let count_param_index = crate::js_numbers::js_u32(count_param_index, "countParamIndex")?;
     self
       .0
       .clone()
@@ -1668,18 +2254,24 @@ impl DynComMethodSig {
         count_param_index as usize,
       )
       .map(Self)
-      .map_err(|error| napi::Error::from_reason(error.message()))
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi]
   pub fn add_caller_output_buffer(
     &self,
+    env: Env,
     element_type: &DynComType,
-    capacity_param_index: u32,
-    actual_length_param_index: Option<u32>,
+    capacity_param_index: f64,
+    actual_length_param_index: Option<f64>,
     count_in_bytes: bool,
     two_call: bool,
   ) -> napi::Result<Self> {
+    let capacity_param_index =
+      crate::js_numbers::js_u32(capacity_param_index, "capacityParamIndex")?;
+    let actual_length_param_index = actual_length_param_index
+      .map(|index| crate::js_numbers::js_u32(index, "actualLengthParamIndex"))
+      .transpose()?;
     self
       .0
       .clone()
@@ -1695,16 +2287,20 @@ impl DynComMethodSig {
         two_call,
       )
       .map(Self)
-      .map_err(|error| napi::Error::from_reason(error.message()))
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi]
   pub fn add_enumerator_next_buffer(
     &self,
+    env: Env,
     element_type: &DynComType,
-    capacity_param_index: u32,
-    fetched_param_index: u32,
+    capacity_param_index: f64,
+    fetched_param_index: f64,
   ) -> napi::Result<Self> {
+    let capacity_param_index =
+      crate::js_numbers::js_u32(capacity_param_index, "capacityParamIndex")?;
+    let fetched_param_index = crate::js_numbers::js_u32(fetched_param_index, "fetchedParamIndex")?;
     self
       .0
       .clone()
@@ -1714,16 +2310,18 @@ impl DynComMethodSig {
         fetched_param_index as usize,
       )
       .map(Self)
-      .map_err(|error| napi::Error::from_reason(error.message()))
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi]
   pub fn add_co_task_mem_output_buffer(
     &self,
+    env: Env,
     element_type: &DynComType,
-    count_param_index: u32,
+    count_param_index: f64,
     count_in_bytes: bool,
   ) -> napi::Result<Self> {
+    let count_param_index = crate::js_numbers::js_u32(count_param_index, "countParamIndex")?;
     self
       .0
       .clone()
@@ -1738,7 +2336,7 @@ impl DynComMethodSig {
         dynwinrt::com::BufferAllocator::CoTaskMem,
       )
       .map(Self)
-      .map_err(|error| napi::Error::from_reason(error.message()))
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi]
@@ -1762,13 +2360,14 @@ impl DynComMethodSig {
   }
 
   #[napi]
-  pub fn preserve_enumerator_next_hresult_at(&self, vtable_index: u32) -> Self {
-    Self(
+  pub fn preserve_enumerator_next_hresult_at(&self, vtable_index: f64) -> napi::Result<Self> {
+    let vtable_index = crate::js_numbers::js_u32(vtable_index, "vtableIndex")?;
+    Ok(Self(
       self
         .0
         .clone()
         .preserve_enumerator_next_hresult_at(vtable_index as usize),
-    )
+    ))
   }
 }
 
@@ -1779,13 +2378,13 @@ native_class! {
 #[napi]
 impl DynComInterface {
   #[napi]
-  pub fn add_base_interface(&self, iid: &WinGUID) -> napi::Result<Self> {
+  pub fn add_base_interface(&self, env: Env, iid: &WinGUID) -> napi::Result<Self> {
     self
       .0
       .clone()
       .add_base_interface(iid.0)
       .map(Self)
-      .map_err(com_error)
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi]
@@ -1796,20 +2395,23 @@ impl DynComInterface {
   #[napi]
   pub fn add_method_at(
     &self,
-    vtable_index: u32,
+    env: Env,
+    vtable_index: f64,
     name: String,
     signature: &DynComMethodSig,
   ) -> napi::Result<Self> {
+    let vtable_index = crate::js_numbers::js_u32(vtable_index, "vtableIndex")?;
     self
       .0
       .clone()
       .add_method_at(vtable_index as usize, &name, signature.0.clone())
       .map(Self)
-      .map_err(|error| napi::Error::from_reason(error.message()))
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi]
-  pub fn method(&self, vtable_index: i32) -> napi::Result<DynComMethodHandle> {
+  pub fn method(&self, vtable_index: f64) -> napi::Result<DynComMethodHandle> {
+    let vtable_index = crate::js_numbers::js_u32(vtable_index, "vtableIndex")?;
     self
       .0
       .method(vtable_index as usize)
@@ -1829,20 +2431,23 @@ impl DynComUnsafeInterface {
   #[napi]
   pub fn add_method_at(
     &self,
-    vtable_index: u32,
+    env: Env,
+    vtable_index: f64,
     name: String,
     signature: &DynComMethodSig,
   ) -> napi::Result<Self> {
+    let vtable_index = crate::js_numbers::js_u32(vtable_index, "vtableIndex")?;
     self
       .0
       .clone()
       .add_method_at(vtable_index as usize, &name, signature.0.clone())
       .map(Self)
-      .map_err(|error| napi::Error::from_reason(error.message()))
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi]
-  pub fn method(&self, vtable_index: i32) -> napi::Result<DynComMethodHandle> {
+  pub fn method(&self, vtable_index: f64) -> napi::Result<DynComMethodHandle> {
+    let vtable_index = crate::js_numbers::js_u32(vtable_index, "vtableIndex")?;
     self
       .0
       .method(vtable_index as usize)
@@ -1905,18 +2510,22 @@ impl DynComDispatchInvokeResult {
 impl DynComMethodHandle {
   fn invoke_managed(
     &self,
+    env: Option<Env>,
     obj: &DynWinRTValue,
     args: Vec<&DynWinRTValue>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
     if !self.0.has_context_effect() {
-      obj.ensure_tracked_com_idle()?;
-      let receiver_guard = ComInputGuard::pin(&[obj])?;
+      match env {
+        Some(env) => obj.ensure_tracked_com_idle_in(env)?,
+        None => obj.ensure_tracked_com_idle_opt_for_test()?,
+      }
+      let receiver_guard = ComInputGuard::pin(env, &[obj])?;
       let view = obj
         .winrt()
         .as_object()
         .ok_or_else(|| napi::Error::from_reason("COM invocation requires a live object"))?;
-      receiver_guard.check()?;
-      return with_com_invocation_args_guarded(&args, |args, check| {
+      receiver_guard.check(env)?;
+      return with_com_invocation_args_guarded(env, &args, |args, check| {
         unsafe {
           self
             .0
@@ -1925,7 +2534,7 @@ impl DynComMethodHandle {
               check()
             })
         }
-        .map_err(com_error)
+        .map_err(|error| com_error_opt(env, error))
         .map(|values| {
           values
             .into_iter()
@@ -1934,17 +2543,20 @@ impl DynComMethodHandle {
         })
       });
     }
-    let context = obj.com_context()?;
+    let context = match env {
+      Some(env) => obj.com_context_in(env)?,
+      None => obj.com_context_opt_for_test()?,
+    };
     let view = obj
       .winrt()
       .as_object()
       .ok_or_else(|| napi::Error::from_reason("COM invocation requires a live object"))?
       .clone();
-    with_com_invocation_args_guarded(&args, |args, check| {
+    with_com_invocation_args_guarded(env, &args, |args, check| {
       let result = unsafe {
         dynwinrt::com::borrowed::invoke_managed_guarded(&self.0, &context, &view, args, check)
       }
-      .map_err(com_error)?;
+      .map_err(|error| com_error_opt(env, error))?;
       result
         .values
         .into_iter()
@@ -1959,24 +2571,9 @@ impl DynComMethodHandle {
     })
   }
 
-  #[napi]
-  pub fn get_string(&self, obj: &DynWinRTValue) -> napi::Result<String> {
-    obj.ensure_com_apartment()?;
-    obj.ensure_tracked_com_idle()?;
-    let receiver_guard = ComInputGuard::pin(&[obj])?;
-    let view = obj
-      .winrt()
-      .as_object()
-      .ok_or_else(|| napi::Error::from_reason("getString() requires a COM object"))?;
-    receiver_guard.check()?;
-    unsafe { self.0.call_getter_hstring(view.as_raw()) }
-      .map(|value| value.to_string())
-      .map_err(|error| napi::Error::from_reason(error.message()))
-  }
-
-  #[napi]
-  pub fn invoke(
+  fn invoke_impl(
     &self,
+    env: Option<Env>,
     obj: &DynWinRTValue,
     args: Vec<&DynWinRTValue>,
   ) -> napi::Result<DynWinRTValue> {
@@ -1986,7 +2583,7 @@ impl DynComMethodHandle {
         "invoke() cannot discard multiple COM results; use invokeAll()",
       ));
     }
-    let mut results = self.invoke_managed(obj, args)?;
+    let mut results = self.invoke_managed(env, obj, args)?;
     Ok(
       results
         .pop()
@@ -1995,36 +2592,63 @@ impl DynComMethodHandle {
   }
 
   #[napi]
+  pub fn get_string(&self, env: Env, obj: &DynWinRTValue) -> napi::Result<String> {
+    obj.ensure_com_apartment()?;
+    obj.ensure_tracked_com_idle_in(env)?;
+    let receiver_guard = ComInputGuard::pin(Some(env), &[obj])?;
+    let view = obj
+      .winrt()
+      .as_object()
+      .ok_or_else(|| napi::Error::from_reason("getString() requires a COM object"))?;
+    receiver_guard.check(Some(env))?;
+    unsafe { self.0.call_getter_hstring(view.as_raw()) }
+      .map(|value| value.to_string())
+      .map_err(|error| com_error_in(env, error))
+  }
+
+  #[napi(js_name = "invoke")]
+  pub fn invoke_js(
+    &self,
+    env: Env,
+    obj: &DynWinRTValue,
+    args: Vec<&DynWinRTValue>,
+  ) -> napi::Result<DynWinRTValue> {
+    self.invoke_impl(Some(env), obj, args)
+  }
+
+  #[napi]
   pub fn invoke_all(
     &self,
+    env: Env,
     obj: &DynWinRTValue,
     args: Vec<&DynWinRTValue>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
-    self.invoke_managed(obj, args)
+    self.invoke_managed(Some(env), obj, args)
   }
 
   #[napi]
   pub fn invoke_dispatch(
     &self,
+    env: Env,
     obj: &DynWinRTValue,
     args: Vec<&DynWinRTValue>,
   ) -> napi::Result<DynComDispatchInvokeResult> {
     obj.ensure_com_apartment()?;
-    obj.ensure_tracked_com_idle()?;
-    let receiver_guard = ComInputGuard::pin(&[obj])?;
+    obj.ensure_tracked_com_idle_in(env)?;
+    let receiver_guard = ComInputGuard::pin(Some(env), &[obj])?;
     let view = obj
       .winrt()
       .as_object()
       .ok_or_else(|| napi::Error::from_reason("invokeDispatch() requires a COM object"))?;
-    receiver_guard.check()?;
-    with_com_invocation_args_guarded(&args, |args, check| {
+    receiver_guard.check(Some(env))?;
+    with_com_invocation_args_guarded(Some(env), &args, |args, check| {
       let result = unsafe {
         self.0.invoke_dispatch_guarded(view.as_raw(), args, || {
           receiver_guard.check_native()?;
           check()
         })
       }
-      .map_err(com_error)?;
+      .map_err(|error| com_error_in(env, error))?;
       let (hresult, result, excep_info, arg_err, finalization_error) = result.into_parts();
       Ok(DynComDispatchInvokeResult {
         hresult: hresult.0,
@@ -2067,7 +2691,20 @@ impl DynComRaw {
   }
 
   #[napi(js_name = "__invokeAllTracked")]
-  pub fn invoke_all_tracked(
+  pub fn invoke_all_tracked_js(
+    env: Env,
+    method: &DynComMethodHandle,
+    obj: &DynWinRTValue,
+    args: Vec<&DynWinRTValue>,
+    dispatch: &DynComRawDispatchState,
+  ) -> napi::Result<Vec<DynWinRTValue>> {
+    Self::invoke_all_tracked_impl(Some(env), method, obj, args, dispatch)
+  }
+}
+
+impl DynComRaw {
+  fn invoke_all_tracked_impl(
+    env: Option<Env>,
     method: &DynComMethodHandle,
     obj: &DynWinRTValue,
     args: Vec<&DynWinRTValue>,
@@ -2075,14 +2712,17 @@ impl DynComRaw {
   ) -> napi::Result<Vec<DynWinRTValue>> {
     dispatch.entered.set(false);
     obj.ensure_com_apartment()?;
-    obj.ensure_tracked_com_idle()?;
-    let receiver_guard = ComInputGuard::pin(&[obj])?;
+    match env {
+      Some(env) => obj.ensure_tracked_com_idle_in(env)?,
+      None => obj.ensure_tracked_com_idle_opt_for_test()?,
+    }
+    let receiver_guard = ComInputGuard::pin(env, &[obj])?;
     let view = obj
       .winrt()
       .as_object()
       .ok_or_else(|| napi::Error::from_reason("invokeAllTracked() requires a COM object"))?;
-    receiver_guard.check()?;
-    with_com_invocation_args_guarded(&args, |args, check| {
+    receiver_guard.check(env)?;
+    with_com_invocation_args_guarded(env, &args, |args, check| {
       unsafe {
         method
           .0
@@ -2093,7 +2733,7 @@ impl DynComRaw {
             Ok(())
           })
       }
-      .map_err(|error| napi::Error::from_reason(error.message()))
+      .map_err(|error| com_error_opt(env, error))
       .map(|results| {
         results
           .into_iter()
@@ -2101,6 +2741,23 @@ impl DynComRaw {
           .collect()
       })
     })
+  }
+
+  #[cfg(test)]
+  fn invoke_all_tracked(
+    method: &DynComMethodHandle,
+    obj: &DynWinRTValue,
+    args: Vec<&DynWinRTValue>,
+    dispatch: &DynComRawDispatchState,
+  ) -> napi::Result<Vec<DynWinRTValue>> {
+    Self::invoke_all_tracked_impl(None, method, obj, args, dispatch)
+  }
+}
+
+#[cfg(test)]
+impl DynComMethodHandle {
+  fn invoke(&self, obj: &DynWinRTValue, args: Vec<&DynWinRTValue>) -> napi::Result<DynWinRTValue> {
+    self.invoke_impl(None, obj, args)
   }
 }
 
@@ -2212,53 +2869,66 @@ impl DynComUnsafe {
   }
 
   #[napi]
-  pub fn co_create_instance(clsid: String, iid: &WinGUID) -> napi::Result<DynWinRTValue> {
-    self::co_create_instance(clsid, iid)
+  pub fn co_create_instance(
+    env: Env,
+    clsid: String,
+    iid: &WinGUID,
+    clsctx: Option<f64>,
+  ) -> napi::Result<DynWinRTValue> {
+    co_create_instance_impl(Some(env), clsid, iid, clsctx)
   }
 
   #[napi]
-  pub fn co_get_class_object(clsid: String, iid: &WinGUID) -> napi::Result<DynWinRTValue> {
-    self::co_get_class_object(clsid, iid)
+  pub fn co_get_class_object(
+    env: Env,
+    clsid: String,
+    iid: &WinGUID,
+    clsctx: Option<f64>,
+  ) -> napi::Result<DynWinRTValue> {
+    co_get_class_object_impl(Some(env), clsid, iid, clsctx)
   }
 
   #[napi]
-  pub fn co_get_malloc() -> napi::Result<DynWinRTValue> {
-    self::co_get_malloc()
+  pub fn co_get_malloc(env: Env) -> napi::Result<DynWinRTValue> {
+    co_get_malloc_impl(Some(env))
   }
 
   #[napi]
-  pub fn create_error_info() -> napi::Result<DynWinRTValue> {
-    self::create_error_info()
+  pub fn create_error_info(env: Env) -> napi::Result<DynWinRTValue> {
+    create_error_info_impl(Some(env))
   }
 
   #[napi]
   pub fn set_error_info(
+    env: Env,
     #[napi(ts_arg_type = "DynWinRtValue | null | undefined")] value: Option<&DynWinRTValue>,
   ) -> napi::Result<()> {
-    self::set_error_info(value)
+    set_error_info_impl(Some(env), value)
   }
 
   #[napi]
-  pub fn get_error_info() -> napi::Result<Option<DynWinRTValue>> {
-    self::get_error_info()
+  pub fn get_error_info(env: Env) -> napi::Result<Option<DynWinRTValue>> {
+    get_error_info_impl(Some(env))
   }
 
   /// Takes ownership of one caller-supplied +1 COM reference.
   #[napi]
   pub fn adopt_owned_com_pointer(
+    env: Env,
     #[napi(ts_arg_type = "bigint | number | null | undefined")] value: Unknown,
     iid: &WinGUID,
   ) -> napi::Result<DynWinRTValue> {
-    unsafe_adopt_owned_com_pointer(value, iid)
+    unsafe_adopt_owned_com_pointer(env, value, iid)
   }
 
   /// Queries a caller-owned borrowed pointer and returns a new managed +1 reference.
   #[napi]
   pub fn borrow_com_pointer(
+    env: Env,
     #[napi(ts_arg_type = "bigint | number | null | undefined")] value: Unknown,
     iid: &WinGUID,
   ) -> napi::Result<DynWinRTValue> {
-    unsafe_borrow_com_pointer(value, iid)
+    unsafe_borrow_com_pointer(env, value, iid)
   }
 }
 
@@ -2425,8 +3095,10 @@ impl DynComVariant {
   }
 
   #[napi]
-  pub fn f32(value: f64) -> Self {
-    Self::new(dynwinrt::com::VariantValue::from_f32(value as f32))
+  pub fn f32(value: f64) -> napi::Result<Self> {
+    crate::js_numbers::js_f32(value, "VARIANT VT_R4")
+      .map(dynwinrt::com::VariantValue::from_f32)
+      .map(Self::new)
   }
 
   #[napi]
@@ -2439,11 +3111,11 @@ impl DynComVariant {
     Self::new(dynwinrt::com::VariantValue::from_bool(value))
   }
 
-  #[napi]
-  pub fn bstr(value: String) -> napi::Result<Self> {
+  #[napi(js_name = "bstr")]
+  pub fn bstr_js(env: Env, value: String) -> napi::Result<Self> {
     dynwinrt::com::VariantValue::from_bstr(&value)
       .map(Self::new)
-      .map_err(com_error)
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi]
@@ -2455,18 +3127,18 @@ impl DynComVariant {
   }
 
   #[napi]
-  pub fn dispatch(value: Option<&DynWinRTValue>) -> napi::Result<Self> {
+  pub fn dispatch(env: Env, value: Option<&DynWinRTValue>) -> napi::Result<Self> {
     let value = optional_com_object(value, "VARIANT VT_DISPATCH")?;
     dynwinrt::com::VariantValue::from_dispatch(value.as_ref())
       .map(Self::new)
-      .map_err(com_error)
+      .map_err(|error| com_error_in(env, error))
   }
 
-  #[napi]
-  pub fn safe_array(value: &DynComSafeArray) -> napi::Result<Self> {
+  #[napi(js_name = "safeArray")]
+  pub fn safe_array_js(env: Env, value: &DynComSafeArray) -> napi::Result<Self> {
     dynwinrt::com::VariantValue::from_safe_array(value.value()?)
       .map(Self::new)
-      .map_err(com_error)
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi(getter)]
@@ -2474,14 +3146,26 @@ impl DynComVariant {
     Ok(u32::from(self.value()?.vartype()))
   }
 
-  #[napi(getter)]
-  pub fn kind(&self) -> napi::Result<String> {
-    Ok(variant_kind(self.value()?.variant_type().map_err(com_error)?).into())
+  #[napi(getter, js_name = "kind")]
+  pub fn kind_js(&self, env: Env) -> napi::Result<String> {
+    Ok(
+      variant_kind(
+        self
+          .value()?
+          .variant_type()
+          .map_err(|error| com_error_in(env, error))?,
+      )
+      .into(),
+    )
   }
 
   #[napi]
-  pub fn to_number(&self) -> napi::Result<f64> {
-    match self.value()?.data().map_err(com_error)? {
+  pub fn to_number(&self, env: Env) -> napi::Result<f64> {
+    match self
+      .value()?
+      .data()
+      .map_err(|error| com_error_in(env, error))?
+    {
       dynwinrt::com::VariantData::I8(value) => Ok(f64::from(value)),
       dynwinrt::com::VariantData::U8(value) => Ok(f64::from(value)),
       dynwinrt::com::VariantData::I16(value) => Ok(f64::from(value)),
@@ -2501,8 +3185,12 @@ impl DynComVariant {
   }
 
   #[napi]
-  pub fn to_bigint(&self) -> napi::Result<BigInt> {
-    match self.value()?.data().map_err(com_error)? {
+  pub fn to_bigint(&self, env: Env) -> napi::Result<BigInt> {
+    match self
+      .value()?
+      .data()
+      .map_err(|error| com_error_in(env, error))?
+    {
       dynwinrt::com::VariantData::I64(value) => Ok(BigInt::from(value)),
       dynwinrt::com::VariantData::U64(value) => Ok(BigInt::from(value)),
       _ => Err(napi::Error::from_reason(
@@ -2511,27 +3199,41 @@ impl DynComVariant {
     }
   }
 
-  #[napi]
-  pub fn to_bool(&self) -> napi::Result<bool> {
-    match self.value()?.data().map_err(com_error)? {
+  #[napi(js_name = "toBool")]
+  pub fn to_bool_js(&self, env: Env) -> napi::Result<bool> {
+    match self
+      .value()?
+      .data()
+      .map_err(|error| com_error_in(env, error))?
+    {
       dynwinrt::com::VariantData::Bool(value) => Ok(value),
       _ => Err(napi::Error::from_reason("VARIANT does not contain VT_BOOL")),
     }
   }
 
   #[napi(js_name = "toStringValue")]
-  pub fn to_string_value(&self) -> napi::Result<String> {
-    match self.value()?.data().map_err(com_error)? {
+  pub fn to_string_value_js(&self, env: Env) -> napi::Result<String> {
+    match self
+      .value()?
+      .data()
+      .map_err(|error| com_error_in(env, error))?
+    {
       dynwinrt::com::VariantData::Bstr(value) => Ok(value),
       _ => Err(napi::Error::from_reason("VARIANT does not contain VT_BSTR")),
     }
   }
 
   #[napi]
-  pub fn to_interface(&self) -> napi::Result<Option<DynWinRTValue>> {
-    match self.value()?.data().map_err(com_error)? {
+  pub fn to_interface(&self, env: Env) -> napi::Result<Option<DynWinRTValue>> {
+    match self
+      .value()?
+      .data()
+      .map_err(|error| com_error_in(env, error))?
+    {
       dynwinrt::com::VariantData::Unknown(value) | dynwinrt::com::VariantData::Dispatch(value) => {
-        value.map(apartment_bound_com_object).transpose()
+        value
+          .map(|v| apartment_bound_com_object_opt(Some(env), v))
+          .transpose()
       }
       _ => Err(napi::Error::from_reason(
         "VARIANT does not contain VT_UNKNOWN or VT_DISPATCH",
@@ -2539,9 +3241,13 @@ impl DynComVariant {
     }
   }
 
-  #[napi]
-  pub fn to_safe_array(&self) -> napi::Result<DynComSafeArray> {
-    match self.value()?.data().map_err(com_error)? {
+  #[napi(js_name = "toSafeArray")]
+  pub fn to_safe_array_js(&self, env: Env) -> napi::Result<DynComSafeArray> {
+    match self
+      .value()?
+      .data()
+      .map_err(|error| com_error_in(env, error))?
+    {
       dynwinrt::com::VariantData::SafeArray(value) => Ok(DynComSafeArray::new(value)),
       _ => Err(napi::Error::from_reason(
         "VARIANT does not contain a SAFEARRAY",
@@ -2556,6 +3262,53 @@ impl DynComVariant {
     self.inputs = super::com_input::InputBindings::deferred();
     Ok(())
   }
+
+  #[napi]
+  pub fn dispose(&mut self) -> napi::Result<()> {
+    self.release()
+  }
+}
+
+#[cfg(test)]
+impl DynComVariant {
+  fn bstr(value: String) -> napi::Result<Self> {
+    dynwinrt::com::VariantValue::from_bstr(&value)
+      .map(Self::new)
+      .map_err(com_error)
+  }
+
+  fn safe_array(value: &DynComSafeArray) -> napi::Result<Self> {
+    dynwinrt::com::VariantValue::from_safe_array(value.value()?)
+      .map(Self::new)
+      .map_err(com_error)
+  }
+
+  fn kind(&self) -> napi::Result<String> {
+    Ok(variant_kind(self.value()?.variant_type().map_err(com_error)?).into())
+  }
+
+  fn to_safe_array(&self) -> napi::Result<DynComSafeArray> {
+    match self.value()?.data().map_err(com_error)? {
+      dynwinrt::com::VariantData::SafeArray(value) => Ok(DynComSafeArray::new(value)),
+      _ => Err(napi::Error::from_reason(
+        "VARIANT does not contain a SAFEARRAY",
+      )),
+    }
+  }
+
+  fn to_bool(&self) -> napi::Result<bool> {
+    match self.value()?.data().map_err(com_error)? {
+      dynwinrt::com::VariantData::Bool(value) => Ok(value),
+      _ => Err(napi::Error::from_reason("VARIANT does not contain VT_BOOL")),
+    }
+  }
+
+  fn to_string_value(&self) -> napi::Result<String> {
+    match self.value()?.data().map_err(com_error)? {
+      dynwinrt::com::VariantData::Bstr(value) => Ok(value),
+      _ => Err(napi::Error::from_reason("VARIANT does not contain VT_BSTR")),
+    }
+  }
 }
 
 native_class! {
@@ -2567,6 +3320,41 @@ native_class! {
 }
 
 impl DynComDispatchParams {
+  fn new_impl(
+    env: Option<Env>,
+    arguments: Vec<&DynComVariant>,
+    named_dispids: Option<Vec<f64>>,
+  ) -> napi::Result<Self> {
+    let arguments = arguments
+      .into_iter()
+      .map(DynComVariant::value)
+      .collect::<napi::Result<Vec<_>>>()?;
+    let named_dispids = named_dispids
+      .unwrap_or_default()
+      .into_iter()
+      .map(|value| {
+        checked_signed_number(
+          value,
+          i32::MIN as i64,
+          i32::MAX as i64,
+          "DISPPARAMS named DISPID",
+        )
+        .map(|value| value as i32)
+      })
+      .collect::<napi::Result<Vec<_>>>()?;
+    dynwinrt::com::DispatchParamsValue::new(
+      &arguments.into_iter().cloned().collect::<Vec<_>>(),
+      &named_dispids,
+    )
+    .map(Self::from_value)
+    .map_err(|error| com_error_opt(env, error))
+  }
+
+  #[cfg(test)]
+  fn new(arguments: Vec<&DynComVariant>, named_dispids: Option<Vec<f64>>) -> napi::Result<Self> {
+    Self::new_impl(None, arguments, named_dispids)
+  }
+
   fn from_value(value: dynwinrt::com::DispatchParamsValue) -> Self {
     let inputs = super::com_input::InputBindings::capture(&dynwinrt::com::Value::DispatchParams(
       value.clone(),
@@ -2610,33 +3398,12 @@ unsafe impl Sync for DynComDispatchParams {}
 #[napi]
 impl DynComDispatchParams {
   #[napi(constructor)]
-  pub fn new(
+  pub fn new_js(
+    env: Env,
     arguments: Vec<&DynComVariant>,
     named_dispids: Option<Vec<f64>>,
   ) -> napi::Result<Self> {
-    let arguments = arguments
-      .into_iter()
-      .map(DynComVariant::value)
-      .collect::<napi::Result<Vec<_>>>()?;
-    let named_dispids = named_dispids
-      .unwrap_or_default()
-      .into_iter()
-      .map(|value| {
-        checked_signed_number(
-          value,
-          i32::MIN as i64,
-          i32::MAX as i64,
-          "DISPPARAMS named DISPID",
-        )
-        .map(|value| value as i32)
-      })
-      .collect::<napi::Result<Vec<_>>>()?;
-    dynwinrt::com::DispatchParamsValue::new(
-      &arguments.into_iter().cloned().collect::<Vec<_>>(),
-      &named_dispids,
-    )
-    .map(Self::from_value)
-    .map_err(com_error)
+    Self::new_impl(Some(env), arguments, named_dispids)
   }
 
   #[napi(getter)]
@@ -2665,6 +3432,11 @@ impl DynComDispatchParams {
     self.value = None;
     self.inputs = super::com_input::InputBindings::deferred();
     Ok(())
+  }
+
+  #[napi]
+  pub fn dispose(&mut self) -> napi::Result<()> {
+    self.release()
   }
 }
 
@@ -2756,6 +3528,11 @@ impl DynComExcepInfo {
     self.value = None;
     Ok(())
   }
+
+  #[napi]
+  pub fn dispose(&mut self) -> napi::Result<()> {
+    self.release()
+  }
 }
 
 native_class! {
@@ -2775,19 +3552,23 @@ native_class! {
 impl DynComFormatEtc {
   #[napi(factory)]
   pub fn hglobal(
-    clipboard_format: u32,
-    aspect: Option<u32>,
-    index: Option<i32>,
+    env: Env,
+    clipboard_format: f64,
+    aspect: Option<f64>,
+    index: Option<f64>,
   ) -> napi::Result<Self> {
-    let clipboard_format = u16::try_from(clipboard_format)
-      .map_err(|_| napi::Error::from_reason("clipboardFormat must fit in u16"))?;
-    dynwinrt::com::FormatEtcValue::hglobal(
-      clipboard_format,
-      aspect.unwrap_or(1),
-      index.unwrap_or(-1),
-    )
-    .map(|value| Self { value })
-    .map_err(|error| napi::Error::from_reason(error.message()))
+    let clipboard_format = crate::js_numbers::js_u16(clipboard_format, "clipboardFormat")?;
+    let aspect = aspect
+      .map(|value| crate::js_numbers::js_u32(value, "aspect"))
+      .transpose()?
+      .unwrap_or(1);
+    let index = index
+      .map(|value| crate::js_numbers::js_i32(value, "index"))
+      .transpose()?
+      .unwrap_or(-1);
+    dynwinrt::com::FormatEtcValue::hglobal(clipboard_format, aspect, index)
+      .map(|value| Self { value })
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi(getter)]
@@ -2820,10 +3601,14 @@ native_class! {
 #[napi]
 impl DynComStgMedium {
   #[napi(factory)]
-  pub fn hglobal(bytes: Buffer) -> napi::Result<Self> {
-    dynwinrt::com::StgMediumValue::hglobal(bytes.to_vec())
+  pub fn hglobal(
+    env: Env,
+    #[napi(ts_arg_type = "Buffer | Uint8Array")] bytes: Unknown,
+  ) -> napi::Result<Self> {
+    let bytes = copy_unshared_uint8_bytes(bytes, "DynComStgMedium.hglobal()")?;
+    dynwinrt::com::StgMediumValue::hglobal(bytes)
       .map(|value| Self { value })
-      .map_err(|error| napi::Error::from_reason(error.message()))
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi(getter)]
@@ -2846,34 +3631,42 @@ native_class! {
 #[napi]
 impl DynComAudioFormat {
   #[napi(factory)]
-  pub fn pcm(channels: u32, samples_per_second: u32, bits_per_sample: u32) -> napi::Result<Self> {
-    let channels =
-      u16::try_from(channels).map_err(|_| napi::Error::from_reason("channels must fit in u16"))?;
-    let bits_per_sample = u16::try_from(bits_per_sample)
-      .map_err(|_| napi::Error::from_reason("bitsPerSample must fit in u16"))?;
+  pub fn pcm(
+    env: Env,
+    channels: f64,
+    samples_per_second: f64,
+    bits_per_sample: f64,
+  ) -> napi::Result<Self> {
+    let channels = crate::js_numbers::js_u16(channels, "channels")?;
+    let samples_per_second = crate::js_numbers::js_u32(samples_per_second, "samplesPerSecond")?;
+    let bits_per_sample = crate::js_numbers::js_u16(bits_per_sample, "bitsPerSample")?;
     dynwinrt::com::AudioFormatValue::pcm(channels, samples_per_second, bits_per_sample)
       .map(|value| Self { value })
-      .map_err(|error| napi::Error::from_reason(error.message()))
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi(factory)]
+  #[allow(clippy::too_many_arguments)]
   pub fn wave_format_ex(
-    format_tag: u32,
-    channels: u32,
-    samples_per_second: u32,
-    average_bytes_per_second: u32,
-    block_align: u32,
-    bits_per_sample: u32,
-    extra_data: Option<Buffer>,
+    env: Env,
+    format_tag: f64,
+    channels: f64,
+    samples_per_second: f64,
+    average_bytes_per_second: f64,
+    block_align: f64,
+    bits_per_sample: f64,
+    #[napi(ts_arg_type = "Buffer | Uint8Array | null | undefined")] extra_data: Option<Unknown>,
   ) -> napi::Result<Self> {
-    let format_tag = u16::try_from(format_tag)
-      .map_err(|_| napi::Error::from_reason("formatTag must fit in u16"))?;
-    let channels =
-      u16::try_from(channels).map_err(|_| napi::Error::from_reason("channels must fit in u16"))?;
-    let block_align = u16::try_from(block_align)
-      .map_err(|_| napi::Error::from_reason("blockAlign must fit in u16"))?;
-    let bits_per_sample = u16::try_from(bits_per_sample)
-      .map_err(|_| napi::Error::from_reason("bitsPerSample must fit in u16"))?;
+    let format_tag = crate::js_numbers::js_u16(format_tag, "formatTag")?;
+    let channels = crate::js_numbers::js_u16(channels, "channels")?;
+    let samples_per_second = crate::js_numbers::js_u32(samples_per_second, "samplesPerSecond")?;
+    let average_bytes_per_second =
+      crate::js_numbers::js_u32(average_bytes_per_second, "averageBytesPerSecond")?;
+    let block_align = crate::js_numbers::js_u16(block_align, "blockAlign")?;
+    let bits_per_sample = crate::js_numbers::js_u16(bits_per_sample, "bitsPerSample")?;
+    let extra_data =
+      copy_optional_unshared_uint8_bytes(extra_data, "DynComAudioFormat.waveFormatEx()")?
+        .unwrap_or_default();
     dynwinrt::com::AudioFormatValue::wave_format_ex(
       format_tag,
       channels,
@@ -2881,17 +3674,21 @@ impl DynComAudioFormat {
       average_bytes_per_second,
       block_align,
       bits_per_sample,
-      extra_data.map_or_else(Vec::new, |bytes| bytes.to_vec()),
+      extra_data,
     )
     .map(|value| Self { value })
-    .map_err(|error| napi::Error::from_reason(error.message()))
+    .map_err(|error| com_error_in(env, error))
   }
 
   #[napi(factory)]
-  pub fn from_buffer(bytes: Buffer) -> napi::Result<Self> {
-    dynwinrt::com::AudioFormatValue::from_wave_format_ex(bytes.to_vec())
+  pub fn from_buffer(
+    env: Env,
+    #[napi(ts_arg_type = "Buffer | Uint8Array")] bytes: Unknown,
+  ) -> napi::Result<Self> {
+    let bytes = copy_unshared_uint8_bytes(bytes, "DynComAudioFormat.fromBuffer()")?;
+    dynwinrt::com::AudioFormatValue::from_wave_format_ex(bytes)
       .map(|value| Self { value })
-      .map_err(|error| napi::Error::from_reason(error.message()))
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi(getter)]
@@ -3025,6 +3822,11 @@ impl DynComOwnedHandle {
       }
     }
   }
+
+  #[napi]
+  pub fn dispose(&mut self) -> napi::Result<()> {
+    self.release()
+  }
 }
 
 impl DynComStatStg {
@@ -3115,6 +3917,11 @@ impl DynComStatStg {
     self.value = None;
     Ok(())
   }
+
+  #[napi]
+  pub fn dispose(&mut self) -> napi::Result<()> {
+    self.release()
+  }
 }
 
 native_class! {
@@ -3147,6 +3954,7 @@ impl DynComAllocation {
 
   fn validate_allocator(
     &self,
+    env: Option<Env>,
     allocator: &windows::Win32::System::Com::IMalloc,
   ) -> napi::Result<()> {
     self.ensure_owner_thread()?;
@@ -3155,10 +3963,10 @@ impl DynComAllocation {
       .as_ref()
       .ok_or_else(|| napi::Error::from_reason("IMalloc allocation has been released"))?
       .cast()
-      .map_err(|error| napi::Error::from_reason(error.to_string()))?;
+      .map_err(|error| com_windows_error_opt(env, error))?;
     let actual: IUnknown = allocator
       .cast()
-      .map_err(|error| napi::Error::from_reason(error.to_string()))?;
+      .map_err(|error| com_windows_error_opt(env, error))?;
     if expected.as_raw() != actual.as_raw() {
       return Err(napi::Error::from_reason(
         "IMalloc allocation belongs to a different allocator",
@@ -3174,9 +3982,10 @@ impl DynComAllocation {
 
   fn borrowed_pointer(
     &self,
+    env: Option<Env>,
     allocator: &windows::Win32::System::Com::IMalloc,
   ) -> napi::Result<*mut std::ffi::c_void> {
-    self.validate_allocator(allocator)?;
+    self.validate_allocator(env, allocator)?;
     Ok(self.pointer as *mut std::ffi::c_void)
   }
 
@@ -3192,9 +4001,10 @@ impl DynComAllocation {
 
   fn take_pointer(
     &mut self,
+    env: Option<Env>,
     allocator: &windows::Win32::System::Com::IMalloc,
   ) -> napi::Result<*mut std::ffi::c_void> {
-    self.validate_allocator(allocator)?;
+    self.validate_allocator(env, allocator)?;
     let pointer = std::mem::replace(&mut self.pointer, 0);
     self.allocator = None;
     Ok(pointer as *mut std::ffi::c_void)
@@ -3238,16 +4048,24 @@ impl DynComAllocation {
     self.release_inner();
     Ok(())
   }
+
+  #[napi]
+  pub fn dispose(&mut self) -> napi::Result<()> {
+    self.release()
+  }
 }
 
-fn malloc_allocator(value: &DynWinRTValue) -> napi::Result<windows::Win32::System::Com::IMalloc> {
+fn malloc_allocator(
+  env: Option<Env>,
+  value: &DynWinRTValue,
+) -> napi::Result<windows::Win32::System::Com::IMalloc> {
   value.ensure_existing_com_apartment()?;
   value
     .winrt()
     .as_object()
     .ok_or_else(|| napi::Error::from_reason("IMalloc operation requires a COM object"))?
     .cast()
-    .map_err(|error| napi::Error::from_reason(error.to_string()))
+    .map_err(|error| com_windows_error_opt(env, error))
 }
 
 fn malloc_pointer_value(pointer: *mut std::ffi::c_void) -> DynWinRTValue {
@@ -3281,12 +4099,13 @@ fn take_malloc_return_pointer(value: &mut DynWinRTValue) -> napi::Result<*mut st
 }
 
 fn malloc_allocation_pointer(
+  env: Env,
   allocator: &DynWinRTValue,
   allocation: Option<&DynComAllocation>,
 ) -> napi::Result<DynWinRTValue> {
-  let allocator = malloc_allocator(allocator)?;
+  let allocator = malloc_allocator(Some(env), allocator)?;
   allocation
-    .map(|allocation| allocation.borrowed_pointer(&allocator))
+    .map(|allocation| allocation.borrowed_pointer(Some(env), &allocator))
     .transpose()
     .map(|pointer| malloc_pointer_value(pointer.unwrap_or(std::ptr::null_mut())))
 }
@@ -3299,39 +4118,42 @@ fn malloc_inspection_pointer(allocation: Option<&DynComAllocation>) -> napi::Res
 }
 
 fn take_malloc_allocation_pointer(
+  env: Env,
   allocator: &DynWinRTValue,
   allocation: Option<&mut DynComAllocation>,
 ) -> napi::Result<DynWinRTValue> {
-  let allocator = malloc_allocator(allocator)?;
+  let allocator = malloc_allocator(Some(env), allocator)?;
   allocation
-    .map(|allocation| allocation.take_pointer(&allocator))
+    .map(|allocation| allocation.take_pointer(Some(env), &allocator))
     .transpose()
     .map(|pointer| malloc_pointer_value(pointer.unwrap_or(std::ptr::null_mut())))
 }
 
 fn take_malloc_allocation(
+  env: Env,
   allocator: &DynWinRTValue,
   value: &mut DynWinRTValue,
 ) -> napi::Result<Option<DynComAllocation>> {
-  let allocator = malloc_allocator(allocator)?;
+  let allocator = malloc_allocator(Some(env), allocator)?;
   let pointer = take_malloc_return_pointer(value)?;
   Ok((!pointer.is_null()).then(|| DynComAllocation::new(allocator, pointer)))
 }
 
 fn finish_malloc_reallocation(
+  env: Env,
   allocator: &DynWinRTValue,
   allocation: Option<&mut DynComAllocation>,
   size: BigInt,
   value: &mut DynWinRTValue,
 ) -> napi::Result<Option<DynComAllocation>> {
-  let allocator = malloc_allocator(allocator)?;
+  let allocator = malloc_allocator(Some(env), allocator)?;
   if let Some(allocation) = allocation.as_deref() {
-    allocation.validate_allocator(&allocator)?;
+    allocation.validate_allocator(Some(env), &allocator)?;
   }
   let pointer = take_malloc_return_pointer(value)?;
   if !pointer.is_null() {
     if let Some(allocation) = allocation {
-      let _ = allocation.take_pointer(&allocator)?;
+      let _ = allocation.take_pointer(Some(env), &allocator)?;
     }
     return Ok(Some(DynComAllocation::new(allocator, pointer)));
   }
@@ -3344,7 +4166,7 @@ fn finish_malloc_reallocation(
   }
   if size == 0 {
     if let Some(allocation) = allocation {
-      let _ = allocation.take_pointer(&allocator)?;
+      let _ = allocation.take_pointer(Some(env), &allocator)?;
     }
   }
   Ok(None)
@@ -3382,6 +4204,7 @@ impl DynComSafeArray {
   }
 
   fn create(
+    env: Option<Env>,
     element_type: dynwinrt::com::SafeArrayElementType,
     values: Vec<dynwinrt::com::SafeArrayElementValue>,
     bounds: Option<Vec<DynComSafeArrayBound>>,
@@ -3399,7 +4222,8 @@ impl DynComSafeArray {
           let length =
             checked_unsigned_number(bound.length, u32::MAX as u64, "SAFEARRAY bound length")?
               as u32;
-          dynwinrt::com::SafeArrayBound::new(lower_bound, length).map_err(com_error)
+          dynwinrt::com::SafeArrayBound::new(lower_bound, length)
+            .map_err(|error| com_error_opt(env, error))
         })
         .collect::<napi::Result<Vec<_>>>()?,
       None => vec![dynwinrt::com::SafeArrayBound::new(
@@ -3407,76 +4231,18 @@ impl DynComSafeArray {
         u32::try_from(values.len())
           .map_err(|_| napi::Error::from_reason("SAFEARRAY length exceeds u32"))?,
       )
-      .map_err(com_error)?],
+      .map_err(|error| com_error_opt(env, error))?],
     };
     dynwinrt::com::SafeArrayValue::new(element_type, bounds, values)
       .map(Self::new)
-      .map_err(com_error)
-  }
-}
-
-impl Drop for DynComSafeArray {
-  fn drop(&mut self) {
-    if !self.inputs.is_owner() || super::winui_dispatcher_loop_exited() {
-      if let Some(value) = self.value.take() {
-        std::mem::forget(value);
-      }
-    }
-  }
-}
-
-#[napi]
-impl DynComSafeArray {
-  #[napi]
-  pub fn i8(values: Vec<f64>, bounds: Option<Vec<DynComSafeArrayBound>>) -> napi::Result<Self> {
-    let values = values
-      .into_iter()
-      .map(|value| {
-        checked_signed_number(value, i8::MIN as i64, i8::MAX as i64, "SAFEARRAY VT_I1")
-          .map(|value| dynwinrt::com::SafeArrayElementValue::I8(value as i8))
-      })
-      .collect::<napi::Result<Vec<_>>>()?;
-    Self::create(dynwinrt::com::SafeArrayElementType::I8, values, bounds)
+      .map_err(|error| com_error_opt(env, error))
   }
 
-  #[napi]
-  pub fn u8(values: Vec<f64>, bounds: Option<Vec<DynComSafeArrayBound>>) -> napi::Result<Self> {
-    let values = values
-      .into_iter()
-      .map(|value| {
-        checked_unsigned_number(value, u8::MAX as u64, "SAFEARRAY VT_UI1")
-          .map(|value| dynwinrt::com::SafeArrayElementValue::U8(value as u8))
-      })
-      .collect::<napi::Result<Vec<_>>>()?;
-    Self::create(dynwinrt::com::SafeArrayElementType::U8, values, bounds)
-  }
-
-  #[napi]
-  pub fn i16(values: Vec<f64>, bounds: Option<Vec<DynComSafeArrayBound>>) -> napi::Result<Self> {
-    let values = values
-      .into_iter()
-      .map(|value| {
-        checked_signed_number(value, i16::MIN as i64, i16::MAX as i64, "SAFEARRAY VT_I2")
-          .map(|value| dynwinrt::com::SafeArrayElementValue::I16(value as i16))
-      })
-      .collect::<napi::Result<Vec<_>>>()?;
-    Self::create(dynwinrt::com::SafeArrayElementType::I16, values, bounds)
-  }
-
-  #[napi]
-  pub fn u16(values: Vec<f64>, bounds: Option<Vec<DynComSafeArrayBound>>) -> napi::Result<Self> {
-    let values = values
-      .into_iter()
-      .map(|value| {
-        checked_unsigned_number(value, u16::MAX as u64, "SAFEARRAY VT_UI2")
-          .map(|value| dynwinrt::com::SafeArrayElementValue::U16(value as u16))
-      })
-      .collect::<napi::Result<Vec<_>>>()?;
-    Self::create(dynwinrt::com::SafeArrayElementType::U16, values, bounds)
-  }
-
-  #[napi]
-  pub fn i32(values: Vec<f64>, bounds: Option<Vec<DynComSafeArrayBound>>) -> napi::Result<Self> {
+  fn i32_impl(
+    env: Option<Env>,
+    values: Vec<f64>,
+    bounds: Option<Vec<DynComSafeArrayBound>>,
+  ) -> napi::Result<Self> {
     let values = values
       .into_iter()
       .map(|value| {
@@ -3484,117 +4250,42 @@ impl DynComSafeArray {
           .map(|value| dynwinrt::com::SafeArrayElementValue::I32(value as i32))
       })
       .collect::<napi::Result<Vec<_>>>()?;
-    Self::create(dynwinrt::com::SafeArrayElementType::I32, values, bounds)
-  }
-
-  #[napi]
-  pub fn u32(values: Vec<f64>, bounds: Option<Vec<DynComSafeArrayBound>>) -> napi::Result<Self> {
-    let values = values
-      .into_iter()
-      .map(|value| {
-        checked_unsigned_number(value, u32::MAX as u64, "SAFEARRAY VT_UI4")
-          .map(|value| dynwinrt::com::SafeArrayElementValue::U32(value as u32))
-      })
-      .collect::<napi::Result<Vec<_>>>()?;
-    Self::create(dynwinrt::com::SafeArrayElementType::U32, values, bounds)
-  }
-
-  #[napi]
-  pub fn i64(values: Vec<BigInt>, bounds: Option<Vec<DynComSafeArrayBound>>) -> napi::Result<Self> {
-    let values = values
-      .into_iter()
-      .map(|value| {
-        bigint_i64(value, "SAFEARRAY VT_I8").map(dynwinrt::com::SafeArrayElementValue::I64)
-      })
-      .collect::<napi::Result<Vec<_>>>()?;
-    Self::create(dynwinrt::com::SafeArrayElementType::I64, values, bounds)
-  }
-
-  #[napi]
-  pub fn u64(values: Vec<BigInt>, bounds: Option<Vec<DynComSafeArrayBound>>) -> napi::Result<Self> {
-    let values = values
-      .into_iter()
-      .map(|value| {
-        bigint_u64(value, "SAFEARRAY VT_UI8").map(dynwinrt::com::SafeArrayElementValue::U64)
-      })
-      .collect::<napi::Result<Vec<_>>>()?;
-    Self::create(dynwinrt::com::SafeArrayElementType::U64, values, bounds)
-  }
-
-  #[napi]
-  pub fn f32(values: Vec<f64>, bounds: Option<Vec<DynComSafeArrayBound>>) -> napi::Result<Self> {
     Self::create(
-      dynwinrt::com::SafeArrayElementType::F32,
-      values
-        .into_iter()
-        .map(|value| dynwinrt::com::SafeArrayElementValue::F32(value as f32))
-        .collect(),
+      env,
+      dynwinrt::com::SafeArrayElementType::I32,
+      values,
       bounds,
     )
   }
 
-  #[napi]
-  pub fn f64(values: Vec<f64>, bounds: Option<Vec<DynComSafeArrayBound>>) -> napi::Result<Self> {
-    Self::create(
-      dynwinrt::com::SafeArrayElementType::F64,
-      values
-        .into_iter()
-        .map(dynwinrt::com::SafeArrayElementValue::F64)
-        .collect(),
-      bounds,
-    )
-  }
-
-  #[napi]
-  pub fn bool(values: Vec<bool>, bounds: Option<Vec<DynComSafeArrayBound>>) -> napi::Result<Self> {
-    Self::create(
-      dynwinrt::com::SafeArrayElementType::Bool,
-      values
-        .into_iter()
-        .map(dynwinrt::com::SafeArrayElementValue::Bool)
-        .collect(),
-      bounds,
-    )
-  }
-
-  #[napi]
-  pub fn bstr(
-    values: Vec<String>,
-    bounds: Option<Vec<DynComSafeArrayBound>>,
-  ) -> napi::Result<Self> {
-    Self::create(
-      dynwinrt::com::SafeArrayElementType::Bstr,
-      values
-        .into_iter()
-        .map(dynwinrt::com::SafeArrayElementValue::Bstr)
-        .collect(),
-      bounds,
-    )
-  }
-
-  #[napi]
-  pub fn unknown(
+  fn unknown_impl(
+    env: Option<Env>,
     values: Vec<&DynWinRTValue>,
     bounds: Option<Vec<DynComSafeArrayBound>>,
   ) -> napi::Result<Self> {
-    let _guard = admit_com_inputs(&values)?;
+    let _guard = admit_com_inputs(env, &values)?;
     let values = values
       .into_iter()
       .map(|value| {
         optional_com_object(Some(value), "SAFEARRAY VT_UNKNOWN")
-          .map(|value| dynwinrt::com::SafeArrayElementValue::Unknown(value))
+          .map(dynwinrt::com::SafeArrayElementValue::Unknown)
       })
       .collect::<napi::Result<Vec<_>>>()?;
-    Self::create(dynwinrt::com::SafeArrayElementType::Unknown, values, bounds)
+    Self::create(
+      env,
+      dynwinrt::com::SafeArrayElementType::Unknown,
+      values,
+      bounds,
+    )
   }
 
-  #[napi]
-  pub fn interface(
+  fn interface_impl(
+    env: Option<Env>,
     iid: &WinGUID,
     values: Vec<&DynWinRTValue>,
     bounds: Option<Vec<DynComSafeArrayBound>>,
   ) -> napi::Result<Self> {
-    let _guard = admit_com_inputs(&values)?;
+    let _guard = admit_com_inputs(env, &values)?;
     let values = values
       .into_iter()
       .map(|value| {
@@ -3615,7 +4306,8 @@ impl DynComSafeArray {
           let length =
             checked_unsigned_number(bound.length, u32::MAX as u64, "SAFEARRAY bound length")?
               as u32;
-          dynwinrt::com::SafeArrayBound::new(lower_bound, length).map_err(com_error)
+          dynwinrt::com::SafeArrayBound::new(lower_bound, length)
+            .map_err(|error| com_error_opt(env, error))
         })
         .collect::<napi::Result<Vec<_>>>()?,
       None => vec![dynwinrt::com::SafeArrayBound::new(
@@ -3623,43 +4315,60 @@ impl DynComSafeArray {
         u32::try_from(values.len())
           .map_err(|_| napi::Error::from_reason("SAFEARRAY length exceeds u32"))?,
       )
-      .map_err(com_error)?],
+      .map_err(|error| com_error_opt(env, error))?],
     };
     dynwinrt::com::SafeArrayValue::new_interface(iid.0, bounds, values)
       .map(Self::new)
-      .map_err(com_error)
+      .map_err(|error| com_error_opt(env, error))
   }
 
-  #[napi]
-  pub fn dispatch(
+  #[cfg(test)]
+  fn i32(values: Vec<f64>, bounds: Option<Vec<DynComSafeArrayBound>>) -> napi::Result<Self> {
+    Self::i32_impl(None, values, bounds)
+  }
+
+  #[cfg(test)]
+  fn unknown(
     values: Vec<&DynWinRTValue>,
     bounds: Option<Vec<DynComSafeArrayBound>>,
   ) -> napi::Result<Self> {
-    let _guard = admit_com_inputs(&values)?;
-    let values = values
-      .into_iter()
-      .map(|value| {
-        optional_com_object(Some(value), "SAFEARRAY VT_DISPATCH").and_then(|value| {
-          let value = value
-            .map(|value| value.cast::<windows::Win32::System::Com::IDispatch>())
-            .transpose()
-            .map_err(|error| napi::Error::from_reason(error.message()))?
-            .map(|value| value.cast::<windows::core::IUnknown>())
-            .transpose()
-            .map_err(|error| napi::Error::from_reason(error.message()))?;
-          Ok(dynwinrt::com::SafeArrayElementValue::Dispatch(value))
-        })
-      })
-      .collect::<napi::Result<Vec<_>>>()?;
-    Self::create(
-      dynwinrt::com::SafeArrayElementType::Dispatch,
-      values,
-      bounds,
-    )
+    Self::unknown_impl(None, values, bounds)
   }
 
-  #[napi]
-  pub fn variant(
+  #[cfg(test)]
+  fn interface(
+    iid: &WinGUID,
+    values: Vec<&DynWinRTValue>,
+    bounds: Option<Vec<DynComSafeArrayBound>>,
+  ) -> napi::Result<Self> {
+    Self::interface_impl(None, iid, values, bounds)
+  }
+
+  #[cfg(test)]
+  fn to_numbers(&self) -> napi::Result<Vec<f64>> {
+    self
+      .value()?
+      .elements()
+      .map_err(com_error)?
+      .into_iter()
+      .map(|value| match value {
+        dynwinrt::com::SafeArrayElementValue::I8(value) => Ok(f64::from(value)),
+        dynwinrt::com::SafeArrayElementValue::U8(value) => Ok(f64::from(value)),
+        dynwinrt::com::SafeArrayElementValue::I16(value) => Ok(f64::from(value)),
+        dynwinrt::com::SafeArrayElementValue::U16(value) => Ok(f64::from(value)),
+        dynwinrt::com::SafeArrayElementValue::I32(value) => Ok(f64::from(value)),
+        dynwinrt::com::SafeArrayElementValue::U32(value) => Ok(f64::from(value)),
+        dynwinrt::com::SafeArrayElementValue::F32(value) => Ok(f64::from(value)),
+        dynwinrt::com::SafeArrayElementValue::F64(value) => Ok(value),
+        _ => Err(napi::Error::from_reason(
+          "SAFEARRAY element type is not number-sized",
+        )),
+      })
+      .collect()
+  }
+
+  #[cfg(test)]
+  fn variant(
     values: Vec<&DynComVariant>,
     bounds: Option<Vec<DynComSafeArrayBound>>,
   ) -> napi::Result<Self> {
@@ -3672,7 +4381,358 @@ impl DynComSafeArray {
           .map(dynwinrt::com::SafeArrayElementValue::Variant)
       })
       .collect::<napi::Result<Vec<_>>>()?;
-    Self::create(dynwinrt::com::SafeArrayElementType::Variant, values, bounds)
+    Self::create(
+      None,
+      dynwinrt::com::SafeArrayElementType::Variant,
+      values,
+      bounds,
+    )
+  }
+
+  #[cfg(test)]
+  fn to_strings(&self) -> napi::Result<Vec<String>> {
+    self
+      .value()?
+      .elements()
+      .map_err(com_error)?
+      .into_iter()
+      .map(|value| match value {
+        dynwinrt::com::SafeArrayElementValue::Bstr(value) => Ok(value),
+        _ => Err(napi::Error::from_reason(
+          "SAFEARRAY element type is not VT_BSTR",
+        )),
+      })
+      .collect()
+  }
+
+  #[cfg(test)]
+  fn to_interfaces(&self) -> napi::Result<Vec<Option<DynWinRTValue>>> {
+    self
+      .value()?
+      .elements()
+      .map_err(com_error)?
+      .into_iter()
+      .map(|value| match value {
+        dynwinrt::com::SafeArrayElementValue::Unknown(value)
+        | dynwinrt::com::SafeArrayElementValue::Dispatch(value) => value
+          .map(|v| apartment_bound_com_object_opt(None, v))
+          .transpose(),
+        _ => Err(napi::Error::from_reason(
+          "SAFEARRAY element type is not VT_UNKNOWN or VT_DISPATCH",
+        )),
+      })
+      .collect()
+  }
+}
+
+impl Drop for DynComSafeArray {
+  fn drop(&mut self) {
+    if !self.inputs.is_owner() || super::winui_dispatcher_loop_exited() {
+      if let Some(value) = self.value.take() {
+        std::mem::forget(value);
+      }
+    }
+  }
+}
+
+#[napi]
+impl DynComSafeArray {
+  #[napi]
+  pub fn i8(
+    env: Env,
+    values: Vec<f64>,
+    bounds: Option<Vec<DynComSafeArrayBound>>,
+  ) -> napi::Result<Self> {
+    let values = values
+      .into_iter()
+      .map(|value| {
+        checked_signed_number(value, i8::MIN as i64, i8::MAX as i64, "SAFEARRAY VT_I1")
+          .map(|value| dynwinrt::com::SafeArrayElementValue::I8(value as i8))
+      })
+      .collect::<napi::Result<Vec<_>>>()?;
+    Self::create(
+      Some(env),
+      dynwinrt::com::SafeArrayElementType::I8,
+      values,
+      bounds,
+    )
+  }
+
+  #[napi]
+  pub fn u8(
+    env: Env,
+    values: Vec<f64>,
+    bounds: Option<Vec<DynComSafeArrayBound>>,
+  ) -> napi::Result<Self> {
+    let values = values
+      .into_iter()
+      .map(|value| {
+        checked_unsigned_number(value, u8::MAX as u64, "SAFEARRAY VT_UI1")
+          .map(|value| dynwinrt::com::SafeArrayElementValue::U8(value as u8))
+      })
+      .collect::<napi::Result<Vec<_>>>()?;
+    Self::create(
+      Some(env),
+      dynwinrt::com::SafeArrayElementType::U8,
+      values,
+      bounds,
+    )
+  }
+
+  #[napi]
+  pub fn i16(
+    env: Env,
+    values: Vec<f64>,
+    bounds: Option<Vec<DynComSafeArrayBound>>,
+  ) -> napi::Result<Self> {
+    let values = values
+      .into_iter()
+      .map(|value| {
+        checked_signed_number(value, i16::MIN as i64, i16::MAX as i64, "SAFEARRAY VT_I2")
+          .map(|value| dynwinrt::com::SafeArrayElementValue::I16(value as i16))
+      })
+      .collect::<napi::Result<Vec<_>>>()?;
+    Self::create(
+      Some(env),
+      dynwinrt::com::SafeArrayElementType::I16,
+      values,
+      bounds,
+    )
+  }
+
+  #[napi]
+  pub fn u16(
+    env: Env,
+    values: Vec<f64>,
+    bounds: Option<Vec<DynComSafeArrayBound>>,
+  ) -> napi::Result<Self> {
+    let values = values
+      .into_iter()
+      .map(|value| {
+        checked_unsigned_number(value, u16::MAX as u64, "SAFEARRAY VT_UI2")
+          .map(|value| dynwinrt::com::SafeArrayElementValue::U16(value as u16))
+      })
+      .collect::<napi::Result<Vec<_>>>()?;
+    Self::create(
+      Some(env),
+      dynwinrt::com::SafeArrayElementType::U16,
+      values,
+      bounds,
+    )
+  }
+
+  #[napi(js_name = "i32")]
+  pub fn i32_js(
+    env: Env,
+    values: Vec<f64>,
+    bounds: Option<Vec<DynComSafeArrayBound>>,
+  ) -> napi::Result<Self> {
+    Self::i32_impl(Some(env), values, bounds)
+  }
+
+  #[napi]
+  pub fn u32(
+    env: Env,
+    values: Vec<f64>,
+    bounds: Option<Vec<DynComSafeArrayBound>>,
+  ) -> napi::Result<Self> {
+    let values = values
+      .into_iter()
+      .map(|value| {
+        checked_unsigned_number(value, u32::MAX as u64, "SAFEARRAY VT_UI4")
+          .map(|value| dynwinrt::com::SafeArrayElementValue::U32(value as u32))
+      })
+      .collect::<napi::Result<Vec<_>>>()?;
+    Self::create(
+      Some(env),
+      dynwinrt::com::SafeArrayElementType::U32,
+      values,
+      bounds,
+    )
+  }
+
+  #[napi]
+  pub fn i64(
+    env: Env,
+    values: Vec<BigInt>,
+    bounds: Option<Vec<DynComSafeArrayBound>>,
+  ) -> napi::Result<Self> {
+    let values = values
+      .into_iter()
+      .map(|value| {
+        bigint_i64(value, "SAFEARRAY VT_I8").map(dynwinrt::com::SafeArrayElementValue::I64)
+      })
+      .collect::<napi::Result<Vec<_>>>()?;
+    Self::create(
+      Some(env),
+      dynwinrt::com::SafeArrayElementType::I64,
+      values,
+      bounds,
+    )
+  }
+
+  #[napi]
+  pub fn u64(
+    env: Env,
+    values: Vec<BigInt>,
+    bounds: Option<Vec<DynComSafeArrayBound>>,
+  ) -> napi::Result<Self> {
+    let values = values
+      .into_iter()
+      .map(|value| {
+        bigint_u64(value, "SAFEARRAY VT_UI8").map(dynwinrt::com::SafeArrayElementValue::U64)
+      })
+      .collect::<napi::Result<Vec<_>>>()?;
+    Self::create(
+      Some(env),
+      dynwinrt::com::SafeArrayElementType::U64,
+      values,
+      bounds,
+    )
+  }
+
+  #[napi]
+  pub fn f32(
+    env: Env,
+    values: Vec<f64>,
+    bounds: Option<Vec<DynComSafeArrayBound>>,
+  ) -> napi::Result<Self> {
+    let values = values
+      .into_iter()
+      .map(|value| {
+        crate::js_numbers::js_f32(value, "SAFEARRAY VT_R4")
+          .map(dynwinrt::com::SafeArrayElementValue::F32)
+      })
+      .collect::<napi::Result<Vec<_>>>()?;
+    Self::create(
+      Some(env),
+      dynwinrt::com::SafeArrayElementType::F32,
+      values,
+      bounds,
+    )
+  }
+
+  #[napi]
+  pub fn f64(
+    env: Env,
+    values: Vec<f64>,
+    bounds: Option<Vec<DynComSafeArrayBound>>,
+  ) -> napi::Result<Self> {
+    Self::create(
+      Some(env),
+      dynwinrt::com::SafeArrayElementType::F64,
+      values
+        .into_iter()
+        .map(dynwinrt::com::SafeArrayElementValue::F64)
+        .collect(),
+      bounds,
+    )
+  }
+
+  #[napi]
+  pub fn bool(
+    env: Env,
+    values: Vec<bool>,
+    bounds: Option<Vec<DynComSafeArrayBound>>,
+  ) -> napi::Result<Self> {
+    Self::create(
+      Some(env),
+      dynwinrt::com::SafeArrayElementType::Bool,
+      values
+        .into_iter()
+        .map(dynwinrt::com::SafeArrayElementValue::Bool)
+        .collect(),
+      bounds,
+    )
+  }
+
+  #[napi]
+  pub fn bstr(
+    env: Env,
+    values: Vec<String>,
+    bounds: Option<Vec<DynComSafeArrayBound>>,
+  ) -> napi::Result<Self> {
+    Self::create(
+      Some(env),
+      dynwinrt::com::SafeArrayElementType::Bstr,
+      values
+        .into_iter()
+        .map(dynwinrt::com::SafeArrayElementValue::Bstr)
+        .collect(),
+      bounds,
+    )
+  }
+
+  #[napi(js_name = "unknown")]
+  pub fn unknown_js(
+    env: Env,
+    values: Vec<&DynWinRTValue>,
+    bounds: Option<Vec<DynComSafeArrayBound>>,
+  ) -> napi::Result<Self> {
+    Self::unknown_impl(Some(env), values, bounds)
+  }
+
+  #[napi(js_name = "interface")]
+  pub fn interface_js(
+    env: Env,
+    iid: &WinGUID,
+    values: Vec<&DynWinRTValue>,
+    bounds: Option<Vec<DynComSafeArrayBound>>,
+  ) -> napi::Result<Self> {
+    Self::interface_impl(Some(env), iid, values, bounds)
+  }
+
+  #[napi]
+  pub fn dispatch(
+    env: Env,
+    values: Vec<&DynWinRTValue>,
+    bounds: Option<Vec<DynComSafeArrayBound>>,
+  ) -> napi::Result<Self> {
+    let _guard = admit_com_inputs(Some(env), &values)?;
+    let values = values
+      .into_iter()
+      .map(|value| {
+        optional_com_object(Some(value), "SAFEARRAY VT_DISPATCH").and_then(|value| {
+          let value = value
+            .map(|value| value.cast::<windows::Win32::System::Com::IDispatch>())
+            .transpose()
+            .map_err(|error| com_windows_error_opt(Some(env), error))?
+            .map(|value| value.cast::<windows::core::IUnknown>())
+            .transpose()
+            .map_err(|error| com_windows_error_opt(Some(env), error))?;
+          Ok(dynwinrt::com::SafeArrayElementValue::Dispatch(value))
+        })
+      })
+      .collect::<napi::Result<Vec<_>>>()?;
+    Self::create(
+      Some(env),
+      dynwinrt::com::SafeArrayElementType::Dispatch,
+      values,
+      bounds,
+    )
+  }
+
+  #[napi(js_name = "variant")]
+  pub fn variant_js(
+    env: Env,
+    values: Vec<&DynComVariant>,
+    bounds: Option<Vec<DynComSafeArrayBound>>,
+  ) -> napi::Result<Self> {
+    let values = values
+      .into_iter()
+      .map(|value| {
+        value
+          .value()
+          .cloned()
+          .map(dynwinrt::com::SafeArrayElementValue::Variant)
+      })
+      .collect::<napi::Result<Vec<_>>>()?;
+    Self::create(
+      Some(env),
+      dynwinrt::com::SafeArrayElementType::Variant,
+      values,
+      bounds,
+    )
   }
 
   #[napi(getter)]
@@ -3705,12 +4765,12 @@ impl DynComSafeArray {
     )
   }
 
-  #[napi]
-  pub fn to_numbers(&self) -> napi::Result<Vec<f64>> {
+  #[napi(js_name = "toNumbers")]
+  pub fn to_numbers_js(&self, env: Env) -> napi::Result<Vec<f64>> {
     self
       .value()?
       .elements()
-      .map_err(com_error)?
+      .map_err(|error| com_error_in(env, error))?
       .into_iter()
       .map(|value| match value {
         dynwinrt::com::SafeArrayElementValue::I8(value) => Ok(f64::from(value)),
@@ -3729,11 +4789,11 @@ impl DynComSafeArray {
   }
 
   #[napi]
-  pub fn to_bigints(&self) -> napi::Result<Vec<BigInt>> {
+  pub fn to_bigints(&self, env: Env) -> napi::Result<Vec<BigInt>> {
     self
       .value()?
       .elements()
-      .map_err(com_error)?
+      .map_err(|error| com_error_in(env, error))?
       .into_iter()
       .map(|value| match value {
         dynwinrt::com::SafeArrayElementValue::I64(value) => Ok(BigInt::from(value)),
@@ -3746,11 +4806,11 @@ impl DynComSafeArray {
   }
 
   #[napi]
-  pub fn to_bools(&self) -> napi::Result<Vec<bool>> {
+  pub fn to_bools(&self, env: Env) -> napi::Result<Vec<bool>> {
     self
       .value()?
       .elements()
-      .map_err(com_error)?
+      .map_err(|error| com_error_in(env, error))?
       .into_iter()
       .map(|value| match value {
         dynwinrt::com::SafeArrayElementValue::Bool(value) => Ok(value),
@@ -3761,12 +4821,12 @@ impl DynComSafeArray {
       .collect()
   }
 
-  #[napi]
-  pub fn to_strings(&self) -> napi::Result<Vec<String>> {
+  #[napi(js_name = "toStrings")]
+  pub fn to_strings_js(&self, env: Env) -> napi::Result<Vec<String>> {
     self
       .value()?
       .elements()
-      .map_err(com_error)?
+      .map_err(|error| com_error_in(env, error))?
       .into_iter()
       .map(|value| match value {
         dynwinrt::com::SafeArrayElementValue::Bstr(value) => Ok(value),
@@ -3777,18 +4837,18 @@ impl DynComSafeArray {
       .collect()
   }
 
-  #[napi]
-  pub fn to_interfaces(&self) -> napi::Result<Vec<Option<DynWinRTValue>>> {
+  #[napi(js_name = "toInterfaces")]
+  pub fn to_interfaces_js(&self, env: Env) -> napi::Result<Vec<Option<DynWinRTValue>>> {
     self
       .value()?
       .elements()
-      .map_err(com_error)?
+      .map_err(|error| com_error_in(env, error))?
       .into_iter()
       .map(|value| match value {
         dynwinrt::com::SafeArrayElementValue::Unknown(value)
-        | dynwinrt::com::SafeArrayElementValue::Dispatch(value) => {
-          value.map(apartment_bound_com_object).transpose()
-        }
+        | dynwinrt::com::SafeArrayElementValue::Dispatch(value) => value
+          .map(|v| apartment_bound_com_object_opt(Some(env), v))
+          .transpose(),
         _ => Err(napi::Error::from_reason(
           "SAFEARRAY element type is not VT_UNKNOWN or VT_DISPATCH",
         )),
@@ -3797,11 +4857,11 @@ impl DynComSafeArray {
   }
 
   #[napi]
-  pub fn to_variants(&self) -> napi::Result<Vec<DynComVariant>> {
+  pub fn to_variants(&self, env: Env) -> napi::Result<Vec<DynComVariant>> {
     self
       .value()?
       .elements()
-      .map_err(com_error)?
+      .map_err(|error| com_error_in(env, error))?
       .into_iter()
       .map(|value| match value {
         dynwinrt::com::SafeArrayElementValue::Variant(value) => Ok(DynComVariant::new(value)),
@@ -3818,6 +4878,11 @@ impl DynComSafeArray {
     self.value = None;
     self.inputs = super::com_input::InputBindings::deferred();
     Ok(())
+  }
+
+  #[napi]
+  pub fn dispose(&mut self) -> napi::Result<()> {
+    self.release()
   }
 }
 
@@ -3920,8 +4985,10 @@ impl DynComPropVariant {
   }
 
   #[napi]
-  pub fn f32(value: f64) -> Self {
-    Self::new(dynwinrt::com::PropVariantValue::from_f32(value as f32))
+  pub fn f32(value: f64) -> napi::Result<Self> {
+    crate::js_numbers::js_f32(value, "PROPVARIANT VT_R4")
+      .map(dynwinrt::com::PropVariantValue::from_f32)
+      .map(Self::new)
   }
 
   #[napi]
@@ -3934,18 +5001,18 @@ impl DynComPropVariant {
     Self::new(dynwinrt::com::PropVariantValue::from_bool(value))
   }
 
-  #[napi]
-  pub fn string(value: String) -> napi::Result<Self> {
+  #[napi(js_name = "string")]
+  pub fn string_js(env: Env, value: String) -> napi::Result<Self> {
     dynwinrt::com::PropVariantValue::from_string(&value)
       .map(Self::new)
-      .map_err(com_error)
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi]
-  pub fn guid(value: &WinGUID) -> napi::Result<Self> {
+  pub fn guid(env: Env, value: &WinGUID) -> napi::Result<Self> {
     dynwinrt::com::PropVariantValue::from_guid(value.0)
       .map(Self::new)
-      .map_err(com_error)
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi]
@@ -3955,15 +5022,20 @@ impl DynComPropVariant {
       .map(Self::new)
   }
 
-  #[napi]
-  pub fn blob(value: Buffer) -> napi::Result<Self> {
-    dynwinrt::com::PropVariantValue::from_blob(&value)
-      .map(Self::new)
-      .map_err(com_error)
+  #[napi(js_name = "blob")]
+  pub fn blob_js(
+    env: Env,
+    #[napi(ts_arg_type = "Buffer | Uint8Array")] value: Unknown,
+  ) -> napi::Result<Self> {
+    with_unshared_uint8_bytes(value, "DynComPropVariant.blob()", |bytes| {
+      dynwinrt::com::PropVariantValue::from_blob(bytes)
+        .map(Self::new)
+        .map_err(|error| com_error_in(env, error))
+    })
   }
 
-  #[napi]
-  pub fn i8_vector(values: Vec<f64>) -> napi::Result<Self> {
+  #[napi(js_name = "i8Vector")]
+  pub fn i8_vector_js(env: Env, values: Vec<f64>) -> napi::Result<Self> {
     let values = values
       .into_iter()
       .map(|value| {
@@ -3976,11 +5048,11 @@ impl DynComPropVariant {
         .map(|value| value as i8)
       })
       .collect::<napi::Result<Vec<_>>>()?;
-    propvariant_vector(dynwinrt::com::PropVariantVector::I8(values))
+    propvariant_vector(Some(env), dynwinrt::com::PropVariantVector::I8(values))
   }
 
   #[napi]
-  pub fn u8_vector(values: Vec<f64>) -> napi::Result<Self> {
+  pub fn u8_vector(env: Env, values: Vec<f64>) -> napi::Result<Self> {
     let values = values
       .into_iter()
       .map(|value| {
@@ -3988,11 +5060,11 @@ impl DynComPropVariant {
           .map(|value| value as u8)
       })
       .collect::<napi::Result<Vec<_>>>()?;
-    propvariant_vector(dynwinrt::com::PropVariantVector::U8(values))
+    propvariant_vector(Some(env), dynwinrt::com::PropVariantVector::U8(values))
   }
 
   #[napi]
-  pub fn i16_vector(values: Vec<f64>) -> napi::Result<Self> {
+  pub fn i16_vector(env: Env, values: Vec<f64>) -> napi::Result<Self> {
     let values = values
       .into_iter()
       .map(|value| {
@@ -4005,11 +5077,11 @@ impl DynComPropVariant {
         .map(|value| value as i16)
       })
       .collect::<napi::Result<Vec<_>>>()?;
-    propvariant_vector(dynwinrt::com::PropVariantVector::I16(values))
+    propvariant_vector(Some(env), dynwinrt::com::PropVariantVector::I16(values))
   }
 
   #[napi]
-  pub fn u16_vector(values: Vec<f64>) -> napi::Result<Self> {
+  pub fn u16_vector(env: Env, values: Vec<f64>) -> napi::Result<Self> {
     let values = values
       .into_iter()
       .map(|value| {
@@ -4017,11 +5089,11 @@ impl DynComPropVariant {
           .map(|value| value as u16)
       })
       .collect::<napi::Result<Vec<_>>>()?;
-    propvariant_vector(dynwinrt::com::PropVariantVector::U16(values))
+    propvariant_vector(Some(env), dynwinrt::com::PropVariantVector::U16(values))
   }
 
   #[napi]
-  pub fn i32_vector(values: Vec<f64>) -> napi::Result<Self> {
+  pub fn i32_vector(env: Env, values: Vec<f64>) -> napi::Result<Self> {
     let values = values
       .into_iter()
       .map(|value| {
@@ -4034,11 +5106,11 @@ impl DynComPropVariant {
         .map(|value| value as i32)
       })
       .collect::<napi::Result<Vec<_>>>()?;
-    propvariant_vector(dynwinrt::com::PropVariantVector::I32(values))
+    propvariant_vector(Some(env), dynwinrt::com::PropVariantVector::I32(values))
   }
 
   #[napi]
-  pub fn u32_vector(values: Vec<f64>) -> napi::Result<Self> {
+  pub fn u32_vector(env: Env, values: Vec<f64>) -> napi::Result<Self> {
     let values = values
       .into_iter()
       .map(|value| {
@@ -4046,63 +5118,69 @@ impl DynComPropVariant {
           .map(|value| value as u32)
       })
       .collect::<napi::Result<Vec<_>>>()?;
-    propvariant_vector(dynwinrt::com::PropVariantVector::U32(values))
+    propvariant_vector(Some(env), dynwinrt::com::PropVariantVector::U32(values))
   }
 
   #[napi]
-  pub fn i64_vector(values: Vec<BigInt>) -> napi::Result<Self> {
+  pub fn i64_vector(env: Env, values: Vec<BigInt>) -> napi::Result<Self> {
     let values = values
       .into_iter()
       .map(|value| bigint_i64(value, "PROPVARIANT VT_VECTOR|VT_I8"))
       .collect::<napi::Result<Vec<_>>>()?;
-    propvariant_vector(dynwinrt::com::PropVariantVector::I64(values))
+    propvariant_vector(Some(env), dynwinrt::com::PropVariantVector::I64(values))
   }
 
   #[napi]
-  pub fn u64_vector(values: Vec<BigInt>) -> napi::Result<Self> {
+  pub fn u64_vector(env: Env, values: Vec<BigInt>) -> napi::Result<Self> {
     let values = values
       .into_iter()
       .map(|value| bigint_u64(value, "PROPVARIANT VT_VECTOR|VT_UI8"))
       .collect::<napi::Result<Vec<_>>>()?;
-    propvariant_vector(dynwinrt::com::PropVariantVector::U64(values))
+    propvariant_vector(Some(env), dynwinrt::com::PropVariantVector::U64(values))
   }
 
   #[napi]
-  pub fn f32_vector(values: Vec<f64>) -> napi::Result<Self> {
-    propvariant_vector(dynwinrt::com::PropVariantVector::F32(
-      values.into_iter().map(|value| value as f32).collect(),
-    ))
+  pub fn f32_vector(env: Env, values: Vec<f64>) -> napi::Result<Self> {
+    let values = values
+      .into_iter()
+      .map(|value| crate::js_numbers::js_f32(value, "PROPVARIANT VT_VECTOR|VT_R4"))
+      .collect::<napi::Result<Vec<_>>>()?;
+    propvariant_vector(Some(env), dynwinrt::com::PropVariantVector::F32(values))
   }
 
   #[napi]
-  pub fn f64_vector(values: Vec<f64>) -> napi::Result<Self> {
-    propvariant_vector(dynwinrt::com::PropVariantVector::F64(values))
+  pub fn f64_vector(env: Env, values: Vec<f64>) -> napi::Result<Self> {
+    propvariant_vector(Some(env), dynwinrt::com::PropVariantVector::F64(values))
   }
 
   #[napi]
-  pub fn bool_vector(values: Vec<bool>) -> napi::Result<Self> {
-    propvariant_vector(dynwinrt::com::PropVariantVector::Bool(values))
+  pub fn bool_vector(env: Env, values: Vec<bool>) -> napi::Result<Self> {
+    propvariant_vector(Some(env), dynwinrt::com::PropVariantVector::Bool(values))
+  }
+
+  #[napi(js_name = "stringVector")]
+  pub fn string_vector_js(env: Env, values: Vec<String>) -> napi::Result<Self> {
+    propvariant_vector(Some(env), dynwinrt::com::PropVariantVector::String(values))
   }
 
   #[napi]
-  pub fn string_vector(values: Vec<String>) -> napi::Result<Self> {
-    propvariant_vector(dynwinrt::com::PropVariantVector::String(values))
+  pub fn guid_vector(env: Env, values: Vec<&WinGUID>) -> napi::Result<Self> {
+    propvariant_vector(
+      Some(env),
+      dynwinrt::com::PropVariantVector::Guid(values.into_iter().map(|value| value.0).collect()),
+    )
   }
 
   #[napi]
-  pub fn guid_vector(values: Vec<&WinGUID>) -> napi::Result<Self> {
-    propvariant_vector(dynwinrt::com::PropVariantVector::Guid(
-      values.into_iter().map(|value| value.0).collect(),
-    ))
-  }
-
-  #[napi]
-  pub fn filetime_vector(values: Vec<BigInt>) -> napi::Result<Self> {
+  pub fn filetime_vector(env: Env, values: Vec<BigInt>) -> napi::Result<Self> {
     let values = values
       .into_iter()
       .map(|value| bigint_u64(value, "PROPVARIANT VT_VECTOR|VT_FILETIME"))
       .collect::<napi::Result<Vec<_>>>()?;
-    propvariant_vector(dynwinrt::com::PropVariantVector::FileTime(values))
+    propvariant_vector(
+      Some(env),
+      dynwinrt::com::PropVariantVector::FileTime(values),
+    )
   }
 
   #[napi(getter)]
@@ -4110,14 +5188,26 @@ impl DynComPropVariant {
     Ok(u32::from(self.value()?.vartype()))
   }
 
-  #[napi(getter)]
-  pub fn kind(&self) -> napi::Result<String> {
-    Ok(propvariant_kind(self.value()?.propvariant_type().map_err(com_error)?).into())
+  #[napi(getter, js_name = "kind")]
+  pub fn kind_js(&self, env: Env) -> napi::Result<String> {
+    Ok(
+      propvariant_kind(
+        self
+          .value()?
+          .propvariant_type()
+          .map_err(|error| com_error_in(env, error))?,
+      )
+      .into(),
+    )
   }
 
   #[napi]
-  pub fn to_number(&self) -> napi::Result<f64> {
-    match self.value()?.data().map_err(com_error)? {
+  pub fn to_number(&self, env: Env) -> napi::Result<f64> {
+    match self
+      .value()?
+      .data()
+      .map_err(|error| com_error_in(env, error))?
+    {
       dynwinrt::com::PropVariantData::I8(value) => Ok(f64::from(value)),
       dynwinrt::com::PropVariantData::U8(value) => Ok(f64::from(value)),
       dynwinrt::com::PropVariantData::I16(value) => Ok(f64::from(value)),
@@ -4137,8 +5227,12 @@ impl DynComPropVariant {
   }
 
   #[napi]
-  pub fn to_bigint(&self) -> napi::Result<BigInt> {
-    match self.value()?.data().map_err(com_error)? {
+  pub fn to_bigint(&self, env: Env) -> napi::Result<BigInt> {
+    match self
+      .value()?
+      .data()
+      .map_err(|error| com_error_in(env, error))?
+    {
       dynwinrt::com::PropVariantData::I64(value) => Ok(BigInt::from(value)),
       dynwinrt::com::PropVariantData::U64(value)
       | dynwinrt::com::PropVariantData::FileTime(value) => Ok(BigInt::from(value)),
@@ -4149,8 +5243,12 @@ impl DynComPropVariant {
   }
 
   #[napi]
-  pub fn to_bool(&self) -> napi::Result<bool> {
-    match self.value()?.data().map_err(com_error)? {
+  pub fn to_bool(&self, env: Env) -> napi::Result<bool> {
+    match self
+      .value()?
+      .data()
+      .map_err(|error| com_error_in(env, error))?
+    {
       dynwinrt::com::PropVariantData::Bool(value) => Ok(value),
       _ => Err(napi::Error::from_reason(
         "PROPVARIANT does not contain VT_BOOL",
@@ -4159,8 +5257,12 @@ impl DynComPropVariant {
   }
 
   #[napi(js_name = "toStringValue")]
-  pub fn to_string_value(&self) -> napi::Result<String> {
-    match self.value()?.data().map_err(com_error)? {
+  pub fn to_string_value(&self, env: Env) -> napi::Result<String> {
+    match self
+      .value()?
+      .data()
+      .map_err(|error| com_error_in(env, error))?
+    {
       dynwinrt::com::PropVariantData::String(value) => Ok(value),
       _ => Err(napi::Error::from_reason(
         "PROPVARIANT does not contain VT_LPWSTR",
@@ -4169,8 +5271,12 @@ impl DynComPropVariant {
   }
 
   #[napi]
-  pub fn to_guid_string(&self) -> napi::Result<String> {
-    match self.value()?.data().map_err(com_error)? {
+  pub fn to_guid_string(&self, env: Env) -> napi::Result<String> {
+    match self
+      .value()?
+      .data()
+      .map_err(|error| com_error_in(env, error))?
+    {
       dynwinrt::com::PropVariantData::Guid(value) => Ok(format!("{value:?}")),
       _ => Err(napi::Error::from_reason(
         "PROPVARIANT does not contain VT_CLSID",
@@ -4178,9 +5284,13 @@ impl DynComPropVariant {
     }
   }
 
-  #[napi]
-  pub fn to_blob(&self) -> napi::Result<Buffer> {
-    match self.value()?.data().map_err(com_error)? {
+  #[napi(js_name = "toBlob")]
+  pub fn to_blob_js(&self, env: Env) -> napi::Result<Buffer> {
+    match self
+      .value()?
+      .data()
+      .map_err(|error| com_error_in(env, error))?
+    {
       dynwinrt::com::PropVariantData::Blob(value) => Ok(Buffer::from(value)),
       _ => Err(napi::Error::from_reason(
         "PROPVARIANT does not contain VT_BLOB",
@@ -4188,9 +5298,13 @@ impl DynComPropVariant {
     }
   }
 
-  #[napi]
-  pub fn to_numbers(&self) -> napi::Result<Vec<f64>> {
-    match self.value()?.data().map_err(com_error)? {
+  #[napi(js_name = "toNumbers")]
+  pub fn to_numbers_js(&self, env: Env) -> napi::Result<Vec<f64>> {
+    match self
+      .value()?
+      .data()
+      .map_err(|error| com_error_in(env, error))?
+    {
       dynwinrt::com::PropVariantData::Vector(value) => propvariant_vector_numbers(value),
       _ => Err(napi::Error::from_reason(
         "PROPVARIANT does not contain a numeric vector",
@@ -4199,8 +5313,12 @@ impl DynComPropVariant {
   }
 
   #[napi]
-  pub fn to_bigints(&self) -> napi::Result<Vec<BigInt>> {
-    match self.value()?.data().map_err(com_error)? {
+  pub fn to_bigints(&self, env: Env) -> napi::Result<Vec<BigInt>> {
+    match self
+      .value()?
+      .data()
+      .map_err(|error| com_error_in(env, error))?
+    {
       dynwinrt::com::PropVariantData::Vector(dynwinrt::com::PropVariantVector::I64(values)) => {
         Ok(values.into_iter().map(BigInt::from).collect())
       }
@@ -4215,8 +5333,12 @@ impl DynComPropVariant {
   }
 
   #[napi]
-  pub fn to_bools(&self) -> napi::Result<Vec<bool>> {
-    match self.value()?.data().map_err(com_error)? {
+  pub fn to_bools(&self, env: Env) -> napi::Result<Vec<bool>> {
+    match self
+      .value()?
+      .data()
+      .map_err(|error| com_error_in(env, error))?
+    {
       dynwinrt::com::PropVariantData::Vector(dynwinrt::com::PropVariantVector::Bool(values)) => {
         Ok(values)
       }
@@ -4226,9 +5348,13 @@ impl DynComPropVariant {
     }
   }
 
-  #[napi]
-  pub fn to_strings(&self) -> napi::Result<Vec<String>> {
-    match self.value()?.data().map_err(com_error)? {
+  #[napi(js_name = "toStrings")]
+  pub fn to_strings_js(&self, env: Env) -> napi::Result<Vec<String>> {
+    match self
+      .value()?
+      .data()
+      .map_err(|error| com_error_in(env, error))?
+    {
       dynwinrt::com::PropVariantData::Vector(dynwinrt::com::PropVariantVector::String(values)) => {
         Ok(values)
       }
@@ -4239,8 +5365,12 @@ impl DynComPropVariant {
   }
 
   #[napi]
-  pub fn to_guid_strings(&self) -> napi::Result<Vec<String>> {
-    match self.value()?.data().map_err(com_error)? {
+  pub fn to_guid_strings(&self, env: Env) -> napi::Result<Vec<String>> {
+    match self
+      .value()?
+      .data()
+      .map_err(|error| com_error_in(env, error))?
+    {
       dynwinrt::com::PropVariantData::Vector(dynwinrt::com::PropVariantVector::Guid(values)) => Ok(
         values
           .into_iter()
@@ -4257,12 +5387,88 @@ impl DynComPropVariant {
   pub fn release(&mut self) {
     self.value = None;
   }
+
+  #[napi]
+  pub fn dispose(&mut self) {
+    self.release();
+  }
 }
 
-fn propvariant_vector(value: dynwinrt::com::PropVariantVector) -> napi::Result<DynComPropVariant> {
+#[cfg(test)]
+impl DynComPropVariant {
+  fn string(value: String) -> napi::Result<Self> {
+    dynwinrt::com::PropVariantValue::from_string(&value)
+      .map(Self::new)
+      .map_err(com_error)
+  }
+
+  fn blob(value: Buffer) -> napi::Result<Self> {
+    dynwinrt::com::PropVariantValue::from_blob(&value)
+      .map(Self::new)
+      .map_err(com_error)
+  }
+
+  fn i8_vector(values: Vec<f64>) -> napi::Result<Self> {
+    let values = values
+      .into_iter()
+      .map(|value| {
+        checked_signed_number(
+          value,
+          i8::MIN as i64,
+          i8::MAX as i64,
+          "PROPVARIANT VT_VECTOR|VT_I1",
+        )
+        .map(|value| value as i8)
+      })
+      .collect::<napi::Result<Vec<_>>>()?;
+    propvariant_vector(None, dynwinrt::com::PropVariantVector::I8(values))
+  }
+
+  fn string_vector(values: Vec<String>) -> napi::Result<Self> {
+    propvariant_vector(None, dynwinrt::com::PropVariantVector::String(values))
+  }
+
+  fn to_blob(&self) -> napi::Result<Buffer> {
+    match self.value()?.data().map_err(com_error)? {
+      dynwinrt::com::PropVariantData::Blob(value) => Ok(Buffer::from(value)),
+      _ => Err(napi::Error::from_reason(
+        "PROPVARIANT does not contain VT_BLOB",
+      )),
+    }
+  }
+
+  fn kind(&self) -> napi::Result<String> {
+    Ok(propvariant_kind(self.value()?.propvariant_type().map_err(com_error)?).into())
+  }
+
+  fn to_numbers(&self) -> napi::Result<Vec<f64>> {
+    match self.value()?.data().map_err(com_error)? {
+      dynwinrt::com::PropVariantData::Vector(value) => propvariant_vector_numbers(value),
+      _ => Err(napi::Error::from_reason(
+        "PROPVARIANT does not contain a numeric vector",
+      )),
+    }
+  }
+
+  fn to_strings(&self) -> napi::Result<Vec<String>> {
+    match self.value()?.data().map_err(com_error)? {
+      dynwinrt::com::PropVariantData::Vector(dynwinrt::com::PropVariantVector::String(values)) => {
+        Ok(values)
+      }
+      _ => Err(napi::Error::from_reason(
+        "PROPVARIANT does not contain a VT_LPWSTR vector",
+      )),
+    }
+  }
+}
+
+fn propvariant_vector(
+  env: Option<Env>,
+  value: dynwinrt::com::PropVariantVector,
+) -> napi::Result<DynComPropVariant> {
   dynwinrt::com::PropVariantValue::from_vector(value)
     .map(DynComPropVariant::new)
-    .map_err(com_error)
+    .map_err(|error| com_error_opt(env, error))
 }
 
 fn propvariant_vector_numbers(value: dynwinrt::com::PropVariantVector) -> napi::Result<Vec<f64>> {
@@ -4309,13 +5515,74 @@ fn propvariant_kind(typ: dynwinrt::com::PropVariantType) -> &'static str {
 }
 
 #[napi]
-pub fn initialize_com(apartment_type: Option<i32>) -> napi::Result<()> {
-  let apartment_type = match apartment_type.unwrap_or(1) {
-    0 => dynwinrt::com::ApartmentType::SingleThreaded,
-    _ => dynwinrt::com::ApartmentType::MultiThreaded,
+pub fn initialize_com(env: Env, apartment_type: Option<f64>) -> napi::Result<()> {
+  let (apartment_type, _) = parse_apartment_type(apartment_type)?;
+  dynwinrt::com::initialize_apartment(apartment_type).map_err(|error| com_error_in(env, error))
+}
+
+#[napi]
+pub fn co_uninitialize(env: Env) -> napi::Result<()> {
+  dynwinrt::com::co_uninitialize().map_err(|error| com_error_in(env, error))
+}
+
+native_class! {
+  /// Explicitly disposable Classic COM apartment lease entered via `enterComApartment()`.
+  ///
+  /// Call `dispose()` (or use `using apt = enterComApartment(...)`) on the creating
+  /// thread to balance `CoInitializeEx` with `CoUninitialize`. Disposal is explicit
+  /// (not GC-driven), matching `DynWinRtApartment`.
+  pub struct DynComApartment {
+    apartment_type: i32,
+    lease: dynwinrt::com::ComApartment,
+  }
+}
+
+#[napi]
+impl DynComApartment {
+  #[napi(getter)]
+  pub fn apartment_type(&self) -> i32 {
+    self.apartment_type
+  }
+
+  #[napi(getter)]
+  pub fn disposed(&self) -> bool {
+    self.lease.is_disposed()
+  }
+
+  #[napi]
+  pub fn dispose(&mut self, env: Env) -> napi::Result<()> {
+    self
+      .lease
+      .dispose()
+      .map_err(|error| com_error_in(env, error))
+  }
+}
+
+#[napi]
+pub fn enter_com_apartment<'env>(
+  env: &'env Env,
+  apartment_type: Option<f64>,
+) -> napi::Result<ClassInstance<'env, DynComApartment>> {
+  let (kind, normalized) = parse_apartment_type(apartment_type)?;
+  let lease = dynwinrt::com::enter_com_apartment(kind)
+    .map_err(|error| com_error_in(*env, error))?
+    .into_explicit();
+  let apartment = DynComApartment {
+    apartment_type: normalized,
+    lease,
   };
-  dynwinrt::com::initialize_apartment(apartment_type)
-    .map_err(|error| napi::Error::from_reason(error.message()))
+  let mut instance = match apartment.into_instance(env) {
+    Ok(instance) => instance,
+    Err(error) => {
+      unsafe { windows::Win32::System::Com::CoUninitialize() };
+      return Err(error);
+    }
+  };
+  if let Err(error) = crate::attach_symbol_dispose(*env, instance.as_object(env).raw()) {
+    let _ = instance.dispose(*env);
+    return Err(error);
+  }
+  Ok(instance)
 }
 
 #[napi]
@@ -4334,30 +5601,115 @@ impl DynComNativeStruct {
 #[napi]
 impl DynCom {
   #[napi]
-  pub fn initialize(apartment_type: Option<i32>) -> napi::Result<()> {
-    initialize_com(apartment_type)
+  pub fn initialize(env: Env, apartment_type: Option<f64>) -> napi::Result<()> {
+    initialize_com(env, apartment_type)
   }
 
   #[napi(js_name = "createIUnknownSink")]
   pub fn create_iunknown_sink(
+    env: Env,
     interface: &DynComInterface,
     #[napi(
       ts_arg_type = "(vtableIndex: number, ...args: DynWinRtValue[]) => number | [number, ...DynWinRtValue[]]"
     )]
     callback: Function<'static, Vec<DynWinRTValue>, ()>,
   ) -> napi::Result<DynWinRTValue> {
-    self::create_iunknown_sink(interface, callback)
+    self::create_iunknown_sink(env, interface, callback)
   }
 
   #[napi(js_name = "createComObject")]
   pub fn create_com_object(
+    env: Env,
     interfaces: Vec<&DynComInterface>,
     #[napi(
       ts_arg_type = "(interfaceIid: string, vtableIndex: number, ...args: DynWinRtValue[]) => number | [number, ...DynWinRtValue[]]"
     )]
     callback: Function<'static, Vec<DynWinRTValue>, ()>,
   ) -> napi::Result<DynWinRTValue> {
-    create_com_object_value(interfaces, callback, true)
+    create_com_object_value(env, interfaces, callback, true)
+  }
+
+  #[napi(js_name = "createIUnknownSinkHandle")]
+  pub fn create_iunknown_sink_handle<'env>(
+    env: &'env Env,
+    interface: &DynComInterface,
+    #[napi(
+      ts_arg_type = "(vtableIndex: number, ...args: DynWinRtValue[]) => number | [number, ...DynWinRtValue[]]"
+    )]
+    callback: Function<'static, Vec<DynWinRTValue>, ()>,
+  ) -> napi::Result<ClassInstance<'env, DynComSink>> {
+    let (value, control, id) = create_com_object_core(*env, vec![interface], callback, false)?;
+    let object = value.winrt().as_object();
+    let sink = DynComSink {
+      env_key: env.raw() as usize,
+      id,
+      owner_thread: std::thread::current().id(),
+      object,
+      control: control.clone(),
+    };
+    let mut instance = match sink.into_instance(env) {
+      Ok(instance) => instance,
+      Err(error) => {
+        control.disconnect();
+        forget_com_sink(env.raw() as usize, id);
+        return Err(error);
+      }
+    };
+    if let Err(error) = crate::attach_symbol_dispose(*env, instance.as_object(env).raw()) {
+      let _ = instance.dispose();
+      return Err(error);
+    }
+    Ok(instance)
+  }
+
+  #[napi(js_name = "createComObjectHandle")]
+  pub fn create_com_object_handle<'env>(
+    env: &'env Env,
+    interfaces: Vec<&DynComInterface>,
+    #[napi(
+      ts_arg_type = "(interfaceIid: string, vtableIndex: number, ...args: DynWinRtValue[]) => number | [number, ...DynWinRtValue[]]"
+    )]
+    callback: Function<'static, Vec<DynWinRTValue>, ()>,
+  ) -> napi::Result<ClassInstance<'env, DynComSink>> {
+    let (value, control, id) = create_com_object_core(*env, interfaces, callback, true)?;
+    let object = value.winrt().as_object();
+    let sink = DynComSink {
+      env_key: env.raw() as usize,
+      id,
+      owner_thread: std::thread::current().id(),
+      object,
+      control: control.clone(),
+    };
+    let mut instance = match sink.into_instance(env) {
+      Ok(instance) => instance,
+      Err(error) => {
+        control.disconnect();
+        forget_com_sink(env.raw() as usize, id);
+        return Err(error);
+      }
+    };
+    if let Err(error) = crate::attach_symbol_dispose(*env, instance.as_object(env).raw()) {
+      let _ = instance.dispose();
+      return Err(error);
+    }
+    Ok(instance)
+  }
+
+  #[napi]
+  pub fn disconnect_sink(value: &DynWinRTValue) -> napi::Result<()> {
+    let control = value.com_sink_control().ok_or_else(|| {
+      napi::Error::from_reason("disconnectSink() requires a COM sink created by dynwinrt")
+    })?;
+    control.disconnect();
+    Ok(())
+  }
+
+  #[napi]
+  pub fn take_sink_error(value: &DynWinRTValue) -> napi::Result<Option<String>> {
+    let control = value.com_sink_control().ok_or_else(|| {
+      napi::Error::from_reason("takeSinkError() requires a COM sink created by dynwinrt")
+    })?;
+    Ok(control.take_error())
   }
 
   #[napi(js_name = "registerIUnknownInterface")]
@@ -4820,8 +6172,9 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn char16(value: u32) -> DynWinRTValue {
-    DynWinRTValue::new(dynwinrt::WinRTValue::U16(value as u16))
+  pub fn char16(value: f64) -> napi::Result<DynWinRTValue> {
+    crate::js_numbers::js_u16(value, "DynCom.char16()")
+      .map(|value| DynWinRTValue::new(dynwinrt::WinRTValue::U16(value)))
   }
 
   #[napi]
@@ -4830,45 +6183,60 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn co_create_instance(clsid: String, iid: &WinGUID) -> napi::Result<DynWinRTValue> {
-    self::co_create_instance(clsid, iid)
+  pub fn co_create_instance(
+    env: Env,
+    clsid: String,
+    iid: &WinGUID,
+    clsctx: Option<f64>,
+  ) -> napi::Result<DynWinRTValue> {
+    co_create_instance_impl(Some(env), clsid, iid, clsctx)
   }
 
   #[napi]
-  pub fn co_get_class_object(clsid: String, iid: &WinGUID) -> napi::Result<DynWinRTValue> {
-    self::co_get_class_object(clsid, iid)
+  pub fn co_get_class_object(
+    env: Env,
+    clsid: String,
+    iid: &WinGUID,
+    clsctx: Option<f64>,
+  ) -> napi::Result<DynWinRTValue> {
+    co_get_class_object_impl(Some(env), clsid, iid, clsctx)
   }
 
   #[napi]
-  pub fn co_get_malloc() -> napi::Result<DynWinRTValue> {
-    self::co_get_malloc()
+  pub fn co_get_malloc(env: Env) -> napi::Result<DynWinRTValue> {
+    co_get_malloc_impl(Some(env))
   }
 
   #[napi]
-  pub fn create_error_info() -> napi::Result<DynWinRTValue> {
-    self::create_error_info()
+  pub fn create_error_info(env: Env) -> napi::Result<DynWinRTValue> {
+    create_error_info_impl(Some(env))
   }
 
   #[napi]
   pub fn set_error_info(
+    env: Env,
     #[napi(ts_arg_type = "DynWinRtValue | null | undefined")] value: Option<&DynWinRTValue>,
   ) -> napi::Result<()> {
-    self::set_error_info(value)
+    set_error_info_impl(Some(env), value)
   }
 
   #[napi]
-  pub fn get_error_info() -> napi::Result<Option<DynWinRTValue>> {
-    self::get_error_info()
+  pub fn get_error_info(env: Env) -> napi::Result<Option<DynWinRTValue>> {
+    get_error_info_impl(Some(env))
   }
 
   #[napi]
-  pub fn try_cast(value: &DynWinRTValue, iid: &WinGUID) -> napi::Result<Option<DynWinRTValue>> {
-    self::try_cast(value, iid)
+  pub fn try_cast(
+    env: Env,
+    value: &DynWinRTValue,
+    iid: &WinGUID,
+  ) -> napi::Result<Option<DynWinRTValue>> {
+    try_cast_impl(Some(env), value, iid)
   }
 
   #[napi]
-  pub fn bind_com_object(value: &mut DynWinRTValue) -> napi::Result<()> {
-    value.bind_current_com_apartment()
+  pub fn bind_com_object(env: Env, value: &mut DynWinRTValue) -> napi::Result<()> {
+    value.bind_current_com_apartment_in(env)
   }
 
   #[napi]
@@ -4888,10 +6256,11 @@ impl DynCom {
 
   #[napi]
   pub fn malloc_allocation_pointer(
+    env: Env,
     allocator: &DynWinRTValue,
     allocation: Option<&DynComAllocation>,
   ) -> napi::Result<DynWinRTValue> {
-    self::malloc_allocation_pointer(allocator, allocation)
+    self::malloc_allocation_pointer(env, allocator, allocation)
   }
 
   #[napi]
@@ -4903,28 +6272,31 @@ impl DynCom {
 
   #[napi]
   pub fn take_malloc_allocation_pointer(
+    env: Env,
     allocator: &DynWinRTValue,
     allocation: Option<&mut DynComAllocation>,
   ) -> napi::Result<DynWinRTValue> {
-    self::take_malloc_allocation_pointer(allocator, allocation)
+    self::take_malloc_allocation_pointer(env, allocator, allocation)
   }
 
   #[napi]
   pub fn take_malloc_allocation(
+    env: Env,
     allocator: &DynWinRTValue,
     value: &mut DynWinRTValue,
   ) -> napi::Result<Option<DynComAllocation>> {
-    self::take_malloc_allocation(allocator, value)
+    self::take_malloc_allocation(env, allocator, value)
   }
 
   #[napi]
   pub fn finish_malloc_reallocation(
+    env: Env,
     allocator: &DynWinRTValue,
     allocation: Option<&mut DynComAllocation>,
     size: BigInt,
     value: &mut DynWinRTValue,
   ) -> napi::Result<Option<DynComAllocation>> {
-    self::finish_malloc_reallocation(allocator, allocation, size, value)
+    self::finish_malloc_reallocation(env, allocator, allocation, size, value)
   }
 
   #[napi]
@@ -4988,13 +6360,14 @@ impl DynCom {
 
   #[napi]
   pub fn buffer(
+    env: Env,
     #[napi(ts_arg_type = "Buffer | ArrayBufferView")] value: Unknown,
   ) -> napi::Result<DynWinRTValue> {
-    self::com_buffer(value)
+    self::com_buffer(env, value)
   }
 
-  #[napi]
-  pub fn wide_string_array(values: Vec<String>) -> napi::Result<DynWinRTValue> {
+  #[napi(js_name = "wideStringArray")]
+  pub fn wide_string_array_js(env: Env, values: Vec<String>) -> napi::Result<DynWinRTValue> {
     dynwinrt::com::ComBufferValue::string_array(values, dynwinrt::com::StringEncoding::Utf16)
       .map(|value| {
         DynWinRTValue::from_com_value(
@@ -5002,11 +6375,11 @@ impl DynCom {
           dynwinrt::com::PointerOutputKind::None,
         )
       })
-      .map_err(com_error)
+      .map_err(|error| com_error_in(env, error))
   }
 
-  #[napi]
-  pub fn ansi_string_array(values: Vec<String>) -> napi::Result<DynWinRTValue> {
+  #[napi(js_name = "ansiStringArray")]
+  pub fn ansi_string_array_js(env: Env, values: Vec<String>) -> napi::Result<DynWinRTValue> {
     dynwinrt::com::ComBufferValue::string_array(values, dynwinrt::com::StringEncoding::Ansi)
       .map(|value| {
         DynWinRTValue::from_com_value(
@@ -5014,15 +6387,16 @@ impl DynCom {
           dynwinrt::com::PointerOutputKind::None,
         )
       })
-      .map_err(com_error)
+      .map_err(|error| com_error_in(env, error))
   }
 
-  #[napi]
-  pub fn interface_array(
+  #[napi(js_name = "interfaceArray")]
+  pub fn interface_array_js(
+    env: Env,
     iid: &WinGUID,
     values: Vec<&DynWinRTValue>,
   ) -> napi::Result<DynWinRTValue> {
-    let _guard = admit_com_inputs(&values)?;
+    let _guard = admit_com_inputs(Some(env), &values)?;
     let values = values
       .into_iter()
       .map(|value| {
@@ -5039,7 +6413,7 @@ impl DynCom {
           dynwinrt::com::PointerOutputKind::None,
         )
       })
-      .map_err(com_error)
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi]
@@ -5050,8 +6424,8 @@ impl DynCom {
     )
   }
 
-  #[napi]
-  pub fn variant_array(values: Vec<&DynComVariant>) -> napi::Result<DynWinRTValue> {
+  #[napi(js_name = "variantArray")]
+  pub fn variant_array_js(env: Env, values: Vec<&DynComVariant>) -> napi::Result<DynWinRTValue> {
     let values = values
       .into_iter()
       .map(|value| value.value().cloned())
@@ -5063,11 +6437,12 @@ impl DynCom {
           dynwinrt::com::PointerOutputKind::None,
         )
       })
-      .map_err(com_error)
+      .map_err(|error| com_error_in(env, error))
   }
 
-  #[napi]
-  pub fn caller_output_array(
+  #[napi(js_name = "callerOutputArray")]
+  pub fn caller_output_array_js(
+    env: Env,
     element_type: &DynComType,
     count: BigInt,
   ) -> napi::Result<DynWinRTValue> {
@@ -5084,11 +6459,12 @@ impl DynCom {
           dynwinrt::com::PointerOutputKind::None,
         )
       })
-      .map_err(com_error)
+      .map_err(|error| com_error_in(env, error))
   }
 
-  #[napi]
-  pub fn enumerator_output_array(
+  #[napi(js_name = "enumeratorOutputArray")]
+  pub fn enumerator_output_array_js(
+    env: Env,
     element_type: &DynComType,
     count: BigInt,
   ) -> napi::Result<DynWinRTValue> {
@@ -5105,25 +6481,25 @@ impl DynCom {
           dynwinrt::com::PointerOutputKind::None,
         )
       })
-      .map_err(com_error)
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi]
-  pub fn take_buffer(value: &mut DynWinRTValue) -> napi::Result<Buffer> {
+  pub fn take_buffer(env: Env, value: &mut DynWinRTValue) -> napi::Result<Buffer> {
     let buffer = value
       .take_com_buffer()
       .ok_or_else(|| napi::Error::from_reason("Value is not an owned COM buffer result"))?;
     let bytes = buffer
       .snapshot_bytes()
-      .map_err(com_error)?
+      .map_err(|error| com_error_in(env, error))?
       .ok_or_else(|| napi::Error::from_reason("Borrowed COM buffers cannot be consumed"))?;
     Ok(Buffer::from(bytes))
   }
 
   #[napi]
-  pub fn take_i8_array(value: &mut DynWinRTValue) -> napi::Result<Vec<i8>> {
+  pub fn take_i8_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<i8>> {
     Ok(
-      take_array_bytes(value, 1)?
+      take_array_bytes(Some(env), value, 1)?
         .into_iter()
         .map(|value| value as i8)
         .collect(),
@@ -5131,14 +6507,14 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_u8_array(value: &mut DynWinRTValue) -> napi::Result<Vec<u8>> {
-    take_array_bytes(value, 1)
+  pub fn take_u8_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<u8>> {
+    take_array_bytes(Some(env), value, 1)
   }
 
   #[napi]
-  pub fn take_i16_array(value: &mut DynWinRTValue) -> napi::Result<Vec<i16>> {
+  pub fn take_i16_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<i16>> {
     Ok(
-      take_array_bytes(value, 2)?
+      take_array_bytes(Some(env), value, 2)?
         .chunks_exact(2)
         .map(|bytes| i16::from_ne_bytes(bytes.try_into().unwrap()))
         .collect(),
@@ -5146,19 +6522,19 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_u16_array(value: &mut DynWinRTValue) -> napi::Result<Vec<u16>> {
+  pub fn take_u16_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<u16>> {
     Ok(
-      take_array_bytes(value, 2)?
+      take_array_bytes(Some(env), value, 2)?
         .chunks_exact(2)
         .map(|bytes| u16::from_ne_bytes(bytes.try_into().unwrap()))
         .collect(),
     )
   }
 
-  #[napi]
-  pub fn take_i32_array(value: &mut DynWinRTValue) -> napi::Result<Vec<i32>> {
+  #[napi(js_name = "takeI32Array")]
+  pub fn take_i32_array_js(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<i32>> {
     Ok(
-      take_array_bytes(value, 4)?
+      take_array_bytes(Some(env), value, 4)?
         .chunks_exact(4)
         .map(|bytes| i32::from_ne_bytes(bytes.try_into().unwrap()))
         .collect(),
@@ -5166,9 +6542,9 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_u32_array(value: &mut DynWinRTValue) -> napi::Result<Vec<u32>> {
+  pub fn take_u32_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<u32>> {
     Ok(
-      take_array_bytes(value, 4)?
+      take_array_bytes(Some(env), value, 4)?
         .chunks_exact(4)
         .map(|bytes| u32::from_ne_bytes(bytes.try_into().unwrap()))
         .collect(),
@@ -5176,9 +6552,9 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_i64_array(value: &mut DynWinRTValue) -> napi::Result<Vec<BigInt>> {
+  pub fn take_i64_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<BigInt>> {
     Ok(
-      take_array_bytes(value, 8)?
+      take_array_bytes(Some(env), value, 8)?
         .chunks_exact(8)
         .map(|bytes| BigInt::from(i64::from_ne_bytes(bytes.try_into().unwrap())))
         .collect(),
@@ -5186,9 +6562,9 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_u64_array(value: &mut DynWinRTValue) -> napi::Result<Vec<BigInt>> {
+  pub fn take_u64_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<BigInt>> {
     Ok(
-      take_array_bytes(value, 8)?
+      take_array_bytes(Some(env), value, 8)?
         .chunks_exact(8)
         .map(|bytes| BigInt::from(u64::from_ne_bytes(bytes.try_into().unwrap())))
         .collect(),
@@ -5196,9 +6572,9 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_f32_array(value: &mut DynWinRTValue) -> napi::Result<Vec<f64>> {
+  pub fn take_f32_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<f64>> {
     Ok(
-      take_array_bytes(value, 4)?
+      take_array_bytes(Some(env), value, 4)?
         .chunks_exact(4)
         .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()) as f64)
         .collect(),
@@ -5206,9 +6582,9 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_f64_array(value: &mut DynWinRTValue) -> napi::Result<Vec<f64>> {
+  pub fn take_f64_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<f64>> {
     Ok(
-      take_array_bytes(value, 8)?
+      take_array_bytes(Some(env), value, 8)?
         .chunks_exact(8)
         .map(|bytes| f64::from_ne_bytes(bytes.try_into().unwrap()))
         .collect(),
@@ -5216,19 +6592,19 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_bool_array(value: &mut DynWinRTValue) -> napi::Result<Vec<bool>> {
+  pub fn take_bool_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<bool>> {
     Ok(
-      take_array_bytes(value, 1)?
+      take_array_bytes(Some(env), value, 1)?
         .into_iter()
         .map(|value| value != 0)
         .collect(),
     )
   }
 
-  #[napi]
-  pub fn take_guid_array(value: &mut DynWinRTValue) -> napi::Result<Vec<String>> {
+  #[napi(js_name = "takeGuidArray")]
+  pub fn take_guid_array_js(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<String>> {
     Ok(
-      take_array_bytes(value, std::mem::size_of::<windows::core::GUID>())?
+      take_array_bytes(Some(env), value, std::mem::size_of::<windows::core::GUID>())?
         .chunks_exact(std::mem::size_of::<windows::core::GUID>())
         .map(|bytes| {
           let guid =
@@ -5241,12 +6617,13 @@ impl DynCom {
 
   #[napi]
   pub fn take_native_struct_array(
+    env: Env,
     value: &mut DynWinRTValue,
     descriptor: String,
   ) -> napi::Result<Vec<DynComNativeStruct>> {
     let layout = native_struct_layout(&descriptor)?;
     Ok(
-      take_array_bytes(value, layout.size())?
+      take_array_bytes(Some(env), value, layout.size())?
         .chunks_exact(layout.size())
         .map(|bytes| DynComNativeStruct {
           descriptor: descriptor.clone(),
@@ -5257,8 +6634,8 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_com_array(value: &mut DynWinRTValue) -> napi::Result<Vec<DynWinRTValue>> {
-    value.admit_com_input()?;
+  pub fn take_com_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<DynWinRTValue>> {
+    value.admit_com_input_in(env)?;
     value
       .take_com_buffer()
       .ok_or_else(|| napi::Error::from_reason("Value is not a managed COM array result"))?
@@ -5271,40 +6648,44 @@ impl DynCom {
           })
           .collect()
       })
-      .map_err(com_error)
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi]
-  pub fn take_bstr_array(value: &mut DynWinRTValue) -> napi::Result<Vec<String>> {
+  pub fn take_bstr_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<String>> {
     value
       .take_com_buffer()
       .ok_or_else(|| napi::Error::from_reason("Value is not an owned BSTR array result"))?
       .into_strings()
-      .map_err(com_error)
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi]
   pub fn take_co_task_mem_wide_string_array(
+    env: Env,
     value: &mut DynWinRTValue,
   ) -> napi::Result<Vec<String>> {
-    Self::take_bstr_array(value)
+    Self::take_bstr_array(env, value)
   }
 
   #[napi]
-  pub fn take_variant_array(value: &mut DynWinRTValue) -> napi::Result<Vec<DynComVariant>> {
-    value.admit_com_input()?;
+  pub fn take_variant_array(
+    env: Env,
+    value: &mut DynWinRTValue,
+  ) -> napi::Result<Vec<DynComVariant>> {
+    value.admit_com_input_in(env)?;
     value
       .take_com_buffer()
       .ok_or_else(|| napi::Error::from_reason("Value is not an owned VARIANT array result"))?
       .into_variants()
       .map(|values| values.into_iter().map(DynComVariant::new).collect())
-      .map_err(com_error)
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi]
-  pub fn take_win32_bool_array(value: &mut DynWinRTValue) -> napi::Result<Vec<bool>> {
+  pub fn take_win32_bool_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<bool>> {
     Ok(
-      take_array_bytes(value, 4)?
+      take_array_bytes(Some(env), value, 4)?
         .chunks_exact(4)
         .map(|bytes| i32::from_ne_bytes(bytes.try_into().unwrap()) != 0)
         .collect(),
@@ -5312,15 +6693,15 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_isize_array(value: &mut DynWinRTValue) -> napi::Result<Vec<BigInt>> {
+  pub fn take_isize_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<BigInt>> {
     #[cfg(target_pointer_width = "64")]
     {
-      Self::take_i64_array(value)
+      Self::take_i64_array(env, value)
     }
     #[cfg(target_pointer_width = "32")]
     {
       Ok(
-        Self::take_i32_array(value)?
+        Self::take_i32_array_js(env, value)?
           .into_iter()
           .map(|value| BigInt::from(i64::from(value)))
           .collect(),
@@ -5329,15 +6710,15 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_usize_array(value: &mut DynWinRTValue) -> napi::Result<Vec<BigInt>> {
+  pub fn take_usize_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<BigInt>> {
     #[cfg(target_pointer_width = "64")]
     {
-      Self::take_u64_array(value)
+      Self::take_u64_array(env, value)
     }
     #[cfg(target_pointer_width = "32")]
     {
       Ok(
-        Self::take_u32_array(value)?
+        Self::take_u32_array(env, value)?
           .into_iter()
           .map(|value| BigInt::from(u64::from(value)))
           .collect(),
@@ -5355,6 +6736,7 @@ impl DynCom {
 
   #[napi]
   pub fn buffer_element_count(
+    env: Env,
     value: &DynWinRTValue,
     element_type: &DynComType,
   ) -> napi::Result<BigInt> {
@@ -5365,7 +6747,7 @@ impl DynCom {
         buffer
           .element_count(&element_type.0)
           .map(|count| BigInt::from(count as u64))
-          .map_err(com_error)
+          .map_err(|error| com_error_in(env, error))
       })
   }
 
@@ -5380,75 +6762,42 @@ impl DynCom {
     Ok(value as u32)
   }
 
-  #[napi]
-  pub fn native_struct(
+  #[napi(js_name = "nativeStruct")]
+  pub fn native_struct_js(
+    env: Env,
     descriptor: String,
     value: &DynComNativeStruct,
   ) -> napi::Result<DynWinRTValue> {
-    let layout = native_struct_layout(&descriptor)?;
-    if value.descriptor != descriptor {
-      return Err(napi::Error::from_reason(format!(
-        "Native struct type mismatch: expected `{}`, received a differently branded native struct",
-        layout.name()
-      )));
-    }
-    let value = dynwinrt::com::NativeStructValue::new(layout, value.bytes.clone())
-      .map_err(|error| napi::Error::from_reason(error.message()))?;
-    Ok(DynWinRTValue::from_com_value(
-      dynwinrt::com::Value::NativeStruct(value),
-      dynwinrt::com::PointerOutputKind::None,
-    ))
+    Self::native_struct_impl(Some(env), descriptor, value)
   }
 
-  #[napi]
-  pub fn create_native_struct(
+  #[napi(js_name = "createNativeStruct")]
+  pub fn create_native_struct_js(
+    env: Env,
     descriptor: String,
-    bytes: Option<Buffer>,
+    #[napi(ts_arg_type = "Buffer | Uint8Array | null | undefined")] bytes: Option<Unknown>,
   ) -> napi::Result<DynComNativeStruct> {
-    let layout = native_struct_layout(&descriptor)?;
-    let value = match bytes {
-      Some(bytes) => dynwinrt::com::NativeStructValue::new(layout, bytes.to_vec()),
-      None => Ok(dynwinrt::com::NativeStructValue::zeroed(layout)),
-    }
-    .map_err(com_error)?;
-    Ok(DynComNativeStruct {
-      descriptor,
-      bytes: value.bytes().to_vec(),
-    })
+    let bytes = copy_optional_unshared_uint8_bytes(bytes, "DynCom.createNativeStruct()")?;
+    Self::create_native_struct_bytes(Some(env), descriptor, bytes)
   }
 
-  #[napi]
-  pub fn create_native_struct_array(
+  #[napi(js_name = "createNativeStructArray")]
+  pub fn create_native_struct_array_js(
+    env: Env,
     descriptor: String,
-    bytes: Buffer,
+    #[napi(ts_arg_type = "Buffer | Uint8Array")] bytes: Unknown,
   ) -> napi::Result<DynComNativeStructArray> {
-    let layout = native_struct_layout(&descriptor)?;
-    dynwinrt::com::ComBufferValue::native_struct_input(bytes.to_vec(), &layout)
-      .map_err(com_error)?;
-    Ok(DynComNativeStructArray {
-      descriptor,
-      bytes: bytes.to_vec(),
-    })
+    let bytes = copy_unshared_uint8_bytes(bytes, "DynCom.createNativeStructArray()")?;
+    Self::create_native_struct_array_bytes(Some(env), descriptor, bytes)
   }
 
-  #[napi]
-  pub fn native_struct_buffer(
+  #[napi(js_name = "nativeStructBuffer")]
+  pub fn native_struct_buffer_js(
+    env: Env,
     descriptor: String,
     value: &DynComNativeStructArray,
   ) -> napi::Result<DynWinRTValue> {
-    let layout = native_struct_layout(&descriptor)?;
-    if value.descriptor != descriptor {
-      return Err(napi::Error::from_reason(format!(
-        "Native struct array type mismatch: expected `{}`",
-        layout.name()
-      )));
-    }
-    let buffer = dynwinrt::com::ComBufferValue::native_struct_input(value.bytes.clone(), &layout)
-      .map_err(com_error)?;
-    Ok(DynWinRTValue::from_com_value(
-      dynwinrt::com::Value::Buffer(buffer),
-      dynwinrt::com::PointerOutputKind::None,
-    ))
+    Self::native_struct_buffer_impl(Some(env), descriptor, value)
   }
 
   #[napi]
@@ -5473,19 +6822,15 @@ impl DynCom {
     })
   }
 
-  #[napi]
-  pub fn create_native_union(
+  #[napi(js_name = "createNativeUnion")]
+  pub fn create_native_union_js(
+    env: Env,
     descriptor: String,
     active_field: String,
-    bytes: Option<Buffer>,
+    #[napi(ts_arg_type = "Buffer | Uint8Array | null | undefined")] bytes: Option<Unknown>,
   ) -> napi::Result<DynComNativeUnion> {
-    let layout = semantic_native_union_layout(&descriptor)?;
-    let value = match bytes {
-      Some(bytes) => dynwinrt::com::NativeUnionValue::new(layout, active_field, bytes.to_vec()),
-      None => dynwinrt::com::NativeUnionValue::zeroed(layout, active_field),
-    }
-    .map_err(com_error)?;
-    Ok(DynComNativeUnion { descriptor, value })
+    let bytes = copy_optional_unshared_uint8_bytes(bytes, "DynCom.createNativeUnion()")?;
+    Self::create_native_union_bytes(Some(env), descriptor, active_field, bytes)
   }
 
   #[napi]
@@ -5570,40 +6915,25 @@ impl DynCom {
     )
   }
 
-  #[napi]
-  pub fn take_variant(value: &mut DynWinRTValue) -> napi::Result<DynComVariant> {
-    value.admit_com_input()?;
-    let result = value
-      .automation_mut()
-      .ok_or_else(|| napi::Error::from_reason("Value is not a COM VARIANT"))?
-      .take_variant()?;
-    value.clear_automation();
-    let result = DynComVariant::new(result);
-    value.set_input_bindings(None);
-    Ok(result)
+  #[napi(js_name = "takeVariant")]
+  pub fn take_variant_js(env: Env, value: &mut DynWinRTValue) -> napi::Result<DynComVariant> {
+    Self::take_variant_impl(Some(env), value)
   }
 
-  #[napi]
-  pub fn take_safe_array(value: &mut DynWinRTValue) -> napi::Result<DynComSafeArray> {
-    value.admit_com_input()?;
-    let result = value
-      .automation_mut()
-      .ok_or_else(|| napi::Error::from_reason("Value is not a COM SAFEARRAY"))?
-      .take_safe_array()?;
-    value.clear_automation();
-    let result = DynComSafeArray::new(result);
-    value.set_input_bindings(None);
-    Ok(result)
+  #[napi(js_name = "takeSafeArray")]
+  pub fn take_safe_array_js(env: Env, value: &mut DynWinRTValue) -> napi::Result<DynComSafeArray> {
+    Self::take_safe_array_impl(Some(env), value)
   }
 
   #[napi]
   pub fn take_nullable_safe_array(
+    env: Env,
     value: &mut DynWinRTValue,
   ) -> napi::Result<Option<DynComSafeArray>> {
     if value.automation().is_none() && value.winrt().is_null_object() {
       return Ok(None);
     }
-    Self::take_safe_array(value).map(Some)
+    Self::take_safe_array_js(env, value).map(Some)
   }
 
   #[napi]
@@ -5715,18 +7045,20 @@ impl DynCom {
 
   #[napi]
   pub fn adopt_com_pointer(
+    env: Env,
     value: &mut DynWinRTValue,
     iid: Option<&WinGUID>,
   ) -> napi::Result<DynWinRTValue> {
-    self::adopt_com_pointer(value, iid)
+    self::adopt_com_pointer(env, value, iid)
   }
 
   #[napi]
   pub fn project_win_rt_async(
+    env: Env,
     value: &DynWinRTValue,
     async_type: &DynWinRTType,
   ) -> napi::Result<DynWinRTValue> {
-    self::project_winrt_async(value, async_type)
+    self::project_winrt_async(env, value, async_type)
   }
 
   #[napi]
@@ -5827,10 +7159,299 @@ impl DynCom {
     };
     result.ok_or_else(|| napi::Error::from_reason("Value is not a pointer-sized unsigned integer"))
   }
+}
 
+#[cfg(feature = "test-hooks")]
+#[napi]
+impl DynCom {
   #[napi]
-  pub fn create_test_hwnd() -> napi::Result<BigInt> {
-    self::create_test_hwnd()
+  pub fn create_test_hwnd(env: Env) -> napi::Result<BigInt> {
+    self::create_test_hwnd(env)
+  }
+}
+
+impl DynCom {
+  fn native_struct_impl(
+    env: Option<Env>,
+    descriptor: String,
+    value: &DynComNativeStruct,
+  ) -> napi::Result<DynWinRTValue> {
+    let layout = native_struct_layout(&descriptor)?;
+    if value.descriptor != descriptor {
+      return Err(napi::Error::from_reason(format!(
+        "Native struct type mismatch: expected `{}`, received a differently branded native struct",
+        layout.name()
+      )));
+    }
+    let value = dynwinrt::com::NativeStructValue::new(layout, value.bytes.clone())
+      .map_err(|error| com_error_opt(env, error))?;
+    Ok(DynWinRTValue::from_com_value(
+      dynwinrt::com::Value::NativeStruct(value),
+      dynwinrt::com::PointerOutputKind::None,
+    ))
+  }
+
+  fn create_native_struct_bytes(
+    env: Option<Env>,
+    descriptor: String,
+    bytes: Option<Vec<u8>>,
+  ) -> napi::Result<DynComNativeStruct> {
+    let layout = native_struct_layout(&descriptor)?;
+    let value = match bytes {
+      Some(bytes) => dynwinrt::com::NativeStructValue::new(layout, bytes),
+      None => Ok(dynwinrt::com::NativeStructValue::zeroed(layout)),
+    }
+    .map_err(|error| com_error_opt(env, error))?;
+    Ok(DynComNativeStruct {
+      descriptor,
+      bytes: value.bytes().to_vec(),
+    })
+  }
+
+  fn create_native_struct_array_bytes(
+    env: Option<Env>,
+    descriptor: String,
+    bytes: Vec<u8>,
+  ) -> napi::Result<DynComNativeStructArray> {
+    let layout = native_struct_layout(&descriptor)?;
+    dynwinrt::com::ComBufferValue::native_struct_input(bytes.clone(), &layout)
+      .map_err(|error| com_error_opt(env, error))?;
+    Ok(DynComNativeStructArray { descriptor, bytes })
+  }
+
+  fn native_struct_buffer_impl(
+    env: Option<Env>,
+    descriptor: String,
+    value: &DynComNativeStructArray,
+  ) -> napi::Result<DynWinRTValue> {
+    let layout = native_struct_layout(&descriptor)?;
+    if value.descriptor != descriptor {
+      return Err(napi::Error::from_reason(format!(
+        "Native struct array type mismatch: expected `{}`",
+        layout.name()
+      )));
+    }
+    let buffer = dynwinrt::com::ComBufferValue::native_struct_input(value.bytes.clone(), &layout)
+      .map_err(|error| com_error_opt(env, error))?;
+    Ok(DynWinRTValue::from_com_value(
+      dynwinrt::com::Value::Buffer(buffer),
+      dynwinrt::com::PointerOutputKind::None,
+    ))
+  }
+
+  fn create_native_union_bytes(
+    env: Option<Env>,
+    descriptor: String,
+    active_field: String,
+    bytes: Option<Vec<u8>>,
+  ) -> napi::Result<DynComNativeUnion> {
+    let layout = semantic_native_union_layout(&descriptor)?;
+    let value = match bytes {
+      Some(bytes) => dynwinrt::com::NativeUnionValue::new(layout, active_field, bytes),
+      None => dynwinrt::com::NativeUnionValue::zeroed(layout, active_field),
+    }
+    .map_err(|error| com_error_opt(env, error))?;
+    Ok(DynComNativeUnion { descriptor, value })
+  }
+
+  fn take_variant_impl(env: Option<Env>, value: &mut DynWinRTValue) -> napi::Result<DynComVariant> {
+    value.admit_com_input_opt(env)?;
+    let result = value
+      .automation_mut()
+      .ok_or_else(|| napi::Error::from_reason("Value is not a COM VARIANT"))?
+      .take_variant()?;
+    value.clear_automation();
+    let result = DynComVariant::new(result);
+    value.set_input_bindings(None);
+    Ok(result)
+  }
+
+  fn take_safe_array_impl(
+    env: Option<Env>,
+    value: &mut DynWinRTValue,
+  ) -> napi::Result<DynComSafeArray> {
+    value.admit_com_input_opt(env)?;
+    let result = value
+      .automation_mut()
+      .ok_or_else(|| napi::Error::from_reason("Value is not a COM SAFEARRAY"))?
+      .take_safe_array()?;
+    value.clear_automation();
+    let result = DynComSafeArray::new(result);
+    value.set_input_bindings(None);
+    Ok(result)
+  }
+
+  #[cfg(test)]
+  fn native_struct(descriptor: String, value: &DynComNativeStruct) -> napi::Result<DynWinRTValue> {
+    Self::native_struct_impl(None, descriptor, value)
+  }
+
+  #[cfg(test)]
+  fn create_native_struct(
+    descriptor: String,
+    bytes: Option<Buffer>,
+  ) -> napi::Result<DynComNativeStruct> {
+    Self::create_native_struct_bytes(None, descriptor, bytes.map(|b| b.to_vec()))
+  }
+
+  #[cfg(test)]
+  fn create_native_struct_array(
+    descriptor: String,
+    bytes: Buffer,
+  ) -> napi::Result<DynComNativeStructArray> {
+    Self::create_native_struct_array_bytes(None, descriptor, bytes.to_vec())
+  }
+
+  #[cfg(test)]
+  fn native_struct_buffer(
+    descriptor: String,
+    value: &DynComNativeStructArray,
+  ) -> napi::Result<DynWinRTValue> {
+    Self::native_struct_buffer_impl(None, descriptor, value)
+  }
+
+  #[cfg(test)]
+  fn create_native_union(
+    descriptor: String,
+    active_field: String,
+    bytes: Option<Buffer>,
+  ) -> napi::Result<DynComNativeUnion> {
+    Self::create_native_union_bytes(None, descriptor, active_field, bytes.map(|b| b.to_vec()))
+  }
+
+  #[cfg(test)]
+  fn wide_string_array(values: Vec<String>) -> napi::Result<DynWinRTValue> {
+    dynwinrt::com::ComBufferValue::string_array(values, dynwinrt::com::StringEncoding::Utf16)
+      .map(|value| {
+        DynWinRTValue::from_com_value(
+          dynwinrt::com::Value::Buffer(value),
+          dynwinrt::com::PointerOutputKind::None,
+        )
+      })
+      .map_err(com_error)
+  }
+
+  #[cfg(test)]
+  fn ansi_string_array(values: Vec<String>) -> napi::Result<DynWinRTValue> {
+    dynwinrt::com::ComBufferValue::string_array(values, dynwinrt::com::StringEncoding::Ansi)
+      .map(|value| {
+        DynWinRTValue::from_com_value(
+          dynwinrt::com::Value::Buffer(value),
+          dynwinrt::com::PointerOutputKind::None,
+        )
+      })
+      .map_err(com_error)
+  }
+
+  #[cfg(test)]
+  fn caller_output_array(element_type: &DynComType, count: BigInt) -> napi::Result<DynWinRTValue> {
+    let (negative, count, lossless) = count.get_u64();
+    if negative || !lossless || count as usize as u64 != count {
+      return Err(napi::Error::from_reason(
+        "callerOutputArray(): count must fit in an unsigned pointer-sized integer",
+      ));
+    }
+    dynwinrt::com::ComBufferValue::caller_output(&element_type.0, count as usize)
+      .map(|value| {
+        DynWinRTValue::from_com_value(
+          dynwinrt::com::Value::Buffer(value),
+          dynwinrt::com::PointerOutputKind::None,
+        )
+      })
+      .map_err(com_error)
+  }
+
+  #[cfg(test)]
+  fn enumerator_output_array(
+    element_type: &DynComType,
+    count: BigInt,
+  ) -> napi::Result<DynWinRTValue> {
+    let (negative, count, lossless) = count.get_u64();
+    if negative || !lossless || count as usize as u64 != count {
+      return Err(napi::Error::from_reason(
+        "enumeratorOutputArray(): count must fit in an unsigned pointer-sized integer",
+      ));
+    }
+    dynwinrt::com::ComBufferValue::enumerator_output(&element_type.0, count as usize)
+      .map(|value| {
+        DynWinRTValue::from_com_value(
+          dynwinrt::com::Value::Buffer(value),
+          dynwinrt::com::PointerOutputKind::None,
+        )
+      })
+      .map_err(com_error)
+  }
+
+  #[cfg(test)]
+  fn take_i32_array(value: &mut DynWinRTValue) -> napi::Result<Vec<i32>> {
+    Ok(
+      take_array_bytes(None, value, 4)?
+        .chunks_exact(4)
+        .map(|bytes| i32::from_ne_bytes(bytes.try_into().unwrap()))
+        .collect(),
+    )
+  }
+
+  #[cfg(test)]
+  fn take_guid_array(value: &mut DynWinRTValue) -> napi::Result<Vec<String>> {
+    Ok(
+      take_array_bytes(None, value, std::mem::size_of::<windows::core::GUID>())?
+        .chunks_exact(std::mem::size_of::<windows::core::GUID>())
+        .map(|bytes| {
+          let guid =
+            unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<windows::core::GUID>()) };
+          format!("{guid:?}")
+        })
+        .collect(),
+    )
+  }
+
+  #[cfg(test)]
+  fn take_variant(value: &mut DynWinRTValue) -> napi::Result<DynComVariant> {
+    Self::take_variant_impl(None, value)
+  }
+
+  #[cfg(test)]
+  fn interface_array(iid: &WinGUID, values: Vec<&DynWinRTValue>) -> napi::Result<DynWinRTValue> {
+    let _guard = admit_com_inputs(None, &values)?;
+    let values = values
+      .into_iter()
+      .map(|value| {
+        value
+          .winrt()
+          .as_object()
+          .ok_or_else(|| napi::Error::from_reason("COM interface arrays require managed objects"))
+      })
+      .collect::<napi::Result<Vec<_>>>()?;
+    dynwinrt::com::ComBufferValue::interface_array(iid.0, values)
+      .map(|value| {
+        DynWinRTValue::from_com_value(
+          dynwinrt::com::Value::Buffer(value),
+          dynwinrt::com::PointerOutputKind::None,
+        )
+      })
+      .map_err(com_error)
+  }
+
+  #[cfg(test)]
+  fn variant_array(values: Vec<&DynComVariant>) -> napi::Result<DynWinRTValue> {
+    let values = values
+      .into_iter()
+      .map(|value| value.value().cloned())
+      .collect::<napi::Result<Vec<_>>>()?;
+    dynwinrt::com::ComBufferValue::variant_array(values)
+      .map(|value| {
+        DynWinRTValue::from_com_value(
+          dynwinrt::com::Value::Buffer(value),
+          dynwinrt::com::PointerOutputKind::None,
+        )
+      })
+      .map_err(com_error)
+  }
+
+  #[cfg(test)]
+  fn take_safe_array(value: &mut DynWinRTValue) -> napi::Result<DynComSafeArray> {
+    Self::take_safe_array_impl(None, value)
   }
 }
 
@@ -6499,14 +8120,14 @@ mod tests {
       .expect("ShellLink activation");
     let object = original.winrt().as_object().unwrap();
 
-    let borrowed = borrow_com_pointer_bits(object.as_raw(), &iid).unwrap();
+    let borrowed = borrow_com_pointer_bits(None, object.as_raw(), &iid).unwrap();
     drop(borrowed);
     assert!(dynwinrt::WinRTValue::Object(object.clone())
       .cast(&iid.0)
       .is_ok());
 
     let transferred = std::mem::ManuallyDrop::new(object.clone());
-    let adopted = adopt_owned_com_pointer_bits(transferred.as_raw(), &iid).unwrap();
+    let adopted = adopt_owned_com_pointer_bits(None, transferred.as_raw(), &iid).unwrap();
     drop(adopted);
     assert!(dynwinrt::WinRTValue::Object(object.clone())
       .cast(&iid.0)
@@ -6516,7 +8137,7 @@ mod tests {
     let unsupported = WinGUID(windows::core::GUID::from_u128(
       0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff,
     ));
-    assert!(adopt_owned_com_pointer_bits(transferred.as_raw(), &unsupported).is_err());
+    assert!(adopt_owned_com_pointer_bits(None, transferred.as_raw(), &unsupported).is_err());
     assert!(dynwinrt::WinRTValue::Object(object.clone())
       .cast(&iid.0)
       .is_ok());
