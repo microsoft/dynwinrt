@@ -48,7 +48,7 @@ enum NumericBits {
     Unsigned(u64),
 }
 
-macro_rules! pv_integer_getter {
+macro_rules! pv_numeric_getter {
     ($fn_name:ident, $target:ty) => {
         unsafe extern "system" fn $fn_name(this: *mut c_void, result: *mut $target) -> HRESULT {
             if result.is_null() {
@@ -65,7 +65,7 @@ macro_rules! pv_integer_getter {
                     S_OK
                 }
                 None => {
-                    result.write(0);
+                    result.write(0 as $target);
                     E_NOTIMPL
                 }
             }
@@ -341,7 +341,7 @@ impl DynamicReference {
         this: *mut c_void,
         name: *mut *mut c_void,
     ) -> HRESULT {
-        Self::get_runtime_class_name_ref(this, name)
+        Self::get_runtime_class_name_ref(Self::from_pv_ptr(this).identity_ptr(), name)
     }
 
     unsafe extern "system" fn get_trust_level_ref(_this: *mut c_void, level: *mut i32) -> HRESULT {
@@ -353,7 +353,7 @@ impl DynamicReference {
     }
 
     unsafe extern "system" fn get_trust_level_pv(this: *mut c_void, level: *mut i32) -> HRESULT {
-        Self::get_trust_level_ref(this, level)
+        Self::get_trust_level_ref(Self::from_pv_ptr(this).identity_ptr(), level)
     }
 
     unsafe extern "system" fn get_value(this: *mut c_void, result: *mut c_void) -> HRESULT {
@@ -386,23 +386,20 @@ impl DynamicReference {
             return E_POINTER;
         }
         let me = Self::from_pv_ptr(this);
-        result.write(matches!(
-            me.value_type.kind(),
-            TypeKind::Enum(_) | TypeKind::I8
-        ));
+        result.write(me.numeric_bits().is_some());
         S_OK
     }
 
-    pv_integer_getter!(pv_get_u8, u8);
-    pv_integer_getter!(pv_get_i16, i16);
-    pv_integer_getter!(pv_get_u16, u16);
-    pv_integer_getter!(pv_get_i32, i32);
-    pv_integer_getter!(pv_get_u32, u32);
-    pv_integer_getter!(pv_get_i64, i64);
-    pv_integer_getter!(pv_get_u64, u64);
+    pv_numeric_getter!(pv_get_u8, u8);
+    pv_numeric_getter!(pv_get_i16, i16);
+    pv_numeric_getter!(pv_get_u16, u16);
+    pv_numeric_getter!(pv_get_i32, i32);
+    pv_numeric_getter!(pv_get_u32, u32);
+    pv_numeric_getter!(pv_get_i64, i64);
+    pv_numeric_getter!(pv_get_u64, u64);
+    pv_numeric_getter!(pv_get_f32, f32);
+    pv_numeric_getter!(pv_get_f64, f64);
 
-    pv_unsupported_scalar!(pv_get_f32, f32, 0.0);
-    pv_unsupported_scalar!(pv_get_f64, f64, 0.0);
     pv_unsupported_scalar!(pv_get_char16, u16, 0);
     pv_unsupported_scalar!(pv_get_bool, bool, false);
     pv_unsupported_scalar!(pv_get_string, *mut c_void, ptr::null_mut());
@@ -614,16 +611,20 @@ pub fn box_ireference(value: WinRTValue, value_type: TypeHandle) -> Result<WinRT
         return Err(Error::InvalidType(value_type.kind(), value.get_type_kind()));
     }
 
-    if let Some(boxed) = try_box_system_property_value(&value_type, &value) {
-        return boxed;
-    }
-
     let table = value_type.table();
     let generic = table.generic(IREFERENCE, 1);
     let reference_type = table.parameterized(&generic, std::slice::from_ref(&value_type));
     let iid = reference_type
         .iid()
         .ok_or_else(|| Error::TypeNotFound("Windows.Foundation.IReference<T>".into()))?;
+
+    if let Some(boxed) = try_box_system_property_value(&value_type, &value) {
+        // System PropertyValue::Create* returns IInspectable whose default vtable
+        // slot 6 is IPropertyValue::get_Type. QI to IReference<T> so callers that
+        // invoke slot 6 directly on the returned WinRTValue::Object hit get_Value.
+        return boxed?.cast(&iid);
+    }
+
     crate::apartment::ensure_winrt_apartment()?;
     let agile = is_value_agile(&value_type, &value);
     Ok(WinRTValue::Object(DynamicReference::create(
@@ -996,7 +997,7 @@ mod tests {
 
         let table = MetadataTable::new();
 
-        // 1. Signed enum: Type=OtherType, IsNumericScalar=true, integer getters convert cleanly.
+        // 1. Signed enum: Type=OtherType, IsNumericScalar=true, integer and float getters convert cleanly.
         let signed_enum = table
             .enum_type_with_underlying("Test.SignedMode", vec![("Neg".into(), -5)], TypeKind::I32)
             .unwrap();
@@ -1010,40 +1011,50 @@ mod tests {
         .unwrap();
         let obj = boxed_enum.as_object().unwrap();
         let pv: IPropertyValue = obj.cast().unwrap();
+        assert_ne!(pv.as_raw(), obj.as_raw());
         assert_eq!(pv.cast::<IUnknown>().unwrap(), obj);
         assert_eq!(pv.Type().unwrap(), PropertyType::OtherType);
         assert!(pv.IsNumericScalar().unwrap());
         assert_eq!(pv.GetInt32().unwrap(), -5);
         assert_eq!(pv.GetInt64().unwrap(), -5);
+        assert_eq!(pv.GetSingle().unwrap(), -5.0f32);
+        assert_eq!(pv.GetDouble().unwrap(), -5.0f64);
         assert_eq!(pv.GetString().unwrap_err().code(), E_NOTIMPL);
         assert_eq!(
             unbox_property_value(&boxed_enum).unwrap(),
             PropertyValueUnboxResult::Unsupported(PropertyType::OtherType)
         );
 
-        // Verify GetIids from both IReference<T> and IPropertyValue vtables.
+        // Verify IInspectable inherited slots directly on both vtable 0 (IReference<T>)
+        // and vtable 1 (IPropertyValue) without QI-ing pv back to IInspectable.
         let generic = table.generic(IREFERENCE, 1);
         let expected_iref_iid = table.parameterized(&generic, &[signed_enum]).iid().unwrap();
-        for inspectable in [
-            obj.cast::<IInspectable>().unwrap(),
-            pv.cast::<IInspectable>().unwrap(),
-        ] {
+        let inspectable = obj.cast::<IInspectable>().unwrap();
+        let vtable0_check = |raw: *mut c_void, vtbl: &IInspectable_Vtbl| unsafe {
             let mut count = 0;
             let mut iids = ptr::null_mut();
-            unsafe {
-                (inspectable.vtable().GetIids)(inspectable.as_raw(), &mut count, &mut iids)
-                    .ok()
-                    .unwrap();
-                assert_eq!(count, 2);
-                assert_eq!(
-                    &*ptr::slice_from_raw_parts(iids, count as usize),
-                    &[expected_iref_iid, IPropertyValue::IID]
-                );
-                CoTaskMemFree(Some(iids.cast()));
-            }
-        }
+            (vtbl.GetIids)(raw, &mut count, &mut iids).ok().unwrap();
+            assert_eq!(count, 2);
+            assert_eq!(
+                &*ptr::slice_from_raw_parts(iids, count as usize),
+                &[expected_iref_iid, IPropertyValue::IID]
+            );
+            CoTaskMemFree(Some(iids.cast()));
 
-        // 2. Unsigned enum with high bit set: zero-extends into u64/i64.
+            let mut class_name = ptr::null_mut();
+            (vtbl.GetRuntimeClassName)(raw, &mut class_name)
+                .ok()
+                .unwrap();
+            assert!(class_name.is_null());
+
+            let mut trust_level = -1;
+            (vtbl.GetTrustLevel)(raw, &mut trust_level).ok().unwrap();
+            assert_eq!(trust_level, 0);
+        };
+        vtable0_check(inspectable.as_raw(), inspectable.vtable());
+        vtable0_check(pv.as_raw(), &pv.vtable().base__);
+
+        // 2. Unsigned enum with high bit set: zero-extends into u64/i64/f32/f64.
         let flags_enum = table
             .enum_type_with_underlying(
                 "Test.UnsignedFlags",
@@ -1065,8 +1076,20 @@ mod tests {
         assert_eq!(flags_pv.GetUInt32().unwrap(), 0x8000_0000);
         assert_eq!(flags_pv.GetUInt64().unwrap(), 0x8000_0000);
         assert_eq!(flags_pv.GetInt64().unwrap(), 0x8000_0000);
+        assert_eq!(flags_pv.GetSingle().unwrap(), 2147483648.0f32);
+        assert_eq!(flags_pv.GetDouble().unwrap(), 2147483648.0f64);
 
-        // 3. Custom struct: Type=OtherType, IsNumericScalar=false, all typed getters fail E_NOTIMPL.
+        // 3. I8 scalar: Type=OtherType, IsNumericScalar=true, integer and float getters work.
+        let boxed_i8 = box_ireference(WinRTValue::I8(-42), table.i8_type()).unwrap();
+        let i8_pv: IPropertyValue = boxed_i8.as_object().unwrap().cast().unwrap();
+        assert_eq!(i8_pv.Type().unwrap(), PropertyType::OtherType);
+        assert!(i8_pv.IsNumericScalar().unwrap());
+        assert_eq!(i8_pv.GetInt16().unwrap(), -42);
+        assert_eq!(i8_pv.GetInt32().unwrap(), -42);
+        assert_eq!(i8_pv.GetSingle().unwrap(), -42.0f32);
+        assert_eq!(i8_pv.GetDouble().unwrap(), -42.0f64);
+
+        // 4. Custom struct: Type=OtherType, IsNumericScalar=false, all typed getters fail E_NOTIMPL.
         let custom_struct =
             table.struct_type("Test.CustomPair", &[table.i32_type(), table.f64_type()]);
         let mut pair = custom_struct.default_value();
@@ -1077,6 +1100,8 @@ mod tests {
         assert_eq!(struct_pv.Type().unwrap(), PropertyType::OtherType);
         assert!(!struct_pv.IsNumericScalar().unwrap());
         assert_eq!(struct_pv.GetInt32().unwrap_err().code(), E_NOTIMPL);
+        assert_eq!(struct_pv.GetSingle().unwrap_err().code(), E_NOTIMPL);
+        assert_eq!(struct_pv.GetDouble().unwrap_err().code(), E_NOTIMPL);
         let mut arr = windows_core::Array::<i32>::new();
         assert_eq!(
             struct_pv.GetInt32Array(&mut arr).unwrap_err().code(),
@@ -1086,6 +1111,83 @@ mod tests {
             unbox_property_value(&boxed_struct).unwrap(),
             PropertyValueUnboxResult::Unsupported(PropertyType::OtherType)
         );
+    }
+
+    #[test]
+    fn returned_object_points_directly_to_ireference_vtable_slot_6() {
+        let table = MetadataTable::new();
+        let generic = table.generic(IREFERENCE, 1);
+
+        // Built-in PropertyValue-delegated scalar (UInt32): slot 6 on returned pointer
+        // must invoke IReference<u32>::get_Value (17), NOT IPropertyValue::get_Type (5).
+        let u32_type = table.u32_type();
+        let u32_ref_type = table.parameterized(&generic, std::slice::from_ref(&u32_type));
+        let u32_iface = table
+            .register_interface("IReference_UInt32_DirectSlot6", u32_ref_type.iid().unwrap())
+            .add_method(
+                "get_Value",
+                MethodSignature::new(&table).add_out(u32_type.clone()),
+            );
+        let boxed_u32 = box_ireference(WinRTValue::U32(17), u32_type).unwrap();
+        let raw_u32 = boxed_u32.as_object().unwrap().as_raw();
+        let direct_u32 = u32_iface.method(6).unwrap().invoke(raw_u32, &[]).unwrap();
+        assert!(matches!(direct_u32[0], WinRTValue::U32(17)));
+        // Returned IReference<u32> pointer must still support QI to IPropertyValue.
+        let pv_u32: IPropertyValue = boxed_u32.as_object().unwrap().cast().unwrap();
+        assert_eq!(pv_u32.Type().unwrap(), PropertyType::UInt32);
+        assert_eq!(pv_u32.GetUInt32().unwrap(), 17);
+
+        // Built-in PropertyValue-delegated well-known struct (Point): direct slot 6 invoke.
+        let point_type = table.struct_type(
+            "Windows.Foundation.Point",
+            &[table.f32_type(), table.f32_type()],
+        );
+        let point_ref_type = table.parameterized(&generic, std::slice::from_ref(&point_type));
+        let point_iface = table
+            .register_interface(
+                "IReference_Point_DirectSlot6",
+                point_ref_type.iid().unwrap(),
+            )
+            .add_method(
+                "get_Value",
+                MethodSignature::new(&table).add_out(point_type.clone()),
+            );
+        let mut pt = point_type.default_value();
+        pt.set_field(0, 1.5f32);
+        pt.set_field(1, 2.5f32);
+        let boxed_point = box_ireference(WinRTValue::Struct(pt), point_type).unwrap();
+        let raw_point = boxed_point.as_object().unwrap().as_raw();
+        let direct_point = point_iface
+            .method(6)
+            .unwrap()
+            .invoke(raw_point, &[])
+            .unwrap();
+        let out_pt = direct_point[0].as_struct().unwrap();
+        assert_eq!(out_pt.get_field::<f32>(0), 1.5f32);
+        assert_eq!(out_pt.get_field::<f32>(1), 2.5f32);
+
+        // Custom DynamicReference type (enum): direct slot 6 invoke without pre-QI.
+        let custom_enum = table.enum_type("Test.DirectSlot6Enum", vec![("Val".into(), 99)]);
+        let enum_ref_type = table.parameterized(&generic, std::slice::from_ref(&custom_enum));
+        let enum_iface = table
+            .register_interface("IReference_Enum_DirectSlot6", enum_ref_type.iid().unwrap())
+            .add_method(
+                "get_Value",
+                MethodSignature::new(&table).add_out(custom_enum.clone()),
+            );
+        let boxed_enum = box_ireference(
+            WinRTValue::Enum {
+                value: 99,
+                type_handle: custom_enum.clone(),
+            },
+            custom_enum,
+        )
+        .unwrap();
+        let raw_enum = boxed_enum.as_object().unwrap().as_raw();
+        let direct_enum = enum_iface.method(6).unwrap().invoke(raw_enum, &[]).unwrap();
+        assert!(matches!(direct_enum[0], WinRTValue::Enum { value: 99, .. }));
+        let pv_enum: IPropertyValue = boxed_enum.as_object().unwrap().cast().unwrap();
+        assert_eq!(pv_enum.Type().unwrap(), PropertyType::OtherType);
     }
 
     #[test]
