@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -34,51 +35,56 @@ impl RawTypeName for RawTypeDef {
     }
 }
 
+#[cfg(test)]
 pub(super) fn read_typedefs(path: &Path) -> Result<Vec<TypeDefRecord>, String> {
     let bytes = std::fs::read(path)
         .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
-    let pe = read_u32(&bytes, 0x3c)? as usize;
+    read_typedefs_from_bytes(&bytes)
+}
+
+pub(super) fn read_typedefs_from_bytes(bytes: &[u8]) -> Result<Vec<TypeDefRecord>, String> {
+    let pe = read_u32(bytes, 0x3c)? as usize;
     if bytes.get(pe..pe + 4) != Some(b"PE\0\0") {
         return Err("Windows.Win32.winmd has no PE signature".into());
     }
-    let section_count = read_u16(&bytes, pe + 6)? as usize;
-    let optional_size = read_u16(&bytes, pe + 20)? as usize;
+    let section_count = read_u16(bytes, pe + 6)? as usize;
+    let optional_size = read_u16(bytes, pe + 20)? as usize;
     let optional = pe + 24;
-    let magic = read_u16(&bytes, optional)?;
+    let magic = read_u16(bytes, optional)?;
     let directories = optional
         + match magic {
             0x10b => 96,
             0x20b => 112,
             _ => return Err(format!("Unsupported PE optional-header magic {magic:#x}")),
         };
-    let cli_rva = read_u32(&bytes, directories + 14 * 8)?;
+    let cli_rva = read_u32(bytes, directories + 14 * 8)?;
     let section_headers = optional + optional_size;
     let mut sections = Vec::with_capacity(section_count);
     for index in 0..section_count {
         let offset = section_headers + index * 40;
         sections.push(Section {
-            virtual_size: read_u32(&bytes, offset + 8)?,
-            virtual_address: read_u32(&bytes, offset + 12)?,
-            raw_size: read_u32(&bytes, offset + 16)?,
-            raw_offset: read_u32(&bytes, offset + 20)?,
+            virtual_size: read_u32(bytes, offset + 8)?,
+            virtual_address: read_u32(bytes, offset + 12)?,
+            raw_size: read_u32(bytes, offset + 16)?,
+            raw_offset: read_u32(bytes, offset + 20)?,
         });
     }
     let cli = rva_offset(cli_rva, &sections)?;
-    let metadata_rva = read_u32(&bytes, cli + 8)?;
+    let metadata_rva = read_u32(bytes, cli + 8)?;
     let metadata = rva_offset(metadata_rva, &sections)?;
     if bytes.get(metadata..metadata + 4) != Some(b"BSJB") {
         return Err("CLI metadata root has no BSJB signature".into());
     }
-    let version_length = read_u32(&bytes, metadata + 12)? as usize;
+    let version_length = read_u32(bytes, metadata + 12)? as usize;
     let mut cursor = align4(metadata + 16 + version_length)?;
     cursor += 2; // flags
-    let stream_count = read_u16(&bytes, cursor)? as usize;
+    let stream_count = read_u16(bytes, cursor)? as usize;
     cursor += 2;
     let mut tables = None;
     let mut strings = None;
     for _ in 0..stream_count {
-        let offset = read_u32(&bytes, cursor)? as usize;
-        let size = read_u32(&bytes, cursor + 4)? as usize;
+        let offset = read_u32(bytes, cursor)? as usize;
+        let size = read_u32(bytes, cursor + 4)? as usize;
         let name_start = cursor + 8;
         let name_end = bytes[name_start..]
             .iter()
@@ -104,12 +110,12 @@ pub(super) fn read_typedefs(path: &Path) -> Result<Vec<TypeDefRecord>, String> {
     let heap_sizes = *bytes
         .get(tables + 6)
         .ok_or_else(|| "Tables header is truncated".to_string())?;
-    let valid = read_u64(&bytes, tables + 8)?;
+    let valid = read_u64(bytes, tables + 8)?;
     let mut rows = [0u32; 64];
     let mut table_cursor = tables + 24;
     for (table, row_count) in rows.iter_mut().enumerate() {
         if valid & (1u64 << table) != 0 {
-            *row_count = read_u32(&bytes, table_cursor)?;
+            *row_count = read_u32(bytes, table_cursor)?;
             table_cursor += 4;
         }
     }
@@ -130,8 +136,8 @@ pub(super) fn read_typedefs(path: &Path) -> Result<Vec<TypeDefRecord>, String> {
     let type_ref_size = table_row_size(1, &sizes)?;
     for row in 0..rows[1] as usize {
         let mut offset = offsets[1] + row * type_ref_size + sizes.resolution_scope();
-        let name = read_index(&bytes, &mut offset, sizes.string)?;
-        let namespace = read_index(&bytes, &mut offset, sizes.string)?;
+        let name = read_index(bytes, &mut offset, sizes.string)?;
+        let namespace = read_index(bytes, &mut offset, sizes.string)?;
         type_refs.push((
             read_string(strings, namespace)?.to_string(),
             read_string(strings, name)?.to_string(),
@@ -142,11 +148,11 @@ pub(super) fn read_typedefs(path: &Path) -> Result<Vec<TypeDefRecord>, String> {
     let type_def_size = table_row_size(2, &sizes)?;
     for row in 0..rows[2] as usize {
         let mut offset = offsets[2] + row * type_def_size;
-        let flags = read_u32(&bytes, offset)?;
+        let flags = read_u32(bytes, offset)?;
         offset += 4;
-        let name = read_index(&bytes, &mut offset, sizes.string)?;
-        let namespace = read_index(&bytes, &mut offset, sizes.string)?;
-        let extends = read_index(&bytes, &mut offset, sizes.type_def_or_ref())?;
+        let name = read_index(bytes, &mut offset, sizes.string)?;
+        let namespace = read_index(bytes, &mut offset, sizes.string)?;
+        let extends = read_index(bytes, &mut offset, sizes.type_def_or_ref())?;
         raw.push(RawTypeDef {
             flags,
             namespace: read_string(strings, namespace)?.to_string(),
@@ -159,8 +165,8 @@ pub(super) fn read_typedefs(path: &Path) -> Result<Vec<TypeDefRecord>, String> {
     let nested_size = table_row_size(41, &sizes)?;
     for row in 0..rows[41] as usize {
         let mut offset = offsets[41] + row * nested_size;
-        let inner = read_index(&bytes, &mut offset, sizes.table(2))?;
-        let outer = read_index(&bytes, &mut offset, sizes.table(2))?;
+        let inner = read_index(bytes, &mut offset, sizes.table(2))?;
+        let outer = read_index(bytes, &mut offset, sizes.table(2))?;
         nested.insert(inner, outer);
     }
 

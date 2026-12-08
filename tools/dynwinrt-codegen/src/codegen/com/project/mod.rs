@@ -11,17 +11,15 @@ use crate::com_metadata::{ComCoclassMeta, ComInterfaceMeta};
 use super::ir::{
     ActivationPlan, BufferCountUnit as ProjectedBufferCountUnit, ComEnumUnderlying,
     ComParamDirection, ComPrimitive, ComReturnConvention, ComScalarRepr, ComSinkPlan,
-    ComSinkReturnConvention, ComType, DispatchShape, NativePodArchitectureLayout, NativePodField,
+    ComSinkReturnConvention, ComType, NativePodArchitectureLayout, NativePodField,
     NativePodFieldType, NativePodInitializer, NativePodLayout, NativePodScalar,
     NativeUnionArchitectureLayout, NativeUnionField, NativeUnionFieldType, NativeUnionLayout,
-    OverloadDispatch, OverloadInfo, OwnedHandleCleanup, PointerAliasKind, ProjectedComCoclass,
-    ProjectedComEnum, ProjectedComEnumMember, ProjectedComInterface, ProjectedComMethod,
-    ProjectedComMethodKind, ProjectedComParam, ProjectedComResult, ProjectedComSinkMethod,
-    ProjectedEnumValue, ProjectedInterfaceRef, ResultConversion, ResultSource, SafeArrayElement,
-    SharedCountPlan, StringBufferPlan, StringEncoding, TypedBufferPlan, TypedBufferRelation,
-    TypedBufferSizing, dispatch_shape,
+    OwnedHandleCleanup, PointerAliasKind, ProjectedComCoclass, ProjectedComEnum,
+    ProjectedComEnumMember, ProjectedComInterface, ProjectedComMethod, ProjectedComMethodKind,
+    ProjectedComParam, ProjectedComResult, ProjectedComSinkMethod, ProjectedEnumValue,
+    ProjectedInterfaceRef, ResultConversion, ResultSource, SafeArrayElement, SharedCountPlan,
+    StringBufferPlan, StringEncoding, TypedBufferPlan, TypedBufferRelation, TypedBufferSizing,
 };
-use super::javascript::naming::camel_case;
 use super::model::ValidatedComInterface;
 use super::model::abi::{
     BufferElement, BufferElementOwnership, ComAbiType, ComEnumValue as SemanticEnumValue,
@@ -45,7 +43,20 @@ pub(super) fn project_com_interface(
     meta: &ComInterfaceMeta,
     winmd_paths: &str,
 ) -> Result<ProjectedComInterface, String> {
-    let storage = model::borrowed::validate(meta, winmd_paths)?
+    let owned_session = if !winmd_paths.is_empty() {
+        crate::com_metadata::ComMetadataSession::open(winmd_paths)
+    } else {
+        None
+    };
+    project_com_interface_with_session(meta, winmd_paths, owned_session.as_ref())
+}
+
+pub(super) fn project_com_interface_with_session(
+    meta: &ComInterfaceMeta,
+    winmd_paths: &str,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
+) -> Result<ProjectedComInterface, String> {
+    let storage = model::borrowed::validate(meta, session)?
         .map(borrowed::project)
         .transpose()?;
     if storage.as_ref().is_some_and(|storage| storage.copy_only) {
@@ -55,9 +66,9 @@ pub(super) fn project_com_interface(
         return Ok(projected);
     }
     let validated = model::validate_interface(meta)
-        .map_err(|error| diagnostic_compatibility(meta, winmd_paths, error))?;
-    let mut projected = project_validated_interface(&validated, winmd_paths)
-        .map_err(|error| diagnostic_compatibility(meta, winmd_paths, error))?;
+        .map_err(|error| diagnostic_compatibility(meta, winmd_paths, session, error))?;
+    let mut projected = project_validated_interface(&validated, winmd_paths, session)
+        .map_err(|error| diagnostic_compatibility(meta, winmd_paths, session, error))?;
     if storage
         .as_ref()
         .is_some_and(|storage| !storage.context_effects.is_empty())
@@ -106,10 +117,11 @@ pub(super) fn project_com_reference_interface(
 fn project_validated_interface(
     validated: &ValidatedComInterface<'_>,
     winmd_paths: &str,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<ProjectedComInterface, String> {
     let meta = validated.metadata();
     let semantic = validated.semantic();
-    let interop_target = detect_interop_target(validated, winmd_paths)?;
+    let interop_target = detect_interop_target(validated, winmd_paths, session)?;
 
     let mut method_indices = (0..semantic.methods().len()).collect::<Vec<_>>();
     method_indices.sort_by_key(|index| semantic.methods()[*index].vtable_slot());
@@ -126,7 +138,6 @@ fn project_validated_interface(
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let methods = group_overloads(methods, &meta.interface.name)?;
     let mut evidence_dependencies = validated.evidence_dependencies().clone();
     if methods
         .iter()
@@ -337,10 +348,7 @@ fn project_sink_plan(
             }
             Some(ProjectedComSinkMethod {
                 vtable_index: method.vtable_index,
-                handler_name: method.overload.as_ref().map_or_else(
-                    || method.camel_name.clone(),
-                    |overload| overload.impl_name.trim_start_matches('_').to_string(),
-                ),
+                method_name: method.name.clone(),
                 return_convention,
                 output_count: method
                     .results
@@ -442,13 +450,6 @@ fn validate_projected_surface_names(meta: &ProjectedComInterface) -> Result<(), 
         &meta.name,
         format!("interface {}.{}", meta.namespace, meta.name),
     )?;
-    if meta.sink.is_some() {
-        insert_surface_name(
-            &mut names,
-            &format!("{}Implementation", meta.name),
-            format!("implementation {}.{}", meta.namespace, meta.name),
-        )?;
-    }
     for definition in &meta.referenced_enums {
         insert_surface_name(
             &mut names,
@@ -566,6 +567,7 @@ fn insert_surface_name(
 fn diagnostic_compatibility(
     meta: &ComInterfaceMeta,
     winmd_paths: &str,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
     semantic_error: String,
 ) -> String {
     if semantic_error.contains("BIND_OPTS requires cbStruct")
@@ -588,22 +590,23 @@ fn diagnostic_compatibility(
     {
         return semantic_error;
     }
-    match legacy_diagnostics::diagnostic_preflight(meta, winmd_paths) {
+    match legacy_diagnostics::diagnostic_preflight(meta, winmd_paths, session) {
         Ok(()) => semantic_error,
         Err(legacy_error) => legacy_error,
     }
 }
 
-pub(super) fn project_com_coclass(
+pub(super) fn project_com_coclass_with_session(
     meta: &ComCoclassMeta,
     winmd_paths: &str,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<ProjectedComCoclass, String> {
     let validated_coclass = model::validate_coclass(meta)?;
     let meta = validated_coclass.metadata();
     let associated_interfaces = meta
         .associated_interfaces
         .iter()
-        .map(|interface| project_com_interface(interface, winmd_paths))
+        .map(|interface| project_com_interface_with_session(interface, winmd_paths, session))
         .collect::<Result<Vec<_>, _>>()?;
     let primary_interface = associated_interfaces
         .iter()
@@ -619,20 +622,6 @@ pub(super) fn project_com_coclass(
                 meta.namespace, meta.name, meta.primary_interface.interface.name
             )
         })?;
-    for method in &primary_interface.methods {
-        let public_name = method
-            .overload
-            .as_ref()
-            .map_or(method.camel_name.as_str(), |overload| {
-                overload.public_name.as_str()
-            });
-        if matches!(public_name, "as" | "tryAs" | "supports") {
-            return Err(format!(
-                "{}.{} primary interface method `{public_name}` conflicts with the coclass interface-view API",
-                meta.namespace, meta.name
-            ));
-        }
-    }
     validate_coclass_enum_files(&meta.namespace, &meta.name, &associated_interfaces)?;
 
     Ok(ProjectedComCoclass {
@@ -1487,7 +1476,6 @@ fn project_method(
 
     Ok(ProjectedComMethod {
         name: method.name().into(),
-        camel_name: camel_case(method.name()),
         vtable_index: method.vtable_slot(),
         params,
         return_convention,
@@ -1497,7 +1485,6 @@ fn project_method(
         shared_counts,
         kind,
         doc,
-        overload: None,
     })
 }
 
@@ -3076,6 +3063,7 @@ fn result_conversion(
 fn detect_interop_target(
     validated: &ValidatedComInterface<'_>,
     winmd_paths: &str,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<Option<(String, String, String)>, String> {
     let meta = validated.metadata();
     if !meta.interface.name.ends_with("Interop")
@@ -3094,7 +3082,9 @@ fn detect_interop_target(
         .strip_suffix("Interop")
         .unwrap_or(stripped_i)
         .to_string();
-    let Some((namespace, _, iid)) = resolve_projected_default_iid(winmd_paths, &class_name) else {
+    let Some((namespace, _, iid)) =
+        resolve_projected_default_iid(winmd_paths, session, &class_name)
+    else {
         return Err(format!(
             "Classic-COM interop generator: cannot resolve default IID for the projected \
              WinRT runtime class `{class_name}` (derived from `{}`). \
@@ -3177,384 +3167,9 @@ pub(super) fn format_guid(bytes: &[u8; 16]) -> String {
     )
 }
 
-fn input_arity(method: &ProjectedComMethod) -> usize {
-    method
-        .params
-        .iter()
-        .filter(|param| param.surface_input)
-        .count()
-}
-
-fn group_overloads(
-    mut methods: Vec<ProjectedComMethod>,
-    interface_name: &str,
-) -> Result<Vec<ProjectedComMethod>, String> {
-    let mut order = Vec::new();
-    let mut groups: std::collections::HashMap<String, Vec<usize>> =
-        std::collections::HashMap::new();
-    for (index, method) in methods.iter().enumerate() {
-        groups
-            .entry(method.camel_name.clone())
-            .or_insert_with(|| {
-                order.push(method.camel_name.clone());
-                Vec::new()
-            })
-            .push(index);
-    }
-
-    let mut public_names = methods
-        .iter()
-        .map(|method| method.camel_name.clone())
-        .collect::<std::collections::BTreeSet<_>>();
-    let mut overloads = vec![None; methods.len()];
-    for name in &order {
-        let indices = &groups[name];
-        if indices.len() < 2 {
-            continue;
-        }
-        let mut explicit = false;
-        for &index in indices {
-            let method = &methods[index];
-            if method.kind != ProjectedComMethodKind::Normal {
-                return Err(format!(
-                    "{interface_name}.{name}: cannot project {} overloads sharing the name `{name}` \
-                     because at least one is a synthesized/dynamic-IID method, which is not a \
-                     safely dispatchable JS shape",
-                    indices.len()
-                ));
-            }
-            if method.string_buffer.is_some() || !method.typed_buffers.is_empty() {
-                explicit = true;
-            }
-        }
-
-        let mut arity_buckets: std::collections::BTreeMap<usize, Vec<usize>> =
-            std::collections::BTreeMap::new();
-        for &index in indices {
-            arity_buckets
-                .entry(input_arity(&methods[index]))
-                .or_default()
-                .push(index);
-        }
-
-        let mut planned = Vec::new();
-        for (arity, bucket) in arity_buckets {
-            if explicit {
-                break;
-            }
-            if bucket.len() == 1 {
-                planned.push((
-                    bucket[0],
-                    OverloadInfo {
-                        public_name: name.clone(),
-                        impl_name: format!("_{name}_{}", methods[bucket[0]].vtable_index),
-                        dispatch: OverloadDispatch::Arity,
-                    },
-                ));
-                continue;
-            }
-            let key_param_index = (0..arity).find(|&key_index| {
-                let mut seen: Vec<DispatchShape> = Vec::new();
-                bucket.iter().all(|&index| {
-                    let (_, param) = input_params_of(&methods[index])[key_index];
-                    match dispatch_shape(&param.typ) {
-                        Some(shape) if !seen.contains(&shape) => {
-                            seen.push(shape);
-                            true
-                        }
-                        _ => false,
-                    }
-                })
-            });
-            let Some(key_param_index) = key_param_index else {
-                explicit = true;
-                break;
-            };
-            for &index in &bucket {
-                let (_, param) = input_params_of(&methods[index])[key_param_index];
-                let shape =
-                    dispatch_shape(&param.typ).expect("validated distinguishable shape above");
-                planned.push((
-                    index,
-                    OverloadInfo {
-                        public_name: name.clone(),
-                        impl_name: format!("_{name}_{}", methods[index].vtable_index),
-                        dispatch: OverloadDispatch::ArityAndShape {
-                            key_param_index,
-                            shape,
-                        },
-                    },
-                ));
-            }
-        }
-        if explicit {
-            for &index in indices {
-                let method = &mut methods[index];
-                let alias = format!("{name}AtSlot{}", method.vtable_index);
-                if !public_names.insert(alias.clone()) {
-                    return Err(format!(
-                        "{interface_name}.{name}: explicit overload name `{alias}` collides with another projected member"
-                    ));
-                }
-                method.camel_name = alias;
-                let note = format!(
-                    "Explicit overload of `{name}` at native vtable slot {}. The ambiguous unsuffixed method is not exposed.",
-                    method.vtable_index
-                );
-                method.doc = Some(match method.doc.take() {
-                    Some(doc) => format!("{doc}\n\n{note}"),
-                    None => note,
-                });
-            }
-        } else {
-            for (index, plan) in planned {
-                overloads[index] = Some(plan);
-            }
-        }
-    }
-
-    Ok(methods
-        .into_iter()
-        .zip(overloads)
-        .map(|(mut method, overload)| {
-            method.overload = overload;
-            method
-        })
-        .collect())
-}
-
-fn input_params_of(method: &ProjectedComMethod) -> Vec<(usize, &ProjectedComParam)> {
-    method
-        .params
-        .iter()
-        .enumerate()
-        .filter(|(_, param)| param.surface_input)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn overload_method(name: &str, slot: usize, types: Vec<ComType>) -> ProjectedComMethod {
-        ProjectedComMethod {
-            name: name.into(),
-            camel_name: camel_case(name),
-            vtable_index: slot,
-            params: types
-                .into_iter()
-                .enumerate()
-                .map(|(index, typ)| ProjectedComParam {
-                    name: format!("value{index}"),
-                    typ,
-                    direction: ComParamDirection::In,
-                    surface_input: true,
-                    surface_result: false,
-                    nullable: false,
-                })
-                .collect(),
-            return_convention: ComReturnConvention::HResult,
-            results: Vec::new(),
-            string_buffer: None,
-            typed_buffers: Vec::new(),
-            shared_counts: Vec::new(),
-            kind: ProjectedComMethodKind::Normal,
-            doc: None,
-            overload: None,
-        }
-    }
-
-    #[test]
-    fn ambiguous_overloads_get_stable_explicit_slot_names() {
-        let methods = vec![
-            overload_method("Pick", 3, Vec::new()),
-            overload_method("Pick", 4, vec![ComType::Primitive(ComPrimitive::I32)]),
-            overload_method("Pick", 8, vec![ComType::Primitive(ComPrimitive::F64)]),
-        ];
-        let projected = group_overloads(methods.clone(), "IExample").unwrap();
-        assert_eq!(
-            projected
-                .iter()
-                .map(|method| method.camel_name.as_str())
-                .collect::<Vec<_>>(),
-            ["pickAtSlot3", "pickAtSlot4", "pickAtSlot8"]
-        );
-        assert!(projected.iter().all(|method| method.overload.is_none()));
-        assert!(projected.iter().all(|method| method.name == "Pick"));
-        let mut reordered = methods;
-        reordered.reverse();
-        let reordered = group_overloads(reordered, "IExample").unwrap();
-        for method in reordered {
-            assert_eq!(
-                method.camel_name,
-                format!("pickAtSlot{}", method.vtable_index)
-            );
-            assert!(
-                method
-                    .doc
-                    .unwrap()
-                    .contains("ambiguous unsuffixed method is not exposed")
-            );
-        }
-    }
-
-    #[test]
-    fn distinguishable_overload_dispatch_is_unchanged() {
-        for methods in [
-            vec![
-                overload_method("Pick", 3, Vec::new()),
-                overload_method("Pick", 4, vec![ComType::Primitive(ComPrimitive::I32)]),
-            ],
-            vec![
-                overload_method("Pick", 3, vec![ComType::Primitive(ComPrimitive::Bool)]),
-                overload_method("Pick", 4, vec![ComType::Primitive(ComPrimitive::I32)]),
-            ],
-        ] {
-            let projected = group_overloads(methods, "IExample").unwrap();
-            assert!(projected.iter().all(|method| method.camel_name == "pick"));
-            assert!(projected.iter().all(|method| method.overload.is_some()));
-        }
-    }
-
-    #[test]
-    fn explicit_overload_names_never_overwrite_a_declared_member() {
-        let error = group_overloads(
-            vec![
-                overload_method("Pick", 3, vec![ComType::Primitive(ComPrimitive::I32)]),
-                overload_method("Pick", 4, vec![ComType::Primitive(ComPrimitive::U32)]),
-                overload_method("PickAtSlot3", 5, Vec::new()),
-            ],
-            "IExample",
-        )
-        .unwrap_err();
-        assert!(
-            error.contains("pickAtSlot3") && error.contains("collides"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn explicit_overloads_do_not_relax_synthesized_method_contracts() {
-        let ordinary = overload_method("Pick", 3, Vec::new());
-        let mut synthesized = overload_method("Pick", 4, Vec::new());
-        synthesized.kind = ProjectedComMethodKind::FixedCapacityBytes {
-            guid_param_index: 0,
-        };
-        let error = group_overloads(vec![ordinary, synthesized], "IExample").unwrap_err();
-        assert!(error.contains("synthesized/dynamic-IID"), "{error}");
-    }
-
-    #[test]
-    fn explicit_overload_javascript_routes_without_runtime_guessing() {
-        let methods = group_overloads(
-            vec![
-                overload_method("Pick", 3, vec![ComType::Primitive(ComPrimitive::I32)]),
-                overload_method("Pick", 4, vec![ComType::Primitive(ComPrimitive::F64)]),
-            ],
-            "IOverloads",
-        )
-        .unwrap();
-        let interface = ProjectedComInterface {
-            name: "IOverloads".into(),
-            namespace: "Tests".into(),
-            iid: "73552640-8c23-43df-93f7-24d7842430f1".into(),
-            base_iids: Vec::new(),
-            is_iunknown_rooted: true,
-            methods,
-            activation: ActivationPlan::None,
-            referenced_enums: Vec::new(),
-            sink: None,
-            evidence_dependencies: crate::contract_registry::EvidenceDependencies::default(),
-            borrowed_storage: None,
-        };
-        let output =
-            crate::codegen::com::javascript::render::render_com_interface(&interface).unwrap();
-        let source = serde_json::to_string(&output.js).unwrap();
-        let script = format!(
-            r#"
-const assert = require('node:assert/strict');
-const vm = require('node:vm');
-const calls = [];
-const registrations = [];
-class Sig {{ addIn() {{ return this; }} }}
-const runtime = {{
-  DynComMethodSig: Sig,
-  WinGuid: {{ parse: value => value }},
-  __registerComProjection() {{}},
-  DynCom: {{
-    i32Type() {{}}, f64Type() {{}}, bindComObject() {{}},
-    i32: value => ['i32', value], f64: value => ['f64', value],
-    registerIUnknownInterface() {{
-      return {{
-        addMethodAt(slot, name) {{ registrations.push([slot, name]); return this; }},
-        method(slot) {{ return {{ invoke(_object, args) {{ calls.push([slot, args]); }} }}; }}
-      }};
-    }}
-  }}
-}};
-const exported = {{}};
-vm.runInNewContext({source}, {{ require: () => runtime, exports: exported }});
-const raw = {{ cast() {{ return this; }}, release() {{}} }};
-const value = exported.IOverloads._fromNative(raw);
-assert.equal(value.pick, undefined);
-value.pickAtSlot3(7);
-value.pickAtSlot4(1.5);
-assert.deepEqual(registrations, [[3, 'Pick'], [4, 'Pick']]);
-assert.deepEqual(JSON.parse(JSON.stringify(calls)), [[3, [['i32', 7]]], [4, [['f64', 1.5]]]]);
-"#
-        );
-        let result = std::process::Command::new("node")
-            .arg("-e")
-            .arg(script)
-            .output()
-            .expect("Node is required for explicit overload routing coverage");
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-    }
-
-    #[test]
-    fn buffer_overloads_use_explicit_entries_without_losing_their_plan() {
-        let mut buffer = overload_method(
-            "Put",
-            4,
-            vec![ComType::TypedBuffer {
-                element: Box::new(ComType::Primitive(ComPrimitive::U8)),
-            }],
-        );
-        buffer.params[0].direction = ComParamDirection::InputBuffer;
-        buffer.params.push(ProjectedComParam {
-            name: "count".into(),
-            typ: ComType::Primitive(ComPrimitive::U32),
-            direction: ComParamDirection::In,
-            surface_input: false,
-            surface_result: false,
-            nullable: false,
-        });
-        let plan = TypedBufferPlan {
-            buffer_param_index: 0,
-            element: ComType::Primitive(ComPrimitive::U8),
-            relation: TypedBufferRelation::Input {
-                count_param_index: 1,
-                actual_length_param_index: None,
-                unit: ProjectedBufferCountUnit::Bytes,
-            },
-        };
-        buffer.typed_buffers.push(plan.clone());
-        let result = group_overloads(
-            vec![
-                overload_method("Put", 3, vec![ComType::Primitive(ComPrimitive::I32)]),
-                buffer,
-            ],
-            "IExample",
-        )
-        .unwrap();
-        assert_eq!(result[0].camel_name, "putAtSlot3");
-        assert_eq!(result[1].camel_name, "putAtSlot4");
-        assert_eq!(result[1].typed_buffers, [plan]);
-    }
 
     #[test]
     fn endpoint_activation_preserves_the_semantic_call_plan() {
@@ -3568,7 +3183,7 @@ assert.deepEqual(JSON.parse(JSON.stringify(calls)), [[3, [['i32', 7]]], [4, [['f
         )
         .unwrap();
         let validated = model::validate_interface(&meta).unwrap();
-        let projected = project_validated_interface(&validated, &winmd).unwrap();
+        let projected = project_validated_interface(&validated, &winmd, None).unwrap();
         assert!(matches!(
             projected.methods[0].kind,
             ProjectedComMethodKind::RestrictedActivation { .. }
@@ -3634,7 +3249,6 @@ assert.deepEqual(JSON.parse(JSON.stringify(calls)), [[3, [['i32', 7]]], [4, [['f
         };
         let method = ProjectedComMethod {
             name: "Invoke".into(),
-            camel_name: "invoke".into(),
             vtable_index: 3,
             params: vec![
                 ProjectedComParam {
@@ -3695,17 +3309,12 @@ assert.deepEqual(JSON.parse(JSON.stringify(calls)), [[3, [['i32', 7]]], [4, [['f
             shared_counts: Vec::new(),
             kind: ProjectedComMethodKind::Normal,
             doc: None,
-            overload: Some(OverloadInfo {
-                public_name: "invoke".into(),
-                impl_name: "_invoke_3".into(),
-                dispatch: OverloadDispatch::Arity,
-            }),
         };
 
         let plan = project_sink_plan(&meta, std::slice::from_ref(&method))
             .expect("supported callback sink");
         assert_eq!(plan.methods[0].output_count, 2);
-        assert_eq!(plan.methods[0].handler_name, "invoke_3");
+        assert_eq!(plan.methods[0].method_name, "Invoke");
 
         let mut incomplete_base = meta;
         incomplete_base.base_chain = vec!["IExternalBase".into(), "IUnknown".into()];
@@ -3760,7 +3369,7 @@ assert.deepEqual(JSON.parse(JSON.stringify(calls)), [[3, [['i32', 7]]], [4, [['f
         .unwrap();
 
         let validated = model::validate_interface(&meta).unwrap();
-        let mut semantic = project_validated_interface(&validated, &winmd).unwrap();
+        let mut semantic = project_validated_interface(&validated, &winmd, None).unwrap();
         let mut legacy = legacy_diagnostics::project_com_interface_for_test(&meta, &winmd).unwrap();
         let semantic_clip = semantic
             .methods
@@ -3828,7 +3437,7 @@ assert.deepEqual(JSON.parse(JSON.stringify(calls)), [[3, [['i32', 7]]], [4, [['f
         )
         .unwrap();
         let validated = model::validate_interface(&meta).unwrap();
-        let projected = project_validated_interface(&validated, &winmd).unwrap();
+        let projected = project_validated_interface(&validated, &winmd, None).unwrap();
         let get_path = projected
             .methods
             .iter()
@@ -3910,7 +3519,7 @@ assert.deepEqual(JSON.parse(JSON.stringify(calls)), [[3, [['i32', 7]]], [4, [['f
         )
         .unwrap();
         let photo = model::validate_interface(&photo).unwrap();
-        let error = project_validated_interface(&photo, &winmd).unwrap_err();
+        let error = project_validated_interface(&photo, &winmd, None).unwrap_err();
         assert!(error.contains("pnDeviceType"), "{error}");
 
         let recorder = crate::com_metadata::parse_com_interface(
@@ -3920,7 +3529,7 @@ assert.deepEqual(JSON.parse(JSON.stringify(calls)), [[3, [['i32', 7]]], [4, [['f
         )
         .unwrap();
         let recorder = model::validate_interface(&recorder).unwrap();
-        let projected = project_validated_interface(&recorder, &winmd).unwrap();
+        let projected = project_validated_interface(&recorder, &winmd, None).unwrap();
         let method = projected
             .methods
             .iter()
@@ -4003,7 +3612,6 @@ assert.deepEqual(JSON.parse(JSON.stringify(calls)), [[3, [['i32', 7]]], [4, [['f
         };
         let method = |name: &str, typ: ComType, slot| ProjectedComMethod {
             name: name.into(),
-            camel_name: name.into(),
             vtable_index: slot,
             params: vec![ProjectedComParam {
                 name: "value".into(),
@@ -4020,7 +3628,6 @@ assert.deepEqual(JSON.parse(JSON.stringify(calls)), [[3, [['i32', 7]]], [4, [['f
             shared_counts: Vec::new(),
             kind: ProjectedComMethodKind::Normal,
             doc: None,
-            overload: None,
         };
         let interface = ProjectedComInterface {
             name: "ITest".into(),
@@ -4189,7 +3796,6 @@ assert.deepEqual(JSON.parse(JSON.stringify(calls)), [[3, [['i32', 7]]], [4, [['f
         interface.referenced_enums.pop();
         interface.methods.push(ProjectedComMethod {
             name: "useMode".into(),
-            camel_name: "useMode".into(),
             vtable_index: 3,
             params: vec![ProjectedComParam {
                 name: "mode".into(),
@@ -4210,7 +3816,6 @@ assert.deepEqual(JSON.parse(JSON.stringify(calls)), [[3, [['i32', 7]]], [4, [['f
             shared_counts: Vec::new(),
             kind: ProjectedComMethodKind::Normal,
             doc: None,
-            overload: None,
         });
         assert!(validate_projected_surface_names(&interface).is_err());
     }

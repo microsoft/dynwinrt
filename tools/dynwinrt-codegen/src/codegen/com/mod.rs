@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Classic-COM metadata projection and JavaScript generation.
+//! Classic-COM metadata projection and target-language generation.
 
 pub mod capability;
 mod completion;
@@ -14,95 +14,18 @@ mod typedef_inventory;
 
 use crate::com_metadata::{ComCoclassMeta, ComInterfaceMeta};
 
-pub use completion::{generate_audio_completion_files, validate_audio_completion};
+pub use completion::{
+    generate_audio_completion_files, generate_audio_completion_files_with_session,
+    validate_audio_completion,
+};
 pub use generated_unsafe::{
     Stage2Coverage, UNSAFE_SUPPORT_SCHEMA_VERSION, UnsafeGeneratedOutput, UnsafeInterfaceSupport,
     generate_unsafe_interface_files, generate_unsafe_interface_files_with_metadata,
     measure_stage2_coverage, render_unsafe_package_files, validate_unsafe_supports,
     windows_relative_path_key,
 };
+pub use javascript::layout::{canonical_module_file_path, canonical_module_path};
 pub use javascript::render::ComGeneratedOutput;
-
-fn module_path(namespace: &str, name: &str) -> String {
-    let namespace = crate::codegen::javascript_layout::canonical_namespace_path(namespace);
-    if namespace.is_empty() {
-        name.to_string()
-    } else {
-        format!("{namespace}/{name}")
-    }
-}
-
-pub fn canonical_module_path(namespace: &str, name: &str) -> Result<String, String> {
-    let path = module_path(namespace, name);
-    windows_relative_path_key(&path)?;
-    if path.split('/').next() == Some("unsafe") {
-        return Err(format!(
-            "Classic-COM module `{namespace}.{name}` collides with the reserved unsafe package"
-        ));
-    }
-    Ok(path)
-}
-
-pub fn canonical_module_file_path(
-    namespace: &str,
-    name: &str,
-    extension: &str,
-) -> Result<String, String> {
-    let module = canonical_module_path(namespace, name)?;
-    let path = format!("{module}.{extension}");
-    windows_relative_path_key(&path)?;
-    Ok(path)
-}
-
-pub(in crate::codegen::com) fn relative_module_specifier(
-    from_namespace: &str,
-    from_name: &str,
-    to_namespace: &str,
-    to_name: &str,
-) -> String {
-    let from = module_path(from_namespace, from_name);
-    let to = module_path(to_namespace, to_name);
-    let mut from_segments = from.split('/').collect::<Vec<_>>();
-    from_segments.pop();
-    let to_segments = to.split('/').collect::<Vec<_>>();
-    let common = from_segments
-        .iter()
-        .zip(&to_segments)
-        .take_while(|(left, right)| left == right)
-        .count();
-    let mut segments = vec![".."; from_segments.len() - common];
-    segments.extend(to_segments[common..].iter().copied());
-    let path = segments.join("/");
-    if path.starts_with("../") {
-        format!("{path}.js")
-    } else {
-        format!("./{path}.js")
-    }
-}
-
-pub(in crate::codegen::com) fn canonical_namespace_depth(namespace: &str) -> usize {
-    let path = crate::codegen::javascript_layout::canonical_namespace_path(namespace);
-    if path.is_empty() {
-        0
-    } else {
-        path.split('/').count()
-    }
-}
-
-pub(in crate::codegen::com) fn rebase_runtime_import(
-    import_name: String,
-    parent_depth: usize,
-) -> String {
-    if !import_name.starts_with('.') || parent_depth == 0 {
-        return import_name;
-    }
-    let prefix = "../".repeat(parent_depth);
-    if let Some(import_name) = import_name.strip_prefix("./") {
-        format!("{prefix}{import_name}")
-    } else {
-        format!("{prefix}{import_name}")
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SafeCleanupAvailability {
@@ -110,11 +33,9 @@ pub enum SafeCleanupAvailability {
     StandardSupported,
 }
 
-pub fn safe_interface_cleanup_availability(
-    meta: &ComInterfaceMeta,
-    winmd_paths: &str,
-) -> Result<SafeCleanupAvailability, String> {
-    let projected = project::project_com_interface(meta, winmd_paths)?;
+pub(in crate::codegen::com) fn safe_cleanup_availability_of(
+    projected: &ir::ProjectedComInterface,
+) -> SafeCleanupAvailability {
     let owns_native_result = projected
         .methods
         .iter()
@@ -128,57 +49,34 @@ pub fn safe_interface_cleanup_availability(
                     | ir::ResultConversion::PlainArray
             )
         });
-    Ok(if owns_native_result {
+    if owns_native_result {
         SafeCleanupAvailability::StandardSupported
     } else {
         SafeCleanupAvailability::NoneRequired
-    })
+    }
+}
+
+pub fn safe_interface_cleanup_availability(
+    meta: &ComInterfaceMeta,
+    winmd_paths: &str,
+) -> Result<SafeCleanupAvailability, String> {
+    let projected = project::project_com_interface(meta, winmd_paths)?;
+    Ok(safe_cleanup_availability_of(&projected))
 }
 
 pub fn generate_com_interface_files(
     meta: &ComInterfaceMeta,
     winmd_paths: &str,
 ) -> Result<ComGeneratedOutput, String> {
-    let projected = project::project_com_interface(meta, winmd_paths)?;
-    let mut output = javascript::render::render_com_interface(&projected)?;
-    let mut pending = enumerator_interface_refs(&projected);
-    let mut generated = std::collections::BTreeSet::from([(
-        meta.interface.namespace.clone(),
-        meta.interface.name.clone(),
-    )]);
-    let mut extras = output
-        .extra_files
-        .drain(..)
-        .collect::<std::collections::BTreeMap<_, _>>();
-    while let Some((namespace, name)) = pending.pop_first() {
-        if !generated.insert((namespace.clone(), name.clone())) {
-            continue;
-        }
+    javascript::generate_com_interface_files_with_optional_session(meta, winmd_paths, None)
+}
 
-        let referenced = crate::com_metadata::parse_com_interface(winmd_paths, &namespace, &name)
-            .ok_or_else(|| {
-            format!("owning array element interface {namespace}.{name} could not be resolved")
-        })?;
-        let projected = project::project_com_interface(&referenced, winmd_paths)
-            .or_else(|_| project::project_com_reference_interface(&referenced))?;
-        pending.extend(enumerator_interface_refs(&projected));
-        let rendered = javascript::render::render_com_interface(&projected)?;
-        insert_extra(
-            &mut extras,
-            canonical_module_file_path(&namespace, &name, "js")?,
-            rendered.js,
-        )?;
-        insert_extra(
-            &mut extras,
-            canonical_module_file_path(&namespace, &name, "d.ts")?,
-            rendered.dts,
-        )?;
-        for (file, content) in rendered.extra_files {
-            insert_extra(&mut extras, file, content)?;
-        }
-    }
-    output.extra_files = extras.into_iter().collect();
-    Ok(output)
+pub fn generate_com_interface_files_with_session(
+    meta: &ComInterfaceMeta,
+    winmd_paths: &str,
+    session: &crate::com_metadata::ComMetadataSession,
+) -> Result<ComGeneratedOutput, String> {
+    javascript::generate_com_interface_files_with_session(meta, winmd_paths, session)
 }
 
 /// Bounded copy facades must never be counted as complete native interfaces.
@@ -195,7 +93,45 @@ pub fn generate_complete_com_interface_files(
     Ok(output)
 }
 
-fn enumerator_interface_refs(
+pub fn generate_complete_com_interface_files_with_session(
+    meta: &ComInterfaceMeta,
+    winmd_paths: &str,
+    session: &crate::com_metadata::ComMetadataSession,
+) -> Result<ComGeneratedOutput, String> {
+    let output = generate_com_interface_files_with_session(meta, winmd_paths, session)?;
+    if crate::com_metadata::borrowed::is_copy_only(meta) {
+        return Err(
+            "Bounded owned-copy projection only; full native interface remains unsupported".into(),
+        );
+    }
+    Ok(output)
+}
+
+pub(in crate::codegen::com) struct SafeInterfaceEvaluation {
+    pub evidence_dependencies: crate::contract_registry::EvidenceDependencies,
+    pub cleanup: SafeCleanupAvailability,
+}
+
+pub(in crate::codegen::com) fn evaluate_complete_js_interface(
+    meta: &ComInterfaceMeta,
+    winmd_paths: &str,
+    session: &crate::com_metadata::ComMetadataSession,
+) -> Result<SafeInterfaceEvaluation, String> {
+    let projected = project::project_com_interface_with_session(meta, winmd_paths, Some(session))?;
+    let _output =
+        javascript::render_projected_interface_closure(&projected, winmd_paths, Some(session))?;
+    if crate::com_metadata::borrowed::is_copy_only(meta) {
+        return Err(
+            "Bounded owned-copy projection only; full native interface remains unsupported".into(),
+        );
+    }
+    Ok(SafeInterfaceEvaluation {
+        cleanup: safe_cleanup_availability_of(&projected),
+        evidence_dependencies: projected.evidence_dependencies,
+    })
+}
+
+pub(in crate::codegen::com) fn enumerator_interface_refs(
     projected: &ir::ProjectedComInterface,
 ) -> std::collections::BTreeSet<(String, String)> {
     let mut refs = std::collections::BTreeSet::new();
@@ -225,25 +161,17 @@ fn enumerator_interface_refs(
     refs
 }
 
-fn insert_extra(
-    extras: &mut std::collections::BTreeMap<String, String>,
-    file: String,
-    content: String,
-) -> Result<(), String> {
-    if let Some(existing) = extras.insert(file.clone(), content.clone())
-        && existing != content
-    {
-        return Err(format!(
-            "EnumeratorNext referenced interface generation produced conflicting `{file}`"
-        ));
-    }
-    Ok(())
-}
-
 pub fn generate_com_coclass_files(
     meta: &ComCoclassMeta,
     winmd_paths: &str,
 ) -> Result<ComGeneratedOutput, String> {
-    let projected = project::project_com_coclass(meta, winmd_paths)?;
-    javascript::render::render_com_coclass(&projected)
+    javascript::generate_com_coclass_files_with_optional_session(meta, winmd_paths, None)
+}
+
+pub fn generate_com_coclass_files_with_session(
+    meta: &ComCoclassMeta,
+    winmd_paths: &str,
+    session: &crate::com_metadata::ComMetadataSession,
+) -> Result<ComGeneratedOutput, String> {
+    javascript::generate_com_coclass_files_with_session(meta, winmd_paths, session)
 }

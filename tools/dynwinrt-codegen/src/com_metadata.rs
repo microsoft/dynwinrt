@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use std::collections::{BTreeSet, HashSet};
+use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 use windows_metadata::{HasAttributes, reader};
@@ -608,6 +609,128 @@ pub struct ComEnumMeta {
     pub is_flags: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ComSessionFile {
+    pub file_name: String,
+    pub sha256: String,
+}
+
+/// Immutable command/session-scoped snapshot of loaded COM `.winmd` files.
+/// Reads each `.winmd` file once into memory and computes BOTH its SHA-256
+/// digest and `reader::Index` from those exact same bytes (no process-global
+/// mutable path/mtime cache).
+pub struct ComMetadataSession {
+    index: reader::Index,
+    files: Vec<ComSessionFile>,
+    sdk_winmd_index: OnceLock<Option<reader::Index>>,
+}
+
+impl ComMetadataSession {
+    pub fn open(winmd_paths: &str) -> Option<Self> {
+        let paths: Vec<&str> = winmd_paths
+            .split(';')
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .collect();
+        if paths.is_empty() {
+            return None;
+        }
+        let mut seen_keys = std::collections::BTreeSet::new();
+        let mut reader_files = Vec::with_capacity(paths.len());
+        let mut files = Vec::with_capacity(paths.len());
+        for path in &paths {
+            let canonical =
+                std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path));
+            let key = if cfg!(windows) {
+                canonical.to_string_lossy().to_ascii_lowercase()
+            } else {
+                canonical.to_string_lossy().into_owned()
+            };
+            if !seen_keys.insert(key) {
+                continue;
+            }
+            let bytes = std::fs::read(&canonical).ok()?;
+            let sha256 = format!("{:X}", Sha256::digest(&bytes));
+            let file_name = canonical
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(path)
+                .to_string();
+            let file = reader::File::new(bytes)?;
+            reader_files.push(file);
+            files.push(ComSessionFile { file_name, sha256 });
+        }
+        if reader_files.is_empty() {
+            return None;
+        }
+        Some(Self {
+            index: reader::Index::new(reader_files),
+            files,
+            sdk_winmd_index: OnceLock::new(),
+        })
+    }
+
+    pub fn from_single_bytes(bytes: Vec<u8>) -> Option<(Self, String)> {
+        Self::from_named_bytes("Windows.Win32.winmd", bytes)
+    }
+
+    pub fn from_named_bytes(
+        file_name: impl Into<String>,
+        bytes: Vec<u8>,
+    ) -> Option<(Self, String)> {
+        let sha256 = format!("{:X}", Sha256::digest(&bytes));
+        let file = reader::File::new(bytes)?;
+        Some((
+            Self {
+                index: reader::Index::new(vec![file]),
+                files: vec![ComSessionFile {
+                    file_name: file_name.into(),
+                    sha256: sha256.clone(),
+                }],
+                sdk_winmd_index: OnceLock::new(),
+            },
+            sha256,
+        ))
+    }
+
+    pub(crate) fn index(&self) -> &reader::Index {
+        &self.index
+    }
+
+    pub(crate) fn files(&self) -> &[ComSessionFile] {
+        &self.files
+    }
+
+    pub fn has_sha256(&self, expected: &str) -> bool {
+        self.files.iter().any(|file| file.sha256 == expected)
+    }
+
+    pub fn has_flat_functions(&self, namespace: &str, class_name: &str) -> bool {
+        self.index.get(namespace, class_name).any(|definition| {
+            definition
+                .methods()
+                .any(|method| method.impl_map().is_some())
+        })
+    }
+
+    pub(crate) fn sdk_winmd_index(&self, winmd_paths: &str) -> Option<&reader::Index> {
+        self.sdk_winmd_index
+            .get_or_init(|| {
+                let sdk_winmd = discover_newest_windows_winmd()?;
+                if winmd_paths
+                    .split(';')
+                    .any(|path| path.eq_ignore_ascii_case(&sdk_winmd))
+                {
+                    return None;
+                }
+                let bytes = std::fs::read(&sdk_winmd).ok()?;
+                let file = reader::File::new(bytes)?;
+                Some(reader::Index::new(vec![file]))
+            })
+            .as_ref()
+    }
+}
+
 pub fn parse_com_interface(
     winmd_paths: &str,
     namespace: &str,
@@ -617,8 +740,71 @@ pub fn parse_com_interface(
     parse_com_interface_from_index(&index, namespace, name)
 }
 
-pub fn parse_com_interface_with_session(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComRequestKind {
+    ClassicComInterface,
+    NonClassicComInterface,
+    ComCoclass,
+    None,
+}
+
+/// Lightweight classifier used during CLI request partitioning to decide whether
+/// a non-`Windows.Win32.*` request targets Classic COM without constructing any
+/// `ComInterfaceMeta` / `ComCoclassMeta` from `MetadataSession`.
+pub fn classify_com_request_with_metadata_session(
     session: &crate::meta::MetadataSession,
+    namespace: &str,
+    name: &str,
+) -> ComRequestKind {
+    let index = session.index();
+    let Some(def) = index.get(namespace, name).next() else {
+        return ComRequestKind::None;
+    };
+    if def
+        .flags()
+        .contains(windows_metadata::TypeAttributes::Interface)
+    {
+        if interface_is_classic_com_candidate(index, namespace, name) {
+            return ComRequestKind::ClassicComInterface;
+        }
+        let has_com_base_chain =
+            resolve_com_base_chain(namespace, name, |current_namespace, current_name| {
+                let current_def = index.get(current_namespace, current_name).next()?;
+                current_def
+                    .interface_impls()
+                    .map(|implementation| match implementation.interface(&[]) {
+                        windows_metadata::Type::Name(name) => {
+                            let method_count =
+                                if matches!(name.name.as_str(), "IUnknown" | "IInspectable") {
+                                    0
+                                } else {
+                                    index
+                                        .get(&name.namespace, &name.name)
+                                        .next()?
+                                        .methods()
+                                        .count()
+                                };
+                            Some((name.namespace, name.name, method_count))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .is_some();
+        return if has_com_base_chain {
+            ComRequestKind::NonClassicComInterface
+        } else {
+            ComRequestKind::None
+        };
+    }
+    if is_com_coclass(&def) {
+        return ComRequestKind::ComCoclass;
+    }
+    ComRequestKind::None
+}
+
+pub fn parse_com_interface_with_com_session(
+    session: &ComMetadataSession,
     namespace: &str,
     name: &str,
 ) -> Option<ComInterfaceMeta> {
@@ -627,14 +813,22 @@ pub fn parse_com_interface_with_session(
 
 pub fn parse_all_com_interfaces(winmd_paths: &str) -> Option<Vec<ComInterfaceMeta>> {
     let index = crate::meta::load_index(winmd_paths)?;
-    Some(
-        index
-            .all()
-            .filter_map(|definition| {
-                parse_com_interface_from_index(&index, definition.namespace(), definition.name())
-            })
-            .collect(),
-    )
+    Some(parse_all_com_interfaces_from_index(&index))
+}
+
+pub fn parse_all_com_interfaces_with_com_session(
+    session: &ComMetadataSession,
+) -> Vec<ComInterfaceMeta> {
+    parse_all_com_interfaces_from_index(session.index())
+}
+
+fn parse_all_com_interfaces_from_index(index: &reader::Index) -> Vec<ComInterfaceMeta> {
+    index
+        .all()
+        .filter_map(|definition| {
+            parse_com_interface_from_index(index, definition.namespace(), definition.name())
+        })
+        .collect()
 }
 
 pub fn parse_com_coclass(
@@ -648,8 +842,8 @@ pub fn parse_com_coclass(
     parse_com_coclass_from_index(&index, namespace, name)
 }
 
-pub fn parse_com_coclass_with_session(
-    session: &crate::meta::MetadataSession,
+pub fn parse_com_coclass_with_com_session(
+    session: &ComMetadataSession,
     namespace: &str,
     name: &str,
 ) -> Result<Option<ComCoclassMeta>, String> {
@@ -916,6 +1110,39 @@ fn parse_com_coclass_from_index(
                 .filter(|interface| interface.is_iunknown_rooted)
         })
         .collect::<Vec<_>>();
+    if associated_interfaces.is_empty() {
+        // Win32Metadata omits InterfaceImpl rows on coclasses and uses ANSI/Unicode
+        // sibling interfaces (for example `IShellLinkA` / `IShellLinkW` for `ShellLink`).
+        // Fall back to the Unicode `W` family only when metadata proves BOTH exact
+        // `I<Name>A` and exact `I<Name>W` IUnknown-rooted interfaces exist in the same namespace.
+        let ansi_sibling = format!("I{name}A");
+        let wide_base = format!("I{name}W");
+        let has_exact_iunknown = |iface_name: &str| {
+            index.get(namespace, iface_name).any(|candidate| {
+                candidate
+                    .flags()
+                    .contains(windows_metadata::TypeAttributes::Interface)
+                    && parse_com_interface_from_index(index, namespace, candidate.name())
+                        .is_some_and(|interface| interface.is_iunknown_rooted)
+            })
+        };
+        if has_exact_iunknown(&ansi_sibling) && has_exact_iunknown(&wide_base) {
+            associated_interfaces = index
+                .all()
+                .filter(|candidate| {
+                    candidate.namespace() == namespace
+                        && candidate
+                            .flags()
+                            .contains(windows_metadata::TypeAttributes::Interface)
+                        && unicode_pair_coclass_match(candidate.name(), &wide_base)
+                })
+                .filter_map(|candidate| {
+                    parse_com_interface_from_index(index, namespace, candidate.name())
+                        .filter(|interface| interface.is_iunknown_rooted)
+                })
+                .collect::<Vec<_>>();
+        }
+    }
     associated_interfaces.sort_by(|left, right| {
         left.own_methods_start
             .cmp(&right.own_methods_start)
@@ -933,6 +1160,12 @@ fn parse_com_coclass_from_index(
         primary_interface,
         associated_interfaces,
     }))
+}
+
+fn unicode_pair_coclass_match(interface_name: &str, wide_base: &str) -> bool {
+    interface_name
+        .strip_prefix(wide_base)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn select_primary_coclass_interface(
@@ -4273,6 +4506,17 @@ fn map_com_type(typ: &windows_metadata::Type, index: &reader::Index) -> TypeMeta
                     };
                 }
             }
+            if name.namespace.is_empty() && name.generics.is_empty() {
+                // Nested Win32 structs/unions (e.g. `_Anonymous_e__Union`) have an empty
+                // namespace in ECMA-335 metadata and are absent from top-level `index.get`.
+                // `map_raw_com_type` resolves nested layouts directly; return the identical
+                // fallback `TypeMeta` here without triggering noisy WinRT stderr warnings.
+                return TypeMeta::Interface {
+                    namespace: String::new(),
+                    name: name.name.clone(),
+                    iid: String::new(),
+                };
+            }
             crate::meta::map_winmd_type_with_generics(typ, index, &[])
         }
         _ => crate::meta::map_winmd_type_with_generics(typ, index, &[]),
@@ -4574,6 +4818,24 @@ pub fn find_runtime_class_default_iid(
     simple_name: &str,
 ) -> Option<(String, String, String)> {
     let index = crate::meta::load_index(winmd_paths)?;
+    find_runtime_class_default_iid_from_index(&index, simple_name)
+}
+
+pub fn find_runtime_class_default_iid_with_com_session(
+    session: &ComMetadataSession,
+    winmd_paths: &str,
+    simple_name: &str,
+) -> Option<(String, String, String)> {
+    find_runtime_class_default_iid_from_index(session.index(), simple_name).or_else(|| {
+        let sdk = session.sdk_winmd_index(winmd_paths)?;
+        find_runtime_class_default_iid_from_index(sdk, simple_name)
+    })
+}
+
+fn find_runtime_class_default_iid_from_index(
+    index: &reader::Index,
+    simple_name: &str,
+) -> Option<(String, String, String)> {
     let mut found = None;
     let mut collision = false;
     for def in index.all() {
@@ -5458,6 +5720,142 @@ mod tests {
 
         let error = select_primary_coclass_interface("Tests", "Thing", &interfaces).unwrap_err();
         assert!(error.contains("multiple unrelated"));
+    }
+
+    #[test]
+    fn unicode_pair_coclass_fallback_requires_exact_ansi_and_wide_interfaces() {
+        use windows_metadata::{
+            MethodCallAttributes, Signature, Type, TypeAttributes, Value, writer,
+        };
+
+        let build_winmd = |include_exact_w: bool| {
+            let mut file = writer::File::new("UnicodePairTest");
+            let value_type = file.TypeRef("System", "ValueType");
+            let guid_attr = file.TypeRef("Windows.Win32.Foundation.Metadata", "GuidAttribute");
+            let guid_ctor = file.MemberRef(
+                ".ctor",
+                &Signature {
+                    flags: MethodCallAttributes::HASTHIS,
+                    return_type: Type::Void,
+                    types: vec![
+                        Type::U32,
+                        Type::U16,
+                        Type::U16,
+                        Type::U8,
+                        Type::U8,
+                        Type::U8,
+                        Type::U8,
+                        Type::U8,
+                        Type::U8,
+                        Type::U8,
+                        Type::U8,
+                    ],
+                },
+                writer::MemberRefParent::TypeRef(guid_attr),
+            );
+            let add_guid = |file: &mut writer::File, def: writer::HasAttribute, id: u32| {
+                file.Attribute(
+                    def,
+                    writer::AttributeType::MemberRef(guid_ctor),
+                    &[
+                        Value::U32(id),
+                        Value::U16(0x1111),
+                        Value::U16(0x2222),
+                        Value::U8(0x33),
+                        Value::U8(0x44),
+                        Value::U8(1),
+                        Value::U8(2),
+                        Value::U8(3),
+                        Value::U8(4),
+                        Value::U8(5),
+                        Value::U8(6),
+                    ]
+                    .into_iter()
+                    .map(|value| (String::new(), value))
+                    .collect::<Vec<_>>(),
+                );
+            };
+
+            let iunknown = file.TypeDef(
+                "Windows.Win32.System.Com",
+                "IUnknown",
+                writer::TypeDefOrRef::default(),
+                TypeAttributes::Public | TypeAttributes::Abstract | TypeAttributes::Interface,
+            );
+            add_guid(&mut file, writer::HasAttribute::TypeDef(iunknown), 0);
+
+            let coclass = file.TypeDef(
+                "Tests.Shell",
+                "PairLink",
+                writer::TypeDefOrRef::TypeRef(value_type),
+                TypeAttributes::Public | TypeAttributes::SequentialLayout,
+            );
+            add_guid(&mut file, writer::HasAttribute::TypeDef(coclass), 0x100);
+
+            let iunknown_ty = Type::named("Windows.Win32.System.Com", "IUnknown");
+            let iface_a = file.TypeDef(
+                "Tests.Shell",
+                "IPairLinkA",
+                writer::TypeDefOrRef::default(),
+                TypeAttributes::Public | TypeAttributes::Abstract | TypeAttributes::Interface,
+            );
+            add_guid(&mut file, writer::HasAttribute::TypeDef(iface_a), 0x101);
+            file.InterfaceImpl(iface_a, &iunknown_ty);
+
+            if include_exact_w {
+                let iface_w = file.TypeDef(
+                    "Tests.Shell",
+                    "IPairLinkW",
+                    writer::TypeDefOrRef::default(),
+                    TypeAttributes::Public | TypeAttributes::Abstract | TypeAttributes::Interface,
+                );
+                add_guid(&mut file, writer::HasAttribute::TypeDef(iface_w), 0x102);
+                file.InterfaceImpl(iface_w, &iunknown_ty);
+
+                let iface_w2 = file.TypeDef(
+                    "Tests.Shell",
+                    "IPairLinkW2",
+                    writer::TypeDefOrRef::default(),
+                    TypeAttributes::Public | TypeAttributes::Abstract | TypeAttributes::Interface,
+                );
+                add_guid(&mut file, writer::HasAttribute::TypeDef(iface_w2), 0x103);
+                file.InterfaceImpl(iface_w2, &Type::named("Tests.Shell", "IPairLinkW"));
+            } else {
+                // Only IPairLinkA + IPairLinkW2 (no exact IPairLinkW): must fail closed.
+                let iface_w2 = file.TypeDef(
+                    "Tests.Shell",
+                    "IPairLinkW2",
+                    writer::TypeDefOrRef::default(),
+                    TypeAttributes::Public | TypeAttributes::Abstract | TypeAttributes::Interface,
+                );
+                add_guid(&mut file, writer::HasAttribute::TypeDef(iface_w2), 0x103);
+                file.InterfaceImpl(iface_w2, &iunknown_ty);
+            }
+
+            file.into_stream()
+        };
+
+        // Missing exact IPairLinkW must NOT match via IPairLinkW2 alone.
+        let bytes_missing_w = build_winmd(false);
+        let (session_missing_w, hash_missing_w) =
+            ComMetadataSession::from_single_bytes(bytes_missing_w.clone()).unwrap();
+        assert!(session_missing_w.has_sha256(&hash_missing_w));
+        let err = parse_com_coclass_with_com_session(&session_missing_w, "Tests.Shell", "PairLink")
+            .unwrap_err();
+        assert!(err.contains("has no safely associated"), "{err}");
+
+        // Exact IPairLinkA + IPairLinkW allows collecting the W family (including IPairLinkW2).
+        let bytes_with_w = build_winmd(true);
+        let (session_with_w, hash_with_w) =
+            ComMetadataSession::from_single_bytes(bytes_with_w).unwrap();
+        assert_ne!(hash_missing_w, hash_with_w);
+        assert!(session_with_w.has_sha256(&hash_with_w));
+        assert!(!session_with_w.has_sha256(&hash_missing_w));
+        let coclass =
+            parse_com_coclass_with_com_session(&session_with_w, "Tests.Shell", "PairLink")
+                .unwrap()
+                .expect("PairLink must resolve when exact IPairLinkA and IPairLinkW both exist");
+        assert_eq!(coclass.primary_interface.interface.name, "IPairLinkW2");
     }
 
     #[test]

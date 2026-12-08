@@ -229,6 +229,17 @@ impl OperationId {
             Self::ReplaceCopy => "replaceCopy",
         }
     }
+
+    pub fn snake_name(self) -> &'static str {
+        match self {
+            Self::WriteFramesCopy => "write_frames_copy",
+            Self::WriteSilence => "write_silence",
+            Self::ReadPacketCopy => "read_packet_copy",
+            Self::ReadLockedBgra8Copy => "read_locked_bgra8_copy",
+            Self::ReadCopy => "read_copy",
+            Self::ReplaceCopy => "replace_copy",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
