@@ -110,10 +110,10 @@ impl MetadataTable {
                 Ok(format!("enum({};{})", name, underlying))
             }
             TypeKind::Struct(idx) => {
-                let entry = &self.structs.read().unwrap()[idx as usize];
-                let name = &entry.name;
-                let field_sigs: crate::result::Result<Vec<String>> = entry
-                    .field_kinds
+                // Extract and release the structs read lock before recursing into
+                // nested struct fields so Windows SRWLOCK cannot self-deadlock.
+                let (name, field_kinds) = self.get_struct_name_and_fields(idx);
+                let field_sigs: crate::result::Result<Vec<String>> = field_kinds
                     .iter()
                     .map(|k| self.try_signature_string_kind_impl(*k, false))
                     .collect();

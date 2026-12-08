@@ -318,6 +318,18 @@ impl MetadataTable {
         }
     }
 
+    pub(crate) fn get_struct_name_and_fields(&self, id: u32) -> (String, Vec<TypeKind>) {
+        let structs = self.structs.read().unwrap();
+        let entry = &structs[id as usize];
+        (entry.name.clone(), entry.field_kinds.clone())
+    }
+
+    pub(crate) fn get_struct_fields(&self, id: u32) -> Vec<TypeKind> {
+        self.structs.read().unwrap()[id as usize]
+            .field_kinds
+            .clone()
+    }
+
     pub(crate) fn field_kind(&self, kind: TypeKind, index: usize) -> TypeKind {
         match kind {
             TypeKind::Struct(id) => self.structs.read().unwrap()[id as usize].field_kinds[index],
@@ -331,9 +343,10 @@ impl MetadataTable {
         }
         match kind {
             TypeKind::Struct(id) => {
-                let structs = self.structs.read().unwrap();
-                let field_types: Vec<libffi::middle::Type> = structs[id as usize]
-                    .field_kinds
+                // Clone field kinds and release the structs read lock before recursing
+                // so nested structs never re-acquire Windows SRWLOCK recursively.
+                let field_kinds = self.get_struct_fields(id);
+                let field_types: Vec<libffi::middle::Type> = field_kinds
                     .iter()
                     .map(|f| self.libffi_type_kind(*f))
                     .collect();

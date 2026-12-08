@@ -150,3 +150,64 @@ fn concurrent_registration_deduplicates_only_by_iid() {
             .all(|entry| entry.method_indices.len() == 1)
     );
 }
+
+#[test]
+fn concurrent_nested_struct_queries_and_struct_writes_do_not_deadlock() {
+    let table = MetadataTable::new();
+    let level0 = table.struct_type("Test.Deadlock.L0", &[table.i32_type(), table.f64_type()]);
+    let level1 = table.struct_type("Test.Deadlock.L1", &[level0.clone(), table.hstring()]);
+    let level2 = table.struct_type(
+        "Test.Deadlock.L2",
+        &[level1.clone(), level0.clone(), table.u64_type()],
+    );
+    let level3 = table.struct_type(
+        "Test.Deadlock.L3",
+        &[level2.clone(), level1.clone(), table.guid_type()],
+    );
+
+    let expected_sig = level3.signature_string();
+    let expected_iid = table.compute_parameterized_iid(&IVECTOR, &[level3.kind()]);
+    let barrier = Arc::new(Barrier::new(8));
+    let mut handles = Vec::new();
+
+    for _ in 0..4 {
+        let table = Arc::clone(&table);
+        let barrier = Arc::clone(&barrier);
+        let level3 = level3.clone();
+        let expected_sig = expected_sig.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..500 {
+                assert_eq!(level3.signature_string(), expected_sig);
+                assert_eq!(
+                    table.compute_parameterized_iid(&IVECTOR, &[level3.kind()]),
+                    expected_iid
+                );
+                let _ = table.libffi_type_kind(level3.kind());
+            }
+        }));
+    }
+
+    for writer_id in 0..4 {
+        let table = Arc::clone(&table);
+        let barrier = Arc::clone(&barrier);
+        let level2 = level2.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for iteration in 0..250 {
+                let name = format!("Test.Deadlock.Writer{writer_id}_{iteration}");
+                let created = table.struct_type(&name, &[level2.clone(), table.u32_type()]);
+                assert!(
+                    created
+                        .signature_string()
+                        .starts_with(&format!("struct({name};"))
+                );
+                let _ = table.libffi_type_kind(created.kind());
+            }
+        }));
+    }
+
+    for handle in handles {
+        handle.join().unwrap();
+    }
+}
