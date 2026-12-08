@@ -472,6 +472,29 @@ pub fn get_winappsdk_resource_pri_path(env: Env) -> napi::Result<String> {
     .map_err(|e| crate::winrt_error::throw_windows_with_message(env, &e, e.to_string()))
 }
 
+/// Register a directory to search when resolving regfree WinRT component DLLs
+/// via `DllGetActivationFactory` fallback.
+///
+/// Registration is process-wide, idempotent (canonical case-insensitive
+/// deduplication), and irreversible for the process lifetime. The path must
+/// name an existing directory on the real filesystem (unpack DLLs out of any
+/// Electron `.asar` archive before registering).
+#[napi]
+pub fn add_component_dll_directory(env: Env, path: String) -> napi::Result<()> {
+  dynwinrt::add_component_dll_directory(&path)
+    .map_err(|e| crate::winrt_error::throw_windows(env, e))
+}
+
+/// Return a snapshot of registered custom WinRT component DLL search
+/// directories in registration order.
+#[napi]
+pub fn component_dll_directories() -> Vec<String> {
+  dynwinrt::component_dll_directories()
+    .into_iter()
+    .map(|dir| dir.to_string_lossy().into_owned())
+    .collect()
+}
+
 fn ro_init_type(apartment_type: Option<i32>) -> (windows::Win32::System::WinRT::RO_INIT_TYPE, i32) {
   use windows::Win32::System::WinRT::{
     RO_INIT_MULTITHREADED as WIN_RO_INIT_MTA, RO_INIT_SINGLETHREADED as WIN_RO_INIT_STA,

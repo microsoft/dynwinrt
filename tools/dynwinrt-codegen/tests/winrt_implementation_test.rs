@@ -255,9 +255,11 @@ fn implementation_renderers_preserve_abi_order_and_emit_typed_named_results() {
     assert!(pyi.contains("def transform(self, values: list[int], buffer_capacity: int) -> IContractImplementationTransformResult"), "{pyi}");
     assert!(pyi.contains("class IContractImplementationTransformResult(TypedDict):\n    label: str\n    buffer: list[int]\n    result: bool"));
     assert!(js.contains("bufferCapacity") || dts.contains("bufferCapacity"));
+    let js_lifetime = javascript::lifetime::LIFETIME_MODULE_JS;
     let runtime = python::generate_runtime_support_module();
     assert!(
-        js.contains("FillArray result must match capacity")
+        !js.contains("function __implementationCheck(")
+            && js_lifetime.contains("FillArray result must match capacity")
             && runtime.contains("FillArray result must match capacity")
     );
     assert!(dts.contains("private constructor();"));
@@ -267,10 +269,9 @@ fn implementation_renderers_preserve_abi_order_and_emit_typed_named_results() {
             "def from_implementation(cls, owner: DynWinRTImplementation | DynWinRTImplementationHandle[object]) -> IContract: ..."
         )
     );
-    assert!(js.contains("const value = owner.toValue();"));
-    assert!(
-        js.contains("return this.from(value);\n        } finally {\n            value.release();")
-    );
+    assert!(js.contains("(__get_impl()).fromOwner(DynWinRtImplementation, DynWinRtImplementationHandle, this, owner);"));
+    assert!(js_lifetime.contains("const value = owner.toValue();"));
+    assert!(js_lifetime.contains("return iface.from(value);\n} finally {\nvalue.release();"));
     assert!(
         py.contains("class IContract(_ImplementableInterfaceBase):"),
         "{py}"
@@ -315,7 +316,7 @@ fn implementation_result_names_are_chosen_once_before_language_naming() {
         pyi.contains("    result: int\n    result_: int\n    result__: bool"),
         "{pyi}"
     );
-    assert!(js.contains("__implementationField(result, \"result__\""));
+    assert!(js.contains("__impl.field(result, \"result__\""));
     assert!(py.contains("_implementation_field(result, \"result__\""));
 }
 
@@ -367,7 +368,7 @@ fn implementation_invalid_contracts_keep_outbound_generation_and_reject_factorie
         assert!(js.contains("class IContract") && py.contains("class IContract"));
         assert!(dts.contains("handlers: never") && !pyi.contains("def implement("));
         assert!(
-            !js.contains("DynWinRtImplementationHandle.create")
+            !js.contains("(__get_impl()).implement(")
                 && !py.contains("DynWinRTImplementationHandle._create")
         );
     }
@@ -391,7 +392,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
         assert_eq!(iface.methods[0].vtable_index, 6);
         let [js, dts, py, pyi] = generated(iface);
         assert!(
-            js.contains("DynWinRtImplementationHandle.create")
+            js.contains("(__get_impl()).implement(")
                 && py.contains("_ImplementableInterfaceBase")
                 && py.contains("_dynwinrt_impl_spec ="),
             "{js}\n{py}"
@@ -434,7 +435,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
     }));
     let [js, _, py, _] = generated(&reader);
     assert!(
-        js.contains("addOutFill") && js.contains("DynWinRtImplementationHandle.create"),
+        js.contains("addOutFill") && js.contains("(__get_impl()).implement("),
         "{js}"
     );
     assert!(
@@ -447,8 +448,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
         .unwrap();
     let [js, _, py, _] = generated(properties);
     assert!(
-        js.contains("DynWinRtArray.fromObjectValues")
-            && js.contains("DynWinRtImplementationHandle.create")
+        js.contains("DynWinRtArray.fromObjectValues") && js.contains("(__get_impl()).implement(")
     );
     assert!(
         py.contains("DynWinRTArray.from_object_values")
@@ -464,10 +464,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
                 .any(|param| param.direction == ParamDirection::Out)
     }));
     let [js, dts, py, pyi] = generated(&transform);
-    assert!(
-        js.contains("DynWinRtImplementationHandle.create")
-            && py.contains("_ImplementableInterfaceBase")
-    );
+    assert!(js.contains("(__get_impl()).implement(") && py.contains("_ImplementableInterfaceBase"));
     assert!(dts.contains("result: boolean") && pyi.contains("result: bool"));
     let streams = meta::parse_interfaces(winmd, "Windows.Storage.Streams");
     let random_access = streams
@@ -490,10 +487,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
             .any(|method| method.name == "ReadAsync" || method.name == "WriteAsync")
     );
     let [js, dts, py, pyi] = generated(random_access);
-    assert!(
-        js.contains("DynWinRtImplementationHandle.create")
-            && py.contains("_ImplementableInterfaceBase")
-    );
+    assert!(js.contains("(__get_impl()).implement(") && py.contains("_ImplementableInterfaceBase"));
     assert!(dts.contains("Required QI views") && pyi.contains("Required QI views"));
     for iid in [
         "905a0fe2-bc53-11df-8c49-001e4fc686da",
@@ -577,13 +571,9 @@ const runtime = { DynWinRtValue: Value, DynWinRtType: Type, DynWinRtMethodSig: S
 const handleModule = { exports: {} };
 new Function('require', 'module', payload.handle)(() => runtime, handleModule);
 runtime.DynWinRtImplementationHandle = handleModule.exports.DynWinRtImplementationHandle;
-const lifetime = {
-    trackProjectedValue: value => value,
-    castProjectedValueBorrowed: (value, iid) => value.cast(iid),
-    castProjectedValueOwned: (value, iid) => { const p = value.cast(iid); if (p !== value) value.release(); return p; },
-    withoutProjectedLifetimeScope: fn => fn(),
-    releaseProjected,
-};
+const lifetimeModule = { exports: {} };
+new Function('require', 'module', 'exports', payload.lifetime)(require, lifetimeModule, lifetimeModule.exports);
+const lifetime = lifetimeModule.exports;
 const moduleObject = { exports: {} };
 new Function('require', 'module', 'exports', input)((name) => name === 'node:util' ? require(name) : name === './lifetime.js' ? lifetime : runtime, moduleObject, moduleObject.exports);
 const IContract = moduleObject.exports.IContract;
@@ -679,6 +669,7 @@ console.log('JavaScript projection assertions passed');
         &serde_json::json!({
             "code": js,
             "handle": include_str!("../../../bindings/js/runtime/winrt-implementation.cjs"),
+            "lifetime": javascript::lifetime::LIFETIME_MODULE_JS,
         })
         .to_string(),
     );
@@ -712,7 +703,11 @@ fn implementation_javascript_handler_lookup_excludes_builtin_prototypes() {
     });
     let script = r#"
 const assert = require('node:assert/strict');
-const sources = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const payload = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const sources = payload.sources;
+const lifetimeModule = { exports: {} };
+new Function('require', 'module', 'exports', payload.lifetime)(require, lifetimeModule, lifetimeModule.exports);
+const lifetime = lifetimeModule.exports;
 let plansCreated = 0;
 class Signature { addOut() { return this; } }
 class Value { static hstring(value) { return value; } }
@@ -725,7 +720,7 @@ const runtime = {
 };
 for (const { name, source } of sources) {
     const module = { exports: {} };
-    new Function('require', 'module', 'exports', source)(() => runtime, module, module.exports);
+    new Function('require', 'module', 'exports', source)((id) => id === './lifetime.js' ? lifetime : runtime, module, module.exports);
     const Interface = module.exports[name];
     const before = plansCreated;
     assert.throws(() => Interface.implementation({}), /missing synchronous handler toString/);
@@ -756,7 +751,11 @@ console.log('prototype validation passed');
         run(
             "node",
             &["-e", script],
-            &serde_json::to_string(&sources).unwrap()
+            &serde_json::json!({
+                "sources": sources,
+                "lifetime": javascript::lifetime::LIFETIME_MODULE_JS,
+            })
+            .to_string()
         )
         .contains("prototype validation passed")
     );
@@ -1174,7 +1173,11 @@ fn implementation_cli_emits_background_instance_public_views() {
     assert!(
         artifacts[0]
             .0
-            .contains("} finally {\n            value.release();")
+            .contains("(__get_impl()).fromOwner(DynWinRtImplementation, DynWinRtImplementationHandle, this, owner);")
+    );
+    assert!(
+        javascript::lifetime::LIFETIME_MODULE_JS
+            .contains("return iface.from(value);\n} finally {\nvalue.release();")
     );
     assert!(artifacts[0].1.contains("private constructor();"));
     assert!(artifacts[0].1.contains(

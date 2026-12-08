@@ -71,6 +71,7 @@ package.
 | `--no-pyi` | With `--lang py`, omit `.pyi` files and `py.typed`. |
 | `--winappsdk-version MAJOR.MINOR` | Stable Windows App SDK product version, such as `2.5`, not a NuGet servicing version. Requires `--winappsdk-bootstrap-path`. |
 | `--winappsdk-bootstrap-path PATH` | Bootstrap DLL file or recursively searched directory; repeat for multiple inputs. Requires `--winappsdk-version`. |
+| `--native-dll-path PATH` | Third-party WinRT component DLL file or recursively searched directory to bundle into generated Python or JavaScript packages; repeat for multiple inputs. |
 
 ### Examples
 
@@ -253,10 +254,32 @@ the complete Windows App Runtime; matching Runtime deployment is still required.
 This feature does not implement MSIX/sparse-identity or self-contained deployment.
 
 Integrators must check `dynwinrt-codegen capabilities` for
-`python.winappsdk-bootstrap-config` or `javascript.winappsdk-bootstrap-config`
+`python.winappsdk-bootstrap-config`, `javascript.winappsdk-bootstrap-config`,
+`python.native-dll-bundle`, or `javascript.native-dll-bundle`
 before passing these options. Older published generators, including rc23, do not
 support them. Use the matching runtime version; local source builds are not a
 published upgrade.
+
+### Bundling custom WinRT component DLLs
+
+Use `--native-dll-path PATH` (repeatable; file or directory searched recursively
+without following links) with `--lang py` or `--lang js` to package x64/ARM64
+regfree WinRT component DLLs into `_native/components/<arch>/` alongside
+SHA-256 manifests (`_native_dlls.json`) and automatic registration hooks
+(`_native_dlls.py` for Python, `_native_dlls.cjs` for JavaScript). `--native-dll-path`
+requires WinRT output and fails closed on Classic COM-only or flat Win32-only
+generation. Generated JavaScript registrars resolve real Electron `.asar`
+archive paths to `<archive>.asar.unpacked` automatically (without breaking
+ordinary directories named `*.asar`) and fail closed on missing, unpacked-missing,
+or tampered DLLs. When bundling a DLL-carrying generated JavaScript package with
+esbuild, Vite, Rollup, or webpack, externalize the generated package
+(recommended, and required for Node ESM bundles because bundling generated CJS
+into ESM fails on `require()` / `__dirname`); for Node CJS bundles you may
+alternatively copy its `_native/` directory next to the emitted bundle. Pure-JS
+generated WinRT packages without bundled DLLs can be bundled directly into Node
+CJS bundles while externalizing `@microsoft/dynwinrt`. When combined with
+`--winappsdk-bootstrap-path`, the target architecture set is the intersection of
+both bundles (disjoint architectures fail closed).
 
 ## Generated output
 

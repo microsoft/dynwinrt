@@ -6,6 +6,7 @@
 const { createHash } = require('node:crypto')
 const { readFileSync, statSync } = require('node:fs')
 const { dirname, isAbsolute, join, resolve } = require('node:path')
+const { resolveUnpackedFile } = require('./asar.cjs')
 
 const configurations = new Map()
 const dllName = 'Microsoft.WindowsAppRuntime.Bootstrap.dll'
@@ -101,14 +102,22 @@ function resourcePath(config) {
       `Windows App SDK configuration from ${config.source} has no ${process.arch} DLL; install matching bindings`,
     )
   }
-  const path = join(dirname(config.source), '_native', 'winappsdk', process.arch, dllName)
+  const rawPath = join(dirname(config.source), '_native', 'winappsdk', process.arch, dllName)
+  const { path } = resolveUnpackedFile(
+    rawPath,
+    'Generated Windows App SDK bootstrap DLL',
+    '**/_native/winappsdk/**/*.dll',
+  )
   let bytes
   try {
     bytes = readFileSync(path)
   } catch (error) {
     if (error.code !== 'ENOENT') throw error
     throw new Error(
-      `Generated Windows App SDK bootstrap DLL is missing: ${path}. Reinstall the complete generated package.`,
+      `Generated Windows App SDK bootstrap DLL is missing: ${path}. Reinstall the complete generated package. ` +
+        `If you bundled the generated package with a JS bundler (esbuild/Vite/Rollup/webpack), externalize the ` +
+        `generated package (required for Node ESM bundles), or for Node CJS bundles copy its _native/ directory ` +
+        `next to the emitted bundle (${dirname(config.source)}).`,
       { cause: error },
     )
   }
