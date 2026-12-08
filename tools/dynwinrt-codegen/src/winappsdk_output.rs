@@ -11,6 +11,8 @@ use object::{Object, ObjectSection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::output_tx::OutputView;
+
 pub(crate) const MANIFEST: &str = ".dynwinrt-winappsdk.json";
 const CONFIG: &str = "_winappsdk.json";
 const DLL_NAME: &str = "Microsoft.WindowsAppRuntime.Bootstrap.dll";
@@ -466,20 +468,58 @@ fn from_inputs(inputs: Inputs, language: &str, runtime_import: &str) -> Result<B
     })
 }
 
-fn read_manifest(output: &Path) -> Result<Option<Manifest>, String> {
-    let path = output.join(MANIFEST);
-    let metadata = match fs::symlink_metadata(&path) {
+fn read_output_bytes(
+    output: &OutputView<'_>,
+    relative: &str,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    let display = output.display_path(relative);
+    let metadata = output.symlink_metadata(relative).map_err(|error| {
+        format!(
+            "Cannot inspect Bootstrap input {}: {error}",
+            display.display()
+        )
+    })?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > limit {
+        return Err(format!(
+            "Bootstrap input {} must be a nonempty file no larger than {limit} bytes",
+            display.display()
+        ));
+    }
+    let bytes = output
+        .read(relative)
+        .map_err(|error| format!("Cannot read Bootstrap input {}: {error}", display.display()))?;
+    if bytes.is_empty() || bytes.len() as u64 > limit {
+        return Err(format!(
+            "Bootstrap input changed size: {}",
+            display.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_manifest(output: &OutputView<'_>) -> Result<Option<Manifest>, String> {
+    let metadata = match output.symlink_metadata(MANIFEST) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("Cannot inspect {}: {error}", path.display())),
+        Err(error) => {
+            return Err(format!(
+                "Cannot inspect {}: {error}",
+                output.display_path(MANIFEST).display()
+            ));
+        }
     };
     if super::is_link_or_reparse_point(&metadata) || !metadata.is_file() || metadata.len() > 65536 {
         return Err(regeneration_error(
             "Invalid Windows App SDK bundle manifest",
         ));
     }
-    let content =
-        fs::read(&path).map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
+    let content = output.read(MANIFEST).map_err(|error| {
+        format!(
+            "Cannot read {}: {error}",
+            output.display_path(MANIFEST).display()
+        )
+    })?;
     let manifest: Manifest = serde_json::from_slice(&content).map_err(|error| {
         regeneration_error(format!("Invalid Windows App SDK manifest: {error}"))
     })?;
@@ -529,7 +569,7 @@ fn read_manifest(output: &Path) -> Result<Option<Manifest>, String> {
     Ok(Some(manifest))
 }
 
-pub(crate) fn python_platform_tags(output: &Path) -> Result<Vec<String>, String> {
+pub(crate) fn python_platform_tags(output: &OutputView<'_>) -> Result<Vec<String>, String> {
     let Some(manifest) = read_manifest(output)? else {
         return Ok(Vec::new());
     };
@@ -556,16 +596,20 @@ fn valid_hash(hash: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-fn resource_path(output: &Path, language: &str, relative: &str) -> Result<String, String> {
+fn resource_path(
+    output: &OutputView<'_>,
+    language: &str,
+    relative: &str,
+) -> Result<String, String> {
     if language != "py" {
         return Ok(relative.into());
     }
-    let layout = super::python_output_layout(output)?;
+    let layout = super::python_output_layout_view(output)?;
     Ok(format!("src/{}/{relative}", layout.import_name))
 }
 
 fn allowed_files(
-    output: &Path,
+    output: &OutputView<'_>,
     language: &str,
     config: &Configuration,
 ) -> Result<BTreeSet<String>, String> {
@@ -587,7 +631,7 @@ fn allowed_files(
 }
 
 pub(super) fn relocate_python_package(
-    output: &Path,
+    output: &OutputView<'_>,
     previous: &super::PythonOutputLayout,
     layout: &super::PythonOutputLayout,
 ) -> Result<(), String> {
@@ -608,33 +652,39 @@ pub(super) fn relocate_python_package(
             )
         })
         .collect();
-    super::write_file(
-        &output.join(MANIFEST),
+    output.write_str(
+        MANIFEST,
         &format!(
             "{}\n",
             serde_json::to_string_pretty(&manifest)
                 .map_err(|error| format!("Cannot serialize Bootstrap manifest: {error}"))?
         ),
-    )
+    )?;
+    Ok(())
 }
 
-fn inspect_owned_path(output: &Path, relative: &str) -> Result<(), String> {
-    let mut current = output.to_path_buf();
+fn inspect_owned_path(output: &OutputView<'_>, relative: &str) -> Result<(), String> {
+    let mut current = PathBuf::new();
     for component in Path::new(relative).components() {
         if !matches!(component, std::path::Component::Normal(_)) {
             return Err(regeneration_error("Invalid Bootstrap resource path"));
         }
         current.push(component);
-        match fs::symlink_metadata(&current) {
+        match output.symlink_metadata(&current) {
             Ok(metadata) if super::is_link_or_reparse_point(&metadata) => {
                 return Err(regeneration_error(format!(
                     "Windows App SDK resource is linked: {}",
-                    current.display()
+                    output.display_path(&current).display()
                 )));
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("Cannot inspect {}: {error}", current.display())),
+            Err(error) => {
+                return Err(format!(
+                    "Cannot inspect {}: {error}",
+                    output.display_path(&current).display()
+                ));
+            }
         }
     }
     Ok(())
@@ -665,7 +715,7 @@ fn is_npm_package_name(name: &str) -> bool {
 }
 
 pub(crate) fn prepare(
-    output: &Path,
+    output: &OutputView<'_>,
     language: &str,
     runtime_import: &str,
     inputs: Option<Inputs>,
@@ -673,7 +723,7 @@ pub(crate) fn prepare(
     let existing = read_manifest(output)?;
     if language == "py"
         && (inputs.is_some() || existing.is_some())
-        && super::python_output_layout(output)?.import_name == "_dynwinrt_build"
+        && super::python_output_layout_view(output)?.import_name == "_dynwinrt_build"
     {
         return Err("Python Bootstrap output name `_dynwinrt_build` conflicts with the build-only helper; choose a different --output leaf name".into());
     }
@@ -701,7 +751,7 @@ pub(crate) fn prepare(
         .map(|name| resource_path(output, language, name))
         .collect::<Result<Vec<_>, _>>()?
         .iter()
-        .any(|name| super::path_entry_exists(&output.join(name)))
+        .any(|name| output.exists(name))
     {
         return Err(regeneration_error(
             "Windows App SDK bundle artifacts have no ownership manifest",
@@ -716,12 +766,11 @@ pub(crate) fn prepare(
         }
         for (relative, hash) in &manifest.files {
             inspect_owned_path(output, relative)?;
-            let path = output.join(relative);
-            let bytes = read_input(&path, MAX_DLL_SIZE)?;
+            let bytes = read_output_bytes(output, relative, MAX_DLL_SIZE)?;
             if digest(&bytes) != *hash {
                 return Err(regeneration_error(format!(
                     "Windows App SDK generated resource was modified: {}",
-                    path.display()
+                    output.display_path(relative).display()
                 )));
             }
             if relative == &resource_path(output, language, LICENSE)? || relative.ends_with(".dll")
@@ -730,7 +779,7 @@ pub(crate) fn prepare(
                     relative
                         .strip_prefix(&format!(
                             "src/{}/",
-                            super::python_output_layout(output)?.import_name
+                            super::python_output_layout_view(output)?.import_name
                         ))
                         .ok_or("Invalid Python Bootstrap resource prefix")?
                         .to_string()
@@ -765,7 +814,7 @@ pub(crate) fn prepare(
     let prior = read_manifest(output)?;
     for relative in reservations {
         inspect_owned_path(output, &relative)?;
-        if super::path_entry_exists(&output.join(&relative))
+        if output.exists(&relative)
             && !prior
                 .as_ref()
                 .is_some_and(|manifest| manifest.files.contains_key(&relative))
@@ -782,7 +831,7 @@ pub(crate) fn prepare(
     Ok(Some(bundle))
 }
 
-pub(crate) fn owned_files(output: &Path) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn owned_files(output: &OutputView<'_>) -> Result<Vec<PathBuf>, String> {
     Ok(read_manifest(output)?
         .map(|manifest| {
             manifest
@@ -795,7 +844,7 @@ pub(crate) fn owned_files(output: &Path) -> Result<Vec<PathBuf>, String> {
         .unwrap_or_default())
 }
 
-pub(crate) fn owns(output: &Path, relative: &Path) -> Result<bool, String> {
+pub(crate) fn owns(output: &OutputView<'_>, relative: &Path) -> Result<bool, String> {
     Ok(owned_files(output)?.iter().any(|path| path == relative))
 }
 
@@ -804,7 +853,7 @@ impl Bundle {
         self.manifest.configuration.dlls.keys().cloned().collect()
     }
 
-    pub(crate) fn write(mut self, output: &Path, pyi: bool) -> Result<(), String> {
+    pub(crate) fn write(mut self, output: &OutputView<'_>, pyi: bool) -> Result<(), String> {
         self.contents.insert(
             CONFIG.into(),
             format!(
@@ -858,10 +907,9 @@ impl Bundle {
             &self.manifest.configuration,
         )? {
             inspect_owned_path(output, &relative)?;
-            let path = output.join(&relative);
-            match fs::symlink_metadata(&path) {
+            match output.symlink_metadata(&relative) {
                 Ok(_) => {
-                    let bytes = read_input(&path, MAX_DLL_SIZE)?;
+                    let bytes = read_output_bytes(output, &relative, MAX_DLL_SIZE)?;
                     if self.manifest.files.get(&relative) != Some(&digest(&bytes)) {
                         return Err(format!(
                             "Refusing to overwrite Windows App SDK destination `{relative}` \
@@ -870,48 +918,38 @@ impl Bundle {
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("Cannot inspect {}: {error}", path.display())),
+                Err(error) => {
+                    return Err(format!(
+                        "Cannot inspect {}: {error}",
+                        output.display_path(&relative).display()
+                    ));
+                }
             }
         }
         let mut removed_legacy_wheel_hook = false;
         for relative in self.manifest.files.keys() {
             if !self.contents.contains_key(relative) {
-                let path = output.join(relative);
-                match fs::remove_file(&path) {
-                    Ok(()) => {
-                        if relative == "src/_dynwinrt_build/wheel.py" {
-                            removed_legacy_wheel_hook = true;
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(format!("Cannot remove {}: {error}", path.display())),
+                output.remove_file(relative)?;
+                if relative == "src/_dynwinrt_build/wheel.py" {
+                    removed_legacy_wheel_hook = true;
                 }
             }
         }
         if removed_legacy_wheel_hook {
-            let legacy_build_dir = output.join("src").join("_dynwinrt_build");
-            if let Ok(meta) = fs::symlink_metadata(&legacy_build_dir)
-                && !super::is_link_or_reparse_point(&meta)
-                && meta.is_dir()
-            {
-                let _ = fs::remove_dir(&legacy_build_dir);
-            }
+            let _ = output.remove_dir_if_empty("src/_dynwinrt_build");
         }
         for (relative, bytes) in &self.contents {
-            let path = output.join(relative);
-            super::ensure_safe_generated_destination(output, &path)?;
-            fs::write(&path, bytes)
-                .map_err(|error| format!("Cannot write {}: {error}", path.display()))?;
+            output.ensure_safe_destination(relative)?;
+            output.write_bytes(relative, bytes)?;
         }
         self.manifest.files = self
             .contents
             .iter()
             .map(|(path, bytes)| (path.clone(), digest(bytes)))
             .collect();
-        let path = output.join(MANIFEST);
-        super::ensure_safe_generated_destination(output, &path)?;
-        super::write_file(
-            &path,
+        output.ensure_safe_destination(MANIFEST)?;
+        output.write_str(
+            MANIFEST,
             &format!(
                 "{}\n",
                 serde_json::to_string_pretty(&self.manifest)
@@ -919,7 +957,7 @@ impl Bundle {
             ),
         )?;
         if self.manifest.language == "js" {
-            wire_javascript(output, output)?;
+            wire_javascript(output, Path::new(""))?;
             decorate_javascript_package(output, &self.manifest)?;
         }
         Ok(())
@@ -987,9 +1025,9 @@ pub(crate) fn javascript_registration(relative: &Path, text: &str) -> String {
     format!("{}\n", lines.join("\n"))
 }
 
-pub(crate) fn wire_existing_com_files(output: &Path) -> Result<(), String> {
-    let com_root = output.join("com");
-    let Some(manifest) = super::read_com_generation_manifest(&com_root)? else {
+pub(crate) fn wire_existing_com_files(output: &OutputView<'_>) -> Result<(), String> {
+    let com_view = output.scoped("com");
+    let Some(manifest) = super::read_com_generation_manifest_view(&com_view)? else {
         return Ok(());
     };
     let files = manifest.roots.values().flatten().collect::<BTreeSet<_>>();
@@ -1002,13 +1040,16 @@ pub(crate) fn wire_existing_com_files(output: &Path) -> Result<(), String> {
         {
             continue;
         }
-        let path = output.join(&relative);
-        super::ensure_safe_generated_destination(output, &path)?;
-        let text = fs::read_to_string(&path)
-            .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
+        output.ensure_safe_destination(&relative)?;
+        let text = output.read_to_string(&relative).map_err(|error| {
+            format!(
+                "Cannot read {}: {error}",
+                output.display_path(&relative).display()
+            )
+        })?;
         let registered = javascript_registration(&relative, &text);
         if registered != text {
-            super::write_generated_javascript_file(output, &path, &registered)?;
+            super::write_generated_javascript_file_view(output, &relative, &registered)?;
         }
     }
     Ok(())
@@ -1022,46 +1063,57 @@ fn com_path_is_safe(relative: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn wire_javascript(root: &Path, current: &Path) -> Result<(), String> {
-    for entry in fs::read_dir(current)
-        .map_err(|error| format!("Cannot inspect {}: {error}", current.display()))?
-    {
-        let entry = entry.map_err(|error| format!("Cannot inspect generated module: {error}"))?;
-        let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)
-            .map_err(|error| format!("Cannot inspect {}: {error}", path.display()))?;
-        if super::is_link_or_reparse_point(&metadata) {
+fn wire_javascript(output: &OutputView<'_>, current: &Path) -> Result<(), String> {
+    let entries = output.read_dir(current).map_err(|error| {
+        format!(
+            "Cannot inspect {}: {error}",
+            output.display_path(current).display()
+        )
+    })?;
+    for entry in entries {
+        if entry.is_link {
             continue;
         }
-        if metadata.is_dir() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
+        if entry.is_dir {
+            let name = entry.file_name.to_string_lossy();
             if !name.starts_with('.') && !matches!(name.as_ref(), "node_modules" | "_native") {
-                wire_javascript(root, &path)?;
+                wire_javascript(output, &entry.relative_path)?;
             }
             continue;
         }
-        let extension = path.extension().and_then(|extension| extension.to_str());
+        let extension = entry
+            .relative_path
+            .extension()
+            .and_then(|extension| extension.to_str());
         if !matches!(extension, Some("js" | "mjs")) {
             continue;
         }
-        let text = fs::read_to_string(&path)
-            .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
+        let text = output
+            .read_to_string(&entry.relative_path)
+            .map_err(|error| {
+                format!(
+                    "Cannot read {}: {error}",
+                    output.display_path(&entry.relative_path).display()
+                )
+            })?;
         if !text.starts_with("// Generated by dynwinrt-codegen") {
             continue;
         }
-        let registered = javascript_registration(path.strip_prefix(root).unwrap(), &text);
+        let registered = javascript_registration(&entry.relative_path, &text);
         if registered != text {
-            super::write_file(&path, &registered)?;
+            output.write_str(&entry.relative_path, &registered)?;
         }
     }
     Ok(())
 }
 
-fn decorate_javascript_package(output: &Path, manifest: &Manifest) -> Result<(), String> {
-    let path = output.join("package.json");
-    let bytes =
-        fs::read(&path).map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
+fn decorate_javascript_package(output: &OutputView<'_>, manifest: &Manifest) -> Result<(), String> {
+    let bytes = output.read("package.json").map_err(|error| {
+        format!(
+            "Cannot read {}: {error}",
+            output.display_path("package.json").display()
+        )
+    })?;
     let mut package: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("Invalid generated package.json: {error}"))?;
     package["version"] = manifest.generator_version.clone().into();
@@ -1102,14 +1154,15 @@ fn decorate_javascript_package(output: &Path, manifest: &Manifest) -> Result<(),
         }
     }
     package["files"] = serde_json::json!(files);
-    super::write_file(
-        &path,
+    output.write_str(
+        "package.json",
         &format!(
             "{}\n",
             serde_json::to_string_pretty(&TypesFirst(&package))
                 .map_err(|error| format!("Cannot serialize package.json: {error}"))?
         ),
-    )
+    )?;
+    Ok(())
 }
 
 // TypeScript conditional exports must test "types" before runtime conditions.

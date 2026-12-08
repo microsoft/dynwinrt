@@ -5,7 +5,6 @@
 //! canonical root barrel emission, and generated `*Unsafe` package planning.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -13,9 +12,7 @@ use serde::{Deserialize, Serialize};
 use dynwinrt_codegen::codegen::com;
 use dynwinrt_codegen::codegen::typescript;
 
-use crate::{
-    ensure_safe_generated_destination, ensure_safe_generated_parent, is_link_or_reparse_point,
-};
+use crate::output_tx::OutputView;
 
 pub(crate) const COM_MANIFEST_FILE: &str = ".dynwinrt-com-manifest.json";
 pub(crate) const COM_MANIFEST_VERSION: u32 = 6;
@@ -87,17 +84,16 @@ pub(crate) fn insert_planned_com_file(
     Ok(())
 }
 
-pub(crate) fn prepare_com_generation_manifest(
-    com_output_dir: &Path,
+pub(crate) fn prepare_com_generation_manifest_view(
+    com_view: &OutputView<'_>,
     updated_roots: &BTreeMap<String, BTreeSet<String>>,
     planned_files: &BTreeMap<String, String>,
 ) -> Result<ComManifestUpdate, String> {
-    let path = com_output_dir.join(COM_MANIFEST_FILE);
-    let existing_manifest = read_com_generation_manifest(com_output_dir)?;
-    if existing_manifest.is_none() && com_output_dir.join("index.d.ts").is_file() {
+    let existing_manifest = read_com_generation_manifest_view(com_view)?;
+    if existing_manifest.is_none() && com_view.is_file("index.d.ts") {
         return Err(format!(
             "Existing COM bindings in '{}' have no version {} generation manifest; delete and regenerate the complete bindings directory",
-            com_output_dir.display(),
+            com_view.logical_root().display(),
             COM_MANIFEST_VERSION
         ));
     }
@@ -109,7 +105,7 @@ pub(crate) fn prepare_com_generation_manifest(
         return Err(format!(
             "Unsupported COM generation manifest version {} in {}; delete and regenerate the complete bindings directory",
             manifest.version,
-            path.display()
+            com_view.display_path(COM_MANIFEST_FILE).display()
         ));
     }
 
@@ -153,8 +149,7 @@ pub(crate) fn prepare_com_generation_manifest(
                     .join(", ")
             ));
         }
-        let staged_path = com_output_dir.join(retained_path);
-        if !staged_path.is_file() {
+        if !com_view.is_file(retained_path) {
             return Err(format!(
                 "Cannot share planned COM path `{file}` with retained root ownership {}: \
                  staged file is missing",
@@ -165,8 +160,12 @@ pub(crate) fn prepare_com_generation_manifest(
                     .join(", ")
             ));
         }
-        let existing = fs::read(&staged_path)
-            .map_err(|error| format!("Failed to read {}: {error}", staged_path.display()))?;
+        let existing = com_view.read(retained_path).map_err(|error| {
+            format!(
+                "Failed to read {}: {error}",
+                com_view.display_path(retained_path).display()
+            )
+        })?;
         if existing != content.as_bytes() {
             return Err(format!(
                 "Cannot overwrite shared COM path `{file}` owned by {}: planned bytes differ \
@@ -211,7 +210,7 @@ pub(crate) fn prepare_com_generation_manifest(
         if !safe_location || !(stale.ends_with(".js") || stale.ends_with(".d.ts")) {
             return Err(format!(
                 "Refusing unsafe path `{stale}` in COM generation manifest {}",
-                path.display()
+                com_view.display_path(COM_MANIFEST_FILE).display()
             ));
         }
     }
@@ -221,68 +220,74 @@ pub(crate) fn prepare_com_generation_manifest(
     })
 }
 
-pub(crate) fn apply_com_generation_manifest(
+#[cfg(test)]
+pub(crate) fn prepare_com_generation_manifest(
     com_output_dir: &Path,
+    updated_roots: &BTreeMap<String, BTreeSet<String>>,
+    planned_files: &BTreeMap<String, String>,
+) -> Result<ComManifestUpdate, String> {
+    prepare_com_generation_manifest_view(
+        &OutputView::direct(com_output_dir),
+        updated_roots,
+        planned_files,
+    )
+}
+
+pub(crate) fn apply_com_generation_manifest_view(
+    com_view: &OutputView<'_>,
     update: ComManifestUpdate,
 ) -> Result<(), String> {
-    let output_dir = com_output_dir.parent().unwrap_or(com_output_dir);
-    let path = com_output_dir.join(COM_MANIFEST_FILE);
     for stale in &update.stale_files {
-        let stale_path = com_output_dir.join(stale);
-        ensure_safe_generated_destination(output_dir, &stale_path)?;
-        if stale_path.exists() {
-            fs::remove_file(&stale_path)
-                .map_err(|error| format!("Failed to remove {}: {error}", stale_path.display()))?;
-            remove_empty_com_parents(stale_path.parent(), com_output_dir)?;
+        com_view.ensure_safe_destination(stale)?;
+        if com_view.exists(stale) {
+            com_view.remove_file(stale)?;
+            remove_empty_com_parents_view(com_view, Path::new(stale).parent())?;
         }
     }
 
     let content = serde_json::to_string_pretty(&update.manifest)
         .map_err(|error| format!("Failed to serialize COM generation manifest: {error}"))?;
-    ensure_safe_generated_destination(output_dir, &path)?;
-    fs::write(&path, format!("{content}\n"))
-        .map_err(|error| format!("Failed to write {}: {error}", path.display()))
+    com_view.ensure_safe_destination(COM_MANIFEST_FILE)?;
+    com_view.write_str(COM_MANIFEST_FILE, &format!("{content}\n"))?;
+    Ok(())
 }
 
-pub(crate) fn read_com_generation_manifest(
-    com_output_dir: &Path,
+pub(crate) fn read_com_generation_manifest_view(
+    com_view: &OutputView<'_>,
 ) -> Result<Option<ComGenerationManifest>, String> {
-    let path = com_output_dir.join(COM_MANIFEST_FILE);
-    if !path.exists() {
+    if !com_view.exists(COM_MANIFEST_FILE) {
         return Ok(None);
     }
-    let content = fs::read_to_string(&path)
-        .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+    let content = com_view
+        .read_to_string(COM_MANIFEST_FILE)
+        .map_err(|error| {
+            format!(
+                "Failed to read {}: {error}",
+                com_view.display_path(COM_MANIFEST_FILE).display()
+            )
+        })?;
     serde_json::from_str::<ComGenerationManifest>(&content)
         .map(Some)
         .map_err(|error| {
             format!(
                 "Invalid COM generation manifest {}: {error}",
-                path.display()
+                com_view.display_path(COM_MANIFEST_FILE).display()
             )
         })
 }
 
-fn remove_empty_com_parents(
+fn remove_empty_com_parents_view(
+    com_view: &OutputView<'_>,
     mut current: Option<&Path>,
-    com_output_dir: &Path,
 ) -> Result<(), String> {
     while let Some(directory) = current {
-        if directory == com_output_dir {
+        if directory.as_os_str().is_empty() {
             break;
         }
-        match fs::remove_dir(directory) {
-            Ok(()) => current = directory.parent(),
-            Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => break,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                current = directory.parent();
-            }
-            Err(error) => {
-                return Err(format!(
-                    "Failed to remove empty COM output directory {}: {error}",
-                    directory.display()
-                ));
-            }
+        if com_view.remove_dir_if_empty(directory)? {
+            current = directory.parent();
+        } else {
+            break;
         }
     }
     Ok(())
@@ -304,19 +309,24 @@ pub(crate) struct GeneratedUnsafePackagePlan {
     pub(crate) remove_existing: bool,
 }
 
-pub(crate) fn remove_generated_unsafe_package_files(com_output_dir: &Path) -> Result<(), String> {
+pub(crate) fn remove_generated_unsafe_package_files_view(
+    com_view: &OutputView<'_>,
+) -> Result<(), String> {
     for relative in GENERATED_UNSAFE_PACKAGE_FILES {
-        let path = com_output_dir.join(relative);
-        if path.exists() {
-            fs::remove_file(&path)
-                .map_err(|error| format!("Failed to remove {}: {error}", path.display()))?;
+        if com_view.exists(relative) {
+            com_view.remove_file(relative)?;
         }
     }
     Ok(())
 }
 
-pub(crate) fn prepare_generated_unsafe_package(
-    com_output_dir: &Path,
+#[cfg(test)]
+pub(crate) fn remove_generated_unsafe_package_files(com_output_dir: &Path) -> Result<(), String> {
+    remove_generated_unsafe_package_files_view(&OutputView::direct(com_output_dir))
+}
+
+pub(crate) fn prepare_generated_unsafe_package_view(
+    com_view: &OutputView<'_>,
     outputs: &[PlannedComRoot],
 ) -> Result<GeneratedUnsafePackagePlan, String> {
     #[derive(Deserialize)]
@@ -326,12 +336,20 @@ pub(crate) fn prepare_generated_unsafe_package(
         interfaces: Vec<com::UnsafeInterfaceSupport>,
     }
 
-    let support_path = com_output_dir.join("unsafe").join("support.json");
-    let mut supports = if support_path.exists() {
-        let content = fs::read_to_string(&support_path)
-            .map_err(|error| format!("Failed to read {}: {error}", support_path.display()))?;
-        let existing: ExistingSupport = serde_json::from_str(&content)
-            .map_err(|error| format!("Invalid {}: {error}", support_path.display()))?;
+    let support_rel = Path::new("unsafe").join("support.json");
+    let mut supports = if com_view.exists(&support_rel) {
+        let content = com_view.read_to_string(&support_rel).map_err(|error| {
+            format!(
+                "Failed to read {}: {error}",
+                com_view.display_path(&support_rel).display()
+            )
+        })?;
+        let existing: ExistingSupport = serde_json::from_str(&content).map_err(|error| {
+            format!(
+                "Invalid {}: {error}",
+                com_view.display_path(&support_rel).display()
+            )
+        })?;
         if existing.schema_version != com::UNSAFE_SUPPORT_SCHEMA_VERSION {
             return Err(format!(
                 "Unsupported generated unsafe support schema {} (expected {}); delete and regenerate the complete bindings directory",
@@ -357,7 +375,7 @@ pub(crate) fn prepare_generated_unsafe_package(
     if supports.is_empty() {
         return Ok(GeneratedUnsafePackagePlan {
             files: Vec::new(),
-            remove_existing: support_path.exists(),
+            remove_existing: com_view.exists(&support_rel),
         });
     }
     Ok(GeneratedUnsafePackagePlan {
@@ -366,12 +384,19 @@ pub(crate) fn prepare_generated_unsafe_package(
     })
 }
 
-pub(crate) fn write_com_js_barrel(com_output_dir: &Path) -> Result<(), String> {
-    let output_dir = com_output_dir.parent().unwrap_or(com_output_dir);
-    ensure_safe_generated_parent(output_dir, &com_output_dir.join(".dynwinrt-write-check"))?;
+#[cfg(test)]
+pub(crate) fn prepare_generated_unsafe_package(
+    com_output_dir: &Path,
+    outputs: &[PlannedComRoot],
+) -> Result<GeneratedUnsafePackagePlan, String> {
+    prepare_generated_unsafe_package_view(&OutputView::direct(com_output_dir), outputs)
+}
+
+pub(crate) fn write_com_js_barrel_view(com_view: &OutputView<'_>) -> Result<(), String> {
+    com_view.ensure_safe_parent(".dynwinrt-write-check")?;
     let mut modules: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut contents: BTreeMap<String, String> = BTreeMap::new();
-    collect_com_barrel_modules(com_output_dir, com_output_dir, &mut modules, &mut contents)?;
+    collect_com_barrel_modules_view(com_view, Path::new(""), &mut modules, &mut contents)?;
     deduplicate_com_barrel_exports(&mut modules, &contents)?;
     modules.retain(|_, exports| !exports.is_empty());
 
@@ -384,22 +409,22 @@ pub(crate) fn write_com_js_barrel(com_output_dir: &Path) -> Result<(), String> {
     }
     let cjs_index = typescript::esm_index_to_cjs_static_getter(&index);
     let esm_index = typescript::esm_index_to_esm(&index);
-    let index_js = com_output_dir.join("index.js");
-    let index_mjs = com_output_dir.join("index.mjs");
-    let index_dts = com_output_dir.join("index.d.ts");
-    let package_json = com_output_dir.join("package.json");
-    for path in [&index_js, &index_mjs, &index_dts, &package_json] {
-        ensure_safe_generated_destination(output_dir, path)?;
+    for path in ["index.js", "index.mjs", "index.d.ts", "package.json"] {
+        com_view.ensure_safe_destination(path)?;
     }
-    fs::write(&index_js, &cjs_index)
+    com_view
+        .write_str("index.js", &cjs_index)
         .map_err(|error| format!("Failed to write COM index.js: {error}"))?;
-    fs::write(&index_mjs, &esm_index)
+    com_view
+        .write_str("index.mjs", &esm_index)
         .map_err(|error| format!("Failed to write COM index.mjs: {error}"))?;
-    fs::write(&index_dts, &index)
+    com_view
+        .write_str("index.d.ts", &index)
         .map_err(|error| format!("Failed to write COM index.d.ts: {error}"))?;
 
     let package = "{\n  \"type\": \"commonjs\",\n  \"sideEffects\": false\n}\n";
-    fs::write(&package_json, package)
+    com_view
+        .write_str("package.json", package)
         .map_err(|error| format!("Failed to write COM package boundary: {error}"))?;
     Ok(())
 }
@@ -486,61 +511,53 @@ fn is_pod_factory_reexport(content: &str, export_name: &str) -> bool {
     has_import && !content.contains(&format!("function {export_name}("))
 }
 
-fn collect_com_barrel_modules(
-    com_output_dir: &Path,
+fn collect_com_barrel_modules_view(
+    com_view: &OutputView<'_>,
     current: &Path,
     modules: &mut BTreeMap<String, BTreeSet<String>>,
     contents: &mut BTreeMap<String, String>,
 ) -> Result<(), String> {
-    let mut entries = fs::read_dir(current)
-        .map_err(|error| {
-            format!(
-                "Failed to read COM output directory {}: {error}",
-                current.display()
-            )
-        })?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| {
-            format!(
-                "Failed to read COM output directory {}: {error}",
-                current.display()
-            )
-        })?;
-    entries.sort_by_key(|entry| entry.file_name());
+    let entries = com_view.read_dir(current).map_err(|error| {
+        format!(
+            "Failed to read COM output directory {}: {error}",
+            com_view.display_path(current).display()
+        )
+    })?;
+    let at_root = current.as_os_str().is_empty();
     for entry in entries {
-        let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)
-            .map_err(|error| format!("Failed to inspect {}: {error}", path.display()))?;
-        if is_link_or_reparse_point(&metadata) {
+        if entry.is_link {
             continue;
         }
-        if metadata.is_dir() {
-            if current == com_output_dir && entry.file_name() == std::ffi::OsStr::new("unsafe") {
+        if entry.is_dir {
+            if at_root && entry.file_name == std::ffi::OsStr::new("unsafe") {
                 continue;
             }
-            collect_com_barrel_modules(com_output_dir, &path, modules, contents)?;
+            collect_com_barrel_modules_view(com_view, &entry.relative_path, modules, contents)?;
             continue;
         }
-        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        let Some(file_name) = entry.file_name.to_str() else {
             continue;
         };
-        if (current == com_output_dir
-            && (file_name == "index.js" || file_name == "_com_runtime.js"))
+        if (at_root && (file_name == "index.js" || file_name == "_com_runtime.js"))
             || !file_name.ends_with(".js")
         {
             continue;
         }
-        let relative = path
-            .strip_prefix(com_output_dir)
-            .expect("recursive COM path remains under output root");
-        let module = relative
+        let module = entry
+            .relative_path
             .to_string_lossy()
             .replace('\\', "/")
             .strip_suffix(".js")
             .expect("JavaScript suffix checked")
             .to_string();
-        let content = fs::read_to_string(&path)
-            .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+        let content = com_view
+            .read_to_string(&entry.relative_path)
+            .map_err(|error| {
+                format!(
+                    "Failed to read {}: {error}",
+                    com_view.display_path(&entry.relative_path).display()
+                )
+            })?;
         let exports = collect_com_cjs_exports(&content);
         if !exports.is_empty() {
             modules.insert(module.clone(), exports);
@@ -580,26 +597,30 @@ pub(crate) fn collect_com_index_modules(index: &str) -> BTreeSet<String> {
         .collect()
 }
 
-pub(crate) fn has_com_output(com_output_dir: &Path) -> Result<bool, String> {
-    if let Some(manifest) = read_com_generation_manifest(com_output_dir)? {
+pub(crate) fn has_com_output_view(com_view: &OutputView<'_>) -> Result<bool, String> {
+    if let Some(manifest) = read_com_generation_manifest_view(com_view)? {
         if manifest.version != COM_MANIFEST_VERSION {
             return Err(format!(
                 "Unsupported COM generation manifest version {} in {}; delete and regenerate the complete bindings directory",
                 manifest.version,
-                com_output_dir.join(COM_MANIFEST_FILE).display()
+                com_view.display_path(COM_MANIFEST_FILE).display()
             ));
         }
         return Ok(!manifest.roots.is_empty());
     }
-    let index_path = com_output_dir.join("index.d.ts");
-    if index_path.is_file() {
+    if com_view.is_file("index.d.ts") {
         return Err(format!(
             "Existing COM bindings in '{}' have no version {} generation manifest; delete and regenerate the complete bindings directory",
-            com_output_dir.display(),
+            com_view.logical_root().display(),
             COM_MANIFEST_VERSION
         ));
     }
     Ok(false)
+}
+
+#[cfg(test)]
+pub(crate) fn has_com_output(com_output_dir: &Path) -> Result<bool, String> {
+    has_com_output_view(&OutputView::direct(com_output_dir))
 }
 
 pub(crate) fn collect_com_cjs_exports(content: &str) -> BTreeSet<String> {
