@@ -26,7 +26,8 @@ pub(super) fn project_struct_helpers(
                 } => (namespace, name, fields),
                 _ => return None,
             };
-            let full_name = format!("{}.{}", namespace, name);
+            let metadata_name = context.metadata_type_name(namespace, name);
+            let full_name = format!("{}.{}", namespace, metadata_name);
             let field_types: Vec<String> = fields
                 .iter()
                 .map(|f| ts_dynwinrt_type(context, &f.typ))

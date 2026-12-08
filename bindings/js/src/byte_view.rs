@@ -4,9 +4,9 @@
 //! Scoped zero-copy byte views over native WinRT buffer leases.
 //!
 //! `ByteLease` abstracts over native buffer leases (`dynwinrt::IBufferLease`
-//! today, and `IMemoryBuffer` leases once available) so every zero-copy view
-//! shares the same detach-on-exit, transfer-safe lifetime, synchronous-return
-//! enforcement, and V8-sandbox fail-closed handling.
+//! and `dynwinrt::MemoryBufferLease`) so every zero-copy view shares the same
+//! detach-on-exit, transfer-safe lifetime, synchronous-return enforcement, and
+//! V8-sandbox fail-closed handling.
 
 use std::{
   cell::{Cell, RefCell},
@@ -20,9 +20,11 @@ use napi::{
   sys, Env, JsValue,
 };
 use napi_derive::napi;
-use windows::core::Interface;
+use windows::core::{Interface, HRESULT};
 
 use crate::DynWinRTValue;
+
+const E_NOINTERFACE: HRESULT = HRESULT(0x80004002u32 as i32);
 
 /// Upper pre-check ceiling (`i32::MAX`, matching `isize::MAX` on 32-bit `i686`
 /// hosts) before requesting an external `ArrayBuffer`. Runtime-specific V8
@@ -32,13 +34,22 @@ pub(crate) const MAX_BYTE_VIEW_LEN: usize = i32::MAX as usize;
 
 /// An owned native byte lease whose backing allocation remains valid until
 /// dropped.
-pub(crate) trait ByteLease: 'static {
+pub(crate) trait ByteLease: Sized + 'static {
   fn as_mut_ptr(&mut self) -> *mut u8;
   fn len(&self) -> usize;
-  /// Whether the underlying COM/native object implements `IAgileObject` (safe
-  /// to release from any thread/apartment). Defaults to `false` (fail-safe).
+  /// Whether every underlying COM/native object implements `IAgileObject` (safe
+  /// to close/release from any thread/apartment). Defaults to `false` (fail-safe).
   fn is_agile(&self) -> bool {
     false
+  }
+  /// Quarantine an escaped non-agile lease inside V8's finalizer without
+  /// invoking COM `Close()`/`Release()` on an unknown or torn-down apartment.
+  fn quarantine(self) {
+    std::mem::forget(self);
+  }
+  /// Optional actionable hint appended to the V8-sandbox external-buffer error.
+  fn sandbox_fallback_hint(&self) -> &'static str {
+    ""
   }
 }
 
@@ -58,6 +69,75 @@ impl ByteLease for CheckedIBufferLease {
 
   fn is_agile(&self) -> bool {
     self.agile
+  }
+
+  fn sandbox_fallback_hint(&self) -> &'static str {
+    "; use toBuffer() to copy bytes instead"
+  }
+}
+
+struct CheckedMemoryBufferLease {
+  lease: dynwinrt::MemoryBufferLease,
+  agile: bool,
+}
+
+impl ByteLease for CheckedMemoryBufferLease {
+  fn as_mut_ptr(&mut self) -> *mut u8 {
+    self.lease.as_mut_ptr()
+  }
+
+  fn len(&self) -> usize {
+    self.lease.len()
+  }
+
+  fn is_agile(&self) -> bool {
+    self.agile
+  }
+
+  fn quarantine(self) {
+    self.lease.quarantine();
+  }
+}
+
+enum CheckedByteLease {
+  IBuffer(CheckedIBufferLease),
+  MemoryBuffer(CheckedMemoryBufferLease),
+}
+
+impl ByteLease for CheckedByteLease {
+  fn as_mut_ptr(&mut self) -> *mut u8 {
+    match self {
+      Self::IBuffer(inner) => inner.as_mut_ptr(),
+      Self::MemoryBuffer(inner) => inner.as_mut_ptr(),
+    }
+  }
+
+  fn len(&self) -> usize {
+    match self {
+      Self::IBuffer(inner) => inner.len(),
+      Self::MemoryBuffer(inner) => inner.len(),
+    }
+  }
+
+  fn is_agile(&self) -> bool {
+    match self {
+      Self::IBuffer(inner) => inner.is_agile(),
+      Self::MemoryBuffer(inner) => inner.is_agile(),
+    }
+  }
+
+  fn quarantine(self) {
+    match self {
+      Self::IBuffer(inner) => inner.quarantine(),
+      Self::MemoryBuffer(inner) => inner.quarantine(),
+    }
+  }
+
+  fn sandbox_fallback_hint(&self) -> &'static str {
+    match self {
+      Self::IBuffer(inner) => inner.sandbox_fallback_hint(),
+      Self::MemoryBuffer(inner) => inner.sandbox_fallback_hint(),
+    }
   }
 }
 
@@ -79,7 +159,7 @@ struct LeaseSlot<L> {
   is_agile: bool,
 }
 
-unsafe extern "C" fn finalize_lease<L>(
+unsafe extern "C" fn finalize_lease<L: ByteLease>(
   _env: sys::napi_env,
   _finalize_data: *mut c_void,
   finalize_hint: *mut c_void,
@@ -97,13 +177,15 @@ unsafe extern "C" fn finalize_lease<L>(
   // Because Node's `Environment::RunCleanup` drains external-buffer finalizers
   // before addon env cleanup hooks, drop an escaped lease here only when it is
   // agile (`IAgileObject`); conservatively quarantine non-agile escaped leases
-  // so late COM `Release` cannot run on a torn-down or wrong apartment.
+  // (via `ByteLease::quarantine`, which unregisters `MemoryBufferLease` tracking
+  // without invoking COM `Close`/`Release`) so late COM calls cannot run on a
+  // torn-down or wrong apartment.
   let taken = slot.lease.borrow_mut().take();
   if let Some(lease) = taken {
     if slot.creating.get() || slot.is_agile {
       drop(lease);
     } else {
-      std::mem::forget(lease);
+      lease.quarantine();
     }
   }
 }
@@ -114,7 +196,7 @@ unsafe extern "C" fn finalize_lease<L>(
 /// In Node 18/24, some `napi_create_external_arraybuffer` failure paths invoke
 /// `finalize_lease` before returning a non-`napi_ok` status; checking
 /// `slot.finalized` prevents double-reclaiming `hint`.
-fn create_external_ab_with<L>(
+fn create_external_ab_with<L: ByteLease>(
   slot: &Rc<LeaseSlot<L>>,
   create: impl FnOnce(
     Option<unsafe extern "C" fn(sys::napi_env, *mut c_void, *mut c_void)>,
@@ -255,6 +337,7 @@ pub(crate) fn with_scoped_byte_view<'env, L: ByteLease>(
   }
 
   let is_agile = lease.is_agile();
+  let sandbox_hint = lease.sandbox_fallback_hint();
   let data_ptr = lease.as_mut_ptr();
   let slot = Rc::new(LeaseSlot {
     lease: RefCell::new(Some(lease)),
@@ -271,8 +354,7 @@ pub(crate) fn with_scoped_byte_view<'env, L: ByteLease>(
     if create_status == sys::Status::napi_no_external_buffers_allowed {
       return Err(napi::Error::from_reason(format!(
         "{label}: zero-copy external ArrayBuffers are disallowed in this JavaScript runtime \
-         (for example Electron's V8 sandbox, napi_no_external_buffers_allowed); \
-         use toBuffer() to copy bytes instead"
+         (for example Electron's V8 sandbox, napi_no_external_buffers_allowed){sandbox_hint}"
       )));
     }
     return Err(napi::Error::new(
@@ -362,12 +444,28 @@ fn finish_invocation<'env>(
   unsafe { Unknown::from_napi_value(env, result) }
 }
 
-/// Borrow a WinRT `IBuffer`'s initialized bytes as a scoped zero-copy
-/// `Uint8Array` for the synchronous duration of `callback(view)`.
+fn winrt_object_is_agile(winrt: &dynwinrt::WinRTValue) -> bool {
+  winrt.as_object().is_some_and(|obj| {
+    let mut agile_ptr = ptr::null_mut();
+    let hr = unsafe {
+      windows::core::Interface::query(&obj, &windows::core::imp::IAgileObject::IID, &mut agile_ptr)
+    };
+    if hr.is_ok() && !agile_ptr.is_null() {
+      let _ = unsafe { windows::core::IUnknown::from_raw(agile_ptr) };
+      true
+    } else {
+      false
+    }
+  })
+}
+
+/// Borrow a WinRT `IBuffer`, `IMemoryBuffer`, or `IMemoryBufferReference`'s
+/// backing bytes as a scoped zero-copy `Uint8Array` for the synchronous
+/// duration of `callback(view)`.
 ///
-/// Acquires the `IBufferLease` inside a short `with_ref` scope that exits
-/// before invoking JavaScript, so re-entrant `value.release()` calls inside
-/// `callback` never alias an active `&DynWinRTValue` borrow.
+/// Acquires the native lease inside a short `with_ref` scope that exits before
+/// invoking JavaScript, so re-entrant `value.release()` calls inside `callback`
+/// never alias an active `&DynWinRTValue` borrow.
 #[napi(
   ts_generic_types = "T",
   ts_args_type = "value: DynWinRtValue, callback: (view: Uint8Array) => T extends PromiseLike<unknown> ? never : T",
@@ -381,23 +479,27 @@ pub fn with_byte_view<'env>(
   let lease = unsafe {
     crate::native_class_ref::with_ref::<DynWinRTValue, _>(env.raw(), value.raw(), |raw| {
       let winrt = raw.checked_winrt_value()?;
-      let agile = winrt.as_object().is_some_and(|obj| {
-        let mut agile_ptr = ptr::null_mut();
-        let hr = windows::core::Interface::query(
-          &obj,
-          &windows::core::imp::IAgileObject::IID,
-          &mut agile_ptr,
-        );
-        if hr.is_ok() && !agile_ptr.is_null() {
-          let _ = windows::core::IUnknown::from_raw(agile_ptr);
-          true
-        } else {
-          false
+      let apartment_bound = raw.com_binding().is_some()
+        || raw
+          .input_bindings()
+          .is_some_and(|inputs| inputs.is_apartment_bound());
+      match dynwinrt::acquire_ibuffer_lease(winrt) {
+        Ok(lease) => Ok(CheckedByteLease::IBuffer(CheckedIBufferLease {
+          lease,
+          agile: !apartment_bound && winrt_object_is_agile(winrt),
+        })),
+        Err(dynwinrt::Error::WindowsError(err)) if err.code() == E_NOINTERFACE => {
+          let parent = raw.memory_buffer_parent().and_then(|weak| weak.upgrade());
+          let lease = dynwinrt::acquire_memory_buffer_lease_with_parent(winrt, parent.as_ref())
+            .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))?;
+          let agile = !apartment_bound && lease.is_agile();
+          Ok(CheckedByteLease::MemoryBuffer(CheckedMemoryBufferLease {
+            lease,
+            agile,
+          }))
         }
-      });
-      let lease = dynwinrt::acquire_ibuffer_lease(winrt)
-        .map_err(|error| napi::Error::from_reason(error.message()))?;
-      Ok(CheckedIBufferLease { lease, agile })
+        Err(error) => Err(crate::winrt_error::throw_dynwinrt(env, error)),
+      }
     })
   }?;
   with_scoped_byte_view(env, lease, callback, "withByteView")
@@ -411,17 +513,48 @@ mod tests {
     Arc,
   };
 
-  struct CountingLease(Arc<AtomicUsize>);
+  struct CountingLease {
+    drops: Arc<AtomicUsize>,
+    quarantines: Arc<AtomicUsize>,
+    agile: bool,
+  }
 
-  impl Drop for CountingLease {
-    fn drop(&mut self) {
-      self.0.fetch_add(1, Ordering::SeqCst);
+  impl ByteLease for CountingLease {
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+      std::ptr::NonNull::<u8>::dangling().as_ptr()
+    }
+
+    fn len(&self) -> usize {
+      0
+    }
+
+    fn is_agile(&self) -> bool {
+      self.agile
+    }
+
+    fn quarantine(self) {
+      self.quarantines.fetch_add(1, Ordering::SeqCst);
+      std::mem::forget(self);
     }
   }
 
-  fn make_slot(drops: Arc<AtomicUsize>, is_agile: bool) -> Rc<LeaseSlot<CountingLease>> {
+  impl Drop for CountingLease {
+    fn drop(&mut self) {
+      self.drops.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  fn make_slot(
+    drops: Arc<AtomicUsize>,
+    quarantines: Arc<AtomicUsize>,
+    is_agile: bool,
+  ) -> Rc<LeaseSlot<CountingLease>> {
     Rc::new(LeaseSlot {
-      lease: RefCell::new(Some(CountingLease(drops))),
+      lease: RefCell::new(Some(CountingLease {
+        drops,
+        quarantines,
+        agile: is_agile,
+      })),
       finalized: Cell::new(false),
       creating: Cell::new(false),
       is_agile,
@@ -431,7 +564,8 @@ mod tests {
   #[test]
   fn failed_external_ab_creation_without_finalizer_reclaims_once() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let slot = make_slot(Arc::clone(&drops), false);
+    let quarantines = Arc::new(AtomicUsize::new(0));
+    let slot = make_slot(Arc::clone(&drops), Arc::clone(&quarantines), false);
     let status = create_external_ab_with(&slot, |_cb, _hint| {
       sys::Status::napi_no_external_buffers_allowed
     });
@@ -439,12 +573,14 @@ mod tests {
     assert_eq!(Rc::strong_count(&slot), 1);
     assert!(slot.finalized.get());
     assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(quarantines.load(Ordering::SeqCst), 0);
   }
 
   #[test]
   fn failed_external_ab_creation_with_eager_finalizer_does_not_double_reclaim() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let slot = make_slot(Arc::clone(&drops), false);
+    let quarantines = Arc::new(AtomicUsize::new(0));
+    let slot = make_slot(Arc::clone(&drops), Arc::clone(&quarantines), false);
     let status = create_external_ab_with(&slot, |cb, hint| {
       // Simulate Node 18/24 invoking the finalizer before returning failure.
       unsafe { cb.unwrap()(ptr::null_mut(), ptr::null_mut(), hint) };
@@ -454,6 +590,7 @@ mod tests {
     assert_eq!(Rc::strong_count(&slot), 1);
     assert!(slot.finalized.get());
     assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(quarantines.load(Ordering::SeqCst), 0);
   }
 
   #[test]
@@ -467,22 +604,26 @@ mod tests {
   #[test]
   fn escaped_non_agile_lease_quarantines_in_finalizer() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let slot = make_slot(Arc::clone(&drops), false);
+    let quarantines = Arc::new(AtomicUsize::new(0));
+    let slot = make_slot(Arc::clone(&drops), Arc::clone(&quarantines), false);
     let hint = Rc::into_raw(Rc::clone(&slot)) as *mut c_void;
     unsafe { finalize_lease::<CountingLease>(ptr::null_mut(), ptr::null_mut(), hint) };
     assert!(slot.finalized.get());
     assert_eq!(Rc::strong_count(&slot), 1);
     assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(quarantines.load(Ordering::SeqCst), 1);
   }
 
   #[test]
   fn escaped_agile_lease_drops_in_finalizer() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let slot = make_slot(Arc::clone(&drops), true);
+    let quarantines = Arc::new(AtomicUsize::new(0));
+    let slot = make_slot(Arc::clone(&drops), Arc::clone(&quarantines), true);
     let hint = Rc::into_raw(Rc::clone(&slot)) as *mut c_void;
     unsafe { finalize_lease::<CountingLease>(ptr::null_mut(), ptr::null_mut(), hint) };
     assert!(slot.finalized.get());
     assert_eq!(Rc::strong_count(&slot), 1);
     assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(quarantines.load(Ordering::SeqCst), 0);
   }
 }

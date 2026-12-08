@@ -13,7 +13,7 @@ mod methods;
 mod structs;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::codegen::winrt::extensions::winui::{self, WinUiAbiType};
 use crate::meta::{
@@ -41,19 +41,23 @@ use crate::codegen::winrt::shared::imports::{
 };
 use crate::codegen::winrt::shared::structs::{
     collect_used_structs_from_class, collect_used_structs_from_iface,
+    collect_used_structs_from_struct,
 };
 
 use super::input::CollectionInput;
 use super::ir::*;
 use super::method::{
-    ts_array_element_type, ts_array_type, ts_param_type_dts_with_element, ts_param_type_safe,
-    ts_reference_input_type, ts_return_type_safe,
+    ts_array_element_type, ts_array_type, ts_identity_input_type, ts_param_type_dts_with_elements,
+    ts_param_type_safe, ts_reference_input_type, ts_return_type_safe,
 };
 use super::naming::{capitalize, infer_const_type, to_camel_case};
 use super::signature::{
-    build_args_expr, collect_runtime_class_iid_consts, convert_array_return, convert_return,
-    generate_interface_registration, js_argument_kind, normalize_unsigned_flags,
-    normalize_unsigned_flags_array, ref_marker, ts_dynwinrt_type, wrap_arg, wrap_owned_arg,
+    build_args_expr, build_args_expr_for_method, build_args_expr_owned,
+    build_args_expr_owned_for_method, collect_runtime_class_iid_consts, convert_array_return,
+    convert_return, generate_interface_registration, is_identity_lookup_param, js_argument_kind,
+    normalize_unsigned_flags, normalize_unsigned_flags_array, params_need_owned_inputs,
+    params_need_owned_inputs_for_method, ref_marker, ts_dynwinrt_type, type_contains_ibuffer_input,
+    wrap_arg, wrap_identity_arg, wrap_owned_arg, wrap_owned_identity_arg,
 };
 
 fn visit_projected_generics(
@@ -313,7 +317,11 @@ fn project_ibuffer_members(projected_name: &str, from_buffer_expr: &str) -> [Pro
         overload_of: None,
         target_cast_iid: None,
     });
-    [from_buffer, to_buffer, ProjectedMember::WithByteView]
+    [
+        from_buffer,
+        to_buffer,
+        ProjectedMember::WithByteView(ByteViewKind::IBuffer),
+    ]
 }
 
 fn project_winui_abi_types(types: &[WinUiAbiType]) -> String {
@@ -429,6 +437,23 @@ pub(super) fn collection_input_ts(
     ts_reference_input_type(context, typ, known_types)
 }
 
+pub(super) fn collection_identity_input_ts(
+    context: &JavaScriptProjectionContext,
+    typ: &TypeMeta,
+    known_types: &HashSet<String>,
+    delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
+) -> String {
+    if let Some(name) = supported_delegate_name(context, typ, delegate_names, delegate_sigs) {
+        let callable = context.delegate_helper_name(&name, "delegate-callable", "Callable");
+        return format!("{callable} | DynWinRtValue | null");
+    }
+    if is_projected_delegate_type(context, Some(typ), delegate_names) {
+        return "DynWinRtValue | null".into();
+    }
+    ts_identity_input_type(context, typ, known_types)
+}
+
 pub(super) fn projected_param_type_dts(
     context: &JavaScriptProjectionContext,
     typ: &TypeMeta,
@@ -436,9 +461,15 @@ pub(super) fn projected_param_type_dts(
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
 ) -> String {
-    ts_param_type_dts_with_element(context, typ, known_types, |element| {
-        collection_input_ts(context, element, known_types, delegate_names, delegate_sigs)
-    })
+    ts_param_type_dts_with_elements(
+        context,
+        typ,
+        known_types,
+        |key| {
+            collection_identity_input_ts(context, key, known_types, delegate_names, delegate_sigs)
+        },
+        |element| collection_input_ts(context, element, known_types, delegate_names, delegate_sigs),
+    )
 }
 
 /// Build TypeScript callback signatures and referenced type names, both keyed by delegate name.
@@ -936,6 +967,8 @@ pub fn project_class(
             &class.name,
             &format!("{}._fromNative(DynWinRtValue.fromBuffer(data))", class.name),
         ));
+    } else if crate::codegen::winrt::class_implements_memory_buffer(class) {
+        members.push(ProjectedMember::WithByteView(ByteViewKind::MemoryBuffer));
     }
 
     // Default constructor (static create/createDefault)
@@ -1301,6 +1334,7 @@ pub fn project_class(
             ProjectedMember::Symbol(ps) => Some(symbol_dedup_key(&ps.kind)),
             ProjectedMember::Close { .. } => Some("close".into()),
             ProjectedMember::AsCast => Some("as".into()),
+            ProjectedMember::WithByteView(_) => Some("withByteView".into()),
             _ => None,
         })
         .collect();
@@ -1413,6 +1447,7 @@ pub fn project_class(
                 ProjectedMember::Symbol(ps) => symbol_dedup_key(&ps.kind),
                 ProjectedMember::Close { .. } => "close".into(),
                 ProjectedMember::AsCast => "as".into(),
+                ProjectedMember::WithByteView(_) => "withByteView".into(),
                 _ => continue,
             };
             if let ProjectedMember::Method(pm) = member {
@@ -1514,7 +1549,7 @@ pub fn project_class(
                 ProjectedMember::Symbol(ps) => Some(symbol_dedup_key(&ps.kind)),
                 ProjectedMember::Close { .. } => Some("close".into()),
                 ProjectedMember::AsCast => Some("as".into()),
-                ProjectedMember::WithByteView => Some("withByteView".into()),
+                ProjectedMember::WithByteView(_) => Some("withByteView".into()),
                 _ => None,
             })
             .collect();
@@ -2055,7 +2090,7 @@ pub fn project_interface_with_required(
                 ProjectedMember::Symbol(ps) => Some(symbol_dedup_key(&ps.kind)),
                 ProjectedMember::Close { .. } => Some("close".into()),
                 ProjectedMember::AsCast => Some("as".into()),
-                ProjectedMember::WithByteView => Some("withByteView".into()),
+                ProjectedMember::WithByteView(_) => Some("withByteView".into()),
                 _ => None,
             })
             .collect();
@@ -2118,7 +2153,7 @@ pub fn project_interface_with_required(
                     ProjectedMember::Symbol(ps) => symbol_dedup_key(&ps.kind),
                     ProjectedMember::Close { .. } => "close".into(),
                     ProjectedMember::AsCast => "as".into(),
-                    ProjectedMember::WithByteView => "withByteView".into(),
+                    ProjectedMember::WithByteView(_) => "withByteView".into(),
                     _ => continue,
                 };
                 if let ProjectedMember::Method(pm) = &member {
@@ -2177,6 +2212,28 @@ pub fn project_interface_with_required(
                 "Object.assign(Object.create({0}.prototype), {{ _obj: {caster}(DynWinRtValue.fromBuffer(data), IID_{0}, '{0}') }})",
                 iface.name
             ),
+        ));
+    } else if crate::codegen::winrt::is_imemory_buffer_interface(
+        &iface.namespace,
+        &iface.name,
+        &iface.iid,
+    ) || required_ifaces.iter().any(|ri| {
+        crate::codegen::winrt::is_imemory_buffer_interface(&ri.namespace, &ri.name, &ri.iid)
+    }) {
+        members.push(ProjectedMember::WithByteView(ByteViewKind::MemoryBuffer));
+    } else if crate::codegen::winrt::is_imemory_buffer_reference_interface(
+        &iface.namespace,
+        &iface.name,
+        &iface.iid,
+    ) || required_ifaces.iter().any(|ri| {
+        crate::codegen::winrt::is_imemory_buffer_reference_interface(
+            &ri.namespace,
+            &ri.name,
+            &ri.iid,
+        )
+    }) {
+        members.push(ProjectedMember::WithByteView(
+            ByteViewKind::MemoryBufferReference,
         ));
     }
 
@@ -2308,6 +2365,109 @@ pub fn project_interface_with_required(
         needs_unwrap_helper: needs_unwrap,
         needs_activation_factory: false,
     }
+}
+
+/// Project a standalone WinRT struct into a ProjectedFile.
+pub fn project_struct(
+    context: &JavaScriptProjectionContext,
+    structure: &TypeMeta,
+    known_types: &HashSet<String>,
+) -> Option<ProjectedFile> {
+    let TypeMeta::Struct { name, .. } = structure else {
+        return None;
+    };
+    if name == "HResult" {
+        return None;
+    }
+
+    let mut all_structs = collect_used_structs_from_struct(structure);
+    all_structs.push(structure.clone());
+
+    let scoped = context.with_flags_scope(name, &[], known_types);
+    let context = &scoped;
+
+    let mut imports = vec![ProjectedImport {
+        symbols: vec![
+            "DynWinRtType".into(),
+            "DynWinRtValue".into(),
+            "DynWinRtStruct".into(),
+            "WinGuid".into(),
+        ],
+        from: context.runtime_import_name().into(),
+        runtime_only: false,
+        dts_only: false,
+        is_runtime_package: true,
+    }];
+
+    let mut generic_names = HashSet::new();
+    let mut enum_names = BTreeSet::new();
+    fn collect_struct_field_enums(typ: &TypeMeta, out: &mut BTreeSet<String>) {
+        match typ {
+            TypeMeta::Enum { name, .. } => {
+                out.insert(name.clone());
+            }
+            TypeMeta::Parameterized { args, .. } => {
+                for arg in args {
+                    collect_struct_field_enums(arg, out);
+                }
+            }
+            TypeMeta::Struct { fields, .. } => {
+                for field in fields {
+                    collect_struct_field_enums(&field.typ, out);
+                }
+            }
+            TypeMeta::Array(inner) => collect_struct_field_enums(inner, out),
+            _ => {}
+        }
+    }
+
+    for s in &all_structs {
+        visit_projected_generics(context, s, &mut generic_names);
+        collect_struct_field_enums(s, &mut enum_names);
+    }
+
+    let mut sorted_generics: Vec<String> = generic_names.into_iter().collect();
+    sorted_generics.sort();
+    for gname in sorted_generics {
+        imports.push(ProjectedImport {
+            symbols: vec![gname.clone()],
+            from: format!("./{gname}.js"),
+            runtime_only: false,
+            dts_only: false,
+            is_runtime_package: false,
+        });
+    }
+    for ename in enum_names {
+        if known_types.contains(&ename) {
+            imports.push(ProjectedImport {
+                symbols: vec![ename.clone()],
+                from: format!("./{ename}.js"),
+                runtime_only: false,
+                dts_only: true,
+                is_runtime_package: false,
+            });
+        }
+    }
+
+    let structs = project_struct_helpers(context, &all_structs, known_types);
+    let needs_unwrap = structs
+        .iter()
+        .any(|s| s.pack_body.iter().any(|line| line.contains("_unwrap(")));
+
+    Some(ProjectedFile {
+        name: name.clone(),
+        flags_helper: context.flags_helper.clone(),
+        imports,
+        iid_consts: vec![],
+        registrations: vec![],
+        structs,
+        classes: vec![],
+        enums: vec![],
+        ifaces: vec![],
+        delegates: vec![],
+        needs_unwrap_helper: needs_unwrap,
+        needs_activation_factory: false,
+    })
 }
 
 /// Project an enum into a ProjectedFile.
@@ -2892,16 +3052,47 @@ fn project_params(
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
 ) -> Vec<ProjectedParam> {
+    project_params_for_method(
+        context,
+        None,
+        None,
+        in_params,
+        known_types,
+        delegate_names,
+        delegate_sigs,
+    )
+}
+
+fn project_params_for_method(
+    context: &JavaScriptProjectionContext,
+    iface: Option<&InterfaceMeta>,
+    method: Option<&MethodMeta>,
+    in_params: &[&crate::meta::ParamMeta],
+    known_types: &HashSet<String>,
+    delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
+) -> Vec<ProjectedParam> {
     in_params
         .iter()
-        .map(|p| {
-            let mut ts = projected_param_type_dts(
-                context,
-                &p.typ,
-                known_types,
-                delegate_names,
-                delegate_sigs,
-            );
+        .enumerate()
+        .map(|(idx, p)| {
+            let mut ts = if method.is_some_and(|m| is_identity_lookup_param(iface, m, idx)) {
+                collection_identity_input_ts(
+                    context,
+                    &p.typ,
+                    known_types,
+                    delegate_names,
+                    delegate_sigs,
+                )
+            } else {
+                projected_param_type_dts(
+                    context,
+                    &p.typ,
+                    known_types,
+                    delegate_names,
+                    delegate_sigs,
+                )
+            };
             let mut delegate_wrap = None;
             if let Some(orig_name) =
                 supported_delegate_name(context, &p.typ, delegate_names, delegate_sigs)

@@ -1,0 +1,109 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+import {
+  DynWinRtObject,
+  DynWinRtValue,
+  DynWinRtWinAppSdkContext,
+  WinAppSdkBootstrapOptions,
+  WinAppSdkInitializeOptions,
+  WinRtDisplayId,
+  WinRtIconId,
+  WinRtWindowId,
+  enterWinappsdk,
+  getDisplayIdFromMonitor,
+  getIconFromIconId,
+  getIconIdFromIcon,
+  getMonitorFromDisplayId,
+  getWindowFromWindowId,
+  getWindowIdFromWindow,
+  initWinappsdk,
+  initializeWithWindow,
+  shutdownWinappsdk,
+} from '../../dist/winrt.js'
+
+function positiveUsage(value: DynWinRtValue, wrapper: DynWinRtObject, hwndBuf: Buffer): void {
+  initializeWithWindow(value, 0x10000)
+  initializeWithWindow(value, 0x10000n)
+  initializeWithWindow(wrapper, hwndBuf)
+  initializeWithWindow(wrapper, new Uint8Array(8))
+
+  const wid: WinRtWindowId = getWindowIdFromWindow(hwndBuf)
+  const widFromNum: WinRtWindowId = getWindowIdFromWindow(0x10000)
+  const widFromBigInt: WinRtWindowId = getWindowIdFromWindow(0x10000n)
+  const hwnd1: bigint = getWindowFromWindowId(wid)
+  const hwnd2: bigint = getWindowFromWindowId(wid.value)
+  const hwnd3: bigint = getWindowFromWindowId(0x10000)
+
+  const did: WinRtDisplayId = getDisplayIdFromMonitor(0x10001)
+  const didFromBigInt: WinRtDisplayId = getDisplayIdFromMonitor(0x10001n)
+  const hmon1: bigint = getMonitorFromDisplayId(did)
+  const hmon2: bigint = getMonitorFromDisplayId(0x10001n)
+
+  const iid: WinRtIconId = getIconIdFromIcon(0x1002b)
+  const iidFromBigInt: WinRtIconId = getIconIdFromIcon(0x1002bn)
+  const hicon1: bigint = getIconFromIconId(iid)
+  const hicon2: bigint = getIconFromIconId(0x1002bn)
+
+  const opts: WinAppSdkBootstrapOptions = {
+    major: 1,
+    minor: 8,
+    versionTag: 'preview1',
+    minVersion: [8000, 616, 304, 0],
+    options:
+      WinAppSdkInitializeOptions.OnNoMatchShowUi |
+      WinAppSdkInitializeOptions.OnPackageIdentityNoop,
+  }
+  initWinappsdk()
+  initWinappsdk(1, 8)
+  initWinappsdk(1, 8, 'C:\\path\\Bootstrap.dll')
+  initWinappsdk(opts)
+  shutdownWinappsdk()
+
+  const ctx: DynWinRtWinAppSdkContext = enterWinappsdk(opts)
+  const _disposed: boolean = ctx.disposed
+  const _pri: string = ctx.resourcePriPath()
+  ctx.shutdown()
+  ctx.dispose()
+
+  void [
+    widFromNum,
+    widFromBigInt,
+    hwnd1,
+    hwnd2,
+    hwnd3,
+    didFromBigInt,
+    hmon1,
+    hmon2,
+    iidFromBigInt,
+    hicon1,
+    hicon2,
+    _disposed,
+    _pri,
+  ]
+}
+
+function negativeUsage(value: DynWinRtValue, buf: Buffer): void {
+  // @ts-expect-error initializeWithWindow rejects string HWND
+  initializeWithWindow(value, '0x10000')
+  // @ts-expect-error initializeWithWindow rejects null receiver
+  initializeWithWindow(null, 0)
+
+  // @ts-expect-error HMONITOR is numeric-only (Buffer is only allowed for HWND)
+  getDisplayIdFromMonitor(buf)
+  // @ts-expect-error HICON is numeric-only (Buffer is only allowed for HWND)
+  getIconIdFromIcon(buf)
+  // @ts-expect-error getWindowFromWindowId rejects string
+  getWindowFromWindowId('123')
+  // @ts-expect-error getWindowIdFromWindow rejects string
+  getWindowIdFromWindow('123')
+
+  // @ts-expect-error minVersion tuple must have 4 elements
+  initWinappsdk({ major: 1, minor: 8, minVersion: [1, 2, 3] })
+  // @ts-expect-error initWinappsdk requires both major and minor
+  initWinappsdk(1)
+  // @ts-expect-error DynWinRtWinAppSdkContext has a private constructor
+  new DynWinRtWinAppSdkContext()
+}
+
+void [positiveUsage, negativeUsage]

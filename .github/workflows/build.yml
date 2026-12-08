@@ -987,6 +987,13 @@ jobs:
             --test python_collection_member_collision_test -- --nocapture
           cargo test -p dynwinrt-codegen --test python_delegate_callback_test `
             nested_delegate_callback_argument_preserves_native_null -- --exact --nocapture
+      - name: Test generated JS Wave 4 live runtime ergonomics
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:DYNWINRT_REQUIRE_TSC = '1'
+          $env:DYNWINRT_REQUIRE_JS_RUNTIME = '1'
+          cargo test -p dynwinrt-codegen --test javascript_wave4_ergonomics_test
 
   e2e-native:
     if: needs.changes.outputs.docs_only == 'false'

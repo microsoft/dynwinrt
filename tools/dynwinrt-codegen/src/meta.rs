@@ -942,12 +942,30 @@ pub fn resolve_dependencies_with_projection(
     existing_enums: &[TypeMeta],
     projection_dependencies: fn(&InterfaceMeta) -> Vec<TypeMeta>,
 ) -> ResolvedDeps {
-    resolve_dependencies_impl(
+    resolve_dependencies_with_projection_and_structs(
         winmd_paths,
         classes,
         existing_interfaces,
         existing_enums,
         &[],
+        projection_dependencies,
+    )
+}
+
+pub fn resolve_dependencies_with_projection_and_structs(
+    winmd_paths: &str,
+    classes: &[ClassMeta],
+    existing_interfaces: &[InterfaceMeta],
+    existing_enums: &[TypeMeta],
+    existing_structs: &[TypeMeta],
+    projection_dependencies: fn(&InterfaceMeta) -> Vec<TypeMeta>,
+) -> ResolvedDeps {
+    resolve_dependencies_impl(
+        winmd_paths,
+        classes,
+        existing_interfaces,
+        existing_enums,
+        existing_structs,
         false,
         true,
         true,

@@ -176,14 +176,34 @@ No-argument calls use the environment when set, otherwise the generated resource
 for `process.arch`; invalid overrides fail rather than falling back. Existing
 `initWinappsdk(major, minor)` calls do not consult registered packages.
 
-The native process-lifetime cache remains: matching versions return after a
-successful initialization; other versions fail. New explicit/generated DLL
-selections additionally retain their first successful payload digest, accepting
-byte-identical copies but rejecting a later different payload. A process first
-initialized through the legacy two-version-argument path has no recorded DLL
-digest; restart before switching it to explicit/generated DLL selection.
-Initialization failures are not cached. `getWinappsdkResourcePriPath()` remains
-available, and there is no automatic shutdown or Runtime installation.
+The native cache checks matching `major`, `minor`, `versionTag`, `minVersion`,
+`options`, and recorded DLL payload digest; `shutdownWinappsdk()` calls
+`MddBootstrapShutdown()` and clears the cached state so the runtime can be
+reinitialized. `initWinappsdk(options)` also accepts a `WinAppSdkBootstrapOptions`
+object (`{ major?, minor?, versionTag?, minVersion?, options?, bootstrapDllPath? }`)
+with `WinAppSdkInitializeOptions` flags (`None`, `OnErrorDebugBreak`,
+`OnErrorDebugBreakIfDebuggerAttached`, `OnErrorFailFast`, `OnNoMatchShowUi`,
+`OnPackageIdentityNoop`). For explicit scoped lifecycle (including `using`),
+call `enterWinappsdk(...)` to obtain a disposable `DynWinRtWinAppSdkContext`
+supporting `resourcePriPath()`, `shutdown()`, `dispose()`, `[Symbol.dispose]()`,
+and `disposed`.
+
+### Desktop & WinUI interop helpers
+
+- `initializeWithWindow(obj, hwnd)` queries `IInitializeWithWindow`
+  (`3E68D4BD-7135-4D10-8018-9FB6D9F33FA1`) on a generated wrapper (`{ _obj }`)
+  or raw `DynWinRtValue` and calls `Initialize(hwnd)`. `hwnd` accepts `bigint`,
+  a non-negative safe integer, or an Electron `Buffer`/`Uint8Array` of exact
+  pointer width (`4` bytes on x86, `8` bytes on x64/ARM64).
+- `getWindowIdFromWindow(hwnd)`, `getWindowFromWindowId(windowId)`,
+  `getDisplayIdFromMonitor(hmonitor)`, `getMonitorFromDisplayId(displayId)`,
+  `getIconIdFromIcon(hicon)`, and `getIconFromIconId(iconId)` dynamically resolve
+  `Microsoft.Internal.FrameworkUdk.dll` (matching `Microsoft.UI.Interop.h`).
+  Handle-to-ID helpers return structural `{ value: bigint }` objects matching
+  generated `WindowId`/`DisplayId`/`IconId`; ID-to-handle helpers accept
+  `{ value: bigint } | bigint | number` and return `bigint`. Calls fail closed
+  with `DynWinRtError` (`hresult = 0x8007007E | 0`) if the Windows App SDK
+  runtime is not initialized.
 
 Importing generated configuration does not initialize COM or Bootstrap, and
 `initWinappsdk` does not choose an apartment. The example's apartment-first order
@@ -235,6 +255,73 @@ configuration; normal module caching applies, not initialization on every import
 or a custom retry mechanism. Neither initializer chooses STA/MTA, initializes COM,
 creates threads/message loops, or forces an SDK reload/version switch. The
 application remains responsible for apartment and runtime lifetimes.
+
+### Custom WinRT component DLLs
+
+To resolve registration-free (regfree) third-party WinRT component DLLs via
+`DllGetActivationFactory` fallback, register their directory explicitly before
+activating classes from that component:
+
+```js
+const {
+  addComponentDllDirectory,
+  componentDllDirectories,
+} = require('@microsoft/dynwinrt');
+
+addComponentDllDirectory('C:\\path\\to\\components\\x64');
+```
+
+`addComponentDllDirectory(path)` is **process-wide**, **idempotent** (canonical
+case-insensitive deduplication), and **irreversible** for the lifetime of the
+process. Registered directories are searched in registration order via
+`LoadLibraryExW(LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)`
+(and registered with `AddDllDirectory` so sibling dependencies resolve cleanly)
+before falling back to standard `LoadLibraryW`. Invalid, missing, or non-directory
+paths throw a `DynWinRtError` with the underlying Windows `hresult`.
+`componentDllDirectories()` returns a snapshot of registered directories in
+registration order.
+
+When generating JavaScript bindings with `dynwinrt-codegen --native-dll-path PATH`,
+validated x64/ARM64 component DLLs are copied into `_native/components/<arch>/`,
+SHA-256 verified on first import of the generated package, and registered
+automatically via `addComponentDllDirectory()`.
+
+### Electron ASAR and bundler compatibility
+
+`@microsoft/dynwinrt`'s native `.node` loader (`dist/index.js`), WinAppSDK
+Bootstrap configuration resolver, and generated component DLL registrars are
+Electron ASAR-aware and bundler-safe:
+
+- **Electron `app.asar` unpacking**: Native binaries (`.node` addons and `.dll`
+  files) cannot be loaded by Win32 `LoadLibrary`/`AddDllDirectory` from inside
+  an `.asar` archive. Configure your packager's `asarUnpack` to unpack native
+  binaries (for example `["**/*.node", "**/_native/**/*.dll"]`). When running
+  from a real `.asar` archive file, `@microsoft/dynwinrt` resolves the real
+  filesystem path under `<archive>.asar.unpacked` directly (using `original-fs`
+  in Electron so ordinary physical directories named `*.asar` are unaffected)
+  and fails closed with an explicit error if a bundled DLL remains packed inside
+  `.asar`.
+- **Bundlers (Vite / `electron-vite` / Rollup / esbuild / webpack)**:
+  - Always externalize `@microsoft/dynwinrt` and all of its subpaths (e.g.
+    `external: [/^@microsoft\/dynwinrt(?:\/.*)?$/, /\.node$/]`) in Node and
+    Electron main-process builds. `@microsoft/dynwinrt` uses Windows-only
+    `createRequire` loading without nonexistent cross-OS optional package
+    requires.
+  - **Pure-JS generated WinRT packages** (generated without `--native-dll-path`
+    or `--winappsdk-bootstrap-path`): safe to bundle directly with esbuild,
+    Rollup, Vite, or webpack because generated WinRT CommonJS barrels
+    (`index.js`) use static `require('./...')` string literals.
+  - **DLL-carrying generated packages** (generated with `--native-dll-path`
+    and/or `--winappsdk-bootstrap-path`): externalize the generated package in
+    your bundler (recommended, and **required for Node ESM bundles** because
+    bundling generated CommonJS registrars into ESM fails on `require()` /
+    `__dirname`). For **Node CJS bundles**, you may alternatively copy the
+    generated package's `_native/` directory alongside the emitted CJS bundle
+    (`<bundleDir>/_native/...`). Because `_native_dlls.cjs` and `_winappsdk.cjs`
+    resolve `_native/` relative to `__dirname` and verify SHA-256 digests before
+    registering or initializing DLLs, bundling those modules into another
+    directory without copying `_native/` fails closed with an explicit bundler
+    diagnostic.
 
 ### Standalone WinRT interface implementations
 
@@ -560,10 +647,23 @@ packing boxes the field automatically and unpacking returns the native value.
 
 Generated `Windows.Storage.Streams.Buffer` and `IBuffer` projections provide
 both copied byte conversion and scoped zero-copy access. `fromBuffer()` accepts
-a Node.js `Buffer` or `Uint8Array`, `toBuffer()` returns a new `Buffer`
-containing exactly `Length` bytes, and `withByteView(callback)` borrows the
-backing `IBufferByteAccess` memory directly as a `Uint8Array` for the
-synchronous duration of `callback`:
+a Node.js `Buffer` or `Uint8Array` (including subarrays and cross-realm
+`Uint8Array` views, rejecting `SharedArrayBuffer` and detached buffers),
+`toBuffer()` returns a new `Buffer` containing exactly `Length` bytes, and
+`withByteView(callback)` borrows the backing `IBufferByteAccess` memory directly
+as a `Uint8Array` for the synchronous duration of `callback`. Generated WinRT
+methods, constructors, property setters, and collection helpers that accept
+`IBuffer` also accept `Uint8Array` / Node.js `Buffer` directly (typed as
+`IBuffer | Uint8Array`), allocating and deterministically releasing a temporary
+native `IBuffer` handle on both normal return and exception paths without
+leaking into `ProjectedLifetimeScope`.
+
+Generated `Windows.Foundation.MemoryBuffer`, `IMemoryBuffer`,
+`IMemoryBufferReference`, and classes implementing `IMemoryBuffer` also expose
+scoped zero-copy `withByteView(callback)` backed by `IMemoryBufferByteAccess`.
+While a view is active, `IClosable::Close()` and `[Symbol.dispose]()` fail
+closed on the active buffer/reference (and on the parent `IMemoryBuffer` when
+created via `createReference()`) until `withByteView()` exits:
 
 ```js
 const winrtBuffer = IBuffer.fromBuffer(Buffer.from([0, 1, 255]))
@@ -574,20 +674,33 @@ const sum = winrtBuffer.withByteView((view) => {
   return view[0] + view[1]
 })
 // `view.buffer` is detached immediately on callback exit
+
+const mem = new MemoryBuffer(16)
+mem.withByteView((view) => {
+  view.set([1, 2, 3, 4])
+})
+mem.close() // allowed once withByteView exits
 ```
 
 `fromBuffer()` and `toBuffer()` always copy. `withByteView()` rejects async and
 generator functions, returned Promises/thenables (both at compile time in `.d.ts`
 and at runtime), and callbacks that detach or transfer the scoped `ArrayBuffer`,
 detaches the backing `ArrayBuffer` on normal return or throw before releasing
-its native `IBuffer` lease, and fails closed with an actionable error in
-runtimes that disallow external `ArrayBuffer`s (such as Electron's V8 sandbox,
-`napi_no_external_buffers_allowed`)—use `toBuffer()` in those environments.
-Because N-API external `ArrayBuffer`s are detachable, a callback can still call
-`ArrayBuffer.prototype.transfer()` before returning; `withByteView()` detects
-this on exit, throws an error, and keeps the native lease alive until V8
-finalizes the transferred buffer (quarantining non-agile COM leases in the
-finalizer so late COM `Release` never runs on a torn-down or foreign apartment).
+its native lease, and fails closed with an actionable error in runtimes that
+disallow external `ArrayBuffer`s (such as Electron's V8 sandbox,
+`napi_no_external_buffers_allowed`)—use `toBuffer()` for `IBuffer` in those
+environments. Because N-API external `ArrayBuffer`s are detachable, a callback
+can still call `ArrayBuffer.prototype.transfer()` before returning;
+`withByteView()` detects this on exit, throws an error, and keeps the native
+lease alive until V8 finalizes the transferred buffer (quarantining non-agile
+COM leases in the finalizer so late COM `Close`/`Release` never runs on a
+torn-down or foreign apartment while still unregistering `IMemoryBuffer`
+close-guard tracking).
+
+Pure-struct WinRT namespaces (such as `--namespace Windows.Foundation.Numerics --lang js`)
+and standalone struct targets (`--namespace Windows.Foundation.Numerics --class-name Vector3 --lang js`)
+generate standalone CommonJS `.js`, ESM `.mjs` barrel re-exports, and strict `.d.ts`
+modules exporting each struct's TypeScript interface, `*_Type`, `pack*`, and `unpack*` helpers.
 
 `DynWinRtArray` provides single-`memcpy` constructors and exports for all 10
 numeric scalar TypedArrays (`fromInt8Array`..`fromBigUint64Array` and

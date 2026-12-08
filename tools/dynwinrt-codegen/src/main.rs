@@ -68,7 +68,7 @@ fn resolve_dependencies_for_lang(
     if lang == "py" {
         meta::resolve_python_dependencies_with_structs(winmd, classes, interfaces, enums, structs)
     } else {
-        javascript::resolve_dependencies(winmd, classes, interfaces, enums)
+        javascript::resolve_dependencies_with_structs(winmd, classes, interfaces, enums, structs)
     }
 }
 
@@ -218,8 +218,9 @@ enum Commands {
         )]
         winappsdk_bootstrap_path: Vec<String>,
 
-        /// Third-party WinRT component DLL file or directory to bundle in generated Python
-        /// packages; repeat for multiple inputs. Architecture (x64/arm64) comes from each PE.
+        /// Third-party WinRT component DLL file or directory to bundle in generated
+        /// JavaScript or Python packages; repeat for multiple inputs. Architecture
+        /// (x64/arm64) comes from each PE.
         #[arg(long = "native-dll-path", value_name = "PATH", num_args = 1)]
         native_dll_path: Vec<String>,
     },
@@ -434,9 +435,6 @@ fn run() -> Result<(), String> {
             if lang != "py" && emit_wheel {
                 return Err("--emit-wheel requires --lang py".into());
             }
-            if lang != "py" && !native_dll_path.is_empty() {
-                return Err("--native-dll-path requires --lang py".into());
-            }
             let pyi = lang == "py" && !no_pyi;
             let bootstrap_inputs = winappsdk_output::parse_inputs(
                 winappsdk_version.as_deref(),
@@ -597,11 +595,16 @@ fn run() -> Result<(), String> {
                 },
                 bootstrap_inputs,
             )?;
-            let native_dlls = if lang == "py" {
-                native_dll_output::prepare(output_dir, native_dll_inputs)?
-            } else {
-                None
-            };
+            let native_dlls = native_dll_output::prepare(
+                output_dir,
+                &lang,
+                if lang == "py" {
+                    "dynwinrt"
+                } else {
+                    &import_name
+                },
+                native_dll_inputs,
+            )?;
             if let (Some(bootstrap_bundle), Some(native_bundle)) = (&bootstrap, &native_dlls)
                 && bootstrap_bundle
                     .architectures()
@@ -699,12 +702,6 @@ fn run() -> Result<(), String> {
                         continue;
                     }
                     if let Some(structure) = meta::parse_struct(&winmd, ns, cls) {
-                        if lang != "py" {
-                            return Err(format!(
-                                "Standalone WinRT struct generation (`{ns}.{cls}`) is currently \
-                                 supported only with `--lang py`."
-                            ));
-                        }
                         requested_winrt_structs.push(structure);
                         continue;
                     }
@@ -724,6 +721,23 @@ fn run() -> Result<(), String> {
                             "--lang {lang} is not supported for flat Win32 DLL exports; use --lang js"
                         ));
                     }
+                    let win32_only = classes.is_empty()
+                        && requested_winrt_interfaces.is_empty()
+                        && requested_winrt_structs.is_empty()
+                        && com_interfaces.is_empty()
+                        && com_coclasses.is_empty()
+                        && !native_audio_completion;
+                    if win32_only
+                        && (!native_dll_path.is_empty()
+                            || (native_dlls.is_some() && !output_dir.join("index.js").is_file()))
+                    {
+                        return Err(
+                            "--native-dll-path bundles regfree WinRT component DLLs and requires \
+                             WinRT output; it is not supported for Classic COM-only or flat \
+                             Win32-only generation."
+                                .into(),
+                        );
+                    }
                     win32_output::generate(
                         output_dir,
                         &winmd,
@@ -732,15 +746,14 @@ fn run() -> Result<(), String> {
                         dry_run,
                         bootstrap.is_some(),
                     )?;
-                    if classes.is_empty()
-                        && requested_winrt_interfaces.is_empty()
-                        && requested_winrt_structs.is_empty()
-                        && com_interfaces.is_empty()
-                        && com_coclasses.is_empty()
-                        && !native_audio_completion
-                    {
-                        if !dry_run && let Some(bootstrap) = bootstrap {
-                            bootstrap.write(output_dir, pyi)?;
+                    if win32_only {
+                        if !dry_run {
+                            if let Some(bootstrap) = bootstrap {
+                                bootstrap.write(output_dir, pyi)?;
+                            }
+                            if let Some(native_dlls) = native_dlls {
+                                native_dlls.write(output_dir, pyi)?;
+                            }
                         }
                         if let Some(transaction) = output_transaction.take() {
                             transaction.commit()?;
@@ -794,6 +807,19 @@ fn run() -> Result<(), String> {
                     || !com_coclasses.is_empty()
                     || native_audio_completion
                 {
+                    if classes.is_empty()
+                        && requested_winrt_interfaces.is_empty()
+                        && requested_winrt_structs.is_empty()
+                        && (!native_dll_path.is_empty()
+                            || (native_dlls.is_some() && !output_dir.join("index.js").is_file()))
+                    {
+                        return Err(
+                            "--native-dll-path bundles regfree WinRT component DLLs and requires \
+                             WinRT output; it is not supported for Classic COM-only or flat \
+                             Win32-only generation."
+                                .into(),
+                        );
+                    }
                     let com_output_dir = output_dir.join("com");
                     let mut unsafe_metadata = None;
 
@@ -1060,8 +1086,13 @@ fn run() -> Result<(), String> {
                             }
                             return Err(no_callable_errors.join("\n"));
                         }
-                        if !dry_run && let Some(bootstrap) = bootstrap {
-                            bootstrap.write(output_dir, pyi)?;
+                        if !dry_run {
+                            if let Some(bootstrap) = bootstrap {
+                                bootstrap.write(output_dir, pyi)?;
+                            }
+                            if let Some(native_dlls) = native_dlls {
+                                native_dlls.write(output_dir, pyi)?;
+                            }
                         }
                         if let Some(transaction) = output_transaction.take() {
                             transaction.commit()?;
@@ -1187,6 +1218,16 @@ fn run() -> Result<(), String> {
                             "--lang {lang} is not supported for flat Win32 DLL exports; use --lang js"
                         ));
                     }
+                    if !native_dll_path.is_empty()
+                        || (native_dlls.is_some() && !output_dir.join("index.js").is_file())
+                    {
+                        return Err(
+                            "--native-dll-path bundles regfree WinRT component DLLs and requires \
+                             WinRT output; it is not supported for Classic COM-only or flat \
+                             Win32-only generation."
+                                .into(),
+                        );
+                    }
                     win32_output::generate(
                         output_dir,
                         &winmd,
@@ -1195,8 +1236,13 @@ fn run() -> Result<(), String> {
                         dry_run,
                         bootstrap.is_some(),
                     )?;
-                    if !dry_run && let Some(bootstrap) = bootstrap {
-                        bootstrap.write(output_dir, pyi)?;
+                    if !dry_run {
+                        if let Some(bootstrap) = bootstrap {
+                            bootstrap.write(output_dir, pyi)?;
+                        }
+                        if let Some(native_dlls) = native_dlls {
+                            native_dlls.write(output_dir, pyi)?;
+                        }
                     }
                     if let Some(transaction) = output_transaction.take() {
                         transaction.commit()?;
@@ -1250,9 +1296,7 @@ fn run() -> Result<(), String> {
                     selected_interfaces.extend(meta::parse_interfaces(&winmd, ns));
                     selected_interfaces.extend(meta::parse_delegates(&winmd, ns)?);
                     selected_enums.extend(meta::parse_enums(&winmd, ns));
-                    if lang == "py" {
-                        selected_structs.extend(meta::parse_structs(&winmd, ns));
-                    }
+                    selected_structs.extend(meta::parse_structs(&winmd, ns));
                 }
                 winui::add_implicit_classes(&winmd, &mut selected_classes);
                 winui::add_implicit_interfaces(&winmd, &selected_classes, &mut selected_interfaces);
@@ -1292,9 +1336,7 @@ fn run() -> Result<(), String> {
                         all_interfaces.extend(meta::parse_interfaces(&winmd, ns));
                         all_interfaces.extend(meta::parse_delegates(&winmd, ns)?);
                         all_enums.extend(meta::parse_enums(&winmd, ns));
-                        if lang == "py" {
-                            all_structs.extend(meta::parse_structs(&winmd, ns));
-                        }
+                        all_structs.extend(meta::parse_structs(&winmd, ns));
                     }
                     winui::add_implicit_classes(&winmd, &mut all_classes);
                     winui::add_implicit_interfaces(&winmd, &all_classes, &mut all_interfaces);
@@ -1378,6 +1420,15 @@ fn run() -> Result<(), String> {
                 } else if lang == "py" {
                     python_namespace_summary =
                         Some((total_classes, total_interfaces, total_enums, total_structs));
+                } else if total_structs > 0 {
+                    println!(
+                        "Done. {} class(es) + {} interface(s) + {} enum(s) + {} struct(s) generated in {}",
+                        total_classes,
+                        total_interfaces,
+                        total_enums,
+                        total_structs,
+                        final_output_dir.display()
+                    );
                 } else {
                     println!(
                         "Done. {} class(es) + {} interface(s) + {} enum(s) generated in {}",
@@ -1521,7 +1572,7 @@ fn generate_for_types_with_structs(
     let mut all_classes = classes;
     let mut all_interfaces = interfaces;
     let mut all_enums = enums;
-    let all_structs = structs;
+    let mut all_structs = structs;
     all_classes.extend(deps.classes);
     all_interfaces.extend(deps.interfaces);
     all_enums.extend(deps.enums);
@@ -1550,7 +1601,12 @@ fn generate_for_types_with_structs(
         doc_table.apply_to_enum(e);
     }
     let current_javascript_records = if lang != "py" {
-        javascript_type_layout_records(&all_classes, &all_interfaces, &all_enums)?
+        javascript_type_layout_records_with_structs(
+            &all_classes,
+            &all_interfaces,
+            &all_enums,
+            &all_structs,
+        )?
     } else {
         Vec::new()
     };
@@ -1598,8 +1654,11 @@ fn generate_for_types_with_structs(
             })
             .cloned()
             .collect::<Vec<_>>();
-        let current_struct_helpers =
-            javascript::validate_struct_helper_identities(&all_classes, &all_interfaces)?;
+        let current_struct_helpers = javascript::validate_struct_helper_identities_with_explicit(
+            &all_classes,
+            &all_interfaces,
+            &all_structs,
+        )?;
         validate_generated_struct_helper_identities_against(
             &context,
             output_dir,
@@ -1608,11 +1667,12 @@ fn generate_for_types_with_structs(
         if !output_dir.join(JAVASCRIPT_TYPE_INVENTORY).is_file() {
             ensure_uninventoried_javascript_targets_absent(&context, output_dir)?;
         }
-        javascript::apply_javascript_projected_names(
+        javascript::apply_javascript_projected_names_with_structs(
             &context,
             &mut all_classes,
             &mut all_interfaces,
             &mut all_enums,
+            &mut all_structs,
         );
         validate_unique_class_output_names(&all_classes)?;
         Some(context)
@@ -1887,12 +1947,13 @@ fn generate_for_types_with_structs(
                 )?;
             }
         } else {
-            let mut plan = generate_js_files(
+            let mut plan = generate_js_files_with_structs(
                 javascript_context.as_ref().expect("JavaScript context"),
                 output_dir,
                 &all_classes,
                 &all_interfaces,
                 &all_enums,
+                &all_structs,
                 &shared_interfaces,
                 &known_types,
                 &delegate_type_names,
@@ -1924,11 +1985,17 @@ fn generate_for_types_with_structs(
         }
     }
 
+    let emitted_struct_count = if lang == "py" {
+        resolved_python_structs.len()
+    } else {
+        all_structs.len()
+    };
+
     Ok((
         all_classes.len(),
         all_interfaces.len(),
         all_enums.len(),
-        resolved_python_structs.len(),
+        emitted_struct_count,
         shared_interfaces,
     ))
 }
@@ -2130,20 +2197,32 @@ fn javascript_type_identities(
     interfaces: &[meta::InterfaceMeta],
     enums: &[TypeMeta],
 ) -> Result<Vec<javascript::JavaScriptTypeIdentity>, String> {
-    Ok(javascript_type_layout_records(classes, interfaces, enums)?
-        .into_iter()
-        .map(|record| record.identity)
-        .collect())
+    Ok(
+        javascript_type_layout_records_with_structs(classes, interfaces, enums, &[])?
+            .into_iter()
+            .map(|record| record.identity)
+            .collect(),
+    )
 }
 
 fn javascript_interface_abi_identity(interface: &meta::InterfaceMeta) -> String {
     javascript::interface_abi_identity(interface)
 }
 
+#[cfg(test)]
 fn javascript_type_layout_records(
     classes: &[meta::ClassMeta],
     interfaces: &[meta::InterfaceMeta],
     enums: &[TypeMeta],
+) -> Result<Vec<javascript::JavaScriptTypeLayoutRecord>, String> {
+    javascript_type_layout_records_with_structs(classes, interfaces, enums, &[])
+}
+
+fn javascript_type_layout_records_with_structs(
+    classes: &[meta::ClassMeta],
+    interfaces: &[meta::InterfaceMeta],
+    enums: &[TypeMeta],
+    structs: &[TypeMeta],
 ) -> Result<Vec<javascript::JavaScriptTypeLayoutRecord>, String> {
     let record = |identity: javascript::JavaScriptTypeIdentity, abi_identity: String| {
         javascript::JavaScriptTypeLayoutRecord::new(
@@ -2254,6 +2333,29 @@ fn javascript_type_layout_records(
             )
         })
     }));
+    let mut seen_structs = HashSet::new();
+    records.extend(structs.iter().filter_map(|typ| {
+        let TypeMeta::Struct {
+            namespace, name, ..
+        } = typ
+        else {
+            return None;
+        };
+        if name == "HResult"
+            || class_identities.contains(&(namespace.as_str(), name.as_str()))
+            || !seen_structs.insert((namespace.as_str(), name.as_str()))
+        {
+            return None;
+        }
+        Some(record(
+            javascript::JavaScriptTypeIdentity::new(
+                namespace,
+                name,
+                javascript::JavaScriptTypeKind::Struct,
+            ),
+            javascript::struct_abi_identity(typ),
+        ))
+    }));
     Ok(records)
 }
 
@@ -2320,10 +2422,10 @@ fn hydrate_legacy_javascript_helpers(
         .filter_map(|line| line.strip_prefix("export type "))
         .filter_map(|line| parse_root_export_metadata(&format!("export {line}")))
         .collect::<Vec<_>>();
-    for record in records
-        .iter_mut()
-        .filter(|record| record.implementation_helpers.is_empty())
-    {
+    for record in records.iter_mut().filter(|record| {
+        record.implementation_helpers.is_empty()
+            && record.identity.kind != javascript::JavaScriptTypeKind::Struct
+    }) {
         let target = context
             .target_for_identity(&record.identity)
             .expect("inventory identity");
@@ -2526,6 +2628,8 @@ fn validate_javascript_inventory_files(
         let implementation_export =
             if target.identity.kind == javascript::JavaScriptTypeKind::Delegate {
                 format!("exports.IID_{} =", record.implementation_name)
+            } else if target.identity.kind == javascript::JavaScriptTypeKind::Struct {
+                format!("exports.pack{} =", record.implementation_name)
             } else {
                 format!("exports.{} =", record.implementation_name)
             };
@@ -2653,6 +2757,32 @@ fn write_retained_javascript_projected_aliases(
                 format!(
                     "export {{ IID_{implementation} as IID_{new}, \
                      {implementation}_PARAM_TYPES as {new}_PARAM_TYPES }};\n\
+                     export type {new} = {implementation};\n"
+                ),
+            );
+        } else if target.projected_name != record.implementation_name
+            && record.identity.kind == javascript::JavaScriptTypeKind::Struct
+        {
+            if !js.contains(&format!("exports.pack{implementation} =")) {
+                return Err(format!(
+                    "Retained struct module '{}' does not export `pack{implementation}`",
+                    js_path.display()
+                ));
+            }
+            append(
+                &mut js,
+                format!(
+                    "exports.pack{new} = exports.pack{implementation};\n\
+                     exports.unpack{new} = exports.unpack{implementation};\n\
+                     exports.{new}_Type = exports.{implementation}_Type;\n"
+                ),
+            );
+            append(
+                &mut dts,
+                format!(
+                    "export {{ pack{implementation} as pack{new}, \
+                     unpack{implementation} as unpack{new}, \
+                     {implementation}_Type as {new}_Type }};\n\
                      export type {new} = {implementation};\n"
                 ),
             );
@@ -2986,6 +3116,49 @@ fn load_effective_generation_plan(
         let Some(module) = plan.modules.get_mut(&target.canonical_module) else {
             continue;
         };
+        if target.identity.kind == javascript::JavaScriptTypeKind::Struct {
+            if target.collides {
+                module
+                    .public_exports
+                    .remove(&format!("pack{}", target.identity.name));
+                module
+                    .public_exports
+                    .remove(&format!("unpack{}", target.identity.name));
+                module.public_type_exports.remove(&target.identity.name);
+            }
+            let retained_struct_alias = target.compatibility_aliases.iter().any(|alias| {
+                module.public_exports.contains(&format!("pack{alias}"))
+                    || module.public_type_exports.contains(alias)
+            });
+            for alias in &target.compatibility_aliases {
+                module.public_exports.remove(&format!("pack{alias}"));
+                module.public_exports.remove(&format!("unpack{alias}"));
+                module.public_type_exports.remove(alias);
+            }
+            let pack_name = format!("pack{}", target.projected_name);
+            let unpack_name = format!("unpack{}", target.projected_name);
+            if retained_struct_alias {
+                module.public_exports.insert(pack_name.clone());
+                module.public_exports.insert(unpack_name.clone());
+                module
+                    .public_type_exports
+                    .insert(target.projected_name.clone());
+            }
+            if !module.public_exports.contains(&pack_name) {
+                return Err(format!(
+                    "Retained JavaScript struct module `{}` does not export `{pack_name}` in {}",
+                    target.canonical_module,
+                    index_path.display()
+                ));
+            }
+            module.primary_exports.insert(pack_name);
+            module.primary_exports.insert(unpack_name);
+            module
+                .primary_type_exports
+                .insert(target.projected_name.clone());
+            module.compatibility_aliases = target.compatibility_aliases.clone();
+            continue;
+        }
         if target.collides {
             module.public_exports.remove(&target.identity.name);
         }
@@ -3125,6 +3298,22 @@ fn emit_javascript_projected_file(
                 projected = target.projected_name,
                 native = target.identity.name,
             ));
+        } else if target.identity.kind == javascript::JavaScriptTypeKind::Struct {
+            js.push_str(&format!(
+                "exports.pack{native} = exports.pack{projected};\n\
+                 exports.unpack{native} = exports.unpack{projected};\n\
+                 exports.{native}_Type = exports.{projected}_Type;\n",
+                native = target.identity.name,
+                projected = target.projected_name,
+            ));
+            dts.push_str(&format!(
+                "\nexport {{ pack{projected} as pack{native}, \
+                 unpack{projected} as unpack{native}, \
+                 {projected}_Type as {native}_Type }};\n\
+                 export type {native} = {projected};\n",
+                projected = target.projected_name,
+                native = target.identity.name,
+            ));
         } else {
             if js.contains(&format!("exports.{} =", target.projected_name)) {
                 js.push_str(&format!(
@@ -3168,6 +3357,20 @@ fn emit_javascript_projected_file(
                  export type {alias} = {projected};\n",
                 projected = target.projected_name,
             ));
+        } else if target.identity.kind == javascript::JavaScriptTypeKind::Struct {
+            js.push_str(&format!(
+                "exports.pack{alias} = exports.pack{projected};\n\
+                 exports.unpack{alias} = exports.unpack{projected};\n\
+                 exports.{alias}_Type = exports.{projected}_Type;\n",
+                projected = target.projected_name,
+            ));
+            dts.push_str(&format!(
+                "\nexport {{ pack{projected} as pack{alias}, \
+                 unpack{projected} as unpack{alias}, \
+                 {projected}_Type as {alias}_Type }};\n\
+                 export type {alias} = {projected};\n",
+                projected = target.projected_name,
+            ));
         } else {
             if js.contains(&format!("exports.{} =", target.projected_name)) {
                 js.push_str(&format!(
@@ -3206,6 +3409,22 @@ fn emit_javascript_projected_file(
             canonical_dependency,
         })
         .collect();
+    let (primary_export, primary_exports, primary_type_exports) = match target.identity.kind {
+        javascript::JavaScriptTypeKind::Delegate => (None, BTreeSet::new(), BTreeSet::new()),
+        javascript::JavaScriptTypeKind::Struct => (
+            None,
+            BTreeSet::from([
+                format!("pack{}", target.projected_name),
+                format!("unpack{}", target.projected_name),
+            ]),
+            BTreeSet::from([target.projected_name.clone()]),
+        ),
+        _ => (
+            Some(target.projected_name.clone()),
+            BTreeSet::new(),
+            BTreeSet::new(),
+        ),
+    };
     Ok(GeneratedModule {
         canonical_module: target.canonical_module.clone(),
         package_subpath: target.canonical_module,
@@ -3214,8 +3433,9 @@ fn emit_javascript_projected_file(
         imports,
         public_exports,
         public_type_exports,
-        primary_export: (target.identity.kind != javascript::JavaScriptTypeKind::Delegate)
-            .then(|| target.projected_name.clone()),
+        primary_export,
+        primary_exports,
+        primary_type_exports,
         internal_exports,
         compatibility_aliases: target.compatibility_aliases,
     })
@@ -3352,12 +3572,45 @@ fn write_generated_javascript_file(
     write_file(path, content)
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn generate_js_files(
     context: &javascript::JavaScriptProjectionContext,
     output_dir: &Path,
     all_classes: &[meta::ClassMeta],
     all_interfaces: &[meta::InterfaceMeta],
     all_enums: &[TypeMeta],
+    shared_interfaces: &[meta::InterfaceMeta],
+    known_types: &HashSet<String>,
+    delegate_type_names: &HashSet<String>,
+    shared_iids: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
+    delegate_sig_refs: &HashMap<String, Vec<String>>,
+) -> Result<dynwinrt_codegen::codegen::projected::GenerationPlan, String> {
+    generate_js_files_with_structs(
+        context,
+        output_dir,
+        all_classes,
+        all_interfaces,
+        all_enums,
+        &[],
+        shared_interfaces,
+        known_types,
+        delegate_type_names,
+        shared_iids,
+        delegate_sigs,
+        delegate_sig_refs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_js_files_with_structs(
+    context: &javascript::JavaScriptProjectionContext,
+    output_dir: &Path,
+    all_classes: &[meta::ClassMeta],
+    all_interfaces: &[meta::InterfaceMeta],
+    all_enums: &[TypeMeta],
+    all_structs: &[TypeMeta],
     shared_interfaces: &[meta::InterfaceMeta],
     known_types: &HashSet<String>,
     delegate_type_names: &HashSet<String>,
@@ -3409,6 +3662,15 @@ fn generate_js_files(
             return None;
         };
         (!name.contains('<') && !class_names.contains(name.as_str()))
+            .then(|| context.output_target(name))
+            .flatten()
+            .map(|target| target.canonical_module.clone())
+    }));
+    regenerated_modules.extend(all_structs.iter().filter_map(|structure| {
+        let TypeMeta::Struct { name, .. } = structure else {
+            return None;
+        };
+        (name != "HResult" && !class_names.contains(name.as_str()))
             .then(|| context.output_target(name))
             .flatten()
             .map(|target| target.canonical_module.clone())
@@ -3472,6 +3734,20 @@ fn generate_js_files(
                 continue;
             }
             if let Some(projected) = project::project_enum(en) {
+                plan.insert(emit_javascript_projected_file(context, projected)?)?;
+            }
+        }
+    }
+    let mut emitted_structs = HashSet::new();
+    for structure in all_structs {
+        if let TypeMeta::Struct { name, .. } = structure {
+            if name == "HResult" || class_names.contains(name.as_str()) {
+                continue;
+            }
+            if !emitted_structs.insert(name.as_str()) {
+                continue;
+            }
+            if let Some(projected) = project::project_struct(context, structure, known_types) {
                 plan.insert(emit_javascript_projected_file(context, projected)?)?;
             }
         }
@@ -3579,6 +3855,8 @@ fn generate_js_files(
             public_exports: [target.projected_name.clone()].into_iter().collect(),
             public_type_exports: Default::default(),
             primary_export: Some(target.projected_name.clone()),
+            primary_exports: BTreeSet::new(),
+            primary_type_exports: BTreeSet::new(),
             internal_exports: BTreeSet::new(),
             compatibility_aliases: target.compatibility_aliases.clone(),
         })?;
@@ -3660,7 +3938,7 @@ fn write_js_barrel_and_manifest_with_runtime(
     plan.validate_dependencies()?;
     let index_content = plan.render_root_index();
 
-    let js_content = typescript::esm_index_to_cjs_getter(&index_content);
+    let js_content = typescript::esm_index_to_cjs_static_getter(&index_content);
     ensure_safe_generated_destination(output_dir, &js_path)?;
     fs::write(&js_path, &js_content)
         .map_err(|e| format!("Failed to write {}: {}", js_path.display(), e))?;
@@ -7472,7 +7750,7 @@ fn prepare_python_output_layout(output_dir: &Path, final_output: &Path) -> Resul
         if previous.import_name != layout.import_name {
             // Validate retained resources before relocating their ownership records.
             winappsdk_output::prepare(output_dir, "py", "dynwinrt", None)?;
-            native_dll_output::prepare(output_dir, None)?;
+            native_dll_output::prepare(output_dir, "py", "dynwinrt", None)?;
             let inventory = output_dir.join(PYTHON_GENERATED_INVENTORY);
             let content = fs::read_to_string(&inventory)
                 .map_err(|error| format!("Failed to read {}: {error}", inventory.display()))?;
@@ -8095,6 +8373,7 @@ fn print_capabilities() {
         "python.winappsdk-bootstrap-config",
         "python.native-dll-bundle",
         "javascript.winappsdk-bootstrap-config",
+        "javascript.native-dll-bundle",
         "input.winmd",
         "input.ref",
         "input.winmd-list",
