@@ -89,9 +89,13 @@ decrement to trigger destruction of this separately allocated dynamic host.
 
 Native weak references expire after the last strong reference is released.
 IWeakReferenceSource is infrastructure, not a user-supplied interface plan.
-The target host does not expose IAgileObject or a free-threaded marshaler. The
-separate native weak-reference object is agile; its optional marshaler uses a
-pinned windows-core helper encapsulated in `identity.rs`.
+The target host is owner-thread-bound (`WinRtThreadingPolicy::OwnerThread`) and
+does not expose IAgileObject or a free-threaded marshaler. Its native
+weak-reference object is likewise apartment-bound (`WeakReferencePolicy::ApartmentBound`):
+it does not expose IAgileObject or a free-threaded marshaler, and foreign-thread
+`Resolve` calls fail closed with `RPC_E_WRONG_THREAD` before upgrading
+`Weak<Host>` (only explicitly agile composed hosts use `WeakReferencePolicy::Agile`
+and the pinned windows-core marshaler helper encapsulated in `identity.rs`).
 
 ## Threading and lifetime
 

@@ -513,34 +513,36 @@ unsafe fn inner_trust_level(inner: Option<IUnknown>, result: *mut i32) -> HRESUL
     }
 }
 
-/// Shared identity, refcount, and owned-inner state for composed outer objects.
+/// Shared identity, weak-reference, and owned-inner state for composed outer objects.
 ///
-/// `WeakRefCount` is atomic. The inner pointer is protected because QI and
-/// destruction can occur on COM-managed threads. Implementors embedding this
-/// state may only claim `Send`/`Sync` when every additional local-interface
-/// field and callback is independently thread-safe; the state does not make an
+/// The outer type `T` is managed via `Arc<T>` (`identity::add_ref`/`release`),
+/// and weak references obey `agile` (`WeakReferencePolicy::Agile` vs
+/// `WeakReferencePolicy::ApartmentBound`). Implementors embedding this state
+/// may only claim `Send`/`Sync` when every additional local-interface field
+/// and callback is independently thread-safe; the state does not make an
 /// apartment-bound WinRT object agile.
-pub(crate) struct CompositionState {
-    ref_count: windows_core::imp::WeakRefCount,
+pub(crate) struct CompositionState<T: identity::ComIdentity> {
     inner: Mutex<Option<IUnknown>>,
     agile: bool,
+    weak_source: Box<identity::WeakSource<T>>,
 }
 
-impl CompositionState {
+impl<T: identity::ComIdentity> CompositionState<T> {
     pub(crate) fn new(agile: bool) -> Self {
+        let weak_policy = if agile {
+            identity::WeakReferencePolicy::Agile
+        } else {
+            identity::WeakReferencePolicy::ApartmentBound(thread::current().id())
+        };
         Self {
-            ref_count: windows_core::imp::WeakRefCount::new(),
             inner: Mutex::new(None),
             agile,
+            weak_source: Box::new(identity::WeakSource::new_with_policy(weak_policy)),
         }
     }
 
-    pub(crate) fn add_ref(&self) -> u32 {
-        self.ref_count.add_ref()
-    }
-
-    pub(crate) fn release(&self) -> u32 {
-        self.ref_count.release()
+    pub(crate) fn set_owner(&mut self, owner: *mut T) {
+        self.weak_source.owner = owner;
     }
 
     pub(crate) fn set_inner(&self, inner: IUnknown) -> windows_core::Result<()> {
@@ -570,79 +572,119 @@ impl CompositionState {
         result: *mut *mut c_void,
         local: impl FnOnce(&GUID) -> Option<*mut c_void>,
     ) -> HRESULT {
-        if iid.is_null() || result.is_null() {
+        if result.is_null() {
             return E_POINTER;
         }
         *result = ptr::null_mut();
-        let iid = &*iid;
-
-        if *iid == IUnknown::IID || *iid == IInspectable::IID {
-            *result = identity;
-            self.add_ref();
-            return S_OK;
+        if iid.is_null() {
+            return E_POINTER;
         }
-        if *iid == windows_core::imp::IAgileObject::IID {
-            if self.agile {
+        let owner = identity::pin::<T>(identity);
+        let hr = match catch_unwind(AssertUnwindSafe(|| {
+            let iid = &*iid;
+            if *iid == IUnknown::IID || *iid == IInspectable::IID {
                 *result = identity;
-                self.add_ref();
+                identity::add_ref::<T>(identity);
                 return S_OK;
             }
-            return E_NOINTERFACE;
-        }
-        if *iid == windows_core::imp::IMarshal::IID {
-            if self.agile {
-                self.add_ref();
-                return windows_core::imp::marshaler(core::mem::transmute(identity), result);
+            if *iid == windows_core::imp::IAgileObject::IID {
+                if self.agile {
+                    *result = identity;
+                    identity::add_ref::<T>(identity);
+                    return S_OK;
+                }
+                return E_NOINTERFACE;
             }
-            return E_NOINTERFACE;
-        }
-        if let Some(local) = local(iid) {
-            *result = local;
-            self.add_ref();
-            return S_OK;
-        }
-        let weak = self.ref_count.query(iid, identity);
-        if !weak.is_null() {
-            *result = weak;
-            return S_OK;
-        }
+            if *iid == windows_core::imp::IMarshal::IID {
+                if self.agile {
+                    identity::add_ref::<T>(identity);
+                    return windows_core::imp::marshaler(IUnknown::from_raw(identity), result);
+                }
+                return E_NOINTERFACE;
+            }
+            if let Some(local) = local(iid) {
+                *result = local;
+                identity::add_ref::<T>(identity);
+                return S_OK;
+            }
+            if *iid == IWeakReferenceSource::IID {
+                *result = ptr::from_ref(self.weak_source.as_ref()).cast_mut().cast();
+                identity::add_ref::<T>(identity);
+                return S_OK;
+            }
 
-        let Some(inner) = (match self.inner() {
-            Ok(inner) => inner,
-            Err(error) => return error,
-        }) else {
-            return E_NOINTERFACE;
+            let Some(inner) = (match self.inner() {
+                Ok(inner) => inner,
+                Err(error) => return error,
+            }) else {
+                return E_NOINTERFACE;
+            };
+            query_forwarded_inner(&inner, identity, iid, result)
+        })) {
+            Ok(hr) => hr,
+            Err(_) => {
+                *result = ptr::null_mut();
+                E_FAIL
+            }
         };
-        query_forwarded_inner(&inner, identity, iid, result)
+        drop(owner);
+        hr
     }
 
     pub(crate) unsafe fn get_iids(
         &self,
+        identity: *mut c_void,
         local_iids: &[GUID],
         count: *mut u32,
         result: *mut *mut GUID,
     ) -> HRESULT {
-        let inner = match self.inner() {
-            Ok(inner) => inner,
-            Err(error) => return error,
-        };
-        combine_iids(inner, local_iids, count, result)
+        let owner = identity::pin::<T>(identity);
+        let hr = catch_unwind(AssertUnwindSafe(|| {
+            let inner = match self.inner() {
+                Ok(inner) => inner,
+                Err(error) => return error,
+            };
+            combine_iids(inner, local_iids, count, result)
+        }))
+        .unwrap_or(E_FAIL);
+        drop(owner);
+        hr
     }
 
-    pub(crate) unsafe fn get_runtime_class_name(&self, result: *mut *mut c_void) -> HRESULT {
-        let inner = match self.inner() {
-            Ok(inner) => inner,
-            Err(error) => return error,
-        };
-        inner_runtime_class_name(inner, result)
+    pub(crate) unsafe fn get_runtime_class_name(
+        &self,
+        identity: *mut c_void,
+        result: *mut *mut c_void,
+    ) -> HRESULT {
+        let owner = identity::pin::<T>(identity);
+        let hr = catch_unwind(AssertUnwindSafe(|| {
+            let inner = match self.inner() {
+                Ok(inner) => inner,
+                Err(error) => return error,
+            };
+            inner_runtime_class_name(inner, result)
+        }))
+        .unwrap_or(E_FAIL);
+        drop(owner);
+        hr
     }
 
-    pub(crate) unsafe fn get_trust_level(&self, result: *mut i32) -> HRESULT {
-        let inner = match self.inner() {
-            Ok(inner) => inner,
-            Err(error) => return error,
-        };
-        inner_trust_level(inner, result)
+    pub(crate) unsafe fn get_trust_level(
+        &self,
+        identity: *mut c_void,
+        result: *mut i32,
+    ) -> HRESULT {
+        let owner = identity::pin::<T>(identity);
+        let hr = catch_unwind(AssertUnwindSafe(|| {
+            let inner = match self.inner() {
+                Ok(inner) => inner,
+                Err(error) => return error,
+            };
+            inner_trust_level(inner, result)
+        }))
+        .unwrap_or(E_FAIL);
+        drop(owner);
+        hr
     }
 }
 
@@ -2046,26 +2088,101 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
+    #[repr(C)]
+    struct TestStateHost {
+        vtable: *const IInspectableVtbl,
+        state: CompositionState<Self>,
+    }
+
+    unsafe impl Send for TestStateHost {}
+    unsafe impl Sync for TestStateHost {}
+
+    impl identity::ComIdentity for TestStateHost {
+        unsafe fn query_interface(
+            this: *mut c_void,
+            iid: *const GUID,
+            result: *mut *mut c_void,
+        ) -> HRESULT {
+            let host = &*(this as *const Self);
+            host.state.query_interface(this, iid, result, |iid| {
+                (*iid == IID_FORWARDED).then_some(this)
+            })
+        }
+    }
+
+    impl TestStateHost {
+        const VTABLE: IInspectableVtbl = IInspectableVtbl {
+            base: windows_core::IUnknown_Vtbl {
+                QueryInterface: Self::qi,
+                AddRef: identity::add_ref::<Self>,
+                Release: identity::release::<Self>,
+            },
+            get_iids: Self::get_iids,
+            get_runtime_class_name: Self::get_runtime_class_name,
+            get_trust_level: Self::get_trust_level,
+        };
+
+        fn create(agile: bool) -> IUnknown {
+            let mut host = Arc::new(Self {
+                vtable: &Self::VTABLE,
+                state: CompositionState::new(agile),
+            });
+            let owner = Arc::as_ptr(&host).cast_mut();
+            let unpublished = Arc::get_mut(&mut host).unwrap();
+            unpublished.state.set_owner(owner);
+            unsafe { IUnknown::from_raw(Arc::into_raw(host).cast_mut().cast()) }
+        }
+
+        unsafe fn from_ptr(this: *mut c_void) -> &'static Self {
+            &*(this as *const Self)
+        }
+
+        unsafe extern "system" fn qi(
+            this: *mut c_void,
+            iid: *const GUID,
+            result: *mut *mut c_void,
+        ) -> HRESULT {
+            <Self as identity::ComIdentity>::query_interface(this, iid, result)
+        }
+
+        unsafe extern "system" fn get_iids(
+            this: *mut c_void,
+            count: *mut u32,
+            result: *mut *mut GUID,
+        ) -> HRESULT {
+            Self::from_ptr(this)
+                .state
+                .get_iids(this, &[IID_FORWARDED], count, result)
+        }
+
+        unsafe extern "system" fn get_runtime_class_name(
+            this: *mut c_void,
+            result: *mut *mut c_void,
+        ) -> HRESULT {
+            Self::from_ptr(this)
+                .state
+                .get_runtime_class_name(this, result)
+        }
+
+        unsafe extern "system" fn get_trust_level(this: *mut c_void, result: *mut i32) -> HRESULT {
+            Self::from_ptr(this).state.get_trust_level(this, result)
+        }
+    }
+
     #[test]
     fn local_interfaces_win_before_inner_forwarding() {
         let drops = Arc::new(AtomicUsize::new(0));
-        let outer = GenericOuter::create(false);
-        let state = CompositionState::new(false);
-        state
+        let outer = TestStateHost::create(false);
+        unsafe { TestStateHost::from_ptr(outer.as_raw()) }
+            .state
             .set_inner(TestInner::create(outer.as_raw(), drops.clone()))
             .unwrap();
 
         let mut local = std::ptr::null_mut();
-        let hr = unsafe {
-            state.query_interface(outer.as_raw(), &IID_FORWARDED, &mut local, |_| {
-                Some(outer.as_raw())
-            })
-        };
+        let hr = unsafe { outer.query(&IID_FORWARDED, &mut local) };
         assert!(hr.is_ok());
         assert_eq!(local, outer.as_raw());
-        // Compensate the `state.add_ref()` paired with returning `local`.
-        assert_eq!(state.release(), 1);
-        drop(state);
+        unsafe { drop(IUnknown::from_raw(local)) };
         drop(outer);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
@@ -3421,7 +3538,7 @@ mod tests {
             .inner_exposes_agile_and_marshal
             .store(true, Ordering::Release);
         let state_factory = create_mock_panel_factory(false, state_metrics.clone());
-        let state_outer = GenericOuter::create(false);
+        let state_outer = TestStateHost::create(false);
         let outputs = factory_type
             .method(6)
             .unwrap()
@@ -3431,36 +3548,23 @@ mod tests {
             )
             .unwrap();
         let state_inner = outputs[0].as_object().unwrap();
-        let state = CompositionState::new(false);
-        state.set_inner(state_inner).unwrap();
+        unsafe { TestStateHost::from_ptr(state_outer.as_raw()) }
+            .state
+            .set_inner(state_inner)
+            .unwrap();
         drop(outputs);
         let qi_before = state_metrics.qi_calls.load(Ordering::SeqCst);
         assert_eq!(
-            unsafe {
-                state.query_interface(
-                    state_outer.as_raw(),
-                    &windows_core::imp::IAgileObject::IID,
-                    &mut raw,
-                    |_| None,
-                )
-            },
+            unsafe { state_outer.query(&windows_core::imp::IAgileObject::IID, &mut raw) },
             E_NOINTERFACE
         );
         assert!(raw.is_null());
         assert_eq!(
-            unsafe {
-                state.query_interface(
-                    state_outer.as_raw(),
-                    &windows_core::imp::IMarshal::IID,
-                    &mut raw,
-                    |_| None,
-                )
-            },
+            unsafe { state_outer.query(&windows_core::imp::IMarshal::IID, &mut raw) },
             E_NOINTERFACE
         );
         assert!(raw.is_null());
         assert_eq!(state_metrics.qi_calls.load(Ordering::SeqCst), qi_before);
-        drop(state);
         drop(state_outer);
         assert_eq!(state_metrics.inner_drops.load(Ordering::SeqCst), 1);
     }

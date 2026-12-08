@@ -16,6 +16,7 @@ use windows_core::{GUID, HRESULT, HSTRING, IUnknown, Interface};
 
 use crate::com_helpers::{E_FAIL, E_NOINTERFACE, E_NOTIMPL, E_POINTER, IInspectableVtbl, S_OK};
 use crate::composition::CompositionState;
+use crate::winrt_implementation::identity;
 use crate::{Result, WinRTValue};
 
 const IID_IAPPLICATION_FACTORY: GUID = GUID::from_u128(0x9fd96657_5294_5a65_a1db_4fea143597da);
@@ -202,13 +203,9 @@ struct ApplicationOverridesVtbl {
 }
 
 #[repr(C)]
-struct DelegateVtbl {
+struct LaunchedCallbackVtbl {
     base: windows_core::IUnknown_Vtbl,
-    invoke: unsafe extern "system" fn(
-        this: *mut c_void,
-        arg: *mut c_void,
-        unused: *mut c_void,
-    ) -> HRESULT,
+    invoke: unsafe extern "system" fn(this: *mut c_void, args: *mut c_void) -> HRESULT,
 }
 
 #[repr(C)]
@@ -812,7 +809,7 @@ impl ReferencedXamlType {
 struct XamlApplicationHost {
     vtable_overrides: *const ApplicationOverridesVtbl,
     vtable_metadata: *const XamlMetadataProviderVtbl,
-    state: CompositionState,
+    state: CompositionState<Self>,
     metadata_provider: IUnknown,
     launched_callback: Option<IUnknown>,
 }
@@ -821,6 +818,16 @@ struct XamlApplicationHost {
 // protects its inner. This does not expose IAgileObject; WinUI remains STA-bound.
 unsafe impl Send for XamlApplicationHost {}
 unsafe impl Sync for XamlApplicationHost {}
+
+impl identity::ComIdentity for XamlApplicationHost {
+    unsafe fn query_interface(
+        this: *mut c_void,
+        iid: *const GUID,
+        result: *mut *mut c_void,
+    ) -> HRESULT {
+        Self::query_interface_impl(Self::from_overrides_ptr(this), iid, result)
+    }
+}
 
 impl XamlApplicationHost {
     const OVERRIDES_VTBL: ApplicationOverridesVtbl = ApplicationOverridesVtbl {
@@ -853,14 +860,19 @@ impl XamlApplicationHost {
         get_xmlns_definitions: Self::get_xmlns_definitions,
     };
 
-    fn new(metadata_provider: IUnknown, launched_callback: Option<IUnknown>) -> Box<Self> {
-        Box::new(Self {
+    fn new(metadata_provider: IUnknown, launched_callback: Option<IUnknown>) -> IUnknown {
+        let mut host = Arc::new(Self {
             vtable_overrides: &Self::OVERRIDES_VTBL,
             vtable_metadata: &Self::METADATA_VTBL,
-            state: CompositionState::new(true),
+            state: CompositionState::new(false),
             metadata_provider,
             launched_callback,
-        })
+        });
+        let owner = Arc::as_ptr(&host).cast_mut();
+        let unpublished =
+            Arc::get_mut(&mut host).expect("unpublished XamlApplicationHost has unique ownership");
+        unpublished.state.set_owner(owner);
+        unsafe { IUnknown::from_raw(Arc::into_raw(host).cast_mut().cast()) }
     }
 
     unsafe fn from_overrides_ptr(this: *mut c_void) -> &'static Self {
@@ -914,27 +926,19 @@ impl XamlApplicationHost {
     }
 
     unsafe extern "system" fn add_ref_overrides(this: *mut c_void) -> u32 {
-        Self::from_overrides_ptr(this).state.add_ref()
+        identity::add_ref::<Self>(this)
     }
 
     unsafe extern "system" fn add_ref_metadata(this: *mut c_void) -> u32 {
-        Self::from_metadata_ptr(this).state.add_ref()
+        identity::add_ref::<Self>(Self::from_metadata_ptr(this).identity_ptr())
     }
 
     unsafe extern "system" fn release_overrides(this: *mut c_void) -> u32 {
-        Self::release_impl(Self::from_overrides_ptr(this))
+        identity::release::<Self>(this)
     }
 
     unsafe extern "system" fn release_metadata(this: *mut c_void) -> u32 {
-        Self::release_impl(Self::from_metadata_ptr(this))
-    }
-
-    unsafe fn release_impl(host: &Self) -> u32 {
-        let remaining = host.state.release();
-        if remaining == 0 {
-            drop(Box::from_raw(host.identity_ptr() as *mut Self));
-        }
-        remaining
+        identity::release::<Self>(Self::from_metadata_ptr(this).identity_ptr())
     }
 
     unsafe extern "system" fn get_iids_overrides(
@@ -959,6 +963,7 @@ impl XamlApplicationHost {
         }
 
         host.state.get_iids(
+            host.identity_ptr(),
             &[IID_IAPPLICATION_OVERRIDES, IID_IXAML_METADATA_PROVIDER],
             count,
             result,
@@ -980,7 +985,8 @@ impl XamlApplicationHost {
     }
 
     unsafe fn get_runtime_class_name_impl(host: &Self, result: *mut *mut c_void) -> HRESULT {
-        host.state.get_runtime_class_name(result)
+        host.state
+            .get_runtime_class_name(host.identity_ptr(), result)
     }
 
     unsafe extern "system" fn get_trust_level_overrides(
@@ -998,7 +1004,7 @@ impl XamlApplicationHost {
     }
 
     unsafe fn get_trust_level_impl(host: &Self, result: *mut i32) -> HRESULT {
-        host.state.get_trust_level(result)
+        host.state.get_trust_level(host.identity_ptr(), result)
     }
 
     unsafe extern "system" fn on_launched(this: *mut c_void, args: *mut c_void) -> HRESULT {
@@ -1007,8 +1013,8 @@ impl XamlApplicationHost {
             return S_OK;
         };
         let callback_ptr = callback.as_raw();
-        let vtable = *(callback_ptr as *const *const DelegateVtbl);
-        ((*vtable).invoke)(callback_ptr, args, std::ptr::null_mut())
+        let vtable = *(callback_ptr as *const *const LaunchedCallbackVtbl);
+        ((*vtable).invoke)(callback_ptr, args)
     }
 
     unsafe extern "system" fn get_xaml_type(
@@ -1166,25 +1172,13 @@ fn enable_per_monitor_v2() -> windows_core::Result<()> {
     }
 }
 
-struct InitialHostRef(*mut XamlApplicationHost);
-
-impl Drop for InitialHostRef {
-    fn drop(&mut self) {
-        unsafe {
-            XamlApplicationHost::release_impl(&*self.0);
-        }
-    }
-}
-
 fn compose_xaml_application(
     factory: &IUnknown,
     metadata_provider: IUnknown,
     launched_callback: Option<IUnknown>,
 ) -> windows_core::Result<IUnknown> {
     let host = XamlApplicationHost::new(metadata_provider, launched_callback);
-    let host_ptr = Box::into_raw(host);
-    let _initial_ref = InitialHostRef(host_ptr);
-    let outer = host_ptr as *mut c_void;
+    let outer = host.as_raw();
     let mut inner = std::ptr::null_mut();
     let mut instance = std::ptr::null_mut();
 
@@ -1217,7 +1211,9 @@ fn compose_xaml_application(
     unsafe {
         let inner = IUnknown::from_raw(inner);
         let application = IUnknown::from_raw(instance);
-        (*host_ptr).state.set_inner(inner)?;
+        XamlApplicationHost::from_overrides_ptr(outer)
+            .state
+            .set_inner(inner)?;
         Ok(application)
     }
 }
@@ -1727,12 +1723,13 @@ mod tests {
         });
         let registration = test_registration("DynWinRT.Tests.NamedControl", activator);
         let host = XamlApplicationHost::new(TestMetadataProvider::create(), None);
-        let metadata = host.metadata_ptr();
+        let metadata = query_interface(&host, &IID_IXAML_METADATA_PROVIDER).unwrap();
+        let metadata_raw = metadata.as_raw();
         let name = HSTRING::from("DynWinRT.Tests.NamedControl");
         let mut xaml_type = std::ptr::null_mut();
         let hr = unsafe {
             (XamlApplicationHost::METADATA_VTBL.get_xaml_type_by_full_name)(
-                metadata,
+                metadata_raw,
                 std::mem::transmute_copy(&name),
                 &mut xaml_type,
             )
@@ -1763,7 +1760,7 @@ mod tests {
         let mut by_type_name = std::ptr::null_mut();
         let hr = unsafe {
             (XamlApplicationHost::METADATA_VTBL.get_xaml_type)(
-                metadata,
+                metadata_raw,
                 AbiTypeName {
                     name: std::mem::transmute_copy(&name),
                     kind: TYPE_KIND_CUSTOM,
@@ -1777,7 +1774,7 @@ mod tests {
         let mut unsupported_kind = 1usize as *mut c_void;
         let hr = unsafe {
             (XamlApplicationHost::METADATA_VTBL.get_xaml_type)(
-                metadata,
+                metadata_raw,
                 AbiTypeName {
                     name: std::mem::transmute_copy(&name),
                     kind: TYPE_KIND_METADATA,
@@ -1800,7 +1797,7 @@ mod tests {
         let mut missing = std::ptr::null_mut();
         let hr = unsafe {
             (XamlApplicationHost::METADATA_VTBL.get_xaml_type_by_full_name)(
-                metadata,
+                metadata_raw,
                 std::mem::transmute_copy(&name),
                 &mut missing,
             )
@@ -1845,6 +1842,143 @@ mod tests {
         assert_eq!(hr, E_NOINTERFACE);
         assert!(result.is_null());
         assert!(wrong_base.unregister());
+    }
+
+    #[test]
+    fn on_launched_invokes_one_arg_dynamic_delegate_without_stack_mismatch() {
+        let table = crate::MetadataTable::new();
+        let received = Arc::new(std::sync::Mutex::new(Vec::<Option<usize>>::new()));
+        let recorded = received.clone();
+        let delegate = crate::delegate::create_delegate_value(
+            IID_XAML_LAUNCHED_CALLBACK,
+            vec![table.object()],
+            Box::new(move |args| {
+                assert_eq!(args.len(), 1);
+                let ptr = args[0].as_object().map(|obj| obj.as_raw() as usize);
+                recorded.lock().unwrap().push(ptr);
+                S_OK
+            }),
+        );
+        let callback = delegate.as_object().unwrap();
+        let host = XamlApplicationHost::new(TestMetadataProvider::create(), Some(callback));
+        let overrides = query_interface(&host, &IID_IAPPLICATION_OVERRIDES).unwrap();
+        let launch_args = test_inspectable();
+        let expected_ptr = launch_args.as_raw() as usize;
+
+        // Invoke through the COM vtable with non-null args and null args.
+        let vtable = unsafe { *(overrides.as_raw() as *const *const ApplicationOverridesVtbl) };
+        assert_eq!(
+            unsafe { ((*vtable).on_launched)(overrides.as_raw(), launch_args.as_raw()) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { ((*vtable).on_launched)(overrides.as_raw(), std::ptr::null_mut()) },
+            S_OK
+        );
+        assert_eq!(*received.lock().unwrap(), vec![Some(expected_ptr), None]);
+
+        // Verify error HRESULT propagation from the 1-arg delegate.
+        let failing_delegate = crate::delegate::create_delegate_value(
+            IID_XAML_LAUNCHED_CALLBACK,
+            vec![table.object()],
+            Box::new(|_| E_INVALIDARG),
+        );
+        let failing_host = XamlApplicationHost::new(
+            TestMetadataProvider::create(),
+            Some(failing_delegate.as_object().unwrap()),
+        );
+        let failing_overrides =
+            query_interface(&failing_host, &IID_IAPPLICATION_OVERRIDES).unwrap();
+        let failing_vtable =
+            unsafe { *(failing_overrides.as_raw() as *const *const ApplicationOverridesVtbl) };
+        assert_eq!(
+            unsafe {
+                ((*failing_vtable).on_launched)(failing_overrides.as_raw(), launch_args.as_raw())
+            },
+            E_INVALIDARG
+        );
+
+        // Verify absent launched_callback succeeds cleanly.
+        let no_callback_host = XamlApplicationHost::new(TestMetadataProvider::create(), None);
+        let no_callback_overrides =
+            query_interface(&no_callback_host, &IID_IAPPLICATION_OVERRIDES).unwrap();
+        let no_callback_vtable =
+            unsafe { *(no_callback_overrides.as_raw() as *const *const ApplicationOverridesVtbl) };
+        assert_eq!(
+            unsafe {
+                ((*no_callback_vtable).on_launched)(
+                    no_callback_overrides.as_raw(),
+                    launch_args.as_raw(),
+                )
+            },
+            S_OK
+        );
+    }
+
+    #[test]
+    fn xaml_application_host_is_non_agile_with_apartment_bound_weak_reference() {
+        use windows::Win32::System::WinRT::{IWeakReference, IWeakReferenceSource};
+
+        const RPC_E_WRONG_THREAD: HRESULT = HRESULT(0x8001010Eu32 as i32);
+
+        struct SendWeak(IWeakReference);
+        unsafe impl Send for SendWeak {}
+
+        let host = XamlApplicationHost::new(TestMetadataProvider::create(), None);
+        let metadata = query_interface(&host, &IID_IXAML_METADATA_PROVIDER).unwrap();
+
+        // Both vtables must reject IAgileObject and IMarshal.
+        for iface in [&host, &metadata] {
+            for agile_iid in [
+                windows_core::imp::IAgileObject::IID,
+                windows_core::imp::IMarshal::IID,
+            ] {
+                let mut out = std::ptr::null_mut();
+                assert_eq!(unsafe { iface.query(&agile_iid, &mut out) }, E_NOINTERFACE);
+                assert!(out.is_null());
+            }
+        }
+
+        // Weak references to XamlApplicationHost must also be apartment-bound.
+        let weak_source: IWeakReferenceSource = host.cast().unwrap();
+        let weak: IWeakReference = unsafe { weak_source.GetWeakReference() }.unwrap();
+        drop(weak_source);
+        for agile_iid in [
+            windows_core::imp::IAgileObject::IID,
+            windows_core::imp::IMarshal::IID,
+        ] {
+            let mut out = std::ptr::null_mut();
+            assert_eq!(unsafe { weak.query(&agile_iid, &mut out) }, E_NOINTERFACE);
+            assert!(out.is_null());
+        }
+
+        // Owner thread Resolve succeeds and returns the canonical host.
+        let mut resolved = std::ptr::null_mut();
+        let hr = unsafe { (weak.vtable().Resolve)(weak.as_raw(), &IUnknown::IID, &mut resolved) };
+        assert_eq!(hr, S_OK);
+        assert_eq!(resolved, host.as_raw());
+        unsafe { drop(IUnknown::from_raw(resolved)) };
+
+        // Foreign thread Resolve fails closed with RPC_E_WRONG_THREAD.
+        let send_weak = SendWeak(weak.clone());
+        std::thread::spawn(move || {
+            let send_weak = send_weak;
+            let weak = send_weak.0;
+            let mut out = std::ptr::null_mut();
+            let hr = unsafe { (weak.vtable().Resolve)(weak.as_raw(), &IUnknown::IID, &mut out) };
+            assert_eq!(hr, RPC_E_WRONG_THREAD);
+            assert!(out.is_null());
+        })
+        .join()
+        .unwrap();
+
+        // After all strong references drop, owner-thread Resolve returns S_OK + null.
+        drop(metadata);
+        drop(host);
+        let mut expired = 1usize as *mut c_void;
+        let hr = unsafe { (weak.vtable().Resolve)(weak.as_raw(), &IUnknown::IID, &mut expired) };
+        assert_eq!(hr, S_OK);
+        assert!(expired.is_null());
     }
 
     #[test]

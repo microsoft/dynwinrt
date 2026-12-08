@@ -74,10 +74,6 @@ pub(crate) struct WeakSource<T: ComIdentity> {
 }
 
 impl<T: ComIdentity> WeakSource<T> {
-    pub fn new() -> Self {
-        Self::new_with_policy(WeakReferencePolicy::Agile)
-    }
-
     pub fn new_with_policy(policy: WeakReferencePolicy) -> Self {
         Self {
             vtable: &Self::VTABLE,
