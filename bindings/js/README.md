@@ -475,6 +475,25 @@ Generated JavaScript/TypeScript projections support WinRT composable runtime
 classes (`[Composable(..., Public | Protected)]`) and `[Overridable]` virtual
 interfaces:
 
+- **Structural subtyping across flat WinRT hierarchies**: Generated JS/TS
+  classes are flat (they do not `extends` their WinRT base class). To keep
+  every subclass (sealed, non-composable, composable, or `IClosable`)
+  structurally assignable to every composable ancestor in TypeScript, `.d.ts`
+  for composable classes emits a structural public instance type
+  (`export interface Name`, or `export type Name = __NameInstance & _WinRtDisposable`
+  when `IClosable`) separately from the composable subclassing constructor
+  (`export declare const Name: typeof __NameComposable`, which carries
+  `protected` constructor/override signatures and composable `dispose()` /
+  `[Symbol.dispose]()`). Constructors (`new Name(...)`) and static methods
+  returning `Name` (such as `createInstance(...)` or `fromValue(...)`) return
+  `Name.Composable` (or `Name.Composable | null`), preserving `dispose()` and
+  `using` while remaining structurally assignable to `Name` and all ancestor
+  interfaces. Explicit `const x: Name = new Name()` annotations type `x` as the
+  structural view without composable-only `.dispose()`; use inferred
+  `const x = new Name()` or `Name.Composable` for `.dispose()` / `using`, or
+  `releaseProjected(x)` when releasing a structurally typed view (note that
+  `disposeComposition(x)` only disconnects native override controllers and does
+  not release `x._obj`).
 - **Protected constructors (`ProtectedComposition`)** emit `protected constructor(...)`
   in `.d.ts` (blocking direct `new Base()` at compile time) and throw `TypeError`
   at runtime when `new.target === Base`, while allowing subclasses to invoke

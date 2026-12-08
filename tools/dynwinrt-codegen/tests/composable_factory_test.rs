@@ -116,10 +116,17 @@ fn composable_factory_returns_public_instance() {
     assert!(dts.contains("constructor();"));
     assert!(dts.contains("protected measureOverride(): void;"));
     assert!(dts.contains("dispose(): void;"));
-    assert!(dts.contains("export declare class Widget extends _WinRtDisposableBase {"));
+    assert!(dts.contains("export interface Widget {"));
     assert!(
-        dts.contains("static createInstance(outer: DynWinRtObjectInput): Widget;"),
-        "factory declaration must return the runtime class:\n{dts}"
+        dts.contains(
+            "declare const __WidgetMembers: abstract new () => Widget & _WinRtDisposable;"
+        )
+    );
+    assert!(dts.contains("declare class __WidgetComposable extends __WidgetMembers {"));
+    assert!(dts.contains("export declare const Widget: typeof __WidgetComposable;"));
+    assert!(
+        dts.contains("static createInstance(outer: DynWinRtObjectInput): Widget.Composable;"),
+        "factory declaration must return the composable runtime class:\n{dts}"
     );
 
     let py = common::generate_class(
@@ -295,7 +302,10 @@ fn composable_factory_returns_public_instance() {
             && protected_dts.contains("protected measureOverride(): void;"),
         "protected JS composable class .d.ts must emit protected constructor and overridable methods:\n{protected_dts}"
     );
-    assert!(protected_dts.contains("static createInstance(outer: DynWinRtObjectInput): Widget;"));
+    assert!(
+        protected_dts
+            .contains("static createInstance(outer: DynWinRtObjectInput): Widget.Composable;")
+    );
 
     let protected_py = common::generate_class(
         &protected,
@@ -5103,4 +5113,1521 @@ console.log('DELEGATE_CTOR_OK');
             String::from_utf8_lossy(&check.stderr)
         );
     }
+}
+
+#[test]
+fn flat_class_winui_hierarchy_subtyping_and_composable_subclassing_pass_strict_tsc() {
+    use dynwinrt_codegen::types::FieldMeta;
+
+    let Some(tsc) = support::resolve_tsc() else {
+        return;
+    };
+
+    let size_struct = TypeMeta::Struct {
+        namespace: "Windows.Foundation".into(),
+        name: "Size".into(),
+        fields: vec![
+            FieldMeta {
+                name: "Width".into(),
+                typ: TypeMeta::F32,
+            },
+            FieldMeta {
+                name: "Height".into(),
+                typ: TypeMeta::F32,
+            },
+        ],
+    };
+
+    let make_composable_factory = |ns: &str,
+                                   cls: &str,
+                                   default_iface: &str,
+                                   default_iid: &str,
+                                   factory_iface: &str,
+                                   factory_iid: &str| {
+        InterfaceMeta {
+            name: factory_iface.into(),
+            namespace: ns.into(),
+            iid: factory_iid.into(),
+            methods: vec![MethodMeta {
+                name: "CreateInstance".into(),
+                raw_name: "CreateInstance".into(),
+                vtable_index: 6,
+                params: vec![
+                    ParamMeta {
+                        name: "baseInterface".into(),
+                        typ: TypeMeta::Object,
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "innerInterface".into(),
+                        typ: TypeMeta::Object,
+                        direction: ParamDirection::Out,
+                    },
+                ],
+                return_type: Some(TypeMeta::RuntimeClass {
+                    namespace: ns.into(),
+                    name: cls.into(),
+                    default_interface: Some(Box::new(TypeMeta::Interface {
+                        namespace: ns.into(),
+                        name: default_iface.into(),
+                        iid: default_iid.into(),
+                    })),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    };
+
+    let iclosable = InterfaceMeta {
+        name: "IClosable".into(),
+        namespace: "Windows.Foundation".into(),
+        iid: "30d5a829-7fa4-4026-83bb-d75bae4ea99e".into(),
+        methods: vec![MethodMeta {
+            name: "Close".into(),
+            raw_name: "Close".into(),
+            vtable_index: 6,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let i_dep_obj = InterfaceMeta {
+        name: "IDependencyObject".into(),
+        namespace: "Microsoft.UI.Xaml".into(),
+        iid: "10000001-0000-0000-0000-000000000001".into(),
+        methods: vec![
+            MethodMeta {
+                name: "get_DispatcherTag".into(),
+                raw_name: "get_DispatcherTag".into(),
+                vtable_index: 6,
+                is_property_getter: true,
+                return_type: Some(TypeMeta::String),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "GetValue".into(),
+                raw_name: "GetValue".into(),
+                vtable_index: 7,
+                params: vec![ParamMeta {
+                    name: "key".into(),
+                    typ: TypeMeta::String,
+                    direction: ParamDirection::In,
+                }],
+                return_type: Some(TypeMeta::String),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let i_ui_element = InterfaceMeta {
+        name: "IUIElement".into(),
+        namespace: "Microsoft.UI.Xaml".into(),
+        iid: "10000001-0000-0000-0000-000000000002".into(),
+        methods: vec![MethodMeta {
+            name: "get_Opacity".into(),
+            raw_name: "get_Opacity".into(),
+            vtable_index: 6,
+            is_property_getter: true,
+            return_type: Some(TypeMeta::F64),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let i_fe = InterfaceMeta {
+        name: "IFrameworkElement".into(),
+        namespace: "Microsoft.UI.Xaml".into(),
+        iid: "10000001-0000-0000-0000-000000000003".into(),
+        methods: vec![
+            MethodMeta {
+                name: "get_Width".into(),
+                raw_name: "get_Width".into(),
+                vtable_index: 6,
+                is_property_getter: true,
+                return_type: Some(TypeMeta::F64),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "put_Width".into(),
+                raw_name: "put_Width".into(),
+                vtable_index: 7,
+                is_property_setter: true,
+                params: vec![ParamMeta {
+                    name: "value".into(),
+                    typ: TypeMeta::F64,
+                    direction: ParamDirection::In,
+                }],
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "InvalidateMeasure".into(),
+                raw_name: "InvalidateMeasure".into(),
+                vtable_index: 8,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let i_fe_overrides = InterfaceMeta {
+        name: "IFrameworkElementOverrides".into(),
+        namespace: "Microsoft.UI.Xaml".into(),
+        iid: "10000002-0000-0000-0000-000000000003".into(),
+        methods: vec![
+            MethodMeta {
+                name: "MeasureOverride".into(),
+                raw_name: "MeasureOverride".into(),
+                vtable_index: 6,
+                params: vec![ParamMeta {
+                    name: "availableSize".into(),
+                    typ: size_struct.clone(),
+                    direction: ParamDirection::In,
+                }],
+                return_type: Some(size_struct.clone()),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "ArrangeOverride".into(),
+                raw_name: "ArrangeOverride".into(),
+                vtable_index: 7,
+                params: vec![ParamMeta {
+                    name: "finalSize".into(),
+                    typ: size_struct.clone(),
+                    direction: ParamDirection::In,
+                }],
+                return_type: Some(size_struct),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let i_control = InterfaceMeta {
+        name: "IControl".into(),
+        namespace: "Microsoft.UI.Xaml.Controls".into(),
+        iid: "10000001-0000-0000-0000-000000000004".into(),
+        methods: vec![MethodMeta {
+            name: "get_IsEnabled".into(),
+            raw_name: "get_IsEnabled".into(),
+            vtable_index: 6,
+            is_property_getter: true,
+            return_type: Some(TypeMeta::Bool),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let i_control_overrides = InterfaceMeta {
+        name: "IControlOverrides".into(),
+        namespace: "Microsoft.UI.Xaml.Controls".into(),
+        iid: "10000002-0000-0000-0000-000000000004".into(),
+        methods: vec![MethodMeta {
+            name: "OnApplyTemplate".into(),
+            raw_name: "OnApplyTemplate".into(),
+            vtable_index: 6,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let i_content_control = InterfaceMeta {
+        name: "IContentControl".into(),
+        namespace: "Microsoft.UI.Xaml.Controls".into(),
+        iid: "10000001-0000-0000-0000-000000000005".into(),
+        methods: vec![MethodMeta {
+            name: "get_ContentText".into(),
+            raw_name: "get_ContentText".into(),
+            vtable_index: 6,
+            is_property_getter: true,
+            return_type: Some(TypeMeta::String),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let i_button = InterfaceMeta {
+        name: "IButton".into(),
+        namespace: "Microsoft.UI.Xaml.Controls".into(),
+        iid: "10000001-0000-0000-0000-000000000006".into(),
+        methods: vec![MethodMeta {
+            name: "get_FlyoutTag".into(),
+            raw_name: "get_FlyoutTag".into(),
+            vtable_index: 6,
+            is_property_getter: true,
+            return_type: Some(TypeMeta::String),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let i_text_block = InterfaceMeta {
+        name: "ITextBlock".into(),
+        namespace: "Microsoft.UI.Xaml.Controls".into(),
+        iid: "10000001-0000-0000-0000-000000000007".into(),
+        methods: vec![MethodMeta {
+            name: "get_Text".into(),
+            raw_name: "get_Text".into(),
+            vtable_index: 6,
+            is_property_getter: true,
+            return_type: Some(TypeMeta::String),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let i_brush = InterfaceMeta {
+        name: "IBrush".into(),
+        namespace: "Microsoft.UI.Xaml.Media".into(),
+        iid: "10000001-0000-0000-0000-000000000008".into(),
+        methods: vec![MethodMeta {
+            name: "get_BrushOpacity".into(),
+            raw_name: "get_BrushOpacity".into(),
+            vtable_index: 6,
+            is_property_getter: true,
+            return_type: Some(TypeMeta::F64),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let i_brush_overrides = InterfaceMeta {
+        name: "IBrushOverrides".into(),
+        namespace: "Microsoft.UI.Xaml.Media".into(),
+        iid: "10000002-0000-0000-0000-000000000008".into(),
+        methods: vec![MethodMeta {
+            name: "PopulatePropertyInfoOverride".into(),
+            raw_name: "PopulatePropertyInfoOverride".into(),
+            vtable_index: 6,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let i_solid_brush = InterfaceMeta {
+        name: "ISolidColorBrush".into(),
+        namespace: "Microsoft.UI.Xaml.Media".into(),
+        iid: "10000001-0000-0000-0000-000000000009".into(),
+        methods: vec![MethodMeta {
+            name: "get_ColorCode".into(),
+            raw_name: "get_ColorCode".into(),
+            vtable_index: 6,
+            is_property_getter: true,
+            return_type: Some(TypeMeta::U32),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let i_backdrop = InterfaceMeta {
+        name: "ISystemBackdrop".into(),
+        namespace: "Microsoft.UI.Xaml.Media".into(),
+        iid: "10000001-0000-0000-0000-00000000000a".into(),
+        methods: vec![MethodMeta {
+            name: "get_IsHighContrast".into(),
+            raw_name: "get_IsHighContrast".into(),
+            vtable_index: 6,
+            is_property_getter: true,
+            return_type: Some(TypeMeta::Bool),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let i_backdrop_overrides = InterfaceMeta {
+        name: "ISystemBackdropOverrides".into(),
+        namespace: "Microsoft.UI.Xaml.Media".into(),
+        iid: "10000002-0000-0000-0000-00000000000a".into(),
+        methods: vec![MethodMeta {
+            name: "OnTargetConnected".into(),
+            raw_name: "OnTargetConnected".into(),
+            vtable_index: 6,
+            params: vec![ParamMeta {
+                name: "targetName".into(),
+                typ: TypeMeta::String,
+                direction: ParamDirection::In,
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let i_mica = InterfaceMeta {
+        name: "IMicaBackdrop".into(),
+        namespace: "Microsoft.UI.Xaml.Media".into(),
+        iid: "10000001-0000-0000-0000-00000000000b".into(),
+        methods: vec![MethodMeta {
+            name: "get_Kind".into(),
+            raw_name: "get_Kind".into(),
+            vtable_index: 6,
+            is_property_getter: true,
+            return_type: Some(TypeMeta::I32),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let i_comp_obj = InterfaceMeta {
+        name: "ICompositionObject".into(),
+        namespace: "Microsoft.UI.Composition".into(),
+        iid: "10000001-0000-0000-0000-00000000000c".into(),
+        methods: vec![MethodMeta {
+            name: "get_Comment".into(),
+            raw_name: "get_Comment".into(),
+            vtable_index: 6,
+            is_property_getter: true,
+            return_type: Some(TypeMeta::String),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let i_comp_obj_overrides = InterfaceMeta {
+        name: "ICompositionObjectOverrides".into(),
+        namespace: "Microsoft.UI.Composition".into(),
+        iid: "10000002-0000-0000-0000-00000000000c".into(),
+        methods: vec![MethodMeta {
+            name: "OnPropertyChanged".into(),
+            raw_name: "OnPropertyChanged".into(),
+            vtable_index: 6,
+            params: vec![ParamMeta {
+                name: "propertyName".into(),
+                typ: TypeMeta::String,
+                direction: ParamDirection::In,
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let i_comp_brush = InterfaceMeta {
+        name: "ICompositionBrush".into(),
+        namespace: "Microsoft.UI.Composition".into(),
+        iid: "10000001-0000-0000-0000-00000000000d".into(),
+        ..Default::default()
+    };
+
+    let i_comp_color_brush = InterfaceMeta {
+        name: "ICompositionColorBrush".into(),
+        namespace: "Microsoft.UI.Composition".into(),
+        iid: "10000001-0000-0000-0000-00000000000e".into(),
+        methods: vec![MethodMeta {
+            name: "get_ColorValue".into(),
+            raw_name: "get_ColorValue".into(),
+            vtable_index: 6,
+            is_property_getter: true,
+            return_type: Some(TypeMeta::U32),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let i_loaded_surface = InterfaceMeta {
+        name: "ILoadedImageSurface".into(),
+        namespace: "Microsoft.UI.Xaml.Media".into(),
+        iid: "10000001-0000-0000-0000-00000000000f".into(),
+        methods: vec![MethodMeta {
+            name: "get_NaturalWidth".into(),
+            raw_name: "get_NaturalWidth".into(),
+            vtable_index: 6,
+            is_property_getter: true,
+            return_type: Some(TypeMeta::F32),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let classes: Vec<ClassMeta> = vec![
+        ClassMeta {
+            name: "DependencyObject".into(),
+            namespace: "Microsoft.UI.Xaml".into(),
+            full_name: "Microsoft.UI.Xaml.DependencyObject".into(),
+            default_interface: Some(i_dep_obj.clone()),
+            factory_interfaces: vec![make_composable_factory(
+                "Microsoft.UI.Xaml",
+                "DependencyObject",
+                "IDependencyObject",
+                &i_dep_obj.iid,
+                "IDependencyObjectFactory",
+                "10000003-0000-0000-0000-000000000001",
+            )],
+            constructors: vec![ConstructorMeta {
+                kind: ConstructorKind::ProtectedComposition,
+                factory_interface: Some(TypeRef {
+                    namespace: "Microsoft.UI.Xaml".into(),
+                    name: "IDependencyObjectFactory".into(),
+                    kind: TypeKind::Interface,
+                }),
+            }],
+            ..Default::default()
+        },
+        ClassMeta {
+            name: "UIElement".into(),
+            namespace: "Microsoft.UI.Xaml".into(),
+            full_name: "Microsoft.UI.Xaml.UIElement".into(),
+            default_interface: Some(i_ui_element.clone()),
+            required_interfaces: vec![i_dep_obj.clone()],
+            ..Default::default()
+        },
+        ClassMeta {
+            name: "FrameworkElement".into(),
+            namespace: "Microsoft.UI.Xaml".into(),
+            full_name: "Microsoft.UI.Xaml.FrameworkElement".into(),
+            default_interface: Some(i_fe.clone()),
+            required_interfaces: vec![i_ui_element.clone(), i_dep_obj.clone()],
+            overridable_interfaces: vec![i_fe_overrides.clone()],
+            factory_interfaces: vec![make_composable_factory(
+                "Microsoft.UI.Xaml",
+                "FrameworkElement",
+                "IFrameworkElement",
+                &i_fe.iid,
+                "IFrameworkElementFactory",
+                "10000003-0000-0000-0000-000000000003",
+            )],
+            constructors: vec![ConstructorMeta {
+                kind: ConstructorKind::ProtectedComposition,
+                factory_interface: Some(TypeRef {
+                    namespace: "Microsoft.UI.Xaml".into(),
+                    name: "IFrameworkElementFactory".into(),
+                    kind: TypeKind::Interface,
+                }),
+            }],
+            ..Default::default()
+        },
+        ClassMeta {
+            name: "TextBlock".into(),
+            namespace: "Microsoft.UI.Xaml.Controls".into(),
+            full_name: "Microsoft.UI.Xaml.Controls.TextBlock".into(),
+            default_interface: Some(i_text_block),
+            required_interfaces: vec![i_fe.clone(), i_ui_element.clone(), i_dep_obj.clone()],
+            has_default_constructor: true,
+            constructors: vec![ConstructorMeta {
+                kind: ConstructorKind::DefaultActivation,
+                factory_interface: None,
+            }],
+            ..Default::default()
+        },
+        ClassMeta {
+            name: "Control".into(),
+            namespace: "Microsoft.UI.Xaml.Controls".into(),
+            full_name: "Microsoft.UI.Xaml.Controls.Control".into(),
+            default_interface: Some(i_control.clone()),
+            required_interfaces: vec![i_fe.clone(), i_ui_element.clone(), i_dep_obj.clone()],
+            overridable_interfaces: vec![i_control_overrides.clone(), i_fe_overrides.clone()],
+            factory_interfaces: vec![make_composable_factory(
+                "Microsoft.UI.Xaml.Controls",
+                "Control",
+                "IControl",
+                &i_control.iid,
+                "IControlFactory",
+                "10000003-0000-0000-0000-000000000004",
+            )],
+            constructors: vec![ConstructorMeta {
+                kind: ConstructorKind::ProtectedComposition,
+                factory_interface: Some(TypeRef {
+                    namespace: "Microsoft.UI.Xaml.Controls".into(),
+                    name: "IControlFactory".into(),
+                    kind: TypeKind::Interface,
+                }),
+            }],
+            ..Default::default()
+        },
+        ClassMeta {
+            name: "ContentControl".into(),
+            namespace: "Microsoft.UI.Xaml.Controls".into(),
+            full_name: "Microsoft.UI.Xaml.Controls.ContentControl".into(),
+            default_interface: Some(i_content_control.clone()),
+            required_interfaces: vec![
+                i_control.clone(),
+                i_fe.clone(),
+                i_ui_element.clone(),
+                i_dep_obj.clone(),
+            ],
+            overridable_interfaces: vec![i_control_overrides.clone(), i_fe_overrides.clone()],
+            factory_interfaces: vec![make_composable_factory(
+                "Microsoft.UI.Xaml.Controls",
+                "ContentControl",
+                "IContentControl",
+                &i_content_control.iid,
+                "IContentControlFactory",
+                "10000003-0000-0000-0000-000000000005",
+            )],
+            constructors: vec![ConstructorMeta {
+                kind: ConstructorKind::PublicComposition,
+                factory_interface: Some(TypeRef {
+                    namespace: "Microsoft.UI.Xaml.Controls".into(),
+                    name: "IContentControlFactory".into(),
+                    kind: TypeKind::Interface,
+                }),
+            }],
+            ..Default::default()
+        },
+        ClassMeta {
+            name: "Button".into(),
+            namespace: "Microsoft.UI.Xaml.Controls".into(),
+            full_name: "Microsoft.UI.Xaml.Controls.Button".into(),
+            default_interface: Some(i_button.clone()),
+            required_interfaces: vec![
+                i_content_control,
+                i_control,
+                i_fe,
+                i_ui_element,
+                i_dep_obj.clone(),
+            ],
+            overridable_interfaces: vec![i_control_overrides, i_fe_overrides],
+            factory_interfaces: vec![make_composable_factory(
+                "Microsoft.UI.Xaml.Controls",
+                "Button",
+                "IButton",
+                &i_button.iid,
+                "IButtonFactory",
+                "10000003-0000-0000-0000-000000000006",
+            )],
+            static_interfaces: vec![InterfaceMeta {
+                name: "IButtonStatics".into(),
+                namespace: "Microsoft.UI.Xaml.Controls".into(),
+                iid: "10000004-0000-0000-0000-000000000006".into(),
+                methods: vec![MethodMeta {
+                    name: "FromValue".into(),
+                    raw_name: "FromValue".into(),
+                    vtable_index: 6,
+                    params: vec![ParamMeta {
+                        name: "raw".into(),
+                        typ: TypeMeta::Object,
+                        direction: ParamDirection::In,
+                    }],
+                    return_type: Some(TypeMeta::RuntimeClass {
+                        namespace: "Microsoft.UI.Xaml.Controls".into(),
+                        name: "Button".into(),
+                        default_interface: Some(Box::new(TypeMeta::Interface {
+                            namespace: "Microsoft.UI.Xaml.Controls".into(),
+                            name: "IButton".into(),
+                            iid: i_button.iid.clone(),
+                        })),
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            constructors: vec![ConstructorMeta {
+                kind: ConstructorKind::PublicComposition,
+                factory_interface: Some(TypeRef {
+                    namespace: "Microsoft.UI.Xaml.Controls".into(),
+                    name: "IButtonFactory".into(),
+                    kind: TypeKind::Interface,
+                }),
+            }],
+            ..Default::default()
+        },
+        ClassMeta {
+            name: "Brush".into(),
+            namespace: "Microsoft.UI.Xaml.Media".into(),
+            full_name: "Microsoft.UI.Xaml.Media.Brush".into(),
+            default_interface: Some(i_brush.clone()),
+            required_interfaces: vec![i_dep_obj.clone()],
+            overridable_interfaces: vec![i_brush_overrides],
+            factory_interfaces: vec![make_composable_factory(
+                "Microsoft.UI.Xaml.Media",
+                "Brush",
+                "IBrush",
+                &i_brush.iid,
+                "IBrushFactory",
+                "10000003-0000-0000-0000-000000000008",
+            )],
+            constructors: vec![ConstructorMeta {
+                kind: ConstructorKind::ProtectedComposition,
+                factory_interface: Some(TypeRef {
+                    namespace: "Microsoft.UI.Xaml.Media".into(),
+                    name: "IBrushFactory".into(),
+                    kind: TypeKind::Interface,
+                }),
+            }],
+            ..Default::default()
+        },
+        ClassMeta {
+            name: "SolidColorBrush".into(),
+            namespace: "Microsoft.UI.Xaml.Media".into(),
+            full_name: "Microsoft.UI.Xaml.Media.SolidColorBrush".into(),
+            default_interface: Some(i_solid_brush),
+            required_interfaces: vec![i_brush, i_dep_obj.clone()],
+            has_default_constructor: true,
+            constructors: vec![ConstructorMeta {
+                kind: ConstructorKind::DefaultActivation,
+                factory_interface: None,
+            }],
+            ..Default::default()
+        },
+        ClassMeta {
+            name: "SystemBackdrop".into(),
+            namespace: "Microsoft.UI.Xaml.Media".into(),
+            full_name: "Microsoft.UI.Xaml.Media.SystemBackdrop".into(),
+            default_interface: Some(i_backdrop.clone()),
+            required_interfaces: vec![i_dep_obj.clone()],
+            overridable_interfaces: vec![i_backdrop_overrides.clone()],
+            factory_interfaces: vec![make_composable_factory(
+                "Microsoft.UI.Xaml.Media",
+                "SystemBackdrop",
+                "ISystemBackdrop",
+                &i_backdrop.iid,
+                "ISystemBackdropFactory",
+                "10000003-0000-0000-0000-00000000000a",
+            )],
+            constructors: vec![ConstructorMeta {
+                kind: ConstructorKind::ProtectedComposition,
+                factory_interface: Some(TypeRef {
+                    namespace: "Microsoft.UI.Xaml.Media".into(),
+                    name: "ISystemBackdropFactory".into(),
+                    kind: TypeKind::Interface,
+                }),
+            }],
+            ..Default::default()
+        },
+        ClassMeta {
+            name: "MicaBackdrop".into(),
+            namespace: "Microsoft.UI.Xaml.Media".into(),
+            full_name: "Microsoft.UI.Xaml.Media.MicaBackdrop".into(),
+            default_interface: Some(i_mica.clone()),
+            required_interfaces: vec![i_backdrop, i_dep_obj.clone()],
+            overridable_interfaces: vec![i_backdrop_overrides],
+            factory_interfaces: vec![make_composable_factory(
+                "Microsoft.UI.Xaml.Media",
+                "MicaBackdrop",
+                "IMicaBackdrop",
+                &i_mica.iid,
+                "IMicaBackdropFactory",
+                "10000003-0000-0000-0000-00000000000b",
+            )],
+            constructors: vec![ConstructorMeta {
+                kind: ConstructorKind::PublicComposition,
+                factory_interface: Some(TypeRef {
+                    namespace: "Microsoft.UI.Xaml.Media".into(),
+                    name: "IMicaBackdropFactory".into(),
+                    kind: TypeKind::Interface,
+                }),
+            }],
+            ..Default::default()
+        },
+        ClassMeta {
+            name: "CompositionObject".into(),
+            namespace: "Microsoft.UI.Composition".into(),
+            full_name: "Microsoft.UI.Composition.CompositionObject".into(),
+            default_interface: Some(i_comp_obj.clone()),
+            required_interfaces: vec![iclosable.clone()],
+            overridable_interfaces: vec![i_comp_obj_overrides.clone()],
+            factory_interfaces: vec![make_composable_factory(
+                "Microsoft.UI.Composition",
+                "CompositionObject",
+                "ICompositionObject",
+                &i_comp_obj.iid,
+                "ICompositionObjectFactory",
+                "10000003-0000-0000-0000-00000000000c",
+            )],
+            constructors: vec![ConstructorMeta {
+                kind: ConstructorKind::ProtectedComposition,
+                factory_interface: Some(TypeRef {
+                    namespace: "Microsoft.UI.Composition".into(),
+                    name: "ICompositionObjectFactory".into(),
+                    kind: TypeKind::Interface,
+                }),
+            }],
+            ..Default::default()
+        },
+        ClassMeta {
+            name: "CompositionBrush".into(),
+            namespace: "Microsoft.UI.Composition".into(),
+            full_name: "Microsoft.UI.Composition.CompositionBrush".into(),
+            default_interface: Some(i_comp_brush.clone()),
+            required_interfaces: vec![i_comp_obj.clone(), iclosable.clone()],
+            overridable_interfaces: vec![i_comp_obj_overrides],
+            factory_interfaces: vec![make_composable_factory(
+                "Microsoft.UI.Composition",
+                "CompositionBrush",
+                "ICompositionBrush",
+                &i_comp_brush.iid,
+                "ICompositionBrushFactory",
+                "10000003-0000-0000-0000-00000000000d",
+            )],
+            constructors: vec![ConstructorMeta {
+                kind: ConstructorKind::ProtectedComposition,
+                factory_interface: Some(TypeRef {
+                    namespace: "Microsoft.UI.Composition".into(),
+                    name: "ICompositionBrushFactory".into(),
+                    kind: TypeKind::Interface,
+                }),
+            }],
+            ..Default::default()
+        },
+        ClassMeta {
+            name: "CompositionColorBrush".into(),
+            namespace: "Microsoft.UI.Composition".into(),
+            full_name: "Microsoft.UI.Composition.CompositionColorBrush".into(),
+            default_interface: Some(i_comp_color_brush),
+            required_interfaces: vec![i_comp_brush, i_comp_obj, iclosable.clone()],
+            has_default_constructor: true,
+            constructors: vec![ConstructorMeta {
+                kind: ConstructorKind::DefaultActivation,
+                factory_interface: None,
+            }],
+            ..Default::default()
+        },
+        ClassMeta {
+            name: "LoadedImageSurface".into(),
+            namespace: "Microsoft.UI.Xaml.Media".into(),
+            full_name: "Microsoft.UI.Xaml.Media.LoadedImageSurface".into(),
+            default_interface: Some(i_loaded_surface),
+            required_interfaces: vec![i_dep_obj, iclosable.clone()],
+            has_default_constructor: true,
+            constructors: vec![ConstructorMeta {
+                kind: ConstructorKind::DefaultActivation,
+                factory_interface: None,
+            }],
+            ..Default::default()
+        },
+    ];
+
+    let tmp = support::TempDir::new("winui-hierarchy-subtyping-tsc");
+    support::write_winrt_runtime_stub(tmp.path());
+    std::fs::write(
+        tmp.path().join("lifetime.d.ts"),
+        javascript::lifetime::LIFETIME_MODULE_DTS,
+    )
+    .unwrap();
+
+    let known: HashSet<String> = classes
+        .iter()
+        .map(|c| c.name.clone())
+        .chain(std::iter::once("IClosable".into()))
+        .collect();
+    let iclosable_dts = render_dts::render(&project::project_interface(
+        &Default::default(),
+        &iclosable,
+        &known,
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    std::fs::write(tmp.path().join("IClosable.d.ts"), &iclosable_dts).unwrap();
+    let mut index_lines = String::from("// Generated by dynwinrt-codegen — do not edit\n");
+    index_lines.push_str("export { IClosable } from './IClosable.js';\n");
+    for class in &classes {
+        let mut dts = render_dts::render(&project::project_class(
+            &Default::default(),
+            class,
+            &known,
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        ));
+        if class.name == "FrameworkElement" {
+            dts.push_str("\nexport { FrameworkElement as XamlFrameworkElement };\n");
+        } else if class.name == "Button" {
+            dts.push_str("\nexport { Button as XamlControlsButton };\n");
+        } else if class.name == "CompositionBrush" {
+            dts.push_str("\nexport { CompositionBrush as CompBrushAlias };\n");
+        }
+        std::fs::write(tmp.path().join(format!("{}.d.ts", class.name)), &dts).unwrap();
+        index_lines.push_str(&format!("export {{ {0} }} from './{0}.js';\n", class.name));
+    }
+    index_lines.push_str("export { XamlControlsButton } from './Button.js';\n");
+    index_lines.push_str("export { CompBrushAlias } from './CompositionBrush.js';\n");
+    assert!(
+        !index_lines.contains("__ButtonComposable")
+            && !index_lines.contains("__CompositionBrushComposable")
+            && !index_lines.contains("__FrameworkElementComposable"),
+        "root index.d.ts must never re-export internal composable helper classes"
+    );
+    std::fs::write(tmp.path().join("index.d.ts"), &index_lines).unwrap();
+
+    std::fs::write(
+        tmp.path().join("consumer.ts"),
+        r#"import type { DynWinRtValue } from '@microsoft/dynwinrt';
+import {
+  Brush,
+  Button,
+  CompositionBrush,
+  CompositionColorBrush,
+  CompositionObject,
+  ContentControl,
+  Control,
+  DependencyObject,
+  FrameworkElement,
+  LoadedImageSurface,
+  MicaBackdrop,
+  SolidColorBrush,
+  SystemBackdrop,
+  TextBlock,
+  UIElement,
+} from './index.js';
+import { disposeComposition, projectAs } from './lifetime.js';
+import { XamlFrameworkElement } from './FrameworkElement.js';
+
+function setAutomationName(obj: DependencyObject, _name: string): string {
+  return obj.getValue('name');
+}
+function acceptUIElement(el: UIElement): number {
+  return el.opacity;
+}
+function acceptFrameworkElement(fe: FrameworkElement): number {
+  fe.invalidateMeasure();
+  return fe.width;
+}
+function acceptControl(c: Control): boolean {
+  return c.isEnabled;
+}
+function acceptContentControl(cc: ContentControl): string {
+  return cc.contentText;
+}
+function acceptBrush(b: Brush): number {
+  return b.brushOpacity;
+}
+function acceptBackdrop(b: SystemBackdrop): boolean {
+  return b.isHighContrast;
+}
+function acceptCompObject(c: CompositionObject): string {
+  return c.comment;
+}
+function acceptCompBrush(b: CompositionBrush): string {
+  return b.comment;
+}
+
+// --- Positive structural subtyping across all WinUI hierarchies ---
+
+declare const uiEl: UIElement;
+setAutomationName(uiEl, 'ui');
+
+const textBlock = new TextBlock();
+setAutomationName(textBlock, 'tb');
+acceptUIElement(textBlock);
+acceptFrameworkElement(textBlock);
+
+const solidBrush = new SolidColorBrush();
+acceptBrush(solidBrush);
+setAutomationName(solidBrush, 'brush');
+
+const button = new Button();
+acceptContentControl(button);
+acceptControl(button);
+acceptFrameworkElement(button);
+acceptUIElement(button);
+setAutomationName(button, 'btn');
+button.dispose();
+
+declare const apiButton: Button;
+acceptContentControl(apiButton);
+acceptControl(apiButton);
+acceptFrameworkElement(apiButton);
+acceptUIElement(apiButton);
+setAutomationName(apiButton, 'api-btn');
+
+const mica = new MicaBackdrop();
+acceptBackdrop(mica);
+setAutomationName(mica, 'mica');
+mica.dispose();
+
+declare const apiMica: MicaBackdrop;
+acceptBackdrop(apiMica);
+setAutomationName(apiMica, 'api-mica');
+
+const compColorBrush = new CompositionColorBrush();
+acceptCompBrush(compColorBrush);
+acceptCompObject(compColorBrush);
+
+declare const apiCompBrush: CompositionBrush;
+acceptCompObject(apiCompBrush);
+
+// IClosable sealed subclass of non-IClosable composable DependencyObject
+const surface = new LoadedImageSurface();
+setAutomationName(surface, 'surface');
+surface.close();
+
+// projectAs works with both composable and non-composable classes
+declare const raw: DynWinRtValue;
+const projectedBtn: Button = projectAs(raw, Button);
+const projectedFe: FrameworkElement = projectAs(raw, Button);
+const projectedDep: DependencyObject = projectAs(raw, DependencyObject);
+const projectedBrush: Brush = projectAs(raw, SolidColorBrush);
+void [projectedBtn, projectedFe, projectedDep, projectedBrush];
+
+// --- Composable subclassing with protected overrides, super, dispose, using ---
+
+class CustomPanel extends FrameworkElement {
+  constructor() {
+    super();
+  }
+
+  protected override measureOverride(availableSize: { width: number; height: number }): { width: number; height: number } {
+    super.invalidateMeasure();
+    const base = super.measureOverride(availableSize);
+    return { width: base.width + 4, height: base.height + 4 };
+  }
+
+  override arrangeOverride(finalSize: { width: number; height: number }): { width: number; height: number } {
+    return super.arrangeOverride(finalSize);
+  }
+}
+
+class CustomButton extends Button {
+  protected override onApplyTemplate(): void {
+    super.onApplyTemplate();
+  }
+}
+
+class CustomBackdrop extends SystemBackdrop {
+  constructor() {
+    super();
+  }
+
+  protected override onTargetConnected(targetName: string): void {
+    super.onTargetConnected(targetName);
+  }
+}
+
+class CustomCompBrush extends CompositionBrush {
+  constructor() {
+    super();
+  }
+
+  protected override onPropertyChanged(propertyName: string): void {
+    super.onPropertyChanged(propertyName);
+  }
+}
+
+const myPanel = new CustomPanel();
+acceptFrameworkElement(myPanel);
+acceptUIElement(myPanel);
+setAutomationName(myPanel, 'custom-panel');
+disposeComposition(myPanel);
+myPanel.dispose();
+
+// Collision-aliased composable export preserves both structural type and subclassing value
+const aliasedFe: XamlFrameworkElement = textBlock;
+class AliasedPanel extends XamlFrameworkElement {
+  constructor() {
+    super();
+  }
+  protected override measureOverride(availableSize: { width: number; height: number }): { width: number; height: number } {
+    return super.measureOverride(availableSize);
+  }
+}
+const aliasedPanel = new AliasedPanel();
+acceptFrameworkElement(aliasedPanel);
+aliasedPanel.dispose();
+void aliasedFe;
+
+const myButton = new CustomButton();
+acceptContentControl(myButton);
+acceptFrameworkElement(myButton);
+myButton.dispose();
+
+const myBackdrop = new CustomBackdrop();
+acceptBackdrop(myBackdrop);
+setAutomationName(myBackdrop, 'custom-backdrop');
+myBackdrop.dispose();
+
+const myCompBrush = new CustomCompBrush();
+acceptCompBrush(myCompBrush);
+acceptCompObject(myCompBrush);
+myCompBrush.close();
+
+// Explicit `using` support on composable instances, static factories, & IClosable classes
+{
+  using _uBtn = new Button();
+  using _uBtnFactory = Button.createInstance(null);
+  using _uBtnFromVal = Button.fromValue(raw);
+  using _uMica = new MicaBackdrop();
+  using _uPanel = new CustomPanel();
+  using _uComp = new CompositionColorBrush();
+  using _uCompSub = new CustomCompBrush();
+  using _uSurface = new LoadedImageSurface();
+  using _uApiCompObj: CompositionObject = compColorBrush;
+  void [_uBtn, _uBtnFactory, _uBtnFromVal, _uMica, _uPanel, _uComp, _uCompSub, _uSurface, _uApiCompObj];
+}
+
+// Static factory / lookup returns preserve `.dispose()` while staying assignable to `Button` & ancestors
+Button.createInstance(null).dispose();
+Button.fromValue(raw).dispose();
+const factoryAsButton: Button = Button.createInstance(null);
+const factoryAsFe: FrameworkElement = Button.createInstance(null);
+const fromValAsDep: DependencyObject = Button.fromValue(raw);
+const structuralView: Button = new Button();
+disposeComposition(structuralView);
+void [factoryAsButton, factoryAsFe, fromValAsDep];
+
+// --- Negative checks ---
+
+// @ts-expect-error Explicit structural interface view does not expose composable-only `.dispose()`.
+structuralView.dispose();
+
+// @ts-expect-error Protected composable base cannot be instantiated directly.
+new DependencyObject();
+// @ts-expect-error Protected composable base cannot be instantiated directly.
+new FrameworkElement();
+// @ts-expect-error Protected composable base cannot be instantiated directly.
+new Brush();
+// @ts-expect-error Protected composable base cannot be instantiated directly.
+new SystemBackdrop();
+// @ts-expect-error Protected composable base cannot be instantiated directly.
+new CompositionObject();
+
+// @ts-expect-error Unrelated sibling hierarchy is still rejected.
+acceptBrush(textBlock);
+// @ts-expect-error Unrelated sibling hierarchy is still rejected.
+acceptFrameworkElement(solidBrush);
+
+// @ts-expect-error Overridable method is not exposed on the public FrameworkElement type.
+apiButton.measureOverride({ width: 1, height: 2 });
+// @ts-expect-error Overridable method stays protected on subclass instances.
+myPanel.measureOverride({ width: 1, height: 2 });
+
+// @ts-expect-error Sealed non-IClosable TextBlock is not `using`-disposable.
+{ using _badTb = new TextBlock(); void _badTb; }
+// @ts-expect-error Sealed non-IClosable SolidColorBrush is not `using`-disposable.
+{ using _badBrush = new SolidColorBrush(); void _badBrush; }
+
+class BadOverride extends FrameworkElement {
+  // @ts-expect-error Wrong return type on override must still be caught.
+  protected override measureOverride(_s: { width: number; height: number }): string {
+    return 'bad';
+  }
+}
+void BadOverride;
+"#,
+    )
+    .unwrap();
+
+    // Consumer exported declarations test (`declaration: true`) to ensure no TS4023/TS4020/TS4094/TS4118,
+    // including colliding composable classes (both non-IClosable and IClosable) with `export { Name as Alias };`.
+    std::fs::write(
+        tmp.path().join("exported-api.ts"),
+        r#"import {
+  Brush,
+  Button,
+  CompBrushAlias,
+  DependencyObject,
+  FrameworkElement,
+  SolidColorBrush,
+  XamlControlsButton,
+} from './index.js';
+import { Button as SubpathButton, XamlControlsButton as SubpathAliasButton } from './Button.js';
+import { CompositionBrush as SubpathCompBrush, CompBrushAlias as SubpathCompBrushAlias } from './CompositionBrush.js';
+
+export const sharedButton = new Button();
+export const sharedAliasButton = new XamlControlsButton();
+export const sharedSubpathButton = new SubpathButton();
+export const sharedSubpathAliasButton = new SubpathAliasButton();
+export const sharedFactoryButton = Button.createInstance(null);
+export const sharedAliasFactoryButton = XamlControlsButton.createInstance(null);
+export const sharedBrush: Brush = new SolidColorBrush();
+export function toDependencyObject(b: Brush): DependencyObject {
+  return b;
+}
+export class ExportedPanel extends FrameworkElement {
+  protected override measureOverride(availableSize: { width: number; height: number }): { width: number; height: number } {
+    return super.measureOverride(availableSize);
+  }
+}
+export class ExportedCollidedButton extends XamlControlsButton {
+  protected override onApplyTemplate(): void {
+    super.onApplyTemplate();
+  }
+}
+export class ExportedClosableCollided extends CompBrushAlias {
+  constructor() {
+    super();
+  }
+  protected override onPropertyChanged(propertyName: string): void {
+    super.onPropertyChanged(propertyName);
+  }
+}
+export const sharedClosableSub = new ExportedClosableCollided();
+export const sharedClosableFactory = CompBrushAlias.createInstance(null);
+export const sharedSubpathClosableFactory = SubpathCompBrush.createInstance(null);
+export const sharedSubpathClosableAliasFactory = SubpathCompBrushAlias.createInstance(null);
+"#,
+    )
+    .unwrap();
+
+    let tsconfig = serde_json::json!({
+        "compilerOptions": {
+            "target": "ESNext",
+            "lib": ["ESNext", "ESNext.Disposable"],
+            "module": "Node16",
+            "moduleResolution": "Node16",
+            "strict": true,
+            "noImplicitOverride": true,
+            "noEmit": true,
+            "skipLibCheck": false,
+            "types": []
+        },
+        "include": ["globals.d.ts", "lifetime.d.ts", "*.d.ts", "consumer.ts"],
+        "exclude": ["node_modules"]
+    });
+    let tsconfig_path = tmp.path().join("tsconfig.json");
+    std::fs::write(
+        &tsconfig_path,
+        serde_json::to_vec_pretty(&tsconfig).unwrap(),
+    )
+    .unwrap();
+    let output = support::tsc_command(&tsc)
+        .args(["--noEmit", "-p"])
+        .arg(&tsconfig_path)
+        .current_dir(tmp.path())
+        .output()
+        .expect("spawn tsc");
+    assert!(
+        output.status.success(),
+        "strict tsc failed on WinUI hierarchy subtyping test!\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let decl_tsconfig = serde_json::json!({
+        "compilerOptions": {
+            "target": "ESNext",
+            "lib": ["ESNext", "ESNext.Disposable"],
+            "module": "Node16",
+            "moduleResolution": "Node16",
+            "strict": true,
+            "noImplicitOverride": true,
+            "declaration": true,
+            "emitDeclarationOnly": true,
+            "outDir": "./decl-out",
+            "skipLibCheck": false,
+            "types": []
+        },
+        "include": ["globals.d.ts", "lifetime.d.ts", "*.d.ts", "exported-api.ts"],
+        "exclude": ["node_modules", "decl-out"]
+    });
+    let decl_tsconfig_path = tmp.path().join("tsconfig.decl.json");
+    std::fs::write(
+        &decl_tsconfig_path,
+        serde_json::to_vec_pretty(&decl_tsconfig).unwrap(),
+    )
+    .unwrap();
+    let decl_output = support::tsc_command(&tsc)
+        .args(["-p"])
+        .arg(&decl_tsconfig_path)
+        .current_dir(tmp.path())
+        .output()
+        .expect("spawn tsc declaration");
+    assert!(
+        decl_output.status.success(),
+        "strict tsc --declaration failed on exported composable consumer API!\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&decl_output.stdout),
+        String::from_utf8_lossy(&decl_output.stderr)
+    );
+}
+
+#[test]
+fn composable_internal_helper_names_avoid_struct_and_type_collisions() {
+    use dynwinrt_codegen::types::FieldMeta;
+
+    let Some(tsc) = support::resolve_tsc() else {
+        return;
+    };
+
+    let colliding_composable_struct = TypeMeta::Struct {
+        namespace: "Contoso".into(),
+        name: "__WidgetComposable".into(),
+        fields: vec![FieldMeta {
+            name: "Value".into(),
+            typ: TypeMeta::I32,
+        }],
+    };
+    let colliding_members_struct = TypeMeta::Struct {
+        namespace: "Contoso".into(),
+        name: "__WidgetMembers".into(),
+        fields: vec![FieldMeta {
+            name: "Flag".into(),
+            typ: TypeMeta::Bool,
+        }],
+    };
+    let colliding_instance_struct = TypeMeta::Struct {
+        namespace: "Contoso".into(),
+        name: "__ClosableWidgetInstance".into(),
+        fields: vec![FieldMeta {
+            name: "Code".into(),
+            typ: TypeMeta::U32,
+        }],
+    };
+    let iclosable = InterfaceMeta {
+        name: "IClosable".into(),
+        namespace: "Windows.Foundation".into(),
+        iid: "30d5a829-7fa4-4026-83bb-d75bae4ea99e".into(),
+        methods: vec![MethodMeta {
+            name: "Close".into(),
+            raw_name: "Close".into(),
+            vtable_index: 6,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let widget_factory = InterfaceMeta {
+        name: "IWidgetFactory".into(),
+        namespace: "Contoso".into(),
+        iid: "44444444-1111-1111-1111-111111111111".into(),
+        methods: vec![MethodMeta {
+            name: "CreateInstance".into(),
+            raw_name: "CreateInstance".into(),
+            vtable_index: 6,
+            params: vec![
+                ParamMeta {
+                    name: "outer".into(),
+                    typ: TypeMeta::Object,
+                    direction: ParamDirection::In,
+                },
+                ParamMeta {
+                    name: "inner".into(),
+                    typ: TypeMeta::Object,
+                    direction: ParamDirection::Out,
+                },
+            ],
+            return_type: Some(TypeMeta::RuntimeClass {
+                namespace: "Contoso".into(),
+                name: "Widget".into(),
+                default_interface: Some(Box::new(TypeMeta::Interface {
+                    namespace: "Contoso".into(),
+                    name: "IWidget".into(),
+                    iid: "44444444-2222-2222-2222-222222222222".into(),
+                })),
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let widget = ClassMeta {
+        name: "Widget".into(),
+        namespace: "Contoso".into(),
+        full_name: "Contoso.Widget".into(),
+        default_interface: Some(InterfaceMeta {
+            name: "IWidget".into(),
+            namespace: "Contoso".into(),
+            iid: "44444444-2222-2222-2222-222222222222".into(),
+            methods: vec![
+                MethodMeta {
+                    name: "ReadComposableStruct".into(),
+                    raw_name: "ReadComposableStruct".into(),
+                    vtable_index: 6,
+                    return_type: Some(colliding_composable_struct),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "ReadMembersStruct".into(),
+                    raw_name: "ReadMembersStruct".into(),
+                    vtable_index: 7,
+                    return_type: Some(colliding_members_struct),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }),
+        factory_interfaces: vec![widget_factory],
+        overridable_interfaces: vec![InterfaceMeta {
+            name: "IWidgetOverrides".into(),
+            namespace: "Contoso".into(),
+            iid: "44444444-3333-3333-3333-333333333333".into(),
+            methods: vec![MethodMeta {
+                name: "OnMeasure".into(),
+                raw_name: "OnMeasure".into(),
+                vtable_index: 6,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        constructors: vec![ConstructorMeta {
+            kind: ConstructorKind::PublicComposition,
+            factory_interface: Some(TypeRef {
+                namespace: "Contoso".into(),
+                name: "IWidgetFactory".into(),
+                kind: TypeKind::Interface,
+            }),
+        }],
+        ..Default::default()
+    };
+
+    let closable_widget = ClassMeta {
+        name: "ClosableWidget".into(),
+        namespace: "Contoso".into(),
+        full_name: "Contoso.ClosableWidget".into(),
+        default_interface: Some(InterfaceMeta {
+            name: "IClosableWidget".into(),
+            namespace: "Contoso".into(),
+            iid: "55555555-2222-2222-2222-222222222222".into(),
+            methods: vec![MethodMeta {
+                name: "ReadInstanceStruct".into(),
+                raw_name: "ReadInstanceStruct".into(),
+                vtable_index: 6,
+                return_type: Some(colliding_instance_struct),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        required_interfaces: vec![iclosable.clone()],
+        factory_interfaces: vec![InterfaceMeta {
+            name: "IClosableWidgetFactory".into(),
+            namespace: "Contoso".into(),
+            iid: "55555555-1111-1111-1111-111111111111".into(),
+            methods: vec![MethodMeta {
+                name: "CreateInstance".into(),
+                raw_name: "CreateInstance".into(),
+                vtable_index: 6,
+                params: vec![
+                    ParamMeta {
+                        name: "outer".into(),
+                        typ: TypeMeta::Object,
+                        direction: ParamDirection::In,
+                    },
+                    ParamMeta {
+                        name: "inner".into(),
+                        typ: TypeMeta::Object,
+                        direction: ParamDirection::Out,
+                    },
+                ],
+                return_type: Some(TypeMeta::RuntimeClass {
+                    namespace: "Contoso".into(),
+                    name: "ClosableWidget".into(),
+                    default_interface: Some(Box::new(TypeMeta::Interface {
+                        namespace: "Contoso".into(),
+                        name: "IClosableWidget".into(),
+                        iid: "55555555-2222-2222-2222-222222222222".into(),
+                    })),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        constructors: vec![ConstructorMeta {
+            kind: ConstructorKind::PublicComposition,
+            factory_interface: Some(TypeRef {
+                namespace: "Contoso".into(),
+                name: "IClosableWidgetFactory".into(),
+                kind: TypeKind::Interface,
+            }),
+        }],
+        ..Default::default()
+    };
+
+    let known = HashSet::from(["Widget".into(), "ClosableWidget".into(), "IClosable".into()]);
+    let widget_dts = render_dts::render(&project::project_class(
+        &Default::default(),
+        &widget,
+        &known,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    let closable_dts = render_dts::render(&project::project_class(
+        &Default::default(),
+        &closable_widget,
+        &known,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    let iclosable_dts = render_dts::render(&project::project_interface(
+        &Default::default(),
+        &iclosable,
+        &known,
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+
+    assert!(
+        widget_dts.contains("export interface __WidgetComposable {")
+            && widget_dts
+                .contains("declare class __WidgetComposable_1 extends __WidgetMembers_1 {")
+            && widget_dts.contains("export type { __WidgetComposable_1 };"),
+        "internal helper identifiers must disambiguate when structs share the same name:\n{widget_dts}"
+    );
+    assert!(
+        closable_dts.contains("export interface __ClosableWidgetInstance {")
+            && closable_dts.contains("interface __ClosableWidgetInstance_1 {")
+            && closable_dts.contains("export type { __ClosableWidgetComposable };"),
+        "internal instance helper identifier must disambiguate when a struct shares its name:\n{closable_dts}"
+    );
+
+    let mut widget_dts_aliased = widget_dts.clone();
+    widget_dts_aliased.push_str("\nexport { Widget as ContosoWidget };\n");
+    let mut closable_dts_aliased = closable_dts.clone();
+    closable_dts_aliased.push_str("\nexport { ClosableWidget as ContosoClosableWidget };\n");
+
+    let tmp = support::TempDir::new("composable-internal-ident-collision");
+    support::write_winrt_runtime_stub(tmp.path());
+    std::fs::write(tmp.path().join("Widget.d.ts"), &widget_dts_aliased).unwrap();
+    std::fs::write(
+        tmp.path().join("ClosableWidget.d.ts"),
+        &closable_dts_aliased,
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("IClosable.d.ts"), &iclosable_dts).unwrap();
+    std::fs::write(
+        tmp.path().join("consumer.ts"),
+        r#"import { Widget, ContosoWidget, __WidgetComposable, __WidgetMembers } from './Widget.js';
+import { ClosableWidget, ContosoClosableWidget, __ClosableWidgetInstance } from './ClosableWidget.js';
+
+export class SubWidget extends ContosoWidget {
+  protected override onMeasure(): void {
+    super.onMeasure();
+  }
+}
+
+export const exportedWidget = new Widget();
+export const exportedAliasedWidget = new ContosoWidget();
+export const exportedClosableWidget = new ContosoClosableWidget();
+
+using w = Widget.createInstance(null);
+const s1: __WidgetComposable = w.readComposableStruct();
+const s2: __WidgetMembers = w.readMembersStruct();
+const sw = new SubWidget();
+sw.dispose();
+
+using cw = ClosableWidget.createInstance(null);
+const s3: __ClosableWidgetInstance = cw.readInstanceStruct();
+cw.close();
+void [s1.value, s2.flag, s3.code];
+"#,
+    )
+    .unwrap();
+
+    let tsconfig = serde_json::json!({
+        "compilerOptions": {
+            "target": "ESNext",
+            "lib": ["ESNext", "ESNext.Disposable"],
+            "module": "Node16",
+            "moduleResolution": "Node16",
+            "strict": true,
+            "noImplicitOverride": true,
+            "declaration": true,
+            "emitDeclarationOnly": true,
+            "outDir": "./decl-out",
+            "skipLibCheck": false,
+            "types": []
+        },
+        "include": ["globals.d.ts", "*.d.ts", "consumer.ts"],
+        "exclude": ["node_modules", "decl-out"]
+    });
+    let tsconfig_path = tmp.path().join("tsconfig.json");
+    std::fs::write(
+        &tsconfig_path,
+        serde_json::to_vec_pretty(&tsconfig).unwrap(),
+    )
+    .unwrap();
+    let output = support::tsc_command(&tsc)
+        .args(["-p"])
+        .arg(&tsconfig_path)
+        .current_dir(tmp.path())
+        .output()
+        .expect("spawn tsc");
+    assert!(
+        output.status.success(),
+        "strict tsc failed when WinMD structs collided with internal composable helper names!\nstdout:\n{}\nstderr:\n{}\nWidget.d.ts:\n{widget_dts}\nClosableWidget.d.ts:\n{closable_dts}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

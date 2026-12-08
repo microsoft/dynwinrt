@@ -68,15 +68,18 @@ pub fn render(file: &ProjectedFile) -> String {
         body.push_str("};\n\n");
     }
 
-    if file_uses_closable(file) {
+    if file_uses_disposable_type(file) {
         body.push_str("type _WinRtDisposable = SymbolConstructor extends {\n");
         body.push_str("    readonly dispose: infer DisposeSymbol extends symbol;\n");
         body.push_str("}\n");
         body.push_str("    ? { [K in DisposeSymbol]: () => void }\n");
         body.push_str("    : {};\n");
-        body.push_str(
-            "declare const _WinRtDisposableBase: abstract new () => _WinRtDisposable;\n\n",
-        );
+        if file_uses_disposable_base(file) {
+            body.push_str(
+                "declare const _WinRtDisposableBase: abstract new () => _WinRtDisposable;\n",
+            );
+        }
+        body.push('\n');
     }
 
     // Struct interfaces + function signatures — deduplicate by name
@@ -89,8 +92,9 @@ pub fn render(file: &ProjectedFile) -> String {
     }
 
     // Classes
+    let mut reserved_dts_idents = collect_file_reserved_dts_identifiers(file);
     for class in &file.classes {
-        render_class_dts(&mut body, class, file);
+        render_class_dts(&mut body, class, file, &mut reserved_dts_idents);
         for ri in &class.required_ifaces {
             body.push('\n');
             render_required_iface_dts(&mut body, ri);
@@ -242,7 +246,158 @@ fn render_struct_dts(out: &mut String, s: &ProjectedStruct) {
     ));
 }
 
-fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFile) {
+fn collect_file_reserved_dts_identifiers(
+    file: &ProjectedFile,
+) -> std::collections::HashSet<String> {
+    let mut reserved = std::collections::HashSet::new();
+    for builtin in [
+        "WinRTAsyncWithProgress",
+        "_WinRtDisposable",
+        "_WinRtDisposableBase",
+    ] {
+        reserved.insert(builtin.to_string());
+    }
+    for imp in &file.imports {
+        if !imp.runtime_only {
+            for sym in &imp.symbols {
+                reserved.insert(sym.clone());
+            }
+        }
+    }
+    for iid in &file.iid_consts {
+        reserved.insert(iid.name.clone());
+    }
+    for s in &file.structs {
+        reserved.insert(s.name.clone());
+        reserved.insert(format!("unpack{}", s.name));
+        reserved.insert(format!("{}_Type", s.name));
+        reserved.insert(format!("pack{}", s.name));
+    }
+    for c in &file.classes {
+        reserved.insert(c.name.clone());
+        for ri in &c.required_ifaces {
+            reserved.insert(ri.name.clone());
+        }
+        if let Some(ref composable) = c.composable {
+            for ident in collect_dts_identifiers(&composable.declarations) {
+                reserved.insert(ident.to_string());
+            }
+        }
+    }
+    for iface in &file.ifaces {
+        reserved.insert(iface.name.clone());
+        for exp in &iface.implementation.exports {
+            reserved.insert(exp.clone());
+        }
+        for ident in collect_dts_identifiers(&iface.implementation.declarations) {
+            reserved.insert(ident.to_string());
+        }
+    }
+    for en in &file.enums {
+        reserved.insert(en.name.clone());
+    }
+    for d in &file.delegates {
+        reserved.insert(d.name.clone());
+    }
+    reserved
+}
+
+fn alloc_internal_dts_ident(
+    reserved: &mut std::collections::HashSet<String>,
+    base: String,
+) -> String {
+    if reserved.insert(base.clone()) {
+        return base;
+    }
+    let mut suffix = 1usize;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if reserved.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn promote_composable_sync_self_type(ts_type: &str, class_name: &str) -> String {
+    let composable = format!("{class_name}.Composable");
+    if ts_type == class_name {
+        return composable;
+    }
+    if let Some(rest) = ts_type.strip_prefix(class_name)
+        && rest == " | null"
+    {
+        return format!("{composable} | null");
+    }
+    ts_type.to_string()
+}
+
+fn promote_composable_method_return_type(ts_type: &str, class_name: &str) -> String {
+    let promoted = promote_composable_sync_self_type(ts_type, class_name);
+    if promoted != ts_type {
+        return promoted;
+    }
+    if let Some(inner) = ts_type
+        .strip_prefix("Promise<")
+        .and_then(|s| s.strip_suffix('>'))
+    {
+        let promoted_inner = promote_composable_sync_self_type(inner, class_name);
+        if promoted_inner != inner {
+            return format!("Promise<{promoted_inner}>");
+        }
+    }
+    ts_type.to_string()
+}
+
+fn promote_composable_static_member(member: &mut ProjectedMember, class_name: &str) {
+    match member {
+        ProjectedMember::Method(method) if method.is_static => {
+            method.return_type =
+                promote_composable_method_return_type(&method.return_type, class_name);
+            match &mut method.async_kind {
+                AsyncKind::Operation(inner) => {
+                    *inner = promote_composable_sync_self_type(inner, class_name);
+                }
+                AsyncKind::OperationWithProgress(inner, _) => {
+                    *inner = promote_composable_sync_self_type(inner, class_name);
+                }
+                _ => {}
+            }
+        }
+        ProjectedMember::Property(prop) if prop.is_static => {
+            // Static property getters do not wrap async values as JS Promises,
+            // so only synchronous `Name` / `Name | null` getters are promoted.
+            let promoted = promote_composable_sync_self_type(&prop.ts_type, class_name);
+            if promoted != prop.ts_type {
+                if prop.setter_line.is_some() && prop.setter_ts_type.is_none() {
+                    prop.setter_ts_type = Some(prop.ts_type.clone());
+                }
+                prop.ts_type = promoted;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_class_level_member(member: &ProjectedMember) -> bool {
+    match member {
+        ProjectedMember::Constructor(_) => true,
+        ProjectedMember::Property(prop) => prop.is_static,
+        ProjectedMember::Method(method) => method.is_static,
+        ProjectedMember::Event(event) => event.is_static,
+        ProjectedMember::Symbol(_)
+        | ProjectedMember::AsCast
+        | ProjectedMember::Close { .. }
+        | ProjectedMember::WithByteView(_) => false,
+    }
+}
+
+fn render_class_dts(
+    out: &mut String,
+    class: &ProjectedClass,
+    file: &ProjectedFile,
+    reserved_idents: &mut std::collections::HashSet<String>,
+) {
     // Exported IID constants (e.g. `IID_<ClassName>`) must appear in the .d.ts
     // so consumers importing them get a real type instead of "no exported member".
     for iid in &file.iid_consts {
@@ -259,20 +414,6 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
         out.push_str(&composable.declarations);
         out.push('\n');
     }
-    if let Some(ref doc) = class.doc {
-        out.push_str(&render_tsdoc(doc, ""));
-    }
-    let extends = if class.is_closable || class.composable.is_some() {
-        " extends _WinRtDisposableBase"
-    } else {
-        ""
-    };
-    out.push_str(&format!(
-        "export declare class {}{} {{\n",
-        class.name, extends
-    ));
-    out.push_str("    /** @internal */\n");
-    out.push_str("    readonly _obj: DynWinRtValue;\n");
 
     // Collect method names from main class for overload merging (instance vs static separately)
     let main_method_names: std::collections::HashSet<(bool, String)> = class
@@ -316,9 +457,108 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
         }
     }
 
-    render_members_dts(out, &class.members, &extra_overloads, false);
-
     if let Some(ref composable) = class.composable {
+        // Composable classes emit a structural public instance type separate from
+        // their subclassing constructor so flat WinRT subclasses remain structurally
+        // assignable without nominal `protected` overrides or composable-only `dispose()`.
+        let instance_members: Vec<ProjectedMember> = class
+            .members
+            .iter()
+            .filter(|member| !is_class_level_member(member))
+            .cloned()
+            .collect();
+        let mut class_level_members: Vec<ProjectedMember> = class
+            .members
+            .iter()
+            .filter(|member| is_class_level_member(member))
+            .cloned()
+            .collect();
+        for member in &mut class_level_members {
+            promote_composable_static_member(member, &class.name);
+        }
+        let instance_extras: std::collections::HashMap<(bool, String), Vec<&ProjectedMethod>> =
+            extra_overloads
+                .iter()
+                .filter(|((is_static, _), _)| !*is_static)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+        let static_extra_storage: std::collections::HashMap<(bool, String), Vec<ProjectedMethod>> =
+            extra_overloads
+                .iter()
+                .filter(|((is_static, _), _)| *is_static)
+                .map(|(k, v)| {
+                    let promoted = v
+                        .iter()
+                        .map(|m| {
+                            let mut cloned = (*m).clone();
+                            cloned.return_type = promote_composable_method_return_type(
+                                &cloned.return_type,
+                                &class.name,
+                            );
+                            match &mut cloned.async_kind {
+                                AsyncKind::Operation(inner) => {
+                                    *inner = promote_composable_sync_self_type(inner, &class.name);
+                                }
+                                AsyncKind::OperationWithProgress(inner, _) => {
+                                    *inner = promote_composable_sync_self_type(inner, &class.name);
+                                }
+                                _ => {}
+                            }
+                            cloned
+                        })
+                        .collect();
+                    (k.clone(), promoted)
+                })
+                .collect();
+        let static_extras: std::collections::HashMap<(bool, String), Vec<&ProjectedMethod>> =
+            static_extra_storage
+                .iter()
+                .map(|(k, v)| (k.clone(), v.iter().collect()))
+                .collect();
+
+        let members_ident =
+            alloc_internal_dts_ident(reserved_idents, format!("__{}Members", class.name));
+        let composable_ident =
+            alloc_internal_dts_ident(reserved_idents, format!("__{}Composable", class.name));
+
+        if class.is_closable {
+            let instance_ident =
+                alloc_internal_dts_ident(reserved_idents, format!("__{}Instance", class.name));
+            out.push_str(&format!("interface {instance_ident} {{\n"));
+            out.push_str("    /** @internal */\n");
+            out.push_str("    readonly _obj: DynWinRtValue;\n");
+            render_members_dts(out, &instance_members, &instance_extras, false);
+            out.push_str("}\n");
+            if let Some(ref doc) = class.doc {
+                out.push_str(&render_tsdoc(doc, ""));
+            }
+            out.push_str(&format!(
+                "export type {} = {instance_ident} & _WinRtDisposable;\n",
+                class.name
+            ));
+            out.push_str(&format!(
+                "declare const {members_ident}: abstract new () => {};\n",
+                class.name
+            ));
+        } else {
+            if let Some(ref doc) = class.doc {
+                out.push_str(&render_tsdoc(doc, ""));
+            }
+            out.push_str(&format!("export interface {} {{\n", class.name));
+            out.push_str("    /** @internal */\n");
+            out.push_str("    readonly _obj: DynWinRtValue;\n");
+            render_members_dts(out, &instance_members, &instance_extras, false);
+            out.push_str("}\n");
+            out.push_str(&format!(
+                "declare const {members_ident}: abstract new () => {} & _WinRtDisposable;\n",
+                class.name
+            ));
+        }
+
+        out.push_str(&format!(
+            "declare class {composable_ident} extends {members_ident} {{\n",
+        ));
+        render_members_dts(out, &class_level_members, &static_extras, false);
         for method in &composable.base_methods {
             out.push_str(&method.dts_signature);
         }
@@ -326,7 +566,38 @@ fn render_class_dts(out: &mut String, class: &ProjectedClass, file: &ProjectedFi
             out.push_str("    /** Disconnect any active native override callbacks and release this object's native handle. */\n");
             out.push_str("    dispose(): void;\n");
         }
+        out.push_str("}\n");
+        out.push_str(&format!("export type {{ {composable_ident} }};\n"));
+        out.push_str(&format!(
+            "export declare namespace {} {{\n    export type Composable = {composable_ident};\n}}\n",
+            class.name
+        ));
+        if let Some(ref doc) = class.doc {
+            out.push_str(&render_tsdoc(doc, ""));
+        }
+        out.push_str(&format!(
+            "export declare const {}: typeof {composable_ident};\n",
+            class.name
+        ));
+        return;
     }
+
+    if let Some(ref doc) = class.doc {
+        out.push_str(&render_tsdoc(doc, ""));
+    }
+    let extends = if class.is_closable {
+        " extends _WinRtDisposableBase"
+    } else {
+        ""
+    };
+    out.push_str(&format!(
+        "export declare class {}{} {{\n",
+        class.name, extends
+    ));
+    out.push_str("    /** @internal */\n");
+    out.push_str("    readonly _obj: DynWinRtValue;\n");
+
+    render_members_dts(out, &class.members, &extra_overloads, false);
 
     out.push_str("}\n");
 }
@@ -1025,10 +1296,18 @@ fn file_uses_with_progress(file: &ProjectedFile) -> bool {
     false
 }
 
-/// Check if any class, interface, or required interface in the file implements `IClosable`.
-fn file_uses_closable(file: &ProjectedFile) -> bool {
+/// Check if any declaration in the file references `_WinRtDisposable`.
+fn file_uses_disposable_type(file: &ProjectedFile) -> bool {
     file.classes.iter().any(|c| {
         c.is_closable || c.composable.is_some() || c.required_ifaces.iter().any(|ri| ri.is_closable)
+    }) || file.ifaces.iter().any(|i| i.is_closable)
+}
+
+/// Check if any non-composable class, interface, or required interface extends `_WinRtDisposableBase`.
+fn file_uses_disposable_base(file: &ProjectedFile) -> bool {
+    file.classes.iter().any(|c| {
+        (c.is_closable && c.composable.is_none())
+            || c.required_ifaces.iter().any(|ri| ri.is_closable)
     }) || file.ifaces.iter().any(|i| i.is_closable)
 }
 

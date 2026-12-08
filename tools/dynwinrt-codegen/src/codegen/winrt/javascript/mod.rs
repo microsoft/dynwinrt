@@ -310,6 +310,7 @@ fn is_metadata_identifier(value: &str) -> bool {
 pub struct JavaScriptOutputTarget {
     pub identity: JavaScriptTypeIdentity,
     pub projected_name: String,
+    pub previous_projected_name: Option<String>,
     pub canonical_module: String,
     pub collides: bool,
     pub compatibility_aliases: BTreeSet<String>,
@@ -1518,9 +1519,13 @@ pub fn create_javascript_projection_context_with_records(
         }
         compatibility_aliases.remove(&projected_name);
         compatibility_aliases.remove(&identity.name);
+        let previous_projected_name = previous_by_identity
+            .get(&identity)
+            .map(|record| record.projected_name.clone());
         let target = JavaScriptOutputTarget {
             identity: identity.clone(),
             projected_name: projected_name.clone(),
+            previous_projected_name,
             canonical_module,
             collides: counts[&identity.name] > 1 || projected_name != identity.name,
             compatibility_aliases,
