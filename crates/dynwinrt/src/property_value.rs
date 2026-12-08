@@ -10,12 +10,14 @@
 //! themselves.
 
 use windows::Foundation::{
-    DateTime, IPropertyValue, Point, PropertyType, PropertyValue, Rect, Size, TimeSpan,
+    DateTime, IPropertyValue, IPropertyValueStatics, Point, PropertyType, PropertyValue, Rect,
+    Size, TimeSpan,
 };
 use windows_core::{Array, GUID, HRESULT, HSTRING, IInspectable, IUnknown, Interface};
 
 use crate::{Error, Result, WinRTValue};
 
+const E_INVALIDARG: HRESULT = HRESULT(0x80070057_u32 as i32);
 const E_NOINTERFACE: HRESULT = HRESULT(0x80004002_u32 as i32);
 
 /// The payload of a WinRT `IPropertyValue`, for every `PropertyType` that has a
@@ -248,59 +250,139 @@ pub fn unbox_property_value(value: &WinRTValue) -> Result<PropertyValueUnboxResu
     Ok(PropertyValueUnboxResult::Value(data))
 }
 
+fn property_value_factory() -> Result<IPropertyValueStatics> {
+    crate::apartment::ensure_winrt_apartment()?;
+    // PropertyValue::Create* caches a factory in a process-global FactoryCache
+    // whose DLL/proxy can become invalid after RoUninitialize. Use the same
+    // activation loader, but keep the factory local to this call.
+    windows_core::factory::<PropertyValue, IPropertyValueStatics>().map_err(Error::WindowsError)
+}
+
+fn checked_array_len(len: usize) -> Result<u32> {
+    u32::try_from(len).map_err(|_| {
+        Error::WindowsError(windows_core::Error::new(
+            E_INVALIDARG,
+            format!("PropertyValue array length {len} exceeds u32::MAX"),
+        ))
+    })
+}
+
+macro_rules! call_pv_scalar {
+    ($factory:expr, $method:ident, $value:expr) => {{
+        let mut result = std::ptr::null_mut();
+        unsafe {
+            ($factory.vtable().$method)($factory.as_raw(), $value, &mut result)
+                .and_then(|| windows_core::Type::from_abi(result))
+        }
+    }};
+}
+
+macro_rules! call_pv_array {
+    ($factory:expr, $method:ident, $values:expr) => {{
+        let len = checked_array_len($values.len())?;
+        let mut result = std::ptr::null_mut();
+        unsafe {
+            ($factory.vtable().$method)($factory.as_raw(), len, $values.as_ptr(), &mut result)
+                .and_then(|| windows_core::Type::from_abi(result))
+        }
+    }};
+}
+
+/// Boxes an `HSTRING` directly as a system `Windows.Foundation.PropertyValue`
+/// without a UTF-8 round-trip (preserving arbitrary UTF-16 code units).
+pub(crate) fn box_hstring_property_value(value: &HSTRING) -> Result<WinRTValue> {
+    let factory = property_value_factory()?;
+    let boxed: IInspectable =
+        call_pv_scalar!(factory, CreateString, core::mem::transmute_copy(value))
+            .map_err(Error::WindowsError)?;
+    Ok(WinRTValue::Object(boxed.into()))
+}
+
 /// Boxes `data` as a system `Windows.Foundation.PropertyValue`.
 ///
 /// The result implements `IPropertyValue` (reporting [`PropertyValueData::property_type`])
 /// and the matching `IReference<T>` / `IReferenceArray<T>`, exactly like values
 /// boxed by C#, C++/WinRT or `PropertyValue.Create*`.
 pub fn box_property_value(data: &PropertyValueData) -> Result<WinRTValue> {
-    crate::apartment::ensure_winrt_apartment()?;
-    let boxed = match data {
-        PropertyValueData::UInt8(value) => PropertyValue::CreateUInt8(*value),
-        PropertyValueData::Int16(value) => PropertyValue::CreateInt16(*value),
-        PropertyValueData::UInt16(value) => PropertyValue::CreateUInt16(*value),
-        PropertyValueData::Int32(value) => PropertyValue::CreateInt32(*value),
-        PropertyValueData::UInt32(value) => PropertyValue::CreateUInt32(*value),
-        PropertyValueData::Int64(value) => PropertyValue::CreateInt64(*value),
-        PropertyValueData::UInt64(value) => PropertyValue::CreateUInt64(*value),
-        PropertyValueData::Single(value) => PropertyValue::CreateSingle(*value),
-        PropertyValueData::Double(value) => PropertyValue::CreateDouble(*value),
-        PropertyValueData::Char16(value) => PropertyValue::CreateChar16(*value),
-        PropertyValueData::Boolean(value) => PropertyValue::CreateBoolean(*value),
-        PropertyValueData::String(value) => PropertyValue::CreateString(&HSTRING::from(value)),
-        PropertyValueData::Guid(value) => PropertyValue::CreateGuid(*value),
-        PropertyValueData::DateTime(value) => PropertyValue::CreateDateTime(*value),
-        PropertyValueData::TimeSpan(value) => PropertyValue::CreateTimeSpan(*value),
-        PropertyValueData::Point(value) => PropertyValue::CreatePoint(*value),
-        PropertyValueData::Size(value) => PropertyValue::CreateSize(*value),
-        PropertyValueData::Rect(value) => PropertyValue::CreateRect(*value),
-        PropertyValueData::UInt8Array(values) => PropertyValue::CreateUInt8Array(values),
-        PropertyValueData::Int16Array(values) => PropertyValue::CreateInt16Array(values),
-        PropertyValueData::UInt16Array(values) => PropertyValue::CreateUInt16Array(values),
-        PropertyValueData::Int32Array(values) => PropertyValue::CreateInt32Array(values),
-        PropertyValueData::UInt32Array(values) => PropertyValue::CreateUInt32Array(values),
-        PropertyValueData::Int64Array(values) => PropertyValue::CreateInt64Array(values),
-        PropertyValueData::UInt64Array(values) => PropertyValue::CreateUInt64Array(values),
-        PropertyValueData::SingleArray(values) => PropertyValue::CreateSingleArray(values),
-        PropertyValueData::DoubleArray(values) => PropertyValue::CreateDoubleArray(values),
-        PropertyValueData::Char16Array(values) => PropertyValue::CreateChar16Array(values),
-        PropertyValueData::BooleanArray(values) => PropertyValue::CreateBooleanArray(values),
+    let factory = property_value_factory()?;
+    let boxed: IInspectable = match data {
+        PropertyValueData::UInt8(value) => call_pv_scalar!(factory, CreateUInt8, *value),
+        PropertyValueData::Int16(value) => call_pv_scalar!(factory, CreateInt16, *value),
+        PropertyValueData::UInt16(value) => call_pv_scalar!(factory, CreateUInt16, *value),
+        PropertyValueData::Int32(value) => call_pv_scalar!(factory, CreateInt32, *value),
+        PropertyValueData::UInt32(value) => call_pv_scalar!(factory, CreateUInt32, *value),
+        PropertyValueData::Int64(value) => call_pv_scalar!(factory, CreateInt64, *value),
+        PropertyValueData::UInt64(value) => call_pv_scalar!(factory, CreateUInt64, *value),
+        PropertyValueData::Single(value) => call_pv_scalar!(factory, CreateSingle, *value),
+        PropertyValueData::Double(value) => call_pv_scalar!(factory, CreateDouble, *value),
+        PropertyValueData::Char16(value) => call_pv_scalar!(factory, CreateChar16, *value),
+        PropertyValueData::Boolean(value) => call_pv_scalar!(factory, CreateBoolean, *value),
+        PropertyValueData::String(value) => {
+            let hstring = HSTRING::from(value);
+            call_pv_scalar!(factory, CreateString, core::mem::transmute_copy(&hstring))
+        }
+        PropertyValueData::Guid(value) => call_pv_scalar!(factory, CreateGuid, *value),
+        PropertyValueData::DateTime(value) => call_pv_scalar!(factory, CreateDateTime, *value),
+        PropertyValueData::TimeSpan(value) => call_pv_scalar!(factory, CreateTimeSpan, *value),
+        PropertyValueData::Point(value) => call_pv_scalar!(factory, CreatePoint, *value),
+        PropertyValueData::Size(value) => call_pv_scalar!(factory, CreateSize, *value),
+        PropertyValueData::Rect(value) => call_pv_scalar!(factory, CreateRect, *value),
+        PropertyValueData::UInt8Array(values) => call_pv_array!(factory, CreateUInt8Array, values),
+        PropertyValueData::Int16Array(values) => call_pv_array!(factory, CreateInt16Array, values),
+        PropertyValueData::UInt16Array(values) => {
+            call_pv_array!(factory, CreateUInt16Array, values)
+        }
+        PropertyValueData::Int32Array(values) => call_pv_array!(factory, CreateInt32Array, values),
+        PropertyValueData::UInt32Array(values) => {
+            call_pv_array!(factory, CreateUInt32Array, values)
+        }
+        PropertyValueData::Int64Array(values) => call_pv_array!(factory, CreateInt64Array, values),
+        PropertyValueData::UInt64Array(values) => {
+            call_pv_array!(factory, CreateUInt64Array, values)
+        }
+        PropertyValueData::SingleArray(values) => {
+            call_pv_array!(factory, CreateSingleArray, values)
+        }
+        PropertyValueData::DoubleArray(values) => {
+            call_pv_array!(factory, CreateDoubleArray, values)
+        }
+        PropertyValueData::Char16Array(values) => {
+            call_pv_array!(factory, CreateChar16Array, values)
+        }
+        PropertyValueData::BooleanArray(values) => {
+            call_pv_array!(factory, CreateBooleanArray, values)
+        }
         PropertyValueData::StringArray(values) => {
-            PropertyValue::CreateStringArray(&values.iter().map(HSTRING::from).collect::<Vec<_>>())
+            let hstrings: Vec<HSTRING> = values.iter().map(HSTRING::from).collect();
+            call_pv_array!(factory, CreateStringArray, hstrings)
         }
         PropertyValueData::InspectableArray(values) => {
-            let values = values
+            let inspectables = values
                 .iter()
                 .map(|value| value.as_ref().map(Interface::cast).transpose())
                 .collect::<windows_core::Result<Vec<Option<IInspectable>>>>()?;
-            PropertyValue::CreateInspectableArray(&values)
+            let len = checked_array_len(inspectables.len())?;
+            let mut result = std::ptr::null_mut();
+            unsafe {
+                (factory.vtable().CreateInspectableArray)(
+                    factory.as_raw(),
+                    len,
+                    inspectables.as_ptr().cast(),
+                    &mut result,
+                )
+                .and_then(|| windows_core::Type::from_abi(result))
+            }
         }
-        PropertyValueData::DateTimeArray(values) => PropertyValue::CreateDateTimeArray(values),
-        PropertyValueData::TimeSpanArray(values) => PropertyValue::CreateTimeSpanArray(values),
-        PropertyValueData::GuidArray(values) => PropertyValue::CreateGuidArray(values),
-        PropertyValueData::PointArray(values) => PropertyValue::CreatePointArray(values),
-        PropertyValueData::SizeArray(values) => PropertyValue::CreateSizeArray(values),
-        PropertyValueData::RectArray(values) => PropertyValue::CreateRectArray(values),
+        PropertyValueData::DateTimeArray(values) => {
+            call_pv_array!(factory, CreateDateTimeArray, values)
+        }
+        PropertyValueData::TimeSpanArray(values) => {
+            call_pv_array!(factory, CreateTimeSpanArray, values)
+        }
+        PropertyValueData::GuidArray(values) => call_pv_array!(factory, CreateGuidArray, values),
+        PropertyValueData::PointArray(values) => call_pv_array!(factory, CreatePointArray, values),
+        PropertyValueData::SizeArray(values) => call_pv_array!(factory, CreateSizeArray, values),
+        PropertyValueData::RectArray(values) => call_pv_array!(factory, CreateRectArray, values),
     }?;
     Ok(WinRTValue::Object(boxed.into()))
 }

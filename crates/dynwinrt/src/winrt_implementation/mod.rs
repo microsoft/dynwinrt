@@ -275,9 +275,11 @@ impl Host {
         control: Arc<Control>,
         name: HSTRING,
     ) -> windows_core::Result<IUnknown> {
-        match plan.threading {
-            WinRtThreadingPolicy::OwnerThread => {}
-        }
+        let weak_policy = match plan.threading {
+            WinRtThreadingPolicy::OwnerThread => {
+                identity::WeakReferencePolicy::ApartmentBound(control.owner_thread)
+            }
+        };
         let mut views = Vec::with_capacity(plan.interfaces.len());
         for (index, interface) in plan.interfaces.iter().enumerate() {
             let mut slots = vec![
@@ -328,7 +330,7 @@ impl Host {
             name,
             iids,
             views,
-            weak_source: Box::new(identity::WeakSource::new()),
+            weak_source: Box::new(identity::WeakSource::new_with_policy(weak_policy)),
             weak_requested: AtomicBool::new(false),
         });
         let owner = Arc::as_ptr(&host).cast_mut();

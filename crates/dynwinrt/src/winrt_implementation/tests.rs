@@ -1046,13 +1046,73 @@ fn established_projection_aliases_are_checked_and_preserved_in_outputs() {
 }
 
 #[test]
-fn failed_weak_resolve_racing_final_release_destroys_the_host() {
+fn standalone_weak_reference_is_apartment_bound_and_not_agile() {
     use windows::Win32::System::WinRT::{IWeakReference, IWeakReferenceSource};
+
+    struct SendWeak(IWeakReference);
+    unsafe impl Send for SendWeak {}
+
+    let table = MetadataTable::new();
+    let owner = create(vec![stringable_definition(&table)], |_, _, _| {
+        Ok(vec![WinRTValue::HString("apartment weak".into())])
+    });
+    let canonical = owner.to_value().unwrap().as_object().unwrap();
+    let source: IWeakReferenceSource = canonical.cast().unwrap();
+    let weak: IWeakReference = unsafe { source.GetWeakReference().unwrap() };
+    drop(source);
+
+    // Non-agile WinRtImplementation weak references must not advertise agility or FTM.
+    for agile_iid in [
+        windows_core::imp::IAgileObject::IID,
+        windows_core::imp::IMarshal::IID,
+    ] {
+        let mut out = ptr::null_mut();
+        assert_eq!(unsafe { weak.query(&agile_iid, &mut out) }, E_NOINTERFACE);
+        assert!(out.is_null());
+    }
+
+    // Owner thread Resolve succeeds and returns the canonical target.
+    let mut resolved = ptr::null_mut();
+    assert_eq!(
+        unsafe { (weak.vtable().Resolve)(weak.as_raw(), &IStringable::IID, &mut resolved) },
+        S_OK
+    );
+    assert!(!resolved.is_null());
+    let stringable: IStringable = unsafe { IStringable::from_raw(resolved) };
+    assert_eq!(stringable.ToString().unwrap(), "apartment weak");
+    drop(stringable);
+
+    // Foreign thread Resolve fails closed with RPC_E_WRONG_THREAD before upgrading.
+    let send_weak = SendWeak(weak.clone());
+    thread::spawn(move || {
+        let send_weak = send_weak;
+        let weak = send_weak.0;
+        let mut out = ptr::null_mut();
+        let hr = unsafe { (weak.vtable().Resolve)(weak.as_raw(), &IStringable::IID, &mut out) };
+        assert_eq!(hr, RPC_E_WRONG_THREAD);
+        assert!(out.is_null());
+    })
+    .join()
+    .unwrap();
+
+    drop(canonical);
+    drop(owner);
+    let mut expired = ptr::null_mut();
+    assert_eq!(
+        unsafe { (weak.vtable().Resolve)(weak.as_raw(), &IStringable::IID, &mut expired) },
+        S_OK
+    );
+    assert!(expired.is_null());
+}
+
+#[test]
+fn failed_weak_resolve_racing_final_release_destroys_the_host() {
+    use windows::Win32::System::WinRT::IWeakReferenceSource;
 
     let table = MetadataTable::new();
     let destroyed = Arc::new(AtomicUsize::new(0));
     let counter = DropCounter(destroyed.clone());
-    let mut owner = create(vec![stringable_definition(&table)], move |_, _, _| {
+    let owner = create(vec![stringable_definition(&table)], move |_, _, _| {
         let _ = &counter;
         Ok(vec![WinRTValue::HString("weak target".into())])
     });
@@ -1077,19 +1137,21 @@ fn failed_weak_resolve_racing_final_release_destroys_the_host() {
         hook_upgraded.wait();
         hook_resume.wait();
     });
-    let worker_weak = WinRTValue::Object(weak.cast().unwrap());
-    let worker = thread::spawn(move || {
-        let weak: IWeakReference = worker_weak.as_object().unwrap().cast().unwrap();
-        let mut result = ptr::null_mut();
-        let hr = unsafe { (weak.vtable().Resolve)(weak.as_raw(), &IClosable::IID, &mut result) };
-        assert_eq!(hr, E_NOINTERFACE);
-        assert!(result.is_null());
+    let destroyed_for_worker = destroyed.clone();
+    let releaser = thread::spawn(move || {
+        let mut owner = owner;
+        upgraded.wait();
+        owner.release();
+        assert_eq!(destroyed_for_worker.load(Ordering::SeqCst), 0);
+        resume.wait();
+        owner
     });
-    upgraded.wait();
-    owner.release();
-    assert_eq!(destroyed.load(Ordering::SeqCst), 0);
-    resume.wait();
-    worker.join().unwrap();
+    // Resolve runs on the owner thread while the worker drops the last external strong ref.
+    let mut result = ptr::null_mut();
+    let hr = unsafe { (weak.vtable().Resolve)(weak.as_raw(), &IClosable::IID, &mut result) };
+    assert_eq!(hr, E_NOINTERFACE);
+    assert!(result.is_null());
+    let owner = releaser.join().unwrap();
     assert_eq!(destroyed.load(Ordering::SeqCst), 1);
     assert!(owner.is_closed());
     let mut result = ptr::null_mut();
@@ -1098,7 +1160,8 @@ fn failed_weak_resolve_racing_final_release_destroys_the_host() {
         S_OK
     );
     assert!(result.is_null());
-    assert!(weak.cast::<windows_core::imp::IAgileObject>().is_ok());
+    assert!(weak.cast::<windows_core::imp::IAgileObject>().is_err());
+    assert!(weak.cast::<windows_core::imp::IMarshal>().is_err());
     assert!(weak.cast::<IInspectable>().is_err());
 }
 
