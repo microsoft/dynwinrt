@@ -23,11 +23,11 @@ use pyo3::pybacked::PyBackedBytes;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyMemoryView};
-use windows::Win32::Foundation::CO_E_NOTINITIALIZED;
+use windows::Win32::Foundation::{CO_E_NOTINITIALIZED, S_OK};
 use windows::Win32::System::Com::{
     APTTYPE, APTTYPE_MAINSTA, APTTYPE_MTA, APTTYPE_NA, APTTYPE_STA, APTTYPEQUALIFIER,
     APTTYPEQUALIFIER_NA_ON_IMPLICIT_MTA, APTTYPEQUALIFIER_NA_ON_MAINSTA,
-    APTTYPEQUALIFIER_NA_ON_MTA, APTTYPEQUALIFIER_NA_ON_STA, CoGetApartmentType,
+    APTTYPEQUALIFIER_NA_ON_MTA, APTTYPEQUALIFIER_NA_ON_STA,
 };
 use windows::Win32::System::WinRT::{
     RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED, RO_INIT_TYPE, RoInitialize,
@@ -635,11 +635,24 @@ impl std::fmt::Display for ApartmentCategory {
     }
 }
 
+#[link(name = "ole32")]
+unsafe extern "system" {
+    #[link_name = "CoGetApartmentType"]
+    fn raw_co_get_apartment_type(
+        papttype: *mut APTTYPE,
+        paptqualifier: *mut APTTYPEQUALIFIER,
+    ) -> windows::core::HRESULT;
+}
+
 fn current_apartment_category() -> ApartmentCategory {
     let mut apartment_type = APTTYPE::default();
     let mut qualifier = APTTYPEQUALIFIER::default();
-    match unsafe { CoGetApartmentType(&mut apartment_type, &mut qualifier) } {
-        Ok(()) => match apartment_type {
+    // Inspect the raw HRESULT directly instead of using windows' CoGetApartmentType().ok(),
+    // which constructs windows_core::Error -> GetErrorInfo and clears any unrelated TLS
+    // IErrorInfo on an uninitialized thread.
+    let hr = unsafe { raw_co_get_apartment_type(&mut apartment_type, &mut qualifier) };
+    if hr == S_OK {
+        match apartment_type {
             APTTYPE_STA | APTTYPE_MAINSTA => ApartmentCategory::Sta,
             APTTYPE_MTA => ApartmentCategory::Mta,
             APTTYPE_NA => match qualifier {
@@ -652,9 +665,11 @@ fn current_apartment_category() -> ApartmentCategory {
                 _ => ApartmentCategory::Other,
             },
             _ => ApartmentCategory::Other,
-        },
-        Err(error) if error.code() == CO_E_NOTINITIALIZED => ApartmentCategory::Uninitialized,
-        Err(_) => ApartmentCategory::Other,
+        }
+    } else if hr == CO_E_NOTINITIALIZED {
+        ApartmentCategory::Uninitialized
+    } else {
+        ApartmentCategory::Other
     }
 }
 
@@ -712,9 +727,10 @@ pub(crate) fn ensure_native_access_thread_for(
     owner: Option<NativeOwner>,
     release_any_thread: bool,
     name: &str,
-    current: NativeOwner,
+    current: Option<NativeOwner>,
 ) -> PyResult<()> {
     if !release_any_thread && let Some(owner) = owner {
+        let current = current.expect("current NativeOwner must be probed before checking owner");
         if owner.thread != current.thread {
             return Err(PyRuntimeError::new_err(format!(
                 "{name} requires its owning COM apartment thread"
@@ -733,7 +749,7 @@ pub(crate) fn ensure_native_access_thread(
     name: &str,
 ) -> PyResult<()> {
     if !release_any_thread && owner.is_some() {
-        ensure_native_access_thread_for(owner, false, name, NativeOwner::current())?;
+        ensure_native_access_thread_for(owner, false, name, Some(NativeOwner::current()))?;
     }
     Ok(())
 }
@@ -742,9 +758,10 @@ pub(crate) fn ensure_native_owner_thread_for(
     owner: Option<NativeOwner>,
     release_any_thread: bool,
     name: &str,
-    current: NativeOwner,
+    current: Option<NativeOwner>,
 ) -> PyResult<()> {
     if !release_any_thread && let Some(owner) = owner {
+        let current = current.expect("current NativeOwner must be probed before checking owner");
         if owner.thread != current.thread {
             return Err(PyRuntimeError::new_err(format!(
                 "{name}.release() must run on its owning COM apartment thread"
@@ -767,7 +784,7 @@ pub(crate) fn ensure_native_owner_thread(
     name: &str,
 ) -> PyResult<()> {
     if !release_any_thread && owner.is_some() {
-        ensure_native_owner_thread_for(owner, false, name, NativeOwner::current())?;
+        ensure_native_owner_thread_for(owner, false, name, Some(NativeOwner::current()))?;
     }
     Ok(())
 }
@@ -2988,9 +3005,6 @@ impl DynWinRTMethodHandle {
 struct DynWinRTValueState {
     value: Option<Arc<dynwinrt::WinRTValue>>,
     lifecycle: Lifecycle,
-    owner: Option<NativeOwner>,
-    access_any_thread: bool,
-    release_any_thread: bool,
     async_state: Option<Arc<crate::async_runtime::SharedAsyncState>>,
     weak_parent: Option<WeakParent>,
     composition_link: Option<ComposedValueLink>,
@@ -2999,27 +3013,19 @@ struct DynWinRTValueState {
 #[pyclass(frozen, weakref)]
 pub struct DynWinRTValue {
     state: Mutex<DynWinRTValueState>,
+    owner: Option<NativeOwner>,
+    access_any_thread: bool,
+    release_any_thread: bool,
     buffer_exports: OnceLock<Arc<AtomicUsize>>,
 }
 
 impl Clone for DynWinRTValue {
     fn clone(&self) -> Self {
-        let (
-            value_arc,
-            lifecycle,
-            owner,
-            access_any_thread,
-            release_any_thread,
-            async_state,
-            weak_parent,
-        ) = {
+        let (value_arc, lifecycle, async_state, weak_parent) = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             (
                 state.value.as_ref().map(Arc::clone),
                 state.lifecycle,
-                state.owner,
-                state.access_any_thread,
-                state.release_any_thread,
                 state.async_state.clone(),
                 state.weak_parent.clone(),
             )
@@ -3029,13 +3035,13 @@ impl Clone for DynWinRTValue {
             state: Mutex::new(DynWinRTValueState {
                 value: cloned_value,
                 lifecycle,
-                owner,
-                access_any_thread,
-                release_any_thread,
                 async_state,
                 weak_parent,
                 composition_link: None,
             }),
+            owner: self.owner,
+            access_any_thread: self.access_any_thread,
+            release_any_thread: self.release_any_thread,
             buffer_exports: OnceLock::new(),
         }
     }
@@ -3470,7 +3476,7 @@ impl Drop for DynWinRTValue {
             .state
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
-        let safe_foreign = state.release_any_thread
+        let safe_foreign = self.release_any_thread
             && state
                 .async_state
                 .as_ref()
@@ -3480,7 +3486,7 @@ impl Drop for DynWinRTValue {
                 .value
                 .as_ref()
                 .is_some_and(|value| value.contains_com_references())
-            && must_quarantine_owner(state.owner, safe_foreign)
+            && must_quarantine_owner(self.owner, safe_foreign)
         {
             std::mem::forget(state.value.take());
             std::mem::forget(state.async_state.take());
@@ -3737,32 +3743,6 @@ enum Lifecycle {
     Released,
 }
 
-impl DynWinRTValueState {
-    fn ensure_live(&self, current: NativeOwner) -> PyResult<()> {
-        match self.lifecycle {
-            Lifecycle::Live => ensure_native_access_thread_for(
-                self.owner,
-                self.access_any_thread,
-                "DynWinRTValue",
-                current,
-            ),
-            Lifecycle::Released => Err(released_receiver_error()),
-        }
-    }
-
-    fn check_input(&self, operation: &str, slot: InputSlot, current: NativeOwner) -> PyResult<()> {
-        match self.lifecycle {
-            Lifecycle::Live => ensure_native_access_thread_for(
-                self.owner,
-                self.access_any_thread,
-                "DynWinRTValue",
-                current,
-            ),
-            Lifecycle::Released => Err(released_input_error(operation, slot)),
-        }
-    }
-}
-
 impl DynWinRTValue {
     fn lock_state(&self) -> PyResult<std::sync::MutexGuard<'_, DynWinRTValueState>> {
         self.state
@@ -3774,10 +3754,52 @@ impl DynWinRTValue {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    fn probe_access_owner(&self) -> Option<NativeOwner> {
+        (!self.access_any_thread && self.owner.is_some()).then(NativeOwner::current)
+    }
+
+    fn probe_release_owner(&self) -> Option<NativeOwner> {
+        (!self.release_any_thread && self.owner.is_some()).then(NativeOwner::current)
+    }
+
+    fn ensure_live_state(
+        &self,
+        state: &DynWinRTValueState,
+        current: Option<NativeOwner>,
+    ) -> PyResult<()> {
+        match state.lifecycle {
+            Lifecycle::Live => ensure_native_access_thread_for(
+                self.owner,
+                self.access_any_thread,
+                "DynWinRTValue",
+                current,
+            ),
+            Lifecycle::Released => Err(released_receiver_error()),
+        }
+    }
+
+    fn check_input_state(
+        &self,
+        state: &DynWinRTValueState,
+        operation: &str,
+        slot: InputSlot,
+        current: Option<NativeOwner>,
+    ) -> PyResult<()> {
+        match state.lifecycle {
+            Lifecycle::Live => ensure_native_access_thread_for(
+                self.owner,
+                self.access_any_thread,
+                "DynWinRTValue",
+                current,
+            ),
+            Lifecycle::Released => Err(released_input_error(operation, slot)),
+        }
+    }
+
     fn snapshot_live_arc(&self) -> PyResult<Arc<dynwinrt::WinRTValue>> {
-        let current = NativeOwner::current();
+        let current = self.probe_access_owner();
         let state = self.lock_state()?;
-        state.ensure_live(current)?;
+        self.ensure_live_state(&state, current)?;
         state
             .value
             .as_ref()
@@ -3791,9 +3813,9 @@ impl DynWinRTValue {
         Arc<dynwinrt::WinRTValue>,
         Option<Arc<crate::async_runtime::SharedAsyncState>>,
     )> {
-        let current = NativeOwner::current();
+        let current = self.probe_access_owner();
         let state = self.lock_state()?;
-        state.ensure_live(current)?;
+        self.ensure_live_state(&state, current)?;
         let value = state
             .value
             .as_ref()
@@ -3839,13 +3861,13 @@ impl DynWinRTValue {
             state: Mutex::new(DynWinRTValueState {
                 value: Some(Arc::new(value)),
                 lifecycle: Lifecycle::Live,
-                owner: None,
-                access_any_thread: false,
-                release_any_thread: false,
                 async_state: shared,
                 weak_parent: None,
                 composition_link: None,
             }),
+            owner: None,
+            access_any_thread: false,
+            release_any_thread: false,
             buffer_exports: OnceLock::new(),
         }
     }
@@ -3866,13 +3888,13 @@ impl DynWinRTValue {
             state: Mutex::new(DynWinRTValueState {
                 value: Some(Arc::new(value)),
                 lifecycle: Lifecycle::Live,
-                owner,
-                access_any_thread,
-                release_any_thread,
                 async_state: shared,
                 weak_parent,
                 composition_link: None,
             }),
+            owner,
+            access_any_thread,
+            release_any_thread,
             buffer_exports: OnceLock::new(),
         }
     }
@@ -3910,36 +3932,29 @@ impl DynWinRTValue {
         bool,
         Arc<AtomicUsize>,
     )> {
-        let current = NativeOwner::current();
-        let (value_arc, weak_parent, owner, release_any_thread, exports) = {
+        let current = self.probe_access_owner();
+        let (value_arc, weak_parent, exports) = {
             let state = self.lock_state()?;
-            state.ensure_live(current)?;
+            self.ensure_live_state(&state, current)?;
             let value_arc = state
                 .value
                 .as_ref()
                 .map(Arc::clone)
                 .ok_or_else(released_receiver_error)?;
             let exports = self.increment_buffer_exports();
-            (
-                value_arc,
-                state.weak_parent.clone(),
-                state.owner,
-                state.release_any_thread,
-                exports,
-            )
+            (value_arc, state.weak_parent.clone(), exports)
         };
         Ok((
             (*value_arc).clone(),
             weak_parent,
-            owner,
-            release_any_thread,
+            self.owner,
+            self.release_any_thread,
             exports,
         ))
     }
 
     fn owner_agility(&self) -> PyResult<(bool, bool)> {
-        let state = self.lock_state()?;
-        Ok((state.owner.is_some(), state.release_any_thread))
+        Ok((self.owner.is_some(), self.release_any_thread))
     }
 
     fn set_composition_link(&self, link: ComposedValueLink) -> PyResult<()> {
@@ -3953,10 +3968,10 @@ impl DynWinRTValue {
         operation: &str,
         slot: InputSlot,
     ) -> PyResult<dynwinrt::WinRTValue> {
-        let current = NativeOwner::current();
+        let current = self.probe_access_owner();
         let value_arc = {
             let state = self.lock_state()?;
-            state.check_input(operation, slot, current)?;
+            self.check_input_state(&state, operation, slot, current)?;
             state
                 .value
                 .as_ref()
@@ -3997,12 +4012,12 @@ impl DynWinRTValue {
 
     #[cfg(test)]
     pub(crate) fn is_agile_flag(&self) -> bool {
-        self.lock_state_infallible().access_any_thread
+        self.access_any_thread
     }
 
     #[cfg(test)]
     pub(crate) fn has_owner_flag(&self) -> bool {
-        self.lock_state_infallible().owner.is_some()
+        self.owner.is_some()
     }
 
     #[cfg(test)]
@@ -4091,8 +4106,9 @@ impl DynWinRTValue {
 
     #[cfg(test)]
     fn ensure_live(&self) -> PyResult<()> {
-        let current = NativeOwner::current();
-        self.lock_state()?.ensure_live(current)
+        let current = self.probe_access_owner();
+        let state = self.lock_state()?;
+        self.ensure_live_state(&state, current)
     }
 
     /// Match a native runtime class only after confirming its class interface.
@@ -4144,8 +4160,9 @@ impl DynWinRTValue {
 
     #[cfg(test)]
     pub(crate) fn check_input(&self, operation: &str, slot: InputSlot) -> PyResult<()> {
-        let current = NativeOwner::current();
-        self.lock_state()?.check_input(operation, slot, current)
+        let current = self.probe_access_owner();
+        let state = self.lock_state()?;
+        self.check_input_state(&state, operation, slot, current)
     }
 }
 
@@ -4760,21 +4777,24 @@ impl DynWinRTValue {
         name: &str,
     ) -> PyResult<Py<DynWinRTValue>> {
         let py = slf.py();
-        let current = NativeOwner::current();
-        let (value_arc, has_owner, access_any_thread, release_any_thread) = {
-            let state = value.get().lock_state()?;
-            state.check_input("collection input", InputSlot::Argument(0), current)?;
-            let value_arc =
+        let receiver = value.get();
+        let current = receiver.probe_access_owner();
+        let value_arc =
+            {
+                let state = receiver.lock_state()?;
+                receiver.check_input_state(
+                    &state,
+                    "collection input",
+                    InputSlot::Argument(0),
+                    current,
+                )?;
                 state.value.as_ref().map(Arc::clone).ok_or_else(|| {
                     released_input_error("collection input", InputSlot::Argument(0))
-                })?;
-            (
-                value_arc,
-                state.owner.is_some(),
-                state.access_any_thread,
-                state.release_any_thread,
-            )
-        };
+                })?
+            };
+        let has_owner = receiver.owner.is_some();
+        let access_any_thread = receiver.access_any_thread;
+        let release_any_thread = receiver.release_any_thread;
         let contains_null = match &*value_arc {
             dynwinrt::WinRTValue::Array(data) => {
                 data.contains_com_references()
@@ -4838,15 +4858,15 @@ impl DynWinRTValue {
     /// This is idempotent so projected lifetime scopes can safely retry
     /// cleanup without double-releasing COM references.
     fn release(&self) -> PyResult<()> {
-        let current = NativeOwner::current();
+        let current = self.probe_release_owner();
         let (composition_link, shared, weak_parent, value) = {
             let mut state = self.lock_state()?;
             if matches!(state.lifecycle, Lifecycle::Released) {
                 return Ok(());
             }
             ensure_native_owner_thread_for(
-                state.owner,
-                state.release_any_thread,
+                self.owner,
+                self.release_any_thread,
                 "DynWinRTValue",
                 current,
             )?;
@@ -4965,12 +4985,12 @@ impl DynWinRTValue {
                 Some(dynwinrt::WinRTValue::Object(_))
             )
             && link.controller.has_only_refs(expected);
-        let safe_foreign = state.release_any_thread
+        let safe_foreign = slf.get().release_any_thread
             && state
                 .async_state
                 .as_ref()
                 .is_none_or(|s| s.can_drop_on_foreign_thread());
-        let owner = state.owner;
+        let owner = slf.get().owner;
         let link = state.composition_link.take();
         let (old_value, shared, weak_parent) = if should_disconnect {
             let shared = state.async_state.take();
@@ -5024,23 +5044,21 @@ impl DynWinRTValue {
     /// COM QueryInterface — cast to a different interface.
     fn cast(slf: &Bound<'_, Self>, iid: &WinGUID) -> PyResult<Py<DynWinRTValue>> {
         let py = slf.py();
-        let current = NativeOwner::current();
-        let (value_arc, has_owner, access_any_thread, release_any_thread, weak_parent) = {
-            let state = slf.get().lock_state()?;
-            state.ensure_live(current)?;
+        let receiver_cell = slf.get();
+        let current = receiver_cell.probe_access_owner();
+        let (value_arc, weak_parent) = {
+            let state = receiver_cell.lock_state()?;
+            receiver_cell.ensure_live_state(&state, current)?;
             let value_arc = state
                 .value
                 .as_ref()
                 .map(Arc::clone)
                 .ok_or_else(released_receiver_error)?;
-            (
-                value_arc,
-                state.owner.is_some(),
-                state.access_any_thread,
-                state.release_any_thread,
-                state.weak_parent.clone(),
-            )
+            (value_arc, state.weak_parent.clone())
         };
+        let has_owner = receiver_cell.owner.is_some();
+        let access_any_thread = receiver_cell.access_any_thread;
+        let release_any_thread = receiver_cell.release_any_thread;
         let receiver = match &*value_arc {
             dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => {
                 PinnedReceiver::Object(object.clone())
@@ -5071,23 +5089,21 @@ impl DynWinRTValue {
     /// WinRT base class without recursion. Falls back to `cast(iid)` when not composed.
     fn cast_base(slf: &Bound<'_, Self>, iid: &WinGUID) -> PyResult<Py<DynWinRTValue>> {
         let py = slf.py();
-        let current = NativeOwner::current();
-        let (value_arc, has_owner, access_any_thread, release_any_thread, weak_parent) = {
-            let state = slf.get().lock_state()?;
-            state.ensure_live(current)?;
+        let receiver_cell = slf.get();
+        let current = receiver_cell.probe_access_owner();
+        let (value_arc, weak_parent) = {
+            let state = receiver_cell.lock_state()?;
+            receiver_cell.ensure_live_state(&state, current)?;
             let value_arc = state
                 .value
                 .as_ref()
                 .map(Arc::clone)
                 .ok_or_else(released_receiver_error)?;
-            (
-                value_arc,
-                state.owner.is_some(),
-                state.access_any_thread,
-                state.release_any_thread,
-                state.weak_parent.clone(),
-            )
+            (value_arc, state.weak_parent.clone())
         };
+        let has_owner = receiver_cell.owner.is_some();
+        let access_any_thread = receiver_cell.access_any_thread;
+        let release_any_thread = receiver_cell.release_any_thread;
         let receiver = match &*value_arc {
             dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => {
                 PinnedReceiver::Object(object.clone())
@@ -5277,13 +5293,13 @@ impl DynWinRTValue {
 
 struct DynWinRTArrayState {
     data: Option<Arc<dynwinrt::ArrayData>>,
-    owner: Option<NativeOwner>,
-    release_any_thread: bool,
 }
 
 #[pyclass(frozen, weakref)]
 pub struct DynWinRTArray {
     state: Mutex<DynWinRTArrayState>,
+    owner: Option<NativeOwner>,
+    release_any_thread: bool,
     buffer_exports: OnceLock<Arc<AtomicUsize>>,
 }
 
@@ -5304,7 +5320,7 @@ impl Drop for DynWinRTArray {
             .data
             .as_ref()
             .is_some_and(|data| data.contains_com_references())
-            && must_quarantine_owner(state.owner, state.release_any_thread)
+            && must_quarantine_owner(self.owner, self.release_any_thread)
         {
             std::mem::forget(state.data.take());
             log_unsafe_native_owner_drop();
@@ -5317,9 +5333,9 @@ impl DynWinRTArray {
         Self {
             state: Mutex::new(DynWinRTArrayState {
                 data: data.map(Arc::new),
-                owner,
-                release_any_thread: agile,
             }),
+            owner,
+            release_any_thread: agile,
             buffer_exports: OnceLock::new(),
         }
     }
@@ -5330,12 +5346,16 @@ impl DynWinRTArray {
             .map_err(|_| PyRuntimeError::new_err("DynWinRTArray state is poisoned"))
     }
 
+    fn probe_owner(&self) -> Option<NativeOwner> {
+        (!self.release_any_thread && self.owner.is_some()).then(NativeOwner::current)
+    }
+
     fn snapshot_data(&self) -> PyResult<Arc<dynwinrt::ArrayData>> {
-        let current = NativeOwner::current();
+        let current = self.probe_owner();
         let state = self.lock_state()?;
         ensure_native_access_thread_for(
-            state.owner,
-            state.release_any_thread,
+            self.owner,
+            self.release_any_thread,
             "DynWinRTArray",
             current,
         )?;
@@ -5349,11 +5369,11 @@ impl DynWinRTArray {
     pub(crate) fn reserve_buffer_export(
         &self,
     ) -> PyResult<(Arc<dynwinrt::ArrayData>, Arc<AtomicUsize>)> {
-        let current = NativeOwner::current();
+        let current = self.probe_owner();
         let state = self.lock_state()?;
         ensure_native_access_thread_for(
-            state.owner,
-            state.release_any_thread,
+            self.owner,
+            self.release_any_thread,
             "DynWinRTArray",
             current,
         )?;
@@ -5821,12 +5841,12 @@ impl DynWinRTArray {
     }
 
     fn release(&self) -> PyResult<()> {
-        let current = NativeOwner::current();
+        let current = self.probe_owner();
         let old = {
             let mut state = self.lock_state()?;
             ensure_native_owner_thread_for(
-                state.owner,
-                state.release_any_thread,
+                self.owner,
+                self.release_any_thread,
                 "DynWinRTArray",
                 current,
             )?;
@@ -5881,7 +5901,6 @@ impl Drop for StructMutationGuard {
 
 struct DynWinRTStructState {
     data: Option<Arc<dynwinrt::ValueTypeData>>,
-    owner: Option<NativeOwner>,
     release_any_thread: bool,
     mutation_in_progress: bool,
 }
@@ -5889,6 +5908,7 @@ struct DynWinRTStructState {
 #[pyclass(frozen, weakref)]
 pub struct DynWinRTStruct {
     state: Arc<Mutex<DynWinRTStructState>>,
+    owner: Option<NativeOwner>,
 }
 
 // Interior Mutex serializes state access and the mutation_in_progress lease
@@ -5901,14 +5921,14 @@ unsafe impl Sync for DynWinRTStruct {}
 
 impl Drop for DynWinRTStruct {
     fn drop(&mut self) {
-        let (data, owner, release_any_thread) = {
+        let (data, release_any_thread) = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            (state.data.take(), state.owner, state.release_any_thread)
+            (state.data.take(), state.release_any_thread)
         };
         if data
             .as_ref()
             .is_some_and(|data| data.type_handle().contains_com_references())
-            && must_quarantine_owner(owner, release_any_thread)
+            && must_quarantine_owner(self.owner, release_any_thread)
         {
             std::mem::forget(data);
             log_unsafe_native_owner_drop();
@@ -5921,10 +5941,10 @@ impl DynWinRTStruct {
         Self {
             state: Arc::new(Mutex::new(DynWinRTStructState {
                 data: data.map(Arc::new),
-                owner,
                 release_any_thread: agile,
                 mutation_in_progress: false,
             })),
+            owner,
         }
     }
 
@@ -5932,6 +5952,10 @@ impl DynWinRTStruct {
         self.state
             .lock()
             .map_err(|_| PyRuntimeError::new_err("DynWinRTStruct state is poisoned"))
+    }
+
+    fn probe_owner(&self) -> Option<NativeOwner> {
+        self.owner.map(|_| NativeOwner::current())
     }
 
     fn ensure_not_mutating_state(state: &DynWinRTStructState) -> PyResult<()> {
@@ -5954,11 +5978,11 @@ impl DynWinRTStruct {
     }
 
     fn snapshot_data(&self) -> PyResult<Arc<dynwinrt::ValueTypeData>> {
-        let current = NativeOwner::current();
+        let current = self.probe_owner();
         let state = self.lock_state()?;
         Self::ensure_not_mutating_state(&state)?;
         ensure_native_access_thread_for(
-            state.owner,
+            self.owner,
             state.release_any_thread,
             "DynWinRTStruct",
             current,
@@ -5979,12 +6003,12 @@ impl DynWinRTStruct {
         &self,
         f: impl FnOnce(&mut dynwinrt::ValueTypeData) -> PyResult<T>,
     ) -> PyResult<T> {
-        let current = NativeOwner::current();
+        let current = self.probe_owner();
         let contended = {
             let mut state = self.lock_state()?;
             Self::ensure_not_mutating_state(&state)?;
             ensure_native_access_thread_for(
-                state.owner,
+                self.owner,
                 state.release_any_thread,
                 "DynWinRTStruct",
                 current,
@@ -6283,13 +6307,13 @@ impl DynWinRTStruct {
         // `slf` as `value` does not trip `slf`'s own lease before validation.
         slf.get().with_data(|_| Ok(()))?;
         let nested = value.get().with_data(|data| Ok(data.clone()))?;
-        let current = NativeOwner::current();
+        let receiver = slf.get();
+        let current = receiver.probe_owner();
         let (working_arc, foreign_thread, mut mutation_guard) = {
-            let receiver = slf.get();
             let mut state = receiver.lock_state()?;
             Self::ensure_not_mutating_state(&state)?;
             ensure_native_access_thread_for(
-                state.owner,
+                receiver.owner,
                 state.release_any_thread,
                 "DynWinRTStruct",
                 current,
@@ -6300,7 +6324,7 @@ impl DynWinRTStruct {
                 .map(Arc::clone)
                 .ok_or_else(|| released_native_container_error("DynWinRTStruct"))?;
             let guard = receiver.acquire_mutation_guard_locked(&mut state)?;
-            let foreign = state.owner.is_some_and(|owner| owner != current);
+            let foreign = receiver.owner.is_some_and(|owner| Some(owner) != current);
             (data, foreign, guard)
         };
         let working = (*working_arc).clone();
@@ -6390,13 +6414,13 @@ impl DynWinRTStruct {
                 ));
             }
         };
-        let current = NativeOwner::current();
+        let receiver = slf.get();
+        let current = receiver.probe_owner();
         let (working_arc, foreign_thread, mut mutation_guard) = {
-            let receiver = slf.get();
             let mut state = receiver.lock_state()?;
             Self::ensure_not_mutating_state(&state)?;
             ensure_native_access_thread_for(
-                state.owner,
+                receiver.owner,
                 state.release_any_thread,
                 "DynWinRTStruct",
                 current,
@@ -6407,7 +6431,7 @@ impl DynWinRTStruct {
                 .map(Arc::clone)
                 .ok_or_else(|| released_native_container_error("DynWinRTStruct"))?;
             let guard = receiver.acquire_mutation_guard_locked(&mut state)?;
-            let foreign = state.owner.is_some_and(|owner| owner != current);
+            let foreign = receiver.owner.is_some_and(|owner| Some(owner) != current);
             (data, foreign, guard)
         };
         let working = (*working_arc).clone();
@@ -6474,12 +6498,12 @@ impl DynWinRTStruct {
     }
 
     fn release(&self) -> PyResult<()> {
-        let current = NativeOwner::current();
+        let current = self.probe_owner();
         let old = {
             let mut state = self.lock_state()?;
             Self::ensure_not_mutating_state(&state)?;
             ensure_native_owner_thread_for(
-                state.owner,
+                self.owner,
                 state.release_any_thread,
                 "DynWinRTStruct",
                 current,
@@ -11032,5 +11056,86 @@ state = {
             }
             st.get().release().unwrap();
         }
+    }
+
+    #[test]
+    fn native_owner_current_preserves_tls_error_info_on_uninitialized_thread() {
+        const CHILD_ENV: &str = "DYNWINRT_PY_TEST_UNINIT_ERROR_INFO";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let status = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "runtime::tests::native_owner_current_preserves_tls_error_info_on_uninitialized_thread",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "child process test failed: {status}");
+            return;
+        }
+
+        #[link(name = "oleaut32")]
+        unsafe extern "system" {
+            fn CreateErrorInfo(pperrinfo: *mut *mut std::ffi::c_void) -> windows::core::HRESULT;
+            fn SetErrorInfo(
+                dwreserved: u32,
+                perrinfo: *mut std::ffi::c_void,
+            ) -> windows::core::HRESULT;
+            fn GetErrorInfo(
+                dwreserved: u32,
+                pperrinfo: *mut *mut std::ffi::c_void,
+            ) -> windows::core::HRESULT;
+        }
+
+        const IID_IERRORINFO: GUID = GUID::from_u128(0x1cf2b120_547d_101b_8e65_08002b2bd119);
+
+        // Fresh process with no COM initialization: CoGetApartmentType returns CO_E_NOTINITIALIZED.
+        assert_eq!(
+            current_apartment_category(),
+            ApartmentCategory::Uninitialized
+        );
+
+        let mut raw_create_err: *mut std::ffi::c_void = std::ptr::null_mut();
+        assert_eq!(unsafe { CreateErrorInfo(&mut raw_create_err) }, S_OK);
+        assert!(!raw_create_err.is_null());
+        let create_err = unsafe { IUnknown::from_raw(raw_create_err) };
+        let mut raw_err_info: *mut std::ffi::c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { create_err.query(&IID_IERRORINFO, &mut raw_err_info) },
+            S_OK
+        );
+        assert!(!raw_err_info.is_null());
+        let err_info = unsafe { IUnknown::from_raw(raw_err_info) };
+        assert_eq!(unsafe { SetErrorInfo(0, err_info.as_raw()) }, S_OK);
+
+        // NativeOwner::current() must NOT call windows' HRESULT::ok() -> GetErrorInfo().
+        let owner = NativeOwner::current();
+        assert_eq!(owner.apartment, ApartmentCategory::Uninitialized);
+
+        // Verify TLS IErrorInfo is still intact and identical.
+        let mut fetched_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        assert_eq!(unsafe { GetErrorInfo(0, &mut fetched_raw) }, S_OK);
+        assert_eq!(
+            fetched_raw,
+            err_info.as_raw(),
+            "NativeOwner::current() cleared or replaced TLS IErrorInfo on an uninitialized thread"
+        );
+        let _fetched = unsafe { IUnknown::from_raw(fetched_raw) };
+
+        // Ownerless scalar/array/struct probes must also skip CoGetApartmentType entirely.
+        let scalar = DynWinRTValue::new(dynwinrt::WinRTValue::I32(42));
+        assert!(scalar.probe_access_owner().is_none());
+        assert!(scalar.probe_release_owner().is_none());
+        let arr = DynWinRTArray::new(
+            Some(dynwinrt::ArrayData::empty(TABLE.i32_type())),
+            None,
+            false,
+        );
+        assert!(arr.probe_owner().is_none());
+        let st_type = TABLE.struct_type("Tests.OwnerlessStructProbe", &[TABLE.i32_type()]);
+        let st = DynWinRTStruct::new(Some(st_type.default_value()), None, false);
+        assert!(st.probe_owner().is_none());
     }
 }
