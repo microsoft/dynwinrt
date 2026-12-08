@@ -303,7 +303,7 @@ use collections::{
 };
 use constructors::{default_activation_method_name, project_constructor};
 use methods::{project_factory_method, project_instance_method, project_static_method};
-use structs::project_struct_helpers;
+use structs::project_structs_or_imports;
 
 // ======================================================================
 // PIIDs of well-known collection interfaces
@@ -934,7 +934,13 @@ pub fn project_class(
         push_registration(&mut registrations, &mut emitted_reg_vars, iface);
     }
     // Struct helpers
-    let structs = project_struct_helpers(context, &used_structs, known_types);
+    let structs = project_structs_or_imports(
+        context,
+        &class.name,
+        &used_structs,
+        known_types,
+        &mut imports,
+    );
 
     // Build class members
     let mut members = Vec::new();
@@ -1833,6 +1839,22 @@ pub fn project_interface_with_required(
             _ => None,
         })
         .collect();
+    for arg in &iface.generic_args {
+        let mut arg_seen = HashSet::new();
+        let mut arg_structs = Vec::new();
+        crate::codegen::winrt::shared::structs::collect_used_structs_from_type(
+            arg,
+            &mut arg_seen,
+            &mut arg_structs,
+        );
+        for s in arg_structs {
+            if let TypeMeta::Struct { ref name, .. } = s
+                && seen_struct_names.insert(name.clone())
+            {
+                used_structs.push(s);
+            }
+        }
+    }
     for req_iface in &required_ifaces {
         for s in collect_used_structs_from_iface(req_iface) {
             if let TypeMeta::Struct { ref name, .. } = s
@@ -2083,7 +2105,13 @@ pub fn project_interface_with_required(
     }
 
     // Struct helpers
-    let structs = project_struct_helpers(context, &used_structs, known_types);
+    let structs = project_structs_or_imports(
+        context,
+        &iface.name,
+        &used_structs,
+        known_types,
+        &mut imports,
+    );
 
     // Members
     let iface_var = format!("_{}", iface.name);
@@ -2506,7 +2534,8 @@ pub fn project_struct(
         }
     }
 
-    let structs = project_struct_helpers(context, &all_structs, known_types);
+    let structs =
+        project_structs_or_imports(context, name, &all_structs, known_types, &mut imports);
     let needs_unwrap = structs
         .iter()
         .any(|s| s.pack_body.iter().any(|line| line.contains("_unwrap(")));
@@ -2737,13 +2766,20 @@ fn project_delegate_with_names(
         .zip(["Create", "FromValue"])
         .map(|(key, suffix)| context.implementation_helper_name(iface, key, suffix))
         .collect();
+    let structs = project_structs_or_imports(
+        context,
+        &iface.name,
+        &used_structs,
+        known_types,
+        &mut imports,
+    );
     ProjectedFile {
         name: iface.name.clone(),
         flags_helper: context.flags_helper.clone(),
         imports,
         iid_consts: vec![],
         registrations: vec![],
-        structs: project_struct_helpers(context, &used_structs, known_types),
+        structs,
         classes: vec![],
         enums: vec![],
         ifaces: vec![],
@@ -2818,7 +2854,11 @@ fn build_runtime_import(
 
 fn build_runtime_dts_import(context: &JavaScriptProjectionContext) -> ProjectedImport {
     ProjectedImport {
-        symbols: vec!["DynWinRtObject".into(), "DynWinRtObjectInput".into()],
+        symbols: vec![
+            "AsyncStatus".into(),
+            "DynWinRtObject".into(),
+            "DynWinRtObjectInput".into(),
+        ],
         from: context.runtime_import_name().into(),
         runtime_only: false,
         dts_only: true,

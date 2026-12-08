@@ -213,6 +213,7 @@ const winrtExports = nativeExports.filter(
     !name.startsWith('win32') && name !== 'initializeCom',
 )
 const winrtValueHelpers = [
+  'AsyncStatus',
   'PropertyType',
   'WinRtPropertyValue',
   'typedPropertyValue',
@@ -278,6 +279,13 @@ writeFacade('winrt', winrtExports, [
   'export declare function winrtDateTimeToEpochMs(value: WinRtDateTime | bigint): number',
   'export declare function msToWinrtTimeSpan(milliseconds: number): WinRtTimeSpan',
   'export declare function winrtTimeSpanToMs(value: WinRtTimeSpan | bigint): number',
+  'export declare const AsyncStatus: {',
+  '  readonly Started: 0',
+  '  readonly Completed: 1',
+  '  readonly Canceled: 2',
+  '  readonly Error: 3',
+  '}',
+  'export type AsyncStatus = (typeof AsyncStatus)[keyof typeof AsyncStatus]',
   'export declare const PropertyType: {',
   '  readonly Empty: 0',
   '  readonly UInt8: 1',
@@ -525,7 +533,7 @@ writeFacade('winrt', winrtExports, [
   'export type DynWinRtImplementationOptions<T extends readonly DynWinRtImplementationType[]> = {',
   '  readonly interfaces: { readonly [K in keyof T]: readonly [T[K], NoInfer<ImplementationHandlers<T[K]>>] }',
   '}',
-  'export declare class DynWinRtImplementationHandle<T> {',
+  'export declare class DynWinRtImplementationHandle<T> extends _DisposableWinRtResourceBase {',
   '  private constructor()',
   '  readonly value: T',
   "  toValue(): import('./index.js').DynWinRtValue",
@@ -763,8 +771,16 @@ const nativeDeclaration = readFileSync(join(distDir, 'index.d.ts'), 'utf8')
     '  toBuffer(): Buffer\n  withByteView<T>(callback: (view: Uint8Array) => T extends PromiseLike<unknown> ? never : T): T\n  isNull(): boolean',
   )
   .replace(
-    /(?:type _DisposableCompositionOwner = [\s\S]*?declare const _DisposableCompositionOwnerBase: abstract new \(\) => _DisposableCompositionOwner\n)?export declare class DynWinRtCompositionOwner(?: extends _DisposableCompositionOwnerBase)? \{/,
-    'type _DisposableCompositionOwner = SymbolConstructor extends {\n  readonly dispose: infer DisposeSymbol extends symbol\n}\n  ? { [K in DisposeSymbol]: () => void }\n  : {}\ndeclare const _DisposableCompositionOwnerBase: abstract new () => _DisposableCompositionOwner\nexport declare class DynWinRtCompositionOwner extends _DisposableCompositionOwnerBase {',
+    /  asyncStatus\(\): (?:number|0 \| 1 \| 2 \| 3)\n/,
+    '  asyncStatus(): 0 | 1 | 2 | 3\n',
+  )
+  .replace(
+    /(?:type _DisposableWinRtNative = [\s\S]*?declare const _DisposableWinRtNativeBase: abstract new \(\) => _DisposableWinRtNative\n)?(?:type _DisposableCompositionOwner = [\s\S]*?declare const _DisposableCompositionOwnerBase: abstract new \(\) => _DisposableCompositionOwner\n)?export declare class DynWinRtCompositionOwner(?: extends _(?:DisposableCompositionOwner|DisposableWinRtNative)Base)? \{/,
+    'type _DisposableWinRtNative = SymbolConstructor extends {\n  readonly dispose: infer DisposeSymbol extends symbol\n}\n  ? { [K in DisposeSymbol]: () => void }\n  : {}\ndeclare const _DisposableWinRtNativeBase: abstract new () => _DisposableWinRtNative\nexport declare class DynWinRtCompositionOwner extends _DisposableWinRtNativeBase {',
+  )
+  .replace(
+    /export declare class DynWinRtImplementation(?: extends _DisposableWinRtNativeBase)? \{/,
+    'export declare class DynWinRtImplementation extends _DisposableWinRtNativeBase {',
   )
 if (!nativeDeclaration.includes('private readonly __WinGuidBrand: never')) {
   throw new Error(
@@ -780,13 +796,27 @@ if (
     'generate-entrypoints: failed to inject constrained withByteView declaration into dist/index.d.ts DynWinRtValue',
   )
 }
+if (!nativeDeclaration.includes('  asyncStatus(): 0 | 1 | 2 | 3\n')) {
+  throw new Error(
+    'generate-entrypoints: failed to refine asyncStatus return type in dist/index.d.ts DynWinRtValue',
+  )
+}
 if (
   !nativeDeclaration.includes(
-    'export declare class DynWinRtCompositionOwner extends _DisposableCompositionOwnerBase {',
+    'export declare class DynWinRtCompositionOwner extends _DisposableWinRtNativeBase {',
   )
 ) {
   throw new Error(
     'generate-entrypoints: failed to inject Symbol.dispose onto dist/index.d.ts DynWinRtCompositionOwner',
+  )
+}
+if (
+  !nativeDeclaration.includes(
+    'export declare class DynWinRtImplementation extends _DisposableWinRtNativeBase {',
+  )
+) {
+  throw new Error(
+    'generate-entrypoints: failed to inject Symbol.dispose onto dist/index.d.ts DynWinRtImplementation',
   )
 }
 writeFileSync(join(distDir, 'index.d.ts'), [

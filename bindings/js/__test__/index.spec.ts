@@ -196,6 +196,7 @@ test('package facades exactly partition native exports', (t) => {
     ...nativeKeys.filter(
       (name) => !name.startsWith('DynCom') && name !== 'initializeCom' && !win32NativeNames.has(name),
     ),
+    'AsyncStatus',
     'DynWinRtImplementationHandle',
     'MutableObjectValueView',
     'ObjectValueView',

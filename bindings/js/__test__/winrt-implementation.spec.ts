@@ -12,6 +12,7 @@ import {
   DynWinRtDelegate,
   DynWinRtDelegateMethod,
   DynWinRtImplementation,
+  DynWinRtImplementationHandle,
   DynWinRtInterfacePlan,
   DynWinRtMethodSig,
   DynWinRtStruct,
@@ -668,6 +669,65 @@ test('release, disconnect and dispose have distinct idempotent lifetime semantic
   const unique = DynWinRtImplementation.create([stringPlan], textResult)
   unique.release()
   t.true(unique.isClosed)
+})
+
+test('DynWinRtImplementation and DynWinRtImplementationHandle support [Symbol.dispose]()', (t) => {
+  if (typeof Symbol.dispose !== 'symbol') {
+    t.pass('Symbol.dispose is unavailable in this Node runtime')
+    return
+  }
+
+  // 1. Native DynWinRtImplementation
+  const owner = DynWinRtImplementation.create([stringPlan], textResult)
+  const ownerDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(owner), Symbol.dispose)
+  t.truthy(ownerDesc)
+  t.is(ownerDesc?.enumerable, false)
+  const view = viewOf(owner)
+  t.is(toString.getString(view), 'standalone')
+  owner[Symbol.dispose]()
+  owner[Symbol.dispose]() // idempotent
+  t.true(owner.isClosed)
+  t.throws(() => toString.getString(view))
+  view.release()
+
+  // 2. JS wrapper DynWinRtImplementationHandle
+  const handleDesc = Object.getOwnPropertyDescriptor(
+    DynWinRtImplementationHandle.prototype,
+    Symbol.dispose,
+  )
+  t.truthy(handleDesc)
+  t.is(handleDesc?.enumerable, false)
+  let releasedViews = 0
+  const handle = (
+    DynWinRtImplementationHandle as unknown as {
+      create<T>(
+        type: {
+          implementation(h: unknown): DynWinRtImplementationDescriptor
+          fromImplementation(o: DynWinRtImplementation): T
+        },
+        handlers: unknown,
+        additional: unknown[],
+        releaseView: (v: T) => void,
+      ): DynWinRtImplementationHandle<T>
+    }
+  ).create(
+    {
+      implementation: () => ({ plan: stringPlan, dispatch: () => textResult() }),
+      fromImplementation: (o) => ({ _obj: viewOf(o) }),
+    },
+    {},
+    [],
+    (v) => {
+      releasedViews += 1
+      v._obj.release()
+    },
+  )
+  const projected = handle.value
+  t.is(toString.getString(projected._obj), 'standalone')
+  handle[Symbol.dispose]()
+  handle[Symbol.dispose]() // idempotent
+  t.true(handle.isClosed)
+  t.is(releasedViews, 1)
 })
 
 test('reentrant calls, owner release and disposal do not deadlock or destroy active callback roots', (t) => {

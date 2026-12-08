@@ -4271,6 +4271,7 @@ fn write_js_barrel_and_manifest_with_runtime(
     lifetime.public_exports.extend(
         [
             "createProjectedLifetimeScope",
+            "withProjectedLifetimeScope",
             "projectAs",
             "releaseProjected",
         ]
@@ -10187,6 +10188,7 @@ mod tests {
                         "createProjectedLifetimeScope".into(),
                         "projectAs".into(),
                         "releaseProjected".into(),
+                        "withProjectedLifetimeScope".into(),
                     ])
                 ),
                 (

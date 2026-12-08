@@ -11,6 +11,22 @@ use crate::types::TypeMeta;
 use super::JavaScriptProjectionContext;
 use super::signature::{normalize_unsigned_flags, ref_marker, wrap_arg};
 
+pub(crate) fn struct_pack_expr(context: &JavaScriptProjectionContext, name: &str) -> String {
+    if context.has_standalone_struct(name) {
+        ref_marker(&format!("pack{name}"))
+    } else {
+        format!("_pack{name}")
+    }
+}
+
+pub(crate) fn struct_unpack_expr(context: &JavaScriptProjectionContext, name: &str) -> String {
+    if context.has_standalone_struct(name) {
+        ref_marker(&format!("unpack{name}"))
+    } else {
+        format!("_unpack{name}")
+    }
+}
+
 // ======================================================================
 // Struct field type helpers (TypeScript)
 // ======================================================================
@@ -106,8 +122,9 @@ pub(crate) fn struct_field_getter(
         TypeMeta::Guid => format!("s.getGuid({}).toString()", index),
         TypeMeta::Struct { name, .. } if name == "HResult" => format!("s.getI32({})", index),
         TypeMeta::Struct { name, .. } => {
+            let unpack = struct_unpack_expr(context, name);
             format!(
-                "(() => {{ const _ns = s.getStruct({index}); try {{ const _nv = _ns.toValue(); try {{ return _unpack{name}(_nv); }} finally {{ _nv.release(); }} }} finally {{ _ns.release(); }} }})()"
+                "(() => {{ const _ns = s.getStruct({index}); try {{ const _nv = _ns.toValue(); try {{ return {unpack}(_nv); }} finally {{ _nv.release(); }} }} finally {{ _ns.release(); }} }})()"
             )
         }
         _ => format!("s.getObject({})", index), // IReference<T> etc.
@@ -153,8 +170,9 @@ pub(crate) fn struct_field_setter(
             format!("s.setI32({}, {})", index, value_expr)
         }
         TypeMeta::Struct { name, .. } => {
+            let pack = struct_pack_expr(context, name);
             format!(
-                "{{ const _ns = _pack{name}({value_expr}); try {{ s.setStruct({index}, _ns); }} finally {{ _ns.release(); }} }}"
+                "{{ const _ns = {pack}({value_expr}); try {{ s.setStruct({index}, _ns); }} finally {{ _ns.release(); }} }}"
             )
         }
         _ => format!("s.setObject({}, {})", index, value_expr), // IReference<T> etc.

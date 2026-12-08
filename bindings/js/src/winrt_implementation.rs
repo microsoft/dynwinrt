@@ -17,7 +17,9 @@ use dynwinrt::{
   WinRtMethodDefinition, WinRtThreadingPolicy,
 };
 use napi::{
-  bindgen_prelude::{FromNapiValue, Function, ToNapiValue, TypeTag, Unknown},
+  bindgen_prelude::{
+    ClassInstance, FromNapiValue, Function, JavaScriptClassExt, ToNapiValue, TypeTag, Unknown,
+  },
   sys, Env, JsValue,
 };
 use napi_derive::napi;
@@ -43,6 +45,8 @@ struct Environment {
 }
 
 struct ImplementationState {
+  env_key: usize,
+  id: u64,
   native: RefCell<WinRtImplementation>,
 }
 
@@ -194,16 +198,16 @@ impl Drop for DynWinRtImplementation {
 
 #[napi]
 impl DynWinRtImplementation {
-  #[napi(factory, strict)]
-  pub fn create(
-    env: Env,
+  #[napi(strict)]
+  pub fn create<'env>(
+    env: &'env Env,
     #[napi(ts_arg_type = "DynWinRtInterfacePlan[]")] interfaces: Vec<Unknown<'_>>,
     #[napi(
       ts_arg_type = "(interfaceIndex: number, vtableIndex: number, args: DynWinRtValue[]) => DynWinRtValue[]"
     )]
     callback: Function<'_, (), Unknown<'_>>,
     runtime_class_name: Option<String>,
-  ) -> napi::Result<Self> {
+  ) -> napi::Result<ClassInstance<'env, DynWinRtImplementation>> {
     let definitions = interfaces
       .into_iter()
       .map(|interface| {
@@ -217,7 +221,7 @@ impl DynWinRtImplementation {
       })
       .collect::<napi::Result<Vec<_>>>()?;
     let plan = WinRtImplementationPlan::new(definitions, WinRtThreadingPolicy::OwnerThread)
-      .map_err(|error| binding_error(env, error))?;
+      .map_err(|error| binding_error(*env, error))?;
     reject_async_function(env.raw(), callback.raw(), "WinRT implementation")?;
 
     let id = NEXT_IMPLEMENTATION_ID.fetch_add(1, Ordering::Relaxed);
@@ -235,7 +239,7 @@ impl DynWinRtImplementation {
       FINALIZED_CALLBACKS.fetch_add(1, Ordering::Relaxed);
     });
     let tsfn = ManagedTsfn::<()>::create_cleanup(env.raw(), callback.raw(), finalizer)?;
-    let environment = environment(env)?;
+    let environment = environment(*env)?;
     let direct = crate::DirectJsCallback {
       env: env.raw(),
       callback_ref,
@@ -255,15 +259,22 @@ impl DynWinRtImplementation {
         })
       });
     let native = WinRtImplementation::new(plan, callback, runtime_class_name.as_deref())
-      .map_err(|error| binding_error(env, error))?;
+      .map_err(|error| binding_error(*env, error))?;
     let state = Rc::new(ImplementationState {
+      env_key,
+      id,
       native: RefCell::new(native),
     });
     environment
       .implementations
       .borrow_mut()
       .insert(id, state.clone());
-    Ok(Self { state })
+    let instance = Self { state }.into_instance(env)?;
+    if let Err(error) = crate::attach_symbol_dispose(*env, instance.as_object(env).raw()) {
+      let _ = instance.dispose(*env);
+      return Err(error);
+    }
+    Ok(instance)
   }
 
   /// Returns a separately owned canonical IInspectable value.
@@ -299,6 +310,7 @@ impl DynWinRtImplementation {
   /// Repeated calls are harmless; an active callback may finish before cleanup.
   #[napi]
   pub fn dispose(&self, env: Env) -> napi::Result<()> {
+    forget_implementation(self.state.env_key, self.state.id);
     self
       .state
       .native

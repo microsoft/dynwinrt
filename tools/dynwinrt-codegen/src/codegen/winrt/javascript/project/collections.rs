@@ -106,6 +106,9 @@ pub(super) fn project_collection_helpers(
     // for the IterableIterator<T> / T[] type annotations in DTS
     if !iface.generic_args.is_empty() {
         for arg in &iface.generic_args {
+            if matches!(arg, TypeMeta::Struct { .. }) {
+                continue;
+            }
             let type_name = ts_param_type_safe(context, arg, known_types);
             // Primitive types (string, number, boolean, DynWinRtValue, any) don't need import
             if ![
