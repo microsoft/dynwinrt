@@ -5533,7 +5533,7 @@ native_class! {
   /// (not GC-driven), matching `DynWinRtApartment`.
   pub struct DynComApartment {
     apartment_type: i32,
-    lease: dynwinrt::com::ComApartment,
+    lease: dynwinrt::com::ExplicitComApartment,
   }
 }
 

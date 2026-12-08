@@ -115,6 +115,32 @@ if (scenario === 'render-smoke') {
   endpoint.release()
   await clean(1)
 
+  // Replacing globalThis.Promise with a custom awaitable wrapper must not break
+  // napi_create_promise or AsyncLocalStorage propagation.
+  const OriginalPromise = globalThis.Promise
+  const customContext = new AsyncLocalStorage()
+  try {
+    globalThis.Promise = class CustomAwaitable {
+      constructor(executor) {
+        this._inner = new OriginalPromise(executor)
+      }
+      then(onFulfilled, onRejected) {
+        return this._inner.then(onFulfilled, onRejected)
+      }
+    }
+    configure('mta')
+    await customContext.run({ tag: 'custom-promise-host' }, async () => {
+      const client = await activateAudioInterfaceAsync(path, IAudioClient)
+      assert.equal(customContext.getStore().tag, 'custom-promise-host')
+      assert.ok(client instanceof IAudioClient)
+      assert.equal(client.getBufferSize(), 384)
+      client.release()
+    })
+  } finally {
+    globalThis.Promise = OriginalPromise
+  }
+  await clean(1)
+
   for (const [mode, stage, hresult, created] of [
     ['start-failure', 'start', 0x80070005 | 0, 0],
     ['early-start-failure', 'start', 0x80070005 | 0, 0],

@@ -4,11 +4,10 @@
 use std::{
   cell::RefCell,
   collections::HashMap,
-  ffi::c_void,
   ptr,
   sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc,
   },
 };
 
@@ -25,7 +24,7 @@ use serde::Deserialize;
 use windows::core::GUID;
 
 use super::{
-  managed_tsfn::ManagedTsfn,
+  managed_tsfn::{ManagedTsfn, TsfnLifecycle},
   winrt_error::{self, WinRtErrorPayload},
   DynWinRTValue, WinGUID,
 };
@@ -33,200 +32,51 @@ use super::{
 const MAX_PENDING: usize = 256;
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
-// These maps contain COM pointers and N-API Promise resolver refs, and are NEVER
-// shared with workers. Tokens are process-unique, so a recycled napi_env cannot
-// revive one.
+// These maps contain COM pointers and guarded napi_deferred handles, and are
+// NEVER shared with workers. Tokens are process-unique, so a recycled napi_env
+// cannot revive one.
 thread_local! {
   static OWNERS: RefCell<HashMap<usize, HashMap<u64, OwnerRecord>>> =
     RefCell::new(HashMap::new());
 }
 
-struct CapturedResolvers {
-  sealed: bool,
-  resolve_ref: sys::napi_ref,
-  reject_ref: sys::napi_ref,
-  status: sys::napi_status,
-}
-
-unsafe impl Send for CapturedResolvers {}
-
-unsafe extern "C" fn finalize_captured_resolvers(
-  _env: sys::napi_env,
-  finalize_data: *mut c_void,
-  _finalize_hint: *mut c_void,
-) {
-  if !finalize_data.is_null() {
-    unsafe {
-      drop(Arc::from_raw(
-        finalize_data.cast::<Mutex<CapturedResolvers>>(),
-      ))
-    };
-  }
-}
-
-unsafe extern "C" fn capture_promise_resolvers(
+/// RAII wrapper around an N-API `napi_deferred` + `napi_async_context`.
+///
+/// Uses `napi_create_promise` directly (immune to mutable `globalThis.Promise`),
+/// settles inside `napi_open_callback_scope` to preserve `AsyncLocalStorage`,
+/// and consumes any still-live deferred on early drop while the environment is
+/// alive so raw `napi_deferred` handles never leak.
+struct OwnedPromiseDeferred {
   env: sys::napi_env,
-  info: sys::napi_callback_info,
-) -> sys::napi_value {
-  let mut argc = 2usize;
-  let mut argv = [ptr::null_mut(); 2];
-  let mut data = ptr::null_mut();
-  let cb_status = unsafe {
-    sys::napi_get_cb_info(
-      env,
-      info,
-      &mut argc,
-      argv.as_mut_ptr(),
-      ptr::null_mut(),
-      &mut data,
-    )
-  };
-  if !data.is_null() {
-    let slot_mutex = unsafe { &*data.cast::<Mutex<CapturedResolvers>>() };
-    let mut slot = slot_mutex
-      .lock()
-      .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !slot.sealed && slot.resolve_ref.is_null() && slot.reject_ref.is_null() {
-      slot.sealed = true;
-      if cb_status != sys::Status::napi_ok {
-        slot.status = cb_status;
-      } else if argc < 2 {
-        slot.status = sys::Status::napi_invalid_arg;
-      } else {
-        let mut t0 = sys::ValueType::napi_undefined;
-        let mut t1 = sys::ValueType::napi_undefined;
-        let ts0 = unsafe { sys::napi_typeof(env, argv[0], &mut t0) };
-        let ts1 = unsafe { sys::napi_typeof(env, argv[1], &mut t1) };
-        if ts0 != sys::Status::napi_ok || ts1 != sys::Status::napi_ok {
-          slot.status = if ts0 != sys::Status::napi_ok {
-            ts0
-          } else {
-            ts1
-          };
-        } else if t0 != sys::ValueType::napi_function || t1 != sys::ValueType::napi_function {
-          slot.status = sys::Status::napi_function_expected;
-        } else {
-          let s0 = unsafe { sys::napi_create_reference(env, argv[0], 1, &mut slot.resolve_ref) };
-          if s0 != sys::Status::napi_ok {
-            slot.status = s0;
-          } else {
-            slot.status =
-              unsafe { sys::napi_create_reference(env, argv[1], 1, &mut slot.reject_ref) };
-          }
-        }
-      }
-    }
-  }
-  let mut undef = ptr::null_mut();
-  let _ = unsafe { sys::napi_get_undefined(env, &mut undef) };
-  undef
-}
-
-struct OwnedPromiseResolver {
-  env: sys::napi_env,
-  resolve_ref: sys::napi_ref,
-  reject_ref: sys::napi_ref,
+  deferred: sys::napi_deferred,
   resource_ref: sys::napi_ref,
   async_context: sys::napi_async_context,
+  lifecycle: Arc<TsfnLifecycle>,
+  env_closing: bool,
 }
 
-impl OwnedPromiseResolver {
-  fn create(env: sys::napi_env) -> napi::Result<(sys::napi_value, Self)> {
-    let mut resolver = Self {
+impl OwnedPromiseDeferred {
+  fn create(
+    env: sys::napi_env,
+    lifecycle: Arc<TsfnLifecycle>,
+  ) -> napi::Result<(sys::napi_value, Self)> {
+    let mut owned = Self {
       env,
-      resolve_ref: ptr::null_mut(),
-      reject_ref: ptr::null_mut(),
+      deferred: ptr::null_mut(),
       resource_ref: ptr::null_mut(),
       async_context: ptr::null_mut(),
+      lifecycle,
+      env_closing: false,
     };
 
-    let mut global = ptr::null_mut();
-    status("Read global object for COM completion promise", unsafe {
-      sys::napi_get_global(env, &mut global)
-    })?;
-    let mut promise_ctor = ptr::null_mut();
-    status("Read Promise constructor for COM completion", unsafe {
-      sys::napi_get_named_property(env, global, c"Promise".as_ptr(), &mut promise_ctor)
-    })?;
-
-    let captured = Arc::new(Mutex::new(CapturedResolvers {
-      sealed: false,
-      resolve_ref: ptr::null_mut(),
-      reject_ref: ptr::null_mut(),
-      status: sys::Status::napi_generic_failure,
-    }));
-    let raw_captured = Arc::into_raw(captured.clone());
-    let mut executor = ptr::null_mut();
-    let fn_status = unsafe {
-      sys::napi_create_function(
-        env,
-        c"dynwinrtComCompletionExecutor".as_ptr(),
-        29,
-        Some(capture_promise_resolvers),
-        raw_captured.cast_mut().cast(),
-        &mut executor,
-      )
-    };
-    if fn_status != sys::Status::napi_ok {
-      unsafe { drop(Arc::from_raw(raw_captured)) };
-      return Err(napi::Error::from_reason(format!(
-        "Create COM completion promise executor: {}",
-        Status::from(fn_status)
-      )));
-    }
-    let fin_status = unsafe {
-      sys::napi_add_finalizer(
-        env,
-        executor,
-        raw_captured.cast_mut().cast(),
-        Some(finalize_captured_resolvers),
-        ptr::null_mut(),
-        ptr::null_mut(),
-      )
-    };
-    if fin_status != sys::Status::napi_ok {
-      unsafe { drop(Arc::from_raw(raw_captured)) };
-      return Err(napi::Error::from_reason(format!(
-        "Attach COM completion executor finalizer: {}",
-        Status::from(fin_status)
-      )));
-    }
-
-    let mut promise = ptr::null_mut();
-    let new_status =
-      unsafe { sys::napi_new_instance(env, promise_ctor, 1, &executor, &mut promise) };
-    let (resolve_ref, reject_ref, capture_status) = {
-      let mut slot = captured
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-      slot.sealed = true;
-      let r = slot.resolve_ref;
-      let j = slot.reject_ref;
-      let s = slot.status;
-      slot.resolve_ref = ptr::null_mut();
-      slot.reject_ref = ptr::null_mut();
-      (r, j, s)
-    };
-    resolver.resolve_ref = resolve_ref;
-    resolver.reject_ref = reject_ref;
-    status("Create native completion promise", new_status)?;
-    status("Retain native completion promise callbacks", capture_status)?;
-    let mut is_promise = false;
-    status("Validate native completion promise", unsafe {
-      sys::napi_is_promise(env, promise, &mut is_promise)
-    })?;
-    if !is_promise {
-      return Err(napi::Error::from_reason(
-        "Global Promise constructor did not return a native Promise",
-      ));
-    }
-
+    // Allocate async tracking resources BEFORE creating the napi_deferred so
+    // any failure here never leaves an unsettled deferred handle behind.
     let mut resource = ptr::null_mut();
     status("Create native completion async resource", unsafe {
       sys::napi_create_object(env, &mut resource)
     })?;
     status("Retain native completion async resource", unsafe {
-      sys::napi_create_reference(env, resource, 1, &mut resolver.resource_ref)
+      sys::napi_create_reference(env, resource, 1, &mut owned.resource_ref)
     })?;
     let mut resource_name = ptr::null_mut();
     let name = b"dynwinrt.comCompletion";
@@ -239,13 +89,22 @@ impl OwnedPromiseResolver {
       )
     })?;
     status("Initialize native completion async context", unsafe {
-      sys::napi_async_init(env, resource, resource_name, &mut resolver.async_context)
+      sys::napi_async_init(env, resource, resource_name, &mut owned.async_context)
     })?;
 
-    Ok((promise, resolver))
+    let mut promise = ptr::null_mut();
+    status("Create native completion promise", unsafe {
+      sys::napi_create_promise(env, &mut owned.deferred, &mut promise)
+    })?;
+
+    Ok((promise, owned))
   }
 
-  fn cleanup(&mut self) {
+  fn mark_env_closing(&mut self) {
+    self.env_closing = true;
+  }
+
+  fn cleanup_async_resources(&mut self) {
     if self.env.is_null() {
       return;
     }
@@ -253,86 +112,114 @@ impl OwnedPromiseResolver {
       let _ = unsafe { sys::napi_async_destroy(self.env, self.async_context) };
       self.async_context = ptr::null_mut();
     }
-    for reference in [
-      &mut self.resource_ref,
-      &mut self.resolve_ref,
-      &mut self.reject_ref,
-    ] {
-      if !reference.is_null() {
-        let _ = unsafe { sys::napi_delete_reference(self.env, *reference) };
-        *reference = ptr::null_mut();
-      }
+    if !self.resource_ref.is_null() {
+      let _ = unsafe { sys::napi_delete_reference(self.env, self.resource_ref) };
+      self.resource_ref = ptr::null_mut();
     }
     self.env = ptr::null_mut();
   }
 
-  fn invoke(&mut self, is_resolve: bool, arg: sys::napi_value) -> napi::Result<()> {
+  fn settle(
+    &mut self,
+    is_resolve: bool,
+    value: sys::napi_value,
+    use_callback_scope: bool,
+  ) -> napi::Result<()> {
+    let deferred = std::mem::replace(&mut self.deferred, ptr::null_mut());
     let env = self.env;
-    if env.is_null() {
+    if deferred.is_null() || env.is_null() {
+      self.cleanup_async_resources();
       return Ok(());
     }
-    let reference = if is_resolve {
-      self.resolve_ref
+
+    let mut callback_scope = ptr::null_mut();
+    if use_callback_scope && !self.resource_ref.is_null() && !self.async_context.is_null() {
+      let mut resource = ptr::null_mut();
+      if unsafe { sys::napi_get_reference_value(env, self.resource_ref, &mut resource) }
+        == sys::Status::napi_ok
+        && !resource.is_null()
+      {
+        let open_status = unsafe {
+          sys::napi_open_callback_scope(env, resource, self.async_context, &mut callback_scope)
+        };
+        if open_status != sys::Status::napi_ok {
+          callback_scope = ptr::null_mut();
+        }
+      }
+    }
+
+    let settle_status = if is_resolve {
+      unsafe { sys::napi_resolve_deferred(env, deferred, value) }
     } else {
-      self.reject_ref
+      unsafe { sys::napi_reject_deferred(env, deferred, value) }
     };
-    let result = (|| {
-      let mut fn_val = ptr::null_mut();
-      status("Read native completion promise callback", unsafe {
-        sys::napi_get_reference_value(env, reference, &mut fn_val)
-      })?;
-      let mut global = ptr::null_mut();
-      status("Read global object for native completion", unsafe {
-        sys::napi_get_global(env, &mut global)
-      })?;
-      let mut ignored = ptr::null_mut();
-      let call_status = unsafe {
-        sys::napi_make_callback(
-          env,
-          self.async_context,
-          global,
-          fn_val,
-          1,
-          &arg,
-          &mut ignored,
-        )
-      };
-      if call_status != sys::Status::napi_ok {
+
+    if !callback_scope.is_null() {
+      let _ = unsafe { sys::napi_close_callback_scope(env, callback_scope) };
+    }
+    self.cleanup_async_resources();
+    status(
+      if is_resolve {
+        "Resolve native completion"
+      } else {
+        "Reject native completion"
+      },
+      settle_status,
+    )
+  }
+
+  fn resolve(&mut self, value: sys::napi_value, use_callback_scope: bool) -> napi::Result<()> {
+    self.settle(true, value, use_callback_scope)
+  }
+
+  fn reject_error(&mut self, error: CompletionError, use_callback_scope: bool) -> napi::Result<()> {
+    let env = self.env;
+    if self.deferred.is_null() || env.is_null() {
+      self.cleanup_async_resources();
+      return Ok(());
+    }
+    let value = match create_completion_error_value(env, &error) {
+      Ok(value) => value,
+      Err(build_error) => {
+        // Still consume the deferred so a failure building the error object
+        // never leaks a persistent napi_deferred handle.
         let mut pending = false;
         if unsafe { sys::napi_is_exception_pending(env, &mut pending) } == sys::Status::napi_ok
           && pending
         {
-          let mut exc = ptr::null_mut();
-          let _ = unsafe { sys::napi_get_and_clear_last_exception(env, &mut exc) };
+          let mut ignored = ptr::null_mut();
+          let _ = unsafe { sys::napi_get_and_clear_last_exception(env, &mut ignored) };
         }
-        return Err(napi::Error::from_reason(format!(
-          "Settle native completion promise: {}",
-          Status::from(call_status)
-        )));
+        let mut undef = ptr::null_mut();
+        let _ = unsafe { sys::napi_get_undefined(env, &mut undef) };
+        let _ = self.settle(false, undef, use_callback_scope);
+        return Err(build_error);
       }
-      Ok(())
-    })();
-    self.cleanup();
-    result
-  }
-
-  fn resolve(&mut self, value: sys::napi_value) -> napi::Result<()> {
-    self.invoke(true, value)
-  }
-
-  fn reject_error(&mut self, error: CompletionError) -> napi::Result<()> {
-    let env = self.env;
-    if env.is_null() {
-      return Ok(());
-    }
-    let value = create_completion_error_value(env, &error)?;
-    self.invoke(false, value)
+    };
+    self.settle(false, value, use_callback_scope)
   }
 }
 
-impl Drop for OwnedPromiseResolver {
+impl Drop for OwnedPromiseDeferred {
   fn drop(&mut self) {
-    self.cleanup();
+    let deferred = std::mem::replace(&mut self.deferred, ptr::null_mut());
+    if !deferred.is_null() && !self.env.is_null() {
+      // Only settle while the Node environment is still live; during actual env
+      // teardown, V8 execution is terminating and Node reclaims pending
+      // deferreds itself. Resolve with `undefined` rather than rejecting so an
+      // unreturned or abandoned Promise never triggers UnhandledPromiseRejection.
+      if !self.env_closing && !self.lifecycle.is_closing() {
+        let mut scope = crate::direct_callback::CallbackHandleScope::open(self.env).ok();
+        let mut undef = ptr::null_mut();
+        if unsafe { sys::napi_get_undefined(self.env, &mut undef) } == sys::Status::napi_ok {
+          let _ = unsafe { sys::napi_resolve_deferred(self.env, deferred, undef) };
+        }
+        if let Some(mut scope) = scope.take() {
+          let _ = scope.close();
+        }
+      }
+    }
+    self.cleanup_async_resources();
   }
 }
 
@@ -445,7 +332,7 @@ fn parse_contract(descriptor: &str) -> napi::Result<OneShotContract> {
 }
 
 struct PendingCompletion {
-  resolver: OwnedPromiseResolver,
+  deferred: OwnedPromiseDeferred,
   signal: Arc<CompletionSignal>,
   operation: OwnerOperation,
   _handler: NativeSignalSink,
@@ -544,10 +431,13 @@ fn close_owner_environment(key: usize) {
   let pending = OWNERS.with(|owners| owners.borrow_mut().remove(&key));
   // Close all signals before any owner references are released. Windows may
   // still hold the handler; this does not cancel the native operation.
-  if let Some(pending) = pending {
-    for record in pending.values() {
+  // Mark every already-published deferred as closing so teardown never wakes
+  // returned JS Promises with `undefined` or emits UnhandledPromiseRejection.
+  if let Some(mut pending) = pending {
+    for record in pending.values_mut() {
       if let OwnerRecord::Pending(record) = record {
         record.signal.close();
+        record.deferred.mark_env_closing();
       }
     }
     drop(pending);
@@ -633,8 +523,8 @@ fn dispatch(token: u64, env: sys::napi_env) -> napi::Result<()> {
       Ok(value)
     });
   match result {
-    Ok(value) => pending.resolver.resolve(value),
-    Err(error) => pending.resolver.reject_error(error),
+    Ok(value) => pending.deferred.resolve(value, true),
+    Err(error) => pending.deferred.reject_error(error, true),
   }
 }
 
@@ -647,7 +537,7 @@ fn finalized(token: u64, env: sys::napi_env) {
       "dispatch",
       "Native completion dispatcher closed before delivery",
     );
-    if let Err(error) = pending.resolver.reject_error(error) {
+    if let Err(error) = pending.deferred.reject_error(error, true) {
       eprintln!("[dynwinrt] native completion finalization failed: {error}");
     }
   }
@@ -668,7 +558,8 @@ pub(crate) fn start_with_plan<'env>(
     dispatch,
     Some(Box::new(move |env| finalized(token, env))),
   )?;
-  let (promise, mut resolver) = OwnedPromiseResolver::create(env.raw())?;
+  let lifecycle = tsfn.lifecycle();
+  let (promise, mut deferred) = OwnedPromiseDeferred::create(env.raw(), lifecycle)?;
   let signal = CompletionSignal::new(move || {
     let result = tsfn.call(token);
     if result != Status::Ok && result != Status::Closing {
@@ -687,7 +578,7 @@ pub(crate) fn start_with_plan<'env>(
   match started {
     Ok((handler, operation)) => {
       reservation.publish(PendingCompletion {
-        resolver,
+        deferred,
         signal: signal.clone(),
         operation,
         _handler: handler,
@@ -698,7 +589,7 @@ pub(crate) fn start_with_plan<'env>(
     }
     Err(error) => {
       signal.close();
-      resolver.reject_error(error)?;
+      deferred.reject_error(error, false)?;
     }
   }
   Ok(PromiseRaw::new(env.raw(), promise))

@@ -7,6 +7,7 @@ use std::cell::Cell;
 use std::{
     cell::{RefCell, UnsafeCell},
     collections::{BTreeMap, BTreeSet, HashSet},
+    marker::PhantomData,
     mem::{align_of, size_of},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
@@ -17,9 +18,8 @@ use std::{
 };
 
 use windows::Win32::System::Com::{
-    CLSCTX, CLSCTX_INPROC_SERVER as WIN_CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-    COINIT_MULTITHREADED, CoCreateInstance, CoGetClassObject, CoGetMalloc, CoInitializeEx,
-    CoUninitialize, IErrorInfo,
+    CLSCTX_INPROC_SERVER as WIN_CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    COINIT_MULTITHREADED, CoGetMalloc, CoInitializeEx, CoUninitialize, IErrorInfo,
 };
 use windows_core::{GUID, HRESULT, IInspectable, IUnknown, Interface as WindowsInterface, PCWSTR};
 
@@ -4959,7 +4959,7 @@ impl ComCallPlan {
         {
             self.native
                 .call_com_dynamic(obj, &native_args, mark_dispatched)
-                .map_err(enrich_com_error)
+                .map_err(result::Error::WindowsError)
         } else {
             let winrt_args = native_args
                 .iter()
@@ -4989,7 +4989,7 @@ impl ComCallPlan {
             self.native
                 .call_dynamic_tracked(obj, &winrt_args, mark_dispatched)
                 .map(|values| values.into_iter().map(Value::WinRt).collect())
-                .map_err(enrich_com_error)
+                .map_err(result::Error::WindowsError)
         };
         let native_values = match native_result {
             Ok(values) => values,
@@ -5026,6 +5026,8 @@ impl ComCallPlan {
 
         let mut guarded_buffer_allocations = BTreeSet::new();
         if let Some(hresult) = enumerator_hresult.filter(|value| value.is_err()) {
+            // Capture TLS IErrorInfo before cleanup releases any partially written slots.
+            let error = com_error_from_hresult(hresult);
             for (parameter_index, argument) in self.arguments.iter().enumerate() {
                 let Some(contract) = &argument.buffer else {
                     continue;
@@ -5050,11 +5052,7 @@ impl ComCallPlan {
                 direct_offset,
                 &guarded_buffer_allocations,
             );
-            return Err(enrich_com_error(
-                hresult
-                    .ok()
-                    .expect_err("failed IEnum::Next HRESULT must produce an error"),
-            ));
+            return Err(result::Error::WindowsError(error));
         }
         let processed = (|| -> result::Result<Vec<Value>> {
             let mut values = Vec::with_capacity(self.results.len());
@@ -5283,7 +5281,7 @@ impl ComCallPlan {
         let captured = self
             .native
             .call_com_dynamic_captured(obj, args, before_dispatch)
-            .map_err(enrich_com_error)?;
+            .map_err(result::Error::WindowsError)?;
         let mut outputs = captured.outputs;
         let result = match outputs[plan.result_output_index].take() {
             Some(crate::native_call::NativeCallValue::Variant(value)) => Some(value),
@@ -7297,7 +7295,7 @@ impl MethodHandle {
             .plan
             .native
             .call_getter_hstring(obj)
-            .map_err(enrich_com_error)
+            .map_err(result::Error::WindowsError)
     }
 }
 
@@ -8098,10 +8096,13 @@ pub fn create_object_handle(
     Ok((identity, control))
 }
 
-fn enrich_com_error(error: windows_core::Error) -> result::Error {
-    let hr = error.code();
+/// Convert a failing COM `HRESULT` into a `windows_core::Error`, capturing
+/// thread-local `IErrorInfo` (`GetSource` + `GetDescription`) BEFORE
+/// `windows_core::Error::from_hresult` / `HRESULT::ok()` consumes the TLS slot
+/// and discards `GetSource()`.
+pub(crate) fn com_error_from_hresult(hr: HRESULT) -> windows_core::Error {
     if !hr.is_err() {
-        return result::Error::WindowsError(error);
+        return windows_core::Error::from_hresult(hr);
     }
 
     windows_link::link!("oleaut32.dll" "system" fn GetErrorInfo(
@@ -8112,30 +8113,31 @@ fn enrich_com_error(error: windows_core::Error) -> result::Error {
     let mut raw = std::ptr::null_mut();
     let status = unsafe { GetErrorInfo(0, &mut raw) };
     if status != HRESULT(0) || raw.is_null() {
-        return result::Error::WindowsError(error);
+        return windows_core::Error::from_hresult(hr);
     }
     let unknown = unsafe { IUnknown::from_raw(raw) };
     let Ok(info) = unknown.cast::<IErrorInfo>() else {
-        return result::Error::WindowsError(error);
+        return windows_core::Error::from_hresult(hr);
     };
     let description = unsafe { info.GetDescription() }
         .ok()
         .and_then(|value| String::try_from(&value).ok())
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
-    let Some(description) = description else {
-        return result::Error::WindowsError(error);
-    };
     let source = unsafe { info.GetSource() }
         .ok()
         .and_then(|value| String::try_from(&value).ok())
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
-    let base = error.message();
-    let detail = match source {
-        Some(source) => format!("{source}: {description}"),
-        None => description,
+    let detail = match (source, description) {
+        (Some(source), Some(description)) => format!("{source}: {description}"),
+        (None, Some(description)) => description,
+        (Some(source), None) => source,
+        (None, None) => return windows_core::Error::from_hresult(hr),
     };
+    // TLS IErrorInfo has already been consumed above, so `from_hresult(hr)`
+    // formats the base Windows system message for `hr`.
+    let base = windows_core::Error::from_hresult(hr).message();
     let enriched = if base.is_empty() {
         detail
     } else if base.contains(&detail) {
@@ -8143,7 +8145,7 @@ fn enrich_com_error(error: windows_core::Error) -> result::Error {
     } else {
         format!("{base} ({detail})")
     };
-    result::Error::WindowsError(windows_core::Error::new(hr, enriched))
+    windows_core::Error::new(hr, enriched)
 }
 
 fn invalid_argument(message: impl Into<String>) -> result::Error {
@@ -8169,16 +8171,28 @@ impl ApartmentType {
     }
 }
 
-/// Disposable Classic COM apartment lease created by `enter_com_apartment()`.
+/// Thread-pinned RAII Classic COM apartment lease created by `enter_com_apartment()`.
 ///
-/// Calls `CoUninitialize()` once when `dispose()` is invoked on the creating
-/// thread, or automatically on `Drop` unless switched to explicit-only disposal
-/// via `into_explicit()`.
+/// `!Send` and `!Sync` by construction so the lease cannot be moved off its
+/// owning OS thread before `CoUninitialize()` runs. Calls `CoUninitialize()`
+/// once on `dispose()` or `Drop`. Host bindings whose objects may finalize on
+/// arbitrary GC threads should convert it via `into_explicit()`.
 pub struct ComApartment {
     apartment_type: ApartmentType,
     active: bool,
     owner_thread: ThreadId,
-    uninit_on_drop: bool,
+    _not_send_sync: PhantomData<*const ()>,
+}
+
+/// Explicitly disposable Classic COM apartment lease for host bindings where
+/// teardown must not run during arbitrary garbage collection.
+///
+/// `Drop` never calls `CoUninitialize()`; callers must invoke `dispose()` on
+/// the OS thread where `enter_com_apartment()` was called.
+pub struct ExplicitComApartment {
+    apartment_type: ApartmentType,
+    active: bool,
+    owner_thread: ThreadId,
 }
 
 impl ComApartment {
@@ -8190,11 +8204,15 @@ impl ComApartment {
         !self.active
     }
 
-    /// Disable automatic `CoUninitialize()` on `Drop`, requiring explicit
-    /// `dispose()` on the creating thread (used by GC-managed host bindings).
-    pub fn into_explicit(mut self) -> Self {
-        self.uninit_on_drop = false;
-        self
+    /// Convert into an explicit-only lease that never calls `CoUninitialize()`
+    /// on `Drop` (used by GC-managed host bindings such as Node.js N-API).
+    pub fn into_explicit(mut self) -> ExplicitComApartment {
+        let active = std::mem::replace(&mut self.active, false);
+        ExplicitComApartment {
+            apartment_type: self.apartment_type,
+            active,
+            owner_thread: self.owner_thread,
+        }
     }
 
     pub fn dispose(&mut self) -> result::Result<()> {
@@ -8220,14 +8238,43 @@ impl ComApartment {
 
 impl Drop for ComApartment {
     fn drop(&mut self) {
-        if self.uninit_on_drop
-            && self.active
+        if self.active
             && std::thread::current().id() == self.owner_thread
             && !borrowed::callbacks_suppressed()
         {
             self.active = false;
             unsafe { CoUninitialize() };
         }
+    }
+}
+
+impl ExplicitComApartment {
+    pub fn apartment_type(&self) -> ApartmentType {
+        self.apartment_type
+    }
+
+    pub fn is_disposed(&self) -> bool {
+        !self.active
+    }
+
+    pub fn dispose(&mut self) -> result::Result<()> {
+        if std::thread::current().id() != self.owner_thread {
+            return Err(result::Error::WindowsError(windows_core::Error::new(
+                RPC_E_WRONG_THREAD,
+                "ComApartment.dispose() must run on the OS thread where enter_com_apartment() was called",
+            )));
+        }
+        if borrowed::callbacks_suppressed() {
+            return Err(invalid_argument(
+                "ComApartment.dispose() cannot run during a native borrowed-copy transaction",
+            ));
+        }
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        unsafe { CoUninitialize() };
+        Ok(())
     }
 }
 
@@ -8294,7 +8341,7 @@ pub fn enter_com_apartment(apartment_type: ApartmentType) -> result::Result<ComA
             apartment_type,
             active: true,
             owner_thread: std::thread::current().id(),
-            uninit_on_drop: true,
+            _not_send_sync: PhantomData,
         })
     } else {
         Err(result::Error::WindowsError(
@@ -8315,12 +8362,24 @@ pub fn co_create_instance_with_clsctx(
     if clsctx == 0 {
         return Err(invalid_argument("CLSCTX must be non-zero"));
     }
-    let unknown: IUnknown =
-        unsafe { CoCreateInstance(&clsid, None, CLSCTX(clsctx)) }.map_err(enrich_com_error)?;
+    windows_link::link!("ole32.dll" "system" fn CoCreateInstance(
+        rclsid: *const GUID,
+        punkouter: *mut c_void,
+        dwclscontext: u32,
+        riid: *const GUID,
+        ppv: *mut *mut c_void
+    ) -> windows_core::HRESULT);
+
     let mut result = std::ptr::null_mut();
-    unsafe { unknown.query(&iid, &mut result) }
-        .ok()
-        .map_err(enrich_com_error)?;
+    let hr = unsafe { CoCreateInstance(&clsid, std::ptr::null_mut(), clsctx, &iid, &mut result) };
+    if hr.is_err() {
+        return Err(result::Error::WindowsError(com_error_from_hresult(hr)));
+    }
+    if result.is_null() {
+        return Err(invalid_argument(
+            "CoCreateInstance succeeded without returning an interface",
+        ));
+    }
     Ok(WinRTValue::Object(unsafe { IUnknown::from_raw(result) }))
 }
 
@@ -8336,12 +8395,24 @@ pub fn co_get_class_object_with_clsctx(
     if clsctx == 0 {
         return Err(invalid_argument("CLSCTX must be non-zero"));
     }
-    let unknown: IUnknown =
-        unsafe { CoGetClassObject(&clsid, CLSCTX(clsctx), None) }.map_err(enrich_com_error)?;
+    windows_link::link!("ole32.dll" "system" fn CoGetClassObject(
+        rclsid: *const GUID,
+        dwclscontext: u32,
+        pvreserved: *const c_void,
+        riid: *const GUID,
+        ppv: *mut *mut c_void
+    ) -> windows_core::HRESULT);
+
     let mut result = std::ptr::null_mut();
-    unsafe { unknown.query(&iid, &mut result) }
-        .ok()
-        .map_err(enrich_com_error)?;
+    let hr = unsafe { CoGetClassObject(&clsid, clsctx, std::ptr::null(), &iid, &mut result) };
+    if hr.is_err() {
+        return Err(result::Error::WindowsError(com_error_from_hresult(hr)));
+    }
+    if result.is_null() {
+        return Err(invalid_argument(
+            "CoGetClassObject succeeded without returning an interface",
+        ));
+    }
     Ok(WinRTValue::Object(unsafe { IUnknown::from_raw(result) }))
 }
 
@@ -17067,6 +17138,39 @@ mod tests {
     }
 
     #[test]
+    fn com_apartment_is_not_send_or_sync_and_explicit_lease_is_send_sync() {
+        struct TraitProbe<T>(PhantomData<T>);
+        trait FallbackSend {
+            fn is_send(&self) -> bool {
+                false
+            }
+        }
+        impl<T> FallbackSend for TraitProbe<T> {}
+        impl<T: Send> TraitProbe<T> {
+            fn is_send(&self) -> bool {
+                true
+            }
+        }
+
+        trait FallbackSync {
+            fn is_sync(&self) -> bool {
+                false
+            }
+        }
+        impl<T> FallbackSync for TraitProbe<T> {}
+        impl<T: Sync> TraitProbe<T> {
+            fn is_sync(&self) -> bool {
+                true
+            }
+        }
+
+        assert!(!TraitProbe::<ComApartment>(PhantomData).is_send());
+        assert!(!TraitProbe::<ComApartment>(PhantomData).is_sync());
+        assert!(TraitProbe::<ExplicitComApartment>(PhantomData).is_send());
+        assert!(TraitProbe::<ExplicitComApartment>(PhantomData).is_sync());
+    }
+
+    #[test]
     fn failed_com_call_enriches_hresult_with_thread_local_ierrorinfo_description()
     -> result::Result<()> {
         use windows::Win32::System::Ole::ICreateErrorInfo;
@@ -17074,71 +17178,98 @@ mod tests {
         initialize_apartment(ApartmentType::MultiThreaded)?;
 
         const CUSTOM_HR: HRESULT = HRESULT(0x80070005u32 as i32); // E_ACCESSDENIED
-        let iid = GUID::from_u128(0x3a64b60b_3ef0_49d5_b8a9_3c3c9f710d88);
         let table = MetadataTable::new();
-        let iface = register_interface(
+
+        // Exercise BOTH fast-path (Direct0In0Out) and libffi COM dispatch paths so
+        // both capture TLS IErrorInfo Source + Description BEFORE HRESULT::ok().
+        let fast_iid = GUID::from_u128(0x3a64b60b_3ef0_49d5_b8a9_3c3c9f710d88);
+        let fast_iface = register_interface(
             &table,
-            "Tests.IErrorInfoEnrich",
-            iid,
+            "Tests.IErrorInfoEnrichFast",
+            fast_iid,
             InterfaceBase::IUnknown,
         )
         .add_method("FailWithInfo", MethodSignature::new(&table));
 
-        let sink = create_sink(
-            &iface,
-            Arc::new(|_, _, _, _| {
+        let libffi_iid = GUID::from_u128(0x7412b02f_59e2_4442_814f_4e75645e2e49);
+        let libffi_iface = register_interface(
+            &table,
+            "Tests.IErrorInfoEnrichLibffi",
+            libffi_iid,
+            InterfaceBase::IUnknown,
+        )
+        .add_method(
+            "FailWithInfoTwoArgs",
+            MethodSignature::new(&table)
+                .add_in(Type::winrt(table.i32_type()))
+                .add_in(Type::winrt(table.i32_type())),
+        );
+
+        let make_callback = |src: &'static str, desc: &'static str| -> SinkCallback {
+            Arc::new(move |_, _, _, _| {
                 let created = create_error_info().unwrap();
                 let creator: ICreateErrorInfo = created.as_object().unwrap().cast().unwrap();
+                let src_wide: Vec<u16> = src.encode_utf16().chain(Some(0)).collect();
+                let desc_wide: Vec<u16> = desc.encode_utf16().chain(Some(0)).collect();
                 unsafe {
-                    creator.SetSource(w!("DynWinRT.TestSource")).unwrap();
-                    creator
-                        .SetDescription(w!("Custom COM IErrorInfo detail"))
-                        .unwrap();
+                    creator.SetSource(PCWSTR(src_wide.as_ptr())).unwrap();
+                    creator.SetDescription(PCWSTR(desc_wide.as_ptr())).unwrap();
                 }
                 set_error_info(Some(&created)).unwrap();
                 SinkCallbackResult::hresult(CUSTOM_HR)
-            }),
-        )?;
+            })
+        };
 
-        let method = iface.method(3).unwrap();
-        let err = unsafe { method.invoke(sink.as_raw(), &[]) }.unwrap_err();
-        match err {
+        let fast_sink = create_sink(
+            &fast_iface,
+            make_callback("DynWinRT.FastSource", "Fast-path COM IErrorInfo detail"),
+        )?;
+        let fast_err = unsafe {
+            fast_iface
+                .method(3)
+                .unwrap()
+                .invoke(fast_sink.as_raw(), &[])
+        }
+        .unwrap_err();
+        match fast_err {
             result::Error::WindowsError(err) => {
                 assert_eq!(err.code(), CUSTOM_HR);
                 let msg = err.message();
                 assert!(
-                    msg.contains("Custom COM IErrorInfo detail"),
-                    "expected IErrorInfo description in message: {msg}"
+                    msg.contains("DynWinRT.FastSource"),
+                    "expected IErrorInfo source in fast-path message: {msg}"
+                );
+                assert!(
+                    msg.contains("Fast-path COM IErrorInfo detail"),
+                    "expected IErrorInfo description in fast-path message: {msg}"
                 );
             }
             other => panic!("expected WindowsError, got {other:?}"),
         }
-        // GetErrorInfo consumed the TLS error object without leaving stale error info behind.
         assert!(get_error_info()?.is_none());
 
-        // Also verify enrich_com_error directly when TLS IErrorInfo is still present
-        // (e.g. paths constructing a bare Error without consuming GetErrorInfo first).
-        let base_err = windows_core::Error::from_hresult(CUSTOM_HR);
-        let created = create_error_info()?;
-        let creator: ICreateErrorInfo = created.as_object().unwrap().cast().unwrap();
-        unsafe {
-            creator.SetSource(w!("DynWinRT.TestSource")).unwrap();
-            creator
-                .SetDescription(w!("Enriched COM error detail"))
-                .unwrap();
+        let libffi_sink = create_sink(
+            &libffi_iface,
+            make_callback("DynWinRT.LibffiSource", "Libffi COM IErrorInfo detail"),
+        )?;
+        let libffi_err = unsafe {
+            libffi_iface.method(3).unwrap().invoke(
+                libffi_sink.as_raw(),
+                &[WinRTValue::I32(1), WinRTValue::I32(2)],
+            )
         }
-        set_error_info(Some(&created))?;
-        match enrich_com_error(base_err) {
+        .unwrap_err();
+        match libffi_err {
             result::Error::WindowsError(err) => {
                 assert_eq!(err.code(), CUSTOM_HR);
                 let msg = err.message();
                 assert!(
-                    msg.contains("Enriched COM error detail"),
-                    "expected enriched IErrorInfo description in message: {msg}"
+                    msg.contains("DynWinRT.LibffiSource"),
+                    "expected IErrorInfo source in libffi message: {msg}"
                 );
                 assert!(
-                    msg.contains("DynWinRT.TestSource"),
-                    "expected enriched IErrorInfo source in message: {msg}"
+                    msg.contains("Libffi COM IErrorInfo detail"),
+                    "expected IErrorInfo description in libffi message: {msg}"
                 );
             }
             other => panic!("expected WindowsError, got {other:?}"),

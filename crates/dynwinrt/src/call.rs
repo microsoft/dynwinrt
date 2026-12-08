@@ -689,6 +689,7 @@ pub(crate) fn call_method_dynamic<A, F>(
     out_count: usize,
     return_kind: &MethodReturn,
     cif: &libffi::middle::Cif,
+    com_error_info: bool,
     mark_dispatched: F,
 ) -> windows_core::Result<Vec<NativeCallValue>>
 where
@@ -703,6 +704,7 @@ where
         out_count,
         return_kind,
         cif,
+        com_error_info,
         mark_dispatched,
     )? {
         DynamicCallOutcome::Values(values) => Ok(values),
@@ -734,6 +736,7 @@ where
         out_count,
         return_kind,
         cif,
+        true,
         before_dispatch,
     )? {
         DynamicCallOutcome::Captured(call) => Ok(call),
@@ -744,6 +747,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn call_method_dynamic_impl<A, F>(
     vtable_index: usize,
     obj: *mut c_void,
@@ -752,6 +756,7 @@ fn call_method_dynamic_impl<A, F>(
     out_count: usize,
     return_kind: &MethodReturn,
     cif: &libffi::middle::Cif,
+    com_error_info: bool,
     mark_dispatched: F,
 ) -> windows_core::Result<DynamicCallOutcome>
 where
@@ -1649,11 +1654,18 @@ where
         }
     }
     if let Some(hr) = native_hresult.filter(|hr| hr.is_err()) {
+        // Capture TLS IErrorInfo before cleanup_failed_outputs or HRESULT::ok()
+        // can clear or lose GetSource().
+        let error = excep_info_error.unwrap_or_else(|| {
+            if com_error_info {
+                crate::com::com_error_from_hresult(hr)
+            } else {
+                hr.ok()
+                    .expect_err("a failing HRESULT must produce a windows-core error")
+            }
+        });
         cleanup_failed_outputs(parameters, &mut out_values);
-        return Err(excep_info_error.unwrap_or_else(|| {
-            hr.ok()
-                .expect_err("a failing HRESULT must produce a windows-core error")
-        }));
+        return Err(error);
     }
     if let Some(error) = excep_info_error {
         cleanup_failed_outputs(parameters, &mut out_values);

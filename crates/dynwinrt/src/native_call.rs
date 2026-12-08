@@ -1032,7 +1032,9 @@ pub(crate) fn lower_completed_method(
                 .expect("validated canonical FORMATETC input parameter"),
         );
     }
-    signature.build(index)
+    let mut method = signature.build(index);
+    method.com_error_info = true;
+    method
 }
 
 #[derive(Debug)]
@@ -1083,6 +1085,7 @@ pub struct Method {
     info: MethodInfo,
     strategy: Arc<PreparedCall>,
     needs_gdi_cleanup: bool,
+    com_error_info: bool,
 }
 
 fn expected_object_iid(typ: &TypeHandle) -> Option<GUID> {
@@ -1602,6 +1605,17 @@ impl Method {
             info,
             strategy,
             needs_gdi_cleanup,
+            com_error_info: false,
+        }
+    }
+
+    fn check_hresult(&self, hr: windows_core::HRESULT) -> windows_core::Result<()> {
+        if hr.is_ok() {
+            Ok(())
+        } else if self.com_error_info {
+            Err(crate::com::com_error_from_hresult(hr))
+        } else {
+            hr.ok()
         }
     }
 
@@ -1744,7 +1758,7 @@ impl Method {
             obj,
             &mut out as *mut windows_core::HSTRING as *mut std::ffi::c_void,
         );
-        hr.ok()?;
+        self.check_hresult(hr)?;
         Ok(out)
     }
 
@@ -1900,7 +1914,7 @@ impl Method {
                 // 0 in + 0 out: fn(this) -> HRESULT
                 mark_dispatched()?;
                 let hr = call::call_winrt_method_0(self.info.index, obj);
-                hr.ok()?;
+                self.check_hresult(hr)?;
                 Ok(vec![])
             }
             CallStrategy::Direct0In1Out => {
@@ -1910,11 +1924,12 @@ impl Method {
                 mark_dispatched()?;
                 let hr = call::call_winrt_method_1(self.info.index, obj, out.out_ptr());
                 if hr.is_err() {
+                    let err = self.check_hresult(hr).unwrap_err();
                     if let WinRTValue::RawPtr(ptr) = &mut out {
                         unsafe { param.cleanup_failed_pointer(*ptr) };
                         *ptr = std::ptr::null_mut();
                     }
-                    hr.ok()?;
+                    return Err(err);
                 }
                 // COM pointer types use RawPtr(null) as buffer to avoid IUnknown::from_raw(null) UB.
                 // After COM writes the pointer, convert via from_out.
@@ -1930,7 +1945,7 @@ impl Method {
                 // 1 in + 0 out: fn(this, val) -> HRESULT
                 mark_dispatched()?;
                 let hr = call::call_1in(self.info.index, obj, args.get_value(0));
-                hr.ok()?;
+                self.check_hresult(hr)?;
                 Ok(vec![])
             }
             CallStrategy::Direct1In1Out => {
@@ -1941,11 +1956,12 @@ impl Method {
                 let hr =
                     call::call_1in_1out(self.info.index, obj, args.get_value(0), out.out_ptr());
                 if hr.is_err() {
+                    let err = self.check_hresult(hr).unwrap_err();
                     if let WinRTValue::RawPtr(ptr) = &mut out {
                         unsafe { out_param.cleanup_failed_pointer(*ptr) };
                         *ptr = std::ptr::null_mut();
                     }
-                    hr.ok()?;
+                    return Err(err);
                 }
                 if let WinRTValue::RawPtr(raw_ptr) = out {
                     out = out_param.typ.from_out(raw_ptr).map_err(|e| {
@@ -1973,6 +1989,7 @@ impl Method {
                     method(obj, &mut length, &mut data_ptr)
                 };
                 if hr.is_err() {
+                    let err = self.check_hresult(hr).unwrap_err();
                     // Callee may have allocated a buffer before returning failure.
                     // Free without reading/normalizing uninitialized blittable bytes.
                     if !data_ptr.is_null() {
@@ -1984,7 +2001,7 @@ impl Method {
                             );
                         }
                     }
-                    hr.ok()?;
+                    return Err(err);
                 }
                 let array = if data_ptr.is_null() || length == 0 {
                     if !data_ptr.is_null() {
@@ -2017,7 +2034,7 @@ impl Method {
                         -> windows_core::HRESULT = std::mem::transmute(fptr);
                     method(obj, length, buffer.as_ptr())
                 };
-                hr.ok()?;
+                self.check_hresult(hr)?;
                 Ok(vec![])
             }
             CallStrategy::DirectPassArray1Out => {
@@ -2042,11 +2059,12 @@ impl Method {
                     method(obj, length, buffer.as_ptr(), out.out_ptr())
                 };
                 if hr.is_err() {
+                    let err = self.check_hresult(hr).unwrap_err();
                     if let WinRTValue::RawPtr(ptr) = &mut out {
                         unsafe { out_param.cleanup_failed_pointer(*ptr) };
                         *ptr = std::ptr::null_mut();
                     }
-                    hr.ok()?;
+                    return Err(err);
                 }
                 if let WinRTValue::RawPtr(raw_ptr) = out {
                     out = out_param.typ.from_out(raw_ptr).map_err(|e| {
@@ -2098,7 +2116,7 @@ impl Method {
                         -> windows_core::HRESULT = std::mem::transmute(fptr);
                     method(obj, capacity, buffer_ptr)
                 };
-                hr.ok()?;
+                self.check_hresult(hr)?;
                 let array = guard.into_array_data();
                 Ok(vec![WinRTValue::Array(array)])
             }
@@ -2139,7 +2157,7 @@ impl Method {
                     capacity,
                     buffer_ptr,
                 );
-                hr.ok()?;
+                self.check_hresult(hr)?;
                 let array = guard.into_array_data();
                 Ok(vec![WinRTValue::Array(array)])
             }
@@ -2151,6 +2169,7 @@ impl Method {
                 self.info.out_count,
                 &self.info.return_kind,
                 cif,
+                self.com_error_info,
                 mark_dispatched,
             )
             .and_then(|values| {
@@ -2445,6 +2464,7 @@ impl Method {
             self.info.out_count,
             &self.info.return_kind,
             cif,
+            self.com_error_info,
             || {
                 self.prepare_output_cleanup()?;
                 mark_dispatched()
