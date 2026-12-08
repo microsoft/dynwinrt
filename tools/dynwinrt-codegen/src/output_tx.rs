@@ -1521,6 +1521,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static ON_FIRST_PUBLISH_AFTER_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
         const { std::cell::RefCell::new(None) };
+    static ON_JOURNAL_TMP_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce(&Path) -> Result<(), String>>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) fn rename_transaction_path(source: &Path, destination: &Path) -> io::Result<()> {
@@ -1728,6 +1730,11 @@ fn write_commit_journal(dir: &Path, journal: &CommitJournal) -> Result<PathBuf, 
             .map_err(|e| format!("Failed to write '{}': {e}", tmp_path.display()))?;
         file.sync_all()
             .map_err(|e| format!("Failed to sync '{}': {e}", tmp_path.display()))?;
+        drop(file);
+        #[cfg(test)]
+        if let Some(hook) = ON_JOURNAL_TMP_WRITE.with(|slot| slot.borrow_mut().take()) {
+            hook(&tmp_path)?;
+        }
         Ok(())
     })();
     if let Err(e) = write_res {
@@ -3723,18 +3730,14 @@ impl Drop for OutputTransaction {
                 let sentinel = commit_sentinel_path(parent, leaf, &self.nonce);
                 if validate_commit_sentinel(&sentinel, &self.nonce).is_ok() {
                     // Never delete the commit sentinel until final_dir's owner marker
-                    // is confirmed removed (or final_dir does not exist); if marker
-                    // removal fails (e.g. Windows sharing violation), keep the sentinel
-                    // so the next OutputTransaction::begin recovers automatically.
-                    let owner_cleared = if !self.final_dir.exists() {
-                        true
-                    } else {
-                        let marker = transaction_owner_path(&self.final_dir);
-                        match fs::symlink_metadata(fs_path(&marker)) {
-                            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
-                            Ok(_) => remove_transaction_owner(&self.final_dir, &self.nonce).is_ok(),
-                            Err(_) => false,
-                        }
+                    // is explicitly confirmed absent (NotFound) or successfully removed;
+                    // transient access/metadata errors must preserve the sentinel so the
+                    // next OutputTransaction::begin recovers automatically.
+                    let marker = transaction_owner_path(&self.final_dir);
+                    let owner_cleared = match fs::symlink_metadata(fs_path(&marker)) {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                        Ok(_) => remove_transaction_owner(&self.final_dir, &self.nonce).is_ok(),
+                        Err(_) => false,
                     };
                     if owner_cleared {
                         let _ = remove_commit_sentinel(&sentinel, &self.nonce);
@@ -4410,6 +4413,8 @@ mod tests {
         }
         let before = snapshot_files(&output);
 
+        // 1. Fault inside write_commit_journal after `.tmp` creation where `.tmp` can be cleaned:
+        // rollback cleans `.tmp`, restores `backup_dir -> final_dir`, and leaves `final_dir` reusable.
         let tx = OutputTransaction::begin(&output).unwrap();
         {
             let view = tx.view();
@@ -4418,19 +4423,74 @@ mod tests {
             }
             view.write_str("fresh.py", "fresh\n").unwrap();
         }
-        let tmp_journal = tx.backup_dir.join(OUTPUT_TRANSACTION_JOURNAL_TMP);
-        INJECTED_RENAME_FAILURE_SOURCE.with(|slot| *slot.borrow_mut() = Some(tmp_journal));
+        ON_JOURNAL_TMP_WRITE.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|tmp_path: &Path| {
+                assert!(tmp_path.is_file(), "expected temp journal to exist");
+                Err("injected journal write/sync failure".into())
+            }));
+        });
         let err = tx
             .commit()
-            .expect_err("injected journal publish failure must fail commit");
-        INJECTED_RENAME_FAILURE_SOURCE.with(|slot| *slot.borrow_mut() = None);
-        assert!(err.contains("Failed to publish commit journal"), "{err}");
+            .expect_err("injected journal write failure must fail commit");
+        assert!(err.contains("injected journal write/sync failure"), "{err}");
 
         assert!(!output.join(OUTPUT_TRANSACTION_JOURNAL_TMP).exists());
         assert!(!output.join(OUTPUT_TRANSACTION_JOURNAL).exists());
         assert_eq!(snapshot_files(&output), before);
 
-        // Next transaction must open cleanly without tripping over reserved control names.
+        // 2. Windows: fault inside write_commit_journal where `.tmp` is locked (cannot be removed
+        // during rollback): rollback MUST abort `backup_dir -> final_dir` restore so `final_dir`
+        // is never polluted with `.tmp`, preserving owner-marked residue until the next recovery.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use std::sync::{Arc, Mutex};
+
+            let tx2 = OutputTransaction::begin(&output).unwrap();
+            let stage2 = tx2.stage_dir.clone();
+            let backup2 = tx2.backup_dir.clone();
+            {
+                let view = tx2.view();
+                for i in 0..25 {
+                    view.remove_file(format!("gen_{i}.py")).unwrap();
+                }
+                view.write_str("fresh.py", "fresh\n").unwrap();
+            }
+            let held_lock: Arc<Mutex<Option<fs::File>>> = Arc::new(Mutex::new(None));
+            let lock_capture = Arc::clone(&held_lock);
+            ON_JOURNAL_TMP_WRITE.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |tmp_path: &Path| {
+                    let file = fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(0)
+                        .open(tmp_path)
+                        .expect("lock temp journal");
+                    *lock_capture.lock().unwrap() = Some(file);
+                    Err("injected journal write/sync failure with locked tmp".into())
+                }));
+            });
+            let err2 = tx2
+                .commit()
+                .expect_err("locked temp journal must abort rollback restore");
+            assert!(err2.contains("Failed to clean temporary journal"), "{err2}");
+            assert!(
+                !output.exists(),
+                "backup_dir must not be restored to final_dir while .tmp cannot be removed"
+            );
+            assert!(backup2.is_dir());
+            assert!(stage2.is_dir());
+
+            // Release lock on `.tmp` and verify next OutputTransaction::begin recovers cleanly!
+            drop(held_lock.lock().unwrap().take());
+            let recovered = OutputTransaction::begin(&output).unwrap();
+            assert!(!stage2.exists());
+            assert!(!backup2.exists());
+            assert!(!output.join(OUTPUT_TRANSACTION_JOURNAL_TMP).exists());
+            recovered.commit().unwrap();
+            assert_eq!(snapshot_files(&output), before);
+        }
+
+        // Next transaction opens and commits cleanly.
         let retry = OutputTransaction::begin(&output).unwrap();
         retry.commit().unwrap();
         assert_eq!(snapshot_files(&output), before);
