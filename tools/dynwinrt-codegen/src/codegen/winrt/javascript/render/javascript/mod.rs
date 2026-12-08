@@ -8,7 +8,7 @@
 //! ESM shapes) while giving consumers fast startup.
 
 pub(crate) mod commonjs;
-mod helpers;
+pub(crate) mod helpers;
 
 use crate::codegen::winrt::javascript::ir::*;
 use crate::codegen::winrt::javascript::signature::ref_marker;
@@ -141,6 +141,7 @@ fn render_esm(file: &ProjectedFile) -> String {
         "withoutProjectedLifetimeScope",
         "releaseProjected",
         "withTemporaryCast",
+        "withOwnedInputs",
         "awaitAbortableAsync",
         "createProgressAsync",
         "createEventUnsubscribe",
@@ -294,7 +295,7 @@ fn render_class_js(out: &mut String, class: &ProjectedClass) {
             )),
             ProjectedMember::Close { .. } => Some((false, "close".into())),
             ProjectedMember::AsCast => Some((false, "as".into())),
-            ProjectedMember::WithByteView => Some((false, "withByteView".into())),
+            ProjectedMember::WithByteView(_) => Some((false, "withByteView".into())),
             ProjectedMember::Property(p) => Some((p.is_static, p.name.clone())),
             _ => None,
         })
@@ -827,7 +828,7 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                 ref_marker(interface_name)
             ));
         }
-        ProjectedMember::WithByteView => {
+        ProjectedMember::WithByteView(_) => {
             out.push_str(
                 "    withByteView(callback) { return this._obj.withByteView(callback); }\n",
             );

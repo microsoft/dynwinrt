@@ -18,6 +18,7 @@ import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import * as vm from "node:vm";
 
 interface Instantiate {
   kind: "activate" | "static_factory" | "constructor" | "none";
@@ -183,7 +184,9 @@ async function runSpec(
     const modulePath = path.resolve(generatedDir, "index.js");
     const mod = generatedRoot(generatedDir);
     const cls = mod[spec.class];
-    if (!cls) throw new Error(`Class ${spec.class} not found in ${modulePath}`);
+    if (!cls && !(spec.instantiate.kind === "none" && mod[`pack${spec.class}`])) {
+      throw new Error(`Class ${spec.class} not found in ${modulePath}`);
+    }
 
     const obj = instantiateClass(spec.class, spec.instantiate, cls);
 
@@ -348,10 +351,102 @@ async function runCheck(
         } finally {
           mod.releaseProjected(ibuf);
         }
+
+        // C06: Direct Uint8Array / subarray / Node Buffer / cross-realm Uint8Array -> IBuffer
+        const CryptoBuf = mod.CryptographicBuffer;
+        const backing = new Uint8Array([0x00, 0xde, 0xad, 0xbe, 0xef, 0xff]);
+        assert.equal(
+          CryptoBuf.encodeToHexString(backing.subarray(1, 5)),
+          "deadbeef",
+        );
+        assert.equal(
+          CryptoBuf.encodeToHexString(Buffer.from([0xaa, 0xbb, 0xcc]).subarray(1, 3)),
+          "bbcc",
+        );
+        const crossRealm = vm.runInNewContext("new Uint8Array([0xca, 0xfe])");
+        assert.equal(CryptoBuf.encodeToHexString(crossRealm), "cafe");
+        assert.equal(
+          CryptoBuf.compare(new Uint8Array([1, 2, 3]), Buffer.from([1, 2, 3])),
+          true,
+        );
+        const mbOver = cls.createMemoryBufferOverIBuffer(new Uint8Array([7, 8, 9]));
+        try {
+          assert.deepEqual(
+            mbOver.withByteView((v: Uint8Array) => [...v]),
+            [7, 8, 9],
+          );
+          mbOver[Symbol.dispose]();
+        } finally {
+          mod.releaseProjected(mbOver);
+        }
       } finally {
         mod.releaseProjected(scoped);
       }
       empty._obj.release();
+      cr.pass = true;
+    } else if (kind === "memory_buffer_memoryview") {
+      const mod = generatedRoot(generatedDir);
+      const mb = new cls(16);
+      const ref = mb.createReference();
+      const imb = mod.IMemoryBuffer.from(mb);
+      try {
+        let leakedMb: Uint8Array | undefined;
+        const total = mb.withByteView((view: Uint8Array) => {
+          leakedMb = view;
+          assert.equal(view.byteLength, 16);
+          view.set([10, 20, 30, 40], 0);
+          assert.throws(() => mb.close(), /active|in use|memory buffer/i);
+          assert.throws(() => mb[Symbol.dispose](), /active|in use|memory buffer/i);
+          assert.throws(() => imb.close(), /active|in use|memory buffer/i);
+          return view[0] + view[1] + view[2] + view[3];
+        });
+        assert.equal(total, 100);
+        assert.equal((leakedMb!.buffer as ArrayBuffer).detached, true);
+
+        let leakedRef: Uint8Array | undefined;
+        const readBack = ref.withByteView((view: Uint8Array) => {
+          leakedRef = view;
+          assert.deepEqual([...view.subarray(0, 4)], [10, 20, 30, 40]);
+          view[4] = 99;
+          assert.throws(() => ref.close(), /active|in use|memory buffer/i);
+          assert.throws(() => ref[Symbol.dispose](), /active|in use|memory buffer/i);
+          assert.throws(() => mb.close(), /active|in use|memory buffer/i);
+          assert.throws(() => mb[Symbol.dispose](), /active|in use|memory buffer/i);
+          return view[4];
+        });
+        assert.equal(readBack, 99);
+        assert.equal((leakedRef!.buffer as ArrayBuffer).detached, true);
+        assert.equal(imb.withByteView((v: Uint8Array) => v[4]), 99);
+
+        ref[Symbol.dispose]();
+        mb[Symbol.dispose]();
+      } finally {
+        mod.releaseProjected(imb);
+        mod.releaseProjected(ref);
+        mod.releaseProjected(mb);
+      }
+      cr.pass = true;
+    } else if (kind === "standalone_struct_roundtrip") {
+      const mod = generatedRoot(generatedDir);
+      const packedV3 = mod.packVector3({ x: 1.5, y: -2.25, z: 3.75 });
+      const v3Val = packedV3.toValue();
+      try {
+        assert.deepEqual(mod.unpackVector3(v3Val), { x: 1.5, y: -2.25, z: 3.75 });
+      } finally {
+        v3Val.release();
+        packedV3.release();
+      }
+      const packedPlane = mod.packPlane({ normal: { x: 0, y: 1, z: 0 }, d: 4.5 });
+      const planeVal = packedPlane.toValue();
+      try {
+        assert.deepEqual(mod.unpackPlane(planeVal), {
+          normal: { x: 0, y: 1, z: 0 },
+          d: 4.5,
+        });
+      } finally {
+        planeVal.release();
+        packedPlane.release();
+      }
       cr.pass = true;
     } else if (kind === "property_exists") {
       const _ = obj[member]; // should not throw

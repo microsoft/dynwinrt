@@ -380,6 +380,35 @@ impl MemoryBufferLease {
         self.close_reference_on_drop = false;
         drop(self.tracking.take());
     }
+
+    /// True when every COM interface held by this lease implements
+    /// `IAgileObject` (safe to close/release from any thread/apartment).
+    pub fn is_agile(&self) -> bool {
+        fn unknown_is_agile(object: &IUnknown) -> bool {
+            let mut agile_ptr = std::ptr::null_mut();
+            let hr = unsafe { object.query(&windows_core::imp::IAgileObject::IID, &mut agile_ptr) };
+            if hr.is_ok() && !agile_ptr.is_null() {
+                let _ = unsafe { IUnknown::from_raw(agile_ptr) };
+                true
+            } else {
+                false
+            }
+        }
+        let iface_is_agile = |obj: Option<&IUnknown>| obj.is_none_or(unknown_is_agile);
+        let access_agile = self
+            .access
+            .as_ref()
+            .is_none_or(|a| a.cast::<IUnknown>().is_ok_and(|u| unknown_is_agile(&u)));
+        let ref_agile = self
+            .reference
+            .as_ref()
+            .is_none_or(|r| r.cast::<IUnknown>().is_ok_and(|u| unknown_is_agile(&u)));
+        let owner_agile = self
+            .owner
+            .as_ref()
+            .is_none_or(|o| o.cast::<IUnknown>().is_ok_and(|u| unknown_is_agile(&u)));
+        access_agile && ref_agile && owner_agile && iface_is_agile(self.parent_owner.as_ref())
+    }
 }
 
 impl Drop for MemoryBufferLease {
@@ -999,6 +1028,7 @@ mod tests {
         assert!(lease.owns_reference());
         assert!(!lease.as_ptr().is_null());
         assert!(!lease.as_mut_ptr().is_null());
+        assert!(!lease.is_agile());
         assert_eq!(unsafe { lease.as_slice() }, &[] as &[u8]);
         assert!(!ref_closed.load(Ordering::SeqCst));
         drop(lease);
@@ -1034,10 +1064,12 @@ mod tests {
         assert_eq!(buf_lease.len(), 16);
         assert_eq!(buf_lease.capacity(), 16);
         assert!(buf_lease.owns_reference());
+        assert!(buf_lease.is_agile());
 
         let ref_lease = acquire_memory_buffer_lease(&ref_value)?;
         assert_eq!(ref_lease.len(), 16);
         assert!(!ref_lease.owns_reference());
+        assert!(ref_lease.is_agile());
 
         // In-place writes through buf_lease are immediately visible through ref_lease.
         unsafe {

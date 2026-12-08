@@ -102,6 +102,7 @@
              "static_bytes_input",
              "ibuffer_copied_roundtrip",
              "memory_buffer_memoryview",
+             "standalone_struct_roundtrip",
              "static_sequence_input",
              "closable_context",
              "method_then_property_equals",

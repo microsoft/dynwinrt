@@ -602,10 +602,23 @@ packing boxes the field automatically and unpacking returns the native value.
 
 Generated `Windows.Storage.Streams.Buffer` and `IBuffer` projections provide
 both copied byte conversion and scoped zero-copy access. `fromBuffer()` accepts
-a Node.js `Buffer` or `Uint8Array`, `toBuffer()` returns a new `Buffer`
-containing exactly `Length` bytes, and `withByteView(callback)` borrows the
-backing `IBufferByteAccess` memory directly as a `Uint8Array` for the
-synchronous duration of `callback`:
+a Node.js `Buffer` or `Uint8Array` (including subarrays and cross-realm
+`Uint8Array` views, rejecting `SharedArrayBuffer` and detached buffers),
+`toBuffer()` returns a new `Buffer` containing exactly `Length` bytes, and
+`withByteView(callback)` borrows the backing `IBufferByteAccess` memory directly
+as a `Uint8Array` for the synchronous duration of `callback`. Generated WinRT
+methods, constructors, property setters, and collection helpers that accept
+`IBuffer` also accept `Uint8Array` / Node.js `Buffer` directly (typed as
+`IBuffer | Uint8Array`), allocating and deterministically releasing a temporary
+native `IBuffer` handle on both normal return and exception paths without
+leaking into `ProjectedLifetimeScope`.
+
+Generated `Windows.Foundation.MemoryBuffer`, `IMemoryBuffer`,
+`IMemoryBufferReference`, and classes implementing `IMemoryBuffer` also expose
+scoped zero-copy `withByteView(callback)` backed by `IMemoryBufferByteAccess`.
+While a view is active, `IClosable::Close()` and `[Symbol.dispose]()` fail
+closed on the active buffer/reference (and on the parent `IMemoryBuffer` when
+created via `createReference()`) until `withByteView()` exits:
 
 ```js
 const winrtBuffer = IBuffer.fromBuffer(Buffer.from([0, 1, 255]))
@@ -616,20 +629,33 @@ const sum = winrtBuffer.withByteView((view) => {
   return view[0] + view[1]
 })
 // `view.buffer` is detached immediately on callback exit
+
+const mem = new MemoryBuffer(16)
+mem.withByteView((view) => {
+  view.set([1, 2, 3, 4])
+})
+mem.close() // allowed once withByteView exits
 ```
 
 `fromBuffer()` and `toBuffer()` always copy. `withByteView()` rejects async and
 generator functions, returned Promises/thenables (both at compile time in `.d.ts`
 and at runtime), and callbacks that detach or transfer the scoped `ArrayBuffer`,
 detaches the backing `ArrayBuffer` on normal return or throw before releasing
-its native `IBuffer` lease, and fails closed with an actionable error in
-runtimes that disallow external `ArrayBuffer`s (such as Electron's V8 sandbox,
-`napi_no_external_buffers_allowed`)—use `toBuffer()` in those environments.
-Because N-API external `ArrayBuffer`s are detachable, a callback can still call
-`ArrayBuffer.prototype.transfer()` before returning; `withByteView()` detects
-this on exit, throws an error, and keeps the native lease alive until V8
-finalizes the transferred buffer (quarantining non-agile COM leases in the
-finalizer so late COM `Release` never runs on a torn-down or foreign apartment).
+its native lease, and fails closed with an actionable error in runtimes that
+disallow external `ArrayBuffer`s (such as Electron's V8 sandbox,
+`napi_no_external_buffers_allowed`)—use `toBuffer()` for `IBuffer` in those
+environments. Because N-API external `ArrayBuffer`s are detachable, a callback
+can still call `ArrayBuffer.prototype.transfer()` before returning;
+`withByteView()` detects this on exit, throws an error, and keeps the native
+lease alive until V8 finalizes the transferred buffer (quarantining non-agile
+COM leases in the finalizer so late COM `Close`/`Release` never runs on a
+torn-down or foreign apartment while still unregistering `IMemoryBuffer`
+close-guard tracking).
+
+Pure-struct WinRT namespaces (such as `--namespace Windows.Foundation.Numerics --lang js`)
+and standalone struct targets (`--namespace Windows.Foundation.Numerics --class-name Vector3 --lang js`)
+generate standalone CommonJS `.js`, ESM `.mjs` barrel re-exports, and strict `.d.ts`
+modules exporting each struct's TypeScript interface, `*_Type`, `pack*`, and `unpack*` helpers.
 
 `DynWinRtArray` provides single-`memcpy` constructors and exports for all 10
 numeric scalar TypedArrays (`fromInt8Array`..`fromBigUint64Array` and
