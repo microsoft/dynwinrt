@@ -1067,18 +1067,41 @@ fn decorate_javascript_package(output: &Path, manifest: &Manifest) -> Result<(),
     package["version"] = manifest.generator_version.clone().into();
     package["sideEffects"] = true.into();
     package["os"] = serde_json::json!(["win32"]);
-    package["cpu"] = serde_json::json!(manifest.configuration.dlls.keys().collect::<Vec<_>>());
+    let bundle_cpus: BTreeSet<String> = manifest.configuration.dlls.keys().cloned().collect();
+    let merged_cpus: Vec<String> = if let Some(existing) = package["cpu"].as_array() {
+        let existing_set: BTreeSet<String> = existing
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        existing_set.intersection(&bundle_cpus).cloned().collect()
+    } else {
+        bundle_cpus.into_iter().collect()
+    };
+    package["cpu"] = serde_json::json!(merged_cpus);
     package["peerDependencies"][&manifest.runtime_import] =
         manifest.generator_version.clone().into();
     // Explicitly include support and binary data; exclude dependencies/build caches by construction.
-    package["files"] = serde_json::json!([
-        "**/*.js",
-        "**/*.mjs",
-        "**/*.cjs",
-        "**/*.d.ts",
-        CONFIG,
-        "_native/winappsdk"
-    ]);
+    let mut files: Vec<String> = package["files"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            vec![
+                "**/*.js".into(),
+                "**/*.mjs".into(),
+                "**/*.cjs".into(),
+                "**/*.d.ts".into(),
+            ]
+        });
+    for entry in [CONFIG, "_native/winappsdk"] {
+        if !files.iter().any(|existing| existing == entry) {
+            files.push(entry.into());
+        }
+    }
+    package["files"] = serde_json::json!(files);
     super::write_file(
         &path,
         &format!(
@@ -1090,7 +1113,7 @@ fn decorate_javascript_package(output: &Path, manifest: &Manifest) -> Result<(),
 }
 
 // TypeScript conditional exports must test "types" before runtime conditions.
-struct TypesFirst<'a>(&'a serde_json::Value);
+pub(crate) struct TypesFirst<'a>(pub(crate) &'a serde_json::Value);
 
 impl Serialize for TypesFirst<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

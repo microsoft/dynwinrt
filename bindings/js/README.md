@@ -256,6 +256,73 @@ or a custom retry mechanism. Neither initializer chooses STA/MTA, initializes CO
 creates threads/message loops, or forces an SDK reload/version switch. The
 application remains responsible for apartment and runtime lifetimes.
 
+### Custom WinRT component DLLs
+
+To resolve registration-free (regfree) third-party WinRT component DLLs via
+`DllGetActivationFactory` fallback, register their directory explicitly before
+activating classes from that component:
+
+```js
+const {
+  addComponentDllDirectory,
+  componentDllDirectories,
+} = require('@microsoft/dynwinrt');
+
+addComponentDllDirectory('C:\\path\\to\\components\\x64');
+```
+
+`addComponentDllDirectory(path)` is **process-wide**, **idempotent** (canonical
+case-insensitive deduplication), and **irreversible** for the lifetime of the
+process. Registered directories are searched in registration order via
+`LoadLibraryExW(LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)`
+(and registered with `AddDllDirectory` so sibling dependencies resolve cleanly)
+before falling back to standard `LoadLibraryW`. Invalid, missing, or non-directory
+paths throw a `DynWinRtError` with the underlying Windows `hresult`.
+`componentDllDirectories()` returns a snapshot of registered directories in
+registration order.
+
+When generating JavaScript bindings with `dynwinrt-codegen --native-dll-path PATH`,
+validated x64/ARM64 component DLLs are copied into `_native/components/<arch>/`,
+SHA-256 verified on first import of the generated package, and registered
+automatically via `addComponentDllDirectory()`.
+
+### Electron ASAR and bundler compatibility
+
+`@microsoft/dynwinrt`'s native `.node` loader (`dist/index.js`), WinAppSDK
+Bootstrap configuration resolver, and generated component DLL registrars are
+Electron ASAR-aware and bundler-safe:
+
+- **Electron `app.asar` unpacking**: Native binaries (`.node` addons and `.dll`
+  files) cannot be loaded by Win32 `LoadLibrary`/`AddDllDirectory` from inside
+  an `.asar` archive. Configure your packager's `asarUnpack` to unpack native
+  binaries (for example `["**/*.node", "**/_native/**/*.dll"]`). When running
+  from a real `.asar` archive file, `@microsoft/dynwinrt` resolves the real
+  filesystem path under `<archive>.asar.unpacked` directly (using `original-fs`
+  in Electron so ordinary physical directories named `*.asar` are unaffected)
+  and fails closed with an explicit error if a bundled DLL remains packed inside
+  `.asar`.
+- **Bundlers (Vite / `electron-vite` / Rollup / esbuild / webpack)**:
+  - Always externalize `@microsoft/dynwinrt` and all of its subpaths (e.g.
+    `external: [/^@microsoft\/dynwinrt(?:\/.*)?$/, /\.node$/]`) in Node and
+    Electron main-process builds. `@microsoft/dynwinrt` uses Windows-only
+    `createRequire` loading without nonexistent cross-OS optional package
+    requires.
+  - **Pure-JS generated WinRT packages** (generated without `--native-dll-path`
+    or `--winappsdk-bootstrap-path`): safe to bundle directly with esbuild,
+    Rollup, Vite, or webpack because generated WinRT CommonJS barrels
+    (`index.js`) use static `require('./...')` string literals.
+  - **DLL-carrying generated packages** (generated with `--native-dll-path`
+    and/or `--winappsdk-bootstrap-path`): externalize the generated package in
+    your bundler (recommended, and **required for Node ESM bundles** because
+    bundling generated CommonJS registrars into ESM fails on `require()` /
+    `__dirname`). For **Node CJS bundles**, you may alternatively copy the
+    generated package's `_native/` directory alongside the emitted CJS bundle
+    (`<bundleDir>/_native/...`). Because `_native_dlls.cjs` and `_winappsdk.cjs`
+    resolve `_native/` relative to `__dirname` and verify SHA-256 digests before
+    registering or initializing DLLs, bundling those modules into another
+    directory without copying `_native/` fails closed with an explicit bundler
+    diagnostic.
+
 ### Standalone WinRT interface implementations
 
 Metadata-generated standalone WinRT interfaces expose `implementation(handlers)`

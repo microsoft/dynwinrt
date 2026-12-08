@@ -53,9 +53,10 @@ mod byte_view;
 pub use byte_view::with_byte_view;
 mod initialization;
 pub use initialization::{
-  enter_ro_apartment, enter_winappsdk, get_winappsdk_resource_pri_path, init_winappsdk,
-  ro_initialize, ro_uninitialize, shutdown_winappsdk, DynWinRtApartment, DynWinRtWinAppSdkContext,
-  RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED,
+  add_component_dll_directory, component_dll_directories, enter_ro_apartment, enter_winappsdk,
+  get_winappsdk_resource_pri_path, init_winappsdk, ro_initialize, ro_uninitialize,
+  shutdown_winappsdk, DynWinRtApartment, DynWinRtWinAppSdkContext, RO_INIT_MULTITHREADED,
+  RO_INIT_SINGLETHREADED,
 };
 pub(crate) use initialization::{set_winui_dispatcher_loop_active, winui_dispatcher_loop_exited};
 mod interop;

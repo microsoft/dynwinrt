@@ -17,124 +17,8 @@ use crate::types::TypeMeta;
 use super::JavaScriptProjectionContext;
 use super::naming::{capitalize, to_camel_case};
 use super::signature::{
-    convert_return, is_unsigned_flags, normalize_unsigned_flags, ts_dynwinrt_type,
+    convert_return, is_unsigned_flags, normalize_unsigned_flags, ref_marker, ts_dynwinrt_type,
 };
-
-const VALUE_HELPERS: &[(&str, &str)] = &[
-    (
-        "__implementationCheck(",
-        r#"
-function __implementationCheck(value, valid, label) {
-    if (!valid) throw new TypeError(`${label}: invalid implementation result`);
-    return value;
-}"#,
-    ),
-    (
-        "__implementationField(",
-        r#"
-function __implementationField(value, name, label) {
-    if (value === null || typeof value !== 'object') throw new TypeError(`${label}: expected a named result object`);
-    const field = Object.getOwnPropertyDescriptor(value, name);
-    if (!field || !Object.hasOwn(field, 'value')) throw new TypeError(`${label}: missing data field ${name}`);
-    return field.value;
-}"#,
-    ),
-    (
-        "__implementationArray(",
-        r#"
-function __implementationArray(value, label, bytes = false, capacity = undefined) {
-    if (!Array.isArray(value) && !(bytes && value instanceof Uint8Array)) throw new TypeError(`${label}: expected an array`);
-    if (capacity !== undefined && value.length !== capacity) throw new RangeError(`${label}: FillArray result must match capacity ${capacity}`);
-    return Array.from(value);
-}"#,
-    ),
-    (
-        "__implementationReference(",
-        r#"
-function __implementationReference(value, label) {
-    if (value === null) return DynWinRtValue.nullValue();
-    const raw = value instanceof DynWinRtValue ? value : value?._obj;
-    if (!(raw instanceof DynWinRtValue)) throw new TypeError(`${label}: expected a managed WinRT value or null`);
-    return raw;
-}"#,
-    ),
-    (
-        "__implementationSync(",
-        r#"
-function __implementationSync(value, label) {
-    if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
-        if (require('node:util').types.isPromise(value)) {
-            Promise.prototype.then.call(value, undefined, () => {});
-        } else if (typeof value.then !== 'function') {
-            return value;
-        }
-        throw new TypeError(`${label}: implementation callbacks must return synchronously, not a Promise or thenable`);
-    }
-    return value;
-}"#,
-    ),
-];
-
-const HANDLER_HELPER: &str = r#"
-function __implementationHandler(handlers, name, label) {
-    if (handlers === null || (typeof handlers !== 'object' && typeof handlers !== 'function')) throw new TypeError(`${label}: expected a handler object`);
-    let owner = handlers;
-    while (owner && owner !== Object.prototype && owner !== Function.prototype) {
-        const property = Object.getOwnPropertyDescriptor(owner, name);
-        if (property) {
-            const callback = property.value;
-            if (typeof callback !== 'function') throw new TypeError(`${label}: missing synchronous handler ${name} (accessors are not handlers)`);
-            if (Object.prototype.toString.call(callback) === '[object AsyncFunction]' || Object.prototype.toString.call(callback) === '[object AsyncGeneratorFunction]') {
-                throw new TypeError(`${label}.${name}: async handlers are not supported`);
-            }
-            return callback.bind(handlers);
-        }
-        owner = Object.getPrototypeOf(owner);
-    }
-    throw new TypeError(`${label}: missing synchronous handler ${name}`);
-}
-"#;
-
-const REQUIRE_ARRAYS: &str = r#"
-function __requireDelegateArrays() {
-    if (typeof DynWinRtValue.prototype.arrayValues !== 'function') throw new TypeError('Reference array handoff requires a matching dynwinrt runtime with arrayValues()');
-}"#;
-
-const REQUIRE_STRUCTS: &str = r#"
-function __requireDelegateStructs() {
-    if (typeof DynWinRtStruct.prototype.release !== 'function') throw new TypeError('Reference struct handoff requires a matching dynwinrt runtime with DynWinRtStruct.release()');
-}"#;
-
-const OWNED_HANDOFF: &str = r#"
-function __projectDelegateValues(raw, ownedSlots, arraySlots, project) {
-    const values = raw.slice();
-    const owners = new Set();
-    const own = (value, read, adopt = true) => {
-        owners.add(value);
-        const item = read(value);
-        const owner = adopt ? (item instanceof DynWinRtValue ? item : item?._obj) : undefined;
-        if (owner !== value) {
-            if (owner instanceof DynWinRtValue) owners.add(owner);
-            value.release();
-            owners.delete(value);
-        }
-        return item;
-    };
-    try {
-        for (const slot of ownedSlots) owners.add(raw[slot]);
-        for (const slot of arraySlots) {
-            const elements = raw[slot].arrayValues();
-            for (const element of elements) owners.add(element);
-            values[slot] = elements;
-        }
-        return project(values, own);
-    } catch (error) {
-        for (const value of owners) value.release();
-        throw error;
-    } finally {
-        for (const slot of arraySlots) raw[slot].release();
-    }
-}"#;
 
 fn managed_array(typ: &ImplementationType) -> bool {
     matches!(&typ.abi, ImplementationAbi::Array(element) if element.carries_references())
@@ -162,7 +46,7 @@ fn project_values(
         expr
     } else {
         format!(
-            "__projectDelegateValues({values}, {owned_slots:?}, {array_slots:?}, ({values}, own) => ({expr}))"
+            "__impl.project(DynWinRtValue, {values}, {owned_slots:?}, {array_slots:?}, ({values}, own) => ({expr}))"
         )
     }
 }
@@ -645,7 +529,7 @@ impl Projector<'_> {
             }
         };
         format!(
-            "((v) => __implementationCheck(v, {check}, {}))({value})",
+            "((v) => __impl.check(v, {check}, {}))({value})",
             quote(label)
         )
     }
@@ -660,7 +544,7 @@ impl Projector<'_> {
         if let Some(inner) = ireference_inner_type(&typ.metadata) {
             let inner = validate_type(inner, false).expect("validated IReference");
             return format!(
-                "((v) => v === null ? DynWinRtValue.nullValue() : (v instanceof DynWinRtValue || v?._obj instanceof DynWinRtValue) ? __implementationReference(v, {}) : DynWinRtValue.boxReference({}, {}))({value})",
+                "((v) => v === null ? DynWinRtValue.nullValue() : (v instanceof DynWinRtValue || v?._obj instanceof DynWinRtValue) ? __impl.ref(DynWinRtValue, v, {}) : DynWinRtValue.boxReference({}, {}))({value})",
                 quote(label),
                 self.write(&inner, "v", label, None),
                 self.native(&inner)
@@ -670,20 +554,20 @@ impl Projector<'_> {
             // The native input/output plan (or typed struct setter) does QI and
             // owns the resulting reference. Never create a second JS owner here.
             ImplementationAbi::Reference => {
-                format!("__implementationReference({value}, {})", quote(label))
+                format!("__impl.ref(DynWinRtValue, {value}, {})", quote(label))
             }
             ImplementationAbi::Array(element)
                 if matches!(element.abi, ImplementationAbi::HResult) =>
             {
                 format!(
-                    "DynWinRtArray.fromHresultValues(__implementationArray({value}, {}, false, {}).map(v => {})).toValue()",
+                    "DynWinRtArray.fromHresultValues(__impl.array({value}, {}, false, {}).map(v => {})).toValue()",
                     quote(label),
                     capacity.unwrap_or("undefined"),
                     self.check_scalar(element, "v", &format!("{label}[]"))
                 )
             }
             ImplementationAbi::Array(element) => format!(
-                "DynWinRtArray.fromObjectValues(__implementationArray({value}, {}, {}, {}).map(v => {}), {}).toValue()",
+                "DynWinRtArray.fromObjectValues(__impl.array({value}, {}, {}, {}).map(v => {}), {}).toValue()",
                 quote(label),
                 element.metadata == TypeMeta::U8,
                 capacity.unwrap_or("undefined"),
@@ -749,7 +633,7 @@ impl Projector<'_> {
                 let field_name = to_camel_case(&field.name);
                 let label = format!("{label}.{field_name}");
                 let access = format!(
-                    "__implementationField(v, {}, {})",
+                    "__impl.field(v, {}, {})",
                     quote(&field_name),
                     quote(&label)
                 );
@@ -809,7 +693,7 @@ impl Projector<'_> {
             && managed_array(typ)
         {
             return format!(
-                "__implementationArray({value}, {}, false, {}).map(v => {})",
+                "__impl.array({value}, {}, false, {}).map(v => {})",
                 quote(label),
                 capacity.unwrap_or("undefined"),
                 self.delegate_write(element, "v", label, None),
@@ -837,11 +721,7 @@ impl Projector<'_> {
             .map(|(field, field_typ)| {
                 let field_name = to_camel_case(&field.name);
                 let label = format!("{label}.{field_name}");
-                let access = format!(
-                    "__implementationField(v, {}, {})",
-                    quote(&field_name),
-                    quote(&label)
-                );
+                let access = format!("__impl.field(v, {}, {})", quote(&field_name), quote(&label));
                 self.delegate_write(field_typ, &access, &label, None)
             })
             .collect::<Vec<_>>()
@@ -899,7 +779,7 @@ impl Projector<'_> {
             self.default_value(element)
         };
         let items = format!(
-            "Array.from({{ length: __implementationCheck({capacity}, Number.isInteger({capacity}) && {capacity} >= 0 && {capacity} <= 4294967295, 'delegate capacity') }}, () => {default})"
+            "Array.from({{ length: __impl.check({capacity}, Number.isInteger({capacity}) && {capacity} >= 0 && {capacity} <= 4294967295, 'delegate capacity') }}, () => {default})"
         );
         if managed_array(typ) {
             items
@@ -964,10 +844,10 @@ impl Projector<'_> {
         };
         let mut guards = String::new();
         if uses_array_handoff(method) {
-            guards.push_str("\n        __requireDelegateArrays();");
+            guards.push_str("\n        __impl.reqArrays(DynWinRtValue);");
         }
         if writes_struct_inputs(method) {
-            guards.push_str("\n        __requireDelegateStructs();");
+            guards.push_str("\n        __impl.reqStructs(DynWinRtStruct);");
         }
         Ok(format!(
             "if (args.length !== {}) throw new TypeError('delegate argument count mismatch');{guards}\n        const result = {};\n        return {};",
@@ -1079,11 +959,13 @@ pub(super) fn project(
         .and_then(|plan| project_validated(context, iface, known, delegate_type_names, &plan));
     result.unwrap_or_else(|reason| ImplementationProjection {
         factory_body: format!(
-            "    static implementation() {{ throw new TypeError({0}); }}\n    static implement() {{ throw new TypeError({0}); }}\n", quote(&reason)
+            "    static implementation() {{ throw new TypeError({0}); }}\n    static implement() {{ return {1}.implementation(); }}\n",
+            quote(&reason),
+            iface.name,
         ),
         factory_declarations: format!(
-            "    /** {} */\n    static implementation(handlers: never): never;\n    /** {} */\n    static implement(handlers: never, ...additional: never[]): never;\n",
-            reason.replace("*/", "* /"), reason.replace("*/", "* /")
+            "    /** {} */\n    static implementation(handlers: never): never;\n    /** @see implementation */\n    static implement(handlers: never, ...additional: never[]): never;\n",
+            reason.replace("*/", "* /"),
         ),
         ..Default::default()
     })
@@ -1103,7 +985,7 @@ pub(crate) fn project_delegate(
             let callable = context.implementation_helper_name(iface, "delegate-callable", "Callable");
             ImplementationProjection {
                 factory_body: format!(
-                    "export function {create}() {{ throw new TypeError({0}); }}\nexport function {wrap}() {{ throw new TypeError({0}); }}\n",
+                    "export function {create}() {{ throw new TypeError({0}); }}\nexport function {wrap}() {{ return {create}(); }}\n",
                     quote(&reason),
                 ),
                 factory_declarations: format!(
@@ -1147,16 +1029,6 @@ fn project_delegate_root(
     mut declarations: String,
 ) -> Result<ImplementationProjection, String> {
     let method = &projector.plan.methods[0];
-    support.push_str(r#"
-function __implementationCallable(callback, label) {
-    if (typeof callback !== 'function') throw new TypeError(`${label}: expected a callback`);
-    const tag = Object.prototype.toString.call(callback);
-    if (tag === '[object AsyncFunction]' || tag === '[object AsyncGeneratorFunction]' || tag === '[object GeneratorFunction]') {
-        throw new TypeError(`${label}: async/generator handlers are not supported`);
-    }
-    return callback;
-}
-"#);
     let iface = projector.interface;
     let name = &iface.name;
     let create = projector
@@ -1293,10 +1165,7 @@ function __implementationCallable(callback, label) {
             let value = if method.output_count == 1 {
                 "result".into()
             } else {
-                format!(
-                    "__implementationField(result, {}, {label})",
-                    quote(&names[index])
-                )
+                format!("__impl.field(result, {}, {label})", quote(&names[index]))
             };
             let capacity = fill.map(|input| format!("args[{input}].toNumber()"));
             projector.delegate_write(typ, &value, &projector.plan.name, capacity.as_deref())
@@ -1308,11 +1177,13 @@ function __implementationCallable(callback, label) {
         )
     } else {
         format!(
-            "DynWinRtDelegate.createWithSignature(IID_{name}, {signature}, (...args) => {{\n        const result = __implementationSync({callback_call}, {label});\n        return [{}];\n    }})",
+            "DynWinRtDelegate.createWithSignature(IID_{name}, {signature}, (...args) => {{\n        const result = __impl.sync({callback_call}, {label});\n        return [{}];\n    }})",
             outputs.join(", "),
         )
     };
-    let mut check = format!("    __implementationCallable(callback, {label});\n");
+    let impl_ref = ref_marker("impl");
+    let mut check =
+        format!("    const __impl = {impl_ref};\n    __impl.callable(callback, {label});\n");
     let runtime = delegate_runtime(
         iface
             .methods
@@ -1324,10 +1195,10 @@ function __implementationCallable(callback, label) {
         check.push_str(&format!("    {guard}\n"));
     }
     if uses_array_handoff(method) {
-        check.push_str("    __requireDelegateArrays();\n");
+        check.push_str("    __impl.reqArrays(DynWinRtValue);\n");
     }
     if method.output_count > 0 && writes_struct_outputs(method) {
-        check.push_str("    __requireDelegateStructs();\n");
+        check.push_str("    __impl.reqStructs(DynWinRtStruct);\n");
     }
     let mut factory_body = format!(
         "\nexport function {create}(callback) {{\n    if (callback instanceof DynWinRtDelegate) {{\n        const value = callback.toValue();\n        try {{ return value.cast(IID_{name}); }} finally {{ value.release(); }}\n    }}\n    const raw = callback instanceof DynWinRtValue ? callback : callback?._obj;\n    if (raw instanceof DynWinRtValue) return raw.isNull() ? DynWinRtValue.nullValue() : raw.cast(IID_{name});\n{check}    const owner = {create_body};\n    try {{ return owner.toValue(); }} finally {{ owner.release(); }}\n}}\n"
@@ -1337,7 +1208,7 @@ function __implementationCallable(callback, label) {
     })?;
     let cast_borrowed = super::signature::ref_marker("castProjectedValueBorrowed");
     factory_body.push_str(&format!(
-        "\nlet __delegateMethod;\nexport function {wrap}(value) {{\n    if (value.isNull()) return null;\n    const method = (__delegateMethod ??= DynWinRtDelegateMethod.create(IID_{name}, {signature}));\n    const native = {cast_borrowed}(value, IID_{name}, {label});\n    const callback = (...args) => {{\n        {body}\n    }};\n    Object.defineProperty(callback, '_obj', {{ value: native }});\n    return callback;\n}}\n",
+        "\nlet __delegateMethod;\nexport function {wrap}(value) {{\n    if (value.isNull()) return null;\n    const __impl = {impl_ref};\n    const method = (__delegateMethod ??= DynWinRtDelegateMethod.create(IID_{name}, {signature}));\n    const native = {cast_borrowed}(value, IID_{name}, {label});\n    const callback = (...args) => {{\n        {body}\n    }};\n    Object.defineProperty(callback, '_obj', {{ value: native }});\n    return callback;\n}}\n",
     ));
     let callback_type = projector.callback_type()?;
     let factory_declarations = format!(
@@ -1405,56 +1276,15 @@ fn project_validated(
             )
         })?;
         support.push_str(&format!(
-            "\nfunction {name}(value, trackResult) {{\n    if (value.isNull()) return null;\n    trackResult?.(value, {label});\n    const callback = (...args) => {{\n        {body}\n    }};\n    Object.defineProperty(callback, '_obj', {{ value }});\n    return callback;\n}}\n",
-            name = projector.delegate_name(index), label = quote(&projector.delegate_name(index))
+            "\nfunction {name}(value, trackResult) {{\n    if (value.isNull()) return null;\n    const __impl = {impl_ref};\n    trackResult?.(value, {label});\n    const callback = (...args) => {{\n        {body}\n    }};\n    Object.defineProperty(callback, '_obj', {{ value }});\n    return callback;\n}}\n",
+            name = projector.delegate_name(index),
+            impl_ref = ref_marker("impl"),
+            label = quote(&projector.delegate_name(index))
         ));
     }
     if iface.is_delegate() {
-        let mut projection = project_delegate_root(&projector, support, declarations)?;
-        let mut helpers = String::new();
-        if projection.support_code.contains("__requireDelegateArrays(")
-            || projection.factory_body.contains("__requireDelegateArrays(")
-        {
-            helpers.push_str(REQUIRE_ARRAYS);
-        }
-        if projection
-            .support_code
-            .contains("__requireDelegateStructs(")
-            || projection
-                .factory_body
-                .contains("__requireDelegateStructs(")
-        {
-            helpers.push_str(REQUIRE_STRUCTS);
-        }
-        if projection.support_code.contains("__projectDelegateValues(")
-            || projection.factory_body.contains("__projectDelegateValues(")
-        {
-            helpers.push_str(OWNED_HANDOFF);
-        }
-        for &(name, definition) in VALUE_HELPERS {
-            if projection.factory_body.contains(name) || projection.support_code.contains(name) {
-                helpers.push_str(definition);
-            }
-        }
-        helpers.push('\n');
-        projection.support_code.insert_str(0, &helpers);
-        return Ok(projection);
+        return project_delegate_root(&projector, support, declarations);
     }
-    let mut helpers = String::new();
-    if support.contains("__requireDelegateArrays(") {
-        helpers.push_str(REQUIRE_ARRAYS);
-    }
-    if support.contains("__requireDelegateStructs(") {
-        helpers.push_str(REQUIRE_STRUCTS);
-    }
-    if support.contains("__projectDelegateValues(") {
-        helpers.push_str(OWNED_HANDOFF);
-    }
-    for &(_, definition) in VALUE_HELPERS {
-        helpers.push_str(definition);
-    }
-    helpers.push_str(HANDLER_HELPER);
-    support.insert_str(0, &helpers);
     let handler_type = context.implementation_helper_name(iface, "handlers", "Handlers");
     declarations.push_str(&format!(
         "\n/** Synchronous owner-thread handlers. Out parameters precede the logical result; FillArray inputs are capacities. */\nexport interface {handler_type} {{\n"
@@ -1478,7 +1308,7 @@ fn project_validated(
         ));
         let slot = method.vtable_index;
         bindings.push(format!(
-            "        const h{slot} = __implementationHandler(handlers, {}, {});",
+            "        const h{slot} = __impl.handler(handlers, {}, {});",
             quote(&handler),
             quote(&plan.name)
         ));
@@ -1507,7 +1337,7 @@ fn project_validated(
             .join(", ");
         let label = format!("{}.{}", plan.name, handler);
         dispatch.push_str(&format!(
-            "                case {slot}: {{\n                    if (args.length !== {}) throw new TypeError('implementation argument count mismatch');\n                    const result = __implementationSync(h{slot}({args}), {});\n", method.input_count, quote(&label)
+            "                case {slot}: {{\n                    if (args.length !== {}) throw new TypeError('implementation argument count mismatch');\n                    const result = __impl.sync(h{slot}({args}), {});\n", method.input_count, quote(&label)
         ));
         let names = projector.output_names(method)?;
         let mut outputs = Vec::new();
@@ -1532,7 +1362,7 @@ fn project_validated(
                 "result".into()
             } else {
                 format!(
-                    "__implementationField(result, {}, {})",
+                    "__impl.field(result, {}, {})",
                     quote(&names[index]),
                     quote(&label)
                 )
@@ -1576,14 +1406,14 @@ fn project_validated(
     if !plan.delegates.is_empty() {
         bindings.push("        if (typeof DynWinRtValue.prototype.invokeDelegate !== 'function') throw new TypeError('this interface requires WinRT delegate invocation support in the runtime');".into());
     }
-    let without_scope = super::signature::ref_marker("withoutProjectedLifetimeScope");
+    let impl_ref = ref_marker("impl");
     let mut factory_body = format!(
-        "    static implementation(handlers) {{\n{}\n        const plan = __getImplementationPlan();\n        return Object.freeze({{ plan, dispatch(vtableIndex, args) {{\n            if (!Array.isArray(args)) throw new TypeError('implementation arguments must be an array');\n            switch (vtableIndex) {{\n{dispatch}                default: throw new RangeError('unknown implementation vtable slot');\n            }}\n        }} }});\n    }}\n\n    static implement(handlers, ...additional) {{\n        return DynWinRtImplementationHandle.create({{ implementation: h => this.implementation(h), fromImplementation: owner => {without_scope}(() => this.fromImplementation(owner)) }}, handlers, additional, view => view._obj.release());\n    }}\n",
+        "    static implementation(handlers) {{\n        const __impl = {impl_ref};\n{}\n        const plan = __getImplementationPlan();\n        return __impl.descriptor(plan, (vtableIndex, args) => {{\n            switch (vtableIndex) {{\n{dispatch}                default: throw new RangeError('unknown implementation vtable slot');\n            }}\n        }});\n    }}\n\n    static implement(handlers, ...additional) {{\n        return {impl_ref}.implement(DynWinRtImplementationHandle, this, handlers, additional);\n    }}\n",
         bindings.join("\n")
     );
-    factory_body.push_str(
-        "\n    static fromImplementation(owner) {\n        if (!(owner instanceof DynWinRtImplementation) && !(owner instanceof DynWinRtImplementationHandle)) throw new TypeError('fromImplementation requires a DynWinRtImplementation controller or handle');\n        const value = owner.toValue();\n        try {\n            return this.from(value);\n        } finally {\n            value.release();\n        }\n    }\n",
-    );
+    factory_body.push_str(&format!(
+        "\n    static fromImplementation(owner) {{\n        return {impl_ref}.fromOwner(DynWinRtImplementation, DynWinRtImplementationHandle, this, owner);\n    }}\n"
+    ));
     let factory_declarations = format!(
         "    /** Validate synchronous handlers and create an independent interface descriptor.{requirements} */\n    static implementation(handlers: {handler_type}): DynWinRtImplementationDescriptor;\n    /** Create an instance with a stable typed value and explicit lifetime management.{requirements} */\n    static implement<const T extends readonly DynWinRtImplementationType[]>(handlers: {handler_type}, options: DynWinRtImplementationOptions<T>): DynWinRtImplementationHandle<{name}>;\n    static implement(handlers: {handler_type}, ...additional: DynWinRtImplementationDescriptor[]): DynWinRtImplementationHandle<{name}>;\n    /** Query an independent view, without consuming the handle's primary value. */\n    static fromImplementation(owner: DynWinRtImplementation | DynWinRtImplementationHandle<unknown>): {name};\n",
         name = iface.name

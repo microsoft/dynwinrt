@@ -4,7 +4,7 @@ let __m_lifetime;
 const __load_lifetime = () => (__m_lifetime ??= require('../../lifetime.js'));
 const __get_castProjectedValueBorrowed = () => __load_lifetime().castProjectedValueBorrowed;
 const __get_trackProjectedValue = () => __load_lifetime().trackProjectedValue;
-const __get_withoutProjectedLifetimeScope = () => __load_lifetime().withoutProjectedLifetimeScope;
+const __get_impl = () => __load_lifetime().impl;
 
 const IID_IStringable = WinGuid.parse('96369f54-8eb6-48f0-abce-c1b211e627c3');
 
@@ -19,56 +19,6 @@ const _IStringable = new Proxy({}, {
     }
 });
 
-
-function __implementationCheck(value, valid, label) {
-    if (!valid) throw new TypeError(`${label}: invalid implementation result`);
-    return value;
-}
-function __implementationField(value, name, label) {
-    if (value === null || typeof value !== 'object') throw new TypeError(`${label}: expected a named result object`);
-    const field = Object.getOwnPropertyDescriptor(value, name);
-    if (!field || !Object.hasOwn(field, 'value')) throw new TypeError(`${label}: missing data field ${name}`);
-    return field.value;
-}
-function __implementationArray(value, label, bytes = false, capacity = undefined) {
-    if (!Array.isArray(value) && !(bytes && value instanceof Uint8Array)) throw new TypeError(`${label}: expected an array`);
-    if (capacity !== undefined && value.length !== capacity) throw new RangeError(`${label}: FillArray result must match capacity ${capacity}`);
-    return Array.from(value);
-}
-function __implementationReference(value, label) {
-    if (value === null) return DynWinRtValue.nullValue();
-    const raw = value instanceof DynWinRtValue ? value : value?._obj;
-    if (!(raw instanceof DynWinRtValue)) throw new TypeError(`${label}: expected a managed WinRT value or null`);
-    return raw;
-}
-function __implementationSync(value, label) {
-    if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
-        if (require('node:util').types.isPromise(value)) {
-            Promise.prototype.then.call(value, undefined, () => {});
-        } else if (typeof value.then !== 'function') {
-            return value;
-        }
-        throw new TypeError(`${label}: implementation callbacks must return synchronously, not a Promise or thenable`);
-    }
-    return value;
-}
-function __implementationHandler(handlers, name, label) {
-    if (handlers === null || (typeof handlers !== 'object' && typeof handlers !== 'function')) throw new TypeError(`${label}: expected a handler object`);
-    let owner = handlers;
-    while (owner && owner !== Object.prototype && owner !== Function.prototype) {
-        const property = Object.getOwnPropertyDescriptor(owner, name);
-        if (property) {
-            const callback = property.value;
-            if (typeof callback !== 'function') throw new TypeError(`${label}: missing synchronous handler ${name} (accessors are not handlers)`);
-            if (Object.prototype.toString.call(callback) === '[object AsyncFunction]' || Object.prototype.toString.call(callback) === '[object AsyncGeneratorFunction]') {
-                throw new TypeError(`${label}.${name}: async handlers are not supported`);
-            }
-            return callback.bind(handlers);
-        }
-        owner = Object.getPrototypeOf(owner);
-    }
-    throw new TypeError(`${label}: missing synchronous handler ${name}`);
-}
 
 let __implementationPlan;
 function __getImplementationPlan() {
@@ -94,33 +44,27 @@ class IStringable {
     }
 
     static implementation(handlers) {
-        const h6 = __implementationHandler(handlers, "toString", "Windows.Foundation.IStringable");
+        const __impl = (__get_impl());
+        const h6 = __impl.handler(handlers, "toString", "Windows.Foundation.IStringable");
         const plan = __getImplementationPlan();
-        return Object.freeze({ plan, dispatch(vtableIndex, args) {
-            if (!Array.isArray(args)) throw new TypeError('implementation arguments must be an array');
+        return __impl.descriptor(plan, (vtableIndex, args) => {
             switch (vtableIndex) {
                 case 6: {
                     if (args.length !== 0) throw new TypeError('implementation argument count mismatch');
-                    const result = __implementationSync(h6(), "Windows.Foundation.IStringable.toString");
-                    return [DynWinRtValue.hstring(((v) => __implementationCheck(v, typeof v === 'string', "Windows.Foundation.IStringable.toString.result"))(result))];
+                    const result = __impl.sync(h6(), "Windows.Foundation.IStringable.toString");
+                    return [DynWinRtValue.hstring(((v) => __impl.check(v, typeof v === 'string', "Windows.Foundation.IStringable.toString.result"))(result))];
                 }
                 default: throw new RangeError('unknown implementation vtable slot');
             }
-        } });
+        });
     }
 
     static implement(handlers, ...additional) {
-        return DynWinRtImplementationHandle.create({ implementation: h => this.implementation(h), fromImplementation: owner => (__get_withoutProjectedLifetimeScope())(() => this.fromImplementation(owner)) }, handlers, additional, view => view._obj.release());
+        return (__get_impl()).implement(DynWinRtImplementationHandle, this, handlers, additional);
     }
 
     static fromImplementation(owner) {
-        if (!(owner instanceof DynWinRtImplementation) && !(owner instanceof DynWinRtImplementationHandle)) throw new TypeError('fromImplementation requires a DynWinRtImplementation controller or handle');
-        const value = owner.toValue();
-        try {
-            return this.from(value);
-        } finally {
-            value.release();
-        }
+        return (__get_impl()).fromOwner(DynWinRtImplementation, DynWinRtImplementationHandle, this, owner);
     }
 
     toString() {
