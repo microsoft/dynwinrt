@@ -44,8 +44,14 @@ mod winrt_implementation;
 pub use winrt_implementation::{
   DynWinRtImplementation, DynWinRtImplementationMethod, DynWinRtInterfacePlan,
 };
+mod winrt_composition;
+pub use winrt_composition::{
+  DynWinRtCompositionOwner, DynWinRtCompositionResult, DynWinRtOverrideInterfaceSpec,
+};
 #[cfg(feature = "test-hooks")]
 mod tsfn_test_hooks;
+#[cfg(feature = "test-hooks")]
+mod winrt_composition_test_hooks;
 #[cfg(feature = "test-hooks")]
 mod winrt_implementation_test_hooks;
 
@@ -58,7 +64,9 @@ pub use initialization::{
   shutdown_winappsdk, DynWinRtApartment, DynWinRtWinAppSdkContext, RO_INIT_MULTITHREADED,
   RO_INIT_SINGLETHREADED,
 };
-pub(crate) use initialization::{set_winui_dispatcher_loop_active, winui_dispatcher_loop_exited};
+pub(crate) use initialization::{
+  attach_symbol_dispose, set_winui_dispatcher_loop_active, winui_dispatcher_loop_exited,
+};
 mod interop;
 pub use interop::{
   get_display_id_from_monitor, get_icon_from_icon_id, get_icon_id_from_icon,

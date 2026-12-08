@@ -1,8 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use crate::{com_value, scheduled_start, DynWinRTType, DynWinRTValue, TABLE};
-use napi::{bindgen_prelude::PromiseRaw, Env};
+use crate::{
+  com_value, scheduled_start, winrt_composition, DynWinRTType, DynWinRTValue,
+  DynWinRtCompositionResult, DynWinRtOverrideInterfaceSpec, TABLE,
+};
+use napi::{
+  bindgen_prelude::{Function, PromiseRaw, Unknown},
+  Env,
+};
 use napi_derive::napi;
 use windows::core::{Interface, HSTRING};
 
@@ -35,6 +41,21 @@ impl DynWinRTMethodSig {
   #[napi]
   pub fn add_out_fill(&self, typ: &DynWinRTType) -> DynWinRTMethodSig {
     DynWinRTMethodSig(self.0.clone().add_out_fill(typ.0.clone()))
+  }
+
+  /// Bind a private MethodHandle directly to vtable `vtableIndex` from this
+  /// signature without modifying the global IID interface registry.
+  #[napi]
+  pub fn bind_slot(&self, vtable_index: f64) -> napi::Result<DynWinRTMethodHandle> {
+    let slot = crate::js_numbers::js_u32(vtable_index, "vtableIndex")? as usize;
+    if slot < 6 {
+      return Err(napi::Error::from_reason(format!(
+        "bindSlot: vtableIndex {slot} must be >= 6 (after IInspectable)"
+      )));
+    }
+    Ok(DynWinRTMethodHandle(
+      dynwinrt::MethodHandle::from_signature(std::sync::Arc::clone(&*TABLE), slot, self.0.clone()),
+    ))
   }
 }
 
@@ -154,6 +175,39 @@ impl DynWinRTMethodHandle {
       attach_memory_buffer_parent(is_create_ref, raw, first);
     }
     Ok(wrapped)
+  }
+
+  /// Invoke a WinRT composable factory with a runtime-provided outer host and
+  /// optional metadata-described local overrides.
+  #[napi]
+  #[allow(clippy::too_many_arguments)]
+  pub fn invoke_composed<'env>(
+    &self,
+    env: &'env Env,
+    factory: &DynWinRTValue,
+    args: Vec<&DynWinRTValue>,
+    outer_index: f64,
+    inner_output_index: f64,
+    instance_output_index: f64,
+    agile: Option<bool>,
+    overrides: Option<Vec<DynWinRtOverrideInterfaceSpec<'_>>>,
+    #[napi(
+      ts_arg_type = "((interfaceIndex: number, vtableIndex: number, args: DynWinRtValue[]) => DynWinRtValue[]) | null"
+    )]
+    callback: Option<Function<'_, (), Unknown<'_>>>,
+  ) -> napi::Result<DynWinRtCompositionResult<'env>> {
+    winrt_composition::invoke_composed(
+      env,
+      &self.0,
+      factory,
+      args,
+      outer_index,
+      inner_output_index,
+      instance_output_index,
+      agile,
+      overrides,
+      callback,
+    )
   }
 
   // --- Fast paths: skip Vec alloc + skip DynWinRTValue wrapping for result ---
