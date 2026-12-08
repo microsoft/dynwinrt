@@ -319,7 +319,7 @@ fn alloc_internal_dts_ident(
     }
 }
 
-fn promote_composable_self_type(ts_type: &str, class_name: &str) -> String {
+fn promote_composable_sync_self_type(ts_type: &str, class_name: &str) -> String {
     let composable = format!("{class_name}.Composable");
     if ts_type == class_name {
         return composable;
@@ -329,13 +329,21 @@ fn promote_composable_self_type(ts_type: &str, class_name: &str) -> String {
     {
         return format!("{composable} | null");
     }
+    ts_type.to_string()
+}
+
+fn promote_composable_method_return_type(ts_type: &str, class_name: &str) -> String {
+    let promoted = promote_composable_sync_self_type(ts_type, class_name);
+    if promoted != ts_type {
+        return promoted;
+    }
     if let Some(inner) = ts_type
         .strip_prefix("Promise<")
         .and_then(|s| s.strip_suffix('>'))
     {
-        let promoted = promote_composable_self_type(inner, class_name);
-        if promoted != inner {
-            return format!("Promise<{promoted}>");
+        let promoted_inner = promote_composable_sync_self_type(inner, class_name);
+        if promoted_inner != inner {
+            return format!("Promise<{promoted_inner}>");
         }
     }
     ts_type.to_string()
@@ -344,19 +352,22 @@ fn promote_composable_self_type(ts_type: &str, class_name: &str) -> String {
 fn promote_composable_static_member(member: &mut ProjectedMember, class_name: &str) {
     match member {
         ProjectedMember::Method(method) if method.is_static => {
-            method.return_type = promote_composable_self_type(&method.return_type, class_name);
+            method.return_type =
+                promote_composable_method_return_type(&method.return_type, class_name);
             match &mut method.async_kind {
                 AsyncKind::Operation(inner) => {
-                    *inner = promote_composable_self_type(inner, class_name);
+                    *inner = promote_composable_sync_self_type(inner, class_name);
                 }
                 AsyncKind::OperationWithProgress(inner, _) => {
-                    *inner = promote_composable_self_type(inner, class_name);
+                    *inner = promote_composable_sync_self_type(inner, class_name);
                 }
                 _ => {}
             }
         }
         ProjectedMember::Property(prop) if prop.is_static => {
-            let promoted = promote_composable_self_type(&prop.ts_type, class_name);
+            // Static property getters do not wrap async values as JS Promises,
+            // so only synchronous `Name` / `Name | null` getters are promoted.
+            let promoted = promote_composable_sync_self_type(&prop.ts_type, class_name);
             if promoted != prop.ts_type {
                 if prop.setter_line.is_some() && prop.setter_ts_type.is_none() {
                     prop.setter_ts_type = Some(prop.ts_type.clone());
@@ -480,14 +491,16 @@ fn render_class_dts(
                         .iter()
                         .map(|m| {
                             let mut cloned = (*m).clone();
-                            cloned.return_type =
-                                promote_composable_self_type(&cloned.return_type, &class.name);
+                            cloned.return_type = promote_composable_method_return_type(
+                                &cloned.return_type,
+                                &class.name,
+                            );
                             match &mut cloned.async_kind {
                                 AsyncKind::Operation(inner) => {
-                                    *inner = promote_composable_self_type(inner, &class.name);
+                                    *inner = promote_composable_sync_self_type(inner, &class.name);
                                 }
                                 AsyncKind::OperationWithProgress(inner, _) => {
-                                    *inner = promote_composable_self_type(inner, &class.name);
+                                    *inner = promote_composable_sync_self_type(inner, &class.name);
                                 }
                                 _ => {}
                             }

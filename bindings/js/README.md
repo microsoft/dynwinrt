@@ -490,8 +490,10 @@ interfaces:
   `using` while remaining structurally assignable to `Name` and all ancestor
   interfaces. Explicit `const x: Name = new Name()` annotations type `x` as the
   structural view without composable-only `.dispose()`; use inferred
-  `const x = new Name()`, `Name.Composable`, or `disposeComposition(x)` when
-  disposing directly.
+  `const x = new Name()` or `Name.Composable` for `.dispose()` / `using`, or
+  `releaseProjected(x)` when releasing a structurally typed view (note that
+  `disposeComposition(x)` only disconnects native override controllers and does
+  not release `x._obj`).
 - **Protected constructors (`ProtectedComposition`)** emit `protected constructor(...)`
   in `.d.ts` (blocking direct `new Base()` at compile time) and throw `TypeError`
   at runtime when `new.target === Base`, while allowing subclasses to invoke
