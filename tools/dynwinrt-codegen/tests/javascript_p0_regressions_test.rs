@@ -1931,9 +1931,13 @@ fn review_regressions_handle_scope_isolation_qi_overloads_and_multi_param_struct
     ));
     assert!(
         stringable_js.contains(
-            "(__get_withoutProjectedLifetimeScope())(() => this.fromImplementation(owner))"
+            "(__get_impl()).implement(DynWinRtImplementationHandle, this, handlers, additional)"
         ),
         "{stringable_js}"
+    );
+    assert!(
+        dynwinrt_codegen::codegen::javascript::lifetime::LIFETIME_MODULE_JS
+            .contains("withoutProjectedLifetimeScope(() => iface.fromImplementation(owner))")
     );
 
     // 2. Two-pass QI probe for implementing WinRT objects, 3-way multi-param overload dispatch,

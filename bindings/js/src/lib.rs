@@ -53,10 +53,18 @@ mod byte_view;
 pub use byte_view::with_byte_view;
 mod initialization;
 pub use initialization::{
-  enter_ro_apartment, get_winappsdk_resource_pri_path, init_winappsdk, ro_initialize,
-  ro_uninitialize, DynWinRtApartment, RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED,
+  add_component_dll_directory, component_dll_directories, enter_ro_apartment, enter_winappsdk,
+  get_winappsdk_resource_pri_path, init_winappsdk, ro_initialize, ro_uninitialize,
+  shutdown_winappsdk, DynWinRtApartment, DynWinRtWinAppSdkContext, RO_INIT_MULTITHREADED,
+  RO_INIT_SINGLETHREADED,
 };
 pub(crate) use initialization::{set_winui_dispatcher_loop_active, winui_dispatcher_loop_exited};
+mod interop;
+pub use interop::{
+  get_display_id_from_monitor, get_icon_from_icon_id, get_icon_id_from_icon,
+  get_monitor_from_display_id, get_window_from_window_id, get_window_id_from_window,
+  initialize_with_window,
+};
 mod js_numbers;
 mod native_class_ref;
 #[cfg(feature = "test-hooks")]

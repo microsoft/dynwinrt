@@ -621,6 +621,129 @@ function createProjectedLifetimeScope() {\n\
   activeScope = scope;\n\
   return scope;\n\
 }\n\
+function implementationCheck(value, valid, label) {\n\
+  if (!valid) throw new TypeError(`${label}: invalid implementation result`);\n\
+  return value;\n\
+}\n\
+function implementationField(value, name, label) {\n\
+  if (value === null || typeof value !== 'object') throw new TypeError(`${label}: expected a named result object`);\n\
+  const field = Object.getOwnPropertyDescriptor(value, name);\n\
+  if (!field || !Object.hasOwn(field, 'value')) throw new TypeError(`${label}: missing data field ${name}`);\n\
+  return field.value;\n\
+}\n\
+function implementationArray(value, label, bytes = false, capacity = undefined) {\n\
+  if (!Array.isArray(value) && !(bytes && value instanceof Uint8Array)) throw new TypeError(`${label}: expected an array`);\n\
+  if (capacity !== undefined && value.length !== capacity) throw new RangeError(`${label}: FillArray result must match capacity ${capacity}`);\n\
+  return Array.from(value);\n\
+}\n\
+function implementationReference(DynWinRtValue, value, label) {\n\
+  if (value === null) return DynWinRtValue.nullValue();\n\
+  const raw = value instanceof DynWinRtValue ? value : value?._obj;\n\
+  if (!(raw instanceof DynWinRtValue)) throw new TypeError(`${label}: expected a managed WinRT value or null`);\n\
+  return raw;\n\
+}\n\
+function implementationSync(value, label) {\n\
+  if (value !== null && (typeof value === 'object' || typeof value === 'function')) {\n\
+    if (isNativePromise(value)) {\n\
+      Promise.prototype.then.call(value, undefined, () => {});\n\
+    } else if (typeof value.then !== 'function') {\n\
+      return value;\n\
+    }\n\
+    throw new TypeError(`${label}: implementation callbacks must return synchronously, not a Promise or thenable`);\n\
+  }\n\
+  return value;\n\
+}\n\
+function implementationHandler(handlers, name, label) {\n\
+  if (handlers === null || (typeof handlers !== 'object' && typeof handlers !== 'function')) throw new TypeError(`${label}: expected a handler object`);\n\
+  let owner = handlers;\n\
+  while (owner && owner !== Object.prototype && owner !== Function.prototype) {\n\
+    const property = Object.getOwnPropertyDescriptor(owner, name);\n\
+    if (property) {\n\
+      const callback = property.value;\n\
+      if (typeof callback !== 'function') throw new TypeError(`${label}: missing synchronous handler ${name} (accessors are not handlers)`);\n\
+      if (Object.prototype.toString.call(callback) === '[object AsyncFunction]' || Object.prototype.toString.call(callback) === '[object AsyncGeneratorFunction]') {\n\
+        throw new TypeError(`${label}.${name}: async handlers are not supported`);\n\
+      }\n\
+      return callback.bind(handlers);\n\
+    }\n\
+    owner = Object.getPrototypeOf(owner);\n\
+  }\n\
+  throw new TypeError(`${label}: missing synchronous handler ${name}`);\n\
+}\n\
+function implementationCallable(callback, label) {\n\
+  if (typeof callback !== 'function') throw new TypeError(`${label}: expected a callback`);\n\
+  const tag = Object.prototype.toString.call(callback);\n\
+  if (tag === '[object AsyncFunction]' || tag === '[object AsyncGeneratorFunction]' || tag === '[object GeneratorFunction]') {\n\
+    throw new TypeError(`${label}: async/generator handlers are not supported`);\n\
+  }\n\
+  return callback;\n\
+}\n\
+function requireDelegateArrays(DynWinRtValue) {\n\
+  if (typeof DynWinRtValue.prototype.arrayValues !== 'function') throw new TypeError('Reference array handoff requires a matching dynwinrt runtime with arrayValues()');\n\
+}\n\
+function requireDelegateStructs(DynWinRtStruct) {\n\
+  if (typeof DynWinRtStruct.prototype.release !== 'function') throw new TypeError('Reference struct handoff requires a matching dynwinrt runtime with DynWinRtStruct.release()');\n\
+}\n\
+function projectDelegateValues(DynWinRtValue, raw, ownedSlots, arraySlots, project) {\n\
+  const values = raw.slice();\n\
+  const owners = new Set();\n\
+  const own = (value, read, adopt = true) => {\n\
+    owners.add(value);\n\
+    const item = read(value);\n\
+    const owner = adopt ? (item instanceof DynWinRtValue ? item : item?._obj) : undefined;\n\
+    if (owner !== value) {\n\
+      if (owner instanceof DynWinRtValue) owners.add(owner);\n\
+      value.release();\n\
+      owners.delete(value);\n\
+    }\n\
+    return item;\n\
+  };\n\
+  try {\n\
+    for (const slot of ownedSlots) owners.add(raw[slot]);\n\
+    for (const slot of arraySlots) {\n\
+      const elements = raw[slot].arrayValues();\n\
+      for (const element of elements) owners.add(element);\n\
+      values[slot] = elements;\n\
+    }\n\
+    return project(values, own);\n\
+  } catch (error) {\n\
+    for (const value of owners) value.release();\n\
+    throw error;\n\
+  } finally {\n\
+    for (const slot of arraySlots) raw[slot].release();\n\
+  }\n\
+}\n\
+function createImplementationDescriptor(plan, dispatch) {\n\
+  return Object.freeze({\n\
+    plan,\n\
+    dispatch(vtableIndex, args) {\n\
+      if (!Array.isArray(args)) throw new TypeError('implementation arguments must be an array');\n\
+      return dispatch(vtableIndex, args);\n\
+    },\n\
+  });\n\
+}\n\
+function implementInterface(DynWinRtImplementationHandle, iface, handlers, additional) {\n\
+  return DynWinRtImplementationHandle.create(\n\
+    {\n\
+      implementation: (h) => iface.implementation(h),\n\
+      fromImplementation: (owner) => withoutProjectedLifetimeScope(() => iface.fromImplementation(owner)),\n\
+    },\n\
+    handlers,\n\
+    additional,\n\
+    (view) => view._obj.release(),\n\
+  );\n\
+}\n\
+function fromImplementationOwner(DynWinRtImplementation, DynWinRtImplementationHandle, iface, owner) {\n\
+  if (!(owner instanceof DynWinRtImplementation) && !(owner instanceof DynWinRtImplementationHandle)) {\n\
+    throw new TypeError('fromImplementation requires a DynWinRtImplementation controller or handle');\n\
+  }\n\
+  const value = owner.toValue();\n\
+  try {\n\
+    return iface.from(value);\n\
+  } finally {\n\
+    value.release();\n\
+  }\n\
+}\n\
 exports.assertSyncCallback = assertSyncCallback;\n\
 exports.defineSymbolDispose = defineSymbolDispose;\n\
 exports.trackProjectedValue = trackProjectedValue;\n\
@@ -642,7 +765,22 @@ exports.projectOwnedDelegateArray = projectOwnedDelegateArray;\n\
 exports.projectAs = projectAs;\n\
 exports.releaseProjected = releaseProjected;\n\
 exports.createProjectedLifetimeScope = createProjectedLifetimeScope;\n\
-exports.isTypedArray = isTypedArray;\n";
+exports.isTypedArray = isTypedArray;\n\
+exports.impl = Object.freeze({\n\
+  check: implementationCheck,\n\
+  field: implementationField,\n\
+  array: implementationArray,\n\
+  ref: implementationReference,\n\
+  sync: implementationSync,\n\
+  handler: implementationHandler,\n\
+  callable: implementationCallable,\n\
+  reqArrays: requireDelegateArrays,\n\
+  reqStructs: requireDelegateStructs,\n\
+  project: projectDelegateValues,\n\
+  descriptor: createImplementationDescriptor,\n\
+  implement: implementInterface,\n\
+  fromOwner: fromImplementationOwner,\n\
+});\n";
 
 pub fn lifetime_module_dts(runtime_import: &str) -> String {
     format!(

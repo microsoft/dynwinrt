@@ -12,6 +12,7 @@ pub mod com;
 mod composition;
 mod ibuffer;
 mod interfaces;
+mod interop;
 mod memory_buffer;
 mod native_call;
 mod native_callback;
@@ -71,6 +72,11 @@ pub use crate::element_factory::{
     create_element_factory_value,
 };
 pub use crate::ibuffer::{IBufferLease, acquire_ibuffer_lease, copy_from_ibuffer, copy_to_ibuffer};
+pub use crate::interop::{
+    IID_IINITIALIZE_WITH_WINDOW, get_display_id_from_monitor, get_icon_from_icon_id,
+    get_icon_id_from_icon, get_monitor_from_display_id, get_window_from_window_id,
+    get_window_id_from_window, initialize_with_window,
+};
 pub use crate::memory_buffer::{
     IID_ICLOSABLE, IID_IMEMORY_BUFFER, IID_IMEMORY_BUFFER_BYTE_ACCESS,
     IID_IMEMORY_BUFFER_REFERENCE, MemoryBufferLease, acquire_memory_buffer_lease,
@@ -91,8 +97,9 @@ pub use crate::roapi::{
 pub use crate::signature::{InterfaceSignature, MethodSignature};
 pub use crate::value::{ArrayOfIUnknownData, AsyncInfo, WinRTValue};
 pub use crate::winapp::{
-    WinAppSdkBootstrapOptions, WinAppSdkContext, has_package_identity,
-    initialize as initialize_winappsdk_with_options, initialize_winappsdk,
+    WinAppSdkBootstrapOptions, WinAppSdkContext, WinAppSdkGuard, WinAppSdkInitializeOptions,
+    has_package_identity, initialize as initialize_winappsdk_with_options, initialize_winappsdk,
+    pack_package_version, parse_package_version, shutdown_winappsdk, winappsdk_resource_pri_path,
 };
 pub use crate::winrt_implementation::{
     WinRtImplementation, WinRtImplementationCallback, WinRtImplementationPlan,

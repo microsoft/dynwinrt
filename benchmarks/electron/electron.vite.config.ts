@@ -10,7 +10,7 @@ export default defineConfig({
     plugins: [externalizeDepsPlugin()],
     build: {
       rollupOptions: {
-        external: [/^@microsoft\/dynwinrt(?:\/com)?$/, /\.node$/]
+        external: [/^@microsoft\/dynwinrt(?:\/.*)?$/, /\.node$/]
       }
     }
   },

@@ -152,6 +152,7 @@ fn render_esm(file: &ProjectedFile) -> String {
         "projectOwnedDelegate",
         "projectOwnedDelegateArray",
         "isTypedArray",
+        "impl",
     ] {
         if body.contains(&ref_marker(symbol)) && !lifetime.contains(&symbol) {
             lifetime.push(symbol);
@@ -224,6 +225,7 @@ fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
         "projectOwnedDelegate",
         "projectOwnedDelegateArray",
         "isTypedArray",
+        "impl",
     ] {
         if body.contains(&ref_marker(symbol)) && !lifetime.contains(&symbol) {
             lifetime.push(symbol);
