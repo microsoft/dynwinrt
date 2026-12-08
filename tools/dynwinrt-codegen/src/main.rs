@@ -872,6 +872,7 @@ fn run() -> Result<(), String> {
                     }
                     let com_output_dir = output_dir.join("com");
                     let mut unsafe_metadata = None;
+                    let com_session = com_metadata::ComMetadataSession::open(&winmd);
 
                     // Project every requested COM interface into memory FIRST,
                     // before writing anything. A later interface's projection
@@ -886,7 +887,7 @@ fn run() -> Result<(), String> {
                     if native_audio_completion {
                         let out = com::generate_audio_completion_files_with_session(
                             &winmd,
-                            metadata_session.as_ref(),
+                            com_session.as_ref(),
                         )?;
                         let module = com::canonical_module_path(
                             com_metadata::completion::AUDIO_NAMESPACE,
@@ -915,7 +916,7 @@ fn run() -> Result<(), String> {
                         match com::generate_com_interface_files_with_session(
                             com_iface,
                             &winmd,
-                            metadata_session.as_ref(),
+                            com_session.as_ref(),
                         ) {
                             Ok(out) => {
                                 let module = com::canonical_module_path(
@@ -1008,7 +1009,7 @@ fn run() -> Result<(), String> {
                         let out = com::generate_com_coclass_files_with_session(
                             coclass,
                             &winmd,
-                            metadata_session.as_ref(),
+                            com_session.as_ref(),
                         )
                         .map_err(|e| {
                             format!(

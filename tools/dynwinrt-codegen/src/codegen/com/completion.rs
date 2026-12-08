@@ -167,9 +167,15 @@ pub fn generate_audio_completion_files(winmd_paths: &str) -> Result<ComGenerated
 
 pub fn generate_audio_completion_files_with_session(
     winmd_paths: &str,
-    session: Option<&crate::meta::MetadataSession>,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<ComGeneratedOutput, String> {
-    let facts = if let Some(session) = session {
+    let owned_session = if session.is_none() && !winmd_paths.is_empty() {
+        crate::com_metadata::ComMetadataSession::open(winmd_paths)
+    } else {
+        None
+    };
+    let effective_session = session.or(owned_session.as_ref());
+    let facts = if let Some(session) = effective_session {
         parse_audio_completion_with_session(session)?
     } else {
         parse_audio_completion(winmd_paths)?
@@ -181,7 +187,11 @@ pub fn generate_audio_completion_files_with_session(
     // supported result type must not become a safe entry point.
     let mut extras = std::collections::BTreeMap::new();
     for target in &facts.targets {
-        let files = super::generate_com_interface_files_with_session(target, winmd_paths, session)?;
+        let files = super::generate_com_interface_files_with_session(
+            target,
+            winmd_paths,
+            effective_session,
+        )?;
         let module =
             super::canonical_module_path(&target.interface.namespace, &target.interface.name)?;
         extras.insert(format!("{module}.js"), files.js);

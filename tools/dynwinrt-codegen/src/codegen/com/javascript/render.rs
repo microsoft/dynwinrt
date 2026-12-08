@@ -262,7 +262,7 @@ fn render_coclass_files(
         com_runtime_import_name_for_module(namespace)
     ));
     js.push_str(&format!(
-        "import {{ _OWNED, _castAndBind, _registerComClass }} from '{helper_import}';\n"
+        "import {{ _coCreateOwned, _abortPendingOwned, _fromNativeCast, _registerComClass }} from '{helper_import}';\n"
     ));
     js.push_str(&format!(
         "import {{ {}, IID_{} }} from '{}';\n\n",
@@ -274,11 +274,11 @@ fn render_coclass_files(
         primary_interface.name
     ));
     js.push_str(&format!(
-        "    constructor() {{\n        super(DynCom.coCreateInstance(CLSID_{name}, IID_{}), _OWNED);\n    }}\n",
+        "    constructor() {{\n        const obj = _coCreateOwned(CLSID_{name}, IID_{});\n        try {{\n            super(obj);\n        }} catch (error) {{\n            _abortPendingOwned(obj);\n            throw error;\n        }}\n    }}\n",
         primary_interface.name
     ));
     js.push_str(&format!(
-        "    static _fromNative(obj) {{\n        return Object.assign(Object.create({name}.prototype), {{ _obj: _castAndBind(obj, IID_{}) }});\n    }}\n",
+        "    static _fromNative(obj) {{\n        return _fromNativeCast({name}, obj, IID_{});\n    }}\n",
         primary_interface.name
     ));
     js.push_str(
@@ -426,10 +426,8 @@ fn render_js(
         com_runtime_import_name_for_module(&meta.namespace)
     ));
     let mut helper_imports = vec![
-        "_OWNED",
-        "_bindComObjectOrRelease",
-        "_castAndBind",
-        "_wrapOwned",
+        "_claimOwnedOrCast",
+        "_fromNativeCast",
         "_registerComClass",
         "_createLazyInterface",
     ];
@@ -583,11 +581,11 @@ fn render_js(
     out.push_str(&format!("export class {} {{\n", meta.name));
     out.push_str(&format!("    static IID = IID_{};\n", meta.name));
     out.push_str(&format!(
-        "    _obj;\n    constructor(obj, _token) {{\n        this._obj = _token === _OWNED ? _bindComObjectOrRelease(obj) : _castAndBind(obj, IID_{});\n    }}\n",
+        "    _obj;\n    constructor(obj) {{\n        this._obj = _claimOwnedOrCast(obj, IID_{});\n    }}\n",
         meta.name
     ));
     out.push_str(&format!(
-        "    static _fromNative(obj) {{ return _wrapOwned({0}.prototype, obj.cast(IID_{0})); }}\n",
+        "    static _fromNative(obj) {{ return _fromNativeCast({0}, obj, IID_{0}); }}\n",
         meta.name,
     ));
     if meta.sink.is_some() {
@@ -631,7 +629,7 @@ fn render_js(
         } => {
             let full = format!("{class_namespace}.{class_name}");
             out.push_str(&format!("    /** Create a new `{}` by activating the `{full}` factory and QI'ing to the interop.\n     * `initializeCom()` must be called once (e.g. at process startup) before this is used. */\n", meta.name));
-            out.push_str(&format!("    static create() {{\n        const factory = DynWinRtValue.activationFactory('{full}');\n        try {{\n            return _wrapOwned({0}.prototype, factory.cast(IID_{0}));\n        }} finally {{\n            factory.release();\n        }}\n    }}\n", meta.name));
+            out.push_str(&format!("    static create() {{\n        const factory = DynWinRtValue.activationFactory('{full}');\n        try {{\n            return _fromNativeCast({0}, factory, IID_{0});\n        }} finally {{\n            factory.release();\n        }}\n    }}\n", meta.name));
         }
     }
     let mut emitted_groups = std::collections::HashSet::new();

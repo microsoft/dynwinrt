@@ -44,9 +44,9 @@ pub struct Stage2Coverage {
 
 pub fn measure_stage2_coverage(winmd_paths: &str) -> Result<Stage2Coverage, String> {
     let metadata = metadata_set_identity_for_paths(winmd_paths)?;
-    let session = crate::meta::MetadataSession::open(winmd_paths)
+    let session = crate::com_metadata::ComMetadataSession::open(winmd_paths)
         .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd_paths}"))?;
-    let mut interfaces = crate::com_metadata::parse_all_com_interfaces_with_session(&session)
+    let mut interfaces = crate::com_metadata::parse_all_com_interfaces_with_com_session(&session)
         .into_iter()
         .filter(|interface| {
             (interface.is_iunknown_rooted || interface.interface.name.ends_with("Interop"))

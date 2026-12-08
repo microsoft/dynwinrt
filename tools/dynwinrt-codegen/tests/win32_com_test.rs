@@ -1345,10 +1345,10 @@ fn taskbarlist_coclass_generates_newable_class_and_interface_views() {
     assert!(out.js.contains("class TaskbarList extends ITaskbarList4"));
     assert!(out.js.contains("exports.TaskbarList = TaskbarList;"));
     assert!(
-        out.js.contains(
-            "super(DynCom.coCreateInstance(CLSID_TaskbarList, IID_ITaskbarList4), _OWNED)"
-        )
+        out.js
+            .contains("const obj = _coCreateOwned(CLSID_TaskbarList, IID_ITaskbarList4);")
     );
+    assert!(out.js.contains("_abortPendingOwned(obj);"));
     assert!(out.js.contains("as(InterfaceClass)"));
     assert!(out.js.contains("DynCom.tryCast"));
     assert!(out.dts.contains("constructor();"));
@@ -6832,8 +6832,9 @@ fn shell_link_coclass_resolves_unicode_interface_and_generates_wrapper() {
     assert!(out.js.contains("class ShellLink extends IShellLinkW"));
     assert!(
         out.js
-            .contains("super(DynCom.coCreateInstance(CLSID_ShellLink, IID_IShellLinkW), _OWNED)")
+            .contains("const obj = _coCreateOwned(CLSID_ShellLink, IID_IShellLinkW);")
     );
+    assert!(out.js.contains("_abortPendingOwned(obj);"));
     assert!(
         out.dts
             .contains("export declare class ShellLink extends IShellLinkW")
@@ -6898,9 +6899,17 @@ const fakeIface = {{
   addMethodAt() {{ return this; }},
   method() {{ return {{ invoke() {{ return 0; }} }}; }},
 }};
-function makeHandle() {{
+function makeHandle(supportedIid = null) {{
   return {{
-    cast() {{ castCount++; return makeHandle(); }},
+    cast(targetIid) {{
+      castCount++;
+      if (supportedIid !== null && targetIid !== supportedIid) {{
+        const err = new Error('0x80004002: E_NOINTERFACE');
+        err.hresult = -2147467262;
+        throw err;
+      }}
+      return makeHandle(supportedIid);
+    }},
     release() {{ releaseCount++; }},
   }};
 }}
@@ -6910,7 +6919,7 @@ const nativeRuntime = {{
   DynComMethodSig: function() {{ return signature; }},
   DynCom: new Proxy({{
     bindComObject() {{ if (failBind) throw new Error('bind-boom'); }},
-    coCreateInstance() {{ coCreateCount++; return makeHandle(); }},
+    coCreateInstance(_clsid, iid) {{ coCreateCount++; return makeHandle(iid); }},
     registerIUnknownInterface: () => fakeIface,
     createIUnknownSink(_iface, dispatch) {{ sinkDispatch = dispatch; return makeHandle(); }},
   }}, {{ get(target, name) {{ return target[name] ?? (() => ({{}})); }} }}),
@@ -6921,6 +6930,10 @@ vm.runInNewContext({runtime_js}, {{
   exports: comRuntime,
   require: (spec) => spec === 'node:util' ? require('node:util') : nativeRuntime,
 }});
+assert.equal(comRuntime._OWNED, undefined, '_com_runtime.js must not export an IID-bypass token');
+assert.equal(comRuntime._wrapOwned, undefined, '_com_runtime.js must not export unverified _wrapOwned');
+assert.equal(comRuntime._pendingOwnedIid, undefined, '_com_runtime.js must not expose pending WeakMap');
+
 const itb4 = {{}};
 vm.runInNewContext({iface_js}, {{
   exports: itb4,
@@ -6949,6 +6962,32 @@ assert.equal(castCount, 0, 'coclass constructor must not double-QI');
 assert.equal(typeof taskbar[Symbol.dispose], 'function');
 taskbar[Symbol.dispose]();
 assert.equal(releaseCount, 1, 'Symbol.dispose must release underlying COM handle');
+
+// 1b. If bindComObject throws inside coclass constructor, owned handle is released exactly once.
+coCreateCount = 0; castCount = 0; releaseCount = 0; failBind = true;
+assert.throws(() => new tb.TaskbarList(), /bind-boom/);
+assert.equal(coCreateCount, 1);
+assert.equal(castCount, 0);
+assert.equal(releaseCount, 1, 'coclass constructor failure must release owned handle exactly once');
+failBind = false;
+
+// 1c. ABI safety: forged 2nd arg OR _coCreateOwned with wrong IID MUST still QI and fail E_NOINTERFACE!
+castCount = 0;
+const wrongRaw = makeHandle('00000000-0000-0000-0000-000000000099');
+assert.throws(
+  () => new itb4.ITaskbarList4(wrongRaw, Symbol('dynwinrt.com.owned')),
+  /E_NOINTERFACE/,
+);
+assert.equal(castCount, 1, 'forged 2nd arg must still perform QueryInterface');
+
+castCount = 0;
+const wrongOwned = comRuntime._coCreateOwned('some-clsid', '00000000-0000-0000-0000-000000000099');
+assert.throws(
+  () => new itb4.ITaskbarList4(wrongOwned),
+  /E_NOINTERFACE/,
+);
+assert.equal(castCount, 1, '_coCreateOwned handle with mismatched IID must still perform QueryInterface');
+comRuntime._abortPendingOwned(wrongOwned);
 
 // 2. Interface constructor still casts external handles and releases on bindComObject failure.
 castCount = 0; releaseCount = 0; failBind = true;
@@ -6996,25 +7035,26 @@ assert.throws(
   {{ name: 'TypeError', message: /async\/generator/ }},
 );
 
-// 5. Rejected native Promise & custom thenable returned synchronously are observed before throwing.
-let customObserved = false;
+// 5. Rejected native Promise is observed before throwing; custom thenable .then() is NEVER invoked.
+let customThenCalled = false;
 ev.IFileDialogEvents.implement({{
   ...baseHandlers,
   onFileOk() {{ return Promise.reject(new Error('rejected-native-promise')); }},
   onFolderChange() {{
     return {{
-      then(_onFulfilled, onRejected) {{
-        customObserved = typeof onRejected === 'function';
+      then() {{
+        customThenCalled = true;
+        return Promise.reject(new Error('must-not-create-unhandled-promise'));
       }},
     }};
   }},
 }});
 assert.throws(() => sinkDispatch(3, {{}}), /must return synchronously/);
 assert.throws(() => sinkDispatch(5, {{}}), /must return synchronously/);
-assert.equal(customObserved, true, 'custom thenable rejection handler must be attached before throwing');
+assert.equal(customThenCalled, false, 'custom thenable .then() must never be invoked');
 
 setImmediate(() => {{
-  assert.equal(unhandled, 0, 'rejected Promise returned by sink handler must not trigger unhandledRejection');
+  assert.equal(unhandled, 0, 'neither native rejected Promise nor custom thenable may trigger unhandledRejection');
 }});
 "#,
         runtime_js = serde_json::to_string(runtime_js).unwrap(),

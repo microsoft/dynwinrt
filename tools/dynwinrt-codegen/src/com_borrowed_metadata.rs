@@ -113,38 +113,23 @@ pub(crate) fn catalog_entries(meta: &ComInterfaceMeta) -> Vec<ExactRegistryEntry
         .collect()
 }
 
-fn cached_file_sha256(path: &str) -> Option<String> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<
-            std::collections::HashMap<(String, u64, Option<std::time::SystemTime>), String>,
-        >,
-    > = std::sync::OnceLock::new();
-    let file_path = std::path::Path::new(path);
-    let metadata = std::fs::metadata(file_path).ok()?;
-    let canonical = file_path
-        .canonicalize()
-        .map(|canonical| canonical.to_string_lossy().to_string())
-        .unwrap_or_else(|_| path.to_string());
-    let key = (canonical, metadata.len(), metadata.modified().ok());
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(hash) = guard.get(&key)
-    {
-        return Some(hash.clone());
+pub fn require_session_metadata_hash(session: &super::ComMetadataSession) -> Result<(), String> {
+    if session.has_sha256(METADATA_SHA256) {
+        Ok(())
+    } else {
+        Err("Borrowed-copy plans require the pinned Win32Metadata 71.0.14-preview SHA256".into())
     }
-    let bytes = std::fs::read(file_path).ok()?;
-    let hash = format!("{:X}", Sha256::digest(bytes));
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(key, hash.clone());
-    }
-    Some(hash)
 }
 
 pub fn require_metadata_hash(paths: &str) -> Result<(), String> {
     let matching = paths
         .split(';')
         .filter(|path| !path.trim().is_empty())
-        .any(|path| cached_file_sha256(path).is_some_and(|hash| hash == METADATA_SHA256));
+        .any(|path| {
+            std::fs::read(path)
+                .ok()
+                .is_some_and(|bytes| format!("{:X}", Sha256::digest(bytes)) == METADATA_SHA256)
+        });
     if matching {
         Ok(())
     } else {

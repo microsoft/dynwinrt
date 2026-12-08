@@ -14,8 +14,6 @@ use super::super::ir::{
     ProjectedComParam, ProjectedComResult, ProjectedEnumValue, ResultConversion, ResultSource,
     StringBufferPlan, StringEncoding, UnsupportedComType,
 };
-use super::super::javascript::naming::camel_case;
-use super::super::javascript::overloads::dispatch_shape;
 use super::interop::resolve_projected_default_iid;
 use super::legacy_types::{
     is_scalar_in_out, is_supported_direct_return, project_enum_underlying, project_type,
@@ -24,7 +22,7 @@ use super::legacy_types::{
 fn project_legacy_interface(
     meta: &ComInterfaceMeta,
     winmd_paths: &str,
-    session: Option<&crate::meta::MetadataSession>,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<ProjectedComInterface, String> {
     let interop_target = detect_interop_target(meta, winmd_paths, session)?;
     let methods = meta
@@ -33,7 +31,6 @@ fn project_legacy_interface(
         .iter()
         .map(|method| project_method(meta, method, interop_target.as_ref()))
         .collect::<Result<Vec<_>, _>>()?;
-    validate_legacy_js_overloads(&methods, &meta.interface.name)?;
     let activation = if let Some((class_name, class_namespace, target_iid)) = interop_target {
         ActivationPlan::WinRtFactory {
             class_name,
@@ -94,7 +91,7 @@ fn project_legacy_interface(
 pub(super) fn diagnostic_preflight(
     meta: &ComInterfaceMeta,
     winmd_paths: &str,
-    session: Option<&crate::meta::MetadataSession>,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<(), String> {
     project_legacy_interface(meta, winmd_paths, session).map(drop)
 }
@@ -105,125 +102,6 @@ pub(in crate::codegen::com) fn project_com_interface_for_test(
     winmd_paths: &str,
 ) -> Result<ProjectedComInterface, String> {
     project_legacy_interface(meta, winmd_paths, None)
-}
-
-/// Counts the JS-surfaced ("input" direction) parameters of a method — this
-/// is the argument count a caller actually sees and the value overload
-/// dispatch bucketing keys off of.
-fn input_arity(method: &ProjectedComMethod) -> usize {
-    method
-        .params
-        .iter()
-        .filter(|param| param.direction.is_input())
-        .count()
-}
-
-/// Groups same-name COM methods (real, metadata-driven overloads — e.g.
-/// `IDCompositionEffectGroup::SetOpacity(float)` vs
-/// `SetOpacity(IDCompositionAnimation*)`) into a single public JS method with
-/// a validated runtime dispatcher, per the classic-COM-ABI skill's mandate to
-/// resolve overloads in the projected IR rather than with renderer
-/// heuristics.
-///
-/// Grouping never merges methods by *name* alone: it computes, for every
-/// group with more than one member, whether the members are safely
-/// distinguishable at a call site (same-arity siblings must have one
-/// parameter position with mutually distinct, unambiguous JS dispatch
-/// shapes). If they cannot be safely distinguished, this fails closed with a
-/// diagnostic naming the interface, method, and reason, rather than silently
-/// keeping only the last-declared overload (the pre-existing bug) or
-/// guessing at a heuristic disambiguation.
-fn validate_legacy_js_overloads(
-    methods: &[ProjectedComMethod],
-    interface_name: &str,
-) -> Result<(), String> {
-    let mut order: Vec<String> = Vec::new();
-    let mut groups: std::collections::HashMap<String, Vec<usize>> =
-        std::collections::HashMap::new();
-    for (index, method) in methods.iter().enumerate() {
-        let name = camel_case(&method.name);
-        groups
-            .entry(name.clone())
-            .or_insert_with(|| {
-                order.push(name);
-                Vec::new()
-            })
-            .push(index);
-    }
-
-    for name in &order {
-        let indices = &groups[name];
-        if indices.len() < 2 {
-            continue;
-        }
-        for &index in indices {
-            let method = &methods[index];
-            if method.kind != ProjectedComMethodKind::Normal {
-                return Err(format!(
-                    "{interface_name}.{name}: cannot project {} overloads sharing the name `{name}` \
-                     because at least one is a synthesized/dynamic-IID method, which is not a \
-                     safely dispatchable JS shape",
-                    indices.len()
-                ));
-            }
-            if method.string_buffer.is_some() {
-                return Err(format!(
-                    "{interface_name}.{name}: cannot project {} overloads sharing the name `{name}` \
-                     because at least one uses a caller-allocated string buffer, which is not a \
-                     safely dispatchable JS shape",
-                    indices.len()
-                ));
-            }
-        }
-
-        let mut arity_buckets: std::collections::BTreeMap<usize, Vec<usize>> =
-            std::collections::BTreeMap::new();
-        for &index in indices {
-            arity_buckets
-                .entry(input_arity(&methods[index]))
-                .or_default()
-                .push(index);
-        }
-
-        for (arity, bucket) in arity_buckets {
-            if bucket.len() == 1 {
-                continue;
-            }
-            let key_param_index = (0..arity).find(|&key_index| {
-                let mut seen = Vec::new();
-                bucket.iter().all(|&index| {
-                    let (_, param) = input_params_of(&methods[index])[key_index];
-                    match dispatch_shape(&param.typ) {
-                        Some(shape) if !seen.contains(&shape) => {
-                            seen.push(shape);
-                            true
-                        }
-                        _ => false,
-                    }
-                })
-            });
-            let Some(key_param_index) = key_param_index else {
-                return Err(format!(
-                    "{interface_name}.{name}: {} overloads share arity {arity} but no parameter \
-                     position has mutually distinguishable JS shapes (arity/type/category); \
-                     overload dispatch cannot be safely generated",
-                    bucket.len()
-                ));
-            };
-            let _ = key_param_index;
-        }
-    }
-
-    Ok(())
-}
-
-fn input_params_of(method: &ProjectedComMethod) -> Vec<(usize, &ProjectedComParam)> {
-    method
-        .params
-        .iter()
-        .enumerate()
-        .filter(|(_, param)| param.direction.is_input())
-        .collect()
 }
 
 fn project_method(
@@ -735,7 +613,7 @@ fn dynamic_iid_param_indices(method: &MethodMeta) -> Option<(usize, usize)> {
 fn detect_interop_target(
     meta: &ComInterfaceMeta,
     winmd_paths: &str,
-    session: Option<&crate::meta::MetadataSession>,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<Option<(String, String, String)>, String> {
     if !meta.interface.name.ends_with("Interop")
         || !meta.interface.methods.iter().any(|method| {

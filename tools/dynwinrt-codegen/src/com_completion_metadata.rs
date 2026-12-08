@@ -63,13 +63,13 @@ pub struct AudioCompletionFacts {
 }
 
 pub fn parse_audio_completion(winmd_paths: &str) -> Result<AudioCompletionFacts, String> {
-    let index =
-        load_cached_index(winmd_paths).ok_or("Cannot load metadata for native audio completion")?;
-    parse_audio_completion_from_index(&index)
+    let session = ComMetadataSession::open(winmd_paths)
+        .ok_or("Cannot load metadata for native audio completion")?;
+    parse_audio_completion_from_index(session.index())
 }
 
 pub fn parse_audio_completion_with_session(
-    session: &crate::meta::MetadataSession,
+    session: &ComMetadataSession,
 ) -> Result<AudioCompletionFacts, String> {
     parse_audio_completion_from_index(session.index())
 }

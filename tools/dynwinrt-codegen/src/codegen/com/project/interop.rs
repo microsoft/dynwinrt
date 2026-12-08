@@ -3,17 +3,17 @@
 
 pub(super) fn resolve_projected_default_iid(
     winmd_paths: &str,
-    session: Option<&crate::meta::MetadataSession>,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
     simple_class_name: &str,
 ) -> Option<(String, String, String)> {
     if let Some(session) = session {
-        if let Some(result) = crate::com_metadata::find_runtime_class_default_iid_with_session(
+        return crate::com_metadata::find_runtime_class_default_iid_with_com_session(
             session,
+            winmd_paths,
             simple_class_name,
-        ) {
-            return Some(result);
-        }
-    } else if !winmd_paths.is_empty() {
+        );
+    }
+    if !winmd_paths.is_empty() {
         if let Some(result) =
             crate::com_metadata::find_runtime_class_default_iid(winmd_paths, simple_class_name)
         {

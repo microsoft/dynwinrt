@@ -557,7 +557,13 @@ pub fn generate_capability_report(
 ) -> Result<CapabilityReport, String> {
     let bytes =
         fs::read(winmd).map_err(|error| format!("Failed to read {}: {error}", winmd.display()))?;
-    let hash = format!("{:X}", Sha256::digest(&bytes));
+    let (session, hash) = crate::com_metadata::ComMetadataSession::from_single_bytes(bytes)
+        .ok_or_else(|| {
+            format!(
+                "Failed to load Classic COM metadata from {}",
+                winmd.display()
+            )
+        })?;
     if hash != OFFICIAL_METADATA_SHA256 {
         return Err(format!(
             "Windows.Win32.winmd SHA-256 mismatch: expected {OFFICIAL_METADATA_SHA256}, found {hash}"
@@ -566,13 +572,7 @@ pub fn generate_capability_report(
     let winmd_text = winmd
         .to_str()
         .ok_or_else(|| "Windows.Win32.winmd path is not valid UTF-8".to_string())?;
-    let session = crate::meta::MetadataSession::open(winmd_text).ok_or_else(|| {
-        format!(
-            "Failed to load Classic COM metadata from {}",
-            winmd.display()
-        )
-    })?;
-    let interfaces = crate::com_metadata::parse_all_com_interfaces_with_session(&session);
+    let interfaces = crate::com_metadata::parse_all_com_interfaces_with_com_session(&session);
     let parsed_interface_identities = interfaces.len();
     let typedefs = super::typedef_inventory::read_typedefs(winmd)?;
     let addressable_type_definitions = session.index().all().count();
@@ -620,7 +620,7 @@ fn interface_identity(interface: &ComInterfaceMeta) -> String {
 fn build_report(
     interfaces: &[ComInterfaceMeta],
     winmd: &str,
-    session: Option<&crate::meta::MetadataSession>,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
     metadata: MetadataIdentity,
     parsed_interface_identities: usize,
     typedefs: Vec<super::typedef_inventory::TypeDefRecord>,
@@ -4608,7 +4608,7 @@ mod tests {
                     .contains(&"missing_interface_replacement_contract".into())
             );
         }
-        let session = crate::meta::MetadataSession::open(&winmd).unwrap();
+        let session = crate::com_metadata::ComMetadataSession::open(&winmd).unwrap();
         let report = build_report(
             &interfaces,
             &winmd,

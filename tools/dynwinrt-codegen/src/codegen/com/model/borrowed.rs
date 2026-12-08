@@ -13,12 +13,16 @@ pub(in crate::codegen::com) struct ValidatedStorage {
 pub(in crate::codegen::com) fn validate(
     meta: &ComInterfaceMeta,
     paths: &str,
-    session: Option<&crate::meta::MetadataSession>,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<Option<ValidatedStorage>, String> {
     if !evidence::is_audio_context(meta) && !evidence::is_bounded_copy(meta) {
         return Ok(None);
     }
-    evidence::require_metadata_hash(paths)?;
+    if let Some(session) = session {
+        evidence::require_session_metadata_hash(session)?;
+    } else {
+        evidence::require_metadata_hash(paths)?;
+    }
     evidence::validate_interface(meta)?;
     let mut dependencies = crate::com_metadata::collect_evidence_dependencies(meta);
     let effects = meta
@@ -44,7 +48,7 @@ pub(in crate::codegen::com) fn validate(
         for identity in &copy.dependencies {
             let record = registry().interface(identity)?;
             let dependency = if let Some(session) = session {
-                crate::com_metadata::parse_com_interface_with_session(
+                crate::com_metadata::parse_com_interface_with_com_session(
                     session,
                     &record.namespace,
                     &record.name,

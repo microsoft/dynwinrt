@@ -74,7 +74,7 @@ pub fn generate_com_interface_files(
 pub fn generate_com_interface_files_with_session(
     meta: &ComInterfaceMeta,
     winmd_paths: &str,
-    session: Option<&crate::meta::MetadataSession>,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<ComGeneratedOutput, String> {
     javascript::generate_com_interface_files_with_session(meta, winmd_paths, session)
 }
@@ -90,7 +90,7 @@ pub fn generate_complete_com_interface_files(
 pub fn generate_complete_com_interface_files_with_session(
     meta: &ComInterfaceMeta,
     winmd_paths: &str,
-    session: Option<&crate::meta::MetadataSession>,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<ComGeneratedOutput, String> {
     let output = generate_com_interface_files_with_session(meta, winmd_paths, session)?;
     if crate::com_metadata::borrowed::is_copy_only(meta) {
@@ -109,7 +109,7 @@ pub(in crate::codegen::com) struct SafeInterfaceEvaluation {
 pub(in crate::codegen::com) fn evaluate_complete_js_interface(
     meta: &ComInterfaceMeta,
     winmd_paths: &str,
-    session: Option<&crate::meta::MetadataSession>,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<SafeInterfaceEvaluation, String> {
     let projected = project::project_com_interface_with_session(meta, winmd_paths, session)?;
     let _output = javascript::render_projected_interface_closure(&projected, winmd_paths, session)?;
@@ -164,7 +164,7 @@ pub fn generate_com_coclass_files(
 pub fn generate_com_coclass_files_with_session(
     meta: &ComCoclassMeta,
     winmd_paths: &str,
-    session: Option<&crate::meta::MetadataSession>,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<ComGeneratedOutput, String> {
     javascript::generate_com_coclass_files_with_session(meta, winmd_paths, session)
 }

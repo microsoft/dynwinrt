@@ -64,10 +64,12 @@ fn renderer_api_accepts_only_projected_ir() {
             .dts
             .contains("export declare const IID_ITest: WinGuid;")
     );
-    assert!(output.js.contains("_castAndBind(obj, IID_ITest)"));
-    assert!(output.js.contains(
-        "static _fromNative(obj) { return _wrapOwned(ITest.prototype, obj.cast(IID_ITest)); }"
-    ));
+    assert!(output.js.contains("_claimOwnedOrCast(obj, IID_ITest)"));
+    assert!(
+        output
+            .js
+            .contains("static _fromNative(obj) { return _fromNativeCast(ITest, obj, IID_ITest); }")
+    );
     assert!(output.js.contains("_registerComClass(ITest, IID_ITest);"));
     assert!(
         output
@@ -82,6 +84,9 @@ fn renderer_api_accepts_only_projected_ir() {
         .expect("_com_runtime.js must be emitted");
     assert!(runtime_js.contains("DynCom.bindComObject"));
     assert!(runtime_js.contains("Symbol.dispose"));
+    assert!(!runtime_js.contains("exports._OWNED"));
+    assert!(!runtime_js.contains("exports._wrapOwned"));
+    assert!(!runtime_js.contains("exports._pendingOwnedIid"));
 }
 
 #[test]
@@ -1432,11 +1437,8 @@ fn coclass_renderer_uses_new_and_runtime_query_interface_views() {
     );
     assert!(output.js.contains("exports.Test = Test;"));
     assert!(output.js.contains("constructor()"));
-    assert!(
-        output
-            .js
-            .contains("DynCom.coCreateInstance(CLSID_Test, IID_ITest4)")
-    );
+    assert!(output.js.contains("_coCreateOwned(CLSID_Test, IID_ITest4)"));
+    assert!(output.js.contains("_abortPendingOwned(obj)"));
     assert!(output.js.contains("as(InterfaceClass)"));
     assert!(output.js.contains("DynCom.tryCast"));
     assert!(
@@ -2479,7 +2481,7 @@ fn generated_interface_exposes_release_iid_and_protected_constructor() {
         ".d.ts must make the interface non-publicly constructible while allowing generated coclass subclasses:\n{}",
         dts
     );
-    assert!(js.contains("_wrapOwned(IHasOut.prototype, obj.cast(IID_IHasOut))"));
+    assert!(js.contains("_fromNativeCast(IHasOut, obj, IID_IHasOut)"));
 }
 
 #[test]

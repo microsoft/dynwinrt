@@ -49,7 +49,7 @@ pub(super) fn project_com_interface(
 pub(super) fn project_com_interface_with_session(
     meta: &ComInterfaceMeta,
     winmd_paths: &str,
-    session: Option<&crate::meta::MetadataSession>,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<ProjectedComInterface, String> {
     let storage = model::borrowed::validate(meta, winmd_paths, session)?
         .map(borrowed::project)
@@ -112,7 +112,7 @@ pub(super) fn project_com_reference_interface(
 fn project_validated_interface(
     validated: &ValidatedComInterface<'_>,
     winmd_paths: &str,
-    session: Option<&crate::meta::MetadataSession>,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<ProjectedComInterface, String> {
     let meta = validated.metadata();
     let semantic = validated.semantic();
@@ -562,7 +562,7 @@ fn insert_surface_name(
 fn diagnostic_compatibility(
     meta: &ComInterfaceMeta,
     winmd_paths: &str,
-    session: Option<&crate::meta::MetadataSession>,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
     semantic_error: String,
 ) -> String {
     if semantic_error.contains("BIND_OPTS requires cbStruct")
@@ -594,7 +594,7 @@ fn diagnostic_compatibility(
 pub(super) fn project_com_coclass_with_session(
     meta: &ComCoclassMeta,
     winmd_paths: &str,
-    session: Option<&crate::meta::MetadataSession>,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<ProjectedComCoclass, String> {
     let validated_coclass = model::validate_coclass(meta)?;
     let meta = validated_coclass.metadata();
@@ -3058,7 +3058,7 @@ fn result_conversion(
 fn detect_interop_target(
     validated: &ValidatedComInterface<'_>,
     winmd_paths: &str,
-    session: Option<&crate::meta::MetadataSession>,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<Option<(String, String, String)>, String> {
     let meta = validated.metadata();
     if !meta.interface.name.ends_with("Interop")
