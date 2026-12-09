@@ -784,4 +784,51 @@ test('toWinrtObject and unboxObject round-trip all 37 PropertyTypes with strict 
   t.throws(() => toWinrtObject(own(t, DynWinRtValue.i32(1))), { message: /non-object/ })
 })
 
+test('DynWinRtValue.getRuntimeClassName and .unbox() / unboxObject(WinRtObject) behave safely', (t) => {
+  // Real WinRT instance returns its exact runtime class name.
+  const uriFactoryIid = WinGuid.parse('44a9796f-723e-4fdf-a218-033e75b0c084')
+  const createUri = DynWinRtType.registerInterface('IUriRuntimeClassFactoryClassNameTest', uriFactoryIid)
+    .addMethod('CreateUri', new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.object()))
+    .method(6)
+  const uriFactory = own(t, DynWinRtValue.activationFactory('Windows.Foundation.Uri'))
+  const uriFactoryView = own(t, uriFactory.cast(uriFactoryIid))
+  const uri = own(t, createUri.invoke(uriFactoryView, [own(t, DynWinRtValue.hstring('https://example.com'))]))
+  t.is(uri.getRuntimeClassName(), 'Windows.Foundation.Uri')
+
+  // Scalars, null, arrays, structs, and non-IInspectable delegates return null cleanly without throwing.
+  t.is(own(t, DynWinRtValue.nullValue()).getRuntimeClassName(), null)
+  t.is(own(t, DynWinRtValue.i32(7)).getRuntimeClassName(), null)
+  t.is(own(t, DynWinRtValue.hstring('hi')).getRuntimeClassName(), null)
+  t.is(own(t, DynWinRtArray.fromI32Values([1, 2]).toValue()).getRuntimeClassName(), null)
+
+  // Released value holds Null and returns null cleanly.
+  const transient = createUri.invoke(uriFactoryView, [own(t, DynWinRtValue.hstring('https://example.com/temp'))])
+  t.is(transient.getRuntimeClassName(), 'Windows.Foundation.Uri')
+  transient.release()
+  t.is(transient.getRuntimeClassName(), null)
+
+  // DynWinRtValue.prototype.unbox() mirrors unboxObject() and borrows `this`.
+  const boxedInt = own(t, toWinrtObject(123, PropertyType.Int32))
+  t.is(boxedInt.unbox(), 123)
+  const preserved = boxedInt.unbox({ preserveType: true })
+  t.true(isTypedPropertyValue(preserved))
+  t.is((preserved as WinRtPropertyValue).propertyType, PropertyType.Int32)
+  t.is((preserved as WinRtPropertyValue).value, 123)
+  t.is(boxedInt.isNull(), false)
+
+  // Non-IPropertyValue returns `this` unchanged; Null returns null.
+  t.is(uri.unbox(), uri)
+  t.is(own(t, DynWinRtValue.nullValue()).unbox(), null)
+
+  // unboxObject(WinRtObject) returns already-projected non-IPropertyValue wrappers unchanged,
+  // and unboxes IPropertyValue wrappers cleanly.
+  const projectedUri = { _obj: uri }
+  t.is(unboxObject(projectedUri), projectedUri)
+  const projectedPropVal = { _obj: boxedInt }
+  t.is(unboxObject(projectedPropVal), 123)
+  const projectedNull = { _obj: own(t, DynWinRtValue.nullValue()) }
+  t.is(unboxObject(projectedNull), null)
+})
+
+
 

@@ -745,43 +745,61 @@ createProjectedLifetimeScope()` / `await using scope =
 createProjectedLifetimeScope()` via `[Symbol.dispose]()` /
 `[Symbol.asyncDispose]()`), for example before the native window and XAML core
 are destroyed. Active scopes retain projected native values strongly for
-deterministic LIFO release; `releaseProjected()` removes an individually
-released wrapper from its scope. Projects that never create a scope do not
-retain projected values. Direct runtime users can release an individual
+deterministic LIFO release; `releaseProjected(...values)` accepts one or more
+`WinRtObject` wrappers, raw `DynWinRtValue` handles, or `null`/`undefined`
+(skipping `null`/`undefined` cleanly), releases each handle, and removes
+released wrappers from any active scope. Projects that never create a scope do
+not retain projected values. Direct runtime users can also release an individual
 `DynWinRtValue` with `value.release()`.
-`projectAs(value, Type)` is the public conversion for APIs whose metadata
-returns `Object`/`IInspectable` even though the application knows the concrete
-runtime class or interface. It accepts either a raw projected value or an
-existing wrapper, borrows the input, and creates a separately releasable
-projection:
 
-```js
+Generated `Object` (`IInspectable`) and unsealed base-class returns
+automatically project to the concrete generated runtime class via
+`IInspectable::GetRuntimeClassName()` (backed by the generated lazy
+`_runtime_classes.js` registry), consuming temporary raw handles and tracking
+the concrete wrapper in the active `ProjectedLifetimeScope`. Boxed
+`IPropertyValue` payloads and classes outside the generated package remain raw
+`DynWinRtValue` handles so `.unbox()` / `unboxObject()` keep lossless
+round-tripping. Sealed classes (`Uri`, `StorageFile`, etc.) skip
+`GetRuntimeClassName()` for zero overhead. Pass `--raw-object-returns`
+(deprecated) to `dynwinrt-codegen generate` if migrating legacy code that calls
+`.release()` directly on `Object` returns.
+
+```ts
 import {
+  Button,
   IStringable,
-  projectAs,
   StackPanel,
   XamlReader,
+  projectAs,
+  releaseProjected,
 } from "./generated/index.mjs";
 
-const raw = XamlReader.load(xaml);
-if (raw === null) throw new Error("XamlReader returned no value");
-const panel = projectAs(raw, StackPanel);
+const panel = XamlReader.load(xaml) as StackPanel; // panel instanceof StackPanel === true
+const btn = panel.findName("ResetButton") as Button; // btn instanceof Button === true
 const stringable = projectAs(panel, IStringable);
+releaseProjected(stringable, btn, panel, null);
 ```
 
-Use `wrapper.as(InterfaceClass)` or `projectAs(value, InterfaceClass)` to query
-for a generated interface view, and `projectAs(raw, RuntimeClass)` when
-converting a raw value to a generated runtime class. A failed QueryInterface is
-reported as an error. Internal generated `_fromNative()` paths consume native
-return values; application code should use `projectAs()` instead.
+Use `wrapper.as(Type)`, `Type.from(value)`, or `projectAs(value, Type)` to
+explicitly cast/borrow a raw value or wrapper as a generated runtime class or
+interface view. A failed QueryInterface is reported as an error.
 
-### Explicit boxed-value boxing and unboxing
+### WinRT `Object` auto-boxing, `.unbox()`, and `objectValueView()`
 
-Generic WinRT `Object`/`IInspectable` positions remain native: generated `.d.ts`
-output positions return `DynWinRtValue | null`, and input positions accept
-`DynWinRtObjectInput` (`DynWinRtValue | DynWinRtObject | null`), rejecting raw
-JavaScript primitives at compile time. Convert explicitly with `toWinrtObject()`,
-`unboxObject()`, and opt-in live `objectValueView(map)`:
+Generated `Object`/`IInspectable` input positions (method parameters, property
+setters such as `button.content = 'Click me'`, `PropertySet.insert`, `Object[]`
+arrays, and constructors) accept `WinRtAutoBoxable` (`WinRtObject |
+DynWinRtValue | null`, `boolean`, `string`, `WinGuid`, `Date`, numeric
+`TypedArray`s except `Int8Array`, `WinRtPropertyValue`, and non-empty
+homogeneous arrays of `boolean`/`string`/`WinGuid`/`Date`), deterministically
+releasing temporary boxed handles in `finally`. Plain JavaScript `number` and
+`bigint` values are still rejected at compile time and runtime so numeric WinRT
+types are never guessed — box them explicitly with `toWinrtObject(value,
+PropertyType.*)` or `typedPropertyValue(...)`.
+
+Unbox `IPropertyValue` handles with `value.unbox(options?)` (on `DynWinRtValue`
+and generated `Windows.Foundation.IPropertyValue`), standalone `unboxObject()`,
+or live `objectValueView(map)`:
 
 ```js
 import {
@@ -793,8 +811,8 @@ import {
 } from '@microsoft/dynwinrt'
 
 const boxedPort = toWinrtObject(8080, PropertyType.UInt32)
-const port = unboxObject(boxedPort) // 8080
-const preserved = unboxObject(boxedPort, { preserveType: true }) // WinRtPropertyValue(UInt32, 8080)
+const port = boxedPort.unbox() // 8080
+const preserved = boxedPort.unbox({ preserveType: true }) // WinRtPropertyValue(UInt32, 8080)
 
 const view = objectValueView(propertySet)
 view.set('host', 'localhost')
@@ -803,17 +821,22 @@ view.set('scale', typedPropertyValue(PropertyType.Single, 1.5))
 const host = view.get('host') // 'localhost'
 ```
 
-`unboxObject(value, { preserveType? })` borrows its argument and supports all 37
-language-neutral `Windows.Foundation.PropertyType` values: numeric scalars,
-`Boolean`, `String`, `Char16`, `Guid`, `DateTime` (`{ universalTime: bigint }`),
-`TimeSpan` (`{ duration: bigint }`), `Point`, `Size`, `Rect`, recursive
-`InspectableArray`, and all corresponding `*Array` types. Passing `{ preserveType: true }`
-returns exact TypedArrays for numeric arrays and frozen `WinRtPropertyValue`
-tags for ambiguous scalar/geometry/other-array types so `toWinrtObject()`
-restores the exact `PropertyType`. `null` stays `null`, Classic COM payloads
-fail closed, non-`IPropertyValue` WinRT objects are returned unchanged
-preserving identity, and payloadless kinds (`Empty`, `Inspectable`, `OtherType`,
-`OtherTypeArray`) throw.
+`unboxObject(value, { preserveType? })` and `value.unbox(options?)` borrow
+their argument and support all 37 language-neutral
+`Windows.Foundation.PropertyType` values: numeric scalars, `Boolean`, `String`,
+`Char16`, `Guid`, `DateTime` (`{ universalTime: bigint }`), `TimeSpan` (`{
+duration: bigint }`), `Point`, `Size`, `Rect`, recursive `InspectableArray`,
+and all corresponding `*Array` types. Passing `{ preserveType: true }` returns
+exact TypedArrays for numeric arrays and frozen `WinRtPropertyValue` tags for
+ambiguous scalar/geometry/other-array types so `toWinrtObject()` restores the
+exact `PropertyType`. `null` stays `null`, Classic COM payloads fail closed,
+non-`IPropertyValue` `DynWinRtValue`s and already-projected `WinRtObject`
+wrappers are returned unchanged preserving identity, and payloadless kinds
+(`Empty`, `Inspectable`, `OtherType`, `OtherTypeArray`) throw.
+
+`WinRtObject` is the primary structural interface for generated WinRT wrappers
+(`DynWinRtObject` and `DynWinRtObjectInput` remain exported as `@deprecated`
+aliases).
 
 `toWinrtObject(value, propertyType?)` never guesses ambiguous WinRT numeric
 types: plain JavaScript `number` and `bigint` values require an explicit
@@ -838,8 +861,14 @@ state can be released before the native repeater is destroyed.
 `DynWinRtValue.createVector()` objects implement `IObservableVector<T>` in
 addition to `IIterable<T>`, `IVector<T>`, and `IVectorView<T>`. Mutations emit
 the standard `VectorChanged` collection-change notifications. Generated
-`IObservableVector<T>` projections expose `asVector()` for mutating collection
-properties, and codegen emits the paired `IVector<T>` binding automatically.
+`IObservableVector<T>` and `IObservableMap<K, V>` projections flatten
+`IVector<T>` / `IMap<K, V>` methods, properties, and `[Symbol.iterator]`
+directly onto the observable wrapper (while preserving `asVector()` / `asMap()`
+for compatibility). Non-`[Flags]` generated enums also define non-enumerable
+reverse name lookups (`MyEnum[value] -> 'MemberName'`) without altering
+`Object.keys()` / `Object.entries()` / `for..in`, and generated `on<Event>`
+declarations emit a clean plain-callback primary overload ahead of the widened
+callable/delegate/raw union.
 
 ### Creating WinRT collections
 

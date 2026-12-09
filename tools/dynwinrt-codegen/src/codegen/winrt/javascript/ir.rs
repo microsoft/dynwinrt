@@ -97,8 +97,10 @@ pub enum JsArgumentKind {
     },
     /// A plain JS struct object with its camelCase field names.
     Struct(Vec<String>),
-    /// Generic / unknown Object or external `DynWinRtValue`.
+    /// Unknown/external RuntimeClass or Interface (strictly COM object / null).
     Object,
+    /// WinRT `Object` (`IInspectable`) accepting `WinRtAutoBoxable` (wide catch-all, lowest specificity).
+    BoxableObject,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -143,6 +143,12 @@ function withOwnedInputs(fn) {\n\
     }\n\
   }\n\
 }\n\
+function boxOwnedObject(toWinrtObject, DynWinRtValue, value, own) {\n\
+  if (value === null) return own(DynWinRtValue.nullValue());\n\
+  if (typeof DynWinRtValue === 'function' && value instanceof DynWinRtValue) return value;\n\
+  if (isObjectLike(value) && isObjectLike(value._obj) && (typeof DynWinRtValue !== 'function' || value._obj instanceof DynWinRtValue)) return value._obj;\n\
+  return own(toWinrtObject(value));\n\
+}\n\
 const MAX_TIMEOUT_MS = 2147483647;\n\
 function nowMs() {\n\
   return typeof performance !== 'undefined' && typeof performance.now === 'function'\n\
@@ -636,16 +642,41 @@ function projectAs(value, type) {\n\
   }\n\
   return projected;\n\
 }\n\
-function releaseProjected(value) {\n\
-  if (!isObjectLike(value) || !('_obj' in value)) {\n\
-    throw new TypeError('releaseProjected requires a generated projected wrapper.');\n\
+function releaseOneProjected(value) {\n\
+  if (value === null || value === undefined) return;\n\
+  if (!isObjectLike(value)) {\n\
+    throw new TypeError('releaseProjected requires a generated projected wrapper or DynWinRtValue.');\n\
   }\n\
-  const projected = value._obj;\n\
-  if (!isObjectLike(projected) || typeof projected.release !== 'function') {\n\
-    throw new TypeError('The projected wrapper does not contain a releasable native value.');\n\
+  if ('_obj' in value) {\n\
+    const projected = value._obj;\n\
+    if (!isObjectLike(projected) || typeof projected.release !== 'function') {\n\
+      throw new TypeError('The projected wrapper does not contain a releasable native value.');\n\
+    }\n\
+    projected.release();\n\
+    untrackProjectedValue(projected);\n\
+    return;\n\
   }\n\
-  projected.release();\n\
-  untrackProjectedValue(projected);\n\
+  if (typeof value.release === 'function') {\n\
+    value.release();\n\
+    untrackProjectedValue(value);\n\
+    return;\n\
+  }\n\
+  throw new TypeError('releaseProjected requires a generated projected wrapper or DynWinRtValue.');\n\
+}\n\
+function releaseProjected(...values) {\n\
+  let firstError;\n\
+  let hasError = false;\n\
+  for (const value of values) {\n\
+    try {\n\
+      releaseOneProjected(value);\n\
+    } catch (error) {\n\
+      if (!hasError) {\n\
+        hasError = true;\n\
+        firstError = error;\n\
+      }\n\
+    }\n\
+  }\n\
+  if (hasError) throw firstError;\n\
 }\n\
 function createProjectedLifetimeScopeImpl(activate) {\n\
   const previousScope = activate ? getActiveScope() : null;\n\
@@ -1146,6 +1177,7 @@ exports.castProjectedValueOwned = castProjectedValueOwned;\n\
 exports.castProjectedValueBorrowed = castProjectedValueBorrowed;\n\
 exports.withTemporaryCast = withTemporaryCast;\n\
 exports.withOwnedInputs = withOwnedInputs;\n\
+exports.boxOwnedObject = boxOwnedObject;\n\
 exports.awaitAbortableAsync = awaitAbortableAsync;\n\
 exports.createProgressAsync = createProgressAsync;\n\
 exports.createEventUnsubscribe = createEventUnsubscribe;\n\
@@ -1188,7 +1220,7 @@ exports.impl = Object.freeze({\n\
 
 pub fn lifetime_module_dts(runtime_import: &str) -> String {
     format!(
-        "import type {{ DynWinRtObject, DynWinRtValue }} from '{runtime_import}';\n\
+        "import type {{ DynWinRtValue, WinRtObject }} from '{runtime_import}';\n\
 export declare function trackProjectedValue<T extends object>(value: T, typeName: string): T;\n\
 export declare function withoutProjectedLifetimeScope<T>(fn: () => T): T;\n\
 export declare function castProjectedValue<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
@@ -1196,7 +1228,7 @@ export declare function castProjectedValueOwned<T extends object>(value: T, iid:
 export declare function castProjectedValueBorrowed<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
 export declare function projectOwnedDelegate<T extends object>(value: DynWinRtValue, fromValue: (value: DynWinRtValue) => T | null): T | null;\n\
 export declare function projectOwnedDelegateArray<T extends object>(arrayValue: DynWinRtValue, fromValue: (value: DynWinRtValue) => T | null, limit?: number): Array<T | null>;\n\
-export interface ProjectedType<T extends DynWinRtObject> {{\n\
+export interface ProjectedType<T extends WinRtObject> {{\n\
   readonly prototype: T;\n\
 }}\n\
 /**\n\
@@ -1204,8 +1236,8 @@ export interface ProjectedType<T extends DynWinRtObject> {{\n\
  * The input remains valid; the returned projection owns its interface view and\n\
  * must be released independently or retained by a projected lifetime scope.\n\
  */\n\
-export declare function projectAs<T extends DynWinRtObject>(value: DynWinRtValue | DynWinRtObject, type: ProjectedType<T>): T;\n\
-export declare function releaseProjected(value: DynWinRtObject): void;\n\
+export declare function projectAs<T extends WinRtObject>(value: DynWinRtValue | WinRtObject, type: ProjectedType<T>): T;\n\
+export declare function releaseProjected(...values: Array<WinRtObject | DynWinRtValue | null | undefined>): void;\n\
 type _DisposableProjectedLifetimeScope = SymbolConstructor extends {{\n\
   readonly dispose: infer DisposeSymbol extends symbol;\n\
 }}\n\
@@ -1240,17 +1272,17 @@ export type ProjectedCompositionOwner = {{\n\
  * Return the composition owner controller for a composed WinRT subclass instance\n\
  * with native overrides, or `null` if the instance has no active native overrides.\n\
  */\n\
-export declare function getCompositionOwner(value: DynWinRtObject): ProjectedCompositionOwner | null;\n\
+export declare function getCompositionOwner(value: WinRtObject): ProjectedCompositionOwner | null;\n\
 /**\n\
  * Disconnect any active native override callbacks on a composed WinRT subclass instance\n\
  * without releasing `value._obj`. Idempotent.\n\
  */\n\
-export declare function disposeComposition(value: DynWinRtObject): void;\n"
+export declare function disposeComposition(value: WinRtObject): void;\n"
     )
 }
 
 pub const LIFETIME_MODULE_DTS: &str = "\
-import type { DynWinRtObject, DynWinRtValue } from '@microsoft/dynwinrt';\n\
+import type { DynWinRtValue, WinRtObject } from '@microsoft/dynwinrt';\n\
 export declare function trackProjectedValue<T extends object>(value: T, typeName: string): T;\n\
 export declare function withoutProjectedLifetimeScope<T>(fn: () => T): T;\n\
 export declare function castProjectedValue<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
@@ -1258,7 +1290,7 @@ export declare function castProjectedValueOwned<T extends object>(value: T, iid:
 export declare function castProjectedValueBorrowed<T extends object>(value: T, iid: unknown, typeName: string): T;\n\
 export declare function projectOwnedDelegate<T extends object>(value: DynWinRtValue, fromValue: (value: DynWinRtValue) => T | null): T | null;\n\
 export declare function projectOwnedDelegateArray<T extends object>(arrayValue: DynWinRtValue, fromValue: (value: DynWinRtValue) => T | null, limit?: number): Array<T | null>;\n\
-export interface ProjectedType<T extends DynWinRtObject> {\n\
+export interface ProjectedType<T extends WinRtObject> {\n\
   readonly prototype: T;\n\
 }\n\
 /**\n\
@@ -1266,8 +1298,8 @@ export interface ProjectedType<T extends DynWinRtObject> {\n\
  * The input remains valid; the returned projection owns its interface view and\n\
  * must be released independently or retained by a projected lifetime scope.\n\
  */\n\
-export declare function projectAs<T extends DynWinRtObject>(value: DynWinRtValue | DynWinRtObject, type: ProjectedType<T>): T;\n\
-export declare function releaseProjected(value: DynWinRtObject): void;\n\
+export declare function projectAs<T extends WinRtObject>(value: DynWinRtValue | WinRtObject, type: ProjectedType<T>): T;\n\
+export declare function releaseProjected(...values: Array<WinRtObject | DynWinRtValue | null | undefined>): void;\n\
 type _DisposableProjectedLifetimeScope = SymbolConstructor extends {\n\
   readonly dispose: infer DisposeSymbol extends symbol;\n\
 }\n\
@@ -1302,9 +1334,9 @@ export type ProjectedCompositionOwner = {\n\
  * Return the composition owner controller for a composed WinRT subclass instance\n\
  * with native overrides, or `null` if the instance has no active native overrides.\n\
  */\n\
-export declare function getCompositionOwner(value: DynWinRtObject): ProjectedCompositionOwner | null;\n\
+export declare function getCompositionOwner(value: WinRtObject): ProjectedCompositionOwner | null;\n\
 /**\n\
  * Disconnect any active native override callbacks on a composed WinRT subclass instance\n\
  * without releasing `value._obj`. Idempotent.\n\
  */\n\
-export declare function disposeComposition(value: DynWinRtObject): void;\n";
+export declare function disposeComposition(value: WinRtObject): void;\n";

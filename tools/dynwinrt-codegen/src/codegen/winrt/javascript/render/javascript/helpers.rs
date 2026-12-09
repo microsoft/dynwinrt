@@ -265,6 +265,7 @@ fn kind_specificity(kind: Option<&JsArgumentKind>) -> usize {
             | JsArgumentKind::Boolean
             | JsArgumentKind::Object,
         ) => 20,
+        Some(JsArgumentKind::BoxableObject) => 15,
         None => 10,
     }
 }
@@ -285,6 +286,7 @@ fn is_object_like_kind(kind: Option<&JsArgumentKind>) -> bool {
                 | JsArgumentKind::Struct(_)
                 | JsArgumentKind::Delegate
                 | JsArgumentKind::Object
+                | JsArgumentKind::BoxableObject
         )
     )
 }
@@ -300,6 +302,7 @@ fn kind_accepts_null(kind: Option<&JsArgumentKind>) -> bool {
                 | JsArgumentKind::Vector { .. }
                 | JsArgumentKind::Reference { .. }
                 | JsArgumentKind::Object
+                | JsArgumentKind::BoxableObject
         )
     )
 }
@@ -634,6 +637,22 @@ fn argument_kind_condition(
                 ))
             }
         }
+        JsArgumentKind::BoxableObject => {
+            let all_numeric_peers = !peer_kinds.is_empty()
+                && peer_kinds.iter().all(|peer| {
+                    matches!(
+                        peer,
+                        Some(JsArgumentKind::Number | JsArgumentKind::BigInt { .. })
+                    )
+                });
+            if all_numeric_peers {
+                Some(format!(
+                    "(typeof {arg} !== 'number' && typeof {arg} !== 'bigint')"
+                ))
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -661,12 +680,20 @@ pub(crate) fn kind_distinguishes(
                 || (wa.is_some() && wa != wb)
                 || (ia.is_some() && ia != ib)
         }
+        (
+            Some(JsArgumentKind::BoxableObject),
+            Some(JsArgumentKind::Number | JsArgumentKind::BigInt { .. }),
+        ) => true,
+        (Some(JsArgumentKind::BoxableObject), _) => false,
         (Some(JsArgumentKind::Object), other) if is_object_like_kind(other) => false,
         (Some(JsArgumentKind::Struct(fields)), Some(JsArgumentKind::Struct(other))) => {
             fields.iter().any(|field| !other.contains(field))
         }
         (Some(_), _) => true,
-        (None, Some(other)) => !matches!(other, JsArgumentKind::Object),
+        (None, Some(other)) => !matches!(
+            other,
+            JsArgumentKind::Object | JsArgumentKind::BoxableObject
+        ),
     }
 }
 

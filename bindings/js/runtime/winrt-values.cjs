@@ -21,6 +21,16 @@ if (typeof DynWinRtValue?.prototype?.withByteView !== 'function') {
   })
 }
 
+if (typeof DynWinRtValue?.prototype?.unbox !== 'function') {
+  Object.defineProperty(DynWinRtValue.prototype, 'unbox', {
+    value: function unbox(options) {
+      return unboxObject(this, options)
+    },
+    writable: true,
+    configurable: true,
+  })
+}
+
 const PROPERTY_VALUE_BRAND = Symbol.for('dynwinrt.propertyValue')
 const UNSUPPORTED_PROPERTY_TYPE = Symbol.for('dynwinrt.unsupportedPropertyType')
 

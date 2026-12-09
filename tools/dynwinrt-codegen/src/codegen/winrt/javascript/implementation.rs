@@ -352,6 +352,9 @@ impl Projector<'_> {
                 _ => "number".into(),
             },
             ImplementationAbi::Reference => {
+                if typ.metadata == TypeMeta::Object && !self.context.raw_object_returns() {
+                    return "WinRtObject | DynWinRtValue | null".into();
+                }
                 let name = if self.is_delegate_type(&typ.metadata) {
                     "DynWinRtValue".into()
                 } else {

@@ -351,7 +351,7 @@ fn promote_composable_method_return_type(ts_type: &str, class_name: &str) -> Str
 
 fn promote_composable_static_member(member: &mut ProjectedMember, class_name: &str) {
     match member {
-        ProjectedMember::Method(method) if method.is_static => {
+        ProjectedMember::Method(method) if method.is_static && method.name != "from" => {
             method.return_type =
                 promote_composable_method_return_type(&method.return_type, class_name);
             match &mut method.async_kind {
@@ -639,7 +639,7 @@ fn render_iface_dts(out: &mut String, iface: &ProjectedIface, file: &ProjectedFi
         out.push('\n');
         out.push_str("    /** @internal Cast a raw WinRT object or projected wrapper to this interface. */\n");
         out.push_str(&format!(
-            "    static from(obj: DynWinRtValue | DynWinRtObject): {};\n",
+            "    static from(obj: DynWinRtValue | WinRtObject): {};\n",
             iface.name
         ));
     }
@@ -666,7 +666,7 @@ fn render_required_iface_dts(out: &mut String, ri: &ProjectedRequiredIface) {
         "    /** @internal Cast a raw WinRT object or projected wrapper to this interface. */\n",
     );
     out.push_str(&format!(
-        "    static from(obj: DynWinRtValue | DynWinRtObject): {};\n",
+        "    static from(obj: DynWinRtValue | WinRtObject): {};\n",
         ri.name
     ));
     let no_extras = std::collections::HashMap::new();
@@ -758,7 +758,30 @@ fn align_ibuffer_byte_array_overloads(methods: &mut [ProjectedMethod]) -> bool {
         }
     }
 
-    if !any_shadowed && !has_cross_overlap {
+    let mut has_boxable_shadow = false;
+    for i in 0..methods.len() {
+        let req_i = required_counts[i];
+        for j in (i + 1)..methods.len() {
+            if required_counts[j] != req_i {
+                continue;
+            }
+            let i_boxable_over_j = (0..req_i).any(|p| {
+                matches!(kind_at(&methods[i], p), Some(JsArgumentKind::BoxableObject))
+                    && kind_at(&methods[j], p)
+                        .is_some_and(|k| !matches!(k, JsArgumentKind::BoxableObject))
+            });
+            let j_boxable_over_i = (0..req_i).any(|p| {
+                matches!(kind_at(&methods[j], p), Some(JsArgumentKind::BoxableObject))
+                    && kind_at(&methods[i], p)
+                        .is_some_and(|k| !matches!(k, JsArgumentKind::BoxableObject))
+            });
+            if i_boxable_over_j && !j_boxable_over_i {
+                has_boxable_shadow = true;
+            }
+        }
+    }
+
+    if !any_shadowed && !has_cross_overlap && !has_boxable_shadow {
         return false;
     }
 
@@ -786,6 +809,16 @@ fn align_ibuffer_byte_array_overloads(methods: &mut [ProjectedMethod]) -> bool {
             let (orig_i, req_i, shadowed_i, ref method_i) = indexed[i];
             let (orig_j, req_j, _, ref method_j) = indexed[j];
             if req_i != req_j {
+                continue;
+            }
+            let i_boxable_count = (0..req_i)
+                .filter(|&p| matches!(kind_at(method_i, p), Some(JsArgumentKind::BoxableObject)))
+                .count();
+            let j_boxable_count = (0..req_j)
+                .filter(|&p| matches!(kind_at(method_j, p), Some(JsArgumentKind::BoxableObject)))
+                .count();
+            if i_boxable_count > j_boxable_count {
+                indexed.swap(i, j);
                 continue;
             }
             let j_has_byte_array = (0..req_j).any(|p| {
@@ -1062,7 +1095,11 @@ fn render_member_dts(out: &mut String, member: &ProjectedMember) {
                     ),
                 };
                 out.push_str(&format!(
-                    "    {}{}(callback: {}): () => void;\n",
+                    "    {}{}(handler: {}): () => void;\n",
+                    static_kw, event.subscribe_name, event.callback_type
+                ));
+                out.push_str(&format!(
+                    "    {}{}(handler: {}): () => void;\n",
                     static_kw, event.subscribe_name, on_type
                 ));
                 // onceXxx — fire-and-forget version
@@ -1078,7 +1115,7 @@ fn render_member_dts(out: &mut String, member: &ProjectedMember) {
                     event.subscribe_name
                 ));
                 out.push_str(&format!(
-                    "    {}{}(callback: {}): () => void;\n",
+                    "    {}{}(handler: {}): () => void;\n",
                     static_kw, once_name, event.callback_type
                 ));
                 // offXxx — accepts either the unsubscribe function returned by onXxx/onceXxx or a raw registration token
@@ -1218,19 +1255,29 @@ fn render_enum_dts(out: &mut String, en: &ProjectedEnum) {
         out.push_str(&render_tsdoc(doc, ""));
     }
     // Emit as a const object + companion type — matches the JS `Object.freeze({...})` runtime shape.
-    // Avoids TS `enum` reverse-mapping mismatch and `const enum` isolatedModules issues.
     // `[Flags]` enums widen with `| (number & {})` so bitwise combinations compile under `tsc --strict`
     // while preserving literal member names for IDE autocompletion.
+    // Non-`[Flags]` enums emit an explicit numeric literal union + reverse index signature
+    // `[value: number]: string` so `MyEnum[val]` works while keeping the enum type strictly closed.
     if en.is_flags {
         out.push_str(&format!(
             "export type {0} = (typeof {0})[keyof typeof {0}] | (number & {{}});\n",
             en.name
         ));
     } else {
-        out.push_str(&format!(
-            "export type {} = (typeof {})[keyof typeof {}];\n",
-            en.name, en.name, en.name
-        ));
+        let mut seen = std::collections::HashSet::new();
+        let literals: Vec<String> = en
+            .members
+            .iter()
+            .filter(|member| seen.insert(member.value))
+            .map(|member| member.value.to_string())
+            .collect();
+        let union_type = if literals.is_empty() {
+            "never".to_string()
+        } else {
+            literals.join(" | ")
+        };
+        out.push_str(&format!("export type {} = {};\n", en.name, union_type));
     }
     out.push_str(&format!("export declare const {}: {{\n", en.name));
     for member in &en.members {
@@ -1247,6 +1294,9 @@ fn render_enum_dts(out: &mut String, en: &ProjectedEnum) {
             "    readonly {}: {};\n",
             member.name, member.value
         ));
+    }
+    if !en.is_flags {
+        out.push_str("    readonly [value: number]: string;\n");
     }
     out.push_str("};\n");
 }

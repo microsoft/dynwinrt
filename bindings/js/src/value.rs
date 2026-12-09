@@ -827,6 +827,31 @@ impl DynWinRTValue {
     !self.has_com_payload() && self.winrt.is_null_object()
   }
 
+  /// Query `IInspectable::GetRuntimeClassName()` on this WinRT object.
+  /// Returns `null` cleanly for non-objects, WinRT null, non-`IInspectable` COM
+  /// objects (`E_NOINTERFACE`), unimplemented (`E_NOTIMPL`), empty names, or errors.
+  #[napi]
+  pub fn get_runtime_class_name(&self) -> napi::Result<Option<String>> {
+    let checked = self.checked_winrt_value()?;
+    let Some(object) = checked.as_object() else {
+      return Ok(None);
+    };
+    let Ok(inspectable) = object.cast::<windows::core::IInspectable>() else {
+      return Ok(None);
+    };
+    match inspectable.GetRuntimeClassName() {
+      Ok(name) => {
+        let text = name.to_string();
+        if text.is_empty() {
+          Ok(None)
+        } else {
+          Ok(Some(text))
+        }
+      }
+      Err(_) => Ok(None),
+    }
+  }
+
   #[napi]
   pub fn as_raw(&self) -> napi::Result<i64> {
     match self.checked_winrt_value()? {

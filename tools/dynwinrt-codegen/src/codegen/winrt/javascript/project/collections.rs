@@ -185,12 +185,27 @@ pub(super) fn project_collection_helpers(
             if let Some(idx) = index_of_vtable {
                 // IVector::IndexOf compares COM objects by IUnknown* identity,
                 // so never auto-wrap Uint8Array into a transient IBuffer here.
-                let wrap_value = wrap_identity_arg(context, "value", &iface.generic_args[0]);
+                let needs_owned = type_contains_object_input(&iface.generic_args[0]);
+                let sync_expr = if needs_owned {
+                    let wrap_value =
+                        wrap_owned_identity_arg(context, "value", &iface.generic_args[0], "_own");
+                    format!(
+                        "{}((_own) => {{ const _r = {iface_var_ref}.method({idx}).invokeAll({object_expr}, [{wrap_value}]); return _r[1].toBool() ? _r[0].toNumber() : -1; }})",
+                        ref_marker("withOwnedInputs")
+                    )
+                } else {
+                    let wrap_value = wrap_identity_arg(context, "value", &iface.generic_args[0]);
+                    format!(
+                        "(() => {{ const _r = {iface_var_ref}.method({idx}).invokeAll({object_expr}, [{wrap_value}]); return _r[1].toBool() ? _r[0].toNumber() : -1; }})()"
+                    )
+                };
                 members.push(ProjectedMember::Method(ProjectedMethod {
                     name: "indexOf".into(),
                     doc: Some(DocInfo {
                         summary: Some("Return the index of `value`, or -1 if not found.".into()),
-                        deprecated: None, returns: None, params: vec![],
+                        deprecated: None,
+                        returns: None,
+                        params: vec![],
                     }),
                     params: vec![ProjectedParam {
                         name: "value".into(),
@@ -209,9 +224,7 @@ pub(super) fn project_collection_helpers(
                     async_kind: AsyncKind::None,
                     is_static: false,
                     invoke_expr: String::new(),
-                    sync_return_expr: Some(format!(
-                        "(() => {{ const _r = {iface_var_ref}.method({idx}).invokeAll({object_expr}, [{wrap_value}]); return _r[1].toBool() ? _r[0].toNumber() : -1; }})()"
-                    )),
+                    sync_return_expr: Some(sync_expr),
                     async_convert_v: None,
                     is_void: false,
                     array_return_expr: None,
@@ -416,6 +429,7 @@ pub(super) fn project_collection_helpers(
             // JS Map-like aliases
             let iface_var = format!("_{}", iface.name);
             // get(key) — alias for lookup
+            let key_needs_owned = type_contains_object_input(&iface.generic_args[0]);
             if let (Some(lookup_idx), Some(has_idx)) = (
                 iface
                     .methods
@@ -428,7 +442,6 @@ pub(super) fn project_collection_helpers(
                     .find(|m| m.name == "HasKey")
                     .map(|m| m.vtable_index),
             ) {
-                let key_wrap = wrap_identity_arg(context, "key", &iface.generic_args[0]);
                 // Conversion failures must not be mistaken for missing entries.
                 let invoke =
                     format!("{iface_var}.method({lookup_idx}).invoke({object_expr}, [_key])");
@@ -440,6 +453,19 @@ pub(super) fn project_collection_helpers(
                     delegate_names,
                     delegate_sigs,
                 );
+                let get_expr = if key_needs_owned {
+                    let key_wrap =
+                        wrap_owned_identity_arg(context, "key", &iface.generic_args[0], "_own");
+                    format!(
+                        "{}((_own) => {{ const _key = {key_wrap}; if (!{iface_var}.method({has_idx}).invoke({object_expr}, [_key]).toBool()) return undefined; return {return_convert}; }})",
+                        ref_marker("withOwnedInputs")
+                    )
+                } else {
+                    let key_wrap = wrap_identity_arg(context, "key", &iface.generic_args[0]);
+                    format!(
+                        "(() => {{ const _key = {key_wrap}; if (!{iface_var}.method({has_idx}).invoke({object_expr}, [_key]).toBool()) return undefined; return {return_convert}; }})()"
+                    )
+                };
                 members.push(ProjectedMember::Method(ProjectedMethod {
                     name: "get".into(),
                     doc: Some(DocInfo {
@@ -459,9 +485,7 @@ pub(super) fn project_collection_helpers(
                     async_kind: AsyncKind::None,
                     is_static: false,
                     invoke_expr: String::new(),
-                    sync_return_expr: Some(format!(
-                        "(() => {{ const _key = {key_wrap}; if (!{iface_var}.method({has_idx}).invoke({object_expr}, [_key]).toBool()) return undefined; return {return_convert}; }})()"
-                    )),
+                    sync_return_expr: Some(get_expr),
                     async_convert_v: None,
                     is_void: false,
                     array_return_expr: None,
@@ -479,9 +503,21 @@ pub(super) fn project_collection_helpers(
                 .find(|m| m.name == "HasKey")
                 .map(|m| m.vtable_index)
             {
-                let key_wrap = wrap_identity_arg(context, "key", &iface.generic_args[0]);
-                let has_invoke =
-                    format!("{iface_var}.method({has_idx}).invoke({object_expr}, [{key_wrap}])");
+                let (has_invoke, has_sync) = if key_needs_owned {
+                    let key_wrap =
+                        wrap_owned_identity_arg(context, "key", &iface.generic_args[0], "_own");
+                    let expr = format!(
+                        "{}((_own) => {iface_var}.method({has_idx}).invoke({object_expr}, [{key_wrap}]).toBool())",
+                        ref_marker("withOwnedInputs")
+                    );
+                    (String::new(), expr)
+                } else {
+                    let key_wrap = wrap_identity_arg(context, "key", &iface.generic_args[0]);
+                    let inv = format!(
+                        "{iface_var}.method({has_idx}).invoke({object_expr}, [{key_wrap}])"
+                    );
+                    (inv.clone(), format!("{inv}.toBool()"))
+                };
                 members.push(ProjectedMember::Method(ProjectedMethod {
                     name: "has".into(),
                     doc: Some(DocInfo {
@@ -502,8 +538,8 @@ pub(super) fn project_collection_helpers(
                     return_type: "boolean".into(),
                     async_kind: AsyncKind::None,
                     is_static: false,
-                    invoke_expr: has_invoke.clone(),
-                    sync_return_expr: Some(format!("{has_invoke}.toBool()")),
+                    invoke_expr: has_invoke,
+                    sync_return_expr: Some(has_sync),
                     async_convert_v: None,
                     is_void: false,
                     array_return_expr: None,
@@ -522,8 +558,9 @@ pub(super) fn project_collection_helpers(
                     .find(|m| m.name == "Insert")
                     .map(|m| m.vtable_index)
                 {
-                    let val_needs_owned = type_contains_ibuffer_input(&iface.generic_args[1]);
-                    let set_expr = if val_needs_owned {
+                    let set_needs_owned =
+                        key_needs_owned || type_needs_owned_inputs(&iface.generic_args[1]);
+                    let set_expr = if set_needs_owned {
                         let key_wrap =
                             wrap_owned_identity_arg(context, "key", &iface.generic_args[0], "_own");
                         let val_wrap =
@@ -593,7 +630,19 @@ pub(super) fn project_collection_helpers(
                         .find(|m| m.name == "HasKey")
                         .map(|m| m.vtable_index),
                 ) {
-                    let key_wrap = wrap_identity_arg(context, "key", &iface.generic_args[0]);
+                    let del_expr = if key_needs_owned {
+                        let key_wrap =
+                            wrap_owned_identity_arg(context, "key", &iface.generic_args[0], "_own");
+                        format!(
+                            "{}((_own) => {{ const _key = {key_wrap}; if (!{iface_var}.method({has_idx}).invoke({object_expr}, [_key]).toBool()) return false; {iface_var}.method({remove_idx}).invoke({object_expr}, [_key]); return true; }})",
+                            ref_marker("withOwnedInputs")
+                        )
+                    } else {
+                        let key_wrap = wrap_identity_arg(context, "key", &iface.generic_args[0]);
+                        format!(
+                            "(() => {{ const _key = {key_wrap}; if (!{iface_var}.method({has_idx}).invoke({object_expr}, [_key]).toBool()) return false; {iface_var}.method({remove_idx}).invoke({object_expr}, [_key]); return true; }})()"
+                        )
+                    };
                     members.push(ProjectedMember::Method(ProjectedMethod {
                         name: "delete".into(),
                         doc: Some(DocInfo {
@@ -613,9 +662,7 @@ pub(super) fn project_collection_helpers(
                         async_kind: AsyncKind::None,
                         is_static: false,
                         invoke_expr: String::new(),
-                        sync_return_expr: Some(format!(
-                            "(() => {{ const _key = {key_wrap}; if (!{iface_var}.method({has_idx}).invoke({object_expr}, [_key]).toBool()) return false; {iface_var}.method({remove_idx}).invoke({object_expr}, [_key]); return true; }})()"
-                        )),
+                        sync_return_expr: Some(del_expr),
                         async_convert_v: None,
                         is_void: false,
                         array_return_expr: None,
@@ -708,6 +755,7 @@ pub(super) fn project_collection_helpers(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn project_collection_create(
     context: &JavaScriptProjectionContext,
     iface: &InterfaceMeta,
@@ -716,6 +764,7 @@ pub(super) fn project_collection_create(
     delegate_sigs: &HashMap<String, String>,
     members: &mut Vec<ProjectedMember>,
     imports: &mut Vec<ProjectedImport>,
+    has_flattened_vector: bool,
 ) {
     let Some(ref piid) = iface.generic_piid else {
         return;
@@ -789,7 +838,8 @@ pub(super) fn project_collection_create(
             name: "asVector".into(),
             doc: Some(DocInfo {
                 summary: Some(
-                    "Cast this observable collection to its mutable vector interface.".into(),
+                    "Cast this observable collection to its mutable vector interface (vector members are also available directly on this interface)."
+                        .into(),
                 ),
                 deprecated: None,
                 returns: None,
@@ -815,13 +865,28 @@ pub(super) fn project_collection_create(
             target_cast_iid: None,
         }));
         let release = ref_marker("releaseProjected");
+        let (create_return_type, create_body) = if has_flattened_vector {
+            (
+                iface.name.clone(),
+                format!(
+                    "(() => {{ const _items = []; const _owned = []; const _own = (w) => (_owned.push(w), w); try {{ for (let _i = 0; _i < items.length; _i++) {{ const i = items[_i]; _items.push({item_wrap}); }} return {name}._fromOwned(DynWinRtValue.createVector(_items, {elem_type})); }} finally {{ for (let _j = 0; _j < _owned.length; _j++) _owned[_j].release(); }} }})()",
+                    name = iface.name,
+                ),
+            )
+        } else {
+            (
+                format!("{} & {}", iface.name, vector_name),
+                format!(
+                    "(() => {{ const _items = []; const _owned = []; const _own = (w) => (_owned.push(w), w); let value, observable; try {{ for (let _i = 0; _i < items.length; _i++) {{ const i = items[_i]; _items.push({item_wrap}); }} value = DynWinRtValue.createVector(_items, {elem_type}); observable = {observable}.from(value); const vector = {vector}.from(value); Object.defineProperties(vector, {{ asVector: {{ value: observable.asVector.bind(observable) }}, onVectorChanged: {{ value: observable.onVectorChanged.bind(observable) }}, onceVectorChanged: {{ value: observable.onceVectorChanged.bind(observable) }}, offVectorChanged: {{ value: observable.offVectorChanged.bind(observable) }} }}); return vector; }} catch (_e) {{ if (observable) {release}(observable); throw _e; }} finally {{ value?.release(); for (let _j = 0; _j < _owned.length; _j++) _owned[_j].release(); }} }})()",
+                    observable = iface.name,
+                    vector = ref_marker(&vector_name),
+                ),
+            )
+        };
         members.push(ProjectedMember::Method(ProjectedMethod {
             name: "create".into(),
             doc: Some(DocInfo {
-                summary: Some(
-                    "Create an observable mutable vector from an array of items."
-                        .into(),
-                ),
+                summary: Some("Create an observable mutable vector from an array of items.".into()),
                 deprecated: None,
                 returns: None,
                 params: vec![],
@@ -833,17 +898,54 @@ pub(super) fn project_collection_create(
                 delegate_wrap: None,
             }],
             argument_kinds: vec![],
-            return_type: format!(
-                "{} & {}",
-                iface.name, vector_name,
-            ),
+            return_type: create_return_type,
             async_kind: AsyncKind::None,
             is_static: true,
             invoke_expr: String::new(),
+            sync_return_expr: Some(create_body),
+            async_convert_v: None,
+            is_void: false,
+            array_return_expr: None,
+            delegate_wraps: vec![],
+            progress_convert: None,
+            js_only: false,
+            overload_of: None,
+            target_cast_iid: None,
+        }));
+    } else if piid == PIID_IOBSERVABLE_MAP && iface.generic_args.len() == 2 {
+        let map_name = context.projected_parameterized_name(
+            crate::meta::WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE,
+            "IMap",
+            PIID_IMAP,
+            &iface.generic_args,
+        );
+        imports.push(ProjectedImport {
+            symbols: vec![map_name.clone()],
+            from: format!("./{}.js", map_name),
+            runtime_only: false,
+            dts_only: false,
+            is_runtime_package: false,
+        });
+        members.push(ProjectedMember::Method(ProjectedMethod {
+            name: "asMap".into(),
+            doc: Some(DocInfo {
+                summary: Some(
+                    "Cast this observable map to its mutable map interface (map members are also available directly on this interface)."
+                        .into(),
+                ),
+                deprecated: None,
+                returns: None,
+                params: vec![],
+            }),
+            params: vec![],
+            argument_kinds: vec![],
+            return_type: map_name.clone(),
+            async_kind: AsyncKind::None,
+            is_static: false,
+            invoke_expr: String::new(),
             sync_return_expr: Some(format!(
-                "(() => {{ const _items = []; const _owned = []; const _own = (w) => (_owned.push(w), w); let value, observable; try {{ for (let _i = 0; _i < items.length; _i++) {{ const i = items[_i]; _items.push({item_wrap}); }} value = DynWinRtValue.createVector(_items, {elem_type}); observable = {observable}.from(value); const vector = {vector}.from(value); Object.defineProperties(vector, {{ asVector: {{ value: observable.asVector.bind(observable) }}, onVectorChanged: {{ value: observable.onVectorChanged.bind(observable) }}, onceVectorChanged: {{ value: observable.onceVectorChanged.bind(observable) }}, offVectorChanged: {{ value: observable.offVectorChanged.bind(observable) }} }}); return vector; }} catch (_e) {{ if (observable) {release}(observable); throw _e; }} finally {{ value?.release(); for (let _j = 0; _j < _owned.length; _j++) _owned[_j].release(); }} }})()",
-                observable = iface.name,
-                vector = ref_marker(&vector_name),
+                "{map}.from(this._obj)",
+                map = ref_marker(&map_name),
             )),
             async_convert_v: None,
             is_void: false,

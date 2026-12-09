@@ -630,10 +630,11 @@ fn js_type_condition(index: usize, typ: &TypeMeta) -> Option<String> {
                 crate::codegen::winrt::IBUFFER_IID
             ))
         }
-        TypeMeta::Object
-        | TypeMeta::Interface { .. }
-        | TypeMeta::Guid
-        | TypeMeta::Struct { .. } => Some(format!(
+        TypeMeta::Object => Some(format!(
+            "({0} !== undefined && typeof {0} !== 'number' && typeof {0} !== 'bigint')",
+            arg
+        )),
+        TypeMeta::Interface { .. } | TypeMeta::Guid | TypeMeta::Struct { .. } => Some(format!(
             "({0} === null || (typeof {0} === 'object' && !Array.isArray({0}) && !ArrayBuffer.isView({0})))",
             arg
         )),
@@ -770,7 +771,20 @@ mod tests {
         );
         assert_ne!(i32_arr, f32_arr);
         let obj = js_type_condition(0, &TypeMeta::Object).expect("object predicate");
-        assert!(obj.contains("!ArrayBuffer.isView(args[0])"), "{obj}");
+        assert!(
+            obj.contains("typeof args[0] !== 'number' && typeof args[0] !== 'bigint'"),
+            "{obj}"
+        );
+        let iface = js_type_condition(
+            0,
+            &TypeMeta::Interface {
+                namespace: "Tests".into(),
+                name: "IThing".into(),
+                iid: "11111111-1111-1111-1111-111111111111".into(),
+            },
+        )
+        .expect("interface predicate");
+        assert!(iface.contains("!ArrayBuffer.isView(args[0])"), "{iface}");
     }
 
     #[test]

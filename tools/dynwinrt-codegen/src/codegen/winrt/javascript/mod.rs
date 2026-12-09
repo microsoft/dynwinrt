@@ -12,6 +12,7 @@ pub(crate) mod naming;
 pub(crate) mod nullability;
 pub mod project;
 pub mod render;
+pub mod runtime_classes;
 pub(crate) mod signature;
 pub(crate) mod structs;
 
@@ -84,9 +85,29 @@ pub fn resolve_dependencies_with_structs_session(
                 piid: interface.generic_piid.clone().unwrap_or_default(),
                 args: interface.generic_args.clone(),
             };
-            input::CollectionInput::map_view_source(&typ)
+            let mut extra: Vec<TypeMeta> = input::CollectionInput::map_view_source(&typ)
                 .into_iter()
-                .collect()
+                .collect();
+            if interface.generic_piid.as_deref() == Some(crate::meta::PIID_IOBSERVABLE_VECTOR)
+                && interface.generic_args.len() == 1
+            {
+                extra.push(TypeMeta::Parameterized {
+                    namespace: crate::meta::WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE.into(),
+                    name: "IVector".into(),
+                    piid: crate::meta::PIID_IVECTOR.into(),
+                    args: interface.generic_args.clone(),
+                });
+            } else if interface.generic_piid.as_deref() == Some(crate::meta::PIID_IOBSERVABLE_MAP)
+                && interface.generic_args.len() == 2
+            {
+                extra.push(TypeMeta::Parameterized {
+                    namespace: crate::meta::WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE.into(),
+                    name: "IMap".into(),
+                    piid: crate::meta::PIID_IMAP.into(),
+                    args: interface.generic_args.clone(),
+                });
+            }
+            extra
         },
     )
 }
@@ -226,6 +247,25 @@ impl JavaScriptTypeIdentity {
     }
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct JavaScriptRuntimeClassRecord {
+    pub projectable: bool,
+    pub is_sealed: bool,
+    #[serde(default)]
+    pub ancestor_classes: Vec<String>,
+}
+
+impl JavaScriptRuntimeClassRecord {
+    fn is_safe(&self) -> bool {
+        self.ancestor_classes.iter().all(|full_name| {
+            !full_name.is_empty()
+                && full_name
+                    .split('.')
+                    .all(|segment| !segment.is_empty() && is_metadata_identifier(segment))
+        })
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct JavaScriptTypeLayoutRecord {
     pub identity: JavaScriptTypeIdentity,
@@ -238,6 +278,8 @@ pub struct JavaScriptTypeLayoutRecord {
     pub implementation_helpers: Vec<ImplementationHelper>,
     #[serde(default)]
     pub reserved_symbols: BTreeSet<String>,
+    #[serde(default)]
+    pub runtime_class: Option<JavaScriptRuntimeClassRecord>,
 }
 
 impl JavaScriptTypeLayoutRecord {
@@ -255,6 +297,7 @@ impl JavaScriptTypeLayoutRecord {
             compatibility_aliases: BTreeSet::new(),
             implementation_helpers: Vec::new(),
             reserved_symbols: BTreeSet::new(),
+            runtime_class: None,
         }
     }
 
@@ -296,6 +339,10 @@ impl JavaScriptTypeLayoutRecord {
                 .reserved_symbols
                 .iter()
                 .all(|name| is_metadata_identifier(name))
+            && self
+                .runtime_class
+                .as_ref()
+                .is_none_or(JavaScriptRuntimeClassRecord::is_safe)
     }
 }
 
@@ -350,6 +397,8 @@ pub struct JavaScriptProjectionContext {
     runtime_import_name: String,
     implementation_helpers: Arc<BTreeMap<String, Vec<ImplementationHelper>>>,
     helper_flags_u32_conflicts: Arc<BTreeSet<String>>,
+    runtime_classes: Arc<HashMap<JavaScriptTypeIdentity, JavaScriptRuntimeClassRecord>>,
+    raw_object_returns: bool,
     pub(crate) flags_helper: String,
 }
 
@@ -564,6 +613,42 @@ impl JavaScriptProjectionContext {
     }
     pub fn runtime_import_name(&self) -> &str {
         &self.runtime_import_name
+    }
+
+    pub fn set_raw_object_returns(&mut self, raw: bool) {
+        self.raw_object_returns = raw;
+    }
+
+    pub fn raw_object_returns(&self) -> bool {
+        self.raw_object_returns
+    }
+
+    pub fn configure_runtime_classes(&mut self, records: &[JavaScriptTypeLayoutRecord]) {
+        let mut map = HashMap::new();
+        for record in records {
+            if record.identity.kind == JavaScriptTypeKind::Class
+                && let Some(rc) = &record.runtime_class
+            {
+                map.insert(record.identity.clone(), rc.clone());
+            }
+        }
+        self.runtime_classes = Arc::new(map);
+    }
+
+    pub fn is_unsealed_runtime_class(&self, namespace: &str, projected_name: &str) -> bool {
+        let native = self.metadata_type_name(namespace, projected_name);
+        let identity = JavaScriptTypeIdentity::new(namespace, native, JavaScriptTypeKind::Class);
+        self.runtime_classes
+            .get(&identity)
+            .is_some_and(|rc| rc.projectable && !rc.is_sealed)
+    }
+
+    pub fn runtime_class_full_name(&self, namespace: &str, projected_name: &str) -> String {
+        format!(
+            "{}.{}",
+            namespace,
+            self.metadata_type_name(namespace, projected_name)
+        )
     }
 
     pub fn identities(&self) -> impl Iterator<Item = &JavaScriptTypeIdentity> {
@@ -1567,10 +1652,13 @@ pub fn create_javascript_projection_context_with_records(
         runtime_import_name: runtime_import_name.into(),
         implementation_helpers: Arc::new(BTreeMap::new()),
         helper_flags_u32_conflicts: Arc::new(BTreeSet::new()),
+        runtime_classes: Arc::new(HashMap::new()),
+        raw_object_returns: false,
         flags_helper: "_flagsU32".into(),
     };
-    context
-        .configure_implementation_helpers(&previous_by_identity.into_values().collect::<Vec<_>>());
+    let previous_values = previous_by_identity.into_values().collect::<Vec<_>>();
+    context.configure_implementation_helpers(&previous_values);
+    context.configure_runtime_classes(&previous_values);
     Ok(context)
 }
 

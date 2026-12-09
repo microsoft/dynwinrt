@@ -567,7 +567,8 @@ fn leaf_property_value_to_javascript<'env>(
 /// Explicitly unbox a supported WinRT `IPropertyValue`.
 ///
 /// JavaScript `null` and WinRT null are returned as `null`. A non-`IPropertyValue`
-/// `DynWinRtValue` is returned unchanged, preserving JavaScript and COM identity.
+/// `DynWinRtValue` or projected `WinRtObject` is returned unchanged, preserving
+/// JavaScript and COM identity.
 /// With `{ preserveType: true }`, numeric arrays become exact TypedArrays and
 /// ambiguous scalar/geometry/non-numeric-array values become frozen
 /// `WinRtPropertyValue` tags so `toWinrtObject` restores the exact `PropertyType`.
@@ -585,8 +586,36 @@ pub fn unbox_object<'env>(
     return Ok(value);
   }
 
+  let raw_env = env.raw();
+  let mut native_target = value.raw();
+  if !try_is_instance::<DynWinRTValue>(&value) {
+    let ty = value.get_type()?;
+    if ty == ValueType::Object || ty == ValueType::Function {
+      let mut has_obj = false;
+      napi::check_status!(
+        unsafe {
+          sys::napi_has_named_property(raw_env, value.raw(), c"_obj".as_ptr(), &mut has_obj)
+        },
+        "unboxObject: failed to inspect wrapper _obj"
+      )?;
+      if has_obj {
+        let mut inner = ptr::null_mut();
+        napi::check_status!(
+          unsafe {
+            sys::napi_get_named_property(raw_env, value.raw(), c"_obj".as_ptr(), &mut inner)
+          },
+          "unboxObject: failed to read wrapper _obj"
+        )?;
+        let inner_unknown = unsafe { Unknown::from_napi_value(raw_env, inner) }?;
+        if try_is_instance::<DynWinRTValue>(&inner_unknown) {
+          native_target = inner;
+        }
+      }
+    }
+  }
+
   let unbox_result = unsafe {
-    crate::native_class_ref::with_ref::<DynWinRTValue, _>(env.raw(), value.raw(), |raw| {
+    crate::native_class_ref::with_ref::<DynWinRTValue, _>(raw_env, native_target, |raw| {
       dynwinrt::unbox_property_value(raw.checked_winrt_value()?)
         .map_err(|error| napi::Error::from_reason(error.message()))
     })
