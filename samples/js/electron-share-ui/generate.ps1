@@ -33,24 +33,54 @@ if (-not $win32Winmd -or -not (Test-Path -LiteralPath $win32Winmd -PathType Leaf
         if (-not (Test-Path -LiteralPath $nugetRoot -PathType Container)) {
             continue
         }
-        $win32Winmd = Get-ChildItem `
+        $versionDirs = @()
+        foreach ($dir in (Get-ChildItem `
             -LiteralPath $nugetRoot `
             -Directory `
             -Filter "microsoft.windows.sdk.win32metadata*" `
-            -ErrorAction SilentlyContinue |
-            Where-Object {
-                $_.Name -imatch '^microsoft\.windows\.sdk\.win32metadata(\.\d|$)'
-            } |
+            -ErrorAction SilentlyContinue)) {
+            if ($dir.Name -ieq "microsoft.windows.sdk.win32metadata") {
+                foreach ($child in (Get-ChildItem -LiteralPath $dir.FullName -Directory -ErrorAction SilentlyContinue)) {
+                    if ($child.Name -match '^(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)(?:-(?<pre>[0-9A-Za-z.-]+))?$') {
+                        $versionDirs += [pscustomobject]@{
+                            Path = $child.FullName
+                            Major = [long]$Matches.major
+                            Minor = [long]$Matches.minor
+                            Patch = [long]$Matches.patch
+                            IsStable = [int]([string]::IsNullOrEmpty($Matches.pre))
+                            Prerelease = if ($Matches.pre) { $Matches.pre } else { "" }
+                        }
+                    }
+                }
+            } elseif ($dir.Name -imatch '^microsoft\.windows\.sdk\.win32metadata\.(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)(?:-(?<pre>[0-9A-Za-z.-]+))?$') {
+                $versionDirs += [pscustomobject]@{
+                    Path = $dir.FullName
+                    Major = [long]$Matches.major
+                    Minor = [long]$Matches.minor
+                    Patch = [long]$Matches.patch
+                    IsStable = [int]([string]::IsNullOrEmpty($Matches.pre))
+                    Prerelease = if ($Matches.pre) { $Matches.pre } else { "" }
+                }
+            }
+        }
+
+        $win32Winmd = $versionDirs |
+            Sort-Object `
+                @{ Expression = "Major"; Descending = $true }, `
+                @{ Expression = "Minor"; Descending = $true }, `
+                @{ Expression = "Patch"; Descending = $true }, `
+                @{ Expression = "IsStable"; Descending = $true }, `
+                @{ Expression = "Prerelease"; Descending = $true } |
             ForEach-Object {
                 Get-ChildItem `
-                    -LiteralPath $_.FullName `
+                    -LiteralPath $_.Path `
                     -Filter Windows.Win32.winmd `
                     -File `
                     -Recurse `
-                    -ErrorAction SilentlyContinue
+                    -ErrorAction SilentlyContinue |
+                    Select-Object -First 1 -ExpandProperty FullName
             } |
-            Sort-Object FullName -Descending |
-            Select-Object -First 1 -ExpandProperty FullName
+            Select-Object -First 1
         if ($win32Winmd) {
             break
         }

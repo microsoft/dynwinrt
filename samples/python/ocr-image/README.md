@@ -29,5 +29,8 @@ languages.
 After generation, install the generated project into the same interpreter used
 to run the sample: `python -m pip install -e .\generated` (use that interpreter's
 full path when needed). The import remains `generated`; sources now live in
-`generated\src\generated`, not directly in `generated`. When upgrading from
-preview.23 or earlier, regenerate the complete output and reinstall it.
+`generated\src\generated`, not directly in `generated`. This sample requires
+matching `dynwinrt` and `dynwinrt-codegen` builds from this checkout (or
+`>=0.1.0rc25` once published) for generated sub-interface acceptance. When
+upgrading from an earlier preview, regenerate the complete output and reinstall
+it.

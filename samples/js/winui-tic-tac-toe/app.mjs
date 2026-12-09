@@ -137,13 +137,33 @@ async function main() {
   function cleanup() {
     if (cleanedUp) return;
     cleanedUp = true;
-    for (const unsubscribe of subscriptions.reverse()) {
-      unsubscribe();
+    /** @type {unknown} */
+    let firstError;
+    let hasError = false;
+    const recordError = (/** @type {unknown} */ error) => {
+      if (!hasError) {
+        hasError = true;
+        firstError = error;
+      }
+    };
+    for (const unsubscribe of subscriptions.splice(0).reverse()) {
+      try {
+        unsubscribe();
+      } catch (error) {
+        recordError(error);
+      }
     }
     for (const key of Object.keys(state)) {
       delete state[key];
     }
-    scope?.dispose();
+    try {
+      scope?.dispose();
+    } catch (error) {
+      recordError(error);
+    }
+    if (hasError) {
+      throw firstError;
+    }
   }
 
   try {
