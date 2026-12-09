@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { app, BrowserWindow, ipcMain } from 'electron'
 import { is } from '@electron-toolkit/utils'
 import { initializeCom } from '@microsoft/dynwinrt/com'
-import { roInitialize } from '@microsoft/dynwinrt'
+import { roInitialize, type DynWinRtObject } from '@microsoft/dynwinrt'
 import { DataTransferManager } from '../../generated/windows/application-model/data-transfer/DataTransferManager.js'
 import { projectAs, releaseProjected } from '../../generated/lifetime.js'
 import { IDataTransferManagerInterop } from '../../generated/com/windows/win32/ui/shell/IDataTransferManagerInterop.js'
@@ -22,15 +22,20 @@ interface ShareController {
 
 const controllers = new Map<number, ShareController>()
 
-function releaseIfPresent(value: object | null | undefined): void {
+function releaseIfPresent(value: DynWinRtObject | null | undefined): void {
   if (value != null) {
     releaseProjected(value)
   }
 }
 
+type DataRequestedCallback = Extract<
+  Parameters<DataTransferManager['onDataRequested']>[0],
+  (...args: never[]) => unknown
+>
+
 function populateShareRequest(
   sender: DataTransferManager | null,
-  args: Parameters<Parameters<DataTransferManager['onDataRequested']>[0]>[1],
+  args: Parameters<DataRequestedCallback>[1],
   content: ShareContent
 ): void {
   let request

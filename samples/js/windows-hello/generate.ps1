@@ -19,14 +19,38 @@ if (-not $windowsWinmd) {
 }
 
 $win32Winmd = $env:DYNWINRT_WIN32_WINMD
-if (-not $win32Winmd -or -not (Test-Path $win32Winmd)) {
-    $win32Winmd = Get-ChildItem `
-        (Join-Path $env:USERPROFILE ".nuget\packages\microsoft.windows.sdk.win32metadata") `
-        -Filter Windows.Win32.winmd `
-        -Recurse `
-        -ErrorAction SilentlyContinue |
-        Sort-Object FullName -Descending |
-        Select-Object -First 1 -ExpandProperty FullName
+if (-not $win32Winmd -or -not (Test-Path -LiteralPath $win32Winmd -PathType Leaf)) {
+    $nugetRoots = @()
+    if ($env:NUGET_PACKAGES) {
+        $nugetRoots += $env:NUGET_PACKAGES
+    }
+    $defaultNugetRoot = Join-Path $env:USERPROFILE ".nuget\packages"
+    if ($nugetRoots -notcontains $defaultNugetRoot) {
+        $nugetRoots += $defaultNugetRoot
+    }
+
+    foreach ($nugetRoot in $nugetRoots) {
+        if (-not (Test-Path -LiteralPath $nugetRoot -PathType Container)) {
+            continue
+        }
+        $win32Winmd = Get-ChildItem `
+            -LiteralPath $nugetRoot `
+            -Directory `
+            -Filter "microsoft.windows.sdk.win32metadata*" `
+            -ErrorAction SilentlyContinue |
+            ForEach-Object {
+                Get-ChildItem `
+                    -LiteralPath $_.FullName `
+                    -Filter Windows.Win32.winmd `
+                    -Recurse `
+                    -ErrorAction SilentlyContinue
+            } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+        if ($win32Winmd) {
+            break
+        }
+    }
 }
 
 if (-not $win32Winmd) {

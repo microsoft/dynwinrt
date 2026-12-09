@@ -124,9 +124,9 @@ const WINNING_LINES = [
 ];
 
 /**
- * @template {object} T
- * @param {unknown} value
- * @param {{ prototype: T }} type
+ * @template {import("@microsoft/dynwinrt").DynWinRtObject} T
+ * @param {import("@microsoft/dynwinrt").DynWinRtValue | null | undefined} value
+ * @param {{ readonly prototype: T }} type
  * @param {string} description
  * @returns {T}
  */
@@ -134,13 +134,10 @@ function projectRaw(value, type, description) {
   if (value === null || value === undefined) {
     throw new Error(`${description} was not created`);
   }
-  const ownedValue = /** @type {{ release(): void }} */ (value);
   try {
-    return /** @type {T} */ (
-      projectAs(value, /** @type {{ prototype: object }} */ (type))
-    );
+    return projectAs(value, type);
   } finally {
-    ownedValue.release();
+    value.release();
   }
 }
 

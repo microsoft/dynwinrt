@@ -6,6 +6,7 @@
   "main": "./out/main/index.js",
   "scripts": {
     "generate": "powershell -NoProfile -ExecutionPolicy Bypass -File ./generate.ps1",
+    "check": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "preview": "electron-vite preview",

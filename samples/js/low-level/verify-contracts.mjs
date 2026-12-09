@@ -58,8 +58,8 @@ function recordingRuntime() {
     const forbidden = () => { throw new Error('Native invocation is forbidden during contract verification.') }
     const Type = {}
     for (const kind of [
-        'i32', 'i64', 'hstring', 'object', 'f64', 'f32', 'u8', 'u32', 'u64', 'i16', 'u16', 'boolType',
-        'runtimeClass', 'guidType', 'interface', 'iAsyncAction', 'iAsyncOperation', 'structType', 'enumType', 'arrayType', 'parameterized',
+        'i32', 'i64', 'hstring', 'object', 'f64', 'f32', 'u8', 'u32', 'u64', 'i16', 'u16', 'char16', 'boolType',
+        'runtimeClass', 'guidType', 'interface', 'delegate', 'iAsyncAction', 'iAsyncOperation', 'structType', 'enumType', 'arrayType', 'parameterized',
     ]) {
         Type[kind] = (...args) => ({ kind, args })
     }
