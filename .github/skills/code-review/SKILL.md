@@ -104,12 +104,18 @@ than forcing every change through recent bug patterns.
 - **`libffi` call storage, native layout & structured buffers:** Verify
   argument/result storage outlives the `libffi` invocation, struct alignment
   and packing match the native Windows ABI, and mutable/shared pointer aliasing
-  rules hold. When parsing or validating host-supplied structured buffer
-  descriptors (e.g., PEP 3118 `T{...}`), propagate enclosing byte-order/packing
-  mode (`@` vs `<`/`=`) into nested structs and treat standard/packed (`<`/`=`)
-  fields and structs as alignment `1` rather than natural alignment, so mixed
-  packed/native formats cannot false-match naturally aligned native WinRT/COM
-  struct layouts or accept `@`-only codes (`n`/`N`) in standard mode.
+  rules hold. Flag any raw `libffi_sys::ffi_call` writing into
+  `&mut libffi_sys::ffi_sarg` / `ffi_arg`: on 64-bit Windows (LLP64), `c_long`
+  is 4 bytes while libffi writes an 8-byte (`usize`) register slot for integer
+  returns smaller than `usize`, causing a 4-byte stack buffer overrun
+  (`0xc0000409` under `/GS` in release builds); require `libffi::low::call` /
+  `cif.call` (which use `MaybeUninit<usize>`). When parsing or validating
+  host-supplied structured buffer descriptors (e.g., PEP 3118 `T{...}`),
+  propagate enclosing byte-order/packing mode (`@` vs `<`/`=`) into nested
+  structs and treat standard/packed (`<`/`=`) fields and structs as alignment
+  `1` rather than natural alignment, so mixed packed/native formats cannot
+  false-match naturally aligned native WinRT/COM struct layouts or accept
+  `@`-only codes (`n`/`N`) in standard mode.
 - **Raw pointer provenance & slice invariants:** Derive interior raw pointers
   only *after* `Box::into_raw` (never retain `&mut` or raw pointers across a
   `Box` move), and verify `slice::from_raw_parts` byte and element lengths
@@ -222,6 +228,15 @@ than forcing every change through recent bug patterns.
   references permanently and can drop `IUnknown` after `RoUninitialize()`. Every
   Rust owner holding COM pointers must join apartment tracking or release
   explicitly in `finally`.
+- **FFI panic boundaries, host-safe diagnostics & unwind-guarded drops:**
+  Verify runtime production crates (`crates/dynwinrt`, `bindings/js`,
+  `bindings/py`) contain no raw `eprintln!`/`println!`/`eprint!`/`print!`
+  macros—broken or closed `stderr` pipes in GUI/Electron/detached hosts panic
+  inside `std::io::stdio::_eprint` and fastfail across FFI boundaries; route
+  diagnostics through `dynwinrt::diagnostics::stderr_ln!` / `write_stderr_line`.
+  Wrap FFI callbacks and callback `Drop`s with `catch_ffi_unwind` /
+  `drop_ffi_unwind` / `GuardedDrop` so panicking panic payloads cannot
+  double-panic out of raw `std::panic::catch_unwind`.
 - **Repeated & racy lifecycle calls:** Verify double `toPromise()`, double
   `cancel()`, re-await after cancel/error/escape, and `onProgress()` after
   terminal/cancel do not corrupt shared atomic gates or cached results.
