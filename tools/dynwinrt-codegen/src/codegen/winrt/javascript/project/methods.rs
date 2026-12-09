@@ -253,9 +253,9 @@ fn setter_line(
             "{{ const delegate = value == null ? DynWinRtValue.nullValue() : {create}(value); try {{ {iface_var}.method({vtable_index}).invoke({obj_expr}, [delegate]); }} finally {{ delegate.release(); }} }}"
         );
     }
-    if typ.is_some_and(type_contains_ibuffer_input) {
+    if typ.is_some_and(type_needs_owned_inputs) {
         let with_owned = ref_marker("withOwnedInputs");
-        let wrapped = wrap_owned_arg(context, "value", typ.expect("ibuffer typ"), "_own");
+        let wrapped = wrap_owned_arg(context, "value", typ.expect("owned input typ"), "_own");
         return format!(
             "{with_owned}((_own) => {{ {iface_var}.method({vtable_index}).invoke({obj_expr}, [{wrapped}]); }});"
         );
@@ -1805,8 +1805,33 @@ fn project_event_add(
     });
     let callback_type = if legacy_callback.is_some() {
         callback_ts
+    } else if let Some(dname) = delegate_name {
+        let can_inline_sig = delegate_sigs.get(&dname).is_some_and(|sig| {
+            is_supported_delegate_sig(sig)
+                && !sig.contains("ImplementationDelegate")
+                && iface
+                    .and_then(|parent| {
+                        let typ = delegate_first_param?;
+                        parent
+                            .implementation_metadata
+                            .delegates
+                            .iter()
+                            .find(|d| d.typ == *typ)
+                    })
+                    .is_none_or(|d| {
+                        d.invoke.params.iter().all(|p| {
+                            !matches!(p.typ, TypeMeta::Struct { .. })
+                                && !matches!(&p.typ, TypeMeta::Array(inner) if matches!(inner.as_ref(), TypeMeta::Struct { .. }))
+                        }) && !matches!(d.invoke.return_type, Some(TypeMeta::Struct { .. }))
+                    })
+        });
+        if can_inline_sig {
+            delegate_sigs[&dname].clone()
+        } else {
+            dname
+        }
     } else {
-        delegate_name.unwrap_or(callback_ts)
+        callback_ts
     };
     ProjectedMember::Event(ProjectedEvent {
         subscribe_name: format!("on{}", cap),
@@ -2123,11 +2148,8 @@ mod tests {
         .expect("content property") else {
             panic!("expected property");
         };
-        assert_eq!(content.ts_type, "DynWinRtValue | null");
-        assert_eq!(
-            content.setter_ts_type.as_deref(),
-            Some("DynWinRtObjectInput")
-        );
+        assert_eq!(content.ts_type, "WinRtObject | DynWinRtValue | null");
+        assert_eq!(content.setter_ts_type.as_deref(), Some("WinRtAutoBoxable"));
 
         let ProjectedMember::Property(items) = project_instance_method(
             "_IContentHost",
@@ -2141,11 +2163,8 @@ mod tests {
         .expect("items property") else {
             panic!("expected property");
         };
-        assert_eq!(items.ts_type, "Array<DynWinRtValue | null>");
-        assert_eq!(
-            items.setter_ts_type.as_deref(),
-            Some("DynWinRtObjectInput[]")
-        );
+        assert_eq!(items.ts_type, "Array<WinRtObject | DynWinRtValue | null>");
+        assert_eq!(items.setter_ts_type.as_deref(), Some("WinRtAutoBoxable[]"));
 
         let ProjectedMember::Property(bytes) = project_instance_method(
             "_IContentHost",
@@ -2179,7 +2198,7 @@ mod tests {
         };
         assert_eq!(
             write_only.setter_ts_type.as_deref(),
-            Some("DynWinRtObjectInput[]")
+            Some("WinRtAutoBoxable[]")
         );
     }
 }

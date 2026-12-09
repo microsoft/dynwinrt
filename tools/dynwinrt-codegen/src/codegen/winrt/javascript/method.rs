@@ -50,7 +50,7 @@ fn ts_param_type(context: &JavaScriptProjectionContext, typ: &TypeMeta) -> Strin
             args,
         } => context.projected_parameterized_name(namespace, name, piid, args),
         TypeMeta::Array(_) => "DynWinRtArray".to_string(),
-        TypeMeta::Object => "DynWinRtObjectInput".to_string(),
+        TypeMeta::Object => "WinRtAutoBoxable".to_string(),
         TypeMeta::Delegate { .. } => "DynWinRtValue".to_string(),
         TypeMeta::Struct { name, .. } if name == "HResult" => "number".to_string(),
         TypeMeta::Struct { name, .. } => name.clone(),
@@ -370,7 +370,13 @@ fn ts_return_type(
                 s
             };
         }
-        Some(TypeMeta::Object) => "DynWinRtValue | null",
+        Some(TypeMeta::Object) => {
+            if context.raw_object_returns() {
+                "DynWinRtValue | null"
+            } else {
+                "WinRtObject | DynWinRtValue | null"
+            }
+        }
         Some(TypeMeta::Delegate { .. }) => "DynWinRtValue",
         Some(TypeMeta::Struct { name, .. }) if name == "HResult" => "number",
         Some(TypeMeta::Struct { name, .. }) => {
@@ -423,7 +429,13 @@ pub(crate) fn ts_array_element_type(
         TypeMeta::I64 | TypeMeta::U64 => "bigint[]".to_string(),
         TypeMeta::Struct { name, .. } if name == "HResult" => "number[]".to_string(),
         TypeMeta::Struct { name, .. } => ts_array_type(name),
-        TypeMeta::Object => "Array<DynWinRtValue | null>".to_string(),
+        TypeMeta::Object => {
+            if context.raw_object_returns() {
+                "Array<DynWinRtValue | null>".to_string()
+            } else {
+                "Array<WinRtObject | DynWinRtValue | null>".to_string()
+            }
+        }
         TypeMeta::RuntimeClass { name, .. } if known_types.contains(name) => ts_array_type(name),
         TypeMeta::Interface { name, .. } if known_types.contains(name) => ts_array_type(name),
         _ => "DynWinRtValue[]".to_string(),

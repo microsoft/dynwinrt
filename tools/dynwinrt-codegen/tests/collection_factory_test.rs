@@ -101,12 +101,28 @@ fn collection_factories_preserve_projected_references_and_struct_packing() {
         piid: "61c17706-2d65-11e0-9ae8-d48564015472".into(),
         args: vec![TypeMeta::U32],
     };
-    for typ in [TypeMeta::Object, interface] {
-        let (js, _) = project_factory(VECTOR, vec![typ.clone()]);
+    {
+        let (js, _) = project_factory(VECTOR, vec![TypeMeta::Object]);
+        assert!(
+            js.contains(
+                "_items.push((__get_boxOwnedObject())(toWinrtObject, DynWinRtValue, i, _own))"
+            ),
+            "{js}"
+        );
+        let (js, _) = project_factory(MAP, vec![TypeMeta::String, TypeMeta::Object]);
+        assert!(
+            js.contains(
+                "_values.push((__get_boxOwnedObject())(toWinrtObject, DynWinRtValue, v, _own))"
+            ),
+            "{js}"
+        );
+    }
+    {
+        let (js, _) = project_factory(VECTOR, vec![interface.clone()]);
         assert!(
             js.contains("_items.push((i == null ? _own(DynWinRtValue.nullValue()) : _unwrap(i)))")
         );
-        let (js, _) = project_factory(MAP, vec![TypeMeta::String, typ]);
+        let (js, _) = project_factory(MAP, vec![TypeMeta::String, interface]);
         assert!(
             js.contains("_values.push((v == null ? _own(DynWinRtValue.nullValue()) : _unwrap(v)))")
         );

@@ -139,12 +139,14 @@ fn render_esm(file: &ProjectedFile) -> String {
 
     // Imports (all, including runtime_only, but skip dts_only) — deduplicate symbols
     // and prune standalone struct pack*/unpack* helpers not referenced in body.
+    let needs_to_winrt_object =
+        body_markers.contains("boxOwnedObject") || body.contains("toWinrtObject");
     let mut seen_symbols: std::collections::HashSet<String> = std::collections::HashSet::new();
     for imp in &file.imports {
         if imp.dts_only {
             continue;
         }
-        let deduped: Vec<&str> = imp
+        let mut deduped: Vec<&str> = imp
             .symbols
             .iter()
             .filter(|s| {
@@ -159,6 +161,12 @@ fn render_esm(file: &ProjectedFile) -> String {
             })
             .map(|s| s.as_str())
             .collect();
+        if imp.is_runtime_package
+            && needs_to_winrt_object
+            && seen_symbols.insert("toWinrtObject".to_string())
+        {
+            deduped.push("toWinrtObject");
+        }
         if !deduped.is_empty() {
             out.push_str(&format!(
                 "import {{ {} }} from '{}';\n",
@@ -180,6 +188,7 @@ fn render_esm(file: &ProjectedFile) -> String {
         "releaseProjected",
         "withTemporaryCast",
         "withOwnedInputs",
+        "boxOwnedObject",
         "awaitAbortableAsync",
         "createProgressAsync",
         "createEventUnsubscribe",
@@ -208,9 +217,29 @@ fn render_esm(file: &ProjectedFile) -> String {
     }
     if !lifetime.is_empty() {
         out.push_str(&format!(
-            "import {{ {} }} from './lifetime.js';\n\n",
+            "import {{ {} }} from './lifetime.js';\n",
             lifetime.join(", ")
         ));
+    }
+    let mut runtime_classes = Vec::new();
+    for symbol in [
+        "projectOwnedObject",
+        "projectBorrowedObject",
+        "projectOwnedClass",
+        "projectBorrowedClass",
+    ] {
+        if body_markers.contains(symbol) && !runtime_classes.contains(&symbol) {
+            runtime_classes.push(symbol);
+        }
+    }
+    if !runtime_classes.is_empty() {
+        out.push_str(&format!(
+            "import {{ {} }} from './_runtime_classes.js';\n",
+            runtime_classes.join(", ")
+        ));
+    }
+    if !lifetime.is_empty() || !runtime_classes.is_empty() {
+        out.push('\n');
     }
     out.push_str(&body);
 
@@ -288,6 +317,23 @@ fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
         out.push_str(&format!(
             "import {{ {} }} from './lifetime.js';\n",
             lifetime.join(", ")
+        ));
+    }
+    let mut runtime_classes = Vec::new();
+    for symbol in [
+        "projectOwnedObject",
+        "projectBorrowedObject",
+        "projectOwnedClass",
+        "projectBorrowedClass",
+    ] {
+        if body_markers.contains(symbol) && !runtime_classes.contains(&symbol) {
+            runtime_classes.push(symbol);
+        }
+    }
+    if !runtime_classes.is_empty() {
+        out.push_str(&format!(
+            "import {{ {} }} from './_runtime_classes.js';\n",
+            runtime_classes.join(", ")
         ));
     }
     out.push('\n');
@@ -930,7 +976,25 @@ fn render_enum_js(out: &mut String, en: &ProjectedEnum) {
     if let Some(ref doc) = en.doc {
         out.push_str(&render_jsdoc(doc, ""));
     }
-    out.push_str(&format!("export const {} = Object.freeze({{\n", en.name));
+    if en.is_flags {
+        out.push_str(&format!("export const {} = Object.freeze({{\n", en.name));
+        for member in &en.members {
+            if let Some(ref doc) = member.doc {
+                let di = DocInfo {
+                    summary: Some(doc.clone()),
+                    deprecated: None,
+                    returns: None,
+                    params: vec![],
+                };
+                out.push_str(&render_jsdoc(&di, "    "));
+            }
+            out.push_str(&format!("    {}: {},\n", member.name, member.value));
+        }
+        out.push_str("});\n");
+        return;
+    }
+    out.push_str(&format!("export const {} = (() => {{\n", en.name));
+    out.push_str("    const _e = {\n");
     for member in &en.members {
         if let Some(ref doc) = member.doc {
             let di = DocInfo {
@@ -939,9 +1003,16 @@ fn render_enum_js(out: &mut String, en: &ProjectedEnum) {
                 returns: None,
                 params: vec![],
             };
-            out.push_str(&render_jsdoc(&di, "    "));
+            out.push_str(&render_jsdoc(&di, "        "));
         }
-        out.push_str(&format!("    {}: {},\n", member.name, member.value));
+        out.push_str(&format!("        {}: {},\n", member.name, member.value));
     }
-    out.push_str("});\n");
+    out.push_str("    };\n");
+    out.push_str("    for (const [_k, _v] of Object.entries(_e)) {\n");
+    out.push_str("        if (!Object.prototype.hasOwnProperty.call(_e, _v)) {\n");
+    out.push_str("            Object.defineProperty(_e, _v, { value: _k, enumerable: false });\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("    return Object.freeze(_e);\n");
+    out.push_str("})();\n");
 }

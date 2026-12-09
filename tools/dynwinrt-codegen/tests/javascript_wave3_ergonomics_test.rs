@@ -78,11 +78,12 @@ fn wave3_generated_declarations_pass_strict_tsc_positive_and_negative_checks() {
         fs::read_to_string(dir.join("windows/foundation/collections/IPropertySet.d.ts"))
             .expect("IPropertySet.d.ts must be generated");
     assert!(
-        iproperty_set_dts.contains("get(key: string): DynWinRtValue | null | undefined;"),
+        iproperty_set_dts
+            .contains("get(key: string): WinRtObject | DynWinRtValue | null | undefined;"),
         "IPropertySet must flatten IMap<String, Object>:\n{iproperty_set_dts}"
     );
     assert!(
-        iproperty_set_dts.contains("set(key: string, value: DynWinRtObjectInput): this;"),
+        iproperty_set_dts.contains("set(key: string, value: WinRtAutoBoxable): this;"),
         "IPropertySet must flatten IMap.set:\n{iproperty_set_dts}"
     );
     assert!(
@@ -90,9 +91,10 @@ fn wave3_generated_declarations_pass_strict_tsc_positive_and_negative_checks() {
         "IPropertySet must flatten IObservableMap.onMapChanged:\n{iproperty_set_dts}"
     );
     assert!(
-        iproperty_set_dts
-            .contains("[Symbol.iterator](): IterableIterator<[string, DynWinRtValue | null]>;"),
-        "IPropertySet iterator must yield [string, DynWinRtValue | null] tuples:\n{iproperty_set_dts}"
+        iproperty_set_dts.contains(
+            "[Symbol.iterator](): IterableIterator<[string, WinRtObject | DynWinRtValue | null]>;"
+        ),
+        "IPropertySet iterator must yield [string, WinRtObject | DynWinRtValue | null] tuples:\n{iproperty_set_dts}"
     );
 
     let consumer = r#"
@@ -102,6 +104,7 @@ import {
     WINRT_EPOCH_OFFSET_TICKS,
     WINRT_TICKS_PER_MILLISECOND,
     WINRT_TICKS_PER_SECOND,
+    WinRtObject,
     dateToWinrtDateTime,
     msToWinrtTimeSpan,
     objectValueView,
@@ -137,34 +140,36 @@ import {
 import { Buffer as WinRtBuffer } from './windows/storage/streams/Buffer.js';
 
 function checkB17AndC13(ps: PropertySet, ips: IPropertySet, uri: Uri, raw: DynWinRtValue): void {
-    // B17: Object inputs accept DynWinRtValue, generated wrappers (DynWinRtObject), `{ _obj }` adapters, or null.
+    // B17 + W6-1: Object inputs accept WinRtAutoBoxable (DynWinRtValue, WinRtObject, unambiguous JS values, or null).
     ps.set('uri', uri);
     ps.set('raw', raw);
     ps.set('adapter', { _obj: raw });
     ps.set('nil', null);
+    ps.set('str', 'hello');
+    ps.set('bool', true);
     ps.set('num', toWinrtObject(42, PropertyType.Int32));
-    const readVal: DynWinRtValue | null | undefined = ps.get('num');
+    const readVal: WinRtObject | DynWinRtValue | null | undefined = ps.get('num');
     const unboxed = unboxObject(readVal);
     void unboxed;
 
     // @ts-expect-error B17: raw JS number rejected for WinRT Object input.
     ps.set('badNum', 42);
-    // @ts-expect-error B17: raw JS string rejected for WinRT Object input.
-    ps.set('badStr', 'hello');
+    // @ts-expect-error B17: raw JS bigint rejected for WinRT Object input.
+    ps.set('badBigInt', 42n);
     // @ts-expect-error B17: plain object literal without _obj rejected for WinRT Object input.
     ps.set('badObj', {});
 
     // C13: IPropertySet is a full usable map + observable map + compatible with objectValueView.
     ips.set('uri', uri);
     ips.set('boxed', toWinrtObject('ok'));
-    const ipsRead: DynWinRtValue | null | undefined = ips.get('uri');
+    const ipsRead: WinRtObject | DynWinRtValue | null | undefined = ips.get('uri');
     const ipsHas: boolean = ips.has('uri');
     const ipsDeleted: boolean = ips.delete('uri');
     const ipsSize: number = ips.size;
     const ipsLen: number = ips.length;
     for (const [k, v] of ips) {
         const key: string = k;
-        const val: DynWinRtValue | null = v;
+        const val: WinRtObject | DynWinRtValue | null = v;
         void [key, val];
     }
     const unsub: () => void = ips.onMapChanged((_sender, _args) => {});
@@ -402,9 +407,11 @@ try {
     assert.equal(view.get('name'), 'dynwinrt');
     assert.equal(view.get('port'), 8080);
     assert.equal(view.get('scale'), 1.5);
-    const rawUri = view.get('uri');
-    assert.equal(projectAs(rawUri, Uri).host, 'example.com');
-    rawUri.release();
+    const autoUri = view.get('uri');
+    assert.ok(autoUri instanceof Uri, 'Object return for known runtime class auto-projects to Uri');
+    assert.equal(autoUri.host, 'example.com');
+    assert.equal(projectAs(autoUri, Uri).host, 'example.com');
+    releaseProjected(autoUri);
 
     // preserveType round-trip through objectValueView.
     const preservedView = objectValueView(ips, { preserveType: true });
