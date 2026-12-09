@@ -291,6 +291,7 @@ const customWinrtTypeExports = new Set([
   'getIconFromIconId',
   'unboxObject',
   'toWinrtObject',
+  'toWinrtObjectWithOwnership',
   'DynWinRtApartment',
   'enterRoApartment',
   'DynWinRtCompositionOwner',
@@ -303,11 +304,16 @@ writeFacade('winrt', winrtExports, [
   'DynWinRtCompositionResult',
 ], [], [
   '/** Structural interface satisfied by generated WinRT classes, interfaces, callable delegates, and `_obj` adapters. */',
-  'export interface DynWinRtObject {',
+  'export interface WinRtObject {',
+  '  /** @internal */',
   "  readonly _obj: import('./index.js').DynWinRtValue",
   '}',
-  '/** Accepted inputs for WinRT `Object` (`IInspectable`) parameter positions. */',
-  "export type DynWinRtObjectInput = import('./index.js').DynWinRtValue | DynWinRtObject | null",
+  '/** Accepted inputs for raw WinRT `Object` (`IInspectable`) parameter positions without auto-boxing. */',
+  "export type WinRtObjectInput = import('./index.js').DynWinRtValue | WinRtObject | null",
+  '/** @deprecated Use `WinRtObject` instead. */',
+  'export type DynWinRtObject = WinRtObject',
+  '/** @deprecated Use `WinRtObjectInput` or `WinRtAutoBoxable` instead. */',
+  'export type DynWinRtObjectInput = WinRtObjectInput',
   '/** Structural shape of `Windows.Foundation.DateTime` (100ns ticks since 1601-01-01 UTC). */',
   'export interface WinRtDateTime { universalTime: bigint }',
   '/** Structural shape of `Windows.Foundation.TimeSpan` (signed 100ns ticks). */',
@@ -395,7 +401,7 @@ writeFacade('winrt', winrtExports, [
   '  | Float32Array',
   '  | Float64Array',
   'export type WinRtAutoBoxable =',
-  '  | DynWinRtObjectInput',
+  '  | WinRtObjectInput',
   '  | boolean',
   '  | string',
   "  | import('./index.js').WinGuid",
@@ -428,6 +434,7 @@ writeFacade('winrt', winrtExports, [
   '  | WinRtSize[]',
   '  | WinRtRect[]',
   '  | WinRtUnboxedObject[]',
+  '  | WinRtObject',
   "  | import('./index.js').DynWinRtValue",
   '  | null',
   'export interface UnboxObjectOptions {',
@@ -437,19 +444,21 @@ writeFacade('winrt', winrtExports, [
   "export declare function toWinrtObject(value: WinRtAutoBoxable): import('./index.js').DynWinRtValue",
   "export declare function toWinrtObject(value: unknown, propertyType: PropertyType): import('./index.js').DynWinRtValue",
   "export declare function toWinrtObject(value: WinRtAutoBoxable, propertyType?: PropertyType): import('./index.js').DynWinRtValue",
-  'export interface WinRtReadOnlyObjectMap<K extends string = string> extends DynWinRtObject {',
+  '/** @internal Atomic single-read boxing helper returning `[value, owned]` so generated code and map views release only newly boxed handles. */',
+  "export declare function toWinrtObjectWithOwnership(value: WinRtAutoBoxable, propertyType?: PropertyType): [import('./index.js').DynWinRtValue, boolean]",
+  'export interface WinRtReadOnlyObjectMap<K extends string = string> extends WinRtObject {',
   '  readonly size: number',
   '  has(key: K): boolean',
-  "  get(key: K): import('./index.js').DynWinRtValue | null | undefined",
-  "  lookup(key: K): import('./index.js').DynWinRtValue | null",
+  "  get(key: K): WinRtObject | import('./index.js').DynWinRtValue | null | undefined",
+  "  lookup(key: K): WinRtObject | import('./index.js').DynWinRtValue | null",
   '  keys(): IterableIterator<K>',
-  "  values(): IterableIterator<import('./index.js').DynWinRtValue | null>",
-  "  entries(): IterableIterator<[K, import('./index.js').DynWinRtValue | null]>",
-  "  [Symbol.iterator](): IterableIterator<[K, import('./index.js').DynWinRtValue | null]>",
+  "  values(): IterableIterator<WinRtObject | import('./index.js').DynWinRtValue | null>",
+  "  entries(): IterableIterator<[K, WinRtObject | import('./index.js').DynWinRtValue | null]>",
+  "  [Symbol.iterator](): IterableIterator<[K, WinRtObject | import('./index.js').DynWinRtValue | null]>",
   '}',
   'export interface WinRtMutableObjectMap<K extends string = string> extends WinRtReadOnlyObjectMap<K> {',
-  '  set(key: K, value: DynWinRtObjectInput): this',
-  '  insert(key: K, value: DynWinRtObjectInput): boolean',
+  '  set(key: K, value: WinRtObjectInput): this',
+  '  insert(key: K, value: WinRtObjectInput): boolean',
   '  delete(key: K): boolean',
   '  remove(key: K): void',
   '  clear(): void',
@@ -521,7 +530,7 @@ writeFacade('winrt', winrtExports, [
   '/** Structural shape of `Microsoft.UI.IconId`. */',
   'export interface WinRtIconId { value: bigint }',
   '/** Bind a WinRT desktop UI object to an owner `HWND` via `IInitializeWithWindow::Initialize`. */',
-  "export declare function initializeWithWindow(obj: import('./index.js').DynWinRtValue | DynWinRtObject, hwnd: WinRtHwndInput): void",
+  "export declare function initializeWithWindow(obj: import('./index.js').DynWinRtValue | WinRtObject, hwnd: WinRtHwndInput): void",
   '/** Convert a Win32 `HWND` to a `Microsoft.UI.WindowId`. */',
   'export declare function getWindowIdFromWindow(hwnd: WinRtHwndInput): WinRtWindowId',
   '/** Convert a `Microsoft.UI.WindowId` (or raw integer) to a Win32 `HWND`. */',
@@ -837,8 +846,8 @@ let nativeDeclaration = readFileSync(join(distDir, 'index.d.ts'), 'utf8')
     'export declare class WinGuid {\n  private readonly __WinGuidBrand: never\n  static parse(guidStr: string): WinGuid\n  toString(): string\n}',
   )
   .replace(
-    /  toBuffer\(\): Buffer\n(?:  withByteView<T>\(callback: \(view: Uint8Array\) => [^\n]+\): T\n)?  isNull\(\): boolean/,
-    '  toBuffer(): Buffer\n  withByteView<T>(callback: (view: Uint8Array) => T extends PromiseLike<unknown> ? never : T): T\n  isNull(): boolean',
+    /  toBuffer\(\): Buffer\n(?:  withByteView<T>\(callback: \(view: Uint8Array\) => [^\n]+\): T\n)?(?:  unbox\(options\?: [^\n]+\n)?  isNull\(\): boolean/,
+    "  toBuffer(): Buffer\n  withByteView<T>(callback: (view: Uint8Array) => T extends PromiseLike<unknown> ? never : T): T\n  unbox(options?: import('./winrt.js').UnboxObjectOptions): import('./winrt.js').WinRtUnboxedObject\n  isNull(): boolean",
   )
   .replace(
     /  asyncStatus\(\): (?:number|0 \| 1 \| 2 \| 3)\n/,
@@ -885,6 +894,15 @@ if (
 ) {
   throw new Error(
     'generate-entrypoints: failed to inject constrained withByteView declaration into dist/index.d.ts DynWinRtValue',
+  )
+}
+if (
+  !nativeDeclaration.includes(
+    "unbox(options?: import('./winrt.js').UnboxObjectOptions): import('./winrt.js').WinRtUnboxedObject",
+  )
+) {
+  throw new Error(
+    'generate-entrypoints: failed to inject unbox declaration into dist/index.d.ts DynWinRtValue',
   )
 }
 if (!nativeDeclaration.includes('  asyncStatus(): 0 | 1 | 2 | 3\n')) {

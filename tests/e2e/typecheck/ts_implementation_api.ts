@@ -10,7 +10,7 @@ import {
     releaseProjected,
 } from '../e2e_generated/implementations/js/index.js';
 import {
-    DynWinRtArray, DynWinRtImplementationHandle, DynWinRtType, DynWinRtValue,
+    DynWinRtArray, DynWinRtImplementationHandle, DynWinRtType, DynWinRtValue, WinRtObject,
 } from '../../../bindings/js/dist/winrt.js';
 
 function unused(..._args: unknown[]): never {
@@ -179,8 +179,9 @@ const propertyView: IPropertyValue = IPropertyValue.fromImplementation(propertie
 const copied: Uint8Array = propertyView.getUInt8Array();
 const strings: string[] = propertyView.getStringArray();
 const points: { x: number; y: number }[] = propertyView.getPointArray();
-const objects: (DynWinRtValue | null)[] = propertyView.getInspectableArray();
-void [copied, strings, points, objects];
+const objects: (WinRtObject | DynWinRtValue | null)[] = propertyView.getInspectableArray();
+const unboxedPropVal = propertyView.unbox();
+void [copied, strings, points, objects, unboxedPropVal];
 // @ts-expect-error Object array elements project native null references as null.
 const nonNullableObjects: DynWinRtValue[] = propertyView.getInspectableArray();
 IPropertyValue.implementation({

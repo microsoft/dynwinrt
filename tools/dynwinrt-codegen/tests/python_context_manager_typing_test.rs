@@ -248,7 +248,8 @@ fn real_stream_requirements_include_transitive_closable_without_inheriting_metho
                     .contains(&closable_type())
             );
             let runtime = common::generate_interface(interface, &HashSet::new(), &HashSet::new());
-            assert!(!runtime.contains("def seek("), "{runtime}");
+            assert!(runtime.contains("def seek("), "{runtime}");
+            assert!(runtime.contains("_dynwinrt_invoke_iid("), "{runtime}");
         }
     }
     for name in [

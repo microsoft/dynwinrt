@@ -477,6 +477,7 @@ fn strict_consumers_separate_instances_factories_and_native_object_inputs() {
 from dynwinrt import DynWinRTValue, _DynWinRTProjector
 from first.contoso__i_item import IItem
 from first.contoso__resource import Resource, ResourceLike
+from first._typing import _DynWinRTObjectReturn
 from first.contoso__derived_resource import DerivedResource
 from first.contoso__content import Content
 from first.windows__foundation__collections__i_map_object_object import IMap_Object_Object
@@ -508,7 +509,7 @@ def valid(raw: DynWinRTValue, resource: Resource, derived: DerivedResource,
     assert_type(IItem.from_value(raw), IItem)
     assert_type(resource.as_interface(IItem), IItem)
     assert_type(resource.as_interface(OtherItem), OtherItem)
-    assert_type(content.content, DynWinRTValue | None)
+    assert_type(content.content, _DynWinRTObjectReturn)
     content.content = resource
     content.content = other
     content.content = item
@@ -534,11 +535,11 @@ def collections(resource: Resource, derived: OtherDerived, raw: DynWinRTValue,
     mapping[resource] = derived
     mapping.update({resource: derived, raw: raw, None: None})
     mapping.update([(resource, derived), (raw, raw), (None, None)])
-    assert_type(mapping.setdefault(resource, derived), DynWinRTValue | None)
-    assert_type(vector[0], DynWinRTValue | None)
-    assert_type(vector[:], list[DynWinRTValue | None])
+    assert_type(mapping.setdefault(resource, derived), _DynWinRTObjectReturn)
+    assert_type(vector[0], _DynWinRTObjectReturn)
+    assert_type(vector[:], list[_DynWinRTObjectReturn])
     assert_type(resources[0], Resource | None)
-    assert_type(mapping[resource], DynWinRTValue | None)
+    assert_type(mapping[resource], _DynWinRTObjectReturn)
     del mapping[resource]
 "#,
         &[],
@@ -574,8 +575,8 @@ def invalid(raw: DynWinRTValue, resource: Resource, unrelated: Unrelated,
     use_base(unrelated)
     resource.as_interface(Resource)
     content.content = object()
-    content.content = "not boxed"
-    content.content = None
+    content.content = 42
+    content.content = 3.14
     content.content = Resource
     content.set_object(WrongObject())
     content.set_objects([42])
@@ -627,6 +628,7 @@ def invalid_collections(resource: Resource, unrelated: Unrelated,
         &["first"],
         &r#"from typing import assert_type
 from dynwinrt import DynWinRTValue
+from first._typing import _DynWinRTObjectReturn
 from first.contoso__resource import Resource
 from first.windows__foundation__collections__i_map_object_object import IMap_Object_Object
 from first.__RESOURCE_MAP_MODULE__ import IMap_Resource_Resource
@@ -636,7 +638,7 @@ def nullable_reference_keys(
     resource: Resource
 ) -> None:
     objects[None] = None
-    assert_type(objects[None], DynWinRTValue | None)
+    assert_type(objects[None], _DynWinRTObjectReturn)
     resources[None] = None
     resources.update({None: None})
     resources.update({resource: resource})
@@ -651,7 +653,7 @@ def nullable_reference_keys(
     pyright_typecheck(
         &fixture,
         &r#"from typing import assert_type
-from dynwinrt import DynWinRTValue
+from first._typing import _DynWinRTObjectReturn  # pyright: ignore[reportPrivateUsage]
 from first.contoso__resource import Resource
 from first.windows__foundation__collections__i_map_object_object import IMap_Object_Object
 from first.__RESOURCE_MAP_MODULE__ import IMap_Resource_Resource
@@ -660,7 +662,7 @@ def nullable_reference_keys(
     objects: IMap_Object_Object, resources: IMap_Resource_Resource
 ) -> None:
     objects[None] = None
-    assert_type(objects[None], DynWinRTValue | None)
+    assert_type(objects[None], _DynWinRTObjectReturn)
     resources[None] = None
     resources.update({None: None})
     assert_type(resources.setdefault(None, None), Resource | None)
@@ -843,6 +845,7 @@ fn real_windows_consumers_accept_file_stream_content_and_composition_instances()
         &["sdk"],
         r#"from typing import assert_type
 from dynwinrt import DynWinRTValue
+from sdk._typing import _DynWinRTObjectReturn
 from sdk.windows.storage import FileIO, StorageFile
 from sdk.windows.media.playback import MediaPlayer
 from sdk.windows.media.speech_synthesis import SpeechSynthesisStream
@@ -864,7 +867,7 @@ def buffer_view(buffer: Buffer, data: bytes) -> IBuffer:
     return buffer
 
 def content(button: Button, text: TextBlock) -> None:
-    assert_type(button.content, DynWinRTValue | None)
+    assert_type(button.content, _DynWinRTObjectReturn)
     button.content = text
 
 def reference(animation: ExpressionAnimation, visual: ContainerVisual) -> None:
@@ -1117,6 +1120,7 @@ from views.microsoft__ui__xaml__resource_dictionary import ResourceDictionary
 from views.windows__ui__xaml__resource_dictionary import ResourceDictionary as UwpResourceDictionary
 from views.windows__ui__xaml__color_palette_resources import ColorPaletteResources
 from views.contoso__derived_resources import DerivedResources
+from views.__TYPING_MODULE__ import _DynWinRTObjectReturn  # pyright: ignore[reportPrivateUsage]
 from views.contoso__grandchild_resources import GrandchildResources
 
 class ResourceKey(StrEnum):
@@ -1130,37 +1134,37 @@ class Carrier:
         self._obj = value
 
 def keys(resources: ResourceDictionary, raw: DynWinRTValue, carrier: Carrier) -> None:
-    assert_type(resources.lookup("AccentButtonStyle"), DynWinRTValue | None)
-    assert_type(resources["AccentButtonStyle"], DynWinRTValue | None)
-    assert_type(resources.get("AccentButtonStyle"), DynWinRTValue | None)
-    assert_type(resources.get("absent", 17), DynWinRTValue | int | None)
-    assert_type(resources.get(key="absent", default=17), DynWinRTValue | int | None)
+    assert_type(resources.lookup("AccentButtonStyle"), _DynWinRTObjectReturn)
+    assert_type(resources["AccentButtonStyle"], _DynWinRTObjectReturn)
+    assert_type(resources.get("AccentButtonStyle"), _DynWinRTObjectReturn)
+    assert_type(resources.get("absent", 17), _DynWinRTObjectReturn | int)
+    assert_type(resources.get(key="absent", default=17), _DynWinRTObjectReturn | int)
     assert_type(resources.has_key("AccentButtonStyle"), bool)
     assert_type(resources.insert("new", carrier), bool)
     resources["new"] = raw
     resources.update({"new": raw}, other=carrier)
     resources.update([("new", carrier)])
-    assert_type(resources.setdefault("new", carrier), DynWinRTValue | None)
-    assert_type(resources.pop("new"), DynWinRTValue | None)
-    assert_type(resources.pop("absent", 17), DynWinRTValue | int | None)
+    assert_type(resources.setdefault("new", carrier), _DynWinRTObjectReturn)
+    assert_type(resources.pop("new"), _DynWinRTObjectReturn)
+    assert_type(resources.pop("absent", 17), _DynWinRTObjectReturn | int)
     resources.remove("new")
     del resources["new"]
     for key in (raw, carrier, None):
-        assert_type(resources.lookup(key), DynWinRTValue | None)
-        assert_type(resources[key], DynWinRTValue | None)
+        assert_type(resources.lookup(key), _DynWinRTObjectReturn)
+        assert_type(resources[key], _DynWinRTObjectReturn)
 
 def stock_contract(resources: UwpResourceDictionary) -> None:
-    assert_type(resources.lookup("style"), DynWinRTValue | None)
-    assert_type(resources["style"], DynWinRTValue | None)
-    assert_type(resources.get("style"), DynWinRTValue | None)
+    assert_type(resources.lookup("style"), _DynWinRTObjectReturn)
+    assert_type(resources["style"], _DynWinRTObjectReturn)
+    assert_type(resources.get("style"), _DynWinRTObjectReturn)
 
 def inherited_keys(
     resources: DerivedResources | GrandchildResources | ColorPaletteResources, raw: DynWinRTValue
 ) -> None:
-    assert_type(resources.lookup("style"), DynWinRTValue | None)
-    assert_type(resources["style"], DynWinRTValue | None)
-    assert_type(resources.get("absent", 17), DynWinRTValue | int | None)
-    assert_type(resources.pop(raw, 17), DynWinRTValue | int | None)
+    assert_type(resources.lookup("style"), _DynWinRTObjectReturn)
+    assert_type(resources["style"], _DynWinRTObjectReturn)
+    assert_type(resources.get("absent", 17), _DynWinRTObjectReturn | int)
+    assert_type(resources.pop(raw, 17), _DynWinRTObjectReturn | int)
     assert_type(resources.has_key("style"), bool)
     assert_type(resources.insert("style", raw), bool)
     resources.update({"style": raw})
@@ -1169,22 +1173,22 @@ def inherited_keys(
     del resources["style"]
 
 def raw_key_defaults(resources: ResourceDictionary, raw: DynWinRTValue) -> None:
-    assert_type(resources.get(raw, 17), DynWinRTValue | int | None)
-    assert_type(resources.pop(raw, 17), DynWinRTValue | int | None)
+    assert_type(resources.get(raw, 17), _DynWinRTObjectReturn | int)
+    assert_type(resources.pop(raw, 17), _DynWinRTObjectReturn | int)
 
 def string_enum_keys(resources: ResourceDictionary | UwpResourceDictionary, raw: DynWinRTValue) -> None:
     for key in (ResourceKey.STYLE, LegacyResourceKey.STYLE):
-        assert_type(resources.lookup(key), DynWinRTValue | None)
-        assert_type(resources[key], DynWinRTValue | None)
-        assert_type(resources.get(key), DynWinRTValue | None)
-        assert_type(resources.get(key, 17), DynWinRTValue | int | None)
+        assert_type(resources.lookup(key), _DynWinRTObjectReturn)
+        assert_type(resources[key], _DynWinRTObjectReturn)
+        assert_type(resources.get(key), _DynWinRTObjectReturn)
+        assert_type(resources.get(key, 17), _DynWinRTObjectReturn | int)
         assert_type(resources.has_key(key), bool)
         assert_type(resources.insert(key, raw), bool)
         resources[key] = raw
         resources.update({key: raw})
         resources.update([(key, raw)])
-        assert_type(resources.setdefault(key, raw), DynWinRTValue | None)
-        assert_type(resources.pop(key), DynWinRTValue | None)
+        assert_type(resources.setdefault(key, raw), _DynWinRTObjectReturn)
+        assert_type(resources.pop(key), _DynWinRTObjectReturn)
         resources.remove(key)
         del resources[key]
 "#;
@@ -1203,18 +1207,18 @@ def base_contracts(
     base: ResourceDictionaryLike = direct
     base = indirect
     base = python_child
-    assert_type(base.lookup("style"), DynWinRTValue | None)
+    assert_type(base.lookup("style"), _DynWinRTObjectReturn)
     uwp_base: UwpResourceDictionaryLike = palette
-    assert_type(uwp_base.lookup("style"), DynWinRTValue | None)
+    assert_type(uwp_base.lookup("style"), _DynWinRTObjectReturn)
 
 def like_keys(resources: ResourceDictionaryLike, concrete: ResourceDictionary) -> None:
     resources = concrete
-    assert_type(resources.lookup("style"), DynWinRTValue | None)
-    assert_type(resources["style"], DynWinRTValue | None)
-    assert_type(resources.get("style"), DynWinRTValue | None)
-    assert_type(resources.pop("absent", 17), DynWinRTValue | int | None)
-    assert_type(resources.__iter__(), Iterator[DynWinRTValue | None])
-    assert_type(iter(concrete), Iterator[DynWinRTValue | None])
+    assert_type(resources.lookup("style"), _DynWinRTObjectReturn)
+    assert_type(resources["style"], _DynWinRTObjectReturn)
+    assert_type(resources.get("style"), _DynWinRTObjectReturn)
+    assert_type(resources.pop("absent", 17), _DynWinRTObjectReturn | int)
+    assert_type(resources.__iter__(), Iterator[_DynWinRTObjectReturn])
+    assert_type(iter(concrete), Iterator[_DynWinRTObjectReturn])
 "#;
     let invalid = r#"from dynwinrt import DynWinRTValue
 from views.microsoft__ui__xaml__resource_dictionary import ResourceDictionary
@@ -1227,12 +1231,12 @@ def invalid(resources: ResourceDictionary, other: Unrelated, mapping: IMap_Objec
             view: IMapView_Object_Object, raw: DynWinRTValue, unrelated_child: UnrelatedResources) -> None:
     resources.lookup(17)
     resources[17]
-    resources.insert("style", "not an Object value")
+    resources.insert("style", 42)
     resources.update(style=17)
-    other.lookup("style")
-    mapping.lookup("style")
-    view.lookup("style")
-    unrelated_child.lookup("style")
+    other.lookup(17)
+    mapping.lookup(17)
+    view.lookup(17)
+    unrelated_child.lookup(17)
 "#;
     let invalid = invalid.replace(
         "__MAP_VIEW_MODULE__",
@@ -1271,7 +1275,9 @@ def invalid(resources: ResourceDictionary, other: Unrelated, mapping: IMap_Objec
         )
         .unwrap();
         assert_eq!(source.matches("def lookup(").count(), 1);
-        assert!(source.contains("_dynwinrt_to_winrt_object(str.__str__(key), _dynwinrt_property_type.String) if isinstance(key, str) else key"));
+        assert!(source.contains(
+            "_dynwinrt_to_winrt_object(str.__str__(key), _dynwinrt_property_type.String)"
+        ));
         for module in [
             "contoso__derived_resources",
             "contoso__grandchild_resources",
@@ -1300,16 +1306,18 @@ def invalid(resources: ResourceDictionary, other: Unrelated, mapping: IMap_Objec
         )
         .unwrap();
         assert!(!unrelated_child.contains("to_winrt_object"));
+        let typing_module = if no_pyi { "_runtime" } else { "_typing" };
+        let consumer_src = consumer.replace("__TYPING_MODULE__", typing_module);
         typecheck_with_imports(
             &fixture,
             if no_pyi { &[] } else { &["views"] },
-            &format!("{consumer}{}", if no_pyi { "" } else { like_consumer }),
+            &format!("{consumer_src}{}", if no_pyi { "" } else { like_consumer }),
             &[],
             if no_pyi { "silent" } else { "normal" },
         );
         pyright_typecheck(
             &fixture,
-            &format!("{consumer}{}", if no_pyi { "" } else { like_consumer }),
+            &format!("{consumer_src}{}", if no_pyi { "" } else { like_consumer }),
             0,
         );
         typecheck_with_imports(
@@ -1415,13 +1423,13 @@ with RoApartment(1), projected_lifetime_scope():
         else:
             raise AssertionError("missing string subclass key was accepted")
     for mapping in (IMap_Object_Object.from_value(native), Unrelated._from_native(native.cast(WinGUID.parse("00000000-0000-0000-c000-000000000046")))):
-        for string_key in ("raw key", ResourceKey.STYLE, LegacyResourceKey.STYLE):
+        for enum_key in (ResourceKey.STYLE, LegacyResourceKey.STYLE):
             try:
-                mapping.lookup(string_key)
+                mapping.lookup(enum_key)
             except TypeError as error:
-                assert "DynWinRTValue" in str(error), error
+                assert "enum" in str(error), error
             else:
-                raise AssertionError("unrelated Object-key map auto-boxed a string")
+                raise AssertionError("unrelated Object-key map auto-boxed a StrEnum key")
     generic = IMap_Object_Object.from_value(native)
     for invalid in (17, DynWinRTValue.from_i32(17), SimpleNamespace(_obj="not native")):
         errors = []
@@ -1522,6 +1530,7 @@ fn collection_subscripts_accept_projected_inputs_and_keep_raw_outputs() {
     assert!(output.status.success(), "{}", diagnostics(&output));
     let imports = r#"from typing import assert_type
 from dynwinrt import DynWinRTValue
+from sdk._typing import _DynWinRTObjectReturn
 from sdk.windows.foundation import Uri
 from sdk.windows.foundation.collections import IMap_String_Object, PropertySet
 from sdk.windows__foundation__collections__property_set import (
@@ -1569,19 +1578,19 @@ def valid(uri: Uri, raw: DynWinRTValue, properties: PropertySet,
     embedded.update({{"uri": uri}})
     embedded.update([("uri", uri)], keyword=uri)
     embedded.update(keyword=uri)
-    assert_type(properties.setdefault("uri", uri), DynWinRTValue | None)
-    assert_type(properties.setdefault("raw", raw), DynWinRTValue | None)
-    assert_type(properties.setdefault("null"), DynWinRTValue | None)
-    assert_type(properties.setdefault(key="uri", default=uri), DynWinRTValue | None)
-    assert_type(like.setdefault("uri", uri), DynWinRTValue | None)
-    assert_type(mapping.setdefault("uri", uri), DynWinRTValue | None)
-    assert_type(embedded.setdefault("uri", uri), DynWinRTValue | None)
-    assert_type(properties.get("missing", uri), DynWinRTValue | Uri | None)
-    assert_type(properties.pop("missing", uri), DynWinRTValue | Uri | None)
-    assert_type(properties["uri"], DynWinRTValue | None)
-    assert_type(like["uri"], DynWinRTValue | None)
-    assert_type(mapping["uri"], DynWinRTValue | None)
-    assert_type(embedded["uri"], DynWinRTValue | None)
+    assert_type(properties.setdefault("uri", uri), _DynWinRTObjectReturn)
+    assert_type(properties.setdefault("raw", raw), _DynWinRTObjectReturn)
+    assert_type(properties.setdefault("null"), _DynWinRTObjectReturn)
+    assert_type(properties.setdefault(key="uri", default=uri), _DynWinRTObjectReturn)
+    assert_type(like.setdefault("uri", uri), _DynWinRTObjectReturn)
+    assert_type(mapping.setdefault("uri", uri), _DynWinRTObjectReturn)
+    assert_type(embedded.setdefault("uri", uri), _DynWinRTObjectReturn)
+    assert_type(properties.get("missing", uri), _DynWinRTObjectReturn)
+    assert_type(properties.pop("missing", uri), _DynWinRTObjectReturn)
+    assert_type(properties["uri"], _DynWinRTObjectReturn)
+    assert_type(like["uri"], _DynWinRTObjectReturn)
+    assert_type(mapping["uri"], _DynWinRTObjectReturn)
+    assert_type(embedded["uri"], _DynWinRTObjectReturn)
     del properties["uri"]
     del mapping["uri"]
 "#
@@ -1598,7 +1607,7 @@ class WrongObject:
 
 def invalid(uri: Uri, properties: PropertySet, mapping: IMap_String_Object) -> None:
     properties["plain"] = object()
-    properties["string"] = "unboxed"
+    properties["float"] = 3.14
     properties["wrong"] = WrongObject()
     mapping["number"] = 42
     mapping["class"] = Uri
@@ -1606,7 +1615,7 @@ def invalid(uri: Uri, properties: PropertySet, mapping: IMap_String_Object) -> N
     result: Uri = properties["uri"]
     properties.update({{"wrong": WrongObject()}})
     properties.update([("unboxed", object())])
-    properties.update(unboxed="string")
+    properties.update(unboxed=3.14)
     properties.update({{42: uri}})
     mapping.update({{"class": Uri}})
     properties.setdefault("unboxed", 42)
@@ -1661,16 +1670,14 @@ with RoApartment(1), projected_lifetime_scope():
     for index, collection in enumerate((properties, mapping, EmbeddedMap.from_value(properties._obj))):
         collection["uri"] = uri
         value = collection["uri"]
-        assert isinstance(value, DynWinRTValue)
-        assert value.identity_raw() == uri._obj.identity_raw()
-        value.release()
+        assert value is uri
+        assert value._obj.identity_raw() == uri._obj.identity_raw()
         collection["null"] = DynWinRTValue.null_value()
         assert collection["null"] is None
         collection.insert("raw", uri._obj)
         value = collection["raw"]
-        assert isinstance(value, DynWinRTValue)
-        assert value.identity_raw() == uri._obj.identity_raw()
-        value.release()
+        assert value is uri
+        assert value._obj.identity_raw() == uri._obj.identity_raw()
         carrier = NativeCarrier(uri._obj)
         collection.update({"bulk": uri, "carrier": carrier}, keyword=uri)
         collection.update((entry for entry in [("pair", uri), ("raw", uri._obj)]))
@@ -1678,9 +1685,8 @@ with RoApartment(1), projected_lifetime_scope():
         missing = collection.setdefault(key, carrier)
         existing = collection.setdefault(key, IgnoredDefault())
         for result in (missing, existing, collection[key]):
-            assert isinstance(result, DynWinRTValue) and result is not uri._obj
-            assert result.identity_raw() == uri._obj.identity_raw()
-            result.release()
+            assert result is uri
+            assert result._obj.identity_raw() == uri._obj.identity_raw()
         assert not uri._obj.is_released()
         assert uri.absolute_uri == "https://example.com/collection-input"
         assert collection.get("absent", uri) is uri
@@ -1694,7 +1700,7 @@ with RoApartment(1), projected_lifetime_scope():
     class WrongObject:
         _obj = 42
 
-    for invalid in (object(), 42, "unboxed", WrongObject(), Uri):
+    for invalid in (object(), 42, 3.14, WrongObject(), Uri):
         for operation in (
             lambda: properties.update({"invalid": invalid}),
             lambda: properties.update([("invalid", invalid)]),
@@ -1725,7 +1731,7 @@ with RoApartment(1), projected_lifetime_scope():
         pass
     else:
         raise AssertionError("accepted an invalid later entry")
-    assert properties["early"].identity_raw() == uri._obj.identity_raw()
+    assert properties["early"]._obj.identity_raw() == uri._obj.identity_raw()
     assert not properties.has_key("late")
 
     released = Uri("https://example.com/released")
@@ -1791,7 +1797,7 @@ with RoApartment(1), projected_lifetime_scope():
     assert not owner.is_closed
     del properties["owned"]
     assert owner.is_closed
-assert uri._obj.is_released() and missing.is_released()
+assert uri._obj.is_released() and missing._obj.is_released()
 print("collection-subscript-native-ok", flush=True)
 "#,
         )
@@ -1841,6 +1847,7 @@ fn collection_comparisons_preserve_native_identity_and_python_value_semantics() 
     let imports = r#"from typing import assert_type
 from dynwinrt import DynWinRTValue
 from dynwinrt.values import object_value_view
+from sdk._typing import _DynWinRTObjectReturn
 from sdk.windows.data.json import IJsonValue, JsonArray, JsonObject, JsonValue
 from sdk.windows.foundation import Uri
 from sdk.windows.foundation.collections import IMap_String_Object, PropertySet
@@ -1871,10 +1878,10 @@ def valid(value: JsonValue, interface: IJsonValue, array: JsonArray,
     assert_type(object_value_view(properties) == {{"uri": uri}}, bool)
     properties.update({{"uri": uri}})
     stored = properties.setdefault("default", uri)
-    assert_type(stored, DynWinRTValue | None)
+    assert_type(stored, _DynWinRTObjectReturn)
     assert_type(stored in properties.values(), bool)
     assert_type(("default", stored) in properties.items(), bool)
-    assert_type(properties["uri"], DynWinRTValue | None)
+    assert_type(properties["uri"], _DynWinRTObjectReturn)
 "#
         ),
         &[],
@@ -2003,9 +2010,8 @@ with RoApartment():
     assert uri._obj.identity_raw() != other_uri._obj.identity_raw()
     single_key = IMap_Object_Object.create({})
     stored_key_value = single_key.setdefault(uri, stringable)
-    assert isinstance(stored_key_value, DynWinRTValue)
-    assert stored_key_value.identity_raw() == uri._obj.identity_raw()
-    stored_key_value.release()
+    assert stored_key_value is uri
+    assert stored_key_value._obj.identity_raw() == uri._obj.identity_raw()
     single_key.update([(stringable, uri)])
     for mapping in (single_key, single_key.get_view()):
         single_alias = {stringable: uri}
@@ -2019,7 +2025,7 @@ with RoApartment():
         ):
             assert len(aliased_keys) == 2
             assert mapping != aliased_keys and aliased_keys != mapping
-        assert mapping[uri].identity_raw() == uri._obj.identity_raw()
+        assert mapping[uri] is uri
     object_keys = IMap_Object_Object.create({uri: uri, None: None})
     for mapping in (object_keys, object_keys.get_view()):
         assert mapping == {stringable: uri._obj, None: None}
@@ -2033,12 +2039,10 @@ with RoApartment():
     bulk_properties.update({"uri": uri}, null=None)
     first_default = bulk_properties.setdefault("default", stringable)
     existing_default = bulk_properties.setdefault("default", other_uri)
-    assert isinstance(first_default, DynWinRTValue) and isinstance(existing_default, DynWinRTValue)
-    assert first_default.identity_raw() == existing_default.identity_raw() == uri._obj.identity_raw()
+    assert first_default is uri and existing_default is uri
+    assert first_default._obj.identity_raw() == existing_default._obj.identity_raw() == uri._obj.identity_raw()
     assert bulk_properties == {"uri": stringable, "null": None, "default": uri}
     assert first_default in bulk_properties.values() and ("default", stringable) in bulk_properties.items()
-    first_default.release()
-    existing_default.release()
     assert not uri._obj.is_released() and uri.absolute_uri == "https://example.com/same"
     properties = PropertySet()
     properties["uri"] = uri
@@ -2223,6 +2227,7 @@ fn map_changed_handlers_receive_typed_observable_maps_and_arguments() {
     assert!(output.status.success(), "{}", diagnostics(&output));
     let valid = r#"from typing import assert_type
 from dynwinrt import DynWinRTValue, DynWinRtDelegate
+from sdk._typing import _DynWinRTObjectReturn  # pyright: ignore[reportPrivateUsage]
 from sdk.windows.foundation.collections import (
     CollectionChange, IMapChangedEventArgs_String, IObservableMap_String_Object,
     IObservableMap_String_String, PropertySet, StringMap,
@@ -2240,11 +2245,11 @@ def typed(
         assert_type(sender, IObservableMap_String_Object)
         assert_type(args, IMapChangedEventArgs_String)
         assert_type(len(sender), int)
-        assert_type(sender[args.key], DynWinRTValue | None)
-        assert_type(next(iter(sender.values())), DynWinRTValue | None)
+        assert_type(sender[args.key], _DynWinRTObjectReturn)
+        assert_type(next(iter(sender.values())), _DynWinRTObjectReturn)
         assert_type(args.collection_change, CollectionChange)
 
-    assert_type(properties.lookup("key"), DynWinRTValue | None)
+    assert_type(properties.lookup("key"), _DynWinRTObjectReturn)
     properties.subscribe_map_changed(on_properties)
     properties.once_map_changed(
         lambda sender, args: assert_type(sender, IObservableMap_String_Object)
@@ -2468,6 +2473,7 @@ fn natural_sdk_consumers_guard_only_nullable_results() {
     let imports = r#"from collections.abc import Sequence
 from typing import assert_type
 from dynwinrt import DynWinRTValue, WinRTCoroutine
+from sdk._typing import _DynWinRTObjectReturn
 from sdk.windows.data.json import IJsonValue, JsonObject
 from sdk.windows.devices.sensors import Accelerometer
 from sdk.windows.foundation import Uri
@@ -2515,8 +2521,8 @@ def crypto_demo(data: bytes) -> str:
     digest = HashAlgorithmProvider.open_algorithm("SHA256").hash_data(buffer)
     return CryptographicBuffer.encode_to_hex_string(digest)
 
-def object_values(properties: PropertySet) -> DynWinRTValue | None:
-    assert_type(properties["count"], DynWinRTValue | None)
+def object_values(properties: PropertySet) -> _DynWinRTObjectReturn:
+    assert_type(properties["count"], _DynWinRTObjectReturn)
     return properties.lookup("count")
 
 async def streams_demo() -> str:
@@ -2810,7 +2816,9 @@ fn mutable_collection_mutators_accept_none() {
             .join("windows__foundation__collections__i_map_object_object.pyi"),
     )
     .unwrap();
-    assert!(object_map_stub.contains("MutableMapping[DynWinRTValue | None, DynWinRTValue | None]"));
+    assert!(
+        object_map_stub.contains("MutableMapping[_DynWinRTObjectReturn, _DynWinRTObjectReturn]")
+    );
     let pair_stub = fs::read_to_string(
         common::python_fixture_package(&fixture.0.join("sdk")).join(format!(
             "{}.pyi",
@@ -2826,8 +2834,8 @@ fn mutable_collection_mutators_accept_none() {
         )),
     )
     .unwrap();
-    assert!(pair_stub.contains("def key(self) -> DynWinRTValue | None: ..."));
-    assert!(pair_stub.contains("def value(self) -> DynWinRTValue | None: ..."));
+    assert!(pair_stub.contains("def key(self) -> _DynWinRTObjectReturn: ..."));
+    assert!(pair_stub.contains("def value(self) -> _DynWinRTObjectReturn: ..."));
     // Generic mutable collections accept native null. The stock JsonObject
     // has a validated, non-null JSON value contract instead.
     typecheck(
@@ -2835,6 +2843,7 @@ fn mutable_collection_mutators_accept_none() {
         &["sdk"],
         &r#"from typing import assert_type
 from dynwinrt import DynWinRTValue
+from sdk._typing import _DynWinRTObjectReturn
 from sdk.windows.data.json import IJsonValue, JsonObject, JsonValue
 from sdk.windows.foundation import IStringable, Uri
 from sdk.windows.foundation.collections import (
@@ -2865,14 +2874,14 @@ def mapping(values: JsonObject, json_null: JsonValue) -> None:
 def object_values(values: IMap_String_Object, uri: Uri) -> None:
     values["none"] = None
     values["uri"] = uri
-    assert_type(values["none"], DynWinRTValue | None)
+    assert_type(values["none"], _DynWinRTObjectReturn)
 
 def reference_keys(
     objects: IMap_Object_Object, stringable: IMap_IStringable_IStringable
 ) -> None:
     objects[None] = None
     stringable[None] = None
-    assert_type(objects[None], DynWinRTValue | None)
+    assert_type(objects[None], _DynWinRTObjectReturn)
     assert_type(stringable[None], IStringable | None)
 
 def string_keys(values: IMap_String_String) -> None:
@@ -3142,6 +3151,7 @@ fn native_object_inputs_keep_projection_factories_and_context_lifetimes() {
     let script = r#"from typing import get_type_hints
 from dynwinrt import DynWinRTValue, RoApartment, project_as, projected_lifetime_scope
 from views._runtime import _DynWinRTObject
+from views._runtime import _DynWinRTObjectInput
 from views.contoso__i_item import IItem
 from views.contoso__i_content import IContent
 from views.contoso__resource import Resource
@@ -3187,8 +3197,8 @@ class ContentHandlers:
 class WrongObject:
     _obj = 42
 
-assert get_type_hints(Content.set_object)["value"] == DynWinRTValue | _DynWinRTObject
-assert get_type_hints(Content.content.fset)["value"] == DynWinRTValue | _DynWinRTObject
+assert get_type_hints(Content.set_object)["value"] == _DynWinRTObjectInput
+assert get_type_hints(Content.content.fset)["value"] == _DynWinRTObjectInput
 assert "value" in get_type_hints(Content.set_objects)
 item_handlers = ItemHandlers()
 content_handlers = ContentHandlers()
@@ -3224,7 +3234,7 @@ with RoApartment(1), projected_lifetime_scope():
             else:
                 raise AssertionError("__exit__ suppressed an exception")
             assert item_handlers.closed == 2
-            for invalid in (object(), "not boxed", None, 42, WrongObject()):
+            for invalid in (object(), 42, 3.14, WrongObject()):
                 try:
                     content.set_object(invalid)
                 except TypeError:

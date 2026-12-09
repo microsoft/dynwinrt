@@ -255,6 +255,9 @@ pub struct InterfaceMeta {
     pub iid: String,
     /// Direct WinRT interface bases, excluding IInspectable/IUnknown.
     pub base_interfaces: Vec<TypeMeta>,
+    /// Transitive required WinRT interfaces in BFS declaration order, excluding
+    /// IInspectable/IUnknown (used for Python interface member flattening).
+    pub required_interfaces: Vec<InterfaceMeta>,
     pub methods: Vec<MethodMeta>,
     /// For parameterized interfaces: the PIID (generic IID before instantiation).
     pub generic_piid: Option<String>,
@@ -380,6 +383,10 @@ pub struct ClassMeta {
     pub default_interface: Option<InterfaceMeta>,
     /// Supplemental interfaces, including parameterized and versioned interfaces.
     pub required_interfaces: Vec<InterfaceMeta>,
+    /// Full transitive closure of implemented WinRT interface types (including
+    /// 0-method composite interfaces like IRandomAccessStreamWithContentType
+    /// and IPropertySet) for Python structural identity typing.
+    pub implemented_interfaces: Vec<TypeMeta>,
     /// Native virtual interfaces marked OverridableAttribute. These describe
     /// implementation callbacks, not callable projected instance members.
     pub overridable_interfaces: Vec<InterfaceMeta>,
@@ -389,6 +396,8 @@ pub struct ClassMeta {
     pub constructors: Vec<ConstructorMeta>,
     /// The runtime class appears as a value in a loaded WinRT method signature.
     pub is_referenced_as_value: bool,
+    /// The runtime class is declared `sealed` (`TypeAttributes::Sealed`) in WinMD.
+    pub is_sealed: bool,
     /// The runtime class declares MarshalingBehavior(Agile).
     pub is_agile: bool,
     /// XML doc summary (populated from sibling .xml).
@@ -1219,6 +1228,16 @@ fn python_projection_dependencies(interface: &InterfaceMeta) -> Vec<TypeMeta> {
             },
         ];
     }
+    if interface.generic_piid.as_deref() == Some(PIID_IOBSERVABLE_MAP)
+        && interface.generic_args.len() == 2
+    {
+        return vec![TypeMeta::Parameterized {
+            namespace: WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE.into(),
+            name: "IMap`2".into(),
+            piid: PIID_IMAP.into(),
+            args: interface.generic_args.clone(),
+        }];
+    }
     Vec::new()
 }
 
@@ -1896,6 +1915,9 @@ fn parse_class_from_ctx(ctx: ParseContext<'_>, namespace: &str, name: &str) -> O
     let index = ctx.index;
     let def = index.get(namespace, name).next()?;
     let full_name = format!("{}.{}", namespace, name);
+    let is_sealed = def
+        .flags()
+        .contains(windows_metadata::TypeAttributes::Sealed);
     let base_class = def.extends().and_then(|base| {
         let namespace = base.namespace().to_string();
         let name = base.name().to_string();
@@ -2025,14 +2047,53 @@ fn parse_class_from_ctx(ctx: ParseContext<'_>, namespace: &str, name: &str) -> O
     // 1b. Parse required interfaces (e.g. ILanguageModel2, versioned interfaces)
     // These contain instance methods accessible on the class, but on separate COM interfaces.
     let mut required_interfaces = Vec::new();
+    let mut implemented_interfaces = Vec::new();
+    let mut seen_implemented = HashSet::new();
+    let mut record_implemented = |iface: &InterfaceMeta| {
+        let typ = if let Some(piid) = &iface.generic_piid {
+            let generic_name = iface.generic_name.clone().unwrap_or_else(|| {
+                iface
+                    .name
+                    .split('_')
+                    .next()
+                    .unwrap_or(&iface.name)
+                    .to_string()
+            });
+            TypeMeta::Parameterized {
+                namespace: iface.namespace.clone(),
+                name: generic_name,
+                piid: piid.clone(),
+                args: iface.generic_args.clone(),
+            }
+        } else {
+            TypeMeta::Interface {
+                namespace: iface.namespace.clone(),
+                name: iface.name.clone(),
+                iid: iface.iid.clone(),
+            }
+        };
+        if seen_implemented.insert(typ.type_identity()) {
+            implemented_interfaces.push(typ);
+        }
+        for req in &iface.implementation_metadata.required_interfaces {
+            if seen_implemented.insert(req.type_identity()) {
+                implemented_interfaces.push(req.clone());
+            }
+        }
+    };
+    if let Some(default) = &default_interface {
+        record_implemented(default);
+    }
     for (ns, iname) in &required_iface_names {
         if let Some(req_iface) = parse_interface(ctx, ns, iname) {
+            record_implemented(&req_iface);
             if !req_iface.methods.is_empty() {
                 push_unique_interface(&mut required_interfaces, req_iface);
             }
         }
     }
     for interface in generic_required_interfaces {
+        record_implemented(&interface);
         if !default_interface
             .as_ref()
             .is_some_and(|default| same_interface_identity(default, &interface))
@@ -2040,6 +2101,7 @@ fn parse_class_from_ctx(ctx: ParseContext<'_>, namespace: &str, name: &str) -> O
             push_unique_interface(&mut required_interfaces, interface);
         }
     }
+    implemented_interfaces.sort_by_key(|typ| typ.type_identity());
 
     // 2. Find factory/static/default-constructor from class-level attributes
     for attr in def.attributes() {
@@ -2150,12 +2212,14 @@ fn parse_class_from_ctx(ctx: ParseContext<'_>, namespace: &str, name: &str) -> O
         ancestor_classes,
         default_interface,
         required_interfaces,
+        implemented_interfaces,
         overridable_interfaces,
         factory_interfaces,
         static_interfaces,
         has_default_constructor,
         constructors,
         is_referenced_as_value: false,
+        is_sealed,
         is_agile,
         doc: None,
         deprecated: class_deprecated,
@@ -2688,12 +2752,13 @@ fn parse_interface_methods(
         })
         .map(|(_, base)| base)
         .collect();
-    let mut pending = def
-        .interface_impls()
-        .map(|base| base.interface(&winmd_generics))
-        .collect::<Vec<_>>();
+    let mut pending = std::collections::VecDeque::from_iter(
+        def.interface_impls()
+            .map(|base| base.interface(&winmd_generics)),
+    );
     let mut seen_requirements = HashSet::new();
-    while let Some(required) = pending.pop() {
+    let mut ordered_requirements = Vec::new();
+    while let Some(required) = pending.pop_front() {
         let windows_metadata::Type::Name(named) = &required else {
             implementation_metadata
                 .diagnostics
@@ -2710,6 +2775,7 @@ fn parse_interface_methods(
         if !seen_requirements.insert(typ.type_identity()) {
             continue;
         }
+        ordered_requirements.push(typ.clone());
         implementation_metadata.required_interfaces.push(typ);
         let lookup_name = named.name.split('`').next().unwrap_or(&named.name);
         if let Some(required_def) = index.get(&named.namespace, lookup_name).next() {
@@ -2728,11 +2794,24 @@ fn parse_interface_methods(
     implementation_metadata
         .required_interfaces
         .sort_by_key(|typ| typ.type_identity());
+    let mut required_interfaces = Vec::new();
+    if !implementation_metadata.is_generic_definition {
+        for req_typ in &ordered_requirements {
+            if let Some(mut req_iface) = parse_interface_meta_type(ctx, req_typ) {
+                if req_iface.namespace == namespace && req_iface.name == output_name {
+                    continue;
+                }
+                req_iface.required_interfaces.clear();
+                push_unique_interface(&mut required_interfaces, req_iface);
+            }
+        }
+    }
     Some(InterfaceMeta {
         name: output_name.to_string(),
         namespace: namespace.to_string(),
         iid: iid.to_string(),
         base_interfaces,
+        required_interfaces,
         methods,
         generic_piid,
         generic_name: None,

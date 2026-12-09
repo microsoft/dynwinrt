@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Python,
     [Parameter(Mandatory = $true)][string]$WheelDirectory,
     [Parameter(Mandatory = $true)][string]$Version,
+    [Parameter(Mandatory = $true)][string]$PythonPackageVersion,
     [Parameter(Mandatory = $true)][ValidateSet('x64', 'arm64')][string]$Architecture
 )
 
@@ -17,7 +18,7 @@ New-Item $root -ItemType Directory -Force | Out-Null
 & $Python -m venv (Join-Path $root 'venv')
 $venvPython = Join-Path $root 'venv\Scripts\python.exe'
 & $venvPython -m pip install --disable-pip-version-check --no-index `
-    --find-links $WheelDirectory "dynwinrt-codegen==$Version"
+    --find-links $WheelDirectory "dynwinrt-codegen==$PythonPackageVersion"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $scripts = Join-Path $root 'venv\Scripts'
@@ -49,9 +50,13 @@ if (-not (Get-ChildItem $pyOutput -Filter *.py -File -Recurse) -or
     throw 'The installed codegen wheel did not generate a typed Python package'
 }
 
+$expectedRuntimeFloor = ($PythonPackageVersion -split '\+', 2)[0]
+if (-not $expectedRuntimeFloor) {
+    throw "PythonPackageVersion '$PythonPackageVersion' does not contain a public PEP 440 version"
+}
 $manifest = Get-Content (Join-Path $pyOutput 'pyproject.toml') -Raw
-if ($manifest -notmatch [regex]::Escape("dependencies = [`"dynwinrt>=$Version,<")) {
-    throw "Generated package does not declare a compatible dynwinrt>=$Version range"
+if ($manifest -notmatch [regex]::Escape("dependencies = [`"dynwinrt>=$expectedRuntimeFloor,<")) {
+    throw "Generated package does not declare a compatible dynwinrt>=$expectedRuntimeFloor range (PythonPackageVersion=$PythonPackageVersion)"
 }
 if ($manifest -notmatch 'requires = \[\]' -or $manifest -notmatch 'build-backend = "_dynwinrt_build"') {
     throw 'Generated package does not configure the zero-dependency PEP 517 backend'
@@ -59,4 +64,4 @@ if ($manifest -notmatch 'requires = \[\]' -or $manifest -notmatch 'build-backend
 if (-not (Test-Path (Join-Path $pyOutput '_dynwinrt_build.py'))) {
     throw 'Generated package is missing _dynwinrt_build.py'
 }
-Write-Host "Standalone $Architecture codegen wheel consumed without cargo or rustc"
+Write-Host "Standalone $Architecture codegen wheel ($Version / PEP 440 $PythonPackageVersion) consumed without cargo or rustc"

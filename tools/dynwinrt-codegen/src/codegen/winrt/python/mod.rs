@@ -116,7 +116,7 @@ pub(crate) fn has_projectable_default_interface(class: &crate::meta::ClassMeta) 
             })
 }
 
-pub(crate) fn has_native_projector(class: &crate::meta::ClassMeta) -> bool {
+pub fn has_native_projector(class: &crate::meta::ClassMeta) -> bool {
     has_projectable_default_interface(class)
         || class
             .default_interface
@@ -269,8 +269,7 @@ pub fn package_structs_with_explicit(
     explicit_structs: &[crate::types::TypeMeta],
 ) -> Vec<crate::types::TypeMeta> {
     use crate::codegen::winrt::shared::structs::{
-        collect_used_structs_from_class_and_callbacks, collect_used_structs_from_iface,
-        collect_used_structs_from_type,
+        collect_used_structs_from_class_and_callbacks, collect_used_structs_from_type,
     };
     use crate::types::TypeMeta;
     use std::collections::{BTreeMap, HashSet};
@@ -285,7 +284,11 @@ pub fn package_structs_with_explicit(
     for typ in classes
         .iter()
         .flat_map(collect_used_structs_from_class_and_callbacks)
-        .chain(interfaces.iter().flat_map(collect_used_structs_from_iface))
+        .chain(
+            interfaces
+                .iter()
+                .flat_map(shared::collect_python_iface_used_structs),
+        )
         .chain(explicit_collected)
     {
         if let TypeMeta::Struct {
@@ -328,8 +331,7 @@ pub fn validate_struct_symbol_uniqueness_with_explicit(
     explicit_structs: &[crate::types::TypeMeta],
 ) -> Result<(), String> {
     use crate::codegen::winrt::shared::structs::{
-        collect_used_structs_from_class_and_callbacks, collect_used_structs_from_iface,
-        collect_used_structs_from_struct,
+        collect_used_structs_from_class_and_callbacks, collect_used_structs_from_struct,
     };
     use crate::types::TypeMeta;
     use std::collections::BTreeMap;
@@ -367,7 +369,7 @@ pub fn validate_struct_symbol_uniqueness_with_explicit(
     for interface in interfaces {
         validate(
             &format!("{}.{}", interface.namespace, interface.name),
-            collect_used_structs_from_iface(interface),
+            shared::collect_python_iface_used_structs(interface),
         )?;
     }
     for typ in package_structs_with_explicit(classes, interfaces, explicit_structs) {

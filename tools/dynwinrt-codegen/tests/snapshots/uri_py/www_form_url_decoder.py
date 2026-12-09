@@ -3,8 +3,8 @@ from __future__ import annotations
 from ._runtime import (
     Iterator, Sequence, TYPE_CHECKING, WinGUID, DynWinRTType, DynWinRTMethodSig, DynWinRTValue,
     DynWinRTArray, _RuntimeClassBase, _InterfaceBase, _dynwinrt_ctor_error,
-    _dynwinrt_collection_item, _property, _dynwinrt_array, _dynwinrt_bind_overload,
-    _dynwinrt_symbol, _dynwinrt_wrap_values,
+    _dynwinrt_collection_item, _dynwinrt_invoke_iid, _property, _dynwinrt_array,
+    _dynwinrt_bind_overload, _dynwinrt_symbol, _dynwinrt_wrap_values,
 )
 from dynwinrt.dynwinrt import _WinRTIterableMixin, _WinRTSequenceMixin
 
@@ -92,7 +92,7 @@ class WwwFormUrlDecoder(_WinRTSequenceMixin, _RuntimeClassBase):
         return _dynwinrt_wrap_values('windows__foundation__i_www_form_url_decoder_entry', 'IWwwFormUrlDecoderEntry', _results[0].as_array().to_values())[:_results[1].to_number()]
 
     def first(self) -> Iterator[IWwwFormUrlDecoderEntry | None] | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('i_iterator_i_www_form_url_decoder_entry', 'IIterator_IWwwFormUrlDecoderEntry')(value))(_IIterable_IWwwFormUrlDecoderEntry.method(6).invoke(self._obj.cast(IID_IIterable_IWwwFormUrlDecoderEntry), []))
+        return (lambda value: None if value.is_null() else _dynwinrt_symbol('i_iterator_i_www_form_url_decoder_entry', 'IIterator_IWwwFormUrlDecoderEntry')(value))(_dynwinrt_invoke_iid(self._obj, IID_IIterable_IWwwFormUrlDecoderEntry, _IIterable_IWwwFormUrlDecoderEntry.method(6), []))
 
 
 class IVectorView_IWwwFormUrlDecoderEntry(_WinRTSequenceMixin, _InterfaceBase):

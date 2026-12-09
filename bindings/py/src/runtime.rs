@@ -2170,6 +2170,19 @@ impl PinnedReceiver {
         Ok(unsafe { IUnknown::from_raw(raw) })
     }
 
+    pub(crate) fn query_inspectable(&self) -> Option<IInspectable> {
+        let mut raw = std::ptr::null_mut();
+        let hr = match self {
+            Self::Object(object) => unsafe { object.query(&IInspectable::IID, &mut raw) },
+            Self::Async(info) => unsafe { info.info.query(&IInspectable::IID, &mut raw) },
+        };
+        if hr.is_ok() && !raw.is_null() {
+            Some(unsafe { IInspectable::from_raw(raw) })
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn query(&self, iid: &GUID) -> dynwinrt::Result<dynwinrt::WinRTValue> {
         self.query_iunknown(iid).map(dynwinrt::WinRTValue::Object)
     }
@@ -3796,7 +3809,7 @@ impl DynWinRTValue {
         }
     }
 
-    fn snapshot_live_arc(&self) -> PyResult<Arc<dynwinrt::WinRTValue>> {
+    pub(crate) fn snapshot_live_arc(&self) -> PyResult<Arc<dynwinrt::WinRTValue>> {
         let current = self.probe_access_owner();
         let state = self.lock_state()?;
         self.ensure_live_state(&state, current)?;
@@ -4760,6 +4773,30 @@ impl DynWinRTValue {
     fn is_null(&self) -> bool {
         self.snapshot_value_arc_infallible()
             .is_none_or(|value| value.is_null_object())
+    }
+
+    /// Query `IInspectable::GetRuntimeClassName()` on a live COM object.
+    ///
+    /// Returns `None` for null values, non-COM values, pure `IUnknown` objects
+    /// that do not implement `IInspectable`, empty names, or COM failures.
+    fn get_runtime_class_name(slf: &Bound<'_, Self>) -> PyResult<Option<String>> {
+        let py = slf.py();
+        let Some(receiver) = slf.get().try_pin_com_receiver()? else {
+            return Ok(None);
+        };
+        let name = detach_native(py, &receiver, move |receiver| {
+            let inspectable = receiver.query_inspectable()?;
+            let hstring = inspectable.GetRuntimeClassName().ok()?;
+            let text = hstring.to_string_lossy();
+            (!text.is_empty()).then_some(text)
+        });
+        Ok(name)
+    }
+
+    /// Explicitly unbox a WinRT `IPropertyValue` (delegating to `unbox_object`).
+    #[pyo3(signature = (preserve_type = false))]
+    fn unbox(slf: &Bound<'_, Self>, preserve_type: bool) -> PyResult<Py<PyAny>> {
+        crate::object_value::unbox_dynwinrt_value(slf, preserve_type)
     }
 
     fn _matches_runtime_class(slf: &Bound<'_, Self>, iid: &WinGUID, name: &str) -> PyResult<bool> {

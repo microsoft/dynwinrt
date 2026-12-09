@@ -136,6 +136,12 @@ class Uri {
     static escapeComponent(toEscape) {
         return _IUriEscapeStatics.method(7).invoke(Uri.s_IUriEscapeStatics(), [DynWinRtValue.hstring(toEscape)]).toString();
     }
+    /**
+     * Cast a raw WinRT object or projected wrapper to this runtime class (borrows the input).
+     */
+    static from(obj) {
+        return Uri._fromNativeBorrowed(obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj);
+    }
     get absoluteUri() {
         return (() => { const _m = _IUriRuntimeClass.method(6); return typeof _m.getString === 'function' ? _m.getString(this._obj) : _IUriRuntimeClass.method(6).invoke(this._obj, []).toString(); })();
     }
