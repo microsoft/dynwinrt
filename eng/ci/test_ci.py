@@ -37,6 +37,7 @@ HEAVY = {
     "e2e-runtime",
     "e2e-python-codegen",
     "e2e-native",
+    "e2e-arm64",
 }
 GATES = {"test", "e2e", "dynwinrt", "dynwinrt-codegen", "ci-success"}
 
@@ -340,9 +341,109 @@ class WorkflowTests(unittest.TestCase):
                 "test-native-collections",
                 "build-arm64",
             }))
+        self.assertEqual(set(JOBS["e2e-arm64"]["needs"]), {"changes", "build-arm64"})
+        self.assertTrue(self.ancestors("e2e-arm64").isdisjoint({
+            "test",
+            "test-rust-core",
+            "test-rust-codegen-lib",
+            "test-rust-codegen-tests",
+            "test-census",
+            "test-native-collections",
+            "build-codegen-x64",
+            "build-bindings-x64",
+            "build-js-test-hooks",
+        }))
         for final in ("dynwinrt", "dynwinrt-codegen"):
-            self.assertTrue({"test", "test-native-collections", "e2e", "build-arm64"} <= self.ancestors(final))
+            self.assertTrue({"test", "test-native-collections", "e2e", "build-arm64", "e2e-arm64"} <= self.ancestors(final))
         self.assertEqual(set(JOBS["ci-success"]["needs"]), set(JOBS) - {"ci-success"})
+
+    def test_e2e_arm64_executes_prebuilt_artifacts_on_native_arm64_host(self):
+        job = JOBS["e2e-arm64"]
+        self.assertEqual(job["runs-on"], "windows-11-arm")
+        self.assertEqual(job["if"], "needs.changes.outputs.docs_only == 'false'")
+        self.assertEqual(set(job["needs"]), {"changes", "build-arm64"})
+        for config in (job, *job["steps"]):
+            self.assertNotIn("continue-on-error", config)
+
+        steps = job["steps"]
+        self.assertFalse(any(step.get("uses", "").startswith("dtolnay/rust-toolchain@") for step in steps))
+        commands = "\n".join(step.get("run", "") for step in steps)
+        self.assertNotIn("cargo", commands)
+
+        host_guard, = [
+            step for step in steps
+            if step.get("name") == "Verify native ARM64 host"
+        ]
+        self.assertEqual(host_guard["shell"], "pwsh")
+        self.assertIn("OSArchitecture", host_guard["run"])
+        self.assertIn("Arm64", host_guard["run"])
+        with tempfile.TemporaryDirectory(prefix="dynwinrt-ci-arm64-e2e-host-") as directory:
+            guard_script = Path(directory) / "guard.ps1"
+            guard_script.write_text(host_guard["run"], encoding="utf-8")
+            harness = Path(directory) / "check.ps1"
+            harness.write_text(
+                "param([string]$Step)\n"
+                "$ErrorActionPreference = 'Stop'\n"
+                "$isArm64 = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -eq 'Arm64'\n"
+                "$passed = $true\n"
+                "try { & $Step } catch { $passed = $false }\n"
+                "if ($passed -ne $isArm64) { throw 'Native ARM64 E2E host guard did not match host architecture' }\n",
+                encoding="utf-8",
+            )
+            result = powershell(harness, guard_script)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        node_step, = [
+            step for step in steps
+            if step.get("uses", "").startswith("actions/setup-node@")
+        ]
+        self.assertEqual(node_step["with"]["node-version"], 24)
+        self.assertEqual(node_step["with"]["architecture"], "arm64")
+
+        node_guard, = [
+            step for step in steps
+            if step.get("name") == "Verify native ARM64 Node.js runtime"
+        ]
+        self.assertIn("process.arch !== 'arm64'", node_guard["run"])
+
+        downloads = [
+            step["with"]["name"]
+            for step in steps
+            if step.get("uses", "").startswith("actions/download-artifact@")
+        ]
+        self.assertCountEqual(downloads, ["ci-codegen-arm64", "ci-js-arm64"])
+
+        verify_step, = [
+            step for step in steps
+            if step.get("name") == "Verify production ARM64 input artifacts"
+        ]
+        self.assertIn(
+            r".\eng\ci\artifact.ps1 -Mode Verify -Path artifacts\codegen-arm64 -Kind codegen -Architecture arm64",
+            verify_step["run"],
+        )
+        self.assertIn(
+            r".\eng\ci\artifact.ps1 -Mode Verify -Path artifacts\js-arm64 -Kind js -Architecture arm64",
+            verify_step["run"],
+        )
+        self.assertIn(r"Copy-Item artifacts\js-arm64\payload bindings\js\dist -Recurse", verify_step["run"])
+        self.assertIn(r"node bindings\js\scripts\verify-runtime-artifact.mjs bindings\js\dist", verify_step["run"])
+
+        self.assertIn("npm ci --no-audit --no-fund", commands)
+        self.assertIn("npm test", commands)
+        self.assertIn("npm run test:collection-factories", commands)
+        self.assertIn(
+            r".\tests\e2e\e2e_test.ps1 -SkipBuild -Codegen $env:DYNWINRT_CODEGEN -Lang ts,com,win32",
+            commands,
+        )
+
+        for gate in ("e2e", "ci-success"):
+            self.assertIn("e2e-arm64", JOBS[gate]["needs"])
+            gate_step, = [
+                step for step in JOBS[gate]["steps"]
+                if "assert-success.ps1" in step.get("run", "")
+            ]
+            self.assertIn("e2e-arm64", gate_step["env"]["REQUIRED_JOBS"].split(","))
+            self.assertIn("e2e-arm64", gate_step["env"]["DOCS_SKIPPABLE_JOBS"].split(","))
 
     def test_native_collections_execute_every_supported_target_on_native_hosts(self):
         job = JOBS["test-native-collections"]
@@ -476,7 +577,7 @@ class WorkflowTests(unittest.TestCase):
             if step.get("uses", "").startswith("actions/download-artifact@")
         ]
         self.assertEqual(ci_success_downloads, ["dynwinrt"])
-        for job in ("test-census", "e2e-runtime", "e2e-python-codegen", "e2e-native", "dynwinrt", "dynwinrt-codegen"):
+        for job in ("test-census", "e2e-runtime", "e2e-python-codegen", "e2e-native", "e2e-arm64", "dynwinrt", "dynwinrt-codegen"):
             commands = "\n".join(step.get("run", "") for step in JOBS[job]["steps"])
             for forbidden in ("cargo build", "cargo run", "napi build", "maturin build", "npm run test:tsfn",
                               "npm run test:generated-unsafe", "npm run test:native-completion",
