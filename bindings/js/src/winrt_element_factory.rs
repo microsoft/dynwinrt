@@ -140,8 +140,8 @@ impl DynWinRtElementFactory {
       }
 
       let js_arg = DynWinRTValue::new(args.clone());
-      let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-        || -> napi::Result<dynwinrt::WinRTValue> {
+      let result =
+        dynwinrt::diagnostics::catch_ffi_unwind(|| -> napi::Result<dynwinrt::WinRTValue> {
           invoke_direct_js_callback_catching(
             &active.get_element,
             "IElementFactory getElement",
@@ -155,16 +155,17 @@ impl DynWinRtElementFactory {
               })
             },
           )
-        },
-      ));
+        });
 
       match result {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) => {
-          eprintln!("[dynwinrt] IElementFactory getElement dispatch error: {error}");
+        Some(Ok(value)) => Ok(value),
+        Some(Err(error)) => {
+          dynwinrt::diagnostics::stderr_ln!(
+            "[dynwinrt] IElementFactory getElement dispatch error: {error}"
+          );
           Err(E_FAIL)
         }
-        Err(_) => Err(E_UNEXPECTED),
+        None => Err(E_UNEXPECTED),
       }
     });
 
@@ -186,23 +187,24 @@ impl DynWinRtElementFactory {
       }
 
       let js_arg = DynWinRTValue::new(args.clone());
-      let result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> napi::Result<()> {
-          invoke_direct_js_callback_catching(
-            &active.recycle_element,
-            "IElementFactory recycleElement",
-            |env| unsafe { Ok(vec![DynWinRTValue::to_napi_value(env, js_arg)?]) },
-            |_env, _raw_result| Ok(()),
-          )
-        }));
+      let result = dynwinrt::diagnostics::catch_ffi_unwind(|| -> napi::Result<()> {
+        invoke_direct_js_callback_catching(
+          &active.recycle_element,
+          "IElementFactory recycleElement",
+          |env| unsafe { Ok(vec![DynWinRTValue::to_napi_value(env, js_arg)?]) },
+          |_env, _raw_result| Ok(()),
+        )
+      });
 
       match result {
-        Ok(Ok(())) => windows::core::HRESULT(0),
-        Ok(Err(error)) => {
-          eprintln!("[dynwinrt] IElementFactory recycleElement dispatch error: {error}");
+        Some(Ok(())) => windows::core::HRESULT(0),
+        Some(Err(error)) => {
+          dynwinrt::diagnostics::stderr_ln!(
+            "[dynwinrt] IElementFactory recycleElement dispatch error: {error}"
+          );
           E_FAIL
         }
-        Err(_) => E_UNEXPECTED,
+        None => E_UNEXPECTED,
       }
     });
 

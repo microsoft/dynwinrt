@@ -164,7 +164,7 @@ impl Drop for DynWin32SubsystemContext {
       .unwrap_or_else(|error| error.into_inner());
     if !*closed {
       if let Err(error) = release(self.kind) {
-        eprintln!(
+        dynwinrt::diagnostics::stderr_ln!(
           "[dynwinrt] {} subsystem cleanup failed: {}",
           self.kind.name(),
           error.reason

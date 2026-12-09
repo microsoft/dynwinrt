@@ -4,7 +4,6 @@
 use core::ffi::c_void;
 use std::{
     cell::Cell,
-    panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     thread::{self, ThreadId},
 };
@@ -65,9 +64,10 @@ unsafe impl Sync for SignatureDelegate {}
 impl Drop for SignatureDelegate {
     fn drop(&mut self) {
         let callback = self.callback.take();
-        if catch_unwind(AssertUnwindSafe(|| drop(callback))).is_err() {
-            eprintln!("[dynwinrt] panic while releasing a WinRT delegate callback");
-        }
+        crate::diagnostics::drop_ffi_unwind(
+            callback,
+            "[dynwinrt] panic while releasing a WinRT delegate callback",
+        );
     }
 }
 
@@ -166,7 +166,10 @@ impl SignatureDelegate {
     unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let remaining = unsafe { &*this.cast::<Self>() }.ref_count.release();
         if remaining == 0 {
-            unsafe { drop(Box::from_raw(this.cast::<Self>())) };
+            crate::diagnostics::drop_ffi_unwind(
+                unsafe { Box::from_raw(this.cast::<Self>()) },
+                "[dynwinrt] panic while releasing a WinRT delegate callback",
+            );
         }
         remaining
     }
@@ -183,7 +186,7 @@ impl SignatureDelegate {
         let _pin = unsafe { IUnknown::from_raw(this) };
         let delegate = unsafe { &*this.cast::<Self>() };
         let status = Cell::new(HRESULT(0));
-        let result = catch_unwind(AssertUnwindSafe(|| unsafe {
+        let result = crate::diagnostics::catch_ffi_unwind(|| unsafe {
             delegate.plan.invoke(args, || {
                 if delegate.policy == DelegateThreadingPolicy::OwnerThread
                     && delegate.owner_thread != thread::current().id()
@@ -209,12 +212,12 @@ impl SignatureDelegate {
                     }
                 })
             })
-        }));
+        });
         match result {
-            Ok(Ok(())) => status.get(),
-            Ok(Err(error)) => error.into(),
-            Err(_) => {
-                eprintln!("[dynwinrt] panic in a WinRT delegate callback");
+            Some(Ok(())) => status.get(),
+            Some(Err(error)) => error.into(),
+            None => {
+                crate::diagnostics::stderr_ln!("[dynwinrt] panic in a WinRT delegate callback");
                 E_FAIL
             }
         }

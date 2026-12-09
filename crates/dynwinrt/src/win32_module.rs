@@ -118,7 +118,7 @@ impl SystemModule {
 impl Drop for SystemModule {
     fn drop(&mut self) {
         if let Err(error) = unsafe { FreeLibrary(self.handle) } {
-            eprintln!(
+            crate::diagnostics::stderr_ln!(
                 "[dynwinrt] system module `{}` cleanup failed: {error}",
                 self.name
             );

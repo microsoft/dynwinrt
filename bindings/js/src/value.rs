@@ -656,8 +656,10 @@ impl DynWinRTValue {
           if status == napi::Status::Ok {
             windows::core::HRESULT(0)
           } else {
-            if status != napi::Status::QueueFull {
-              eprintln!("[dynwinrt] progress callback queue failed: {status}");
+            if !matches!(status, napi::Status::QueueFull | napi::Status::Closing) {
+              dynwinrt::diagnostics::stderr_ln!(
+                "[dynwinrt] progress callback queue failed: {status}"
+              );
             }
             windows::core::HRESULT(0x80004005u32 as i32)
           }

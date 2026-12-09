@@ -12,7 +12,6 @@
 
 use core::ffi::c_void;
 use std::collections::{HashMap, HashSet};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -289,7 +288,9 @@ impl OverrideControl {
     fn record_error(&self, message: String) {
         match self.last_error.lock() {
             Ok(mut slot) => *slot = Some(message),
-            Err(_) => eprintln!("[dynwinrt] WinRT override error state is poisoned: {message}"),
+            Err(_) => crate::diagnostics::stderr_ln!(
+                "[dynwinrt] WinRT override error state is poisoned: {message}"
+            ),
         }
     }
 
@@ -580,7 +581,7 @@ impl<T: identity::ComIdentity> CompositionState<T> {
             return E_POINTER;
         }
         let owner = identity::pin::<T>(identity);
-        let hr = match catch_unwind(AssertUnwindSafe(|| {
+        let hr = match crate::diagnostics::catch_ffi_unwind(|| {
             let iid = &*iid;
             if *iid == IUnknown::IID || *iid == IInspectable::IID {
                 *result = identity;
@@ -620,9 +621,9 @@ impl<T: identity::ComIdentity> CompositionState<T> {
                 return E_NOINTERFACE;
             };
             query_forwarded_inner(&inner, identity, iid, result)
-        })) {
-            Ok(hr) => hr,
-            Err(_) => {
+        }) {
+            Some(hr) => hr,
+            None => {
                 *result = ptr::null_mut();
                 E_FAIL
             }
@@ -639,13 +640,13 @@ impl<T: identity::ComIdentity> CompositionState<T> {
         result: *mut *mut GUID,
     ) -> HRESULT {
         let owner = identity::pin::<T>(identity);
-        let hr = catch_unwind(AssertUnwindSafe(|| {
+        let hr = crate::diagnostics::catch_ffi_unwind(|| {
             let inner = match self.inner() {
                 Ok(inner) => inner,
                 Err(error) => return error,
             };
             combine_iids(inner, local_iids, count, result)
-        }))
+        })
         .unwrap_or(E_FAIL);
         drop(owner);
         hr
@@ -657,13 +658,13 @@ impl<T: identity::ComIdentity> CompositionState<T> {
         result: *mut *mut c_void,
     ) -> HRESULT {
         let owner = identity::pin::<T>(identity);
-        let hr = catch_unwind(AssertUnwindSafe(|| {
+        let hr = crate::diagnostics::catch_ffi_unwind(|| {
             let inner = match self.inner() {
                 Ok(inner) => inner,
                 Err(error) => return error,
             };
             inner_runtime_class_name(inner, result)
-        }))
+        })
         .unwrap_or(E_FAIL);
         drop(owner);
         hr
@@ -675,13 +676,13 @@ impl<T: identity::ComIdentity> CompositionState<T> {
         result: *mut i32,
     ) -> HRESULT {
         let owner = identity::pin::<T>(identity);
-        let hr = catch_unwind(AssertUnwindSafe(|| {
+        let hr = crate::diagnostics::catch_ffi_unwind(|| {
             let inner = match self.inner() {
                 Ok(inner) => inner,
                 Err(error) => return error,
             };
             inner_trust_level(inner, result)
-        }))
+        })
         .unwrap_or(E_FAIL);
         drop(owner);
         hr
@@ -784,10 +785,16 @@ unsafe impl Sync for DynamicOuter {}
 
 impl Drop for DynamicOuter {
     fn drop(&mut self) {
-        match catch_unwind(AssertUnwindSafe(|| self.control.disconnect())) {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => eprintln!("[dynwinrt] Composed outer callback destruction: {err}"),
-            Err(_) => eprintln!("[dynwinrt] Panic while destroying composed outer callbacks"),
+        match crate::diagnostics::catch_ffi_unwind(|| self.control.disconnect()) {
+            Some(Ok(())) => {}
+            Some(Err(err)) => {
+                crate::diagnostics::stderr_ln!(
+                    "[dynwinrt] Composed outer callback destruction: {err}"
+                )
+            }
+            None => crate::diagnostics::stderr_ln!(
+                "[dynwinrt] Panic while destroying composed outer callbacks"
+            ),
         }
     }
 }
@@ -983,7 +990,7 @@ impl DynamicOuter {
             return E_POINTER;
         }
         let owner = identity::pin::<Self>(this);
-        let hr = match catch_unwind(AssertUnwindSafe(|| {
+        let hr = match crate::diagnostics::catch_ffi_unwind(|| {
             let iid = &*iid;
             if *iid == IUnknown::IID || *iid == IInspectable::IID {
                 *result = this;
@@ -1027,9 +1034,9 @@ impl DynamicOuter {
                 return E_NOINTERFACE;
             };
             query_forwarded_inner(&inner, this, iid, result)
-        })) {
-            Ok(hr) => hr,
-            Err(_) => {
+        }) {
+            Some(hr) => hr,
+            None => {
                 *result = ptr::null_mut();
                 E_FAIL
             }
@@ -1039,7 +1046,7 @@ impl DynamicOuter {
     }
 
     unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
-        catch_unwind(AssertUnwindSafe(|| identity::add_ref::<Self>(this))).unwrap_or(0)
+        crate::diagnostics::catch_ffi_unwind(|| identity::add_ref::<Self>(this)).unwrap_or(0)
     }
 
     unsafe extern "system" fn release(this: *mut c_void) -> u32 {
@@ -1052,13 +1059,13 @@ impl DynamicOuter {
         result: *mut *mut GUID,
     ) -> HRESULT {
         let owner = identity::pin::<Self>(this);
-        let hr = catch_unwind(AssertUnwindSafe(|| {
+        let hr = crate::diagnostics::catch_ffi_unwind(|| {
             let inner = match owner.inner() {
                 Ok(inner) => inner,
                 Err(hr) => return hr,
             };
             combine_iids(inner, &owner.local_iids, count, result)
-        }))
+        })
         .unwrap_or(E_FAIL);
         drop(owner);
         hr
@@ -1069,13 +1076,13 @@ impl DynamicOuter {
         result: *mut *mut c_void,
     ) -> HRESULT {
         let owner = identity::pin::<Self>(this);
-        let hr = catch_unwind(AssertUnwindSafe(|| {
+        let hr = crate::diagnostics::catch_ffi_unwind(|| {
             let inner = match owner.inner() {
                 Ok(inner) => inner,
                 Err(hr) => return hr,
             };
             inner_runtime_class_name(inner, result)
-        }))
+        })
         .unwrap_or(E_FAIL);
         drop(owner);
         hr
@@ -1083,13 +1090,13 @@ impl DynamicOuter {
 
     unsafe extern "system" fn get_trust_level(this: *mut c_void, result: *mut i32) -> HRESULT {
         let owner = identity::pin::<Self>(this);
-        let hr = catch_unwind(AssertUnwindSafe(|| {
+        let hr = crate::diagnostics::catch_ffi_unwind(|| {
             let inner = match owner.inner() {
                 Ok(inner) => inner,
                 Err(hr) => return hr,
             };
             inner_trust_level(inner, result)
-        }))
+        })
         .unwrap_or(E_FAIL);
         drop(owner);
         hr
@@ -1159,20 +1166,21 @@ impl DynamicOuter {
                 return E_INVALIDARG;
             };
             let context = format!("{}::{} (slot {slot})", interface.plan.name, method.name);
-            let invocation = catch_unwind(AssertUnwindSafe(|| -> windows_core::Result<HRESULT> {
-                let success_hr = std::cell::Cell::new(S_OK);
-                let success_hr_ref = &success_hr;
-                method.invoke(args, || {
-                    let dispatcher = control.dispatcher()?;
-                    Ok(move |inputs: &[WinRTValue]| {
-                        let (hr, outputs) = dispatcher.invoke(interface_index, slot, inputs)?;
-                        success_hr_ref.set(hr);
-                        Ok(outputs)
-                    })
-                })?;
-                Ok(success_hr.get())
-            }))
-            .unwrap_or_else(|_| Err(error(E_FAIL, "Rust panic in WinRT override callback")));
+            let invocation =
+                crate::diagnostics::catch_ffi_unwind(|| -> windows_core::Result<HRESULT> {
+                    let success_hr = std::cell::Cell::new(S_OK);
+                    let success_hr_ref = &success_hr;
+                    method.invoke(args, || {
+                        let dispatcher = control.dispatcher()?;
+                        Ok(move |inputs: &[WinRTValue]| {
+                            let (hr, outputs) = dispatcher.invoke(interface_index, slot, inputs)?;
+                            success_hr_ref.set(hr);
+                            Ok(outputs)
+                        })
+                    })?;
+                    Ok(success_hr.get())
+                })
+                .unwrap_or_else(|| Err(error(E_FAIL, "Rust panic in WinRT override callback")));
             (control, context, invocation)
         };
         match invocation {
@@ -1223,7 +1231,7 @@ impl DynamicOuter {
             let local = Self::local_from_ptr(this);
             let owner = identity::pin::<Self>(local.owner.cast());
             let interface_index = local.interface_index;
-            catch_unwind(AssertUnwindSafe(|| {
+            crate::diagnostics::catch_ffi_unwind(|| {
                 let Some(interface) = owner.plan.interfaces.get(interface_index) else {
                     return E_INVALIDARG;
                 };
@@ -1250,7 +1258,7 @@ impl DynamicOuter {
                 );
                 drop(inner);
                 hr
-            }))
+            })
             .unwrap_or(E_FAIL)
         };
         result.cast::<i32>().write(hr.0);
@@ -1268,7 +1276,7 @@ impl DynamicOuter {
         let local = Self::local_from_ptr(this);
         let owner = identity::pin::<Self>(local.owner.cast());
         let interface_index = local.interface_index;
-        let hr = catch_unwind(AssertUnwindSafe(|| {
+        let hr = crate::diagnostics::catch_ffi_unwind(|| {
             let Some(interface) = owner.plan.interfaces.get(interface_index) else {
                 return E_INVALIDARG;
             };
@@ -1289,7 +1297,7 @@ impl DynamicOuter {
             let hr = invoke_inner(inner.as_raw(), fn_ptr);
             drop(inner);
             hr
-        }))
+        })
         .unwrap_or(E_FAIL);
         drop(owner);
         hr
@@ -1451,7 +1459,7 @@ impl GenericOuter {
             return E_POINTER;
         }
         let owner = identity::pin::<Self>(this);
-        let hr = match catch_unwind(AssertUnwindSafe(|| {
+        let hr = match crate::diagnostics::catch_ffi_unwind(|| {
             let iid = &*iid;
             if *iid == IUnknown::IID || *iid == IInspectable::IID {
                 *result = this;
@@ -1485,9 +1493,9 @@ impl GenericOuter {
                 return E_NOINTERFACE;
             };
             query_forwarded_inner(&inner, this, iid, result)
-        })) {
-            Ok(hr) => hr,
-            Err(_) => {
+        }) {
+            Some(hr) => hr,
+            None => {
                 *result = ptr::null_mut();
                 E_FAIL
             }
@@ -1497,7 +1505,7 @@ impl GenericOuter {
     }
 
     unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
-        catch_unwind(AssertUnwindSafe(|| identity::add_ref::<Self>(this))).unwrap_or(0)
+        crate::diagnostics::catch_ffi_unwind(|| identity::add_ref::<Self>(this)).unwrap_or(0)
     }
 
     unsafe extern "system" fn release(this: *mut c_void) -> u32 {
@@ -1510,13 +1518,13 @@ impl GenericOuter {
         result: *mut *mut GUID,
     ) -> HRESULT {
         let owner = identity::pin::<Self>(this);
-        let hr = catch_unwind(AssertUnwindSafe(|| {
+        let hr = crate::diagnostics::catch_ffi_unwind(|| {
             let inner = match owner.inner() {
                 Ok(inner) => inner,
                 Err(hr) => return hr,
             };
             combine_iids(inner, &[], count, result)
-        }))
+        })
         .unwrap_or(E_FAIL);
         drop(owner);
         hr
@@ -1527,13 +1535,13 @@ impl GenericOuter {
         result: *mut *mut c_void,
     ) -> HRESULT {
         let owner = identity::pin::<Self>(this);
-        let hr = catch_unwind(AssertUnwindSafe(|| {
+        let hr = crate::diagnostics::catch_ffi_unwind(|| {
             let inner = match owner.inner() {
                 Ok(inner) => inner,
                 Err(hr) => return hr,
             };
             inner_runtime_class_name(inner, result)
-        }))
+        })
         .unwrap_or(E_FAIL);
         drop(owner);
         hr
@@ -1541,13 +1549,13 @@ impl GenericOuter {
 
     unsafe extern "system" fn get_trust_level(this: *mut c_void, result: *mut i32) -> HRESULT {
         let owner = identity::pin::<Self>(this);
-        let hr = catch_unwind(AssertUnwindSafe(|| {
+        let hr = crate::diagnostics::catch_ffi_unwind(|| {
             let inner = match owner.inner() {
                 Ok(inner) => inner,
                 Err(hr) => return hr,
             };
             inner_trust_level(inner, result)
-        }))
+        })
         .unwrap_or(E_FAIL);
         drop(owner);
         hr

@@ -437,8 +437,7 @@ fn lock_foreign_drops(queue: &Mutex<ForeignDropQueue>) -> (MutexGuard<'_, Foreig
 }
 
 fn native_apartment_diagnostic(message: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stderr(), "{message}");
+    dynwinrt::diagnostics::stderr_ln!("{message}");
 }
 
 thread_local! {

@@ -525,7 +525,7 @@ impl SharedJsAsyncState {
 
 fn trace_async(message: impl AsRef<str>) {
   if std::env::var_os("DYNWINRT_ASYNC_TRACE").is_some() {
-    eprintln!("[dynwinrt] async: {}", message.as_ref());
+    dynwinrt::diagnostics::stderr_ln!("[dynwinrt] async: {}", message.as_ref());
   }
 }
 
@@ -561,12 +561,18 @@ unsafe extern "C" fn finalize_captured_resolvers(
   finalize_data: *mut c_void,
   _finalize_hint: *mut c_void,
 ) {
-  if !finalize_data.is_null() {
-    unsafe {
-      drop(Arc::from_raw(
-        finalize_data.cast::<Mutex<CapturedResolvers>>(),
-      ))
-    };
+  if dynwinrt::diagnostics::catch_ffi_unwind(|| {
+    if !finalize_data.is_null() {
+      unsafe {
+        drop(Arc::from_raw(
+          finalize_data.cast::<Mutex<CapturedResolvers>>(),
+        ))
+      };
+    }
+  })
+  .is_none()
+  {
+    dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in async promise resolver finalizer");
   }
 }
 
@@ -574,66 +580,74 @@ unsafe extern "C" fn capture_promise_resolvers(
   env: napi::sys::napi_env,
   info: napi::sys::napi_callback_info,
 ) -> napi::sys::napi_value {
-  let mut argc = 2usize;
-  let mut argv = [ptr::null_mut(); 2];
-  let mut data = ptr::null_mut();
-  let status = unsafe {
-    napi::sys::napi_get_cb_info(
-      env,
-      info,
-      &mut argc,
-      argv.as_mut_ptr(),
-      ptr::null_mut(),
-      &mut data,
-    )
-  };
-  if !data.is_null() {
-    let slot_mutex = unsafe { &*data.cast::<Mutex<CapturedResolvers>>() };
-    let mut slot = slot_mutex
-      .lock()
-      .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // Single-use & expiry-safe: ignore late or repeated invocations (e.g. from a
-    // customized global Promise constructor that retained the executor function).
-    if !slot.sealed && slot.resolve_ref.is_null() && slot.reject_ref.is_null() {
-      slot.sealed = true;
-      if status != napi::sys::Status::napi_ok {
-        slot.status = status;
-      } else if argc < 2 {
-        slot.status = napi::sys::Status::napi_invalid_arg;
-      } else {
-        let mut t0 = napi::sys::ValueType::napi_undefined;
-        let mut t1 = napi::sys::ValueType::napi_undefined;
-        let ts0 = unsafe { napi::sys::napi_typeof(env, argv[0], &mut t0) };
-        let ts1 = unsafe { napi::sys::napi_typeof(env, argv[1], &mut t1) };
-        if ts0 != napi::sys::Status::napi_ok || ts1 != napi::sys::Status::napi_ok {
-          slot.status = if ts0 != napi::sys::Status::napi_ok {
-            ts0
-          } else {
-            ts1
-          };
-        } else if t0 != napi::sys::ValueType::napi_function
-          || t1 != napi::sys::ValueType::napi_function
-        {
-          slot.status = napi::sys::Status::napi_function_expected;
+  dynwinrt::diagnostics::catch_ffi_unwind(|| {
+    let mut argc = 2usize;
+    let mut argv = [ptr::null_mut(); 2];
+    let mut data = ptr::null_mut();
+    let status = unsafe {
+      napi::sys::napi_get_cb_info(
+        env,
+        info,
+        &mut argc,
+        argv.as_mut_ptr(),
+        ptr::null_mut(),
+        &mut data,
+      )
+    };
+    if !data.is_null() {
+      let slot_mutex = unsafe { &*data.cast::<Mutex<CapturedResolvers>>() };
+      let mut slot = slot_mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      // Single-use & expiry-safe: ignore late or repeated invocations (e.g. from a
+      // customized global Promise constructor that retained the executor function).
+      if !slot.sealed && slot.resolve_ref.is_null() && slot.reject_ref.is_null() {
+        slot.sealed = true;
+        if status != napi::sys::Status::napi_ok {
+          slot.status = status;
+        } else if argc < 2 {
+          slot.status = napi::sys::Status::napi_invalid_arg;
         } else {
-          // Must create napi_refs INSIDE this callback before V8 closes its
-          // HandleScope and invalidates the local argv handles.
-          let s0 =
-            unsafe { napi::sys::napi_create_reference(env, argv[0], 1, &mut slot.resolve_ref) };
-          if s0 != napi::sys::Status::napi_ok {
-            slot.status = s0;
+          let mut t0 = napi::sys::ValueType::napi_undefined;
+          let mut t1 = napi::sys::ValueType::napi_undefined;
+          let ts0 = unsafe { napi::sys::napi_typeof(env, argv[0], &mut t0) };
+          let ts1 = unsafe { napi::sys::napi_typeof(env, argv[1], &mut t1) };
+          if ts0 != napi::sys::Status::napi_ok || ts1 != napi::sys::Status::napi_ok {
+            slot.status = if ts0 != napi::sys::Status::napi_ok {
+              ts0
+            } else {
+              ts1
+            };
+          } else if t0 != napi::sys::ValueType::napi_function
+            || t1 != napi::sys::ValueType::napi_function
+          {
+            slot.status = napi::sys::Status::napi_function_expected;
           } else {
-            let s1 =
-              unsafe { napi::sys::napi_create_reference(env, argv[1], 1, &mut slot.reject_ref) };
-            slot.status = s1;
+            // Must create napi_refs INSIDE this callback before V8 closes its
+            // HandleScope and invalidates the local argv handles.
+            let s0 =
+              unsafe { napi::sys::napi_create_reference(env, argv[0], 1, &mut slot.resolve_ref) };
+            if s0 != napi::sys::Status::napi_ok {
+              slot.status = s0;
+            } else {
+              let s1 =
+                unsafe { napi::sys::napi_create_reference(env, argv[1], 1, &mut slot.reject_ref) };
+              slot.status = s1;
+            }
           }
         }
       }
     }
-  }
-  let mut undef = ptr::null_mut();
-  let _ = unsafe { napi::sys::napi_get_undefined(env, &mut undef) };
-  undef
+    let mut undef = ptr::null_mut();
+    let _ = unsafe { napi::sys::napi_get_undefined(env, &mut undef) };
+    undef
+  })
+  .unwrap_or_else(|| {
+    dynwinrt::diagnostics::stderr_ln!(
+      "[dynwinrt] panic in async promise resolver capture callback"
+    );
+    ptr::null_mut()
+  })
 }
 
 /// RAII rollback guard for N-API handles during Promise creation so any setup
@@ -707,7 +721,9 @@ impl AsyncPromiseState {
     }
     let destroy_status = unsafe { napi::sys::napi_async_destroy(env, self.async_context) };
     if destroy_status != napi::sys::Status::napi_ok {
-      eprintln!("[dynwinrt] async context destroy failed: {destroy_status:?}");
+      dynwinrt::diagnostics::stderr_ln!(
+        "[dynwinrt] async context destroy failed: {destroy_status:?}"
+      );
     }
     for (label, reference) in [
       ("resource", self.resource_ref),
@@ -716,7 +732,9 @@ impl AsyncPromiseState {
     ] {
       let delete_status = unsafe { napi::sys::napi_delete_reference(env, reference) };
       if delete_status != napi::sys::Status::napi_ok {
-        eprintln!("[dynwinrt] async {label} reference delete failed: {delete_status:?}");
+        dynwinrt::diagnostics::stderr_ln!(
+          "[dynwinrt] async {label} reference delete failed: {delete_status:?}"
+        );
       }
     }
     #[cfg(feature = "test-hooks")]
@@ -828,13 +846,17 @@ impl AsyncPromiseState {
     let mut fn_val = ptr::null_mut();
     let fn_status = unsafe { napi::sys::napi_get_reference_value(env, reference, &mut fn_val) };
     if fn_status != napi::sys::Status::napi_ok || fn_val.is_null() {
-      eprintln!("[dynwinrt] async promise resolver lookup failed: {fn_status:?}");
+      dynwinrt::diagnostics::stderr_ln!(
+        "[dynwinrt] async promise resolver lookup failed: {fn_status:?}"
+      );
       return;
     }
     let mut global = ptr::null_mut();
     let global_status = unsafe { napi::sys::napi_get_global(env, &mut global) };
     if global_status != napi::sys::Status::napi_ok {
-      eprintln!("[dynwinrt] async promise global lookup failed: {global_status:?}");
+      dynwinrt::diagnostics::stderr_ln!(
+        "[dynwinrt] async promise global lookup failed: {global_status:?}"
+      );
       return;
     }
     let mut ignored = ptr::null_mut();
@@ -850,7 +872,9 @@ impl AsyncPromiseState {
       )
     };
     if call_status != napi::sys::Status::napi_ok {
-      eprintln!("[dynwinrt] async promise settlement callback failed: {call_status:?}");
+      dynwinrt::diagnostics::stderr_ln!(
+        "[dynwinrt] async promise settlement callback failed: {call_status:?}"
+      );
       let mut pending = false;
       if unsafe { napi::sys::napi_is_exception_pending(env, &mut pending) }
         == napi::sys::Status::napi_ok
@@ -866,7 +890,9 @@ impl AsyncPromiseState {
     let rejection = match winrt_error::create_error_value(env, &payload) {
       Ok(error) => error,
       Err(error) => {
-        eprintln!("[dynwinrt] async promise error creation failed: {error}");
+        dynwinrt::diagnostics::stderr_ln!(
+          "[dynwinrt] async promise error creation failed: {error}"
+        );
         let mut pending = false;
         if unsafe { napi::sys::napi_is_exception_pending(env, &mut pending) }
           == napi::sys::Status::napi_ok
@@ -1418,7 +1444,9 @@ impl EnvAsyncDispatcher {
       if !raw_tsfn.is_null() {
         let status = unsafe { napi::sys::napi_unref_threadsafe_function(env, raw_tsfn) };
         if status != napi::sys::Status::napi_ok {
-          eprintln!("[dynwinrt] shared async dispatcher unref failed: {status:?}");
+          dynwinrt::diagnostics::stderr_ln!(
+            "[dynwinrt] shared async dispatcher unref failed: {status:?}"
+          );
         }
       }
     }
@@ -1485,7 +1513,9 @@ impl EnvAsyncDispatcher {
     let mut scope = std::ptr::null_mut();
     let open_status = unsafe { napi::sys::napi_open_handle_scope(self.env, &mut scope) };
     if open_status != napi::sys::Status::napi_ok {
-      eprintln!("[dynwinrt] DispatcherQueue async handle scope open failed: {open_status:?}");
+      dynwinrt::diagnostics::stderr_ln!(
+        "[dynwinrt] DispatcherQueue async handle scope open failed: {open_status:?}"
+      );
       state.abandon();
       return;
     }
@@ -1493,7 +1523,9 @@ impl EnvAsyncDispatcher {
     self.prune_retained_cancelled();
     let close_status = unsafe { napi::sys::napi_close_handle_scope(self.env, scope) };
     if close_status != napi::sys::Status::napi_ok {
-      eprintln!("[dynwinrt] DispatcherQueue async handle scope close failed: {close_status:?}");
+      dynwinrt::diagnostics::stderr_ln!(
+        "[dynwinrt] DispatcherQueue async handle scope close failed: {close_status:?}"
+      );
     }
   }
 
@@ -1540,7 +1572,7 @@ impl EnvAsyncDispatcher {
       if status == napi::sys::Status::napi_closing {
         state.abandon();
       } else {
-        eprintln!(
+        dynwinrt::diagnostics::stderr_ln!(
           "[dynwinrt] shared async dispatcher call failed for promise {}: {status:?}",
           state.id
         );
@@ -1919,37 +1951,43 @@ extern "C" fn shared_tsfn_callback(
   _context: *mut c_void,
   data: *mut c_void,
 ) {
-  if data.is_null() {
-    return;
-  }
-  let work = unsafe { Box::from_raw(data.cast::<TsfnWork>()) };
-  match *work {
-    TsfnWork::Settle(state) => {
-      if env.is_null() {
-        state.abandon();
-        return;
-      }
-      let Some(dispatcher) = state.dispatcher.upgrade() else {
-        state.abandon();
-        return;
-      };
-      if dispatcher.closing.load(Ordering::Acquire) {
-        state.abandon();
-        return;
-      }
-      state.settle_on_js(env);
-      dispatcher.prune_retained_cancelled();
+  if dynwinrt::diagnostics::catch_ffi_unwind(|| {
+    if data.is_null() {
+      return;
     }
-    TsfnWork::PruneCancelled(weak_dispatcher) => {
-      if env.is_null() {
-        return;
+    let work = unsafe { Box::from_raw(data.cast::<TsfnWork>()) };
+    match *work {
+      TsfnWork::Settle(state) => {
+        if env.is_null() {
+          state.abandon();
+          return;
+        }
+        let Some(dispatcher) = state.dispatcher.upgrade() else {
+          state.abandon();
+          return;
+        };
+        if dispatcher.closing.load(Ordering::Acquire) {
+          state.abandon();
+          return;
+        }
+        state.settle_on_js(env);
+        dispatcher.prune_retained_cancelled();
       }
-      if let Some(dispatcher) = weak_dispatcher.upgrade() {
-        if !dispatcher.closing.load(Ordering::Acquire) {
-          dispatcher.prune_retained_cancelled();
+      TsfnWork::PruneCancelled(weak_dispatcher) => {
+        if env.is_null() {
+          return;
+        }
+        if let Some(dispatcher) = weak_dispatcher.upgrade() {
+          if !dispatcher.closing.load(Ordering::Acquire) {
+            dispatcher.prune_retained_cancelled();
+          }
         }
       }
     }
+  })
+  .is_none()
+  {
+    dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in shared async dispatcher callback");
   }
 }
 

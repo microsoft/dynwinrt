@@ -9,7 +9,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     marker::PhantomData,
     mem::{align_of, size_of},
-    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex, MutexGuard, RwLock, TryLockError,
         atomic::{AtomicBool, Ordering},
@@ -7739,7 +7738,10 @@ impl DynamicComSink {
         let sink = unsafe { &*this.cast::<Self>() };
         let remaining = sink.ref_count.release();
         if remaining == 0 {
-            unsafe { drop(Box::from_raw(this.cast::<Self>())) };
+            crate::diagnostics::drop_ffi_unwind(
+                unsafe { Box::from_raw(this.cast::<Self>()) },
+                "[dynwinrt] panic while releasing a Classic COM sink",
+            );
         }
         remaining
     }
@@ -7823,7 +7825,7 @@ impl DynamicComSink {
         method_index: usize,
         value: *mut c_void,
     ) -> HRESULT {
-        catch_unwind(AssertUnwindSafe(|| {
+        crate::diagnostics::catch_ffi_unwind(|| {
             let view = unsafe { Self::view_from_ptr(this) };
             let sink = unsafe { &*view.owner };
             let _in_flight = if sink.free_threaded_marshaler.is_some() {
@@ -7852,7 +7854,7 @@ impl DynamicComSink {
             } else {
                 result.hresult
             }
-        }))
+        })
         .unwrap_or(SINK_E_FAIL)
     }
 
@@ -7862,7 +7864,7 @@ impl DynamicComSink {
         first: *mut c_void,
         second: *mut c_void,
     ) -> HRESULT {
-        catch_unwind(AssertUnwindSafe(|| {
+        crate::diagnostics::catch_ffi_unwind(|| {
             let view = unsafe { Self::view_from_ptr(this) };
             let sink = unsafe { &*view.owner };
             let callback = match sink.control.active_callback() {
@@ -7883,7 +7885,7 @@ impl DynamicComSink {
             } else {
                 result.hresult
             }
-        }))
+        })
         .unwrap_or(SINK_E_FAIL)
     }
 
@@ -7898,7 +7900,7 @@ impl DynamicComSink {
             return SINK_E_POINTER;
         }
         unsafe { *result = 0 };
-        catch_unwind(AssertUnwindSafe(|| {
+        crate::diagnostics::catch_ffi_unwind(|| {
             let view = unsafe { Self::view_from_ptr(this) };
             let sink = unsafe { &*view.owner };
             let callback = match sink.control.active_callback() {
@@ -7925,7 +7927,7 @@ impl DynamicComSink {
                 unsafe { *result = *value };
             }
             callback_result.hresult
-        }))
+        })
         .unwrap_or(SINK_E_FAIL)
     }
 
@@ -7944,7 +7946,7 @@ impl DynamicComSink {
             return;
         }
         unsafe { signature.initialize_failure_result(result, SINK_E_FAIL) };
-        let invocation = catch_unwind(AssertUnwindSafe(|| -> Result<(), HRESULT> {
+        let invocation = crate::diagnostics::catch_ffi_unwind(|| -> Result<(), HRESULT> {
             if args.is_null() {
                 return Err(SINK_E_POINTER);
             }
@@ -8017,7 +8019,7 @@ impl DynamicComSink {
                 }
             }
             Ok(())
-        }));
+        });
         if let Err(error) = invocation.unwrap_or(Err(SINK_E_FAIL)) {
             unsafe { signature.initialize_failure_result(result, error) };
         }

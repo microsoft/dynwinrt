@@ -96,28 +96,34 @@ unsafe extern "C" fn message_getter(
   env: sys::napi_env,
   info: sys::napi_callback_info,
 ) -> sys::napi_value {
-  let result = (|| {
-    let mut receiver = ptr::null_mut();
-    napi::check_status!(unsafe {
-      sys::napi_get_cb_info(
-        env,
-        info,
-        ptr::null_mut(),
-        ptr::null_mut(),
-        &mut receiver,
-        ptr::null_mut(),
-      )
-    })?;
-    let value = unsafe { &*boundary::unwrap::<DynWin32CallError>(env, receiver)? };
-    unsafe { String::to_napi_value(env, value.message()?) }
-  })();
-  match result {
-    Ok(value) => value,
-    Err(error) => {
-      unsafe { napi::JsError::from(error).throw_into(env) };
-      ptr::null_mut()
+  dynwinrt::diagnostics::catch_ffi_unwind(|| {
+    let result = (|| {
+      let mut receiver = ptr::null_mut();
+      napi::check_status!(unsafe {
+        sys::napi_get_cb_info(
+          env,
+          info,
+          ptr::null_mut(),
+          ptr::null_mut(),
+          &mut receiver,
+          ptr::null_mut(),
+        )
+      })?;
+      let value = unsafe { &*boundary::unwrap::<DynWin32CallError>(env, receiver)? };
+      unsafe { String::to_napi_value(env, value.message()?) }
+    })();
+    match result {
+      Ok(value) => value,
+      Err(error) => {
+        unsafe { napi::JsError::from(error).throw_into(env) };
+        ptr::null_mut()
+      }
     }
-  }
+  })
+  .unwrap_or_else(|| {
+    dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in Win32 call error message getter");
+    ptr::null_mut()
+  })
 }
 
 fn field<T: ToNapiValue>(env: &Env, name: &str, value: T) -> napi::Result<Property> {

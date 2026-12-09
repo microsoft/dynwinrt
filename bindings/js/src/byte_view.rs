@@ -164,29 +164,35 @@ unsafe extern "C" fn finalize_lease<L: ByteLease>(
   _finalize_data: *mut c_void,
   finalize_hint: *mut c_void,
 ) {
-  if finalize_hint.is_null() {
-    return;
-  }
-  let slot = unsafe { Rc::from_raw(finalize_hint as *const LeaseSlot<L>) };
-  slot.finalized.set(true);
-  // In all normal `withByteView` calls the backing ArrayBuffer is detached and
-  // `slot.lease` is dropped synchronously before returning, so `slot.lease` is
-  // already `None` here. `Some(lease)` only occurs either synchronously during
-  // an eager-finalizer creation failure (`slot.creating`) or when a callback
-  // escaped the buffer via `ArrayBuffer.prototype.transfer()` / failed detach.
-  // Because Node's `Environment::RunCleanup` drains external-buffer finalizers
-  // before addon env cleanup hooks, drop an escaped lease here only when it is
-  // agile (`IAgileObject`); conservatively quarantine non-agile escaped leases
-  // (via `ByteLease::quarantine`, which unregisters `MemoryBufferLease` tracking
-  // without invoking COM `Close`/`Release`) so late COM calls cannot run on a
-  // torn-down or wrong apartment.
-  let taken = slot.lease.borrow_mut().take();
-  if let Some(lease) = taken {
-    if slot.creating.get() || slot.is_agile {
-      drop(lease);
-    } else {
-      lease.quarantine();
+  if dynwinrt::diagnostics::catch_ffi_unwind(|| {
+    if finalize_hint.is_null() {
+      return;
     }
+    let slot = unsafe { Rc::from_raw(finalize_hint as *const LeaseSlot<L>) };
+    slot.finalized.set(true);
+    // In all normal `withByteView` calls the backing ArrayBuffer is detached and
+    // `slot.lease` is dropped synchronously before returning, so `slot.lease` is
+    // already `None` here. `Some(lease)` only occurs either synchronously during
+    // an eager-finalizer creation failure (`slot.creating`) or when a callback
+    // escaped the buffer via `ArrayBuffer.prototype.transfer()` / failed detach.
+    // Because Node's `Environment::RunCleanup` drains external-buffer finalizers
+    // before addon env cleanup hooks, drop an escaped lease here only when it is
+    // agile (`IAgileObject`); conservatively quarantine non-agile escaped leases
+    // (via `ByteLease::quarantine`, which unregisters `MemoryBufferLease` tracking
+    // without invoking COM `Close`/`Release`) so late COM calls cannot run on a
+    // torn-down or wrong apartment.
+    let taken = slot.lease.borrow_mut().take();
+    if let Some(lease) = taken {
+      if slot.creating.get() || slot.is_agile {
+        drop(lease);
+      } else {
+        lease.quarantine();
+      }
+    }
+  })
+  .is_none()
+  {
+    dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in byte-view lease finalizer");
   }
 }
 

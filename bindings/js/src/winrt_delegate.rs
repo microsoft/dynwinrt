@@ -168,8 +168,8 @@ impl DynWinRtDelegate {
           // ultimately called by an `extern "system"` COM stub, and letting a
           // Rust panic unwind through the FFI boundary is UB. On panic we
           // convert to E_UNEXPECTED so the WinRT caller sees a clean failure.
-          let unwind_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-            || -> windows::core::HRESULT {
+          let unwind_result =
+            dynwinrt::diagnostics::catch_ffi_unwind(|| -> windows::core::HRESULT {
               let call_result = invoke_direct_js_callback_catching(
                 &direct,
                 "WinRT delegate",
@@ -189,7 +189,7 @@ impl DynWinRtDelegate {
                 },
               );
               if let Err(error) = call_result {
-                eprintln!("[dynwinrt] delegate dispatch error: {error}");
+                dynwinrt::diagnostics::stderr_ln!("[dynwinrt] delegate dispatch error: {error}");
                 let _ = windows::core::Error::new(
                   E_FAIL,
                   format!("WinRT delegate callback failed: {}", error.reason),
@@ -197,12 +197,13 @@ impl DynWinRtDelegate {
                 return E_FAIL;
               }
               windows::core::HRESULT(0)
-            },
-          ));
+            });
           return match unwind_result {
-            Ok(hr) => hr,
-            Err(_) => {
-              eprintln!("[dynwinrt] delegate: panic caught at FFI boundary");
+            Some(hr) => hr,
+            None => {
+              dynwinrt::diagnostics::stderr_ln!(
+                "[dynwinrt] delegate: panic caught at FFI boundary"
+              );
               E_UNEXPECTED
             }
           };
@@ -215,8 +216,10 @@ impl DynWinRtDelegate {
         if status == napi::Status::Ok {
           windows::core::HRESULT(0)
         } else {
-          if status != napi::Status::QueueFull {
-            eprintln!("[dynwinrt] delegate callback queue failed: {status}");
+          if !matches!(status, napi::Status::QueueFull | napi::Status::Closing) {
+            dynwinrt::diagnostics::stderr_ln!(
+              "[dynwinrt] delegate callback queue failed: {status}"
+            );
           }
           E_FAIL
         }

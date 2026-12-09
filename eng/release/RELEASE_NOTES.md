@@ -58,6 +58,7 @@ python -m pip install --pre "dynwinrt==0.1.0rc25" "dynwinrt-codegen==0.1.0rc25"
 
 ### Core WinRT and Classic COM hardening
 
+- Replace production stdout/stderr print macros with centralized infallible stderr diagnostics across the Rust, Node.js, and Python runtimes and harden WinRT/N-API FFI callback panic and teardown guards to prevent `0xc0000409` fastfail crashes in GUI hosts when `stderr` is a broken pipe or closed/invalidated OS handle (`EBADF` / `ERROR_BROKEN_PIPE` / `ERROR_INVALID_HANDLE`).
 - Fix x86 `Application.OnLaunched` ABI stack handling, enforce apartment affinity on non-agile weak references, eliminate nested-struct `SRWLOCK` deadlocks, and implement `IPropertyValue` on `DynamicReference` in core Rust WinRT. ([#278](https://github.com/microsoft/dynwinrt/pull/278))
 - Harden Classic COM core and JS N-API runtime with configurable `CLSCTX` activation, `IErrorInfo` capture, RAII `ComApartment` / `enterComApartment()` leases, structured `.hresult` errors, `[Symbol.dispose]()`, stricter input validation, and unref'd sink cleanup TSFNs. ([#262](https://github.com/microsoft/dynwinrt/pull/262), [#282](https://github.com/microsoft/dynwinrt/pull/282))
 - Decouple language-neutral Classic COM IR, deduplicate generated JS helpers (`com/_com_runtime.js`) and canonical POD modules, add `ShellLink` coclass support, and switch safe `com/index.js` barrels to static `require()` thunks for bundlers. ([#280](https://github.com/microsoft/dynwinrt/pull/280))

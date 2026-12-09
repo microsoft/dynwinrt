@@ -378,7 +378,9 @@ impl Drop for ModuleReference {
             return;
         }
         if let Err(error) = unsafe { FreeLibrary(self.handle) } {
-            eprintln!("[dynwinrt] WinUI module candidate cleanup failed: {error}");
+            crate::diagnostics::stderr_ln!(
+                "[dynwinrt] WinUI module candidate cleanup failed: {error}"
+            );
         } else {
             #[cfg(feature = "test-hooks")]
             OWNED_REFERENCES.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
