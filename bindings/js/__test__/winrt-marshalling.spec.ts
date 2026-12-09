@@ -18,8 +18,10 @@ import {
   dateToWinrtDateTime,
   isTypedPropertyValue,
   msToWinrtTimeSpan,
+  objectValueView,
   roInitialize,
   toWinrtObject,
+  toWinrtObjectWithOwnership,
   typedPropertyValue,
   unboxObject,
   winrtDateTimeToDate,
@@ -829,15 +831,12 @@ test('DynWinRtValue.getRuntimeClassName and .unbox() / unboxObject(WinRtObject) 
   const projectedNull = { _obj: own(t, DynWinRtValue.nullValue()) }
   t.is(unboxObject(projectedNull), null)
 
-  // Atomic single-read ownership in toWinrtObject: wrapper `_obj` extraction clones
-  // into a freshly owned handle so releasing the result never releases the external handle,
-  // and a stateful `_obj` getter on a Date is read strictly once.
-  const adopted = toWinrtObject(projectedUri)
-  t.not(adopted, uri)
-  t.is(adopted.identityRaw(), uri.identityRaw())
-  adopted.release()
-  t.false(uri.isNull())
-  t.is(uri.getRuntimeClassName(), 'Windows.Foundation.Uri')
+  // Atomic single-read ownership in toWinrtObjectWithOwnership preserves exact
+  // carrier identity (no reconstruction) and distinguishes borrowed vs newly boxed.
+  const [adopted, adoptedOwned] = toWinrtObjectWithOwnership(projectedUri)
+  t.is(adopted, uri)
+  t.false(adoptedOwned)
+  t.is(toWinrtObject(projectedUri), uri)
 
   let dateGetterReads = 0
   const statefulDate = new Date('2026-01-02T03:04:05.678Z')
@@ -848,21 +847,125 @@ test('DynWinRtValue.getRuntimeClassName and .unbox() / unboxObject(WinRtObject) 
     },
     configurable: true,
   })
-  const boxedStatefulDate = toWinrtObject(statefulDate)
+  const [boxedStatefulDate, dateOwned] = toWinrtObjectWithOwnership(statefulDate)
   t.is(dateGetterReads, 1)
+  t.true(dateOwned)
   t.deepEqual(unboxObject(boxedStatefulDate), dateToWinrtDateTime(statefulDate))
   boxedStatefulDate.release()
   t.false(uri.isNull())
   t.is(uri.getRuntimeClassName(), 'Windows.Foundation.Uri')
 
-  // Second call where stateful `_obj` returns `uri` on read 1 must clone it safely.
-  const adoptedFromGetter = toWinrtObject(statefulDate)
+  // Second call where stateful `_obj` returns `uri` on read 1 borrows exact carrier (`owned === false`).
+  const [adoptedFromGetter, getterOwned] = toWinrtObjectWithOwnership(statefulDate)
   t.is(dateGetterReads, 2)
-  t.not(adoptedFromGetter, uri)
-  t.is(adoptedFromGetter.identityRaw(), uri.identityRaw())
-  adoptedFromGetter.release()
+  t.is(adoptedFromGetter, uri)
+  t.false(getterOwned)
   t.false(uri.isNull())
   t.is(uri.getRuntimeClassName(), 'Windows.Foundation.Uri')
+})
+
+test('toWinrtObject preserves async single-shot state, memory_buffer_parent, and MutableObjectValueView rejects scalar DynWinRtValue', async (t) => {
+  // 1. Adopting `{ _obj: asyncOp }` preserves single-shot toPromise() carrier state.
+  const storageFileIid = WinGuid.parse('fa3f6186-4214-428c-a64c-14c9ac7315ea')
+  const storageFileType = DynWinRtType.runtimeClass(
+    'Windows.Storage.StorageFile',
+    DynWinRtType.interface(storageFileIid),
+  )
+  const staticsIid = WinGuid.parse('5984c710-daf2-43c8-8bb4-a4d3eacfd03f')
+  const staticsType = DynWinRtType.registerInterface('IStorageFileStaticsCarrierTest', staticsIid)
+    .addMethod(
+      'GetFileFromPathAsync',
+      new DynWinRtMethodSig()
+        .addIn(DynWinRtType.hstring())
+        .addOut(DynWinRtType.iAsyncOperation(storageFileType)),
+    )
+  const statics = own(t, own(t, DynWinRtValue.activationFactory('Windows.Storage.StorageFile')).cast(staticsIid))
+  const asyncOp = own(
+    t,
+    staticsType
+      .methodByName('GetFileFromPathAsync')
+      .invoke(statics, [own(t, DynWinRtValue.hstring(process.execPath))]),
+  )
+  const adoptedOp = toWinrtObject({ _obj: asyncOp })
+  t.is(adoptedOp, asyncOp)
+  const [adoptedOp2, opOwned] = toWinrtObjectWithOwnership({ _obj: asyncOp })
+  t.is(adoptedOp2, asyncOp)
+  t.false(opOwned)
+  const file = own(t, await asyncOp.toPromise())
+  t.false(file.isNull())
+  // Single-shot tracking must remain intact on the adopted carrier (2nd toPromise() must fail with E_ILLEGAL_DELEGATE_ASSIGNMENT).
+  await t.throwsAsync(() => Promise.resolve().then(() => adoptedOp.toPromise()), {
+    message: /0x80000018|delegate was assigned/i,
+  })
+
+  // 2. Adopting `{ _obj: memBufRef }` preserves memory_buffer_parent close-guard tracking.
+  const mbFactoryIid = WinGuid.parse('fbc4dd2b-245b-11e4-af98-689423260cf8')
+  const iMemoryBufferIid = WinGuid.parse('fbc4dd2a-245b-11e4-af98-689423260cf8')
+  const iMemRefIid = WinGuid.parse('fbc4dd29-245b-11e4-af98-689423260cf8')
+  const closableIid = WinGuid.parse('30d5a829-7fa4-4026-83bb-d75bae4ea99e')
+  const createMb = DynWinRtType.registerInterface('IMemoryBufferFactoryCarrierTest', mbFactoryIid)
+    .addMethod('Create', new DynWinRtMethodSig().addIn(DynWinRtType.u32()).addOut(DynWinRtType.object()))
+    .method(6)
+  const createRef = DynWinRtType.registerInterface('IMemoryBufferCarrierTest', iMemoryBufferIid)
+    .addMethod('CreateReference', new DynWinRtMethodSig().addOut(DynWinRtType.interface(iMemRefIid)))
+    .method(6)
+  const closableClose = DynWinRtType.registerInterface('IClosableCarrierTest', closableIid)
+    .addMethod('Close', new DynWinRtMethodSig())
+    .method(6)
+  const mbFactory = own(t, own(t, DynWinRtValue.activationFactory('Windows.Foundation.MemoryBuffer')).cast(mbFactoryIid))
+  const mb = own(t, createMb.invoke(mbFactory, [own(t, DynWinRtValue.u32(8))]))
+  const mbClosable = own(t, mb.cast(closableIid))
+  const memRef = own(t, createRef.invoke(mb, []))
+  const memRefClosable = own(t, memRef.cast(closableIid))
+  const adoptedRef = toWinrtObject({ _obj: memRef })
+  t.is(adoptedRef, memRef)
+  adoptedRef.withByteView((view) => {
+    t.is(view.byteLength, 8)
+    // Parent MemoryBuffer close must still be blocked while reference byte view is active.
+    t.throws(() => closableClose.invoke(mbClosable, []), {
+      message: /active|in use|memory buffer/i,
+    })
+  })
+  closableClose.invoke(memRefClosable, [])
+  closableClose.invoke(mbClosable, [])
+
+  // 3. MutableObjectValueView rejects non-Object raw DynWinRtValue BEFORE calling map adapter.
+  const mapHandle = own(
+    t,
+    DynWinRtValue.createMap([], [], DynWinRtType.hstring(), DynWinRtType.object()),
+  )
+  let setCalls = 0
+  let insertCalls = 0
+  const adapter = {
+    _obj: mapHandle,
+    get size() {
+      return 0
+    },
+    has: () => false,
+    get: () => undefined,
+    lookup: () => null,
+    keys: () => [][Symbol.iterator](),
+    values: () => [][Symbol.iterator](),
+    entries: () => [][Symbol.iterator](),
+    [Symbol.iterator]: () => [][Symbol.iterator](),
+    set() {
+      setCalls += 1
+      return this
+    },
+    insert() {
+      insertCalls += 1
+      return false
+    },
+    delete: () => false,
+    remove: () => {},
+    clear: () => {},
+  }
+  const view = objectValueView(adapter)
+  const scalar = own(t, DynWinRtValue.i32(7))
+  t.throws(() => view.set('bad', scalar), { message: /non-object/ })
+  t.throws(() => view.insert('bad', scalar), { message: /non-object/ })
+  t.is(setCalls, 0)
+  t.is(insertCalls, 0)
 })
 
 

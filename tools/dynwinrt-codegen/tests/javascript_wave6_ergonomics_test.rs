@@ -860,6 +860,7 @@ assert.equal(host.put(null), '6:object');
 assert.equal(host.put(new Date()), '6:object');
 assert.equal(host.putList(['a', 'b']), '10:object');
 assert.equal(host.putList([]), '10:object');
+assert.equal(host.putList(Object.assign(['a'], {{ every: () => false }})), '10:object');
 assert.equal(host.putList(new MockArr()), '10:object');
 assert.equal(host.putList([true]), '9:object');
 assert.equal(host.putList([new Date()]), '9:object');
@@ -955,8 +956,8 @@ console.log('w6-1-overloads-ok');
     );
     let ctor_js = render_js::render(&ctor_proj);
     assert!(
-        ctor_js.contains("Array.isArray(args[0]) && args[0].every(_e => typeof _e === 'string')"),
-        "constructor string[] overload competing with Object must use element-aware matching:\n{ctor_js}"
+        ctor_js.contains("Array.isArray(args[0]) && Array.prototype.every.call(args[0], _e => typeof _e === 'string')"),
+        "constructor string[] overload competing with Object must use intrinsic element-aware matching:\n{ctor_js}"
     );
     let ctor_script = format!(
         r#"
@@ -1006,6 +1007,7 @@ new Function('exports', 'require', {})(exportsObj, (p) => p.includes('lifetime')
 const C = exportsObj.ArrayOrObjCtor;
 assert.ok(new C(['a', 'b'])._obj.tag.startsWith('slot7:arr:'));
 assert.ok(new C([])._obj.tag.startsWith('slot7:arr:'));
+assert.ok(new C(Object.assign(['a'], {{ every: () => false }}))._obj.tag.startsWith('slot7:arr:'));
 assert.ok(new C([true])._obj.tag.startsWith('slot6:boxed:'));
 assert.ok(new C(new Int32Array([1, 2]))._obj.tag.startsWith('slot6:boxed:'));
 console.log('w6-1-ctor-overloads-ok');

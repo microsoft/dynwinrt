@@ -143,8 +143,13 @@ function withOwnedInputs(fn) {\n\
     }\n\
   }\n\
 }\n\
+const BOX_WITH_OWNERSHIP = Symbol.for('dynwinrt.toWinrtObjectWithOwnership');\n\
 function boxOwnedObject(toWinrtObject, DynWinRtValue, value, own) {\n\
   if (value === null) return own(DynWinRtValue.nullValue());\n\
+  if (typeof toWinrtObject?.[BOX_WITH_OWNERSHIP] === 'function') {\n\
+    const [boxed, owned] = toWinrtObject[BOX_WITH_OWNERSHIP](value);\n\
+    return owned ? own(boxed) : boxed;\n\
+  }\n\
   if (typeof DynWinRtValue === 'function' && value instanceof DynWinRtValue) return value;\n\
   if (isObjectLike(value)) {\n\
     const desc = Object.getOwnPropertyDescriptor(value, '_obj');\n\

@@ -7,9 +7,24 @@ const {
   DynWinRtValue,
   WinGuid,
   toWinrtObject,
+  toWinrtObjectWithOwnership: toWinrtObjectWithOwnershipNative,
   unboxObject,
   withByteView: withByteViewNative,
 } = require('./index.js')
+
+const BOX_WITH_OWNERSHIP = Symbol.for('dynwinrt.toWinrtObjectWithOwnership')
+if (
+  typeof toWinrtObject === 'function' &&
+  typeof toWinrtObjectWithOwnershipNative === 'function' &&
+  typeof toWinrtObject[BOX_WITH_OWNERSHIP] !== 'function'
+) {
+  Object.defineProperty(toWinrtObject, BOX_WITH_OWNERSHIP, {
+    value: toWinrtObjectWithOwnershipNative,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  })
+}
 
 if (typeof DynWinRtValue?.prototype?.withByteView !== 'function') {
   Object.defineProperty(DynWinRtValue.prototype, 'withByteView', {
@@ -462,14 +477,16 @@ class MutableObjectValueView extends ObjectValueView {
   }
 
   #withBoxed(value, propertyType, fn) {
-    if (propertyType === undefined && value instanceof DynWinRtValue) {
-      return fn(value)
-    }
-    const boxed = propertyType === undefined ? toWinrtObject(value) : toWinrtObject(value, propertyType)
+    const [boxed, owned] =
+      propertyType === undefined
+        ? toWinrtObjectWithOwnershipNative(value)
+        : toWinrtObjectWithOwnershipNative(value, propertyType)
     try {
       return fn(boxed)
     } finally {
-      boxed.release()
+      if (owned) {
+        boxed.release()
+      }
     }
   }
 

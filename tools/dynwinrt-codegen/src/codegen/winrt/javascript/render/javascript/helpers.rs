@@ -342,7 +342,9 @@ pub(crate) fn array_element_predicate(element: JsArrayElementKind) -> Option<&'s
 
 pub(crate) fn array_match_condition(arg: &str, element: JsArrayElementKind) -> String {
     match array_element_predicate(element) {
-        Some(pred) => format!("(Array.isArray({arg}) && {arg}.every(_e => {pred}))"),
+        Some(pred) => {
+            format!("(Array.isArray({arg}) && Array.prototype.every.call({arg}, _e => {pred}))")
+        }
         None => format!("Array.isArray({arg})"),
     }
 }
