@@ -54,6 +54,7 @@ extends:
         steps:
           - checkout: self
             fetchDepth: 0
+            fetchTags: true
 
           - task: PowerShell@2
             displayName: Validate GitHub release notes
@@ -206,9 +207,33 @@ extends:
                 $version = $tag -replace '^v', ''
                 $isPrerelease = if ($version -match '-') { 'true' } else { 'false' }
 
+                $allMergedTags = @(& git tag --merged HEAD --list 'v*' --sort=-creatordate)
+                if ($LASTEXITCODE -ne 0) {
+                  throw 'Failed to enumerate merged release tags for changelog comparison'
+                }
+                $stableAncestorTags = @(
+                  $allMergedTags |
+                    Where-Object { $_ -and $_ -cne $tag -and $_ -match '^v[0-9]' -and $_ -notmatch '-' } |
+                    Select-Object -First 20
+                )
+                if ($stableAncestorTags.Count -gt 0) {
+                  $escapedStableTags = @(
+                    $stableAncestorTags | ForEach-Object { [regex]::Replace($_, '[.*+?^${}()|[\]\\]', '\$&') }
+                  )
+                  $changeLogCompareToReleaseTag = if ($escapedStableTags.Count -eq 1) {
+                    $escapedStableTags[0]
+                  } else {
+                    "(?:$($escapedStableTags -join '|'))"
+                  }
+                } else {
+                  # Matches no tag so GitHubRelease@1 falls back to the initial commit instead of comparing a new stable release against itself.
+                  $changeLogCompareToReleaseTag = '(?!x)x'
+                }
+
                 Write-Host "Publishing version: $version"
                 echo "##vso[task.setvariable variable=version;isOutput=true]$version"
                 echo "##vso[task.setvariable variable=isPrerelease;isOutput=true]$isPrerelease"
+                echo "##vso[task.setvariable variable=changeLogCompareToReleaseTag;isOutput=true]$changeLogCompareToReleaseTag"
 
                 # Update package.json versions
                 $jsPackage = Get-Content "bindings/js/package.json" | ConvertFrom-Json
@@ -419,6 +444,7 @@ extends:
       variables:
         version: $[ stageDependencies.Build.Build.outputs['SetMeta.version'] ]
         isPrerelease: $[ stageDependencies.Build.Build.outputs['SetMeta.isPrerelease'] ]
+        changeLogCompareToReleaseTag: $[ stageDependencies.Build.Build.outputs['SetMeta.changeLogCompareToReleaseTag'] ]
       jobs:
       - job: publish_github_release
         pool:
@@ -454,6 +480,8 @@ extends:
               assetUploadMode: 'replace'
               isDraft: false
               isPreRelease: $(isPrerelease)
+              changeLogCompareToRelease: 'lastNonDraftReleaseByTag'
+              changeLogCompareToReleaseTag: '$(changeLogCompareToReleaseTag)'
               addChangeLog: true
 
     - ${{ if eq(parameters.DoEsrp, 'true') }}:

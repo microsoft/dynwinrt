@@ -1018,6 +1018,13 @@ class ReleasePipelineTests(unittest.TestCase):
             ["Build", "Collect_Python", "Release_Npm"],
         )
 
+        # Build: full git history + tags for ancestor stable-release changelog comparison
+        build_job, = stages["Build"]["jobs"]
+        build_checkout = build_job["steps"][0]
+        self.assertEqual(build_checkout.get("checkout"), "self")
+        self.assertEqual(build_checkout.get("fetchDepth"), 0)
+        self.assertIs(build_checkout.get("fetchTags"), True)
+
         # Collect_Python: tag verification, Python setup, bounded authenticated download loop, final verify, publish
         collect = stages["Collect_Python"]
         self.assertEqual(collect["variables"]["WheelsReady"], "false")
@@ -1112,7 +1119,11 @@ class ReleasePipelineTests(unittest.TestCase):
         self.assertEqual(publish_step["inputs"]["artifactName"], "python-packages")
         self.assertEqual(publish_step["inputs"]["targetPath"], "$(Pipeline.Workspace)/python-packages")
 
-        # Release_GitHub: edit existing release with assetUploadMode: replace to preserve Python wheels
+        # Release_GitHub: edit existing release with assetUploadMode: replace and explicit stable-tag changelog baseline
+        self.assertEqual(
+            stages["Release_GitHub"]["variables"]["changeLogCompareToReleaseTag"],
+            "$[ stageDependencies.Build.Build.outputs['SetMeta.changeLogCompareToReleaseTag'] ]",
+        )
         gh_job, = stages["Release_GitHub"]["jobs"]
         self.assertEqual(gh_job["templateContext"]["type"], "releaseJob")
         self.assertIs(gh_job["templateContext"]["isProduction"], True)
@@ -1132,8 +1143,145 @@ class ReleasePipelineTests(unittest.TestCase):
             "assetUploadMode": "replace",
             "isDraft": False,
             "isPreRelease": "$(isPrerelease)",
+            "changeLogCompareToRelease": "lastNonDraftReleaseByTag",
+            "changeLogCompareToReleaseTag": "$(changeLogCompareToReleaseTag)",
             "addChangeLog": True,
         })
+
+    def test_set_meta_changelog_tag_pattern_for_prerelease_and_stable_releases(self):
+        _, pipeline = self.load_release_pipeline()
+        build_stage = next(stage for stage in self.all_stages(pipeline)
+                           if stage.get("stage") == "Build")
+        set_meta, = [
+            step for step in build_stage["jobs"][0]["steps"]
+            if step.get("name") == "SetMeta"
+        ]
+        script_template = set_meta["inputs"]["script"]
+        shell = (
+            str(Path(os.environ.get("SystemRoot", r"C:\Windows"))
+                / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+            if os.name == "nt" else "pwsh"
+        )
+        node = shutil.which("node")
+
+        def js_is_tag_matching(candidate, pattern):
+            py_match = bool(re.search(f"^{pattern}$", candidate))
+            if node:
+                result = subprocess.run(
+                    [node, "-e",
+                     "const [c, p] = process.argv.slice(1); console.log(new RegExp('^' + p + '$').test(c) ? '1' : '0')",
+                     candidate, pattern],
+                    text=True, encoding="utf-8", capture_output=True, check=True,
+                )
+                js_match = result.stdout.strip() == "1"
+                self.assertEqual(js_match, py_match, f"Python/JS regex mismatch for {candidate!r} vs {pattern!r}")
+                return js_match
+            return py_match
+
+        with tempfile.TemporaryDirectory(prefix="dynwinrt-ci-setmeta-") as directory:
+            repo = Path(directory) / "repo"
+            repo.mkdir()
+            (repo / "bindings" / "js").mkdir(parents=True)
+            (repo / "tools" / "dynwinrt-codegen" / "npm").mkdir(parents=True)
+            (repo / "bindings" / "js" / "package.json").write_text('{"name":"a","version":"0.0.0"}\n', encoding="utf-8")
+            (repo / "tools" / "dynwinrt-codegen" / "npm" / "package.json").write_text(
+                '{"name":"b","version":"0.0.0"}\n', encoding="utf-8"
+            )
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+            git("init", "--quiet")
+            git("config", "user.name", "CI test")
+            git("config", "user.email", "ci@example.invalid")
+            git("add", ".")
+            git("commit", "--quiet", "-m", "initial")
+            c1 = git("rev-parse", "HEAD")
+            git("tag", "v0.1.0-preview.26")
+
+            (repo / "marker.txt").write_text("1\n", encoding="utf-8")
+            git("add", "marker.txt")
+            git("commit", "--quiet", "-m", "first stable")
+            c2 = git("rev-parse", "HEAD")
+            git("tag", "v0.1.0")
+
+            (repo / "marker.txt").write_text("2\n", encoding="utf-8")
+            git("commit", "--quiet", "-am", "second preview")
+            c3 = git("rev-parse", "HEAD")
+            git("tag", "v0.2.0-preview.1")
+
+            (repo / "marker.txt").write_text("3\n", encoding="utf-8")
+            git("commit", "--quiet", "-am", "second stable")
+            c4 = git("rev-parse", "HEAD")
+            git("tag", "v0.2.0")
+
+            (repo / "marker.txt").write_text("4\n", encoding="utf-8")
+            git("commit", "--quiet", "-am", "third stable")
+            c5 = git("rev-parse", "HEAD")
+            git("tag", "v0.3.0")
+
+            def run_set_meta(tag_name, commit_sha):
+                git("checkout", "--quiet", "--force", commit_sha)
+                rendered = script_template.replace("$(Build.SourceBranchName)", tag_name)
+                script_path = Path(directory) / "set_meta.ps1"
+                script_path.write_text(rendered, encoding="utf-8")
+                result = subprocess.run(
+                    [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                     "-File", str(script_path)],
+                    cwd=repo, text=True, encoding="utf-8", capture_output=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                outputs = {}
+                for line in result.stdout.splitlines():
+                    match = re.match(r"^##vso\[task\.setvariable variable=([^;]+);isOutput=true\](.*)$", line.strip())
+                    if match:
+                        outputs[match.group(1)] = match.group(2)
+                return outputs
+
+            # 1. Prerelease before any stable release -> no match (falls back to initial commit)
+            out = run_set_meta("v0.1.0-preview.26", c1)
+            self.assertEqual(out["isPrerelease"], "true")
+            pattern = out["changeLogCompareToReleaseTag"]
+            for candidate in ("v0.1.0-preview.26", "v0.1.0", "v0.2.0"):
+                self.assertFalse(js_is_tag_matching(candidate, pattern))
+
+            # 2. First stable release -> excludes itself and previews (falls back to initial commit)
+            out = run_set_meta("v0.1.0", c2)
+            self.assertEqual(out["isPrerelease"], "false")
+            pattern = out["changeLogCompareToReleaseTag"]
+            for candidate in ("v0.1.0", "v0.1.0-preview.26", "v0.2.0"):
+                self.assertFalse(js_is_tag_matching(candidate, pattern))
+
+            # 3. Prerelease after first stable -> matches v0.1.0, excludes itself and other previews
+            out = run_set_meta("v0.2.0-preview.1", c3)
+            self.assertEqual(out["isPrerelease"], "true")
+            pattern = out["changeLogCompareToReleaseTag"]
+            self.assertTrue(js_is_tag_matching("v0.1.0", pattern))
+            for candidate in ("v0.2.0-preview.1", "v0.1.0-preview.26", "v0.2.0"):
+                self.assertFalse(js_is_tag_matching(candidate, pattern))
+
+            # 4. Second stable release -> matches v0.1.0, excludes v0.2.0 itself and previews
+            out = run_set_meta("v0.2.0", c4)
+            self.assertEqual(out["isPrerelease"], "false")
+            pattern = out["changeLogCompareToReleaseTag"]
+            self.assertTrue(js_is_tag_matching("v0.1.0", pattern))
+            for candidate in ("v0.2.0", "v0.2.0-preview.1", "v0.1.0-preview.26"):
+                self.assertFalse(js_is_tag_matching(candidate, pattern))
+
+            # 5. Third stable release -> grouped alternation matches v0.2.0 and v0.1.0, never v0.3.0 or v0.2.0-preview.1
+            out = run_set_meta("v0.3.0", c5)
+            self.assertEqual(out["isPrerelease"], "false")
+            pattern = out["changeLogCompareToReleaseTag"]
+            self.assertTrue(js_is_tag_matching("v0.2.0", pattern))
+            self.assertTrue(js_is_tag_matching("v0.1.0", pattern))
+            for candidate in ("v0.3.0", "v0.2.0-preview.1", "v0.1.0-preview.26", "prefix-v0.1.0"):
+                self.assertFalse(js_is_tag_matching(candidate, pattern))
+
+            # 6. Rerunning older stable v0.1.0 when v0.2.0/v0.3.0 exist -> still excludes unmerged newer tags
+            out = run_set_meta("v0.1.0", c2)
+            pattern = out["changeLogCompareToReleaseTag"]
+            for candidate in ("v0.1.0", "v0.2.0", "v0.3.0"):
+                self.assertFalse(js_is_tag_matching(candidate, pattern))
 
     def test_collect_python_tag_verification_under_windows_powershell(self):
         _, pipeline = self.load_release_pipeline()
@@ -1223,7 +1371,7 @@ class ReleasePipelineTests(unittest.TestCase):
         step_script = publish_step["run"]
 
         fake_gh_py = (
-            "import json, os, pathlib, sys\n"
+            "import hashlib, json, os, pathlib, sys\n"
             "state_path = pathlib.Path(os.environ['FAKE_GH_STATE'])\n"
             "state = json.loads(state_path.read_text(encoding='utf-8'))\n"
             "args = sys.argv[1:]\n"
@@ -1259,15 +1407,40 @@ class ReleasePipelineTests(unittest.TestCase):
             "    sys.exit(0)\n"
             "if args[:2] == ['release', 'upload']:\n"
             "    assert state['release'] is not None, 'cannot upload without release'\n"
-            "    assert '--clobber' in args\n"
-            "    files = args[args.index('--clobber') + 1:]\n"
+            "    clobber = '--clobber' in args\n"
+            "    files = []\n"
+            "    idx = 3\n"
+            "    while idx < len(args):\n"
+            "        if args[idx] == '--repo':\n"
+            "            idx += 2\n"
+            "        elif args[idx] == '--clobber':\n"
+            "            idx += 1\n"
+            "        else:\n"
+            "            files.append(args[idx])\n"
+            "            idx += 1\n"
+            "    assert len(files) > 0, 'release upload requires at least one file'\n"
             "    drop = set(state.get('drop_uploaded_assets', []))\n"
             "    assets = {a['name']: a for a in state['release']['assets']}\n"
+            "    # Model real gh --clobber: delete matching assets BEFORE uploading replacements.\n"
             "    for f in files:\n"
-            "        name = pathlib.Path(f).name\n"
+            "        path = pathlib.Path(f)\n"
+            "        name = path.name\n"
+            "        if name in assets:\n"
+            "            if not clobber:\n"
+            "                save()\n"
+            "                print(f'asset {name} already exists', file=sys.stderr)\n"
+            "                sys.exit(1)\n"
+            "            del assets[name]\n"
+            "            state.setdefault('deleted_assets', []).append(name)\n"
             "        if name in drop:\n"
             "            continue\n"
-            "        assets[name] = {'name': name, 'state': 'uploaded'}\n"
+            "        data = path.read_bytes()\n"
+            "        assets[name] = {\n"
+            "            'name': name,\n"
+            "            'state': 'uploaded',\n"
+            "            'size': len(data),\n"
+            "            'digest': 'sha256:' + hashlib.sha256(data).hexdigest(),\n"
+            "        }\n"
             "    state['release']['assets'] = list(assets.values())\n"
             "    save()\n"
             "    sys.exit(0)\n"
@@ -1301,14 +1474,33 @@ class ReleasePipelineTests(unittest.TestCase):
             notes = repo / "eng" / "release" / "RELEASE_NOTES.md"
             notes.parent.mkdir(parents=True)
             notes.write_text("## Release notes\n", encoding="utf-8")
+            local_asset_records = []
             for idx in range(14):
                 p = repo / "dist" / "runtime" / f"dynwinrt-0.1.0-cp{311 + (idx % 5)}-abi{idx}-win_amd64.whl"
                 p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_bytes(b"wheel")
+                payload = f"runtime-wheel-{idx}".encode("utf-8")
+                p.write_bytes(payload)
+                local_asset_records.append({
+                    "name": p.name,
+                    "state": "uploaded",
+                    "size": len(payload),
+                    "digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
+                })
             for arch in ("win_amd64", "win_arm64"):
                 p = repo / "dist" / "codegen" / f"dynwinrt_codegen-0.1.0-py3-none-{arch}.whl"
                 p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_bytes(b"wheel")
+                payload = f"codegen-wheel-{arch}".encode("utf-8")
+                p.write_bytes(payload)
+                local_asset_records.append({
+                    "name": p.name,
+                    "state": "uploaded",
+                    "size": len(payload),
+                    "digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
+                })
+            tgz_assets = [
+                {"name": "microsoft-dynwinrt-0.1.0-preview.26.tgz", "state": "uploaded", "size": 100, "digest": "sha256:" + "a" * 64},
+                {"name": "microsoft-dynwinrt-codegen-0.1.0-preview.26.tgz", "state": "uploaded", "size": 200, "digest": "sha256:" + "b" * 64},
+            ]
 
             def git(*args):
                 return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
@@ -1367,18 +1559,20 @@ class ReleasePipelineTests(unittest.TestCase):
             self.assertFalse(state["release"]["isDraft"])
             self.assertFalse(state["release"]["isPrerelease"])
 
-            # 3. Idempotent rerun preserves existing .tgz assets and does not recreate or overwrite notes
-            existing_release = {
+            # 3. Repair partially populated draft release (including corrupt stale wheel replaced via --clobber)
+            corrupt_draft_wheel = {
+                **local_asset_records[0],
+                "size": 1,
+                "digest": "sha256:" + "0" * 64,
+            }
+            partial_draft = {
                 "tagName": "v0.1.0-preview.26",
                 "targetCommitish": sha,
-                "isDraft": False,
+                "isDraft": True,
                 "isPrerelease": True,
-                "assets": [
-                    {"name": "microsoft-dynwinrt-0.1.0-preview.26.tgz", "state": "uploaded"},
-                    {"name": "microsoft-dynwinrt-codegen-0.1.0-preview.26.tgz", "state": "uploaded"},
-                ],
+                "assets": [corrupt_draft_wheel, *copy.deepcopy(local_asset_records[1:8])],
             }
-            res, state = run_publish("0.1.0-preview.26", {"release": existing_release, "calls": []})
+            res, state = run_publish("0.1.0-preview.26", {"release": partial_draft, "calls": []})
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertEqual([c[:2] for c in state["calls"]], [
                 ["release", "view"],
@@ -1386,15 +1580,107 @@ class ReleasePipelineTests(unittest.TestCase):
                 ["release", "view"],
                 ["release", "edit"],
             ])
-            edit_args = state["calls"][3]
-            self.assertNotIn("--notes", edit_args)
-            self.assertNotIn("--notes-file", edit_args)
+            self.assertIn("--clobber", state["calls"][1])
+            self.assertIn(local_asset_records[0]["name"], state.get("deleted_assets", []))
+            self.assertFalse(state["release"]["isDraft"])
+            repaired_by_name = {a["name"]: a for a in state["release"]["assets"]}
+            self.assertEqual(len(repaired_by_name), 16)
+            self.assertEqual(repaired_by_name[local_asset_records[0]["name"]]["digest"], local_asset_records[0]["digest"])
+
+            # 4. Strict no-op on already-published release containing all 16 matching wheels + .tgz
+            complete_published = {
+                "tagName": "v0.1.0-preview.26",
+                "targetCommitish": sha,
+                "isDraft": False,
+                "isPrerelease": True,
+                "assets": [*copy.deepcopy(local_asset_records), *copy.deepcopy(tgz_assets)],
+            }
+            res, state = run_publish("0.1.0-preview.26", {"release": complete_published, "calls": []})
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual([c[:2] for c in state["calls"]], [["release", "view"]])
+            self.assertEqual(state.get("deleted_assets", []), [])
             asset_names = {a["name"] for a in state["release"]["assets"]}
             self.assertIn("microsoft-dynwinrt-0.1.0-preview.26.tgz", asset_names)
             self.assertIn("microsoft-dynwinrt-codegen-0.1.0-preview.26.tgz", asset_names)
             self.assertEqual(len(asset_names), 18)
 
-            # 4. Mismatched targetCommitish fails closed before upload/edit
+            # 5. Published release missing 1 or 2 wheels uploads ONLY missing wheels without --clobber and skips edit
+            for missing_count in (1, 2):
+                partial_published = {
+                    "tagName": "v0.1.0-preview.26",
+                    "targetCommitish": sha,
+                    "isDraft": False,
+                    "isPrerelease": True,
+                    "assets": [*copy.deepcopy(local_asset_records[:-missing_count]), *copy.deepcopy(tgz_assets)],
+                }
+                res, state = run_publish("0.1.0-preview.26", {"release": partial_published, "calls": []})
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertEqual([c[:2] for c in state["calls"]], [
+                    ["release", "view"],
+                    ["release", "upload"],
+                    ["release", "view"],
+                ])
+                upload_args = state["calls"][1]
+                self.assertNotIn("--clobber", upload_args)
+                uploaded_basenames = sorted(
+                    Path(arg).name for arg in upload_args[3:] if arg.endswith(".whl")
+                )
+                expected_missing = sorted(a["name"] for a in local_asset_records[-missing_count:])
+                self.assertEqual(uploaded_basenames, expected_missing)
+                self.assertEqual(state.get("deleted_assets", []), [])
+                self.assertEqual(len(state["release"]["assets"]), 18)
+
+            # 6. Fail-closed rejection on already-published release with mismatched wheel digest (zero mutation)
+            mismatched_digest = copy.deepcopy(local_asset_records)
+            mismatched_digest[0]["digest"] = "sha256:" + "f" * 64
+            bad_published_digest = {
+                "tagName": "v0.1.0-preview.26",
+                "targetCommitish": sha,
+                "isDraft": False,
+                "isPrerelease": True,
+                "assets": [*mismatched_digest, *copy.deepcopy(tgz_assets)],
+            }
+            res, state = run_publish("0.1.0-preview.26", {"release": bad_published_digest, "calls": []})
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("digest mismatch", res.stdout + res.stderr)
+            self.assertEqual([c[:2] for c in state["calls"]], [["release", "view"]])
+            self.assertEqual(state.get("deleted_assets", []), [])
+
+            # 7. Fail-closed rejection on published release with mismatched size (even without digest) or unexpected wheel
+            mismatched_size = copy.deepcopy(local_asset_records)
+            mismatched_size[0]["digest"] = None
+            mismatched_size[0]["size"] += 1
+            res, state = run_publish("0.1.0-preview.26", {
+                "release": {
+                    "tagName": "v0.1.0-preview.26",
+                    "targetCommitish": sha,
+                    "isDraft": False,
+                    "isPrerelease": True,
+                    "assets": mismatched_size,
+                },
+                "calls": [],
+            })
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("size mismatch", res.stdout + res.stderr)
+            self.assertEqual([c[:2] for c in state["calls"]], [["release", "view"]])
+
+            unexpected_wheel = copy.deepcopy(local_asset_records)
+            unexpected_wheel.append({"name": "unexpected-0.1.0-py3-none-any.whl", "state": "uploaded", "size": 5})
+            res, state = run_publish("0.1.0-preview.26", {
+                "release": {
+                    "tagName": "v0.1.0-preview.26",
+                    "targetCommitish": sha,
+                    "isDraft": False,
+                    "isPrerelease": True,
+                    "assets": unexpected_wheel,
+                },
+                "calls": [],
+            })
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Unexpected wheel asset", res.stdout + res.stderr)
+            self.assertEqual([c[:2] for c in state["calls"]], [["release", "view"]])
+
+            # 8. Mismatched targetCommitish fails closed before upload/edit
             wrong_target = {
                 "tagName": "v0.1.0-preview.26",
                 "targetCommitish": "0" * 40,
@@ -1406,7 +1692,7 @@ class ReleasePipelineTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertEqual([c[:2] for c in state["calls"]], [["release", "view"]])
 
-            # 5. Missing uploaded wheel prevents flipping draft -> published
+            # 9. Missing uploaded wheel prevents flipping draft -> published
             res, state = run_publish("0.1.0-preview.26", {
                 "release": None,
                 "calls": [],
@@ -1416,7 +1702,7 @@ class ReleasePipelineTests(unittest.TestCase):
             self.assertTrue(state["release"]["isDraft"])
             self.assertNotIn(["release", "edit"], [c[:2] for c in state["calls"]])
 
-            # 6. Non-not-found gh view error fails closed without attempting create
+            # 10. Non-not-found gh view error fails closed without attempting create
             res, state = run_publish("0.1.0-preview.26", {
                 "release": None,
                 "calls": [],

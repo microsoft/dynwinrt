@@ -505,6 +505,55 @@ jobs:
           if ($expectedWheelNames.Count -ne 16) {
             throw "Expected 16 unique Python wheel filenames, found $($expectedWheelNames.Count)"
           }
+          $localWheels = @{}
+          foreach ($wheel in $wheels) {
+            $hash = (Get-FileHash -LiteralPath $wheel.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $localWheels[$wheel.Name] = @{
+              FullName = $wheel.FullName
+              Size     = [int64]$wheel.Length
+              Digest   = "sha256:$hash"
+            }
+          }
+
+          function Assert-ReleaseWheelAssets {
+            param(
+              [Parameter(Mandatory = $true)]$Release,
+              [Parameter(Mandatory = $true)][bool]$RequireComplete
+            )
+            if ($Release.targetCommitish -cne $env:COMMIT_SHA) {
+              throw "GitHub release '$($env:TAG)' targets '$($Release.targetCommitish)', expected '$($env:COMMIT_SHA)'"
+            }
+            if ($null -eq $Release.assets) {
+              throw "GitHub release '$($env:TAG)' returned no assets field"
+            }
+            $wheelAssets = @($Release.assets | Where-Object { $_.name -like '*.whl' })
+            $seen = @{}
+            foreach ($asset in $wheelAssets) {
+              if (-not $localWheels.ContainsKey($asset.name)) {
+                throw "Unexpected wheel asset '$($asset.name)' on GitHub release '$($env:TAG)'"
+              }
+              if ($seen.ContainsKey($asset.name)) {
+                throw "Duplicate wheel asset '$($asset.name)' on GitHub release '$($env:TAG)'"
+              }
+              $seen[$asset.name] = $true
+              if ($asset.state -cne 'uploaded') {
+                throw "Wheel asset '$($asset.name)' on GitHub release '$($env:TAG)' has state '$($asset.state)', expected 'uploaded'"
+              }
+              $expected = $localWheels[$asset.name]
+              if ([int64]$asset.size -ne $expected.Size) {
+                throw "Wheel asset '$($asset.name)' size mismatch on GitHub release '$($env:TAG)': remote=$($asset.size), local=$($expected.Size)"
+              }
+              $remoteDigest = if ($asset.PSObject.Properties['digest']) { $asset.digest } else { $null }
+              if (-not [string]::IsNullOrEmpty($remoteDigest) -and $remoteDigest -cne $expected.Digest) {
+                throw "Wheel asset '$($asset.name)' digest mismatch on GitHub release '$($env:TAG)': remote=$remoteDigest, local=$($expected.Digest)"
+              }
+            }
+            $missingNames = @($expectedWheelNames | Where-Object { -not $seen.ContainsKey($_) })
+            if ($RequireComplete -and ($wheelAssets.Count -ne 16 -or $missingNames.Count -gt 0)) {
+              throw "GitHub release '$($env:TAG)' wheel asset mismatch (count=$($wheelAssets.Count), missing=$($missingNames -join ','))"
+            }
+            return $missingNames
+          }
 
           $tagCommit = (& git rev-parse --verify "refs/tags/$($env:TAG)^{commit}" 2>&1)
           if ($LASTEXITCODE -ne 0) {
@@ -520,7 +569,7 @@ jobs:
 
           $previousNativeErrorAction = $PSNativeCommandUseErrorActionPreference
           $PSNativeCommandUseErrorActionPreference = $false
-          $viewOutput = (& gh release view $env:TAG --repo $env:GH_REPO --json tagName,targetCommitish,isDraft,isPrerelease 2>&1)
+          $viewOutput = (& gh release view $env:TAG --repo $env:GH_REPO --json tagName,targetCommitish,isDraft,isPrerelease,assets 2>&1)
           $viewExitCode = $LASTEXITCODE
           $PSNativeCommandUseErrorActionPreference = $previousNativeErrorAction
           $viewText = ($viewOutput | Out-String).Trim()
@@ -530,7 +579,33 @@ jobs:
             if ($existing.targetCommitish -cne $env:COMMIT_SHA) {
               throw "Existing GitHub release '$($env:TAG)' targets '$($existing.targetCommitish)', expected '$($env:COMMIT_SHA)'"
             }
-            Write-Host "Reusing existing GitHub release $($env:TAG) (draft=$($existing.isDraft), target=$($existing.targetCommitish))"
+            if (-not $existing.isDraft) {
+              $missingNames = @(Assert-ReleaseWheelAssets -Release $existing -RequireComplete $false)
+              if ($missingNames.Count -eq 0) {
+                if ([bool]$existing.isPrerelease -ne $isPrerelease) {
+                  throw "Published GitHub release '$($env:TAG)' has isPrerelease=$($existing.isPrerelease), expected $isPrerelease"
+                }
+                Write-Host "Published GitHub release $($env:TAG) already contains all 16 verified Python wheels; no changes needed"
+                exit 0
+              }
+              Write-Host "Published GitHub release $($env:TAG) is missing $($missingNames.Count) wheel(s); uploading missing assets without --clobber"
+              $uploadArgs = @('release', 'upload', $env:TAG, '--repo', $env:GH_REPO)
+              $uploadArgs += @($missingNames | ForEach-Object { $localWheels[$_].FullName })
+              & gh @uploadArgs
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+              $verifiedJson = (& gh release view $env:TAG --repo $env:GH_REPO --json targetCommitish,isDraft,isPrerelease,assets | Out-String)
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $verified = $verifiedJson | ConvertFrom-Json
+              $null = Assert-ReleaseWheelAssets -Release $verified -RequireComplete $true
+              if ($verified.isDraft -or ([bool]$verified.isPrerelease -ne $isPrerelease)) {
+                & gh release edit $env:TAG --repo $env:GH_REPO --draft=false "--prerelease=$prereleaseValue"
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              }
+              Write-Host "Completed missing Python wheel uploads on published GitHub release $($env:TAG)"
+              exit 0
+            }
+            Write-Host "Repairing existing draft GitHub release $($env:TAG) (target=$($existing.targetCommitish))"
           } elseif ($viewText -match 'release not found') {
             $createArgs = @(
               'release', 'create', $env:TAG,
@@ -555,27 +630,10 @@ jobs:
           & gh @uploadArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $verifiedJson = (& gh release view $env:TAG --repo $env:GH_REPO --json targetCommitish,assets | Out-String)
+          $verifiedJson = (& gh release view $env:TAG --repo $env:GH_REPO --json targetCommitish,isDraft,isPrerelease,assets | Out-String)
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $verified = $verifiedJson | ConvertFrom-Json
-          if ($verified.targetCommitish -cne $env:COMMIT_SHA) {
-            throw "Verified GitHub release '$($env:TAG)' targets '$($verified.targetCommitish)', expected '$($env:COMMIT_SHA)'"
-          }
-          if ($null -eq $verified.assets) {
-            throw "Verified GitHub release '$($env:TAG)' returned no assets field"
-          }
-          $wheelAssets = @($verified.assets | Where-Object { $_.name -like '*.whl' })
-          $incompleteWheels = @($wheelAssets | Where-Object { $_.state -ne 'uploaded' })
-          if ($incompleteWheels.Count -gt 0) {
-            $incompleteNames = ($incompleteWheels | ForEach-Object { "$($_.name)($($_.state))" }) -join ', '
-            throw "Incomplete wheel assets on GitHub release '$($env:TAG)': $incompleteNames"
-          }
-          $uploadedWheelNames = @($wheelAssets | ForEach-Object { $_.name } | Sort-Object)
-          $missingWheels = @($expectedWheelNames | Where-Object { $_ -notin $uploadedWheelNames })
-          $unexpectedWheels = @($uploadedWheelNames | Where-Object { $_ -notin $expectedWheelNames })
-          if ($wheelAssets.Count -ne 16 -or $missingWheels.Count -gt 0 -or $unexpectedWheels.Count -gt 0) {
-            throw "GitHub release '$($env:TAG)' wheel asset mismatch (count=$($wheelAssets.Count), missing=$($missingWheels -join ','), unexpected=$($unexpectedWheels -join ','))"
-          }
+          $null = Assert-ReleaseWheelAssets -Release $verified -RequireComplete $true
 
           & gh release edit $env:TAG --repo $env:GH_REPO --draft=false "--prerelease=$prereleaseValue"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
