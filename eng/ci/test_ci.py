@@ -629,41 +629,42 @@ class WorkflowTests(unittest.TestCase):
             script.parent.mkdir(parents=True)
             shutil.copyfile(ROOT / "eng" / "release" / "python" / "test_python_codegen_wheel.ps1", script)
 
-            wheels = temp_root / "wheels"
-            wheels.mkdir()
-            fake_codegen = (
-                "import os, pathlib, sys\n"
-                "def main():\n"
-                "    args = sys.argv[1:]\n"
-                "    lang = args[args.index('--lang') + 1]\n"
-                "    out = pathlib.Path(args[args.index('--output') + 1])\n"
-                "    out.mkdir(parents=True, exist_ok=True)\n"
-                "    if lang == 'js':\n"
-                "        (out / 'index.js').write_text('', encoding='utf-8')\n"
-                "        (out / 'index.d.ts').write_text('', encoding='utf-8')\n"
-                "    elif lang == 'py':\n"
-                "        pkg = out / 'src' / 'generated_py'\n"
-                "        pkg.mkdir(parents=True, exist_ok=True)\n"
-                "        (pkg / 'uri.py').write_text('', encoding='utf-8')\n"
-                "        (pkg / 'uri.pyi').write_text('', encoding='utf-8')\n"
-                "        (out / '_dynwinrt_build.py').write_text('', encoding='utf-8')\n"
-                "        cargo_ver = os.environ['DYNWINRT_TEST_CARGO_VERSION']\n"
-                "        floor = os.environ['DYNWINRT_TEST_DEP_FLOOR']\n"
-                "        (out / 'pyproject.toml').write_text(\n"
-                "            '[build-system]\\n'\n"
-                "            'requires = []\\n'\n"
-                "            'build-backend = \"_dynwinrt_build\"\\n'\n"
-                "            'backend-path = [\".\"]\\n\\n'\n"
-                "            '[project]\\n'\n"
-                "            'name = \"generated-py\"\\n'\n"
-                "            f'version = \"{cargo_ver}\"\\n'\n"
-                "            f'dependencies = [\"dynwinrt>={floor},<0.2.0\"]\\n',\n"
-                "            encoding='utf-8',\n"
-                "        )\n"
-            )
-            for pep440_version in ("0.1.0rc25", "0.1.0rc25+build.1"):
+            def write_wheel(wheel_dir, pep440_version, dep_floor_override=None):
+                wheel_dir.mkdir(parents=True, exist_ok=True)
+                fake_codegen = (
+                    "import os, pathlib, sys\n"
+                    f"WHEEL_VERSION = {pep440_version!r}\n"
+                    f"DEP_FLOOR_OVERRIDE = {dep_floor_override!r}\n"
+                    "def main():\n"
+                    "    args = sys.argv[1:]\n"
+                    "    lang = args[args.index('--lang') + 1]\n"
+                    "    out = pathlib.Path(args[args.index('--output') + 1])\n"
+                    "    out.mkdir(parents=True, exist_ok=True)\n"
+                    "    if lang == 'js':\n"
+                    "        (out / 'index.js').write_text('', encoding='utf-8')\n"
+                    "        (out / 'index.d.ts').write_text('', encoding='utf-8')\n"
+                    "    elif lang == 'py':\n"
+                    "        pkg = out / 'src' / 'generated_py'\n"
+                    "        pkg.mkdir(parents=True, exist_ok=True)\n"
+                    "        (pkg / 'uri.py').write_text(f'# wheel={WHEEL_VERSION}\\n', encoding='utf-8')\n"
+                    "        (pkg / 'uri.pyi').write_text('', encoding='utf-8')\n"
+                    "        (out / '_dynwinrt_build.py').write_text('', encoding='utf-8')\n"
+                    "        cargo_ver = os.environ['DYNWINRT_TEST_CARGO_VERSION']\n"
+                    "        floor = DEP_FLOOR_OVERRIDE or os.environ['DYNWINRT_TEST_DEP_FLOOR']\n"
+                    "        (out / 'pyproject.toml').write_text(\n"
+                    "            '[build-system]\\n'\n"
+                    "            'requires = []\\n'\n"
+                    "            'build-backend = \"_dynwinrt_build\"\\n'\n"
+                    "            'backend-path = [\".\"]\\n\\n'\n"
+                    "            '[project]\\n'\n"
+                    "            'name = \"generated-py\"\\n'\n"
+                    "            f'version = \"{cargo_ver}\"\\n'\n"
+                    "            f'dependencies = [\"dynwinrt>={floor},<0.2.0\"]\\n',\n"
+                    "            encoding='utf-8',\n"
+                    "        )\n"
+                )
                 dist_info = f"dynwinrt_codegen-{pep440_version}.dist-info"
-                wheel_path = wheels / f"dynwinrt_codegen-{pep440_version}-py3-none-any.whl"
+                wheel_path = wheel_dir / f"dynwinrt_codegen-{pep440_version}-py3-none-any.whl"
                 with zipfile.ZipFile(wheel_path, "w") as archive:
                     archive.writestr("_fake_codegen.py", fake_codegen)
                     archive.writestr(
@@ -680,10 +681,20 @@ class WorkflowTests(unittest.TestCase):
                     )
                     archive.writestr(f"{dist_info}/RECORD", "")
 
-            for cargo_version, pep440_version, dep_floor, expect_ok in (
-                ("0.1.0-preview.25", "0.1.0rc25", "0.1.0rc25", True),
-                ("0.1.0-preview.25", "0.1.0rc25", "0.1.0-preview.25", False),
-                ("0.1.0-preview.25+build.1", "0.1.0rc25+build.1", "0.1.0rc25", True),
+            public_wheels = temp_root / "wheels-public"
+            write_wheel(public_wheels, "0.1.0rc25")
+
+            # Include a higher-sorting sibling local wheel (+build.2) with a
+            # distinguishable output so a public-only ==0.1.0rc25 pin would
+            # select +build.2 instead of the requested +build.1 wheel.
+            local_wheels = temp_root / "wheels-local"
+            write_wheel(local_wheels, "0.1.0rc25+build.1")
+            write_wheel(local_wheels, "0.1.0rc25+build.2", dep_floor_override="9.9.9")
+
+            for wheel_dir, cargo_version, pep440_version, dep_floor, expect_ok in (
+                (public_wheels, "0.1.0-preview.25", "0.1.0rc25", "0.1.0rc25", True),
+                (public_wheels, "0.1.0-preview.25", "0.1.0rc25", "0.1.0-preview.25", False),
+                (local_wheels, "0.1.0-preview.25+build.1", "0.1.0rc25+build.1", "0.1.0rc25", True),
             ):
                 with self.subTest(
                     version=cargo_version,
@@ -698,7 +709,7 @@ class WorkflowTests(unittest.TestCase):
                     result = powershell(
                         script,
                         "-Python", sys.executable,
-                        "-WheelDirectory", wheels,
+                        "-WheelDirectory", wheel_dir,
                         "-Version", cargo_version,
                         "-PythonPackageVersion", pep440_version,
                         "-Architecture", "x64",
@@ -706,6 +717,14 @@ class WorkflowTests(unittest.TestCase):
                     )
                     if expect_ok:
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        uri_py = (
+                            temp_root / ".python-release" / "codegen-x64"
+                            / "generated_py" / "src" / "generated_py" / "uri.py"
+                        )
+                        self.assertEqual(
+                            uri_py.read_text(encoding="utf-8"),
+                            f"# wheel={pep440_version}\n",
+                        )
                     else:
                         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                         self.assertIn("dynwinrt>=0.1.0rc25", result.stdout + result.stderr)
