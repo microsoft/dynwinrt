@@ -828,6 +828,41 @@ test('DynWinRtValue.getRuntimeClassName and .unbox() / unboxObject(WinRtObject) 
   t.is(unboxObject(projectedPropVal), 123)
   const projectedNull = { _obj: own(t, DynWinRtValue.nullValue()) }
   t.is(unboxObject(projectedNull), null)
+
+  // Atomic single-read ownership in toWinrtObject: wrapper `_obj` extraction clones
+  // into a freshly owned handle so releasing the result never releases the external handle,
+  // and a stateful `_obj` getter on a Date is read strictly once.
+  const adopted = toWinrtObject(projectedUri)
+  t.not(adopted, uri)
+  t.is(adopted.identityRaw(), uri.identityRaw())
+  adopted.release()
+  t.false(uri.isNull())
+  t.is(uri.getRuntimeClassName(), 'Windows.Foundation.Uri')
+
+  let dateGetterReads = 0
+  const statefulDate = new Date('2026-01-02T03:04:05.678Z')
+  Object.defineProperty(statefulDate, '_obj', {
+    get() {
+      dateGetterReads += 1
+      return dateGetterReads === 1 ? undefined : uri
+    },
+    configurable: true,
+  })
+  const boxedStatefulDate = toWinrtObject(statefulDate)
+  t.is(dateGetterReads, 1)
+  t.deepEqual(unboxObject(boxedStatefulDate), dateToWinrtDateTime(statefulDate))
+  boxedStatefulDate.release()
+  t.false(uri.isNull())
+  t.is(uri.getRuntimeClassName(), 'Windows.Foundation.Uri')
+
+  // Second call where stateful `_obj` returns `uri` on read 1 must clone it safely.
+  const adoptedFromGetter = toWinrtObject(statefulDate)
+  t.is(dateGetterReads, 2)
+  t.not(adoptedFromGetter, uri)
+  t.is(adoptedFromGetter.identityRaw(), uri.identityRaw())
+  adoptedFromGetter.release()
+  t.false(uri.isNull())
+  t.is(uri.getRuntimeClassName(), 'Windows.Foundation.Uri')
 })
 
 

@@ -11,7 +11,7 @@ use crate::types::TypeMeta;
 
 use super::JavaScriptProjectionContext;
 use super::input::CollectionInput;
-use super::ir::JsArgumentKind;
+use super::ir::{JsArgumentKind, JsArrayElementKind};
 use super::naming::to_camel_case;
 
 // ======================================================================
@@ -404,6 +404,37 @@ pub(crate) fn build_args_expr_owned_for_method(
         .join(", ")
 }
 
+pub(crate) fn array_element_kind(inner: &TypeMeta) -> JsArrayElementKind {
+    match inner {
+        TypeMeta::String => JsArrayElementKind::String,
+        TypeMeta::Guid => JsArrayElementKind::Guid,
+        TypeMeta::Bool => JsArrayElementKind::Boolean,
+        TypeMeta::I64 | TypeMeta::U64 => JsArrayElementKind::BigInt,
+        TypeMeta::I8
+        | TypeMeta::U8
+        | TypeMeta::I16
+        | TypeMeta::U16
+        | TypeMeta::I32
+        | TypeMeta::U32
+        | TypeMeta::F32
+        | TypeMeta::F64
+        | TypeMeta::Char16
+        | TypeMeta::Enum { .. } => JsArrayElementKind::Number,
+        TypeMeta::Struct { name, .. } if name == "HResult" => JsArrayElementKind::Number,
+        TypeMeta::Struct { .. } => JsArrayElementKind::Struct,
+        TypeMeta::RuntimeClass { .. }
+        | TypeMeta::Interface { .. }
+        | TypeMeta::Parameterized { .. } => JsArrayElementKind::Reference,
+        TypeMeta::Object
+        | TypeMeta::Array(_)
+        | TypeMeta::Delegate { .. }
+        | TypeMeta::AsyncAction
+        | TypeMeta::AsyncActionWithProgress(_)
+        | TypeMeta::AsyncOperation(_)
+        | TypeMeta::AsyncOperationWithProgress(_, _) => JsArrayElementKind::Any,
+    }
+}
+
 pub(crate) fn js_argument_kind(
     context: &JavaScriptProjectionContext,
     typ: &TypeMeta,
@@ -456,7 +487,7 @@ pub(crate) fn js_argument_kind(
             if let Some(typed_array) = super::method::scalar_typed_array_name(inner) {
                 Some(JsArgumentKind::TypedArray(typed_array))
             } else {
-                Some(JsArgumentKind::Array)
+                Some(JsArgumentKind::Array(array_element_kind(inner)))
             }
         }
         TypeMeta::Delegate { .. } => Some(JsArgumentKind::Delegate),
@@ -506,9 +537,11 @@ pub(crate) fn js_argument_kind(
             let iid_expr =
                 (!piid.is_empty()).then(|| format!("{}.iid()", ts_dynwinrt_type(context, typ)));
             match CollectionInput::from_type(typ) {
-                Some(CollectionInput::Vector(_)) => {
-                    Some(JsArgumentKind::Vector { wrapper, iid_expr })
-                }
+                Some(CollectionInput::Vector(elem)) => Some(JsArgumentKind::Vector {
+                    wrapper,
+                    iid_expr,
+                    element: array_element_kind(elem),
+                }),
                 Some(CollectionInput::Map(_, _) | CollectionInput::MapView(_, _)) => {
                     Some(JsArgumentKind::Map { wrapper, iid_expr })
                 }
@@ -1239,6 +1272,48 @@ pub(crate) fn convert_return(
     known_types: &HashSet<String>,
     deferred: &HashSet<String>,
 ) -> String {
+    convert_return_impl(
+        context,
+        expr,
+        return_type,
+        is_async,
+        known_types,
+        deferred,
+        true,
+    )
+}
+
+/// Like `convert_return`, but leaves the source `DynWinRtValue` handle
+/// unreleased when projecting `Object` or unsealed runtime-class values.
+/// Used inside `projectDelegateValues` (`own(...)`), which already owns
+/// single-release and rollback responsibility for the carrier slot.
+pub(crate) fn convert_return_borrowed(
+    context: &JavaScriptProjectionContext,
+    expr: &str,
+    return_type: Option<&TypeMeta>,
+    known_types: &HashSet<String>,
+    deferred: &HashSet<String>,
+) -> String {
+    convert_return_impl(
+        context,
+        expr,
+        return_type,
+        false,
+        known_types,
+        deferred,
+        false,
+    )
+}
+
+fn convert_return_impl(
+    context: &JavaScriptProjectionContext,
+    expr: &str,
+    return_type: Option<&TypeMeta>,
+    is_async: bool,
+    known_types: &HashSet<String>,
+    deferred: &HashSet<String>,
+    release_source: bool,
+) -> String {
     if is_async {
         let inner_type = match return_type {
             Some(TypeMeta::AsyncOperation(inner)) => Some(inner.as_ref()),
@@ -1246,7 +1321,15 @@ pub(crate) fn convert_return(
             _ => None,
         };
         let awaited = format!("(await {}.toPromise())", expr);
-        return convert_return(context, &awaited, inner_type, false, known_types, deferred);
+        return convert_return_impl(
+            context,
+            &awaited,
+            inner_type,
+            false,
+            known_types,
+            deferred,
+            release_source,
+        );
     }
     match return_type {
         Some(TypeMeta::String) | Some(TypeMeta::Guid) => format!("{}.toString()", expr),
@@ -1284,15 +1367,19 @@ pub(crate) fn convert_return(
                 let full_lit =
                     serde_json::to_string(&context.runtime_class_full_name(namespace, name))
                         .expect("runtime class full name");
-                format!(
-                    "{}({}, {}, {})",
-                    ref_marker("projectOwnedClass"),
-                    expr,
-                    full_lit,
-                    r
-                )
-            } else {
+                let helper = if release_source {
+                    "projectOwnedClass"
+                } else {
+                    "projectBorrowedClass"
+                };
+                format!("{}({}, {}, {})", ref_marker(helper), expr, full_lit, r)
+            } else if release_source {
                 wrap_nullable_class_return(expr, &r)
+            } else {
+                format!(
+                    "((v) => v.isNull() ? null : {}._fromNativeBorrowed(v))({})",
+                    r, expr
+                )
             }
         }
         Some(TypeMeta::Struct { name, .. }) if name == "HResult" => format!("{}.toNumber()", expr),
@@ -1304,7 +1391,12 @@ pub(crate) fn convert_return(
             if context.raw_object_returns() {
                 unwrap_nullable_return(expr)
             } else {
-                format!("{}({})", ref_marker("projectOwnedObject"), expr)
+                let helper = if release_source {
+                    "projectOwnedObject"
+                } else {
+                    "projectBorrowedObject"
+                };
+                format!("{}({})", ref_marker(helper), expr)
             }
         }
         Some(TypeMeta::Delegate { .. }) => unwrap_nullable_return(expr),

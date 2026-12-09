@@ -146,7 +146,10 @@ function withOwnedInputs(fn) {\n\
 function boxOwnedObject(toWinrtObject, DynWinRtValue, value, own) {\n\
   if (value === null) return own(DynWinRtValue.nullValue());\n\
   if (typeof DynWinRtValue === 'function' && value instanceof DynWinRtValue) return value;\n\
-  if (isObjectLike(value) && isObjectLike(value._obj) && (typeof DynWinRtValue !== 'function' || value._obj instanceof DynWinRtValue)) return value._obj;\n\
+  if (isObjectLike(value)) {\n\
+    const desc = Object.getOwnPropertyDescriptor(value, '_obj');\n\
+    if (desc && 'value' in desc && isObjectLike(desc.value) && (typeof DynWinRtValue !== 'function' || desc.value instanceof DynWinRtValue)) return desc.value;\n\
+  }\n\
   return own(toWinrtObject(value));\n\
 }\n\
 const MAX_TIMEOUT_MS = 2147483647;\n\

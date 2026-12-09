@@ -206,7 +206,11 @@ fn b03_flags_enums_allow_bitwise_ops_and_struct_fields_preserve_enum_types() {
         "{closed_dts}"
     );
     assert!(
-        closed_dts.contains("readonly [value: number]: string;"),
+        closed_dts.contains("readonly 0: 'Idle';") && closed_dts.contains("readonly 1: 'Busy';"),
+        "{closed_dts}"
+    );
+    assert!(
+        !closed_dts.contains("[value: number]: string"),
         "{closed_dts}"
     );
     assert!(probe_dts.contains("flags: AccessFlags;"), "{probe_dts}");

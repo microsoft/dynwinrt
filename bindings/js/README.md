@@ -760,9 +760,20 @@ the concrete wrapper in the active `ProjectedLifetimeScope`. Boxed
 `IPropertyValue` payloads and classes outside the generated package remain raw
 `DynWinRtValue` handles so `.unbox()` / `unboxObject()` keep lossless
 round-tripping. Sealed classes (`Uri`, `StorageFile`, etc.) skip
-`GetRuntimeClassName()` for zero overhead. Pass `--raw-object-returns`
-(deprecated) to `dynwinrt-codegen generate` if migrating legacy code that calls
-`.release()` directly on `Object` returns.
+`GetRuntimeClassName()` for zero overhead. Because generated JS runtime classes
+are flat wrappers rather than JS prototype subclasses, an auto-downcast unsealed
+base-class return satisfies `x instanceof Button === true` and
+`x instanceof Control === false` (use `Control.from(x)` or
+`projectAs(x, Control)` if a `Control` wrapper is required). `_runtime_classes.js`
+uses static `require()` thunks so complete generated packages bundle cleanly
+with `esbuild`; Node's runtime `try/catch` tolerates deleted modules, whereas
+static bundlers resolve `require()` paths at bundle time, so pruning tools (such
+as `prune-winrt-bindings.js`) must prune deleted modules' `_runtime_classes.js`
+lines alongside `index.js` before bundling with `esbuild`. Pass
+`--raw-object-returns` (deprecated) to `dynwinrt-codegen generate` to disable
+both `Object` auto-projection and unsealed base-class auto-downcasting while
+migrating legacy code that calls `.release()` directly on `Object` returns or
+relies on pre-W6-1 base-class `instanceof`.
 
 ```ts
 import {
@@ -864,11 +875,16 @@ the standard `VectorChanged` collection-change notifications. Generated
 `IObservableVector<T>` and `IObservableMap<K, V>` projections flatten
 `IVector<T>` / `IMap<K, V>` methods, properties, and `[Symbol.iterator]`
 directly onto the observable wrapper (while preserving `asVector()` / `asMap()`
-for compatibility). Non-`[Flags]` generated enums also define non-enumerable
-reverse name lookups (`MyEnum[value] -> 'MemberName'`) without altering
-`Object.keys()` / `Object.entries()` / `for..in`, and generated `on<Event>`
-declarations emit a clean plain-callback primary overload ahead of the widened
-callable/delegate/raw union.
+for compatibility; because `IObservableVector<T>.create()` returns a single
+`IObservableVector<T>` wrapper, `v instanceof IObservableVector_<T>` is `true`
+and `v instanceof IVector_<T>` is `false` — call `v.asVector()` if an
+`IVector_<T>` instance is needed). Non-`[Flags]` generated enums define
+non-enumerable reverse name lookups (`MyEnum[value] -> 'MemberName'`) backed by
+exact literal reverse keys in `.d.ts` without altering `Object.keys()` /
+`Object.entries()` / `for..in`, and generated `on<Event>` declarations emit the
+widened delegate/raw union overload followed by the clean plain-callback
+overload so both inline contextual typing and `Parameters<Obj['onEvent']>` work
+strictly.
 
 ### Creating WinRT collections
 

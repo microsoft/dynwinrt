@@ -53,7 +53,7 @@ use super::method::{
 };
 use super::naming::{capitalize, infer_const_type, to_camel_case};
 use super::signature::{
-    build_args_expr, build_args_expr_for_method, build_args_expr_owned,
+    array_element_kind, build_args_expr, build_args_expr_for_method, build_args_expr_owned,
     build_args_expr_owned_for_method, collect_runtime_class_iid_consts, convert_array_return,
     convert_return, generate_interface_registration, is_identity_lookup_param, js_argument_kind,
     normalize_unsigned_flags, normalize_unsigned_flags_array, params_need_owned_inputs,

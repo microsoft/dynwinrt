@@ -5,9 +5,12 @@
 //!
 //! Kept separate from `lifetime.js` so sealed/primitive modules without `Object`
 //! or unsealed base-class returns never pull in runtime-class thunks.
-//! Uses one static string-literal `require('./...')` thunk per class for
-//! `esbuild`/bundler compatibility and line-oriented pruning, with `try/catch`
-//! fallback if an unused class module was pruned from disk.
+//! Uses one static string-literal `require('./...')` thunk per class so complete
+//! generated packages bundle cleanly with `esbuild`. At Node runtime, `try/catch`
+//! tolerates deleted class modules; static bundlers such as `esbuild` resolve
+//! `require()` targets at bundle time, so pruning tools (for example
+//! `prune-winrt-bindings.js`) must prune deleted modules' `_runtime_classes.js`
+//! lines alongside `index.js` before bundling.
 
 use super::{JavaScriptProjectionContext, JavaScriptTypeKind, JavaScriptTypeLayoutRecord};
 
@@ -64,7 +67,7 @@ pub fn render_runtime_classes_module(
     }
 
     out.push_str(
-        "function __tryProjectEntry(value, entry) {\n\
+        "function __tryProjectEntry(value, entry, releaseSource) {\n\
     let Ctor;\n\
     try { Ctor = entry.load(); }\n\
     catch { return null; }\n\
@@ -72,7 +75,7 @@ pub fn render_runtime_classes_module(
     let projected;\n\
     try { projected = Ctor._fromNativeBorrowed(value); }\n\
     catch { return null; }\n\
-    if (projected && projected._obj !== value) {\n\
+    if (releaseSource && projected && projected._obj !== value) {\n\
         try { value.release(); }\n\
         catch (error) {\n\
             try { releaseProjected(projected); } catch {}\n\
@@ -81,7 +84,7 @@ pub fn render_runtime_classes_module(
     }\n\
     return projected;\n\
 }\n\
-function projectOwnedObject(value) {\n\
+function __projectObject(value, releaseSource) {\n\
     if (value == null || value.isNull()) return null;\n\
     if (typeof value.getRuntimeClassName === 'function') {\n\
         let name;\n\
@@ -89,14 +92,14 @@ function projectOwnedObject(value) {\n\
         if (name) {\n\
             const entry = __classes[name];\n\
             if (entry) {\n\
-                const projected = __tryProjectEntry(value, entry);\n\
+                const projected = __tryProjectEntry(value, entry, releaseSource);\n\
                 if (projected !== null) return projected;\n\
             }\n\
         }\n\
     }\n\
     return value;\n\
 }\n\
-function projectOwnedClass(value, declaredFullName, DeclaredCtor) {\n\
+function __projectClass(value, declaredFullName, DeclaredCtor, releaseSource) {\n\
     if (value == null || value.isNull()) return null;\n\
     if (typeof value.getRuntimeClassName === 'function') {\n\
         let name;\n\
@@ -104,15 +107,29 @@ function projectOwnedClass(value, declaredFullName, DeclaredCtor) {\n\
         if (name && name !== declaredFullName) {\n\
             const entry = __classes[name];\n\
             if (entry && entry.ancestors !== null && entry.ancestors.includes(declaredFullName)) {\n\
-                const projected = __tryProjectEntry(value, entry);\n\
+                const projected = __tryProjectEntry(value, entry, releaseSource);\n\
                 if (projected !== null) return projected;\n\
             }\n\
         }\n\
     }\n\
-    return DeclaredCtor._fromNative(value);\n\
+    return releaseSource ? DeclaredCtor._fromNative(value) : DeclaredCtor._fromNativeBorrowed(value);\n\
+}\n\
+function projectOwnedObject(value) {\n\
+    return __projectObject(value, true);\n\
+}\n\
+function projectBorrowedObject(value) {\n\
+    return __projectObject(value, false);\n\
+}\n\
+function projectOwnedClass(value, declaredFullName, DeclaredCtor) {\n\
+    return __projectClass(value, declaredFullName, DeclaredCtor, true);\n\
+}\n\
+function projectBorrowedClass(value, declaredFullName, DeclaredCtor) {\n\
+    return __projectClass(value, declaredFullName, DeclaredCtor, false);\n\
 }\n\
 exports.projectOwnedObject = projectOwnedObject;\n\
-exports.projectOwnedClass = projectOwnedClass;\n",
+exports.projectBorrowedObject = projectBorrowedObject;\n\
+exports.projectOwnedClass = projectOwnedClass;\n\
+exports.projectBorrowedClass = projectBorrowedClass;\n",
     );
     out
 }

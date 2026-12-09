@@ -249,7 +249,7 @@ fn kind_specificity(kind: Option<&JsArgumentKind>) -> usize {
         Some(JsArgumentKind::ByteArray | JsArgumentKind::TypedArray(_)) => 40,
         Some(JsArgumentKind::Struct(fields)) => 30 + fields.len().min(9),
         Some(
-            JsArgumentKind::Array
+            JsArgumentKind::Array(_)
             | JsArgumentKind::NamedObject { .. }
             | JsArgumentKind::Buffer { .. }
             | JsArgumentKind::Map { .. }
@@ -276,7 +276,7 @@ fn is_object_like_kind(kind: Option<&JsArgumentKind>) -> bool {
         Some(
             JsArgumentKind::ByteArray
                 | JsArgumentKind::TypedArray(_)
-                | JsArgumentKind::Array
+                | JsArgumentKind::Array(_)
                 | JsArgumentKind::NamedObject { .. }
                 | JsArgumentKind::Buffer { .. }
                 | JsArgumentKind::Map { .. }
@@ -321,6 +321,32 @@ fn kind_qi_iid(kind: Option<&JsArgumentKind>) -> Option<&str> {
     }
 }
 
+pub(crate) fn array_element_predicate(element: JsArrayElementKind) -> Option<&'static str> {
+    match element {
+        JsArrayElementKind::String => Some("typeof _e === 'string'"),
+        JsArrayElementKind::Guid => Some("(typeof _e === 'string' || _e instanceof WinGuid)"),
+        JsArrayElementKind::Boolean => Some("typeof _e === 'boolean'"),
+        JsArrayElementKind::Number => Some("typeof _e === 'number'"),
+        JsArrayElementKind::BigInt => {
+            Some("(typeof _e === 'bigint' || (typeof _e === 'number' && Number.isSafeInteger(_e)))")
+        }
+        JsArrayElementKind::Struct => Some(
+            "(_e !== null && typeof _e === 'object' && !Array.isArray(_e) && !ArrayBuffer.isView(_e) && !(_e instanceof Date) && !(_e instanceof WinGuid))",
+        ),
+        JsArrayElementKind::Reference => Some(
+            "(_e === null || (typeof _e === 'object' && !Array.isArray(_e) && !ArrayBuffer.isView(_e) && !(_e instanceof Date) && !(_e instanceof WinGuid)))",
+        ),
+        JsArrayElementKind::Any => None,
+    }
+}
+
+pub(crate) fn array_match_condition(arg: &str, element: JsArrayElementKind) -> String {
+    match array_element_predicate(element) {
+        Some(pred) => format!("(Array.isArray({arg}) && {arg}.every(_e => {pred}))"),
+        None => format!("Array.isArray({arg})"),
+    }
+}
+
 fn argument_kind_condition(
     index: usize,
     kind: &JsArgumentKind,
@@ -359,14 +385,22 @@ fn argument_kind_condition(
                     peer,
                     Some(
                         JsArgumentKind::TypedArray(_)
-                            | JsArgumentKind::Array
+                            | JsArgumentKind::Array(_)
                             | JsArgumentKind::Vector { .. }
                             | JsArgumentKind::IterableMap { .. }
                     )
                 )
             });
+            let competes_with_boxable = peer_kinds
+                .iter()
+                .any(|peer| matches!(peer, Some(JsArgumentKind::BoxableObject)));
             if competes_with_array {
                 Some(format!("{is_typed}({arg}, 'Uint8Array')"))
+            } else if competes_with_boxable {
+                let arr_cond = array_match_condition(&arg, JsArrayElementKind::Number);
+                Some(format!(
+                    "({is_typed}({arg}, 'Uint8Array') || {arr_cond} || {arg} instanceof DynWinRtArray)"
+                ))
             } else {
                 Some(format!(
                     "({is_typed}({arg}, 'Uint8Array') || Array.isArray({arg}) || {arg} instanceof DynWinRtArray)"
@@ -381,23 +415,43 @@ fn argument_kind_condition(
                     Some(
                         JsArgumentKind::ByteArray
                             | JsArgumentKind::TypedArray(_)
-                            | JsArgumentKind::Array
+                            | JsArgumentKind::Array(_)
                             | JsArgumentKind::Vector { .. }
                             | JsArgumentKind::IterableMap { .. }
                     )
                 )
             });
+            let competes_with_boxable = peer_kinds
+                .iter()
+                .any(|peer| matches!(peer, Some(JsArgumentKind::BoxableObject)));
             if competes_with_array {
                 Some(format!("{is_typed}({arg}, '{typed_array}')"))
+            } else if competes_with_boxable {
+                let elem_kind = match *typed_array {
+                    "BigInt64Array" | "BigUint64Array" => JsArrayElementKind::BigInt,
+                    _ => JsArrayElementKind::Number,
+                };
+                let arr_cond = array_match_condition(&arg, elem_kind);
+                Some(format!(
+                    "({is_typed}({arg}, '{typed_array}') || {arr_cond} || {arg} instanceof DynWinRtArray)"
+                ))
             } else {
                 Some(format!(
                     "({is_typed}({arg}, '{typed_array}') || Array.isArray({arg}) || {arg} instanceof DynWinRtArray)"
                 ))
             }
         }
-        JsArgumentKind::Array => Some(format!(
-            "(Array.isArray({arg}) || {arg} instanceof DynWinRtArray)"
-        )),
+        JsArgumentKind::Array(element) => {
+            let competes_with_boxable = peer_kinds
+                .iter()
+                .any(|peer| matches!(peer, Some(JsArgumentKind::BoxableObject)));
+            let arr_cond = if competes_with_boxable {
+                array_match_condition(&arg, *element)
+            } else {
+                format!("Array.isArray({arg})")
+            };
+            Some(format!("({arr_cond} || {arg} instanceof DynWinRtArray)"))
+        }
         JsArgumentKind::Delegate => Some(format!(
             "(typeof {arg} === 'function' || {arg} instanceof DynWinRtDelegate)"
         )),
@@ -454,10 +508,22 @@ fn argument_kind_condition(
                 }
             }
         }
-        JsArgumentKind::Vector { wrapper, iid_expr } => {
+        JsArgumentKind::Vector {
+            wrapper,
+            iid_expr,
+            element,
+        } => {
             let competes_with_object = peer_kinds.iter().any(|peer| is_object_like_kind(*peer));
+            let competes_with_boxable = peer_kinds
+                .iter()
+                .any(|peer| matches!(peer, Some(JsArgumentKind::BoxableObject)));
+            let arr_cond = if competes_with_boxable {
+                array_match_condition(&arg, *element)
+            } else {
+                format!("Array.isArray({arg})")
+            };
             if competes_with_object {
-                let mut parts = vec![format!("Array.isArray({arg})")];
+                let mut parts = vec![arr_cond];
                 if let Some(name) = wrapper {
                     parts.push(format!("{arg} instanceof {}", ref_marker(name)));
                 }
@@ -472,11 +538,11 @@ fn argument_kind_condition(
             } else {
                 match wrapper {
                     Some(name) => Some(format!(
-                        "({arg} === null || Array.isArray({arg}) || {arg} instanceof {} || {arg} instanceof DynWinRtValue)",
+                        "({arg} === null || {arr_cond} || {arg} instanceof {} || {arg} instanceof DynWinRtValue)",
                         ref_marker(name)
                     )),
                     None => Some(format!(
-                        "({arg} === null || Array.isArray({arg}) || {arg} instanceof DynWinRtValue)"
+                        "({arg} === null || {arr_cond} || {arg} instanceof DynWinRtValue)"
                     )),
                 }
             }
@@ -680,6 +746,7 @@ pub(crate) fn kind_distinguishes(
                 || (wa.is_some() && wa != wb)
                 || (ia.is_some() && ia != ib)
         }
+        (Some(JsArgumentKind::Array(_)), Some(JsArgumentKind::Array(_))) => false,
         (
             Some(JsArgumentKind::BoxableObject),
             Some(JsArgumentKind::Number | JsArgumentKind::BigInt { .. }),
@@ -748,7 +815,7 @@ pub(crate) fn is_lossy_distinction(
                 Some(
                     JsArgumentKind::ByteArray
                         | JsArgumentKind::TypedArray(_)
-                        | JsArgumentKind::Array
+                        | JsArgumentKind::Array(_)
                         | JsArgumentKind::Vector { .. }
                         | JsArgumentKind::IterableMap { .. }
                 )
@@ -760,7 +827,7 @@ pub(crate) fn is_lossy_distinction(
                 Some(
                     JsArgumentKind::Map { .. }
                         | JsArgumentKind::Vector { .. }
-                        | JsArgumentKind::Array
+                        | JsArgumentKind::Array(_)
                 )
             ) | (
                 Some(JsArgumentKind::BigInt { .. }),

@@ -47,6 +47,21 @@ pub enum AsyncKind {
     OperationWithProgress(String, String),
 }
 
+/// Coarse element category for JS array/vector overloads so plain JS arrays
+/// can be matched against `BoxableObject` peers (e.g. `putList(string[])` vs
+/// `putList(Object)` receiving `[true]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsArrayElementKind {
+    String,
+    Guid,
+    Boolean,
+    Number,
+    BigInt,
+    Struct,
+    Reference,
+    Any,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JsArgumentKind {
     String,
@@ -59,7 +74,7 @@ pub enum JsArgumentKind {
     /// A scalar WinRT array that also accepts a specific JS TypedArray
     /// (e.g. `"Int32Array"`, `"Float32Array"`, `"BigInt64Array"`).
     TypedArray(&'static str),
-    Array,
+    Array(JsArrayElementKind),
     Delegate,
     /// A known projected class or interface wrapper supporting `instanceof`
     /// and optional QueryInterface fallback when an implementing/derived WinRT object is passed.
@@ -87,6 +102,7 @@ pub enum JsArgumentKind {
     Vector {
         wrapper: Option<String>,
         iid_expr: Option<String>,
+        element: JsArrayElementKind,
     },
     /// A nullable `IReference<T>` (accepts inner `T`, `null`, its `IReference_*` wrapper,
     /// or a QI-compatible `DynWinRtValue`).

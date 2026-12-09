@@ -212,7 +212,9 @@ function checkStructsAndEnums(raw: DynWinRtValue): void {
     const nodeType: NodeType = NodeType.ElementNode;
     const dayName: string = DayOfWeek[dayOfWeek];
     const nodeTypeName: string = NodeType[nodeType];
-    void [dayName, nodeTypeName];
+    // @ts-expect-error Invalid enum value is rejected by exact literal reverse keys.
+    const invalidDayName = DayOfWeek[9999];
+    void [dayName, nodeTypeName, invalidDayName];
     const fileAttrs: FileAttributes = FileAttributes.ReadOnly | FileAttributes.Archive;
     const maskedAttrs: FileAttributes = fileAttrs & ~FileAttributes.ReadOnly;
 

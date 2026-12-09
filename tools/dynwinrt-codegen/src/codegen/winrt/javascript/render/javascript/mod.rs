@@ -222,7 +222,12 @@ fn render_esm(file: &ProjectedFile) -> String {
         ));
     }
     let mut runtime_classes = Vec::new();
-    for symbol in ["projectOwnedObject", "projectOwnedClass"] {
+    for symbol in [
+        "projectOwnedObject",
+        "projectBorrowedObject",
+        "projectOwnedClass",
+        "projectBorrowedClass",
+    ] {
         if body_markers.contains(symbol) && !runtime_classes.contains(&symbol) {
             runtime_classes.push(symbol);
         }
@@ -315,7 +320,12 @@ fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
         ));
     }
     let mut runtime_classes = Vec::new();
-    for symbol in ["projectOwnedObject", "projectOwnedClass"] {
+    for symbol in [
+        "projectOwnedObject",
+        "projectBorrowedObject",
+        "projectOwnedClass",
+        "projectBorrowedClass",
+    ] {
         if body_markers.contains(symbol) && !runtime_classes.contains(&symbol) {
             runtime_classes.push(symbol);
         }

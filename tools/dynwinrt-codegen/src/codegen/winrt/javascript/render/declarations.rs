@@ -1096,11 +1096,11 @@ fn render_member_dts(out: &mut String, member: &ProjectedMember) {
                 };
                 out.push_str(&format!(
                     "    {}{}(handler: {}): () => void;\n",
-                    static_kw, event.subscribe_name, event.callback_type
+                    static_kw, event.subscribe_name, on_type
                 ));
                 out.push_str(&format!(
                     "    {}{}(handler: {}): () => void;\n",
-                    static_kw, event.subscribe_name, on_type
+                    static_kw, event.subscribe_name, event.callback_type
                 ));
                 // onceXxx — fire-and-forget version
                 let once_name = format!(
@@ -1257,8 +1257,9 @@ fn render_enum_dts(out: &mut String, en: &ProjectedEnum) {
     // Emit as a const object + companion type — matches the JS `Object.freeze({...})` runtime shape.
     // `[Flags]` enums widen with `| (number & {})` so bitwise combinations compile under `tsc --strict`
     // while preserving literal member names for IDE autocompletion.
-    // Non-`[Flags]` enums emit an explicit numeric literal union + reverse index signature
-    // `[value: number]: string` so `MyEnum[val]` works while keeping the enum type strictly closed.
+    // Non-`[Flags]` enums emit an explicit numeric literal union + exact literal reverse keys
+    // (first declaration wins on duplicates) so `MyEnum[enumVal]` resolves to a literal name union
+    // without triggering TS2411 on numeric-named members like `Infinity` or accepting invalid keys.
     if en.is_flags {
         out.push_str(&format!(
             "export type {0} = (typeof {0})[keyof typeof {0}] | (number & {{}});\n",
@@ -1296,7 +1297,17 @@ fn render_enum_dts(out: &mut String, en: &ProjectedEnum) {
         ));
     }
     if !en.is_flags {
-        out.push_str("    readonly [value: number]: string;\n");
+        let mut seen = std::collections::HashSet::new();
+        for member in &en.members {
+            if seen.insert(member.value) {
+                let key = if member.value < 0 {
+                    format!("'{}'", member.value)
+                } else {
+                    member.value.to_string()
+                };
+                out.push_str(&format!("    readonly {}: '{}';\n", key, member.name));
+            }
+        }
     }
     out.push_str("};\n");
 }

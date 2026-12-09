@@ -770,33 +770,46 @@ fn try_is_instance<T: napi::bindgen_prelude::TypeTag>(value: &Unknown<'_>) -> bo
 /// Extract an existing `DynWinRTValue` from either a direct `DynWinRTValue` or
 /// a projected wrapper's `_obj`. Distinguishes "not a native value" (`Ok(None)`)
 /// from "invalid / non-object / Classic COM native value" (`Err(...)`).
+///
+/// When `clone_wrapper` is true, an extracted wrapper `_obj` is cloned (`AddRef`)
+/// into a freshly owned `DynWinRTValue` so callers that deterministically release
+/// the returned value can never release a caller-owned handle (even under a
+/// stateful `_obj` getter). Direct `DynWinRTValue` inputs return the same JS
+/// reference without reading any JS properties.
 fn extract_native_object<'env>(
   env: Env,
   value: &Unknown<'env>,
+  clone_wrapper: bool,
 ) -> napi::Result<Option<Unknown<'env>>> {
   let raw_env = env.raw();
-  let check_native = |candidate: Unknown<'env>| -> napi::Result<Unknown<'env>> {
-    unsafe {
-      crate::native_class_ref::with_ref::<DynWinRTValue, _>(raw_env, candidate.raw(), |native| {
-        let winrt = native.checked_winrt_value()?;
-        if !is_winrt_object_value(winrt) {
-          return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            format!(
-              "toWinrtObject: received a DynWinRtValue holding a non-object {:?} value; \
-               pass the JavaScript value with an explicit propertyType instead",
-              winrt.get_type_kind()
-            ),
-          ));
-        }
+  let check_native =
+    |candidate: Unknown<'env>, clone_into_owned: bool| -> napi::Result<Unknown<'env>> {
+      let cloned = unsafe {
+        crate::native_class_ref::with_ref::<DynWinRTValue, _>(raw_env, candidate.raw(), |native| {
+          let winrt = native.checked_winrt_value()?;
+          if !is_winrt_object_value(winrt) {
+            return Err(napi::Error::new(
+              napi::Status::InvalidArg,
+              format!(
+                "toWinrtObject: received a DynWinRtValue holding a non-object {:?} value; \
+                 pass the JavaScript value with an explicit propertyType instead",
+                winrt.get_type_kind()
+              ),
+            ));
+          }
+          Ok(clone_into_owned.then(|| winrt.clone()))
+        })
+      }?;
+      if let Some(winrt) = cloned {
+        to_unknown(env, DynWinRTValue::new(winrt))
+      } else {
         Ok(candidate)
-      })
-    }
-  };
+      }
+    };
 
   if try_is_instance::<DynWinRTValue>(value) {
     let clone = unsafe { Unknown::from_napi_value(raw_env, value.raw()) }?;
-    return check_native(clone).map(Some);
+    return check_native(clone, false).map(Some);
   }
 
   let ty = value.get_type()?;
@@ -814,7 +827,7 @@ fn extract_native_object<'env>(
       )?;
       let inner = unsafe { Unknown::from_napi_value(raw_env, inner) }?;
       if try_is_instance::<DynWinRTValue>(&inner) {
-        return check_native(inner).map(Some);
+        return check_native(inner, clone_wrapper).map(Some);
       }
     }
   }
@@ -1387,7 +1400,7 @@ fn box_as_data(
     }
     _ => {}
   }
-  if extract_native_object(env, value)?.is_some() {
+  if extract_native_object(env, value, false)?.is_some() {
     return Err(napi::Error::new(
       napi::Status::InvalidArg,
       "toWinrtObject: value is already a WinRT object; pass it without propertyType",
@@ -1629,7 +1642,7 @@ fn box_element_to_iunknown(
   if value.get_type()? == ValueType::Null {
     return Ok(None);
   }
-  if let Some(native) = extract_native_object(env, value)? {
+  if let Some(native) = extract_native_object(env, value, false)? {
     return unsafe {
       crate::native_class_ref::with_ref::<DynWinRTValue, _>(env.raw(), native.raw(), |v| {
         let winrt = v.checked_winrt_value()?;
@@ -1746,7 +1759,7 @@ pub fn to_winrt_object<'env>(
   if value.get_type()? == ValueType::Null {
     return to_unknown(env, DynWinRTValue::new(WinRTValue::Null));
   }
-  if let Some(existing) = extract_native_object(env, &value)? {
+  if let Some(existing) = extract_native_object(env, &value, true)? {
     return Ok(existing);
   }
   let data = default_box_data(env, &value, 0)?;

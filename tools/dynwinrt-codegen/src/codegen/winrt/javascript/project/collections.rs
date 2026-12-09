@@ -1021,7 +1021,14 @@ pub(super) fn project_collection_create(
                 ProjectedParam { name: "keys".into(), ts_type: ts_array_type(&key_ts), optional: false, delegate_wrap: None },
                 ProjectedParam { name: "values".into(), ts_type: ts_array_type(&val_ts), optional: false, delegate_wrap: None },
             ],
-            argument_kinds: vec![Some(JsArgumentKind::Array), Some(JsArgumentKind::Array)],
+            argument_kinds: vec![
+                Some(JsArgumentKind::Array(array_element_kind(
+                    &iface.generic_args[0],
+                ))),
+                Some(JsArgumentKind::Array(array_element_kind(
+                    &iface.generic_args[1],
+                ))),
+            ],
             return_type: iface.name.clone(),
             async_kind: AsyncKind::None,
             is_static: true,

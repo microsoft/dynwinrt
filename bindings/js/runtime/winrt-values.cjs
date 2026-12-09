@@ -462,23 +462,14 @@ class MutableObjectValueView extends ObjectValueView {
   }
 
   #withBoxed(value, propertyType, fn) {
+    if (propertyType === undefined && value instanceof DynWinRtValue) {
+      return fn(value)
+    }
     const boxed = propertyType === undefined ? toWinrtObject(value) : toWinrtObject(value, propertyType)
-    const callerNative =
-      propertyType === undefined
-        ? value instanceof DynWinRtValue
-          ? value
-          : value &&
-              (typeof value === 'object' || typeof value === 'function') &&
-              value._obj instanceof DynWinRtValue
-            ? value._obj
-            : null
-        : null
     try {
       return fn(boxed)
     } finally {
-      if (boxed !== callerNative) {
-        boxed.release()
-      }
+      boxed.release()
     }
   }
 

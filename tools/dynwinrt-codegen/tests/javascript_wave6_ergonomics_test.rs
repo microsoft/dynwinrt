@@ -28,8 +28,8 @@ use std::process::Command;
 
 use dynwinrt_codegen::codegen::javascript::JavaScriptProjectionContext;
 use dynwinrt_codegen::codegen::projected::{
-    AsyncKind, JsArgumentKind, ProjectedClass, ProjectedFile, ProjectedIidConst, ProjectedImport,
-    ProjectedMember, ProjectedMethod, ProjectedParam,
+    AsyncKind, JsArgumentKind, JsArrayElementKind, ProjectedClass, ProjectedFile,
+    ProjectedIidConst, ProjectedImport, ProjectedMember, ProjectedMethod, ProjectedParam,
 };
 use dynwinrt_codegen::codegen::{project, render_dts, render_js};
 use dynwinrt_codegen::meta::{
@@ -578,6 +578,54 @@ console.log('w6-1-hierarchy-ok');
     );
     assert!(String::from_utf8_lossy(&node_out.stdout).contains("w6-1-hierarchy-ok"));
 
+    // 9. Reverse Object handoff via projectDelegateValues + projectBorrowedObject releases source strictly ONCE.
+    let reverse_script = r#"
+'use strict';
+const assert = require('node:assert/strict');
+const rt = require('@microsoft/dynwinrt');
+const lifetime = require('./lifetime.js');
+const { projectBorrowedObject, projectBorrowedClass } = require('./_runtime_classes.js');
+const { BaseElement, DerivedPanel } = require('./index.js');
+
+const IID_BASE = '00001001-6100-4000-8010-000000000001';
+const IID_DERIVED = '00001002-6100-4000-8010-000000000001';
+
+const rawObj = new rt.MockVal('Contoso.Ui.DerivedPanel', [IID_BASE, IID_DERIVED]);
+const rawBase = new rt.MockVal('Contoso.Ui.DerivedPanel', [IID_BASE, IID_DERIVED]);
+const projected = lifetime.impl.project(
+  rt.MockVal,
+  [rawObj, rawBase],
+  [0, 1],
+  [],
+  (vals, own) => [
+    own(vals[0], v => projectBorrowedObject(v), true),
+    own(vals[1], v => projectBorrowedClass(v, 'Contoso.Ui.BaseElement', BaseElement), true),
+  ],
+);
+assert.ok(projected[0] instanceof DerivedPanel);
+assert.ok(projected[1] instanceof DerivedPanel);
+assert.equal(rawObj.released, 1, 'reverse Object carrier must be released strictly once');
+assert.equal(rawBase.released, 1, 'reverse unsealed class carrier must be released strictly once');
+assert.equal(projected[0]._obj.released, 0);
+assert.equal(projected[1]._obj.released, 0);
+lifetime.releaseProjected(projected[0], projected[1]);
+assert.equal(projected[0]._obj.released, 1);
+assert.equal(projected[1]._obj.released, 1);
+console.log('w6-1-reverse-single-release-ok');
+"#;
+    let rev_out = Command::new("node")
+        .args(["-e", reverse_script])
+        .current_dir(&out)
+        .output()
+        .expect("run node reverse single-release check");
+    assert!(
+        rev_out.status.success(),
+        "Reverse single-release check failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&rev_out.stdout),
+        String::from_utf8_lossy(&rev_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&rev_out.stdout).contains("w6-1-reverse-single-release-ok"));
+
     // 4. --raw-object-returns opt-out reverts Object returns to raw DynWinRtValue | null
     //    and rejects --lang py.
     let out_raw = tmp.path().join("gen-raw");
@@ -613,6 +661,14 @@ console.log('w6-1-hierarchy-ok');
     assert!(
         !raw_host_js.contains("projectOwnedObject"),
         "--raw-object-returns must not call projectOwnedObject:\n{raw_host_js}"
+    );
+    assert!(
+        !raw_host_js.contains("projectOwnedClass"),
+        "--raw-object-returns must also disable unsealed base-class auto-downcasting:\n{raw_host_js}"
+    );
+    assert!(
+        raw_host_js.contains("(__get_BaseElement())._fromNative("),
+        "--raw-object-returns must wrap unsealed BaseElement directly via BaseElement._fromNative:\n{raw_host_js}"
     );
 
     let py_reject = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
@@ -742,7 +798,7 @@ fn w6_1_overload_dispatch_prefers_concrete_types_over_winrt_auto_boxable() {
                     "putList",
                     "items",
                     "string[]",
-                    JsArgumentKind::Array,
+                    JsArgumentKind::Array(JsArrayElementKind::String),
                     10,
                 )),
             ],
@@ -803,6 +859,11 @@ assert.equal(host.put(true), '6:boolean');
 assert.equal(host.put(null), '6:object');
 assert.equal(host.put(new Date()), '6:object');
 assert.equal(host.putList(['a', 'b']), '10:object');
+assert.equal(host.putList([]), '10:object');
+assert.equal(host.putList(new MockArr()), '10:object');
+assert.equal(host.putList([true]), '9:object');
+assert.equal(host.putList([new Date()]), '9:object');
+assert.equal(host.putList(new Int32Array([1, 2])), '9:object');
 assert.equal(host.putList('single-string'), '9:string');
 assert.equal(host.putList(true), '9:boolean');
 console.log('w6-1-overloads-ok');
@@ -820,6 +881,148 @@ console.log('w6-1-overloads-ok');
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("w6-1-overloads-ok"));
+
+    // Constructor overloads: (string[]) vs (Object) must also share element-aware matching.
+    let ctor_class = dynwinrt_codegen::meta::ClassMeta {
+        name: "ArrayOrObjCtor".into(),
+        namespace: "Contoso.Ctors".into(),
+        full_name: "Contoso.Ctors.ArrayOrObjCtor".into(),
+        is_sealed: true,
+        default_interface: Some(InterfaceMeta {
+            name: "IArrayOrObjCtor".into(),
+            namespace: "Contoso.Ctors".into(),
+            iid: "11111111-2222-3333-4444-555555555556".into(),
+            ..Default::default()
+        }),
+        factory_interfaces: vec![InterfaceMeta {
+            name: "IArrayOrObjCtorFactory".into(),
+            namespace: "Contoso.Ctors".into(),
+            iid: "11111111-2222-3333-4444-555555555557".into(),
+            methods: vec![
+                MethodMeta {
+                    name: "CreateFromObject".into(),
+                    raw_name: "CreateFromObject".into(),
+                    vtable_index: 6,
+                    params: vec![ParamMeta {
+                        name: "value".into(),
+                        typ: TypeMeta::Object,
+                        direction: ParamDirection::In,
+                    }],
+                    return_type: Some(TypeMeta::RuntimeClass {
+                        namespace: "Contoso.Ctors".into(),
+                        name: "ArrayOrObjCtor".into(),
+                        default_interface: None,
+                    }),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "CreateFromStrings".into(),
+                    raw_name: "CreateFromStrings".into(),
+                    vtable_index: 7,
+                    params: vec![ParamMeta {
+                        name: "items".into(),
+                        typ: TypeMeta::Array(Box::new(TypeMeta::String)),
+                        direction: ParamDirection::In,
+                    }],
+                    return_type: Some(TypeMeta::RuntimeClass {
+                        namespace: "Contoso.Ctors".into(),
+                        name: "ArrayOrObjCtor".into(),
+                        default_interface: None,
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        constructors: vec![dynwinrt_codegen::meta::ConstructorMeta {
+            kind: dynwinrt_codegen::meta::ConstructorKind::FactoryActivation,
+            factory_interface: Some(dynwinrt_codegen::types::TypeRef {
+                namespace: "Contoso.Ctors".into(),
+                name: "IArrayOrObjCtorFactory".into(),
+                kind: dynwinrt_codegen::types::TypeKind::Interface,
+            }),
+        }],
+        ..Default::default()
+    };
+    let ctor_proj = project::project_class(
+        &JavaScriptProjectionContext::default(),
+        &ctor_class,
+        &HashSet::from(["ArrayOrObjCtor".into()]),
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    let ctor_js = render_js::render(&ctor_proj);
+    assert!(
+        ctor_js.contains("Array.isArray(args[0]) && args[0].every(_e => typeof _e === 'string')"),
+        "constructor string[] overload competing with Object must use element-aware matching:\n{ctor_js}"
+    );
+    let ctor_script = format!(
+        r#"
+'use strict';
+const assert = require('node:assert/strict');
+class MockVal {{
+  constructor(tag) {{ this.tag = tag; }}
+  isNull() {{ return false; }}
+  cast() {{ return this; }}
+  release() {{}}
+  static nullValue() {{ return new MockVal('null'); }}
+  static activationFactory() {{ return new MockVal('af'); }}
+}}
+class MockArr {{
+  constructor(items) {{ this.items = items; }}
+  toValue() {{ return new MockVal('arr:' + JSON.stringify(this.items)); }}
+  static fromStringValues(items) {{ return new MockArr(items); }}
+}}
+const runtime = {{
+  WinGuid: {{ parse: s => s }},
+  DynWinRtMethodSig: function() {{ return {{ addIn() {{ return this; }}, addOut() {{ return this; }} }}; }},
+  DynWinRtValue: MockVal,
+  DynWinRtArray: MockArr,
+  toWinrtObject(v) {{ return new MockVal('boxed:' + JSON.stringify(v)); }},
+  DynWinRtType: {{
+    object() {{ return 'obj'; }},
+    hstring() {{ return 'str'; }},
+    arrayType(e) {{ return ['arr', e]; }},
+    runtimeClass(n, d) {{ return [n, d]; }},
+    registerInterface() {{
+      return {{
+        addMethod() {{ return this; }},
+        method(slot) {{ return {{ invoke(_o, [arg]) {{ return new MockVal('slot' + slot + ':' + arg.tag); }} }}; }},
+      }};
+    }},
+  }},
+}};
+const lifetime = {{
+  withOwnedInputs(fn) {{ return fn(() => {{}}); }},
+  boxOwnedObject(toWinrtObject, DynWinRtValue, value, own) {{ return toWinrtObject(value); }},
+  castProjectedValueOwned(v) {{ return v; }},
+  castProjectedValueBorrowed(v) {{ return v; }},
+  trackProjectedValue(v) {{ return v; }},
+}};
+const exportsObj = {{}};
+new Function('exports', 'require', {})(exportsObj, (p) => p.includes('lifetime') ? lifetime : runtime);
+const C = exportsObj.ArrayOrObjCtor;
+assert.ok(new C(['a', 'b'])._obj.tag.startsWith('slot7:arr:'));
+assert.ok(new C([])._obj.tag.startsWith('slot7:arr:'));
+assert.ok(new C([true])._obj.tag.startsWith('slot6:boxed:'));
+assert.ok(new C(new Int32Array([1, 2]))._obj.tag.startsWith('slot6:boxed:'));
+console.log('w6-1-ctor-overloads-ok');
+"#,
+        serde_json::to_string(&ctor_js).unwrap()
+    );
+    let ctor_out = Command::new("node")
+        .args(["-e", &ctor_script])
+        .output()
+        .expect("run node ctor overload test");
+    assert!(
+        ctor_out.status.success(),
+        "Constructor overload test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&ctor_out.stdout),
+        String::from_utf8_lossy(&ctor_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ctor_out.stdout).contains("w6-1-ctor-overloads-ok"));
 }
 
 #[test]
@@ -835,13 +1038,13 @@ fn w6_1_enum_reverse_lookup_handles_duplicates_negatives_and_flags() {
                 doc: None,
             },
             EnumMember {
-                name: "Available".into(),
+                name: "Infinity".into(), // TS treats Infinity as a numeric property name (TS2411 under index signature)
                 value: 0,
                 doc: None,
             },
             EnumMember {
                 name: "Ready".into(),
-                value: 0, // duplicate value: first-declaration-wins ('Available')
+                value: 0, // duplicate value: first-declaration-wins ('Infinity')
                 doc: None,
             },
             EnumMember {
@@ -887,18 +1090,30 @@ fn w6_1_enum_reverse_lookup_handles_duplicates_negatives_and_flags() {
     let flags_js = render_js::render(&flags_proj);
     let flags_dts = render_dts::render(&flags_proj);
 
-    // Closed enum .d.ts deduplicates 0 and keeps strictly closed numeric union + reverse index signature.
+    // Closed enum .d.ts deduplicates 0 and emits exact literal reverse keys (no index signature, avoiding TS2411 on Infinity).
     assert!(
         closed_dts.contains("export type VerifierAvailability = -1 | 0 | 1;"),
         "{closed_dts}"
     );
     assert!(
-        closed_dts.contains("readonly [value: number]: string;"),
+        closed_dts.contains("readonly '-1': 'Unknown';"),
         "{closed_dts}"
     );
     assert!(
-        !flags_dts.contains("[value: number]: string"),
-        "{flags_dts}"
+        closed_dts.contains("readonly 0: 'Infinity';"),
+        "{closed_dts}"
+    );
+    assert!(
+        closed_dts.contains("readonly 1: 'DeviceNotPresent';"),
+        "{closed_dts}"
+    );
+    assert!(
+        !closed_dts.contains("[value: number]: string"),
+        "closed enum must not emit numeric index signature:\n{closed_dts}"
+    );
+    assert!(
+        !flags_dts.contains("readonly 0:"),
+        "flags enum must not emit reverse keys:\n{flags_dts}"
     );
 
     // Runtime verification in Node: non-enumerable reverse props, duplicate safety, negative values, frozen.
@@ -915,15 +1130,15 @@ const F = flagsMod.AccessMask;
 
 assert.equal(Object.isFrozen(V), true);
 assert.equal(V[-1], 'Unknown');
-assert.equal(V[0], 'Available'); // first-declaration-wins for duplicate value 0
-assert.equal(V[V.Ready], 'Available');
+assert.equal(V[0], 'Infinity'); // first-declaration-wins for duplicate value 0
+assert.equal(V[V.Ready], 'Infinity');
 assert.equal(V[1], 'DeviceNotPresent');
 assert.equal(V[999], undefined);
-assert.deepEqual(Object.keys(V), ['Unknown', 'Available', 'Ready', 'DeviceNotPresent']);
-assert.deepEqual(Object.entries(V), [['Unknown', -1], ['Available', 0], ['Ready', 0], ['DeviceNotPresent', 1]]);
+assert.deepEqual(Object.keys(V), ['Unknown', 'Infinity', 'Ready', 'DeviceNotPresent']);
+assert.deepEqual(Object.entries(V), [['Unknown', -1], ['Infinity', 0], ['Ready', 0], ['DeviceNotPresent', 1]]);
 const forInKeys = [];
 for (const k in V) forInKeys.push(k);
-assert.deepEqual(forInKeys, ['Unknown', 'Available', 'Ready', 'DeviceNotPresent']);
+assert.deepEqual(forInKeys, ['Unknown', 'Infinity', 'Ready', 'DeviceNotPresent']);
 assert.equal(Object.getOwnPropertyDescriptor(V, '0').enumerable, false);
 
 // Flags enum must NOT have reverse lookup.
@@ -956,14 +1171,17 @@ console.log('w6-1-enums-ok');
             tmp.path().join("consumer.ts"),
             r#"import { VerifierAvailability } from './VerifierAvailability.js';
 import { AccessMask } from './AccessMask.js';
-const a: VerifierAvailability = VerifierAvailability.Available;
-const label: string = VerifierAvailability[a];
+const a: VerifierAvailability = VerifierAvailability.Infinity;
+const label: 'Unknown' | 'Infinity' | 'DeviceNotPresent' = VerifierAvailability[a];
+const negLabel: 'Unknown' = VerifierAvailability[-1];
 const combined: AccessMask = AccessMask.Read | AccessMask.Write;
+// @ts-expect-error Closed enum rejects invalid reverse lookup keys.
+const badReverse = VerifierAvailability[9999];
 // @ts-expect-error Closed enum still rejects arbitrary numbers.
 const badNum: VerifierAvailability = 42;
-// @ts-expect-error Closed enum rejects strings (not widened by reverse index signature).
-const badStr: VerifierAvailability = 'Available';
-void [label, combined, badNum, badStr];
+// @ts-expect-error Closed enum rejects strings (not widened by reverse keys).
+const badStr: VerifierAvailability = 'Infinity';
+void [label, negLabel, combined, badReverse, badNum, badStr];
 "#,
         )
         .unwrap();
@@ -1261,6 +1479,7 @@ fn w6_1_sdk_end_to_end_iproperty_value_events_and_live_windows_execution() {
         "Windows.Foundation.Collections.PropertySet",
         "Windows.Globalization.Calendar",
         "Windows.Storage.StorageFile",
+        "Windows.Media.Devices.FocusSettings",
     ]
     .join(",");
     let status = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
@@ -1288,13 +1507,18 @@ fn w6_1_sdk_end_to_end_iproperty_value_events_and_live_windows_execution() {
     assert_eq!(
         memref_dts.matches("onClosed(handler:").count(),
         2,
-        "onClosed must emit plain-callback overload 1 + widened overload 2:\n{memref_dts}"
+        "onClosed must emit widened overload 1 + plain-callback overload 2:\n{memref_dts}"
     );
+    let plain_sig = "onClosed(handler: (sender: IMemoryBufferReference, args: WinRtObject | DynWinRtValue | null) => void): () => void;";
+    let widened_pos = memref_dts
+        .find("onClosed(handler: ((sender: IMemoryBufferReference")
+        .expect("widened overload");
+    let plain_pos = memref_dts
+        .find(plain_sig)
+        .expect("clean plain callback overload");
     assert!(
-        memref_dts.contains(
-            "onClosed(handler: (sender: IMemoryBufferReference, args: WinRtObject | DynWinRtValue | null) => void): () => void;"
-        ),
-        "overload 1 must show clean plain callback signature:\n{memref_dts}"
+        widened_pos < plain_pos,
+        "plain callback overload must be last so Parameters<Obj['onEvent']> resolves cleanly:\n{memref_dts}"
     );
 
     // Strict TypeScript verification
@@ -1315,6 +1539,7 @@ import {
     FileAttributes,
     IMemoryBufferReference,
     IPropertyValue,
+    ManualFocusDistance,
     MemoryBuffer,
     PropertySet,
     PropertyValue,
@@ -1358,7 +1583,7 @@ function verify(
     // @ts-expect-error releaseProjected rejects plain object
     releaseProjected({});
 
-    // 6. Event registration overloads (clean contextual typing + raw overload)
+    // 6. Event registration overloads (inline contextual typing + Parameters<...> + raw overload)
     const unsub1 = memRef.onClosed((sender, args) => {
         const cap: number = sender.capacity;
         void [cap, args];
@@ -1368,12 +1593,20 @@ function verify(
         const cap: number = sender.capacity;
         void cap;
     });
+    type ClosedSender = Parameters<Parameters<IMemoryBufferReference['onClosed']>[0]>[0];
+    type ClosedArgs = Parameters<Parameters<IMemoryBufferReference['onClosed']>[0]>[1];
+    const checkSender: ClosedSender = memRef;
+    const checkArgs: ClosedArgs = null;
     // @ts-expect-error wrong sender parameter type rejected
     memRef.onClosed((sender: number) => { void sender; });
 
-    // 7. Non-flag enum reverse lookup vs Flags enum
+    // 7. Non-flag enum reverse lookup (including Windows.Media.Devices.ManualFocusDistance with Infinity: 0) vs Flags enum
     const d: DayOfWeek = DayOfWeek.Wednesday;
-    const dName: string = DayOfWeek[d];
+    const dName: 'Sunday' | 'Monday' | 'Tuesday' | 'Wednesday' | 'Thursday' | 'Friday' | 'Saturday' = DayOfWeek[d];
+    const mfd: ManualFocusDistance = ManualFocusDistance.Infinity;
+    const mfdName: 'Infinity' | 'Hyperfocal' | 'Nearest' = ManualFocusDistance[mfd];
+    // @ts-expect-error invalid reverse lookup key rejected on exact literal enum keys
+    const badDayReverse = DayOfWeek[9999];
     const f: FileAttributes = FileAttributes.ReadOnly | FileAttributes.Archive;
     // @ts-expect-error closed enum rejects arbitrary number
     const badDay: DayOfWeek = 999;
@@ -1381,7 +1614,7 @@ function verify(
     const view = objectValueView(ps);
     view.set('port', 443, PropertyType.UInt32);
     const boxed = toWinrtObject(443, PropertyType.UInt32);
-    void [host, u1, u2, u3, u4, u5, legacyObj, unsub1, unsub2, unsub3, dName, f, badDay, boxed, PropertyValue, MemoryBuffer];
+    void [host, u1, u2, u3, u4, u5, legacyObj, unsub1, unsub2, unsub3, checkSender, checkArgs, dName, mfdName, badDayReverse, f, badDay, boxed, PropertyValue, MemoryBuffer];
 }
 void verify;
 "#,
@@ -1448,13 +1681,41 @@ try {
     assert.equal(pvIface.unbox(), 42);
     assert.equal(pvIface.unbox({ preserveType: true }).propertyType, PropertyType.Int32);
 
+    // Stateful `_obj` getter on a Date must be read strictly once (no TOCTOU)
+    // and must NEVER release the external caller-owned Uri handle.
+    let getterReads = 0;
+    const statefulDate = new Date('2026-01-02T03:04:05.678Z');
+    Object.defineProperty(statefulDate, '_obj', {
+        get() {
+            getterReads += 1;
+            return getterReads === 1 ? undefined : uri._obj;
+        },
+        configurable: true,
+    });
+    ps.set('statefulDate', statefulDate);
+    assert.equal(getterReads, 1);
+    assert.equal(uri._obj.isNull(), false);
+    assert.equal(uri.host, 'example.com');
+    const gotDateRaw = ps.get('statefulDate');
+    assert.equal(typeof gotDateRaw.unbox().universalTime, 'bigint');
+
+    // Second insert where stateful getter returns uri._obj on read 1 must clone safely
+    // and leave external uri._obj live after withOwnedInputs cleanup.
+    ps.set('statefulUri', statefulDate);
+    assert.equal(getterReads, 2);
+    assert.equal(uri._obj.isNull(), false);
+    assert.equal(uri.host, 'example.com');
+    const gotStatefulUri = ps.get('statefulUri');
+    assert.ok(gotStatefulUri instanceof Uri);
+    assert.equal(gotStatefulUri.host, 'example.com');
+
     // Non-flag enum reverse lookup vs Flags enum
     assert.equal(DayOfWeek[DayOfWeek.Friday], 'Friday');
     assert.equal(Object.keys(DayOfWeek).includes('5'), false);
     assert.equal(FileAttributes[FileAttributes.ReadOnly], undefined);
 
     // Variadic null-safe releaseProjected
-    releaseProjected(pvIface, null, undefined, pvInt, gotLabelRaw, gotActiveRaw, gotUri);
+    releaseProjected(pvIface, null, undefined, pvInt, gotLabelRaw, gotActiveRaw, gotUri, gotDateRaw, gotStatefulUri);
 } finally {
     scope.dispose();
 }

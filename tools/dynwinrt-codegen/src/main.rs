@@ -318,10 +318,11 @@ enum Commands {
         #[arg(long = "native-dll-path", value_name = "PATH", num_args = 1)]
         native_dll_path: Vec<String>,
 
-        /// [DEPRECATED] Keep WinRT `Object` returns as raw `DynWinRtValue | null` instead of
-        /// auto-projecting known runtime classes via `IInspectable::GetRuntimeClassName()`
-        /// (requires --lang js). Transitional escape hatch for callers calling `.release()`
-        /// directly on `Object` results.
+        /// [DEPRECATED] Disable `IInspectable::GetRuntimeClassName()` auto-projection on
+        /// both WinRT `Object` returns (keeping raw `DynWinRtValue | null`) and unsealed
+        /// base-class returns (always wrapping as the declared base class) (requires
+        /// --lang js). Transitional escape hatch for legacy callers calling `.release()`
+        /// directly on `Object` results or relying on pre-W6-1 base-class `instanceof`.
         #[arg(long)]
         raw_object_returns: bool,
     },

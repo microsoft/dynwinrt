@@ -362,11 +362,11 @@ fn supported_candidate_indices(candidates: &[ConstructorCandidate]) -> Vec<usize
 
         let mut predicate_counts = HashMap::new();
         for &index in indices {
-            let predicate = candidate_type_predicate(&candidates[index]);
+            let predicate = candidate_type_predicate(&candidates[index], &candidates);
             *predicate_counts.entry(predicate).or_insert(0usize) += 1;
         }
         for &index in indices {
-            let predicate = candidate_type_predicate(&candidates[index]);
+            let predicate = candidate_type_predicate(&candidates[index], &candidates);
             if !predicate.is_empty() && predicate_counts[&predicate] == 1 {
                 supported.push(index);
             }
@@ -486,7 +486,7 @@ fn constructor_dispatch(
         let candidate = &candidates[index];
         let mut conditions = vec![format!("args.length === {}", candidate.params.len())];
         if arity_counts[&candidate.params.len()] > 1 {
-            conditions.extend(candidate_type_conditions(candidate));
+            conditions.extend(candidate_type_conditions(candidate, &candidates));
         }
         body.push(format!("if ({}) {{", conditions.join(" && ")));
         if candidate.is_protected && has_public {
@@ -544,11 +544,18 @@ fn constructor_dispatch(
     }
 }
 
-fn candidate_type_predicate(candidate: &ConstructorCandidate) -> String {
-    candidate_type_conditions(candidate).join(" && ")
+fn candidate_type_predicate(
+    candidate: &ConstructorCandidate,
+    all_candidates: &[ConstructorCandidate],
+) -> String {
+    candidate_type_conditions(candidate, all_candidates).join(" && ")
 }
 
-fn candidate_type_conditions(candidate: &ConstructorCandidate) -> Vec<String> {
+fn candidate_type_conditions(
+    candidate: &ConstructorCandidate,
+    all_candidates: &[ConstructorCandidate],
+) -> Vec<String> {
+    let arity = candidate.param_types.len();
     candidate
         .param_types
         .iter()
@@ -557,7 +564,11 @@ fn candidate_type_conditions(candidate: &ConstructorCandidate) -> Vec<String> {
             if candidate.params[index].delegate_wrap.is_some() {
                 Some(format!("typeof args[{index}] === 'function'"))
             } else {
-                js_type_condition(index, typ)
+                let has_boxable_peer = all_candidates.iter().any(|peer| {
+                    peer.param_types.len() == arity
+                        && matches!(peer.param_types.get(index), Some(TypeMeta::Object))
+                });
+                js_type_condition(index, typ, has_boxable_peer)
             }
         })
         .collect()
@@ -585,12 +596,13 @@ fn predicate_specificity(candidate: &ConstructorCandidate) -> usize {
             | TypeMeta::U64
             | TypeMeta::Enum { .. }
             | TypeMeta::Delegate { .. } => 2,
+            TypeMeta::Object => 0,
             _ => 1,
         })
         .sum()
 }
 
-fn js_type_condition(index: usize, typ: &TypeMeta) -> Option<String> {
+fn js_type_condition(index: usize, typ: &TypeMeta, has_boxable_peer: bool) -> Option<String> {
     let arg = format!("args[{}]", index);
     match typ {
         TypeMeta::String => Some(format!("typeof {} === 'string'", arg)),
@@ -610,16 +622,21 @@ fn js_type_condition(index: usize, typ: &TypeMeta) -> Option<String> {
             Some(format!("{} instanceof {}", arg, ref_marker(name)))
         }
         TypeMeta::Array(inner) => {
+            let arr_cond = if has_boxable_peer {
+                super::super::render::javascript::helpers::array_match_condition(
+                    &arg,
+                    array_element_kind(inner),
+                )
+            } else {
+                format!("Array.isArray({arg})")
+            };
             if let Some(typed_array) = super::super::method::scalar_typed_array_name(inner) {
                 let is_typed = ref_marker("isTypedArray");
                 Some(format!(
-                    "({is_typed}({arg}, '{typed_array}') || Array.isArray({arg}) || {arg} instanceof DynWinRtArray)"
+                    "({is_typed}({arg}, '{typed_array}') || {arr_cond} || {arg} instanceof DynWinRtArray)"
                 ))
             } else {
-                Some(format!(
-                    "(Array.isArray({0}) || {0} instanceof DynWinRtArray)",
-                    arg
-                ))
+                Some(format!("({arr_cond} || {arg} instanceof DynWinRtArray)"))
             }
         }
         TypeMeta::Delegate { .. } => Some(format!("typeof {} === 'function'", arg)),
@@ -639,22 +656,27 @@ fn js_type_condition(index: usize, typ: &TypeMeta) -> Option<String> {
             arg
         )),
         TypeMeta::Parameterized { .. } => {
-            if matches!(
-                super::super::input::CollectionInput::from_type(typ),
+            match super::super::input::CollectionInput::from_type(typ) {
+                Some(super::super::input::CollectionInput::Vector(elem)) if has_boxable_peer => {
+                    let arr_cond = super::super::render::javascript::helpers::array_match_condition(
+                        &arg,
+                        array_element_kind(elem),
+                    );
+                    Some(format!(
+                        "({arg} === null || {arr_cond} || (typeof {arg} === 'object' && !Array.isArray({arg}) && !ArrayBuffer.isView({arg}) && !({arg} instanceof Date) && !({arg} instanceof WinGuid)))"
+                    ))
+                }
                 Some(
                     super::super::input::CollectionInput::Vector(_)
-                        | super::super::input::CollectionInput::IterableMap(_, _, _)
-                )
-            ) {
-                Some(format!(
+                    | super::super::input::CollectionInput::IterableMap(_, _, _),
+                ) => Some(format!(
                     "({0} === null || (typeof {0} === 'object' && !ArrayBuffer.isView({0})))",
                     arg
-                ))
-            } else {
-                Some(format!(
+                )),
+                _ => Some(format!(
                     "({0} === null || (typeof {0} === 'object' && !Array.isArray({0}) && !ArrayBuffer.isView({0})))",
                     arg
-                ))
+                )),
             }
         }
         TypeMeta::AsyncAction
@@ -749,7 +771,8 @@ mod tests {
                     namespace: "Contoso".into(),
                     name: "Widget".into(),
                     default_interface: None,
-                }
+                },
+                false,
             ),
             Some("args[0] instanceof __DWRT_REF__Widget__".into())
         );
@@ -757,20 +780,20 @@ mod tests {
 
     #[test]
     fn same_arity_constructors_recognize_all_scalar_typed_arrays_and_exclude_views_from_objects() {
-        let i32_arr = js_type_condition(0, &TypeMeta::Array(Box::new(TypeMeta::I32)))
+        let i32_arr = js_type_condition(0, &TypeMeta::Array(Box::new(TypeMeta::I32)), false)
             .expect("i32 array predicate");
         assert!(
             i32_arr.contains("__DWRT_REF__isTypedArray__(args[0], 'Int32Array')"),
             "{i32_arr}"
         );
-        let f32_arr = js_type_condition(0, &TypeMeta::Array(Box::new(TypeMeta::F32)))
+        let f32_arr = js_type_condition(0, &TypeMeta::Array(Box::new(TypeMeta::F32)), false)
             .expect("f32 array predicate");
         assert!(
             f32_arr.contains("__DWRT_REF__isTypedArray__(args[0], 'Float32Array')"),
             "{f32_arr}"
         );
         assert_ne!(i32_arr, f32_arr);
-        let obj = js_type_condition(0, &TypeMeta::Object).expect("object predicate");
+        let obj = js_type_condition(0, &TypeMeta::Object, false).expect("object predicate");
         assert!(
             obj.contains("typeof args[0] !== 'number' && typeof args[0] !== 'bigint'"),
             "{obj}"
@@ -782,6 +805,7 @@ mod tests {
                 name: "IThing".into(),
                 iid: "11111111-1111-1111-1111-111111111111".into(),
             },
+            false,
         )
         .expect("interface predicate");
         assert!(iface.contains("!ArrayBuffer.isView(args[0])"), "{iface}");
@@ -813,15 +837,17 @@ mod tests {
             args: vec![TypeMeta::String, TypeMeta::String],
         };
 
-        let vec_cond = js_type_condition(0, &iterable_strings).expect("IIterable<String> guard");
+        let vec_cond =
+            js_type_condition(0, &iterable_strings, false).expect("IIterable<String> guard");
         assert!(!vec_cond.contains("!Array.isArray"), "{vec_cond}");
         assert!(vec_cond.contains("!ArrayBuffer.isView"), "{vec_cond}");
 
-        let kvp_cond = js_type_condition(0, &iterable_kvp).expect("IIterable<IKeyValuePair> guard");
+        let kvp_cond =
+            js_type_condition(0, &iterable_kvp, false).expect("IIterable<IKeyValuePair> guard");
         assert!(!kvp_cond.contains("!Array.isArray"), "{kvp_cond}");
         assert!(kvp_cond.contains("!ArrayBuffer.isView"), "{kvp_cond}");
 
-        let map_cond = js_type_condition(0, &imap).expect("IMap<String, String> guard");
+        let map_cond = js_type_condition(0, &imap, false).expect("IMap<String, String> guard");
         assert!(map_cond.contains("!Array.isArray"), "{map_cond}");
         assert!(map_cond.contains("!ArrayBuffer.isView"), "{map_cond}");
     }

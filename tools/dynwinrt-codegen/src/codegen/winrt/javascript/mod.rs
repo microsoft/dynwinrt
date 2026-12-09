@@ -636,6 +636,9 @@ impl JavaScriptProjectionContext {
     }
 
     pub fn is_unsealed_runtime_class(&self, namespace: &str, projected_name: &str) -> bool {
+        if self.raw_object_returns {
+            return false;
+        }
         let native = self.metadata_type_name(namespace, projected_name);
         let identity = JavaScriptTypeIdentity::new(namespace, native, JavaScriptTypeKind::Class);
         self.runtime_classes
