@@ -11,7 +11,7 @@ use crate::types::TypeMeta;
 
 use super::JavaScriptProjectionContext;
 use super::input::CollectionInput;
-use super::ir::JsArgumentKind;
+use super::ir::{JsArgumentKind, JsArrayElementKind};
 use super::naming::to_camel_case;
 
 // ======================================================================
@@ -298,10 +298,32 @@ pub(crate) fn is_identity_lookup_param(
     false
 }
 
+pub(crate) fn type_contains_object_input(typ: &TypeMeta) -> bool {
+    match typ {
+        TypeMeta::Object => true,
+        TypeMeta::Array(inner) => type_contains_object_input(inner),
+        TypeMeta::Parameterized { .. } => match CollectionInput::from_type(typ) {
+            Some(CollectionInput::Vector(elem)) => type_contains_object_input(elem),
+            Some(CollectionInput::Map(k, v) | CollectionInput::MapView(k, v)) => {
+                type_contains_object_input(k) || type_contains_object_input(v)
+            }
+            Some(CollectionInput::IterableMap(k, v, pair)) => {
+                type_contains_object_input(k)
+                    || type_contains_object_input(v)
+                    || type_contains_object_input(pair)
+            }
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+pub(crate) fn type_needs_owned_inputs(typ: &TypeMeta) -> bool {
+    type_contains_ibuffer_input(typ) || type_contains_object_input(typ)
+}
+
 pub(crate) fn params_need_owned_inputs(in_params: &[&crate::meta::ParamMeta]) -> bool {
-    in_params
-        .iter()
-        .any(|p| type_contains_ibuffer_input(&p.typ))
+    in_params.iter().any(|p| type_needs_owned_inputs(&p.typ))
 }
 
 pub(crate) fn params_need_owned_inputs_for_method(
@@ -310,7 +332,9 @@ pub(crate) fn params_need_owned_inputs_for_method(
     in_params: &[&crate::meta::ParamMeta],
 ) -> bool {
     in_params.iter().enumerate().any(|(idx, p)| {
-        !is_identity_lookup_param(iface, method, idx) && type_contains_ibuffer_input(&p.typ)
+        type_contains_object_input(&p.typ)
+            || (!is_identity_lookup_param(iface, method, idx)
+                && type_contains_ibuffer_input(&p.typ))
     })
 }
 
@@ -380,6 +404,37 @@ pub(crate) fn build_args_expr_owned_for_method(
         .join(", ")
 }
 
+pub(crate) fn array_element_kind(inner: &TypeMeta) -> JsArrayElementKind {
+    match inner {
+        TypeMeta::String => JsArrayElementKind::String,
+        TypeMeta::Guid => JsArrayElementKind::Guid,
+        TypeMeta::Bool => JsArrayElementKind::Boolean,
+        TypeMeta::I64 | TypeMeta::U64 => JsArrayElementKind::BigInt,
+        TypeMeta::I8
+        | TypeMeta::U8
+        | TypeMeta::I16
+        | TypeMeta::U16
+        | TypeMeta::I32
+        | TypeMeta::U32
+        | TypeMeta::F32
+        | TypeMeta::F64
+        | TypeMeta::Char16
+        | TypeMeta::Enum { .. } => JsArrayElementKind::Number,
+        TypeMeta::Struct { name, .. } if name == "HResult" => JsArrayElementKind::Number,
+        TypeMeta::Struct { .. } => JsArrayElementKind::Struct,
+        TypeMeta::RuntimeClass { .. }
+        | TypeMeta::Interface { .. }
+        | TypeMeta::Parameterized { .. } => JsArrayElementKind::Reference,
+        TypeMeta::Object
+        | TypeMeta::Array(_)
+        | TypeMeta::Delegate { .. }
+        | TypeMeta::AsyncAction
+        | TypeMeta::AsyncActionWithProgress(_)
+        | TypeMeta::AsyncOperation(_)
+        | TypeMeta::AsyncOperationWithProgress(_, _) => JsArrayElementKind::Any,
+    }
+}
+
 pub(crate) fn js_argument_kind(
     context: &JavaScriptProjectionContext,
     typ: &TypeMeta,
@@ -432,7 +487,7 @@ pub(crate) fn js_argument_kind(
             if let Some(typed_array) = super::method::scalar_typed_array_name(inner) {
                 Some(JsArgumentKind::TypedArray(typed_array))
             } else {
-                Some(JsArgumentKind::Array)
+                Some(JsArgumentKind::Array(array_element_kind(inner)))
             }
         }
         TypeMeta::Delegate { .. } => Some(JsArgumentKind::Delegate),
@@ -482,9 +537,11 @@ pub(crate) fn js_argument_kind(
             let iid_expr =
                 (!piid.is_empty()).then(|| format!("{}.iid()", ts_dynwinrt_type(context, typ)));
             match CollectionInput::from_type(typ) {
-                Some(CollectionInput::Vector(_)) => {
-                    Some(JsArgumentKind::Vector { wrapper, iid_expr })
-                }
+                Some(CollectionInput::Vector(elem)) => Some(JsArgumentKind::Vector {
+                    wrapper,
+                    iid_expr,
+                    element: array_element_kind(elem),
+                }),
                 Some(CollectionInput::Map(_, _) | CollectionInput::MapView(_, _)) => {
                     Some(JsArgumentKind::Map { wrapper, iid_expr })
                 }
@@ -499,7 +556,7 @@ pub(crate) fn js_argument_kind(
         TypeMeta::Struct { fields, .. } => Some(JsArgumentKind::Struct(
             fields.iter().map(|f| to_camel_case(&f.name)).collect(),
         )),
-        TypeMeta::Object => Some(JsArgumentKind::Object),
+        TypeMeta::Object => Some(JsArgumentKind::BoxableObject),
         TypeMeta::AsyncAction
         | TypeMeta::AsyncActionWithProgress(_)
         | TypeMeta::AsyncOperation(_)
@@ -673,7 +730,12 @@ fn wrap_arg_impl(
                 "({name} == null ? {null_val} : {is_typed}({name}, 'Uint8Array') ? {from_buf} : _unwrap({name}))"
             )
         }
-        TypeMeta::Object | TypeMeta::Interface { .. } | TypeMeta::Delegate { .. } => {
+        TypeMeta::Object => {
+            let box_obj = ref_marker("boxOwnedObject");
+            let own = own_fn.unwrap_or("_v => _v");
+            format!("{box_obj}(toWinrtObject, DynWinRtValue, {name}, {own})")
+        }
+        TypeMeta::Interface { .. } | TypeMeta::Delegate { .. } => {
             let null_val = mark_owned("DynWinRtValue.nullValue()".into(), own_fn);
             format!("({name} == null ? {null_val} : _unwrap({name}))")
         }
@@ -689,7 +751,7 @@ fn wrap_arg_impl(
             match CollectionInput::from_type(typ) {
                 Some(CollectionInput::Vector(elem)) => {
                     let elem_type = ts_dynwinrt_type(context, elem);
-                    let item_own = own_fn.filter(|_| type_contains_ibuffer_input(elem));
+                    let item_own = own_fn.filter(|_| type_needs_owned_inputs(elem));
                     let item_wrap = vector_item_wrap_expr_impl(context, "_i", elem, item_own, true);
                     let target_iid_expr = format!("{}.iid()", ts_dynwinrt_type(context, typ));
                     let reference =
@@ -714,9 +776,10 @@ fn wrap_arg_impl(
                 Some(CollectionInput::Map(key, value) | CollectionInput::MapView(key, value)) => {
                     let key_type = ts_dynwinrt_type(context, key);
                     let val_type = ts_dynwinrt_type(context, value);
-                    let v_own = own_fn.filter(|_| type_contains_ibuffer_input(value));
+                    let k_own = own_fn.filter(|_| type_contains_object_input(key));
+                    let v_own = own_fn.filter(|_| type_needs_owned_inputs(value));
                     // Map keys compare by COM identity: never auto-wrap Uint8Array as IBuffer.
-                    let k_wrap = vector_item_wrap_expr_impl(context, "_k", key, None, false);
+                    let k_wrap = vector_item_wrap_expr_impl(context, "_k", key, k_own, false);
                     let v_wrap = vector_item_wrap_expr_impl(context, "_v", value, v_own, true);
                     let target_iid_expr = format!("{}.iid()", ts_dynwinrt_type(context, typ));
                     let reference =
@@ -849,7 +912,7 @@ fn wrap_arg_impl(
                     // than an IVector COM object. Required for `T[]` in-params
                     // where T is a runtime class or interface.
                     let elem_type = ts_dynwinrt_type(context, inner);
-                    let item_own = own_fn.filter(|_| type_contains_ibuffer_input(inner));
+                    let item_own = own_fn.filter(|_| type_needs_owned_inputs(inner));
                     let item_wrap =
                         vector_item_wrap_expr_impl(context, "_i", inner, item_own, true);
                     let pass_array = mark_owned(
@@ -987,6 +1050,11 @@ fn vector_item_wrap_expr_impl(
             own_fn,
         ),
         TypeMeta::RuntimeClass { .. } => runtime_class_wrap_expr_impl(context, var, elem, own_fn),
+        TypeMeta::Object => {
+            let box_obj = ref_marker("boxOwnedObject");
+            let own = own_fn.unwrap_or("_v => _v");
+            format!("{box_obj}(toWinrtObject, DynWinRtValue, {var}, {own})")
+        }
         typ if CollectionInput::from_type(typ).is_some() => {
             let iid = format!("{}.iid()", ts_dynwinrt_type(context, typ));
             let reference = nullable_reference_cast_expr_impl(var, &iid, own_fn);
@@ -1137,12 +1205,25 @@ pub(crate) fn convert_array_return(
             let unpack = super::structs::struct_unpack_expr(context, name);
             format!("{}.toValues().map(v => {}(v))", arr_expr, unpack)
         }
-        TypeMeta::RuntimeClass { name, .. } if known_types.contains(name) => {
+        TypeMeta::RuntimeClass {
+            namespace, name, ..
+        } if known_types.contains(name) => {
             let r = resolve_type_name(name, deferred);
-            format!(
-                "{}.toValues().map(v => v.isNull() ? null : {}._fromNative(v))",
-                arr_expr, r
-            )
+            if context.is_unsealed_runtime_class(namespace, name) {
+                let full_lit =
+                    serde_json::to_string(&context.runtime_class_full_name(namespace, name))
+                        .expect("runtime class full name");
+                let project_cls = ref_marker("projectOwnedClass");
+                format!(
+                    "{}.toValues().map(v => {}(v, {}, {}))",
+                    arr_expr, project_cls, full_lit, r
+                )
+            } else {
+                format!(
+                    "{}.toValues().map(v => v.isNull() ? null : {}._fromNative(v))",
+                    arr_expr, r
+                )
+            }
         }
         TypeMeta::Interface { name, .. } if known_types.contains(name) => {
             let r = resolve_type_name(name, deferred);
@@ -1168,7 +1249,15 @@ pub(crate) fn convert_array_return(
                 format!("{}.toValues().map(v => v.isNull() ? null : v)", arr_expr)
             }
         }
-        TypeMeta::Object | TypeMeta::RuntimeClass { .. } | TypeMeta::Interface { .. } => {
+        TypeMeta::Object => {
+            if context.raw_object_returns() {
+                format!("{}.toValues().map(v => v.isNull() ? null : v)", arr_expr)
+            } else {
+                let project_obj = ref_marker("projectOwnedObject");
+                format!("{}.toValues().map(v => {}(v))", arr_expr, project_obj)
+            }
+        }
+        TypeMeta::RuntimeClass { .. } | TypeMeta::Interface { .. } => {
             format!("{}.toValues().map(v => v.isNull() ? null : v)", arr_expr)
         }
         _ => format!("{}.toValues()", arr_expr),
@@ -1183,6 +1272,48 @@ pub(crate) fn convert_return(
     known_types: &HashSet<String>,
     deferred: &HashSet<String>,
 ) -> String {
+    convert_return_impl(
+        context,
+        expr,
+        return_type,
+        is_async,
+        known_types,
+        deferred,
+        true,
+    )
+}
+
+/// Like `convert_return`, but leaves the source `DynWinRtValue` handle
+/// unreleased when projecting `Object` or unsealed runtime-class values.
+/// Used inside `projectDelegateValues` (`own(...)`), which already owns
+/// single-release and rollback responsibility for the carrier slot.
+pub(crate) fn convert_return_borrowed(
+    context: &JavaScriptProjectionContext,
+    expr: &str,
+    return_type: Option<&TypeMeta>,
+    known_types: &HashSet<String>,
+    deferred: &HashSet<String>,
+) -> String {
+    convert_return_impl(
+        context,
+        expr,
+        return_type,
+        false,
+        known_types,
+        deferred,
+        false,
+    )
+}
+
+fn convert_return_impl(
+    context: &JavaScriptProjectionContext,
+    expr: &str,
+    return_type: Option<&TypeMeta>,
+    is_async: bool,
+    known_types: &HashSet<String>,
+    deferred: &HashSet<String>,
+    release_source: bool,
+) -> String {
     if is_async {
         let inner_type = match return_type {
             Some(TypeMeta::AsyncOperation(inner)) => Some(inner.as_ref()),
@@ -1190,7 +1321,15 @@ pub(crate) fn convert_return(
             _ => None,
         };
         let awaited = format!("(await {}.toPromise())", expr);
-        return convert_return(context, &awaited, inner_type, false, known_types, deferred);
+        return convert_return_impl(
+            context,
+            &awaited,
+            inner_type,
+            false,
+            known_types,
+            deferred,
+            release_source,
+        );
     }
     match return_type {
         Some(TypeMeta::String) | Some(TypeMeta::Guid) => format!("{}.toString()", expr),
@@ -1220,16 +1359,47 @@ pub(crate) fn convert_return(
             let wrapper = resolve_type_name(&concrete, deferred);
             unwrap_nullable_reference_return(expr, &wrapper)
         }
-        Some(TypeMeta::RuntimeClass { name, .. }) if known_types.contains(name) => {
+        Some(TypeMeta::RuntimeClass {
+            namespace, name, ..
+        }) if known_types.contains(name) => {
             let r = resolve_type_name(name, deferred);
-            wrap_nullable_class_return(expr, &r)
+            if context.is_unsealed_runtime_class(namespace, name) {
+                let full_lit =
+                    serde_json::to_string(&context.runtime_class_full_name(namespace, name))
+                        .expect("runtime class full name");
+                let helper = if release_source {
+                    "projectOwnedClass"
+                } else {
+                    "projectBorrowedClass"
+                };
+                format!("{}({}, {}, {})", ref_marker(helper), expr, full_lit, r)
+            } else if release_source {
+                wrap_nullable_class_return(expr, &r)
+            } else {
+                format!(
+                    "((v) => v.isNull() ? null : {}._fromNativeBorrowed(v))({})",
+                    r, expr
+                )
+            }
         }
         Some(TypeMeta::Struct { name, .. }) if name == "HResult" => format!("{}.toNumber()", expr),
         Some(TypeMeta::Struct { name, .. }) => {
             let unpack = super::structs::struct_unpack_expr(context, name);
             format!("{}({})", unpack, expr)
         }
-        Some(TypeMeta::Object | TypeMeta::Delegate { .. }) => unwrap_nullable_return(expr),
+        Some(TypeMeta::Object) => {
+            if context.raw_object_returns() {
+                unwrap_nullable_return(expr)
+            } else {
+                let helper = if release_source {
+                    "projectOwnedObject"
+                } else {
+                    "projectBorrowedObject"
+                };
+                format!("{}({})", ref_marker(helper), expr)
+            }
+        }
+        Some(TypeMeta::Delegate { .. }) => unwrap_nullable_return(expr),
         Some(TypeMeta::Interface { name, .. }) if known_types.contains(name) => {
             let r = resolve_type_name(name, deferred);
             wrap_nullable_interface_return(expr, &r)

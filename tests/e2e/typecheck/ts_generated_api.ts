@@ -8,11 +8,13 @@ import {
     DynWinRtDelegate,
     DynWinRtImplementationHandle,
     DynWinRtMethodSig,
+    DynWinRtObject,
     DynWinRtStruct,
     DynWinRtType,
     DynWinRtValue,
     PropertyType,
     WinGuid,
+    WinRtObject,
     dateToWinrtDateTime,
     msToWinrtTimeSpan,
     objectValueView,
@@ -208,6 +210,11 @@ function checkStructsAndEnums(raw: DynWinRtValue): void {
     const completion: HttpCompletionOption = HttpCompletionOption.ResponseContentRead;
     const deviceClass: DeviceClass = DeviceClass.All;
     const nodeType: NodeType = NodeType.ElementNode;
+    const dayName: string = DayOfWeek[dayOfWeek];
+    const nodeTypeName: string = NodeType[nodeType];
+    // @ts-expect-error Invalid enum value is rejected by exact literal reverse keys.
+    const invalidDayName = DayOfWeek[9999];
+    void [dayName, nodeTypeName, invalidDayName];
     const fileAttrs: FileAttributes = FileAttributes.ReadOnly | FileAttributes.Archive;
     const maskedAttrs: FileAttributes = fileAttrs & ~FileAttributes.ReadOnly;
 
@@ -293,13 +300,24 @@ function checkCollections(
     }
 
     const boxedCount: DynWinRtValue = toWinrtObject(42, PropertyType.Int32);
+    const boxedUnboxed = boxedCount.unbox();
+    const boxedPreserved = boxedCount.unbox({ preserveType: true });
+    const boxedRuntimeName: string | null = boxedCount.getRuntimeClassName();
+    void [boxedUnboxed, boxedPreserved, boxedRuntimeName];
     const chainedSet: ValueSet = valueSet.set('count', boxedCount);
     valueSet.set('nullKey', null);
     valueSet.set('self', notifFromMap);
-    // @ts-expect-error Raw JS primitives are not valid WinRT Object inputs; box explicitly with toWinrtObject().
+    valueSet.set('autoString', 'hello');
+    valueSet.set('autoBool', true);
+    valueSet.set('autoInts', new Int32Array([1, 2, 3]));
+    // @ts-expect-error Plain JS numbers are rejected on WinRT Object inputs; box explicitly with toWinrtObject().
     valueSet.set('badNumber', 42);
-    // @ts-expect-error Raw JS strings are not valid WinRT Object inputs; box explicitly with toWinrtObject().
-    valueSet.set('badString', 'hello');
+    // @ts-expect-error Plain JS bigints are rejected on WinRT Object inputs; box explicitly with toWinrtObject().
+    valueSet.set('badBigInt', 42n);
+    // @ts-expect-error Plain unbranded objects are rejected on WinRT Object inputs.
+    valueSet.set('badObj', {});
+    const autoProjectedNotif = valueSet.get('self') as NotificationData;
+    void autoProjectedNotif;
     const objView = objectValueView(valueSet);
     objView.set('title', 'ready');
     objView.set('port', 8080, PropertyType.UInt32);
@@ -310,7 +328,7 @@ function checkCollections(
     const deletedCount: boolean = valueSet.delete('count');
     for (const [k, v] of valueSet) {
         const key: string = k;
-        const val: DynWinRtValue | null = v;
+        const val: WinRtObject | DynWinRtValue | null = v;
         void [key, val];
     }
     const unsubscribe = valueSet.onMapChanged((...args) => {
@@ -483,15 +501,17 @@ function checkXmlAndLifetimeScope(doc: XmlDocument, settings: XmlLoadSettings, r
     const scope: ProjectedLifetimeScope = createProjectedLifetimeScope();
     const disposed: boolean = scope.disposed;
     const projected: Uri = projectAs(raw, Uri);
+    const projectedFrom: Uri = Uri.from(raw);
+    const asWinRtObj: WinRtObject = projected;
+    const asDeprecatedObj: DynWinRtObject = asWinRtObj;
+    void asDeprecatedObj;
     const projectedIface: IStringable = projectAs(raw, IStringable);
     const fromWrapper: IStringable = projectAs(projected, IStringable);
     // @ts-expect-error projectAs rejects non-generated JS classes.
     projectAs(raw, Date);
     // @ts-expect-error projectAs rejects raw primitives.
     projectAs(42, IStringable);
-    releaseProjected(fromWrapper);
-    releaseProjected(projectedIface);
-    releaseProjected(projected);
+    releaseProjected(fromWrapper, projectedIface, null, undefined, projectedFrom, projected, raw);
     scope.dispose();
 
     // @ts-expect-error Scope disposed property is read-only.

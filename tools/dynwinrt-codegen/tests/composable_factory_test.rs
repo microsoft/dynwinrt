@@ -95,8 +95,8 @@ fn composable_factory_returns_public_instance() {
     let dts = render_dts::render(&projected);
 
     assert!(
-        js.contains("Widget._fromNative(_IWidgetFactory.method(6).invokeAll(")
-            && js.contains("])[1])"),
+        js.contains("Widget._fromNative((__get_withOwnedInputs())((_own) => _IWidgetFactory.method(6).invokeAll(")
+            && js.contains("])[1]))"),
         "composable factory must select the final public-instance output:\n{js}"
     );
     assert!(js.contains("static _fromNative(obj)"));
@@ -125,7 +125,7 @@ fn composable_factory_returns_public_instance() {
     assert!(dts.contains("declare class __WidgetComposable extends __WidgetMembers {"));
     assert!(dts.contains("export declare const Widget: typeof __WidgetComposable;"));
     assert!(
-        dts.contains("static createInstance(outer: DynWinRtObjectInput): Widget.Composable;"),
+        dts.contains("static createInstance(outer: WinRtAutoBoxable): Widget.Composable;"),
         "factory declaration must return the composable runtime class:\n{dts}"
     );
 
@@ -304,7 +304,7 @@ fn composable_factory_returns_public_instance() {
     );
     assert!(
         protected_dts
-            .contains("static createInstance(outer: DynWinRtObjectInput): Widget.Composable;")
+            .contains("static createInstance(outer: WinRtAutoBoxable): Widget.Composable;")
     );
 
     let protected_py = common::generate_class(
@@ -3706,9 +3706,10 @@ export declare class DynWinRtValue {
   private constructor();
   release(): void;
 }
-export interface DynWinRtObject {
+export interface WinRtObject {
   readonly _obj: DynWinRtValue;
 }
+export type DynWinRtObject = WinRtObject;
 "#,
     )
     .unwrap();
