@@ -316,7 +316,9 @@ jobs:
             --python-tag py3 --abi-tag none --platform-tag win_amd64
           .\eng\release\python\test_python_codegen_wheel.ps1 -Python (Get-Command python).Source `
             -WheelDirectory artifacts\codegen `
-            -Version '${{ needs.validate.outputs.version }}' -Architecture x64
+            -Version '${{ needs.validate.outputs.version }}' `
+            -PythonPackageVersion '${{ needs.validate.outputs.python_version }}' `
+            -Architecture x64
 
   consume-codegen-arm64:
     if: github.event_name != 'pull_request'
@@ -338,7 +340,9 @@ jobs:
           python -m pip install "packaging>=24,<27" --quiet
           .\eng\release\python\test_python_codegen_wheel.ps1 -Python (Get-Command python).Source `
             -WheelDirectory artifacts\codegen `
-            -Version '${{ needs.validate.outputs.version }}' -Architecture arm64
+            -Version '${{ needs.validate.outputs.version }}' `
+            -PythonPackageVersion '${{ needs.validate.outputs.python_version }}' `
+            -Architecture arm64
 
   consume-runtime-x64:
     needs: [validate, runtime-x64, codegen-x64]
