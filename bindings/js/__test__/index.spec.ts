@@ -650,7 +650,11 @@ test('raw aggregate descriptors expose validated struct and closed by-value unio
   const union = DynComRawUnionLayout.fromDescriptor(unionDescriptor)
   t.is(union.qualifiedName, 'Tests.JsRawUnion')
   t.truthy(union.pointerType())
-  t.truthy(union.byValueType())
+  if (process.arch === 'arm64') {
+    t.throws(() => union.byValueType(), { message: /Raw ARM64 by-value unions are compile-validated but disabled/ })
+  } else {
+    t.truthy(union.byValueType())
+  }
   const unionBytes = Buffer.alloc(8)
   unionBytes.writeBigUInt64LE(42n)
   const unionValue = union.createValue('integer', unionBytes)
@@ -752,11 +756,32 @@ test('raw aggregate capability cannot enter semantic or callback APIs', (t) => {
 
   const raw = DynComRawStructLayout.fromDescriptor(descriptor)
   t.truthy(raw.pointerType())
-  const rawType = raw.byValueType()
+  const rawCallbackType = (() => {
+    if (process.arch === 'arm64') {
+      t.throws(() => raw.byValueType(), { message: /Raw ARM64 by-value unions are compile-validated but disabled/ })
+      const podArchitecture = {
+        size: 8,
+        alignment: 4,
+        fields: [
+          { name: 'first', offset: 0, count: 1, type: { kind: 'u32' } },
+          { name: 'second', offset: 4, count: 1, type: { kind: 'u32' } },
+        ],
+      }
+      return DynComRawStructLayout.fromDescriptor(
+        JSON.stringify({
+          name: 'Tests.JsRawPodCallbackRejected',
+          x86: podArchitecture,
+          x64: podArchitecture,
+          arm64: podArchitecture,
+        }),
+      ).byValueType()
+    }
+    return raw.byValueType()
+  })()
   const callbackInterface = DynCom.registerIUnknownInterface(
     'Tests.IJsRawAggregateCallbackRejected',
     WinGuid.parse('34ce63e7-3f27-47b4-8f5d-e76c22dcb24b'),
-  ).addMethod('Invoke', new DynComMethodSig().addIn(rawType))
+  ).addMethod('Invoke', new DynComMethodSig().addIn(rawCallbackType))
   t.throws(() => DynCom.createIUnknownSink(callbackInterface, () => 0), {
     message: /callback ABI/,
   })
