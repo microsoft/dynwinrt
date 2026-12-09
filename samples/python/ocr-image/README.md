@@ -1,9 +1,10 @@
 # Python OCR image
 
 This sample reads an image with `Windows.Storage`, decodes it with
-`BitmapDecoder`, and recognizes its text with `Windows.Media.Ocr`. It explicitly
-projects the returned content-type stream to `IRandomAccessStream`, so the
-required interface IID is validated before decoding.
+`BitmapDecoder`, and recognizes its text with `Windows.Media.Ocr`. It passes the
+returned `IRandomAccessStreamWithContentType` directly to
+`BitmapDecoder.create_async()`, relying on generated sub-interface acceptance
+without manual `.as_interface(IRandomAccessStream)` casting.
 
 The default run creates a local PNG containing `DYNWINRT OCR 42`, so the sample
 does not require a camera, network access, or external image asset.
@@ -28,5 +29,8 @@ languages.
 After generation, install the generated project into the same interpreter used
 to run the sample: `python -m pip install -e .\generated` (use that interpreter's
 full path when needed). The import remains `generated`; sources now live in
-`generated\src\generated`, not directly in `generated`. When upgrading from
-preview.23 or earlier, regenerate the complete output and reinstall it.
+`generated\src\generated`, not directly in `generated`. This sample requires
+matching `dynwinrt` and `dynwinrt-codegen` builds from this checkout (or
+`>=0.1.0rc25` once published) for generated sub-interface acceptance. When
+upgrading from an earlier preview, regenerate the complete output and reinstall
+it.

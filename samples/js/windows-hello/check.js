@@ -6,13 +6,10 @@ const {
   UserConsentVerifierAvailability,
 } = require('./generated/index.js')
 
-function enumName(values, value) {
-  return Object.entries(values).find(([, candidate]) => candidate === value)?.[0] ?? `Unknown (${value})`
-}
-
 async function main() {
   const availability = await UserConsentVerifier.checkAvailabilityAsync()
-  console.log(`Windows Hello availability: ${enumName(UserConsentVerifierAvailability, availability)}`)
+  const name = UserConsentVerifierAvailability[availability] ?? `Unknown (${availability})`
+  console.log(`Windows Hello availability: ${name}`)
 }
 
 main().catch((error) => {

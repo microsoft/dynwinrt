@@ -20,7 +20,11 @@ if (-not $Architecture) {
 
 Push-Location (Join-Path $repoRoot "bindings\js")
 try {
-    npm install --no-audit --no-fund
+    if (Test-Path -LiteralPath "package-lock.json" -PathType Leaf) {
+        npm ci --no-audit --no-fund
+    } else {
+        npm install --no-audit --no-fund
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "Installing JavaScript runtime dependencies failed with exit code $LASTEXITCODE"
     }

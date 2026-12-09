@@ -2,7 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { initWinappsdk, roInitialize } from "@microsoft/dynwinrt";
+import {
+  RO_INIT_SINGLETHREADED,
+  enterRoApartment,
+  enterWinappsdk,
+} from "@microsoft/dynwinrt";
 import {
   Application,
   ApplicationTheme,
@@ -13,7 +17,6 @@ import {
   Window,
   XamlReader,
   createProjectedLifetimeScope,
-  projectAs,
 } from "#winapp/bindings";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -123,32 +126,10 @@ const WINNING_LINES = [
   [2, 4, 6],
 ];
 
-/**
- * @template {object} T
- * @param {unknown} value
- * @param {{ prototype: T }} type
- * @param {string} description
- * @returns {T}
- */
-function projectRaw(value, type, description) {
-  if (value === null || value === undefined) {
-    throw new Error(`${description} was not created`);
-  }
-  const ownedValue = /** @type {{ release(): void }} */ (value);
-  try {
-    return /** @type {T} */ (
-      projectAs(value, /** @type {{ prototype: object }} */ (type))
-    );
-  } finally {
-    ownedValue.release();
-  }
-}
-
 async function main() {
-  initWinappsdk(2, 3);
-  roInitialize(0);
-
-  const scope = createProjectedLifetimeScope();
+  const winappsdk = enterWinappsdk(2, 3);
+  let apartment;
+  let scope;
   const subscriptions = [];
   const state = {};
   let cleanedUp = false;
@@ -156,16 +137,38 @@ async function main() {
   function cleanup() {
     if (cleanedUp) return;
     cleanedUp = true;
-    for (const unsubscribe of subscriptions.reverse()) {
-      unsubscribe();
+    /** @type {unknown} */
+    let firstError;
+    let hasError = false;
+    const recordError = (/** @type {unknown} */ error) => {
+      if (!hasError) {
+        hasError = true;
+        firstError = error;
+      }
+    };
+    for (const unsubscribe of subscriptions.splice(0).reverse()) {
+      try {
+        unsubscribe();
+      } catch (error) {
+        recordError(error);
+      }
     }
     for (const key of Object.keys(state)) {
       delete state[key];
     }
-    scope.dispose();
+    try {
+      scope?.dispose();
+    } catch (error) {
+      recordError(error);
+    }
+    if (hasError) {
+      throw firstError;
+    }
   }
 
   try {
+    apartment = enterRoApartment(RO_INIT_SINGLETHREADED);
+    scope = createProjectedLifetimeScope();
     await Application.startScheduled(() => {
       const app = Application.create(() => {
         const current = Application.current;
@@ -173,34 +176,35 @@ async function main() {
           throw new Error("Application.current is unavailable");
         }
 
-        const panel = projectRaw(
-          XamlReader.load(XAML),
-          StackPanel,
-          "XAML root",
+        const panel = /** @type {StackPanel} */ (XamlReader.load(XAML));
+        if (!(panel instanceof StackPanel)) {
+          throw new Error("XAML root StackPanel was not created");
+        }
+        const status = /** @type {TextBlock} */ (panel.findName("StatusText"));
+        if (!(status instanceof TextBlock)) {
+          throw new Error("StatusText was not created");
+        }
+        const resetButton = /** @type {Button} */ (
+          panel.findName("ResetButton")
         );
-        const status = projectRaw(
-          panel.findName("StatusText"),
-          TextBlock,
-          "StatusText",
-        );
-        const resetButton = projectRaw(
-          panel.findName("ResetButton"),
-          Button,
-          "ResetButton",
-        );
+        if (!(resetButton instanceof Button)) {
+          throw new Error("ResetButton was not created");
+        }
+        /** @type {Button[]} */
         const cells = [];
+        /** @type {TextBlock[]} */
         const cellText = [];
         for (let index = 0; index < 9; index += 1) {
-          cells.push(
-            projectRaw(panel.findName(`Cell${index}`), Button, `Cell${index}`),
-          );
-          cellText.push(
-            projectRaw(
-              panel.findName(`CellText${index}`),
-              TextBlock,
-              `CellText${index}`,
-            ),
-          );
+          const cell = panel.findName(`Cell${index}`);
+          if (!(cell instanceof Button)) {
+            throw new Error(`Cell${index} was not created`);
+          }
+          const label = panel.findName(`CellText${index}`);
+          if (!(label instanceof TextBlock)) {
+            throw new Error(`CellText${index} was not created`);
+          }
+          cells.push(cell);
+          cellText.push(label);
         }
 
         const board = Array(9).fill("");
@@ -294,7 +298,15 @@ async function main() {
       state.app = app;
     });
   } finally {
-    cleanup();
+    try {
+      cleanup();
+    } finally {
+      try {
+        apartment?.dispose();
+      } finally {
+        winappsdk.dispose();
+      }
+    }
   }
 
   console.log("Exited cleanly");

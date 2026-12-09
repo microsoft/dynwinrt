@@ -36,7 +36,7 @@ export function registerAsyncFile() {
     const fileValue = Type.runtimeClass('Windows.Storage.StorageFile', fileInterface)
     const uriValue = Type.runtimeClass('Windows.Foundation.Uri', Type.interface(WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))
     const folder = Type.interface(WinGuid.parse('72d1cb78-b3ef-4f75-a80b-6fd9dae2944b'))
-    const dataRequested = Type.interface(WinGuid.parse('fef6a824-2fe1-4d07-a35b-b77c50b5f4cc'))
+    const dataRequested = Type.delegate(WinGuid.parse('fef6a824-2fe1-4d07-a35b-b77c50b5f4cc'))
     const thumbnail = Type.interface(WinGuid.parse('33ee3134-1dd6-4e3a-8067-d1c162e8642b'))
     const accessMode = Type.enumType('Windows.Storage.FileAccessMode', ['Read', 'ReadWrite'], [0, 1])
     const collision = Type.enumType('Windows.Storage.NameCollisionOption', ['GenerateUniqueName', 'ReplaceExisting', 'FailIfExists'], [0, 1, 2])
@@ -105,7 +105,7 @@ export function registerPropertyValue() {
     const scalars: [string, Type][] = [
         ['UInt8', Type.u8()], ['Int16', Type.i16()], ['UInt16', Type.u16()],
         ['Int32', Type.i32()], ['UInt32', Type.u32()], ['Int64', Type.i64()], ['UInt64', Type.u64()],
-        ['Single', Type.f32()], ['Double', Type.f64()], ['Char16', Type.u16()],
+        ['Single', Type.f32()], ['Double', Type.f64()], ['Char16', Type.char16()],
         ['Boolean', Type.boolType()], ['String', Type.hstring()], ['Inspectable', Type.object()],
         ['Guid', Type.guidType()],
         ['DateTime', Type.structType('Windows.Foundation.DateTime', [Type.i64()])],
