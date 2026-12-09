@@ -509,7 +509,7 @@ impl Drop for NativeReturn {
             && let Some(AbiValue::Pointer(pointer)) = self.value.take()
         {
             if let Err(error) = unsafe { self.cleanup.run(pointer as usize) } {
-                eprintln!("[dynwinrt] native return cleanup failed: {error}");
+                crate::diagnostics::stderr_ln!("[dynwinrt] native return cleanup failed: {error}");
             }
         }
     }
@@ -527,7 +527,9 @@ impl Drop for NativeOutputs<'_> {
             {
                 let value = std::mem::replace(pointer, std::ptr::null_mut());
                 if let Err(error) = unsafe { self.cleanup[index].run(value as usize) } {
-                    eprintln!("[dynwinrt] native output cleanup failed: {error}");
+                    crate::diagnostics::stderr_ln!(
+                        "[dynwinrt] native output cleanup failed: {error}"
+                    );
                 }
             }
         }

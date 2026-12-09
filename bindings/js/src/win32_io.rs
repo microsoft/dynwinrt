@@ -77,7 +77,9 @@ impl CompletionRelay {
           };
           let status = notification.call(native);
           if !matches!(status, napi::Status::Ok | napi::Status::Closing) {
-            eprintln!("[dynwinrt] OVERLAPPED completion {token} notification failed: {status}");
+            dynwinrt::diagnostics::stderr_ln!(
+              "[dynwinrt] OVERLAPPED completion {token} notification failed: {status}"
+            );
           }
           // Failed notifications retire native storage in ManagedTsfn::call;
           // releasing the handle schedules owner-thread pending-state cleanup.

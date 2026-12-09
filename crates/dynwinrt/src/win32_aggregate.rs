@@ -497,7 +497,7 @@ impl Drop for NativeAggregateBuffer {
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
         if let Err(error) = state.cleanup_raw(&self.layout) {
-            eprintln!(
+            crate::diagnostics::stderr_ln!(
                 "[dynwinrt] native aggregate field cleanup failed: {}",
                 error.message()
             );

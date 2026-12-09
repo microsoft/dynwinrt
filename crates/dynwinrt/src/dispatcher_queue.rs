@@ -25,8 +25,23 @@ impl SystemDispatcherQueueHandle {
     where
         F: Fn() -> windows_core::Result<()> + Send + 'static,
     {
-        self.queue
-            .TryEnqueue(&DispatcherQueueHandler::new(callback))
+        let callback = crate::diagnostics::GuardedDrop::new(
+            callback,
+            "[dynwinrt] panic while releasing a DispatcherQueue callback",
+        );
+        self.queue.TryEnqueue(&DispatcherQueueHandler::new(move || {
+            match crate::diagnostics::catch_ffi_unwind(|| (&*callback)()) {
+                Some(result) => result,
+                None => {
+                    crate::diagnostics::stderr_ln!(
+                        "[dynwinrt] panic in a DispatcherQueue callback"
+                    );
+                    // Windows CoreMessaging fail-fasts with STATUS_FAIL_FAST_EXCEPTION
+                    // (0xC0000602) when a DispatcherQueue callback returns a failing HRESULT.
+                    Ok(())
+                }
+            }
+        }))
     }
 }
 
@@ -106,18 +121,37 @@ impl SystemDispatcherQueue {
     {
         self.remove_shutdown_observers();
 
+        let on_starting = crate::diagnostics::GuardedDrop::new(
+            on_starting,
+            "[dynwinrt] panic while releasing a DispatcherQueue ShutdownStarting callback",
+        );
+        let on_completed = crate::diagnostics::GuardedDrop::new(
+            on_completed,
+            "[dynwinrt] panic while releasing a DispatcherQueue ShutdownCompleted callback",
+        );
+
         let starting_token = self.queue.ShutdownStarting(&TypedEventHandler::<
             DispatcherQueue,
             DispatcherQueueShutdownStartingEventArgs,
         >::new(move |_, _| {
-            on_starting();
+            if crate::diagnostics::catch_ffi_unwind(|| (&*on_starting)()).is_none() {
+                crate::diagnostics::stderr_ln!(
+                    "[dynwinrt] panic in a DispatcherQueue ShutdownStarting callback"
+                );
+            }
+            // Return S_OK even after catching a panic; CoreMessaging fail-fasts on
+            // failing HRESULTs from DispatcherQueue callbacks.
             Ok(())
         }))?;
         match self.queue.ShutdownCompleted(&TypedEventHandler::<
             DispatcherQueue,
             windows_core::IInspectable,
         >::new(move |_, _| {
-            on_completed();
+            if crate::diagnostics::catch_ffi_unwind(|| (&*on_completed)()).is_none() {
+                crate::diagnostics::stderr_ln!(
+                    "[dynwinrt] panic in a DispatcherQueue ShutdownCompleted callback"
+                );
+            }
             Ok(())
         })) {
             Ok(completed_token) => {

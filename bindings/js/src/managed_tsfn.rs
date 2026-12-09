@@ -172,14 +172,14 @@ impl TsfnAsyncContext {
     }
     let async_status = unsafe { sys::napi_async_destroy(env, self.async_context) };
     if async_status != sys::Status::napi_ok {
-      eprintln!(
+      dynwinrt::diagnostics::stderr_ln!(
         "[dynwinrt] managed TSFN async context cleanup failed: {}",
         Status::from(async_status),
       );
     }
     let ref_status = unsafe { sys::napi_delete_reference(env, self.resource_ref) };
     if ref_status != sys::Status::napi_ok {
-      eprintln!(
+      dynwinrt::diagnostics::stderr_ln!(
         "[dynwinrt] managed TSFN async resource cleanup failed: {}",
         Status::from(ref_status),
       );
@@ -240,7 +240,7 @@ impl NativeTsfn {
     }
     let status = unsafe { sys::napi_release_threadsafe_function(raw, mode) };
     if status != sys::Status::napi_ok && status != sys::Status::napi_closing {
-      eprintln!(
+      dynwinrt::diagnostics::stderr_ln!(
         "[dynwinrt] managed TSFN release failed: {}",
         Status::from(status)
       );
@@ -592,77 +592,91 @@ unsafe extern "C" fn finalize_tsfn<T: Send + 'static>(
   finalize_data: *mut c_void,
   finalize_hint: *mut c_void,
 ) {
-  let native = unsafe { Weak::<NativeTsfn>::from_raw(finalize_data.cast()) };
-  if let Some(native) = native.upgrade() {
-    native.raw.store(ptr::null_mut(), Ordering::Release);
+  if dynwinrt::diagnostics::catch_ffi_unwind(|| {
+    let native = unsafe { Weak::<NativeTsfn>::from_raw(finalize_data.cast()) };
+    if let Some(native) = native.upgrade() {
+      native.raw.store(ptr::null_mut(), Ordering::Release);
+    }
+    let mut context = unsafe { Box::<TsfnContext<T>>::from_raw(finalize_hint.cast()) };
+    context.finalize(env);
+  })
+  .is_none()
+  {
+    dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in managed TSFN finalizer");
   }
-  let mut context = unsafe { Box::<TsfnContext<T>>::from_raw(finalize_hint.cast()) };
-  context.finalize(env);
 }
 
 unsafe extern "C" fn invoke_with_undefined_receiver(
   env: sys::napi_env,
   info: sys::napi_callback_info,
 ) -> sys::napi_value {
-  let mut argc = 0usize;
-  if unsafe {
-    sys::napi_get_cb_info(
-      env,
-      info,
-      &mut argc,
-      ptr::null_mut(),
-      ptr::null_mut(),
-      ptr::null_mut(),
-    )
-  } != sys::Status::napi_ok
-    || argc == 0
-  {
-    return ptr::null_mut();
-  }
-  let mut stack_buf = [ptr::null_mut(); 16];
-  let mut heap_buf = Vec::new();
-  let argv_slice: &mut [sys::napi_value] = if argc <= stack_buf.len() {
-    &mut stack_buf[..argc]
-  } else {
-    heap_buf.resize(argc, ptr::null_mut());
-    &mut heap_buf[..argc]
-  };
-  let mut actual_argc = argc;
-  if unsafe {
-    sys::napi_get_cb_info(
-      env,
-      info,
-      &mut actual_argc,
-      argv_slice.as_mut_ptr(),
-      ptr::null_mut(),
-      ptr::null_mut(),
-    )
-  } != sys::Status::napi_ok
-    || actual_argc == 0
-  {
-    return ptr::null_mut();
-  }
-  let mut undefined = ptr::null_mut();
-  if unsafe { sys::napi_get_undefined(env, &mut undefined) } != sys::Status::napi_ok {
-    return ptr::null_mut();
-  }
-  let callback = argv_slice[0];
-  let call_args = &argv_slice[1..actual_argc];
-  let mut result = ptr::null_mut();
-  let status = unsafe {
-    sys::napi_call_function(
-      env,
-      undefined,
-      callback,
-      call_args.len(),
-      call_args.as_ptr(),
-      &mut result,
-    )
-  };
-  if status != sys::Status::napi_ok {
-    return ptr::null_mut();
-  }
-  result
+  dynwinrt::diagnostics::catch_ffi_unwind(|| {
+    let mut argc = 0usize;
+    if unsafe {
+      sys::napi_get_cb_info(
+        env,
+        info,
+        &mut argc,
+        ptr::null_mut(),
+        ptr::null_mut(),
+        ptr::null_mut(),
+      )
+    } != sys::Status::napi_ok
+      || argc == 0
+    {
+      return ptr::null_mut();
+    }
+    let mut stack_buf = [ptr::null_mut(); 16];
+    let mut heap_buf = Vec::new();
+    let argv_slice: &mut [sys::napi_value] = if argc <= stack_buf.len() {
+      &mut stack_buf[..argc]
+    } else {
+      heap_buf.resize(argc, ptr::null_mut());
+      &mut heap_buf[..argc]
+    };
+    let mut actual_argc = argc;
+    if unsafe {
+      sys::napi_get_cb_info(
+        env,
+        info,
+        &mut actual_argc,
+        argv_slice.as_mut_ptr(),
+        ptr::null_mut(),
+        ptr::null_mut(),
+      )
+    } != sys::Status::napi_ok
+      || actual_argc == 0
+    {
+      return ptr::null_mut();
+    }
+    let mut undefined = ptr::null_mut();
+    if unsafe { sys::napi_get_undefined(env, &mut undefined) } != sys::Status::napi_ok {
+      return ptr::null_mut();
+    }
+    let callback = argv_slice[0];
+    let call_args = &argv_slice[1..actual_argc];
+    let mut result = ptr::null_mut();
+    let status = unsafe {
+      sys::napi_call_function(
+        env,
+        undefined,
+        callback,
+        call_args.len(),
+        call_args.as_ptr(),
+        &mut result,
+      )
+    };
+    if status != sys::Status::napi_ok {
+      return ptr::null_mut();
+    }
+    result
+  })
+  .unwrap_or_else(|| {
+    dynwinrt::diagnostics::stderr_ln!(
+      "[dynwinrt] panic in managed TSFN undefined-receiver trampoline"
+    );
+    ptr::null_mut()
+  })
 }
 
 unsafe extern "C" fn call_js<T: Send + 'static>(
@@ -671,133 +685,139 @@ unsafe extern "C" fn call_js<T: Send + 'static>(
   context: *mut c_void,
   data: *mut c_void,
 ) {
-  if data.is_null() {
-    return;
-  }
-  let value = unsafe { *Box::<T>::from_raw(data.cast()) };
-  if env.is_null() {
-    return;
-  }
+  if dynwinrt::diagnostics::catch_ffi_unwind(|| {
+    if data.is_null() {
+      return;
+    }
+    let value = unsafe { *Box::<T>::from_raw(data.cast()) };
+    if env.is_null() {
+      return;
+    }
 
-  let context = unsafe { &*context.cast::<TsfnContext<T>>() };
-  let (mapper, reject_thenable) = match &context.dispatch {
-    Dispatch::Native(dispatch) => {
-      if let Err(error) = dispatch(value, env) {
+    let context = unsafe { &*context.cast::<TsfnContext<T>>() };
+    let (mapper, reject_thenable) = match &context.dispatch {
+      Dispatch::Native(dispatch) => {
+        if let Err(error) = dispatch(value, env) {
+          let error = unsafe { JsError::from(error).into_value(env) };
+          unsafe {
+            sys::napi_fatal_exception(env, error);
+          }
+        }
+        return;
+      }
+      Dispatch::Cleanup => return,
+      Dispatch::JavaScript {
+        mapper,
+        reject_thenable,
+      } if !callback.is_null() => (mapper, *reject_thenable),
+      Dispatch::JavaScript { .. } => return,
+    };
+
+    let args = match mapper(value, env) {
+      Ok(args) => args,
+      Err(error) => {
         let error = unsafe { JsError::from(error).into_value(env) };
         unsafe {
           sys::napi_fatal_exception(env, error);
         }
+        return;
       }
-      return;
-    }
-    Dispatch::Cleanup => return,
-    Dispatch::JavaScript {
-      mapper,
-      reject_thenable,
-    } if !callback.is_null() => (mapper, *reject_thenable),
-    Dispatch::JavaScript { .. } => return,
-  };
+    };
 
-  let args = match mapper(value, env) {
-    Ok(args) => args,
-    Err(error) => {
-      let error = unsafe { JsError::from(error).into_value(env) };
+    let mut result = ptr::null_mut();
+    let status = if let Some(async_ctx) = &context.async_context {
+      let mut receiver = ptr::null_mut();
+      let receiver_status =
+        unsafe { sys::napi_get_reference_value(env, async_ctx.resource_ref, &mut receiver) };
+      let receiver_status = if receiver_status == sys::Status::napi_ok {
+        receiver_status
+      } else {
+        unsafe { sys::napi_get_global(env, &mut receiver) }
+      };
+      if receiver_status != sys::Status::napi_ok {
+        report_callback_status(env, receiver_status);
+        return;
+      }
+      let mut trampoline = ptr::null_mut();
+      let fn_status = unsafe {
+        sys::napi_create_function(
+          env,
+          ptr::null(),
+          0,
+          Some(invoke_with_undefined_receiver),
+          ptr::null_mut(),
+          &mut trampoline,
+        )
+      };
+      if fn_status != sys::Status::napi_ok {
+        report_callback_status(env, fn_status);
+        return;
+      }
+      let mut wrapped_args = Vec::with_capacity(args.len() + 1);
+      wrapped_args.push(callback);
+      wrapped_args.extend(args);
       unsafe {
-        sys::napi_fatal_exception(env, error);
+        sys::napi_make_callback(
+          env,
+          async_ctx.async_context,
+          receiver,
+          trampoline,
+          wrapped_args.len(),
+          wrapped_args.as_ptr(),
+          &mut result,
+        )
       }
-      return;
-    }
-  };
-
-  let mut result = ptr::null_mut();
-  let status = if let Some(async_ctx) = &context.async_context {
-    let mut receiver = ptr::null_mut();
-    let receiver_status =
-      unsafe { sys::napi_get_reference_value(env, async_ctx.resource_ref, &mut receiver) };
-    let receiver_status = if receiver_status == sys::Status::napi_ok {
-      receiver_status
     } else {
-      unsafe { sys::napi_get_global(env, &mut receiver) }
+      let mut receiver = ptr::null_mut();
+      let receiver_status = unsafe { sys::napi_get_undefined(env, &mut receiver) };
+      if receiver_status != sys::Status::napi_ok {
+        report_callback_status(env, receiver_status);
+        return;
+      }
+      unsafe {
+        sys::napi_call_function(
+          env,
+          receiver,
+          callback,
+          args.len(),
+          args.as_ptr(),
+          &mut result,
+        )
+      }
     };
-    if receiver_status != sys::Status::napi_ok {
-      report_callback_status(env, receiver_status);
-      return;
-    }
-    let mut trampoline = ptr::null_mut();
-    let fn_status = unsafe {
-      sys::napi_create_function(
+    if status != sys::Status::napi_ok {
+      report_callback_status(env, status);
+    } else if let Some(label) = reject_thenable {
+      if let Err(error) = crate::winrt_implementation::reject_promise_or_thenable(
         env,
-        ptr::null(),
-        0,
-        Some(invoke_with_undefined_receiver),
-        ptr::null_mut(),
-        &mut trampoline,
-      )
-    };
-    if fn_status != sys::Status::napi_ok {
-      report_callback_status(env, fn_status);
-      return;
-    }
-    let mut wrapped_args = Vec::with_capacity(args.len() + 1);
-    wrapped_args.push(callback);
-    wrapped_args.extend(args);
-    unsafe {
-      sys::napi_make_callback(
-        env,
-        async_ctx.async_context,
-        receiver,
-        trampoline,
-        wrapped_args.len(),
-        wrapped_args.as_ptr(),
-        &mut result,
-      )
-    }
-  } else {
-    let mut receiver = ptr::null_mut();
-    let receiver_status = unsafe { sys::napi_get_undefined(env, &mut receiver) };
-    if receiver_status != sys::Status::napi_ok {
-      report_callback_status(env, receiver_status);
-      return;
-    }
-    unsafe {
-      sys::napi_call_function(
-        env,
-        receiver,
-        callback,
-        args.len(),
-        args.as_ptr(),
-        &mut result,
-      )
-    }
-  };
-  if status != sys::Status::napi_ok {
-    report_callback_status(env, status);
-  } else if let Some(label) = reject_thenable {
-    if let Err(error) = crate::winrt_implementation::reject_promise_or_thenable(
-      env,
-      result,
-      &format!("{label} handlers"),
-      "synchronously",
-    ) {
-      let mut pending = false;
-      if unsafe { sys::napi_is_exception_pending(env, &mut pending) } == sys::Status::napi_ok
-        && pending
-      {
-        let mut exception = ptr::null_mut();
-        if unsafe { sys::napi_get_and_clear_last_exception(env, &mut exception) }
-          == sys::Status::napi_ok
+        result,
+        &format!("{label} handlers"),
+        "synchronously",
+      ) {
+        let mut pending = false;
+        if unsafe { sys::napi_is_exception_pending(env, &mut pending) } == sys::Status::napi_ok
+          && pending
         {
+          let mut exception = ptr::null_mut();
+          if unsafe { sys::napi_get_and_clear_last_exception(env, &mut exception) }
+            == sys::Status::napi_ok
+          {
+            unsafe {
+              sys::napi_fatal_exception(env, exception);
+            }
+          }
+        } else {
+          let js_error = unsafe { JsError::from(error).into_value(env) };
           unsafe {
-            sys::napi_fatal_exception(env, exception);
+            sys::napi_fatal_exception(env, js_error);
           }
         }
-      } else {
-        let js_error = unsafe { JsError::from(error).into_value(env) };
-        unsafe {
-          sys::napi_fatal_exception(env, js_error);
-        }
       }
     }
+  })
+  .is_none()
+  {
+    dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in managed TSFN call_js callback");
   }
 }
 
@@ -820,7 +840,7 @@ fn report_callback_status(env: sys::napi_env, status: sys::napi_status) {
   if status == sys::Status::napi_pending_exception {
     return;
   }
-  eprintln!(
+  dynwinrt::diagnostics::stderr_ln!(
     "[dynwinrt] managed TSFN callback failed: {}",
     Status::from(status)
   );

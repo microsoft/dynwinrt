@@ -500,7 +500,10 @@ fn create_com_object_core(
           if let Some(control) = weak_control.upgrade() {
             control.record_error(failure.message.clone());
           }
-          eprintln!("[dynwinrt] COM sink callback failed: {}", failure.message);
+          dynwinrt::diagnostics::stderr_ln!(
+            "[dynwinrt] COM sink callback failed: {}",
+            failure.message
+          );
           dynwinrt::com::SinkCallbackResult::hresult(failure.hresult)
         })
       });

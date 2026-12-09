@@ -4,7 +4,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use core::ffi::c_void;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use windows::Win32::System::Com::CoTaskMemAlloc;
 use windows_core::{GUID, HRESULT, IInspectable, IUnknown, Interface};
@@ -34,8 +33,8 @@ struct ElementFactoryVtbl {
 struct DynamicElementFactory {
     vtable: *const ElementFactoryVtbl,
     ref_count: windows_core::imp::RefCount,
-    get_element: ElementFactoryGetCallback,
-    recycle_element: ElementFactoryRecycleCallback,
+    get_element: crate::diagnostics::GuardedDrop<ElementFactoryGetCallback>,
+    recycle_element: crate::diagnostics::GuardedDrop<ElementFactoryRecycleCallback>,
 }
 
 unsafe impl Send for DynamicElementFactory {}
@@ -64,14 +63,25 @@ impl DynamicElementFactory {
         let factory = Box::new(Self {
             vtable: &Self::VTBL,
             ref_count: windows_core::imp::RefCount::new(1),
-            get_element,
-            recycle_element,
+            get_element: crate::diagnostics::GuardedDrop::new(
+                get_element,
+                "[dynwinrt] panic while releasing an IElementFactory::GetElement callback",
+            ),
+            recycle_element: crate::diagnostics::GuardedDrop::new(
+                recycle_element,
+                "[dynwinrt] panic while releasing an IElementFactory::RecycleElement callback",
+            ),
         });
         unsafe { IUnknown::from_raw(Box::into_raw(factory) as *mut c_void) }
     }
 
     unsafe fn from_ptr(this: *mut c_void) -> &'static Self {
         &*(this as *const Self)
+    }
+
+    unsafe fn pin(this: *mut c_void) -> IUnknown {
+        Self::add_ref(this);
+        IUnknown::from_raw(this)
     }
 
     unsafe extern "system" fn query_interface(
@@ -110,7 +120,10 @@ impl DynamicElementFactory {
         let factory = Self::from_ptr(this);
         let remaining = factory.ref_count.release();
         if remaining == 0 {
-            drop(Box::from_raw(this as *mut Self));
+            crate::diagnostics::drop_ffi_unwind(
+                Box::from_raw(this as *mut Self),
+                "[dynwinrt] panic while releasing an IElementFactory callback",
+            );
         }
         remaining
     }
@@ -166,21 +179,28 @@ impl DynamicElementFactory {
         args: *mut c_void,
         result: *mut *mut c_void,
     ) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         *result = std::ptr::null_mut();
 
+        let _pin = Self::pin(this);
         let factory = Self::from_ptr(this);
         let argument = match Self::wrap_argument(args) {
             Ok(value) => value,
             Err(error) => return error,
         };
-        let callback_result = catch_unwind(AssertUnwindSafe(|| (factory.get_element)(&argument)));
+        let callback_result =
+            crate::diagnostics::catch_ffi_unwind(|| (&*factory.get_element)(&argument));
         let value = match callback_result {
-            Ok(Ok(value)) => value,
-            Ok(Err(error)) => return error,
-            Err(_) => return E_FAIL,
+            Some(Ok(value)) => value,
+            Some(Err(error)) => return error,
+            None => {
+                crate::diagnostics::stderr_ln!(
+                    "[dynwinrt] panic in IElementFactory::GetElement callback"
+                );
+                return E_FAIL;
+            }
         };
 
         let WinRTValue::Object(element) = value else {
@@ -190,14 +210,23 @@ impl DynamicElementFactory {
     }
 
     unsafe extern "system" fn recycle_element(this: *mut c_void, args: *mut c_void) -> HRESULT {
+        if this.is_null() {
+            return E_POINTER;
+        }
+        let _pin = Self::pin(this);
         let factory = Self::from_ptr(this);
         let argument = match Self::wrap_argument(args) {
             Ok(value) => value,
             Err(error) => return error,
         };
-        match catch_unwind(AssertUnwindSafe(|| (factory.recycle_element)(&argument))) {
-            Ok(result) => result,
-            Err(_) => E_FAIL,
+        match crate::diagnostics::catch_ffi_unwind(|| (&*factory.recycle_element)(&argument)) {
+            Some(result) => result,
+            None => {
+                crate::diagnostics::stderr_ln!(
+                    "[dynwinrt] panic in IElementFactory::RecycleElement callback"
+                );
+                E_FAIL
+            }
         }
     }
 }

@@ -83,7 +83,7 @@ pub(crate) fn create_direct_callback_resources(
       }
       let async_status = unsafe { napi::sys::napi_async_destroy(env, async_context) };
       if async_status != napi::sys::Status::napi_ok {
-        eprintln!(
+        dynwinrt::diagnostics::stderr_ln!(
           "[dynwinrt] callback async context cleanup failed: {}",
           napi::Status::from(async_status)
         );
@@ -91,7 +91,7 @@ pub(crate) fn create_direct_callback_resources(
       for reference in [callback_ref, resource_ref] {
         let status = unsafe { napi::sys::napi_delete_reference(env, reference) };
         if status != napi::sys::Status::napi_ok {
-          eprintln!(
+          dynwinrt::diagnostics::stderr_ln!(
             "[dynwinrt] callback reference cleanup failed: {}",
             napi::Status::from(status)
           );
@@ -139,7 +139,7 @@ impl CallbackHandleScope {
 impl Drop for CallbackHandleScope {
   fn drop(&mut self) {
     if let Err(error) = self.close() {
-      eprintln!("[dynwinrt] callback handle scope cleanup failed: {error}");
+      dynwinrt::diagnostics::stderr_ln!("[dynwinrt] callback handle scope cleanup failed: {error}");
     }
   }
 }

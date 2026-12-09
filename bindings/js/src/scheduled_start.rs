@@ -220,56 +220,64 @@ unsafe extern "C" fn capture_promise_resolvers(
   env: napi::sys::napi_env,
   info: napi::sys::napi_callback_info,
 ) -> napi::sys::napi_value {
-  let mut argc = 2usize;
-  let mut argv = [std::ptr::null_mut(); 2];
-  let mut data = std::ptr::null_mut();
-  let status = unsafe {
-    napi::sys::napi_get_cb_info(
-      env,
-      info,
-      &mut argc,
-      argv.as_mut_ptr(),
-      std::ptr::null_mut(),
-      &mut data,
-    )
-  };
-  if status == napi::sys::Status::napi_ok && argc >= 2 && !data.is_null() {
-    let capture = unsafe { &mut *data.cast::<ResolverCapture>() };
-    if capture.active {
-      // Create persistent napi_refs while argv[0]/argv[1] are still alive in
-      // this callback's HandleScope.
-      capture.active = false;
-      let mut resolve_type = napi::sys::ValueType::napi_undefined;
-      let mut reject_type = napi::sys::ValueType::napi_undefined;
-      let types_ok = unsafe {
-        napi::sys::napi_typeof(env, argv[0], &mut resolve_type) == napi::sys::Status::napi_ok
-          && napi::sys::napi_typeof(env, argv[1], &mut reject_type) == napi::sys::Status::napi_ok
-          && resolve_type == napi::sys::ValueType::napi_function
-          && reject_type == napi::sys::ValueType::napi_function
-      };
-      if types_ok {
-        let mut resolve_ref = std::ptr::null_mut();
-        let mut reject_ref = std::ptr::null_mut();
-        if unsafe { napi::sys::napi_create_reference(env, argv[0], 1, &mut resolve_ref) }
-          == napi::sys::Status::napi_ok
-        {
-          if unsafe { napi::sys::napi_create_reference(env, argv[1], 1, &mut reject_ref) }
+  dynwinrt::diagnostics::catch_ffi_unwind(|| {
+    let mut argc = 2usize;
+    let mut argv = [std::ptr::null_mut(); 2];
+    let mut data = std::ptr::null_mut();
+    let status = unsafe {
+      napi::sys::napi_get_cb_info(
+        env,
+        info,
+        &mut argc,
+        argv.as_mut_ptr(),
+        std::ptr::null_mut(),
+        &mut data,
+      )
+    };
+    if status == napi::sys::Status::napi_ok && argc >= 2 && !data.is_null() {
+      let capture = unsafe { &mut *data.cast::<ResolverCapture>() };
+      if capture.active {
+        // Create persistent napi_refs while argv[0]/argv[1] are still alive in
+        // this callback's HandleScope.
+        capture.active = false;
+        let mut resolve_type = napi::sys::ValueType::napi_undefined;
+        let mut reject_type = napi::sys::ValueType::napi_undefined;
+        let types_ok = unsafe {
+          napi::sys::napi_typeof(env, argv[0], &mut resolve_type) == napi::sys::Status::napi_ok
+            && napi::sys::napi_typeof(env, argv[1], &mut reject_type) == napi::sys::Status::napi_ok
+            && resolve_type == napi::sys::ValueType::napi_function
+            && reject_type == napi::sys::ValueType::napi_function
+        };
+        if types_ok {
+          let mut resolve_ref = std::ptr::null_mut();
+          let mut reject_ref = std::ptr::null_mut();
+          if unsafe { napi::sys::napi_create_reference(env, argv[0], 1, &mut resolve_ref) }
             == napi::sys::Status::napi_ok
           {
-            capture.resolve_ref = resolve_ref;
-            capture.reject_ref = reject_ref;
-          } else {
-            unsafe {
-              let _ = napi::sys::napi_delete_reference(env, resolve_ref);
+            if unsafe { napi::sys::napi_create_reference(env, argv[1], 1, &mut reject_ref) }
+              == napi::sys::Status::napi_ok
+            {
+              capture.resolve_ref = resolve_ref;
+              capture.reject_ref = reject_ref;
+            } else {
+              unsafe {
+                let _ = napi::sys::napi_delete_reference(env, resolve_ref);
+              }
             }
           }
         }
       }
     }
-  }
-  let mut undefined = std::ptr::null_mut();
-  let _ = unsafe { napi::sys::napi_get_undefined(env, &mut undefined) };
-  undefined
+    let mut undefined = std::ptr::null_mut();
+    let _ = unsafe { napi::sys::napi_get_undefined(env, &mut undefined) };
+    undefined
+  })
+  .unwrap_or_else(|| {
+    dynwinrt::diagnostics::stderr_ln!(
+      "[dynwinrt] panic in scheduled WinUI Start resolver capture callback"
+    );
+    std::ptr::null_mut()
+  })
 }
 
 unsafe extern "C" fn finalize_resolver_capture(
@@ -277,18 +285,26 @@ unsafe extern "C" fn finalize_resolver_capture(
   finalize_data: *mut std::ffi::c_void,
   _finalize_hint: *mut std::ffi::c_void,
 ) {
-  if !finalize_data.is_null() {
-    let capture = unsafe { Box::from_raw(finalize_data.cast::<ResolverCapture>()) };
-    if !env.is_null() {
-      unsafe {
-        if !capture.resolve_ref.is_null() {
-          let _ = napi::sys::napi_delete_reference(env, capture.resolve_ref);
-        }
-        if !capture.reject_ref.is_null() {
-          let _ = napi::sys::napi_delete_reference(env, capture.reject_ref);
+  if dynwinrt::diagnostics::catch_ffi_unwind(|| {
+    if !finalize_data.is_null() {
+      let capture = unsafe { Box::from_raw(finalize_data.cast::<ResolverCapture>()) };
+      if !env.is_null() {
+        unsafe {
+          if !capture.resolve_ref.is_null() {
+            let _ = napi::sys::napi_delete_reference(env, capture.resolve_ref);
+          }
+          if !capture.reject_ref.is_null() {
+            let _ = napi::sys::napi_delete_reference(env, capture.reject_ref);
+          }
         }
       }
     }
+  })
+  .is_none()
+  {
+    dynwinrt::diagnostics::stderr_ln!(
+      "[dynwinrt] panic in scheduled WinUI Start resolver finalizer"
+    );
   }
 }
 
@@ -493,7 +509,9 @@ fn settle_start_promise(
   let mut handle_scope = std::ptr::null_mut();
   let handle_status = unsafe { napi::sys::napi_open_handle_scope(env, &mut handle_scope) };
   if handle_status != napi::sys::Status::napi_ok {
-    eprintln!("[dynwinrt] scheduled WinUI Start handle scope failed: {handle_status:?}");
+    dynwinrt::diagnostics::stderr_ln!(
+      "[dynwinrt] scheduled WinUI Start handle scope failed: {handle_status:?}"
+    );
     cleanup_start_promise(env, &promise);
     return;
   }
@@ -501,7 +519,9 @@ fn settle_start_promise(
   let mut receiver = std::ptr::null_mut();
   let receiver_status = unsafe { napi::sys::napi_get_global(env, &mut receiver) };
   if receiver_status != napi::sys::Status::napi_ok {
-    eprintln!("[dynwinrt] scheduled WinUI Start receiver lookup failed: {receiver_status:?}");
+    dynwinrt::diagnostics::stderr_ln!(
+      "[dynwinrt] scheduled WinUI Start receiver lookup failed: {receiver_status:?}"
+    );
   } else {
     match result {
       Ok(()) => {
@@ -525,7 +545,9 @@ fn settle_start_promise(
           ref_status
         };
         if settle_status != napi::sys::Status::napi_ok {
-          eprintln!("[dynwinrt] scheduled WinUI Start resolution failed: {settle_status:?}");
+          dynwinrt::diagnostics::stderr_ln!(
+            "[dynwinrt] scheduled WinUI Start resolution failed: {settle_status:?}"
+          );
         }
       }
       Err(payload) => {
@@ -554,11 +576,15 @@ fn settle_start_promise(
               )
             };
             if settle_status != napi::sys::Status::napi_ok {
-              eprintln!("[dynwinrt] scheduled WinUI Start rejection failed: {settle_status:?}");
+              dynwinrt::diagnostics::stderr_ln!(
+                "[dynwinrt] scheduled WinUI Start rejection failed: {settle_status:?}"
+              );
             }
           }
           Err(error) => {
-            eprintln!("[dynwinrt] scheduled WinUI Start rejection failed: {error}");
+            dynwinrt::diagnostics::stderr_ln!(
+              "[dynwinrt] scheduled WinUI Start rejection failed: {error}"
+            );
           }
         }
       }
@@ -568,7 +594,9 @@ fn settle_start_promise(
   cleanup_start_promise(env, &promise);
   let close_status = unsafe { napi::sys::napi_close_handle_scope(env, handle_scope) };
   if close_status != napi::sys::Status::napi_ok {
-    eprintln!("[dynwinrt] scheduled WinUI Start handle scope close failed: {close_status:?}");
+    dynwinrt::diagnostics::stderr_ln!(
+      "[dynwinrt] scheduled WinUI Start handle scope close failed: {close_status:?}"
+    );
   }
 }
 
@@ -622,9 +650,11 @@ fn env_can_run_scheduled_start(env: napi::sys::napi_env) -> bool {
 }
 
 unsafe extern "C" fn run_scheduled_start(handle: *mut UvAsyncHandle) {
-  let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+  if dynwinrt::diagnostics::catch_ffi_unwind(|| {
     let Some(functions) = UV_FUNCTIONS.get() else {
-      eprintln!("[dynwinrt] scheduled WinUI Start lost its libuv function table");
+      dynwinrt::diagnostics::stderr_ln!(
+        "[dynwinrt] scheduled WinUI Start lost its libuv function table"
+      );
       return;
     };
     let action = SCHEDULED_STARTS.with(|scheduled| {
@@ -676,13 +706,24 @@ unsafe extern "C" fn run_scheduled_start(handle: *mut UvAsyncHandle) {
       }
     }
     settle_start_promise(invocation.env, invocation.promise, result);
-  }));
+  })
+  .is_none()
+  {
+    dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in scheduled WinUI Start callback");
+  }
 }
 
 unsafe extern "C" fn close_scheduled_start(handle: *mut UvHandle) {
-  let state = SCHEDULED_STARTS.with(|scheduled| scheduled.borrow_mut().remove(&(handle as usize)));
-  if let Some(state) = state {
-    unsafe { dealloc(handle.cast(), state.layout) };
+  if dynwinrt::diagnostics::catch_ffi_unwind(|| {
+    let state =
+      SCHEDULED_STARTS.with(|scheduled| scheduled.borrow_mut().remove(&(handle as usize)));
+    if let Some(state) = state {
+      unsafe { dealloc(handle.cast(), state.layout) };
+    }
+  })
+  .is_none()
+  {
+    dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in scheduled WinUI Start close callback");
   }
 }
 

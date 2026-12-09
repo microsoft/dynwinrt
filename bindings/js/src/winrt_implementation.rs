@@ -77,7 +77,9 @@ fn environment(env: Env) -> napi::Result<Rc<Environment>> {
       .collect::<Vec<_>>();
     for state in states {
       if let Err(error) = state.native.borrow_mut().dispose() {
-        eprintln!("[dynwinrt] WinRT implementation environment cleanup: {error}");
+        dynwinrt::diagnostics::stderr_ln!(
+          "[dynwinrt] WinRT implementation environment cleanup: {error}"
+        );
       }
       #[cfg(feature = "test-hooks")]
       ENV_DISCONNECTS.fetch_add(1, Ordering::Relaxed);
@@ -521,7 +523,7 @@ impl Drop for CallbackHandleScope {
   fn drop(&mut self) {
     // Native catches Rust panics; close the N-API scope during unwinding too.
     if let Err(error) = self.close() {
-      eprintln!("[dynwinrt] WinRT callback handle scope cleanup: {error}");
+      dynwinrt::diagnostics::stderr_ln!("[dynwinrt] WinRT callback handle scope cleanup: {error}");
     }
   }
 }

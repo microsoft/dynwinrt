@@ -5,7 +5,6 @@
 
 use core::ffi::c_void;
 use std::collections::HashMap;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -376,7 +375,7 @@ impl RegisteredXamlType {
         iid: *const GUID,
         result: *mut *mut c_void,
     ) -> HRESULT {
-        match catch_unwind(AssertUnwindSafe(|| {
+        crate::diagnostics::catch_ffi_unwind(|| {
             if iid.is_null() || result.is_null() {
                 return E_POINTER;
             }
@@ -391,27 +390,23 @@ impl RegisteredXamlType {
             } else {
                 E_NOINTERFACE
             }
-        })) {
-            Ok(hr) => hr,
-            Err(_) => E_FAIL,
-        }
+        })
+        .unwrap_or(E_FAIL)
     }
 
     unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
-        catch_unwind(AssertUnwindSafe(|| {
-            Self::from_ptr(this).ref_count.add_ref()
-        }))
-        .unwrap_or(0)
+        crate::diagnostics::catch_ffi_unwind(|| Self::from_ptr(this).ref_count.add_ref())
+            .unwrap_or(0)
     }
 
     unsafe extern "system" fn release(this: *mut c_void) -> u32 {
-        catch_unwind(AssertUnwindSafe(|| {
+        crate::diagnostics::catch_ffi_unwind(|| {
             let remaining = Self::from_ptr(this).ref_count.release();
             if remaining == 0 {
                 drop(Box::from_raw(this as *mut Self));
             }
             remaining
-        }))
+        })
         .unwrap_or(0)
     }
 
@@ -568,7 +563,7 @@ impl RegisteredXamlType {
         this: *mut c_void,
         result: *mut *mut c_void,
     ) -> HRESULT {
-        match catch_unwind(AssertUnwindSafe(|| {
+        crate::diagnostics::catch_ffi_unwind(|| {
             if result.is_null() {
                 return E_POINTER;
             }
@@ -601,10 +596,8 @@ impl RegisteredXamlType {
                 Ok(_) => E_FAIL,
                 Err(error) => error.code(),
             }
-        })) {
-            Ok(hr) => hr,
-            Err(_) => E_FAIL,
-        }
+        })
+        .unwrap_or(E_FAIL)
     }
 
     unsafe extern "system" fn create_from_string(
