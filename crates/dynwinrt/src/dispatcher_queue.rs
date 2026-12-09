@@ -25,8 +25,19 @@ impl SystemDispatcherQueueHandle {
     where
         F: Fn() -> windows_core::Result<()> + Send + 'static,
     {
-        self.queue
-            .TryEnqueue(&DispatcherQueueHandler::new(callback))
+        self.queue.TryEnqueue(&DispatcherQueueHandler::new(
+            move || match std::panic::catch_unwind(std::panic::AssertUnwindSafe(&callback)) {
+                Ok(result) => result,
+                Err(_) => {
+                    crate::diagnostics::stderr_ln!(
+                        "[dynwinrt] panic in a DispatcherQueue callback"
+                    );
+                    Err(windows_core::Error::from_hresult(windows_core::HRESULT(
+                        0x80004005u32 as i32,
+                    )))
+                }
+            },
+        ))
     }
 }
 
@@ -110,14 +121,28 @@ impl SystemDispatcherQueue {
             DispatcherQueue,
             DispatcherQueueShutdownStartingEventArgs,
         >::new(move |_, _| {
-            on_starting();
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&on_starting)).is_err() {
+                crate::diagnostics::stderr_ln!(
+                    "[dynwinrt] panic in a DispatcherQueue ShutdownStarting callback"
+                );
+                return Err(windows_core::Error::from_hresult(windows_core::HRESULT(
+                    0x80004005u32 as i32,
+                )));
+            }
             Ok(())
         }))?;
         match self.queue.ShutdownCompleted(&TypedEventHandler::<
             DispatcherQueue,
             windows_core::IInspectable,
         >::new(move |_, _| {
-            on_completed();
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&on_completed)).is_err() {
+                crate::diagnostics::stderr_ln!(
+                    "[dynwinrt] panic in a DispatcherQueue ShutdownCompleted callback"
+                );
+                return Err(windows_core::Error::from_hresult(windows_core::HRESULT(
+                    0x80004005u32 as i32,
+                )));
+            }
             Ok(())
         })) {
             Ok(completed_token) => {

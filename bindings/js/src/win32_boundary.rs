@@ -103,7 +103,13 @@ pub(crate) trait Carrier: Sized + 'static {
 }
 
 unsafe extern "C" fn finalize<T>(_: sys::napi_env, data: *mut c_void, _: *mut c_void) {
-  drop(unsafe { Box::from_raw(data.cast::<T>()) });
+  if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    drop(unsafe { Box::from_raw(data.cast::<T>()) });
+  }))
+  .is_err()
+  {
+    dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in Win32 boundary finalizer");
+  }
 }
 
 pub(crate) unsafe fn wrap<T: Carrier>(

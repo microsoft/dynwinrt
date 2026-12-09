@@ -61,7 +61,9 @@ pub(crate) unsafe extern "system" fn release<T>(this: *mut c_void) -> u32 {
     let owner = unsafe { Arc::from_raw(this.cast::<T>()) };
     let remaining = Arc::strong_count(&owner) - 1;
     if catch_unwind(AssertUnwindSafe(|| drop(owner))).is_err() {
-        eprintln!("[dynwinrt] Panic while releasing a WinRT implementation reference");
+        crate::diagnostics::stderr_ln!(
+            "[dynwinrt] Panic while releasing a WinRT implementation reference"
+        );
     }
     remaining as u32
 }

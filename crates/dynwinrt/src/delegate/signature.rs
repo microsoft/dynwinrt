@@ -66,7 +66,9 @@ impl Drop for SignatureDelegate {
     fn drop(&mut self) {
         let callback = self.callback.take();
         if catch_unwind(AssertUnwindSafe(|| drop(callback))).is_err() {
-            eprintln!("[dynwinrt] panic while releasing a WinRT delegate callback");
+            crate::diagnostics::stderr_ln!(
+                "[dynwinrt] panic while releasing a WinRT delegate callback"
+            );
         }
     }
 }
@@ -166,7 +168,15 @@ impl SignatureDelegate {
     unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let remaining = unsafe { &*this.cast::<Self>() }.ref_count.release();
         if remaining == 0 {
-            unsafe { drop(Box::from_raw(this.cast::<Self>())) };
+            if catch_unwind(AssertUnwindSafe(|| unsafe {
+                drop(Box::from_raw(this.cast::<Self>()));
+            }))
+            .is_err()
+            {
+                crate::diagnostics::stderr_ln!(
+                    "[dynwinrt] panic while releasing a WinRT delegate callback"
+                );
+            }
         }
         remaining
     }
@@ -214,7 +224,7 @@ impl SignatureDelegate {
             Ok(Ok(())) => status.get(),
             Ok(Err(error)) => error.into(),
             Err(_) => {
-                eprintln!("[dynwinrt] panic in a WinRT delegate callback");
+                crate::diagnostics::stderr_ln!("[dynwinrt] panic in a WinRT delegate callback");
                 E_FAIL
             }
         }

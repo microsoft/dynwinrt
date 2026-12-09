@@ -206,8 +206,14 @@ unsafe extern "C" fn finalize_then_callback_data(
   finalize_data: *mut c_void,
   _finalize_hint: *mut c_void,
 ) {
-  if !finalize_data.is_null() {
-    unsafe { drop(Box::from_raw(finalize_data.cast::<ThenCallbackData>())) };
+  if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    if !finalize_data.is_null() {
+      unsafe { drop(Box::from_raw(finalize_data.cast::<ThenCallbackData>())) };
+    }
+  }))
+  .is_err()
+  {
+    dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in native completion callback finalizer");
   }
 }
 
@@ -267,131 +273,142 @@ unsafe extern "C" fn then_capture_callback(
   env: sys::napi_env,
   info: sys::napi_callback_info,
 ) -> sys::napi_value {
-  let mut undef = ptr::null_mut();
-  let _ = unsafe { sys::napi_get_undefined(env, &mut undef) };
+  std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut undef = ptr::null_mut();
+    let _ = unsafe { sys::napi_get_undefined(env, &mut undef) };
 
-  let mut argc = 2usize;
-  let mut argv = [ptr::null_mut(); 2];
-  let mut data = ptr::null_mut();
-  let cb_status = unsafe {
-    sys::napi_get_cb_info(
-      env,
-      info,
-      &mut argc,
-      argv.as_mut_ptr(),
-      ptr::null_mut(),
-      &mut data,
-    )
-  };
-  if cb_status != sys::Status::napi_ok || argc < 2 || data.is_null() {
-    return undef;
-  }
-  let mut t0 = sys::ValueType::napi_undefined;
-  let mut t1 = sys::ValueType::napi_undefined;
-  if unsafe { sys::napi_typeof(env, argv[0], &mut t0) } != sys::Status::napi_ok
-    || unsafe { sys::napi_typeof(env, argv[1], &mut t1) } != sys::Status::napi_ok
-    || t0 != sys::ValueType::napi_function
-    || t1 != sys::ValueType::napi_function
-  {
-    return undef;
-  }
-
-  let cb_data = unsafe { &*data.cast::<ThenCallbackData>() };
-  let Some(state_rc) = cb_data.state.upgrade() else {
-    return undef;
-  };
-  let token = cb_data.token;
-
-  enum Action {
-    None,
-    Deliver {
-      is_resolve: bool,
-      value_ref: sys::napi_ref,
-      resources: DetachedResolverResources,
-    },
-  }
-
-  let action = {
-    let mut state = state_rc.borrow_mut();
-    match std::mem::replace(&mut state.phase, ResolverPhase::Done) {
-      ResolverPhase::WaitingForCapture {
-        pending: Some(outcome),
-      } => {
-        let state_env = std::mem::replace(&mut state.env, ptr::null_mut());
-        let resource_ref = std::mem::replace(&mut state.resource_ref, ptr::null_mut());
-        let async_context = std::mem::replace(&mut state.async_context, ptr::null_mut());
-        Action::Deliver {
-          is_resolve: outcome.is_resolve,
-          value_ref: outcome.value_ref,
-          resources: DetachedResolverResources {
-            env: state_env,
-            resource_ref,
-            async_context,
-            refs: [outcome.value_ref, ptr::null_mut()],
-          },
-        }
-      }
-      ResolverPhase::WaitingForCapture { pending: None } => {
-        let mut resolve_ref = ptr::null_mut();
-        let mut reject_ref = ptr::null_mut();
-        let s0 = unsafe { sys::napi_create_reference(env, argv[0], 1, &mut resolve_ref) };
-        let s1 = if s0 == sys::Status::napi_ok {
-          unsafe { sys::napi_create_reference(env, argv[1], 1, &mut reject_ref) }
-        } else {
-          s0
-        };
-        if s0 == sys::Status::napi_ok && s1 == sys::Status::napi_ok {
-          state.phase = ResolverPhase::Captured {
-            resolve_ref,
-            reject_ref,
-          };
-        } else {
-          if !resolve_ref.is_null() {
-            let _ = unsafe { sys::napi_delete_reference(env, resolve_ref) };
-          }
-          if !reject_ref.is_null() {
-            let _ = unsafe { sys::napi_delete_reference(env, reject_ref) };
-          }
-          state.abandon();
-        }
-        Action::None
-      }
-      other => {
-        state.phase = other;
-        Action::None
-      }
-    }
-  };
-
-  if let Action::Deliver {
-    is_resolve,
-    value_ref,
-    resources,
-  } = action
-  {
-    // Remove from OwnerEnv before invoking JS so continuations can reenter OWNERS.
-    OWNERS.with(|owners| {
-      if let Some(owner) = owners.borrow_mut().get_mut(&(env as usize)) {
-        owner.delivering_microtasks.remove(&token);
-      }
-    });
-    let mut val = ptr::null_mut();
-    if unsafe { sys::napi_get_reference_value(env, value_ref, &mut val) } == sys::Status::napi_ok {
-      let resolver_fn = if is_resolve { argv[0] } else { argv[1] };
-      if let Err(error) = invoke_resolver_fn(
+    let mut argc = 2usize;
+    let mut argv = [ptr::null_mut(); 2];
+    let mut data = ptr::null_mut();
+    let cb_status = unsafe {
+      sys::napi_get_cb_info(
         env,
-        resources.resource_ref,
-        resources.async_context,
-        resolver_fn,
-        val,
-      ) {
-        eprintln!("[dynwinrt] native completion microtask settlement failed: {error}");
-      }
+        info,
+        &mut argc,
+        argv.as_mut_ptr(),
+        ptr::null_mut(),
+        &mut data,
+      )
+    };
+    if cb_status != sys::Status::napi_ok || argc < 2 || data.is_null() {
+      return undef;
     }
-    drop(resources);
-  }
+    let mut t0 = sys::ValueType::napi_undefined;
+    let mut t1 = sys::ValueType::napi_undefined;
+    if unsafe { sys::napi_typeof(env, argv[0], &mut t0) } != sys::Status::napi_ok
+      || unsafe { sys::napi_typeof(env, argv[1], &mut t1) } != sys::Status::napi_ok
+      || t0 != sys::ValueType::napi_function
+      || t1 != sys::ValueType::napi_function
+    {
+      return undef;
+    }
 
-  undef
+    let cb_data = unsafe { &*data.cast::<ThenCallbackData>() };
+    let Some(state_rc) = cb_data.state.upgrade() else {
+      return undef;
+    };
+    let token = cb_data.token;
+
+    enum Action {
+      None,
+      Deliver {
+        is_resolve: bool,
+        value_ref: sys::napi_ref,
+        resources: DetachedResolverResources,
+      },
+    }
+
+    let action = {
+      let mut state = state_rc.borrow_mut();
+      match std::mem::replace(&mut state.phase, ResolverPhase::Done) {
+        ResolverPhase::WaitingForCapture {
+          pending: Some(outcome),
+        } => {
+          let state_env = std::mem::replace(&mut state.env, ptr::null_mut());
+          let resource_ref = std::mem::replace(&mut state.resource_ref, ptr::null_mut());
+          let async_context = std::mem::replace(&mut state.async_context, ptr::null_mut());
+          Action::Deliver {
+            is_resolve: outcome.is_resolve,
+            value_ref: outcome.value_ref,
+            resources: DetachedResolverResources {
+              env: state_env,
+              resource_ref,
+              async_context,
+              refs: [outcome.value_ref, ptr::null_mut()],
+            },
+          }
+        }
+        ResolverPhase::WaitingForCapture { pending: None } => {
+          let mut resolve_ref = ptr::null_mut();
+          let mut reject_ref = ptr::null_mut();
+          let s0 = unsafe { sys::napi_create_reference(env, argv[0], 1, &mut resolve_ref) };
+          let s1 = if s0 == sys::Status::napi_ok {
+            unsafe { sys::napi_create_reference(env, argv[1], 1, &mut reject_ref) }
+          } else {
+            s0
+          };
+          if s0 == sys::Status::napi_ok && s1 == sys::Status::napi_ok {
+            state.phase = ResolverPhase::Captured {
+              resolve_ref,
+              reject_ref,
+            };
+          } else {
+            if !resolve_ref.is_null() {
+              let _ = unsafe { sys::napi_delete_reference(env, resolve_ref) };
+            }
+            if !reject_ref.is_null() {
+              let _ = unsafe { sys::napi_delete_reference(env, reject_ref) };
+            }
+            state.abandon();
+          }
+          Action::None
+        }
+        other => {
+          state.phase = other;
+          Action::None
+        }
+      }
+    };
+
+    if let Action::Deliver {
+      is_resolve,
+      value_ref,
+      resources,
+    } = action
+    {
+      // Remove from OwnerEnv before invoking JS so continuations can reenter OWNERS.
+      OWNERS.with(|owners| {
+        if let Some(owner) = owners.borrow_mut().get_mut(&(env as usize)) {
+          owner.delivering_microtasks.remove(&token);
+        }
+      });
+      let mut val = ptr::null_mut();
+      if unsafe { sys::napi_get_reference_value(env, value_ref, &mut val) } == sys::Status::napi_ok
+      {
+        let resolver_fn = if is_resolve { argv[0] } else { argv[1] };
+        if let Err(error) = invoke_resolver_fn(
+          env,
+          resources.resource_ref,
+          resources.async_context,
+          resolver_fn,
+          val,
+        ) {
+          dynwinrt::diagnostics::stderr_ln!(
+            "[dynwinrt] native completion microtask settlement failed: {error}"
+          );
+        }
+      }
+      drop(resources);
+    }
+
+    undef
+  }))
+  .unwrap_or_else(|_| {
+    dynwinrt::diagnostics::stderr_ln!(
+      "[dynwinrt] panic in native completion then-capture callback"
+    );
+    ptr::null_mut()
+  })
 }
 
 /// RAII handle to a genuine intrinsic `%Promise%` created via `(async (t) => t)`
@@ -1014,7 +1031,9 @@ fn finalized(token: u64, env: sys::napi_env) {
       "Native completion dispatcher closed before delivery",
     );
     if let Err(error) = pending.resolver.reject_error(error) {
-      eprintln!("[dynwinrt] native completion finalization failed: {error}");
+      dynwinrt::diagnostics::stderr_ln!(
+        "[dynwinrt] native completion finalization failed: {error}"
+      );
     }
   }
 }
@@ -1042,7 +1061,7 @@ pub(crate) fn start_with_plan<'env>(
     if result != Status::Ok && result != Status::Closing {
       // Releasing this last handle schedules owner-side finalization, which
       // rejects any still-pending promise rather than leaking a live TSFN.
-      eprintln!("[dynwinrt] native completion enqueue failed: {result}");
+      dynwinrt::diagnostics::stderr_ln!("[dynwinrt] native completion enqueue failed: {result}");
     }
   });
   #[cfg(feature = "test-hooks")]

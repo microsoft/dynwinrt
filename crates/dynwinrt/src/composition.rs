@@ -289,7 +289,9 @@ impl OverrideControl {
     fn record_error(&self, message: String) {
         match self.last_error.lock() {
             Ok(mut slot) => *slot = Some(message),
-            Err(_) => eprintln!("[dynwinrt] WinRT override error state is poisoned: {message}"),
+            Err(_) => crate::diagnostics::stderr_ln!(
+                "[dynwinrt] WinRT override error state is poisoned: {message}"
+            ),
         }
     }
 
@@ -786,8 +788,14 @@ impl Drop for DynamicOuter {
     fn drop(&mut self) {
         match catch_unwind(AssertUnwindSafe(|| self.control.disconnect())) {
             Ok(Ok(())) => {}
-            Ok(Err(err)) => eprintln!("[dynwinrt] Composed outer callback destruction: {err}"),
-            Err(_) => eprintln!("[dynwinrt] Panic while destroying composed outer callbacks"),
+            Ok(Err(err)) => {
+                crate::diagnostics::stderr_ln!(
+                    "[dynwinrt] Composed outer callback destruction: {err}"
+                )
+            }
+            Err(_) => crate::diagnostics::stderr_ln!(
+                "[dynwinrt] Panic while destroying composed outer callbacks"
+            ),
         }
     }
 }

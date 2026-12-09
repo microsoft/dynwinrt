@@ -74,6 +74,11 @@ impl DynamicElementFactory {
         &*(this as *const Self)
     }
 
+    unsafe fn pin(this: *mut c_void) -> IUnknown {
+        Self::add_ref(this);
+        IUnknown::from_raw(this)
+    }
+
     unsafe extern "system" fn query_interface(
         this: *mut c_void,
         iid: *const GUID,
@@ -110,7 +115,11 @@ impl DynamicElementFactory {
         let factory = Self::from_ptr(this);
         let remaining = factory.ref_count.release();
         if remaining == 0 {
-            drop(Box::from_raw(this as *mut Self));
+            if catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(this as *mut Self)))).is_err() {
+                crate::diagnostics::stderr_ln!(
+                    "[dynwinrt] panic while releasing an IElementFactory callback"
+                );
+            }
         }
         remaining
     }
@@ -166,11 +175,12 @@ impl DynamicElementFactory {
         args: *mut c_void,
         result: *mut *mut c_void,
     ) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         *result = std::ptr::null_mut();
 
+        let _pin = Self::pin(this);
         let factory = Self::from_ptr(this);
         let argument = match Self::wrap_argument(args) {
             Ok(value) => value,
@@ -180,7 +190,12 @@ impl DynamicElementFactory {
         let value = match callback_result {
             Ok(Ok(value)) => value,
             Ok(Err(error)) => return error,
-            Err(_) => return E_FAIL,
+            Err(_) => {
+                crate::diagnostics::stderr_ln!(
+                    "[dynwinrt] panic in IElementFactory::GetElement callback"
+                );
+                return E_FAIL;
+            }
         };
 
         let WinRTValue::Object(element) = value else {
@@ -190,6 +205,10 @@ impl DynamicElementFactory {
     }
 
     unsafe extern "system" fn recycle_element(this: *mut c_void, args: *mut c_void) -> HRESULT {
+        if this.is_null() {
+            return E_POINTER;
+        }
+        let _pin = Self::pin(this);
         let factory = Self::from_ptr(this);
         let argument = match Self::wrap_argument(args) {
             Ok(value) => value,
@@ -197,7 +216,12 @@ impl DynamicElementFactory {
         };
         match catch_unwind(AssertUnwindSafe(|| (factory.recycle_element)(&argument))) {
             Ok(result) => result,
-            Err(_) => E_FAIL,
+            Err(_) => {
+                crate::diagnostics::stderr_ln!(
+                    "[dynwinrt] panic in IElementFactory::RecycleElement callback"
+                );
+                E_FAIL
+            }
         }
     }
 }

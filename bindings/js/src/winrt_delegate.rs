@@ -189,7 +189,7 @@ impl DynWinRtDelegate {
                 },
               );
               if let Err(error) = call_result {
-                eprintln!("[dynwinrt] delegate dispatch error: {error}");
+                dynwinrt::diagnostics::stderr_ln!("[dynwinrt] delegate dispatch error: {error}");
                 let _ = windows::core::Error::new(
                   E_FAIL,
                   format!("WinRT delegate callback failed: {}", error.reason),
@@ -202,7 +202,9 @@ impl DynWinRtDelegate {
           return match unwind_result {
             Ok(hr) => hr,
             Err(_) => {
-              eprintln!("[dynwinrt] delegate: panic caught at FFI boundary");
+              dynwinrt::diagnostics::stderr_ln!(
+                "[dynwinrt] delegate: panic caught at FFI boundary"
+              );
               E_UNEXPECTED
             }
           };
@@ -215,8 +217,10 @@ impl DynWinRtDelegate {
         if status == napi::Status::Ok {
           windows::core::HRESULT(0)
         } else {
-          if status != napi::Status::QueueFull {
-            eprintln!("[dynwinrt] delegate callback queue failed: {status}");
+          if !matches!(status, napi::Status::QueueFull | napi::Status::Closing) {
+            dynwinrt::diagnostics::stderr_ln!(
+              "[dynwinrt] delegate callback queue failed: {status}"
+            );
           }
           E_FAIL
         }

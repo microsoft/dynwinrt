@@ -111,7 +111,9 @@ impl Control {
     fn record_error(&self, message: String) {
         match self.last_error.lock() {
             Ok(mut slot) => *slot = Some(message),
-            Err(_) => eprintln!("[dynwinrt] WinRT callback error state is poisoned: {message}"),
+            Err(_) => crate::diagnostics::stderr_ln!(
+                "[dynwinrt] WinRT callback error state is poisoned: {message}"
+            ),
         }
     }
 }
@@ -252,8 +254,12 @@ impl Drop for Host {
     fn drop(&mut self) {
         match catch_unwind(AssertUnwindSafe(|| self.control.disconnect())) {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => eprintln!("[dynwinrt] WinRT implementation destruction: {error}"),
-            Err(_) => eprintln!("[dynwinrt] Panic while destroying WinRT implementation callbacks"),
+            Ok(Err(error)) => crate::diagnostics::stderr_ln!(
+                "[dynwinrt] WinRT implementation destruction: {error}"
+            ),
+            Err(_) => crate::diagnostics::stderr_ln!(
+                "[dynwinrt] Panic while destroying WinRT implementation callbacks"
+            ),
         }
     }
 }

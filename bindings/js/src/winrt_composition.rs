@@ -91,7 +91,9 @@ fn environment(env: Env) -> napi::Result<Rc<Environment>> {
       .collect::<Vec<_>>();
     for state in states {
       if let Err(error) = state.controller.disconnect() {
-        eprintln!("[dynwinrt] WinRT composition environment cleanup: {error}");
+        dynwinrt::diagnostics::stderr_ln!(
+          "[dynwinrt] WinRT composition environment cleanup: {error}"
+        );
       }
       #[cfg(feature = "test-hooks")]
       ENV_DISCONNECTS.fetch_add(1, Ordering::Relaxed);

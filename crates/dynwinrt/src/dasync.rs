@@ -15,6 +15,9 @@ use crate::metadata_table::IASYNC_ACTION;
 use crate::result::{Error, Result};
 use crate::value::{AsyncInfo, WinRTValue};
 
+const E_FAIL: HRESULT = HRESULT(0x80004005u32 as i32);
+const E_POINTER: HRESULT = HRESULT(0x80004003u32 as i32);
+
 // ---------------------------------------------------------------------------
 // DynCompletedHandler — a minimal COM object for WinRT completion callbacks
 // Used for generic async types (IAsyncOperation<T>, etc.) where the handler
@@ -87,6 +90,13 @@ impl DynCompletedHandler {
         }
     }
 
+    unsafe fn pin(this: *mut std::ffi::c_void) -> IUnknown {
+        unsafe {
+            Self::add_ref(this);
+            IUnknown::from_raw(this)
+        }
+    }
+
     unsafe extern "system" fn add_ref(this: *mut std::ffi::c_void) -> u32 {
         let handler = unsafe { &*(this as *const Self) };
         handler.ref_count.add_ref()
@@ -96,7 +106,15 @@ impl DynCompletedHandler {
         let handler = unsafe { &*(this as *const Self) };
         let remaining = handler.ref_count.release();
         if remaining == 0 {
-            unsafe { drop(Box::from_raw(this as *mut Self)) };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                drop(Box::from_raw(this as *mut Self));
+            }))
+            .is_err()
+            {
+                crate::diagnostics::stderr_ln!(
+                    "[dynwinrt] panic while releasing a WinRT async completion callback"
+                );
+            }
         }
         remaining
     }
@@ -106,10 +124,38 @@ impl DynCompletedHandler {
         _sender: *mut std::ffi::c_void,
         status: AsyncStatus,
     ) -> HRESULT {
+        if this.is_null() {
+            return E_POINTER;
+        }
+        let _pin = unsafe { Self::pin(this) };
         let handler = unsafe { &*(this as *const Self) };
-        (handler.callback)(status);
-        HRESULT(0) // S_OK
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (handler.callback)(status)))
+        {
+            Ok(()) => HRESULT(0), // S_OK
+            Err(_) => {
+                crate::diagnostics::stderr_ln!(
+                    "[dynwinrt] panic in a WinRT async completion callback"
+                );
+                E_FAIL
+            }
+        }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn create_dyn_completed_handler_for_test(
+    callback: Arc<dyn Fn(AsyncStatus) + Send + Sync>,
+    handler_iid: GUID,
+) -> IUnknown {
+    DynCompletedHandler::create(callback, handler_iid)
+}
+
+#[cfg(test)]
+pub(crate) fn register_completed_handler_for_test(
+    async_info: &AsyncInfo,
+    callback: impl Fn(AsyncStatus) + Send + Sync + 'static,
+) -> Result<()> {
+    register_completed_handler(async_info, callback)
 }
 
 /// QI from IAsyncInfo to the concrete async interface.
@@ -140,7 +186,13 @@ fn register_completed_handler(
         let action: windows_future::IAsyncAction =
             async_info.info.cast().map_err(Error::WindowsError)?;
         let handler = AsyncActionCompletedHandler::new(move |_, status| {
-            callback(status);
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(status))).is_err()
+            {
+                crate::diagnostics::stderr_ln!(
+                    "[dynwinrt] panic in a WinRT async completion callback"
+                );
+                return Err(windows_core::Error::from_hresult(E_FAIL));
+            }
             Ok(())
         });
         action.SetCompleted(&handler).map_err(Error::WindowsError)?;

@@ -2581,6 +2581,54 @@ test('progress callbacks do not keep Node alive after completion', async (t) => 
   t.regex(stdout, /progress-exit-ok/)
 })
 
+test('WinRT async, progress, delegates, and shutdown survive a broken stderr pipe', async (t) => {
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./broken-stderr-child.mjs', import.meta.url))], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, DYNWINRT_ASYNC_TRACE: '1' },
+    windowsHide: true,
+  })
+
+  let stdout = ''
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', (chunk) => {
+    stdout += chunk
+  })
+
+  let timedOut = false
+  const timeout = setTimeout(() => {
+    timedOut = true
+    child.kill()
+  }, 15_000)
+  t.teardown(() => {
+    clearTimeout(timeout)
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill()
+    }
+  })
+
+  // Close the read end of the child's stderr pipe before letting it proceed.
+  await new Promise<void>((resolve) => {
+    if (child.stderr.destroyed && child.stderr.closed) {
+      resolve()
+      return
+    }
+    child.stderr.once('close', () => resolve())
+    child.stderr.destroy()
+  })
+  child.stdin.end('go\n')
+
+  const [code, signal] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve, reject) => {
+    child.once('error', reject)
+    child.once('close', (exitCode, exitSignal) => resolve([exitCode, exitSignal]))
+  })
+  clearTimeout(timeout)
+
+  t.false(timedOut, 'broken-stderr child timed out')
+  t.is(signal, null)
+  t.is(code, 0, `expected exit code 0 on broken stderr, got ${code}; stdout=${stdout}`)
+  t.regex(stdout, /broken-stderr-ok/)
+})
+
 test('struct progress callbacks retain nested interface values', async (t) => {
   const child = spawn(process.execPath, [fileURLToPath(new URL('./struct-progress-child.mjs', import.meta.url))], {
     stdio: ['ignore', 'pipe', 'pipe'],

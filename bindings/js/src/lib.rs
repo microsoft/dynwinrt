@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #![deny(clippy::all)]
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 #![allow(clippy::missing_safety_doc)]
 
 include!(concat!(env!("OUT_DIR"), "\\native_class_tag.rs"));

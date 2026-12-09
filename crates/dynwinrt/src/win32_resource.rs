@@ -385,7 +385,7 @@ impl Drop for OwnedResource {
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
         if let Err(error) = unsafe { self.cleanup.run(value) } {
-            eprintln!(
+            crate::diagnostics::stderr_ln!(
                 "[dynwinrt] Win32 resource cleanup failed ({:?}): {error}",
                 self.cleanup
             );

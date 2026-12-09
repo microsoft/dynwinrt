@@ -161,7 +161,9 @@ impl DynWinRtElementFactory {
       match result {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => {
-          eprintln!("[dynwinrt] IElementFactory getElement dispatch error: {error}");
+          dynwinrt::diagnostics::stderr_ln!(
+            "[dynwinrt] IElementFactory getElement dispatch error: {error}"
+          );
           Err(E_FAIL)
         }
         Err(_) => Err(E_UNEXPECTED),
@@ -199,7 +201,9 @@ impl DynWinRtElementFactory {
       match result {
         Ok(Ok(())) => windows::core::HRESULT(0),
         Ok(Err(error)) => {
-          eprintln!("[dynwinrt] IElementFactory recycleElement dispatch error: {error}");
+          dynwinrt::diagnostics::stderr_ln!(
+            "[dynwinrt] IElementFactory recycleElement dispatch error: {error}"
+          );
           E_FAIL
         }
         Err(_) => E_UNEXPECTED,

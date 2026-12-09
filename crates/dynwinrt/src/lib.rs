@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 use windows::core::*;
 
 mod abi;
@@ -10,6 +12,8 @@ mod collection_element;
 mod collection_vtables;
 pub mod com;
 mod composition;
+#[doc(hidden)]
+pub mod diagnostics;
 mod ibuffer;
 mod interfaces;
 mod interop;

@@ -7739,7 +7739,15 @@ impl DynamicComSink {
         let sink = unsafe { &*this.cast::<Self>() };
         let remaining = sink.ref_count.release();
         if remaining == 0 {
-            unsafe { drop(Box::from_raw(this.cast::<Self>())) };
+            if catch_unwind(AssertUnwindSafe(|| unsafe {
+                drop(Box::from_raw(this.cast::<Self>()));
+            }))
+            .is_err()
+            {
+                crate::diagnostics::stderr_ln!(
+                    "[dynwinrt] panic while releasing a Classic COM sink"
+                );
+            }
         }
         remaining
     }

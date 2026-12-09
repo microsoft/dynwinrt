@@ -152,7 +152,9 @@ impl IoCancellation {
                 )
             } {
                 if win32_error_code(&error) != ERROR_NOT_FOUND {
-                    eprintln!("[dynwinrt] native I/O cancellation request failed: {error}");
+                    crate::diagnostics::stderr_ln!(
+                        "[dynwinrt] native I/O cancellation request failed: {error}"
+                    );
                 }
             }
         }
@@ -585,7 +587,9 @@ impl IocpRuntime {
                     return;
                 }
                 if let Err(error) = result {
-                    eprintln!("[dynwinrt] IOCP completion wait failed: {error}");
+                    crate::diagnostics::stderr_ln!(
+                        "[dynwinrt] IOCP completion wait failed: {error}"
+                    );
                 }
                 continue;
             }
@@ -600,7 +604,9 @@ impl IocpRuntime {
                     result.err().map(|error| win32_error_code(&error)),
                 );
             } else {
-                eprintln!("[dynwinrt] ignored completion for unknown OVERLAPPED {overlapped:p}");
+                crate::diagnostics::stderr_ln!(
+                    "[dynwinrt] ignored completion for unknown OVERLAPPED {overlapped:p}"
+                );
             }
         }
     }
