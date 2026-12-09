@@ -25,10 +25,6 @@ const resultType = DynWinRtType.enumType(
 const asyncResultType = DynWinRtType.iAsyncOperation(resultType)
 const asyncResultIid = asyncResultType.iid().toString()
 
-function enumName(values, value) {
-  return Object.entries(values).find(([, candidate]) => candidate === value)?.[0] ?? `Unknown (${value})`
-}
-
 function createInterop() {
   const factory = DynWinRtValue.activationFactory(
     'Windows.Security.Credentials.UI.UserConsentVerifier',
@@ -44,7 +40,7 @@ ipcMain.handle('windows-hello:availability', async () => {
   const availability = await UserConsentVerifier.checkAvailabilityAsync()
   return {
     value: availability,
-    name: enumName(UserConsentVerifierAvailability, availability),
+    name: UserConsentVerifierAvailability[availability] ?? `Unknown (${availability})`,
   }
 })
 
@@ -68,9 +64,10 @@ ipcMain.handle('windows-hello:verify', async (event) => {
     )
     asyncOperation = DynCom.projectWinRtAsync(rawOperation, asyncResultType)
     const resultValue = await asyncOperation.toPromise()
+    const code = resultValue.toNumber()
     return {
-      value: resultValue.toNumber(),
-      name: enumName(UserConsentVerificationResult, resultValue.toNumber()),
+      value: code,
+      name: UserConsentVerificationResult[code] ?? `Unknown (${code})`,
     }
   } finally {
     asyncOperation?.release()

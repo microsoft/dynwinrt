@@ -1,10 +1,10 @@
 # Python WinUI Tic-Tac-Toe
 
 A polished Mica/Fluent 3x3 Tic-Tac-Toe window built from generated WinUI
-projections. It demonstrates unpackaged WinAppSDK startup, typed projection of
-raw XAML objects, generated composable `MicaBackdrop` construction, events,
-window resizing, a named Python `TicTacToePanel` XAML registration, a native
-`measure_override`, and deterministic registration cleanup.
+projections. It demonstrates unpackaged WinAppSDK startup (`with init_winappsdk(...)`),
+auto-projected XAML controls, generated composable `MicaBackdrop` construction,
+events, window resizing, a named Python `TicTacToePanel` XAML registration, a
+native `measure_override`, and deterministic registration cleanup.
 
 ![Tic-Tac-Toe running with the Mica system backdrop](../assets/winui-tic-tac-toe.png)
 
@@ -13,16 +13,17 @@ window resizing, a named Python `TicTacToePanel` XAML registration, a native
 - Windows 11 on x64 with CPython 3.11–3.14.
 - WinApp CLI 0.6.2 or newer.
 - `dynwinrt` installed in the Python interpreter used to run the sample.
-- Matching `dynwinrt` and `dynwinrt-codegen` versions.
-
-Install the published preview packages:
-
-```powershell
-python -m pip install --pre dynwinrt dynwinrt-codegen
-```
+- Matching `dynwinrt` and `dynwinrt-codegen` builds from this checkout (or
+  `>=0.1.0rc25` once published, which adds `WinAppSDKContext` context-manager
+  teardown and XAML auto-projection).
 
 For source-checkout development, build `dynwinrt-codegen` and install the
-runtime with `python -m maturin develop --release` from `bindings\py` instead.
+runtime with `python -m maturin develop --release` from `bindings\py`. Once
+`0.1.0rc25` or newer is published, you can alternatively install from PyPI:
+
+```powershell
+python -m pip install --pre "dynwinrt>=0.1.0rc25" "dynwinrt-codegen>=0.1.0rc25"
+```
 
 Restore the pinned Windows App SDK, generate the Python projection, and run:
 

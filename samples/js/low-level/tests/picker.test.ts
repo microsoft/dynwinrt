@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import type { WinAppSdkBootstrapOptions } from '@microsoft/dynwinrt'
 import { initializePicker, pickerOutcome } from '../picker-support.ts'
 
 test('unpackaged initialization selects MTA before Windows App SDK 1.8 bootstrap', (t) => {
@@ -19,7 +20,11 @@ test('unpackaged initialization selects MTA before Windows App SDK 1.8 bootstrap
     initializePicker({
         roInitialize: (mode) => { calls.push(`apartment:${mode}`) },
         hasPackageIdentity: () => { calls.push('identity'); return false },
-        initWinappsdk: (major, minor) => { calls.push(`bootstrap:${major}.${minor}`) },
+        initWinappsdk: (majorOrOptions?: number | WinAppSdkBootstrapOptions, minor?: number, _bootstrapDllPath?: string) => {
+            assert.equal(typeof majorOrOptions, 'number')
+            assert.equal(typeof minor, 'number')
+            calls.push(`bootstrap:${majorOrOptions}.${minor}`)
+        },
     }, { WINAPPSDK_BOOTSTRAP_DLL_PATH: filename })
     assert.deepEqual(calls, ['apartment:1', 'identity', 'bootstrap:1.8'])
 })

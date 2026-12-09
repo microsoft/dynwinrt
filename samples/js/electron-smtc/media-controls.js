@@ -49,13 +49,6 @@ const DEFAULT_PLAYLIST = Object.freeze([
   }),
 ]);
 
-const BUTTON_NAMES = new Map(
-  Object.entries(SystemMediaTransportControlsButton).map(([name, value]) => [
-    value,
-    name,
-  ]),
-);
-
 function secondsToTicks(seconds) {
   return BigInt(Math.round(Number(seconds) * Number(TICKS_PER_SECOND)));
 }
@@ -78,19 +71,6 @@ function finiteNumber(value, name) {
     throw new TypeError(`${name} must be a finite number.`);
   }
   return number;
-}
-
-function releaseProjectedValues(...values) {
-  let firstError;
-  for (const value of values) {
-    if (value == null) continue;
-    try {
-      releaseProjected(value);
-    } catch (error) {
-      firstError ??= error;
-    }
-  }
-  if (firstError) throw firstError;
 }
 
 async function waitUntil(predicate, message, timeoutMs = 5000) {
@@ -157,7 +137,7 @@ class MediaControlsLoopback {
       try {
         callback(args);
       } finally {
-        releaseProjectedValues(args, sender);
+        releaseProjected(args, sender);
       }
     };
   }
@@ -181,12 +161,12 @@ class MediaControlsLoopback {
           }
           references.push(reference);
         } finally {
-          releaseProjectedValues(file);
+          releaseProjected(file);
         }
       }
       this.artworkReferences = references;
     } catch (error) {
-      releaseProjectedValues(...references);
+      releaseProjected(...references);
       throw error;
     }
   }
@@ -212,7 +192,7 @@ class MediaControlsLoopback {
       genres.append(track.genre);
       updater.update();
     } finally {
-      releaseProjectedValues(genres, musicProperties, updater);
+      releaseProjected(genres, musicProperties, updater);
     }
   }
 
@@ -361,11 +341,17 @@ class MediaControlsLoopback {
         break;
       case SystemMediaTransportControlsButton.Next:
       case SystemMediaTransportControlsButton.ChannelUp:
-        this.#selectRelativeTrack(1, BUTTON_NAMES.get(button));
+        this.#selectRelativeTrack(
+          1,
+          SystemMediaTransportControlsButton[button],
+        );
         break;
       case SystemMediaTransportControlsButton.Previous:
       case SystemMediaTransportControlsButton.ChannelDown:
-        this.#selectRelativeTrack(-1, BUTTON_NAMES.get(button));
+        this.#selectRelativeTrack(
+          -1,
+          SystemMediaTransportControlsButton[button],
+        );
         break;
       case SystemMediaTransportControlsButton.FastForward:
         this.#seekTo(this.positionSeconds + SEEK_STEP_SECONDS, "fast-forward");
@@ -383,7 +369,7 @@ class MediaControlsLoopback {
     this.#emit("button-pressed", {
       flow: "GSMTC controller -> SMTC",
       button,
-      buttonName: BUTTON_NAMES.get(button) ?? String(button),
+      buttonName: SystemMediaTransportControlsButton[button] ?? String(button),
     });
   }
 
@@ -524,11 +510,11 @@ class MediaControlsLoopback {
               error: errorMessage(error),
             });
           } finally {
-            releaseProjectedValues(properties);
+            releaseProjected(properties);
           }
         }
       } finally {
-        releaseProjectedValues(
+        releaseProjected(
           ...candidates.filter((candidate) => candidate !== match),
           sessions,
         );
@@ -810,7 +796,7 @@ class MediaControlsLoopback {
         eventCounts: { ...this.eventCounts },
       };
     } finally {
-      releaseProjectedValues(
+      releaseProjected(
         timeline,
         controls,
         playback,
@@ -839,7 +825,7 @@ class MediaControlsLoopback {
         isOwn: key === ownKey,
       };
     } finally {
-      releaseProjectedValues(playback, properties);
+      releaseProjected(playback, properties);
     }
   }
 
@@ -886,7 +872,7 @@ class MediaControlsLoopback {
           }
         }
       } finally {
-        releaseProjectedValues(...candidates);
+        releaseProjected(...candidates);
       }
       return summaries.sort(
         (left, right) =>
@@ -894,7 +880,7 @@ class MediaControlsLoopback {
           Number(right.isCurrent) - Number(left.isCurrent),
       );
     } finally {
-      releaseProjectedValues(sessions, currentProperties, currentSession);
+      releaseProjected(sessions, currentProperties, currentSession);
     }
   }
 
@@ -1122,15 +1108,15 @@ class MediaControlsLoopback {
       });
     }
 
-    for (const value of [
-      this.session,
-      this.timeline,
-      this.smtc,
-      this.manager,
-      ...this.artworkReferences,
-    ]) {
-      if (value) cleanup(() => releaseProjected(value));
-    }
+    cleanup(() =>
+      releaseProjected(
+        this.session,
+        this.timeline,
+        this.smtc,
+        this.manager,
+        ...this.artworkReferences,
+      ),
+    );
 
     this.smtc = null;
     this.manager = null;

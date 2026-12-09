@@ -7,7 +7,10 @@ import { is } from '@electron-toolkit/utils'
 import { initializeCom } from '@microsoft/dynwinrt/com'
 import { roInitialize } from '@microsoft/dynwinrt'
 import { DataTransferManager } from '../../generated/windows/application-model/data-transfer/DataTransferManager.js'
-import { projectAs, releaseProjected } from '../../generated/lifetime.js'
+import {
+  releaseProjected,
+  withProjectedLifetimeScope
+} from '../../generated/lifetime.js'
 import { IDataTransferManagerInterop } from '../../generated/com/windows/win32/ui/shell/IDataTransferManagerInterop.js'
 
 interface ShareContent {
@@ -22,33 +25,19 @@ interface ShareController {
 
 const controllers = new Map<number, ShareController>()
 
-function releaseIfPresent(value: object | null | undefined): void {
-  if (value != null) {
-    releaseProjected(value)
-  }
-}
-
 function populateShareRequest(
   sender: DataTransferManager | null,
   args: Parameters<Parameters<DataTransferManager['onDataRequested']>[0]>[1],
   content: ShareContent
 ): void {
-  let request
-  let data
-  let properties
-
   try {
-    request = args.request
-    data = request.data
-    properties = data.properties
-    properties.title = content.title
-    data.setText(content.text)
+    withProjectedLifetimeScope(() => {
+      const data = args.request.data
+      data.properties.title = content.title
+      data.setText(content.text)
+    })
   } finally {
-    releaseIfPresent(properties)
-    releaseIfPresent(data)
-    releaseIfPresent(request)
-    releaseIfPresent(args)
-    releaseIfPresent(sender)
+    releaseProjected(args, sender)
   }
 }
 
@@ -61,7 +50,7 @@ function createShareController(window: BrowserWindow): ShareController {
   try {
     const rawManager = interop.getForWindow(hwnd)
     try {
-      manager = projectAs(rawManager, DataTransferManager)
+      manager = DataTransferManager.from(rawManager)
     } finally {
       rawManager.release()
     }
@@ -88,7 +77,7 @@ function createShareController(window: BrowserWindow): ShareController {
     }
   } catch (error) {
     unsubscribe?.()
-    releaseIfPresent(manager)
+    releaseProjected(manager)
     interop.release()
     throw error
   }

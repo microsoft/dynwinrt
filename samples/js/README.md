@@ -5,7 +5,7 @@ The application samples below use generated bindings and the
 
 | Sample                                                        | Demonstrates                                                 |
 | ------------------------------------------------------------- | ------------------------------------------------------------ |
-| [`winui-tic-tac-toe`](winui-tic-tac-toe/)                     | WinUI 3 XAML loading, `projectAs()`, events, and Mica        |
+| [`winui-tic-tac-toe`](winui-tic-tac-toe/)                     | WinUI 3 XAML loading, auto-projected controls, events, and Mica |
 | [`winui-tic-tac-toe-code-only`](winui-tic-tac-toe-code-only/) | Programmatic WinUI 3 controls, collections, events, and Mica |
 | [`windows-hello`](windows-hello/)                             | Electron, Windows Hello, and HWND-bound Classic COM interop  |
 | [`electron-share-ui`](electron-share-ui/)                     | Electron Share UI with WinRT and Classic COM                 |
@@ -15,12 +15,12 @@ The application samples below use generated bindings and the
 | [`win32`](win32/) | Generated Win32 DLL exports, Registry buffers and handle cleanup, and IOCP-backed asynchronous file I/O |
 | [`ocr`](ocr/) | Windows AI TextRecognizer OCR, generated bindings, interactive picker or `--image`, and private WinApp CLI identity |
 
-The WinUI samples use WinApp CLI to restore matching Windows App SDK metadata,
-runtime packages, bootstrap binaries, and generated npm bindings.
+The WinUI and OCR samples use WinApp CLI to restore matching Windows App SDK
+metadata, runtime packages, bootstrap binaries, and generated npm bindings.
 Their `winapp.yaml` and `winapp.jsBindings` configuration is already checked in,
-so run `npm run restore` rather than initializing the sample again.
+so run `npm run restore` rather than initializing a sample again.
 Run `prepare-local.ps1` first to build the repository's JavaScript runtime and
-codegen executable used by both samples.
+codegen executable used by the samples.
 
 ## Low-level runtime examples
 

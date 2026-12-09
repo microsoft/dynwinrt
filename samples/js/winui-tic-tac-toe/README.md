@@ -1,9 +1,9 @@
 # JavaScript WinUI Tic-Tac-Toe
 
 A playable Mica/Fluent 3x3 Tic-Tac-Toe sample using generated WinUI 3
-projections. It loads the visual tree with `XamlReader`, converts raw XAML
-objects with `projectAs()`, and uses generated events, window APIs, and the
-composable `MicaBackdrop` constructor.
+projections. It loads the visual tree with `XamlReader`, receives auto-projected
+XAML controls (`StackPanel`, `Button`, `TextBlock`), and uses generated events,
+window APIs, and the composable `MicaBackdrop` constructor.
 
 ## Prerequisites
 
@@ -29,7 +29,7 @@ this is expected for a source-checkout build.
 `npm run restore` writes SDK artifacts under `.winapp\`, copies the
 architecture-specific bootstrap DLL to `.winapp\bin`, and generates bindings
 under `.winapp\bindings`. `app.mjs` selects the bootstrap DLL for the current
-Node architecture before calling `initWinappsdk(2, 3)`.
+Node architecture before calling `enterWinappsdk(2, 3)`.
 
 Closing the window exits the WinUI application and releases the projected
 objects and event subscriptions.
