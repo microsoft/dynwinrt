@@ -651,7 +651,7 @@ test('raw aggregate descriptors expose validated struct and closed by-value unio
   t.is(union.qualifiedName, 'Tests.JsRawUnion')
   t.truthy(union.pointerType())
   if (process.arch === 'arm64') {
-    t.throws(() => union.byValueType(), { message: /raw ARM64 by-value unions are disabled/ })
+    t.throws(() => union.byValueType(), { message: /Raw ARM64 by-value unions are compile-validated but disabled/ })
   } else {
     t.truthy(union.byValueType())
   }
@@ -758,7 +758,7 @@ test('raw aggregate capability cannot enter semantic or callback APIs', (t) => {
   t.truthy(raw.pointerType())
   const rawCallbackType = (() => {
     if (process.arch === 'arm64') {
-      t.throws(() => raw.byValueType(), { message: /raw ARM64 structs containing unions are disabled/ })
+      t.throws(() => raw.byValueType(), { message: /Raw ARM64 by-value unions are compile-validated but disabled/ })
       const podArchitecture = {
         size: 8,
         alignment: 4,
