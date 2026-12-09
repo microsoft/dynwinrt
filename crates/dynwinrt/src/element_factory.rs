@@ -33,8 +33,8 @@ struct ElementFactoryVtbl {
 struct DynamicElementFactory {
     vtable: *const ElementFactoryVtbl,
     ref_count: windows_core::imp::RefCount,
-    get_element: ElementFactoryGetCallback,
-    recycle_element: ElementFactoryRecycleCallback,
+    get_element: crate::diagnostics::GuardedDrop<ElementFactoryGetCallback>,
+    recycle_element: crate::diagnostics::GuardedDrop<ElementFactoryRecycleCallback>,
 }
 
 unsafe impl Send for DynamicElementFactory {}
@@ -63,8 +63,14 @@ impl DynamicElementFactory {
         let factory = Box::new(Self {
             vtable: &Self::VTBL,
             ref_count: windows_core::imp::RefCount::new(1),
-            get_element,
-            recycle_element,
+            get_element: crate::diagnostics::GuardedDrop::new(
+                get_element,
+                "[dynwinrt] panic while releasing an IElementFactory::GetElement callback",
+            ),
+            recycle_element: crate::diagnostics::GuardedDrop::new(
+                recycle_element,
+                "[dynwinrt] panic while releasing an IElementFactory::RecycleElement callback",
+            ),
         });
         unsafe { IUnknown::from_raw(Box::into_raw(factory) as *mut c_void) }
     }
@@ -185,7 +191,7 @@ impl DynamicElementFactory {
             Err(error) => return error,
         };
         let callback_result =
-            crate::diagnostics::catch_ffi_unwind(|| (factory.get_element)(&argument));
+            crate::diagnostics::catch_ffi_unwind(|| (&*factory.get_element)(&argument));
         let value = match callback_result {
             Some(Ok(value)) => value,
             Some(Err(error)) => return error,
@@ -213,7 +219,7 @@ impl DynamicElementFactory {
             Ok(value) => value,
             Err(error) => return error,
         };
-        match crate::diagnostics::catch_ffi_unwind(|| (factory.recycle_element)(&argument)) {
+        match crate::diagnostics::catch_ffi_unwind(|| (&*factory.recycle_element)(&argument)) {
             Some(result) => result,
             None => {
                 crate::diagnostics::stderr_ln!(

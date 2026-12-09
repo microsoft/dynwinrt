@@ -55,7 +55,7 @@ native.roInitialize(1)
   op.release()
 }
 
-// 2. Worker termination while onProgress is actively firing (exercises napi::Status::Closing teardown under broken stderr).
+// 2. Worker termination while onProgress is actively firing under a broken stderr pipe.
 {
   const workerCode = `
     const { parentPort, workerData } = require('node:worker_threads')

@@ -421,38 +421,27 @@ pub(crate) unsafe fn forward_com_call(
     param_count: usize,
 ) -> HRESULT {
     let nargs = 1 + param_count;
-    let mut hr_out: libffi_sys::ffi_sarg = 0;
-    let code: unsafe extern "C" fn() = unsafe { std::mem::transmute(fn_ptr) };
-    if nargs <= 16 {
+    // Use `low::call::<i32>` rather than passing `&mut libffi_sys::ffi_sarg` to
+    // `libffi_sys::ffi_call`: `libffi-sys` defines `ffi_sarg = c_long` (4 bytes
+    // on Windows LLP64), whereas C libffi's Win64/ARM64 `ffi_sarg` is 8 bytes
+    // and writes a full 64-bit register to `rvalue`, overflowing a 4-byte slot.
+    let code = low::CodePtr(fn_ptr.cast_mut());
+    let hr = if nargs <= 16 {
         let mut forward_args = [std::ptr::null_mut::<c_void>(); 16];
         forward_args[0] = std::ptr::from_mut(&mut receiver).cast();
         for (index, slot) in forward_args[1..nargs].iter_mut().enumerate() {
             *slot = unsafe { (*args.add(1 + index)).cast_mut() };
         }
-        unsafe {
-            libffi_sys::ffi_call(
-                cif,
-                Some(code),
-                std::ptr::from_mut(&mut hr_out).cast(),
-                forward_args.as_mut_ptr(),
-            );
-        }
+        unsafe { low::call::<i32>(cif, code, forward_args.as_mut_ptr()) }
     } else {
         let mut forward_args = Vec::with_capacity(nargs);
         forward_args.push(std::ptr::from_mut(&mut receiver).cast());
         for index in 0..param_count {
             forward_args.push(unsafe { (*args.add(1 + index)).cast_mut() });
         }
-        unsafe {
-            libffi_sys::ffi_call(
-                cif,
-                Some(code),
-                std::ptr::from_mut(&mut hr_out).cast(),
-                forward_args.as_mut_ptr(),
-            );
-        }
-    }
-    HRESULT(hr_out as i32)
+        unsafe { low::call::<i32>(cif, code, forward_args.as_mut_ptr()) }
+    };
+    HRESULT(hr)
 }
 
 #[cfg(test)]

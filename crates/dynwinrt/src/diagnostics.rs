@@ -31,9 +31,11 @@ fn discard_panic_payload(payload: Box<dyn Any + Send>) {
 /// Raw `catch_unwind(...).is_err()` or `Err(_)` drops the caught
 /// `Box<dyn Any + Send>` payload *outside* the `catch_unwind` frame; if a
 /// custom `panic_any` payload panics during `Drop`, unwinding crosses the
-/// `extern` boundary and aborts with `0xc0000409`. This helper drops the
-/// caught payload inside a nested `catch_unwind` and forgets any nested drop
-/// panic payload so unwinding can never escape.
+/// `extern` boundary and aborts with `0xc0000409`. This helper catches
+/// ordinary Rust unwinds, drops the caught payload inside a nested
+/// `catch_unwind`, and forgets any nested drop panic payload (non-unwinding
+/// aborts such as `panic = "abort"`, double panics inside `f`, or a panicking
+/// panic hook still abort as usual).
 pub fn catch_ffi_unwind<T, F: FnOnce() -> T>(f: F) -> Option<T> {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(value) => Some(value),
@@ -93,8 +95,8 @@ impl<T> Drop for GuardedDrop<T> {
 }
 
 /// Write one diagnostic line to `stderr`, ignoring all I/O errors and catching
-/// any formatting or write panics (including panicking custom panic payloads)
-/// so diagnostic logging can never unwind or abort the process.
+/// ordinary Rust formatting or write unwinds (including panicking custom panic
+/// payloads) via [`catch_ffi_unwind`].
 pub fn write_stderr_line(args: Arguments<'_>) {
     let _ = catch_ffi_unwind(|| {
         let mut stderr = std::io::stderr().lock();
@@ -480,15 +482,33 @@ mod tests {
             assert_eq!(hr, E_FAIL);
             assert!(recycle_holder.lock().unwrap().is_none());
 
-            let drop_guard = PanickingDrop;
+            let get_dropped = Arc::new(AtomicBool::new(false));
+            let recycle_dropped = Arc::new(AtomicBool::new(false));
+            let get_drop_guard = SignaledPanickingDrop {
+                dropped: get_dropped.clone(),
+            };
+            let recycle_drop_guard = SignaledPanickingDrop {
+                dropped: recycle_dropped.clone(),
+            };
             let release_factory = crate::element_factory::create_element_factory(
                 Box::new(move |_| {
-                    let _ = &drop_guard;
+                    let _ = &get_drop_guard;
                     Err(E_FAIL)
                 }),
-                Box::new(|_| HRESULT(0)),
+                Box::new(move |_| {
+                    let _ = &recycle_drop_guard;
+                    HRESULT(0)
+                }),
             );
             drop(release_factory);
+            assert!(
+                get_dropped.load(Ordering::SeqCst),
+                "expected get_element capture drop to run"
+            );
+            assert!(
+                recycle_dropped.load(Ordering::SeqCst),
+                "expected recycle_element capture drop to run even after get_element drop panicked"
+            );
         }
 
         // 7. DispatcherQueueHandler and shutdown TypedEventHandler invoke panics + final Release drops.

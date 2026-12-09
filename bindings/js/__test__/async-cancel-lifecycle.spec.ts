@@ -42,7 +42,7 @@ if (!hasTestHooks) {
     t.true(result.stdout.includes('js-async-worker-teardown-ok'), `${result.stdout}\n${result.stderr}`)
   })
 
-  test('deterministic onProgress delivery and Status::Closing teardown survive a broken stderr pipe', async (t) => {
+  test('deterministic onProgress delivery and Worker teardown survive a broken stderr pipe', async (t) => {
     const child = spawn(
       process.execPath,
       [fileURLToPath(new URL('./broken-stderr-async-hooks-child.mjs', import.meta.url))],
