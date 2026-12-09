@@ -522,9 +522,9 @@ pub fn unbox_object(
     if value.is_none() {
         return Ok(py.None());
     }
-    let Ok(raw) = value.cast::<DynWinRTValue>() else {
+    let Some(raw) = native_input(value)? else {
         return Err(PyTypeError::new_err(format!(
-            "unbox_object() requires None or a DynWinRTValue, not {}",
+            "unbox_object() requires None, a DynWinRTValue, or a projected WinRT object, not {}",
             type_name(value)
         )));
     };
@@ -532,7 +532,7 @@ pub fn unbox_object(
         model: model(module)?,
         preserve_type,
     }
-    .unbox(raw, 0, Some(InputSlot::Argument(0)))
+    .unbox(&raw, value, 0, Some(InputSlot::Argument(0)))
 }
 
 pub(crate) fn unbox_dynwinrt_value(
@@ -548,7 +548,7 @@ pub(crate) fn unbox_dynwinrt_value(
         model: value_model,
         preserve_type,
     }
-    .unbox(raw, 0, None)
+    .unbox(raw, raw.as_any(), 0, None)
 }
 
 struct Reader<'a> {
@@ -560,6 +560,7 @@ impl Reader<'_> {
     fn unbox(
         &self,
         raw: &Bound<'_, DynWinRTValue>,
+        original: &Bound<'_, PyAny>,
         depth: usize,
         slot: Option<InputSlot>,
     ) -> PyResult<Py<PyAny>> {
@@ -573,7 +574,7 @@ impl Reader<'_> {
                 return Ok(py.None());
             }
             if !matches!(&native, WinRTValue::Object(_) | WinRTValue::Async(_)) {
-                return Ok(raw.clone().into_any().unbind());
+                return Ok(original.clone().unbind());
             }
             native
         };
@@ -581,7 +582,7 @@ impl Reader<'_> {
             .map_err(map_dynwinrt_error)?;
         match result {
             PropertyValueUnboxResult::Null => Ok(py.None()),
-            PropertyValueUnboxResult::NotPropertyValue => Ok(raw.clone().into_any().unbind()),
+            PropertyValueUnboxResult::NotPropertyValue => Ok(original.clone().unbind()),
             PropertyValueUnboxResult::Unsupported(property_type) => {
                 Err(unsupported_property_type(py, property_type))
             }

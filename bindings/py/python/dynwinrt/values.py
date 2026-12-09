@@ -837,8 +837,6 @@ def _check_object_map(mapping: object, *, mutable: bool) -> None:
 def _read(raw: _RawObjectSlot, preserve_type: bool) -> WinRTObjectValue:
     if raw is None:
         return None
-    if not isinstance(raw, DynWinRTValue):
-        return raw
     try:
         return cast(WinRTObjectValue, unbox_object(raw, preserve_type=preserve_type))
     except OSError as error:

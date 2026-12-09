@@ -1102,17 +1102,35 @@ fn upgrade4_unbox_method_on_value_and_iproperty_value() {
     run_mypy_and_pyright(
         &fixture,
         &["sdk"],
-        r#"from dynwinrt import DynWinRTValue
-from sdk.windows.foundation import IPropertyValue
+        r#"from dynwinrt import DynWinRTValue, unbox_object
+from sdk.windows.foundation import IPropertyValue, Uri
 
-def check(raw: DynWinRTValue, pv: IPropertyValue) -> None:
+def check(raw: DynWinRTValue, pv: IPropertyValue, uri: Uri) -> None:
     _a = raw.unbox()
     _b = raw.unbox(preserve_type=True)
     _c = pv.unbox()
     _d = pv.unbox(preserve_type=True)
-    _ = (_a, _b, _c, _d)
+    _e = unbox_object(pv)
+    _f = unbox_object(pv, preserve_type=True)
+    _g = unbox_object(uri)
+    _h = unbox_object(None)
+    _ = (_a, _b, _c, _d, _e, _f, _g, _h)
 "#,
         0,
+        false,
+    );
+
+    run_mypy_and_pyright(
+        &fixture,
+        &["sdk"],
+        r#"from dynwinrt import unbox_object
+
+def reject() -> None:
+    unbox_object(42)
+    unbox_object("hi")
+    unbox_object(object())
+"#,
+        3,
         false,
     );
 
@@ -1143,11 +1161,15 @@ with RoApartment(1), projected_lifetime_scope():
     assert pv.unbox() == 42
     pv_preserved = pv.unbox(preserve_type=True)
     assert isinstance(pv_preserved, UInt32) and pv_preserved == 42
+    assert unbox_object(pv) == 42
+    assert isinstance(unbox_object(pv, preserve_type=True), UInt32)
 
-    # Non-IPropertyValue behaves identically to unbox_object(raw)
+    # Non-IPropertyValue behaves identically to unbox_object(raw) and preserves wrapper identity
     uri = Uri("https://example.com")
     assert uri._obj.unbox() is uri._obj
     assert unbox_object(uri._obj) is uri._obj
+    assert unbox_object(uri) is uri
+    assert unbox_object(uri, preserve_type=True) is uri
 "#,
     );
 }

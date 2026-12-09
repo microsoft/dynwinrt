@@ -344,8 +344,53 @@ def test_non_boxes_and_null_keep_their_identity():
     assert unbox_object(number) is number
     with pytest.raises(TypeError, match="holding a non-object I32 value"):
         to_winrt_object(number)
-    with pytest.raises(TypeError, match="requires None or a DynWinRTValue"):
+    with pytest.raises(TypeError, match="requires None, a DynWinRTValue, or a projected WinRT object"):
         unbox_object(5)
+
+
+def test_unbox_object_accepts_projected_wrappers_and_rejects_invalid_carriers():
+    class ProjectedWrapper:
+        def __init__(self, obj):
+            self._obj = obj
+
+    # (a) Boxed IPropertyValue-like projected wrapper unboxes cleanly.
+    boxed_str_wrapper = ProjectedWrapper(to_winrt_object("hello"))
+    assert unbox_object(boxed_str_wrapper) == "hello"
+    assert unbox_object(boxed_str_wrapper, preserve_type=True) == "hello"
+
+    boxed_u32_wrapper = ProjectedWrapper(to_winrt_object(values.UInt32(42)))
+    assert unbox_object(boxed_u32_wrapper) == 42
+    assert type(unbox_object(boxed_u32_wrapper)) is int
+    preserved = unbox_object(boxed_u32_wrapper, preserve_type=True)
+    assert preserved == 42 and type(preserved) is values.UInt32
+
+    # Null projected wrapper unboxes to None.
+    assert unbox_object(ProjectedWrapper(DynWinRTValue.null_value())) is None
+
+    # (b) Non-IPropertyValue projected wrapper returns the exact original object unchanged.
+    raw_uri = uri()
+    try:
+        uri_wrapper = ProjectedWrapper(raw_uri)
+        assert unbox_object(uri_wrapper) is uri_wrapper
+        assert unbox_object(uri_wrapper, preserve_type=True) is uri_wrapper
+    finally:
+        raw_uri.release()
+
+    # Released projected wrapper raises RuntimeError.
+    with pytest.raises(RuntimeError, match="released"):
+        unbox_object(uri_wrapper)
+
+    # (c) Non-WinRT objects and fake _obj carriers raise TypeError.
+    class FakeCarrier:
+        def __init__(self, obj):
+            self._obj = obj
+
+    for invalid in (42, "hi", object(), FakeCarrier(42), FakeCarrier(object()), FakeCarrier(None)):
+        with pytest.raises(
+            TypeError,
+            match="requires None, a DynWinRTValue, or a projected WinRT object",
+        ):
+            unbox_object(invalid)
 
 
 def _custom_property_value(type_value):

@@ -269,12 +269,24 @@ _UnboxedPropertyValue = Union[
     List[Any],
 ]
 
+class _DynWinRTObject(Protocol):
+    @property
+    def _obj(self) -> "DynWinRTValue": ...
+
+
+_ProjectedObjectT = TypeVar("_ProjectedObjectT", bound=_DynWinRTObject)
+
+
 @overload
 def unbox_object(value: None, *, preserve_type: bool = ...) -> None: ...
 @overload
 def unbox_object(
     value: "DynWinRTValue", *, preserve_type: bool = ...
 ) -> Union[_UnboxedPropertyValue, "DynWinRTValue", None]: ...
+@overload
+def unbox_object(
+    value: _ProjectedObjectT, *, preserve_type: bool = ...
+) -> Union[_UnboxedPropertyValue, _ProjectedObjectT, None]: ...
 
 def to_winrt_object(
     value: object, property_type: Optional[int] = ...
