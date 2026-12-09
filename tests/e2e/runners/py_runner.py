@@ -599,8 +599,12 @@ async def run_check(
                     receiver,
                 ),
                 ('interface cast', released.to_string, receiver),
-                # A runtime-class parameter is cast first, which receives it.
-                ('runtime-class argument', lambda: live.equals(released), receiver),
+                # A runtime-class parameter reaches native invoke() directly (stack-scoped QI).
+                (
+                    'runtime-class argument',
+                    lambda: live.equals(released),
+                    f'This WinRT object (argument 0 of invoke()) {reason}',
+                ),
                 # An Object parameter reaches the native invocation unchanged.
                 (
                     'object argument',
@@ -687,12 +691,10 @@ async def run_check(
                 cr['error'] = 'null inspectable array element was not preserved'
             elif values[1] is None:
                 cr['error'] = 'non-null inspectable array element became None'
-            elif values[1].identity_raw() != uri._obj.identity_raw():
-                cr['error'] = 'inspectable array element lost COM identity'
+            elif not isinstance(values[1], uri_cls) or values[1]._obj.identity_raw() != uri._obj.identity_raw():
+                cr['error'] = 'inspectable array element lost Uri projection or COM identity'
             else:
                 cr['pass'] = True
-            if len(values) > 1 and values[1] is not None:
-                values[1].release()
             if not cr['pass']:
                 return cr
 
@@ -785,25 +787,21 @@ async def run_check(
                         )
                         return cr
                 values = view.get_inspectable_array()
-                try:
-                    if len(values) != 2 or values[0] is not None:
-                        cr['error'] = (
-                            'implemented inspectable array did not preserve null'
-                        )
-                        return cr
-                    if values[1] is None:
-                        cr['error'] = (
-                            'implemented inspectable array lost its object'
-                        )
-                        return cr
-                    if values[1].identity_raw() != uri._obj.identity_raw():
-                        cr['error'] = (
-                            'implemented inspectable array lost COM identity'
-                        )
-                        return cr
-                finally:
-                    if len(values) > 1 and values[1] is not None:
-                        values[1].release()
+                if len(values) != 2 or values[0] is not None:
+                    cr['error'] = (
+                        'implemented inspectable array did not preserve null'
+                    )
+                    return cr
+                if values[1] is None:
+                    cr['error'] = (
+                        'implemented inspectable array lost its object'
+                    )
+                    return cr
+                if not isinstance(values[1], uri_cls) or values[1]._obj.identity_raw() != uri._obj.identity_raw():
+                    cr['error'] = (
+                        'implemented inspectable array lost Uri projection or COM identity'
+                    )
+                    return cr
             cr['pass'] = True
 
         elif kind == 'projection_identity':
@@ -3655,10 +3653,11 @@ async def run_check(
                     return cr
 
             view = v.object_value_view(obj)
-            uri = generated_type(pkg_name, 'Uri')('https://example.com/view')
+            uri_cls = generated_type(pkg_name, 'Uri')
+            uri = uri_cls('https://example.com/view')
             view['uri'] = uri
-            if view['uri'].identity_raw() != uri._obj.identity_raw():
-                cr['error'] = 'a runtime object lost its COM identity'
+            if not isinstance(view['uri'], uri_cls) or view['uri']._obj.identity_raw() != uri._obj.identity_raw():
+                cr['error'] = 'a runtime object lost its Uri projection or COM identity'
                 return cr
             read_only = v.object_value_view(obj.get_view())
             if type(read_only) is not v.ObjectValueView or read_only['count'] != 5:

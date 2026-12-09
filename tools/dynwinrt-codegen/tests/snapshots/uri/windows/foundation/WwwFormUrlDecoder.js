@@ -90,6 +90,12 @@ class WwwFormUrlDecoder {
     static createWwwFormUrlDecoder(query) {
         return WwwFormUrlDecoder._fromNative(_IWwwFormUrlDecoderRuntimeClassFactory.method(6).invoke(WwwFormUrlDecoder.f_IWwwFormUrlDecoderRuntimeClassFactory(), [DynWinRtValue.hstring(query)]));
     }
+    /**
+     * Cast a raw WinRT object or projected wrapper to this runtime class (borrows the input).
+     */
+    static from(obj) {
+        return WwwFormUrlDecoder._fromNativeBorrowed(obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj);
+    }
     getFirstValueByName(name) {
         return _IWwwFormUrlDecoderRuntimeClass.method(6).invoke(this._obj, [DynWinRtValue.hstring(name)]).toString();
     }

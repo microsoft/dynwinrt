@@ -690,7 +690,7 @@ fn static_events_callback_parameters_and_setters_project_callables() {
     assert!(
         gamepad.contains(&format!(
             "'EventHandler_Gamepad_PARAM_TYPES'), lambda __p0__, __p1__: (\
-             (lambda value: None if value.is_null() else value)(__p0__), {}))",
+             _dynwinrt_project_object(__p0__), {}))",
             class_wrapper("windows__gaming__input__gamepad", "Gamepad", "__p1__")
         )),
         "{gamepad}"

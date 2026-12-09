@@ -17,7 +17,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::codegen::winrt::extensions::winui::{self, WinUiAbiType};
 use crate::meta::{
-    ClassMeta, InterfaceMeta, MethodMeta, PIID_IOBSERVABLE_VECTOR, PIID_IVECTOR, ParamDirection,
+    ClassMeta, InterfaceMeta, MethodMeta, PIID_IMAP, PIID_IOBSERVABLE_MAP, PIID_IOBSERVABLE_VECTOR,
+    PIID_IVECTOR, ParamDirection,
 };
 use crate::types::{TypeKind, TypeMeta};
 
@@ -52,12 +53,13 @@ use super::method::{
 };
 use super::naming::{capitalize, infer_const_type, to_camel_case};
 use super::signature::{
-    build_args_expr, build_args_expr_for_method, build_args_expr_owned,
+    array_element_kind, build_args_expr, build_args_expr_for_method, build_args_expr_owned,
     build_args_expr_owned_for_method, collect_runtime_class_iid_consts, convert_array_return,
     convert_return, generate_interface_registration, is_identity_lookup_param, js_argument_kind,
     normalize_unsigned_flags, normalize_unsigned_flags_array, params_need_owned_inputs,
     params_need_owned_inputs_for_method, ref_marker, ts_dynwinrt_type, type_contains_ibuffer_input,
-    wrap_arg, wrap_identity_arg, wrap_owned_arg, wrap_owned_identity_arg,
+    type_contains_object_input, type_needs_owned_inputs, wrap_arg, wrap_identity_arg,
+    wrap_owned_arg, wrap_owned_identity_arg,
 };
 
 fn visit_projected_generics(
@@ -311,10 +313,10 @@ use structs::project_structs_or_imports;
 const PIID_IVECTOR_VIEW: &str = "bbe1fa4c-b0e3-4583-baef-1f1b2e483e56";
 const PIID_IITERATOR: &str = "6a79e863-4300-459a-9966-cbb660963ee1";
 const PIID_IITERABLE: &str = "faa585ea-6214-4217-afda-7f46de5869b3";
-const PIID_IMAP: &str = "3c2925fe-8519-45c1-aa79-197b6718c1c1";
 const PIID_IMAP_VIEW: &str = "e480ce40-a338-4ada-adcf-272272e48cb9";
 const ICLOSABLE_IID: &str = "30d5a829-7fa4-4026-83bb-d75bae4ea99e";
 const ISTRINGABLE_IID: &str = "96369f54-8eb6-48f0-abce-c1b211e627c3";
+const IPROPERTY_VALUE_IID: &str = "4bd682dd-7554-40e9-9a9b-82654ede7e62";
 
 fn project_ibuffer_members(projected_name: &str, from_buffer_expr: &str) -> [ProjectedMember; 3] {
     let from_buffer = ProjectedMember::Method(ProjectedMethod {
@@ -529,7 +531,7 @@ pub(super) fn projected_param_type_dts(
     )
 }
 
-/// Build TypeScript callback signatures and referenced type names, both keyed by delegate name.
+// Build TypeScript callback signatures and referenced type names, both keyed by delegate name.
 pub fn build_delegate_signatures(
     context: &JavaScriptProjectionContext,
     all_interfaces: &[InterfaceMeta],
@@ -556,6 +558,10 @@ pub fn build_delegate_signatures(
             .collect();
         ref_types.sort();
         ref_types.dedup();
+        // Mark delegates whose signature references inline structs with a sentinel
+        // only when needed by event overload inlining: we store struct names as
+        // non-type refs only if not already defined. Here keep `refs` strictly to
+        // importable types; `project_event_add` checks struct safety via delegate_sigs.
         sigs.insert(i.name.clone(), callback);
         refs.insert(i.name.clone(), ref_types);
     }
@@ -1262,6 +1268,59 @@ pub fn project_class(
         }
     }
 
+    // Expose `static from(obj)` on projectable runtime classes when non-colliding,
+    // matching interfaces and `projectAs(obj, Class)` while enabling `elem.as(Class)`.
+    let has_static_from_collision = members.iter().any(|m| match m {
+        ProjectedMember::Method(pm) => pm.is_static && pm.name == "from",
+        ProjectedMember::Property(pp) => pp.is_static && pp.name == "from",
+        ProjectedMember::Event(pe) => {
+            pe.is_static && (pe.subscribe_name == "from" || pe.unsubscribe_name == "from")
+        }
+        _ => false,
+    });
+    if !has_static_from_collision
+        && class
+            .default_interface
+            .as_ref()
+            .is_some_and(|di| !di.iid.is_empty())
+    {
+        members.push(ProjectedMember::Method(ProjectedMethod {
+            name: "from".into(),
+            doc: Some(DocInfo {
+                summary: Some(
+                    "Cast a raw WinRT object or projected wrapper to this runtime class (borrows the input)."
+                        .into(),
+                ),
+                deprecated: None,
+                returns: None,
+                params: vec![],
+            }),
+            params: vec![ProjectedParam {
+                name: "obj".into(),
+                ts_type: "DynWinRtValue | WinRtObject".into(),
+                optional: false,
+                delegate_wrap: None,
+            }],
+            argument_kinds: vec![],
+            return_type: class.name.clone(),
+            async_kind: AsyncKind::None,
+            is_static: true,
+            invoke_expr: String::new(),
+            sync_return_expr: Some(format!(
+                "{0}._fromNativeBorrowed(obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj)",
+                class.name
+            )),
+            async_convert_v: None,
+            progress_convert: None,
+            is_void: false,
+            array_return_expr: None,
+            delegate_wraps: vec![],
+            js_only: false,
+            overload_of: None,
+            target_cast_iid: None,
+        }));
+    }
+
     // Instance methods (from default interface)
     if let Some(ref default_iface) = class.default_interface {
         let iface_var = format!("_{}", default_iface.name);
@@ -1814,7 +1873,32 @@ pub fn project_interface_with_required(
 
     let mut seen_req_names: HashSet<String> = HashSet::from([iface.name.clone()]);
     let mut required_ifaces: Vec<&InterfaceMeta> = Vec::new();
-    for req_type in &iface.implementation_metadata.required_interfaces {
+    let mut synthetic_required: Vec<TypeMeta> = Vec::new();
+    if iface.generic_piid.as_deref() == Some(PIID_IOBSERVABLE_VECTOR)
+        && iface.generic_args.len() == 1
+    {
+        synthetic_required.push(TypeMeta::Parameterized {
+            namespace: crate::meta::WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE.into(),
+            name: "IVector".into(),
+            piid: PIID_IVECTOR.into(),
+            args: iface.generic_args.clone(),
+        });
+    } else if iface.generic_piid.as_deref() == Some(PIID_IOBSERVABLE_MAP)
+        && iface.generic_args.len() == 2
+    {
+        synthetic_required.push(TypeMeta::Parameterized {
+            namespace: crate::meta::WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE.into(),
+            name: "IMap".into(),
+            piid: PIID_IMAP.into(),
+            args: iface.generic_args.clone(),
+        });
+    }
+    for req_type in iface
+        .implementation_metadata
+        .required_interfaces
+        .iter()
+        .chain(synthetic_required.iter())
+    {
         if let Some(req_iface) = interface_lookup.get(&req_type.type_identity()) {
             if !req_iface.is_delegate()
                 && (!req_iface.iid.is_empty() || req_iface.generic_piid.is_some())
@@ -2271,6 +2355,27 @@ pub fn project_interface_with_required(
                     } else if main_member_names.insert(name) {
                         members.push(member);
                     }
+                } else if matches!(
+                    &member,
+                    ProjectedMember::Symbol(ProjectedSymbol {
+                        kind: SymbolKind::Iterator { body_lines, .. },
+                        ..
+                    }) if !body_lines.is_empty()
+                ) {
+                    // IVector/IVectorView's generator iterator supersedes IIterable's `first()` iterator.
+                    if let Some(existing) = members.iter_mut().find(|m| {
+                        matches!(
+                            m,
+                            ProjectedMember::Symbol(ProjectedSymbol {
+                                kind: SymbolKind::Iterator { body_lines, .. },
+                                ..
+                            }) if body_lines.is_empty()
+                        )
+                    }) {
+                        *existing = member;
+                    } else if main_member_names.insert(name) {
+                        members.push(member);
+                    }
                 } else if main_member_names.insert(name) {
                     members.push(member);
                 }
@@ -2278,7 +2383,10 @@ pub fn project_interface_with_required(
         }
     }
 
-    // Static create() for IVector / IMap
+    // Static create() / companion cast helpers for IVector / IMap / IObservableVector / IObservableMap
+    let has_flattened_vector = required_ifaces
+        .iter()
+        .any(|ri| ri.generic_piid.as_deref() == Some(PIID_IVECTOR));
     project_collection_create(
         context,
         iface,
@@ -2287,7 +2395,55 @@ pub fn project_interface_with_required(
         delegate_sigs,
         &mut members,
         &mut imports,
+        has_flattened_vector,
     );
+
+    if iface.namespace == "Windows.Foundation"
+        && context.metadata_type_name(&iface.namespace, &iface.name) == "IPropertyValue"
+        && iface.iid.eq_ignore_ascii_case(IPROPERTY_VALUE_IID)
+        && !members.iter().any(|m| match m {
+            ProjectedMember::Method(pm) => !pm.is_static && pm.name == "unbox",
+            ProjectedMember::Property(pp) => !pp.is_static && pp.name == "unbox",
+            _ => false,
+        })
+    {
+        members.push(ProjectedMember::Method(ProjectedMethod {
+            name: "unbox".into(),
+            doc: Some(DocInfo {
+                summary: Some(
+                    "Unbox this WinRT `IPropertyValue` into its JavaScript representation (borrows `this`)."
+                        .into(),
+                ),
+                deprecated: None,
+                returns: None,
+                params: vec![(
+                    "options".into(),
+                    "Pass `{ preserveType: true }` to retain exact WinRT `PropertyType` tags and TypedArrays."
+                        .into(),
+                )],
+            }),
+            params: vec![ProjectedParam {
+                name: "options".into(),
+                ts_type: "UnboxObjectOptions".into(),
+                optional: true,
+                delegate_wrap: None,
+            }],
+            argument_kinds: vec![],
+            return_type: "WinRtUnboxedObject".into(),
+            async_kind: AsyncKind::None,
+            is_static: false,
+            invoke_expr: String::new(),
+            sync_return_expr: Some("this._obj.unbox(options)".into()),
+            async_convert_v: None,
+            progress_convert: None,
+            is_void: false,
+            array_return_expr: None,
+            delegate_wraps: vec![],
+            js_only: false,
+            overload_of: None,
+            target_cast_iid: None,
+        }));
+    }
 
     if crate::codegen::winrt::is_ibuffer_interface(&iface.namespace, &iface.name, &iface.iid) {
         let caster = ref_marker("castProjectedValueOwned");
@@ -2856,8 +3012,11 @@ fn build_runtime_dts_import(context: &JavaScriptProjectionContext) -> ProjectedI
     ProjectedImport {
         symbols: vec![
             "AsyncStatus".into(),
-            "DynWinRtObject".into(),
-            "DynWinRtObjectInput".into(),
+            "WinRtObject".into(),
+            "WinRtObjectInput".into(),
+            "WinRtAutoBoxable".into(),
+            "UnboxObjectOptions".into(),
+            "WinRtUnboxedObject".into(),
         ],
         from: context.runtime_import_name().into(),
         runtime_only: false,

@@ -23,6 +23,7 @@ pub(crate) const IOBSERVABLE_MAP_PIID: &str = "65df2bf5-bf39-41b5-aebc-5a9d865e4
 pub(crate) const IMAP_VIEW_PIID: &str = "e480ce40-a338-4ada-adcf-272272e48cb9";
 pub(crate) const IKEY_VALUE_PAIR_PIID: &str = "02b51929-c1c4-4a7e-8940-0312b5c18500";
 pub(crate) const IPROPERTY_SET_IID: &str = "8a43ed9f-f4e6-4421-acf9-1dab2986820c";
+pub(crate) const IPROPERTY_VALUE_IID: &str = "4bd682dd-7554-40e9-9a9b-82654ede7e62";
 
 #[derive(Clone, Copy)]
 pub(crate) struct NonNullJsonCollection {
@@ -195,6 +196,23 @@ pub(crate) fn is_property_set_type(typ: &TypeMeta) -> bool {
             if namespace == WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE
                 && iid.eq_ignore_ascii_case(IPROPERTY_SET_IID)
     )
+}
+
+pub(crate) fn is_observable_map_type(typ: &TypeMeta) -> bool {
+    matches!(
+        typ,
+        TypeMeta::Parameterized { namespace, piid, args, .. }
+            if namespace == WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE
+                && piid.eq_ignore_ascii_case(IOBSERVABLE_MAP_PIID)
+                && args.len() == 2
+    )
+}
+
+pub(crate) fn is_iproperty_value(iface: &InterfaceMeta) -> bool {
+    iface.generic_piid.is_none()
+        && iface.namespace == "Windows.Foundation"
+        && iface.name == "IPropertyValue"
+        && iface.iid.eq_ignore_ascii_case(IPROPERTY_VALUE_IID)
 }
 
 pub(crate) fn projected_collection_args(iface: &InterfaceMeta) -> std::borrow::Cow<'_, [TypeMeta]> {
@@ -449,8 +467,9 @@ pub(super) fn protocol_helper_methods(
                 .expect("serialize a Python type annotation");
             let mapping = format!("{supports}[{key_reference}, {value_input}]");
             let pairs = format!("Iterable[tuple[{key_input}, {value_input}]]");
-            let accepts_kwargs = matches!(key, TypeMeta::String | TypeMeta::Char16)
-                || input_contract.string_key(key, CollectionInputRole::Key);
+            let accepts_kwargs =
+                matches!(key, TypeMeta::String | TypeMeta::Char16 | TypeMeta::Object)
+                    || input_contract.string_key(key, CollectionInputRole::Key);
             let mut result = String::new();
             if helpers.update {
                 if accepts_kwargs {
@@ -484,9 +503,14 @@ pub(super) fn protocol_helper_methods(
             let nullable = may_project_none(value) && !input_contract.is_non_null_json();
             if helpers.setdefault && is_stub {
                 let default = if nullable { " = None" } else { "" };
+                let ignore = if nullable {
+                    "  # type: ignore[override, unused-ignore]"
+                } else {
+                    ""
+                };
                 result.push_str(&format!(
-                        "\n{indent}def setdefault(self, key: {key_input}, default: {value_input}{default}) -> {value_read}: ...\n"
-                    ));
+                    "\n{indent}def setdefault(self, key: {key_input}, default: {value_input}{default}) -> {value_read}: ...{ignore}\n"
+                ));
             } else if helpers.setdefault {
                 if !nullable {
                     result.push_str(&format!(
@@ -497,22 +521,34 @@ pub(super) fn protocol_helper_methods(
                         ));
                 }
                 let default_input = py_optional_type(value_input.clone());
+                let ignore = if nullable {
+                    "  # type: ignore[override, unused-ignore]"
+                } else {
+                    ""
+                };
                 // An omitted/invalid default is still ignored for an existing
                 // key. The overloads constrain values that may be inserted.
                 result.push_str(&format!(
-                        "\n{indent}def setdefault(self, key: {key_input}, default: {default_input} = None) -> {value_read}:\n\
+                        "\n{indent}def setdefault(self, key: {key_input}, default: {default_input} = None) -> {value_read}:{ignore}\n\
                          {indent}    return super().setdefault(key, default)\n"
                     ));
             }
             if input_contract.string_key(key, CollectionInputRole::Key) {
                 if helpers.getitem && !is_stub {
-                    result.push_str(&format!(
-                        "\n{indent}def __getitem__(self, key: {key_input}) -> {value_read}:\n\
-                         {indent}    value = super().__getitem__(key)\n\
-                         {indent}    if value is None or isinstance(value, DynWinRTValue):\n\
-                         {indent}        return value\n\
-                         {indent}    raise TypeError('ResourceDictionary Object results must remain raw DynWinRTValue objects')\n"
-                    ));
+                    if context.raw_object_returns() {
+                        result.push_str(&format!(
+                            "\n{indent}def __getitem__(self, key: {key_input}) -> {value_read}:\n\
+                             {indent}    value = super().__getitem__(key)\n\
+                             {indent}    if value is None or isinstance(value, DynWinRTValue):\n\
+                             {indent}        return value\n\
+                             {indent}    raise TypeError('ResourceDictionary Object results must remain raw DynWinRTValue objects')\n"
+                        ));
+                    } else {
+                        result.push_str(&format!(
+                            "\n{indent}def __getitem__(self, key: {key_input}) -> {value_read}:\n\
+                             {indent}    return super().__getitem__(key)\n"
+                        ));
+                    }
                 }
                 if helpers.setitem && !is_stub {
                     result.push_str(&format!(
@@ -533,15 +569,20 @@ pub(super) fn protocol_helper_methods(
                         if !enabled {
                             continue;
                         }
+                        let pyright_ignore = if is_stub {
+                            "  # pyright: ignore[reportIncompatibleMethodOverride]"
+                        } else {
+                            ""
+                        };
                         result.push_str(&format!(
                             "\n{indent}@overload\n\
                              {indent}def {name}(self, key: {key_input}) -> {value_read}: ...\n\
                              {indent}@overload\n\
-                             {indent}def {name}(self, key: {key_input}, default: {default_variable}) -> {value_read} | {default_variable}: ...\n"
+                             {indent}def {name}(self, key: {key_input}, default: {default_variable}) -> {value_read} | {default_variable}: ...{pyright_ignore}\n"
                         ));
                         if !is_stub {
                             result.push_str(&format!(
-                                "{indent}def {name}(self, key: {key_input}, *args: object, **kwargs: object) -> object:\n\
+                                "{indent}def {name}(self, key: {key_input}, *args: object, **kwargs: object) -> object:  # pyright: ignore[reportIncompatibleMethodOverride]\n\
                                  {indent}    return super().{name}(key, *args, **kwargs)\n"
                             ));
                         }

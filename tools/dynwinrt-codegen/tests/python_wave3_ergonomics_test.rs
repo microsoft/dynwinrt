@@ -275,6 +275,7 @@ fn c13_ipropertyset_projects_mutable_mapping_and_works_at_runtime() {
 from typing import assert_type
 from dynwinrt import DynWinRTValue
 from dynwinrt.values import MutableObjectValueView, object_value_view
+from sdk._typing import _DynWinRTObjectReturn
 from sdk.windows.foundation import Uri
 from sdk.windows.foundation.collections import IPropertySet, PropertySet, ValueSet
 from sdk.windows__foundation__collections__i_property_set import IPropertySetLike
@@ -284,11 +285,12 @@ def accept_like(props: IPropertySetLike) -> int:
     return len(props)
 
 def check_valid(ps: IPropertySet, concrete: PropertySet, valueset: ValueSet, uri: Uri, raw: DynWinRTValue) -> None:
-    mm: MutableMapping[str, DynWinRTValue | None] = ps
-    m: Mapping[str, DynWinRTValue | None] = ps
-    assert_type(ps["k"], DynWinRTValue | None)
+    mm: MutableMapping[str, _DynWinRTObjectReturn] = ps
+    m: Mapping[str, _DynWinRTObjectReturn] = ps
+    assert_type(ps["k"], _DynWinRTObjectReturn)
     ps["k"] = uri
     ps["r"] = raw
+    ps["s"] = "auto-boxed"
     ps["n"] = None
     del ps["k"]
     _ = len(ps)
@@ -330,7 +332,7 @@ def accept_like(props: IPropertySetLike) -> None:
 
 def check_invalid(ps: IPropertySet, uri: Uri) -> None:
     ps[42] = uri
-    ps["k"] = "unboxed"
+    ps["k"] = 42
     accept_like(uri)
     accept_like({})
 "#,
@@ -763,7 +765,7 @@ fn b20_nullable_reference_arrays_round_trip_and_typecheck() {
     let pyi = python_stub::generate_interface_stub(&ctx, &iface);
     assert!(
         py.contains(
-            "_dynwinrt_collection_item(item, lambda item: getattr(item, '_obj', item).cast("
+            "_dynwinrt_collection_item(item, lambda item: getattr(item, '_obj', item), True, 'array element')"
         ),
         "{py}"
     );

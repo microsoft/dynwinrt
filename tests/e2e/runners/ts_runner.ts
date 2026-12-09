@@ -922,6 +922,38 @@ async function runCheck(
         objView.clear();
         assert.equal(objView.size, 0);
 
+        // W6-1 ergonomics: direct WinRtAutoBoxable inputs on ValueSet/IPropertySet,
+        // auto-projected runtime class returns on IMap<String, Object>, .unbox(),
+        // variadic null-safe releaseProjected(), and non-flag enum reverse lookup.
+        ips.set("directStr", "hello-w6");
+        ips.set("directBool", true);
+        const gotStrRaw = ips.get("directStr");
+        assert.equal(gotStrRaw.unbox(), "hello-w6");
+        const gotBoolRaw = ips.get("directBool");
+        assert.equal(gotBoolRaw.unbox(), true);
+        mod.releaseProjected(gotStrRaw, null, undefined, gotBoolRaw);
+        ips.clear();
+
+        const UriClass = await importClass(generatedDir, "Uri");
+        const directUri = new UriClass("https://example.com/w6-1");
+        const objMapAuto = mod.IMap_String_Object.create(new Map([["uri", directUri]]));
+        try {
+          const gotAutoUri = objMapAuto.get("uri");
+          assert.ok(gotAutoUri instanceof UriClass);
+          assert.equal(gotAutoUri.host, "example.com");
+          assert.equal(unboxObject(gotAutoUri), gotAutoUri);
+          const fromUri = UriClass.from(gotAutoUri);
+          assert.equal(fromUri.host, "example.com");
+          mod.releaseProjected(fromUri, null, undefined, gotAutoUri);
+        } finally {
+          mod.releaseProjected(objMapAuto, directUri);
+        }
+        const DayOfWeekEnum = mod.DayOfWeek;
+        if (DayOfWeekEnum) {
+          assert.equal(DayOfWeekEnum[DayOfWeekEnum.Monday], "Monday");
+          assert.equal(Object.keys(DayOfWeekEnum).includes("1"), false);
+        }
+
         // Validation error paths on objectValueView
         assert.throws(() => objectValueView(null as any), TypeError);
         assert.throws(

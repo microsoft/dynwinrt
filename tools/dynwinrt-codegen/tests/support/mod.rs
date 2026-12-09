@@ -723,7 +723,9 @@ export declare class DynWinRtValue {
   toGuid(): WinGuid;
   toBuffer(): Buffer;
   withByteView<T>(callback: (view: Uint8Array) => T extends PromiseLike<unknown> ? never : T): T;
+  unbox(options?: UnboxObjectOptions): WinRtUnboxedObject;
   isNull(): boolean;
+  getRuntimeClassName(): string | null;
   asRaw(): number;
   identityRaw(): number;
   isArray(): boolean;
@@ -734,10 +736,15 @@ export declare class DynWinRtValue {
 }
 export type DynWinRTValue = DynWinRtValue;
 
-export interface DynWinRtObject {
+export interface WinRtObject {
+  /** @internal */
   readonly _obj: DynWinRtValue;
 }
-export type DynWinRtObjectInput = DynWinRtValue | DynWinRtObject | null;
+export type WinRtObjectInput = DynWinRtValue | WinRtObject | null;
+/** @deprecated Use `WinRtObject` instead. */
+export type DynWinRtObject = WinRtObject;
+/** @deprecated Use `WinRtObjectInput` or `WinRtAutoBoxable` instead. */
+export type DynWinRtObjectInput = WinRtObjectInput;
 
 export interface WinRtDateTime { universalTime: bigint; }
 export interface WinRtTimeSpan { duration: bigint; }
@@ -815,7 +822,7 @@ export type WinRtTypedArray =
   | Float32Array
   | Float64Array;
 export type WinRtAutoBoxable =
-  | DynWinRtObjectInput
+  | WinRtObjectInput
   | boolean
   | string
   | WinGuid
@@ -848,6 +855,7 @@ export type WinRtUnboxedObject =
   | WinRtSize[]
   | WinRtRect[]
   | WinRtUnboxedObject[]
+  | WinRtObject
   | DynWinRtValue
   | null;
 export interface UnboxObjectOptions {
@@ -857,19 +865,19 @@ export declare function unboxObject(value: unknown, options?: UnboxObjectOptions
 export declare function toWinrtObject(value: WinRtAutoBoxable): DynWinRtValue;
 export declare function toWinrtObject(value: unknown, propertyType: PropertyType): DynWinRtValue;
 export declare function toWinrtObject(value: WinRtAutoBoxable, propertyType?: PropertyType): DynWinRtValue;
-export interface WinRtReadOnlyObjectMap<K extends string = string> extends DynWinRtObject {
+export interface WinRtReadOnlyObjectMap<K extends string = string> extends WinRtObject {
   readonly size: number;
   has(key: K): boolean;
-  get(key: K): DynWinRtValue | null | undefined;
-  lookup(key: K): DynWinRtValue | null;
+  get(key: K): WinRtObject | DynWinRtValue | null | undefined;
+  lookup(key: K): WinRtObject | DynWinRtValue | null;
   keys(): IterableIterator<K>;
-  values(): IterableIterator<DynWinRtValue | null>;
-  entries(): IterableIterator<[K, DynWinRtValue | null]>;
-  [Symbol.iterator](): IterableIterator<[K, DynWinRtValue | null]>;
+  values(): IterableIterator<WinRtObject | DynWinRtValue | null>;
+  entries(): IterableIterator<[K, WinRtObject | DynWinRtValue | null]>;
+  [Symbol.iterator](): IterableIterator<[K, WinRtObject | DynWinRtValue | null]>;
 }
 export interface WinRtMutableObjectMap<K extends string = string> extends WinRtReadOnlyObjectMap<K> {
-  set(key: K, value: DynWinRtObjectInput): this;
-  insert(key: K, value: DynWinRtObjectInput): boolean;
+  set(key: K, value: WinRtObjectInput): this;
+  insert(key: K, value: WinRtObjectInput): boolean;
   delete(key: K): boolean;
   remove(key: K): void;
   clear(): void;

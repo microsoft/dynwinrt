@@ -23,7 +23,7 @@ pub(crate) fn dry_run_source_files(
     }
 
     let mut files = BTreeSet::new();
-    for module in ["__init__", "_runtime"] {
+    for module in ["__init__", "_runtime", "_runtime_classes"] {
         add_module(&mut files, Path::new(module), pyi);
     }
     if pyi {

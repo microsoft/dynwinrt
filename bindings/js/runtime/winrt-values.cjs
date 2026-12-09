@@ -7,14 +7,39 @@ const {
   DynWinRtValue,
   WinGuid,
   toWinrtObject,
+  toWinrtObjectWithOwnership: toWinrtObjectWithOwnershipNative,
   unboxObject,
   withByteView: withByteViewNative,
 } = require('./index.js')
+
+const BOX_WITH_OWNERSHIP = Symbol.for('dynwinrt.toWinrtObjectWithOwnership')
+if (
+  typeof toWinrtObject === 'function' &&
+  typeof toWinrtObjectWithOwnershipNative === 'function' &&
+  typeof toWinrtObject[BOX_WITH_OWNERSHIP] !== 'function'
+) {
+  Object.defineProperty(toWinrtObject, BOX_WITH_OWNERSHIP, {
+    value: toWinrtObjectWithOwnershipNative,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  })
+}
 
 if (typeof DynWinRtValue?.prototype?.withByteView !== 'function') {
   Object.defineProperty(DynWinRtValue.prototype, 'withByteView', {
     value: function withByteView(callback) {
       return withByteViewNative(this, callback)
+    },
+    writable: true,
+    configurable: true,
+  })
+}
+
+if (typeof DynWinRtValue?.prototype?.unbox !== 'function') {
+  Object.defineProperty(DynWinRtValue.prototype, 'unbox', {
+    value: function unbox(options) {
+      return unboxObject(this, options)
     },
     writable: true,
     configurable: true,
@@ -452,21 +477,14 @@ class MutableObjectValueView extends ObjectValueView {
   }
 
   #withBoxed(value, propertyType, fn) {
-    const boxed = propertyType === undefined ? toWinrtObject(value) : toWinrtObject(value, propertyType)
-    const callerNative =
+    const [boxed, owned] =
       propertyType === undefined
-        ? value instanceof DynWinRtValue
-          ? value
-          : value &&
-              (typeof value === 'object' || typeof value === 'function') &&
-              value._obj instanceof DynWinRtValue
-            ? value._obj
-            : null
-        : null
+        ? toWinrtObjectWithOwnershipNative(value)
+        : toWinrtObjectWithOwnershipNative(value, propertyType)
     try {
       return fn(boxed)
     } finally {
-      if (boxed !== callerNative) {
+      if (owned) {
         boxed.release()
       }
     }

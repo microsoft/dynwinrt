@@ -567,7 +567,8 @@ fn leaf_property_value_to_javascript<'env>(
 /// Explicitly unbox a supported WinRT `IPropertyValue`.
 ///
 /// JavaScript `null` and WinRT null are returned as `null`. A non-`IPropertyValue`
-/// `DynWinRtValue` is returned unchanged, preserving JavaScript and COM identity.
+/// `DynWinRtValue` or projected `WinRtObject` is returned unchanged, preserving
+/// JavaScript and COM identity.
 /// With `{ preserveType: true }`, numeric arrays become exact TypedArrays and
 /// ambiguous scalar/geometry/non-numeric-array values become frozen
 /// `WinRtPropertyValue` tags so `toWinrtObject` restores the exact `PropertyType`.
@@ -585,8 +586,36 @@ pub fn unbox_object<'env>(
     return Ok(value);
   }
 
+  let raw_env = env.raw();
+  let mut native_target = value.raw();
+  if !try_is_instance::<DynWinRTValue>(&value) {
+    let ty = value.get_type()?;
+    if ty == ValueType::Object || ty == ValueType::Function {
+      let mut has_obj = false;
+      napi::check_status!(
+        unsafe {
+          sys::napi_has_named_property(raw_env, value.raw(), c"_obj".as_ptr(), &mut has_obj)
+        },
+        "unboxObject: failed to inspect wrapper _obj"
+      )?;
+      if has_obj {
+        let mut inner = ptr::null_mut();
+        napi::check_status!(
+          unsafe {
+            sys::napi_get_named_property(raw_env, value.raw(), c"_obj".as_ptr(), &mut inner)
+          },
+          "unboxObject: failed to read wrapper _obj"
+        )?;
+        let inner_unknown = unsafe { Unknown::from_napi_value(raw_env, inner) }?;
+        if try_is_instance::<DynWinRTValue>(&inner_unknown) {
+          native_target = inner;
+        }
+      }
+    }
+  }
+
   let unbox_result = unsafe {
-    crate::native_class_ref::with_ref::<DynWinRTValue, _>(env.raw(), value.raw(), |raw| {
+    crate::native_class_ref::with_ref::<DynWinRTValue, _>(raw_env, native_target, |raw| {
       dynwinrt::unbox_property_value(raw.checked_winrt_value()?)
         .map_err(|error| napi::Error::from_reason(error.message()))
     })
@@ -741,6 +770,10 @@ fn try_is_instance<T: napi::bindgen_prelude::TypeTag>(value: &Unknown<'_>) -> bo
 /// Extract an existing `DynWinRTValue` from either a direct `DynWinRTValue` or
 /// a projected wrapper's `_obj`. Distinguishes "not a native value" (`Ok(None)`)
 /// from "invalid / non-object / Classic COM native value" (`Err(...)`).
+///
+/// Always returns the exact original JS `DynWinRTValue` carrier so async
+/// single-shot state, `memory_buffer_parent` links, COM bookkeeping, and JS
+/// identity are preserved intact.
 fn extract_native_object<'env>(
   env: Env,
   value: &Unknown<'env>,
@@ -1684,17 +1717,11 @@ fn default_box_data(env: Env, value: &Unknown<'_>, depth: usize) -> napi::Result
 /// Unambiguous JS values (`boolean`, `string`, `WinGuid`, `Date`, supported
 /// numeric TypedArrays, homogeneous arrays of `boolean`/`string`/`WinGuid`/`Date`,
 /// and `typedPropertyValue(...)` boxes) box without `propertyType`. Ambiguous
-/// `number` and `bigint` values require an explicit `propertyType` or
-/// `typedPropertyValue(...)`.
-#[napi(
-  ts_args_type = "value: unknown, propertyType?: number",
-  ts_return_type = "DynWinRtValue"
-)]
-pub fn to_winrt_object<'env>(
+fn to_winrt_object_with_ownership_impl<'env>(
   env: Env,
   value: Unknown<'env>,
   property_type: Option<Unknown<'env>>,
-) -> napi::Result<Unknown<'env>> {
+) -> napi::Result<(Unknown<'env>, bool)> {
   let explicit_target = match property_type {
     None => None,
     Some(pt) if pt.get_type()? == ValueType::Undefined => None,
@@ -1711,17 +1738,43 @@ pub fn to_winrt_object<'env>(
     let data = box_as_data(env, &value, target, 0)?;
     let boxed = dynwinrt::box_property_value(&data)
       .map_err(|error| napi::Error::from_reason(error.message()))?;
-    return to_unknown(env, DynWinRTValue::new(boxed));
+    return Ok((to_unknown(env, DynWinRTValue::new(boxed))?, true));
   }
 
   if value.get_type()? == ValueType::Null {
-    return to_unknown(env, DynWinRTValue::new(WinRTValue::Null));
+    return Ok((to_unknown(env, DynWinRTValue::new(WinRTValue::Null))?, true));
   }
   if let Some(existing) = extract_native_object(env, &value)? {
-    return Ok(existing);
+    return Ok((existing, false));
   }
   let data = default_box_data(env, &value, 0)?;
   let boxed = dynwinrt::box_property_value(&data)
     .map_err(|error| napi::Error::from_reason(error.message()))?;
-  to_unknown(env, DynWinRTValue::new(boxed))
+  Ok((to_unknown(env, DynWinRTValue::new(boxed))?, true))
+}
+
+/// `number` and `bigint` values require an explicit `propertyType` or
+/// `typedPropertyValue(...)`.
+#[napi(
+  ts_args_type = "value: unknown, propertyType?: number",
+  ts_return_type = "DynWinRtValue"
+)]
+pub fn to_winrt_object<'env>(
+  env: Env,
+  value: Unknown<'env>,
+  property_type: Option<Unknown<'env>>,
+) -> napi::Result<Unknown<'env>> {
+  to_winrt_object_with_ownership_impl(env, value, property_type).map(|(boxed, _)| boxed)
+}
+
+#[napi(
+  ts_args_type = "value: unknown, propertyType?: number",
+  ts_return_type = "[DynWinRtValue, boolean]"
+)]
+pub fn to_winrt_object_with_ownership<'env>(
+  env: Env,
+  value: Unknown<'env>,
+  property_type: Option<Unknown<'env>>,
+) -> napi::Result<(Unknown<'env>, bool)> {
+  to_winrt_object_with_ownership_impl(env, value, property_type)
 }

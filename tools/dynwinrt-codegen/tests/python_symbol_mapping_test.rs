@@ -3484,23 +3484,8 @@ Holder(17)
                     "[arg-type]",
                 ],
             );
-            let alias = if leaf == "_DynWinRTObject" {
-                if occupied_alias {
-                    "_DynWinRTObject_3"
-                } else {
-                    "_DynWinRTObject_2"
-                }
-            } else {
-                "_DynWinRTObject"
-            };
-            let import = if alias == "_DynWinRTObject" {
-                alias.to_string()
-            } else {
-                format!("_DynWinRTObject as {alias}")
-            };
             for text in [&source, &stub] {
-                assert!(text.contains(&import), "{text}");
-                assert!(text.contains(&format!("DynWinRTValue | {alias}")), "{text}");
+                assert!(text.contains("_DynWinRTObjectInput"), "{text}");
                 assert!(text.contains(&format!("value: '{leaf}'")), "{text}");
             }
             let public_check = if packaged {
@@ -3519,15 +3504,15 @@ Holder(17)
                     r#"{imports}
 import typing
 import dynwinrt as dw
-from pyviews._runtime import _DynWinRTObject as ObjectInput
+from pyviews._runtime import _DynWinRTObjectInput as ObjectInput
 {public_check}
 {peer_runtime}
 assert Leaf.__name__ == '{leaf}'
 assert typing.get_type_hints(Owner.echo_leaf)['value'] is Leaf
 assert typing.get_type_hints(Owner.echo_leaf)['return'] is Leaf
-assert typing.get_type_hints(Owner.set_object)['value'] == dw.DynWinRTValue | ObjectInput
+assert typing.get_type_hints(Owner.set_object)['value'] == ObjectInput
 array_hint = typing.get_type_hints(Owner.set_objects)['value']
-assert typing.get_args(typing.get_args(array_hint)[1])[0] == dw.DynWinRTValue | ObjectInput | None
+assert typing.get_args(typing.get_args(array_hint)[1])[0] == ObjectInput
 with dw.RoApartment(1):
     for Container, Item, pack, unpack in (
         (Holder, Leaf, pack_holder, unpack_holder),
