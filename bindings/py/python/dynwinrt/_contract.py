@@ -21,6 +21,8 @@ RUNTIME_CAPABILITIES: Final[frozenset[str]] = frozenset(
         "async-coroutine",
         "async-info",
         "composable-overrides",
+        "runtime-class-name",
+        "value-unbox",
     }
 )
 

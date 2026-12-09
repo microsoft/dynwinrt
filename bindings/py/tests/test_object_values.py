@@ -796,3 +796,88 @@ def test_geometry_values_are_immutable_float32_values():
         values.Point(1e39, 0)
     with pytest.raises(TypeError, match="real number"):
         values.Point("1", 0)
+
+
+def test_value_unbox_method_delegates_to_unbox_object():
+    boxed_str = to_winrt_object("hello")
+    assert boxed_str.unbox() == "hello"
+    assert boxed_str.unbox(preserve_type=True) == "hello"
+
+    boxed_u32 = to_winrt_object(values.UInt32(42))
+    assert boxed_u32.unbox() == 42 and type(boxed_u32.unbox()) is int
+    preserved = boxed_u32.unbox(True)
+    assert preserved == 42 and type(preserved) is values.UInt32
+    assert type(boxed_u32.unbox(preserve_type=True)) is values.UInt32
+
+    assert DynWinRTValue.null_value().unbox() is None
+    raw_i32 = DynWinRTValue.from_i32(7)
+    assert raw_i32.unbox() is raw_i32
+
+    raw_uri = uri()
+    assert raw_uri.unbox() is raw_uri
+    raw_uri.release()
+    with pytest.raises(RuntimeError, match="released"):
+        raw_uri.unbox()
+
+
+def test_get_runtime_class_name_for_inspectable_non_inspectable_null_and_released():
+    raw_uri = uri()
+    try:
+        assert raw_uri.get_runtime_class_name() == "Windows.Foundation.Uri"
+    finally:
+        raw_uri.release()
+
+    with pytest.raises(RuntimeError, match="released"):
+        raw_uri.get_runtime_class_name()
+
+    assert DynWinRTValue.null_value().get_runtime_class_name() is None
+    assert DynWinRTValue.from_i32(123).get_runtime_class_name() is None
+    assert DynWinRTValue.from_hstring("abc").get_runtime_class_name() is None
+
+    # Pure IUnknown delegate does not implement IInspectable.
+    delegate = dynwinrt.DynWinRtDelegate.create(
+        WinGUID.parse("9de1c534-6ae1-11e0-84e1-18a905bcc53f"),
+        [],
+        lambda: None,
+    )
+    try:
+        delegate_val = delegate.to_value()
+        try:
+            assert delegate_val.get_runtime_class_name() is None
+        finally:
+            delegate_val.release()
+    finally:
+        delegate.release()
+
+    # Custom implementation returning a runtime class name vs empty name.
+    iid = WinGUID.parse("96369f54-8eb6-48f0-abce-c1b211e627c3")
+    plan = DynWinRTInterfacePlan.create(
+        "IStringable",
+        DynWinRTType.interface(iid),
+        [
+            DynWinRTImplementationMethod(
+                "ToString", 6, DynWinRTMethodSig().add_out(DynWinRTType.hstring())
+            )
+        ],
+    )
+    with DynWinRTImplementation.create(
+        [plan],
+        lambda _i, _slot, _args: [DynWinRTValue.from_hstring("ok")],
+        runtime_class_name="Contoso.CustomWidget",
+    ) as named_impl:
+        val = named_impl.to_value()
+        try:
+            assert val.get_runtime_class_name() == "Contoso.CustomWidget"
+        finally:
+            val.release()
+
+    with DynWinRTImplementation.create(
+        [plan],
+        lambda _i, _slot, _args: [DynWinRTValue.from_hstring("ok")],
+        runtime_class_name="",
+    ) as empty_impl:
+        val = empty_impl.to_value()
+        try:
+            assert val.get_runtime_class_name() is None
+        finally:
+            val.release()

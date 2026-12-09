@@ -228,6 +228,18 @@ fn real_windows_metadata_exposes_xaml_and_stream_typing_relationships() {
     let with_content_runtime =
         common::generate_interface(with_content_type, &known_interfaces, &HashSet::new());
     assert!(
+        with_content_stub.contains(
+            "def _dynwinrt_iid_windows_storage_streams_irandomaccessstream(self) -> None:"
+        ),
+        "{with_content_stub}"
+    );
+    assert!(
+        with_content_stub.contains(
+            "def _dynwinrt_iid_windows_storage_streams_icontenttypeprovider(self) -> None:"
+        ),
+        "{with_content_stub}"
+    );
+    assert!(
         with_content_stub
             .contains("class IRandomAccessStreamWithContentType(_IRandomAccessStreamWithContentTypeIdentity, Protocol, metaclass=_IRandomAccessStreamWithContentTypeImplementationFactory):"),
         "{with_content_stub}"
@@ -244,8 +256,8 @@ fn real_windows_metadata_exposes_xaml_and_stream_typing_relationships() {
         "{with_content_runtime}"
     );
     assert!(
-        !with_content_runtime.contains("def seek(")
-            && !with_content_runtime.contains("def content_type("),
+        with_content_runtime.contains("def seek(")
+            && with_content_runtime.contains("def content_type("),
         "{with_content_runtime}"
     );
 

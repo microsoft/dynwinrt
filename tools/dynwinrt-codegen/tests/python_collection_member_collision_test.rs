@@ -340,6 +340,7 @@ fn generate(fixture: &Fixture, metadata: &Path, windows_winmd: &Path, no_pyi: bo
 
 const CONSUMER: &str = r#"from typing import assert_type
 from dynwinrt import DynWinRTValue
+from views._typing import _DynWinRTObjectReturn
 from views.audit__helper_members__native_map import NativeMap, NativeMapLike, IMap_String_Object as EmbeddedMap
 from views.audit__helper_members__native_vector import NativeVector, NativeVectorLike
 from views.audit__helper_members__native_property_map import NativePropertyMap, NativePropertyMapLike
@@ -364,12 +365,13 @@ def native(mapping: NativeMap, vector: NativeVector, property_map: NativePropert
 def helpers(mapping: IMap_String_Object, embedded: EmbeddedMap, raw: DynWinRTValue) -> None:
     assert_type(mapping.update({"entry": raw}), None)
     assert_type(embedded.update(entry=raw), None)
-    assert_type(mapping.setdefault("entry", raw), DynWinRTValue | None)
-    assert_type(embedded.setdefault("entry", raw), DynWinRTValue | None)
+    assert_type(mapping.setdefault("entry", raw), _DynWinRTObjectReturn)
+    assert_type(embedded.setdefault("entry", raw), _DynWinRTObjectReturn)
 "#;
 
 const INLINE_CONSUMER: &str = r#"from typing import assert_type
 from dynwinrt import DynWinRTValue
+from views._runtime import _DynWinRTObjectReturn
 from views.audit__helper_members__native_map import NativeMap, IMap_String_Object as EmbeddedMap
 from views.audit__helper_members__native_vector import NativeVector
 from views.audit__helper_members__native_property_map import NativePropertyMap
@@ -387,8 +389,8 @@ def native(mapping: NativeMap, vector: NativeVector, property_map: NativePropert
 def helpers(mapping: IMap_String_Object, embedded: EmbeddedMap, raw: DynWinRTValue) -> None:
     assert_type(mapping.update({"entry": raw}), None)
     assert_type(embedded.update(entry=raw), None)
-    assert_type(mapping.setdefault("entry", raw), DynWinRTValue | None)
-    assert_type(embedded.setdefault("entry", raw), DynWinRTValue | None)
+    assert_type(mapping.setdefault("entry", raw), _DynWinRTObjectReturn)
+    assert_type(embedded.setdefault("entry", raw), _DynWinRTObjectReturn)
 "#;
 
 const INVALID_CONSUMER: &str = r#"from dynwinrt import DynWinRTValue

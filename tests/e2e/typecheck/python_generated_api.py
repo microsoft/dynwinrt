@@ -2,7 +2,7 @@
 # Licensed under the MIT License.
 
 import asyncio
-from collections.abc import Callable, Coroutine, Generator, MutableMapping, Sequence
+from collections.abc import Callable, Coroutine, Generator, Mapping, MutableMapping, Sequence
 from datetime import timedelta
 from typing import Any, Awaitable, Dict, List, Tuple, assert_type
 from uuid import UUID
@@ -70,8 +70,10 @@ from python_bindings.windows.storage.streams import (
     Buffer as WinRTBuffer,
     DataWriter,
     IBuffer,
+    IInputStream,
     InMemoryRandomAccessStream,
     IOutputStream,
+    IRandomAccessStream,
     RandomAccessStream,
 )
 from python_bindings.windows.system.threading import (
@@ -128,8 +130,11 @@ def check_runtime_stubs() -> None:
     assert_type(value.wait_terminal(), bool)
     assert_type(value.wait_terminal(1.0), bool)
     assert_type(value.wait_terminal(None), bool)
+    assert_type(value.get_runtime_class_name(), str | None)
+    _unboxed = value.unbox()
+    _unboxed_exact = value.unbox(preserve_type=True)
     outputs: List[DynWinRTValue] = method.invoke_all(value, [])
-    _: List[DynWinRTValue] = outputs
+    _: Tuple[List[DynWinRTValue], object, object] = (outputs, _unboxed, _unboxed_exact)
 
 
 def check_uri() -> None:
@@ -308,7 +313,7 @@ def check_object_value_views(
     assert_type(view.setdefault("pair", (1, 2)), WinRTObjectValue)
     assert_type(view.setdefault("missing"), WinRTObjectValue)
     count: WinRTObjectValue = view["count"]
-    native: DynWinRTValue | None = view.raw["count"]
+    native: object = view.raw["count"]
     exact: MutableObjectValueView[str] = object_value_view(value_set, preserve_type=True)
     device_properties = device.properties
     assert device_properties is not None
@@ -317,12 +322,12 @@ def check_object_value_views(
     guid_view[UUID(int=1)] = 5
     snapshot: Dict[str, WinRTObjectValue] = dict(read_only)
     read_only["count"] = 5  # type: ignore[index]
-    object_value_view(strings)  # type: ignore[arg-type]
+    object_value_view(strings)  # type: ignore[type-var]
     object_value_view(integers)  # type: ignore[type-var]
     invalid_int_view: ObjectValueView[int]  # type: ignore[type-var]
     _: Tuple[
         WinRTObjectValue,
-        DynWinRTValue | None,
+        object,
         MutableObjectValueView[str],
         MutableObjectValueView[UUID],
         Dict[str, WinRTObjectValue],
@@ -335,11 +340,39 @@ async def check_output_nullability(folder: StorageFolder, values: ValueSet) -> N
         item.name for item in await folder.get_files_async() if item is not None
     ]
     assert_type(folder.try_get_item_async("notes.txt"), WinRTCoroutine[IStorageItem | None])
-    assert_type(values["key"], DynWinRTValue | None)
+    values["text"] = "auto-boxed"
+    values["flag"] = True
+    values["u32"] = UInt32(7)
+    values["empty"] = None
+    values["bad_int"] = 42  # type: ignore[assignment]
+    values["bad_float"] = 3.14  # type: ignore[assignment]
+    val = values["key"]
+    unboxed_val: object = None
+    if isinstance(val, DynWinRTValue):
+        unboxed_val = val.unbox()
+    elif isinstance(val, Uri):
+        unboxed_val = val.host
     view: MutableObjectValueView[str] = object_value_view(values)
-    assert_type(view.raw["key"], DynWinRTValue | None)
+    raw_val: object = view.raw["key"]
     assert_type(view["key"], WinRTObjectValue)
-    _: Tuple[StorageFile, List[str]] = (created, names)
+    _: Tuple[StorageFile, List[str], object, object] = (created, names, raw_val, unboxed_val)
+
+
+def check_subinterface_acceptance(stream: InMemoryRandomAccessStream) -> None:
+    def need_ras(s: IRandomAccessStream) -> int:
+        return s.size
+
+    def need_in(s: IInputStream) -> IInputStream:
+        return s
+
+    def need_out(s: IOutputStream) -> IOutputStream:
+        return s
+
+    _: Tuple[int, IInputStream, IOutputStream] = (
+        need_ras(stream),
+        need_in(stream),
+        need_out(stream),
+    )
 
 
 def check_map_changed_handlers(properties: PropertySet, strings: StringMap) -> None:
@@ -347,15 +380,15 @@ def check_map_changed_handlers(properties: PropertySet, strings: StringMap) -> N
         sender: IObservableMap_String_Object, args: IMapChangedEventArgs_String
     ) -> None:
         size: int = len(sender)
-        value: DynWinRTValue | None = sender[args.key]
+        value: object = sender[args.key]
         sender_view: MutableObjectValueView[str] = object_value_view(sender)
-        native: MutableMapping[str, DynWinRTValue | None] = sender_view.raw
+        native: Mapping[str, object] = sender_view.raw
         unboxed: WinRTObjectValue = sender_view[args.key]
         change: CollectionChange = args.collection_change
         _: Tuple[
             int,
-            DynWinRTValue | None,
-            MutableMapping[str, DynWinRTValue | None],
+            object,
+            Mapping[str, object],
             WinRTObjectValue,
             CollectionChange,
         ] = (size, value, native, unboxed, change)
@@ -363,7 +396,7 @@ def check_map_changed_handlers(properties: PropertySet, strings: StringMap) -> N
     def on_strings(
         sender: IObservableMap_String_String, args: IMapChangedEventArgs_String
     ) -> None:
-        object_value_view(sender)  # type: ignore[arg-type]
+        object_value_view(sender)  # type: ignore[type-var]
         assert_type(sender[args.key], str)
 
     unsubscribe: Callable[[], None] = properties.subscribe_map_changed(on_properties)
@@ -389,7 +422,9 @@ async def check_async_event_scope(properties: PropertySet, strings: StringMap) -
         sender: IObservableMap_String_Object, args: IMapChangedEventArgs_String,
     ) -> None:
         await asyncio.sleep(0)
-        assert_type(sender[args.key], DynWinRTValue | None)
+        item = sender[args.key]
+        if isinstance(item, DynWinRTValue):
+            _ = item.unbox()
 
     def awaitable_handler(
         sender: IObservableMap_String_Object, args: IMapChangedEventArgs_String,

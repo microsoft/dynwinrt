@@ -289,6 +289,11 @@ enum Commands {
         #[arg(long, conflicts_with = "pyi")]
         no_pyi: bool,
 
+        /// [Deprecated] Disable dynamic runtime-class auto-projection on WinRT Object
+        /// (IInspectable) and unsealed base-class returns (requires --lang py).
+        #[arg(long)]
+        raw_object_returns: bool,
+
         /// Emit a ready-to-install PEP 427 .whl archive under <output>/dist/ (requires --lang py).
         #[arg(long)]
         emit_wheel: bool,
@@ -622,6 +627,7 @@ fn run() -> Result<(), String> {
             dry_run,
             pyi,
             no_pyi,
+            raw_object_returns,
             emit_wheel,
             winappsdk_version,
             winappsdk_bootstrap_path,
@@ -630,8 +636,18 @@ fn run() -> Result<(), String> {
             if lang != "py" && (pyi || no_pyi) {
                 return Err("--pyi and --no-pyi require --lang py".into());
             }
+            if lang != "py" && raw_object_returns {
+                return Err("--raw-object-returns requires --lang py".into());
+            }
             if lang != "py" && emit_wheel {
                 return Err("--emit-wheel requires --lang py".into());
+            }
+            if raw_object_returns {
+                eprintln!(
+                    "warning: --raw-object-returns is deprecated and retained only for legacy \
+                     compatibility; prefer default dynamic runtime-class projection on Object \
+                     and unsealed base-class returns."
+                );
             }
             let batch_selection =
                 resolve_batch_selection(&namespace, class_name.as_deref(), spec.as_deref())?;
@@ -1574,6 +1590,7 @@ fn run() -> Result<(), String> {
                 &lang,
                 &import_name,
                 pyi,
+                raw_object_returns,
                 &doc_table,
                 &existing_python_identities,
             )?;
@@ -1777,6 +1794,7 @@ fn generate_for_types(
         lang,
         runtime_import_name,
         pyi,
+        false,
         doc_table,
         existing_python_identities,
     )?;
@@ -1802,6 +1820,7 @@ fn generate_for_types_with_structs_session_view(
     lang: &str,
     runtime_import_name: &str,
     pyi: bool,
+    raw_object_returns: bool,
     doc_table: &DocTable,
     existing_python_identities: &[python::PythonTypeIdentity],
 ) -> Result<GeneratedTypesSummary, String> {
@@ -2205,6 +2224,7 @@ fn generate_for_types_with_structs_session_view(
                 precomputed_py_structs,
                 &shared_iids,
                 pyi,
+                raw_object_returns,
             )?;
             let public_upgrades = upgrades
                 .into_iter()
@@ -4726,6 +4746,7 @@ fn generate_py_files(
         None,
         shared_iids,
         pyi,
+        false,
     )
 }
 
@@ -4741,6 +4762,7 @@ fn generate_py_files_with_precomputed_structs_view(
     precomputed_structs: Option<&[TypeMeta]>,
     shared_iids: &HashSet<String>,
     pyi: bool,
+    raw_object_returns: bool,
 ) -> Result<(), String> {
     use dynwinrt_codegen::codegen::python_stub;
 
@@ -4777,6 +4799,8 @@ fn generate_py_files_with_precomputed_structs_view(
     let mut types = merge_python_generated_types(previous.clone(), current.clone());
     let mut configured = context.clone();
     configured.set_emit_runtime_xml_docs(!pyi);
+    configured.set_raw_object_returns(raw_object_returns);
+    configured.register_unsealed_classes(all_classes);
     configured.configure_implementation_helpers(types.iter().map(|typ| {
         (
             typ.identity.clone(),
@@ -4838,10 +4862,33 @@ fn generate_py_files_with_precomputed_structs_view(
             requires_composable_overrides,
         ),
     )?;
+    let mut runtime_class_entries: Vec<(String, String, String)> = types
+        .iter()
+        .filter(|typ| typ.kind == "class" && typ.projectable)
+        .filter_map(|typ| {
+            let namespace = typ.identity.namespace()?;
+            let name = typ.identity.definition_name()?;
+            Some((
+                format!("{namespace}.{name}"),
+                context.implementation_module(&typ.identity),
+                context.projected_name(&typ.identity),
+            ))
+        })
+        .collect();
+    runtime_class_entries.sort();
+    runtime_class_entries.dedup();
+    pkg_view.write_str(
+        "_runtime_classes.py",
+        &python::generate_runtime_classes_module(&runtime_class_entries),
+    )?;
     if pyi {
         pkg_view.write_str(
             "_runtime.pyi",
             &python_stub::generate_runtime_support_stub(),
+        )?;
+        pkg_view.write_str(
+            "_runtime_classes.pyi",
+            &python::generate_runtime_classes_stub(),
         )?;
         pkg_view.write_str(
             "_typing.pyi",
@@ -5032,6 +5079,8 @@ struct PythonGeneratedType {
     implementation: Option<PythonImplementationInventory>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     composable_overrides: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    projectable: bool,
 }
 
 fn legacy_python_inventory_version() -> u32 {
@@ -6390,6 +6439,7 @@ fn python_generated_types_with_precomputed_structs(
         schema_version: 2,
         implementation: None,
         composable_overrides: python::class_has_composable_constructor(class),
+        projectable: python::has_native_projector(class),
         identity: TypeIdentity::named(
             TypeIdentityKind::Class,
             class.namespace.clone(),
@@ -6402,6 +6452,7 @@ fn python_generated_types_with_precomputed_structs(
         identity: interface.type_identity(),
         schema_version: 2,
         composable_overrides: false,
+        projectable: false,
         implementation: python_interface_implementation_inventory(&default_context, interface),
     });
     types.extend(interface_types);
@@ -6414,6 +6465,7 @@ fn python_generated_types_with_precomputed_structs(
             identity: typ.type_identity(),
             schema_version: 2,
             composable_overrides: false,
+            projectable: false,
             implementation: None,
         })
     }));
@@ -6422,6 +6474,7 @@ fn python_generated_types_with_precomputed_structs(
         identity: typ.type_identity(),
         schema_version: 2,
         composable_overrides: false,
+        projectable: false,
         implementation: None,
     }));
     types

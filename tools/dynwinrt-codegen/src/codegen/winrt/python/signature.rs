@@ -163,6 +163,7 @@ enum CandidateGuardDomain {
     Struct(TypeIdentity),
     QueryInterface(String),
     DynWinRTValue,
+    Object,
     Delegate,
     Collection,
     Unknown,
@@ -282,7 +283,8 @@ fn candidate_guard_domain(
             .map(|(iid, _)| CandidateGuardDomain::QueryInterface(iid))
             .unwrap_or(CandidateGuardDomain::DynWinRTValue),
         TypeMeta::Interface { .. } => CandidateGuardDomain::DynWinRTValue,
-        TypeMeta::Object | TypeMeta::Delegate { .. } | TypeMeta::Parameterized { .. } => {
+        TypeMeta::Object => CandidateGuardDomain::Object,
+        TypeMeta::Delegate { .. } | TypeMeta::Parameterized { .. } => {
             CandidateGuardDomain::DynWinRTValue
         }
         _ => CandidateGuardDomain::Unknown,
@@ -528,20 +530,24 @@ fn overlap_parameter(
         }
         (
             Legacy::QueryInterface(iid),
-            Guard::QueryInterface(_) | Guard::DynWinRTValue | Guard::KnownEnum { .. },
+            Guard::QueryInterface(_)
+            | Guard::DynWinRTValue
+            | Guard::Object
+            | Guard::KnownEnum { .. },
         ) => Preserve(vec![Predicate::CanCast {
             index,
             iid: iid.clone(),
         }]),
         (Legacy::QueryInterface(_), Guard::Bool) => Disjoint,
         (Legacy::QueryInterface(_), _) => Unknown,
-        (Legacy::DynWinRTValue, Guard::DynWinRTValue | Guard::QueryInterface(_)) => {
-            Preserve(vec![Predicate::DynWinRTValue { index }])
-        }
+        (
+            Legacy::DynWinRTValue,
+            Guard::DynWinRTValue | Guard::Object | Guard::QueryInterface(_),
+        ) => Preserve(vec![Predicate::DynWinRTValue { index }]),
         (Legacy::DynWinRTValue, Guard::Bool) => Disjoint,
         (Legacy::DynWinRTValue, _) => Unknown,
         (Legacy::Delegate, Guard::Delegate) => Preserve(Vec::new()),
-        (Legacy::Delegate, Guard::DynWinRTValue | Guard::QueryInterface(_)) => {
+        (Legacy::Delegate, Guard::DynWinRTValue | Guard::Object | Guard::QueryInterface(_)) => {
             Preserve(vec![Predicate::CallableOrDynWinRTValue { index }])
         }
         (Legacy::Delegate | Legacy::Collection, Guard::Bool) => Disjoint,
@@ -643,6 +649,7 @@ pub(crate) fn py_dispatch_type_sort_key(typ: &TypeMeta) -> (u8, u16, u8, u8, Str
         TypeMeta::Enum { name, .. } => (5, 0, 0, 0, name.clone()),
         TypeMeta::Guid => (6, 0, 0, 0, "Guid".to_string()),
         TypeMeta::Array(_) => (7, 0, 0, 0, format!("{typ:?}")),
+        TypeMeta::Object => (9, 0, 0, 0, "Object".to_string()),
         _ => (8, 0, 0, 0, format!("{typ:?}")),
     }
 }
@@ -734,11 +741,28 @@ pub(crate) fn py_collect_runtime_class_iid_consts(
     }
 }
 
-fn py_runtime_class_wrap(name: &str, typ: &TypeMeta, context: &PythonProjectionContext) -> String {
-    let raw = format!("getattr({}, '_obj', {})", name, name);
-    py_runtime_class_iid_const(typ)
-        .map(|(iid, _)| format!("{}.cast({})", raw, context.argument_iid_reference(&iid)))
-        .unwrap_or(raw)
+fn py_runtime_class_wrap(
+    name: &str,
+    _typ: &TypeMeta,
+    _context: &PythonProjectionContext,
+) -> String {
+    format!("getattr({}, '_obj', {})", name, name)
+}
+
+/// Whether wrapping an input of `typ` may allocate temporary boxed `Object`
+/// handles that must be released in a call-scoped `try ... finally` block.
+pub(crate) fn type_needs_object_temps(typ: &TypeMeta) -> bool {
+    if let Some(inner) = ireference_inner_type(typ) {
+        return type_needs_object_temps(inner);
+    }
+    match typ {
+        TypeMeta::Object => true,
+        TypeMeta::Array(inner) => type_needs_object_temps(inner),
+        TypeMeta::Parameterized { args, .. } if type_kind(typ).is_some() => {
+            args.iter().any(type_needs_object_temps)
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn py_interface_iid_expr(iface: &InterfaceMeta) -> Option<String> {
@@ -951,7 +975,12 @@ pub(crate) fn py_wrap_arg(name: &str, typ: &TypeMeta, context: &PythonProjection
         TypeMeta::F64 => format!("DynWinRTValue.from_f64({})", name),
         TypeMeta::Guid => format!("DynWinRTValue.from_guid(_dynwinrt_guid({}))", name),
         TypeMeta::RuntimeClass { .. } => py_runtime_class_wrap(name, typ, context),
-        TypeMeta::Object | TypeMeta::Interface { .. } | TypeMeta::Delegate { .. } => {
+        TypeMeta::Object => format!(
+            "{}({}, _temps)",
+            context.support_symbol_reference(PythonSupportSymbol::BoxObjectInput),
+            name
+        ),
+        TypeMeta::Interface { .. } | TypeMeta::Delegate { .. } => {
             format!("getattr({}, '_obj', {})", name, name)
         }
         TypeMeta::Parameterized { .. } => format!("getattr({}, '_obj', {})", name, name),
@@ -1018,10 +1047,14 @@ pub(crate) fn py_wrap_native_value(
             name
         ),
         TypeMeta::RuntimeClass { .. } => py_runtime_class_wrap(name, typ, context),
-        TypeMeta::Object
-        | TypeMeta::Interface { .. }
-        | TypeMeta::Parameterized { .. }
-        | TypeMeta::Delegate { .. } => format!("getattr({}, '_obj', {})", name, name),
+        TypeMeta::Object => format!(
+            "{}({}, _temps)",
+            context.support_symbol_reference(PythonSupportSymbol::BoxObjectInput),
+            name
+        ),
+        TypeMeta::Interface { .. } | TypeMeta::Parameterized { .. } | TypeMeta::Delegate { .. } => {
+            format!("getattr({}, '_obj', {})", name, name)
+        }
         TypeMeta::Array(inner) => format!(
             "_dynwinrt_array({}, lambda item: {}, {}, {})",
             name,
@@ -1119,12 +1152,13 @@ pub(crate) fn py_wrap_collection_input_for_receiver(
     input_contract: super::collections::CollectionInputContract,
 ) -> String {
     if input_contract.string_key(typ, role) {
-        let key = format!(
-            "{}(str.__str__({name}), {}.String) if isinstance({name}, str) else {name}",
+        let boxed_str = format!(
+            "(lambda _b: (_temps.append(_b), _b)[1])({}(str.__str__({name}), {}.String))",
             context.support_symbol_reference(PythonSupportSymbol::BoxObject),
             context.support_symbol_reference(PythonSupportSymbol::PropertyType),
         );
-        py_wrap_collection_input(&format!("({key})"), typ, role, context)
+        let fallback = py_wrap_collection_input(name, typ, role, context);
+        format!("({boxed_str} if isinstance({name}, str) else {fallback})")
     } else {
         py_wrap_collection_input(name, typ, role, context)
     }
@@ -1282,8 +1316,11 @@ pub(crate) fn py_type_guard(
                 &context.projected_name_for_type(typ)
             )
         ),
-        TypeMeta::Object
-        | TypeMeta::Delegate { .. }
+        TypeMeta::Object => format!(
+            "{}({name})",
+            context.support_symbol_reference(PythonSupportSymbol::CanBoxObject)
+        ),
+        TypeMeta::Delegate { .. }
         | TypeMeta::RuntimeClass { .. }
         | TypeMeta::Interface { .. }
         | TypeMeta::Parameterized { .. } => {
@@ -1306,17 +1343,30 @@ pub(crate) fn py_interface_cast_guard(
     typ: &TypeMeta,
     context: &PythonProjectionContext,
 ) -> Option<String> {
-    if !matches!(typ, TypeMeta::Interface { .. }) || !context.is_known_type(typ) {
+    if !context.is_known_type(typ) {
         return None;
     }
-
-    let (iid, _) = py_interface_iid_const(typ)?;
-    Some(format!(
-        "({} or {}({name}, {}))",
-        py_type_guard(name, typ, context),
-        context.support_symbol_reference(PythonSupportSymbol::CanCast),
-        context.argument_iid_reference(&iid)
-    ))
+    if matches!(typ, TypeMeta::Interface { .. }) {
+        let (iid, _) = py_interface_iid_const(typ)?;
+        return Some(format!(
+            "({} or {}({name}, {}))",
+            py_type_guard(name, typ, context),
+            context.support_symbol_reference(PythonSupportSymbol::CanCast),
+            context.argument_iid_reference(&iid)
+        ));
+    }
+    if let TypeMeta::Parameterized { piid, .. } = typ
+        && !piid.is_empty()
+        && type_kind(typ).is_none()
+        && ireference_inner_type(typ).is_none()
+    {
+        return Some(format!(
+            "{}({name}, {}.iid())",
+            context.support_symbol_reference(PythonSupportSymbol::CanCast),
+            py_dynwinrt_type(typ)
+        ));
+    }
+    None
 }
 
 pub(crate) fn py_has_permissive_guard(typ: &TypeMeta, context: &PythonProjectionContext) -> bool {
@@ -1369,12 +1419,22 @@ pub(crate) fn py_convert_return(
             )
         }
         Some(typ @ TypeMeta::RuntimeClass { .. }) if context.is_known_type(typ) => {
-            let wrapper =
-                py_runtime_type_symbol(context, typ, &context.projected_name_for_type(typ));
-            format!(
-                "(lambda value: None if value.is_null() else {}._from_native(value))({})",
-                wrapper, expr
-            )
+            if !context.raw_object_returns() && context.is_unsealed_class(typ) {
+                format!(
+                    "{}({}, '{}', '{}')",
+                    context.support_symbol_reference(PythonSupportSymbol::ProjectClass),
+                    expr,
+                    context.implementation_module_for_type(typ),
+                    context.projected_name_for_type(typ)
+                )
+            } else {
+                let wrapper =
+                    py_runtime_type_symbol(context, typ, &context.projected_name_for_type(typ));
+                format!(
+                    "(lambda value: None if value.is_null() else {}._from_native(value))({})",
+                    wrapper, expr
+                )
+            }
         }
         Some(TypeMeta::Struct { name, .. }) if name == "HResult" => format!("{}.to_number()", expr),
         Some(typ @ TypeMeta::Struct { .. }) => format!(
@@ -1403,6 +1463,13 @@ pub(crate) fn py_convert_return(
             format!(
                 "(lambda value: None if value.is_null() else {}._from_native(value))({})",
                 wrapper, expr
+            )
+        }
+        Some(TypeMeta::Object) if !context.raw_object_returns() => {
+            format!(
+                "{}({})",
+                context.support_symbol_reference(PythonSupportSymbol::ProjectObject),
+                expr
             )
         }
         Some(
@@ -1505,6 +1572,13 @@ pub(crate) fn py_convert_array_return(
                 arr_expr
             )
         }
+        TypeMeta::Object if !context.raw_object_returns() => {
+            format!(
+                "[{}({v}) for {v} in {arr_expr}.to_values()]",
+                context.support_symbol_reference(PythonSupportSymbol::ProjectObject),
+                v = "v"
+            )
+        }
         typ if matches!(typ, TypeMeta::Object | TypeMeta::Delegate { .. })
             || context.is_delegate_type(typ) =>
         {
@@ -1547,8 +1621,13 @@ pub(crate) fn py_convert_array_return(
             arr_expr
         ),
         typ @ TypeMeta::RuntimeClass { .. } if context.is_known_type(typ) => {
+            let helper = if !context.raw_object_returns() && context.is_unsealed_class(typ) {
+                context.support_symbol_reference(PythonSupportSymbol::WrapUnsealedValues)
+            } else {
+                "_dynwinrt_wrap_values"
+            };
             format!(
-                "_dynwinrt_wrap_values('{}', '{}', {}.to_values())",
+                "{helper}('{}', '{}', {}.to_values())",
                 context.implementation_module_for_type(typ),
                 context.projected_name_for_type(typ),
                 arr_expr
@@ -1649,9 +1728,11 @@ mod tests {
             py_type_guard("value", &geometry, &PythonProjectionContext::default()),
             "_dynwinrt_can_cast(value, IID_ARG_Microsoft_UI_Xaml_Media_Geometry)"
         );
+        // Rust's `coerce_input_object` performs the stack-scoped QueryInterface
+        // without allocating or leaking a temporary Python DynWinRTValue.
         assert_eq!(
             py_wrap_native_value("value", &geometry, &PythonProjectionContext::default()),
-            "getattr(value, '_obj', value).cast(IID_ARG_Microsoft_UI_Xaml_Media_Geometry)"
+            "getattr(value, '_obj', value)"
         );
         let mut constants = Vec::new();
         py_collect_runtime_class_iid_consts(&TypeMeta::Array(Box::new(geometry)), &mut constants);
@@ -1671,7 +1752,7 @@ mod tests {
         let nullable =
             py_wrap_collection_item("value", &geometry, CollectionInputRole::Element, &context);
         assert!(nullable.contains("_dynwinrt_collection_item(value,"));
-        assert!(nullable.contains(".cast(IID_ARG_Microsoft_UI_Xaml_Media_Geometry)"));
+        assert!(nullable.contains("getattr(item, '_obj', item)"));
         assert!(nullable.contains("True, 'collection element'"));
 
         let key = py_wrap_collection_item("key", &geometry, CollectionInputRole::Key, &context);

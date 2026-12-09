@@ -48,6 +48,7 @@ from typing import (
     ClassVar,
     Final,
     Literal,
+    Protocol,
     Self,
     SupportsFloat,
     SupportsIndex,
@@ -643,9 +644,18 @@ class RectArray(WinRTArray[Rect]):
 # Object-valued map views
 # ----------------------------------------------------------------------
 
+# A projected WinRT wrapper object carrying a native DynWinRTValue handle.
+class _DynWinRTObject(Protocol):
+    @property
+    def _obj(self) -> DynWinRTValue: ...
+
+
+_RawObjectSlot: TypeAlias = Union[DynWinRTValue, _DynWinRTObject, None]
+
 # A value read through an Object map view: None, an unboxed Python value (a
-# tag or typed array with preserve_type=True), or a native DynWinRTValue for a
-# runtime object or a box without a Python form.
+# tag or typed array with preserve_type=True), an auto-projected WinRT object,
+# or a native DynWinRTValue for an ungenerated object or a box without a Python
+# form.
 WinRTObjectValue: TypeAlias = Union[
     None,
     bool,
@@ -661,9 +671,11 @@ WinRTObjectValue: TypeAlias = Union[
     Rect,
     list[Any],
     DynWinRTValue,
+    _DynWinRTObject,
 ]
 
 _K = TypeVar("_K", str, UUID)
+_V_obj = TypeVar("_V_obj", bound=_RawObjectSlot)
 
 # Signed HRESULTs, as OSError.winerror reports them.
 _E_NOINTERFACE = 0x80004002 - 2**32
@@ -822,9 +834,11 @@ def _check_object_map(mapping: object, *, mutable: bool) -> None:
     )
 
 
-def _read(raw: DynWinRTValue | None, preserve_type: bool) -> WinRTObjectValue:
+def _read(raw: _RawObjectSlot, preserve_type: bool) -> WinRTObjectValue:
     if raw is None:
         return None
+    if not isinstance(raw, DynWinRTValue):
+        return raw
     try:
         return cast(WinRTObjectValue, unbox_object(raw, preserve_type=preserve_type))
     except OSError as error:
@@ -842,30 +856,30 @@ class ObjectValueView(Mapping[_K, WinRTObjectValue]):
     """A live, read-only view of a generated WinRT map whose values are ``Object``.
 
     Keys go to the map unchanged. Reading a value returns ``None`` for WinRT
-    null, a runtime object that is not a box as its ``DynWinRTValue``, and
-    ``unbox_object(value, preserve_type=preserve_type)`` for a box. Where
+    null, a projected WinRT object or native ``DynWinRTValue`` when not a box,
+    and ``unbox_object(value, preserve_type=preserve_type)`` for a box. Where
     ``unbox_object`` raises for a box without a Python form, the view returns
     the box's ``DynWinRTValue``: an unsupported ``PropertyType`` anywhere
     inside the box, or a ``DateTime`` outside the range of
     ``datetime.datetime``. Other errors propagate.
 
     Every operation goes to the map; the view holds no WinRT reference of its
-    own. ``raw`` is the generated map, whose values stay native. Equality and
-    value/item membership compare remaining native references by COM identity;
-    converted Python values retain their normal equality.
+    own. ``raw`` is the generated map. Equality and value/item membership
+    compare remaining native references by COM identity; converted Python
+    values retain their normal equality.
     """
 
     __slots__ = ("_map", "_preserve_type")
-    _map: Mapping[_K, DynWinRTValue | None]
+    _map: Mapping[_K, _RawObjectSlot]
     _preserve_type: bool
 
     def __init__(
-        self, mapping: Mapping[_K, DynWinRTValue | None], *, preserve_type: bool = False
+        self, mapping: Mapping[_K, _RawObjectSlot], *, preserve_type: bool = False
     ) -> None:
         self._bind(mapping, preserve_type, mutable=False)
 
     def _bind(
-        self, mapping: Mapping[_K, DynWinRTValue | None], preserve_type: bool, *, mutable: bool
+        self, mapping: Mapping[_K, _RawObjectSlot], preserve_type: bool, *, mutable: bool
     ) -> None:
         if not isinstance(preserve_type, bool):
             raise TypeError(f"preserve_type must be a bool, not {type(preserve_type).__name__}")
@@ -874,8 +888,8 @@ class ObjectValueView(Mapping[_K, WinRTObjectValue]):
         self._preserve_type = preserve_type
 
     @property
-    def raw(self) -> Mapping[_K, DynWinRTValue | None]:
-        """The generated map, whose values are native ``DynWinRTValue`` objects."""
+    def raw(self) -> Mapping[_K, _RawObjectSlot]:
+        """The underlying generated WinRT map."""
         return self._map
 
     @property
@@ -927,14 +941,17 @@ class MutableObjectValueView(ObjectValueView[_K], MutableMapping[_K, WinRTObject
     __slots__ = ()
 
     def __init__(
-        self, mapping: MutableMapping[_K, DynWinRTValue | None], *, preserve_type: bool = False
+        self,
+        mapping: MutableMapping[_K, _V_obj],
+        *,
+        preserve_type: bool = False,
     ) -> None:
         self._bind(mapping, preserve_type, mutable=True)
 
     @property
-    def raw(self) -> MutableMapping[_K, DynWinRTValue | None]:
-        """The generated map, whose values are native ``DynWinRTValue`` objects."""
-        return cast("MutableMapping[_K, DynWinRTValue | None]", self._map)
+    def raw(self) -> MutableMapping[_K, _RawObjectSlot]:
+        """The underlying generated WinRT map."""
+        return cast("MutableMapping[_K, _RawObjectSlot]", self._map)
 
     def __setitem__(self, key: _K, value: object) -> None:
         self.raw[key] = to_winrt_object(value)
@@ -987,14 +1004,16 @@ class MutableObjectValueView(ObjectValueView[_K], MutableMapping[_K, WinRTObject
 
 @overload
 def object_value_view(
-    mapping: MutableMapping[_K, DynWinRTValue | None], *, preserve_type: bool = False
+    mapping: MutableMapping[_K, _V_obj],
+    *,
+    preserve_type: bool = False,
 ) -> MutableObjectValueView[_K]: ...
 @overload
 def object_value_view(
-    mapping: Mapping[_K, DynWinRTValue | None], *, preserve_type: bool = False
+    mapping: Mapping[_K, _RawObjectSlot], *, preserve_type: bool = False
 ) -> ObjectValueView[_K]: ...
 def object_value_view(
-    mapping: Mapping[_K, DynWinRTValue | None], *, preserve_type: bool = False
+    mapping: Mapping[_K, _RawObjectSlot], *, preserve_type: bool = False
 ) -> ObjectValueView[_K]:
     """A live view of a generated WinRT map that converts its ``Object`` values.
 
@@ -1006,5 +1025,8 @@ def object_value_view(
     read-only map an ``ObjectValueView``; see them for the conversion rules.
     """
     if isinstance(mapping, MutableMapping):
-        return MutableObjectValueView(mapping, preserve_type=preserve_type)
+        return MutableObjectValueView(
+            cast("MutableMapping[_K, _RawObjectSlot]", mapping),
+            preserve_type=preserve_type,
+        )
     return ObjectValueView(mapping, preserve_type=preserve_type)

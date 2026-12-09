@@ -109,6 +109,8 @@ fn filtered_runtime_imports(
         "DynWinRTInterfacePlan".into(),
         "DynWinRTImplementationMethod".into(),
         context.support_symbol_import(PythonSupportSymbol::ObjectInput),
+        context.support_symbol_import(PythonSupportSymbol::ObjectReturn),
+        context.support_symbol_import(PythonSupportSymbol::ObjectInputValue),
         context.support_symbol_import(PythonSupportSymbol::MappingInput),
         context.support_symbol_import(PythonSupportSymbol::ProjectedBase),
         context.support_symbol_import(PythonSupportSymbol::RuntimeClassBase),
@@ -122,6 +124,14 @@ fn filtered_runtime_imports(
         context.support_symbol_import(PythonSupportSymbol::StructReplace),
         context.support_symbol_import(PythonSupportSymbol::Deprecated),
         context.support_symbol_import(PythonSupportSymbol::CollectionItem),
+        context.support_symbol_import(PythonSupportSymbol::InvokeIid),
+        context.support_symbol_import(PythonSupportSymbol::UnboxObject),
+        context.support_symbol_import(PythonSupportSymbol::ProjectObject),
+        context.support_symbol_import(PythonSupportSymbol::ProjectClass),
+        context.support_symbol_import(PythonSupportSymbol::WrapUnsealedValues),
+        context.support_symbol_import(PythonSupportSymbol::BoxObjectInput),
+        context.support_symbol_import(PythonSupportSymbol::CanBoxObject),
+        context.support_symbol_import(PythonSupportSymbol::ReleaseTemps),
         "_property".into(),
         "_weakref_ref".into(),
         "_dynwinrt_array".into(),
@@ -172,6 +182,7 @@ fn filtered_runtime_imports(
 
 const RUNTIME_SUPPORT_BODY_TOP: &str = "\
 from builtins import property as _property
+from enum import Enum as _Enum, IntEnum
 from functools import lru_cache, wraps as _functools_wraps
 from importlib import import_module
 from math import isfinite as _math_isfinite
@@ -279,6 +290,8 @@ from dynwinrt import (
     DynWinRTImplementation, DynWinRTImplementationDescriptor,
     DynWinRTImplementationHandle,
 )
+_dynwinrt_runtime_to_winrt_object = getattr(_dynwinrt_pkg, 'to_winrt_object', None)
+_dynwinrt_unbox_object = getattr(_dynwinrt_pkg, 'unbox_object', None)
 from dynwinrt.dynwinrt import (
     _dynwinrt_array, _dynwinrt_bind_overload, _dynwinrt_datetime_to_ticks, _dynwinrt_guid,
     _dynwinrt_map, _dynwinrt_new_vector, _dynwinrt_ticks_to_datetime, _dynwinrt_ticks_to_timedelta,
@@ -622,6 +635,195 @@ def _dynwinrt_as_interface(native, interface_class):
             f'runtime class. Use dynwinrt.project_as(obj, {name}) to cast to a runtime class.'
         )
     return interface_class.from_value(native)
+
+
+def _dynwinrt_invoke_iid(obj, iid, method, args, *, invoke_all=False):
+    qi = obj.cast(iid)
+    try:
+        return method.invoke_all(qi, args) if invoke_all else method.invoke(qi, args)
+    finally:
+        qi.release()
+
+
+_RUNTIME_CLASSES = None
+_RUNTIME_CLASSES_LOCK = _threading_lock()
+
+
+def _dynwinrt_runtime_classes():
+    global _RUNTIME_CLASSES
+    cached = _RUNTIME_CLASSES
+    if cached is None:
+        with _RUNTIME_CLASSES_LOCK:
+            cached = _RUNTIME_CLASSES
+            if cached is None:
+                try:
+                    cached = import_module('._runtime_classes', __package__).RUNTIME_CLASSES
+                except ImportError:
+                    cached = {}
+                _RUNTIME_CLASSES = cached
+    return cached
+
+
+def _dynwinrt_release_temporary_source(source, projected):
+    if source.is_released():
+        return
+    for attr in ('_obj', '_collection_obj', '_observable_obj'):
+        if getattr(projected, attr, None) is source:
+            return
+    source.release()
+
+
+def _dynwinrt_project_object(value):
+    if value.is_null():
+        return None
+    get_name = getattr(value, 'get_runtime_class_name', None)
+    if get_name is None:
+        return value
+    class_name = get_name()
+    if not class_name:
+        return value
+    entry = _dynwinrt_runtime_classes().get(class_name)
+    if entry is None:
+        return value
+    module, name = entry
+    wrapper_type = _dynwinrt_symbol(module, name)
+    try:
+        projected = wrapper_type._from_native(value)
+    except (OSError, TypeError):
+        return value
+    _dynwinrt_release_temporary_source(value, projected)
+    return projected
+
+
+def _dynwinrt_project_class(value, default_module, default_name):
+    if value.is_null():
+        return None
+    base_type = _dynwinrt_symbol(default_module, default_name)
+    get_name = getattr(value, 'get_runtime_class_name', None)
+    if get_name is not None:
+        class_name = get_name()
+        if class_name and class_name != base_type._dynwinrt_full_name:
+            entry = _dynwinrt_runtime_classes().get(class_name)
+            if entry is not None:
+                sub_module, sub_name = entry
+                sub_type = _dynwinrt_symbol(sub_module, sub_name)
+                if base_type._dynwinrt_full_name in getattr(sub_type, '_dynwinrt_ancestors', ()):
+                    try:
+                        projected = sub_type._from_native(value)
+                    except (OSError, TypeError):
+                        pass
+                    else:
+                        _dynwinrt_release_temporary_source(value, projected)
+                        return projected
+    projected = base_type._from_native(value)
+    _dynwinrt_release_temporary_source(value, projected)
+    return projected
+
+
+def _dynwinrt_wrap_unsealed_values(module, name, values):
+    return [_dynwinrt_project_class(value, module, name) for value in values]
+
+
+_VALUES_MOD = None
+_VALUES_MOD_LOCK = _threading_lock()
+
+
+def _dynwinrt_values_mod():
+    global _VALUES_MOD
+    cached = _VALUES_MOD
+    if cached is None:
+        with _VALUES_MOD_LOCK:
+            cached = _VALUES_MOD
+            if cached is None:
+                cached = import_module('dynwinrt.values')
+                _VALUES_MOD = cached
+    return cached
+
+
+def _dynwinrt_can_box_object(value):
+    if value is None or isinstance(value, DynWinRTValue):
+        return True
+    if isinstance(getattr(value, '_obj', None), DynWinRTValue):
+        return True
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, str):
+        return not isinstance(value, _Enum)
+    if isinstance(value, (UUID, WinGUID, datetime, timedelta, bytes, bytearray, memoryview)):
+        return True
+    if isinstance(value, (int, float)):
+        return isinstance(value, _dynwinrt_values_mod().WinRTScalar)
+    if isinstance(value, (list, tuple)):
+        return isinstance(value, _dynwinrt_values_mod().WinRTArray)
+    return isinstance(value, _dynwinrt_values_mod()._WinRTGeometry)
+
+
+def _dynwinrt_box_object_input(value, temps):
+    if value is None:
+        return DynWinRTValue.null_value()
+    if isinstance(value, DynWinRTValue):
+        return value
+    raw = getattr(value, '_obj', None)
+    if isinstance(raw, DynWinRTValue):
+        return raw
+    if isinstance(value, bool):
+        boxed = _dynwinrt_runtime_to_winrt_object(value)
+        temps.append(boxed)
+        return boxed
+    if isinstance(value, str):
+        if isinstance(value, _Enum):
+            raise TypeError(
+                f'Cannot auto-box enum {value!r} as WinRT Object; pass str(value) or to_winrt_object()'
+            )
+        boxed = _dynwinrt_runtime_to_winrt_object(value)
+        temps.append(boxed)
+        return boxed
+    if isinstance(value, (int, float)):
+        if not isinstance(value, _dynwinrt_values_mod().WinRTScalar):
+            raise TypeError(
+                f'Cannot auto-box ambiguous bare {type(value).__name__} as WinRT Object; '
+                'use an explicit dynwinrt.values tag (e.g. Int32, UInt32, Single, Double) or to_winrt_object()'
+            )
+        boxed = _dynwinrt_runtime_to_winrt_object(value)
+        temps.append(boxed)
+        return boxed
+    if isinstance(value, (list, tuple)):
+        if not isinstance(value, _dynwinrt_values_mod().WinRTArray):
+            raise TypeError(
+                f'Cannot auto-box ambiguous bare {type(value).__name__} as WinRT Object; '
+                'use a dynwinrt.values typed array (e.g. StringArray, Int32Array) or to_winrt_object()'
+            )
+        boxed = _dynwinrt_runtime_to_winrt_object(value)
+        temps.append(boxed)
+        return boxed
+    if isinstance(
+        value,
+        (
+            UUID,
+            WinGUID,
+            datetime,
+            timedelta,
+            bytes,
+            bytearray,
+            memoryview,
+            _dynwinrt_values_mod()._WinRTGeometry,
+        ),
+    ):
+        boxed = _dynwinrt_runtime_to_winrt_object(value)
+        temps.append(boxed)
+        return boxed
+    raise TypeError(
+        f'Cannot convert {type(value).__name__} to WinRT Object; expected None, '
+        'DynWinRTValue, a projected WinRT object, str, bool, UUID, WinGUID, '
+        'timezone-aware datetime, timedelta, bytes-like, or a dynwinrt.values '
+        'tag, geometry, or typed array'
+    )
+
+
+def _dynwinrt_release_temps(temps):
+    for temp in reversed(temps):
+        if not temp.is_released():
+            temp.release()
 \n";
 
 const RUNTIME_BASE_CLASSES: &str = "\
@@ -802,7 +1004,7 @@ pub fn generate_runtime_support_module_with_composable_overrides(
     );
     format!(
         "{HEADER}{FUTURE_ANNOTATIONS}{RUNTIME_SUPPORT_BODY_TOP}\n{abi_constants}{RUNTIME_SUPPORT_BODY}{}{}{}{RUNTIME_BASE_CLASSES}",
-        super::shared::NATIVE_OBJECT_PROTOCOL,
+        super::shared::NATIVE_OBJECT_PROTOCOL_RUNTIME,
         super::shared::MAPPING_INPUT_PROTOCOL,
         super::implementation::HELPERS
     )
@@ -887,6 +1089,27 @@ fn generate_static_compatibility_aliases<'a>(
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Generate the lazy runtime-class registry module (`_runtime_classes.py`)
+/// mapping full WinRT runtime class names to `(module_name, class_name)`.
+pub fn generate_runtime_classes_module(entries: &[(String, String, String)]) -> String {
+    let mut out = String::from(HEADER);
+    out.push_str(FUTURE_ANNOTATIONS);
+    out.push('\n');
+    out.push_str("RUNTIME_CLASSES: dict[str, tuple[str, str]] = {\n");
+    for (full_name, module, class_name) in entries {
+        out.push_str(&format!(
+            "    {full_name:?}: ({module:?}, {class_name:?}),\n"
+        ));
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// Generate the `.pyi` stub for `_runtime_classes.py`.
+pub fn generate_runtime_classes_stub() -> String {
+    format!("{HEADER}{FUTURE_ANNOTATIONS}\nRUNTIME_CLASSES: dict[str, tuple[str, str]]\n")
 }
 
 pub use class::generate_class;

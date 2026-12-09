@@ -333,13 +333,13 @@ mod tests {
 
         assert_eq!(
             py_delegate_callable_type(&handler, &context),
-            "Callable[[DynWinRTValue | None, 'ClickedEventArgs'], object]"
+            "Callable[[_DynWinRTObjectReturn, 'ClickedEventArgs'], object]"
         );
         let handler_arg = "_dynwinrt_delegate(callback, \
              _dynwinrt_symbol('clicked_handler', 'IID_ClickedHandler'), \
              _dynwinrt_symbol('clicked_handler', 'ClickedHandler_PARAM_TYPES'), \
              lambda __p0__, __p1__: (\
-             (lambda value: None if value.is_null() else value)(__p0__), \
+             _dynwinrt_project_object(__p0__), \
              (lambda value: None if value.is_null() else \
              _dynwinrt_symbol('contoso__clicked_event_args', 'ClickedEventArgs')._from_native(value))(__p1__)))";
         assert_eq!(

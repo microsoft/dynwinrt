@@ -692,11 +692,23 @@ This is a ResourceDictionary-specific input convenience, not automatic boxing
 for generic `IMap<Object, Object>`, `IMapView<Object, Object>` or other
 `Object`/`IInspectable` APIs. Continue boxing their inputs explicitly.
 
-Generic WinRT `Object`/`IInspectable` results and parameters remain raw
-`DynWinRTValue` instances: an `Object` may be any runtime object, not only a
-boxed value. Convert explicitly where the application expects a boxed
-`Windows.Foundation.IPropertyValue`, such as the values of
-`DeviceInformation.properties` or a `PropertySet`:
+Generated `Object`/`IInspectable` outputs automatically project concrete WinRT
+runtime classes present in the generated package via
+`DynWinRTValue.get_runtime_class_name()` (and unsealed base-class returns
+downcast to a more specific generated subclass when verified in its ancestor
+chain; pass the deprecated `--raw-object-returns` flag to `dynwinrt-codegen`
+to disable both `Object` auto-projection and unsealed base-class auto-downcasting). Boxed
+`Windows.Foundation.IPropertyValue` instances and ungenerated runtime objects
+remain `DynWinRTValue` instances — call `.unbox(preserve_type=False)` on a
+`DynWinRTValue` or generated `IPropertyValue` (or `unbox_object(raw)`):
+
+Generated `Object` input positions accept unambiguous Python values
+(`str`, `bool`, `uuid.UUID`, `WinGUID`, timezone-aware `datetime`, `timedelta`,
+`bytes`/`bytearray`/`memoryview`, `dynwinrt.values` tags/typed arrays/geometry,
+`None`, `DynWinRTValue`, and projected WinRT wrappers), auto-boxing and
+releasing temporary handles after each call. Ambiguous bare `int`/`float`
+values are rejected — use an explicit `dynwinrt.values` tag or
+`to_winrt_object()`:
 
 ```python
 from datetime import datetime, timezone
@@ -705,15 +717,17 @@ from dynwinrt import to_winrt_object, unbox_object
 from dynwinrt.values import PropertyType, UInt32
 
 raw = device_information.properties["System.Devices.DeviceInstanceId"]
-instance_id = unbox_object(raw)
+instance_id = raw.unbox() if raw is not None else None           # or unbox_object(raw)
 
+properties["host"] = "localhost"                                 # auto-boxed String
+properties["port"] = UInt32(8080)                                # auto-boxed UInt32
 properties.insert("count", to_winrt_object(5))                   # Int32
-properties.insert("port", to_winrt_object(UInt32(8080)))         # UInt32
 properties.insert("size", to_winrt_object(2**40, PropertyType.UInt64))
-properties.insert("when", to_winrt_object(datetime.now(timezone.utc)))
+properties["when"] = datetime.now(timezone.utc)                  # auto-boxed DateTime
 ```
 
-`unbox_object(value, *, preserve_type=False)` borrows its argument. `None` and
+`DynWinRTValue.unbox(preserve_type=False)` delegates to
+`unbox_object(value, *, preserve_type=False)`, which borrows its argument. `None` and
 WinRT null return `None`. If the object does not implement `IPropertyValue`,
 the exact same Python object is returned, so identity and later projection
 remain intact. Boxed values map to Python values:
@@ -776,9 +790,14 @@ arithmetic returns plain numbers. They live in `dynwinrt.values` rather than
 `dynwinrt`, so they never shadow generated `Windows.Foundation` names such as
 `Point` or `PropertyType`.
 
-Use `wrapper.as_interface(InterfaceClass)` when converting an existing
-wrapper to an interface view. Use `InterfaceClass.from_value(raw)` for a raw
-`DynWinRTValue`. `as_interface()` accepts generated interface classes only;
+Generated interfaces flatten their transitive `required_interfaces` members and
+inherit their required-interface protocols, and implementing runtime classes
+satisfy all interfaces they implement directly — so sub-interfaces (such as
+`IRandomAccessStreamWithContentType` for `IRandomAccessStream`) and runtime
+classes (such as `StorageFile` for `IStorageItem`) can be passed directly
+without `.as_interface(...)`. Use `wrapper.as_interface(InterfaceClass)` when
+you explicitly want a dedicated interface view, and `InterfaceClass.from_value(raw)`
+for a raw `DynWinRTValue`. `as_interface()` accepts generated interface classes only;
 passing a runtime class raises `TypeError` that points to `project_as()`. Do not
 call the internal `_from_native()` method from application code.
 Legacy direct construction with `InterfaceClass(raw)` also checks the

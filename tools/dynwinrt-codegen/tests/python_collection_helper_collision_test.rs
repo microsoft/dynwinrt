@@ -392,10 +392,12 @@ fn strict_typecheck(root: &Path, modules: &Modules, no_pyi: bool) {
     let Some(python_exe) = common::resolve_mypy() else {
         return;
     };
+    let typing_mod = if no_pyi { "_runtime" } else { "_typing" };
     let consumer = format!(
         r#"
 from typing import assert_type
 from dynwinrt import DynWinRTValue
+from pyviews.{typing_mod} import _DynWinRTObjectReturn
 from pyviews.{vector_class} import {COLLIDING} as Vector
 from pyviews.{map_class} import {COLLIDING} as Map
 
@@ -417,8 +419,9 @@ def maps(mapping: Map, value: DynWinRTValue) -> None:
     mapping.update({{value: value, None: None}})
     mapping.update({{Projected(value): Projected(value)}})
     mapping.update([(None, Projected(value))])
-    assert_type(mapping.setdefault(value, Projected(value)), DynWinRTValue | None)
+    assert_type(mapping.setdefault(value, Projected(value)), _DynWinRTObjectReturn)
 "#,
+        typing_mod = typing_mod,
         vector_class = modules.vector_class,
         map_class = modules.map_class,
     );

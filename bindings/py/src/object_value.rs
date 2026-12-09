@@ -532,7 +532,23 @@ pub fn unbox_object(
         model: model(module)?,
         preserve_type,
     }
-    .unbox(raw, 0, InputSlot::Argument(0))
+    .unbox(raw, 0, Some(InputSlot::Argument(0)))
+}
+
+pub(crate) fn unbox_dynwinrt_value(
+    raw: &Bound<'_, DynWinRTValue>,
+    preserve_type: bool,
+) -> PyResult<Py<PyAny>> {
+    let py = raw.py();
+    let value_model = MODEL.get_or_try_init(py, || {
+        let module = py.import("dynwinrt.dynwinrt")?;
+        ValueModel::load(&module)
+    })?;
+    Reader {
+        model: value_model,
+        preserve_type,
+    }
+    .unbox(raw, 0, None)
 }
 
 struct Reader<'a> {
@@ -545,11 +561,14 @@ impl Reader<'_> {
         &self,
         raw: &Bound<'_, DynWinRTValue>,
         depth: usize,
-        slot: InputSlot,
+        slot: Option<InputSlot>,
     ) -> PyResult<Py<PyAny>> {
         let py = raw.py();
         let pinned = {
-            let native = live(raw, "unbox_object()", slot)?;
+            let native = match slot {
+                Some(slot) => live(raw, "unbox_object()", slot)?,
+                None => (*raw.get().snapshot_live_arc()?).clone(),
+            };
             if native.is_null_object() {
                 return Ok(py.None());
             }
