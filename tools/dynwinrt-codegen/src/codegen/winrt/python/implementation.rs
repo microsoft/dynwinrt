@@ -513,6 +513,15 @@ impl Projector<'_> {
                 }
             }
             ImplementationAbi::Reference => {
+                if typ.metadata == TypeMeta::Object
+                    && matches!(site, Received | DelegateWrite)
+                    && !self.context.raw_object_returns()
+                {
+                    return self
+                        .context
+                        .support_symbol_reference(super::naming::PythonSupportSymbol::ObjectReturn)
+                        .to_string();
+                }
                 let name = match &typ.metadata {
                     TypeMeta::RuntimeClass { .. }
                     | TypeMeta::Interface { .. }

@@ -671,7 +671,8 @@ console.log('w6-1-reverse-single-release-ok');
         "--raw-object-returns must wrap unsealed BaseElement directly via BaseElement._fromNative:\n{raw_host_js}"
     );
 
-    let py_reject = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+    // Both --lang js and --lang py accept --raw-object-returns with a deprecation warning.
+    let py_raw = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
         .args([
             "generate",
             "--winmd",
@@ -682,15 +683,16 @@ console.log('w6-1-reverse-single-release-ok');
             "py",
             "--raw-object-returns",
             "--output",
-            tmp.path().join("gen-py-fail").to_str().unwrap(),
+            tmp.path().join("gen-py-raw").to_str().unwrap(),
         ])
         .output()
         .expect("run dynwinrt-codegen --lang py --raw-object-returns");
-    assert!(!py_reject.status.success());
     assert!(
-        String::from_utf8_lossy(&py_reject.stderr)
-            .contains("--raw-object-returns requires --lang js")
+        py_raw.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&py_raw.stderr)
     );
+    assert!(String::from_utf8_lossy(&py_raw.stderr).contains("--raw-object-returns is deprecated"));
 }
 
 #[test]

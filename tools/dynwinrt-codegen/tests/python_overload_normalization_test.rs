@@ -745,7 +745,7 @@ fn real_former_standalone_names_keep_calling_their_own_overload() {
         body.contains(&format!(
             "_IPropertyMetadataStatics.method({})",
             with_default.vtable_index
-        )) && body.contains("getattr(default_value, '_obj', default_value)"),
+        )) && body.contains("_dynwinrt_box_object_input(default_value, _temps)"),
         "{body}"
     );
     assert_eq!(

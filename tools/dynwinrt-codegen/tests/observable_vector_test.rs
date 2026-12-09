@@ -130,14 +130,16 @@ fn observable_vector_projects_python_mutable_sequence_and_typed_events() {
         .find("except BaseException:\n            _observable_obj.release()")
         .expect("observable pointer leak cleanup");
     assert!(observable_cast < companion && companion < cleanup, "{py}");
-    let create_signature = "def create(items: Iterable[DynWinRTValue | _DynWinRTObject | None]) -> 'IObservableVector_Object':";
+    let create_signature =
+        "def create(items: Iterable[_DynWinRTObjectInput]) -> 'IObservableVector_Object':";
     assert!(py.contains(create_signature), "{py}");
     assert!(
         py.contains(
-            "_dynwinrt_new_vector(items, lambda item: _dynwinrt_collection_item(item, lambda item: getattr(item, '_obj', item), True, 'collection element'), DynWinRTType.object())"
+            "_dynwinrt_new_vector(items, lambda item: _dynwinrt_collection_item(item, lambda item: _dynwinrt_box_object_input(item, _temps), True, 'collection element'), DynWinRTType.object())"
         ),
         "{py}"
     );
+    assert!(py.contains("_dynwinrt_release_temps(_temps)"), "{py}");
     assert!(py.contains("def as_vector(self) -> 'IVector_Object':"));
     for signature in common::event_signatures("vector_changed", callback) {
         assert!(py.contains(&signature), "{signature}\n{py}");
@@ -161,7 +163,13 @@ fn observable_vector_projects_python_mutable_sequence_and_typed_events() {
     let pyi = common::generate_interface_stub(&interface, &known_types, &delegate_types);
     assert!(
         pyi.contains(
-            "class IObservableVector_Object(_IObservableVector_ObjectIdentity, MutableSequence[DynWinRTValue | None]):"
+            "class IObservableVector_Object(_IObservableVector_ObjectIdentity, IVector_Object):"
+        ),
+        "{pyi}"
+    );
+    assert!(
+        pyi.contains(
+            "class IObservableVector_ObjectLike(_IObservableVector_ObjectIdentity, Protocol):"
         ),
         "{pyi}"
     );
@@ -173,7 +181,7 @@ fn observable_vector_projects_python_mutable_sequence_and_typed_events() {
     );
     assert!(pyi.contains(&format!("{create_signature} ...")), "{pyi}");
     assert!(
-        pyi.contains("def __getitem__(self, index: int) -> DynWinRTValue | None: ..."),
+        pyi.contains("def __getitem__(self, index: int) -> _DynWinRTObjectReturn: ..."),
         "{pyi}"
     );
     assert!(pyi.contains("def as_vector(self) -> 'IVector_Object': ..."));

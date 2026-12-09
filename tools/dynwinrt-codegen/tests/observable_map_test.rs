@@ -291,7 +291,13 @@ fn observable_map_projects_python_mutable_mapping_and_typed_events() {
     let pyi = common::generate_interface_stub(&interface, &map_known_types(), &map_delegates());
     assert!(
         pyi.contains(
-            "class IObservableMap_String_Object(_IObservableMap_String_ObjectIdentity, MutableMapping[str, DynWinRTValue | None]):"
+            "class IObservableMap_String_Object(_IObservableMap_String_ObjectIdentity, IMap_String_Object):"
+        ),
+        "{pyi}"
+    );
+    assert!(
+        pyi.contains(
+            "class IObservableMap_String_ObjectLike(_IObservableMap_String_ObjectIdentity, Protocol):"
         ),
         "{pyi}"
     );
@@ -299,9 +305,13 @@ fn observable_map_projects_python_mutable_mapping_and_typed_events() {
         pyi.contains("    def __init__(self, obj: DynWinRTValue) -> None: ..."),
         "{pyi}"
     );
+    assert!(
+        pyi.contains("    def as_map(self) -> 'IMap_String_Object': ..."),
+        "{pyi}"
+    );
     assert!(pyi.contains("    def __len__(self) -> int: ..."), "{pyi}");
     assert!(
-        pyi.contains("    def __getitem__(self, key: str) -> DynWinRTValue | None: ..."),
+        pyi.contains("    def __getitem__(self, key: str) -> _DynWinRTObjectReturn: ..."),
         "{pyi}"
     );
     assert!(
@@ -378,7 +388,7 @@ fn runtime_class_map_changed_events_project_observable_sender_and_arguments() {
     );
     assert!(
         py.contains(
-            "_IObservableMap_String_Object.method(6).invoke(self._obj.cast(IID_IObservableMap_String_Object)"
+            "_dynwinrt_invoke_iid(self._obj, IID_IObservableMap_String_Object, _IObservableMap_String_Object.method(6)"
         ),
         "{py}"
     );
@@ -643,14 +653,18 @@ fn windows_observable_maps_type_and_project_map_changed_handlers() {
             assert!(!pyi.contains("Callable[..., object]"), "{pyi}");
         }
         let python_value = if value == "Object" {
-            "DynWinRTValue | None"
+            "_DynWinRTObjectReturn"
         } else {
             "str"
         };
         assert!(
             interface_pyi.contains(&format!(
-                "class IObservableMap_String_{value}(_IObservableMap_String_{value}Identity, MutableMapping[str, {python_value}]):"
+                "class IObservableMap_String_{value}(_IObservableMap_String_{value}Identity, IMap_String_{value}):"
             )),
+            "{interface_pyi}"
+        );
+        assert!(
+            interface_pyi.contains(&format!("def as_map(self) -> 'IMap_String_{value}': ...")),
             "{interface_pyi}"
         );
         assert!(

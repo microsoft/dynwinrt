@@ -167,7 +167,7 @@ fn ordinary_reference_array_stub_elements_are_nullable() {
     for expected in [
         "def get_widgets(self) -> list[Widget | None]: ...",
         "def get_interfaces(self) -> list[IWidget | None]: ...",
-        "def get_objects(self) -> list[DynWinRTValue | None]: ...",
+        "def get_objects(self) -> list[_DynWinRTObjectReturn]: ...",
         "def get_delegates(self) -> list[DynWinRTValue | None]: ...",
         "def get_references(self) -> list[IReference_UInt32 | None]: ...",
         "def get_views(self) -> list[IVectorView_Widget | None]: ...",
@@ -284,14 +284,14 @@ fn stub_outputs_follow_the_nullability_policy() {
     );
     assert_contains(
         &properties,
-        "def lookup(self, key: str) -> DynWinRTValue | None: ...",
+        "def lookup(self, key: str) -> _DynWinRTObjectReturn: ...",
     );
     assert_contains(
         &properties,
-        "def __getitem__(self, key: str) -> DynWinRTValue | None: ...",
+        "def __getitem__(self, key: str) -> _DynWinRTObjectReturn: ...",
     );
 
-    // Inputs are unchanged.
+    // Inputs are unchanged (and Object inputs accept unambiguous auto-boxable values).
     assert_contains(
         &headers,
         "def content_length(self, value: int | None | IReference_UInt64) -> None: ...",
@@ -302,7 +302,7 @@ fn stub_outputs_follow_the_nullability_policy() {
     );
     assert_contains(
         &properties,
-        "def __setitem__(self, key: str, value: DynWinRTValue | _DynWinRTObject | None) -> None: ...",
+        "def __setitem__(self, key: str, value: _DynWinRTObjectInput) -> None: ...",
     );
 
     // Implementation protocols keep their obligations.
@@ -527,7 +527,10 @@ fn reference_collection_elements_are_nullable_regardless_of_provenance() {
         &playlist,
         "def items(self) -> MutableSequence[MediaPlaybackItem | None]: ...",
     );
-    assert_contains(&observable, "MutableSequence[MediaPlaybackItem | None]):");
+    assert_contains(
+        &observable,
+        "class IObservableVector_MediaPlaybackItem(_IObservableVector_MediaPlaybackItemIdentity, IVector_MediaPlaybackItem):",
+    );
     assert_contains(
         &observable,
         "def __getitem__(self, index: int) -> MediaPlaybackItem | None: ...",

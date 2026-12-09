@@ -1150,7 +1150,7 @@ fn old_dispatchers_and_guard_free_conversions_keep_their_exact_targets() {
         .unwrap();
     assert!(
         alias_class.contains("    def foo_version(self, *args, **kwargs):")
-            && alias_class.contains("_IAliasLegacyString.method(6).invoke(")
+            && alias_class.contains("_dynwinrt_invoke_iid(self._obj, IID_IAliasLegacyString, _IAliasLegacyString.method(6)")
             && !alias_class.contains("    foo_version = foo\n"),
         "{alias_source}"
     );

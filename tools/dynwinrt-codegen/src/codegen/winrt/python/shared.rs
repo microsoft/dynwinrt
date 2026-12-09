@@ -4,10 +4,78 @@
 //! Shared Python codegen helpers used by both `python` (implementation) and
 //! `python_stub` (.pyi stub) emitters.
 
-use crate::meta::{InterfaceMeta, MethodMeta};
-use crate::types::TypeMeta;
+use std::collections::HashSet;
 
+use crate::codegen::winrt::shared::imports::{
+    collect_iface_type_imports_except, collect_used_generic_identities_from_methods,
+};
+use crate::codegen::winrt::shared::structs::collect_used_structs_from_iface;
+use crate::meta::{InterfaceMeta, MethodMeta};
+use crate::types::{TypeIdentity, TypeIdentityKind, TypeKind, TypeMeta, TypeRef};
+
+use super::member_plan::interface_instance_interfaces;
 use super::naming::{PythonProjectionContext, PythonSupportSymbol};
+
+pub(crate) fn collect_python_iface_used_structs(iface: &InterfaceMeta) -> Vec<TypeMeta> {
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for source in interface_instance_interfaces(iface) {
+        for s in collect_used_structs_from_iface(source) {
+            if let TypeMeta::Struct {
+                namespace, name, ..
+            } = &s
+            {
+                if seen.insert(format!("{namespace}.{name}")) {
+                    result.push(s);
+                }
+            }
+        }
+    }
+    result
+}
+
+pub(crate) fn collect_python_iface_type_imports_by_identity(
+    iface: &InterfaceMeta,
+) -> HashSet<TypeRef> {
+    let self_identity = iface.type_identity();
+    let mut imports = HashSet::new();
+    for source in interface_instance_interfaces(iface) {
+        imports.extend(collect_iface_type_imports_except(source, ""));
+    }
+    imports.retain(|reference| {
+        let kind = match reference.kind {
+            TypeKind::Class => TypeIdentityKind::Class,
+            TypeKind::Enum => TypeIdentityKind::Enum,
+            TypeKind::Interface => TypeIdentityKind::Interface,
+        };
+        TypeIdentity::named(kind, &reference.namespace, &reference.name) != self_identity
+    });
+    imports
+}
+
+pub(crate) fn collect_python_iface_generic_identities(iface: &InterfaceMeta) -> Vec<TypeIdentity> {
+    let mut identities = Vec::new();
+    for source in interface_instance_interfaces(iface) {
+        identities.extend(collect_used_generic_identities_from_methods(
+            &source.methods,
+        ));
+        for delegate in &source.implementation_metadata.delegates {
+            identities.extend(collect_used_generic_identities_from_methods(
+                std::slice::from_ref(&delegate.invoke),
+            ));
+        }
+    }
+    identities.sort();
+    identities.dedup();
+    identities
+}
+
+pub(crate) fn collect_python_iface_all_methods(iface: &InterfaceMeta) -> Vec<MethodMeta> {
+    interface_instance_interfaces(iface)
+        .into_iter()
+        .flat_map(|source| source.methods.iter().cloned())
+        .collect()
+}
 
 pub(crate) fn py_deprecated_decorator(
     context: &PythonProjectionContext,
@@ -55,11 +123,68 @@ pub(super) const CONTEXT_MANAGER_STUB: &str = "\
     \x20   def __enter__(self) -> Self: ...\n\
     \x20   def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> Literal[False]: ...\n";
 
-pub(super) const NATIVE_OBJECT_PROTOCOL: &str = "
+pub(super) const NATIVE_OBJECT_PROTOCOL_STUB: &str = "
 
 class _DynWinRTObject(Protocol):
     @property
     def _obj(self) -> DynWinRTValue: ...
+
+
+class _WinRTBoxableValue(Protocol):
+    @property
+    def property_type(self) -> IntEnum: ...
+
+
+_DynWinRTObjectReturn = DynWinRTValue | _DynWinRTObject | None
+_DynWinRTObjectInput = (
+    DynWinRTValue
+    | _DynWinRTObject
+    | str
+    | bool
+    | UUID
+    | WinGUID
+    | datetime
+    | timedelta
+    | bytes
+    | bytearray
+    | memoryview
+    | _WinRTBoxableValue
+    | None
+)
+";
+
+pub(super) const NATIVE_OBJECT_PROTOCOL_RUNTIME: &str = "
+
+class _DynWinRTObject(Protocol):
+    @property
+    def _obj(self) -> DynWinRTValue: ...
+
+
+class _WinRTBoxableValue(Protocol):
+    @property
+    def property_type(self) -> IntEnum: ...
+
+
+if TYPE_CHECKING or (isinstance(DynWinRTValue, type) and isinstance(WinGUID, type)):
+    _DynWinRTObjectReturn = DynWinRTValue | _DynWinRTObject | None
+    _DynWinRTObjectInput = (
+        DynWinRTValue
+        | _DynWinRTObject
+        | str
+        | bool
+        | UUID
+        | WinGUID
+        | datetime
+        | timedelta
+        | bytes
+        | bytearray
+        | memoryview
+        | _WinRTBoxableValue
+        | None
+    )
+else:
+    _DynWinRTObjectReturn = object
+    _DynWinRTObjectInput = object
 ";
 
 pub(super) const MAPPING_INPUT_PROTOCOL: &str = "

@@ -75,7 +75,7 @@ fn class_and_standalone_interface_stubs_use_exact_xml_null_facts() {
         let text = stub(module);
         for signature in [
             "def get_attribute_node(self, attribute_name: str) -> XmlAttribute | None: ...",
-            "def get_attribute_node_ns(self, namespace_uri: 'DynWinRTValue | _DynWinRTObject', local_name: str) -> XmlAttribute | None: ...",
+            "def get_attribute_node_ns(self, namespace_uri: _DynWinRTObjectInput, local_name: str) -> XmlAttribute | None: ...",
             "def set_attribute_node(self, new_attribute: 'XmlAttributeLike') -> XmlAttribute | None: ...",
             "def set_attribute_node_ns(self, new_attribute: 'XmlAttributeLike') -> XmlAttribute | None: ...",
             "def remove_attribute_node(self, attribute_node: 'XmlAttributeLike') -> XmlAttribute: ...",
