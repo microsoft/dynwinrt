@@ -396,7 +396,7 @@ pub struct ClassMeta {
     pub constructors: Vec<ConstructorMeta>,
     /// The runtime class appears as a value in a loaded WinRT method signature.
     pub is_referenced_as_value: bool,
-    /// The runtime class declares TypeAttributes::Sealed in WinMD.
+    /// The runtime class is declared `sealed` (`TypeAttributes::Sealed`) in WinMD.
     pub is_sealed: bool,
     /// The runtime class declares MarshalingBehavior(Agile).
     pub is_agile: bool,
@@ -1915,6 +1915,9 @@ fn parse_class_from_ctx(ctx: ParseContext<'_>, namespace: &str, name: &str) -> O
     let index = ctx.index;
     let def = index.get(namespace, name).next()?;
     let full_name = format!("{}.{}", namespace, name);
+    let is_sealed = def
+        .flags()
+        .contains(windows_metadata::TypeAttributes::Sealed);
     let base_class = def.extends().and_then(|base| {
         let namespace = base.namespace().to_string();
         let name = base.name().to_string();
@@ -2200,10 +2203,6 @@ fn parse_class_from_ctx(ctx: ParseContext<'_>, namespace: &str, name: &str) -> O
             }
         }
     }
-
-    let is_sealed = def
-        .flags()
-        .contains(windows_metadata::TypeAttributes::Sealed);
 
     Some(ClassMeta {
         name: name.to_string(),

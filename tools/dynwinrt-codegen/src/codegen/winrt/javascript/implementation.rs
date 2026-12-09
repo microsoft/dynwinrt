@@ -18,7 +18,8 @@ use crate::types::TypeMeta;
 use super::JavaScriptProjectionContext;
 use super::naming::{capitalize, to_camel_case};
 use super::signature::{
-    convert_return, is_unsigned_flags, normalize_unsigned_flags, ref_marker, ts_dynwinrt_type,
+    convert_return, convert_return_borrowed, is_unsigned_flags, normalize_unsigned_flags,
+    ref_marker, ts_dynwinrt_type,
 };
 
 fn managed_array(typ: &ImplementationType) -> bool {
@@ -352,6 +353,9 @@ impl Projector<'_> {
                 _ => "number".into(),
             },
             ImplementationAbi::Reference => {
+                if typ.metadata == TypeMeta::Object && !self.context.raw_object_returns() {
+                    return "WinRtObject | DynWinRtValue | null".into();
+                }
                 let name = if self.is_delegate_type(&typ.metadata) {
                     "DynWinRtValue".into()
                 } else {
@@ -461,6 +465,13 @@ impl Projector<'_> {
             ImplementationAbi::Reference if typ.metadata.is_async() => {
                 format!("((v) => v.isNull() ? null : v)({value})")
             }
+            _ if tracked => convert_return_borrowed(
+                self.context,
+                value,
+                Some(&typ.metadata),
+                self.known,
+                &NO_DEFERRED,
+            ),
             _ => convert_return(
                 self.context,
                 value,
@@ -1161,11 +1172,10 @@ fn project_delegate_root(
                                 true,
                             )
                         } else {
-                            convert_return(
+                            convert_return_borrowed(
                                 projector.context,
                                 "v",
                                 Some(&element.metadata),
-                                false,
                                 projector.known,
                                 &NO_DEFERRED,
                             )
@@ -1188,11 +1198,10 @@ fn project_delegate_root(
                         } else {
                             format!(
                                 "own({value}, v => {}, true)",
-                                convert_return(
+                                convert_return_borrowed(
                                     projector.context,
                                     "v",
                                     Some(&parameter.typ.metadata),
-                                    false,
                                     projector.known,
                                     &NO_DEFERRED,
                                 )

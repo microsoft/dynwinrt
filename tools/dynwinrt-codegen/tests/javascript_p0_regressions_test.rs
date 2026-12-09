@@ -202,8 +202,15 @@ fn b03_flags_enums_allow_bitwise_ops_and_struct_fields_preserve_enum_types() {
         "{flags_dts}"
     );
     assert!(
-        closed_dts
-            .contains("export type StatusKind = (typeof StatusKind)[keyof typeof StatusKind];"),
+        closed_dts.contains("export type StatusKind = 0 | 1;"),
+        "{closed_dts}"
+    );
+    assert!(
+        closed_dts.contains("readonly 0: 'Idle';") && closed_dts.contains("readonly 1: 'Busy';"),
+        "{closed_dts}"
+    );
+    assert!(
+        !closed_dts.contains("[value: number]: string"),
         "{closed_dts}"
     );
     assert!(probe_dts.contains("flags: AccessFlags;"), "{probe_dts}");
@@ -4101,36 +4108,55 @@ fn w5_3_object_and_array_property_setters_emit_input_types_and_unwrap_at_runtime
     let widget_dts = render_dts::render(&widget_proj);
 
     assert!(
-        host_dts.contains("get content(): DynWinRtValue | null;"),
+        host_dts.contains("get content(): WinRtObject | DynWinRtValue | null;"),
         "{host_dts}"
     );
     assert!(
-        host_dts.contains("set content(value: DynWinRtObjectInput);"),
+        host_dts.contains("set content(value: WinRtAutoBoxable);"),
         "{host_dts}"
     );
     assert!(
-        host_dts.contains("get items(): Array<DynWinRtValue | null>;"),
+        host_dts.contains("get items(): Array<WinRtObject | DynWinRtValue | null>;"),
         "{host_dts}"
     );
     assert!(
-        host_dts.contains("set items(value: DynWinRtObjectInput[]);"),
+        host_dts.contains("set items(value: WinRtAutoBoxable[]);"),
         "{host_dts}"
     );
 
-    // Runtime check: setting projected wrapper, raw DynWinRtValue, and null all work cleanly.
+    // Runtime check: setting projected wrapper, raw DynWinRtValue, auto-boxed string/boolean, and null all work cleanly.
     run_node(&format!(
         r#"
 const assert = require('node:assert/strict');
+let boxedReleased = 0;
 class MockVal {{
-  constructor(tag) {{ this.tag = tag; }}
+  constructor(tag, isBoxed = false) {{ this.tag = tag; this.isBoxed = isBoxed; this.released = 0; }}
   isNull() {{ return this.tag === 'null'; }}
+  release() {{ this.released += 1; if (this.isBoxed) boxedReleased += 1; }}
   static nullValue() {{ return new MockVal('null'); }}
 }}
 let storedContent = new MockVal('null');
 let storedItems = [];
 const sig = {{ addIn() {{ return this; }}, addOut() {{ return this; }} }};
+const mockToWinrtObject = Object.assign(
+  function toWinrtObject(v) {{
+    if (v instanceof MockVal) return v;
+    if (v && (typeof v === 'object' || typeof v === 'function') && v._obj instanceof MockVal) return v._obj;
+    if (typeof v === 'string' || typeof v === 'boolean') return new MockVal('boxed:' + String(v), true);
+    throw new TypeError('unsupported box input: ' + typeof v);
+  }},
+  {{
+    [Symbol.for('dynwinrt.toWinrtObjectWithOwnership')](v) {{
+      if (v instanceof MockVal) return [v, false];
+      if (v && (typeof v === 'object' || typeof v === 'function') && v._obj instanceof MockVal) return [v._obj, false];
+      if (typeof v === 'string' || typeof v === 'boolean') return [new MockVal('boxed:' + String(v), true), true];
+      throw new TypeError('unsupported box input: ' + typeof v);
+    }},
+  }},
+);
 const runtime = {{
   WinGuid: {{ parse: v => v }},
+  toWinrtObject: mockToWinrtObject,
   DynWinRtType: {{
     object() {{ return 'obj'; }},
     arrayType() {{ return 'arr'; }},
@@ -4153,9 +4179,12 @@ const runtime = {{
     fromObjectValues(items) {{ return {{ toValue: () => ({{ items }}) }}; }},
   }},
 }};
+const runtimeClasses = {{
+  projectOwnedObject: (v) => (v == null || v.isNull() ? null : v),
+}};
 const mod = {{}};
 new Function('exports', 'require', {})(mod, (id) =>
-  id === '@microsoft/dynwinrt' ? runtime : __realLifetime
+  id === '@microsoft/dynwinrt' ? runtime : id === './_runtime_classes.js' ? runtimeClasses : __realLifetime
 );
 const host = Object.assign(Object.create(mod.ContentHost.prototype), {{ _obj: {{}} }});
 const raw = new MockVal('raw-child');
@@ -4164,13 +4193,22 @@ const projected = {{ _obj: new MockVal('projected-widget') }};
 assert.equal(host.content, null);
 host.content = projected;
 assert.equal(host.content, projected._obj);
+assert.equal(projected._obj.released, 0);
 host.content = raw;
 assert.equal(host.content, raw);
+assert.equal(raw.released, 0);
+host.content = 'auto-boxed';
+assert.equal(host.content.tag, 'boxed:auto-boxed');
+assert.equal(boxedReleased, 1);
 host.content = null;
 assert.equal(host.content, null);
 
-host.items = [projected, raw, null];
-assert.deepEqual(host.items, [projected._obj, raw, null]);
+host.items = [projected, raw, 'item-str', null];
+assert.equal(host.items[0], projected._obj);
+assert.equal(host.items[1], raw);
+assert.equal(host.items[2].tag, 'boxed:item-str');
+assert.equal(host.items[3], null);
+assert.equal(boxedReleased, 2);
 "#,
         serde_json::to_string(&host_js).unwrap(),
     ));
@@ -4181,7 +4219,7 @@ assert.deepEqual(host.items, [projected._obj, raw, null]);
         fs::write(tmp.path().join("ContentHost.d.ts"), &host_dts).unwrap();
         fs::write(
             tmp.path().join("consumer.ts"),
-            r#"import type { DynWinRtObjectInput, DynWinRtValue } from '@microsoft/dynwinrt';
+            r#"import type { DynWinRtObjectInput, DynWinRtValue, WinRtAutoBoxable, WinRtObject } from '@microsoft/dynwinrt';
 import { ContentHost } from './ContentHost.js';
 import { Widget } from './Widget.js';
 
@@ -4189,27 +4227,34 @@ declare const host: ContentHost;
 declare const widget: Widget;
 declare const raw: DynWinRtValue;
 
-const gotContent: DynWinRtValue | null = host.content;
+const gotContent: WinRtObject | DynWinRtValue | null = host.content;
+const castWidget: Widget = host.content as Widget;
 host.content = widget;
 host.content = raw;
 host.content = null;
+host.content = 'auto-boxed-string';
+host.content = true;
 const inputVal: DynWinRtObjectInput = widget;
 host.content = inputVal;
+const boxable: WinRtAutoBoxable = 'ok';
+host.content = boxable;
 
-const gotItems: Array<DynWinRtValue | null> = host.items;
-host.items = [widget, raw, null];
+const gotItems: Array<WinRtObject | DynWinRtValue | null> = host.items;
+host.items = [widget, raw, 'hello', true, null];
 host.items = gotItems;
 
 // @ts-expect-error Object getter is nullable and cannot be assigned directly to DynWinRtValue.
 const nonNullContent: DynWinRtValue = host.content;
-// @ts-expect-error Object setter rejects raw strings.
-host.content = 'raw-string';
+// @ts-expect-error Object setter rejects plain numbers (never guess numeric PropertyType).
+host.content = 42;
+// @ts-expect-error Object setter rejects plain bigints.
+host.content = 42n;
 // @ts-expect-error Object setter rejects plain objects without _obj.
 host.content = { notAWinRtObject: true };
-// @ts-expect-error Object[] setter rejects raw string elements.
-host.items = ['bad'];
+// @ts-expect-error Object[] setter rejects plain numbers.
+host.items = [42];
 
-void [gotContent, nonNullContent];
+void [gotContent, castWidget, nonNullContent];
 "#,
         )
         .unwrap();

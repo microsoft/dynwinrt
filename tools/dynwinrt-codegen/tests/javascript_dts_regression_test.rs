@@ -44,11 +44,13 @@ fn delegate_callback_return_imports_dynwinrt_value() {
     let dts = render_dts::render(&projected);
 
     assert!(
-        dts.contains("import { WinGuid, DynWinRtValue, DynWinRtDelegate }"),
+        dts.contains("import { WinGuid, DynWinRtValue, DynWinRtDelegate, WinRtObject }"),
         "{dts}"
     );
     assert!(
-        dts.contains("export type CreateDefaultValueCallback = () => DynWinRtValue | null;"),
+        dts.contains(
+            "export type CreateDefaultValueCallback = () => WinRtObject | DynWinRtValue | null;"
+        ),
         "{dts}"
     );
 }

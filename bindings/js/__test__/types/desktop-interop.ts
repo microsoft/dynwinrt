@@ -12,6 +12,9 @@ import {
   WinAppSdkInitializeOptions,
   WinRtDisplayId,
   WinRtIconId,
+  WinRtObject,
+  WinRtObjectInput,
+  WinRtUnboxedObject,
   WinRtWindowId,
   enterWinappsdk,
   getDisplayIdFromMonitor,
@@ -73,6 +76,13 @@ function positiveUsage(value: DynWinRtValue, wrapper: DynWinRtObject, hwndBuf: B
   const asyncStatus: AsyncStatus = value.asyncStatus()
   const asyncErrorCode: number = value.asyncErrorCode()
   const startedStatus: AsyncStatus = AsyncStatus.Started
+  const runtimeClassName: string | null = value.getRuntimeClassName()
+  const unboxedDirect: WinRtUnboxedObject = value.unbox()
+  const unboxedPreserved: WinRtUnboxedObject = value.unbox({ preserveType: true })
+  const asWinRtObj: WinRtObject = wrapper
+  const asLegacyObj: DynWinRtObject = asWinRtObj
+  const asInput: WinRtObjectInput = asWinRtObj
+  void [runtimeClassName, unboxedDirect, unboxedPreserved, asLegacyObj, asInput]
 
   function checkDisposable(
     impl: DynWinRtImplementation,

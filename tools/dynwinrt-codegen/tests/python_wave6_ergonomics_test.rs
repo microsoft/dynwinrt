@@ -530,8 +530,8 @@ fn upgrade2_dynamic_runtime_class_auto_projection_and_raw_opt_out() {
         "expected deprecation warning on stderr, got:\n{stderr}"
     );
 
-    // Reject --raw-object-returns with --lang js
-    let bad_lang = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+    // Both --lang py and --lang js accept --raw-object-returns with a deprecation warning
+    let js_raw = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
         .args(["generate", "--winmd"])
         .arg(&winmd)
         .args([
@@ -542,13 +542,11 @@ fn upgrade2_dynamic_runtime_class_auto_projection_and_raw_opt_out() {
             "--raw-object-returns",
             "--output",
         ])
-        .arg(fixture.0.join("js_should_fail"))
+        .arg(fixture.0.join("js_raw"))
         .output()
         .unwrap();
-    assert!(
-        !bad_lang.status.success(),
-        "--raw-object-returns with --lang js should fail"
-    );
+    assert!(js_raw.status.success(), "{}", diagnostics(&js_raw));
+    assert!(String::from_utf8_lossy(&js_raw.stderr).contains("--raw-object-returns is deprecated"));
 
     // Verify raw_sdk stub keeps DynWinRTValue | None for Object returns
     let raw_ps_stub = fs::read_to_string(

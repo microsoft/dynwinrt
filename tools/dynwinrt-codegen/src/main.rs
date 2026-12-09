@@ -289,11 +289,6 @@ enum Commands {
         #[arg(long, conflicts_with = "pyi")]
         no_pyi: bool,
 
-        /// [Deprecated] Disable dynamic runtime-class auto-projection on WinRT Object
-        /// (IInspectable) and unsealed base-class returns (requires --lang py).
-        #[arg(long)]
-        raw_object_returns: bool,
-
         /// Emit a ready-to-install PEP 427 .whl archive under <output>/dist/ (requires --lang py).
         #[arg(long)]
         emit_wheel: bool,
@@ -322,6 +317,13 @@ enum Commands {
         /// (x64/arm64) comes from each PE.
         #[arg(long = "native-dll-path", value_name = "PATH", num_args = 1)]
         native_dll_path: Vec<String>,
+
+        /// [DEPRECATED] Disable `IInspectable::GetRuntimeClassName()` auto-projection on
+        /// both WinRT `Object` returns (keeping raw `DynWinRtValue`/`DynWinRTValue`) and
+        /// unsealed base-class returns (always wrapping as the declared base class)
+        /// (requires --lang js or --lang py). Transitional escape hatch for legacy callers.
+        #[arg(long)]
+        raw_object_returns: bool,
     },
 }
 
@@ -627,20 +629,20 @@ fn run() -> Result<(), String> {
             dry_run,
             pyi,
             no_pyi,
-            raw_object_returns,
             emit_wheel,
             winappsdk_version,
             winappsdk_bootstrap_path,
             native_dll_path,
+            raw_object_returns,
         } => {
             if lang != "py" && (pyi || no_pyi) {
                 return Err("--pyi and --no-pyi require --lang py".into());
             }
-            if lang != "py" && raw_object_returns {
-                return Err("--raw-object-returns requires --lang py".into());
-            }
             if lang != "py" && emit_wheel {
                 return Err("--emit-wheel requires --lang py".into());
+            }
+            if !matches!(lang.as_str(), "js" | "py") && raw_object_returns {
+                return Err("--raw-object-returns requires --lang js or --lang py".into());
             }
             if raw_object_returns {
                 eprintln!(
@@ -1904,7 +1906,10 @@ fn generate_for_types_with_structs_session_view(
             .chain(current_javascript_records.iter())
             .map(|record| (record.identity.clone(), record.clone()))
             .collect::<BTreeMap<_, _>>();
-        context.configure_implementation_helpers(&helper_records.into_values().collect::<Vec<_>>());
+        let merged_records = helper_records.into_values().collect::<Vec<_>>();
+        context.configure_implementation_helpers(&merged_records);
+        context.configure_runtime_classes(&merged_records);
+        context.set_raw_object_returns(raw_object_returns);
         let projected_names = context
             .output_targets()
             .into_iter()
@@ -2278,15 +2283,14 @@ fn generate_for_types_with_structs_session_view(
                 Some(&plan.modules),
                 retained_cache,
             )?;
-            write_javascript_type_inventory_view(
+            let emitted_records = emitted_javascript_type_records_view(
+                context,
                 output,
-                &emitted_javascript_type_records_view(
-                    context,
-                    output,
-                    &previous_javascript_records,
-                    &current_javascript_records,
-                )?,
+                &previous_javascript_records,
+                &current_javascript_records,
             )?;
+            write_javascript_type_inventory_view(output, &emitted_records)?;
+            write_runtime_classes_module_view(output, context, &emitted_records)?;
             write_js_barrel_and_manifest_with_runtime_view(
                 output,
                 &mut plan,
@@ -2541,6 +2545,7 @@ fn check_javascript_layout_inventory_view(output: &OutputView<'_>) -> Result<(),
                     | "index.getter.js"
                     | "lifetime.js"
                     | "lifetime.d.ts"
+                    | "_runtime_classes.js"
                     | "package.json"
             ) {
                 continue;
@@ -2662,6 +2667,18 @@ fn javascript_type_layout_records_with_structs(
             );
             record.reserved_symbols =
                 javascript::implementation_reserved_symbols(std::slice::from_ref(class), &[]);
+            record.runtime_class = Some(javascript::JavaScriptRuntimeClassRecord {
+                projectable: class
+                    .default_interface
+                    .as_ref()
+                    .is_some_and(|di| !di.iid.is_empty()),
+                is_sealed: class.is_sealed,
+                ancestor_classes: class
+                    .ancestor_classes
+                    .iter()
+                    .map(|ancestor| format!("{}.{}", ancestor.namespace, ancestor.name))
+                    .collect(),
+            });
             record
         })
         .collect::<Vec<_>>();
@@ -2866,6 +2883,24 @@ fn hydrate_legacy_javascript_helpers_view(
             record.implementation_helpers.push(helper);
         }
     }
+    for record in records.iter_mut().filter(|record| {
+        record.identity.kind == javascript::JavaScriptTypeKind::Class
+            && record.runtime_class.is_none()
+    }) {
+        let target = context
+            .target_for_identity(&record.identity)
+            .expect("inventory identity");
+        let js_rel = format!("{}.js", target.canonical_module);
+        let projectable = output
+            .read_to_string(&js_rel)
+            .map(|js| js.contains("static _fromNativeBorrowed("))
+            .unwrap_or(false);
+        record.runtime_class = Some(javascript::JavaScriptRuntimeClassRecord {
+            projectable,
+            is_sealed: true,
+            ancestor_classes: Vec::new(),
+        });
+    }
     Ok(())
 }
 
@@ -2974,7 +3009,11 @@ fn validate_javascript_inventory_files_view(
             if !name.ends_with(".js")
                 || matches!(
                     name,
-                    "index.js" | "index.proxy.js" | "index.getter.js" | "lifetime.js"
+                    "index.js"
+                        | "index.proxy.js"
+                        | "index.getter.js"
+                        | "lifetime.js"
+                        | "_runtime_classes.js"
                 )
             {
                 continue;
@@ -3394,10 +3433,19 @@ fn emitted_javascript_type_records_view(
         .collect::<HashSet<_>>();
     let mut reserved_by_identity: HashMap<&javascript::JavaScriptTypeIdentity, &BTreeSet<String>> =
         HashMap::with_capacity(current.len() + previous.len());
+    let mut runtime_class_by_identity: HashMap<
+        &javascript::JavaScriptTypeIdentity,
+        &javascript::JavaScriptRuntimeClassRecord,
+    > = HashMap::new();
     for record in current.iter().chain(previous) {
         reserved_by_identity
             .entry(&record.identity)
             .or_insert(&record.reserved_symbols);
+        if let Some(rc) = &record.runtime_class {
+            runtime_class_by_identity
+                .entry(&record.identity)
+                .or_insert(rc);
+        }
     }
     context
         .output_targets()
@@ -3440,6 +3488,9 @@ fn emitted_javascript_type_records_view(
                 .get(&target.identity)
                 .map(|symbols| (*symbols).clone())
                 .unwrap_or_default();
+            record.runtime_class = runtime_class_by_identity
+                .get(&target.identity)
+                .map(|rc| (*rc).clone());
             if current_identities.contains(&target.identity) {
                 for helper in &mut record.implementation_helpers {
                     helper.implementation_name = helper.name.clone();
@@ -3847,6 +3898,12 @@ fn emit_javascript_projected_file(
     js = js.replace(
         "require('./lifetime.js')",
         &format!("require('{lifetime}.js')"),
+    );
+    let runtime_classes =
+        javascript::root_relative_module(&target.canonical_module, "_runtime_classes");
+    js = js.replace(
+        "require('./_runtime_classes.js')",
+        &format!("require('{runtime_classes}.js')"),
     );
     if target.collides {
         if target.identity.kind == javascript::JavaScriptTypeKind::Delegate {
@@ -4649,6 +4706,19 @@ fn write_bindings_manifest_with_plan_view(
 #[cfg(test)]
 fn write_lifetime_module(output_dir: &Path) -> Result<(), String> {
     write_lifetime_module_with_runtime_view(&OutputView::direct(output_dir), "@microsoft/dynwinrt")
+}
+
+fn write_runtime_classes_module_view(
+    output: &OutputView<'_>,
+    context: &javascript::JavaScriptProjectionContext,
+    records: &[javascript::JavaScriptTypeLayoutRecord],
+) -> Result<(), String> {
+    let content = javascript::runtime_classes::render_runtime_classes_module(context, records);
+    output.ensure_safe_destination("_runtime_classes.js")?;
+    output
+        .write_str("_runtime_classes.js", &content)
+        .map_err(|e| format!("Failed to write _runtime_classes.js: {e}"))?;
+    Ok(())
 }
 
 fn write_lifetime_module_with_runtime_view(

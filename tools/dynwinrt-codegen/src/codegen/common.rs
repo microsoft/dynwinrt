@@ -309,7 +309,7 @@ mod tests {
         assert_eq!(wrap_arg("f", &TypeMeta::F64), "DynWinRtValue.f64(f)");
         assert_eq!(
             wrap_arg("o", &TypeMeta::Object),
-            "(o == null ? DynWinRtValue.nullValue() : _unwrap(o))"
+            "__DWRT_REF__boxOwnedObject__(toWinrtObject, DynWinRtValue, o, _v => _v)"
         );
     }
 
