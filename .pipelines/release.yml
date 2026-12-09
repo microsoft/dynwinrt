@@ -207,15 +207,33 @@ extends:
                 $version = $tag -replace '^v', ''
                 $isPrerelease = if ($version -match '-') { 'true' } else { 'false' }
 
+                $headCommit = (& git rev-parse --verify HEAD)
+                if ($LASTEXITCODE -ne 0) {
+                  throw 'Failed to resolve HEAD commit for changelog comparison'
+                }
+                $headCommit = ($headCommit | Out-String).Trim()
                 $allMergedTags = @(& git tag --merged HEAD --list 'v*' --sort=-creatordate)
                 if ($LASTEXITCODE -ne 0) {
                   throw 'Failed to enumerate merged release tags for changelog comparison'
                 }
-                $stableAncestorTags = @(
-                  $allMergedTags |
-                    Where-Object { $_ -and $_ -cne $tag -and $_ -match '^v[0-9]' -and $_ -notmatch '-' } |
-                    Select-Object -First 20
-                )
+                $stableAncestorTags = @()
+                foreach ($candidate in $allMergedTags) {
+                  if (-not $candidate -or $candidate -ceq $tag -or $candidate -notmatch '^v[0-9]' -or $candidate -match '-') {
+                    continue
+                  }
+                  $candidateCommit = (& git rev-parse --verify "refs/tags/${candidate}^{commit}")
+                  if ($LASTEXITCODE -ne 0) {
+                    throw "Failed to resolve merged release tag '$candidate'"
+                  }
+                  $candidateCommit = ($candidateCommit | Out-String).Trim()
+                  if ($candidateCommit -ceq $headCommit) {
+                    continue
+                  }
+                  $stableAncestorTags += $candidate
+                  if ($stableAncestorTags.Count -ge 20) {
+                    break
+                  }
+                }
                 if ($stableAncestorTags.Count -gt 0) {
                   $escapedStableTags = @(
                     $stableAncestorTags | ForEach-Object { [regex]::Replace($_, '[.*+?^${}()|[\]\\]', '\$&') }

@@ -544,7 +544,10 @@ jobs:
                 throw "Wheel asset '$($asset.name)' size mismatch on GitHub release '$($env:TAG)': remote=$($asset.size), local=$($expected.Size)"
               }
               $remoteDigest = if ($asset.PSObject.Properties['digest']) { $asset.digest } else { $null }
-              if (-not [string]::IsNullOrEmpty($remoteDigest) -and $remoteDigest -cne $expected.Digest) {
+              if ([string]::IsNullOrEmpty($remoteDigest)) {
+                throw "Wheel asset '$($asset.name)' on GitHub release '$($env:TAG)' is missing required SHA-256 digest"
+              }
+              if ($remoteDigest -cne $expected.Digest) {
                 throw "Wheel asset '$($asset.name)' digest mismatch on GitHub release '$($env:TAG)': remote=$remoteDigest, local=$($expected.Digest)"
               }
             }

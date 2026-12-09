@@ -1219,6 +1219,7 @@ class ReleasePipelineTests(unittest.TestCase):
             git("commit", "--quiet", "-am", "third stable")
             c5 = git("rev-parse", "HEAD")
             git("tag", "v0.3.0")
+            git("tag", "-a", "v0.3.0+samehead", "-m", "second stable tag on HEAD")
 
             def run_set_meta(tag_name, commit_sha):
                 git("checkout", "--quiet", "--force", commit_sha)
@@ -1268,13 +1269,14 @@ class ReleasePipelineTests(unittest.TestCase):
             for candidate in ("v0.2.0", "v0.2.0-preview.1", "v0.1.0-preview.26"):
                 self.assertFalse(js_is_tag_matching(candidate, pattern))
 
-            # 5. Third stable release -> grouped alternation matches v0.2.0 and v0.1.0, never v0.3.0 or v0.2.0-preview.1
+            # 5. Third stable release -> grouped alternation matches strict ancestors v0.2.0 and v0.1.0,
+            #    and excludes both v0.3.0 and any other stable tag pointing to HEAD (v0.3.0+samehead)
             out = run_set_meta("v0.3.0", c5)
             self.assertEqual(out["isPrerelease"], "false")
             pattern = out["changeLogCompareToReleaseTag"]
             self.assertTrue(js_is_tag_matching("v0.2.0", pattern))
             self.assertTrue(js_is_tag_matching("v0.1.0", pattern))
-            for candidate in ("v0.3.0", "v0.2.0-preview.1", "v0.1.0-preview.26", "prefix-v0.1.0"):
+            for candidate in ("v0.3.0", "v0.3.0+samehead", "v0.2.0-preview.1", "v0.1.0-preview.26", "prefix-v0.1.0"):
                 self.assertFalse(js_is_tag_matching(candidate, pattern))
 
             # 6. Rerunning older stable v0.1.0 when v0.2.0/v0.3.0 exist -> still excludes unmerged newer tags
@@ -1646,9 +1648,35 @@ class ReleasePipelineTests(unittest.TestCase):
             self.assertEqual([c[:2] for c in state["calls"]], [["release", "view"]])
             self.assertEqual(state.get("deleted_assets", []), [])
 
-            # 7. Fail-closed rejection on published release with mismatched size (even without digest) or unexpected wheel
+            # 7. Fail-closed rejection on published release with missing/null/empty digest (even with matching size),
+            #    mismatched size, or unexpected wheel (zero mutation)
+            for digest_case, mutator in (
+                ("null", lambda asset: asset.__setitem__("digest", None)),
+                ("empty", lambda asset: asset.__setitem__("digest", "")),
+                ("absent", lambda asset: asset.pop("digest", None)),
+            ):
+                with self.subTest(missing_digest=digest_case):
+                    missing_digest_assets = copy.deepcopy(local_asset_records)
+                    mutator(missing_digest_assets[0])
+                    res, state = run_publish("0.1.0-preview.26", {
+                        "release": {
+                            "tagName": "v0.1.0-preview.26",
+                            "targetCommitish": sha,
+                            "isDraft": False,
+                            "isPrerelease": True,
+                            "assets": [*missing_digest_assets, *copy.deepcopy(tgz_assets)],
+                        },
+                        "calls": [],
+                    })
+                    self.assertNotEqual(res.returncode, 0)
+                    plain_output = re.sub(r"\x1b\[[0-9;]*m", "", res.stdout + res.stderr)
+                    normalized_output = re.sub(r"\s*\|\s*", " ", plain_output)
+                    normalized_output = re.sub(r"\s+", " ", normalized_output)
+                    self.assertIn("missing required SHA-256 digest", normalized_output)
+                    self.assertEqual([c[:2] for c in state["calls"]], [["release", "view"]])
+                    self.assertEqual(state.get("deleted_assets", []), [])
+
             mismatched_size = copy.deepcopy(local_asset_records)
-            mismatched_size[0]["digest"] = None
             mismatched_size[0]["size"] += 1
             res, state = run_publish("0.1.0-preview.26", {
                 "release": {
