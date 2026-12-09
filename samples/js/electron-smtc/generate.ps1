@@ -51,10 +51,14 @@ if (-not $win32Winmd -or -not (Test-Path -LiteralPath $win32Winmd -PathType Leaf
             -Directory `
             -Filter "microsoft.windows.sdk.win32metadata*" `
             -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.Name -imatch '^microsoft\.windows\.sdk\.win32metadata(\.\d|$)'
+            } |
             ForEach-Object {
                 Get-ChildItem `
                     -LiteralPath $_.FullName `
                     -Filter Windows.Win32.winmd `
+                    -File `
                     -Recurse `
                     -ErrorAction SilentlyContinue
             } |
