@@ -2,7 +2,8 @@
 from __future__ import annotations
 from ._runtime import (
     TYPE_CHECKING, WinGUID, DynWinRTType, DynWinRTMethodSig, DynWinRTValue, _RuntimeClassBase,
-    _InterfaceBase, _dynwinrt_ctor_error, _property, _dynwinrt_bind_overload, _dynwinrt_symbol,
+    _InterfaceBase, _dynwinrt_ctor_error, _dynwinrt_invoke_iid, _property,
+    _dynwinrt_bind_overload, _dynwinrt_symbol,
 )
 
 if TYPE_CHECKING:
@@ -173,24 +174,24 @@ class Uri(_RuntimeClassBase):
         return _IUriRuntimeClass.method(20).invoke(self._obj, []).to_bool()
 
     def equals(self, p_uri: 'UriLike') -> bool:
-        return _IUriRuntimeClass.method(21).invoke(self._obj, [getattr(p_uri, '_obj', p_uri).cast(IID_ARG_Windows_Foundation_Uri)]).to_bool()
+        return _IUriRuntimeClass.method(21).invoke(self._obj, [getattr(p_uri, '_obj', p_uri)]).to_bool()
 
     def combine_uri(self, relative_uri: str) -> Uri | None:
         return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__foundation__uri', 'Uri')._from_native(value))(_IUriRuntimeClass.method(22).invoke(self._obj, [DynWinRTValue.from_hstring(relative_uri)]))
 
     @_property
     def absolute_canonical_uri(self) -> str:
-        return _IUriRuntimeClassWithAbsoluteCanonicalUri.method(6).invoke(self._obj.cast(IID_IUriRuntimeClassWithAbsoluteCanonicalUri), []).to_string()
+        return _dynwinrt_invoke_iid(self._obj, IID_IUriRuntimeClassWithAbsoluteCanonicalUri, _IUriRuntimeClassWithAbsoluteCanonicalUri.method(6), []).to_string()
 
     @_property
     def display_iri(self) -> str:
-        return _IUriRuntimeClassWithAbsoluteCanonicalUri.method(7).invoke(self._obj.cast(IID_IUriRuntimeClassWithAbsoluteCanonicalUri), []).to_string()
+        return _dynwinrt_invoke_iid(self._obj, IID_IUriRuntimeClassWithAbsoluteCanonicalUri, _IUriRuntimeClassWithAbsoluteCanonicalUri.method(7), []).to_string()
 
     def to_string(self) -> str:
-        return _IStringable.method(6).invoke(self._obj.cast(IID_IStringable), []).to_string()
+        return _dynwinrt_invoke_iid(self._obj, IID_IStringable, _IStringable.method(6), []).to_string()
 
     def __str__(self) -> str:
-        return _IStringable.method(6).invoke(self._obj.cast(IID_IStringable), []).to_string()
+        return _dynwinrt_invoke_iid(self._obj, IID_IStringable, _IStringable.method(6), []).to_string()
 
     def __repr__(self) -> str:
         return f'{type(self).__name__}({self.__str__()!r})'

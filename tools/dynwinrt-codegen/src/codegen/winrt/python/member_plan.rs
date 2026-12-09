@@ -468,13 +468,43 @@ fn class_abi_name_exceptions(class: &ClassMeta) -> BTreeSet<(usize, String)> {
     BTreeSet::from([(0, "run_async".to_string())])
 }
 
+/// Interfaces whose methods are flattened onto a Python interface wrapper.
+///
+/// Delegates, `IObservableVector`, `IObservableMap`, and `IPropertySet` keep
+/// only their own methods because the observable collections inherit their
+/// mutable companion directly at runtime and in stubs. All other interfaces
+/// flatten their transitive `required_interfaces` (excluding `IClosable`,
+/// handled by `ClosableHelperPlan`) so sub-interfaces expose every required
+/// member directly without Python diamond/MRO conflicts.
+pub(crate) fn interface_instance_interfaces(interface: &InterfaceMeta) -> Vec<&InterfaceMeta> {
+    if interface.is_delegate()
+        || super::collections::observable_collection_identity(interface).is_some()
+        || super::collections::is_property_set(interface)
+    {
+        return vec![interface];
+    }
+    let mut interfaces = vec![interface];
+    for req in &interface.required_interfaces {
+        if req.iid == ICLOSABLE_IID || req.is_delegate() {
+            continue;
+        }
+        if !interfaces
+            .iter()
+            .any(|existing| existing.type_identity() == req.type_identity())
+        {
+            interfaces.push(req);
+        }
+    }
+    interfaces
+}
+
 /// Member plan for an interface wrapper class.
 pub(crate) fn interface_member_plan<'a>(
     interface: &'a InterfaceMeta,
     context: &PythonProjectionContext,
 ) -> ScopePlan<'a> {
     let mut plan = plan_scopes_with_context(
-        &[vec![interface]],
+        &[interface_instance_interfaces(interface)],
         &interface_reserved_names(interface),
         context,
         &BTreeSet::new(),
@@ -676,6 +706,7 @@ fn class_reserved_names(class: &ClassMeta, context: &PythonProjectionContext) ->
 fn interface_reserved_names(interface: &InterfaceMeta) -> HashSet<String> {
     let mut names = [
         "as_interface",
+        "as_map",
         "as_vector",
         "create",
         "from_bytes",
@@ -689,10 +720,14 @@ fn interface_reserved_names(interface: &InterfaceMeta) -> HashSet<String> {
     .into_iter()
     .map(str::to_string)
     .collect::<HashSet<_>>();
-    for method in &interface.methods {
-        insert_accessor_names(method, false, &mut names);
+    for source in interface_instance_interfaces(interface) {
+        for method in &source.methods {
+            insert_accessor_names(method, false, &mut names);
+        }
     }
-    if interface_kind(interface).and_then(runtime_mixin).is_some()
+    if projected_interface_kind(interface)
+        .and_then(runtime_mixin)
+        .is_some()
         || observable_vector_identity(interface).is_some()
     {
         names.extend(COLLECTION_MIXIN_MEMBERS.iter().map(|name| name.to_string()));

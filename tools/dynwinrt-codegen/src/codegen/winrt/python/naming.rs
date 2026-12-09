@@ -19,10 +19,20 @@ pub type PythonTypeIdentity = TypeIdentity;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PythonSupportSymbol {
     ObjectInput,
+    ObjectReturn,
+    ObjectInputValue,
     MappingInput,
     MappingKey,
     MappingDefault,
     AsInterface,
+    InvokeIid,
+    UnboxObject,
+    ProjectObject,
+    ProjectClass,
+    WrapUnsealedValues,
+    BoxObjectInput,
+    CanBoxObject,
+    ReleaseTemps,
     CollectionItem,
     BoxObject,
     PropertyType,
@@ -46,10 +56,20 @@ impl PythonSupportSymbol {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::ObjectInput => "_DynWinRTObject",
+            Self::ObjectReturn => "_DynWinRTObjectReturn",
+            Self::ObjectInputValue => "_DynWinRTObjectInput",
             Self::MappingInput => "_SupportsKeysAndGetItem",
             Self::MappingKey => "_MapUpdateKeyT",
             Self::MappingDefault => "_MapDefaultT",
             Self::AsInterface => "_dynwinrt_as_interface",
+            Self::InvokeIid => "_dynwinrt_invoke_iid",
+            Self::UnboxObject => "_dynwinrt_unbox_object",
+            Self::ProjectObject => "_dynwinrt_project_object",
+            Self::ProjectClass => "_dynwinrt_project_class",
+            Self::WrapUnsealedValues => "_dynwinrt_wrap_unsealed_values",
+            Self::BoxObjectInput => "_dynwinrt_box_object_input",
+            Self::CanBoxObject => "_dynwinrt_can_box_object",
+            Self::ReleaseTemps => "_dynwinrt_release_temps",
             Self::CollectionItem => "_dynwinrt_collection_item",
             Self::BoxObject => "_dynwinrt_to_winrt_object",
             Self::PropertyType => "_dynwinrt_property_type",
@@ -627,6 +647,7 @@ struct PythonSharedProjection {
 pub struct PythonProjectionContext {
     packaged: bool,
     emit_runtime_xml_docs: bool,
+    raw_object_returns: bool,
     shared: Arc<PythonSharedProjection>,
     implementation_helpers: Arc<BTreeMap<String, Vec<ImplementationHelper>>>,
     local_reference_overrides: HashMap<PythonTypeIdentity, String>,
@@ -636,6 +657,7 @@ pub struct PythonProjectionContext {
     // Shared by module contexts, which clone the projection state.
     delegate_invokes: Arc<HashMap<PythonTypeIdentity, MethodMeta>>,
     callable_delegates: Arc<HashSet<PythonTypeIdentity>>,
+    unsealed_classes: Arc<HashSet<PythonTypeIdentity>>,
 }
 
 impl PythonProjectionContext {
@@ -771,6 +793,7 @@ impl PythonProjectionContext {
         Ok(Self {
             packaged,
             emit_runtime_xml_docs: false,
+            raw_object_returns: false,
             shared: Arc::new(PythonSharedProjection {
                 projections,
                 aliases,
@@ -786,6 +809,7 @@ impl PythonProjectionContext {
             module_argument_iids: HashMap::new(),
             delegate_invokes: Arc::default(),
             callable_delegates: Arc::default(),
+            unsealed_classes: Arc::default(),
         })
     }
 
@@ -914,23 +938,33 @@ impl PythonProjectionContext {
         interface: &InterfaceMeta,
         structs: &[TypeMeta],
     ) -> Cow<'_, Self> {
-        use crate::codegen::winrt::shared::imports::{
-            collect_iface_type_imports_by_identity, collect_used_generic_identities_from_methods,
-        };
-        let mut generics = collect_used_generic_identities_from_methods(&interface.methods);
-        for delegate in &interface.implementation_metadata.delegates {
-            generics.extend(collect_used_generic_identities_from_methods(
-                std::slice::from_ref(&delegate.invoke),
-            ));
-        }
+        let sources = super::member_plan::interface_instance_interfaces(interface);
+        let generics = super::shared::collect_python_iface_generic_identities(interface);
+        let imports = self.imported_type_symbols(
+            super::shared::collect_python_iface_type_imports_by_identity(interface),
+            generics,
+        );
+        let registrations = (!interface.is_delegate())
+            .then(|| {
+                sources
+                    .iter()
+                    .map(|source| (source.type_identity(), PythonSymbol::Registration))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let argument_iids =
+            argument_iid_names(sources.iter().flat_map(|source| source.methods.iter()));
+        let iid_owners = sources
+            .iter()
+            .map(|source| source.type_identity())
+            .collect::<Vec<_>>();
         self.with_local_types_and_iids(
             Some(interface.type_identity()),
             structs,
-            self.imported_type_symbols(collect_iface_type_imports_by_identity(interface), generics),
-            (!interface.is_delegate())
-                .then(|| (interface.type_identity(), PythonSymbol::Registration)),
-            argument_iid_names(interface.methods.iter()),
-            [interface.type_identity()],
+            imports,
+            registrations,
+            argument_iids,
+            iid_owners,
         )
     }
 
@@ -1097,10 +1131,20 @@ impl PythonProjectionContext {
         // Support imports yield to metadata declarations and their allocated roles.
         for helper in [
             PythonSupportSymbol::ObjectInput,
+            PythonSupportSymbol::ObjectReturn,
+            PythonSupportSymbol::ObjectInputValue,
             PythonSupportSymbol::MappingInput,
             PythonSupportSymbol::MappingKey,
             PythonSupportSymbol::MappingDefault,
             PythonSupportSymbol::AsInterface,
+            PythonSupportSymbol::InvokeIid,
+            PythonSupportSymbol::UnboxObject,
+            PythonSupportSymbol::ProjectObject,
+            PythonSupportSymbol::ProjectClass,
+            PythonSupportSymbol::WrapUnsealedValues,
+            PythonSupportSymbol::BoxObjectInput,
+            PythonSupportSymbol::CanBoxObject,
+            PythonSupportSymbol::ReleaseTemps,
             PythonSupportSymbol::CollectionItem,
             PythonSupportSymbol::BoxObject,
             PythonSupportSymbol::PropertyType,
@@ -1282,6 +1326,40 @@ impl PythonProjectionContext {
         self.implementation_helpers
             .get(&self.normalize_identity(identity).canonical_key())
             .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn set_raw_object_returns(&mut self, value: bool) {
+        self.raw_object_returns = value;
+    }
+
+    pub fn raw_object_returns(&self) -> bool {
+        self.raw_object_returns
+    }
+
+    pub fn register_unsealed_classes(&mut self, classes: &[crate::meta::ClassMeta]) {
+        let mut unsealed = HashSet::new();
+        for class in classes {
+            if !class.is_sealed || class.is_composable() {
+                unsealed.insert(TypeIdentity::named(
+                    TypeIdentityKind::Class,
+                    class.namespace.clone(),
+                    class.name.clone(),
+                ));
+            }
+            for ancestor in class.base_class.iter().chain(&class.ancestor_classes) {
+                unsealed.insert(TypeIdentity::named(
+                    TypeIdentityKind::Class,
+                    ancestor.namespace.clone(),
+                    ancestor.name.clone(),
+                ));
+            }
+        }
+        Arc::make_mut(&mut self.unsealed_classes).extend(unsealed);
+    }
+
+    pub(crate) fn is_unsealed_class(&self, typ: &TypeMeta) -> bool {
+        matches!(typ, TypeMeta::RuntimeClass { .. })
+            && self.unsealed_classes.contains(&self.identity_for_type(typ))
     }
 
     /// Record the `Invoke` signatures, with generic arguments substituted, of

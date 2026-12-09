@@ -10,11 +10,19 @@ use super::imports::{
 use super::structs::{generate_struct_helpers, generate_struct_imports_filtered};
 use super::*;
 use crate::codegen::winrt::python::collections::{
-    CollectionInputContract, CollectionKind, interface_kind, map_dispatch_companion_identity,
-    map_iterable_identity, non_null_json_collection, observable_collection_identity,
-    observable_vector_identity, property_set_observable_map_identity, runtime_mixin,
+    CollectionInputContract, CollectionKind, interface_kind, is_iproperty_value,
+    map_dispatch_companion_identity, map_iterable_identity, non_null_json_collection,
+    observable_collection_identity, observable_map_identity, observable_vector_identity,
+    property_set_observable_map_identity, runtime_mixin,
 };
-use crate::codegen::winrt::python::member_plan::{PlannedMember, interface_member_plan};
+use crate::codegen::winrt::python::member_plan::{
+    PlannedMember, interface_instance_interfaces, interface_member_plan,
+};
+use crate::codegen::winrt::python::shared::{
+    collect_python_iface_all_methods, collect_python_iface_generic_identities,
+    collect_python_iface_type_imports_by_identity, collect_python_iface_used_structs,
+};
+use crate::codegen::winrt::python::signature::type_needs_object_temps;
 use crate::meta::CollectionInputRole;
 use crate::types::{TypeIdentity, TypeIdentityKind};
 
@@ -98,8 +106,8 @@ pub fn generate_enum(context: &PythonProjectionContext, en: &TypeMeta) -> Option
 
 /// Generate a Python file for a WinRT interface (non-exclusive).
 pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMeta) -> String {
-    let used_structs = collect_used_structs_from_iface(iface);
-    let type_imports = collect_iface_type_imports_by_identity(iface);
+    let used_structs = collect_python_iface_used_structs(iface);
+    let type_imports = collect_python_iface_type_imports_by_identity(iface);
     let context = context.for_interface_module(iface, &used_structs);
     let context = context.as_ref();
     let registration_symbol = context.registration_symbol(iface);
@@ -112,11 +120,14 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
     }
     let implementation = super::super::implementation::project(context, iface);
     let plan = interface_member_plan(iface, context);
+    let instance_ifaces = interface_instance_interfaces(iface);
+    let all_methods = collect_python_iface_all_methods(iface);
 
     let is_element_factory =
         iface.namespace == "Microsoft.UI.Xaml" && iface.name == "IElementFactory";
     let collection_kind = interface_kind(iface);
     let observable_vector = observable_vector_identity(iface);
+    let observable_map = observable_map_identity(iface);
     let property_set_companion = property_set_observable_map_identity(iface)
         .filter(|identity| context.contains_identity(identity));
     let map_dispatch_companion = if property_set_observable_map_identity(iface).is_some() {
@@ -139,12 +150,29 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
 
     let mut body = String::new();
 
-    // IID constant
+    // IID constant(s)
+    let mut declared_iids = HashSet::new();
     if let Some(iid_expr) = py_interface_iid_expr(iface) {
-        body.push_str(&format!("IID_{} = {}\n", iface.name, iid_expr));
+        let iid_name = format!("IID_{}", iface.name);
+        declared_iids.insert(iid_name.clone());
+        body.push_str(&format!("{iid_name} = {iid_expr}\n"));
+    }
+    // Inline IIDs/registrations only for required interfaces that do not exist as peer modules.
+    let mut inline_required_ifaces: Vec<&InterfaceMeta> = Vec::new();
+    for req in instance_ifaces.iter().skip(1) {
+        if !context.contains_identity(&req.type_identity()) {
+            let symbol = context.reference_name(&req.type_identity());
+            let iid_name = format!("IID_{symbol}");
+            if declared_iids.insert(iid_name.clone())
+                && let Some(iid_expr) = py_interface_iid_expr(req)
+            {
+                body.push_str(&format!("{iid_name} = {iid_expr}\n"));
+            }
+            inline_required_ifaces.push(*req);
+        }
     }
     let mut argument_iids = Vec::new();
-    for method in &iface.methods {
+    for method in &all_methods {
         for parameter in get_in_params(method) {
             py_collect_argument_iid_consts(&parameter.typ, &mut argument_iids);
         }
@@ -152,11 +180,10 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
     argument_iids.sort();
     argument_iids.dedup();
     for (name, iid) in argument_iids {
-        body.push_str(&format!(
-            "{} = WinGUID.parse('{}')\n",
-            context.argument_iid_reference(&name),
-            iid
-        ));
+        let symbol = context.argument_iid_reference(&name);
+        if declared_iids.insert(symbol.to_string()) {
+            body.push_str(&format!("{symbol} = WinGUID.parse('{iid}')\n"));
+        }
     }
     body.push('\n');
 
@@ -167,6 +194,12 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
         &iface.name,
     ));
     body.push('\n');
+    for req in &inline_required_ifaces {
+        let symbol = context.reference_name(&req.type_identity());
+        let reg_var = context.registration_symbol(req);
+        body.push_str(&py_generate_interface_registration(req, &reg_var, &symbol));
+        body.push('\n');
+    }
 
     // Struct helpers
     if !context.is_packaged() {
@@ -337,20 +370,42 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
                 .as_ref()
                 .expect("observable vector companion");
             let vector_name = context.projected_name(vector_identity);
+            let needs_temps = type_needs_object_temps(&iface.generic_args[0]);
             body.push_str("    @staticmethod\n");
             body.push_str(&format!(
                 "    def create(items: Iterable[{}]) -> '{}':\n",
                 elem_annotation, iface.name
             ));
-            body.push_str(&format!(
-                "        return {}(_dynwinrt_new_vector(items, lambda item: {}, {}))\n\n",
-                iface.name, wrap, elem_type
-            ));
+            if needs_temps {
+                let release = context.support_symbol_reference(PythonSupportSymbol::ReleaseTemps);
+                body.push_str("        _temps: list[DynWinRTValue] = []\n        try:\n");
+                body.push_str(&format!(
+                    "            return {}(_dynwinrt_new_vector(items, lambda item: {}, {}))\n",
+                    iface.name, wrap, elem_type
+                ));
+                body.push_str(&format!(
+                    "        finally:\n            {release}(_temps)\n\n"
+                ));
+            } else {
+                body.push_str(&format!(
+                    "        return {}(_dynwinrt_new_vector(items, lambda item: {}, {}))\n\n",
+                    iface.name, wrap, elem_type
+                ));
+            }
             body.push_str(&format!("    def as_vector(self) -> '{}':\n", vector_name));
             body.push_str(&format!("        return {}(self._obj)\n", {
                 py_runtime_symbol(context, vector_identity, &vector_name)
             }));
             body.push('\n');
+        } else if piid == "65df2bf5-bf39-41b5-aebc-5a9d865e472b" && iface.generic_args.len() == 2 {
+            if let Some(map_identity) = observable_map.as_ref() {
+                let map_name = context.projected_name(map_identity);
+                body.push_str(&format!("    def as_map(self) -> '{}':\n", map_name));
+                body.push_str(&format!(
+                    "        return {}(self._obj)\n\n",
+                    py_runtime_symbol(context, map_identity, &map_name)
+                ));
+            }
         } else if piid == "913337e9-11a1-4345-a3a2-4e7f956e222d" && iface.generic_args.len() == 1 {
             let elem_type = py_dynwinrt_type(&iface.generic_args[0]);
             let elem_annotation =
@@ -364,16 +419,29 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
                 CollectionInputRole::Element,
                 context,
             );
+            let needs_temps = type_needs_object_temps(&iface.generic_args[0]);
             body.push_str("    @staticmethod\n");
             body.push_str(&format!(
                 "    def create(items: Iterable[{}]) -> '{}':\n",
                 elem_annotation, iface.name
             ));
-            body.push_str(&format!(
-                "        return {}(_dynwinrt_vector(items, lambda item: {}, {}))\n",
-                iface.name, wrap, elem_type
-            ));
-            body.push('\n');
+            if needs_temps {
+                let release = context.support_symbol_reference(PythonSupportSymbol::ReleaseTemps);
+                body.push_str("        _temps: list[DynWinRTValue] = []\n        try:\n");
+                body.push_str(&format!(
+                    "            return {}(_dynwinrt_vector(items, lambda item: {}, {}))\n",
+                    iface.name, wrap, elem_type
+                ));
+                body.push_str(&format!(
+                    "        finally:\n            {release}(_temps)\n\n"
+                ));
+            } else {
+                body.push_str(&format!(
+                    "        return {}(_dynwinrt_vector(items, lambda item: {}, {}))\n",
+                    iface.name, wrap, elem_type
+                ));
+                body.push('\n');
+            }
         } else if piid == "3c2925fe-8519-45c1-aa79-197b6718c1c1" && iface.generic_args.len() == 2 {
             let key_type = py_dynwinrt_type(&iface.generic_args[0]);
             let val_type = py_dynwinrt_type(&iface.generic_args[1]);
@@ -399,17 +467,40 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
                 CollectionInputRole::Value,
                 context,
             );
+            let needs_temps = type_needs_object_temps(&iface.generic_args[0])
+                || type_needs_object_temps(&iface.generic_args[1]);
             body.push_str("    @staticmethod\n");
             body.push_str(&format!(
                 "    def create(items: Mapping[{}, {}]) -> '{}':\n",
                 key_annotation, val_annotation, iface.name
             ));
-            body.push_str(&format!(
-                "        return {}(_dynwinrt_map(items, lambda item: {}, lambda item: {}, {}, {}))\n",
-                iface.name, wrap_key, wrap_value, key_type, val_type
-            ));
-            body.push('\n');
+            if needs_temps {
+                let release = context.support_symbol_reference(PythonSupportSymbol::ReleaseTemps);
+                body.push_str("        _temps: list[DynWinRTValue] = []\n        try:\n");
+                body.push_str(&format!(
+                    "            return {}(_dynwinrt_map(items, lambda item: {}, lambda item: {}, {}, {}))\n",
+                    iface.name, wrap_key, wrap_value, key_type, val_type
+                ));
+                body.push_str(&format!(
+                    "        finally:\n            {release}(_temps)\n\n"
+                ));
+            } else {
+                body.push_str(&format!(
+                    "        return {}(_dynwinrt_map(items, lambda item: {}, lambda item: {}, {}, {}))\n",
+                    iface.name, wrap_key, wrap_value, key_type, val_type
+                ));
+                body.push('\n');
+            }
         }
+    }
+
+    if is_iproperty_value(iface) && !plan.has_defined_name("unbox") {
+        let unbox = context.support_symbol_reference(PythonSupportSymbol::UnboxObject);
+        body.push_str(&format!(
+            "    def unbox(self, preserve_type: bool = False):\n\
+             \x20       \"\"\"Unbox this WinRT IPropertyValue into a Python value.\"\"\"\n\
+             \x20       return {unbox}(self._obj, preserve_type=preserve_type)\n\n"
+        ));
     }
 
     if is_buffer {
@@ -557,46 +648,156 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
         ));
     }
 
-    // Instance methods (reorder so @property comes before @x.setter)
-    let iface_var = registration_symbol;
-    let obj_expr = if observable_collection.is_some() {
+    // Instance methods across self + flattened required interfaces (reorder so
+    // every @property getter comes before any cross-interface @x.setter).
+    let primary_iface_var = registration_symbol;
+    let primary_obj_expr = if observable_collection.is_some() {
         "self._observable_obj"
     } else {
         "self._obj"
     };
-    let overload = |method| InstanceOverload {
-        iface_var: iface_var.clone(),
-        obj_expr: obj_expr.to_string(),
-        method,
-        sibling_methods: Some(iface.methods.as_slice()),
-        property_has_getter: !method.is_property_setter
-            || method.name.strip_prefix("put_").is_some_and(|suffix| {
-                iface
-                    .methods
-                    .iter()
-                    .any(|candidate| candidate.name == format!("get_{suffix}"))
-            }),
-        input_contract: CollectionInputContract::General,
-    };
-    let members = reorder_getters_before_setters(&iface.methods)
-        .into_iter()
-        .map(|method| (iface, method));
-    for member in plan.members(members) {
+    let property_getters = instance_ifaces
+        .iter()
+        .flat_map(|source| source.methods.iter())
+        .filter(|method| method.is_property_getter)
+        .filter_map(|method| method.name.strip_prefix("get_"))
+        .map(str::to_string)
+        .collect::<HashSet<_>>();
+    #[allow(clippy::too_many_arguments)]
+    fn make_overload<'a>(
+        primary_iface: &InterfaceMeta,
+        primary_iface_var: &str,
+        primary_obj_expr: &str,
+        property_getters: &HashSet<String>,
+        context: &PythonProjectionContext,
+        source: &'a InterfaceMeta,
+        method: &'a MethodMeta,
+    ) -> InstanceOverload<'a> {
+        let is_primary = std::ptr::eq(source, primary_iface);
+        let (iface_var, obj_expr, cast_iid_expr) = if is_primary {
+            (
+                primary_iface_var.to_string(),
+                primary_obj_expr.to_string(),
+                None,
+            )
+        } else {
+            let req_id = source.type_identity();
+            if context.contains_identity(&req_id) {
+                let req_name = context.projected_name(&req_id);
+                let iface_var = format!(
+                    "{}._dynwinrt_interface_reg",
+                    py_runtime_symbol(context, &req_id, &req_name)
+                );
+                let iid_expr = py_runtime_symbol(context, &req_id, &format!("IID_{req_name}"));
+                (iface_var, "self._obj".to_string(), Some(iid_expr))
+            } else {
+                let symbol = context.reference_name(&req_id);
+                (
+                    context.registration_symbol(source),
+                    "self._obj".to_string(),
+                    Some(format!("IID_{symbol}")),
+                )
+            }
+        };
+        InstanceOverload {
+            iface_var,
+            obj_expr,
+            cast_iid_expr,
+            method,
+            sibling_methods: Some(source.methods.as_slice()),
+            property_has_getter: !method.is_property_setter
+                || method
+                    .name
+                    .strip_prefix("put_")
+                    .is_some_and(|suffix| property_getters.contains(suffix)),
+            input_contract: CollectionInputContract::General,
+        }
+    }
+    let mut instance_members = Vec::new();
+    let mut seen_getters = HashSet::new();
+    let mut seen_setters = HashSet::new();
+    let mut seen_event_adds = HashSet::new();
+    let mut seen_event_removes = HashSet::new();
+    for setter_phase in [false, true] {
+        for source in &instance_ifaces {
+            for method in reorder_getters_before_setters(&source.methods)
+                .into_iter()
+                .filter(|method| method.is_property_setter == setter_phase)
+            {
+                if method.is_property_getter && get_in_params(method).is_empty() {
+                    let key =
+                        to_snake_case(method.name.strip_prefix("get_").unwrap_or(&method.name));
+                    if !seen_getters.insert(key) {
+                        continue;
+                    }
+                } else if method.is_property_setter {
+                    let key =
+                        to_snake_case(method.name.strip_prefix("put_").unwrap_or(&method.name));
+                    if !seen_setters.insert(key) {
+                        continue;
+                    }
+                } else if method.is_event_add {
+                    let key =
+                        to_snake_case(method.name.strip_prefix("add_").unwrap_or(&method.name));
+                    if !seen_event_adds.insert(key) {
+                        continue;
+                    }
+                } else if method.is_event_remove {
+                    let key =
+                        to_snake_case(method.name.strip_prefix("remove_").unwrap_or(&method.name));
+                    if !seen_event_removes.insert(key) {
+                        continue;
+                    }
+                }
+                instance_members.push((*source, method));
+            }
+        }
+    }
+    for member in plan.members(instance_members) {
         body.push('\n');
         body.push_str(&match member {
-            PlannedMember::Accessor(_, method) => {
-                generate_instance_accessor(&overload(method), context)
-            }
+            PlannedMember::Accessor(source, method) => generate_instance_accessor(
+                &make_overload(
+                    iface,
+                    &primary_iface_var,
+                    primary_obj_expr,
+                    &property_getters,
+                    context,
+                    source,
+                    method,
+                ),
+                context,
+            ),
             PlannedMember::Group(group) => generate_instance_method_group(
                 group,
-                |candidate| overload(candidate.method),
+                |candidate| {
+                    make_overload(
+                        iface,
+                        &primary_iface_var,
+                        primary_obj_expr,
+                        &property_getters,
+                        context,
+                        candidate.interface,
+                        candidate.method,
+                    )
+                },
                 context,
             ),
         });
     }
     let aliases = generate_instance_compatibility_aliases(
         &plan,
-        |candidate| overload(candidate.method),
+        |candidate| {
+            make_overload(
+                iface,
+                &primary_iface_var,
+                primary_obj_expr,
+                &property_getters,
+                context,
+                candidate.interface,
+                candidate.method,
+            )
+        },
         context,
     );
     if !aliases.is_empty() {
@@ -609,53 +810,61 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
             plan.closable_helpers.close,
         ));
     }
-    if super::super::collections::is_property_set(iface) {
+    if super::super::collections::is_property_set(iface)
+        || observable_map.is_some()
+        || observable_vector.is_some()
+    {
         body.push_str(&format!("\n{name}Like = {name}\n", name = iface.name));
     }
 
     let used = collect_identifiers(&body);
 
     let mut type_checking_imports = Vec::new();
-    let delegate_names = super::super::collect_referenced_delegate_names(&iface.methods, context);
+    let delegate_names = super::super::collect_referenced_delegate_names(&all_methods, context);
     let runtime_delegate_names =
-        super::super::collect_runtime_delegate_names(&iface.methods, context);
+        super::super::collect_runtime_delegate_names(&all_methods, context);
     let callable_delegate_names =
-        super::super::collect_callable_delegate_names(&iface.methods, &iface.generic_args, context);
+        super::super::collect_callable_delegate_names(&all_methods, &iface.generic_args, context);
 
-    let mut collection_identities = collect_used_generic_identities_from_methods(&iface.methods);
-    for delegate in &iface.implementation_metadata.delegates {
-        collection_identities.extend(collect_used_generic_identities_from_methods(
-            std::slice::from_ref(&delegate.invoke),
-        ));
-    }
-    collection_identities.sort();
-    collection_identities.dedup();
+    let collection_identities = collect_python_iface_generic_identities(iface);
     for identity in &collection_identities {
         let identity = context.normalize_identity(identity);
         if identity != iface.type_identity() && !delegate_names.contains(&identity) {
             let module = context.implementation_module(&identity);
             let name = context.projected_name(&identity);
             let reference_name = context.reference_name(&identity);
-            let import = if name == reference_name {
-                name
+            let mut import = if name == reference_name {
+                name.clone()
             } else {
                 format!("{name} as {reference_name}")
             };
+            if matches!(
+                &identity,
+                TypeIdentity::ClosedGeneric { namespace, name, .. }
+                    if namespace == crate::meta::WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE
+                        && name == "IObservableMap"
+            ) {
+                if name == reference_name {
+                    import.push_str(&format!(", {name}Like"));
+                } else {
+                    import.push_str(&format!(", {name}Like as {reference_name}Like"));
+                }
+            }
             type_checking_imports.push(format!("from .{module} import {import}  # noqa: F401\n"));
         }
     }
-    if let Some(identity) = &observable_vector {
+    for companion in observable_vector.iter().chain(observable_map.iter()) {
         if !collection_identities
             .iter()
-            .any(|candidate| context.normalize_identity(candidate) == *identity)
+            .any(|candidate| context.normalize_identity(candidate) == *companion)
         {
-            let module = context.implementation_module(&identity);
-            let vector_name = context.projected_name(&identity);
-            let reference_name = context.reference_name(&identity);
-            let import = if vector_name == reference_name {
-                vector_name
+            let module = context.implementation_module(companion);
+            let companion_name = context.projected_name(companion);
+            let reference_name = context.reference_name(companion);
+            let import = if companion_name == reference_name {
+                companion_name
             } else {
-                format!("{vector_name} as {reference_name}")
+                format!("{companion_name} as {reference_name}")
             };
             type_checking_imports.push(format!("from .{module} import {import}  # noqa: F401\n"));
         }
@@ -746,7 +955,7 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
     {
         out.push_str("from dynwinrt.dynwinrt import _DynWinRTBufferBase\n");
     }
-    if methods_have_async_output(iface.methods.iter()) {
+    if methods_have_async_output(all_methods.iter()) {
         out.push_str(&format_filtered_from_import(
             "dynwinrt",
             &["WinRTCoroutine".into(), "WinRTCoroutineWithProgress".into()],

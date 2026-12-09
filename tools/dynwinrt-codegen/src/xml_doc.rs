@@ -329,6 +329,9 @@ impl DocTable {
         for m in iface.methods.iter_mut() {
             self.apply_to_method(&iface.namespace, &iface.name, m);
         }
+        for req in iface.required_interfaces.iter_mut() {
+            self.apply_to_interface(req);
+        }
         // Fallback: try class name derived from interface name (IFoo2 -> Foo)
         // WinRT XML docs key methods by the runtime class name, not the interface.
         let class_name = interface_to_class_name(&iface.name);

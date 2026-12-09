@@ -26,15 +26,18 @@ def check_resource_dictionary_keys(resources):
     class LegacyResourceKey(str, Enum):
         ACCENT = "AccentButtonStyle"
 
+    def _native_raw(value):
+        return value._obj if hasattr(value, "_obj") else value
+
     name = "AccentButtonStyle"
     boxed = to_winrt_object(name)
     identity = boxed.identity_raw()
     style = resources.lookup(boxed)
-    assert isinstance(style, DynWinRTValue) and not style.is_null()
+    assert style is not None and not _native_raw(style).is_null()
     for key in (name, boxed, SimpleNamespace(_obj=boxed), ResourceKey.ACCENT, LegacyResourceKey.ACCENT):
-        assert resources.lookup(key).identity_raw() == style.identity_raw()
-        assert resources[key].identity_raw() == style.identity_raw()
-        assert resources.get(key).identity_raw() == style.identity_raw()
+        assert _native_raw(resources.lookup(key)).identity_raw() == _native_raw(style).identity_raw()
+        assert _native_raw(resources[key]).identity_raw() == _native_raw(style).identity_raw()
+        assert _native_raw(resources.get(key)).identity_raw() == _native_raw(style).identity_raw()
         assert resources.has_key(key) and key in resources
 
     missing = "DynWinRT.Missing.Resource.StringKey"
@@ -63,11 +66,11 @@ def check_resource_dictionary_keys(resources):
     assert local.insert("first", style) is True
     local["second"] = style
     local.update(third=style)
-    assert local.setdefault("first", style).identity_raw() == style.identity_raw()
-    assert local.setdefault("fourth", style).identity_raw() == style.identity_raw()
+    assert _native_raw(local.setdefault("first", style)).identity_raw() == _native_raw(style).identity_raw()
+    assert _native_raw(local.setdefault("fourth", style)).identity_raw() == _native_raw(style).identity_raw()
     # Even tagged str subclasses are keys of the native String contract.
     local[Char16("x")] = style
-    assert local["x"].identity_raw() == style.identity_raw()
+    assert _native_raw(local["x"]).identity_raw() == _native_raw(style).identity_raw()
     keys = list(local)
     assert len(local) == len(keys) == 5
     assert all(isinstance(key, DynWinRTValue) for key in keys)
@@ -75,10 +78,10 @@ def check_resource_dictionary_keys(resources):
     assert local != {unbox_object(key): style for key in keys}
     local.remove("first")
     del local["second"]
-    assert local.pop("third").identity_raw() == style.identity_raw()
+    assert _native_raw(local.pop("third")).identity_raw() == _native_raw(style).identity_raw()
     assert len(local) == 2
     assert boxed.identity_raw() == identity and not boxed.is_released()
-    assert resources.lookup(boxed).identity_raw() == style.identity_raw()
+    assert _native_raw(resources.lookup(boxed)).identity_raw() == _native_raw(style).identity_raw()
     released = to_winrt_object(name)
     released.release()
     for key in (released, SimpleNamespace(_obj=released)):

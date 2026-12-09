@@ -15,17 +15,16 @@ use crate::types::{TypeKind, TypeMeta};
 
 use crate::codegen::winrt::extensions::winui;
 use crate::codegen::winrt::shared::imports::{
-    collect_iface_type_imports_by_identity, collect_struct_field_type_imports,
-    collect_used_generic_identities_from_class, collect_used_generic_identities_from_methods,
-    collect_used_generic_identities_from_type,
+    collect_struct_field_type_imports, collect_used_generic_identities_from_class,
+    collect_used_generic_identities_from_methods, collect_used_generic_identities_from_type,
 };
 use crate::codegen::winrt::shared::structs::{
-    collect_used_structs_from_class_and_callbacks, collect_used_structs_from_iface,
-    collect_used_structs_from_struct,
+    collect_used_structs_from_class_and_callbacks, collect_used_structs_from_struct,
 };
 
 use super::collections::{
-    CollectionInputContract, CollectionKind, class_interface, interface_kind, is_property_set,
+    CollectionInputContract, CollectionKind, class_interface, interface_kind, is_iproperty_value,
+    is_property_set, map_dispatch_companion_identity, observable_map_identity,
     observable_vector_identity, projected_collection_args, projected_interface_kind,
     property_set_observable_map_identity,
 };
@@ -34,13 +33,15 @@ use super::generator::imports::{
 };
 use super::member_plan::{
     ClassMemberPlan, CollectionHelperPlan, MethodGroup, PlannedMember, ScopePlan,
-    class_instance_interfaces, interface_member_plan,
+    class_instance_interfaces, interface_instance_interfaces, interface_member_plan,
 };
 use super::naming::{PythonProjectionContext, PythonSupportSymbol, is_py_reserved, to_snake_case};
 use super::native_types::foundation_type;
 use super::nullability::{AnnotationSurface, ElementContainer};
 use super::shared::{
-    CLOSE_STUB, CONTEXT_MANAGER_STUB, py_deprecated_decorator, reorder_getters_before_setters,
+    CLOSE_STUB, CONTEXT_MANAGER_STUB, collect_python_iface_all_methods,
+    collect_python_iface_generic_identities, collect_python_iface_type_imports_by_identity,
+    collect_python_iface_used_structs, py_deprecated_decorator, reorder_getters_before_setters,
 };
 use super::signature::py_dynwinrt_type;
 use super::stub_helpers::{
@@ -85,11 +86,14 @@ fn filtered_stub_header(
         "DynWinRTStruct".into(),
         "DynWinRtDelegate".into(),
         context.support_symbol_import(PythonSupportSymbol::ObjectInput),
+        context.support_symbol_import(PythonSupportSymbol::ObjectReturn),
+        context.support_symbol_import(PythonSupportSymbol::ObjectInputValue),
         context.support_symbol_import(PythonSupportSymbol::MappingInput),
         format!(
             "deprecated as {}",
             context.support_symbol_reference(PythonSupportSymbol::Deprecated)
         ),
+        "_UnboxedPropertyValue".into(),
         "_DynWinRTProjector".into(),
         "_DynWinRTProjectableClass".into(),
         "_DynWinRTRuntimeClass".into(),
@@ -108,6 +112,7 @@ fn filtered_stub_header(
         "TypeAlias".into(),
         "TypedDict".into(),
         "TypeVar".into(),
+        "Union".into(),
     ];
     out.push_str(&format_filtered_from_import("typing", &std_typing, used));
     let mut dynwinrt_candidates: Vec<String> = vec![
@@ -151,6 +156,7 @@ from collections.abc import (\n\
     MutableSequence as MutableSequence, Sequence as Sequence,\n\
 )\n\
 from datetime import datetime as datetime, timedelta as timedelta\n\
+from enum import IntEnum as IntEnum\n\
 from typing import Protocol, TypeVar, overload as overload\n\
 from uuid import UUID as UUID\n\
 if sys.version_info >= (3, 13):\n\
@@ -161,11 +167,12 @@ from dynwinrt import (\n\
     DynWinRTType as DynWinRTType, DynWinRTValue as DynWinRTValue,\n\
     DynWinRTArray as DynWinRTArray, DynWinRTStruct as DynWinRTStruct,\n\
     DynWinRtDelegate as DynWinRtDelegate, WinGUID as WinGUID,\n\
+    _UnboxedPropertyValue as _UnboxedPropertyValue,\n\
     _DynWinRTProjector as _DynWinRTProjector,\n\
     _DynWinRTProjectableClass as _DynWinRTProjectableClass,\n\
     _DynWinRTRuntimeClass as _DynWinRTRuntimeClass,\n\
 )\n{}{}",
-        super::shared::NATIVE_OBJECT_PROTOCOL,
+        super::shared::NATIVE_OBJECT_PROTOCOL_STUB,
         super::shared::MAPPING_INPUT_PROTOCOL,
     )
 }
@@ -227,6 +234,19 @@ fn interface_marker(interface: &InterfaceMeta) -> String {
         )
     } else {
         identity_marker("iid", &interface.namespace, &interface.name)
+    }
+}
+
+fn interface_marker_for_type(typ: &TypeMeta) -> Option<String> {
+    match typ {
+        TypeMeta::Interface {
+            namespace, name, ..
+        } => Some(identity_marker("iid", namespace, name)),
+        TypeMeta::Parameterized { .. } => Some(format!(
+            "_dynwinrt_iid_g{:x}",
+            Sha256::digest(typ.type_identity().canonical_key().as_bytes())
+        )),
+        _ => None,
     }
 }
 
@@ -392,8 +412,8 @@ fn delegate_callback_import(
 
 /// Generate a `.pyi` stub for an interface (or a delegate).
 pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &InterfaceMeta) -> String {
-    let used_structs = collect_used_structs_from_iface(iface);
-    let type_imports = collect_iface_type_imports_by_identity(iface);
+    let used_structs = collect_python_iface_used_structs(iface);
+    let type_imports = collect_python_iface_type_imports_by_identity(iface);
     let context = context.for_interface_module(iface, &used_structs);
     let context = context.as_ref();
     let mut projected_iface = iface.clone();
@@ -516,73 +536,70 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
         &iface.iid,
     );
 
+    let instance_ifaces = interface_instance_interfaces(iface);
+    let all_methods = collect_python_iface_all_methods(iface);
     let mut relative_imports = Vec::new();
-    let delegate_names = super::collect_referenced_delegate_names(&iface.methods, context);
-    let runtime_delegate_names = super::collect_runtime_delegate_names(&iface.methods, context);
+    let delegate_names = super::collect_referenced_delegate_names(&all_methods, context);
+    let runtime_delegate_names = super::collect_runtime_delegate_names(&all_methods, context);
     let callable_delegate_names =
-        super::collect_callable_delegate_names(&iface.methods, &iface.generic_args, context);
+        super::collect_callable_delegate_names(&all_methods, &iface.generic_args, context);
 
-    let mut collection_identities = collect_used_generic_identities_from_methods(&iface.methods);
-    for delegate in &iface.implementation_metadata.delegates {
-        collection_identities.extend(collect_used_generic_identities_from_methods(
-            std::slice::from_ref(&delegate.invoke),
-        ));
-    }
-    collection_identities.sort();
-    collection_identities.dedup();
+    let collection_identities = collect_python_iface_generic_identities(iface);
     let observable_vector = observable_vector_identity(iface);
+    let observable_map = observable_map_identity(iface);
+    let inherits_vector = observable_vector.is_some();
+    let inherits_map = observable_map.is_some();
     let property_set_obs = property_set_observable_map_identity(iface);
     let inherits_observable_map = property_set_obs
         .as_ref()
         .is_some_and(|identity| context.contains_identity(identity));
+    let property_set_has_map_companion = map_dispatch_companion_identity(iface)
+        .as_ref()
+        .is_some_and(|identity| context.contains_identity(identity));
+    let inherits_collection_companion = inherits_observable_map || inherits_vector || inherits_map;
     for identity in &collection_identities {
         let identity = context.normalize_identity(identity);
         if identity != iface.type_identity() && !delegate_names.contains(&identity) {
             let module = context.implementation_module(&identity);
             let name = context.projected_name(&identity);
             let reference_name = context.reference_name(&identity);
-            let import = if name == reference_name {
-                name
+            let mut import = if name == reference_name {
+                name.clone()
             } else {
                 format!("{name} as {reference_name}")
             };
+            if matches!(
+                &identity,
+                crate::types::TypeIdentity::ClosedGeneric { namespace, name, .. }
+                    if namespace == crate::meta::WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE
+                        && name == "IObservableMap"
+            ) {
+                if name == reference_name {
+                    import.push_str(&format!(", {name}Like"));
+                } else {
+                    import.push_str(&format!(", {name}Like as {reference_name}Like"));
+                }
+            }
             relative_imports.push(format!("from .{module} import {import}  # noqa: F401\n"));
         }
     }
-    if let Some(identity) = &property_set_obs
-        && inherits_observable_map
-        && !collection_identities
-            .iter()
-            .any(|candidate| context.normalize_identity(candidate) == *identity)
+    for companion in property_set_obs
+        .iter()
+        .filter(|_| inherits_observable_map)
+        .chain(observable_vector.iter())
+        .chain(observable_map.iter())
     {
-        let module = context.implementation_module(identity);
-        let name = context.projected_name(identity);
-        let reference_name = context.reference_name(identity);
-        let import = if name == reference_name {
-            name
-        } else {
-            format!("{name} as {reference_name}")
-        };
-        relative_imports.push(format!("from .{module} import {import}  # noqa: F401\n"));
-    }
-    if observable_vector.is_some() {
-        let identity = crate::types::TypeIdentity::closed_generic(
-            crate::types::TypeIdentityKind::Interface,
-            crate::meta::WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE,
-            "IVector",
-            iface.generic_args.iter().map(TypeMeta::type_identity),
-        );
         if !collection_identities
             .iter()
-            .any(|candidate| context.normalize_identity(candidate) == identity)
+            .any(|candidate| context.normalize_identity(candidate) == *companion)
         {
-            let module = context.implementation_module(&identity);
-            let vector_name = context.projected_name(&identity);
-            let reference_name = context.reference_name(&identity);
-            let import = if vector_name == reference_name {
-                vector_name
+            let module = context.implementation_module(companion);
+            let companion_name = context.projected_name(companion);
+            let reference_name = context.reference_name(companion);
+            let import = if companion_name == reference_name {
+                companion_name
             } else {
-                format!("{vector_name} as {reference_name}")
+                format!("{companion_name} as {reference_name}")
             };
             relative_imports.push(format!("from .{module} import {import}  # noqa: F401\n"));
         }
@@ -707,25 +724,112 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
         )
     });
     let identity_name = format!("_{}Identity", iface.name);
+    let mut identity_markers = vec![marker];
+    for req in &iface.required_interfaces {
+        identity_markers.push(interface_marker(req));
+    }
+    for req_typ in iface
+        .implementation_metadata
+        .required_interfaces
+        .iter()
+        .chain(&iface.base_interfaces)
+    {
+        if let Some(req_marker) = interface_marker_for_type(req_typ) {
+            identity_markers.push(req_marker);
+        }
+    }
+    identity_markers.sort();
+    identity_markers.dedup();
     out.push_str(&format!("\nclass {identity_name}(Protocol):\n"));
-    out.push_str(&format!("    def {marker}(self) -> None: ...\n"));
+    for identity_marker in identity_markers {
+        out.push_str(&format!("    def {identity_marker}(self) -> None: ...\n"));
+    }
 
     if is_property_set(iface) {
+        let value_read = super::type_helpers::py_collection_item_type(
+            &TypeMeta::Object,
+            ElementContainer::Mutable,
+            AnnotationSurface::Stub,
+            context,
+        );
         let value_input = super::type_helpers::py_collection_input_type(&TypeMeta::Object, context);
         out.push_str(&format!(
             "\nclass {}Like({identity_name}, Protocol):\n\
              {NATIVE_OBJECT_STUB}\
              \x20   def __len__(self) -> int: ...\n\
              \x20   def __iter__(self) -> Iterator[str]: ...\n\
-             \x20   def __getitem__(self, key: str) -> DynWinRTValue | None: ...\n\
+             \x20   def __getitem__(self, key: str) -> {value_read}: ...\n\
              \x20   def __setitem__(self, key: str, value: {value_input}) -> None: ...\n\
              \x20   def __delitem__(self, key: str) -> None: ...\n\
-             \x20   def lookup(self, key: str) -> DynWinRTValue | None: ...\n\
+             \x20   def lookup(self, key: str) -> {value_read}: ...\n\
              \x20   @builtins.property\n\
              \x20   def size(self) -> int: ...\n\
              \x20   def has_key(self, key: str) -> bool: ...\n\
              \x20   def insert(self, key: str, value: {value_input}) -> bool: ...\n\
              \x20   def remove(self, key: str) -> None: ...\n\
+             \x20   def clear(self) -> None: ...\n",
+            iface.name
+        ));
+    } else if observable_map.is_some() && iface.generic_args.len() == 2 {
+        let key_type = super::type_helpers::py_collection_key_type(
+            &iface.generic_args[0],
+            AnnotationSurface::Stub,
+            context,
+        );
+        let key_input =
+            super::type_helpers::py_collection_input_type(&iface.generic_args[0], context);
+        let value_read = super::type_helpers::py_collection_item_type(
+            &iface.generic_args[1],
+            ElementContainer::Mutable,
+            AnnotationSurface::Stub,
+            context,
+        );
+        let value_input =
+            super::type_helpers::py_collection_input_type(&iface.generic_args[1], context);
+        out.push_str(&format!(
+            "\nclass {}Like({identity_name}, Protocol):\n\
+             {NATIVE_OBJECT_STUB}\
+             \x20   def __len__(self) -> int: ...\n\
+             \x20   def __iter__(self) -> Iterator[{key_type}]: ...\n\
+             \x20   def __getitem__(self, key: {key_input}) -> {value_read}: ...\n\
+             \x20   def __setitem__(self, key: {key_input}, value: {value_input}) -> None: ...\n\
+             \x20   def __delitem__(self, key: {key_input}) -> None: ...\n\
+             \x20   def lookup(self, key: {key_input}) -> {value_read}: ...\n\
+             \x20   @builtins.property\n\
+             \x20   def size(self) -> int: ...\n\
+             \x20   def has_key(self, key: {key_input}) -> bool: ...\n\
+             \x20   def insert(self, key: {key_input}, value: {value_input}) -> bool: ...\n\
+             \x20   def remove(self, key: {key_input}) -> None: ...\n\
+             \x20   def clear(self) -> None: ...\n",
+            iface.name
+        ));
+    } else if observable_vector.is_some() && iface.generic_args.len() == 1 {
+        let elem_read = super::type_helpers::py_collection_item_type(
+            &iface.generic_args[0],
+            ElementContainer::Mutable,
+            AnnotationSurface::Stub,
+            context,
+        );
+        let elem_input =
+            super::type_helpers::py_collection_input_type(&iface.generic_args[0], context);
+        out.push_str(&format!(
+            "\nclass {}Like({identity_name}, Protocol):\n\
+             {NATIVE_OBJECT_STUB}\
+             \x20   def __len__(self) -> int: ...\n\
+             \x20   @overload\n\
+             \x20   def __getitem__(self, index: int) -> {elem_read}: ...\n\
+             \x20   @overload\n\
+             \x20   def __getitem__(self, index: slice) -> list[{elem_read}]: ...\n\
+             \x20   @overload\n\
+             \x20   def __setitem__(self, index: int, value: {elem_input}) -> None: ...\n\
+             \x20   @overload\n\
+             \x20   def __setitem__(self, index: slice, value: Iterable[{elem_input}]) -> None: ...\n\
+             \x20   def __delitem__(self, index: int | slice) -> None: ...\n\
+             \x20   def get_at(self, index: int) -> {elem_read}: ...\n\
+             \x20   @builtins.property\n\
+             \x20   def size(self) -> int: ...\n\
+             \x20   def set_at(self, index: int, value: {elem_input}) -> None: ...\n\
+             \x20   def append(self, value: {elem_input}) -> None: ...\n\
              \x20   def clear(self) -> None: ...\n",
             iface.name
         ));
@@ -736,6 +840,14 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
         && inherits_observable_map
     {
         bases.push(context.reference_name(obs_identity));
+    } else if let Some(vec_identity) = &observable_vector
+        && inherits_vector
+    {
+        bases.push(context.reference_name(vec_identity));
+    } else if let Some(map_identity) = &observable_map
+        && inherits_map
+    {
+        bases.push(context.reference_name(map_identity));
     } else if is_protocol {
         bases.push("Protocol".into());
     } else if let Some(base) = collection_base {
@@ -771,7 +883,7 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
     if !is_protocol {
         out.push_str("    def __init__(self, obj: DynWinRTValue) -> None: ...\n");
     }
-    if !inherits_observable_map {
+    if !inherits_collection_companion {
         out.push_str(&collection_protocol_stubs(
             iface,
             &plan.collection_helpers,
@@ -780,14 +892,20 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
             CollectionInputContract::General,
         ));
     }
-    if is_property_set(iface) {
+    if is_property_set(iface) && !(inherits_observable_map && property_set_has_map_companion) {
+        let value_read = super::type_helpers::py_collection_item_type(
+            &TypeMeta::Object,
+            ElementContainer::Mutable,
+            AnnotationSurface::Stub,
+            context,
+        );
         let value_input = super::type_helpers::py_collection_input_type(&TypeMeta::Object, context);
         out.push_str(&format!(
-            "\n    def lookup(self, key: str) -> DynWinRTValue | None: ...\n\
+            "\n    def lookup(self, key: str) -> {value_read}: ...\n\
              \x20   @builtins.property\n\
              \x20   def size(self) -> int: ...\n\
              \x20   def has_key(self, key: str) -> bool: ...\n\
-             \x20   def get_view(self) -> Mapping[str, DynWinRTValue | None]: ...\n\
+             \x20   def get_view(self) -> Mapping[str, {value_read}]: ...\n\
              \x20   def insert(self, key: str, value: {value_input}) -> bool: ...\n\
              \x20   def remove(self, key: str) -> None: ...\n\
              \x20   def clear(self) -> None: ...\n"
@@ -836,6 +954,12 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
                 "    def as_vector(self) -> '{}': ...\n",
                 vector_name
             ));
+        } else if piid == "65df2bf5-bf39-41b5-aebc-5a9d865e472b" && iface.generic_args.len() == 2 {
+            if let Some(map_identity) = observable_map.as_ref() {
+                let map_name = context.projected_name(map_identity);
+                out.push('\n');
+                out.push_str(&format!("    def as_map(self) -> '{}': ...\n", map_name));
+            }
         } else if piid == "913337e9-11a1-4345-a3a2-4e7f956e222d" && iface.generic_args.len() == 1 {
             let element =
                 super::type_helpers::py_collection_input_type(&iface.generic_args[0], context);
@@ -859,6 +983,12 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
         }
     }
 
+    if is_iproperty_value(iface) && !plan.has_defined_name("unbox") {
+        out.push_str(
+            "\n    def unbox(self, preserve_type: bool = ...) -> Union[_UnboxedPropertyValue, DynWinRTValue, None]: ...\n",
+        );
+    }
+
     if iface.namespace == "Microsoft.UI.Xaml" && iface.name == "IElementFactory" {
         let class_reference = |name| {
             context.reference_name(&crate::types::TypeIdentity::named(
@@ -880,26 +1010,105 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
         ));
     }
 
-    let members = reorder_getters_before_setters(&iface.methods)
-        .into_iter()
-        .map(|method| (iface, method));
+    let paired_events = instance_ifaces
+        .iter()
+        .flat_map(|source| {
+            source.methods.iter().filter_map(|method| {
+                let suffix = method.name.strip_prefix("add_")?;
+                source
+                    .methods
+                    .iter()
+                    .any(|candidate| candidate.name == format!("remove_{suffix}"))
+                    .then_some(suffix.to_string())
+            })
+        })
+        .collect::<HashSet<_>>();
+    let property_getters = instance_ifaces
+        .iter()
+        .flat_map(|source| source.methods.iter())
+        .filter(|method| method.is_property_getter)
+        .filter_map(|method| method.name.strip_prefix("get_"))
+        .map(str::to_string)
+        .collect::<HashSet<_>>();
+    let original_methods = instance_ifaces
+        .iter()
+        .flat_map(|source| {
+            reorder_getters_before_setters(&source.methods)
+                .into_iter()
+                .map(move |method| (*source, method))
+        })
+        .collect::<Vec<_>>();
+    let mut emitted = HashSet::<*const MethodMeta>::new();
+    let mut seen_getters = HashSet::new();
+    let mut seen_setters = HashSet::new();
+    let mut seen_event_adds = HashSet::new();
+    let mut seen_event_removes = HashSet::new();
+    let mut members = Vec::with_capacity(original_methods.len());
+    for &(source, method) in &original_methods {
+        if emitted.contains(&(method as *const MethodMeta)) {
+            continue;
+        }
+        if method.is_property_setter
+            && method
+                .name
+                .strip_prefix("put_")
+                .is_some_and(|suffix| property_getters.contains(suffix))
+        {
+            continue;
+        }
+        if method.is_property_getter
+            && crate::codegen::winrt::shared::imports::get_in_params(method).is_empty()
+        {
+            let key = to_snake_case(method.name.strip_prefix("get_").unwrap_or(&method.name));
+            if !seen_getters.insert(key) {
+                continue;
+            }
+        } else if method.is_property_setter {
+            let key = to_snake_case(method.name.strip_prefix("put_").unwrap_or(&method.name));
+            if !seen_setters.insert(key) {
+                continue;
+            }
+        } else if method.is_event_add {
+            let key = to_snake_case(method.name.strip_prefix("add_").unwrap_or(&method.name));
+            if !seen_event_adds.insert(key) {
+                continue;
+            }
+        } else if method.is_event_remove {
+            let key = to_snake_case(method.name.strip_prefix("remove_").unwrap_or(&method.name));
+            if !seen_event_removes.insert(key) {
+                continue;
+            }
+        }
+        members.push((source, method));
+        emitted.insert(method as *const MethodMeta);
+        if let Some(suffix) = method
+            .is_property_getter
+            .then(|| method.name.strip_prefix("get_"))
+            .flatten()
+        {
+            for &(setter_source, setter) in original_methods.iter().filter(|(_, candidate)| {
+                candidate.is_property_setter && candidate.name.strip_prefix("put_") == Some(suffix)
+            }) {
+                let key = to_snake_case(suffix);
+                if seen_setters.insert(key) && emitted.insert(setter as *const MethodMeta) {
+                    members.push((setter_source, setter));
+                }
+            }
+        }
+    }
     for member in plan.members(members) {
         out.push('\n');
         out.push_str(&match member {
             PlannedMember::Accessor(_, method) => {
-                let event_has_remove = method.name.strip_prefix("add_").is_some_and(|suffix| {
-                    iface
-                        .methods
-                        .iter()
-                        .any(|candidate| candidate.name == format!("remove_{suffix}"))
-                });
+                let event_has_remove = method
+                    .name
+                    .strip_prefix("add_")
+                    .is_some_and(|suffix| paired_events.contains(suffix));
                 let property_has_getter = !method.is_property_setter
-                    || method.name.strip_prefix("put_").is_some_and(|suffix| {
-                        iface
-                            .methods
-                            .iter()
-                            .any(|candidate| candidate.name == format!("get_{suffix}"))
-                    });
+                    || method
+                        .name
+                        .strip_prefix("put_")
+                        .is_some_and(|suffix| property_getters.contains(suffix));
                 emit_method_stub(
                     method,
                     context,
@@ -1035,11 +1244,23 @@ pub(crate) fn generate_class_stub_with_plan<'a>(
             let module = context.implementation_module(&identity);
             let name = context.projected_name(&identity);
             let reference_name = context.reference_name(&identity);
-            let import = if name == reference_name {
-                name
+            let mut import = if name == reference_name {
+                name.clone()
             } else {
                 format!("{name} as {reference_name}")
             };
+            if matches!(
+                &identity,
+                crate::types::TypeIdentity::ClosedGeneric { namespace, name, .. }
+                    if namespace == crate::meta::WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE
+                        && name == "IObservableMap"
+            ) {
+                if name == reference_name {
+                    import.push_str(&format!(", {name}Like"));
+                } else {
+                    import.push_str(&format!(", {name}Like as {reference_name}Like"));
+                }
+            }
             relative_imports.push(format!("from .{module} import {import}  # noqa: F401\n"));
             imported_names.insert(reference_name);
         }
@@ -1298,6 +1519,30 @@ pub(crate) fn generate_class_stub_with_plan<'a>(
         .chain(class.required_interfaces.iter())
         .map(interface_marker)
         .collect::<Vec<_>>();
+    for implemented in &class.implemented_interfaces {
+        if let Some(marker) = interface_marker_for_type(implemented) {
+            interface_markers.push(marker);
+        }
+    }
+    for iface in class
+        .default_interface
+        .iter()
+        .chain(class.required_interfaces.iter())
+    {
+        for req in &iface.required_interfaces {
+            interface_markers.push(interface_marker(req));
+        }
+        for req_typ in iface
+            .implementation_metadata
+            .required_interfaces
+            .iter()
+            .chain(&iface.base_interfaces)
+        {
+            if let Some(marker) = interface_marker_for_type(req_typ) {
+                interface_markers.push(marker);
+            }
+        }
+    }
     interface_markers.sort();
     interface_markers.dedup();
     for marker in interface_markers {

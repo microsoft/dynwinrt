@@ -379,6 +379,15 @@ pub(crate) fn generate_class_with_plan<'a>(
             "    _dynwinrt_full_name = '{}'\n",
             class.full_name
         ));
+        if !class.ancestor_classes.is_empty() {
+            let ancestors = class
+                .ancestor_classes
+                .iter()
+                .map(|ancestor| format!("'{}.{}'", ancestor.namespace, ancestor.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            body.push_str(&format!("    _dynwinrt_ancestors = ({ancestors},)\n"));
+        }
         if let Some(default_iface) = &class.default_interface
             && !default_iface.iid.is_empty()
         {
@@ -689,22 +698,26 @@ pub(crate) fn generate_class_with_plan<'a>(
         .map(str::to_string)
         .collect::<HashSet<_>>();
     let instance_overload = |iface: &'a InterfaceMeta, method: &'a MethodMeta| {
-        let obj_expr = if collection_iface
+        let (obj_expr, cast_iid_expr) = if collection_iface
             .is_some_and(|collection| collection.type_identity() == iface.type_identity())
         {
-            collection_obj_expr.to_string()
+            (collection_obj_expr.to_string(), None)
         } else if class
             .default_interface
             .as_ref()
             .is_some_and(|default_iface| default_iface.type_identity() == iface.type_identity())
         {
-            "self._obj".to_string()
+            ("self._obj".to_string(), None)
         } else {
-            format!("self._obj.cast(IID_{})", interface_symbol(context, iface))
+            (
+                "self._obj".to_string(),
+                Some(format!("IID_{}", interface_symbol(context, iface))),
+            )
         };
         InstanceOverload {
             iface_var: context.registration_symbol(iface),
             obj_expr,
+            cast_iid_expr,
             method,
             sibling_methods: Some(iface.methods.as_slice()),
             property_has_getter: !method.is_property_setter
@@ -799,9 +812,10 @@ pub(crate) fn generate_class_with_plan<'a>(
     {
         body.push('\n');
         body.push_str("    def __str__(self) -> str:\n");
-        body.push_str(
-            "        return _IStringable.method(6).invoke(self._obj.cast(IID_IStringable), []).to_string()\n",
-        );
+        body.push_str(&format!(
+            "        return {}(self._obj, IID_IStringable, _IStringable.method(6), []).to_string()\n",
+            context.support_symbol_reference(PythonSupportSymbol::InvokeIid)
+        ));
         body.push('\n');
         body.push_str("    def __repr__(self) -> str:\n");
         body.push_str("        return f'{type(self).__name__}({self.__str__()!r})'\n");
@@ -957,6 +971,7 @@ pub(crate) fn generate_class_with_plan<'a>(
         let overload = |method: &'a MethodMeta| InstanceOverload {
             iface_var: reg_var.clone(),
             obj_expr: "self._obj".into(),
+            cast_iid_expr: None,
             method,
             sibling_methods: Some(req_iface.methods.as_slice()),
             property_has_getter: !method.is_property_setter
@@ -1028,11 +1043,23 @@ pub(crate) fn generate_class_with_plan<'a>(
             let module = context.implementation_module(&identity);
             let name = context.projected_name(&identity);
             let reference_name = context.reference_name(&identity);
-            let import = if name == reference_name {
-                name
+            let mut import = if name == reference_name {
+                name.clone()
             } else {
                 format!("{name} as {reference_name}")
             };
+            if matches!(
+                &identity,
+                TypeIdentity::ClosedGeneric { namespace, name, .. }
+                    if namespace == crate::meta::WINDOWS_FOUNDATION_COLLECTIONS_NAMESPACE
+                        && name == "IObservableMap"
+            ) {
+                if name == reference_name {
+                    import.push_str(&format!(", {name}Like"));
+                } else {
+                    import.push_str(&format!(", {name}Like as {reference_name}Like"));
+                }
+            }
             type_checking_imports.push(format!("from .{module} import {import}  # noqa: F401\n"));
         }
     }
@@ -1686,11 +1713,26 @@ fn generate_python_constructor(
             );
         }
     }
-    let push_composed_init_branch = |body: &mut Vec<String>, composed_call: &str| {
+    let push_composed_init_branch = |body: &mut Vec<String>,
+                                     composed_call: &str,
+                                     needs_temps: bool| {
         body.push("if _is_python_subclass:".to_string());
-        body.push(format!(
-            "    _composed_obj, _composed_owner = {composed_call}"
-        ));
+        if needs_temps {
+            body.push("    _temps: list[DynWinRTValue] = []".to_string());
+            body.push("    try:".to_string());
+            body.push(format!(
+                "        _composed_obj, _composed_owner = {composed_call}"
+            ));
+            body.push("    finally:".to_string());
+            body.push(format!(
+                "        {}(_temps)",
+                context.support_symbol_reference(PythonSupportSymbol::ReleaseTemps)
+            ));
+        } else {
+            body.push(format!(
+                "    _composed_obj, _composed_owner = {composed_call}"
+            ));
+        }
         body.push("    _composed_ok = False".to_string());
         body.push("    try:".to_string());
         body.push(
@@ -1726,20 +1768,24 @@ fn generate_python_constructor(
     let dispatch = candidates
         .iter()
         .map(|candidate| {
+            let needs_temps = candidate
+                .public_params
+                .iter()
+                .any(|param| crate::codegen::winrt::python::signature::type_needs_object_temps(&param.typ));
             let mut body = Vec::new();
             if candidate.is_protected {
                 let composed_call = candidate
                     .composed_call_expr
                     .as_ref()
                     .expect("protected composition candidate has a composed call");
-                push_composed_init_branch(&mut body, composed_call);
+                push_composed_init_branch(&mut body, composed_call, needs_temps);
                 body.push(format!(
                     "raise TypeError(\"{} cannot be constructed directly with a protected constructor; subclass it instead\")",
                     context.class_name(class)
                 ));
             } else {
                 if let Some(composed_call) = &candidate.composed_call_expr {
-                    push_composed_init_branch(&mut body, composed_call);
+                    push_composed_init_branch(&mut body, composed_call, needs_temps);
                 } else if has_composable_ctor {
                     body.push("if _is_python_subclass:".to_string());
                     body.push(format!(

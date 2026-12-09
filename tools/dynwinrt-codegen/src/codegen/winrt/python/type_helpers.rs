@@ -116,14 +116,18 @@ fn py_param_type(typ: &TypeMeta, context: &PythonProjectionContext) -> String {
         TypeMeta::Enum { .. } | TypeMeta::Interface { .. } => {
             format!("'{}'", context.reference_name_for_type(typ))
         }
+        TypeMeta::Parameterized { .. }
+            if super::collections::is_observable_map_type(typ) && context.is_known_type(typ) =>
+        {
+            format!("'{}Like'", context.reference_name_for_type(typ))
+        }
         TypeMeta::Parameterized { .. } => {
             format!("'{}'", context.reference_name_for_type(typ))
         }
         TypeMeta::Array(inner) => py_array_param_type(inner, context),
-        TypeMeta::Object => format!(
-            "'DynWinRTValue | {}'",
-            context.support_symbol_reference(PythonSupportSymbol::ObjectInput)
-        ),
+        TypeMeta::Object => context
+            .support_symbol_reference(PythonSupportSymbol::ObjectInputValue)
+            .to_string(),
         TypeMeta::Delegate { .. } => "'DynWinRTValue'".to_string(),
         TypeMeta::Struct { name, .. } if name == "HResult" => "int".to_string(),
         typ if foundation_type(typ) == Some(FoundationType::DateTime) => "datetime".to_string(),
@@ -164,6 +168,9 @@ pub(super) fn py_collection_input_type(
     context: &PythonProjectionContext,
 ) -> String {
     let input = py_param_type_safe(typ, context);
+    if matches!(typ, TypeMeta::Object) {
+        return input;
+    }
     // Keep the existing nullable ABC contract; only widen its projected inputs.
     if may_project_none(typ) {
         py_optional_type(input)
@@ -241,6 +248,9 @@ pub(crate) fn py_output_annotation(
 pub(crate) fn py_callback_param_type(typ: &TypeMeta, context: &PythonProjectionContext) -> String {
     let site = OutputSite::of(OutputPosition::CallbackParam);
     let base = callback_param_base(typ, site, context);
+    if matches!(typ, TypeMeta::Object) && !context.raw_object_returns() {
+        return unquoted(&base).to_string();
+    }
     if may_project_none(typ) && output_admits_none(typ, site, AnnotationSurface::Stub, context) {
         py_optional_type(base)
     } else {
@@ -293,6 +303,9 @@ fn render_output(
         Spelling::Value => spell_value(typ, site, surface, context),
         Spelling::Element => py_native_element_type(typ, context),
     };
+    if matches!(typ, TypeMeta::Object) && !context.raw_object_returns() {
+        return unquoted(&base).to_string();
+    }
     if !may_project_none(typ) {
         return base;
     }
@@ -419,6 +432,9 @@ fn spell_value(
         | TypeMeta::Parameterized { .. } => {
             format!("'{}'", context.reference_name_for_type(typ))
         }
+        TypeMeta::Object if !context.raw_object_returns() => context
+            .support_symbol_reference(PythonSupportSymbol::ObjectReturn)
+            .to_string(),
         TypeMeta::Object | TypeMeta::Delegate { .. } => "'DynWinRTValue'".to_string(),
         TypeMeta::Struct { name, .. } if name == "HResult" => "int".to_string(),
         typ if foundation_type(typ) == Some(FoundationType::DateTime) => "datetime".to_string(),
@@ -706,13 +722,18 @@ fn py_native_element_type(inner: &TypeMeta, context: &PythonProjectionContext) -
                 "'DynWinRTValue'".to_string()
             }
         }
+        TypeMeta::Object if !context.raw_object_returns() => context
+            .support_symbol_reference(PythonSupportSymbol::ObjectReturn)
+            .to_string(),
         _ => "'DynWinRTValue'".to_string(),
     }
 }
 
 fn py_array_param_type(inner: &TypeMeta, context: &PythonProjectionContext) -> String {
     let element = py_native_param_element_type(inner, context);
-    let element = if may_project_none(inner) {
+    let element = if matches!(inner, TypeMeta::Object) {
+        element
+    } else if may_project_none(inner) {
         py_optional_type(element)
     } else {
         element
@@ -738,6 +759,12 @@ fn py_native_param_element_type(inner: &TypeMeta, context: &PythonProjectionCont
         TypeMeta::Object => py_param_type(inner, context),
         TypeMeta::Interface { .. }
             if super::collections::is_property_set_type(inner) && context.is_known_type(inner) =>
+        {
+            format!("'{}Like'", context.reference_name_for_type(inner))
+        }
+        TypeMeta::Parameterized { .. }
+            if super::collections::is_observable_map_type(inner)
+                && context.is_known_type(inner) =>
         {
             format!("'{}Like'", context.reference_name_for_type(inner))
         }
@@ -1034,9 +1061,15 @@ mod tests {
     #[test]
     fn object_arrays_return_typed_runtime_values() {
         let array = TypeMeta::Array(Box::new(TypeMeta::Object));
+        let mut raw_context = PythonProjectionContext::default();
+        raw_context.set_raw_object_returns(true);
         for surface in [AnnotationSurface::Runtime, AnnotationSurface::Stub] {
             assert_eq!(
                 returned(&array, surface, &PythonProjectionContext::default()),
+                "list[_DynWinRTObjectReturn]"
+            );
+            assert_eq!(
+                returned(&array, surface, &raw_context),
                 "list[DynWinRTValue | None]"
             );
         }
@@ -1084,7 +1117,7 @@ mod tests {
         for (inner, expected) in [
             (runtime_class.clone(), "list[Widget | None]"),
             (interface, "list[IWidget | None]"),
-            (TypeMeta::Object, "list[DynWinRTValue | None]"),
+            (TypeMeta::Object, "list[_DynWinRTObjectReturn]"),
             (delegate, "list[DynWinRTValue | None]"),
             (reference, "list[IReference_UInt32 | None]"),
             (view, "list[IVectorView_Widget | None]"),
@@ -1122,24 +1155,24 @@ mod tests {
         let context = PythonProjectionContext::default();
         assert_eq!(
             py_param_type_safe(&TypeMeta::Object, &context),
-            "'DynWinRTValue | _DynWinRTObject'"
+            "_DynWinRTObjectInput"
         );
         assert_eq!(
             py_array_param_type(&TypeMeta::Object, &context),
-            "DynWinRTArray | Sequence[DynWinRTValue | _DynWinRTObject | None]"
+            "DynWinRTArray | Sequence[_DynWinRTObjectInput]"
         );
         for (name, piid, args, expected) in [
             (
                 "IIterable`1",
                 "faa585ea-6214-4217-afda-7f46de5869b3",
                 vec![TypeMeta::Object],
-                "Iterable[DynWinRTValue | _DynWinRTObject | None]",
+                "Iterable[_DynWinRTObjectInput]",
             ),
             (
                 "IMap`2",
                 "3c2925fe-8519-45c1-aa79-197b6718c1c1",
                 vec![TypeMeta::String, TypeMeta::Object],
-                "Mapping[str, DynWinRTValue | _DynWinRTObject | None]",
+                "Mapping[str, _DynWinRTObjectInput]",
             ),
         ] {
             let typ = TypeMeta::Parameterized {
@@ -1152,11 +1185,11 @@ mod tests {
         }
         assert_eq!(
             returned(&TypeMeta::Object, AnnotationSurface::Stub, &context),
-            "DynWinRTValue | None"
+            "_DynWinRTObjectReturn"
         );
         assert_eq!(
             py_collection_input_type(&TypeMeta::Object, &context),
-            "DynWinRTValue | _DynWinRTObject | None"
+            "_DynWinRTObjectInput"
         );
         assert_eq!(py_collection_input_type(&TypeMeta::I32, &context), "int");
     }
@@ -1165,7 +1198,7 @@ mod tests {
     fn object_input_aliases_reach_collection_inputs_without_changing_outputs() {
         let typ = TypeMeta::Struct {
             namespace: "Audit".into(),
-            name: "_DynWinRTObject".into(),
+            name: "_DynWinRTObjectInput".into(),
             fields: vec![],
         };
         let context = PythonProjectionContext::packaged([typ.type_identity()]).unwrap();
@@ -1178,15 +1211,15 @@ mod tests {
         };
         assert_eq!(
             py_param_type_safe(&mapping, &context),
-            "Mapping[str, DynWinRTValue | _DynWinRTObject_2 | None]"
+            "Mapping[str, _DynWinRTObjectInput_2]"
         );
         assert_eq!(
             py_collection_input_type(&TypeMeta::Object, &context),
-            "DynWinRTValue | _DynWinRTObject_2 | None"
+            "_DynWinRTObjectInput_2"
         );
         assert_eq!(
             returned(&TypeMeta::Object, AnnotationSurface::Stub, &context),
-            "DynWinRTValue | None"
+            "_DynWinRTObjectReturn"
         );
         assert_eq!(
             returned(
@@ -1194,7 +1227,7 @@ mod tests {
                 AnnotationSurface::Stub,
                 &context
             ),
-            "list[DynWinRTValue | None]"
+            "list[_DynWinRTObjectReturn]"
         );
     }
 
@@ -1221,7 +1254,7 @@ mod tests {
         assert_eq!(returned(&interface, runtime, &context), "IWidget | None");
         assert_eq!(
             returned(&TypeMeta::Object, runtime, &context),
-            "DynWinRTValue | None"
+            "_DynWinRTObjectReturn"
         );
         assert_eq!(
             returned(
@@ -1292,7 +1325,7 @@ mod tests {
         );
         assert_eq!(
             returned(&TypeMeta::Object, stub, &context),
-            "DynWinRTValue | None"
+            "_DynWinRTObjectReturn"
         );
         let getter = method("get_Widget", vec![], widget.clone());
         assert_eq!(py_property_type(&getter, &widget, stub, &context), "Widget");
@@ -1337,7 +1370,7 @@ mod tests {
                 stub,
                 &context
             ),
-            Some("MutableMapping[Widget | None, DynWinRTValue | None]".to_string())
+            Some("MutableMapping[Widget | None, _DynWinRTObjectReturn]".to_string())
         );
         assert_eq!(
             py_collection_base_type(
@@ -1346,7 +1379,7 @@ mod tests {
                 stub,
                 &context
             ),
-            Some("MutableMapping[UUID, DynWinRTValue | None]".to_string())
+            Some("MutableMapping[UUID, _DynWinRTObjectReturn]".to_string())
         );
         let vector = |piid: &str| TypeMeta::Parameterized {
             namespace: "Windows.Foundation.Collections".into(),
@@ -1504,11 +1537,11 @@ mod tests {
 
         assert_eq!(
             py_method_param_list(&method, &context),
-            "value: DynWinRTValue | _DynWinRTObject | None, handler: Callable[..., object] | 'DynWinRTValue | DynWinRtDelegate'"
+            "value: _DynWinRTObjectInput, handler: Callable[..., object] | 'DynWinRTValue | DynWinRtDelegate'"
         );
         assert_eq!(
             py_runtime_method_param_list(&method, &context),
-            "value: DynWinRTValue | _DynWinRTObject | None, handler: Callable[..., object] | DynWinRTValue | DynWinRtDelegate"
+            "value: _DynWinRTObjectInput, handler: Callable[..., object] | DynWinRTValue | DynWinRtDelegate"
         );
     }
 

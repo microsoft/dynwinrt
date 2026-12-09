@@ -169,7 +169,7 @@ def check_event(sender: IMemoryBufferReference) -> None:
     )
     view: IMemoryBufferReference = IMemoryBufferReference.from_implementation(owner)
 
-    def callback(source: IMemoryBufferReference | None, args: DynWinRTValue | None) -> None:
+    def callback(source: IMemoryBufferReference | None, args: object | None) -> None:
         if source is not None:
             capacity: int = source.capacity
             assert capacity >= 0
@@ -284,7 +284,7 @@ class VectorHandlers:
     def get_size(self) -> int:
         return 1
 
-    def index_of(self, value: DynWinRTValue | None) -> IndexOfResult:
+    def index_of(self, value: object | None) -> IndexOfResult:
         return {"result": value is None, "index": 0}
 
     def first(self) -> IBindableIterator | None:

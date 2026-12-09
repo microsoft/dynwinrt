@@ -20,7 +20,7 @@ use super::shared::py_deprecated_decorator;
 use super::signature::{
     LegacyPreservationPredicate, py_convert_return, py_has_permissive_guard,
     py_interface_cast_guard, py_type_guard, py_wrap_arg, py_wrap_async,
-    py_wrap_collection_input_for_receiver,
+    py_wrap_collection_input_for_receiver, type_needs_object_temps,
 };
 use super::type_helpers::{
     method_pydoc, py_factory_return_type, py_method_abi_output_count, py_method_outputs,
@@ -318,42 +318,92 @@ fn convert_method_output(expr: &str, typ: &TypeMeta, context: &PythonProjectionC
     py_convert_return(expr, Some(typ), typ.is_async(), context)
 }
 
+pub(crate) fn method_needs_object_temps(
+    method: &MethodMeta,
+    input_contract: CollectionInputContract,
+) -> bool {
+    method.params.iter().enumerate().any(|(index, param)| {
+        matches!(
+            param.direction,
+            crate::meta::ParamDirection::In | crate::meta::ParamDirection::OutFill
+        ) && (type_needs_object_temps(&param.typ)
+            || method.collection_inputs.iter().any(|(parameter, role)| {
+                *parameter == index && input_contract.string_key(&param.typ, *role)
+            }))
+    })
+}
+
+fn emit_with_temps_if_needed(
+    out: &mut String,
+    needs_temps: bool,
+    context: &PythonProjectionContext,
+    emit: impl FnOnce(&mut String, &str),
+) {
+    if needs_temps {
+        out.push_str("        _temps: list[DynWinRTValue] = []\n");
+        out.push_str("        try:\n");
+        emit(out, "            ");
+        out.push_str("        finally:\n");
+        out.push_str(&format!(
+            "            {}(_temps)\n",
+            context.support_symbol_reference(PythonSupportSymbol::ReleaseTemps)
+        ));
+    } else {
+        emit(out, "        ");
+    }
+}
+
 fn method_call_expr(
     iface_var: &str,
     method: &MethodMeta,
     obj_expr: &str,
     args_expr: &str,
+    cast_iid_expr: Option<&str>,
+    context: &PythonProjectionContext,
 ) -> String {
-    let invoke = if py_method_abi_output_count(method) > 1 {
-        "invoke_all"
+    let multi = py_method_abi_output_count(method) > 1;
+    if let Some(iid_expr) = cast_iid_expr {
+        let invoke_iid = context.support_symbol_reference(PythonSupportSymbol::InvokeIid);
+        if multi {
+            format!(
+                "{invoke_iid}({obj_expr}, {iid_expr}, {iface_var}.method({}), [{args_expr}], invoke_all=True)",
+                method.vtable_index
+            )
+        } else {
+            format!(
+                "{invoke_iid}({obj_expr}, {iid_expr}, {iface_var}.method({}), [{args_expr}])",
+                method.vtable_index
+            )
+        }
     } else {
-        "invoke"
-    };
-    format!(
-        "{}.method({}).{}({}, [{}])",
-        iface_var, method.vtable_index, invoke, obj_expr, args_expr
-    )
+        let invoke = if multi { "invoke_all" } else { "invoke" };
+        format!(
+            "{}.method({}).{}({}, [{}])",
+            iface_var, method.vtable_index, invoke, obj_expr, args_expr
+        )
+    }
 }
 
-fn emit_method_result(
+fn emit_method_result_with_indent(
     out: &mut String,
+    indent: &str,
     call_expr: &str,
     method: &MethodMeta,
     context: &PythonProjectionContext,
 ) {
     let outputs = py_method_outputs(method);
     if outputs.is_empty() {
-        out.push_str(&format!("        {}\n", call_expr));
+        out.push_str(&format!("{indent}{call_expr}\n"));
         return;
     }
 
     if py_method_abi_output_count(method) == 1 {
         let converted = convert_method_output(call_expr, outputs[0].1, context);
-        out.push_str(&format!("        return {}\n", converted));
+        out.push_str(&format!("{indent}return {converted}\n"));
         return;
     }
 
-    out.push_str(&format!("        _results = {}\n", call_expr));
+    out.push_str(&format!("{indent}_results = {call_expr}\n"));
     let converted = outputs
         .iter()
         .map(|(index, typ)| {
@@ -385,9 +435,9 @@ fn emit_method_result(
         })
         .collect::<Vec<_>>();
     if converted.len() == 1 {
-        out.push_str(&format!("        return {}\n", converted[0]));
+        out.push_str(&format!("{indent}return {}\n", converted[0]));
     } else {
-        out.push_str(&format!("        return ({})\n", converted.join(", ")));
+        out.push_str(&format!("{indent}return ({})\n", converted.join(", ")));
     }
 }
 
@@ -473,33 +523,38 @@ fn generate_factory_method_invoke_named(
         method,
         &format!("{}._get_f_{iface_symbol}()", context.class_name(class)),
         &args_expr,
+        None,
+        context,
     );
-    let result_expr = if py_method_abi_output_count(method) > 1 {
-        out.push_str(&format!("        _results = {}\n", call_expr));
-        format!("_results[{}]", py_method_abi_output_count(method) - 1)
-    } else {
-        call_expr
-    };
-    let result_expr =
-        if let Some(async_type) = method.return_type.as_ref().filter(|typ| typ.is_async()) {
-            let result_converter = match async_type {
-                TypeMeta::AsyncOperation(_) | TypeMeta::AsyncOperationWithProgress(_, _) => {
-                    Some(format!(
-                        "lambda value: {}._from_native(value)",
-                        context.class_name(class)
-                    ))
-                }
-                _ => None,
-            };
-            py_wrap_async(&result_expr, async_type, result_converter, context)
+    let needs_temps = method_needs_object_temps(method, CollectionInputContract::General);
+    emit_with_temps_if_needed(&mut out, needs_temps, context, |out, indent| {
+        let result_expr = if py_method_abi_output_count(method) > 1 {
+            out.push_str(&format!("{indent}_results = {call_expr}\n"));
+            format!("_results[{}]", py_method_abi_output_count(method) - 1)
         } else {
-            format!(
-                "{}._from_native({})",
-                context.class_name(class),
-                result_expr
-            )
+            call_expr.clone()
         };
-    out.push_str(&format!("        return {}\n", result_expr));
+        let result_expr =
+            if let Some(async_type) = method.return_type.as_ref().filter(|typ| typ.is_async()) {
+                let result_converter = match async_type {
+                    TypeMeta::AsyncOperation(_) | TypeMeta::AsyncOperationWithProgress(_, _) => {
+                        Some(format!(
+                            "lambda value: {}._from_native(value)",
+                            context.class_name(class)
+                        ))
+                    }
+                    _ => None,
+                };
+                py_wrap_async(&result_expr, async_type, result_converter, context)
+            } else {
+                format!(
+                    "{}._from_native({})",
+                    context.class_name(class),
+                    result_expr
+                )
+            };
+        out.push_str(&format!("{indent}return {result_expr}\n"));
+    });
     out
 }
 
@@ -559,8 +614,10 @@ fn generate_static_method_invoke_named(
             method,
             &statics_call,
             "",
+            None,
+            context,
         );
-        emit_method_result(&mut out, &call_expr, method, context);
+        emit_method_result_with_indent(&mut out, "        ", &call_expr, method, context);
     } else {
         out.push_str("    @staticmethod\n");
         out.push_str(&format_method_deprecation(context, method, deprecation));
@@ -585,8 +642,13 @@ fn generate_static_method_invoke_named(
             method,
             &statics_call,
             &args_expr,
+            None,
+            context,
         );
-        emit_method_result(&mut out, &call_expr, method, context);
+        let needs_temps = method_needs_object_temps(method, CollectionInputContract::General);
+        emit_with_temps_if_needed(&mut out, needs_temps, context, |out, indent| {
+            emit_method_result_with_indent(out, indent, &call_expr, method, context);
+        });
     }
     out
 }
@@ -594,6 +656,7 @@ fn generate_static_method_invoke_named(
 pub(crate) struct InstanceOverload<'a> {
     pub(crate) iface_var: String,
     pub(crate) obj_expr: String,
+    pub(crate) cast_iid_expr: Option<String>,
     pub(crate) method: &'a MethodMeta,
     pub(crate) sibling_methods: Option<&'a [MethodMeta]>,
     pub(crate) property_has_getter: bool,
@@ -608,6 +671,7 @@ pub(crate) fn generate_instance_accessor(
     generate_method_body(
         &overload.iface_var,
         &overload.obj_expr,
+        overload.cast_iid_expr.as_deref(),
         overload.method,
         context,
         None,
@@ -663,6 +727,7 @@ pub(crate) fn generate_instance_method_group_with_alias_mode<'a>(
             out.push_str(&generate_method_body_with_deprecation(
                 &overload.iface_var,
                 &overload.obj_expr,
+                overload.cast_iid_expr.as_deref(),
                 overload.method,
                 context,
                 Some(attribute),
@@ -897,6 +962,7 @@ pub(crate) fn generate_static_method_group_with_alias_mode<'a>(
 pub(crate) fn generate_method_body(
     iface_var: &str,
     obj_expr: &str,
+    cast_iid_expr: Option<&str>,
     method: &MethodMeta,
     context: &PythonProjectionContext,
     name_override: Option<&str>,
@@ -907,6 +973,7 @@ pub(crate) fn generate_method_body(
     generate_method_body_with_deprecation(
         iface_var,
         obj_expr,
+        cast_iid_expr,
         method,
         context,
         name_override,
@@ -917,9 +984,11 @@ pub(crate) fn generate_method_body(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn generate_method_body_with_deprecation(
     iface_var: &str,
     obj_expr: &str,
+    cast_iid_expr: Option<&str>,
     method: &MethodMeta,
     context: &PythonProjectionContext,
     name_override: Option<&str>,
@@ -963,13 +1032,20 @@ fn generate_method_body_with_deprecation(
         if context.emit_runtime_xml_docs() {
             out.push_str(&method_pydoc(method, &in_params));
         }
-        out.push_str(&format!(
-            "        return {}.method({}).invoke({}, [{}])\n",
-            iface_var,
-            method.vtable_index,
-            obj_expr,
-            py_event_handler_arg("callback", delegate_typ, context)
-        ));
+        let handler_arg = py_event_handler_arg("callback", delegate_typ, context);
+        let invoke_expr = if let Some(iid_expr) = cast_iid_expr {
+            format!(
+                "{}({obj_expr}, {iid_expr}, {iface_var}.method({}), [{handler_arg}])",
+                context.support_symbol_reference(PythonSupportSymbol::InvokeIid),
+                method.vtable_index,
+            )
+        } else {
+            format!(
+                "{iface_var}.method({}).invoke({obj_expr}, [{handler_arg}])",
+                method.vtable_index,
+            )
+        };
+        out.push_str(&format!("        return {invoke_expr}\n"));
 
         // subscribe_<event>: ergonomic, idempotent cancellation while keeping
         // on_<event>/off_<event> source compatibility.
@@ -1009,10 +1085,19 @@ fn generate_method_body_with_deprecation(
         if context.emit_runtime_xml_docs() {
             out.push_str(&method_pydoc(method, &in_params));
         }
-        out.push_str(&format!(
-            "        {}.method({}).invoke({}, [token])\n",
-            iface_var, method.vtable_index, obj_expr
-        ));
+        let invoke_expr = if let Some(iid_expr) = cast_iid_expr {
+            format!(
+                "{}({obj_expr}, {iid_expr}, {iface_var}.method({}), [token])",
+                context.support_symbol_reference(PythonSupportSymbol::InvokeIid),
+                method.vtable_index,
+            )
+        } else {
+            format!(
+                "{iface_var}.method({}).invoke({obj_expr}, [token])",
+                method.vtable_index,
+            )
+        };
+        out.push_str(&format!("        {invoke_expr}\n"));
         return out;
     }
 
@@ -1027,8 +1112,8 @@ fn generate_method_body_with_deprecation(
         if context.emit_runtime_xml_docs() {
             out.push_str(&method_pydoc(method, &in_params));
         }
-        let call_expr = method_call_expr(iface_var, method, obj_expr, "");
-        emit_method_result(&mut out, &call_expr, method, context);
+        let call_expr = method_call_expr(iface_var, method, obj_expr, "", cast_iid_expr, context);
+        emit_method_result_with_indent(&mut out, "        ", &call_expr, method, context);
     } else if method.is_property_setter {
         let prop_name = to_snake_case(method.name.strip_prefix("put_").unwrap_or(&method.name));
         let param_type = in_params
@@ -1062,10 +1147,22 @@ fn generate_method_body_with_deprecation(
             .first()
             .map(|p| py_wrap_method_arg("value", &p.typ, context))
             .unwrap_or_else(|| "value".to_string());
-        out.push_str(&format!(
-            "        {}.method({}).invoke({}, [{}])\n",
-            iface_var, method.vtable_index, obj_expr, arg
-        ));
+        let call_expr = if let Some(iid_expr) = cast_iid_expr {
+            format!(
+                "{}({obj_expr}, {iid_expr}, {iface_var}.method({}), [{arg}])",
+                context.support_symbol_reference(PythonSupportSymbol::InvokeIid),
+                method.vtable_index,
+            )
+        } else {
+            format!(
+                "{iface_var}.method({}).invoke({obj_expr}, [{arg}])",
+                method.vtable_index,
+            )
+        };
+        let needs_temps = method_needs_object_temps(method, input_contract);
+        emit_with_temps_if_needed(&mut out, needs_temps, context, |out, indent| {
+            out.push_str(&format!("{indent}{call_expr}\n"));
+        });
     } else {
         let py_params = py_runtime_method_param_list_for_receiver(method, context, input_contract);
         let py_return = py_method_return_type(method, AnnotationSurface::Runtime, context);
@@ -1088,8 +1185,18 @@ fn generate_method_body_with_deprecation(
         }
 
         let args_expr = py_build_method_args_expr(method, context, Some(obj_expr), input_contract);
-        let call_expr = method_call_expr(iface_var, method, obj_expr, &args_expr);
-        emit_method_result(&mut out, &call_expr, method, context);
+        let call_expr = method_call_expr(
+            iface_var,
+            method,
+            obj_expr,
+            &args_expr,
+            cast_iid_expr,
+            context,
+        );
+        let needs_temps = method_needs_object_temps(method, input_contract);
+        emit_with_temps_if_needed(&mut out, needs_temps, context, |out, indent| {
+            emit_method_result_with_indent(out, indent, &call_expr, method, context);
+        });
     }
 
     out
@@ -1154,6 +1261,7 @@ mod tests {
             |candidate| InstanceOverload {
                 iface_var: format!("_{}", candidate.interface.name),
                 obj_expr: "self._obj".into(),
+                cast_iid_expr: None,
                 method: candidate.method,
                 sibling_methods: None,
                 property_has_getter: true,
@@ -1260,6 +1368,7 @@ mod tests {
             |candidate| InstanceOverload {
                 iface_var: "_IChooser".into(),
                 obj_expr: "self._obj".into(),
+                cast_iid_expr: None,
                 method: candidate.method,
                 sibling_methods: None,
                 property_has_getter: true,
@@ -1384,6 +1493,7 @@ mod tests {
         let code = generate_method_body(
             "_IReader",
             "self._obj",
+            None,
             &method,
             &PythonProjectionContext::default(),
             None,
@@ -1420,6 +1530,7 @@ mod tests {
         let code = generate_method_body(
             "_IOutputStream",
             "self._obj",
+            None,
             &method,
             &PythonProjectionContext::default(),
             None,
@@ -1429,7 +1540,7 @@ mod tests {
         );
 
         assert!(code.contains(
-            "def write_async(self, buffer: 'DynWinRTValue | _DynWinRTObject') -> WinRTCoroutineWithProgress[int, int]:"
+            "def write_async(self, buffer: _DynWinRTObjectInput) -> WinRTCoroutineWithProgress[int, int]:"
         ));
         assert!(code.contains("return _dynwinrt_track_projected(_DynWinRTAsyncWithProgress("));
         assert!(code.contains("'WinRTAsyncWithProgress')"));
@@ -1586,6 +1697,7 @@ print(Runner().run(DynWinRtDelegate()))
         let code = generate_method_body(
             "_IWidget",
             "self._obj",
+            None,
             &add,
             &context,
             None,
@@ -1645,6 +1757,7 @@ print(Runner().run(DynWinRtDelegate()))
         let code = generate_method_body(
             "_IButton",
             "self._obj",
+            None,
             &add,
             &context,
             None,
