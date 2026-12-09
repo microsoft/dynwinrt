@@ -1227,6 +1227,42 @@ lifetime.releaseProjected(null, undefined);
 const cRaw = { released: 0, release() { this.released += 1; } };
 assert.throws(() => lifetime.releaseProjected({}, { _obj: cRaw }), TypeError);
 assert.equal(cRaw.released, 1, 'remaining valid handles must still be released on error');
+
+// Legacy toWinrtObject without Symbol.for('dynwinrt.toWinrtObjectWithOwnership') must fail closed
+// rather than guessing ownership and releasing borrowed accessor/inherited _obj carriers.
+class MockWinRtValue {
+  constructor(tag) { this.tag = tag; this.released = 0; }
+  release() { this.released += 1; }
+  static nullValue() { return new MockWinRtValue('null'); }
+}
+const externalRaw = new MockWinRtValue('external');
+let legacyCalls = 0;
+const legacyToWinrtObject = (v) => {
+  legacyCalls += 1;
+  return v && v._obj instanceof MockWinRtValue ? v._obj : new MockWinRtValue('boxed');
+};
+// Borrowed direct DynWinRtValue, own data `_obj`, and null still work cleanly without calling legacyToWinrtObject.
+lifetime.withOwnedInputs((own) => {
+  assert.equal(lifetime.boxOwnedObject(legacyToWinrtObject, MockWinRtValue, externalRaw, own), externalRaw);
+  assert.equal(lifetime.boxOwnedObject(legacyToWinrtObject, MockWinRtValue, { _obj: externalRaw }, own), externalRaw);
+  const nullVal = lifetime.boxOwnedObject(legacyToWinrtObject, MockWinRtValue, null, own);
+  assert.equal(nullVal.tag, 'null');
+});
+assert.equal(externalRaw.released, 0);
+assert.equal(legacyCalls, 0);
+
+// Accessor `_obj`, inherited `_obj`, and non-borrowed values fail closed and never release externalRaw.
+const accessorCarrier = {};
+Object.defineProperty(accessorCarrier, '_obj', { get() { return externalRaw; } });
+const inheritedCarrier = Object.create({ _obj: externalRaw });
+for (const candidate of [accessorCarrier, inheritedCarrier, 'hello', new Date()]) {
+  assert.throws(
+    () => lifetime.withOwnedInputs((own) => lifetime.boxOwnedObject(legacyToWinrtObject, MockWinRtValue, candidate, own)),
+    { name: 'TypeError', message: /toWinrtObject ownership support/ },
+  );
+}
+assert.equal(externalRaw.released, 0, 'fail-closed fallback must never release borrowed carrier');
+assert.equal(legacyCalls, 0, 'fail-closed fallback must never invoke legacy toWinrtObject');
 console.log('w6-1-release-ok');
 "#,
     )

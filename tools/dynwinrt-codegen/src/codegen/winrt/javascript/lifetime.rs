@@ -146,8 +146,9 @@ function withOwnedInputs(fn) {\n\
 const BOX_WITH_OWNERSHIP = Symbol.for('dynwinrt.toWinrtObjectWithOwnership');\n\
 function boxOwnedObject(toWinrtObject, DynWinRtValue, value, own) {\n\
   if (value === null) return own(DynWinRtValue.nullValue());\n\
-  if (typeof toWinrtObject?.[BOX_WITH_OWNERSHIP] === 'function') {\n\
-    const [boxed, owned] = toWinrtObject[BOX_WITH_OWNERSHIP](value);\n\
+  const withOwnership = toWinrtObject?.[BOX_WITH_OWNERSHIP];\n\
+  if (typeof withOwnership === 'function') {\n\
+    const [boxed, owned] = withOwnership(value);\n\
     return owned ? own(boxed) : boxed;\n\
   }\n\
   if (typeof DynWinRtValue === 'function' && value instanceof DynWinRtValue) return value;\n\
@@ -155,7 +156,7 @@ function boxOwnedObject(toWinrtObject, DynWinRtValue, value, own) {\n\
     const desc = Object.getOwnPropertyDescriptor(value, '_obj');\n\
     if (desc && 'value' in desc && isObjectLike(desc.value) && (typeof DynWinRtValue !== 'function' || desc.value instanceof DynWinRtValue)) return desc.value;\n\
   }\n\
-  return own(toWinrtObject(value));\n\
+  throw new TypeError('Object auto-boxing requires a matching @microsoft/dynwinrt runtime with toWinrtObject ownership support.');\n\
 }\n\
 const MAX_TIMEOUT_MS = 2147483647;\n\
 function nowMs() {\n\

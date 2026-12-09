@@ -4138,12 +4138,25 @@ class MockVal {{
 let storedContent = new MockVal('null');
 let storedItems = [];
 const sig = {{ addIn() {{ return this; }}, addOut() {{ return this; }} }};
-const runtime = {{
-  WinGuid: {{ parse: v => v }},
-  toWinrtObject(v) {{
+const mockToWinrtObject = Object.assign(
+  function toWinrtObject(v) {{
+    if (v instanceof MockVal) return v;
+    if (v && (typeof v === 'object' || typeof v === 'function') && v._obj instanceof MockVal) return v._obj;
     if (typeof v === 'string' || typeof v === 'boolean') return new MockVal('boxed:' + String(v), true);
     throw new TypeError('unsupported box input: ' + typeof v);
   }},
+  {{
+    [Symbol.for('dynwinrt.toWinrtObjectWithOwnership')](v) {{
+      if (v instanceof MockVal) return [v, false];
+      if (v && (typeof v === 'object' || typeof v === 'function') && v._obj instanceof MockVal) return [v._obj, false];
+      if (typeof v === 'string' || typeof v === 'boolean') return [new MockVal('boxed:' + String(v), true), true];
+      throw new TypeError('unsupported box input: ' + typeof v);
+    }},
+  }},
+);
+const runtime = {{
+  WinGuid: {{ parse: v => v }},
+  toWinrtObject: mockToWinrtObject,
   DynWinRtType: {{
     object() {{ return 'obj'; }},
     arrayType() {{ return 'arr'; }},
