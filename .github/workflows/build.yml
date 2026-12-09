@@ -1086,6 +1086,93 @@ jobs:
         working-directory: bindings/js
         run: node --expose-gc __test__\fixtures\win32-cleanup-errors.cjs
 
+  e2e-arm64:
+    if: needs.changes.outputs.docs_only == 'false'
+    needs: [changes, build-arm64]
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify native ARM64 host
+        shell: pwsh
+        run: |
+          $hostArchitecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+          if ($hostArchitecture -ne 'Arm64') {
+            throw "Native ARM64 E2E requires a native Arm64 host, found $hostArchitecture"
+          }
+          Write-Host "Native ARM64 E2E host: $hostArchitecture"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          architecture: arm64
+          cache: npm
+          cache-dependency-path: bindings/js/package-lock.json
+      - name: Verify native ARM64 Node.js runtime
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          node -e "if (process.arch !== 'arm64') { throw new Error('Expected native arm64 Node.js, got ' + process.arch) } console.log('Native ARM64 Node.js:', process.version, process.arch, process.execPath)"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-codegen-arm64
+          path: artifacts\codegen-arm64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-js-arm64
+          path: artifacts\js-arm64
+      - name: Verify production ARM64 input artifacts
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          .\eng\ci\artifact.ps1 -Mode Verify -Path artifacts\codegen-arm64 -Kind codegen -Architecture arm64
+          .\eng\ci\artifact.ps1 -Mode Verify -Path artifacts\js-arm64 -Kind js -Architecture arm64
+          Copy-Item artifacts\js-arm64\payload bindings\js\dist -Recurse
+          node bindings\js\scripts\verify-runtime-artifact.mjs bindings\js\dist
+          "DYNWINRT_CODEGEN=$((Resolve-Path artifacts\codegen-arm64\payload\dynwinrt-codegen.exe).Path)" >> $env:GITHUB_ENV
+      - name: Cache Win32 metadata
+        id: win32-metadata-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\win32metadata
+          key: nuget-win32metadata-71.0.14-preview
+      - uses: NuGet/setup-nuget@d105a947828025cd7a980103c35ba2bfae586d0f # v2.0.2
+        if: steps.win32-metadata-cache.outputs.cache-hit != 'true'
+      - name: Install Win32 metadata
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'win32metadata'
+          $winmd = Get-ChildItem $root -Filter Windows.Win32.winmd -File -Recurse -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if (-not $winmd) {
+            nuget install Microsoft.Windows.SDK.Win32Metadata `
+              -Version 71.0.14-preview `
+              -OutputDirectory $root `
+              -DirectDownload `
+              -NonInteractive
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $winmd = Get-ChildItem $root -Filter Windows.Win32.winmd -File -Recurse |
+              Select-Object -First 1
+          }
+          if (-not $winmd) {
+            throw 'Microsoft.Windows.SDK.Win32Metadata did not contain Windows.Win32.winmd'
+          }
+          "DYNWINRT_WIN32_WINMD=$($winmd.FullName)" >> $env:GITHUB_ENV
+          "DYNWINRT_REQUIRE_WIN32_METADATA=1" >> $env:GITHUB_ENV
+      - name: Install JS test dependencies
+        working-directory: bindings/js
+        run: npm ci --no-audit --no-fund
+      - name: Test JS binding
+        working-directory: bindings/js
+        run: npm test
+      - name: Test generated JS collection factories
+        working-directory: bindings/js
+        run: npm run test:collection-factories
+      - name: Run ARM64 E2E tests
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          .\tests\e2e\e2e_test.ps1 -SkipBuild -Codegen $env:DYNWINRT_CODEGEN -Lang ts,com,win32
+
   # Stable check identities also complete on intentional documentation-only skips.
   test:
     if: ${{ always() }}
@@ -1122,9 +1209,11 @@ jobs:
         build-codegen-x64,
         build-bindings-x64,
         build-js-test-hooks,
+        build-arm64,
         e2e-runtime,
         e2e-python-codegen,
         e2e-native,
+        e2e-arm64,
       ]
     runs-on: windows-latest
     steps:
@@ -1132,9 +1221,9 @@ jobs:
       - name: Require all E2E lanes
         env:
           NEEDS: ${{ toJSON(needs) }}
-          REQUIRED_JOBS: changes,format,test,build-codegen-x64,build-bindings-x64,build-js-test-hooks,e2e-runtime,e2e-python-codegen,e2e-native
+          REQUIRED_JOBS: changes,format,test,build-codegen-x64,build-bindings-x64,build-js-test-hooks,build-arm64,e2e-runtime,e2e-python-codegen,e2e-native,e2e-arm64
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
-          DOCS_SKIPPABLE_JOBS: build-codegen-x64,build-bindings-x64,build-js-test-hooks,e2e-runtime,e2e-python-codegen,e2e-native
+          DOCS_SKIPPABLE_JOBS: build-codegen-x64,build-bindings-x64,build-js-test-hooks,build-arm64,e2e-runtime,e2e-python-codegen,e2e-native,e2e-arm64
         run: |
           .\eng\ci\assert-success.ps1 -NeedsJson $env:NEEDS -RequiredJobs ($env:REQUIRED_JOBS -split ',') `
             -DocsOnly $env:DOCS_ONLY -SkippableJobs ($env:DOCS_SKIPPABLE_JOBS -split ',')
@@ -1253,6 +1342,7 @@ jobs:
         e2e-runtime,
         e2e-python-codegen,
         e2e-native,
+        e2e-arm64,
         e2e,
         dynwinrt,
         dynwinrt-codegen,
@@ -1263,9 +1353,9 @@ jobs:
       - name: Require every Build job
         env:
           NEEDS: ${{ toJSON(needs) }}
-          REQUIRED_JOBS: changes,format,test-rust-core,test-rust-codegen-lib,test-rust-codegen-tests,test-census,test-native-collections,test,build-codegen-x64,build-bindings-x64,build-js-test-hooks,build-arm64,e2e-runtime,e2e-python-codegen,e2e-native,e2e,dynwinrt,dynwinrt-codegen
+          REQUIRED_JOBS: changes,format,test-rust-core,test-rust-codegen-lib,test-rust-codegen-tests,test-census,test-native-collections,test,build-codegen-x64,build-bindings-x64,build-js-test-hooks,build-arm64,e2e-runtime,e2e-python-codegen,e2e-native,e2e-arm64,e2e,dynwinrt,dynwinrt-codegen
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
-          DOCS_SKIPPABLE_JOBS: test-rust-core,test-rust-codegen-lib,test-rust-codegen-tests,test-census,test-native-collections,build-codegen-x64,build-bindings-x64,build-js-test-hooks,build-arm64,e2e-runtime,e2e-python-codegen,e2e-native
+          DOCS_SKIPPABLE_JOBS: test-rust-core,test-rust-codegen-lib,test-rust-codegen-tests,test-census,test-native-collections,build-codegen-x64,build-bindings-x64,build-js-test-hooks,build-arm64,e2e-runtime,e2e-python-codegen,e2e-native,e2e-arm64
         run: |
           .\eng\ci\assert-success.ps1 -NeedsJson $env:NEEDS -RequiredJobs ($env:REQUIRED_JOBS -split ',') `
             -DocsOnly $env:DOCS_ONLY -SkippableJobs ($env:DOCS_SKIPPABLE_JOBS -split ',')
