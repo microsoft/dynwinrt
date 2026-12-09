@@ -4,7 +4,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use core::ffi::c_void;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use windows::Win32::System::Com::CoTaskMemAlloc;
 use windows_core::{GUID, HRESULT, IInspectable, IUnknown, Interface};
@@ -115,11 +114,10 @@ impl DynamicElementFactory {
         let factory = Self::from_ptr(this);
         let remaining = factory.ref_count.release();
         if remaining == 0 {
-            if catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(this as *mut Self)))).is_err() {
-                crate::diagnostics::stderr_ln!(
-                    "[dynwinrt] panic while releasing an IElementFactory callback"
-                );
-            }
+            crate::diagnostics::drop_ffi_unwind(
+                Box::from_raw(this as *mut Self),
+                "[dynwinrt] panic while releasing an IElementFactory callback",
+            );
         }
         remaining
     }
@@ -186,11 +184,12 @@ impl DynamicElementFactory {
             Ok(value) => value,
             Err(error) => return error,
         };
-        let callback_result = catch_unwind(AssertUnwindSafe(|| (factory.get_element)(&argument)));
+        let callback_result =
+            crate::diagnostics::catch_ffi_unwind(|| (factory.get_element)(&argument));
         let value = match callback_result {
-            Ok(Ok(value)) => value,
-            Ok(Err(error)) => return error,
-            Err(_) => {
+            Some(Ok(value)) => value,
+            Some(Err(error)) => return error,
+            None => {
                 crate::diagnostics::stderr_ln!(
                     "[dynwinrt] panic in IElementFactory::GetElement callback"
                 );
@@ -214,9 +213,9 @@ impl DynamicElementFactory {
             Ok(value) => value,
             Err(error) => return error,
         };
-        match catch_unwind(AssertUnwindSafe(|| (factory.recycle_element)(&argument))) {
-            Ok(result) => result,
-            Err(_) => {
+        match crate::diagnostics::catch_ffi_unwind(|| (factory.recycle_element)(&argument)) {
+            Some(result) => result,
+            None => {
                 crate::diagnostics::stderr_ln!(
                     "[dynwinrt] panic in IElementFactory::RecycleElement callback"
                 );

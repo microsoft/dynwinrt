@@ -130,11 +130,10 @@ impl DynamicDelegate {
     }
 
     fn call_callback(&self, values: &[WinRTValue]) -> HRESULT {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.callback)(values)))
-            .unwrap_or_else(|_| {
-                crate::diagnostics::stderr_ln!("[dynwinrt] panic in a WinRT delegate callback");
-                E_FAIL
-            })
+        crate::diagnostics::catch_ffi_unwind(|| (self.callback)(values)).unwrap_or_else(|| {
+            crate::diagnostics::stderr_ln!("[dynwinrt] panic in a WinRT delegate callback");
+            E_FAIL
+        })
     }
 
     const VTBL_0: Delegate0Vtbl = Delegate0Vtbl {
@@ -292,15 +291,10 @@ impl DynamicDelegate {
         let delegate = unsafe { &*(this as *const Self) };
         let remaining = delegate.ref_count.release();
         if remaining == 0 {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                drop(Box::from_raw(this as *mut Self));
-            }))
-            .is_err()
-            {
-                crate::diagnostics::stderr_ln!(
-                    "[dynwinrt] panic while releasing a WinRT delegate callback"
-                );
-            }
+            crate::diagnostics::drop_ffi_unwind(
+                unsafe { Box::from_raw(this as *mut Self) },
+                "[dynwinrt] panic while releasing a WinRT delegate callback",
+            );
         }
         remaining
     }

@@ -5,7 +5,6 @@ use core::{ffi::c_void, mem::size_of};
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
-    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, LazyLock, Mutex},
 };
 
@@ -333,7 +332,7 @@ unsafe extern "C" fn invoke_callback(
     userdata: *mut c_void,
 ) {
     let context = unsafe { &*userdata.cast::<CallbackContext>() };
-    let dispatch = catch_unwind(AssertUnwindSafe(|| unsafe {
+    let dispatch = crate::diagnostics::catch_ffi_unwind(|| unsafe {
         match context.dispatch {
             DispatchFn::Standard(func) => func(
                 context.slot,
@@ -349,8 +348,8 @@ unsafe extern "C" fn invoke_callback(
                 result,
             ),
         }
-    }));
-    if dispatch.is_err() {
+    });
+    if dispatch.is_none() {
         unsafe { context.signature.initialize_failure_result(result, E_FAIL) };
     }
 }

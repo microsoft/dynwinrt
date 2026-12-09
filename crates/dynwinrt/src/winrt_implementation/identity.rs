@@ -4,7 +4,6 @@
 use core::ffi::c_void;
 use std::{
     mem::ManuallyDrop,
-    panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     sync::{Arc, Weak},
     thread::{self, ThreadId},
@@ -60,11 +59,10 @@ pub(crate) unsafe extern "system" fn add_ref<T>(this: *mut c_void) -> u32 {
 pub(crate) unsafe extern "system" fn release<T>(this: *mut c_void) -> u32 {
     let owner = unsafe { Arc::from_raw(this.cast::<T>()) };
     let remaining = Arc::strong_count(&owner) - 1;
-    if catch_unwind(AssertUnwindSafe(|| drop(owner))).is_err() {
-        crate::diagnostics::stderr_ln!(
-            "[dynwinrt] Panic while releasing a WinRT implementation reference"
-        );
-    }
+    crate::diagnostics::drop_ffi_unwind(
+        owner,
+        "[dynwinrt] Panic while releasing a WinRT implementation reference",
+    );
     remaining as u32
 }
 
@@ -121,7 +119,7 @@ impl<T: ComIdentity> WeakSource<T> {
             return E_POINTER;
         }
         unsafe { result.write(ptr::null_mut()) };
-        match catch_unwind(AssertUnwindSafe(|| {
+        match crate::diagnostics::catch_ffi_unwind(|| {
             let source = unsafe { &*this.cast::<Self>() };
             let owner = unsafe { borrowed::<T>(source.owner.cast()) };
             let weak = Arc::new(NativeWeakReference::<T> {
@@ -132,9 +130,9 @@ impl<T: ComIdentity> WeakSource<T> {
                 after_upgrade: std::sync::Mutex::new(None),
             });
             unsafe { result.write(Arc::into_raw(weak).cast_mut().cast()) };
-        })) {
-            Ok(()) => S_OK,
-            Err(_) => E_FAIL,
+        }) {
+            Some(()) => S_OK,
+            None => E_FAIL,
         }
     }
 }
@@ -211,7 +209,7 @@ impl<T: ComIdentity> NativeWeakReference<T> {
         if iid.is_null() {
             return E_POINTER;
         }
-        catch_unwind(AssertUnwindSafe(|| {
+        crate::diagnostics::catch_ffi_unwind(|| {
             let weak = unsafe { &*this.cast::<Self>() };
             if let WeakReferencePolicy::ApartmentBound(owner_thread) = weak.policy
                 && thread::current().id() != owner_thread
@@ -231,7 +229,7 @@ impl<T: ComIdentity> NativeWeakReference<T> {
             // `owner` releases through Arc on every return path, including
             // E_NOINTERFACE when this pin became the final strong reference.
             unsafe { T::query_interface(Arc::as_ptr(&owner).cast_mut().cast(), iid, result) }
-        }))
+        })
         .unwrap_or(E_FAIL)
     }
 

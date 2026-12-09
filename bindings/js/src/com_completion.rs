@@ -206,12 +206,12 @@ unsafe extern "C" fn finalize_then_callback_data(
   finalize_data: *mut c_void,
   _finalize_hint: *mut c_void,
 ) {
-  if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+  if dynwinrt::diagnostics::catch_ffi_unwind(|| {
     if !finalize_data.is_null() {
       unsafe { drop(Box::from_raw(finalize_data.cast::<ThenCallbackData>())) };
     }
-  }))
-  .is_err()
+  })
+  .is_none()
   {
     dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in native completion callback finalizer");
   }
@@ -273,7 +273,7 @@ unsafe extern "C" fn then_capture_callback(
   env: sys::napi_env,
   info: sys::napi_callback_info,
 ) -> sys::napi_value {
-  std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+  dynwinrt::diagnostics::catch_ffi_unwind(|| {
     let mut undef = ptr::null_mut();
     let _ = unsafe { sys::napi_get_undefined(env, &mut undef) };
 
@@ -402,8 +402,8 @@ unsafe extern "C" fn then_capture_callback(
     }
 
     undef
-  }))
-  .unwrap_or_else(|_| {
+  })
+  .unwrap_or_else(|| {
     dynwinrt::diagnostics::stderr_ln!(
       "[dynwinrt] panic in native completion then-capture callback"
     );

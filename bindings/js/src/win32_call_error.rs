@@ -96,7 +96,7 @@ unsafe extern "C" fn message_getter(
   env: sys::napi_env,
   info: sys::napi_callback_info,
 ) -> sys::napi_value {
-  std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+  dynwinrt::diagnostics::catch_ffi_unwind(|| {
     let result = (|| {
       let mut receiver = ptr::null_mut();
       napi::check_status!(unsafe {
@@ -119,8 +119,8 @@ unsafe extern "C" fn message_getter(
         ptr::null_mut()
       }
     }
-  }))
-  .unwrap_or_else(|_| {
+  })
+  .unwrap_or_else(|| {
     dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in Win32 call error message getter");
     ptr::null_mut()
   })

@@ -168,8 +168,8 @@ impl DynWinRtDelegate {
           // ultimately called by an `extern "system"` COM stub, and letting a
           // Rust panic unwind through the FFI boundary is UB. On panic we
           // convert to E_UNEXPECTED so the WinRT caller sees a clean failure.
-          let unwind_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-            || -> windows::core::HRESULT {
+          let unwind_result =
+            dynwinrt::diagnostics::catch_ffi_unwind(|| -> windows::core::HRESULT {
               let call_result = invoke_direct_js_callback_catching(
                 &direct,
                 "WinRT delegate",
@@ -197,11 +197,10 @@ impl DynWinRtDelegate {
                 return E_FAIL;
               }
               windows::core::HRESULT(0)
-            },
-          ));
+            });
           return match unwind_result {
-            Ok(hr) => hr,
-            Err(_) => {
+            Some(hr) => hr,
+            None => {
               dynwinrt::diagnostics::stderr_ln!(
                 "[dynwinrt] delegate: panic caught at FFI boundary"
               );

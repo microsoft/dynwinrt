@@ -561,7 +561,7 @@ unsafe extern "C" fn finalize_captured_resolvers(
   finalize_data: *mut c_void,
   _finalize_hint: *mut c_void,
 ) {
-  if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+  if dynwinrt::diagnostics::catch_ffi_unwind(|| {
     if !finalize_data.is_null() {
       unsafe {
         drop(Arc::from_raw(
@@ -569,8 +569,8 @@ unsafe extern "C" fn finalize_captured_resolvers(
         ))
       };
     }
-  }))
-  .is_err()
+  })
+  .is_none()
   {
     dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in async promise resolver finalizer");
   }
@@ -580,7 +580,7 @@ unsafe extern "C" fn capture_promise_resolvers(
   env: napi::sys::napi_env,
   info: napi::sys::napi_callback_info,
 ) -> napi::sys::napi_value {
-  std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+  dynwinrt::diagnostics::catch_ffi_unwind(|| {
     let mut argc = 2usize;
     let mut argv = [ptr::null_mut(); 2];
     let mut data = ptr::null_mut();
@@ -641,8 +641,8 @@ unsafe extern "C" fn capture_promise_resolvers(
     let mut undef = ptr::null_mut();
     let _ = unsafe { napi::sys::napi_get_undefined(env, &mut undef) };
     undef
-  }))
-  .unwrap_or_else(|_| {
+  })
+  .unwrap_or_else(|| {
     dynwinrt::diagnostics::stderr_ln!(
       "[dynwinrt] panic in async promise resolver capture callback"
     );
@@ -1951,7 +1951,7 @@ extern "C" fn shared_tsfn_callback(
   _context: *mut c_void,
   data: *mut c_void,
 ) {
-  if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+  if dynwinrt::diagnostics::catch_ffi_unwind(|| {
     if data.is_null() {
       return;
     }
@@ -1984,8 +1984,8 @@ extern "C" fn shared_tsfn_callback(
         }
       }
     }
-  }))
-  .is_err()
+  })
+  .is_none()
   {
     dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in shared async dispatcher callback");
   }

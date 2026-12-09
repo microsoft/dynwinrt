@@ -10,7 +10,6 @@
 
 use core::ffi::c_void;
 use std::{
-    panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     sync::{
         Arc, Mutex,
@@ -252,12 +251,12 @@ impl identity::ComIdentity for Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
-        match catch_unwind(AssertUnwindSafe(|| self.control.disconnect())) {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => crate::diagnostics::stderr_ln!(
+        match crate::diagnostics::catch_ffi_unwind(|| self.control.disconnect()) {
+            Some(Ok(())) => {}
+            Some(Err(error)) => crate::diagnostics::stderr_ln!(
                 "[dynwinrt] WinRT implementation destruction: {error}"
             ),
-            Err(_) => crate::diagnostics::stderr_ln!(
+            None => crate::diagnostics::stderr_ln!(
                 "[dynwinrt] Panic while destroying WinRT implementation callbacks"
             ),
         }
@@ -427,12 +426,12 @@ impl Host {
             return E_POINTER;
         }
         unsafe { result.write(ptr::null_mut()) };
-        match catch_unwind(AssertUnwindSafe(|| {
+        match crate::diagnostics::catch_ffi_unwind(|| {
             let host = unsafe { &*this.cast::<Self>() };
             unsafe { result.cast::<HSTRING>().write(host.name.clone()) };
-        })) {
-            Ok(()) => S_OK,
-            Err(_) => E_FAIL,
+        }) {
+            Some(()) => S_OK,
+            None => E_FAIL,
         }
     }
 
@@ -505,15 +504,18 @@ impl Host {
                 return E_INVALIDARG;
             };
             let context = format!("{}::{} (slot {slot})", interface.name, method.name);
-            let invocation = catch_unwind(AssertUnwindSafe(|| -> windows_core::Result<()> {
-                unsafe {
-                    method.invoke(args, || {
-                        let callback = control.callback()?;
-                        Ok(move |inputs: &[WinRTValue]| callback(view.index, slot, inputs))
-                    })
-                }
-            }))
-            .unwrap_or_else(|_| Err(error(E_FAIL, "Rust panic in WinRT implementation callback")));
+            let invocation =
+                crate::diagnostics::catch_ffi_unwind(|| -> windows_core::Result<()> {
+                    unsafe {
+                        method.invoke(args, || {
+                            let callback = control.callback()?;
+                            Ok(move |inputs: &[WinRTValue]| callback(view.index, slot, inputs))
+                        })
+                    }
+                })
+                .unwrap_or_else(|| {
+                    Err(error(E_FAIL, "Rust panic in WinRT implementation callback"))
+                });
             (control, context, invocation)
         };
         match invocation {

@@ -164,7 +164,7 @@ unsafe extern "C" fn finalize_lease<L: ByteLease>(
   _finalize_data: *mut c_void,
   finalize_hint: *mut c_void,
 ) {
-  if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+  if dynwinrt::diagnostics::catch_ffi_unwind(|| {
     if finalize_hint.is_null() {
       return;
     }
@@ -189,8 +189,8 @@ unsafe extern "C" fn finalize_lease<L: ByteLease>(
         lease.quarantine();
       }
     }
-  }))
-  .is_err()
+  })
+  .is_none()
   {
     dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in byte-view lease finalizer");
   }

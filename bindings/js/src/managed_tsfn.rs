@@ -592,15 +592,15 @@ unsafe extern "C" fn finalize_tsfn<T: Send + 'static>(
   finalize_data: *mut c_void,
   finalize_hint: *mut c_void,
 ) {
-  if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+  if dynwinrt::diagnostics::catch_ffi_unwind(|| {
     let native = unsafe { Weak::<NativeTsfn>::from_raw(finalize_data.cast()) };
     if let Some(native) = native.upgrade() {
       native.raw.store(ptr::null_mut(), Ordering::Release);
     }
     let mut context = unsafe { Box::<TsfnContext<T>>::from_raw(finalize_hint.cast()) };
     context.finalize(env);
-  }))
-  .is_err()
+  })
+  .is_none()
   {
     dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in managed TSFN finalizer");
   }
@@ -610,7 +610,7 @@ unsafe extern "C" fn invoke_with_undefined_receiver(
   env: sys::napi_env,
   info: sys::napi_callback_info,
 ) -> sys::napi_value {
-  std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+  dynwinrt::diagnostics::catch_ffi_unwind(|| {
     let mut argc = 0usize;
     if unsafe {
       sys::napi_get_cb_info(
@@ -670,8 +670,8 @@ unsafe extern "C" fn invoke_with_undefined_receiver(
       return ptr::null_mut();
     }
     result
-  }))
-  .unwrap_or_else(|_| {
+  })
+  .unwrap_or_else(|| {
     dynwinrt::diagnostics::stderr_ln!(
       "[dynwinrt] panic in managed TSFN undefined-receiver trampoline"
     );
@@ -685,7 +685,7 @@ unsafe extern "C" fn call_js<T: Send + 'static>(
   context: *mut c_void,
   data: *mut c_void,
 ) {
-  if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+  if dynwinrt::diagnostics::catch_ffi_unwind(|| {
     if data.is_null() {
       return;
     }
@@ -814,8 +814,8 @@ unsafe extern "C" fn call_js<T: Send + 'static>(
         }
       }
     }
-  }))
-  .is_err()
+  })
+  .is_none()
   {
     dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in managed TSFN call_js callback");
   }

@@ -106,15 +106,10 @@ impl DynCompletedHandler {
         let handler = unsafe { &*(this as *const Self) };
         let remaining = handler.ref_count.release();
         if remaining == 0 {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                drop(Box::from_raw(this as *mut Self));
-            }))
-            .is_err()
-            {
-                crate::diagnostics::stderr_ln!(
-                    "[dynwinrt] panic while releasing a WinRT async completion callback"
-                );
-            }
+            crate::diagnostics::drop_ffi_unwind(
+                unsafe { Box::from_raw(this as *mut Self) },
+                "[dynwinrt] panic while releasing a WinRT async completion callback",
+            );
         }
         remaining
     }
@@ -129,10 +124,9 @@ impl DynCompletedHandler {
         }
         let _pin = unsafe { Self::pin(this) };
         let handler = unsafe { &*(this as *const Self) };
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (handler.callback)(status)))
-        {
-            Ok(()) => HRESULT(0), // S_OK
-            Err(_) => {
+        match crate::diagnostics::catch_ffi_unwind(|| (handler.callback)(status)) {
+            Some(()) => HRESULT(0), // S_OK
+            None => {
                 crate::diagnostics::stderr_ln!(
                     "[dynwinrt] panic in a WinRT async completion callback"
                 );
@@ -185,9 +179,12 @@ fn register_completed_handler(
     if async_info.iid() == IASYNC_ACTION {
         let action: windows_future::IAsyncAction =
             async_info.info.cast().map_err(Error::WindowsError)?;
+        let callback = crate::diagnostics::GuardedDrop::new(
+            callback,
+            "[dynwinrt] panic while releasing a WinRT async completion callback",
+        );
         let handler = AsyncActionCompletedHandler::new(move |_, status| {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(status))).is_err()
-            {
+            if crate::diagnostics::catch_ffi_unwind(|| (&*callback)(status)).is_none() {
                 crate::diagnostics::stderr_ln!(
                     "[dynwinrt] panic in a WinRT async completion callback"
                 );

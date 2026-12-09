@@ -220,7 +220,7 @@ unsafe extern "C" fn capture_promise_resolvers(
   env: napi::sys::napi_env,
   info: napi::sys::napi_callback_info,
 ) -> napi::sys::napi_value {
-  std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+  dynwinrt::diagnostics::catch_ffi_unwind(|| {
     let mut argc = 2usize;
     let mut argv = [std::ptr::null_mut(); 2];
     let mut data = std::ptr::null_mut();
@@ -271,8 +271,8 @@ unsafe extern "C" fn capture_promise_resolvers(
     let mut undefined = std::ptr::null_mut();
     let _ = unsafe { napi::sys::napi_get_undefined(env, &mut undefined) };
     undefined
-  }))
-  .unwrap_or_else(|_| {
+  })
+  .unwrap_or_else(|| {
     dynwinrt::diagnostics::stderr_ln!(
       "[dynwinrt] panic in scheduled WinUI Start resolver capture callback"
     );
@@ -285,7 +285,7 @@ unsafe extern "C" fn finalize_resolver_capture(
   finalize_data: *mut std::ffi::c_void,
   _finalize_hint: *mut std::ffi::c_void,
 ) {
-  if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+  if dynwinrt::diagnostics::catch_ffi_unwind(|| {
     if !finalize_data.is_null() {
       let capture = unsafe { Box::from_raw(finalize_data.cast::<ResolverCapture>()) };
       if !env.is_null() {
@@ -299,8 +299,8 @@ unsafe extern "C" fn finalize_resolver_capture(
         }
       }
     }
-  }))
-  .is_err()
+  })
+  .is_none()
   {
     dynwinrt::diagnostics::stderr_ln!(
       "[dynwinrt] panic in scheduled WinUI Start resolver finalizer"
@@ -650,7 +650,7 @@ fn env_can_run_scheduled_start(env: napi::sys::napi_env) -> bool {
 }
 
 unsafe extern "C" fn run_scheduled_start(handle: *mut UvAsyncHandle) {
-  if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+  if dynwinrt::diagnostics::catch_ffi_unwind(|| {
     let Some(functions) = UV_FUNCTIONS.get() else {
       dynwinrt::diagnostics::stderr_ln!(
         "[dynwinrt] scheduled WinUI Start lost its libuv function table"
@@ -706,22 +706,22 @@ unsafe extern "C" fn run_scheduled_start(handle: *mut UvAsyncHandle) {
       }
     }
     settle_start_promise(invocation.env, invocation.promise, result);
-  }))
-  .is_err()
+  })
+  .is_none()
   {
     dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in scheduled WinUI Start callback");
   }
 }
 
 unsafe extern "C" fn close_scheduled_start(handle: *mut UvHandle) {
-  if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+  if dynwinrt::diagnostics::catch_ffi_unwind(|| {
     let state =
       SCHEDULED_STARTS.with(|scheduled| scheduled.borrow_mut().remove(&(handle as usize)));
     if let Some(state) = state {
       unsafe { dealloc(handle.cast(), state.layout) };
     }
-  }))
-  .is_err()
+  })
+  .is_none()
   {
     dynwinrt::diagnostics::stderr_ln!("[dynwinrt] panic in scheduled WinUI Start close callback");
   }

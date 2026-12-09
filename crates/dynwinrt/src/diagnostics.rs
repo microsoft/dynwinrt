@@ -1,27 +1,105 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Internal infallible stderr diagnostics shared with the native language bindings.
+//! Internal infallible stderr diagnostics and FFI unwind guards shared with the
+//! native language bindings.
 //!
-//! Calling `eprintln!` in an FFI callback, `Drop`, or `catch_unwind` recovery
-//! path panics with `failed printing to stderr` when `stderr` is closed,
-//! redirected to a broken pipe, or `INVALID_HANDLE_VALUE` (common in GUI hosts
-//! such as Electron, `pythonw`, or PyInstaller `--noconsole`). Across an
-//! `extern "system"` / `extern "C"` boundary, that panic hits
-//! `panic_cannot_unwind` and aborts the host process with `0xc0000409`.
+//! On Windows, Rust's `std::io::stderr()` silently discards writes when
+//! `GetStdHandle(STD_ERROR_HANDLE)` is `NULL` or `INVALID_HANDLE_VALUE`, but
+//! writing to a broken pipe or a closed/invalidated OS handle (`EBADF` /
+//! `ERROR_BROKEN_PIPE` / `ERROR_INVALID_HANDLE`) returns an `io::Error` that
+//! causes `eprintln!` (`std::io::stdio::_eprint`) to panic with
+//! `failed printing to stderr`. Across an `extern "system"` / `extern "C"`
+//! boundary (or inside a `catch_unwind` recovery arm or `Drop`), that panic
+//! hits `panic_cannot_unwind` and aborts the host process with `0xc0000409`.
 
+use std::any::Any;
 use std::fmt::Arguments;
 use std::io::Write;
+use std::mem::ManuallyDrop;
+use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+fn discard_panic_payload(payload: Box<dyn Any + Send>) {
+    if let Err(nested) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+        std::mem::forget(nested);
+    }
+}
+
+/// Run `f` inside `catch_unwind` and safely consume any panic payload.
+///
+/// Raw `catch_unwind(...).is_err()` or `Err(_)` drops the caught
+/// `Box<dyn Any + Send>` payload *outside* the `catch_unwind` frame; if a
+/// custom `panic_any` payload panics during `Drop`, unwinding crosses the
+/// `extern` boundary and aborts with `0xc0000409`. This helper drops the
+/// caught payload inside a nested `catch_unwind` and forgets any nested drop
+/// panic payload so unwinding can never escape.
+pub fn catch_ffi_unwind<T, F: FnOnce() -> T>(f: F) -> Option<T> {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            discard_panic_payload(payload);
+            None
+        }
+    }
+}
+
+/// Drop `value` inside [`catch_ffi_unwind`], logging `diagnostic` to `stderr`
+/// via [`write_stderr_line`] if `T::drop` unwinds.
+pub fn drop_ffi_unwind<T>(value: T, diagnostic: &str) {
+    if catch_ffi_unwind(move || drop(value)).is_none() {
+        write_stderr_line(format_args!("{diagnostic}"));
+    }
+}
+
+/// Wrapper whose `Drop` implementation runs inside [`catch_ffi_unwind`] so
+/// foreign `extern "system"` / `extern "C"` release thunks (such as
+/// `windows-rs`-generated COM delegate `Release` stubs) never unwind if a
+/// captured closure or resource panics on drop.
+pub struct GuardedDrop<T> {
+    value: ManuallyDrop<T>,
+    diagnostic: &'static str,
+}
+
+impl<T> GuardedDrop<T> {
+    pub const fn new(value: T, diagnostic: &'static str) -> Self {
+        Self {
+            value: ManuallyDrop::new(value),
+            diagnostic,
+        }
+    }
+}
+
+impl<T> Deref for GuardedDrop<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl<T> DerefMut for GuardedDrop<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.value
+    }
+}
+
+impl<T> Drop for GuardedDrop<T> {
+    fn drop(&mut self) {
+        // Safety: `Drop::drop` runs at most once; `self.value` is never read again.
+        let value = unsafe { ManuallyDrop::take(&mut self.value) };
+        drop_ffi_unwind(value, self.diagnostic);
+    }
+}
+
 /// Write one diagnostic line to `stderr`, ignoring all I/O errors and catching
-/// any formatting or write panics so diagnostic logging can never unwind or
-/// abort the process.
+/// any formatting or write panics (including panicking custom panic payloads)
+/// so diagnostic logging can never unwind or abort the process.
 pub fn write_stderr_line(args: Arguments<'_>) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    let _ = catch_ffi_unwind(|| {
         let mut stderr = std::io::stderr().lock();
         let _ = writeln!(stderr, "{args}");
-    }));
+    });
 }
 
 #[doc(hidden)]
@@ -47,7 +125,9 @@ mod tests {
     use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     struct PanickingDisplay;
 
@@ -65,6 +145,34 @@ mod tests {
         }
     }
 
+    /// Custom panic payload whose `Drop` panics with another instance of itself.
+    struct RecursivePanickingPayload;
+
+    impl Drop for RecursivePanickingPayload {
+        fn drop(&mut self) {
+            std::panic::panic_any(RecursivePanickingPayload);
+        }
+    }
+
+    struct PanickingPayloadDisplay;
+
+    impl fmt::Display for PanickingPayloadDisplay {
+        fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            std::panic::panic_any(RecursivePanickingPayload);
+        }
+    }
+
+    struct SignaledPanickingDrop {
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for SignaledPanickingDrop {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+            std::panic::panic_any(RecursivePanickingPayload);
+        }
+    }
+
     struct SendUnknown(#[allow(dead_code)] windows_core::IUnknown);
     // Safety: test-only holder for our agile DynCompletedHandler / DynamicElementFactory
     // instances, accessed only on the single test thread.
@@ -74,6 +182,24 @@ mod tests {
     fn write_stderr_line_catches_panicking_display() {
         write_stderr_line(format_args!("before {}", PanickingDisplay));
         stderr_ln!("macro {}", PanickingDisplay);
+    }
+
+    #[test]
+    fn catch_ffi_unwind_and_write_stderr_line_survive_panicking_payload_drop() {
+        assert!(
+            catch_ffi_unwind(|| -> () { std::panic::panic_any(RecursivePanickingPayload) })
+                .is_none()
+        );
+        write_stderr_line(format_args!("payload {}", PanickingPayloadDisplay));
+        stderr_ln!("macro payload {}", PanickingPayloadDisplay);
+        drop_ffi_unwind(
+            RecursivePanickingPayload,
+            "[dynwinrt] test panicking drop payload",
+        );
+        drop(GuardedDrop::new(
+            RecursivePanickingPayload,
+            "[dynwinrt] test guarded panicking drop payload",
+        ));
     }
 
     #[test]
@@ -137,26 +263,34 @@ mod tests {
             "expected stderr write to fail on broken pipe"
         );
 
-        // 1. Direct diagnostic helper and macro survive broken stderr.
+        // 1. Direct diagnostic helper and macro survive broken stderr (including panicking payloads).
         write_stderr_line(format_args!("broken stderr line {}", 1));
         stderr_ln!("broken stderr macro {}", 2);
         stderr_ln!("broken stderr panicking display {}", PanickingDisplay);
+        stderr_ln!(
+            "broken stderr panicking payload display {}",
+            PanickingPayloadDisplay
+        );
 
         use core::ffi::c_void;
         use windows::Foundation::Uri;
         use windows::System::Threading::{ThreadPool, WorkItemHandler};
+        use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
         use windows_core::{GUID, HRESULT, IUnknown, Interface, h};
         use windows_future::{AsyncStatus, IAsyncInfo};
 
         const E_FAIL: HRESULT = HRESULT(0x80004005u32 as i32);
 
-        // 2. DynamicDelegate invoke panic and panicking Drop survive broken stderr.
+        // 2. DynamicDelegate invoke panic (with panicking payload) and panicking Drop survive broken stderr.
         {
             let iid = GUID::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
             let delegate = crate::delegate::create_delegate(
                 iid,
                 vec![],
-                Box::new(|_| panic!("DynamicDelegate invoke panic")),
+                Box::new(|_| std::panic::panic_any(RecursivePanickingPayload)),
             );
             #[repr(C)]
             struct Delegate0Vtbl {
@@ -181,7 +315,7 @@ mod tests {
             drop(release_delegate);
         }
 
-        // 3. SignatureDelegate invoke panic and panicking Drop survive broken stderr.
+        // 3. SignatureDelegate invoke panic (with panicking payload) and panicking Drop survive broken stderr.
         {
             let table = crate::MetadataTable::new();
             let iid = GUID::from_u128(0x2222_3333_4444_5555_6666_7777_8888_9999);
@@ -190,7 +324,7 @@ mod tests {
                 iid,
                 sig.clone(),
                 crate::delegate::DelegateThreadingPolicy::Agile,
-                Box::new(|_| panic!("SignatureDelegate invoke panic")),
+                Box::new(|_| std::panic::panic_any(RecursivePanickingPayload)),
             )
             .expect("create SignatureDelegate");
             #[repr(C)]
@@ -232,7 +366,7 @@ mod tests {
                 Arc::new(move |_status| {
                     // Drop the last external reference while inside invoke to verify self-pinning.
                     drop(holder_cb.lock().unwrap().take());
-                    panic!("DynCompletedHandler invoke panic");
+                    std::panic::panic_any(RecursivePanickingPayload);
                 }),
                 iid,
             );
@@ -253,10 +387,14 @@ mod tests {
             drop(release_handler);
         }
 
-        // 5. AsyncActionCompletedHandler invoke panic on a real WinRT IAsyncAction.
+        // 5. AsyncActionCompletedHandler invoke panic AND final Release drop of a panicking closure.
         {
             let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
             let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let action_handler_dropped = Arc::new(AtomicBool::new(false));
+            let drop_guard = SignaledPanickingDrop {
+                dropped: action_handler_dropped.clone(),
+            };
             let work = WorkItemHandler::new(move |_| {
                 let _ = gate_rx.recv();
                 Ok(())
@@ -270,18 +408,27 @@ mod tests {
             };
             let done_tx = Mutex::new(Some(done_tx));
             crate::dasync::register_completed_handler_for_test(&async_info, move |_status| {
+                let _ = &drop_guard;
                 if let Some(tx) = done_tx.lock().unwrap().take() {
                     let _ = tx.send(());
                 }
-                panic!("AsyncActionCompletedHandler invoke panic");
+                std::panic::panic_any(RecursivePanickingPayload);
             })
             .expect("register completed handler");
             let _ = gate_tx.send(());
             done_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(5))
                 .expect("AsyncActionCompletedHandler should have fired");
-            // Allow the completion callback unwind to settle before continuing.
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(async_info);
+            drop(action);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !action_handler_dropped.load(Ordering::SeqCst) {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for AsyncActionCompletedHandler final Release"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
 
         // 6. DynamicElementFactory get_element/recycle_element panics, self-pinning, and Drop.
@@ -304,7 +451,7 @@ mod tests {
             let factory = crate::element_factory::create_element_factory(
                 Box::new(move |_| {
                     drop(get_holder_cb.lock().unwrap().take());
-                    panic!("DynamicElementFactory get_element panic");
+                    std::panic::panic_any(RecursivePanickingPayload);
                 }),
                 Box::new(|_| HRESULT(0)),
             );
@@ -323,7 +470,7 @@ mod tests {
                 Box::new(|_| Err(E_FAIL)),
                 Box::new(move |_| {
                     drop(recycle_holder_cb.lock().unwrap().take());
-                    panic!("DynamicElementFactory recycle_element panic");
+                    std::panic::panic_any(RecursivePanickingPayload);
                 }),
             );
             let raw = factory.as_raw();
@@ -344,13 +491,121 @@ mod tests {
             drop(release_factory);
         }
 
+        // 7. DispatcherQueueHandler and shutdown TypedEventHandler invoke panics + final Release drops.
+        {
+            struct StaApartment;
+            impl Drop for StaApartment {
+                fn drop(&mut self) {
+                    unsafe { RoUninitialize() };
+                }
+            }
+
+            let pump_until = |mut done: Box<dyn FnMut() -> bool>| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !done() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out pumping DispatcherQueue messages"
+                    );
+                    let mut msg = MSG::default();
+                    for _ in 0..64 {
+                        if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                            break;
+                        }
+                        unsafe {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+
+            std::thread::spawn(move || {
+                unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.expect("RoInitialize STA");
+                let _apartment = StaApartment;
+                let mut queue = crate::SystemDispatcherQueue::ensure_for_current_thread()
+                    .expect("create SystemDispatcherQueue");
+
+                let starting_invoked = Arc::new(AtomicBool::new(false));
+                let completed_invoked = Arc::new(AtomicBool::new(false));
+                let starting_dropped = Arc::new(AtomicBool::new(false));
+                let completed_dropped = Arc::new(AtomicBool::new(false));
+                let starting_invoked_cb = starting_invoked.clone();
+                let completed_invoked_cb = completed_invoked.clone();
+                let starting_guard = SignaledPanickingDrop {
+                    dropped: starting_dropped.clone(),
+                };
+                let completed_guard = SignaledPanickingDrop {
+                    dropped: completed_dropped.clone(),
+                };
+                queue
+                    .observe_shutdown(
+                        move || {
+                            let _ = &starting_guard;
+                            starting_invoked_cb.store(true, Ordering::SeqCst);
+                            std::panic::panic_any(RecursivePanickingPayload);
+                        },
+                        move || {
+                            let _ = &completed_guard;
+                            completed_invoked_cb.store(true, Ordering::SeqCst);
+                            std::panic::panic_any(RecursivePanickingPayload);
+                        },
+                    )
+                    .expect("observe_shutdown");
+
+                let enqueued_invoked = Arc::new(AtomicBool::new(false));
+                let enqueued_dropped = Arc::new(AtomicBool::new(false));
+                let enqueued_invoked_cb = enqueued_invoked.clone();
+                let enqueued_guard = SignaledPanickingDrop {
+                    dropped: enqueued_dropped.clone(),
+                };
+                assert!(
+                    queue
+                        .handle()
+                        .try_enqueue(move || {
+                            let _ = &enqueued_guard;
+                            enqueued_invoked_cb.store(true, Ordering::SeqCst);
+                            std::panic::panic_any(RecursivePanickingPayload);
+                        })
+                        .expect("try_enqueue")
+                );
+
+                pump_until(Box::new({
+                    let invoked = enqueued_invoked.clone();
+                    let dropped = enqueued_dropped.clone();
+                    move || invoked.load(Ordering::SeqCst) && dropped.load(Ordering::SeqCst)
+                }));
+
+                assert!(queue.request_shutdown().expect("request_shutdown"));
+                pump_until(Box::new({
+                    let starting = starting_invoked.clone();
+                    let completed = completed_invoked.clone();
+                    move || starting.load(Ordering::SeqCst) && completed.load(Ordering::SeqCst)
+                }));
+                drop(queue);
+                pump_until(Box::new({
+                    let starting = starting_dropped.clone();
+                    let completed = completed_dropped.clone();
+                    move || starting.load(Ordering::SeqCst) && completed.load(Ordering::SeqCst)
+                }));
+            })
+            .join()
+            .expect("DispatcherQueue broken-stderr STA thread panicked");
+        }
+
         // Write completion marker to stdout (not stderr).
         let _ = writeln!(std::io::stdout(), "broken-stderr-ok");
     }
 
     // -----------------------------------------------------------------------
-    // Structural guard: scan non-test production Rust code across runtime
-    // crates to enforce zero raw print!/println!/eprint!/eprintln! macros.
+    // Lightweight supplementary structural guard: walks each runtime crate's
+    // production module graph from `src/lib.rs` to catch raw stdout/stderr
+    // print macros (`print!`, `println!`, `eprint!`, `eprintln!`) during
+    // ordinary `cargo test`. This complements—rather than replaces—the
+    // compiler-enforced `#![cfg_attr(not(test), deny(clippy::print_stderr,
+    // clippy::print_stdout))]` lint on `dynwinrt`, `jswinrt_rs`, and
+    // `dynwinrt-py`, and is intentionally not a full Rust parser.
     // -----------------------------------------------------------------------
 
     #[derive(Debug, PartialEq, Eq)]
@@ -784,6 +1039,34 @@ mod tests {
         tokens.len()
     }
 
+    /// Returns `Some(end_index)` if tokens starting at `i` are an inner
+    /// `#![cfg(test)]` or `#![cfg(all(test, ...))]` attribute.
+    fn match_inner_cfg_test_attr(tokens: &[Token], i: usize) -> Option<usize> {
+        if tokens.get(i)?.kind != TokenKind::Punct('#')
+            || tokens.get(i + 1)?.kind != TokenKind::Punct('!')
+            || tokens.get(i + 2)?.kind != TokenKind::Punct('[')
+        {
+            return None;
+        }
+        let close = find_matching(tokens, i + 2, '[', ']')?;
+        let inner = &tokens[i + 3..close];
+        if inner.len() < 4 {
+            return None;
+        }
+        if inner[0].kind != TokenKind::Ident("cfg".into())
+            || inner[1].kind != TokenKind::Punct('(')
+            || inner[inner.len() - 1].kind != TokenKind::Punct(')')
+        {
+            return None;
+        }
+        let pred = &inner[2..inner.len() - 1];
+        if is_test_only_cfg_predicate(pred) {
+            Some(close + 1)
+        } else {
+            None
+        }
+    }
+
     fn scan_production_source(source: &str) -> (Vec<(usize, String)>, Vec<ChildMod>) {
         let tokens = tokenize_rust(source);
         let mut violations = Vec::new();
@@ -793,6 +1076,9 @@ mod tests {
         let mut i = 0;
 
         while i < tokens.len() {
+            if brace_depth == 0 && match_inner_cfg_test_attr(&tokens, i).is_some() {
+                return (Vec::new(), Vec::new());
+            }
             if let Some(after_attr) = match_cfg_test_attr(&tokens, i) {
                 pending_path = None;
                 i = skip_cfg_test_item(&tokens, after_attr);
@@ -956,6 +1242,16 @@ mod tests {
                 explicit_path: Some("custom_mod.rs".into()),
             }]
         );
+
+        let inner_cfg_test = r##"
+            #![cfg(test)]
+            fn helper() {
+                eprintln!("allowed in inner cfg(test) module");
+            }
+        "##;
+        let (inner_violations, inner_mods) = scan_production_source(inner_cfg_test);
+        assert!(inner_violations.is_empty());
+        assert!(inner_mods.is_empty());
     }
 
     #[test]
