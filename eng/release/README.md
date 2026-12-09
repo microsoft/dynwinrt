@@ -47,6 +47,38 @@ The release job's 1ES SBOM validation remains enabled. Local configuration
 tests check the staging and publication paths; hosted 1ES execution is needed
 to verify SBOM generation and validation.
 
+## Single-direction release flow
+
+Tag pushes (`v*`) drive a single-direction, fully authenticated handoff from
+GitHub Actions to Azure Pipelines:
+
+1. **GitHub Actions (`.github/workflows/python-release.yml`)** builds and tests
+   all 16 x64 and ARM64 Python wheels (using native `windows-latest` and
+   `windows-11-vs2026-arm` runners), verifies the complete wheel set in
+   `assemble-release`, and publishes the GitHub Release atomically with
+   `GITHUB_TOKEN` without waiting for Azure Pipelines: it creates a `--draft`
+   release with `eng/release/RELEASE_NOTES.md`, uploads all 16 wheels with
+   `--clobber`, verifies all 16 uploaded wheel assets against the tagged commit,
+   and then flips the release to published (`--draft=false`). Reruns reuse the
+   existing release after verifying `targetCommitish`, refresh only the 16
+   `.whl` assets, and leave any `.tgz` assets untouched.
+2. **Azure Pipelines (`.pipelines/release.yml`)** runs strictly downstream with
+   no unauthenticated `api.github.com` polling:
+   - `Build` compiles the x64/ARM64 npm packages and stages `RELEASE_NOTES.md`
+     into the `release-notes` pipeline artifact.
+   - `Collect_Python` verifies locally via git that tag `v$(version)` resolves
+     to `$(Build.SourceVersion)`, then downloads the published wheels through
+     authenticated `DownloadGitHubRelease@0` (`github-service-connection`) with
+     bounded retries and verifies the full 16-wheel set via
+     `verify_python_release.py release-set` before publishing `python-packages`.
+   - `Release_GitHub` (`dependsOn: [Build, Collect_Python]`) edits the GitHub
+     Release via `GitHubRelease@1` (`action: 'edit'`,
+     `assetUploadMode: 'replace'`) to attach the `.tgz` tarballs, apply the
+     staged `RELEASE_NOTES.md` artifact, and append the changelog while
+     preserving all 16 Python wheels.
+   - `Release_Npm` and `Release_PyPI` publish the npm and PyPI packages via
+     `EsrpRelease@11` once `Build` and `Collect_Python` succeed.
+
 ## Python setup
 
 In `.pipelines/release.yml`, `Collect_Python` sets the approved package mirror

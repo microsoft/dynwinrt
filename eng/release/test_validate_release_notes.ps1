@@ -374,8 +374,8 @@ Write-Output "SCRIPT_ROOT_PROBE_OK"
         -Pipeline $wrongProducerJob -Notes $validNotes -CreateNotes $true `
         -ExpectedMessage "*Build job must publish exactly one release-notes*"
     $missingBuildDependency = $validPipeline.Replace(
-        "        - Build${newline}        - Wait_Python",
-        "        - Wait_Python"
+        "        - Build${newline}        - Collect_Python",
+        "        - Collect_Python"
     )
     Assert-ValidationFails -Name "release stage missing Build dependency" `
         -Pipeline $missingBuildDependency -Notes $validNotes -CreateNotes $true `

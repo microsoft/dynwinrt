@@ -940,11 +940,30 @@ class WorkflowTests(unittest.TestCase):
 
 
 class ReleasePipelineTests(unittest.TestCase):
+    @staticmethod
+    def load_release_pipeline():
+        raw = (ROOT / ".pipelines" / "release.yml").read_text(encoding="utf-8")
+        return raw, yaml.safe_load(raw)
+
+    @staticmethod
+    def all_stages(pipeline):
+        stages = []
+        for entry in pipeline["extends"]["parameters"]["stages"]:
+            if "stage" in entry:
+                stages.append(entry)
+            else:
+                for conditional in entry.values():
+                    stages.extend(conditional)
+        return stages
+
+    @staticmethod
+    def stage_dependencies(stage):
+        deps = stage.get("dependsOn", [])
+        return [deps] if isinstance(deps, str) else list(deps)
+
     def test_python_setup_uses_approved_package_index(self):
-        pipeline = yaml.safe_load(
-            (ROOT / ".pipelines" / "release.yml").read_text(encoding="utf-8")
-        )
-        collect = next(stage for stage in pipeline["extends"]["parameters"]["stages"]
+        _, pipeline = self.load_release_pipeline()
+        collect = next(stage for stage in self.all_stages(pipeline)
                        if stage.get("stage") == "Collect_Python")
         job = next(job for job in collect["jobs"] if job["job"] == "collect_python")
         setup = [step for step in job["steps"] if step.get("task") == "UsePythonVersion@0"]
@@ -956,23 +975,455 @@ class ReleasePipelineTests(unittest.TestCase):
         )
 
     def test_esrp_publishers_use_node20_task_version(self):
-        pipeline = yaml.safe_load(
-            (ROOT / ".pipelines" / "release.yml").read_text(encoding="utf-8")
-        )
+        _, pipeline = self.load_release_pipeline()
         publishers = []
-        for entry in pipeline["extends"]["parameters"]["stages"]:
-            stages = ([entry] if "stage" in entry else
-                      [stage for conditional in entry.values() for stage in conditional])
-            for stage in stages:
-                for job in stage["jobs"]:
-                    for step in job["steps"]:
-                        if step.get("task", "").startswith("EsrpRelease@"):
-                            publishers.append((job["job"], step["task"]))
+        for stage in self.all_stages(pipeline):
+            for job in stage["jobs"]:
+                for step in job["steps"]:
+                    if step.get("task", "").startswith("EsrpRelease@"):
+                        publishers.append((job["job"], step["task"]))
         self.assertCountEqual(publishers, [
             ("publish_npm", "EsrpRelease@11"),
             ("publish_python_runtime", "EsrpRelease@11"),
             ("publish_python_codegen", "EsrpRelease@11"),
         ])
+
+    def test_no_unauthenticated_github_api_calls_or_wait_loops(self):
+        raw_ado, pipeline = self.load_release_pipeline()
+        self.assertNotIn("api.github.com", raw_ado)
+        self.assertNotIn("Invoke-RestMethod", raw_ado)
+        stage_names = [stage["stage"] for stage in self.all_stages(pipeline)]
+        self.assertNotIn("Wait_Python", stage_names)
+
+        gha = yaml.safe_load(
+            (ROOT / ".github" / "workflows" / "python-release.yml").read_text(encoding="utf-8")
+        )
+        release_steps = gha["jobs"]["github-release"]["steps"]
+        release_commands = "\n".join(step.get("run", "") for step in release_steps)
+        self.assertNotIn("Waiting for the JavaScript release", release_commands)
+        self.assertNotIn("Start-Sleep", release_commands)
+
+    def test_ado_release_pipeline_single_direction_and_authenticated(self):
+        _, pipeline = self.load_release_pipeline()
+        stages = {stage["stage"]: stage for stage in self.all_stages(pipeline)}
+        self.assertEqual(
+            set(stages),
+            {"Build", "Collect_Python", "Release_GitHub", "Release_Npm", "Release_PyPI"},
+        )
+        self.assertEqual(self.stage_dependencies(stages["Collect_Python"]), ["Build"])
+        self.assertEqual(self.stage_dependencies(stages["Release_GitHub"]), ["Build", "Collect_Python"])
+        self.assertEqual(self.stage_dependencies(stages["Release_Npm"]), ["Build", "Collect_Python"])
+        self.assertEqual(
+            self.stage_dependencies(stages["Release_PyPI"]),
+            ["Build", "Collect_Python", "Release_Npm"],
+        )
+
+        # Collect_Python: tag verification, Python setup, bounded authenticated download loop, final verify, publish
+        collect = stages["Collect_Python"]
+        self.assertEqual(collect["variables"]["WheelsReady"], "false")
+        collect_job, = collect["jobs"]
+        self.assertEqual(collect_job["job"], "collect_python")
+        self.assertGreaterEqual(collect_job.get("timeoutInMinutes", 0), 90)
+        steps = collect_job["steps"]
+
+        checkout_step = steps[0]
+        self.assertEqual(checkout_step.get("checkout"), "self")
+        self.assertIs(checkout_step.get("fetchTags"), True)
+
+        tag_verify_index, tag_verify_step = next(
+            (idx, step) for idx, step in enumerate(steps)
+            if step.get("displayName") == "Verify release tag commit"
+        )
+        self.assertIn("git rev-parse --verify", tag_verify_step["inputs"]["script"])
+        self.assertIn("refs/tags/${tag}^{commit}", tag_verify_step["inputs"]["script"])
+        self.assertIn("$(Build.SourceVersion)", tag_verify_step["inputs"]["script"])
+
+        python_setup_index = next(
+            idx for idx, step in enumerate(steps)
+            if step.get("task") == "UsePythonVersion@0"
+        )
+        loop_index, loop_entry = next(
+            (idx, step) for idx, step in enumerate(steps)
+            if any(key.startswith("${{ each ") for key in step)
+        )
+        final_verify_index, final_verify_step = next(
+            (idx, step) for idx, step in enumerate(steps)
+            if step.get("displayName") == "Verify complete Python release set"
+        )
+        publish_index, publish_step = next(
+            (idx, step) for idx, step in enumerate(steps)
+            if step.get("task") == "1ES.PublishPipelineArtifact@1"
+        )
+        self.assertLess(tag_verify_index, python_setup_index)
+        self.assertLess(python_setup_index, loop_index)
+        self.assertLess(loop_index, final_verify_index)
+        self.assertLess(final_verify_index, publish_index)
+
+        (loop_key, loop_steps), = loop_entry.items()
+        split_match = re.search(r"split\('([^']+)',\s*','\)", loop_key)
+        self.assertIsNotNone(split_match, f"Unexpected retry loop expression: {loop_key}")
+        attempts = split_match.group(1).split(",")
+        self.assertEqual(attempts, [str(n) for n in range(1, 16)])
+
+        download_step, = [
+            step for step in loop_steps if step.get("task") == "DownloadGitHubRelease@0"
+        ]
+        self.assertEqual(
+            download_step.get("condition"),
+            "and(succeeded(), ne(variables['WheelsReady'], 'true'))",
+        )
+        self.assertEqual(download_step.get("continueOnError"), "${{ ne(attempt, '15') }}")
+        self.assertEqual(download_step["inputs"], {
+            "connection": "github-service-connection",
+            "userRepository": "microsoft/dynwinrt",
+            "defaultVersionType": "specificTag",
+            "version": "v$(version)",
+            "itemPattern": "*.whl",
+            "downloadPath": "$(Pipeline.Workspace)/python-packages",
+        })
+
+        prepare_step, = [
+            step for step in loop_steps
+            if "Prepare Python download directory" in step.get("displayName", "")
+        ]
+        self.assertEqual(
+            prepare_step.get("condition"),
+            "and(succeeded(), ne(variables['WheelsReady'], 'true'))",
+        )
+        self.assertIn("Remove-Item", prepare_step["inputs"]["script"])
+
+        check_step, = [
+            step for step in loop_steps
+            if "Check downloaded Python wheels" in step.get("displayName", "")
+        ]
+        self.assertEqual(
+            check_step.get("condition"),
+            "and(succeeded(), ne(variables['WheelsReady'], 'true'))",
+        )
+        check_script = check_step["inputs"]["script"]
+        self.assertIn("verify_python_release.py release-set", check_script)
+        self.assertIn("##vso[task.setvariable variable=WheelsReady]true", check_script)
+        self.assertIn("Start-Sleep -Seconds 240", check_script)
+        self.assertIn("'15'", check_script)
+
+        final_script = final_verify_step["inputs"]["script"]
+        self.assertIn("$(WheelsReady)", final_script)
+        self.assertIn("verify_python_release.py release-set", final_script)
+        self.assertEqual(publish_step["inputs"]["artifactName"], "python-packages")
+        self.assertEqual(publish_step["inputs"]["targetPath"], "$(Pipeline.Workspace)/python-packages")
+
+        # Release_GitHub: edit existing release with assetUploadMode: replace to preserve Python wheels
+        gh_job, = stages["Release_GitHub"]["jobs"]
+        self.assertEqual(gh_job["templateContext"]["type"], "releaseJob")
+        self.assertIs(gh_job["templateContext"]["isProduction"], True)
+        self.assertFalse(any("checkout" in step for step in gh_job["steps"]))
+        gh_task, = [step for step in gh_job["steps"] if step.get("task") == "GitHubRelease@1"]
+        self.assertEqual(gh_task["inputs"], {
+            "gitHubConnection": "github-service-connection",
+            "repositoryName": "microsoft/dynwinrt",
+            "action": "edit",
+            "target": "$(Build.SourceVersion)",
+            "tagSource": "userSpecifiedTag",
+            "tag": "v$(version)",
+            "title": "v$(version)",
+            "releaseNotesSource": "filePath",
+            "releaseNotesFilePath": "$(Pipeline.Workspace)/release-notes/RELEASE_NOTES.md",
+            "assets": "$(Pipeline.Workspace)/npm-packages/*.tgz",
+            "assetUploadMode": "replace",
+            "isDraft": False,
+            "isPreRelease": "$(isPrerelease)",
+            "addChangeLog": True,
+        })
+
+    def test_collect_python_tag_verification_under_windows_powershell(self):
+        _, pipeline = self.load_release_pipeline()
+        collect = next(stage for stage in self.all_stages(pipeline)
+                       if stage.get("stage") == "Collect_Python")
+        step, = [
+            step for step in collect["jobs"][0]["steps"]
+            if step.get("displayName") == "Verify release tag commit"
+        ]
+        script_template = step["inputs"]["script"]
+        shell = (
+            str(Path(os.environ.get("SystemRoot", r"C:\Windows"))
+                / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+            if os.name == "nt" else "pwsh"
+        )
+        with tempfile.TemporaryDirectory(prefix="dynwinrt-ci-ado-tag-") as directory:
+            repo = Path(directory) / "repo"
+            repo.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+            git("init", "--quiet")
+            git("config", "user.name", "CI test")
+            git("config", "user.email", "ci@example.invalid")
+            (repo / "file.txt").write_text("v1\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "--quiet", "-m", "first")
+            commit1 = git("rev-parse", "HEAD")
+            git("tag", "v0.1.0-preview.26")
+            (repo / "file.txt").write_text("v2\n", encoding="utf-8")
+            git("commit", "--quiet", "-am", "second")
+            commit2 = git("rev-parse", "HEAD")
+            git("tag", "-a", "v0.1.0", "-m", "annotated tag")
+
+            def run_case(version, source_version, checkout_ref):
+                git("checkout", "--quiet", checkout_ref)
+                rendered = (
+                    script_template
+                    .replace("$(version)", version)
+                    .replace("$(Build.SourceVersion)", source_version)
+                )
+                script_path = Path(directory) / "verify_tag.ps1"
+                script_path.write_text(rendered, encoding="utf-8")
+                return subprocess.run(
+                    [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                     "-File", str(script_path)],
+                    cwd=repo, text=True, encoding="utf-8", capture_output=True,
+                )
+
+            ok_light = run_case("0.1.0-preview.26", commit1, commit1)
+            self.assertEqual(ok_light.returncode, 0, ok_light.stdout + ok_light.stderr)
+
+            ok_annotated = run_case("0.1.0", commit2, commit2)
+            self.assertEqual(ok_annotated.returncode, 0, ok_annotated.stdout + ok_annotated.stderr)
+
+            bad_mismatch = run_case("0.1.0-preview.26", commit2, commit2)
+            self.assertNotEqual(bad_mismatch.returncode, 0)
+            self.assertIn("resolves to", bad_mismatch.stdout + bad_mismatch.stderr)
+
+            bad_missing = run_case("9.9.9", commit2, commit2)
+            self.assertNotEqual(bad_missing.returncode, 0)
+            self.assertIn("Failed to resolve tag", bad_missing.stdout + bad_missing.stderr)
+
+    def test_python_release_github_release_publishes_atomically(self):
+        workflow = yaml.safe_load(
+            (ROOT / ".github" / "workflows" / "python-release.yml").read_text(encoding="utf-8")
+        )
+        job = workflow["jobs"]["github-release"]
+        self.assertEqual(job["if"], "github.event_name == 'push' && github.ref_type == 'tag'")
+        self.assertEqual(job["needs"], ["validate", "assemble-release"])
+        self.assertEqual(job["permissions"], {"contents": "write"})
+        checkout_steps = [
+            step for step in job["steps"]
+            if step.get("uses", "").startswith("actions/checkout@")
+        ]
+        self.assertEqual(len(checkout_steps), 1)
+        self.assertEqual(
+            checkout_steps[0]["uses"],
+            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        )
+        publish_step, = [
+            step for step in job["steps"]
+            if step.get("name") == "Publish Python wheels to GitHub release atomically"
+        ]
+        self.assertEqual(publish_step["shell"], "pwsh")
+        step_script = publish_step["run"]
+
+        fake_gh_py = (
+            "import json, os, pathlib, sys\n"
+            "state_path = pathlib.Path(os.environ['FAKE_GH_STATE'])\n"
+            "state = json.loads(state_path.read_text(encoding='utf-8'))\n"
+            "args = sys.argv[1:]\n"
+            "state['calls'].append(args)\n"
+            "def save():\n"
+            "    state_path.write_text(json.dumps(state), encoding='utf-8')\n"
+            "if args[:2] == ['release', 'view']:\n"
+            "    if state.get('view_error'):\n"
+            "        save()\n"
+            "        print(state['view_error'], file=sys.stderr)\n"
+            "        sys.exit(1)\n"
+            "    if state['release'] is None:\n"
+            "        save()\n"
+            "        print('release not found', file=sys.stderr)\n"
+            "        sys.exit(1)\n"
+            "    save()\n"
+            "    print(json.dumps(state['release']))\n"
+            "    sys.exit(0)\n"
+            "if args[:2] == ['release', 'create']:\n"
+            "    assert state['release'] is None, 'release already exists'\n"
+            "    tag = args[2]\n"
+            "    target = args[args.index('--target') + 1]\n"
+            "    notes_file = args[args.index('--notes-file') + 1]\n"
+            "    assert pathlib.Path(notes_file).is_file()\n"
+            "    state['release'] = {\n"
+            "        'tagName': tag,\n"
+            "        'targetCommitish': target,\n"
+            "        'isDraft': '--draft' in args,\n"
+            "        'isPrerelease': '--prerelease' in args,\n"
+            "        'assets': [],\n"
+            "    }\n"
+            "    save()\n"
+            "    sys.exit(0)\n"
+            "if args[:2] == ['release', 'upload']:\n"
+            "    assert state['release'] is not None, 'cannot upload without release'\n"
+            "    assert '--clobber' in args\n"
+            "    files = args[args.index('--clobber') + 1:]\n"
+            "    drop = set(state.get('drop_uploaded_assets', []))\n"
+            "    assets = {a['name']: a for a in state['release']['assets']}\n"
+            "    for f in files:\n"
+            "        name = pathlib.Path(f).name\n"
+            "        if name in drop:\n"
+            "            continue\n"
+            "        assets[name] = {'name': name, 'state': 'uploaded'}\n"
+            "    state['release']['assets'] = list(assets.values())\n"
+            "    save()\n"
+            "    sys.exit(0)\n"
+            "if args[:2] == ['release', 'edit']:\n"
+            "    assert state['release'] is not None, 'cannot edit without release'\n"
+            "    if '--draft=false' in args:\n"
+            "        state['release']['isDraft'] = False\n"
+            "    if '--prerelease=true' in args:\n"
+            "        state['release']['isPrerelease'] = True\n"
+            "    elif '--prerelease=false' in args:\n"
+            "        state['release']['isPrerelease'] = False\n"
+            "    save()\n"
+            "    sys.exit(0)\n"
+            "raise SystemExit(f'Unexpected gh args: {args}')\n"
+        )
+
+        with tempfile.TemporaryDirectory(prefix="dynwinrt-ci-gh-release-") as directory:
+            root = Path(directory)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "fake_gh.py").write_text(fake_gh_py, encoding="utf-8")
+            (bin_dir / "gh.cmd").write_text(
+                f'@"{sys.executable}" "{bin_dir / "fake_gh.py"}" %*\r\n',
+                encoding="utf-8",
+            )
+            script_path = root / "publish.ps1"
+            script_path.write_text(step_script, encoding="utf-8")
+
+            repo = root / "repo"
+            repo.mkdir()
+            notes = repo / "eng" / "release" / "RELEASE_NOTES.md"
+            notes.parent.mkdir(parents=True)
+            notes.write_text("## Release notes\n", encoding="utf-8")
+            for idx in range(14):
+                p = repo / "dist" / "runtime" / f"dynwinrt-0.1.0-cp{311 + (idx % 5)}-abi{idx}-win_amd64.whl"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"wheel")
+            for arch in ("win_amd64", "win_arm64"):
+                p = repo / "dist" / "codegen" / f"dynwinrt_codegen-0.1.0-py3-none-{arch}.whl"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"wheel")
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+            git("init", "--quiet")
+            git("config", "user.name", "CI test")
+            git("config", "user.email", "ci@example.invalid")
+            git("add", "eng/release/RELEASE_NOTES.md")
+            git("commit", "--quiet", "-m", "release")
+            sha = git("rev-parse", "HEAD")
+            git("tag", "v0.1.0-preview.26")
+            git("tag", "v0.1.0")
+
+            def run_publish(version, initial_state):
+                state_path = root / "gh_state.json"
+                state_path.write_text(json.dumps(initial_state), encoding="utf-8")
+                env = {
+                    **os.environ,
+                    "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                    "FAKE_GH_STATE": str(state_path),
+                    "GH_TOKEN": "test-token",
+                    "GH_REPO": "microsoft/dynwinrt",
+                    "TAG": f"v{version}",
+                    "VERSION": version,
+                    "COMMIT_SHA": sha,
+                }
+                result = subprocess.run(
+                    ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script_path)],
+                    cwd=repo, env=env, text=True, encoding="utf-8", capture_output=True,
+                )
+                return result, json.loads(state_path.read_text(encoding="utf-8"))
+
+            # 1. Fresh prerelease publishes atomically: create --draft -> upload -> verify -> edit --draft=false
+            res, state = run_publish("0.1.0-preview.26", {"release": None, "calls": []})
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual([c[:2] for c in state["calls"]], [
+                ["release", "view"],
+                ["release", "create"],
+                ["release", "upload"],
+                ["release", "view"],
+                ["release", "edit"],
+            ])
+            create_args = state["calls"][1]
+            self.assertIn("--draft", create_args)
+            self.assertIn("--verify-tag", create_args)
+            self.assertIn("--prerelease", create_args)
+            self.assertFalse(state["release"]["isDraft"])
+            self.assertTrue(state["release"]["isPrerelease"])
+            self.assertEqual(len(state["release"]["assets"]), 16)
+
+            # 2. Fresh stable release omits --prerelease on create and passes --prerelease=false on edit
+            res, state = run_publish("0.1.0", {"release": None, "calls": []})
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertNotIn("--prerelease", state["calls"][1])
+            self.assertIn("--prerelease=false", state["calls"][4])
+            self.assertFalse(state["release"]["isDraft"])
+            self.assertFalse(state["release"]["isPrerelease"])
+
+            # 3. Idempotent rerun preserves existing .tgz assets and does not recreate or overwrite notes
+            existing_release = {
+                "tagName": "v0.1.0-preview.26",
+                "targetCommitish": sha,
+                "isDraft": False,
+                "isPrerelease": True,
+                "assets": [
+                    {"name": "microsoft-dynwinrt-0.1.0-preview.26.tgz", "state": "uploaded"},
+                    {"name": "microsoft-dynwinrt-codegen-0.1.0-preview.26.tgz", "state": "uploaded"},
+                ],
+            }
+            res, state = run_publish("0.1.0-preview.26", {"release": existing_release, "calls": []})
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual([c[:2] for c in state["calls"]], [
+                ["release", "view"],
+                ["release", "upload"],
+                ["release", "view"],
+                ["release", "edit"],
+            ])
+            edit_args = state["calls"][3]
+            self.assertNotIn("--notes", edit_args)
+            self.assertNotIn("--notes-file", edit_args)
+            asset_names = {a["name"] for a in state["release"]["assets"]}
+            self.assertIn("microsoft-dynwinrt-0.1.0-preview.26.tgz", asset_names)
+            self.assertIn("microsoft-dynwinrt-codegen-0.1.0-preview.26.tgz", asset_names)
+            self.assertEqual(len(asset_names), 18)
+
+            # 4. Mismatched targetCommitish fails closed before upload/edit
+            wrong_target = {
+                "tagName": "v0.1.0-preview.26",
+                "targetCommitish": "0" * 40,
+                "isDraft": True,
+                "isPrerelease": True,
+                "assets": [],
+            }
+            res, state = run_publish("0.1.0-preview.26", {"release": wrong_target, "calls": []})
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual([c[:2] for c in state["calls"]], [["release", "view"]])
+
+            # 5. Missing uploaded wheel prevents flipping draft -> published
+            res, state = run_publish("0.1.0-preview.26", {
+                "release": None,
+                "calls": [],
+                "drop_uploaded_assets": ["dynwinrt_codegen-0.1.0-py3-none-win_arm64.whl"],
+            })
+            self.assertNotEqual(res.returncode, 0)
+            self.assertTrue(state["release"]["isDraft"])
+            self.assertNotIn(["release", "edit"], [c[:2] for c in state["calls"]])
+
+            # 6. Non-not-found gh view error fails closed without attempting create
+            res, state = run_publish("0.1.0-preview.26", {
+                "release": None,
+                "calls": [],
+                "view_error": "HTTP 502: Bad Gateway",
+            })
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual([c[:2] for c in state["calls"]], [["release", "view"]])
 
 
 class NativeImportGateTests(unittest.TestCase):
