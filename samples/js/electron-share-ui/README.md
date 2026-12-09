@@ -4,12 +4,12 @@ This sample opens the Windows Share UI for an Electron `BrowserWindow`. It uses:
 
 - the standard `electron-vite` main/preload/renderer TypeScript project structure;
 - Classic COM `IDataTransferManagerInterop` to associate sharing with the Electron HWND;
-- `projectAs(raw, DataTransferManager)` to project the returned WinRT object; and
+- `DataTransferManager.from(raw)` to project the returned WinRT object; and
 - generated `DataRequested`, `DataPackage.properties.title`, and `DataPackage.setText()` APIs.
 
-The sample explicitly releases every owned native value. The raw COM result is released immediately after
-`projectAs`, temporary event objects are released after the request is populated, and the event subscription,
-projected manager, and interop object are released when the window closes.
+The sample deterministically releases every owned native value. The raw COM result is released immediately after
+`DataTransferManager.from()`, temporary event objects are released through `withProjectedLifetimeScope` and
+`releaseProjected`, and the event subscription, projected manager, and interop object are released when the window closes.
 
 ## Run
 

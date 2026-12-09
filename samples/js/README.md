@@ -5,7 +5,7 @@ The application samples below use generated bindings and the
 
 | Sample                                                        | Demonstrates                                                 |
 | ------------------------------------------------------------- | ------------------------------------------------------------ |
-| [`winui-tic-tac-toe`](winui-tic-tac-toe/)                     | WinUI 3 XAML loading, `projectAs()`, events, and Mica        |
+| [`winui-tic-tac-toe`](winui-tic-tac-toe/)                     | WinUI 3 XAML loading, auto-projected controls, events, and Mica |
 | [`winui-tic-tac-toe-code-only`](winui-tic-tac-toe-code-only/) | Programmatic WinUI 3 controls, collections, events, and Mica |
 | [`windows-hello`](windows-hello/)                             | Electron, Windows Hello, and HWND-bound Classic COM interop  |
 | [`electron-share-ui`](electron-share-ui/)                     | Electron Share UI with WinRT and Classic COM                 |

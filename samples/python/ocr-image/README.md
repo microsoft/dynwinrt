@@ -1,9 +1,10 @@
 # Python OCR image
 
 This sample reads an image with `Windows.Storage`, decodes it with
-`BitmapDecoder`, and recognizes its text with `Windows.Media.Ocr`. It explicitly
-projects the returned content-type stream to `IRandomAccessStream`, so the
-required interface IID is validated before decoding.
+`BitmapDecoder`, and recognizes its text with `Windows.Media.Ocr`. It passes the
+returned `IRandomAccessStreamWithContentType` directly to
+`BitmapDecoder.create_async()`, relying on generated sub-interface acceptance
+without manual `.as_interface(IRandomAccessStream)` casting.
 
 The default run creates a local PNG containing `DYNWINRT OCR 42`, so the sample
 does not require a camera, network access, or external image asset.

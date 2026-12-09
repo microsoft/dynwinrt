@@ -6,7 +6,6 @@ from pathlib import Path
 from generated.windows.graphics.imaging import BitmapDecoder
 from generated.windows.media.ocr import OcrEngine
 from generated.windows.storage import StorageFile
-from generated.windows.storage.streams import IRandomAccessStream
 
 
 def normalized_words(value: str) -> set[str]:
@@ -16,9 +15,7 @@ def normalized_words(value: str) -> set[str]:
 async def recognize(path: Path) -> str:
     file = await StorageFile.get_file_from_path_async(str(path.resolve()))
     with await file.open_read_async() as stream:
-        decoder = await BitmapDecoder.create_async(
-            stream.as_interface(IRandomAccessStream)
-        )
+        decoder = await BitmapDecoder.create_async(stream)
         bitmap = await decoder.get_software_bitmap_async()
 
         with bitmap:
