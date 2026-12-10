@@ -410,6 +410,27 @@ pub struct ProjectedComposableSupport {
     pub emit_dispose_method: bool,
 }
 
+#[derive(Clone)]
+pub struct ProjectedWritableProp {
+    pub name: String,
+    pub ts_type: String,
+    pub doc: Option<DocInfo>,
+}
+
+#[derive(Clone)]
+pub struct ProjectedWritableProps {
+    /// Allocated export name for the companion interface (e.g. `TextBlockWritableProps`).
+    pub name: String,
+    /// Optional generated base class companion type to extend (e.g. `FrameworkElementWritableProps`).
+    pub extends: Option<String>,
+    /// Property names inherited from `extends` that are shadowed on this class
+    /// (with a different setter type or hidden by a readonly/non-property member)
+    /// and therefore omitted from the base interface via `Omit<Base, ...>`.
+    pub omit_from_extends: Vec<String>,
+    /// Writable instance properties declared directly on this interface body.
+    pub props: Vec<ProjectedWritableProp>,
+}
+
 pub struct ProjectedClass {
     pub name: String,
     pub doc: Option<DocInfo>,
@@ -423,6 +444,9 @@ pub struct ProjectedClass {
     pub is_closable: bool,
     /// Composable subclassing and `[Overridable]` support (`None` for non-composable classes).
     pub composable: Option<ProjectedComposableSupport>,
+    /// Additive `.d.ts` companion interface describing writable instance properties
+    /// (`None` for static-only classes).
+    pub writable_props: Option<ProjectedWritableProps>,
 }
 
 pub struct DirectClosableDispose {
@@ -495,6 +519,11 @@ impl ProjectedFile {
             .iter()
             .flat_map(|iface| iface.implementation.exports.iter().cloned())
             .collect::<BTreeSet<_>>();
+        for class in &self.classes {
+            if let Some(ref writable_props) = class.writable_props {
+                exports.insert(writable_props.name.clone());
+            }
+        }
         for delegate in &self.delegates {
             exports.extend(
                 delegate

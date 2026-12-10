@@ -886,6 +886,27 @@ widened delegate/raw union overload followed by the clean plain-callback
 overload so both inline contextual typing and `Parameters<Obj['onEvent']>` work
 strictly.
 
+### Writable property companion types (`.d.ts`)
+
+Every non-static-only generated WinRT runtime class emits an additive,
+zero-runtime-cost TypeScript interface `<ClassName>WritableProps` in its `.d.ts`
+module and re-exports it as `export type { <ClassName>WritableProps }` from the
+root `index.d.ts` barrel:
+
+- Contains only **writable instance properties** (excluding readonly properties
+  and static properties), marked optional (`prop?: SetterType`) using the exact
+  setter parameter type (`WinRtAutoBoxable` for `Object` setters, nullable
+  `IReference<T>` unions, `IBuffer | Uint8Array`, etc.).
+- Derived classes extend their nearest generated ancestor's companion interface
+  (`export interface TextBlockWritableProps extends FrameworkElementWritableProps`),
+  using `Omit<BaseWritableProps, ...>` if a derived class shadows a base
+  property with a different type or readonly getter. Classes with no own
+  writable properties emit an empty interface (`export interface UriWritableProps {}`
+  or `extends BaseWritableProps {}`) so generic prop-extraction helpers work
+  uniformly.
+- Static-only utility classes (`PropertyValue`, `CryptographicBuffer`, etc.) do
+  not emit `*WritableProps`, and generated `.js` / `.mjs` files are unchanged.
+
 ### Creating WinRT collections
 
 Generated methods accept JavaScript arrays for `IVector<T>`, `IVectorView<T>`

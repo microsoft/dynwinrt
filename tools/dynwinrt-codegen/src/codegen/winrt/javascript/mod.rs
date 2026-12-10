@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use self::ir::ProjectedFile;
 use super::shared::implementation_symbols::{
-    HelperOwner, allocate_helpers, allocate_single_owner_helpers,
+    HelperOwner, allocate_helpers, allocate_single_owner_helpers, class_writable_props_helper,
 };
 pub use super::shared::implementation_symbols::{ImplementationHelper, interface_helpers};
 use super::shared::structs::{collect_used_structs_from_class, collect_used_structs_from_iface};
@@ -110,6 +110,25 @@ pub fn resolve_dependencies_with_structs_session(
             extra
         },
     )
+}
+
+/// Returns true when a WinRT runtime class can represent instances (as opposed
+/// to static-only utility classes or unusable synthetic stubs) and therefore
+/// emits an additive `<ClassName>WritableProps` companion type in `.d.ts`.
+pub fn class_emits_writable_props(class: &ClassMeta) -> bool {
+    let has_default_iid = class
+        .default_interface
+        .as_ref()
+        .is_some_and(|di| !di.iid.is_empty());
+    has_default_iid || !class.required_interfaces.is_empty() || !class.factory_interfaces.is_empty()
+}
+
+pub fn class_implementation_helper_records(class: &ClassMeta) -> Vec<ImplementationHelper> {
+    if class_emits_writable_props(class) {
+        vec![class_writable_props_helper(&class.name)]
+    } else {
+        Vec::new()
+    }
 }
 
 pub fn implementation_helper_records(interface: &InterfaceMeta) -> Vec<ImplementationHelper> {
@@ -611,6 +630,44 @@ impl JavaScriptProjectionContext {
                 |helper| helper.name.clone(),
             )
     }
+
+    pub(crate) fn writable_props_helper_name(&self, class: &ClassMeta) -> Option<String> {
+        if !class_emits_writable_props(class) {
+            return None;
+        }
+        let native = self.metadata_type_name(&class.namespace, &class.name);
+        let identity =
+            JavaScriptTypeIdentity::new(&class.namespace, native, JavaScriptTypeKind::Class);
+        Some(
+            self.implementation_helpers(&identity)
+                .iter()
+                .find(|helper| helper.key == "writable-props")
+                .map_or_else(
+                    || {
+                        let owner = HelperOwner {
+                            identity: identity.to_inventory_line(),
+                            projected_name: class.name.clone(),
+                            qualified_name: disambiguated_projected_name(&identity),
+                            helpers: vec![class_writable_props_helper(&class.name)],
+                        };
+                        allocate_single_owner_helpers(
+                            owner,
+                            &self.layout.lowercase_projected_names,
+                            implementation_reserved_symbols(std::slice::from_ref(class), &[]),
+                            true,
+                        )
+                        .into_iter()
+                        .find(|helper| helper.key == "writable-props")
+                        .map_or_else(
+                            || format!("{}WritableProps", class.name),
+                            |helper| helper.name,
+                        )
+                    },
+                    |helper| helper.name.clone(),
+                ),
+        )
+    }
+
     pub fn runtime_import_name(&self) -> &str {
         &self.runtime_import_name
     }

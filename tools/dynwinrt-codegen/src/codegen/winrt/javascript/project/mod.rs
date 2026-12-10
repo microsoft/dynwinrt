@@ -1797,6 +1797,15 @@ pub fn project_class(
     };
 
     let doc = build_doc_info(class.doc.as_deref(), class.deprecated.as_deref(), None, &[]);
+    let writable_props =
+        context
+            .writable_props_helper_name(class)
+            .map(|name| ProjectedWritableProps {
+                name,
+                extends: None,
+                omit_from_extends: Vec::new(),
+                props: extract_writable_props(&members),
+            });
 
     ProjectedFile {
         name: class.name.clone(),
@@ -1814,12 +1823,141 @@ pub fn project_class(
             static_accessors,
             is_closable,
             composable,
+            writable_props,
         }],
         enums: vec![],
         ifaces: vec![],
         delegates: vec![],
         needs_unwrap_helper: needs_unwrap,
         needs_activation_factory: class.has_default_constructor,
+    }
+}
+
+fn extract_writable_props(members: &[ProjectedMember]) -> Vec<ProjectedWritableProp> {
+    let mut seen = HashSet::new();
+    members
+        .iter()
+        .filter_map(|member| {
+            let ProjectedMember::Property(prop) = member else {
+                return None;
+            };
+            if prop.is_static || prop.setter_line.is_none() || !seen.insert(prop.name.clone()) {
+                return None;
+            }
+            let ts_type = prop
+                .setter_ts_type
+                .as_ref()
+                .unwrap_or(&prop.ts_type)
+                .clone();
+            let doc = prop.doc.as_ref().and_then(|d| {
+                (d.summary.is_some() || d.deprecated.is_some()).then(|| DocInfo {
+                    summary: d.summary.clone(),
+                    deprecated: d.deprecated.clone(),
+                    returns: None,
+                    params: vec![],
+                })
+            });
+            Some(ProjectedWritableProp {
+                name: prop.name.clone(),
+                ts_type,
+                doc,
+            })
+        })
+        .collect()
+}
+
+/// Link `ProjectedWritableProps` across a batch of projected runtime classes so
+/// derived classes extend their nearest generated ancestor's `*WritableProps`
+/// interface instead of duplicating inherited writable properties.
+///
+/// Only ancestors present in the same batch are extended, guaranteeing identical
+/// `known_types` and setter type projections so `extends` never triggers TS2430.
+/// Any base property shadowed on a derived class with a different setter type or
+/// hidden by a readonly/non-property member is omitted via `Omit<Base, ...>`.
+pub fn link_writable_props_inheritance(
+    context: &JavaScriptProjectionContext,
+    classes: &[&ClassMeta],
+    files: &mut [ProjectedFile],
+) {
+    debug_assert_eq!(classes.len(), files.len());
+    let mut by_projected_name: HashMap<
+        String,
+        (String, std::collections::BTreeMap<String, String>),
+    > = HashMap::with_capacity(files.len());
+    for file in files.iter() {
+        let Some(class) = file.classes.first() else {
+            continue;
+        };
+        let Some(ref wp) = class.writable_props else {
+            continue;
+        };
+        let prop_map = wp
+            .props
+            .iter()
+            .map(|p| (p.name.clone(), p.ts_type.clone()))
+            .collect();
+        by_projected_name.insert(class.name.clone(), (wp.name.clone(), prop_map));
+    }
+
+    for (meta, file) in classes.iter().zip(files.iter_mut()) {
+        let Some(class) = file.classes.first_mut() else {
+            continue;
+        };
+        let Some(ref mut wp) = class.writable_props else {
+            continue;
+        };
+        let resolved_ancestor = if !meta.ancestor_classes.is_empty() {
+            meta.ancestor_classes.iter().find_map(|ancestor| {
+                let projected = context.projected_name(
+                    &ancestor.namespace,
+                    &ancestor.name,
+                    super::JavaScriptTypeKind::Class,
+                );
+                (projected != class.name && by_projected_name.contains_key(&projected))
+                    .then_some(projected)
+            })
+        } else {
+            meta.base_class.as_ref().and_then(|base| {
+                if base.name != class.name && by_projected_name.contains_key(&base.name) {
+                    Some(base.name.clone())
+                } else {
+                    let projected = context.projected_name(
+                        &base.namespace,
+                        &base.name,
+                        super::JavaScriptTypeKind::Class,
+                    );
+                    (projected != class.name && by_projected_name.contains_key(&projected))
+                        .then_some(projected)
+                }
+            })
+        };
+        let Some(ancestor_proj) = resolved_ancestor else {
+            continue;
+        };
+        let (base_wp_name, base_props) = &by_projected_name[&ancestor_proj];
+        let own_prop_map: HashMap<&str, &str> = wp
+            .props
+            .iter()
+            .map(|p| (p.name.as_str(), p.ts_type.as_str()))
+            .collect();
+        let mut omit_from_extends = Vec::new();
+        for (base_prop, base_type) in base_props {
+            if own_prop_map.get(base_prop.as_str()).copied() != Some(base_type.as_str()) {
+                omit_from_extends.push(base_prop.clone());
+            }
+        }
+        wp.props.retain(|prop| {
+            base_props.get(&prop.name).map(String::as_str) != Some(prop.ts_type.as_str())
+        });
+        wp.extends = Some(base_wp_name.clone());
+        wp.omit_from_extends = omit_from_extends;
+        file.imports.push(ProjectedImport {
+            symbols: vec![base_wp_name.clone()],
+            from: format!("./{}.js", ancestor_proj),
+            runtime_only: false,
+            dts_only: true,
+            is_runtime_package: false,
+        });
     }
 }
 
