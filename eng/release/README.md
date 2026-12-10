@@ -47,6 +47,49 @@ The release job's 1ES SBOM validation remains enabled. Local configuration
 tests check the staging and publication paths; hosted 1ES execution is needed
 to verify SBOM generation and validation.
 
+## Single-direction release flow
+
+Tag pushes (`v*`, assumed immutable once pushed) drive a single-direction,
+fully authenticated handoff from GitHub Actions to Azure Pipelines:
+
+1. **GitHub Actions (`.github/workflows/python-release.yml`)** builds and tests
+   all 16 x64 and ARM64 Python wheels (using native `windows-latest` and
+   `windows-11-vs2026-arm` runners), verifies the complete wheel set in
+   `assemble-release`, and publishes the GitHub Release with `GITHUB_TOKEN`
+   without waiting for Azure Pipelines. Initial publication is atomic with
+   respect to downstream REST tag lookups: it creates a `--draft` release with
+   `eng/release/RELEASE_NOTES.md`, uploads all 16 wheels with `--clobber`,
+   verifies every `.whl` asset's state, size, and SHA-256 digest against the
+   tagged commit, and then flips the release to published (`--draft=false`).
+   Reruns on an existing draft repair it with `--clobber` before publishing.
+   Reruns on an already-published release verify `targetCommitish`, sizes, and
+   SHA-256 digests without `--clobber`: if all 16 wheels match, the step is a
+   strict no-op (preserving `.tgz` assets and release notes untouched); if only
+   a subset is missing and all existing `.whl` assets match, it uploads only
+   the missing wheels without `--clobber`; if any existing `.whl` asset is
+   unexpected, incomplete, or mismatched, it fails closed without mutating the
+   published release.
+2. **Azure Pipelines (`.pipelines/release.yml`)** runs strictly downstream with
+   no unauthenticated `api.github.com` polling:
+   - `Build` checks out the tagged commit (`fetchDepth: 0`, `fetchTags: true`),
+     compiles the x64/ARM64 npm packages, stages `RELEASE_NOTES.md` into the
+     `release-notes` pipeline artifact, and computes the merged ancestor stable
+     release tag pattern (`changeLogCompareToReleaseTag`) so `GitHubRelease@1`
+     compares against the true previous stable release rather than comparing a
+     newly published stable release against itself.
+   - `Collect_Python` verifies locally via git that tag `v$(version)` resolves
+     to `$(Build.SourceVersion)`, then downloads the published wheels through
+     authenticated `DownloadGitHubRelease@0` (`github-service-connection`) with
+     bounded retries and verifies the full 16-wheel set via
+     `verify_python_release.py release-set` before publishing `python-packages`.
+   - `Release_GitHub` (`dependsOn: [Build, Collect_Python]`) edits the GitHub
+     Release via `GitHubRelease@1` (`action: 'edit'`,
+     `assetUploadMode: 'replace'`, `changeLogCompareToRelease: 'lastNonDraftReleaseByTag'`)
+     to attach the `.tgz` tarballs, apply the staged `RELEASE_NOTES.md`
+     artifact, and append the changelog while preserving all 16 Python wheels.
+   - `Release_Npm` and `Release_PyPI` publish the npm and PyPI packages via
+     `EsrpRelease@11` once `Build` and `Collect_Python` succeed.
+
 ## Python setup
 
 In `.pipelines/release.yml`, `Collect_Python` sets the approved package mirror
@@ -55,6 +98,15 @@ pip upgrade performed by the downloaded Python installer on a cold tool cache.
 The `--index-url` on the later wheel-verification command cannot configure the
 earlier setup task. `eng/ci/test_ci.py` checks the task's mirror configuration
 without installing Python or running a release.
+
+Both `Build` and `Collect_Python` also invoke
+`eng/release/configure_cargo_feed.ps1` with `SYSTEM_ACCESSTOKEN: $(System.AccessToken)`
+before `1ES.PublishPipelineArtifact@1`. Because `Collect_Python` checks out the
+Rust workspace, 1ES SBOM generation (`RustSbom`) invokes preinstalled
+`cargo.exe`; configuring the internal `dynwinrt-cargo` Azure Artifacts feed
+prevents a 30-minute timeout against `index.crates.io` under 1ES Network
+Isolation that would otherwise omit `_manifest` from `python-packages` and fail
+SBOM validation in `Release_PyPI`.
 
 ## ESRP task runner
 

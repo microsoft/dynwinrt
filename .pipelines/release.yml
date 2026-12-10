@@ -54,6 +54,7 @@ extends:
         steps:
           - checkout: self
             fetchDepth: 0
+            fetchTags: true
 
           - task: PowerShell@2
             displayName: Validate GitHub release notes
@@ -89,45 +90,8 @@ extends:
           - task: PowerShell@2
             displayName: Configure Cargo for Azure Artifacts feed
             inputs:
-              targetType: inline
-              script: |
-                $feedUrl = "sparse+https://pkgs.dev.azure.com/microsoft/pde-oss/_packaging/dynwinrt-cargo/Cargo/index/"
-
-                # Project-level config: registry + source replacement
-                New-Item -ItemType Directory -Path .cargo -Force | Out-Null
-                @"
-                [registries]
-                dynwinrt-cargo = { index = "$feedUrl" }
-
-                [source.crates-io]
-                replace-with = "dynwinrt-cargo"
-
-                [source.dynwinrt-cargo]
-                registry = "$feedUrl"
-                "@ | Set-Content .cargo/config.toml
-
-                # User-level config: credential providers.
-                # Omits cargo:wincred (its RPC stub crashes with `os error 1783`
-                # on some hosted ADO Windows images during the `cargo login`
-                # write path). cargo:token reads the credentials.toml written
-                # below, which is all CI needs.
-                $userConfig = "$env:USERPROFILE\.cargo\config.toml"
-                New-Item -ItemType Directory -Path "$env:USERPROFILE\.cargo" -Force | Out-Null
-                @"
-                [registry]
-                global-credential-providers = ["cargo:token"]
-                "@ | Set-Content $userConfig
-
-                # Write token directly to credentials.toml — bypasses the
-                # deprecated `cargo login <token>` stdin path entirely.
-                $token = "Basic " + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("PAT:$env:SYSTEM_ACCESSTOKEN"))
-                $credsPath = "$env:USERPROFILE\.cargo\credentials.toml"
-                @"
-                [registries.dynwinrt-cargo]
-                token = "$token"
-                "@ | Set-Content $credsPath
-
-                Write-Host "Configured Cargo feed with auth"
+              targetType: filePath
+              filePath: eng/release/configure_cargo_feed.ps1
             env:
               SYSTEM_ACCESSTOKEN: $(System.AccessToken)
 
@@ -206,9 +170,51 @@ extends:
                 $version = $tag -replace '^v', ''
                 $isPrerelease = if ($version -match '-') { 'true' } else { 'false' }
 
+                $headCommit = (& git rev-parse --verify HEAD)
+                if ($LASTEXITCODE -ne 0) {
+                  throw 'Failed to resolve HEAD commit for changelog comparison'
+                }
+                $headCommit = ($headCommit | Out-String).Trim()
+                $allMergedTags = @(& git tag --merged HEAD --list 'v*' --sort=-creatordate)
+                if ($LASTEXITCODE -ne 0) {
+                  throw 'Failed to enumerate merged release tags for changelog comparison'
+                }
+                $stableAncestorTags = @()
+                foreach ($candidate in $allMergedTags) {
+                  if (-not $candidate -or $candidate -ceq $tag -or $candidate -notmatch '^v[0-9]' -or $candidate -match '-') {
+                    continue
+                  }
+                  $candidateCommit = (& git rev-parse --verify "refs/tags/${candidate}^{commit}")
+                  if ($LASTEXITCODE -ne 0) {
+                    throw "Failed to resolve merged release tag '$candidate'"
+                  }
+                  $candidateCommit = ($candidateCommit | Out-String).Trim()
+                  if ($candidateCommit -ceq $headCommit) {
+                    continue
+                  }
+                  $stableAncestorTags += $candidate
+                  if ($stableAncestorTags.Count -ge 20) {
+                    break
+                  }
+                }
+                if ($stableAncestorTags.Count -gt 0) {
+                  $escapedStableTags = @(
+                    $stableAncestorTags | ForEach-Object { [regex]::Replace($_, '[.*+?^${}()|[\]\\]', '\$&') }
+                  )
+                  $changeLogCompareToReleaseTag = if ($escapedStableTags.Count -eq 1) {
+                    $escapedStableTags[0]
+                  } else {
+                    "(?:$($escapedStableTags -join '|'))"
+                  }
+                } else {
+                  # Matches no tag so GitHubRelease@1 falls back to the initial commit instead of comparing a new stable release against itself.
+                  $changeLogCompareToReleaseTag = '(?!x)x'
+                }
+
                 Write-Host "Publishing version: $version"
                 echo "##vso[task.setvariable variable=version;isOutput=true]$version"
                 echo "##vso[task.setvariable variable=isPrerelease;isOutput=true]$isPrerelease"
+                echo "##vso[task.setvariable variable=changeLogCompareToReleaseTag;isOutput=true]$changeLogCompareToReleaseTag"
 
                 # Update package.json versions
                 $jsPackage = Get-Content "bindings/js/package.json" | ConvertFrom-Json
@@ -264,94 +270,176 @@ extends:
               targetPath: '$(Build.ArtifactStagingDirectory)/release-notes'
               artifactName: release-notes
 
-    - stage: Wait_Python
-      displayName: Wait for tested Python wheels
+    - stage: Collect_Python
+      displayName: Collect tested Python wheels
       dependsOn: Build
       variables:
         version: $[ stageDependencies.Build.Build.outputs['SetMeta.version'] ]
+        WheelsReady: 'false'
       jobs:
-      - job: wait_python
+      - job: collect_python
+        timeoutInMinutes: 90
         pool:
           name: Azure-Pipelines-1ESPT-ExDShared
           image: windows-latest
           os: windows
           hostArchitecture: amd64
-        displayName: Require successful Python release assembly
+        displayName: Collect Python release artifacts
         steps:
-          - checkout: none
+          - checkout: self
+            fetchTags: true
+
           - task: PowerShell@2
-            displayName: Wait for GitHub ARM64 and x64 validation
+            displayName: Verify release tag commit
             inputs:
               targetType: inline
               script: |
                 $ErrorActionPreference = 'Stop'
-                $runsUri = "https://api.github.com/repos/microsoft/dynwinrt/actions/workflows/python-release.yml/runs?event=push&head_sha=$(Build.SourceVersion)&per_page=20"
-                $headers = @{
-                  Accept = 'application/vnd.github+json'
-                  'User-Agent' = 'microsoft-dynwinrt-ado-release'
-                  'X-GitHub-Api-Version' = '2022-11-28'
+                $tag = 'v$(version)'
+                $expectedCommit = '$(Build.SourceVersion)'
+                $ErrorActionPreference = 'Continue'
+                $tagCommit = & git rev-parse --verify "refs/tags/${tag}^{commit}" 2>&1
+                $tagExitCode = $LASTEXITCODE
+                $headCommit = & git rev-parse --verify HEAD 2>&1
+                $headExitCode = $LASTEXITCODE
+                $ErrorActionPreference = 'Stop'
+                if ($tagExitCode -ne 0) {
+                  throw "Failed to resolve tag '$tag' locally: $(($tagCommit | Out-String).Trim())"
                 }
-                function Invoke-GitHubApi([string]$Uri) {
-                  for ($requestAttempt = 1; $requestAttempt -le 3; $requestAttempt++) {
-                    try {
-                      return (Invoke-RestMethod -Uri $Uri -Headers $headers)
-                    } catch {
-                      if ($requestAttempt -eq 3) { throw }
-                      Write-Warning "GitHub API request failed; retrying: $($_.Exception.Message)"
-                      Start-Sleep -Seconds (10 * $requestAttempt)
-                    }
-                  }
+                $tagCommit = ($tagCommit | Out-String).Trim()
+                if ($tagCommit -cne $expectedCommit) {
+                  throw "Tag '$tag' resolves to '$tagCommit', expected '$expectedCommit'"
                 }
-                $run = $null
-                for ($attempt = 1; $attempt -le 10; $attempt++) {
-                  $runs = Invoke-GitHubApi $runsUri
-                  $matches = @($runs.workflow_runs |
-                    Where-Object head_branch -EQ "v$(version)")
-                  if ($matches.Count -gt 1) {
-                    throw "Expected one Python tag workflow, found $($matches.Count)"
-                  }
-                  if ($matches.Count -eq 1) {
-                    $run = $matches[0]
-                    break
-                  }
-                  Write-Host "Waiting for the Python tag workflow (attempt $attempt/10)..."
-                  Start-Sleep -Seconds 30
+                if ($headExitCode -ne 0) {
+                  throw "Failed to resolve HEAD commit: $(($headCommit | Out-String).Trim())"
                 }
-                if (-not $run) {
-                  throw 'The Python tag workflow did not start within 5 minutes'
+                $headCommit = ($headCommit | Out-String).Trim()
+                if ($headCommit -cne $expectedCommit) {
+                  throw "Checked-out HEAD '$headCommit' does not match expected commit '$expectedCommit'"
                 }
+                Write-Host "Verified tag $tag resolves to $expectedCommit"
 
-                $ready = $false
-                for ($attempt = 1; $attempt -le 60; $attempt++) {
-                  $jobs = Invoke-GitHubApi "$($run.jobs_url)?per_page=100"
-                  $assembly = @($jobs.jobs | Where-Object name -EQ 'assemble-release')
-                  if ($assembly.Count -eq 1 -and $assembly[0].status -eq 'completed') {
-                    if ($assembly[0].conclusion -ne 'success') {
-                      throw "Python release assembly concluded '$($assembly[0].conclusion)'"
+          - task: UsePythonVersion@0
+            displayName: Setup Python 3.12
+            inputs:
+              versionSpec: '3.12'
+            env:
+              PIP_INDEX_URL: https://packagefeedproxy.microsoft.io/pypi/simple/
+
+          - task: PowerShell@2
+            displayName: Install Python release verification dependencies
+            inputs:
+              targetType: inline
+              script: |
+                $ErrorActionPreference = 'Stop'
+                python -m pip install `
+                  --disable-pip-version-check `
+                  --index-url https://packagefeedproxy.microsoft.io/pypi/simple/ `
+                  "packaging>=24,<27" --quiet
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          - ${{ each attempt in split('1,2,3,4,5,6,7,8,9,10,11,12,13,14,15', ',') }}:
+            - task: PowerShell@2
+              displayName: Prepare Python download directory (attempt ${{ attempt }}/15)
+              condition: and(succeeded(), ne(variables['WheelsReady'], 'true'))
+              inputs:
+                targetType: inline
+                script: |
+                  $ErrorActionPreference = 'Stop'
+                  $downloadDir = '$(Pipeline.Workspace)/python-packages'
+                  if (Test-Path -LiteralPath $downloadDir) {
+                    Remove-Item -LiteralPath $downloadDir -Recurse -Force
+                  }
+                  New-Item -ItemType Directory -Path $downloadDir -Force | Out-Null
+
+            - task: DownloadGitHubRelease@0
+              displayName: Download tested Python wheels (attempt ${{ attempt }}/15)
+              condition: and(succeeded(), ne(variables['WheelsReady'], 'true'))
+              continueOnError: ${{ ne(attempt, '15') }}
+              inputs:
+                connection: 'github-service-connection'
+                userRepository: 'microsoft/dynwinrt'
+                defaultVersionType: 'specificTag'
+                version: 'v$(version)'
+                itemPattern: '*.whl'
+                downloadPath: '$(Pipeline.Workspace)/python-packages'
+
+            - task: PowerShell@2
+              displayName: Check downloaded Python wheels (attempt ${{ attempt }}/15)
+              condition: and(succeeded(), ne(variables['WheelsReady'], 'true'))
+              inputs:
+                targetType: inline
+                script: |
+                  $ErrorActionPreference = 'Stop'
+                  $downloadDir = '$(Pipeline.Workspace)/python-packages'
+                  $wheels = @(Get-ChildItem -LiteralPath $downloadDir -Filter '*.whl' -File -Recurse -ErrorAction SilentlyContinue)
+                  if ($wheels.Count -eq 16) {
+                    $previousErrorAction = $ErrorActionPreference
+                    $ErrorActionPreference = 'Continue'
+                    $verifyOutput = & python eng\release\python\verify_python_release.py release-set `
+                      --directory $downloadDir `
+                      --version "$(version)" 2>&1
+                    $verifyExitCode = $LASTEXITCODE
+                    $ErrorActionPreference = $previousErrorAction
+                    if ($verifyExitCode -eq 0) {
+                      $verifyOutput | ForEach-Object { Write-Host $_ }
+                      Write-Host "##vso[task.setvariable variable=WheelsReady]true"
+                      Write-Host "Complete verified Python wheel set ready on attempt ${{ attempt }}/15"
+                      exit 0
                     }
-                    $ready = $true
-                    break
+                    Write-Warning "Downloaded 16 wheels on attempt ${{ attempt }}/15, but release-set verification failed: $(($verifyOutput | Out-String).Trim())"
+                  } else {
+                    Write-Host "Python release wheels not ready on attempt ${{ attempt }}/15 ($($wheels.Count)/16 wheels found)."
                   }
-                  if ($run.status -eq 'completed' -and $run.conclusion -ne 'success') {
-                    throw "Python tag workflow concluded '$($run.conclusion)'"
+                  if ('${{ attempt }}' -eq '15') {
+                    throw "The complete tested Python wheel set for v$(version) was not available after 15 attempts"
                   }
-                  Write-Host "Waiting for Python release assembly (attempt $attempt/60)..."
-                  Start-Sleep -Seconds 60
+                  Write-Host "Waiting 240 seconds before retry..."
+                  Start-Sleep -Seconds 240
+
+          - task: PowerShell@2
+            displayName: Verify complete Python release set
+            inputs:
+              targetType: inline
+              script: |
+                $ErrorActionPreference = 'Stop'
+                if ('$(WheelsReady)' -cne 'true') {
+                  throw "Python release wheels were not marked ready for v$(version)"
                 }
-                if (-not $ready) {
-                  throw 'Python release assembly did not pass within 60 minutes'
-                }
+                python eng\release\python\verify_python_release.py release-set `
+                  --directory "$(Pipeline.Workspace)/python-packages" `
+                  --version "$(version)"
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # 1ES PublishPipelineArtifact@1 triggers Generate SBoM Manifest (RustSbom),
+          # which runs cargo.exe against the checked-out Rust workspace. Configure
+          # dynwinrt-cargo so RustSbom does not time out against index.crates.io
+          # under 1ES Network Isolation and omit _manifest from python-packages.
+          - task: PowerShell@2
+            displayName: Configure Cargo for Azure Artifacts feed
+            inputs:
+              targetType: filePath
+              filePath: eng/release/configure_cargo_feed.ps1
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
+          - task: 1ES.PublishPipelineArtifact@1
+            displayName: Upload verified Python packages
+            inputs:
+              targetPath: '$(Pipeline.Workspace)/python-packages'
+              artifactName: python-packages
 
     - stage: Release_GitHub
-      displayName: Create GitHub Release
+      displayName: Update GitHub Release
       dependsOn:
         - Build
-        - Wait_Python
+        - Collect_Python
       variables:
         version: $[ stageDependencies.Build.Build.outputs['SetMeta.version'] ]
         isPrerelease: $[ stageDependencies.Build.Build.outputs['SetMeta.isPrerelease'] ]
+        changeLogCompareToReleaseTag: $[ stageDependencies.Build.Build.outputs['SetMeta.changeLogCompareToReleaseTag'] ]
       jobs:
-      - job: create_github_release
+      - job: publish_github_release
         pool:
           name: Azure-Pipelines-1ESPT-ExDShared
           image: windows-latest
@@ -370,11 +458,11 @@ extends:
             targetPath: $(Pipeline.Workspace)/release-notes
         steps:
           - task: GitHubRelease@1
-            displayName: Create GitHub Release
+            displayName: Update GitHub Release
             inputs:
               gitHubConnection: 'github-service-connection'
               repositoryName: 'microsoft/dynwinrt'
-              action: 'create'
+              action: 'edit'
               target: '$(Build.SourceVersion)'
               tagSource: 'userSpecifiedTag'
               tag: 'v$(version)'
@@ -382,108 +470,12 @@ extends:
               releaseNotesSource: 'filePath'
               releaseNotesFilePath: '$(Pipeline.Workspace)/release-notes/RELEASE_NOTES.md'
               assets: '$(Pipeline.Workspace)/npm-packages/*.tgz'
+              assetUploadMode: 'replace'
               isDraft: false
               isPreRelease: $(isPrerelease)
+              changeLogCompareToRelease: 'lastNonDraftReleaseByTag'
+              changeLogCompareToReleaseTag: '$(changeLogCompareToReleaseTag)'
               addChangeLog: true
-
-    - stage: Collect_Python
-      displayName: Collect tested Python wheels
-      dependsOn:
-        - Build
-        - Release_GitHub
-      variables:
-        version: $[ stageDependencies.Build.Build.outputs['SetMeta.version'] ]
-      jobs:
-      - job: collect_python
-        pool:
-          name: Azure-Pipelines-1ESPT-ExDShared
-          image: windows-latest
-          os: windows
-          hostArchitecture: amd64
-        displayName: Collect Python release artifacts
-        steps:
-          - checkout: self
-
-          - task: PowerShell@2
-            displayName: Wait for tested Python wheels
-            inputs:
-              targetType: inline
-              script: |
-                $ErrorActionPreference = 'Stop'
-                $uri = "https://api.github.com/repos/microsoft/dynwinrt/releases/tags/v$(version)"
-                $headers = @{
-                  Accept = 'application/vnd.github+json'
-                  'User-Agent' = 'microsoft-dynwinrt-ado-release'
-                  'X-GitHub-Api-Version' = '2022-11-28'
-                }
-                function Invoke-GitHubApi([string]$Uri) {
-                  for ($requestAttempt = 1; $requestAttempt -le 3; $requestAttempt++) {
-                    try {
-                      return (Invoke-RestMethod -Uri $Uri -Headers $headers)
-                    } catch {
-                      if ($requestAttempt -eq 3) { throw }
-                      Write-Warning "GitHub API request failed; retrying: $($_.Exception.Message)"
-                      Start-Sleep -Seconds (10 * $requestAttempt)
-                    }
-                  }
-                }
-                $ready = $false
-                for ($attempt = 1; $attempt -le 120; $attempt++) {
-                  $release = Invoke-GitHubApi $uri
-                  if ($release.target_commitish -ne '$(Build.SourceVersion)') {
-                    throw "GitHub release target '$($release.target_commitish)' does not match $(Build.SourceVersion)"
-                  }
-                  $wheels = @($release.assets | Where-Object name -Like '*.whl')
-                  if ($wheels.Count -eq 16) {
-                    $ready = $true
-                    break
-                  }
-                  if ($wheels.Count -gt 16) {
-                    throw "Expected 16 Python wheel assets, found $($wheels.Count)"
-                  }
-                  Write-Host "Waiting for Python release wheels ($($wheels.Count)/16, attempt $attempt/120)..."
-                  Start-Sleep -Seconds 30
-                }
-                if (-not $ready) {
-                  throw 'The complete tested Python wheel set was not attached within 60 minutes'
-                }
-
-          - task: DownloadGitHubRelease@0
-            displayName: Download tested Python wheels
-            inputs:
-              connection: 'github-service-connection'
-              userRepository: 'microsoft/dynwinrt'
-              defaultVersionType: 'specificTag'
-              version: 'v$(version)'
-              itemPattern: '*.whl'
-              downloadPath: '$(Pipeline.Workspace)/python-packages'
-
-          - task: UsePythonVersion@0
-            displayName: Setup Python 3.12
-            inputs:
-              versionSpec: '3.12'
-            env:
-              PIP_INDEX_URL: https://packagefeedproxy.microsoft.io/pypi/simple/
-
-          - task: PowerShell@2
-            displayName: Verify complete Python release set
-            inputs:
-              targetType: inline
-              script: |
-                python -m pip install `
-                  --index-url https://packagefeedproxy.microsoft.io/pypi/simple/ `
-                  "packaging>=24,<27" --quiet
-                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                python eng\release\python\verify_python_release.py release-set `
-                  --directory "$(Pipeline.Workspace)/python-packages" `
-                  --version "$(version)"
-                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          - task: 1ES.PublishPipelineArtifact@1
-            displayName: Upload verified Python packages
-            inputs:
-              targetPath: '$(Pipeline.Workspace)/python-packages'
-              artifactName: python-packages
 
     - ${{ if eq(parameters.DoEsrp, 'true') }}:
       - stage: Release_Npm
