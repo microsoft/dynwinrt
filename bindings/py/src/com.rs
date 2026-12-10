@@ -8,10 +8,11 @@
 //! WinRT↔COM `IUnknown` bridge, and `PyCapsule` interop (`to_capsule` / `from_capsule`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 use std::thread::{self, ThreadId};
+use std::time::Instant;
 
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::ffi;
@@ -26,8 +27,10 @@ use crate::com_input::{
     parse_usize,
 };
 use crate::com_value::{
-    ComOwner, DynComValue, ForeignComDropQueue, current_thread_foreign_drops,
+    ComOwner, DynComValue, FOREIGN_DROP_DRAIN_TIMEOUT, ForeignComDropQueue, PyOutputContract,
+    current_thread_foreign_drops, current_tracked_live_handles, decrement_tracked_handle,
     drain_com_apartment_values, drain_foreign_com_drops, enqueue_foreign_com_drop,
+    has_pending_apartment_values, increment_tracked_handle, wait_for_foreign_com_drops,
 };
 use crate::errors::{map_dynwinrt_error, map_windows_error};
 use crate::runtime::{
@@ -50,9 +53,24 @@ fn consumed_sentinel_ptr() -> *mut c_void {
         .cast::<c_void>()
 }
 
-static CAPSULE_MUTATION_LOCK: Mutex<()> = Mutex::new(());
-static FOREIGN_ADOPTING: LazyLock<Mutex<HashSet<usize>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+#[derive(Default)]
+struct ForeignCapsuleState {
+    readers: usize,
+    adopting: bool,
+}
+
+struct CapsuleRegistry {
+    foreign: HashMap<usize, ForeignCapsuleState>,
+}
+
+/// Global lock serializing PyCapsule header mutations and foreign capsule
+/// reader/writer reservation. Strict lock hierarchy everywhere:
+/// `CAPSULE_REGISTRY` -> `ComCapsuleContext::inner` -> `ForeignComDropQueue::inner`.
+static CAPSULE_REGISTRY: LazyLock<Mutex<CapsuleRegistry>> = LazyLock::new(|| {
+    Mutex::new(CapsuleRegistry {
+        foreign: HashMap::new(),
+    })
+});
 
 thread_local! {
     static MANUAL_COM_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -60,10 +78,36 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
+fn has_pending_apartment_capsules() -> bool {
+    COM_APARTMENT_CAPSULES
+        .try_with(|list| list.try_borrow().is_ok_and(|entries| !entries.is_empty()))
+        .unwrap_or(false)
+}
+
 pub(crate) fn drain_all_com_apartment_state(py: Python<'_>) -> PyResult<()> {
-    drain_com_apartment_capsules(py)?;
-    drain_com_apartment_values(py)?;
-    Ok(())
+    let deadline = Instant::now() + FOREIGN_DROP_DRAIN_TIMEOUT;
+    for _ in 0..1024 {
+        drain_com_apartment_capsules(py)?;
+        drain_com_apartment_values(py)?;
+        drain_foreign_com_drops(Some(py));
+        if has_pending_apartment_capsules() || has_pending_apartment_values() {
+            continue;
+        }
+        if current_tracked_live_handles() == 0 {
+            return Ok(());
+        }
+        // All upgradeable strong refs have been released, yet tracked_live_handles > 0:
+        // a foreign thread dropped the last Arc strong count just before Weak::upgrade
+        // and is in Drop::drop on its way to enqueueing into ForeignComDropQueue.
+        if !wait_for_foreign_com_drops(py, deadline) {
+            return Err(PyRuntimeError::new_err(
+                "Timed out waiting for foreign-thread COM handle drop to arrive before CoUninitialize",
+            ));
+        }
+    }
+    Err(PyRuntimeError::new_err(
+        "COM apartment cleanup did not settle; retry on the owner thread.",
+    ))
 }
 
 // ======================================================================
@@ -299,13 +343,19 @@ fn uninitialize_com(py: Python<'_>) -> PyResult<()> {
             "uninitialize_com() cannot uninitialize the final COM apartment during a synchronous native callback",
         ));
     }
+    // Reserve the closing manual lease on the live cell before draining so any
+    // reentrant initialize_com() during teardown is preserved rather than lost.
+    MANUAL_COM_APARTMENT_DEPTH.with(|state| state.set(state.get() - 1));
     if total_managed_apartment_depth() == 1 {
-        drain_all_com_apartment_state(py)?;
-        drain_winrt_apartment_owners(py)?;
+        let drain_result =
+            drain_all_com_apartment_state(py).and_then(|()| drain_winrt_apartment_owners(py));
+        if let Err(err) = drain_result {
+            MANUAL_COM_APARTMENT_DEPTH.with(|state| state.set(state.get() + 1));
+            return Err(err);
+        }
     }
-    MANUAL_COM_APARTMENT_DEPTH.with(|depth| depth.set(manual_depth - 1));
     if let Err(err) = dynwinrt::com::co_uninitialize() {
-        MANUAL_COM_APARTMENT_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        MANUAL_COM_APARTMENT_DEPTH.with(|state| state.set(state.get() + 1));
         return Err(map_dynwinrt_error(err));
     }
     record_shared_apartment_leave();
@@ -401,9 +451,23 @@ pub struct DynComType {
     inner: Option<dynwinrt::com::Type>,
     kind_name: &'static str,
     supports_direct_return: bool,
+    output_contract: PyOutputContract,
 }
 
 impl DynComType {
+    fn new(
+        inner: dynwinrt::com::Type,
+        kind_name: &'static str,
+        supports_direct_return: bool,
+    ) -> Self {
+        Self {
+            inner: Some(inner),
+            kind_name,
+            supports_direct_return,
+            output_contract: PyOutputContract::Default,
+        }
+    }
+
     fn require_param_type(&self, context: &str) -> PyResult<dynwinrt::com::Type> {
         self.inner.clone().ok_or_else(|| {
             PyValueError::new_err(format!(
@@ -417,74 +481,42 @@ impl DynComType {
 impl DynComType {
     #[staticmethod]
     fn i8() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::winrt(TABLE.i8_type())),
-            kind_name: "i8",
-            supports_direct_return: true,
-        }
+        Self::new(dynwinrt::com::Type::winrt(TABLE.i8_type()), "i8", true)
     }
 
     #[staticmethod]
     fn u8() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::winrt(TABLE.u8_type())),
-            kind_name: "u8",
-            supports_direct_return: true,
-        }
+        Self::new(dynwinrt::com::Type::winrt(TABLE.u8_type()), "u8", true)
     }
 
     #[staticmethod]
     fn i16() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::winrt(TABLE.i16_type())),
-            kind_name: "i16",
-            supports_direct_return: true,
-        }
+        Self::new(dynwinrt::com::Type::winrt(TABLE.i16_type()), "i16", true)
     }
 
     #[staticmethod]
     fn u16() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::winrt(TABLE.u16_type())),
-            kind_name: "u16",
-            supports_direct_return: true,
-        }
+        Self::new(dynwinrt::com::Type::winrt(TABLE.u16_type()), "u16", true)
     }
 
     #[staticmethod]
     fn i32() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::winrt(TABLE.i32_type())),
-            kind_name: "i32",
-            supports_direct_return: true,
-        }
+        Self::new(dynwinrt::com::Type::winrt(TABLE.i32_type()), "i32", true)
     }
 
     #[staticmethod]
     fn u32() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::winrt(TABLE.u32_type())),
-            kind_name: "u32",
-            supports_direct_return: true,
-        }
+        Self::new(dynwinrt::com::Type::winrt(TABLE.u32_type()), "u32", true)
     }
 
     #[staticmethod]
     fn i64() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::winrt(TABLE.i64_type())),
-            kind_name: "i64",
-            supports_direct_return: true,
-        }
+        Self::new(dynwinrt::com::Type::winrt(TABLE.i64_type()), "i64", true)
     }
 
     #[staticmethod]
     fn u64() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::winrt(TABLE.u64_type())),
-            kind_name: "u64",
-            supports_direct_return: true,
-        }
+        Self::new(dynwinrt::com::Type::winrt(TABLE.u64_type()), "u64", true)
     }
 
     #[staticmethod]
@@ -493,11 +525,7 @@ impl DynComType {
         let handle = TABLE.i64_type();
         #[cfg(target_pointer_width = "32")]
         let handle = TABLE.i32_type();
-        Self {
-            inner: Some(dynwinrt::com::Type::winrt(handle)),
-            kind_name: "isize",
-            supports_direct_return: true,
-        }
+        Self::new(dynwinrt::com::Type::winrt(handle), "isize", true)
     }
 
     #[staticmethod]
@@ -506,179 +534,139 @@ impl DynComType {
         let handle = TABLE.u64_type();
         #[cfg(target_pointer_width = "32")]
         let handle = TABLE.u32_type();
-        Self {
-            inner: Some(dynwinrt::com::Type::winrt(handle)),
-            kind_name: "usize",
-            supports_direct_return: true,
-        }
+        Self::new(dynwinrt::com::Type::winrt(handle), "usize", true)
     }
 
     #[staticmethod]
     fn f32() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::winrt(TABLE.f32_type())),
-            kind_name: "f32",
-            supports_direct_return: true,
-        }
+        Self::new(dynwinrt::com::Type::winrt(TABLE.f32_type()), "f32", true)
     }
 
     #[staticmethod]
     fn f64() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::winrt(TABLE.f64_type())),
-            kind_name: "f64",
-            supports_direct_return: true,
-        }
+        Self::new(dynwinrt::com::Type::winrt(TABLE.f64_type()), "f64", true)
     }
 
     #[staticmethod]
     fn bool_type() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::winrt(TABLE.bool_type())),
-            kind_name: "bool",
-            supports_direct_return: true,
-        }
+        Self::new(dynwinrt::com::Type::winrt(TABLE.bool_type()), "bool", true)
     }
 
     #[staticmethod]
     fn win32_bool() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::winrt(TABLE.i32_type())),
-            kind_name: "win32_bool",
-            supports_direct_return: true,
-        }
+        Self::new(
+            dynwinrt::com::Type::winrt(TABLE.i32_type()),
+            "win32_bool",
+            true,
+        )
     }
 
     #[staticmethod]
     fn char16() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::winrt(TABLE.char16_type())),
-            kind_name: "char16",
-            supports_direct_return: true,
-        }
+        Self::new(
+            dynwinrt::com::Type::winrt(TABLE.char16_type()),
+            "char16",
+            true,
+        )
     }
 
     #[staticmethod]
     fn hresult() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::winrt(TABLE.hresult())),
-            kind_name: "hresult",
-            supports_direct_return: true,
-        }
+        Self::new(dynwinrt::com::Type::winrt(TABLE.hresult()), "hresult", true)
     }
 
     #[staticmethod]
     fn guid() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::winrt(TABLE.guid_type())),
-            kind_name: "guid",
-            supports_direct_return: false,
-        }
+        Self::new(dynwinrt::com::Type::winrt(TABLE.guid_type()), "guid", false)
     }
 
     #[staticmethod]
     fn refguid() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::pointer()),
-            kind_name: "refguid",
-            supports_direct_return: true,
-        }
+        Self::new(dynwinrt::com::Type::pointer(), "refguid", true)
     }
 
     #[staticmethod]
     fn refiid() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::pointer()),
-            kind_name: "refiid",
-            supports_direct_return: true,
-        }
+        Self::new(dynwinrt::com::Type::pointer(), "refiid", true)
     }
 
     #[staticmethod]
     fn handle_value() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::borrowed_handle_output()),
-            kind_name: "handle_value",
-            supports_direct_return: true,
-        }
+        Self::new(
+            dynwinrt::com::Type::borrowed_handle_output(),
+            "handle_value",
+            true,
+        )
     }
 
     #[staticmethod]
     #[pyo3(signature = (*, nullable=false))]
     fn bstr(nullable: bool) -> Self {
-        Self {
-            inner: Some(if nullable {
+        Self::new(
+            if nullable {
                 dynwinrt::com::Type::nullable_bstr()
             } else {
                 dynwinrt::com::Type::bstr()
-            }),
-            kind_name: if nullable { "nullable_bstr" } else { "bstr" },
-            supports_direct_return: false,
-        }
+            },
+            if nullable { "nullable_bstr" } else { "bstr" },
+            false,
+        )
     }
 
     #[staticmethod]
     fn hstring() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::winrt(TABLE.hstring())),
-            kind_name: "hstring",
-            supports_direct_return: false,
-        }
+        Self::new(
+            dynwinrt::com::Type::winrt(TABLE.hstring()),
+            "hstring",
+            false,
+        )
     }
 
     #[staticmethod]
     fn pwstr() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::pointer()),
-            kind_name: "pwstr",
-            supports_direct_return: true,
-        }
+        Self::new(dynwinrt::com::Type::pointer(), "pwstr", true)
     }
 
     #[staticmethod]
     fn pstr() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::pointer()),
-            kind_name: "pstr",
-            supports_direct_return: true,
-        }
+        Self::new(dynwinrt::com::Type::pointer(), "pstr", true)
     }
 
     #[staticmethod]
     fn interface_type(iid: &Bound<'_, PyAny>) -> PyResult<Self> {
         let guid = parse_guid(iid, "iid")?;
-        Ok(Self {
-            inner: Some(dynwinrt::com::Type::winrt(TABLE.interface(guid))),
-            kind_name: "interface",
-            supports_direct_return: false,
-        })
+        Ok(Self::new(
+            dynwinrt::com::Type::winrt(TABLE.interface(guid)),
+            "interface",
+            false,
+        ))
     }
 
     #[staticmethod]
     fn com_object() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::winrt(TABLE.interface(IUnknown::IID))),
-            kind_name: "com_object",
-            supports_direct_return: false,
-        }
+        Self::new(
+            dynwinrt::com::Type::winrt(TABLE.interface(IUnknown::IID)),
+            "com_object",
+            false,
+        )
     }
 
     #[staticmethod]
     fn owned_com_pointer() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::owned_com_pointer()),
-            kind_name: "owned_com_pointer",
-            supports_direct_return: true,
-        }
+        Self::new(
+            dynwinrt::com::Type::owned_com_pointer(),
+            "owned_com_pointer",
+            true,
+        )
     }
 
     #[staticmethod]
     fn co_task_mem_pointer() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::co_task_mem_pointer()),
-            kind_name: "co_task_mem_pointer",
-            supports_direct_return: true,
-        }
+        Self::new(
+            dynwinrt::com::Type::co_task_mem_pointer(),
+            "co_task_mem_pointer",
+            true,
+        )
     }
 
     #[staticmethod]
@@ -687,16 +675,13 @@ impl DynComType {
             inner: Some(dynwinrt::com::Type::co_task_mem_wide_string()),
             kind_name: "co_task_mem_wide_string",
             supports_direct_return: false,
+            output_contract: PyOutputContract::CoTaskMemWideString,
         }
     }
 
     #[staticmethod]
     fn data_pointer() -> Self {
-        Self {
-            inner: Some(dynwinrt::com::Type::pointer()),
-            kind_name: "data_pointer",
-            supports_direct_return: true,
-        }
+        Self::new(dynwinrt::com::Type::pointer(), "data_pointer", true)
     }
 
     #[staticmethod]
@@ -705,6 +690,7 @@ impl DynComType {
             inner: None,
             kind_name: "void",
             supports_direct_return: false,
+            output_contract: PyOutputContract::Default,
         }
     }
 
@@ -723,25 +709,34 @@ enum SigParamDir {
     NullableInOut,
 }
 
+impl SigParamDir {
+    const fn is_output(self) -> bool {
+        matches!(
+            self,
+            Self::Out | Self::OptionalOut | Self::InOut | Self::NullableInOut
+        )
+    }
+}
+
 #[derive(Clone)]
 enum SigReturnConv {
     HResult,
     SemanticHResult,
     Void,
-    Direct(dynwinrt::com::Type),
+    Direct(dynwinrt::com::Type, PyOutputContract),
 }
 
 #[pyclass(frozen, from_py_object, module = "dynwinrt.com.unsafe")]
 #[derive(Clone)]
 pub struct DynComMethodSig {
-    params: Vec<(SigParamDir, dynwinrt::com::Type)>,
+    params: Vec<(SigParamDir, dynwinrt::com::Type, PyOutputContract)>,
     return_conv: SigReturnConv,
 }
 
 impl DynComMethodSig {
     fn to_native_signature(&self) -> dynwinrt::com::MethodSignature {
         let mut sig = dynwinrt::com::MethodSignature::new(&TABLE);
-        for (dir, typ) in &self.params {
+        for (dir, typ, _) in &self.params {
             sig = match dir {
                 SigParamDir::In => sig.add_in(typ.clone()),
                 SigParamDir::NullableIn => sig.add_nullable_in(typ.clone()),
@@ -755,14 +750,29 @@ impl DynComMethodSig {
             SigReturnConv::HResult => sig,
             SigReturnConv::SemanticHResult => sig.preserve_hresult(),
             SigReturnConv::Void => sig.returns_void(),
-            SigReturnConv::Direct(typ) => sig.returns(typ.clone()),
+            SigReturnConv::Direct(typ, _) => sig.returns(typ.clone()),
         }
+    }
+
+    fn output_contracts(&self) -> Arc<[PyOutputContract]> {
+        let mut contracts = Vec::new();
+        match &self.return_conv {
+            SigReturnConv::HResult | SigReturnConv::Void => {}
+            SigReturnConv::SemanticHResult => contracts.push(PyOutputContract::Default),
+            SigReturnConv::Direct(_, contract) => contracts.push(*contract),
+        }
+        for (dir, _, contract) in &self.params {
+            if dir.is_output() {
+                contracts.push(*contract);
+            }
+        }
+        contracts.into()
     }
 
     fn push_param(&self, dir: SigParamDir, typ: &DynComType, context: &str) -> PyResult<Self> {
         let native_typ = typ.require_param_type(context)?;
         let mut next = self.clone();
-        next.params.push((dir, native_typ));
+        next.params.push((dir, native_typ, typ.output_contract));
         Ok(next)
     }
 }
@@ -827,7 +837,7 @@ impl DynComMethodSig {
                 Ok(next)
             }
             Some(typ) if ret_type.supports_direct_return => {
-                next.return_conv = SigReturnConv::Direct(typ.clone());
+                next.return_conv = SigReturnConv::Direct(typ.clone(), ret_type.output_contract);
                 Ok(next)
             }
             Some(_) => Err(PyValueError::new_err(format!(
@@ -839,7 +849,10 @@ impl DynComMethodSig {
 }
 
 #[pyclass(frozen, module = "dynwinrt.com.unsafe")]
-pub struct DynComInterface(dynwinrt::com::Interface);
+pub struct DynComInterface {
+    inner: dynwinrt::com::Interface,
+    output_contracts: Arc<RwLock<BTreeMap<usize, Arc<[PyOutputContract]>>>>,
+}
 
 #[pymethods]
 impl DynComInterface {
@@ -852,50 +865,61 @@ impl DynComInterface {
         } else {
             dynwinrt::com::InterfaceBase::IUnknown
         };
-        Ok(Self(dynwinrt::com::register_interface(
-            &TABLE, &name, guid, base,
-        )))
+        Ok(Self {
+            inner: dynwinrt::com::register_interface(&TABLE, &name, guid, base),
+            output_contracts: Arc::new(RwLock::new(BTreeMap::new())),
+        })
     }
 
     #[staticmethod]
     fn register_iunknown(name: String, iid: &Bound<'_, PyAny>) -> PyResult<Self> {
         let guid = parse_guid(iid, "iid")?;
-        Ok(Self(dynwinrt::com::register_interface(
-            &TABLE,
-            &name,
-            guid,
-            dynwinrt::com::InterfaceBase::IUnknown,
-        )))
+        Ok(Self {
+            inner: dynwinrt::com::register_interface(
+                &TABLE,
+                &name,
+                guid,
+                dynwinrt::com::InterfaceBase::IUnknown,
+            ),
+            output_contracts: Arc::new(RwLock::new(BTreeMap::new())),
+        })
     }
 
     #[staticmethod]
     fn register_iinspectable(name: String, iid: &Bound<'_, PyAny>) -> PyResult<Self> {
         let guid = parse_guid(iid, "iid")?;
-        Ok(Self(dynwinrt::com::register_interface(
-            &TABLE,
-            &name,
-            guid,
-            dynwinrt::com::InterfaceBase::IInspectable,
-        )))
+        Ok(Self {
+            inner: dynwinrt::com::register_interface(
+                &TABLE,
+                &name,
+                guid,
+                dynwinrt::com::InterfaceBase::IInspectable,
+            ),
+            output_contracts: Arc::new(RwLock::new(BTreeMap::new())),
+        })
     }
 
     #[getter]
     fn name(&self) -> String {
-        self.0.name().to_owned()
+        self.inner.name().to_owned()
     }
 
     #[getter]
     fn iid(&self) -> WinGUID {
-        WinGUID(self.0.iid())
+        WinGUID(self.inner.iid())
     }
 
     fn add_base_interface(&self, iid: &Bound<'_, PyAny>) -> PyResult<Self> {
         let guid = parse_guid(iid, "iid")?;
-        self.0
+        let inner = self
+            .inner
             .clone()
             .add_base_interface(guid)
-            .map(Self)
-            .map_err(map_dynwinrt_error)
+            .map_err(map_dynwinrt_error)?;
+        Ok(Self {
+            inner,
+            output_contracts: Arc::clone(&self.output_contracts),
+        })
     }
 
     fn add_method_at(
@@ -905,32 +929,54 @@ impl DynComInterface {
         sig: &DynComMethodSig,
     ) -> PyResult<Self> {
         let slot = parse_usize(vtable_index, "vtable_index")?;
-        self.0
+        let contracts = sig.output_contracts();
+        let inner = self
+            .inner
             .clone()
             .add_method_at(slot, &name, sig.to_native_signature())
-            .map(Self)
-            .map_err(map_dynwinrt_error)
+            .map_err(map_dynwinrt_error)?;
+        self.output_contracts
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(slot, contracts);
+        Ok(Self {
+            inner,
+            output_contracts: Arc::clone(&self.output_contracts),
+        })
     }
 
     fn method(&self, vtable_index: &Bound<'_, PyAny>) -> PyResult<DynComMethodHandle> {
         let slot = parse_usize(vtable_index, "vtable_index")?;
-        self.0
-            .method(slot)
-            .map(DynComMethodHandle)
-            .ok_or_else(|| PyRuntimeError::new_err(format!("No COM method at vtable index {slot}")))
+        let handle = self.inner.method(slot).ok_or_else(|| {
+            PyRuntimeError::new_err(format!("No COM method at vtable index {slot}"))
+        })?;
+        let contracts = self
+            .output_contracts
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&slot)
+            .cloned()
+            .unwrap_or_else(|| Arc::from([]));
+        Ok(DynComMethodHandle {
+            inner: handle,
+            output_contracts: contracts,
+        })
     }
 
     fn __repr__(&self) -> String {
         format!(
             "DynComInterface(name={:?}, iid={:?})",
-            self.0.name(),
-            self.0.iid()
+            self.inner.name(),
+            self.inner.iid()
         )
     }
 }
 
 #[pyclass(frozen, module = "dynwinrt.com.unsafe")]
-pub struct DynComMethodHandle(dynwinrt::com::MethodHandle);
+pub struct DynComMethodHandle {
+    inner: dynwinrt::com::MethodHandle,
+    output_contracts: Arc<[PyOutputContract]>,
+}
 
 impl DynComMethodHandle {
     fn invoke_common(
@@ -968,7 +1014,7 @@ impl DynComMethodHandle {
                 arg_pins.push(pin);
             }
         }
-        let method = &self.0;
+        let method = &self.inner;
         let args_slice = native_args.as_slice();
         let raw_results = detach_native(
             py,
@@ -980,7 +1026,7 @@ impl DynComMethodHandle {
         .map_err(map_dynwinrt_error)?;
         drop(arg_pins);
         drop(_receiver_pin);
-        DynComValue::from_invoke_outputs(raw_results)
+        DynComValue::from_invoke_outputs(raw_results, &self.output_contracts)
     }
 }
 
@@ -993,7 +1039,7 @@ impl DynComMethodHandle {
         receiver: &Bound<'_, DynComValue>,
         args: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Option<DynComValue>> {
-        if self.0.result_count() > 1 {
+        if self.inner.result_count() > 1 {
             return Err(PyRuntimeError::new_err(
                 "invoke() cannot discard multiple COM results; use invoke_all()",
             ));
@@ -1094,18 +1140,24 @@ struct CapsuleInner {
     state: CapsuleState,
     borrows: usize,
     raw_unk: usize,
+    /// Non-owning pointer to the live PyCapsuleObject, valid ONLY while
+    /// `com_capsule_destructor` has not begun and adoption has not detached
+    /// context. Always accessed under `CAPSULE_REGISTRY` -> `ctx.inner`.
+    capsule_obj: usize,
+    tracked: bool,
 }
 
 struct ComCapsuleContext {
     owner: ComOwner,
-    foreign_drops: Option<Arc<Mutex<ForeignComDropQueue>>>,
+    foreign_drops: Option<Arc<ForeignComDropQueue>>,
     inner: Mutex<CapsuleInner>,
     /// Owns the backing C-string when the caller supplied a non-default capsule name.
     _owned_name: Option<CString>,
 }
 
-// Safety: all access to raw_unk checks owner thread/apartment, and cross-thread
-// drops route back to the owning thread via foreign_drops.
+// Safety: all access to raw_unk checks owner thread/apartment, capsule_obj is
+// always synchronized under CAPSULE_REGISTRY -> inner, and cross-thread drops
+// route back to the owning thread via foreign_drops.
 unsafe impl Send for ComCapsuleContext {}
 unsafe impl Sync for ComCapsuleContext {}
 
@@ -1114,18 +1166,27 @@ struct RawComPtr(*mut c_void);
 // Safety: only passed synchronously on the same OS thread through detach_native.
 unsafe impl SameThreadNative for RawComPtr {}
 
-fn track_capsule_if_in_apartment(ctx: &Arc<ComCapsuleContext>) {
+fn track_capsule_if_in_apartment(ctx: &Arc<ComCapsuleContext>) -> bool {
     if total_managed_apartment_depth() == 0 {
-        return;
+        return false;
     }
-    let _ = COM_APARTMENT_CAPSULES.try_with(|list| {
-        if let Ok(mut list) = list.try_borrow_mut() {
-            if list.len() >= 256 {
-                list.retain(|weak| weak.strong_count() > 0);
+    let pushed = COM_APARTMENT_CAPSULES
+        .try_with(|list| {
+            if let Ok(mut list) = list.try_borrow_mut() {
+                if list.len() >= 256 {
+                    list.retain(|weak| weak.strong_count() > 0);
+                }
+                list.push(Arc::downgrade(ctx));
+                true
+            } else {
+                false
             }
-            list.push(Arc::downgrade(ctx));
-        }
-    });
+        })
+        .unwrap_or(false);
+    if pushed {
+        increment_tracked_handle(&ctx.foreign_drops);
+    }
+    pushed
 }
 
 fn drain_com_apartment_capsules(py: Python<'_>) -> PyResult<()> {
@@ -1150,12 +1211,16 @@ fn drain_com_apartment_capsules(py: Python<'_>) -> PyResult<()> {
     // Preflight: fail closed if any tracked capsule is mid-adoption or actively borrowed.
     for weak in &batch {
         if let Some(ctx) = weak.upgrade() {
+            let _reg = CAPSULE_REGISTRY
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let guard = ctx
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if guard.state == CapsuleState::Adopting || guard.borrows > 0 {
                 drop(guard);
+                drop(_reg);
                 let _ = COM_APARTMENT_CAPSULES.try_with(|list| {
                     if let Ok(mut entries) = list.try_borrow_mut() {
                         entries.extend(batch);
@@ -1172,7 +1237,10 @@ fn drain_com_apartment_capsules(py: Python<'_>) -> PyResult<()> {
         let Some(ctx) = weak.upgrade() else {
             continue;
         };
-        let raw_unk = {
+        let (raw_unk, was_tracked) = {
+            let _reg = CAPSULE_REGISTRY
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut guard = ctx
                 .inner
                 .lock()
@@ -1181,7 +1249,27 @@ fn drain_com_apartment_capsules(py: Python<'_>) -> PyResult<()> {
                 continue;
             }
             guard.state = CapsuleState::Consumed;
-            std::mem::replace(&mut guard.raw_unk, 0)
+            let raw_unk = std::mem::replace(&mut guard.raw_unk, 0);
+            let was_tracked = std::mem::replace(&mut guard.tracked, false);
+            // Invalidate the public PyCapsule header pointer and name immediately so
+            // C-API / ctypes callers cannot retrieve a dangling IUnknown*. Do NOT
+            // clear destructor or context here: under free-threaded CPython,
+            // capsule_dealloc may already be entering com_capsule_destructor, which
+            // synchronizes on CAPSULE_REGISTRY -> ctx.inner and reclaims the Arc.
+            if guard.capsule_obj != 0 {
+                let cap_ptr = guard.capsule_obj as *mut ffi::PyObject;
+                unsafe {
+                    let _ = ffi::PyCapsule_SetPointer(cap_ptr, consumed_sentinel_ptr());
+                    if !ffi::PyErr_Occurred().is_null() {
+                        ffi::PyErr_Clear();
+                    }
+                    let _ = ffi::PyCapsule_SetName(cap_ptr, ADOPTED_CAPSULE_NAME_CSTR.as_ptr());
+                    if !ffi::PyErr_Occurred().is_null() {
+                        ffi::PyErr_Clear();
+                    }
+                }
+            }
+            (raw_unk, was_tracked)
         };
         if raw_unk != 0 {
             if ctx.owner == current {
@@ -1191,6 +1279,9 @@ fn drain_com_apartment_capsules(py: Python<'_>) -> PyResult<()> {
             } else {
                 log_unsafe_native_owner_drop();
             }
+        }
+        if was_tracked {
+            decrement_tracked_handle(&ctx.foreign_drops);
         }
     }
     Ok(())
@@ -1246,11 +1337,11 @@ unsafe extern "C" fn com_capsule_destructor(capsule: *mut ffi::PyObject) {
             return;
         }
         let _saved_err = SavedPyErr::save();
-        let ctx_ptr = {
-            let _lock = CAPSULE_MUTATION_LOCK
+        let (ctx, raw_unk, was_tracked) = {
+            let _reg = CAPSULE_REGISTRY
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let ptr = ffi::PyCapsule_GetContext(capsule);
+            let ctx_ptr = ffi::PyCapsule_GetContext(capsule);
             if !ffi::PyErr_Occurred().is_null() {
                 ffi::PyErr_Clear();
             }
@@ -1258,33 +1349,44 @@ unsafe extern "C" fn com_capsule_destructor(capsule: *mut ffi::PyObject) {
             if !ffi::PyErr_Occurred().is_null() {
                 ffi::PyErr_Clear();
             }
-            ptr
-        };
-        if ctx_ptr.is_null() {
-            return;
-        }
-        let ctx = Arc::from_raw(ctx_ptr.cast::<ComCapsuleContext>());
-        let raw_unk = {
+            if ctx_ptr.is_null() {
+                return;
+            }
+            let ctx = Arc::from_raw(ctx_ptr.cast::<ComCapsuleContext>());
             let mut guard = ctx
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if guard.state == CapsuleState::Consumed {
-                0
+            guard.capsule_obj = 0;
+            let (raw_unk, was_tracked) = if guard.state == CapsuleState::Consumed {
+                (0, std::mem::replace(&mut guard.tracked, false))
             } else {
                 guard.state = CapsuleState::Consumed;
-                std::mem::replace(&mut guard.raw_unk, 0)
-            }
+                (
+                    std::mem::replace(&mut guard.raw_unk, 0),
+                    std::mem::replace(&mut guard.tracked, false),
+                )
+            };
+            drop(guard);
+            (ctx, raw_unk, was_tracked)
         };
         if raw_unk != 0 {
             let raw_ptr = raw_unk as *mut c_void;
             if ctx.owner == ComOwner::current() {
                 drop(IUnknown::from_raw(raw_ptr));
+                if was_tracked {
+                    decrement_tracked_handle(&ctx.foreign_drops);
+                }
             } else if thread::current().id() != ctx.owner.thread {
-                enqueue_foreign_com_drop(&ctx.foreign_drops, ctx.owner, raw_ptr);
+                enqueue_foreign_com_drop(&ctx.foreign_drops, ctx.owner, raw_ptr, was_tracked);
             } else {
                 log_unsafe_native_owner_drop();
+                if was_tracked {
+                    decrement_tracked_handle(&ctx.foreign_drops);
+                }
             }
+        } else if was_tracked {
+            decrement_tracked_handle(&ctx.foreign_drops);
         }
         drop(ctx);
     });
@@ -1365,6 +1467,8 @@ fn to_capsule<'py>(
             state: CapsuleState::Live,
             borrows: 0,
             raw_unk: raw_unk as usize,
+            capsule_obj: 0,
+            tracked: false,
         }),
         _owned_name: owned_name,
     });
@@ -1378,6 +1482,10 @@ fn to_capsule<'py>(
         unsafe { drop(IUnknown::from_raw(raw_unk)) };
         return Err(PyErr::fetch(py));
     }
+    ctx.inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .capsule_obj = capsule_ptr as usize;
     let ctx_raw = Arc::into_raw(Arc::clone(&ctx));
     if unsafe { ffi::PyCapsule_SetContext(capsule_ptr, ctx_raw.cast_mut().cast::<c_void>()) } != 0 {
         unsafe {
@@ -1388,7 +1496,12 @@ fn to_capsule<'py>(
         }
         return Err(PyErr::fetch(py));
     }
-    track_capsule_if_in_apartment(&ctx);
+    if track_capsule_if_in_apartment(&ctx) {
+        ctx.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .tracked = true;
+    }
     Ok(unsafe { Bound::from_owned_ptr(py, capsule_ptr) })
 }
 
@@ -1424,17 +1537,53 @@ impl Drop for OurCapsuleGuard {
     }
 }
 
-struct ForeignAdoptGuard {
+struct ForeignCapsuleGuard {
     key: usize,
+    adopt: bool,
+    active: bool,
 }
 
-impl Drop for ForeignAdoptGuard {
+impl ForeignCapsuleGuard {
+    fn release_locked(&mut self, reg: &mut CapsuleRegistry) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Some(entry) = reg.foreign.get_mut(&self.key) {
+            if self.adopt {
+                entry.adopting = false;
+            } else if entry.readers > 0 {
+                entry.readers -= 1;
+            }
+            if entry.readers == 0 && !entry.adopting {
+                reg.foreign.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl Drop for ForeignCapsuleGuard {
     fn drop(&mut self) {
-        let mut set = FOREIGN_ADOPTING
+        if !self.active {
+            return;
+        }
+        let mut reg = CAPSULE_REGISTRY
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        set.remove(&self.key);
+        self.release_locked(&mut reg);
     }
+}
+
+enum CapsuleReservation {
+    Ours {
+        ctx: Arc<ComCapsuleContext>,
+        raw_ptr: *mut c_void,
+        guard: OurCapsuleGuard,
+    },
+    Foreign {
+        raw_ptr: *mut c_void,
+        guard: ForeignCapsuleGuard,
+    },
 }
 
 #[pyfunction]
@@ -1459,10 +1608,11 @@ fn from_capsule(
     let target_iid = iid.map(|v| parse_guid(v, "iid")).transpose()?;
     let current_owner = ComOwner::require_initialized()?;
 
-    // Snapshot capsule metadata atomically under CAPSULE_MUTATION_LOCK so
-    // concurrent free-threaded callers cannot race on header/context teardown.
-    let (raw_ptr, our_ctx) = {
-        let _lock = CAPSULE_MUTATION_LOCK
+    // Atomically validate the PyCapsule header and reserve reader/adopter state
+    // under one CAPSULE_REGISTRY acquisition so concurrent borrows and adoptions
+    // cannot interleave across detached native calls.
+    let reservation = {
+        let mut reg = CAPSULE_REGISTRY
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let actual_name_ptr = unsafe { ffi::PyCapsule_GetName(capsule.as_ptr()) };
@@ -1509,24 +1659,14 @@ fn from_capsule(
         } else {
             None
         };
-        (ptr, our_ctx)
-    };
 
-    // Path A: Capsule created by dynwinrt.com.to_capsule()
-    if let Some(ctx) = our_ctx {
-        let verified_raw = {
-            let mut guard = ctx
+        if let Some(ctx) = our_ctx {
+            let mut inner = ctx
                 .inner
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("COM PyCapsule state is poisoned"))?;
-            match guard.state {
+            let verified_raw = match inner.state {
                 CapsuleState::Consumed => {
-                    drop(guard);
-                    // Opportunistically mark the Python capsule header consumed too.
-                    let _lock = CAPSULE_MUTATION_LOCK
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let _ = mark_capsule_consumed_unlocked(py, capsule.as_ptr(), true);
                     return Err(PyValueError::new_err(
                         "PyCapsule has already been consumed or released",
                     ));
@@ -1542,150 +1682,185 @@ fn from_capsule(
                             "Cannot import apartment-bound COM PyCapsule from a different thread or COM apartment",
                         ));
                     }
-                    if guard.raw_unk == 0 {
+                    if inner.raw_unk == 0 {
                         return Err(PyValueError::new_err("PyCapsule contains a null pointer"));
                     }
                     if adopt {
-                        if guard.borrows > 0 {
+                        if inner.borrows > 0 {
                             return Err(PyRuntimeError::new_err(
                                 "Cannot adopt PyCapsule while another import is in flight",
                             ));
                         }
-                        guard.state = CapsuleState::Adopting;
+                        inner.state = CapsuleState::Adopting;
                     } else {
-                        guard.borrows = guard.borrows.checked_add(1).ok_or_else(|| {
+                        inner.borrows = inner.borrows.checked_add(1).ok_or_else(|| {
                             PyRuntimeError::new_err("PyCapsule borrow counter overflow")
                         })?;
                     }
-                    guard.raw_unk as *mut c_void
+                    inner.raw_unk as *mut c_void
                 }
-            }
-        };
-        let mut state_guard = OurCapsuleGuard {
-            ctx: Arc::clone(&ctx),
-            adopt,
-            active: true,
-        };
-
-        let mut finalize_our_adoption = || -> PyResult<Option<Arc<ComCapsuleContext>>> {
-            let reclaimed = {
-                let _lock = CAPSULE_MUTATION_LOCK
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let mut inner = ctx
-                    .inner
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                inner.state = CapsuleState::Consumed;
-                inner.raw_unk = 0;
-                mark_capsule_consumed_unlocked(py, capsule.as_ptr(), true)?
             };
-            state_guard.disarm();
-            Ok(reclaimed)
-        };
-
-        if let Some(target_iid) = target_iid {
-            let queried = detach_native(py, RawComPtr(verified_raw), move |ptr| {
-                let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }
-                    .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
-                let mut out = std::ptr::null_mut();
-                unsafe { borrowed.query(&target_iid, &mut out) }.ok()?;
-                if out.is_null() {
-                    return Err(windows::core::Error::from_hresult(E_NOINTERFACE));
-                }
-                Ok(unsafe { IUnknown::from_raw(out) })
-            })
-            .map_err(map_windows_error)?;
-            if adopt {
-                let _reclaimed = finalize_our_adoption()?;
-                detach_native(py, RawComPtr(verified_raw), |ptr| {
-                    drop(unsafe { IUnknown::from_raw(ptr.0) });
-                });
+            drop(inner);
+            CapsuleReservation::Ours {
+                guard: OurCapsuleGuard {
+                    ctx: Arc::clone(&ctx),
+                    adopt,
+                    active: true,
+                },
+                ctx,
+                raw_ptr: verified_raw,
             }
-            return DynComValue::from_com_object(queried);
-        } else if adopt {
-            let _reclaimed = finalize_our_adoption()?;
-            let adopted = unsafe { IUnknown::from_raw(verified_raw) };
-            return DynComValue::from_com_object(adopted);
         } else {
-            let cloned = detach_native(py, RawComPtr(verified_raw), |ptr| {
-                let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }
-                    .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
-                Ok::<IUnknown, windows::core::Error>(borrowed.clone())
-            })
-            .map_err(map_windows_error)?;
-            return DynComValue::from_com_object(cloned);
+            let key = capsule.as_ptr() as usize;
+            let entry = reg.foreign.entry(key).or_default();
+            if adopt {
+                if entry.adopting || entry.readers > 0 {
+                    return Err(PyRuntimeError::new_err(
+                        "PyCapsule is currently in use or being adopted by another call",
+                    ));
+                }
+                entry.adopting = true;
+            } else {
+                if entry.adopting {
+                    return Err(PyRuntimeError::new_err(
+                        "PyCapsule is currently being adopted by another call",
+                    ));
+                }
+                entry.readers = entry
+                    .readers
+                    .checked_add(1)
+                    .ok_or_else(|| PyRuntimeError::new_err("PyCapsule borrow counter overflow"))?;
+            }
+            CapsuleReservation::Foreign {
+                raw_ptr: ptr,
+                guard: ForeignCapsuleGuard {
+                    key,
+                    adopt,
+                    active: true,
+                },
+            }
+        }
+    };
+
+    match reservation {
+        CapsuleReservation::Ours {
+            ctx,
+            raw_ptr,
+            mut guard,
+        } => {
+            let mut finalize_our_adoption = || -> PyResult<Option<Arc<ComCapsuleContext>>> {
+                let (reclaimed, was_tracked) = {
+                    let _reg = CAPSULE_REGISTRY
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut inner = ctx
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    inner.state = CapsuleState::Consumed;
+                    inner.raw_unk = 0;
+                    inner.capsule_obj = 0;
+                    let was_tracked = std::mem::replace(&mut inner.tracked, false);
+                    let reclaimed = mark_capsule_consumed_unlocked(py, capsule.as_ptr(), true)?;
+                    (reclaimed, was_tracked)
+                };
+                guard.disarm();
+                if was_tracked {
+                    decrement_tracked_handle(&ctx.foreign_drops);
+                }
+                Ok(reclaimed)
+            };
+
+            if let Some(target_iid) = target_iid {
+                let queried = detach_native(py, RawComPtr(raw_ptr), move |ptr| {
+                    let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }
+                        .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
+                    let mut out = std::ptr::null_mut();
+                    unsafe { borrowed.query(&target_iid, &mut out) }.ok()?;
+                    if out.is_null() {
+                        return Err(windows::core::Error::from_hresult(E_NOINTERFACE));
+                    }
+                    Ok(unsafe { IUnknown::from_raw(out) })
+                })
+                .map_err(map_windows_error)?;
+                if adopt {
+                    let _reclaimed = finalize_our_adoption()?;
+                    detach_native(py, RawComPtr(raw_ptr), |ptr| {
+                        drop(unsafe { IUnknown::from_raw(ptr.0) });
+                    });
+                }
+                DynComValue::from_com_object(queried)
+            } else if adopt {
+                let _reclaimed = finalize_our_adoption()?;
+                let adopted = unsafe { IUnknown::from_raw(raw_ptr) };
+                DynComValue::from_com_object(adopted)
+            } else {
+                let cloned = detach_native(py, RawComPtr(raw_ptr), |ptr| {
+                    let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }
+                        .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
+                    Ok::<IUnknown, windows::core::Error>(borrowed.clone())
+                })
+                .map_err(map_windows_error)?;
+                DynComValue::from_com_object(cloned)
+            }
+        }
+        CapsuleReservation::Foreign { raw_ptr, mut guard } => {
+            let mut consume_foreign = || -> PyResult<()> {
+                let mut reg = CAPSULE_REGISTRY
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let current_ptr =
+                    unsafe { ffi::PyCapsule_GetPointer(capsule.as_ptr(), c_name.as_ptr()) };
+                if current_ptr.is_null()
+                    || current_ptr == consumed_sentinel_ptr()
+                    || current_ptr != raw_ptr
+                {
+                    if unsafe { !ffi::PyErr_Occurred().is_null() } {
+                        unsafe { ffi::PyErr_Clear() };
+                    }
+                    return Err(PyValueError::new_err(
+                        "PyCapsule has already been consumed or modified",
+                    ));
+                }
+                let _ = mark_capsule_consumed_unlocked(py, capsule.as_ptr(), false)?;
+                guard.release_locked(&mut reg);
+                Ok(())
+            };
+
+            if let Some(target_iid) = target_iid {
+                let queried = detach_native(py, RawComPtr(raw_ptr), move |ptr| {
+                    let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }
+                        .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
+                    let mut out = std::ptr::null_mut();
+                    unsafe { borrowed.query(&target_iid, &mut out) }.ok()?;
+                    if out.is_null() {
+                        return Err(windows::core::Error::from_hresult(E_NOINTERFACE));
+                    }
+                    Ok(unsafe { IUnknown::from_raw(out) })
+                })
+                .map_err(map_windows_error)?;
+                if adopt {
+                    consume_foreign()?;
+                    detach_native(py, RawComPtr(raw_ptr), |ptr| {
+                        drop(unsafe { IUnknown::from_raw(ptr.0) });
+                    });
+                }
+                DynComValue::from_com_object(queried)
+            } else if adopt {
+                consume_foreign()?;
+                let adopted = unsafe { IUnknown::from_raw(raw_ptr) };
+                DynComValue::from_com_object(adopted)
+            } else {
+                let cloned = detach_native(py, RawComPtr(raw_ptr), |ptr| {
+                    let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }
+                        .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
+                    Ok::<IUnknown, windows::core::Error>(borrowed.clone())
+                })
+                .map_err(map_windows_error)?;
+                DynComValue::from_com_object(cloned)
+            }
         }
     }
-
-    // Path B: Foreign PyCapsule (e.g. ctypes / C extension)
-    let foreign_guard = if adopt {
-        let key = capsule.as_ptr() as usize;
-        let mut set = FOREIGN_ADOPTING
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !set.insert(key) {
-            return Err(PyRuntimeError::new_err(
-                "PyCapsule is currently being adopted by another call",
-            ));
-        }
-        Some(ForeignAdoptGuard { key })
-    } else {
-        None
-    };
-
-    let consume_foreign = || -> PyResult<()> {
-        let _lock = CAPSULE_MUTATION_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let current_ptr = unsafe { ffi::PyCapsule_GetPointer(capsule.as_ptr(), c_name.as_ptr()) };
-        if current_ptr.is_null() || current_ptr == consumed_sentinel_ptr() || current_ptr != raw_ptr
-        {
-            if unsafe { !ffi::PyErr_Occurred().is_null() } {
-                unsafe { ffi::PyErr_Clear() };
-            }
-            return Err(PyValueError::new_err(
-                "PyCapsule has already been consumed or modified",
-            ));
-        }
-        let _ = mark_capsule_consumed_unlocked(py, capsule.as_ptr(), false)?;
-        Ok(())
-    };
-
-    let result = if let Some(target_iid) = target_iid {
-        let queried = detach_native(py, RawComPtr(raw_ptr), move |ptr| {
-            let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }
-                .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
-            let mut out = std::ptr::null_mut();
-            unsafe { borrowed.query(&target_iid, &mut out) }.ok()?;
-            if out.is_null() {
-                return Err(windows::core::Error::from_hresult(E_NOINTERFACE));
-            }
-            Ok(unsafe { IUnknown::from_raw(out) })
-        })
-        .map_err(map_windows_error)?;
-        if adopt {
-            consume_foreign()?;
-            detach_native(py, RawComPtr(raw_ptr), |ptr| {
-                drop(unsafe { IUnknown::from_raw(ptr.0) });
-            });
-        }
-        DynComValue::from_com_object(queried)
-    } else if adopt {
-        consume_foreign()?;
-        let adopted = unsafe { IUnknown::from_raw(raw_ptr) };
-        DynComValue::from_com_object(adopted)
-    } else {
-        let cloned = detach_native(py, RawComPtr(raw_ptr), |ptr| {
-            let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }
-                .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
-            Ok::<IUnknown, windows::core::Error>(borrowed.clone())
-        })
-        .map_err(map_windows_error)?;
-        DynComValue::from_com_object(cloned)
-    };
-    drop(foreign_guard);
-    result
 }
 
 #[pyfunction]
@@ -1735,4 +1910,134 @@ pub(crate) fn register_com_submodule(parent: &Bound<'_, PyModule>) -> PyResult<(
 
     parent.add_submodule(&m)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreign_capsule_registry_enforces_rw_exclusion_and_prunes_entries() {
+        let key = 0xDEAD_BEEFusize;
+        // Acquire two concurrent readers (borrows)
+        let r1 = {
+            let mut reg = CAPSULE_REGISTRY.lock().unwrap();
+            let entry = reg.foreign.entry(key).or_default();
+            assert!(!entry.adopting);
+            entry.readers += 1;
+            ForeignCapsuleGuard {
+                key,
+                adopt: false,
+                active: true,
+            }
+        };
+        let r2 = {
+            let mut reg = CAPSULE_REGISTRY.lock().unwrap();
+            let entry = reg.foreign.entry(key).or_default();
+            assert!(!entry.adopting);
+            entry.readers += 1;
+            ForeignCapsuleGuard {
+                key,
+                adopt: false,
+                active: true,
+            }
+        };
+
+        // Adopt must be blocked while readers > 0
+        {
+            let reg = CAPSULE_REGISTRY.lock().unwrap();
+            let entry = reg.foreign.get(&key).unwrap();
+            assert_eq!(entry.readers, 2);
+            assert!(entry.readers > 0 || entry.adopting);
+        }
+
+        drop(r1);
+        drop(r2);
+        assert!(
+            !CAPSULE_REGISTRY.lock().unwrap().foreign.contains_key(&key),
+            "empty foreign capsule entry must be pruned after readers finish"
+        );
+
+        // Acquire adopter lock: blocks both readers and second adopter
+        let a1 = {
+            let mut reg = CAPSULE_REGISTRY.lock().unwrap();
+            let entry = reg.foreign.entry(key).or_default();
+            assert_eq!(entry.readers, 0);
+            assert!(!entry.adopting);
+            entry.adopting = true;
+            ForeignCapsuleGuard {
+                key,
+                adopt: true,
+                active: true,
+            }
+        };
+        {
+            let reg = CAPSULE_REGISTRY.lock().unwrap();
+            let entry = reg.foreign.get(&key).unwrap();
+            assert!(entry.adopting);
+        }
+        drop(a1);
+        assert!(
+            !CAPSULE_REGISTRY.lock().unwrap().foreign.contains_key(&key),
+            "foreign capsule entry must be pruned after adopter finishes"
+        );
+    }
+
+    #[test]
+    fn method_sig_output_contracts_preserve_result_slot_order() {
+        let sig = DynComMethodSig::new()
+            .add_in(&DynComType::u32())
+            .unwrap()
+            .add_out(&DynComType::co_task_mem_pointer())
+            .unwrap()
+            .add_out(&DynComType::co_task_mem_wide_string())
+            .unwrap()
+            .semantic_hresult();
+        let contracts = sig.output_contracts();
+        assert_eq!(
+            &*contracts,
+            &[
+                PyOutputContract::Default,             // semantic HRESULT return
+                PyOutputContract::Default,             // co_task_mem_pointer out
+                PyOutputContract::CoTaskMemWideString, // co_task_mem_wide_string out
+            ]
+        );
+    }
+
+    #[test]
+    fn capsule_destructor_preserves_pending_c_api_exception() {
+        Python::initialize();
+        Python::attach(|py| {
+            let mut apt =
+                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::MultiThreaded)
+                    .expect("enter_com_apartment")
+                    .into_explicit();
+            let malloc = DynComValue::from_com_winrt_value(
+                dynwinrt::com::co_get_malloc().expect("co_get_malloc"),
+            )
+            .expect("from_com_winrt_value");
+            let py_malloc = Py::new(py, malloc).expect("Py::new");
+            let cap = to_capsule(py, py_malloc.bind(py).as_any(), DEFAULT_CAPSULE_NAME)
+                .expect("to_capsule");
+            let cap_ptr = cap.into_ptr();
+
+            unsafe {
+                // Set a genuine pending C-API exception, then drop the capsule's last
+                // reference so com_capsule_destructor executes with PyErr_Occurred() != NULL.
+                ffi::PyErr_SetString(ffi::PyExc_KeyError, c"pending-c-api-exc".as_ptr());
+                assert!(!ffi::PyErr_Occurred().is_null());
+                ffi::Py_DECREF(cap_ptr);
+                assert!(
+                    !ffi::PyErr_Occurred().is_null(),
+                    "com_capsule_destructor must not clear a pending Python exception"
+                );
+            }
+            let err = PyErr::fetch(py);
+            assert!(err.is_instance_of::<pyo3::exceptions::PyKeyError>(py));
+            assert!(err.to_string().contains("pending-c-api-exc"));
+
+            py_malloc.borrow(py).release_for_test(py).expect("release");
+            apt.dispose().expect("dispose");
+        });
+    }
 }

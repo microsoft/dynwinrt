@@ -1221,6 +1221,55 @@ def test_pycapsule_consumed_sentinel_blocks_reimport_and_concurrent_adopt():
                 t.join(timeout=15)
             assert winners.count(True) == 1
             assert winners.count(False) == 3
+
+            # Concurrent foreign borrow (adopt=False) vs adopt (adopt=True) race:
+            # at most one adopter wins, borrowers either succeed cleanly or get
+            # ValueError/RuntimeError, and final refcount returns to exact baseline.
+            base_rc = _iunknown_refcount(uri_ptr)
+            for _ in range(10):
+                ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)(addref_addr)(uri_ptr)
+                mixed_cap = new_cap(uri_ptr, b"mixed.com.IUnknown", None)
+                mixed_barrier = threading.Barrier(6)
+                adopt_wins = 0
+                mixed_lock = threading.Lock()
+
+                def mixed_worker(do_adopt: bool) -> None:
+                    nonlocal adopt_wins
+                    with ComApartment(COINIT_MULTITHREADED):
+                        mixed_barrier.wait(timeout=10)
+                        try:
+                            v = from_capsule(
+                                mixed_cap,
+                                iid=IID_IURI,
+                                name="mixed.com.IUnknown",
+                                adopt=do_adopt,
+                            )
+                            v.release()
+                            if do_adopt:
+                                with mixed_lock:
+                                    adopt_wins += 1
+                        except (ValueError, RuntimeError):
+                            pass
+
+                mixed_threads = [
+                    threading.Thread(target=mixed_worker, args=(i < 2,))
+                    for i in range(6)
+                ]
+                for t in mixed_threads:
+                    t.start()
+                for t in mixed_threads:
+                    t.join(timeout=15)
+                # At most one adopter may win; if concurrent borrowers held readers > 0
+                # while all adopters attempted entry, both adopters properly failed closed
+                # and the capsule remains intact for final adoption.
+                assert adopt_wins in (0, 1)
+                if adopt_wins == 0:
+                    leftover = from_capsule(
+                        mixed_cap, iid=IID_IURI, name="mixed.com.IUnknown", adopt=True
+                    )
+                    leftover.release()
+                assert _iunknown_refcount(uri_ptr) == base_rc
+
             uri.release()
             factory.release()
 
@@ -1288,10 +1337,23 @@ def test_foreign_thread_drop_drains_com_ref_and_apartment_drains_capsules():
                     cap = to_capsule(uri)
                     surviving_caps.append(cap)
                     assert _iunknown_refcount(uri_ptr) == base_rc + 1
-                # Immediately on STA exit (even while cap is still referenced), refcount drops!
+                # Immediately on STA exit (before calling from_capsule), C-API
+                # PyCapsule_IsValid / PyCapsule_GetPointer must see the invalidated
+                # header (not the freed pointer), and refcount must already have dropped!
                 assert _iunknown_refcount(uri_ptr) == base_rc
+                is_valid = ctypes.pythonapi.PyCapsule_IsValid
+                is_valid.argtypes = [ctypes.py_object, ctypes.c_char_p]
+                is_valid.restype = ctypes.c_int
+                assert is_valid(surviving_caps[0], b"dynwinrt.com.IUnknown") == 0
+
+                get_name = ctypes.pythonapi.PyCapsule_GetName
+                get_name.argtypes = [ctypes.py_object]
+                get_name.restype = ctypes.c_char_p
+                assert get_name(surviving_caps[0]) == b"dynwinrt.com.adopted"
+                assert _capsule_raw_ptr(surviving_caps[0], name=b"dynwinrt.com.adopted") != uri_ptr
+
                 with ComApartment(COINIT_APARTMENTTHREADED):
-                    with pytest.raises(ValueError, match="consumed or released"):
+                    with pytest.raises(ValueError, match="consumed or adopted"):
                         from_capsule(surviving_caps[0])
 
             _run_in_thread(sta_with_unconsumed_capsule)
@@ -1401,12 +1463,207 @@ def test_capsule_destructor_preserves_active_python_exception():
     def worker() -> None:
         with ComApartment(COINIT_APARTMENTTHREADED):
             with co_create_instance(CLSID_SHELL_LINK, IID_ISHELL_LINK_W) as link:
-                def raise_while_dropping_capsule() -> None:
+                probe = to_capsule(link)
+                raw_ptr = _capsule_raw_ptr(probe)
+                del probe
+                gc.collect()
+                base_rc = _iunknown_refcount(raw_ptr)
+
+                # Calling int(to_capsule(link)) drops the temporary PyCapsule (refcount 1 -> 0)
+                # inside CPython's C CALL error-unwinding path WHILE TypeError is pending on
+                # the thread state; if com_capsule_destructor cleared the pending exception,
+                # CPython would raise SystemError instead of TypeError.
+                with pytest.raises(TypeError):
+                    int(to_capsule(link))  # type: ignore[call-overload]
+                assert _iunknown_refcount(raw_ptr) == base_rc
+
+                def raise_while_unwinding() -> None:
                     _cap = to_capsule(link)
                     raise KeyError("preserve-me")
 
                 with pytest.raises(KeyError, match="preserve-me"):
-                    raise_while_dropping_capsule()
+                    raise_while_unwinding()
+                gc.collect()
+                assert _iunknown_refcount(raw_ptr) == base_rc
+
+    _run_in_thread(worker)
+
+
+def test_owned_string_and_guid_storage_rejects_same_call_aliasing():
+    def worker() -> None:
+        ishell_link = DynComInterface.register_iunknown(
+            "IShellLinkW_StorageAlias", IID_ISHELL_LINK_W
+        ).add_method_at(
+            3,
+            "GetPath",
+            DynComMethodSig()
+            .add_in(DynComType.pwstr())
+            .add_in(DynComType.i32())
+            .add_in(DynComType.pwstr())
+            .add_in(DynComType.u32()),
+        )
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            with co_create_instance(CLSID_SHELL_LINK, IID_ISHELL_LINK_W) as link:
+                pw = DynComValue.from_pwstr("abc")
+                with pytest.raises(RuntimeError, match="alias it twice"):
+                    ishell_link.method(3).invoke(
+                        link, [pw, DynComValue.from_i32(4), pw, DynComValue.from_u32(0)]
+                    )
+                assert pw.to_str() == "abc"
+
+                ps = DynComValue.from_pstr("abc")
+                with pytest.raises(RuntimeError, match="alias it twice"):
+                    ishell_link.method(3).invoke(
+                        link, [ps, DynComValue.from_i32(4), ps, DynComValue.from_u32(0)]
+                    )
+                assert ps.to_str() == "abc"
+
+                rg = DynComValue.from_refguid(IID_ISHELL_LINK_W)
+                with pytest.raises(RuntimeError, match="alias it twice"):
+                    ishell_link.method(3).invoke(
+                        link, [rg, DynComValue.from_i32(4), rg, DynComValue.from_u32(0)]
+                    )
+                assert rg.to_guid().to_string().upper() == IID_ISHELL_LINK_W
+
+    _run_in_thread(worker)
+
+
+def test_concurrent_foreign_drop_during_apartment_exit_has_zero_leaks():
+    def worker() -> None:
+        with ComApartment(COINIT_MULTITHREADED):
+            factory = DynWinRTValue.activation_factory("Windows.Foundation.Uri").cast(
+                WinGUID.parse(IID_IURI_FACTORY)
+            )
+            iuri_factory = DynWinRTType.register_interface(
+                "IUriFactory_StressDrop", WinGUID.parse(IID_IURI_FACTORY)
+            ).add_method(
+                "CreateUri",
+                DynWinRTMethodSig()
+                .add_in(DynWinRTType.hstring())
+                .add_out(DynWinRTType.object()),
+            )
+            uri = iuri_factory.method(6).invoke(
+                factory, [DynWinRTValue.from_hstring("https://example.com/stress-drop")]
+            )
+            probe = to_capsule(uri)
+            uri_ptr = _capsule_raw_ptr(probe)
+            del probe
+            gc.collect()
+            base_rc = _iunknown_refcount(uri_ptr)
+
+            # Stress-test dropping apartment-owned DynComValues and PyCapsules on a
+            # foreign thread concurrently with ComApartment.__exit__ (without joining
+            # the foreign thread before exit!).
+            for _ in range(25):
+                def sta_owner() -> None:
+                    barrier = threading.Barrier(2)
+                    foreign_thread: threading.Thread | None = None
+                    with ComApartment(COINIT_APARTMENTTHREADED):
+                        handles = [from_winrt(uri) for _ in range(4)]
+                        caps = [to_capsule(uri) for _ in range(4)]
+
+                        def foreign_dropper(items: list[Any], cap_items: list[Any]) -> None:
+                            barrier.wait(timeout=10)
+                            items.clear()
+                            cap_items.clear()
+                            gc.collect()
+
+                        foreign_thread = threading.Thread(
+                            target=foreign_dropper, args=(handles, caps)
+                        )
+                        foreign_thread.start()
+                        # Drop owner's Python references so only foreign_thread holds them,
+                        # then race ComApartment.__exit__ directly against foreign_dropper!
+                        del handles
+                        del caps
+                        barrier.wait(timeout=10)
+                    assert foreign_thread is not None
+                    foreign_thread.join(timeout=15)
+
+                _run_in_thread(sta_owner)
+                assert _iunknown_refcount(uri_ptr) == base_rc
+
+            uri.release()
+            factory.release()
+
+    _run_in_thread(worker)
+
+
+def test_cotaskmem_wide_string_vs_generic_cotaskmem_pointer_live():
+    IID_ISHELL_ITEM = "43826D1E-E718-42EE-BC55-A1E261C37BFE"
+    SIGDN_FILESYSPATH = 0x80058000
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    def worker() -> None:
+        ishell_item_wide = DynComInterface.register_iunknown(
+            "IShellItem_Wide", IID_ISHELL_ITEM
+        ).add_method_at(
+            5,
+            "GetDisplayName",
+            DynComMethodSig()
+            .add_in(DynComType.u32())
+            .add_out(DynComType.co_task_mem_wide_string()),
+        )
+        ishell_item_generic = DynComInterface.register_iunknown(
+            "IShellItem_Generic", IID_ISHELL_ITEM
+        ).add_method_at(
+            5,
+            "GetDisplayName",
+            DynComMethodSig()
+            .add_in(DynComType.u32())
+            .add_out(DynComType.co_task_mem_pointer()),
+        )
+
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            iid_bytes = uuid.UUID(IID_ISHELL_ITEM).bytes_le
+            riid = _GUID.from_buffer_copy(iid_bytes)
+            ppv = ctypes.c_void_p()
+            shell32 = ctypes.windll.shell32
+            shell32.SHCreateItemFromParsingName.argtypes = [
+                ctypes.c_wchar_p,
+                ctypes.c_void_p,
+                ctypes.POINTER(_GUID),
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            shell32.SHCreateItemFromParsingName.restype = ctypes.c_long
+            hr = shell32.SHCreateItemFromParsingName(
+                r"C:\Windows", None, ctypes.byref(riid), ctypes.byref(ppv)
+            )
+            assert hr == 0 and ppv.value
+
+            new_cap = ctypes.pythonapi.PyCapsule_New
+            new_cap.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+            new_cap.restype = ctypes.py_object
+            cap = new_cap(ppv.value, b"shell.IShellItem", None)
+
+            with from_capsule(cap, name="shell.IShellItem", adopt=True) as item:
+                # CoTaskMemWideString decodes via to_str() and read_utf16()
+                wide_val = ishell_item_wide.method(5).invoke(
+                    item, [DynComValue.from_u32(SIGDN_FILESYSPATH)]
+                )
+                assert wide_val is not None
+                with wide_val:
+                    assert wide_val.to_str().lower() == r"c:\windows"
+                    assert wide_val.read_utf16().lower() == r"c:\windows"
+
+                # Generic CoTaskMemPointer exposes pointer & frees cleanly, but rejects to_str/read_utf16
+                generic_val = ishell_item_generic.method(5).invoke(
+                    item, [DynComValue.from_u32(SIGDN_FILESYSPATH)]
+                )
+                assert generic_val is not None
+                with generic_val:
+                    assert generic_val.to_pointer() != 0
+                    with pytest.raises(TypeError):
+                        generic_val.to_str()
+                    with pytest.raises(TypeError):
+                        generic_val.read_utf16()
 
     _run_in_thread(worker)
 
