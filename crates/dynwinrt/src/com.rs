@@ -2078,7 +2078,8 @@ impl ComBufferValue {
         matches!(self.storage, ComBufferStorage::OwnedVariants { .. })
     }
 
-    /// Pure O(1) VARTYPE/storage tag check (zero COM callbacks) indicating
+    /// ABI-only VARTYPE/storage tag check (O(n) in top-level element count for
+    /// variant arrays; zero native calls and no recursive inspection) indicating
     /// whether this buffer may hold COM interface pointers.
     pub fn may_hold_com_interfaces(&self) -> bool {
         match &self.storage {

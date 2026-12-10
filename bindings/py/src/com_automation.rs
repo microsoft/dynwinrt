@@ -208,9 +208,10 @@ pub(crate) fn propvariant_has_com_interfaces_off_gil(
     )
 }
 
-/// Pure O(1) ABI-only classification (ZERO COM callbacks) across all
-/// `dynwinrt::com::Value` variants. Fails closed on unknown or interface-capable
-/// tags.
+/// ABI-only tag classification (zero COM callbacks; O(1) for single values and
+/// O(n) in top-level elements for `DispatchParams`/`Buffer` with no recursive
+/// inspection) across all `dynwinrt::com::Value` variants. Fails closed on
+/// unknown or interface-capable tags.
 pub(crate) fn value_has_com_interfaces_off_gil(value: &dynwinrt::com::Value) -> bool {
     match value {
         dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Object(_)) => true,
@@ -7067,12 +7068,12 @@ mod tests {
                 assert_eq!(
                     addrefs.load(AtomicOrdering::SeqCst),
                     0,
-                    "O(1) ABI-only classification must never invoke AddRef"
+                    "ABI-only classification must never invoke AddRef"
                 );
                 assert_eq!(
                     qis.load(AtomicOrdering::SeqCst),
                     0,
-                    "O(1) ABI-only classification must never invoke QueryInterface"
+                    "ABI-only classification must never invoke QueryInterface"
                 );
 
                 // Verify dispatch lease allows same-thread reentrant read while failing closed cross-thread!

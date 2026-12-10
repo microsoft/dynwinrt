@@ -162,6 +162,8 @@ struct ReentrantLockState {
     owner: Option<ThreadId>,
     depth: usize,
     native_call_depth: usize,
+    #[cfg(test)]
+    waiters: usize,
 }
 
 /// Reentrant per-thread lock serializing OLEAUT32's non-thread-safe operations
@@ -185,9 +187,19 @@ impl ReentrantThreadLock {
                 owner: None,
                 depth: 0,
                 native_call_depth: 0,
+                #[cfg(test)]
+                waiters: 0,
             }),
             available: Condvar::new(),
         }
+    }
+
+    #[cfg(test)]
+    fn waiter_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .waiters
     }
 
     fn lock(&self) -> result::Result<ReentrantThreadGuard<'_>> {
@@ -214,16 +226,40 @@ impl ReentrantThreadLock {
                     self.kind
                 )));
             }
-            guard = self
-                .available
-                .wait(guard)
-                .map_err(|_| invalid_argument(format!("{} access lock is poisoned", self.kind)))?;
+            #[cfg(test)]
+            {
+                guard.waiters += 1;
+            }
+            let wait_result = self.available.wait(guard);
+            #[cfg(test)]
+            {
+                guard = match wait_result {
+                    Ok(mut next) => {
+                        next.waiters -= 1;
+                        next
+                    }
+                    Err(_) => {
+                        return Err(invalid_argument(format!(
+                            "{} access lock is poisoned",
+                            self.kind
+                        )));
+                    }
+                };
+            }
+            #[cfg(not(test))]
+            {
+                guard = wait_result.map_err(|_| {
+                    invalid_argument(format!("{} access lock is poisoned", self.kind))
+                })?;
+            }
         }
         guard.owner = Some(current);
         guard.depth = guard.depth.checked_add(1).ok_or_else(|| {
             invalid_argument(format!("{} reentrant lock depth overflow", self.kind))
         })?;
+        let mut escalated_to_native_call = false;
         if for_native_call {
+            let prev_native_depth = guard.native_call_depth;
             guard.native_call_depth = guard.native_call_depth.checked_add(1).ok_or_else(|| {
                 guard.depth -= 1;
                 if guard.depth == 0 {
@@ -232,6 +268,11 @@ impl ReentrantThreadLock {
                 }
                 invalid_argument(format!("{} native call lock depth overflow", self.kind))
             })?;
+            escalated_to_native_call = prev_native_depth == 0;
+        }
+        drop(guard);
+        if escalated_to_native_call {
+            self.available.notify_all();
         }
         Ok(ReentrantThreadGuard {
             lock: self,
@@ -820,8 +861,9 @@ impl DispatchParamsValue {
         self.inner.arguments.len()
     }
 
-    /// Pure O(1) VARTYPE tag inspection (zero COM callbacks) indicating whether
-    /// any contained argument may hold a COM interface pointer.
+    /// ABI-only VARTYPE tag inspection (O(n) in top-level argument count; zero
+    /// native calls and no recursive inspection) indicating whether any
+    /// contained argument may hold a COM interface pointer.
     pub fn may_hold_com_interfaces(&self) -> bool {
         self.inner.arguments.iter().any(|raw| {
             let record = unsafe {
@@ -3087,5 +3129,61 @@ mod tests {
             assert!(e4.message().contains("active native COM call"));
         });
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn reentrant_native_call_escalation_wakes_and_fails_closed_waiting_threads() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let lock = Arc::new(ReentrantThreadLock::new("SAFEARRAY"));
+        let read_guard = lock.lock().unwrap();
+
+        let (done_tx1, done_rx1) = mpsc::channel();
+        let waiter_lock1 = Arc::clone(&lock);
+        let waiter1 = std::thread::spawn(move || {
+            let result = waiter_lock1.lock();
+            let _ = done_tx1.send(result.err().map(|err| err.message()));
+        });
+
+        let (done_tx2, done_rx2) = mpsc::channel();
+        let waiter_lock2 = Arc::clone(&lock);
+        let waiter2 = std::thread::spawn(move || {
+            let result = waiter_lock2.lock_for_native_call();
+            let _ = done_tx2.send(result.err().map(|err| err.message()));
+        });
+
+        // Deterministically wait until both contenders are parked on the Condvar.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock.waiter_count() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for contender threads to park on ReentrantThreadLock"
+            );
+            std::thread::yield_now();
+        }
+
+        // Reentrantly escalate native_call_depth 0 -> 1 on Thread A; both parked
+        // waiters must wake promptly and fail closed while Thread A still holds
+        // both guards.
+        let native_guard = lock.lock_for_native_call().unwrap();
+
+        for (label, rx) in [("ordinary lock", done_rx1), ("native call lock", done_rx2)] {
+            let msg = rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| {
+                    panic!("{label} contender did not wake promptly on 0 -> 1 native_call_depth escalation")
+                })
+                .unwrap_or_else(|| panic!("{label} contender unexpectedly acquired lock"));
+            assert!(
+                msg.contains("active native COM call"),
+                "unexpected error for {label}: {msg}"
+            );
+        }
+
+        waiter1.join().unwrap();
+        waiter2.join().unwrap();
+        drop(native_guard);
+        drop(read_guard);
     }
 }
