@@ -2376,3 +2376,44 @@ assert ole32.CoGetApartmentType(ctypes.byref(apt_type), ctypes.byref(apt_qual)) 
         assert (fmt == 123) is False
         assert (fmt != 123) is True
         assert (fmt == AlwaysEqual()) is True
+
+    # Part 4: Mixed COM-bearing parents (containing real IShellLinkW + scalar-only
+    # nested SAFEARRAY(VARIANT)) inside STA must NOT bind/drain the extracted
+    # scalar-only child on STA exit, while properly draining the COM child!
+    def mixed_sta_worker() -> None:
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            shell_link = co_create_instance(CLSID_SHELL_LINK, IID_ISHELL_LINK_W)
+            with (
+                DynComVariant.from_i32(7) as v7,
+                DynComSafeArray.from_variant([v7]) as inner_sa,
+                DynComVariant.from_safe_array(inner_sa) as child,
+                DynComVariant.from_unknown(shell_link) as com_var,
+            ):
+                with DynComDispatchParams([child, com_var]) as mixed_dp:
+                    dp_extracted_child, dp_extracted_com = mixed_dp.arguments()
+                with DynComSafeArray.from_variant([child, com_var]) as mixed_sa:
+                    sa_extracted_child, sa_extracted_com = mixed_sa.to_variants()
+            shell_link.release()
+
+        # After STA exit: COM-bearing extracted variants MUST be drained;
+        # scalar-only nested children MUST survive and remain readable cross-thread!
+        assert dp_extracted_com.is_released is True
+        assert sa_extracted_com.is_released is True
+        assert dp_extracted_child.is_released is False
+        assert sa_extracted_child.is_released is False
+
+        def read_nested_on_other_thread() -> tuple[int, int]:
+            with dp_extracted_child.to_safe_array() as sa_a, sa_extracted_child.to_safe_array() as sa_b:
+                va = sa_a.to_variants()
+                vb = sa_b.to_variants()
+                try:
+                    return (va[0].to_int(), vb[0].to_int())
+                finally:
+                    for item in va + vb:
+                        item.release()
+
+        assert _run_in_thread(read_nested_on_other_thread) == (7, 7)
+        dp_extracted_child.release()
+        sa_extracted_child.release()
+
+    _run_in_thread(mixed_sta_worker)

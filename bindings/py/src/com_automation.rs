@@ -95,88 +95,40 @@ impl<S> Drop for ReleasingReset<'_, S> {
     }
 }
 
-/// Zero-callback ABI-only VARTYPE/pointer classification delegating directly to
-/// core `VariantValue::may_hold_com_interfaces()` (never invokes `AddRef`,
-/// `QueryInterface`, `Release`, `VariantCopy`, `SafeArrayAccessData`, or
-/// `SafeArrayCopy`).
+/// Bounded zero-callback pure-ABI `VARIANT` classification delegating directly
+/// to core `VariantValue::may_hold_com_interfaces()` (never invokes `AddRef`,
+/// `QueryInterface`, `Release`, `VariantCopy`, `SafeArrayAccessData`,
+/// `SafeArrayLock`, or `RoOriginateErrorW`/`GetErrorInfo`).
 ///
-/// `VT_UNKNOWN(NULL)`, `VT_DISPATCH(NULL)`, scalar `VARIANT`s, scalar
-/// `SAFEARRAY`s, and empty `SAFEARRAY`s return `false`; non-null interfaces,
-/// non-empty interface/variant `SAFEARRAY`s, and unknown/error `VARTYPE`s
-/// conservatively return `true`.
+/// `VT_UNKNOWN(NULL)`, `VT_DISPATCH(NULL)`, scalar `VARIANT`s, scalar/empty
+/// `SAFEARRAY`s, and bounded pure-scalar/null `SAFEARRAY`s return `false`;
+/// non-null interfaces, unknown/error `VARTYPE`s, invalid headers, and
+/// oversized/deeply-nested `SAFEARRAY`s fail closed (`true`).
 pub(crate) fn variant_has_com_interfaces_off_gil(value: &dynwinrt::com::VariantValue) -> bool {
     value.may_hold_com_interfaces()
 }
 
-/// Pure O(1) ABI-only element-VARTYPE classification (ZERO COM callbacks).
-///
-/// Any non-empty `SAFEARRAY` whose element type can carry COM interfaces
-/// (`VT_UNKNOWN`, `VT_DISPATCH`, `VT_VARIANT`) conservatively returns `true`.
+/// Bounded zero-callback pure-ABI `SAFEARRAY` classification delegating
+/// directly to core `SafeArrayValue::may_hold_com_interfaces()` (never invokes
+/// `AddRef`, `QueryInterface`, `Release`, `SafeArrayAccessData`,
+/// `SafeArrayLock`, or `RoOriginateErrorW`/`GetErrorInfo`).
 pub(crate) fn safe_array_has_com_interfaces_off_gil(value: &dynwinrt::com::SafeArrayValue) -> bool {
-    use dynwinrt::com::SafeArrayElementType;
-    if value.is_empty() {
-        return false;
-    }
-    matches!(
-        value.element_type(),
-        SafeArrayElementType::Unknown
-            | SafeArrayElementType::Dispatch
-            | SafeArrayElementType::Variant
-    )
+    value.may_hold_com_interfaces()
 }
 
-/// Pure O(1) ABI-only PROPVARIANT VARTYPE classification (ZERO COM callbacks).
-///
-/// Fails closed on any unsupported/unknown VARTYPE (including COM streams,
-/// storages, interfaces, or nested variants).
+/// Zero-callback pure-ABI `PROPVARIANT` classification delegating directly to
+/// core `PropVariantValue::may_hold_com_interfaces()` (never invokes COM
+/// methods or `RoOriginateErrorW`/`GetErrorInfo`).
 pub(crate) fn propvariant_has_com_interfaces_off_gil(
     value: &dynwinrt::com::PropVariantValue,
 ) -> bool {
-    use dynwinrt::com::{PropVariantType, PropVariantVectorType};
-    !matches!(
-        value.propvariant_type(),
-        Ok(PropVariantType::Empty
-            | PropVariantType::Null
-            | PropVariantType::I8
-            | PropVariantType::U8
-            | PropVariantType::I16
-            | PropVariantType::U16
-            | PropVariantType::I32
-            | PropVariantType::U32
-            | PropVariantType::Int
-            | PropVariantType::UInt
-            | PropVariantType::I64
-            | PropVariantType::U64
-            | PropVariantType::F32
-            | PropVariantType::F64
-            | PropVariantType::Bool
-            | PropVariantType::String
-            | PropVariantType::Guid
-            | PropVariantType::FileTime
-            | PropVariantType::Blob
-            | PropVariantType::Vector(
-                PropVariantVectorType::I8
-                    | PropVariantVectorType::U8
-                    | PropVariantVectorType::I16
-                    | PropVariantVectorType::U16
-                    | PropVariantVectorType::I32
-                    | PropVariantVectorType::U32
-                    | PropVariantVectorType::I64
-                    | PropVariantVectorType::U64
-                    | PropVariantVectorType::F32
-                    | PropVariantVectorType::F64
-                    | PropVariantVectorType::Bool
-                    | PropVariantVectorType::String
-                    | PropVariantVectorType::Guid
-                    | PropVariantVectorType::FileTime
-            ))
-    )
+    value.may_hold_com_interfaces()
 }
 
-/// ABI-only tag classification (zero COM callbacks; O(1) for single values and
-/// O(n) in top-level elements for `DispatchParams`/`Buffer` with no recursive
-/// inspection) across all `dynwinrt::com::Value` variants. Fails closed on
-/// unknown or interface-capable tags.
+/// Bounded zero-callback pure-ABI tag classification across all
+/// `dynwinrt::com::Value` variants (never invokes COM methods or
+/// `RoOriginateErrorW`/`GetErrorInfo`). Fails closed on unknown, oversized, or
+/// interface-capable tags.
 pub(crate) fn value_has_com_interfaces_off_gil(value: &dynwinrt::com::Value) -> bool {
     match value {
         dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Object(_)) => true,
