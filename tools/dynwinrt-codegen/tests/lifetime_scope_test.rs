@@ -1733,6 +1733,140 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
     }
   }
 
+  // External review #1 (Medium): self-deadlock prevention on scope.run(async () => await scope.disposeAsync())
+  // and child.run(async () => await parent.disposeAsync()), plus nested descendant runs.
+  {
+    const EC = lifetime.ProjectedLifetimeErrorCode;
+    const parent = lifetime.createProjectedLifetimeScope();
+    const child = parent.createChildScope();
+    const grand = child.createChildScope();
+    const sibling = parent.createChildScope();
+    const trackedVal = { released: 0, release() { this.released += 1; } };
+    const siblingVal = { released: 0, release() { this.released += 1; } };
+    child.run(() => lifetime.trackProjectedValue(trackedVal, 'ChildSelfDeadlock'));
+    sibling.run(() => lifetime.trackProjectedValue(siblingVal, 'SiblingVal'));
+
+    // 1. Direct self-call: scope.run(async () => await scope.disposeAsync())
+    let selfCode = null;
+    const t0 = Date.now();
+    try {
+      await child.run(async () => {
+        await Promise.resolve();
+        await child.disposeAsync(5000);
+      });
+    } catch (e) {
+      selfCode = e.code;
+    }
+    if (selfCode !== EC.SCOPE_PENDING_ASYNC || Date.now() - t0 >= 1000 || child.disposed) {
+      throw new Error(`self disposeAsync inside run() did not fail closed immediately: code=${selfCode} disposed=${child.disposed}`);
+    }
+
+    // 2. Parent from child: child.run(async () => await parent.disposeAsync())
+    let parentFromChildCode = null;
+    const t1 = Date.now();
+    try {
+      await child.run(async () => {
+        await parent.disposeAsync(5000);
+      });
+    } catch (e) {
+      parentFromChildCode = e.code;
+    }
+    if (parentFromChildCode !== EC.SCOPE_PENDING_ASYNC || Date.now() - t1 >= 1000 || parent.disposed || child.disposed) {
+      throw new Error(`parent.disposeAsync inside child.run() did not fail closed immediately: code=${parentFromChildCode} parentDisposed=${parent.disposed}`);
+    }
+
+    // 3. Managed ancestor & grandchild chain: grand.run(async () => await child.disposeAsync()) and root via sibling nesting
+    let nestedChainCode = null;
+    try {
+      await grand.run(async () => {
+        await sibling.run(async () => {
+          await parent.disposeAsync();
+        });
+      });
+    } catch (e) {
+      nestedChainCode = e.code;
+    }
+    if (nestedChainCode !== EC.SCOPE_PENDING_ASYNC || parent.disposed || child.disposed || grand.disposed) {
+      throw new Error(`nested chain parent.disposeAsync did not fail closed with SCOPE_PENDING_ASYNC: code=${nestedChainCode}`);
+    }
+
+    // 4. Unrelated sibling disposal from inside child.run() must still succeed cleanly
+    await child.run(async () => {
+      await sibling.disposeAsync();
+    });
+    if (!sibling.disposed || siblingVal.released !== 1 || child.disposed || parent.disposed) {
+      throw new Error('disposing unrelated sibling from inside child.run() failed');
+    }
+
+    // 5. Outer parent.disposeAsync() succeeds cleanly after inner runs settle
+    await parent.disposeAsync();
+    if (!parent.disposed || !child.disposed || !grand.disposed || trackedVal.released !== 1) {
+      throw new Error('outer parent.disposeAsync() failed after rejected self-deadlock calls');
+    }
+  }
+
+  // External review #2 (Low): sync dispose() distinguishes active scope.run() message vs pending cancelled WinRT async.
+  {
+    const EC = lifetime.ProjectedLifetimeErrorCode;
+    const parent = lifetime.createProjectedLifetimeScope();
+    const child = parent.createChildScope();
+    let releaseRun;
+    const gate = new Promise((r) => { releaseRun = r; });
+
+    const runPromise = child.run(async () => {
+      await gate;
+    });
+
+    // Only activeRuns present (zero pendingCancelled) -> mentions active scope.run()
+    let runOnlyErr = null;
+    try { parent.dispose(); } catch (e) { runOnlyErr = e; }
+    if (
+      !runOnlyErr ||
+      runOnlyErr.code !== EC.SCOPE_PENDING_ASYNC ||
+      !/scope\.run\(\)/.test(runOnlyErr.message) ||
+      /cancelled WinRT async operation/.test(runOnlyErr.message)
+    ) {
+      throw new Error(`expected active scope.run() message when only activeRuns exist, got: ${runOnlyErr?.code} ${runOnlyErr?.message}`);
+    }
+
+    // Add a pending cancelled WinRT async op -> preserves existing cancelled WinRT async message
+    let isOpTerminal = false;
+    let resolveOpWait;
+    const opWaitPromise = new Promise((r) => { resolveOpWait = r; });
+    const op = lifetime.createProgressAsync(
+      undefined,
+      () => ({
+        toPromise() { return new Promise(() => {}); },
+        onProgress() {},
+        cancel() {},
+        isTerminal() { return isOpTerminal; },
+        waitTerminal() { return opWaitPromise; },
+        release() {},
+      }),
+    );
+    op.cancel({ force: true });
+    op.catch(() => {});
+
+    let bothErr = null;
+    try { parent.dispose(); } catch (e) { bothErr = e; }
+    if (
+      !bothErr ||
+      bothErr.code !== EC.SCOPE_PENDING_ASYNC ||
+      !/while a cancelled WinRT async operation is still winding down/.test(bothErr.message)
+    ) {
+      throw new Error(`expected existing cancelled WinRT async message when pendingCancelled exists, got: ${bothErr?.code} ${bothErr?.message}`);
+    }
+
+    releaseRun();
+    await runPromise;
+    isOpTerminal = true;
+    resolveOpWait(true);
+    await parent.disposeAsync(1000);
+    if (!parent.disposed || !child.disposed) {
+      throw new Error('parent.disposeAsync() did not clean up after message check');
+    }
+  }
+
   // Round 1 review: in-flight async child.run() blocks sync parent.dispose() with SCOPE_PENDING_ASYNC,
   // times out parent.disposeAsync(shortMs) with SCOPE_ASYNC_TIMEOUT, and await parent.disposeAsync()
   // waits for completion and releases late-created values.

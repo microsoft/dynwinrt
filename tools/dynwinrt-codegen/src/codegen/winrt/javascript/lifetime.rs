@@ -795,6 +795,16 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
       );\n\
     }\n\
   };\n\
+  const assertNotInsideOwnRun = () => {\n\
+    for (let cur = getActiveRun(); cur; cur = cur.parentRun) {\n\
+      if (scope._containsRun(cur)) {\n\
+        throw createScopeError(\n\
+          ProjectedLifetimeErrorCode.SCOPE_PENDING_ASYNC,\n\
+          'Cannot call disposeAsync() on a projection lifetime scope from inside its own active scope.run() callback.',\n\
+        );\n\
+      }\n\
+    }\n\
+  };\n\
   const drainOwnActiveRuns = async (deadline, onBeforeConsume) => {\n\
     while (activeRuns.size > 0) {\n\
       const snapshot = [...activeRuns];\n\
@@ -803,6 +813,14 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
           onBeforeConsume();\n\
           activeRuns.delete(entry);\n\
           continue;\n\
+        }\n\
+        for (let cur = getActiveRun(); cur; cur = cur.parentRun) {\n\
+          if (cur === entry) {\n\
+            throw createScopeError(\n\
+              ProjectedLifetimeErrorCode.SCOPE_PENDING_ASYNC,\n\
+              'Cannot call disposeAsync() on a projection lifetime scope from inside its own active scope.run() callback.',\n\
+            );\n\
+          }\n\
         }\n\
         const remaining = deadline === undefined ? undefined : Math.max(0, deadline - nowMs());\n\
         const settled = await entry.wait(remaining);\n\
@@ -853,16 +871,41 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
         finalizeScope();\n\
       }\n\
     },\n\
-    get pendingAsyncCount() {\n\
+    _pendingCancelledCount() {\n\
       if (disposed) return 0;\n\
-      let count = pruneOwnPendingCancelled() + activeRuns.size;\n\
+      let count = pruneOwnPendingCancelled();\n\
       for (const child of [...treeChildren]) {\n\
-        count += child.pendingAsyncCount;\n\
+        count += child._pendingCancelledCount();\n\
       }\n\
       for (const child of [...lifoChildren]) {\n\
-        count += child.pendingAsyncCount;\n\
+        count += child._pendingCancelledCount();\n\
       }\n\
       return count;\n\
+    },\n\
+    _activeRunCount() {\n\
+      if (disposed) return 0;\n\
+      let count = activeRuns.size;\n\
+      for (const child of [...treeChildren]) {\n\
+        count += child._activeRunCount();\n\
+      }\n\
+      for (const child of [...lifoChildren]) {\n\
+        count += child._activeRunCount();\n\
+      }\n\
+      return count;\n\
+    },\n\
+    _containsRun(runEntry) {\n\
+      if (activeRuns.has(runEntry)) return true;\n\
+      for (const child of treeChildren) {\n\
+        if (child._containsRun(runEntry)) return true;\n\
+      }\n\
+      for (const child of lifoChildren) {\n\
+        if (child._containsRun(runEntry)) return true;\n\
+      }\n\
+      return false;\n\
+    },\n\
+    get pendingAsyncCount() {\n\
+      if (disposed) return 0;\n\
+      return scope._pendingCancelledCount() + scope._activeRunCount();\n\
     },\n\
     get hasPendingAsync() { return scope.pendingAsyncCount > 0; },\n\
     _addChild(child) { lifoChildren.add(child); },\n\
@@ -963,6 +1006,7 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
       };\n\
       const runEntry = {\n\
         scope,\n\
+        parentRun: getActiveRun(),\n\
         lifoChildren: runLifoChildren,\n\
         get settled() { return runSettled; },\n\
         isSettled: () => runSettled,\n\
@@ -1072,10 +1116,18 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
     dispose() {\n\
       if (disposed || disposing) return;\n\
       checkLifo();\n\
-      if (scope.pendingAsyncCount > 0) {\n\
+      const cancelledCount = scope._pendingCancelledCount();\n\
+      const activeRunCount = scope._activeRunCount();\n\
+      if (cancelledCount > 0) {\n\
         throw createScopeError(\n\
           ProjectedLifetimeErrorCode.SCOPE_PENDING_ASYNC,\n\
           'Cannot dispose projection lifetime scope while a cancelled WinRT async operation is still winding down; await completion or disposeAsync() and retry.',\n\
+        );\n\
+      }\n\
+      if (activeRunCount > 0) {\n\
+        throw createScopeError(\n\
+          ProjectedLifetimeErrorCode.SCOPE_PENDING_ASYNC,\n\
+          'Cannot dispose projection lifetime scope while an active scope.run() callback is still running; await completion or disposeAsync() and retry.',\n\
         );\n\
       }\n\
       disposing = true;\n\
@@ -1125,6 +1177,7 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
     },\n\
     async disposeAsync(timeoutMs) {\n\
       if (disposed || disposing) return;\n\
+      assertNotInsideOwnRun();\n\
       if (!scope._hasActiveRun()) checkLifo();\n\
       else checkOwnLifo();\n\
       if (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > Number.MAX_SAFE_INTEGER)) {\n\
