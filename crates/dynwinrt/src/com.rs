@@ -2074,6 +2074,10 @@ impl ComBufferValue {
         matches!(self.storage, ComBufferStorage::OwnedCom { .. })
     }
 
+    pub fn has_variants(&self) -> bool {
+        matches!(self.storage, ComBufferStorage::OwnedVariants { .. })
+    }
+
     pub fn into_com_values(self) -> result::Result<Vec<WinRTValue>> {
         match self.storage {
             ComBufferStorage::OwnedCom { values } => Ok(values),
