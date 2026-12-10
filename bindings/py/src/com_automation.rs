@@ -18,10 +18,10 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::{
-    Arc, Mutex, MutexGuard, Weak,
+    Arc, Condvar, Mutex, MutexGuard, Weak,
     atomic::{AtomicIsize, Ordering},
 };
-use std::thread;
+use std::thread::{self, ThreadId};
 
 use pyo3::exceptions::{PyOSError, PyOverflowError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -41,12 +41,13 @@ use crate::com_value::{
     drain_foreign_com_drops, enqueue_foreign_payload, increment_tracked_handle,
 };
 use crate::runtime::{
-    SameThreadNative, WinGUID, detach_native, log_unsafe_native_owner_drop,
+    SameThreadNative, WinGUID, detach_native, log_unsafe_native_owner_drop, python_gil_usable,
     total_managed_apartment_depth,
 };
 
 // ======================================================================
-// Pure-native Send/SameThreadNative carrier & COM-interface probes
+// Pure-native Send/SameThreadNative carrier, off-GIL finalizer drop,
+// reentrant thread lock & fail-closed COM-interface probes
 // ======================================================================
 
 /// Wrapper carrying pure native COM/WinRT values (never any Python `'py`
@@ -58,6 +59,91 @@ pub(crate) struct NativeSend<T>(pub(crate) T);
 
 unsafe impl<T> Send for NativeSend<T> {}
 unsafe impl<T> SameThreadNative for NativeSend<T> {}
+
+/// Drop a pure native COM/WinRT payload detached from the Python GIL whenever
+/// the current OS thread is attached to an active Python interpreter (for
+/// example inside `tp_dealloc` / GC finalizers). When already detached off-GIL
+/// or during interpreter shutdown, drops directly without attempting to attach.
+pub(crate) fn drop_detached_if_attached<T: SameThreadNative>(payload: T) {
+    let mut slot = Some(payload);
+    if python_gil_usable() {
+        let _ = Python::try_attach(|py| {
+            if let Some(item) = slot.take() {
+                detach_native(py, item, drop);
+            }
+        });
+    }
+    if let Some(item) = slot.take() {
+        drop(item);
+    }
+}
+
+struct ReentrantThreadLockState {
+    owner: Option<ThreadId>,
+    depth: usize,
+}
+
+/// Reentrant per-thread lock serializing cross-thread `SafeArrayCopy` calls on
+/// shared non-COM `VT_ARRAY` variants under free-threaded CPython while allowing
+/// same-thread reentrant reads from synchronous COM callbacks without deadlock.
+struct ReentrantThreadLock {
+    state: Mutex<ReentrantThreadLockState>,
+    available: Condvar,
+}
+
+impl ReentrantThreadLock {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ReentrantThreadLockState {
+                owner: None,
+                depth: 0,
+            }),
+            available: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> ReentrantThreadGuard<'_> {
+        let current = thread::current().id();
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while let Some(owner) = guard.owner {
+            if owner == current {
+                break;
+            }
+            guard = self
+                .available
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        guard.owner = Some(current);
+        guard.depth = guard.depth.saturating_add(1);
+        ReentrantThreadGuard { lock: self }
+    }
+}
+
+struct ReentrantThreadGuard<'a> {
+    lock: &'a ReentrantThreadLock,
+}
+
+impl Drop for ReentrantThreadGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .lock
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.depth = guard.depth.saturating_sub(1);
+        if guard.depth == 0 {
+            guard.owner = None;
+            self.lock.available.notify_one();
+        }
+    }
+}
+
+/// VT_ARRAY flag bit in Windows `VARTYPE`.
+const VT_ARRAY_MASK: u16 = 0x2000;
 
 /// RAII guard that resets `releasing = false` on drop even if a detached
 /// operation unwinds unexpectedly.
@@ -78,37 +164,39 @@ impl<S> Drop for ReleasingReset<'_, S> {
 
 /// Must be called ONLY while detached off the Python GIL (or on freshly
 /// constructed values that cannot contain COM interfaces).
+///
+/// Fails closed: if `variant_type()` or `visit_interfaces()` returns an error
+/// (for instance, a `SAFEARRAY(VARIANT)` mixing an unsupported `VT_DATE` with a
+/// `VT_UNKNOWN`), conservatively classifies the value as COM-bearing (`true`)
+/// so apartment ownership and owner-thread teardown are always enforced.
 pub(crate) fn variant_has_com_interfaces_off_gil(value: &dynwinrt::com::VariantValue) -> bool {
     use dynwinrt::com::{SafeArrayElementType, VariantType};
     let Ok(typ) = value.variant_type() else {
-        return false;
+        return true;
     };
     match typ {
-        VariantType::Unknown | VariantType::Dispatch => {
-            let mut found = false;
-            let _ = dynwinrt::com::Value::Variant(value.clone()).visit_interfaces(&mut |_| {
-                found = true;
-                Ok(())
-            });
-            found
-        }
-        VariantType::SafeArray(
+        VariantType::Unknown
+        | VariantType::Dispatch
+        | VariantType::SafeArray(
             SafeArrayElementType::Unknown
             | SafeArrayElementType::Dispatch
             | SafeArrayElementType::Variant,
         ) => {
             let mut found = false;
-            let _ = dynwinrt::com::Value::Variant(value.clone()).visit_interfaces(&mut |_| {
+            let res = dynwinrt::com::Value::Variant(value.clone()).visit_interfaces(&mut |_| {
                 found = true;
                 Ok(())
             });
-            found
+            found || res.is_err()
         }
         _ => false,
     }
 }
 
 /// Must be called ONLY while detached off the Python GIL.
+///
+/// Fails closed on any element-inspection error so mixed or unsupported
+/// `SAFEARRAY(VARIANT)` values can never bypass COM apartment ownership.
 pub(crate) fn safe_array_has_com_interfaces_off_gil(value: &dynwinrt::com::SafeArrayValue) -> bool {
     use dynwinrt::com::SafeArrayElementType;
     if value.is_empty() {
@@ -119,29 +207,51 @@ pub(crate) fn safe_array_has_com_interfaces_off_gil(value: &dynwinrt::com::SafeA
         | SafeArrayElementType::Dispatch
         | SafeArrayElementType::Variant => {
             let mut found = false;
-            let _ = dynwinrt::com::Value::SafeArray(value.clone()).visit_interfaces(&mut |_| {
+            let res = dynwinrt::com::Value::SafeArray(value.clone()).visit_interfaces(&mut |_| {
                 found = true;
                 Ok(())
             });
-            found
+            found || res.is_err()
         }
         _ => false,
     }
 }
 
 /// Must be called ONLY while detached off the Python GIL.
+///
+/// Fails closed on any interface-discovery error.
 pub(crate) fn value_has_com_interfaces_off_gil(value: &dynwinrt::com::Value) -> bool {
     match value {
         dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Object(_)) => true,
+        dynwinrt::com::Value::WinRt(
+            dynwinrt::WinRTValue::Null
+            | dynwinrt::WinRTValue::Bool(_)
+            | dynwinrt::WinRTValue::I8(_)
+            | dynwinrt::WinRTValue::U8(_)
+            | dynwinrt::WinRTValue::I16(_)
+            | dynwinrt::WinRTValue::U16(_)
+            | dynwinrt::WinRTValue::I32(_)
+            | dynwinrt::WinRTValue::U32(_)
+            | dynwinrt::WinRTValue::I64(_)
+            | dynwinrt::WinRTValue::U64(_)
+            | dynwinrt::WinRTValue::F32(_)
+            | dynwinrt::WinRTValue::F64(_)
+            | dynwinrt::WinRTValue::HResult(_)
+            | dynwinrt::WinRTValue::Guid(_)
+            | dynwinrt::WinRTValue::HString(_)
+            | dynwinrt::WinRTValue::RawPtr(_),
+        ) => false,
         dynwinrt::com::Value::Variant(v) => variant_has_com_interfaces_off_gil(v),
         dynwinrt::com::Value::SafeArray(sa) => safe_array_has_com_interfaces_off_gil(sa),
-        dynwinrt::com::Value::DispatchParams(_) | dynwinrt::com::Value::Buffer(_) => {
+        dynwinrt::com::Value::WinRt(_)
+        | dynwinrt::com::Value::DispatchParams(_)
+        | dynwinrt::com::Value::Buffer(_) => {
             let mut found = false;
-            let _ = value.visit_interfaces(&mut |_| {
+            let res = value.visit_interfaces(&mut |_| {
                 found = true;
                 Ok(())
             });
-            found
+            found || res.is_err()
         }
         _ => false,
     }
@@ -516,16 +626,17 @@ pub(crate) struct VariantHolderInner {
     owner: Option<ComOwner>,
     foreign_drops: Option<Arc<ForeignComDropQueue>>,
     state: Mutex<VariantState>,
-    /// Serializes native `SafeArrayCopy` reads on `VT_ARRAY` variants across
-    /// free-threaded Python threads (since `SafeArrayCopy` modifies `cLocks`).
-    native_read_lock: Arc<Mutex<()>>,
+    /// Reentrant per-thread lock serializing cross-thread `SafeArrayCopy` reads
+    /// on shared non-COM `VT_ARRAY` variants without ever blocking same-thread
+    /// reentrant COM callbacks.
+    safe_array_copy_lock: Arc<ReentrantThreadLock>,
     lease: AtomicIsize,
 }
 
 // Safety: COM-bearing variants verify ComOwner on every operation and route
 // foreign-thread drops back through ForeignComDropQueue; non-COM variants are
-// immutable POD/BSTR/scalar-SAFEARRAY values whose SafeArrayCopy reads are
-// serialized by `native_read_lock`.
+// immutable POD/BSTR/scalar-SAFEARRAY values whose cross-thread SafeArrayCopy
+// reads are serialized by `safe_array_copy_lock`.
 unsafe impl Send for VariantHolderInner {}
 unsafe impl Sync for VariantHolderInner {}
 
@@ -544,7 +655,7 @@ impl Drop for VariantHolderInner {
         };
         if let Some(owner) = self.owner {
             if owner == ComOwner::current() {
-                drop(value);
+                drop_detached_if_attached(NativeSend(value));
                 if was_tracked {
                     decrement_tracked_handle(&self.foreign_drops);
                 }
@@ -567,7 +678,7 @@ impl Drop for VariantHolderInner {
             }
             return;
         }
-        drop(value);
+        drop_detached_if_attached(NativeSend(value));
         if was_tracked {
             decrement_tracked_handle(&self.foreign_drops);
         }
@@ -677,10 +788,13 @@ impl DynComVariant {
         has_com_interfaces: bool,
     ) -> PyResult<Self> {
         let (owner, foreign_drops) = if has_com_interfaces {
-            (
-                Some(ComOwner::require_initialized()?),
-                current_thread_foreign_drops(),
-            )
+            match ComOwner::require_initialized() {
+                Ok(owner) => (Some(owner), current_thread_foreign_drops()),
+                Err(err) => {
+                    drop_detached_if_attached(NativeSend(value));
+                    return Err(err);
+                }
+            }
         } else {
             (None, None)
         };
@@ -692,7 +806,7 @@ impl DynComVariant {
                 releasing: false,
                 tracked: false,
             }),
-            native_read_lock: Arc::new(Mutex::new(())),
+            safe_array_copy_lock: Arc::new(ReentrantThreadLock::new()),
             lease: AtomicIsize::new(0),
         });
         if has_com_interfaces
@@ -716,14 +830,14 @@ impl DynComVariant {
         op: &str,
     ) -> PyResult<(dynwinrt::com::VariantData, bool)> {
         let (val, lease) = self.inner.acquire_shared(op)?;
-        let read_lock = Arc::clone(&self.inner.native_read_lock);
+        let copy_lock = Arc::clone(&self.inner.safe_array_copy_lock);
         let res = detach_native(
             py,
-            NativeSend((val, lease, read_lock)),
-            |NativeSend((val, lease, read_lock))| {
-                let _guard = read_lock
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            NativeSend((val, lease, copy_lock)),
+            |NativeSend((val, lease, copy_lock))| {
+                // Only VT_ARRAY calls SafeArrayCopy (which mutates non-atomic cLocks);
+                // ReentrantThreadLock permits same-thread reentrant COM callbacks without deadlock.
+                let _guard = (val.vartype() & VT_ARRAY_MASK != 0).then(|| copy_lock.lock());
                 let data_res = val.data().map(|data| {
                     let has_com = match &data {
                         dynwinrt::com::VariantData::SafeArray(sa) => {
@@ -1284,7 +1398,7 @@ impl Drop for SafeArrayHolderInner {
         };
         if let Some(owner) = self.owner {
             if owner == ComOwner::current() {
-                drop(value);
+                drop_detached_if_attached(NativeSend(value));
                 if was_tracked {
                     decrement_tracked_handle(&self.foreign_drops);
                 }
@@ -1306,7 +1420,7 @@ impl Drop for SafeArrayHolderInner {
             }
             return;
         }
-        drop(value);
+        drop_detached_if_attached(NativeSend(value));
         if was_tracked {
             decrement_tracked_handle(&self.foreign_drops);
         }
@@ -1415,10 +1529,13 @@ impl DynComSafeArray {
         has_com_interfaces: bool,
     ) -> PyResult<Self> {
         let (owner, foreign_drops) = if has_com_interfaces {
-            (
-                Some(ComOwner::require_initialized()?),
-                current_thread_foreign_drops(),
-            )
+            match ComOwner::require_initialized() {
+                Ok(owner) => (Some(owner), current_thread_foreign_drops()),
+                Err(err) => {
+                    drop_detached_if_attached(NativeSend(value));
+                    return Err(err);
+                }
+            }
         } else {
             (None, None)
         };
@@ -1495,6 +1612,50 @@ impl DynComSafeArray {
         })
         .map_err(map_com_error)?;
         Ok(out.0)
+    }
+}
+
+fn convert_safearray_elements_to_list<'py, F>(
+    py: Python<'py>,
+    elems: Vec<(dynwinrt::com::SafeArrayElementValue, bool)>,
+    mut convert_one: F,
+) -> PyResult<Bound<'py, PyList>>
+where
+    F: FnMut(Python<'py>, usize, dynwinrt::com::SafeArrayElementValue, bool) -> PyResult<Py<PyAny>>,
+{
+    let mut items: Vec<Py<PyAny>> = Vec::with_capacity(elems.len());
+    let mut iter = elems.into_iter().enumerate();
+    while let Some((index, (elem, has_com))) = iter.next() {
+        match convert_one(py, index, elem, has_com) {
+            Ok(obj) => items.push(obj),
+            Err(err) => {
+                let rest: Vec<_> = iter.map(|(_, pair)| pair).collect();
+                if !rest.is_empty() {
+                    detach_native(py, NativeSend(rest), drop);
+                }
+                for obj in items {
+                    if let Ok(com_val) = obj.bind(py).cast::<DynComValue>() {
+                        let _ = com_val.get().inner.release_detached(py);
+                    } else if let Ok(var) = obj.bind(py).cast::<DynComVariant>() {
+                        let _ = var.get().inner.release_detached(py);
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+    match PyList::new(py, &items) {
+        Ok(list) => Ok(list),
+        Err(err) => {
+            for obj in items {
+                if let Ok(com_val) = obj.bind(py).cast::<DynComValue>() {
+                    let _ = com_val.get().inner.release_detached(py);
+                } else if let Ok(var) = obj.bind(py).cast::<DynComVariant>() {
+                    let _ = var.get().inner.release_detached(py);
+                }
+            }
+            Err(err)
+        }
     }
 }
 
@@ -2326,67 +2487,52 @@ impl DynComSafeArray {
 
     fn to_list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let elems = self.read_elements_detached(py, "DynComSafeArray.to_list()")?;
-        let mut items: Vec<Py<PyAny>> = Vec::with_capacity(elems.len());
-        let mut iter = elems.into_iter();
-        while let Some((elem, has_com)) = iter.next() {
-            let converted: PyResult<Py<PyAny>> = match elem {
-                dynwinrt::com::SafeArrayElementValue::I8(v) => {
-                    Ok(v.into_pyobject(py)?.into_any().unbind())
-                }
-                dynwinrt::com::SafeArrayElementValue::U8(v) => {
-                    Ok(v.into_pyobject(py)?.into_any().unbind())
-                }
-                dynwinrt::com::SafeArrayElementValue::I16(v) => {
-                    Ok(v.into_pyobject(py)?.into_any().unbind())
-                }
-                dynwinrt::com::SafeArrayElementValue::U16(v) => {
-                    Ok(v.into_pyobject(py)?.into_any().unbind())
-                }
-                dynwinrt::com::SafeArrayElementValue::I32(v) => {
-                    Ok(v.into_pyobject(py)?.into_any().unbind())
-                }
-                dynwinrt::com::SafeArrayElementValue::U32(v) => {
-                    Ok(v.into_pyobject(py)?.into_any().unbind())
-                }
-                dynwinrt::com::SafeArrayElementValue::I64(v) => {
-                    Ok(v.into_pyobject(py)?.into_any().unbind())
-                }
-                dynwinrt::com::SafeArrayElementValue::U64(v) => {
-                    Ok(v.into_pyobject(py)?.into_any().unbind())
-                }
-                dynwinrt::com::SafeArrayElementValue::F32(v) => {
-                    Ok(f64::from(v).into_pyobject(py)?.into_any().unbind())
-                }
-                dynwinrt::com::SafeArrayElementValue::F64(v) => {
-                    Ok(v.into_pyobject(py)?.into_any().unbind())
-                }
-                dynwinrt::com::SafeArrayElementValue::Bool(v) => {
-                    Ok(v.into_pyobject(py)?.to_owned().into_any().unbind())
-                }
-                dynwinrt::com::SafeArrayElementValue::Bstr(v) => {
-                    Ok(v.into_pyobject(py)?.into_any().unbind())
-                }
-                dynwinrt::com::SafeArrayElementValue::Unknown(v)
-                | dynwinrt::com::SafeArrayElementValue::Dispatch(v) => match v {
-                    Some(unk) => Ok(Py::new(py, DynComValue::from_com_object(unk)?)?.into_any()),
-                    None => Ok(py.None()),
-                },
-                dynwinrt::com::SafeArrayElementValue::Variant(v) => {
-                    Ok(Py::new(py, DynComVariant::from_core(v, has_com)?)?.into_any())
-                }
-            };
-            match converted {
-                Ok(obj) => items.push(obj),
-                Err(err) => {
-                    let rest: Vec<_> = iter.collect();
-                    if !rest.is_empty() {
-                        detach_native(py, NativeSend(rest), drop);
-                    }
-                    return Err(err);
-                }
+        convert_safearray_elements_to_list(py, elems, |py, _index, elem, has_com| match elem {
+            dynwinrt::com::SafeArrayElementValue::I8(v) => {
+                Ok(v.into_pyobject(py)?.into_any().unbind())
             }
-        }
-        PyList::new(py, items)
+            dynwinrt::com::SafeArrayElementValue::U8(v) => {
+                Ok(v.into_pyobject(py)?.into_any().unbind())
+            }
+            dynwinrt::com::SafeArrayElementValue::I16(v) => {
+                Ok(v.into_pyobject(py)?.into_any().unbind())
+            }
+            dynwinrt::com::SafeArrayElementValue::U16(v) => {
+                Ok(v.into_pyobject(py)?.into_any().unbind())
+            }
+            dynwinrt::com::SafeArrayElementValue::I32(v) => {
+                Ok(v.into_pyobject(py)?.into_any().unbind())
+            }
+            dynwinrt::com::SafeArrayElementValue::U32(v) => {
+                Ok(v.into_pyobject(py)?.into_any().unbind())
+            }
+            dynwinrt::com::SafeArrayElementValue::I64(v) => {
+                Ok(v.into_pyobject(py)?.into_any().unbind())
+            }
+            dynwinrt::com::SafeArrayElementValue::U64(v) => {
+                Ok(v.into_pyobject(py)?.into_any().unbind())
+            }
+            dynwinrt::com::SafeArrayElementValue::F32(v) => {
+                Ok(f64::from(v).into_pyobject(py)?.into_any().unbind())
+            }
+            dynwinrt::com::SafeArrayElementValue::F64(v) => {
+                Ok(v.into_pyobject(py)?.into_any().unbind())
+            }
+            dynwinrt::com::SafeArrayElementValue::Bool(v) => {
+                Ok(v.into_pyobject(py)?.to_owned().into_any().unbind())
+            }
+            dynwinrt::com::SafeArrayElementValue::Bstr(v) => {
+                Ok(v.into_pyobject(py)?.into_any().unbind())
+            }
+            dynwinrt::com::SafeArrayElementValue::Unknown(v)
+            | dynwinrt::com::SafeArrayElementValue::Dispatch(v) => match v {
+                Some(unk) => Ok(Py::new(py, DynComValue::from_com_object(unk)?)?.into_any()),
+                None => Ok(py.None()),
+            },
+            dynwinrt::com::SafeArrayElementValue::Variant(v) => {
+                Ok(Py::new(py, DynComVariant::from_core(v, has_com)?)?.into_any())
+            }
+        })
     }
 
     fn release(&self, py: Python<'_>) -> PyResult<()> {
@@ -2469,7 +2615,7 @@ impl Drop for DispatchParamsHolderInner {
         };
         if let Some(owner) = self.owner {
             if owner == ComOwner::current() {
-                drop(value);
+                drop_detached_if_attached(NativeSend(value));
                 if was_tracked {
                     decrement_tracked_handle(&self.foreign_drops);
                 }
@@ -2491,7 +2637,7 @@ impl Drop for DispatchParamsHolderInner {
             }
             return;
         }
-        drop(value);
+        drop_detached_if_attached(NativeSend(value));
         if was_tracked {
             decrement_tracked_handle(&self.foreign_drops);
         }
@@ -2599,10 +2745,13 @@ impl DynComDispatchParams {
         has_com_interfaces: bool,
     ) -> PyResult<Self> {
         let (owner, foreign_drops) = if has_com_interfaces {
-            (
-                Some(ComOwner::require_initialized()?),
-                current_thread_foreign_drops(),
-            )
+            match ComOwner::require_initialized() {
+                Ok(owner) => (Some(owner), current_thread_foreign_drops()),
+                Err(err) => {
+                    drop_detached_if_attached(NativeSend(value));
+                    return Err(err);
+                }
+            }
         } else {
             (None, None)
         };
@@ -3059,7 +3208,7 @@ impl Drop for DispatchInvokeResultInner {
         };
         if let Some(owner) = self.owner {
             if owner == ComOwner::current() {
-                drop(result);
+                drop_detached_if_attached(NativeSend(result));
                 if was_tracked {
                     decrement_tracked_handle(&self.foreign_drops);
                 }
@@ -3081,7 +3230,7 @@ impl Drop for DispatchInvokeResultInner {
             }
             return;
         }
-        drop(result);
+        drop_detached_if_attached(NativeSend(result));
         if was_tracked {
             decrement_tracked_handle(&self.foreign_drops);
         }
@@ -3158,10 +3307,15 @@ impl DynComDispatchInvokeResult {
     ) -> PyResult<Self> {
         let needs_owner = result.is_some() && result_has_com;
         let (owner, foreign_drops) = if needs_owner {
-            (
-                Some(ComOwner::require_initialized()?),
-                current_thread_foreign_drops(),
-            )
+            match ComOwner::require_initialized() {
+                Ok(owner) => (Some(owner), current_thread_foreign_drops()),
+                Err(err) => {
+                    if let Some(var) = result {
+                        drop_detached_if_attached(NativeSend(var));
+                    }
+                    return Err(err);
+                }
+            }
         } else {
             (None, None)
         };
@@ -3401,6 +3555,19 @@ struct PropVariantState {
 pub(crate) struct PropVariantHolderInner {
     state: Mutex<PropVariantState>,
     lease: AtomicIsize,
+}
+
+impl Drop for PropVariantHolderInner {
+    fn drop(&mut self) {
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(value) = state.value.take() {
+            // Run PropVariantClear detached from the Python GIL.
+            drop_detached_if_attached(NativeSend(value));
+        }
+    }
 }
 
 pub(crate) struct PropVariantLease {
@@ -5944,5 +6111,702 @@ mod tests {
             });
         });
         handle.join().expect("native roundtrip STA thread");
+    }
+
+    #[test]
+    fn reentrant_same_thread_read_of_variant_and_safearray_never_deadlocks() {
+        use std::cell::Cell;
+        use windows::Win32::Foundation::S_OK;
+
+        thread_local! {
+            static REENTRANT_DEPTH: Cell<u32> = const { Cell::new(0) };
+            static REENTRANT_ENTERED: Cell<u32> = const { Cell::new(0) };
+            static ACTIVE_VARIANT: RefCell<Option<Py<DynComVariant>>> = const { RefCell::new(None) };
+            static ACTIVE_SAFEARRAY: RefCell<Option<Py<DynComSafeArray>>> =
+                const { RefCell::new(None) };
+        }
+
+        #[repr(C)]
+        struct ReentrantCom {
+            vtable: *const IUnknown_Vtbl,
+            ref_count: AtomicU32,
+        }
+
+        unsafe extern "system" fn reent_qi(
+            this: *mut c_void,
+            iid: *const GUID,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            if out.is_null() {
+                return E_POINTER;
+            }
+            if !iid.is_null() && unsafe { *iid } == IUnknown::IID {
+                unsafe {
+                    reent_addref(this);
+                    *out = this;
+                }
+                return S_OK;
+            }
+            unsafe { *out = std::ptr::null_mut() };
+            E_NOINTERFACE
+        }
+
+        unsafe extern "system" fn reent_addref(this: *mut c_void) -> u32 {
+            let next = unsafe { &*this.cast::<ReentrantCom>() }
+                .ref_count
+                .fetch_add(1, AtomicOrdering::SeqCst)
+                + 1;
+            let depth = REENTRANT_DEPTH.with(Cell::get);
+            if depth == 0 {
+                REENTRANT_DEPTH.with(|d| d.set(1));
+                Python::attach(|py| {
+                    let var_opt =
+                        ACTIVE_VARIANT.with(|slot| slot.borrow().as_ref().map(|v| v.clone_ref(py)));
+                    if let Some(var) = var_opt {
+                        REENTRANT_ENTERED.with(|c| c.set(c.get() + 1));
+                        // Reenter the exact same DynComVariant currently mid-read!
+                        let kind = var.bind(py).get().kind().expect("reentrant kind");
+                        if kind == "unknown" {
+                            let iface = var
+                                .bind(py)
+                                .get()
+                                .to_interface(py)
+                                .expect("reentrant to_interface")
+                                .expect("non-null interface");
+                            iface.release_for_test(py).unwrap();
+                        } else if kind == "safe_array" {
+                            let sa_copy = var
+                                .bind(py)
+                                .get()
+                                .to_safe_array(py)
+                                .expect("reentrant to_safe_array");
+                            sa_copy.release(py).unwrap();
+                        }
+                    }
+                    let sa_opt = ACTIVE_SAFEARRAY
+                        .with(|slot| slot.borrow().as_ref().map(|s| s.clone_ref(py)));
+                    if let Some(sa) = sa_opt {
+                        REENTRANT_ENTERED.with(|c| c.set(c.get() + 1));
+                        // Reenter the exact same DynComSafeArray currently mid-read!
+                        let items = sa
+                            .bind(py)
+                            .get()
+                            .to_interfaces(py)
+                            .expect("reentrant to_interfaces");
+                        for item in items.into_iter().flatten() {
+                            item.release_for_test(py).unwrap();
+                        }
+                    }
+                });
+                REENTRANT_DEPTH.with(|d| d.set(0));
+            }
+            next
+        }
+
+        unsafe extern "system" fn reent_release(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*this.cast::<ReentrantCom>() };
+            let remaining = obj.ref_count.fetch_sub(1, AtomicOrdering::SeqCst) - 1;
+            if remaining == 0 {
+                drop(unsafe { Box::from_raw(this.cast::<ReentrantCom>()) });
+            }
+            remaining
+        }
+
+        static REENT_VTBL: IUnknown_Vtbl = IUnknown_Vtbl {
+            QueryInterface: reent_qi,
+            AddRef: reent_addref,
+            Release: reent_release,
+        };
+
+        let handle = thread::spawn(|| {
+            Python::initialize();
+            Python::attach(|py| {
+                let mut apt = dynwinrt::com::enter_com_apartment(
+                    dynwinrt::com::ApartmentType::SingleThreaded,
+                )
+                .expect("enter STA")
+                .into_explicit();
+                crate::runtime::record_shared_apartment_enter(true, false);
+
+                let raw = Box::into_raw(Box::new(ReentrantCom {
+                    vtable: &REENT_VTBL,
+                    ref_count: AtomicU32::new(1),
+                }))
+                .cast::<c_void>();
+                let com_obj = Py::new(
+                    py,
+                    DynComValue::from_com_object(unsafe { IUnknown::from_raw(raw) }).unwrap(),
+                )
+                .unwrap();
+
+                // 1. Reentrant DynComVariant(VT_UNKNOWN).to_interface()
+                REENTRANT_DEPTH.with(|d| d.set(1));
+                let py_var = Py::new(
+                    py,
+                    DynComVariant::from_unknown(py, Some(com_obj.bind(py))).unwrap(),
+                )
+                .unwrap();
+                REENTRANT_DEPTH.with(|d| d.set(0));
+
+                REENTRANT_ENTERED.with(|c| c.set(0));
+                ACTIVE_VARIANT.with(|slot| *slot.borrow_mut() = Some(py_var.clone_ref(py)));
+                let iface = py_var
+                    .bind(py)
+                    .get()
+                    .to_interface(py)
+                    .expect("outer to_interface")
+                    .expect("non-null");
+                ACTIVE_VARIANT.with(|slot| *slot.borrow_mut() = None);
+                assert!(REENTRANT_ENTERED.with(Cell::get) >= 1);
+                iface.release_for_test(py).unwrap();
+                py_var.bind(py).get().release(py).unwrap();
+
+                // 2. Reentrant DynComSafeArray(VT_UNKNOWN).to_interfaces() AND
+                //    DynComVariant(VT_ARRAY | VT_UNKNOWN).to_safe_array()
+                REENTRANT_DEPTH.with(|d| d.set(1));
+                let list = PyList::new(py, [com_obj.clone_ref(py)]).unwrap();
+                let py_sa = Py::new(
+                    py,
+                    DynComSafeArray::from_unknown(py, list.as_any(), None).unwrap(),
+                )
+                .unwrap();
+                let py_var_sa = Py::new(
+                    py,
+                    DynComVariant::from_safe_array(py, py_sa.bind(py).get()).unwrap(),
+                )
+                .unwrap();
+                REENTRANT_DEPTH.with(|d| d.set(0));
+
+                REENTRANT_ENTERED.with(|c| c.set(0));
+                ACTIVE_SAFEARRAY.with(|slot| *slot.borrow_mut() = Some(py_sa.clone_ref(py)));
+                let items = py_sa
+                    .bind(py)
+                    .get()
+                    .to_interfaces(py)
+                    .expect("outer to_interfaces");
+                ACTIVE_SAFEARRAY.with(|slot| *slot.borrow_mut() = None);
+                assert!(REENTRANT_ENTERED.with(Cell::get) >= 1);
+                for item in items.into_iter().flatten() {
+                    item.release_for_test(py).unwrap();
+                }
+
+                REENTRANT_ENTERED.with(|c| c.set(0));
+                ACTIVE_VARIANT.with(|slot| *slot.borrow_mut() = Some(py_var_sa.clone_ref(py)));
+                let sa_copy = py_var_sa
+                    .bind(py)
+                    .get()
+                    .to_safe_array(py)
+                    .expect("outer to_safe_array");
+                ACTIVE_VARIANT.with(|slot| *slot.borrow_mut() = None);
+                assert!(REENTRANT_ENTERED.with(Cell::get) >= 1);
+
+                REENTRANT_DEPTH.with(|d| d.set(1));
+                sa_copy.release(py).unwrap();
+                py_var_sa.bind(py).get().release(py).unwrap();
+                py_sa.bind(py).get().release(py).unwrap();
+                com_obj.bind(py).get().release_for_test(py).unwrap();
+                REENTRANT_DEPTH.with(|d| d.set(0));
+
+                crate::runtime::record_shared_apartment_leave();
+                apt.dispose().expect("dispose STA");
+            });
+        });
+        handle.join().expect("reentrant STA test thread");
+    }
+
+    #[test]
+    fn owner_thread_finalizer_drop_detaches_gil_before_com_release() {
+        use std::sync::atomic::AtomicI32;
+
+        #[repr(C)]
+        struct GilCheckingCom {
+            vtable: *const IUnknown_Vtbl,
+            ref_count: AtomicU32,
+            gil_on_final_release: Arc<AtomicI32>,
+            destroyed: Arc<AtomicU32>,
+        }
+
+        unsafe extern "system" fn gil_qi(
+            this: *mut c_void,
+            iid: *const GUID,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            if out.is_null() {
+                return E_POINTER;
+            }
+            if !iid.is_null() && unsafe { *iid } == IUnknown::IID {
+                unsafe {
+                    gil_addref(this);
+                    *out = this;
+                }
+                return HRESULT(0);
+            }
+            unsafe { *out = std::ptr::null_mut() };
+            E_NOINTERFACE
+        }
+
+        unsafe extern "system" fn gil_addref(this: *mut c_void) -> u32 {
+            unsafe { &*this.cast::<GilCheckingCom>() }
+                .ref_count
+                .fetch_add(1, AtomicOrdering::SeqCst)
+                + 1
+        }
+
+        unsafe extern "system" fn gil_release(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*this.cast::<GilCheckingCom>() };
+            let remaining = obj.ref_count.fetch_sub(1, AtomicOrdering::SeqCst) - 1;
+            if remaining == 0 {
+                let held = unsafe { pyo3::ffi::PyGILState_Check() };
+                obj.gil_on_final_release.store(held, AtomicOrdering::SeqCst);
+                obj.destroyed.fetch_add(1, AtomicOrdering::SeqCst);
+                drop(unsafe { Box::from_raw(this.cast::<GilCheckingCom>()) });
+            }
+            remaining
+        }
+
+        static GIL_VTBL: IUnknown_Vtbl = IUnknown_Vtbl {
+            QueryInterface: gil_qi,
+            AddRef: gil_addref,
+            Release: gil_release,
+        };
+
+        let make_obj = || {
+            let gil = Arc::new(AtomicI32::new(-1));
+            let destroyed = Arc::new(AtomicU32::new(0));
+            let raw = Box::into_raw(Box::new(GilCheckingCom {
+                vtable: &GIL_VTBL,
+                ref_count: AtomicU32::new(1),
+                gil_on_final_release: Arc::clone(&gil),
+                destroyed: Arc::clone(&destroyed),
+            }))
+            .cast::<c_void>();
+            (unsafe { IUnknown::from_raw(raw) }, gil, destroyed)
+        };
+
+        let handle = thread::spawn(move || {
+            Python::initialize();
+            Python::attach(|py| {
+                assert_ne!(
+                    unsafe { pyo3::ffi::PyGILState_Check() },
+                    0,
+                    "test must start attached to Python"
+                );
+                let mut apt = dynwinrt::com::enter_com_apartment(
+                    dynwinrt::com::ApartmentType::SingleThreaded,
+                )
+                .expect("enter STA")
+                .into_explicit();
+                crate::runtime::record_shared_apartment_enter(true, false);
+
+                // 1. DynComValue dropped via final Python decref without calling .release()
+                let (unk, gil, destroyed) = make_obj();
+                let py_val = Py::new(py, DynComValue::from_com_object(unk).unwrap()).unwrap();
+                drop(py_val);
+                assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 1);
+                assert_eq!(
+                    gil.load(AtomicOrdering::SeqCst),
+                    0,
+                    "DynComValue finalizer drop must detach GIL before IUnknown::Release"
+                );
+
+                // 2. DynComVariant dropped via final Python decref without calling .release()
+                let (unk, gil, destroyed) = make_obj();
+                let com_val = Py::new(py, DynComValue::from_com_object(unk).unwrap()).unwrap();
+                let py_var = Py::new(
+                    py,
+                    DynComVariant::from_unknown(py, Some(com_val.bind(py))).unwrap(),
+                )
+                .unwrap();
+                com_val.bind(py).get().release_for_test(py).unwrap();
+                drop(py_var);
+                assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 1);
+                assert_eq!(
+                    gil.load(AtomicOrdering::SeqCst),
+                    0,
+                    "DynComVariant finalizer drop must detach GIL before VariantClear"
+                );
+
+                // 3. DynComSafeArray dropped via final Python decref without calling .release()
+                let (unk, gil, destroyed) = make_obj();
+                let com_val = Py::new(py, DynComValue::from_com_object(unk).unwrap()).unwrap();
+                let list = PyList::new(py, [com_val.clone_ref(py)]).unwrap();
+                let py_sa = Py::new(
+                    py,
+                    DynComSafeArray::from_unknown(py, list.as_any(), None).unwrap(),
+                )
+                .unwrap();
+                com_val.bind(py).get().release_for_test(py).unwrap();
+                drop(py_sa);
+                assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 1);
+                assert_eq!(
+                    gil.load(AtomicOrdering::SeqCst),
+                    0,
+                    "DynComSafeArray finalizer drop must detach GIL before SafeArrayDestroy"
+                );
+
+                // 4. DynComDispatchParams dropped via final Python decref without calling .release()
+                let (unk, gil, destroyed) = make_obj();
+                let com_val = Py::new(py, DynComValue::from_com_object(unk).unwrap()).unwrap();
+                let var = Py::new(
+                    py,
+                    DynComVariant::from_unknown(py, Some(com_val.bind(py))).unwrap(),
+                )
+                .unwrap();
+                let args = PyList::new(py, [var.clone_ref(py)]).unwrap();
+                let py_dp = Py::new(
+                    py,
+                    DynComDispatchParams::new(py, Some(args.as_any()), None).unwrap(),
+                )
+                .unwrap();
+                var.bind(py).get().release(py).unwrap();
+                com_val.bind(py).get().release_for_test(py).unwrap();
+                drop(py_dp);
+                assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 1);
+                assert_eq!(
+                    gil.load(AtomicOrdering::SeqCst),
+                    0,
+                    "DynComDispatchParams finalizer drop must detach GIL before VariantClear"
+                );
+
+                // 5. DynComDispatchInvokeResult holding untaken COM variant dropped via final decref
+                let (unk, gil, destroyed) = make_obj();
+                let raw_var = dynwinrt::com::VariantValue::from_unknown(Some(&unk));
+                drop(unk);
+                let py_res = Py::new(
+                    py,
+                    DynComDispatchInvokeResult::from_core(
+                        HRESULT(0),
+                        Some(raw_var),
+                        true,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                drop(py_res);
+                assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 1);
+                assert_eq!(
+                    gil.load(AtomicOrdering::SeqCst),
+                    0,
+                    "DynComDispatchInvokeResult finalizer drop must detach GIL before VariantClear"
+                );
+
+                crate::runtime::record_shared_apartment_leave();
+                apt.dispose().expect("dispose STA");
+            });
+        });
+        handle.join().expect("finalizer GIL test thread");
+    }
+
+    #[test]
+    fn mixed_unsupported_safearray_discovery_fails_closed_as_com_bearing() {
+        use windows::Win32::Foundation::S_OK;
+        use windows::Win32::System::Com::{SAFEARRAY, SAFEARRAYBOUND};
+        use windows::Win32::System::Ole::{
+            SafeArrayAccessData, SafeArrayCreate, SafeArrayUnaccessData,
+        };
+        use windows::Win32::System::Variant::{
+            VARIANT, VARIANT_0_0, VT_DATE, VT_UNKNOWN, VT_VARIANT, VariantInit,
+        };
+
+        const IID_MIXED_SA_FIXTURE: GUID = GUID::from_u128(0x778899aa_bbcc_ddee_ff00_112233445566);
+
+        #[repr(C)]
+        struct MixedSaVtbl {
+            qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+            addref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+            get_mixed: unsafe extern "system" fn(*mut c_void, *mut *mut SAFEARRAY) -> HRESULT,
+        }
+
+        #[repr(C)]
+        struct MixedSaObj {
+            vtbl: *const MixedSaVtbl,
+            ref_count: AtomicU32,
+            destroyed: Arc<AtomicU32>,
+        }
+
+        unsafe extern "system" fn m_qi(
+            this: *mut c_void,
+            iid: *const GUID,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            if out.is_null() {
+                return E_POINTER;
+            }
+            if !iid.is_null()
+                && (unsafe { *iid } == IUnknown::IID || unsafe { *iid } == IID_MIXED_SA_FIXTURE)
+            {
+                unsafe {
+                    m_addref(this);
+                    *out = this;
+                }
+                return S_OK;
+            }
+            unsafe { *out = std::ptr::null_mut() };
+            E_NOINTERFACE
+        }
+
+        unsafe extern "system" fn m_addref(this: *mut c_void) -> u32 {
+            unsafe { &*this.cast::<MixedSaObj>() }
+                .ref_count
+                .fetch_add(1, AtomicOrdering::SeqCst)
+                + 1
+        }
+
+        unsafe extern "system" fn m_release(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*this.cast::<MixedSaObj>() };
+            let remaining = obj.ref_count.fetch_sub(1, AtomicOrdering::SeqCst) - 1;
+            if remaining == 0 {
+                drop(unsafe { Box::from_raw(this.cast::<MixedSaObj>()) });
+            }
+            remaining
+        }
+
+        unsafe extern "system" fn m_get_mixed(
+            this: *mut c_void,
+            out: *mut *mut SAFEARRAY,
+        ) -> HRESULT {
+            let obj = unsafe { &*this.cast::<MixedSaObj>() };
+            let bound = SAFEARRAYBOUND {
+                cElements: 2,
+                lLbound: 0,
+            };
+            let sa = unsafe { SafeArrayCreate(VT_VARIANT, 1, &bound) };
+            assert!(!sa.is_null());
+            let mut data = std::ptr::null_mut();
+            unsafe { SafeArrayAccessData(sa, &mut data) }.unwrap();
+            let slots = data.cast::<VARIANT>();
+            unsafe {
+                // Element 0: unsupported VT_DATE (causes visit_interfaces to return Err)
+                let v0 = VariantInit();
+                slots.write(v0);
+                let rec0 = &mut *(&mut (*slots).Anonymous.Anonymous as *mut _ as *mut VARIANT_0_0);
+                rec0.vt = VT_DATE;
+                rec0.Anonymous.date = 45000.0;
+
+                // Element 1: real COM object (VT_UNKNOWN) whose Release MUST stay on owner apartment
+                let unk = make_counting_com(&obj.destroyed);
+                let v1 = VariantInit();
+                slots.add(1).write(v1);
+                let rec1 =
+                    &mut *(&mut (*slots.add(1)).Anonymous.Anonymous as *mut _ as *mut VARIANT_0_0);
+                rec1.vt = VT_UNKNOWN;
+                rec1.Anonymous.punkVal = std::mem::ManuallyDrop::new(Some(unk));
+
+                SafeArrayUnaccessData(sa).unwrap();
+                *out = sa;
+            }
+            S_OK
+        }
+
+        static MIXED_VTBL: MixedSaVtbl = MixedSaVtbl {
+            qi: m_qi,
+            addref: m_addref,
+            release: m_release,
+            get_mixed: m_get_mixed,
+        };
+
+        let handle = thread::spawn(|| {
+            Python::initialize();
+            Python::attach(|py| {
+                let mut apt = dynwinrt::com::enter_com_apartment(
+                    dynwinrt::com::ApartmentType::SingleThreaded,
+                )
+                .expect("enter STA")
+                .into_explicit();
+                crate::runtime::record_shared_apartment_enter(true, false);
+
+                let destroyed = Arc::new(AtomicU32::new(0));
+                let raw = Box::into_raw(Box::new(MixedSaObj {
+                    vtbl: &MIXED_VTBL,
+                    ref_count: AtomicU32::new(1),
+                    destroyed: Arc::clone(&destroyed),
+                }))
+                .cast::<c_void>();
+                let fixture =
+                    DynComValue::from_com_object(unsafe { IUnknown::from_raw(raw) }).unwrap();
+
+                let table = &crate::runtime::TABLE;
+                let iface = dynwinrt::com::register_interface(
+                    table,
+                    "IMixedSa",
+                    IID_MIXED_SA_FIXTURE,
+                    dynwinrt::com::InterfaceBase::IUnknown,
+                )
+                .add_method_at(
+                    3,
+                    "GetMixed",
+                    dynwinrt::com::MethodSignature::new(table)
+                        .add_out(dynwinrt::com::Type::safe_array()),
+                )
+                .unwrap();
+                let res = unsafe {
+                    iface
+                        .method(3)
+                        .unwrap()
+                        .invoke_values_with_output_kinds(raw, &[])
+                }
+                .unwrap();
+                let dynwinrt::com::Value::SafeArray(sa) = &res[0].0 else {
+                    panic!("expected SafeArray");
+                };
+                // Discovery encounters VT_DATE error -> MUST fail closed as COM-bearing!
+                assert!(
+                    safe_array_has_com_interfaces_off_gil(sa),
+                    "safe_array_has_com_interfaces_off_gil must fail closed on visit error"
+                );
+                assert!(
+                    value_has_com_interfaces_off_gil(&res[0].0),
+                    "value_has_com_interfaces_off_gil must fail closed on visit error"
+                );
+                let py_sa = DynComSafeArray::from_core(sa.clone(), true).unwrap();
+                assert!(py_sa.inner.has_com_owner());
+                drop(res);
+
+                // Apartment drain must release py_sa and destroy the hidden VT_UNKNOWN element!
+                assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 0);
+                assert!(drain_com_apartment_automation(py).expect("drain automation"));
+                assert!(py_sa.is_released());
+                assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 1);
+
+                fixture.release_for_test(py).unwrap();
+                crate::runtime::record_shared_apartment_leave();
+                apt.dispose().expect("dispose STA");
+            });
+        });
+        handle.join().expect("mixed safearray discovery test");
+    }
+
+    #[test]
+    fn to_list_conversion_failure_rolls_back_all_elements_off_gil() {
+        use std::sync::atomic::AtomicI32;
+
+        #[repr(C)]
+        struct RollbackCom {
+            vtable: *const IUnknown_Vtbl,
+            ref_count: AtomicU32,
+            gil_on_release: Arc<AtomicI32>,
+            destroyed: Arc<AtomicU32>,
+        }
+
+        unsafe extern "system" fn rb_qi(
+            this: *mut c_void,
+            iid: *const GUID,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            if out.is_null() {
+                return E_POINTER;
+            }
+            if !iid.is_null() && unsafe { *iid } == IUnknown::IID {
+                unsafe {
+                    rb_addref(this);
+                    *out = this;
+                }
+                return HRESULT(0);
+            }
+            unsafe { *out = std::ptr::null_mut() };
+            E_NOINTERFACE
+        }
+
+        unsafe extern "system" fn rb_addref(this: *mut c_void) -> u32 {
+            unsafe { &*this.cast::<RollbackCom>() }
+                .ref_count
+                .fetch_add(1, AtomicOrdering::SeqCst)
+                + 1
+        }
+
+        unsafe extern "system" fn rb_release(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*this.cast::<RollbackCom>() };
+            let remaining = obj.ref_count.fetch_sub(1, AtomicOrdering::SeqCst) - 1;
+            if remaining == 0 {
+                obj.gil_on_release.store(
+                    unsafe { pyo3::ffi::PyGILState_Check() },
+                    AtomicOrdering::SeqCst,
+                );
+                obj.destroyed.fetch_add(1, AtomicOrdering::SeqCst);
+                drop(unsafe { Box::from_raw(this.cast::<RollbackCom>()) });
+            }
+            remaining
+        }
+
+        static RB_VTBL: IUnknown_Vtbl = IUnknown_Vtbl {
+            QueryInterface: rb_qi,
+            AddRef: rb_addref,
+            Release: rb_release,
+        };
+
+        let make_rb = || {
+            let gil = Arc::new(AtomicI32::new(-1));
+            let destroyed = Arc::new(AtomicU32::new(0));
+            let raw = Box::into_raw(Box::new(RollbackCom {
+                vtable: &RB_VTBL,
+                ref_count: AtomicU32::new(1),
+                gil_on_release: Arc::clone(&gil),
+                destroyed: Arc::clone(&destroyed),
+            }))
+            .cast::<c_void>();
+            (unsafe { IUnknown::from_raw(raw) }, gil, destroyed)
+        };
+
+        let handle = thread::spawn(move || {
+            Python::initialize();
+            Python::attach(|py| {
+                let mut apt = dynwinrt::com::enter_com_apartment(
+                    dynwinrt::com::ApartmentType::SingleThreaded,
+                )
+                .expect("enter STA")
+                .into_explicit();
+                crate::runtime::record_shared_apartment_enter(true, false);
+
+                let (u0, g0, d0) = make_rb();
+                let (u1, g1, d1) = make_rb();
+                let (u2, g2, d2) = make_rb();
+                let elems = vec![
+                    (
+                        dynwinrt::com::SafeArrayElementValue::Unknown(Some(u0)),
+                        true,
+                    ),
+                    (
+                        dynwinrt::com::SafeArrayElementValue::Unknown(Some(u1)),
+                        true,
+                    ),
+                    (
+                        dynwinrt::com::SafeArrayElementValue::Unknown(Some(u2)),
+                        true,
+                    ),
+                ];
+
+                let err = convert_safearray_elements_to_list(py, elems, |py, idx, elem, _| {
+                    if idx == 1 {
+                        // Drop failing element off-GIL and inject mid-list failure
+                        detach_native(py, NativeSend(elem), drop);
+                        return Err(PyRuntimeError::new_err("injected mid-list failure"));
+                    }
+                    let dynwinrt::com::SafeArrayElementValue::Unknown(Some(unk)) = elem else {
+                        unreachable!();
+                    };
+                    Ok(Py::new(py, DynComValue::from_com_object(unk)?)?.into_any())
+                })
+                .err()
+                .expect("mid-list failure must propagate");
+                assert!(err.is_instance_of::<PyRuntimeError>(py));
+
+                // All 3 COM objects (already converted, failing, and remaining in iter)
+                // must be destroyed with GIL detached!
+                assert_eq!(d0.load(AtomicOrdering::SeqCst), 1);
+                assert_eq!(d1.load(AtomicOrdering::SeqCst), 1);
+                assert_eq!(d2.load(AtomicOrdering::SeqCst), 1);
+                assert_eq!(g0.load(AtomicOrdering::SeqCst), 0);
+                assert_eq!(g1.load(AtomicOrdering::SeqCst), 0);
+                assert_eq!(g2.load(AtomicOrdering::SeqCst), 0);
+
+                crate::runtime::record_shared_apartment_leave();
+                apt.dispose().expect("dispose STA");
+            });
+        });
+        handle.join().expect("to_list rollback test");
     }
 }

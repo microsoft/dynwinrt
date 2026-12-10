@@ -4,7 +4,8 @@
 use core::{ffi::c_void, mem::ManuallyDrop};
 use std::{
     cell::UnsafeCell,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex},
+    thread::{self, ThreadId},
 };
 
 use windows::{
@@ -1080,17 +1081,84 @@ impl std::fmt::Debug for SafeArrayElementValue {
     }
 }
 
+struct ReentrantLockState {
+    owner: Option<ThreadId>,
+    depth: usize,
+}
+
+/// Reentrant per-thread lock protecting OLEAUT32's non-atomic `SAFEARRAY.cLocks`
+/// across threads while permitting same-thread reentrant reads from synchronous
+/// COM `AddRef`/`QueryInterface`/`VariantCopy` callbacks without deadlocking.
+struct ReentrantSafeArrayLock {
+    state: Mutex<ReentrantLockState>,
+    available: Condvar,
+}
+
+impl ReentrantSafeArrayLock {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ReentrantLockState {
+                owner: None,
+                depth: 0,
+            }),
+            available: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> result::Result<ReentrantSafeArrayGuard<'_>> {
+        let current = thread::current().id();
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| invalid_argument("SAFEARRAY access lock is poisoned"))?;
+        while let Some(owner) = guard.owner {
+            if owner == current {
+                break;
+            }
+            guard = self
+                .available
+                .wait(guard)
+                .map_err(|_| invalid_argument("SAFEARRAY access lock is poisoned"))?;
+        }
+        guard.owner = Some(current);
+        guard.depth = guard
+            .depth
+            .checked_add(1)
+            .ok_or_else(|| invalid_argument("SAFEARRAY reentrant lock depth overflow"))?;
+        Ok(ReentrantSafeArrayGuard { lock: self })
+    }
+}
+
+struct ReentrantSafeArrayGuard<'a> {
+    lock: &'a ReentrantSafeArrayLock,
+}
+
+impl Drop for ReentrantSafeArrayGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .lock
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.depth = guard.depth.saturating_sub(1);
+        if guard.depth == 0 {
+            guard.owner = None;
+            self.lock.available.notify_one();
+        }
+    }
+}
+
 struct SafeArrayInner {
     raw: *mut SAFEARRAY,
     element_type: SafeArrayElementType,
     interface_iid: Option<GUID>,
     bounds: Vec<SafeArrayBound>,
     length: usize,
-    access_lock: Mutex<()>,
+    access_lock: ReentrantSafeArrayLock,
 }
 
 pub(crate) struct SafeArrayNativeGuard<'a> {
-    _guard: MutexGuard<'a, ()>,
+    _guard: ReentrantSafeArrayGuard<'a>,
     raw: *mut SAFEARRAY,
 }
 
@@ -1406,7 +1474,7 @@ impl SafeArrayValue {
                 interface_iid: expected_interface_iid.or(descriptor_interface_iid),
                 bounds,
                 length,
-                access_lock: Mutex::new(()),
+                access_lock: ReentrantSafeArrayLock::new(),
             }),
         })
     }
@@ -1432,11 +1500,7 @@ impl SafeArrayValue {
     }
 
     pub fn elements(&self) -> result::Result<Vec<SafeArrayElementValue>> {
-        let _access = self
-            .inner
-            .access_lock
-            .lock()
-            .map_err(|_| invalid_argument("SAFEARRAY access lock is poisoned"))?;
+        let _access = self.inner.access_lock.lock()?;
         let guard = unsafe { SafeArrayDataGuard::new(self.inner.raw)? };
         let read_result =
             read_safe_array_elements(guard.data, self.inner.element_type, self.inner.length);
@@ -1447,11 +1511,7 @@ impl SafeArrayValue {
     }
 
     pub(crate) fn lock_native(&self) -> result::Result<SafeArrayNativeGuard<'_>> {
-        let guard = self
-            .inner
-            .access_lock
-            .lock()
-            .map_err(|_| invalid_argument("SAFEARRAY access lock is poisoned"))?;
+        let guard = self.inner.access_lock.lock()?;
         Ok(SafeArrayNativeGuard {
             _guard: guard,
             raw: self.inner.raw,

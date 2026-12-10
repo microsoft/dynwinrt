@@ -35,7 +35,7 @@ use crate::com_automation::{
     DynComSafeArray, DynComStatStg, DynComStgMedium, DynComVariant, FormatEtcHolderInner,
     FormatEtcLease, NativeSend, PropVariantHolderInner, PropVariantLease, SafeArrayHolderInner,
     SafeArrayLease, StgMediumHolderInner, StgMediumLease, VariantHolderInner, VariantLease,
-    variant_has_com_interfaces_off_gil,
+    drop_detached_if_attached, variant_has_com_interfaces_off_gil,
 };
 use crate::com_input::{
     encode_pstr, encode_pwstr, parse_bool_strict, parse_char16, parse_f32_strict, parse_f64_strict,
@@ -818,7 +818,18 @@ impl Drop for ComValueInner {
             && let Some(owner) = self.owner
         {
             if owner == ComOwner::current() {
-                drop(state.value.take());
+                let value = state.value.take();
+                let (native_storage, attached_storage) = match state.storage.take() {
+                    Some(s @ OwnedComStorage::ImmutableBytes(_)) => (None, Some(s)),
+                    other => (other, None),
+                };
+                if value.is_some() || native_storage.is_some() {
+                    drop_detached_if_attached(DetachedReleasePayload {
+                        value,
+                        storage: native_storage,
+                    });
+                }
+                drop(attached_storage);
                 if was_tracked {
                     decrement_tracked_handle(&self.foreign_drops);
                 }
@@ -928,8 +939,25 @@ impl Drop for ComValueInner {
             if was_tracked {
                 decrement_tracked_handle(&self.foreign_drops);
             }
-        } else if was_tracked {
-            decrement_tracked_handle(&self.foreign_drops);
+        } else {
+            // Non-apartment-bound live values (e.g. PropVariant, scalar Variant/SafeArray,
+            // CoTaskMem, OwnedHandle) also run native cleanup detached from the Python GIL,
+            // while keeping Python-backed ImmutableBytes attached to Python.
+            let value = state.value.take();
+            let (native_storage, attached_storage) = match state.storage.take() {
+                Some(s @ OwnedComStorage::ImmutableBytes(_)) => (None, Some(s)),
+                other => (other, None),
+            };
+            if value.is_some() || native_storage.is_some() {
+                drop_detached_if_attached(DetachedReleasePayload {
+                    value,
+                    storage: native_storage,
+                });
+            }
+            drop(attached_storage);
+            if was_tracked {
+                decrement_tracked_handle(&self.foreign_drops);
+            }
         }
     }
 }
@@ -1611,7 +1639,13 @@ impl DynComValue {
     }
 
     fn new_apartment_bound(value: dynwinrt::com::Value, kind: ComValueKind) -> PyResult<Self> {
-        let owner = ComOwner::require_initialized()?;
+        let owner = match ComOwner::require_initialized() {
+            Ok(owner) => owner,
+            Err(err) => {
+                drop_detached_if_attached(NativeSend(value));
+                return Err(err);
+            }
+        };
         let inner = Arc::new(ComValueInner {
             state: Mutex::new(ComValueState {
                 lifecycle: Lifecycle::Live,

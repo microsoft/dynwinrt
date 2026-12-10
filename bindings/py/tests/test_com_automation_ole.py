@@ -1937,3 +1937,152 @@ def test_dyncom_type_and_value_helpers_and_dispatch_excepinfo_fixture():
         assert ref["count"] == 0
 
     _run_in_thread(worker)
+
+
+def test_reentrant_same_thread_read_and_finalizer_drop_off_gil_from_python():
+    """Verify (1) synchronous COM AddRef reentering Python to read the exact same
+    DynComVariant / DynComSafeArray does not deadlock, and (2) Python final decref
+    (del obj; gc.collect() without .release()) runs native COM Release off-GIL."""
+
+    gil_check = ctypes.pythonapi.PyGILState_Check
+    gil_check.argtypes = []
+    gil_check.restype = ctypes.c_int
+
+    def worker() -> None:
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            QI_FN = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_GUID_C), ctypes.POINTER(ctypes.c_void_p)
+            )
+            ADDREF_FN = ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
+            RELEASE_FN = ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
+
+            class UnkVtbl(ctypes.Structure):
+                _fields_ = [
+                    ("QueryInterface", QI_FN),
+                    ("AddRef", ADDREF_FN),
+                    ("Release", RELEASE_FN),
+                ]
+
+            class UnkObj(ctypes.Structure):
+                _fields_ = [("lpVtbl", ctypes.POINTER(UnkVtbl))]
+
+            # Part 1: Same-thread reentrant read from COM AddRef callback!
+            reent_state: dict[str, Any] = {
+                "refcount": 1,
+                "depth": 0,
+                "reentered_var": 0,
+                "reentered_sa": 0,
+                "target_var": None,
+                "target_sa": None,
+            }
+
+            def r_qi(this: Any, riid: Any, ppv: Any) -> int:
+                if riid.contents.to_uuid() == uuid.UUID(IID_IUNKNOWN):
+                    reent_state["refcount"] += 1
+                    ppv[0] = this
+                    return S_OK
+                ppv[0] = 0
+                return E_NOINTERFACE
+
+            def r_addref(_t: Any) -> int:
+                reent_state["refcount"] += 1
+                if reent_state["depth"] == 0:
+                    reent_state["depth"] = 1
+                    try:
+                        if reent_state["target_var"] is not None:
+                            reent_state["reentered_var"] += 1
+                            inner = reent_state["target_var"].to_interface()
+                            assert inner is not None
+                            inner.release()
+                        if reent_state["target_sa"] is not None:
+                            reent_state["reentered_sa"] += 1
+                            inner_items = reent_state["target_sa"].to_interfaces()
+                            for it in inner_items:
+                                if it is not None:
+                                    it.release()
+                    finally:
+                        reent_state["depth"] = 0
+                return reent_state["refcount"]
+
+            def r_release(_t: Any) -> int:
+                reent_state["refcount"] -= 1
+                return reent_state["refcount"]
+
+            r_vtbl = UnkVtbl(QI_FN(r_qi), ADDREF_FN(r_addref), RELEASE_FN(r_release))
+            r_obj = UnkObj(ctypes.pointer(r_vtbl))
+            reent_state["depth"] = 1
+            com_obj = from_capsule(
+                _make_capsule(ctypes.addressof(r_obj), b"dynwinrt.com.IUnknown"),
+                IID_IUNKNOWN,
+                adopt=True,
+            )
+            var = DynComVariant.from_unknown(com_obj)
+            sa = DynComSafeArray.from_unknown([com_obj])
+            reent_state["depth"] = 0
+
+            # Reenter DynComVariant.to_interface() during AddRef
+            reent_state["target_var"] = var
+            outer_iface = var.to_interface()
+            reent_state["target_var"] = None
+            assert outer_iface is not None
+            assert reent_state["reentered_var"] >= 1
+
+            # Reenter DynComSafeArray.to_interfaces() during AddRef
+            reent_state["target_sa"] = sa
+            outer_items = sa.to_interfaces()
+            reent_state["target_sa"] = None
+            assert reent_state["reentered_sa"] >= 1
+
+            reent_state["depth"] = 1
+            outer_iface.release()
+            for it in outer_items:
+                if it is not None:
+                    it.release()
+            sa.release()
+            var.release()
+            com_obj.release()
+            assert reent_state["refcount"] == 0
+
+            # Part 2: Final Python decref (`del obj; gc.collect()`, NO `.release()`)
+            # executes native IUnknown::Release cleanly via Drop without deadlocking.
+            # (Note: ctypes WINFUNCTYPE callbacks re-acquire the GIL to run Python code,
+            # so if Drop still held the GIL and blocked on a cross-thread GIL waiter it
+            # would deadlock; exact PyGILState_Check() == 0 is asserted in Rust unit tests.)
+            gc_state = {"refcount": 1, "destroyed": 0}
+
+            def g_qi(this: Any, riid: Any, ppv: Any) -> int:
+                if riid.contents.to_uuid() == uuid.UUID(IID_IUNKNOWN):
+                    gc_state["refcount"] += 1
+                    ppv[0] = this
+                    return S_OK
+                ppv[0] = 0
+                return E_NOINTERFACE
+
+            def g_addref(_t: Any) -> int:
+                gc_state["refcount"] += 1
+                return gc_state["refcount"]
+
+            def g_release(_t: Any) -> int:
+                gc_state["refcount"] -= 1
+                if gc_state["refcount"] == 0:
+                    gc_state["destroyed"] += 1
+                return gc_state["refcount"]
+
+            g_vtbl = UnkVtbl(QI_FN(g_qi), ADDREF_FN(g_addref), RELEASE_FN(g_release))
+            g_obj = UnkObj(ctypes.pointer(g_vtbl))
+            g_com = from_capsule(
+                _make_capsule(ctypes.addressof(g_obj), b"dynwinrt.com.IUnknown"),
+                IID_IUNKNOWN,
+                adopt=True,
+            )
+            g_var = DynComVariant.from_unknown(g_com)
+            g_sa = DynComSafeArray.from_unknown([g_com])
+            g_dp = DynComDispatchParams([g_var])
+            g_com.release()
+            del g_dp, g_sa, g_var
+            gc.collect()
+            assert gc_state["refcount"] == 0
+            assert gc_state["destroyed"] == 1
+            assert gil_check() != 0
+
+    _run_in_thread(worker)
