@@ -223,6 +223,10 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
 
 // ProjectedLifetimeScope.dispose() fails closed while a cancelled async op is unsettled,
 // and disposeAsync() drains then disposes cleanly.
+const __watchdog = setTimeout(() => {
+  console.error('LIFETIME_TEST_TIMEOUT');
+  process.exit(2);
+}, 15000);
 (async () => {
   const drainScope = lifetime.createProjectedLifetimeScope();
   const tracked = { released: 0, release() { this.released += 1; } };
@@ -1966,10 +1970,15 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
       throw new Error(`retry after throw undefined failed: disposed=${scope.disposed} attempts=${attempts}`);
     }
   }
-})().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+  console.log('__LIFETIME_SUITE_DONE__');
+})()
+  .catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  })
+  .finally(() => {
+    clearTimeout(__watchdog);
+  });
 "#;
     let script_path = output.join("_lifetime_test.cjs");
     fs::write(&script_path, script).expect("write lifetime test script");
@@ -1979,11 +1988,11 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
         .output()
         .expect("run lifetime scope test");
     let _ = fs::remove_file(&script_path);
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(
-        result.status.success(),
-        "lifetime scope script failed:\n{}{}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
+        result.status.success() && stdout.contains("__LIFETIME_SUITE_DONE__"),
+        "lifetime scope script failed or exited before completion:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 
     if let Some(tsc) = support::resolve_tsc() {
