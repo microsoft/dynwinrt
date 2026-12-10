@@ -99,6 +99,15 @@ The `--index-url` on the later wheel-verification command cannot configure the
 earlier setup task. `eng/ci/test_ci.py` checks the task's mirror configuration
 without installing Python or running a release.
 
+Both `Build` and `Collect_Python` also invoke
+`eng/release/configure_cargo_feed.ps1` with `SYSTEM_ACCESSTOKEN: $(System.AccessToken)`
+before `1ES.PublishPipelineArtifact@1`. Because `Collect_Python` checks out the
+Rust workspace, 1ES SBOM generation (`RustSbom`) invokes preinstalled
+`cargo.exe`; configuring the internal `dynwinrt-cargo` Azure Artifacts feed
+prevents a 30-minute timeout against `index.crates.io` under 1ES Network
+Isolation that would otherwise omit `_manifest` from `python-packages` and fail
+SBOM validation in `Release_PyPI`.
+
 ## ESRP task runner
 
 All npm and PyPI publishers use `EsrpRelease@11`, whose installed task uses the

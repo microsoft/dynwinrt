@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import base64
 import copy
 import hashlib
 import json
@@ -12,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 import zipfile
 
@@ -1284,6 +1286,145 @@ class ReleasePipelineTests(unittest.TestCase):
             pattern = out["changeLogCompareToReleaseTag"]
             for candidate in ("v0.1.0", "v0.2.0", "v0.3.0"):
                 self.assertFalse(js_is_tag_matching(candidate, pattern))
+
+    def test_cargo_feed_configured_for_build_and_collect_python_sbom(self):
+        _, pipeline = self.load_release_pipeline()
+        stages = {stage["stage"]: stage for stage in self.all_stages(pipeline)}
+        expected_feed = "sparse+https://pkgs.dev.azure.com/microsoft/pde-oss/_packaging/dynwinrt-cargo/Cargo/index/"
+        script_rel = "eng/release/configure_cargo_feed.ps1"
+        script_path = ROOT / script_rel
+        self.assertTrue(script_path.is_file(), f"Missing {script_rel}")
+
+        for stage_name, job_name in (("Build", "Build"), ("Collect_Python", "collect_python")):
+            with self.subTest(stage=stage_name):
+                job = next(j for j in stages[stage_name]["jobs"] if j["job"] == job_name)
+                steps = job["steps"]
+                cargo_steps = [
+                    (idx, step) for idx, step in enumerate(steps)
+                    if step.get("displayName") == "Configure Cargo for Azure Artifacts feed"
+                ]
+                self.assertEqual(len(cargo_steps), 1)
+                cargo_index, cargo_step = cargo_steps[0]
+                self.assertEqual(cargo_step.get("task"), "PowerShell@2")
+                self.assertEqual(cargo_step.get("inputs"), {
+                    "targetType": "filePath",
+                    "filePath": script_rel,
+                })
+                self.assertEqual(cargo_step.get("env"), {
+                    "SYSTEM_ACCESSTOKEN": "$(System.AccessToken)",
+                })
+                self.assertNotIn("condition", cargo_step)
+                self.assertNotIn("continueOnError", cargo_step)
+                self.assertNotEqual(cargo_step.get("enabled"), False)
+
+                publish_indices = [
+                    idx for idx, step in enumerate(steps)
+                    if step.get("task") == "1ES.PublishPipelineArtifact@1"
+                ]
+                self.assertTrue(publish_indices)
+                self.assertLess(cargo_index, min(publish_indices))
+                if stage_name == "Build":
+                    first_cargo_build = next(
+                        idx for idx, step in enumerate(steps)
+                        if "cargo build" in step.get("inputs", {}).get("script", "")
+                    )
+                    self.assertLess(cargo_index, first_cargo_build)
+                else:
+                    final_verify_index = next(
+                        idx for idx, step in enumerate(steps)
+                        if step.get("displayName") == "Verify complete Python release set"
+                    )
+                    self.assertLess(final_verify_index, cargo_index)
+
+        shells = ["pwsh"]
+        if os.name == "nt":
+            win_ps = (
+                Path(os.environ.get("SystemRoot", r"C:\Windows"))
+                / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+            )
+            if win_ps.is_file():
+                shells.append(str(win_ps))
+
+        for shell in shells:
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory(prefix="dynwinrt-ci-cargo-feed-") as directory:
+                root = Path(directory)
+                fake_repo = root / "repo"
+                copied_script = fake_repo / "eng" / "release" / "configure_cargo_feed.ps1"
+                copied_script.parent.mkdir(parents=True)
+                shutil.copyfile(script_path, copied_script)
+                agent_temp = root / "agent temp"
+                agent_temp.mkdir()
+                wrapper = agent_temp / "wrapper.ps1"
+                wrapper.write_text(
+                    "param([string]$Target)\n"
+                    "$ErrorActionPreference = 'Stop'\n"
+                    "Set-Location -LiteralPath $PSScriptRoot\n"
+                    ". $Target\n",
+                    encoding="utf-8",
+                )
+
+                # 1. Dot-sourced agent wrapper invocation with default USERPROFILE\.cargo
+                user_profile = root / "userprofile"
+                user_profile.mkdir()
+                secret = "test-ado-access-token-12345"
+                expected_auth = "Basic " + base64.b64encode(f"PAT:{secret}".encode("utf-8")).decode("ascii")
+                env = {
+                    **os.environ,
+                    "USERPROFILE": str(user_profile),
+                    "SYSTEM_ACCESSTOKEN": secret,
+                }
+                env.pop("CARGO_HOME", None)
+                res = subprocess.run(
+                    [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                     "-File", str(wrapper), "-Target", str(copied_script)],
+                    cwd=agent_temp, env=env, text=True, encoding="utf-8", capture_output=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertNotIn(secret, res.stdout + res.stderr)
+                self.assertNotIn(expected_auth, res.stdout + res.stderr)
+
+                project_cfg = tomllib.loads((fake_repo / ".cargo" / "config.toml").read_text(encoding="utf-8"))
+                self.assertEqual(project_cfg["registries"]["dynwinrt-cargo"]["index"], expected_feed)
+                self.assertEqual(project_cfg["source"]["crates-io"]["replace-with"], "dynwinrt-cargo")
+                self.assertEqual(project_cfg["source"]["dynwinrt-cargo"]["registry"], expected_feed)
+
+                user_cfg = tomllib.loads((user_profile / ".cargo" / "config.toml").read_text(encoding="utf-8"))
+                self.assertEqual(user_cfg["registry"]["global-credential-providers"], ["cargo:token"])
+                user_creds = tomllib.loads((user_profile / ".cargo" / "credentials.toml").read_text(encoding="utf-8"))
+                self.assertEqual(user_creds["registries"]["dynwinrt-cargo"]["token"], expected_auth)
+
+                # 2. Explicit CARGO_HOME distinct from USERPROFILE\.cargo gets configured too
+                custom_cargo_home = root / "custom-cargo-home"
+                repo2 = root / "repo2"
+                repo2.mkdir()
+                env2 = {**env, "CARGO_HOME": str(custom_cargo_home)}
+                res2 = subprocess.run(
+                    [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                     "-File", str(script_path), "-RepositoryRoot", str(repo2)],
+                    cwd=agent_temp, env=env2, text=True, encoding="utf-8", capture_output=True,
+                )
+                self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+                custom_cfg = tomllib.loads((custom_cargo_home / "config.toml").read_text(encoding="utf-8"))
+                custom_creds = tomllib.loads((custom_cargo_home / "credentials.toml").read_text(encoding="utf-8"))
+                self.assertEqual(custom_cfg["registry"]["global-credential-providers"], ["cargo:token"])
+                self.assertEqual(custom_creds["registries"]["dynwinrt-cargo"]["token"], expected_auth)
+
+                # 3. Missing SYSTEM_ACCESSTOKEN fails closed without writing partial .cargo files
+                repo3 = root / "repo3"
+                repo3.mkdir()
+                user_profile3 = root / "userprofile3"
+                user_profile3.mkdir()
+                env3 = {**os.environ, "USERPROFILE": str(user_profile3)}
+                env3.pop("CARGO_HOME", None)
+                env3.pop("SYSTEM_ACCESSTOKEN", None)
+                res3 = subprocess.run(
+                    [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                     "-File", str(script_path), "-RepositoryRoot", str(repo3)],
+                    cwd=agent_temp, env=env3, text=True, encoding="utf-8", capture_output=True,
+                )
+                self.assertNotEqual(res3.returncode, 0)
+                self.assertFalse((repo3 / ".cargo").exists())
+                self.assertFalse((user_profile3 / ".cargo").exists())
 
     def test_collect_python_tag_verification_under_windows_powershell(self):
         _, pipeline = self.load_release_pipeline()
