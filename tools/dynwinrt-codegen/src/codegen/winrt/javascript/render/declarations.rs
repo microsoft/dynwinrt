@@ -114,13 +114,14 @@ pub fn render(file: &ProjectedFile) -> String {
     // Now emit only the imports whose symbols are actually used in the body,
     // merging multiple entries from the same module specifier.
     emit_pruned_dts_imports(&mut out, &file.imports, &body);
-    if file
+    let uses_projectable_brand = file
         .classes
         .iter()
-        .any(|class| class.runtime_class_registration.is_some())
-    {
+        .any(|class| class.runtime_class_registration.is_some());
+    if uses_projectable_brand {
         out.push_str(
-            "import type { _dynwinrtProjectableRuntimeClass } from './_runtime_classes.js';\n",
+            "import type { _DynWinRtProjectableRuntimeClassKey } from './_runtime_classes.js';\n\
+             declare const _dynwinrtProjectableRuntimeClass: _DynWinRtProjectableRuntimeClassKey;\n",
         );
     }
     if !out.ends_with('\n') || out.len() > 50 {
@@ -128,6 +129,9 @@ pub fn render(file: &ProjectedFile) -> String {
     }
 
     out.push_str(&body);
+    if uses_projectable_brand {
+        out.push_str("export {};\n");
+    }
     out
 }
 

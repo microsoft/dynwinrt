@@ -312,16 +312,25 @@ Electron ASAR-aware and bundler-safe:
     Rollup, Vite, or webpack because generated WinRT CommonJS barrels
     (`index.js`) use static `require('./...')` string literals.
   - **DLL-carrying generated packages** (generated with `--native-dll-path`
-    and/or `--winappsdk-bootstrap-path`): externalize the generated package in
-    your bundler (recommended, and **required for Node ESM bundles** because
-    bundling generated CommonJS registrars into ESM fails on `require()` /
-    `__dirname`). For **Node CJS bundles**, you may alternatively copy the
-    generated package's `_native/` directory alongside the emitted CJS bundle
-    (`<bundleDir>/_native/...`). Because `_native_dlls.cjs` and `_winappsdk.cjs`
-    resolve `_native/` relative to `__dirname` and verify SHA-256 digests before
-    registering or initializing DLLs, bundling those modules into another
-    directory without copying `_native/` fails closed with an explicit bundler
-    diagnostic.
+    and/or `--winappsdk-bootstrap-path`):
+    - **Default CommonJS output (`--module-format cjs`)**: externalize the
+      generated package in your bundler (recommended, and **required for Node
+      ESM bundles** because bundling the generated CommonJS registrars
+      `_native_dlls.cjs` / `_winappsdk.cjs` into ESM fails on `require()` /
+      `__dirname`). For **Node CJS bundles**, you may alternatively copy the
+      generated package's `_native/` directory alongside the emitted CJS bundle
+      (`<bundleDir>/_native/...`).
+    - **Native ESM output (`--module-format esm`)**: emits pure ESM registrars
+      (`_native_dlls.js` / `_winappsdk.js`) using static ES imports and
+      `fileURLToPath(import.meta.url)` with scoped `package.json`
+      `"sideEffects"` entries, so you can bundle and tree-shake generated
+      classes directly into a Node ESM bundle while externalizing
+      `@microsoft/dynwinrt` (and `@microsoft/dynwinrt/winappsdk`) and copying
+      the generated package's `_native/` directory beside the emitted bundle.
+    - In both formats, the registrars resolve `_native/` relative to the module
+      or bundle directory and verify SHA-256 digests before registering or
+      initializing DLLs; bundling without copying `_native/` fails closed with
+      an explicit bundler diagnostic.
 
 ### Standalone WinRT interface implementations
 

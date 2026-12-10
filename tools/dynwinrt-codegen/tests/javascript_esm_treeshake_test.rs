@@ -772,6 +772,16 @@ fn esm_on_demand_tree_shaking_graph_tsc_and_live_windows_runtime() {
     assert!(rc_js.contains("function registerRuntimeClass("));
     assert!(rc_js.contains("function registerRuntimeClasses("));
 
+    let rc_dts = fs::read_to_string(out.join("_runtime_classes.d.ts")).unwrap();
+    assert!(
+        !rc_dts.contains("export declare const _dynwinrtProjectableRuntimeClass"),
+        "_runtime_classes.d.ts must not expose unbacked value exports:\n{rc_dts}"
+    );
+    assert!(
+        rc_dts.contains("export type _DynWinRtProjectableRuntimeClassKey"),
+        "{rc_dts}"
+    );
+
     // Static-only PropertyValue has no default interface -> must NOT self-register.
     let pv_js = fs::read_to_string(out.join("windows/foundation/PropertyValue.js")).unwrap();
     assert!(!pv_js.contains("_runtimeClassName"), "{pv_js}");
@@ -891,7 +901,13 @@ fn esm_on_demand_tree_shaking_graph_tsc_and_live_windows_runtime() {
         support::write_winrt_runtime_stub(&out);
         fs::write(
             out.join("consumer_esm.ts"),
-            r#"import type { DynWinRtValue } from '@microsoft/dynwinrt';
+            r#"// @ts-expect-error Brand symbol must not be value-exported by _runtime_classes.d.ts.
+import { _dynwinrtProjectableRuntimeClass } from './_runtime_classes.js';
+// @ts-expect-error Brand symbol must not be value-exported by generated class .d.ts files either.
+import { _dynwinrtProjectableRuntimeClass as _uriBrand } from './windows/foundation/Uri.js';
+// @ts-expect-error Brand key type cannot be value-imported under verbatimModuleSyntax.
+import { _DynWinRtProjectableRuntimeClassKey } from './_runtime_classes.js';
+import type { DynWinRtValue } from '@microsoft/dynwinrt';
 import {
   Calendar,
   PropertySet,
