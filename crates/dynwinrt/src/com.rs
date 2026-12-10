@@ -2078,6 +2078,52 @@ impl ComBufferValue {
         matches!(self.storage, ComBufferStorage::OwnedVariants { .. })
     }
 
+    /// Pure O(1) VARTYPE/storage tag check (zero COM callbacks) indicating
+    /// whether this buffer may hold COM interface pointers.
+    pub fn may_hold_com_interfaces(&self) -> bool {
+        match &self.storage {
+            ComBufferStorage::InterfaceArray { values, .. } => !values.is_empty(),
+            ComBufferStorage::OwnedCom { values } => !values.is_empty(),
+            ComBufferStorage::VariantArray { values }
+            | ComBufferStorage::OwnedVariants { values } => values.iter().any(|v| {
+                !matches!(
+                    v.variant_type(),
+                    Ok(VariantType::Empty
+                        | VariantType::Null
+                        | VariantType::I8
+                        | VariantType::U8
+                        | VariantType::I16
+                        | VariantType::U16
+                        | VariantType::I32
+                        | VariantType::U32
+                        | VariantType::Int
+                        | VariantType::UInt
+                        | VariantType::I64
+                        | VariantType::U64
+                        | VariantType::F32
+                        | VariantType::F64
+                        | VariantType::Bool
+                        | VariantType::Bstr)
+                        | Ok(VariantType::SafeArray(
+                            SafeArrayElementType::I8
+                                | SafeArrayElementType::U8
+                                | SafeArrayElementType::I16
+                                | SafeArrayElementType::U16
+                                | SafeArrayElementType::I32
+                                | SafeArrayElementType::U32
+                                | SafeArrayElementType::I64
+                                | SafeArrayElementType::U64
+                                | SafeArrayElementType::F32
+                                | SafeArrayElementType::F64
+                                | SafeArrayElementType::Bool
+                                | SafeArrayElementType::Bstr
+                        ))
+                )
+            }),
+            _ => false,
+        }
+    }
+
     pub fn into_com_values(self) -> result::Result<Vec<WinRTValue>> {
         match self.storage {
             ComBufferStorage::OwnedCom { values } => Ok(values),

@@ -1301,7 +1301,7 @@ where
         .iter()
         .map(BstrCallValue::as_raw)
         .collect::<Vec<_>>();
-    let variant_in_ptrs = parameters
+    let variant_inputs = parameters
         .iter()
         .filter(|parameter| {
             parameter.is_input() && !parameter.is_out() && parameter.typ.is_variant()
@@ -1309,9 +1309,31 @@ where
         .map(|parameter| {
             args.get_variant(parameter.input_index.expect("VARIANT input index"))
                 .expect("validated VARIANT input")
-                .raw()
-                .cast::<c_void>()
         })
+        .collect::<Vec<_>>();
+    let unique_variants = variant_inputs
+        .iter()
+        .map(|value| (value.identity(), *value))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let variant_in_guards = unique_variants
+        .values()
+        .map(|value| {
+            value.lock_native().map_err(|error| {
+                windows_core::Error::new(
+                    windows_core::HRESULT(0x80070057u32 as i32),
+                    &error.message(),
+                )
+            })
+        })
+        .collect::<windows_core::Result<Vec<_>>>()?;
+    let variant_raw_by_identity = unique_variants
+        .keys()
+        .copied()
+        .zip(variant_in_guards.iter().map(|guard| guard.as_raw()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let variant_in_ptrs = variant_inputs
+        .iter()
+        .map(|value| variant_raw_by_identity[&value.identity()].cast::<c_void>())
         .collect::<Vec<_>>();
     let safe_array_inputs = parameters
         .iter()
@@ -1359,7 +1381,7 @@ where
                 .cast::<c_void>()
         })
         .collect::<Vec<_>>();
-    let dispatch_params_in_ptrs = parameters
+    let dispatch_params_inputs = parameters
         .iter()
         .filter(|parameter| {
             parameter.is_input() && !parameter.is_out() && parameter.typ.is_dispatch_params()
@@ -1367,9 +1389,31 @@ where
         .map(|parameter| {
             args.get_dispatch_params(parameter.input_index.expect("DISPPARAMS input index"))
                 .expect("validated DISPPARAMS input")
-                .raw_mut()
-                .cast::<c_void>()
         })
+        .collect::<Vec<_>>();
+    let unique_dispatch_params = dispatch_params_inputs
+        .iter()
+        .map(|value| (value.identity(), *value))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let dispatch_params_in_guards = unique_dispatch_params
+        .values()
+        .map(|value| {
+            value.lock_native().map_err(|error| {
+                windows_core::Error::new(
+                    windows_core::HRESULT(0x80070057u32 as i32),
+                    &error.message(),
+                )
+            })
+        })
+        .collect::<windows_core::Result<Vec<_>>>()?;
+    let dispatch_params_raw_by_identity = unique_dispatch_params
+        .keys()
+        .copied()
+        .zip(dispatch_params_in_guards.iter().map(|guard| guard.as_raw()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let dispatch_params_in_ptrs = dispatch_params_inputs
+        .iter()
+        .map(|value| dispatch_params_raw_by_identity[&value.identity()].cast::<c_void>())
         .collect::<Vec<_>>();
     let format_etc_in_ptrs = format_etc_in_slots
         .iter_mut()

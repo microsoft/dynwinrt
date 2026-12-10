@@ -158,8 +158,125 @@ impl std::fmt::Debug for VariantData {
     }
 }
 
+struct ReentrantLockState {
+    owner: Option<ThreadId>,
+    depth: usize,
+    native_call_depth: usize,
+}
+
+/// Reentrant per-thread lock serializing OLEAUT32's non-thread-safe operations
+/// (`VariantCopy`, `SafeArrayAccessData`, `SafeArrayCopy`) across threads while
+/// permitting same-thread reentrant reads from synchronous COM callbacks.
+///
+/// While an owning thread holds an active native COM invocation lock
+/// (`native_call_depth > 0`), cross-thread attempts fail closed immediately
+/// instead of blocking, preventing cross-thread callback deadlocks.
+struct ReentrantThreadLock {
+    kind: &'static str,
+    state: Mutex<ReentrantLockState>,
+    available: Condvar,
+}
+
+impl ReentrantThreadLock {
+    fn new(kind: &'static str) -> Self {
+        Self {
+            kind,
+            state: Mutex::new(ReentrantLockState {
+                owner: None,
+                depth: 0,
+                native_call_depth: 0,
+            }),
+            available: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> result::Result<ReentrantThreadGuard<'_>> {
+        self.acquire(false)
+    }
+
+    fn lock_for_native_call(&self) -> result::Result<ReentrantThreadGuard<'_>> {
+        self.acquire(true)
+    }
+
+    fn acquire(&self, for_native_call: bool) -> result::Result<ReentrantThreadGuard<'_>> {
+        let current = thread::current().id();
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| invalid_argument(format!("{} access lock is poisoned", self.kind)))?;
+        while let Some(owner) = guard.owner {
+            if owner == current {
+                break;
+            }
+            if guard.native_call_depth > 0 {
+                return Err(invalid_argument(format!(
+                    "{} is currently locked by an active native COM call on another thread",
+                    self.kind
+                )));
+            }
+            guard = self
+                .available
+                .wait(guard)
+                .map_err(|_| invalid_argument(format!("{} access lock is poisoned", self.kind)))?;
+        }
+        guard.owner = Some(current);
+        guard.depth = guard.depth.checked_add(1).ok_or_else(|| {
+            invalid_argument(format!("{} reentrant lock depth overflow", self.kind))
+        })?;
+        if for_native_call {
+            guard.native_call_depth = guard.native_call_depth.checked_add(1).ok_or_else(|| {
+                guard.depth -= 1;
+                if guard.depth == 0 {
+                    guard.owner = None;
+                    self.available.notify_all();
+                }
+                invalid_argument(format!("{} native call lock depth overflow", self.kind))
+            })?;
+        }
+        Ok(ReentrantThreadGuard {
+            lock: self,
+            native_call: for_native_call,
+        })
+    }
+}
+
+struct ReentrantThreadGuard<'a> {
+    lock: &'a ReentrantThreadLock,
+    native_call: bool,
+}
+
+impl Drop for ReentrantThreadGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .lock
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.depth = guard.depth.saturating_sub(1);
+        if self.native_call {
+            guard.native_call_depth = guard.native_call_depth.saturating_sub(1);
+        }
+        if guard.depth == 0 {
+            guard.owner = None;
+            self.lock.available.notify_all();
+        }
+    }
+}
+
 struct VariantInner {
     raw: UnsafeCell<VARIANT>,
+    access_lock: ReentrantThreadLock,
+}
+
+pub(crate) struct VariantNativeGuard<'a> {
+    _guard: ReentrantThreadGuard<'a>,
+    raw: *const VARIANT,
+}
+
+impl VariantNativeGuard<'_> {
+    pub(crate) fn as_raw(&self) -> *const VARIANT {
+        self.raw
+    }
 }
 
 impl Drop for VariantInner {
@@ -187,6 +304,7 @@ impl VariantValue {
         Self {
             inner: Arc::new(VariantInner {
                 raw: UnsafeCell::new(raw),
+                access_lock: ReentrantThreadLock::new("VARIANT"),
             }),
         }
     }
@@ -387,7 +505,7 @@ impl VariantValue {
     }
 
     pub fn from_safe_array(value: &SafeArrayValue) -> result::Result<Self> {
-        let native = value.lock_native()?;
+        let native = value.lock_read()?;
         let copy = unsafe { SafeArrayCopy(native.as_raw()) }.map_err(windows_error)?;
         let result = Self::empty();
         unsafe {
@@ -406,6 +524,7 @@ impl VariantValue {
     }
 
     pub fn data(&self) -> result::Result<VariantData> {
+        let _access = self.inner.access_lock.lock()?;
         let typ = self.variant_type()?;
         let payload = unsafe { self.payload() };
         Ok(match typ {
@@ -464,6 +583,7 @@ impl VariantValue {
     }
 
     pub(crate) fn copy_raw(&self) -> result::Result<VARIANT> {
+        let _access = self.inner.access_lock.lock()?;
         self.validate_supported()?;
         let mut copy = unsafe { VariantInit() };
         if let Err(error) = unsafe { VariantCopy(&mut copy, self.raw()) } {
@@ -471,6 +591,18 @@ impl VariantValue {
             return Err(windows_error(error));
         }
         Ok(copy)
+    }
+
+    pub(crate) fn lock_native(&self) -> result::Result<VariantNativeGuard<'_>> {
+        let guard = self.inner.access_lock.lock_for_native_call()?;
+        Ok(VariantNativeGuard {
+            _guard: guard,
+            raw: self.raw(),
+        })
+    }
+
+    pub(crate) fn identity(&self) -> usize {
+        self.raw() as usize
     }
 
     pub(crate) fn raw(&self) -> *const VARIANT {
@@ -587,6 +719,18 @@ struct DispatchParamsInner {
     raw: UnsafeCell<DISPPARAMS>,
     arguments: Box<[VARIANT]>,
     named_dispids: Box<[i32]>,
+    access_lock: ReentrantThreadLock,
+}
+
+pub(crate) struct DispatchParamsNativeGuard<'a> {
+    _guard: ReentrantThreadGuard<'a>,
+    raw: *mut DISPPARAMS,
+}
+
+impl DispatchParamsNativeGuard<'_> {
+    pub(crate) fn as_raw(&self) -> *mut DISPPARAMS {
+        self.raw
+    }
 }
 
 impl Drop for DispatchParamsInner {
@@ -667,6 +811,7 @@ impl DispatchParamsValue {
                 raw: UnsafeCell::new(raw),
                 arguments: native_arguments,
                 named_dispids: native_named_dispids,
+                access_lock: ReentrantThreadLock::new("DISPPARAMS"),
             }),
         })
     }
@@ -675,8 +820,53 @@ impl DispatchParamsValue {
         self.inner.arguments.len()
     }
 
+    /// Pure O(1) VARTYPE tag inspection (zero COM callbacks) indicating whether
+    /// any contained argument may hold a COM interface pointer.
+    pub fn may_hold_com_interfaces(&self) -> bool {
+        self.inner.arguments.iter().any(|raw| {
+            let record = unsafe {
+                &*((&raw.Anonymous.Anonymous as *const ManuallyDrop<VARIANT_0_0>)
+                    .cast::<VARIANT_0_0>())
+            };
+            !matches!(
+                variant_type(record.vt.0),
+                Ok(VariantType::Empty
+                    | VariantType::Null
+                    | VariantType::I8
+                    | VariantType::U8
+                    | VariantType::I16
+                    | VariantType::U16
+                    | VariantType::I32
+                    | VariantType::U32
+                    | VariantType::Int
+                    | VariantType::UInt
+                    | VariantType::I64
+                    | VariantType::U64
+                    | VariantType::F32
+                    | VariantType::F64
+                    | VariantType::Bool
+                    | VariantType::Bstr)
+                    | Ok(VariantType::SafeArray(
+                        SafeArrayElementType::I8
+                            | SafeArrayElementType::U8
+                            | SafeArrayElementType::I16
+                            | SafeArrayElementType::U16
+                            | SafeArrayElementType::I32
+                            | SafeArrayElementType::U32
+                            | SafeArrayElementType::I64
+                            | SafeArrayElementType::U64
+                            | SafeArrayElementType::F32
+                            | SafeArrayElementType::F64
+                            | SafeArrayElementType::Bool
+                            | SafeArrayElementType::Bstr
+                    ))
+            )
+        })
+    }
+
     #[doc(hidden)]
     pub fn arguments(&self) -> result::Result<Vec<VariantValue>> {
+        let _access = self.inner.access_lock.lock()?;
         self.inner
             .arguments
             .iter()
@@ -692,6 +882,18 @@ impl DispatchParamsValue {
 
     pub fn named_dispids(&self) -> Vec<i32> {
         self.inner.named_dispids.iter().rev().copied().collect()
+    }
+
+    pub(crate) fn lock_native(&self) -> result::Result<DispatchParamsNativeGuard<'_>> {
+        let guard = self.inner.access_lock.lock_for_native_call()?;
+        Ok(DispatchParamsNativeGuard {
+            _guard: guard,
+            raw: self.raw_mut(),
+        })
+    }
+
+    pub(crate) fn identity(&self) -> usize {
+        self.raw_mut() as usize
     }
 
     pub(crate) fn raw_mut(&self) -> *mut DISPPARAMS {
@@ -1081,84 +1283,17 @@ impl std::fmt::Debug for SafeArrayElementValue {
     }
 }
 
-struct ReentrantLockState {
-    owner: Option<ThreadId>,
-    depth: usize,
-}
-
-/// Reentrant per-thread lock protecting OLEAUT32's non-atomic `SAFEARRAY.cLocks`
-/// across threads while permitting same-thread reentrant reads from synchronous
-/// COM `AddRef`/`QueryInterface`/`VariantCopy` callbacks without deadlocking.
-struct ReentrantSafeArrayLock {
-    state: Mutex<ReentrantLockState>,
-    available: Condvar,
-}
-
-impl ReentrantSafeArrayLock {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(ReentrantLockState {
-                owner: None,
-                depth: 0,
-            }),
-            available: Condvar::new(),
-        }
-    }
-
-    fn lock(&self) -> result::Result<ReentrantSafeArrayGuard<'_>> {
-        let current = thread::current().id();
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| invalid_argument("SAFEARRAY access lock is poisoned"))?;
-        while let Some(owner) = guard.owner {
-            if owner == current {
-                break;
-            }
-            guard = self
-                .available
-                .wait(guard)
-                .map_err(|_| invalid_argument("SAFEARRAY access lock is poisoned"))?;
-        }
-        guard.owner = Some(current);
-        guard.depth = guard
-            .depth
-            .checked_add(1)
-            .ok_or_else(|| invalid_argument("SAFEARRAY reentrant lock depth overflow"))?;
-        Ok(ReentrantSafeArrayGuard { lock: self })
-    }
-}
-
-struct ReentrantSafeArrayGuard<'a> {
-    lock: &'a ReentrantSafeArrayLock,
-}
-
-impl Drop for ReentrantSafeArrayGuard<'_> {
-    fn drop(&mut self) {
-        let mut guard = self
-            .lock
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.depth = guard.depth.saturating_sub(1);
-        if guard.depth == 0 {
-            guard.owner = None;
-            self.lock.available.notify_one();
-        }
-    }
-}
-
 struct SafeArrayInner {
     raw: *mut SAFEARRAY,
     element_type: SafeArrayElementType,
     interface_iid: Option<GUID>,
     bounds: Vec<SafeArrayBound>,
     length: usize,
-    access_lock: ReentrantSafeArrayLock,
+    access_lock: ReentrantThreadLock,
 }
 
 pub(crate) struct SafeArrayNativeGuard<'a> {
-    _guard: ReentrantSafeArrayGuard<'a>,
+    _guard: ReentrantThreadGuard<'a>,
     raw: *mut SAFEARRAY,
 }
 
@@ -1474,7 +1609,7 @@ impl SafeArrayValue {
                 interface_iid: expected_interface_iid.or(descriptor_interface_iid),
                 bounds,
                 length,
-                access_lock: ReentrantSafeArrayLock::new(),
+                access_lock: ReentrantThreadLock::new("SAFEARRAY"),
             }),
         })
     }
@@ -1510,8 +1645,16 @@ impl SafeArrayValue {
         Ok(values)
     }
 
-    pub(crate) fn lock_native(&self) -> result::Result<SafeArrayNativeGuard<'_>> {
+    pub(crate) fn lock_read(&self) -> result::Result<SafeArrayNativeGuard<'_>> {
         let guard = self.inner.access_lock.lock()?;
+        Ok(SafeArrayNativeGuard {
+            _guard: guard,
+            raw: self.inner.raw,
+        })
+    }
+
+    pub(crate) fn lock_native(&self) -> result::Result<SafeArrayNativeGuard<'_>> {
+        let guard = self.inner.access_lock.lock_for_native_call()?;
         Ok(SafeArrayNativeGuard {
             _guard: guard,
             raw: self.inner.raw,
@@ -1689,8 +1832,7 @@ fn write_safe_array_elements(
                     let SafeArrayElementValue::Variant(value) = value else {
                         unreachable!("validated SAFEARRAY element kind")
                     };
-                    output.add(index).write(VariantInit());
-                    VariantCopy(output.add(index), value.raw()).map_err(windows_error)?;
+                    output.add(index).write(value.copy_raw()?);
                 }
             }
         }
@@ -2899,5 +3041,51 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn reentrant_locks_allow_same_thread_and_fail_closed_cross_thread_during_native_call() {
+        let sa = SafeArrayValue::new(
+            SafeArrayElementType::I32,
+            vec![SafeArrayBound::new(0, 2).unwrap()],
+            vec![
+                SafeArrayElementValue::I32(10),
+                SafeArrayElementValue::I32(20),
+            ],
+        )
+        .unwrap();
+        let var = VariantValue::from_safe_array(&sa).unwrap();
+        let dp = DispatchParamsValue::new(std::slice::from_ref(&var), &[]).unwrap();
+
+        // Hold native-call locks on the current thread
+        let _sa_guard = sa.lock_native().unwrap();
+        let _var_guard = var.lock_native().unwrap();
+        let _dp_guard = dp.lock_native().unwrap();
+
+        // Same-thread reentrant reads succeed immediately
+        assert_eq!(sa.elements().unwrap().len(), 2);
+        assert!(matches!(var.data().unwrap(), VariantData::SafeArray(_)));
+        let copied = var.copy_raw().unwrap();
+        let _ = unsafe { VariantClear(&mut { copied }) };
+        assert_eq!(dp.arguments().unwrap().len(), 1);
+
+        // Cross-thread reads fail closed immediately (no hang / deadlock!)
+        let sa_ptr = &sa as *const SafeArrayValue as usize;
+        let var_ptr = &var as *const VariantValue as usize;
+        let dp_ptr = &dp as *const DispatchParamsValue as usize;
+        let worker = std::thread::spawn(move || {
+            let sa_ref = unsafe { &*(sa_ptr as *const SafeArrayValue) };
+            let var_ref = unsafe { &*(var_ptr as *const VariantValue) };
+            let dp_ref = unsafe { &*(dp_ptr as *const DispatchParamsValue) };
+            let e1 = sa_ref.elements().unwrap_err();
+            assert!(e1.message().contains("active native COM call"));
+            let e2 = var_ref.data().unwrap_err();
+            assert!(e2.message().contains("active native COM call"));
+            let e3 = var_ref.copy_raw().unwrap_err();
+            assert!(e3.message().contains("active native COM call"));
+            let e4 = dp_ref.arguments().unwrap_err();
+            assert!(e4.message().contains("active native COM call"));
+        });
+        worker.join().unwrap();
     }
 }

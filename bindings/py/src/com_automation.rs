@@ -18,7 +18,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::{
-    Arc, Condvar, Mutex, MutexGuard, Weak,
+    Arc, Mutex, MutexGuard, Weak,
     atomic::{AtomicIsize, Ordering},
 };
 use std::thread::{self, ThreadId};
@@ -78,73 +78,6 @@ pub(crate) fn drop_detached_if_attached<T: SameThreadNative>(payload: T) {
     }
 }
 
-struct ReentrantThreadLockState {
-    owner: Option<ThreadId>,
-    depth: usize,
-}
-
-/// Reentrant per-thread lock serializing cross-thread `SafeArrayCopy` calls on
-/// shared non-COM `VT_ARRAY` variants under free-threaded CPython while allowing
-/// same-thread reentrant reads from synchronous COM callbacks without deadlock.
-struct ReentrantThreadLock {
-    state: Mutex<ReentrantThreadLockState>,
-    available: Condvar,
-}
-
-impl ReentrantThreadLock {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(ReentrantThreadLockState {
-                owner: None,
-                depth: 0,
-            }),
-            available: Condvar::new(),
-        }
-    }
-
-    fn lock(&self) -> ReentrantThreadGuard<'_> {
-        let current = thread::current().id();
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while let Some(owner) = guard.owner {
-            if owner == current {
-                break;
-            }
-            guard = self
-                .available
-                .wait(guard)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-        }
-        guard.owner = Some(current);
-        guard.depth = guard.depth.saturating_add(1);
-        ReentrantThreadGuard { lock: self }
-    }
-}
-
-struct ReentrantThreadGuard<'a> {
-    lock: &'a ReentrantThreadLock,
-}
-
-impl Drop for ReentrantThreadGuard<'_> {
-    fn drop(&mut self) {
-        let mut guard = self
-            .lock
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.depth = guard.depth.saturating_sub(1);
-        if guard.depth == 0 {
-            guard.owner = None;
-            self.lock.available.notify_one();
-        }
-    }
-}
-
-/// VT_ARRAY flag bit in Windows `VARTYPE`.
-const VT_ARRAY_MASK: u16 = 0x2000;
-
 /// RAII guard that resets `releasing = false` on drop even if a detached
 /// operation unwinds unexpectedly.
 struct ReleasingReset<'a, S> {
@@ -162,64 +95,122 @@ impl<S> Drop for ReleasingReset<'_, S> {
     }
 }
 
-/// Must be called ONLY while detached off the Python GIL (or on freshly
-/// constructed values that cannot contain COM interfaces).
+/// Pure O(1) ABI-only VARTYPE classification (ZERO COM callbacks: never calls
+/// `AddRef`, `QueryInterface`, `VariantCopy`, `SafeArrayAccessData`, or
+/// `SafeArrayCopy`).
 ///
-/// Fails closed: if `variant_type()` or `visit_interfaces()` returns an error
-/// (for instance, a `SAFEARRAY(VARIANT)` mixing an unsupported `VT_DATE` with a
-/// `VT_UNKNOWN`), conservatively classifies the value as COM-bearing (`true`)
-/// so apartment ownership and owner-thread teardown are always enforced.
+/// Fails closed: `VT_UNKNOWN`, `VT_DISPATCH`, `VT_ARRAY` of interface/variant
+/// elements, or any unknown/error `VARTYPE` conservatively returns `true` so
+/// apartment ownership and owner-thread teardown are always enforced.
 pub(crate) fn variant_has_com_interfaces_off_gil(value: &dynwinrt::com::VariantValue) -> bool {
     use dynwinrt::com::{SafeArrayElementType, VariantType};
-    let Ok(typ) = value.variant_type() else {
-        return true;
-    };
-    match typ {
-        VariantType::Unknown
-        | VariantType::Dispatch
-        | VariantType::SafeArray(
-            SafeArrayElementType::Unknown
-            | SafeArrayElementType::Dispatch
-            | SafeArrayElementType::Variant,
-        ) => {
-            let mut found = false;
-            let res = dynwinrt::com::Value::Variant(value.clone()).visit_interfaces(&mut |_| {
-                found = true;
-                Ok(())
-            });
-            found || res.is_err()
+    match value.variant_type() {
+        Ok(
+            VariantType::Empty
+            | VariantType::Null
+            | VariantType::I8
+            | VariantType::U8
+            | VariantType::I16
+            | VariantType::U16
+            | VariantType::I32
+            | VariantType::U32
+            | VariantType::Int
+            | VariantType::UInt
+            | VariantType::I64
+            | VariantType::U64
+            | VariantType::F32
+            | VariantType::F64
+            | VariantType::Bool
+            | VariantType::Bstr,
+        ) => false,
+        Ok(VariantType::SafeArray(
+            SafeArrayElementType::I8
+            | SafeArrayElementType::U8
+            | SafeArrayElementType::I16
+            | SafeArrayElementType::U16
+            | SafeArrayElementType::I32
+            | SafeArrayElementType::U32
+            | SafeArrayElementType::I64
+            | SafeArrayElementType::U64
+            | SafeArrayElementType::F32
+            | SafeArrayElementType::F64
+            | SafeArrayElementType::Bool
+            | SafeArrayElementType::Bstr,
+        )) => false,
+        Ok(VariantType::Unknown | VariantType::Dispatch | VariantType::SafeArray(_)) | Err(_) => {
+            true
         }
-        _ => false,
     }
 }
 
-/// Must be called ONLY while detached off the Python GIL.
+/// Pure O(1) ABI-only element-VARTYPE classification (ZERO COM callbacks).
 ///
-/// Fails closed on any element-inspection error so mixed or unsupported
-/// `SAFEARRAY(VARIANT)` values can never bypass COM apartment ownership.
+/// Any non-empty `SAFEARRAY` whose element type can carry COM interfaces
+/// (`VT_UNKNOWN`, `VT_DISPATCH`, `VT_VARIANT`) conservatively returns `true`.
 pub(crate) fn safe_array_has_com_interfaces_off_gil(value: &dynwinrt::com::SafeArrayValue) -> bool {
     use dynwinrt::com::SafeArrayElementType;
     if value.is_empty() {
         return false;
     }
-    match value.element_type() {
+    matches!(
+        value.element_type(),
         SafeArrayElementType::Unknown
-        | SafeArrayElementType::Dispatch
-        | SafeArrayElementType::Variant => {
-            let mut found = false;
-            let res = dynwinrt::com::Value::SafeArray(value.clone()).visit_interfaces(&mut |_| {
-                found = true;
-                Ok(())
-            });
-            found || res.is_err()
-        }
-        _ => false,
-    }
+            | SafeArrayElementType::Dispatch
+            | SafeArrayElementType::Variant
+    )
 }
 
-/// Must be called ONLY while detached off the Python GIL.
+/// Pure O(1) ABI-only PROPVARIANT VARTYPE classification (ZERO COM callbacks).
 ///
-/// Fails closed on any interface-discovery error.
+/// Fails closed on any unsupported/unknown VARTYPE (including COM streams,
+/// storages, interfaces, or nested variants).
+pub(crate) fn propvariant_has_com_interfaces_off_gil(
+    value: &dynwinrt::com::PropVariantValue,
+) -> bool {
+    use dynwinrt::com::{PropVariantType, PropVariantVectorType};
+    !matches!(
+        value.propvariant_type(),
+        Ok(PropVariantType::Empty
+            | PropVariantType::Null
+            | PropVariantType::I8
+            | PropVariantType::U8
+            | PropVariantType::I16
+            | PropVariantType::U16
+            | PropVariantType::I32
+            | PropVariantType::U32
+            | PropVariantType::Int
+            | PropVariantType::UInt
+            | PropVariantType::I64
+            | PropVariantType::U64
+            | PropVariantType::F32
+            | PropVariantType::F64
+            | PropVariantType::Bool
+            | PropVariantType::String
+            | PropVariantType::Guid
+            | PropVariantType::FileTime
+            | PropVariantType::Blob
+            | PropVariantType::Vector(
+                PropVariantVectorType::I8
+                    | PropVariantVectorType::U8
+                    | PropVariantVectorType::I16
+                    | PropVariantVectorType::U16
+                    | PropVariantVectorType::I32
+                    | PropVariantVectorType::U32
+                    | PropVariantVectorType::I64
+                    | PropVariantVectorType::U64
+                    | PropVariantVectorType::F32
+                    | PropVariantVectorType::F64
+                    | PropVariantVectorType::Bool
+                    | PropVariantVectorType::String
+                    | PropVariantVectorType::Guid
+                    | PropVariantVectorType::FileTime
+            ))
+    )
+}
+
+/// Pure O(1) ABI-only classification (ZERO COM callbacks) across all
+/// `dynwinrt::com::Value` variants. Fails closed on unknown or interface-capable
+/// tags.
 pub(crate) fn value_has_com_interfaces_off_gil(value: &dynwinrt::com::Value) -> bool {
     match value {
         dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Object(_)) => true,
@@ -241,20 +232,36 @@ pub(crate) fn value_has_com_interfaces_off_gil(value: &dynwinrt::com::Value) -> 
             | dynwinrt::WinRTValue::HString(_)
             | dynwinrt::WinRTValue::RawPtr(_),
         ) => false,
+        // Any other WinRT value (Async, Array, Struct, etc.) fails closed without callbacks.
+        dynwinrt::com::Value::WinRt(_) => true,
         dynwinrt::com::Value::Variant(v) => variant_has_com_interfaces_off_gil(v),
         dynwinrt::com::Value::SafeArray(sa) => safe_array_has_com_interfaces_off_gil(sa),
-        dynwinrt::com::Value::WinRt(_)
-        | dynwinrt::com::Value::DispatchParams(_)
-        | dynwinrt::com::Value::Buffer(_) => {
-            let mut found = false;
-            let res = value.visit_interfaces(&mut |_| {
-                found = true;
-                Ok(())
-            });
-            found || res.is_err()
-        }
-        _ => false,
+        dynwinrt::com::Value::PropVariant(pv) => propvariant_has_com_interfaces_off_gil(pv),
+        dynwinrt::com::Value::DispatchParams(dp) => dp.may_hold_com_interfaces(),
+        dynwinrt::com::Value::Buffer(buf) => buf.may_hold_com_interfaces(),
+        dynwinrt::com::Value::Bstr(_)
+        | dynwinrt::com::Value::NativeStruct(_)
+        | dynwinrt::com::Value::NativeUnion(_)
+        | dynwinrt::com::Value::ExcepInfo(_)
+        | dynwinrt::com::Value::StatStg(_)
+        | dynwinrt::com::Value::FormatEtc(_)
+        | dynwinrt::com::Value::StgMedium(_)
+        | dynwinrt::com::Value::AudioFormat(_) => false,
     }
+}
+
+fn check_not_dispatched_on_other_thread(
+    dispatch_owner: Option<ThreadId>,
+    type_name: &str,
+) -> PyResult<()> {
+    if let Some(owner) = dispatch_owner
+        && owner != thread::current().id()
+    {
+        return Err(PyRuntimeError::new_err(format!(
+            "{type_name} is currently in use by an active native COM invocation on another thread"
+        )));
+    }
+    Ok(())
 }
 
 // ======================================================================
@@ -620,23 +627,21 @@ struct VariantState {
     value: Option<dynwinrt::com::VariantValue>,
     releasing: bool,
     tracked: bool,
+    dispatch_owner: Option<ThreadId>,
+    dispatch_depth: usize,
 }
 
 pub(crate) struct VariantHolderInner {
     owner: Option<ComOwner>,
     foreign_drops: Option<Arc<ForeignComDropQueue>>,
     state: Mutex<VariantState>,
-    /// Reentrant per-thread lock serializing cross-thread `SafeArrayCopy` reads
-    /// on shared non-COM `VT_ARRAY` variants without ever blocking same-thread
-    /// reentrant COM callbacks.
-    safe_array_copy_lock: Arc<ReentrantThreadLock>,
     lease: AtomicIsize,
 }
 
 // Safety: COM-bearing variants verify ComOwner on every operation and route
-// foreign-thread drops back through ForeignComDropQueue; non-COM variants are
-// immutable POD/BSTR/scalar-SAFEARRAY values whose cross-thread SafeArrayCopy
-// reads are serialized by `safe_array_copy_lock`.
+// foreign-thread drops back through ForeignComDropQueue; non-COM variants rely
+// on core `VariantInner::access_lock` (`ReentrantThreadLock`) for cross-thread
+// VariantCopy/SafeArrayCopy serialization and non-blocking native-call exclusion.
 unsafe impl Send for VariantHolderInner {}
 unsafe impl Sync for VariantHolderInner {}
 
@@ -687,10 +692,22 @@ impl Drop for VariantHolderInner {
 
 pub(crate) struct VariantLease {
     inner: Arc<VariantHolderInner>,
+    is_dispatch: bool,
 }
 
 impl Drop for VariantLease {
     fn drop(&mut self) {
+        if self.is_dispatch {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.dispatch_depth = state.dispatch_depth.saturating_sub(1);
+            if state.dispatch_depth == 0 {
+                state.dispatch_owner = None;
+            }
+        }
         self.inner.lease.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -730,6 +747,7 @@ impl VariantHolderInner {
                 "DynComVariant is currently being released",
             ));
         }
+        check_not_dispatched_on_other_thread(state.dispatch_owner, "DynComVariant")?;
         let value = state.value.as_ref().ok_or_else(released_variant_err)?;
         self.verify_owner(op)?;
         acquire_shared_atomic_lease(&self.lease, "DynComVariant")?;
@@ -738,6 +756,36 @@ impl VariantHolderInner {
             value.clone(),
             VariantLease {
                 inner: Arc::clone(self),
+                is_dispatch: false,
+            },
+        ))
+    }
+
+    pub(crate) fn acquire_dispatch(
+        self: &Arc<Self>,
+        op: &str,
+    ) -> PyResult<(dynwinrt::com::VariantValue, VariantLease)> {
+        let mut state = self.lock_state()?;
+        if state.releasing {
+            return Err(PyRuntimeError::new_err(
+                "DynComVariant is currently being released",
+            ));
+        }
+        check_not_dispatched_on_other_thread(state.dispatch_owner, "DynComVariant")?;
+        let value = state
+            .value
+            .as_ref()
+            .ok_or_else(released_variant_err)?
+            .clone();
+        self.verify_owner(op)?;
+        acquire_shared_atomic_lease(&self.lease, "DynComVariant")?;
+        state.dispatch_owner = Some(thread::current().id());
+        state.dispatch_depth = state.dispatch_depth.saturating_add(1);
+        Ok((
+            value,
+            VariantLease {
+                inner: Arc::clone(self),
+                is_dispatch: true,
             },
         ))
     }
@@ -805,8 +853,9 @@ impl DynComVariant {
                 value: Some(value),
                 releasing: false,
                 tracked: false,
+                dispatch_owner: None,
+                dispatch_depth: 0,
             }),
-            safe_array_copy_lock: Arc::new(ReentrantThreadLock::new()),
             lease: AtomicIsize::new(0),
         });
         if has_com_interfaces
@@ -830,31 +879,24 @@ impl DynComVariant {
         op: &str,
     ) -> PyResult<(dynwinrt::com::VariantData, bool)> {
         let (val, lease) = self.inner.acquire_shared(op)?;
-        let copy_lock = Arc::clone(&self.inner.safe_array_copy_lock);
-        let res = detach_native(
-            py,
-            NativeSend((val, lease, copy_lock)),
-            |NativeSend((val, lease, copy_lock))| {
-                // Only VT_ARRAY calls SafeArrayCopy (which mutates non-atomic cLocks);
-                // ReentrantThreadLock permits same-thread reentrant COM callbacks without deadlock.
-                let _guard = (val.vartype() & VT_ARRAY_MASK != 0).then(|| copy_lock.lock());
-                let data_res = val.data().map(|data| {
-                    let has_com = match &data {
-                        dynwinrt::com::VariantData::SafeArray(sa) => {
-                            safe_array_has_com_interfaces_off_gil(sa)
-                        }
-                        dynwinrt::com::VariantData::Unknown(Some(_))
-                        | dynwinrt::com::VariantData::Dispatch(Some(_)) => true,
-                        _ => false,
-                    };
-                    NativeSend((data, has_com))
-                });
-                drop(_guard);
-                drop(val);
-                drop(lease);
-                data_res
-            },
-        )
+        let res = detach_native(py, NativeSend((val, lease)), |NativeSend((val, lease))| {
+            // Core VariantInner::access_lock serializes cross-thread VariantCopy /
+            // SafeArrayCopy while permitting same-thread reentrant COM callbacks.
+            let data_res = val.data().map(|data| {
+                let has_com = match &data {
+                    dynwinrt::com::VariantData::SafeArray(sa) => {
+                        safe_array_has_com_interfaces_off_gil(sa)
+                    }
+                    dynwinrt::com::VariantData::Unknown(Some(_))
+                    | dynwinrt::com::VariantData::Dispatch(Some(_)) => true,
+                    _ => false,
+                };
+                NativeSend((data, has_com))
+            });
+            drop(val);
+            drop(lease);
+            data_res
+        })
         .map_err(map_com_error)?;
         Ok(res.0)
     }
@@ -1368,6 +1410,8 @@ struct SafeArrayState {
     value: Option<dynwinrt::com::SafeArrayValue>,
     releasing: bool,
     tracked: bool,
+    dispatch_owner: Option<ThreadId>,
+    dispatch_depth: usize,
 }
 
 pub(crate) struct SafeArrayHolderInner {
@@ -1429,10 +1473,22 @@ impl Drop for SafeArrayHolderInner {
 
 pub(crate) struct SafeArrayLease {
     inner: Arc<SafeArrayHolderInner>,
+    is_dispatch: bool,
 }
 
 impl Drop for SafeArrayLease {
     fn drop(&mut self) {
+        if self.is_dispatch {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.dispatch_depth = state.dispatch_depth.saturating_sub(1);
+            if state.dispatch_depth == 0 {
+                state.dispatch_owner = None;
+            }
+        }
         self.inner.lease.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -1472,6 +1528,7 @@ impl SafeArrayHolderInner {
                 "DynComSafeArray is currently being released",
             ));
         }
+        check_not_dispatched_on_other_thread(state.dispatch_owner, "DynComSafeArray")?;
         let value = state.value.as_ref().ok_or_else(released_safearray_err)?;
         self.verify_owner(op)?;
         acquire_shared_atomic_lease(&self.lease, "DynComSafeArray")?;
@@ -1479,6 +1536,36 @@ impl SafeArrayHolderInner {
             value.clone(),
             SafeArrayLease {
                 inner: Arc::clone(self),
+                is_dispatch: false,
+            },
+        ))
+    }
+
+    pub(crate) fn acquire_dispatch(
+        self: &Arc<Self>,
+        op: &str,
+    ) -> PyResult<(dynwinrt::com::SafeArrayValue, SafeArrayLease)> {
+        let mut state = self.lock_state()?;
+        if state.releasing {
+            return Err(PyRuntimeError::new_err(
+                "DynComSafeArray is currently being released",
+            ));
+        }
+        check_not_dispatched_on_other_thread(state.dispatch_owner, "DynComSafeArray")?;
+        let value = state
+            .value
+            .as_ref()
+            .ok_or_else(released_safearray_err)?
+            .clone();
+        self.verify_owner(op)?;
+        acquire_shared_atomic_lease(&self.lease, "DynComSafeArray")?;
+        state.dispatch_owner = Some(thread::current().id());
+        state.dispatch_depth = state.dispatch_depth.saturating_add(1);
+        Ok((
+            value,
+            SafeArrayLease {
+                inner: Arc::clone(self),
+                is_dispatch: true,
             },
         ))
     }
@@ -1546,6 +1633,8 @@ impl DynComSafeArray {
                 value: Some(value),
                 releasing: false,
                 tracked: false,
+                dispatch_owner: None,
+                dispatch_depth: 0,
             }),
             lease: AtomicIsize::new(0),
         });
@@ -2588,6 +2677,8 @@ struct DispatchParamsState {
     value: Option<dynwinrt::com::DispatchParamsValue>,
     releasing: bool,
     tracked: bool,
+    dispatch_owner: Option<ThreadId>,
+    dispatch_depth: usize,
 }
 
 pub(crate) struct DispatchParamsHolderInner {
@@ -2646,10 +2737,22 @@ impl Drop for DispatchParamsHolderInner {
 
 pub(crate) struct DispatchParamsLease {
     inner: Arc<DispatchParamsHolderInner>,
+    is_dispatch: bool,
 }
 
 impl Drop for DispatchParamsLease {
     fn drop(&mut self) {
+        if self.is_dispatch {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.dispatch_depth = state.dispatch_depth.saturating_sub(1);
+            if state.dispatch_depth == 0 {
+                state.dispatch_owner = None;
+            }
+        }
         self.inner.lease.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -2685,6 +2788,7 @@ impl DispatchParamsHolderInner {
                 "DynComDispatchParams is currently being released",
             ));
         }
+        check_not_dispatched_on_other_thread(state.dispatch_owner, "DynComDispatchParams")?;
         let value = state
             .value
             .as_ref()
@@ -2695,6 +2799,36 @@ impl DispatchParamsHolderInner {
             value.clone(),
             DispatchParamsLease {
                 inner: Arc::clone(self),
+                is_dispatch: false,
+            },
+        ))
+    }
+
+    pub(crate) fn acquire_dispatch(
+        self: &Arc<Self>,
+        op: &str,
+    ) -> PyResult<(dynwinrt::com::DispatchParamsValue, DispatchParamsLease)> {
+        let mut state = self.lock_state()?;
+        if state.releasing {
+            return Err(PyRuntimeError::new_err(
+                "DynComDispatchParams is currently being released",
+            ));
+        }
+        check_not_dispatched_on_other_thread(state.dispatch_owner, "DynComDispatchParams")?;
+        let value = state
+            .value
+            .as_ref()
+            .ok_or_else(released_dispatch_params_err)?
+            .clone();
+        self.verify_owner(op)?;
+        acquire_shared_atomic_lease(&self.lease, "DynComDispatchParams")?;
+        state.dispatch_owner = Some(thread::current().id());
+        state.dispatch_depth = state.dispatch_depth.saturating_add(1);
+        Ok((
+            value,
+            DispatchParamsLease {
+                inner: Arc::clone(self),
+                is_dispatch: true,
             },
         ))
     }
@@ -2762,6 +2896,8 @@ impl DynComDispatchParams {
                 value: Some(value),
                 releasing: false,
                 tracked: false,
+                dispatch_owner: None,
+                dispatch_depth: 0,
             }),
             lease: AtomicIsize::new(0),
         });
@@ -2960,6 +3096,7 @@ impl DynComDispatchParams {
                     "DynComDispatchParams is currently being released",
                 ));
             }
+            check_not_dispatched_on_other_thread(state.dispatch_owner, "DynComDispatchParams")?;
             let value = state
                 .value
                 .as_ref()
@@ -6808,5 +6945,169 @@ mod tests {
             });
         });
         handle.join().expect("to_list rollback test");
+    }
+
+    #[test]
+    fn vartype_classification_is_zero_callback_and_dispatch_lease_fails_closed_cross_thread() {
+        #[repr(C)]
+        struct ProbeCom {
+            vtable: *const IUnknown_Vtbl,
+            ref_count: AtomicU32,
+            addref_calls: Arc<AtomicU32>,
+            qi_calls: Arc<AtomicU32>,
+        }
+
+        unsafe extern "system" fn p_qi(
+            this: *mut c_void,
+            iid: *const GUID,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            let obj = unsafe { &*this.cast::<ProbeCom>() };
+            obj.qi_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            if out.is_null() {
+                return E_POINTER;
+            }
+            if !iid.is_null() && unsafe { *iid } == IUnknown::IID {
+                unsafe {
+                    p_addref(this);
+                    *out = this;
+                }
+                return HRESULT(0);
+            }
+            unsafe { *out = std::ptr::null_mut() };
+            E_NOINTERFACE
+        }
+
+        unsafe extern "system" fn p_addref(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*this.cast::<ProbeCom>() };
+            obj.addref_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            obj.ref_count.fetch_add(1, AtomicOrdering::SeqCst) + 1
+        }
+
+        unsafe extern "system" fn p_release(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*this.cast::<ProbeCom>() };
+            let remaining = obj.ref_count.fetch_sub(1, AtomicOrdering::SeqCst) - 1;
+            if remaining == 0 {
+                drop(unsafe { Box::from_raw(this.cast::<ProbeCom>()) });
+            }
+            remaining
+        }
+
+        static PROBE_VTBL: IUnknown_Vtbl = IUnknown_Vtbl {
+            QueryInterface: p_qi,
+            AddRef: p_addref,
+            Release: p_release,
+        };
+
+        let handle = thread::spawn(|| {
+            Python::initialize();
+            Python::attach(|py| {
+                let mut apt = dynwinrt::com::enter_com_apartment(
+                    dynwinrt::com::ApartmentType::SingleThreaded,
+                )
+                .expect("enter STA")
+                .into_explicit();
+                crate::runtime::record_shared_apartment_enter(true, false);
+
+                let addrefs = Arc::new(AtomicU32::new(0));
+                let qis = Arc::new(AtomicU32::new(0));
+                let raw = Box::into_raw(Box::new(ProbeCom {
+                    vtable: &PROBE_VTBL,
+                    ref_count: AtomicU32::new(1),
+                    addref_calls: Arc::clone(&addrefs),
+                    qi_calls: Arc::clone(&qis),
+                }))
+                .cast::<c_void>();
+                let unk = unsafe { IUnknown::from_raw(raw) };
+
+                let var_unk = dynwinrt::com::VariantValue::from_unknown(Some(&unk));
+                let sa_unk = dynwinrt::com::SafeArrayValue::new(
+                    dynwinrt::com::SafeArrayElementType::Unknown,
+                    vec![dynwinrt::com::SafeArrayBound::new(0, 1).unwrap()],
+                    vec![dynwinrt::com::SafeArrayElementValue::Unknown(Some(
+                        unk.clone(),
+                    ))],
+                )
+                .unwrap();
+                let dp =
+                    dynwinrt::com::DispatchParamsValue::new(std::slice::from_ref(&var_unk), &[])
+                        .unwrap();
+                let pv_scalar = dynwinrt::com::PropVariantValue::from_u32(7);
+                let var_scalar = dynwinrt::com::VariantValue::from_i32(42);
+                let sa_scalar = dynwinrt::com::SafeArrayValue::new(
+                    dynwinrt::com::SafeArrayElementType::I32,
+                    vec![dynwinrt::com::SafeArrayBound::new(0, 1).unwrap()],
+                    vec![dynwinrt::com::SafeArrayElementValue::I32(99)],
+                )
+                .unwrap();
+
+                // Reset counters right before classification: classification MUST execute ZERO COM callbacks!
+                addrefs.store(0, AtomicOrdering::SeqCst);
+                qis.store(0, AtomicOrdering::SeqCst);
+
+                assert!(variant_has_com_interfaces_off_gil(&var_unk));
+                assert!(safe_array_has_com_interfaces_off_gil(&sa_unk));
+                assert!(dp.may_hold_com_interfaces());
+                assert!(!propvariant_has_com_interfaces_off_gil(&pv_scalar));
+                assert!(!variant_has_com_interfaces_off_gil(&var_scalar));
+                assert!(!safe_array_has_com_interfaces_off_gil(&sa_scalar));
+                assert!(value_has_com_interfaces_off_gil(
+                    &dynwinrt::com::Value::Variant(var_unk.clone())
+                ));
+                assert!(value_has_com_interfaces_off_gil(
+                    &dynwinrt::com::Value::SafeArray(sa_unk.clone())
+                ));
+                assert!(value_has_com_interfaces_off_gil(
+                    &dynwinrt::com::Value::DispatchParams(dp.clone())
+                ));
+                assert!(!value_has_com_interfaces_off_gil(
+                    &dynwinrt::com::Value::PropVariant(pv_scalar)
+                ));
+
+                assert_eq!(
+                    addrefs.load(AtomicOrdering::SeqCst),
+                    0,
+                    "O(1) ABI-only classification must never invoke AddRef"
+                );
+                assert_eq!(
+                    qis.load(AtomicOrdering::SeqCst),
+                    0,
+                    "O(1) ABI-only classification must never invoke QueryInterface"
+                );
+
+                // Verify dispatch lease allows same-thread reentrant read while failing closed cross-thread!
+                let py_sa = DynComSafeArray::from_core(sa_scalar, false).unwrap();
+                let (_val, dispatch_lease) = py_sa.inner.acquire_dispatch("test").unwrap();
+                // Same thread can reentrantly acquire shared read!
+                let (_val2, shared_lease) = py_sa.inner.acquire_shared("test").unwrap();
+                drop(shared_lease);
+
+                let sa_inner = Arc::clone(&py_sa.inner);
+                let worker = thread::spawn(move || {
+                    Python::attach(|worker_py| {
+                        let err = sa_inner
+                            .acquire_shared("cross-thread read")
+                            .err()
+                            .expect("cross-thread read during dispatch must fail closed");
+                        assert!(err.is_instance_of::<PyRuntimeError>(worker_py));
+                        let err2 = sa_inner
+                            .acquire_dispatch("cross-thread dispatch")
+                            .err()
+                            .expect("cross-thread dispatch must fail closed");
+                        assert!(err2.is_instance_of::<PyRuntimeError>(worker_py));
+                    });
+                });
+                py.detach(|| worker.join().unwrap());
+                drop(dispatch_lease);
+
+                drop(dp);
+                drop(sa_unk);
+                drop(var_unk);
+                drop(unk);
+                crate::runtime::record_shared_apartment_leave();
+                apt.dispose().expect("dispose STA");
+            });
+        });
+        handle.join().expect("classification + dispatch lease test");
     }
 }

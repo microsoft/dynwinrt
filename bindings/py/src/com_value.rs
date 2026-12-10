@@ -1224,12 +1224,12 @@ impl ComValueInner {
                 ));
             }
             Some(OwnedComStorage::VariantRef(inner)) => {
-                let (val, lease) = inner.acquire_shared(operation)?;
+                let (val, lease) = inner.acquire_dispatch(operation)?;
                 let pin = self.acquire_shared_lease(ExternalLease::Variant(lease))?;
                 return Ok((PinnedComArg::Owned(dynwinrt::com::Value::Variant(val)), pin));
             }
             Some(OwnedComStorage::SafeArrayRef(inner)) => {
-                let (val, lease) = inner.acquire_shared(operation)?;
+                let (val, lease) = inner.acquire_dispatch(operation)?;
                 let pin = self.acquire_shared_lease(ExternalLease::SafeArray(lease))?;
                 return Ok((
                     PinnedComArg::Owned(dynwinrt::com::Value::SafeArray(val)),
@@ -1245,7 +1245,7 @@ impl ComValueInner {
                 ));
             }
             Some(OwnedComStorage::DispatchParamsRef(inner)) => {
-                let (val, lease) = inner.acquire_shared(operation)?;
+                let (val, lease) = inner.acquire_dispatch(operation)?;
                 let pin = self.acquire_shared_lease(ExternalLease::DispatchParams(lease))?;
                 return Ok((
                     PinnedComArg::Owned(dynwinrt::com::Value::DispatchParams(val)),

@@ -2086,3 +2086,157 @@ def test_reentrant_same_thread_read_and_finalizer_drop_off_gil_from_python():
             assert gil_check() != 0
 
     _run_in_thread(worker)
+
+
+def test_cross_thread_safearray_and_variant_dispatch_fails_closed_while_same_thread_reenters():
+    """Verify (1) while Thread A holds a native dispatch lock on a DynComSafeArray
+    and DynComVariant inside cif.call, Thread B reading them fails immediately with
+    RuntimeError (no deadlock!) while Thread A itself can reentrantly read them, and
+    (2) concurrent cross-thread VariantCopy via DispatchParams/SafeArray.from_variant
+    is safely serialized by core VariantInner::access_lock."""
+
+    # Part 1: Concurrent VariantCopy stress across 8 threads on shared VT_ARRAY VARIANT
+    with (
+        DynComSafeArray.from_i32([10, 20, 30, 40]) as base_sa,
+        DynComVariant.from_safe_array(base_sa) as shared_var,
+    ):
+        def copy_worker(_idx: int) -> None:
+            for _ in range(20):
+                with DynComDispatchParams([shared_var]) as dp:
+                    assert dp.argument_count == 1
+                    args = dp.arguments()
+                    for a in args:
+                        with a, a.to_safe_array() as sa_c:
+                            assert sa_c.to_ints() == [10, 20, 30, 40]
+                with DynComSafeArray.from_variant([shared_var]) as sa_v:
+                    vs = sa_v.to_variants()
+                    for v in vs:
+                        with v, v.to_safe_array() as sa_c:
+                            assert sa_c.to_ints() == [10, 20, 30, 40]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(copy_worker, i) for i in range(8)]
+            for f in futs:
+                f.result(timeout=30)
+
+    # Part 2: Active native dispatch lock on Thread A -> Thread B fails immediately
+    # with RuntimeError (no hang!), while Thread A reentrantly reads cleanly!
+    def worker() -> None:
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            IID_DISPATCH_LOCK_TEST = "CC112233-4455-6677-8899-AABBCCDDEEFF"
+            QI_FN = ctypes.WINFUNCTYPE(
+                ctypes.c_long,
+                ctypes.c_void_p,
+                ctypes.POINTER(_GUID_C),
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            ADDREF_FN = ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
+            RELEASE_FN = ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
+            CALL_FN = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+            )
+
+            class LockVtbl(ctypes.Structure):
+                _fields_ = [
+                    ("QueryInterface", QI_FN),
+                    ("AddRef", ADDREF_FN),
+                    ("Release", RELEASE_FN),
+                    ("Inspect", CALL_FN),
+                ]
+
+            class LockObj(ctypes.Structure):
+                _fields_ = [("lpVtbl", ctypes.POINTER(LockVtbl))]
+
+            ref = {"count": 1}
+            same_thread_ok = {"sa": False, "var": False}
+            cross_thread_errors: dict[str, BaseException | None] = {}
+
+            sa = DynComSafeArray.from_i32([1, 2, 3])
+            var = DynComVariant.from_i32(777)
+
+            def qi(this: Any, riid: Any, ppv: Any) -> int:
+                if riid.contents.to_uuid() in (
+                    uuid.UUID(IID_IUNKNOWN),
+                    uuid.UUID(IID_DISPATCH_LOCK_TEST),
+                ):
+                    ref["count"] += 1
+                    ppv[0] = this
+                    return S_OK
+                ppv[0] = 0
+                return E_NOINTERFACE
+
+            def addref(_t: Any) -> int:
+                ref["count"] += 1
+                return ref["count"]
+
+            def release(_t: Any) -> int:
+                ref["count"] -= 1
+                return ref["count"]
+
+            def inspect_cb(_t: Any, _sa_ptr: Any, _var_ptr: Any) -> int:
+                # 1. Same-thread reentrant read during active native dispatch succeeds!
+                assert sa.to_ints() == [1, 2, 3]
+                assert var.to_int() == 777
+                same_thread_ok["sa"] = True
+                same_thread_ok["var"] = True
+
+                # 2. Spawn Thread B while Thread A is STILL inside cif.call(...) and
+                #    wait for Thread B: if Thread B blocked on the dispatch lock this
+                #    would deadlock; instead it MUST fail immediately with RuntimeError!
+                def reader_thread() -> None:
+                    for label, fn in (
+                        ("sa.to_ints", lambda: sa.to_ints()),
+                        ("sa.to_list", lambda: sa.to_list()),
+                        ("variant.from_safe_array", lambda: DynComVariant.from_safe_array(sa)),
+                        ("var.to_int", lambda: var.to_int()),
+                        ("dispatch_params", lambda: DynComDispatchParams([var])),
+                    ):
+                        try:
+                            fn()
+                            cross_thread_errors[label] = None
+                        except BaseException as exc:  # noqa: BLE001
+                            cross_thread_errors[label] = exc
+
+                t = threading.Thread(target=reader_thread)
+                t.start()
+                t.join(timeout=10)
+                assert not t.is_alive(), "cross-thread reader deadlocked during native dispatch!"
+                return S_OK
+
+            vtbl = LockVtbl(QI_FN(qi), ADDREF_FN(addref), RELEASE_FN(release), CALL_FN(inspect_cb))
+            obj = LockObj(ctypes.pointer(vtbl))
+            com_obj = from_capsule(
+                _make_capsule(ctypes.addressof(obj), b"dynwinrt.com.IUnknown"),
+                IID_DISPATCH_LOCK_TEST,
+                adopt=True,
+            )
+
+            iface = DynComInterface.register_iunknown(
+                "IDispatchLockTest", IID_DISPATCH_LOCK_TEST
+            ).add_method_at(
+                3,
+                "Inspect",
+                DynComMethodSig()
+                .add_in(DynComType.safe_array("i32"))
+                .add_in(DynComType.variant()),
+            )
+            iface.method(3).invoke(
+                com_obj,
+                [DynComValue.from_safe_array(sa), DynComValue.from_variant(var)],
+            )
+
+            assert same_thread_ok == {"sa": True, "var": True}
+            for label, exc in cross_thread_errors.items():
+                assert isinstance(exc, RuntimeError), (
+                    f"{label} should fail immediately with RuntimeError during cross-thread dispatch, got {exc!r}"
+                )
+
+            # After dispatch completes, cross-thread reads succeed again!
+            assert _run_in_thread(lambda: (sa.to_ints(), var.to_int())) == ([1, 2, 3], 777)
+
+            sa.release()
+            var.release()
+            com_obj.release()
+            assert ref["count"] == 0
+
+    _run_in_thread(worker)

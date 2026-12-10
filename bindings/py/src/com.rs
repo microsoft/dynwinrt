@@ -1691,7 +1691,7 @@ impl DynComMethodHandle {
     ) -> PyResult<Vec<DynComValue>> {
         let (raw_obj, cleanup) = self.prepare_invoke_cleanup(py, receiver, args, operation)?;
         let method = &self.inner;
-        let raw_results = detach_native(
+        let (raw_results, cleanup) = detach_native(
             py,
             (method, RawComPtr(raw_obj), cleanup),
             move |(method, raw_obj, mut cleanup)| {
@@ -1707,8 +1707,9 @@ impl DynComMethodHandle {
                     method.invoke_values_with_output_kinds(raw_obj.0, native_args.as_slice())
                 };
                 drop(native_args);
-                cleanup.release();
-                res.map(|pairs| {
+                // Keep `receiver_pin` and `arg_pins` alive in `cleanup` until all
+                // returned outputs are published and registered in the apartment.
+                let classified = res.map(|pairs| {
                     NativeSend(
                         pairs
                             .into_iter()
@@ -1718,11 +1719,18 @@ impl DynComMethodHandle {
                             })
                             .collect::<Vec<_>>(),
                     )
-                })
+                });
+                (classified, cleanup)
             },
-        )
-        .map_err(map_com_error)?;
-        DynComValue::from_invoke_outputs_detached(py, raw_results.0, &self.output_contracts)
+        );
+        let published = match raw_results {
+            Ok(pairs) => {
+                DynComValue::from_invoke_outputs_detached(py, pairs.0, &self.output_contracts)
+            }
+            Err(err) => Err(map_com_error(err)),
+        };
+        detach_native(py, cleanup, DetachedInvokeCleanup::release);
+        published
     }
 }
 
@@ -1768,7 +1776,7 @@ impl DynComMethodHandle {
             "DynComMethodHandle.invoke_dispatch()",
         )?;
         let method = &self.inner;
-        let captured = detach_native(
+        let (captured, cleanup) = detach_native(
             py,
             (method, RawComPtr(raw_obj), cleanup),
             move |(method, raw_obj, mut cleanup)| {
@@ -1782,8 +1790,9 @@ impl DynComMethodHandle {
                     .collect();
                 let res = unsafe { method.invoke_dispatch(raw_obj.0, native_args.as_slice()) };
                 drop(native_args);
-                cleanup.release();
-                res.map(|invoke_result| {
+                // Keep `receiver_pin` and `arg_pins` alive in `cleanup` until the
+                // invoke result is published and apartment-tracked.
+                let classified = res.map(|invoke_result| {
                     let (hresult, result, excep_info, arg_err, finalization_error) =
                         invoke_result.into_parts();
                     let result_has_com = result
@@ -1797,19 +1806,30 @@ impl DynComMethodHandle {
                         arg_err,
                         finalization_error.map(|e| e.message()),
                     ))
-                })
+                });
+                (classified, cleanup)
             },
-        )
-        .map_err(map_com_error)?;
-        let (hresult, result, result_has_com, excep_info, arg_err, finalization_error) = captured.0;
-        DynComDispatchInvokeResult::from_core(
-            hresult,
-            result,
-            result_has_com,
-            excep_info,
-            arg_err,
-            finalization_error,
-        )
+        );
+        let published = match captured {
+            Ok(NativeSend((
+                hresult,
+                result,
+                result_has_com,
+                excep_info,
+                arg_err,
+                finalization_error,
+            ))) => DynComDispatchInvokeResult::from_core(
+                hresult,
+                result,
+                result_has_com,
+                excep_info,
+                arg_err,
+                finalization_error,
+            ),
+            Err(err) => Err(map_com_error(err)),
+        };
+        detach_native(py, cleanup, DetachedInvokeCleanup::release);
+        published
     }
 }
 
