@@ -2547,9 +2547,9 @@ fn check_javascript_layout_inventory_view(output: &OutputView<'_>) -> Result<(),
                     | "index.getter.js"
                     | "lifetime.js"
                     | "lifetime.d.ts"
-                    | "runtime.js"
-                    | "runtime.mjs"
-                    | "runtime.d.ts"
+                    | "_runtime.js"
+                    | "_runtime.mjs"
+                    | "_runtime.d.ts"
                     | "_runtime_classes.js"
                     | "package.json"
             ) {
@@ -3018,7 +3018,7 @@ fn validate_javascript_inventory_files_view(
                         | "index.proxy.js"
                         | "index.getter.js"
                         | "lifetime.js"
-                        | "runtime.js"
+                        | "_runtime.js"
                         | "_runtime_classes.js"
                 )
             {
@@ -4680,7 +4680,7 @@ fn has_winrt_root_view(output: &OutputView<'_>) -> bool {
 }
 
 fn has_winrt_runtime_view(output: &OutputView<'_>) -> bool {
-    ["runtime.js", "runtime.mjs", "runtime.d.ts"]
+    GENERATED_WINRT_RUNTIME_FILES
         .iter()
         .all(|name| output.is_file(name))
 }
@@ -4754,13 +4754,13 @@ fn write_lifetime_module_with_runtime_view(
     Ok(())
 }
 
-const GENERATED_WINRT_RUNTIME_FILES: &[&str] = &["runtime.js", "runtime.mjs", "runtime.d.ts"];
+const GENERATED_WINRT_RUNTIME_FILES: &[&str] = &["_runtime.js", "_runtime.mjs", "_runtime.d.ts"];
 const SELF_REEXPORT_RUNTIME_NAMES: &[&str] = &[
-    "runtime",
-    "runtime.js",
-    "runtime.mjs",
-    "runtime.cjs",
-    "runtime.d.ts",
+    "_runtime",
+    "_runtime.js",
+    "_runtime.mjs",
+    "_runtime.cjs",
+    "_runtime.d.ts",
 ];
 
 fn normalize_lexical_path(path: &Path) -> PathBuf {
@@ -4916,22 +4916,22 @@ fn write_runtime_module_with_runtime_view(
     ensure_writable_runtime_module_files_view(output)?;
     write_generated_javascript_file_view(
         output,
-        Path::new("runtime.js"),
+        Path::new("_runtime.js"),
         &package::render_winrt_runtime_js(runtime_import),
     )
-    .map_err(|e| format!("Failed to write runtime.js: {e}"))?;
+    .map_err(|e| format!("Failed to write _runtime.js: {e}"))?;
     write_generated_javascript_file_view(
         output,
-        Path::new("runtime.mjs"),
+        Path::new("_runtime.mjs"),
         &package::render_winrt_runtime_mjs(runtime_import),
     )
-    .map_err(|e| format!("Failed to write runtime.mjs: {e}"))?;
+    .map_err(|e| format!("Failed to write _runtime.mjs: {e}"))?;
     write_generated_javascript_file_view(
         output,
-        Path::new("runtime.d.ts"),
+        Path::new("_runtime.d.ts"),
         &package::render_winrt_runtime_dts(runtime_import),
     )
-    .map_err(|e| format!("Failed to write runtime.d.ts: {e}"))?;
+    .map_err(|e| format!("Failed to write _runtime.d.ts: {e}"))?;
     Ok(())
 }
 
@@ -4941,7 +4941,7 @@ fn write_runtime_module_with_runtime_view(
 fn collect_subpath_names_from_dir_view(
     output: &OutputView<'_>,
 ) -> Result<BTreeSet<String>, String> {
-    const BARREL_STEMS: &[&str] = &["index", "index.getter", "index.proxy", "runtime"];
+    const BARREL_STEMS: &[&str] = &["index", "index.getter", "index.proxy", "_runtime"];
     if output.is_file(JAVASCRIPT_TYPE_INVENTORY) {
         let records = read_javascript_type_inventory_view(output)?.0.records;
         let context = javascript::create_javascript_projection_context_with_records(
@@ -8776,7 +8776,7 @@ mod tests {
 
     #[test]
     fn runtime_subpath_refuses_to_overwrite_non_generated_files() {
-        for filename in ["runtime.js", "runtime.mjs", "runtime.d.ts"] {
+        for filename in ["_runtime.js", "_runtime.mjs", "_runtime.d.ts"] {
             let output = test_directory(&format!("manual-runtime-{}", filename.replace('.', "-")));
             fs::create_dir_all(&output).unwrap();
             let user_content = "// user-authored module\nmodule.exports = { custom: true };\n";
@@ -8784,7 +8784,7 @@ mod tests {
 
             let view = OutputView::direct(&output);
             let error = write_runtime_module_with_runtime_view(&view, "@microsoft/dynwinrt")
-                .expect_err("non-generated runtime file must not be overwritten");
+                .expect_err("non-generated _runtime file must not be overwritten");
             assert!(
                 error.contains("Refusing to overwrite non-generated"),
                 "{error}"
@@ -8793,7 +8793,7 @@ mod tests {
                 fs::read_to_string(output.join(filename)).unwrap(),
                 user_content
             );
-            for other in ["runtime.js", "runtime.mjs", "runtime.d.ts"] {
+            for other in ["_runtime.js", "_runtime.mjs", "_runtime.d.ts"] {
                 if other != filename {
                     assert!(
                         !output.join(other).exists(),
@@ -8811,27 +8811,27 @@ mod tests {
         fs::create_dir_all(&output).unwrap();
         let leaf = output.file_name().unwrap().to_string_lossy().to_string();
         let abs_runtime = output
-            .join("runtime.js")
+            .join("_runtime.js")
             .to_string_lossy()
             .replace('\\', "/");
         let view = OutputView::direct(&output);
 
         for self_spec in [
-            "./runtime",
-            "./runtime.js",
-            "./runtime.mjs",
-            "./runtime.cjs",
-            "./runtime.d.ts",
-            "././runtime.js",
-            "./sub/../runtime.js",
-            &format!("../{leaf}/runtime.js"),
+            "./_runtime",
+            "./_runtime.js",
+            "./_runtime.mjs",
+            "./_runtime.cjs",
+            "./_runtime.d.ts",
+            "././_runtime.js",
+            "./sub/../_runtime.js",
+            &format!("../{leaf}/_runtime.js"),
             &abs_runtime,
             "@winapp/bindings/runtime",
         ] {
             let error = write_runtime_module_with_runtime_view(&view, self_spec)
                 .expect_err(&format!("expected self-reexport {self_spec:?} to fail"));
             assert!(error.contains("self-reexports"), "{self_spec}: {error}");
-            for emitted in ["runtime.js", "runtime.mjs", "runtime.d.ts"] {
+            for emitted in ["_runtime.js", "_runtime.mjs", "_runtime.d.ts"] {
                 assert!(
                     !output.join(emitted).exists(),
                     "failed self-reexport {self_spec:?} must not emit {emitted}"
@@ -8839,8 +8839,13 @@ mod tests {
             }
         }
 
-        // Distinct relative and package specifiers must succeed.
-        for valid_spec in ["../runtime.js", "./mock-runtime.js", "@microsoft/dynwinrt"] {
+        // Distinct relative and package specifiers (including legacy ./runtime.js) must succeed.
+        for valid_spec in [
+            "./runtime.js",
+            "../_runtime.js",
+            "./mock-runtime.js",
+            "@microsoft/dynwinrt",
+        ] {
             write_runtime_module_with_runtime_view(&view, valid_spec)
                 .unwrap_or_else(|e| panic!("valid runtime import {valid_spec:?} failed: {e}"));
         }
@@ -8853,7 +8858,7 @@ mod tests {
         fs::create_dir_all(output.join("windows/foundation")).unwrap();
         fs::write(
             output.join("lifetime.js"),
-            "// legacy lifetime without runtime.*\n",
+            "// legacy lifetime without _runtime.*\n",
         )
         .unwrap();
         fs::write(
@@ -8872,10 +8877,10 @@ mod tests {
         assert!(legacy_exports.contains_key("./proxy"));
         assert!(
             !legacy_exports.contains_key("./runtime"),
-            "legacy WinRT output without runtime.* must not advertise ./runtime: {legacy_pkg}"
+            "legacy WinRT output without _runtime.* must not advertise ./runtime: {legacy_pkg}"
         );
 
-        // Once generated runtime.* files exist, manifest rewrite advertises ./runtime.
+        // Once generated _runtime.* files exist, manifest rewrite advertises ./runtime.
         write_runtime_module_with_runtime_view(&view, "@microsoft/dynwinrt").unwrap();
         write_bindings_manifest_view(&view).unwrap();
         let upgraded_pkg: serde_json::Value =
@@ -8884,9 +8889,9 @@ mod tests {
         assert_eq!(
             upgraded_pkg["exports"]["./runtime"],
             serde_json::json!({
-                "types": "./runtime.d.ts",
-                "import": "./runtime.mjs",
-                "require": "./runtime.js"
+                "types": "./_runtime.d.ts",
+                "import": "./_runtime.mjs",
+                "require": "./_runtime.js"
             })
         );
         fs::remove_dir_all(output).unwrap();
@@ -9774,9 +9779,9 @@ mod tests {
                     "require": "./index.proxy.js"
                 },
                 "./runtime": {
-                    "types": "./runtime.d.ts",
-                    "import": "./runtime.mjs",
-                    "require": "./runtime.js"
+                    "types": "./_runtime.d.ts",
+                    "import": "./_runtime.mjs",
+                    "require": "./_runtime.js"
                 },
                 "./contoso/Widget": {
                     "types": "./contoso/Widget.d.ts",
@@ -9829,9 +9834,9 @@ mod tests {
             "index.mjs",
             "index.proxy.js",
             "index.d.ts",
-            "runtime.js",
-            "runtime.mjs",
-            "runtime.d.ts",
+            "_runtime.js",
+            "_runtime.mjs",
+            "_runtime.d.ts",
             "package.json",
         ] {
             assert_eq!(

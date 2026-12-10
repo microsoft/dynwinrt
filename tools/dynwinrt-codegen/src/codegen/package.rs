@@ -738,9 +738,9 @@ fn render_winrt_package(
     if input.has_winrt_runtime {
         out.push_str(",\n");
         out.push_str("    \"./runtime\": {\n");
-        out.push_str("      \"types\": \"./runtime.d.ts\",\n");
-        out.push_str("      \"import\": \"./runtime.mjs\",\n");
-        out.push_str("      \"require\": \"./runtime.js\"\n");
+        out.push_str("      \"types\": \"./_runtime.d.ts\",\n");
+        out.push_str("      \"import\": \"./_runtime.mjs\",\n");
+        out.push_str("      \"require\": \"./_runtime.js\"\n");
         out.push_str("    }");
     }
 
@@ -857,9 +857,9 @@ mod tests {
             out.contains("\"./runtime\""),
             "should expose runtime subpath"
         );
-        assert!(out.contains("\"./runtime.d.ts\""));
-        assert!(out.contains("\"./runtime.mjs\""));
-        assert!(out.contains("\"./runtime.js\""));
+        assert!(out.contains("\"./_runtime.d.ts\""));
+        assert!(out.contains("\"./_runtime.mjs\""));
+        assert!(out.contains("\"./_runtime.js\""));
         assert!(!out.contains("    },\n  }"), "must not emit trailing comma");
     }
 

@@ -764,7 +764,7 @@ errors carry stable `.code` values exported on `ProjectedLifetimeErrorCode`
 from the generated `lifetime` module (`DYNWINRT_SCOPE_DISPOSED`,
 `DYNWINRT_SCOPE_LIFO_VIOLATION`, `DYNWINRT_SCOPE_PENDING_ASYNC`,
 `DYNWINRT_SCOPE_ASYNC_TIMEOUT`). Generated WinRT JS packages also expose a
-`./runtime` subpath (`runtime.js`, `runtime.mjs`, `runtime.d.ts`) re-exporting
+`./runtime` subpath (`_runtime.js`, `_runtime.mjs`, `_runtime.d.ts`) re-exporting
 the configured `@microsoft/dynwinrt` runtime, including `sameWinrtObject(a, b)`
 for canonical COM `IUnknown` identity comparison across `IUnknown`-backed
 `DynWinRtValue` objects (WinRT objects, `IUnknown`-rooted WinRT delegates, and

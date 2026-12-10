@@ -1502,7 +1502,7 @@ import {
     ProjectedLifetimeErrorCode,
     type ProjectedLifetimeScope,
 } from './lifetime.js';
-import * as runtimeSubpath from './runtime.js';
+import * as runtimeSubpath from './_runtime.js';
 
 const syncVal: number = withProjectedLifetimeScope((scope: ProjectedLifetimeScope) => {
     const _d: boolean = scope.disposed;
@@ -1608,18 +1608,18 @@ fn generated_runtime_subpath_emits_cjs_esm_dts_and_exports_entry() {
     assert_eq!(
         pkg["exports"]["./runtime"],
         serde_json::json!({
-            "types": "./runtime.d.ts",
-            "import": "./runtime.mjs",
-            "require": "./runtime.js"
+            "types": "./_runtime.d.ts",
+            "import": "./_runtime.mjs",
+            "require": "./_runtime.js"
         })
     );
-    assert!(output.join("runtime.js").is_file());
-    assert!(output.join("runtime.mjs").is_file());
-    assert!(output.join("runtime.d.ts").is_file());
+    assert!(output.join("_runtime.js").is_file());
+    assert!(output.join("_runtime.mjs").is_file());
+    assert!(output.join("_runtime.d.ts").is_file());
 
     let index_dts = fs::read_to_string(output.join("index.d.ts")).unwrap();
     assert!(
-        !index_dts.contains("runtime.js"),
+        !index_dts.contains("_runtime.js"),
         "root barrel must remain unchanged and not re-export ./runtime:\n{index_dts}"
     );
 
@@ -1634,12 +1634,12 @@ fn generated_runtime_subpath_emits_cjs_esm_dts_and_exports_entry() {
             "-e",
             "const rt = require(process.argv[1]); if (typeof rt.sameWinrtObject !== 'function' || typeof rt.enterRoApartment !== 'function') process.exit(1);",
         ])
-        .arg(output.join("runtime.js"))
+        .arg(output.join("_runtime.js"))
         .output()
-        .expect("run CJS runtime check");
+        .expect("run CJS _runtime check");
     assert!(
         check_cjs.status.success(),
-        "CJS runtime.js failed: {}",
+        "CJS _runtime.js failed: {}",
         String::from_utf8_lossy(&check_cjs.stderr)
     );
 
@@ -1649,12 +1649,12 @@ fn generated_runtime_subpath_emits_cjs_esm_dts_and_exports_entry() {
             "-e",
             "import { pathToFileURL } from 'node:url'; const rt = await import(pathToFileURL(process.argv[1]).href); if (typeof rt.sameWinrtObject !== 'function' || typeof rt.enterRoApartment !== 'function') process.exit(1);",
         ])
-        .arg(output.join("runtime.mjs"))
+        .arg(output.join("_runtime.mjs"))
         .output()
-        .expect("run ESM runtime check");
+        .expect("run ESM _runtime check");
     assert!(
         check_esm.status.success(),
-        "ESM runtime.mjs failed: {}",
+        "ESM _runtime.mjs failed: {}",
         String::from_utf8_lossy(&check_esm.stderr)
     );
 
@@ -1669,7 +1669,7 @@ fn cli_rejects_self_reexporting_runtime_import_and_preserves_user_runtime_file()
     }
     let exe = env!("CARGO_BIN_EXE_dynwinrt-codegen");
 
-    // 1. `--import-name ./runtime.js` fails closed before publishing any files.
+    // 1. `--import-name ./_runtime.js` fails closed before publishing any files.
     let self_out = std::env::temp_dir().join(format!(
         "dynwinrt-codegen-self-runtime-{}",
         std::process::id()
@@ -1683,7 +1683,7 @@ fn cli_rejects_self_reexporting_runtime_import_and_preserves_user_runtime_file()
             "--class-name",
             "Uri",
             "--import-name",
-            "./runtime.js",
+            "./_runtime.js",
             "--output",
         ])
         .arg(&self_out)
@@ -1691,7 +1691,7 @@ fn cli_rejects_self_reexporting_runtime_import_and_preserves_user_runtime_file()
         .expect("spawn dynwinrt-codegen self-reexport");
     assert!(
         !self_res.status.success(),
-        "self-reexporting --import-name ./runtime.js must fail closed"
+        "self-reexporting --import-name ./_runtime.js must fail closed"
     );
     let self_stderr = String::from_utf8_lossy(&self_res.stderr);
     assert!(
@@ -1699,12 +1699,12 @@ fn cli_rejects_self_reexporting_runtime_import_and_preserves_user_runtime_file()
         "unexpected stderr: {self_stderr}"
     );
     assert!(
-        !self_out.join("runtime.js").exists() && !self_out.join("package.json").exists(),
+        !self_out.join("_runtime.js").exists() && !self_out.join("package.json").exists(),
         "failed self-reexport must not write partial output"
     );
     let _ = fs::remove_dir_all(&self_out);
 
-    // 2. Pre-existing user-authored runtime.js is never overwritten.
+    // 2. Pre-existing user-authored _runtime.js is never overwritten.
     let user_out = std::env::temp_dir().join(format!(
         "dynwinrt-codegen-user-runtime-{}",
         std::process::id()
@@ -1712,7 +1712,7 @@ fn cli_rejects_self_reexporting_runtime_import_and_preserves_user_runtime_file()
     let _ = fs::remove_dir_all(&user_out);
     fs::create_dir_all(&user_out).unwrap();
     let user_js = "// user runtime helper\nmodule.exports = { keep: true };\n";
-    fs::write(user_out.join("runtime.js"), user_js).unwrap();
+    fs::write(user_out.join("_runtime.js"), user_js).unwrap();
     let user_res = Command::new(exe)
         .args([
             "generate",
@@ -1724,17 +1724,51 @@ fn cli_rejects_self_reexporting_runtime_import_and_preserves_user_runtime_file()
         ])
         .arg(&user_out)
         .output()
-        .expect("spawn dynwinrt-codegen user runtime.js");
+        .expect("spawn dynwinrt-codegen user _runtime.js");
     assert!(
         !user_res.status.success(),
-        "codegen must refuse to overwrite user-authored runtime.js"
+        "codegen must refuse to overwrite user-authored _runtime.js"
     );
     assert_eq!(
-        fs::read_to_string(user_out.join("runtime.js")).unwrap(),
+        fs::read_to_string(user_out.join("_runtime.js")).unwrap(),
         user_js
     );
-    assert!(!user_out.join("runtime.mjs").exists());
+    assert!(!user_out.join("_runtime.mjs").exists());
     let _ = fs::remove_dir_all(&user_out);
+
+    // 3. Existing `--import-name ./runtime.js` workflow remains 100% supported and leaves user runtime.js intact.
+    let legacy_out = std::env::temp_dir().join(format!(
+        "dynwinrt-codegen-legacy-runtime-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&legacy_out);
+    fs::create_dir_all(&legacy_out).unwrap();
+    fs::write(legacy_out.join("runtime.js"), user_js).unwrap();
+    let legacy_res = Command::new(exe)
+        .args([
+            "generate",
+            "--namespace",
+            "Windows.Foundation",
+            "--class-name",
+            "Uri",
+            "--import-name",
+            "./runtime.js",
+            "--output",
+        ])
+        .arg(&legacy_out)
+        .output()
+        .expect("spawn dynwinrt-codegen legacy --import-name ./runtime.js");
+    assert!(
+        legacy_res.status.success(),
+        "legacy --import-name ./runtime.js must continue to succeed: {}",
+        String::from_utf8_lossy(&legacy_res.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(legacy_out.join("runtime.js")).unwrap(),
+        user_js
+    );
+    assert!(legacy_out.join("_runtime.js").is_file());
+    let _ = fs::remove_dir_all(&legacy_out);
 }
 
 #[test]
@@ -1832,7 +1866,7 @@ async function exerciseWinRt(label, bindingsDir) {
   const bindings = require(path.join(bindingsDir, 'index.js'));
   const rtCjs = require('@winapp/bindings/runtime');
   const rtEsm = await import('@winapp/bindings/runtime');
-  const rtDirectEsm = await import(pathToFileURL(path.join(bindingsDir, 'runtime.mjs')).href);
+  const rtDirectEsm = await import(pathToFileURL(path.join(bindingsDir, '_runtime.mjs')).href);
 
   assert.equal(typeof rtCjs.sameWinrtObject, 'function');
   assert.equal(typeof rtCjs.enterRoApartment, 'function');
