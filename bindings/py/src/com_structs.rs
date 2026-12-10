@@ -872,21 +872,19 @@ fn read_struct_field_value<'py>(
     }
 }
 
-fn write_struct_field_value(
+fn stage_struct_field_value(
     field: &dynwinrt::com::NativeStructField,
     value: &Bound<'_, PyAny>,
-    bytes: &mut [u8],
-) -> PyResult<()> {
+) -> PyResult<Vec<u8>> {
     let (elem_size, _) = field.field_type().size_alignment();
     let count = field.count() as usize;
+    let total_bytes = elem_size
+        .checked_mul(count)
+        .ok_or_else(|| PyOverflowError::new_err("native struct field size overflow"))?;
+    let mut staged = vec![0u8; total_bytes];
     if count == 1 {
-        let start = field.offset();
-        return write_single_struct_field(
-            field.field_type(),
-            value,
-            field.name(),
-            &mut bytes[start..start + elem_size],
-        );
+        write_single_struct_field(field.field_type(), value, field.name(), &mut staged)?;
+        return Ok(staged);
     }
     // Convenience: accept bytes-like directly for u8 fixed arrays.
     if matches!(
@@ -903,8 +901,8 @@ fn write_struct_field_value(
                 src.len()
             )));
         }
-        bytes[field.offset()..field.offset() + count].copy_from_slice(src);
-        return Ok(());
+        staged.copy_from_slice(src);
+        return Ok(staged);
     }
     if value.is_instance_of::<PyString>() {
         return Err(PyTypeError::new_err(format!(
@@ -928,9 +926,6 @@ fn write_struct_field_value(
             count
         )));
     }
-    // Stage into a temporary buffer so a late conversion error never leaves a
-    // partial field write.
-    let mut staged = vec![0u8; elem_size * count];
     for index in 0..count {
         let item = seq.get_item(index)?;
         write_single_struct_field(
@@ -940,8 +935,7 @@ fn write_struct_field_value(
             &mut staged[index * elem_size..(index + 1) * elem_size],
         )?;
     }
-    bytes[field.offset()..field.offset() + staged.len()].copy_from_slice(&staged);
-    Ok(())
+    Ok(staged)
 }
 
 fn union_type_as_struct_type(
@@ -1295,22 +1289,30 @@ impl DynComNativeStruct {
 
     fn get_field(&self, py: Python<'_>, field: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let spec = resolve_struct_field(&self.inner.layout, field)?;
-        let guard = self.inner.lock_state()?;
-        let storage = guard
-            .as_ref()
-            .ok_or_else(|| released_struct_err(self.inner.layout.name()))?;
-        self.inner.ensure_readable("read")?;
-        read_struct_field_value(py, spec, storage.as_slice())
+        let snapshot = {
+            let guard = self.inner.lock_state()?;
+            let storage = guard
+                .as_ref()
+                .ok_or_else(|| released_struct_err(self.inner.layout.name()))?;
+            self.inner.ensure_readable("read")?;
+            storage.as_slice().to_vec()
+        };
+        read_struct_field_value(py, spec, &snapshot)
     }
 
     fn set_field(&self, field: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let spec = resolve_struct_field(&self.inner.layout, field)?;
+        // Stage and validate all Python coercions outside `self.inner.state` so
+        // custom `__index__` / sequence elements inspecting `self` never deadlock.
+        let staged = stage_struct_field_value(spec, value)?;
         let mut guard = self.inner.lock_state()?;
         let storage = guard
             .as_mut()
             .ok_or_else(|| released_struct_err(self.inner.layout.name()))?;
         self.inner.ensure_writable("write")?;
-        write_struct_field_value(spec, value, storage.as_mut_slice())
+        storage.as_mut_slice()[spec.offset()..spec.offset() + staged.len()]
+            .copy_from_slice(&staged);
+        Ok(())
     }
 
     fn __getitem__(&self, py: Python<'_>, field: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -2051,25 +2053,28 @@ impl DynComNativeStructArray {
 
     fn get(&self, index: &Bound<'_, PyAny>) -> PyResult<DynComNativeStruct> {
         let idx = extract_index(index, "index")?.extract::<isize>()?;
-        let guard = self.inner.lock_state()?;
-        let storage = guard
-            .as_ref()
-            .ok_or_else(|| released_struct_array_err(self.inner.layout.name()))?;
-        self.inner.ensure_readable("read")?;
-        let len = self.inner.count as isize;
-        let normalized = if idx < 0 { idx + len } else { idx };
-        if normalized < 0 || normalized >= len {
-            return Err(PyIndexError::new_err(format!(
-                "DynComNativeStructArray index {idx} out of range (len {})",
-                self.inner.count
-            )));
-        }
-        let elem_size = self.inner.layout.size();
-        let start = (normalized as usize) * elem_size;
+        let elem_bytes = {
+            let guard = self.inner.lock_state()?;
+            let storage = guard
+                .as_ref()
+                .ok_or_else(|| released_struct_array_err(self.inner.layout.name()))?;
+            self.inner.ensure_readable("read")?;
+            let len = self.inner.count as isize;
+            let normalized = if idx < 0 { idx + len } else { idx };
+            if normalized < 0 || normalized >= len {
+                return Err(PyIndexError::new_err(format!(
+                    "DynComNativeStructArray index {idx} out of range (len {})",
+                    self.inner.count
+                )));
+            }
+            let elem_size = self.inner.layout.size();
+            let start = (normalized as usize) * elem_size;
+            storage.as_slice()[start..start + elem_size].to_vec()
+        };
         DynComNativeStruct::from_layout_and_bytes(
             Arc::clone(&self.inner.layout),
             self.inner.descriptor.clone(),
-            &storage.as_slice()[start..start + elem_size],
+            &elem_bytes,
         )
     }
 
@@ -2594,19 +2599,22 @@ impl DynComNativeUnion {
 
     #[pyo3(signature = (field=None))]
     fn get_field(&self, py: Python<'_>, field: Option<&str>) -> PyResult<Py<PyAny>> {
-        let guard = self.inner.lock_state()?;
-        let state = guard
-            .as_ref()
-            .ok_or_else(|| released_union_err(self.inner.layout.name()))?;
-        self.inner.ensure_readable("read")?;
-        let target_name = match field {
-            Some(name) => name,
-            None => state.active_field.as_deref().ok_or_else(|| {
-                PyValueError::new_err(format!(
-                    "DynComNativeUnion `{}` has no known active_field; pass an explicit field name to get_field()",
-                    self.inner.layout.name()
-                ))
-            })?,
+        let (target_name, snapshot) = {
+            let guard = self.inner.lock_state()?;
+            let state = guard
+                .as_ref()
+                .ok_or_else(|| released_union_err(self.inner.layout.name()))?;
+            self.inner.ensure_readable("read")?;
+            let target_name = match field {
+                Some(name) => name.to_owned(),
+                None => state.active_field.clone().ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "DynComNativeUnion `{}` has no known active_field; pass an explicit field name to get_field()",
+                        self.inner.layout.name()
+                    ))
+                })?,
+            };
+            (target_name, state.bytes.as_slice().to_vec())
         };
         let spec = self
             .inner
@@ -2627,7 +2635,7 @@ impl DynComNativeUnion {
             union_type_as_struct_type(spec.field_type()),
         )
         .map_err(map_dynwinrt_error)?;
-        read_struct_field_value(py, &synthetic, state.bytes.as_slice())
+        read_struct_field_value(py, &synthetic, &snapshot)
     }
 
     fn set_field(&self, field: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -2650,9 +2658,11 @@ impl DynComNativeUnion {
             union_type_as_struct_type(spec.field_type()),
         )
         .map_err(map_dynwinrt_error)?;
-        // Stage into zeroed bytes first so invalid input never corrupts the union.
+        // Stage into zeroed bytes outside the mutex so invalid input or
+        // reentrant Python coercions never deadlock or corrupt the union.
+        let field_bytes = stage_struct_field_value(&synthetic, value)?;
         let mut staged = vec![0u8; self.inner.layout.size()];
-        write_struct_field_value(&synthetic, value, &mut staged)?;
+        staged[..field_bytes.len()].copy_from_slice(&field_bytes);
         let mut guard = self.inner.lock_state()?;
         let state = guard
             .as_mut()

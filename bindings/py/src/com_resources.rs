@@ -198,6 +198,7 @@ pub(crate) fn force_next_owned_handle_cleanup_failure_for_test() {
 pub(crate) struct OwnedHandleGuard {
     address: Option<usize>,
     cleanup: PyOwnedHandleCleanup,
+    owner_thread: Option<ThreadId>,
 }
 
 impl OwnedHandleGuard {
@@ -205,17 +206,31 @@ impl OwnedHandleGuard {
         Self {
             address: (address != 0).then_some(address),
             cleanup,
+            owner_thread: cleanup
+                .default_thread_affine()
+                .then(|| thread::current().id()),
         }
     }
 
-    pub(crate) fn take(mut self) -> Option<(usize, PyOwnedHandleCleanup)> {
-        self.address.take().map(|addr| (addr, self.cleanup))
+    pub(crate) fn take(mut self) -> Option<(usize, PyOwnedHandleCleanup, Option<ThreadId>)> {
+        self.address
+            .take()
+            .map(|addr| (addr, self.cleanup, self.owner_thread))
     }
 }
 
 impl Drop for OwnedHandleGuard {
     fn drop(&mut self) {
         if let Some(addr) = self.address.take() {
+            if let Some(owner) = self.owner_thread
+                && owner != thread::current().id()
+            {
+                dynwinrt::diagnostics::stderr_ln!(
+                    "dynwinrt.com: thread-affine OwnedHandleGuard ({}) was dropped on a different OS thread; native cleanup was skipped",
+                    self.cleanup.as_str()
+                );
+                return;
+            }
             let _ = self.cleanup.cleanup_address(addr);
         }
     }
@@ -358,6 +373,18 @@ impl DynComOwnedHandle {
         cleanup: PyOwnedHandleCleanup,
         thread_affine: bool,
     ) -> PyResult<Self> {
+        Self::from_parts_with_owner(
+            address,
+            cleanup,
+            thread_affine.then(|| thread::current().id()),
+        )
+    }
+
+    pub(crate) fn from_parts_with_owner(
+        address: usize,
+        cleanup: PyOwnedHandleCleanup,
+        owner_thread: Option<ThreadId>,
+    ) -> PyResult<Self> {
         if address == 0 {
             return Err(PyValueError::new_err(
                 "Owned Win32 handle address must be non-zero",
@@ -366,7 +393,7 @@ impl DynComOwnedHandle {
         cleanup.resolve_helper()?;
         Ok(Self {
             inner: Arc::new(OwnedHandleInner {
-                owner_thread: thread_affine.then(|| thread::current().id()),
+                owner_thread,
                 state: Mutex::new(OwnedHandleState {
                     address: Some(address),
                     cleanup,
@@ -1092,6 +1119,9 @@ impl DynComAllocation {
         offset: StrictUsizeArg,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let offset = offset.0;
+        // Parse `length` before acquiring `self.inner.state` so any custom
+        // Python `__index__` inspecting `self` cannot reenter the mutex.
+        let requested_len = length.map(|v| parse_usize(v, "length")).transpose()?;
         let state = self
             .inner
             .state
@@ -1119,10 +1149,7 @@ impl DynComAllocation {
                 "offset {offset} exceeds allocation byte_size {total}"
             )));
         }
-        let len = match length {
-            Some(v) => parse_usize(v, "length")?,
-            None => total - offset,
-        };
+        let len = requested_len.unwrap_or(total - offset);
         let end = offset
             .checked_add(len)
             .ok_or_else(|| PyOverflowError::new_err("offset + length overflow"))?;

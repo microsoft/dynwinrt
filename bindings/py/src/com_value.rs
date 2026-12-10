@@ -487,6 +487,7 @@ pub(crate) enum OwnedComStorage {
     OwnedHandle {
         address: usize,
         cleanup: PyOwnedHandleCleanup,
+        owner_thread: Option<ThreadId>,
     },
     NativeStructRef {
         inner: Arc<NativeStructInner>,
@@ -537,9 +538,22 @@ impl Drop for OwnedComStorage {
                     *ptr = std::ptr::null_mut();
                 }
             }
-            Self::OwnedHandle { address, cleanup } => {
+            Self::OwnedHandle {
+                address,
+                cleanup,
+                owner_thread,
+            } => {
                 let addr = std::mem::replace(address, 0);
                 if addr != 0 {
+                    if let Some(owner) = *owner_thread
+                        && owner != thread::current().id()
+                    {
+                        dynwinrt::diagnostics::stderr_ln!(
+                            "dynwinrt.com: thread-affine owned handle ({}) in DynComValue was dropped on a different OS thread; native cleanup was skipped",
+                            cleanup.as_str()
+                        );
+                        return;
+                    }
                     // Best-effort native handle cleanup in Drop without panicking.
                     let _ = cleanup.cleanup_address(addr);
                 }
@@ -754,6 +768,17 @@ impl Drop for ComInvocationPin {
     }
 }
 
+fn check_owned_handle_thread(owner_thread: Option<ThreadId>, op: &str) -> PyResult<()> {
+    if let Some(owner) = owner_thread
+        && owner != thread::current().id()
+    {
+        return Err(PyRuntimeError::new_err(format!(
+            "{op} must run on the OS thread that owns this thread-affine owned handle"
+        )));
+    }
+    Ok(())
+}
+
 fn released_com_error() -> PyErr {
     PyRuntimeError::new_err(
         "This DynComValue has been released (via release(), context manager exit, \
@@ -960,6 +985,16 @@ impl ComValueInner {
                 let pin = self.acquire_shared_lease(ExternalLease::None)?;
                 return Ok((value, pin));
             }
+            Some(OwnedComStorage::OwnedHandle { owner_thread, .. }) => {
+                check_owned_handle_thread(*owner_thread, operation)?;
+                let value = state
+                    .value
+                    .as_ref()
+                    .cloned()
+                    .ok_or_else(released_com_error)?;
+                let pin = self.acquire_exclusive_lease(ExternalLease::None)?;
+                return Ok((value, pin));
+            }
             Some(_) => {
                 // Every mutable OwnedComStorage exposes a raw pointer into Rust-owned
                 // backing storage; require an exclusive lease to prevent aliasing and
@@ -1014,8 +1049,13 @@ impl ComValueInner {
                     "Cannot release DynComValue while a native COM invocation is in flight",
                 ));
             }
-            if let Some(OwnedComStorage::OwnedHandle { address, cleanup }) = state.storage.as_ref()
+            if let Some(OwnedComStorage::OwnedHandle {
+                address,
+                cleanup,
+                owner_thread,
+            }) = state.storage.as_ref()
             {
+                check_owned_handle_thread(*owner_thread, "DynComValue.release()")?;
                 let addr = *address;
                 let cleanup = *cleanup;
                 state.releasing = true;
@@ -1214,7 +1254,7 @@ impl AdoptedInvokeOutput {
                 ))
             }
             Self::OwnedHandle(Some(guard)) => {
-                let Some((address, cleanup)) = guard.take() else {
+                let Some((address, cleanup, owner_thread)) = guard.take() else {
                     return Ok(DynComValue::new_scalar(
                         dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null),
                         ComValueKind::Null,
@@ -1224,7 +1264,11 @@ impl AdoptedInvokeOutput {
                     dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(
                         std::ptr::with_exposed_provenance_mut(address),
                     )),
-                    OwnedComStorage::OwnedHandle { address, cleanup },
+                    OwnedComStorage::OwnedHandle {
+                        address,
+                        cleanup,
+                        owner_thread,
+                    },
                     ComValueKind::OwnedHandle,
                 ))
             }
@@ -2412,6 +2456,9 @@ impl DynComValue {
 
     fn to_handle(&self) -> PyResult<usize> {
         let state = self.inner.lock_live_state("DynComValue.to_handle()")?;
+        if let Some(OwnedComStorage::OwnedHandle { owner_thread, .. }) = state.storage.as_ref() {
+            check_owned_handle_thread(*owner_thread, "DynComValue.to_handle()")?;
+        }
         match state.value.as_ref() {
             Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(ptr))) => {
                 Ok(*ptr as usize)
@@ -2434,6 +2481,9 @@ impl DynComValue {
 
     fn to_pointer(&self) -> PyResult<usize> {
         let state = self.inner.lock_live_state("DynComValue.to_pointer()")?;
+        if let Some(OwnedComStorage::OwnedHandle { owner_thread, .. }) = state.storage.as_ref() {
+            check_owned_handle_thread(*owner_thread, "DynComValue.to_pointer()")?;
+        }
         match state.value.as_ref() {
             Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Object(_))) => {
                 Err(PyTypeError::new_err(
@@ -2600,38 +2650,43 @@ impl DynComValue {
     }
 
     /// Consume an owned Win32 handle output `DynComValue` into a safe
-    /// `DynComOwnedHandle`, transferring ownership atomically.
+    /// `DynComOwnedHandle`, transferring ownership atomically while preserving
+    /// the adopting thread's affinity.
     fn take_owned_handle(&self) -> PyResult<DynComOwnedHandle> {
-        let (address, cleanup) = {
-            let mut state = self
-                .inner
-                .lock_live_state("DynComValue.take_owned_handle()")?;
-            if state.releasing {
-                return Err(PyRuntimeError::new_err(
-                    "DynComValue is currently being released",
-                ));
-            }
-            if self.inner.lease.load(Ordering::Acquire) != 0 {
-                return Err(PyRuntimeError::new_err(
-                    "Cannot consume DynComValue while a native COM invocation is in flight",
-                ));
-            }
-            let Some(OwnedComStorage::OwnedHandle { address, cleanup }) = state.storage.as_mut()
-            else {
-                return Err(PyTypeError::new_err(format!(
-                    "DynComValue of kind {:?} is not an owned Win32 handle output",
-                    state.kind
-                )));
-            };
-            let addr = std::mem::replace(address, 0);
-            let cleanup = *cleanup;
-            state.lifecycle = Lifecycle::Released;
-            state.kind = ComValueKind::Null;
-            state.value = None;
-            state.storage = None;
-            (addr, cleanup)
+        let mut state = self
+            .inner
+            .lock_live_state("DynComValue.take_owned_handle()")?;
+        if state.releasing {
+            return Err(PyRuntimeError::new_err(
+                "DynComValue is currently being released",
+            ));
+        }
+        if self.inner.lease.load(Ordering::Acquire) != 0 {
+            return Err(PyRuntimeError::new_err(
+                "Cannot consume DynComValue while a native COM invocation is in flight",
+            ));
+        }
+        let Some(OwnedComStorage::OwnedHandle {
+            address,
+            cleanup,
+            owner_thread,
+        }) = state.storage.as_ref()
+        else {
+            return Err(PyTypeError::new_err(format!(
+                "DynComValue of kind {:?} is not an owned Win32 handle output",
+                state.kind
+            )));
         };
-        DynComOwnedHandle::from_parts(address, cleanup, cleanup.default_thread_affine())
+        check_owned_handle_thread(*owner_thread, "DynComValue.take_owned_handle()")?;
+        let promoted = DynComOwnedHandle::from_parts_with_owner(*address, *cleanup, *owner_thread)?;
+        if let Some(OwnedComStorage::OwnedHandle { address, .. }) = state.storage.as_mut() {
+            *address = 0;
+        }
+        state.lifecycle = Lifecycle::Released;
+        state.kind = ComValueKind::Null;
+        state.value = None;
+        state.storage = None;
+        Ok(promoted)
     }
 
     /// Consume a `CoTaskMemPointer` or `CoTaskMemWideString` output `DynComValue`
@@ -2970,6 +3025,114 @@ mod tests {
             // Clean up both allocations via release()
             values[0].release(py).unwrap();
             values[1].release(py).unwrap();
+        });
+    }
+
+    #[test]
+    fn thread_affine_destroy_menu_output_enforces_adopting_thread_before_and_after_promotion() {
+        Python::initialize();
+        Python::attach(|py| {
+            use windows::Win32::System::LibraryLoader::{
+                GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+            };
+            use windows::core::{s, w};
+
+            let user32 =
+                unsafe { LoadLibraryExW(w!("user32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                    .expect("load user32");
+            type CreatePopupMenuFn = unsafe extern "system" fn() -> *mut c_void;
+            type IsMenuFn = unsafe extern "system" fn(*mut c_void) -> i32;
+            let create_popup_menu: CreatePopupMenuFn = unsafe {
+                std::mem::transmute(GetProcAddress(user32, s!("CreatePopupMenu")).unwrap())
+            };
+            let is_menu: IsMenuFn =
+                unsafe { std::mem::transmute(GetProcAddress(user32, s!("IsMenu")).unwrap()) };
+
+            let hmenu = unsafe { create_popup_menu() };
+            assert!(!hmenu.is_null());
+            assert_ne!(unsafe { is_menu(hmenu) }, 0);
+
+            // Adopt as a thread-affine DestroyMenu OwnedHandle output on this thread.
+            let adopted = AdoptedInvokeOutput::OwnedHandle(Some(OwnedHandleGuard::new(
+                hmenu as usize,
+                PyOwnedHandleCleanup::DestroyMenu,
+            )))
+            .into_dyn_com_value()
+            .expect("adopt DestroyMenu output");
+            let py_val = Py::new(py, adopted).expect("Py::new");
+
+            // Move the unpromoted DynComValue to a foreign OS thread: both release()
+            // and take_owned_handle() (plus raw handle/pointer reads) MUST fail closed
+            // without destroying or re-stamping ownership!
+            let foreign_val = py_val.clone_ref(py);
+            py.detach(move || {
+                thread::spawn(move || {
+                    Python::attach(|py| {
+                        let bound = foreign_val.bind(py);
+                        let rel_err = bound
+                            .call_method0("release")
+                            .expect_err("foreign release must fail closed");
+                        assert!(rel_err.is_instance_of::<PyRuntimeError>(py), "{rel_err}");
+
+                        let take_err = bound
+                            .call_method0("take_owned_handle")
+                            .expect_err("foreign take_owned_handle must fail closed");
+                        assert!(take_err.is_instance_of::<PyRuntimeError>(py), "{take_err}");
+
+                        let handle_err = bound
+                            .call_method0("to_handle")
+                            .expect_err("foreign to_handle must fail closed");
+                        assert!(handle_err.is_instance_of::<PyRuntimeError>(py));
+
+                        let ptr_err = bound
+                            .call_method0("to_pointer")
+                            .expect_err("foreign to_pointer must fail closed");
+                        assert!(ptr_err.is_instance_of::<PyRuntimeError>(py));
+                    });
+                })
+                .join()
+                .expect("foreign thread");
+            });
+
+            // Menu handle must still be alive and the DynComValue unconsumed!
+            assert_ne!(unsafe { is_menu(hmenu) }, 0);
+            assert!(!py_val.borrow(py).is_released());
+
+            // Back on the adopting thread, promotion succeeds and preserves owner_thread.
+            let promoted_any = py_val
+                .bind(py)
+                .call_method0("take_owned_handle")
+                .expect("owner-thread take_owned_handle");
+            assert!(py_val.borrow(py).is_released());
+            let promoted: Py<DynComOwnedHandle> = promoted_any
+                .cast::<DynComOwnedHandle>()
+                .unwrap()
+                .clone()
+                .unbind();
+
+            // Foreign thread STILL cannot release the promoted DynComOwnedHandle.
+            let foreign_promoted = promoted.clone_ref(py);
+            py.detach(move || {
+                thread::spawn(move || {
+                    Python::attach(|py| {
+                        let err = foreign_promoted
+                            .bind(py)
+                            .call_method0("release")
+                            .expect_err("foreign release on promoted handle must fail closed");
+                        assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
+                    });
+                })
+                .join()
+                .expect("foreign thread for promoted handle");
+            });
+            assert_ne!(unsafe { is_menu(hmenu) }, 0);
+
+            // Owner thread releases cleanly.
+            promoted
+                .bind(py)
+                .call_method0("release")
+                .expect("owner-thread release");
+            assert_eq!(unsafe { is_menu(hmenu) }, 0);
         });
     }
 }

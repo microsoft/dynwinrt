@@ -1043,3 +1043,204 @@ com_unsafe.adopt_owned_handle("bad", "CloseHandle")  # pyright: ignore[reportArg
                 timeout=60,
             )
             assert pr.returncode == 0, f"pyright {py_ver}:\n" + pr.stdout + pr.stderr
+
+
+# ======================================================================
+# 10. Lock-Reentrancy & Live OwnedHandle COM Output Regressions
+# ======================================================================
+
+
+def test_reentrant_index_does_not_deadlock_allocation_struct_union_or_array():
+    # 1. DynComAllocation.read_bytes / write_bytes with reentrant __index__
+    with DynComAllocation.alloc_co_task_mem(16) as alloc:
+        alloc.write_bytes(b"0123456789abcdef")
+
+        class _ReentrantAllocLen:
+            def __init__(self, target: DynComAllocation, n: int) -> None:
+                self._target = target
+                self._n = n
+                self.observed_released: bool | None = None
+                self.observed_size: int | None = None
+
+            def __index__(self) -> int:
+                self.observed_released = self._target.is_released
+                self.observed_size = self._target.byte_size
+                assert self._target.read_bytes(2) == b"01"
+                return self._n
+
+        re_len = _ReentrantAllocLen(alloc, 4)
+        assert alloc.read_bytes(re_len, offset=2) == b"2345"
+        assert re_len.observed_released is False
+        assert re_len.observed_size == 16
+
+        re_off = _ReentrantAllocLen(alloc, 6)
+        alloc.write_bytes(b"ZZ", offset=re_off)
+        assert alloc.read_bytes(2, offset=6) == b"ZZ"
+
+    # 2. DynComNativeStruct.set_field (scalar AND fixed-array sequence element)
+    array_pod_layout = {
+        "size": 16,
+        "alignment": 4,
+        "fields": [
+            {"name": "tag", "offset": 0, "count": 1, "type": {"kind": "u32"}},
+            {"name": "items", "offset": 4, "count": 3, "type": {"kind": "u32"}},
+        ],
+    }
+    array_pod_desc = {
+        "name": "Test.ReentrantArrayPod",
+        "x86": array_pod_layout,
+        "x64": array_pod_layout,
+        "arm64": array_pod_layout,
+    }
+    with DynComNativeStruct(array_pod_desc) as pod:
+        pod["tag"] = 7
+
+        class _ReentrantStructInt:
+            def __init__(self, target: DynComNativeStruct, val: int) -> None:
+                self._target = target
+                self._val = val
+
+            def __index__(self) -> int:
+                assert not self._target.is_released
+                _ = self._target.to_bytes()
+                return self._val + int(self._target["tag"])
+
+        pod.set_field("tag", _ReentrantStructInt(pod, 10))
+        assert pod["tag"] == 17
+
+        pod.set_field(
+            "items",
+            [
+                _ReentrantStructInt(pod, 1),
+                _ReentrantStructInt(pod, 2),
+                _ReentrantStructInt(pod, 3),
+            ],
+        )
+        assert pod["items"] == [18, 19, 20]
+
+    # 3. DynComNativeStructArray indexing & mutation with reentrant __index__
+    pt = DynComNativeStruct(POINT_DESCRIPTOR)
+    pt["x"], pt["y"] = 5, 6
+    with DynComNativeStructArray(POINT_DESCRIPTOR, 2) as arr:
+
+        class _ReentrantArrayIdx:
+            def __init__(self, target: DynComNativeStructArray, idx: int) -> None:
+                self._target = target
+                self._idx = idx
+
+            def __index__(self) -> int:
+                assert len(self._target) == 2
+                _ = self._target.to_bytes()
+                return self._idx
+
+        arr[_ReentrantArrayIdx(arr, 1)] = pt
+        fetched = arr[_ReentrantArrayIdx(arr, 1)]
+        assert fetched["x"] == 5 and fetched["y"] == 6
+
+    # 4. DynComNativeUnion.set_field with reentrant __index__
+    with DynComNativeUnion(SCALAR_UNION_DESCRIPTOR, "as_u64") as un:
+
+        class _ReentrantUnionInt:
+            def __init__(self, target: DynComNativeUnion, val: int) -> None:
+                self._target = target
+                self._val = val
+
+            def __index__(self) -> int:
+                assert self._target.active_field == "as_u64"
+                _ = self._target.to_bytes()
+                return self._val
+
+        un.set_field("as_i32", _ReentrantUnionInt(un, 99))
+        assert un.active_field == "as_i32"
+        assert un.get_field() == 99
+
+
+def test_live_com_owned_handle_output_adopts_and_releases_hbitmap():
+    def worker() -> None:
+        gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        gdi32.CreateBitmap.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+        ]
+        gdi32.CreateBitmap.restype = ctypes.c_void_p
+        gdi32.GetObjectW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        gdi32.GetObjectW.restype = ctypes.c_int
+
+        # Minimal live COM object implementing IUnknown + slot 3 GetBitmap(HBITMAP* out)
+        # to exercise the full Python invoke -> PointerOutputKind::OwnedHandle ->
+        # AdoptedInvokeOutput::OwnedHandle -> take_owned_handle -> DynComOwnedHandle path.
+        produced_handles: list[int] = []
+
+        QI_FN = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+        )
+        REF_FN = ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
+        GET_BMP_FN = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+        )
+
+        refcount = [1]
+
+        def _qi(_this: int, _iid: int, out_ppv: Any) -> int:
+            out_ppv[0] = None
+            return -2147467262  # E_NOINTERFACE
+
+        def _addref(_this: int) -> int:
+            refcount[0] += 1
+            return refcount[0]
+
+        def _release(_this: int) -> int:
+            refcount[0] -= 1
+            return refcount[0]
+
+        def _get_bmp(_this: int, out_hbmp: Any) -> int:
+            bmp = gdi32.CreateBitmap(2, 2, 1, 1, None)
+            assert bmp
+            produced_handles.append(int(bmp))
+            out_hbmp[0] = bmp
+            return 0
+
+        qi_cb = QI_FN(_qi)
+        addref_cb = REF_FN(_addref)
+        release_cb = REF_FN(_release)
+        get_bmp_cb = GET_BMP_FN(_get_bmp)
+
+        vtable = (ctypes.c_void_p * 4)(
+            ctypes.cast(qi_cb, ctypes.c_void_p).value,
+            ctypes.cast(addref_cb, ctypes.c_void_p).value,
+            ctypes.cast(release_cb, ctypes.c_void_p).value,
+            ctypes.cast(get_bmp_cb, ctypes.c_void_p).value,
+        )
+        com_obj = ctypes.c_void_p(ctypes.addressof(vtable))
+
+        iface = DynComInterface.register_iunknown(
+            "Test.IBitmapProducer", "9f4307c2-0d5b-4382-b8b8-13d55ef85d77"
+        ).add_method_at(
+            3,
+            "GetBitmap",
+            DynComMethodSig().add_out(DynComType.delete_object_handle()),
+        )
+
+        bmp_info = ctypes.create_string_buffer(64)
+        with ComApartment(COINIT_MULTITHREADED):
+            cap = _make_capsule(ctypes.addressof(com_obj), b"test.IBitmapProducer")
+            with from_capsule(cap, name="test.IBitmapProducer", adopt=True) as producer:
+                out_val = iface.method(3).invoke(producer)
+                assert out_val is not None
+                assert len(produced_handles) == 1
+                raw_bmp = produced_handles[0]
+                assert gdi32.GetObjectW(raw_bmp, 32, bmp_info) > 0
+
+                with out_val.take_owned_handle() as owned:
+                    assert out_val.is_released()
+                    assert owned.value == raw_bmp
+                    assert owned.cleanup_kind == "DeleteObject"
+                    assert gdi32.GetObjectW(raw_bmp, 32, bmp_info) > 0
+
+                assert owned.is_released
+                assert gdi32.GetObjectW(raw_bmp, 32, bmp_info) == 0
+
+    _run_in_thread(worker)
