@@ -27,6 +27,7 @@ use dynwinrt_codegen::codegen::com;
 use serde::{Deserialize, Serialize};
 
 use crate::com_output_js::{COM_MANIFEST_FILE, ComGenerationManifest};
+use crate::com_output_py::{COM_PY_MANIFEST_FILE, ComPyGenerationManifest};
 use crate::{PYTHON_GENERATED_INVENTORY, parallel_map_indexed};
 
 pub(crate) const OUTPUT_TRANSACTION_OWNER: &str = ".dynwinrt-transaction-owner";
@@ -2485,6 +2486,25 @@ fn validate_retained_links_with_scan(
                 view.display_path(&com_manifest_rel).display()
             )
         })?;
+        for file in manifest.roots.values().flatten() {
+            manifest_paths.insert(com::windows_relative_path_key(&format!("com/{file}"))?);
+        }
+    }
+    let com_py_manifest_rel = Path::new("com").join(COM_PY_MANIFEST_FILE);
+    if view.is_file(&com_py_manifest_rel) {
+        let content = view.read_to_string(&com_py_manifest_rel).map_err(|error| {
+            format!(
+                "Failed to read '{}': {error}",
+                view.display_path(&com_py_manifest_rel).display()
+            )
+        })?;
+        let manifest: ComPyGenerationManifest =
+            serde_json::from_str(&content).map_err(|error| {
+                format!(
+                    "Invalid '{}': {error}",
+                    view.display_path(&com_py_manifest_rel).display()
+                )
+            })?;
         for file in manifest.roots.values().flatten() {
             manifest_paths.insert(com::windows_relative_path_key(&format!("com/{file}"))?);
         }
