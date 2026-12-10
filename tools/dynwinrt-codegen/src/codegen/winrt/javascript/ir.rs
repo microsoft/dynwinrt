@@ -410,6 +410,12 @@ pub struct ProjectedComposableSupport {
     pub emit_dispose_method: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectedRuntimeClassRegistration {
+    pub full_name: String,
+    pub ancestor_classes: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct ProjectedWritableProp {
     pub name: String,
@@ -444,6 +450,8 @@ pub struct ProjectedClass {
     pub is_closable: bool,
     /// Composable subclassing and `[Overridable]` support (`None` for non-composable classes).
     pub composable: Option<ProjectedComposableSupport>,
+    /// On-demand runtime-class self-registration metadata (`None` in eager mode or for non-projectable classes).
+    pub runtime_class_registration: Option<ProjectedRuntimeClassRegistration>,
     /// Additive `.d.ts` companion interface describing writable instance properties
     /// (`None` for static-only classes).
     pub writable_props: Option<ProjectedWritableProps>,
@@ -691,7 +699,11 @@ impl GenerationPlan {
         let modules = self
             .modules
             .values()
-            .filter(|module| module.canonical_module != "lifetime")
+            .filter(|module| {
+                module.canonical_module != "lifetime"
+                    && module.canonical_module != "_runtime_classes"
+            })
+            .chain(self.modules.get("_runtime_classes"))
             .chain(self.modules.get("lifetime"));
         for module in modules {
             let exports = module

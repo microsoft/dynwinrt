@@ -3,7 +3,11 @@
 
 //! Shared runtime support module emitted as `lifetime.js` and `lifetime.d.ts`.
 
-pub const LIFETIME_MODULE_JS: &str = "'use strict';\n\
+use super::JavaScriptModuleFormat;
+
+macro_rules! lifetime_cjs_preamble {
+    () => {
+        "'use strict';\n\
 const scopeStorage = (() => {\n\
   try {\n\
     if (typeof require === 'function') {\n\
@@ -21,7 +25,23 @@ const runStorage = (() => {\n\
     }\n\
   } catch {}\n\
   return null;\n\
-})();\n\
+})();\n"
+    };
+}
+
+macro_rules! lifetime_esm_preamble {
+    () => {
+        "\
+import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';\n\
+import { types as utilTypes } from 'node:util';\n\
+const scopeStorage = typeof AsyncLocalStorage === 'function' ? new AsyncLocalStorage() : null;\n\
+const runStorage = typeof AsyncLocalStorage === 'function' ? new AsyncLocalStorage() : null;\n"
+    };
+}
+
+macro_rules! lifetime_part1 {
+    () => {
+        "\
 let fallbackScope = null;\n\
 let fallbackRun = null;\n\
 const trackedScopes = new WeakMap();\n\
@@ -61,7 +81,13 @@ function assertSyncCallback(callback, label) {\n\
     throw new TypeError(`${label}: async/generator handlers are not supported`);\n\
   }\n\
   return callback;\n\
-}\n\
+}\n"
+    };
+}
+
+macro_rules! lifetime_cjs_is_promise {
+    () => {
+        "\
 const isNativePromise = (() => {\n\
   try {\n\
     if (typeof require === 'function') {\n\
@@ -70,7 +96,22 @@ const isNativePromise = (() => {\n\
     }\n\
   } catch {}\n\
   return (v) => (typeof Promise === 'function' && v instanceof Promise) || Object.prototype.toString.call(v) === '[object Promise]';\n\
-})();\n\
+})();\n"
+    };
+}
+
+macro_rules! lifetime_esm_is_promise {
+    () => {
+        "\
+const isNativePromise = typeof utilTypes?.isPromise === 'function'\n\
+  ? (v) => utilTypes.isPromise(v)\n\
+  : (v) => (typeof Promise === 'function' && v instanceof Promise) || Object.prototype.toString.call(v) === '[object Promise]';\n"
+    };
+}
+
+macro_rules! lifetime_part2 {
+    () => {
+        "\
 function observeNativePromise(promise) {\n\
   let ctor;\n\
   try { ctor = promise.constructor; } catch { ctor = undefined; }\n\
@@ -209,7 +250,13 @@ function nowMs() {\n\
   return typeof performance !== 'undefined' && typeof performance.now === 'function'\n\
     ? performance.now()\n\
     : Date.now();\n\
-}\n\
+}\n"
+    };
+}
+
+macro_rules! lifetime_cjs_bind_als {
+    () => {
+        "\
 const bindAls = (() => {\n\
   try {\n\
     if (typeof require === 'function') {\n\
@@ -226,7 +273,27 @@ const bindAls = (() => {\n\
     }\n\
   } catch {}\n\
   return (fn) => fn;\n\
-})();\n\
+})();\n"
+    };
+}
+
+macro_rules! lifetime_esm_bind_als {
+    () => {
+        "\
+const bindAls = typeof AsyncLocalStorage?.snapshot === 'function'\n\
+  ? (fn) => {\n\
+      const snap = AsyncLocalStorage.snapshot();\n\
+      return (...args) => snap(fn, ...args);\n\
+    }\n\
+  : typeof AsyncResource?.bind === 'function'\n\
+    ? (fn) => AsyncResource.bind(fn)\n\
+    : (fn) => fn;\n"
+    };
+}
+
+macro_rules! lifetime_part3 {
+    () => {
+        "\
 function isOpConfirmedTerminal(op, cancelFailed) {\n\
   if (typeof op?.isTerminal === 'function') {\n\
     try { return op.isTerminal() === true; }\n\
@@ -1599,7 +1666,13 @@ function ovrOwnedArray(value, label, bytes, capacity, elementType, writeElem, Ar
 function ovrSync(value, label) {\n\
   rejectThenableResult(value, label);\n\
   return value;\n\
-}\n\
+}\n"
+    };
+}
+
+macro_rules! lifetime_cjs_exports {
+    () => {
+        "\
 exports.assertSyncCallback = assertSyncCallback;\n\
 exports.defineSymbolDispose = defineSymbolDispose;\n\
 exports.trackProjectedValue = trackProjectedValue;\n\
@@ -1649,7 +1722,95 @@ exports.impl = Object.freeze({\n\
   descriptor: createImplementationDescriptor,\n\
   implement: implementInterface,\n\
   fromOwner: fromImplementationOwner,\n\
-});\n";
+});\n"
+    };
+}
+
+macro_rules! lifetime_esm_exports {
+    () => {
+        "\
+const impl = /*#__PURE__*/ Object.freeze({\n\
+  check: implementationCheck,\n\
+  field: implementationField,\n\
+  array: implementationArray,\n\
+  ref: implementationReference,\n\
+  sync: implementationSync,\n\
+  handler: implementationHandler,\n\
+  callable: implementationCallable,\n\
+  reqArrays: requireDelegateArrays,\n\
+  reqStructs: requireDelegateStructs,\n\
+  project: projectDelegateValues,\n\
+  descriptor: createImplementationDescriptor,\n\
+  implement: implementInterface,\n\
+  fromOwner: fromImplementationOwner,\n\
+});\n\
+export {\n\
+  assertSyncCallback,\n\
+  defineSymbolDispose,\n\
+  trackProjectedValue,\n\
+  withoutProjectedLifetimeScope,\n\
+  castProjectedValue,\n\
+  castProjectedValueOwned,\n\
+  castProjectedValueBorrowed,\n\
+  withTemporaryCast,\n\
+  withOwnedInputs,\n\
+  boxOwnedObject,\n\
+  awaitAbortableAsync,\n\
+  createProgressAsync,\n\
+  createEventUnsubscribe,\n\
+  createOnceEvent,\n\
+  removeEventToken,\n\
+  createWinRtMapIterMeta,\n\
+  iterateWinRtMap,\n\
+  projectOwnedDelegate,\n\
+  projectOwnedDelegateArray,\n\
+  projectAs,\n\
+  releaseProjected,\n\
+  ProjectedLifetimeErrorCode,\n\
+  createProjectedLifetimeScope,\n\
+  withProjectedLifetimeScope,\n\
+  isTypedArray,\n\
+  getCompositionOwner,\n\
+  disposeComposition,\n\
+  disposeCompositionOwner,\n\
+  disposeComposedInstance,\n\
+  disposeClosableComposedInstance,\n\
+  withBaseCast,\n\
+  assertNoNativeOverrides,\n\
+  composeWinRtSubclass,\n\
+  ovrOwnedArray,\n\
+  ovrSync,\n\
+  impl,\n\
+};\n"
+    };
+}
+
+pub const LIFETIME_MODULE_JS: &str = concat!(
+    lifetime_cjs_preamble!(),
+    lifetime_part1!(),
+    lifetime_cjs_is_promise!(),
+    lifetime_part2!(),
+    lifetime_cjs_bind_als!(),
+    lifetime_part3!(),
+    lifetime_cjs_exports!(),
+);
+
+pub const LIFETIME_MODULE_ESM_JS: &str = concat!(
+    lifetime_esm_preamble!(),
+    lifetime_part1!(),
+    lifetime_esm_is_promise!(),
+    lifetime_part2!(),
+    lifetime_esm_bind_als!(),
+    lifetime_part3!(),
+    lifetime_esm_exports!(),
+);
+
+pub fn lifetime_module_js(format: JavaScriptModuleFormat) -> &'static str {
+    match format {
+        JavaScriptModuleFormat::Cjs => LIFETIME_MODULE_JS,
+        JavaScriptModuleFormat::Esm => LIFETIME_MODULE_ESM_JS,
+    }
+}
 
 pub fn lifetime_module_dts(runtime_import: &str) -> String {
     format!(
@@ -1795,3 +1956,38 @@ export declare function getCompositionOwner(value: WinRtObject): ProjectedCompos
  * without releasing `value._obj`. Idempotent.\n\
  */\n\
 export declare function disposeComposition(value: WinRtObject): void;\n";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn esm_lifetime_uses_native_node_imports_and_matches_cjs_exports() {
+        assert!(!LIFETIME_MODULE_ESM_JS.contains("require("));
+        assert!(!LIFETIME_MODULE_ESM_JS.contains("exports."));
+        assert!(
+            LIFETIME_MODULE_ESM_JS
+                .contains("import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';")
+        );
+        assert!(LIFETIME_MODULE_ESM_JS.contains("import { types as utilTypes } from 'node:util';"));
+        assert!(LIFETIME_MODULE_JS.starts_with("'use strict';\n"));
+
+        let cjs_exports: std::collections::BTreeSet<&str> = LIFETIME_MODULE_JS
+            .lines()
+            .filter_map(|line| line.strip_prefix("exports."))
+            .filter_map(|rest| rest.split('=').next())
+            .map(str::trim)
+            .collect();
+        let esm_block = LIFETIME_MODULE_ESM_JS
+            .split("export {\n")
+            .nth(1)
+            .and_then(|rest| rest.split("};").next())
+            .expect("export block in LIFETIME_MODULE_ESM_JS");
+        let esm_exports: std::collections::BTreeSet<&str> = esm_block
+            .lines()
+            .map(|line| line.trim().trim_end_matches(','))
+            .filter(|name| !name.is_empty())
+            .collect();
+        assert_eq!(cjs_exports, esm_exports);
+    }
+}
