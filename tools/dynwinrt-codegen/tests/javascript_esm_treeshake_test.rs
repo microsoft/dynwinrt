@@ -2725,3 +2725,171 @@ export function __registerWinAppSdkConfig(file, config) {
         );
     }
 }
+
+fn build_brand_ident_collision_winmd() -> Vec<u8> {
+    let mut file = writer::File::new("BrandCollision");
+    let ns = "Contoso.Brand";
+    let obj_ref = file.TypeRef("System", "Object");
+    let iface_flags = TypeAttributes::Public
+        | TypeAttributes::Abstract
+        | TypeAttributes::Interface
+        | TypeAttributes::WindowsRuntime;
+    let method_flags = MethodAttributes::Public
+        | MethodAttributes::Virtual
+        | MethodAttributes::Abstract
+        | MethodAttributes::NewSlot;
+
+    for (idx, name) in [
+        "_DynWinRtProjectableRuntimeClassKey",
+        "_dynwinrtProjectableRuntimeClass",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let iface_name = format!("I{name}");
+        let idef = file.TypeDef(
+            ns,
+            &iface_name,
+            writer::TypeDefOrRef::default(),
+            iface_flags,
+        );
+        add_guid(
+            &mut file,
+            writer::HasAttribute::TypeDef(idef),
+            0x7001 + idx as u32,
+        );
+        file.MethodDef(
+            "get_Label",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::String,
+                types: vec![],
+            },
+            method_flags,
+            MethodImplAttributes::default(),
+        );
+        let cls = file.TypeDef(
+            ns,
+            name,
+            writer::TypeDefOrRef::TypeRef(obj_ref),
+            TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+        );
+        let impl_def = file.InterfaceImpl(cls, &Type::named(ns, &iface_name));
+        add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(impl_def));
+    }
+
+    file.into_stream()
+}
+
+#[test]
+fn on_demand_brand_identifiers_avoid_collisions_with_winrt_class_names() {
+    let tmp = support::TempDir::new("brand-ident-collision");
+    let winmd = tmp.path().join("BrandCollision.winmd");
+    fs::write(&winmd, build_brand_ident_collision_winmd()).unwrap();
+    let out = tmp.path().join("gen");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(&winmd)
+        .args([
+            "--namespace",
+            "Contoso.Brand",
+            "--lang",
+            "js",
+            "--module-format",
+            "esm",
+            "--output",
+        ])
+        .arg(&out)
+        .output()
+        .expect("generate BrandCollision ESM");
+    assert!(
+        status.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&status.stdout),
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    let key_dts =
+        fs::read_to_string(out.join("contoso/brand/_DynWinRtProjectableRuntimeClassKey.d.ts"))
+            .unwrap();
+    assert!(
+        key_dts.contains(
+            "import type { _DynWinRtProjectableRuntimeClassKey as _DynWinRtProjectableRuntimeClassKey_1 } from '../../_runtime_classes.js';"
+        ),
+        "{key_dts}"
+    );
+    assert!(
+        key_dts.contains(
+            "declare const _dynwinrtProjectableRuntimeClass: _DynWinRtProjectableRuntimeClassKey_1;"
+        ),
+        "{key_dts}"
+    );
+
+    let sym_dts =
+        fs::read_to_string(out.join("contoso/brand/_dynwinrtProjectableRuntimeClass.d.ts"))
+            .unwrap();
+    assert!(
+        sym_dts.contains(
+            "import type { _DynWinRtProjectableRuntimeClassKey } from '../../_runtime_classes.js';"
+        ),
+        "{sym_dts}"
+    );
+    assert!(
+        sym_dts.contains(
+            "declare const _dynwinrtProjectableRuntimeClass_1: _DynWinRtProjectableRuntimeClassKey;"
+        ),
+        "{sym_dts}"
+    );
+    assert!(
+        sym_dts.contains("static readonly [_dynwinrtProjectableRuntimeClass_1]: true;"),
+        "{sym_dts}"
+    );
+
+    if let Some(tsc) = support::resolve_tsc() {
+        support::write_winrt_runtime_stub(&out);
+        fs::write(
+            out.join("check_brand_collision.ts"),
+            "import {\n\
+               _DynWinRtProjectableRuntimeClassKey,\n\
+               _dynwinrtProjectableRuntimeClass,\n\
+               registerRuntimeClasses,\n\
+             } from './index.js';\n\
+             registerRuntimeClasses([\n\
+               _DynWinRtProjectableRuntimeClassKey,\n\
+               _dynwinrtProjectableRuntimeClass,\n\
+             ]);\n",
+        )
+        .unwrap();
+        for (module, resolution) in [("NodeNext", "NodeNext"), ("ESNext", "Bundler")] {
+            let tsconfig = serde_json::json!({
+                "compilerOptions": {
+                    "target": "ES2022",
+                    "module": module,
+                    "moduleResolution": resolution,
+                    "strict": true,
+                    "verbatimModuleSyntax": true,
+                    "skipLibCheck": false,
+                    "noEmit": true,
+                    "types": []
+                },
+                "include": ["**/*.d.ts", "check_brand_collision.ts"],
+                "exclude": ["node_modules"]
+            });
+            let cfg_path = out.join(format!("tsconfig.{resolution}.json"));
+            fs::write(&cfg_path, serde_json::to_vec_pretty(&tsconfig).unwrap()).unwrap();
+            let result = support::tsc_command(&tsc)
+                .args(["--noEmit", "-p"])
+                .arg(&cfg_path)
+                .current_dir(&out)
+                .output()
+                .expect("run tsc");
+            assert!(
+                result.status.success(),
+                "strict tsc ({module}/{resolution}) failed on brand-colliding classes:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+}

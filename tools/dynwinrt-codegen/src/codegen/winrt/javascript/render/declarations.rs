@@ -107,6 +107,21 @@ pub fn render(file: &ProjectedFile) -> String {
             "type {omit_ident}<T, K extends keyof T> = {{ [P in keyof T as P extends K ? never : P]: T[P] }};\n\n"
         ));
     }
+    let projectable_brand_idents = file
+        .classes
+        .iter()
+        .any(|class| class.runtime_class_registration.is_some())
+        .then(|| {
+            let key_ident = alloc_internal_dts_ident(
+                &mut reserved_dts_idents,
+                "_DynWinRtProjectableRuntimeClassKey".into(),
+            );
+            let sym_ident = alloc_internal_dts_ident(
+                &mut reserved_dts_idents,
+                "_dynwinrtProjectableRuntimeClass".into(),
+            );
+            (key_ident, sym_ident)
+        });
     for class in &file.classes {
         render_class_dts(
             &mut body,
@@ -114,6 +129,9 @@ pub fn render(file: &ProjectedFile) -> String {
             file,
             &mut reserved_dts_idents,
             omit_helper_ident.as_deref(),
+            projectable_brand_idents
+                .as_ref()
+                .map(|(_, sym)| sym.as_str()),
         );
         for ri in &class.required_ifaces {
             body.push('\n');
@@ -144,22 +162,24 @@ pub fn render(file: &ProjectedFile) -> String {
         })
         .collect();
     emit_pruned_dts_imports(&mut out, &file.imports, &body, &type_only_symbols);
-    let uses_projectable_brand = file
-        .classes
-        .iter()
-        .any(|class| class.runtime_class_registration.is_some());
-    if uses_projectable_brand {
-        out.push_str(
-            "import type { _DynWinRtProjectableRuntimeClassKey } from './_runtime_classes.js';\n\
-             declare const _dynwinrtProjectableRuntimeClass: _DynWinRtProjectableRuntimeClassKey;\n",
-        );
+    if let Some((ref key_ident, ref sym_ident)) = projectable_brand_idents {
+        if key_ident == "_DynWinRtProjectableRuntimeClassKey" {
+            out.push_str(
+                "import type { _DynWinRtProjectableRuntimeClassKey } from './_runtime_classes.js';\n",
+            );
+        } else {
+            out.push_str(&format!(
+                "import type {{ _DynWinRtProjectableRuntimeClassKey as {key_ident} }} from './_runtime_classes.js';\n"
+            ));
+        }
+        out.push_str(&format!("declare const {sym_ident}: {key_ident};\n"));
     }
     if !out.ends_with('\n') || out.len() > 50 {
         out.push('\n');
     }
 
     out.push_str(&body);
-    if uses_projectable_brand {
+    if projectable_brand_idents.is_some() {
         out.push_str("export {};\n");
     }
     out
@@ -472,6 +492,7 @@ fn render_class_dts(
     file: &ProjectedFile,
     reserved_idents: &mut std::collections::HashSet<String>,
     omit_helper_ident: Option<&str>,
+    brand_sym_ident: Option<&str>,
 ) {
     // Exported IID constants (e.g. `IID_<ClassName>`) must appear in the .d.ts
     // so consumers importing them get a real type instead of "no exported member".
@@ -633,9 +654,11 @@ fn render_class_dts(
         out.push_str(&format!(
             "declare class {composable_ident} extends {members_ident} {{\n",
         ));
-        if class.runtime_class_registration.is_some() {
+        if class.runtime_class_registration.is_some()
+            && let Some(brand_sym) = brand_sym_ident
+        {
             out.push_str("    /** @internal */\n");
-            out.push_str("    static readonly [_dynwinrtProjectableRuntimeClass]: true;\n");
+            out.push_str(&format!("    static readonly [{brand_sym}]: true;\n"));
         }
         render_members_dts(out, &class_level_members, &static_extras, false);
         for method in &composable.base_methods {
@@ -673,9 +696,11 @@ fn render_class_dts(
         ));
         out.push_str("    /** @internal */\n");
         out.push_str("    readonly _obj: DynWinRtValue;\n");
-        if class.runtime_class_registration.is_some() {
+        if class.runtime_class_registration.is_some()
+            && let Some(brand_sym) = brand_sym_ident
+        {
             out.push_str("    /** @internal */\n");
-            out.push_str("    static readonly [_dynwinrtProjectableRuntimeClass]: true;\n");
+            out.push_str(&format!("    static readonly [{brand_sym}]: true;\n"));
         }
 
         render_members_dts(out, &class.members, &extra_overloads, false);
