@@ -2670,6 +2670,7 @@ fn javascript_type_layout_records_with_structs(
                 ),
                 "type".into(),
             );
+            record.implementation_helpers = javascript::class_implementation_helper_records(class);
             record.reserved_symbols =
                 javascript::implementation_reserved_symbols(std::slice::from_ref(class), &[]);
             record.runtime_class = Some(javascript::JavaScriptRuntimeClassRecord {
@@ -3490,6 +3491,10 @@ fn emitted_javascript_type_records_view(
             .with_compatibility_aliases(compatibility_aliases);
             record.implementation_helpers =
                 context.implementation_helpers(&target.identity).to_vec();
+            record.helper_compatibility_aliases = context
+                .helper_compatibility_aliases(&target.identity)
+                .cloned()
+                .unwrap_or_default();
             record.reserved_symbols = reserved_by_identity
                 .get(&target.identity)
                 .map(|symbols| (*symbols).clone())
@@ -3862,15 +3867,10 @@ fn write_generation_plan_modules_view(
     Ok(())
 }
 
-fn emit_javascript_projected_file(
+fn prepare_javascript_projected_file(
     context: &javascript::JavaScriptProjectionContext,
-    mut projected: dynwinrt_codegen::codegen::projected::ProjectedFile,
-) -> Result<dynwinrt_codegen::codegen::projected::GeneratedModule, String> {
-    use dynwinrt_codegen::codegen::projected::{GeneratedModule, PlannedImport};
-
-    let public_exports = projected.public_exports();
-    let public_type_exports = projected.public_type_exports();
-    let internal_exports = projected.internal_exports();
+    projected: &mut dynwinrt_codegen::codegen::projected::ProjectedFile,
+) -> Result<(javascript::JavaScriptOutputTarget, Vec<Option<String>>), String> {
     let dependencies = projected
         .imports
         .iter()
@@ -3890,16 +3890,28 @@ fn emit_javascript_projected_file(
                 })
         })
         .collect::<Vec<_>>();
-    let target = context
-        .configure_projected_file(&mut projected)
-        .ok_or_else(|| {
-            format!(
-                "JavaScript module layout does not contain projected type `{}`",
-                projected.name
-            )
-        })?;
-    let mut js = render_js::render(&projected);
-    let mut dts = render_dts::render(&projected);
+    let target = context.configure_projected_file(projected).ok_or_else(|| {
+        format!(
+            "JavaScript module layout does not contain projected type `{}`",
+            projected.name
+        )
+    })?;
+    Ok((target, dependencies))
+}
+
+fn render_javascript_projected_file(
+    context: &javascript::JavaScriptProjectionContext,
+    projected: &dynwinrt_codegen::codegen::projected::ProjectedFile,
+    target: &javascript::JavaScriptOutputTarget,
+    dependencies: &[Option<String>],
+) -> dynwinrt_codegen::codegen::projected::GeneratedModule {
+    use dynwinrt_codegen::codegen::projected::{GeneratedModule, PlannedImport};
+
+    let public_exports = projected.public_exports();
+    let public_type_exports = projected.public_type_exports();
+    let internal_exports = projected.internal_exports();
+    let mut js = render_js::render(projected);
+    let mut dts = render_dts::render(projected);
     let lifetime = javascript::root_relative_module(&target.canonical_module, "lifetime");
     js = js.replace(
         "require('./lifetime.js')",
@@ -4024,6 +4036,23 @@ fn emit_javascript_projected_file(
             }
         }
     }
+    if let Some(wp) = projected
+        .classes
+        .first()
+        .and_then(|class| class.writable_props.as_ref())
+        && let Some(aliases) = context
+            .helper_compatibility_aliases(&target.identity)
+            .and_then(|by_key| by_key.get("writable-props"))
+    {
+        for alias_wp in aliases {
+            if alias_wp != &wp.name && !has_dts_export_named(&dts, alias_wp) {
+                dts.push_str(&format!(
+                    "export type {{ {wp_name} as {alias_wp} }};\n",
+                    wp_name = wp.name,
+                ));
+            }
+        }
+    }
     let imports = projected
         .imports
         .iter()
@@ -4034,7 +4063,7 @@ fn emit_javascript_projected_file(
             runtime_only: import.runtime_only,
             dts_only: import.dts_only,
             is_runtime_package: import.is_runtime_package,
-            canonical_dependency,
+            canonical_dependency: canonical_dependency.clone(),
         })
         .collect();
     let (primary_export, primary_exports, primary_type_exports) = match target.identity.kind {
@@ -4053,9 +4082,9 @@ fn emit_javascript_projected_file(
             BTreeSet::new(),
         ),
     };
-    Ok(GeneratedModule {
+    GeneratedModule {
         canonical_module: target.canonical_module.clone(),
-        package_subpath: target.canonical_module,
+        package_subpath: target.canonical_module.clone(),
         javascript: Some(js),
         declarations: Some(dts),
         imports,
@@ -4065,8 +4094,63 @@ fn emit_javascript_projected_file(
         primary_exports,
         primary_type_exports,
         internal_exports,
-        compatibility_aliases: target.compatibility_aliases,
-    })
+        compatibility_aliases: target.compatibility_aliases.clone(),
+    }
+}
+
+fn has_dts_export_named(dts: &str, target: &str) -> bool {
+    fn leading_ident(s: &str) -> &str {
+        s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("")
+    }
+    for line in dts.lines() {
+        let trimmed = line.trim();
+        for prefix in [
+            "export interface ",
+            "export declare class ",
+            "export declare const ",
+            "export declare function ",
+            "export declare namespace ",
+            "export enum ",
+            "export type ",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                if !rest.starts_with('{') && leading_ident(rest) == target {
+                    return true;
+                }
+            }
+        }
+        let braces = trimmed
+            .strip_prefix("export type {")
+            .or_else(|| trimmed.strip_prefix("export {"))
+            .and_then(|rest| rest.split('}').next());
+        if let Some(inner) = braces {
+            for item in inner.split(',') {
+                let item = item.trim();
+                let exported = item
+                    .split_once(" as ")
+                    .map_or(item, |(_, alias)| alias.trim());
+                if exported == target {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn emit_javascript_projected_file(
+    context: &javascript::JavaScriptProjectionContext,
+    mut projected: dynwinrt_codegen::codegen::projected::ProjectedFile,
+) -> Result<dynwinrt_codegen::codegen::projected::GeneratedModule, String> {
+    let (target, dependencies) = prepare_javascript_projected_file(context, &mut projected)?;
+    Ok(render_javascript_projected_file(
+        context,
+        &projected,
+        &target,
+        &dependencies,
+    ))
 }
 
 struct VerifiedOutputDirs {
@@ -4375,10 +4459,10 @@ fn generate_js_files_with_structs_view(
         Interface(&'a meta::InterfaceMeta),
         Enum(&'a TypeMeta),
         Struct(&'a TypeMeta),
-        Class(&'a meta::ClassMeta),
     }
 
     let mut work_items: Vec<JsWorkItem<'_>> = Vec::new();
+    let mut class_work_items: Vec<&meta::ClassMeta> = Vec::new();
     for iface in shared_interfaces {
         if class_names.contains(iface.name.as_str()) {
             continue;
@@ -4452,7 +4536,7 @@ fn generate_js_files_with_structs_view(
         if !class_is_usable(class) {
             continue;
         }
-        work_items.push(JsWorkItem::Class(class));
+        class_work_items.push(class);
         emitted_class_names.insert(class.name.clone());
     }
 
@@ -4483,24 +4567,44 @@ fn generate_js_files_with_structs_view(
                     None => Ok(None),
                 }
             }
-            JsWorkItem::Class(class) => {
-                let projected = project::project_class(
-                    context,
-                    class,
-                    known_types,
-                    delegate_type_names,
-                    shared_iids,
-                    delegate_sigs,
-                    delegate_sig_refs,
-                );
-                emit_javascript_projected_file(context, projected).map(Some)
-            }
         },
     );
     for module in projected_modules {
         if let Some(module) = module? {
             plan.insert(module)?;
         }
+    }
+
+    let mut projected_classes = parallel_map_indexed_with_init(
+        &class_work_items,
+        || project::set_import_name(&runtime_import),
+        |class| {
+            project::project_class(
+                context,
+                class,
+                known_types,
+                delegate_type_names,
+                shared_iids,
+                delegate_sigs,
+                delegate_sig_refs,
+            )
+        },
+    );
+    project::link_writable_props_inheritance(context, &class_work_items, &mut projected_classes);
+    let prepared_classes = projected_classes
+        .into_iter()
+        .map(|mut projected| {
+            let (target, dependencies) =
+                prepare_javascript_projected_file(context, &mut projected)?;
+            Ok::<_, String>((projected, target, dependencies))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let class_modules =
+        parallel_map_indexed(&prepared_classes, |(projected, target, dependencies)| {
+            render_javascript_projected_file(context, projected, target, dependencies)
+        });
+    for module in class_modules {
+        plan.insert(module)?;
     }
     // Second pass: emit stubs for genuinely empty class shells (parameterized
     // synthetics from the projection layer that carry no methods). Stubs keep
@@ -8325,12 +8429,55 @@ mod tests {
                 );
                 continue;
             }
+            if let Some(rest) = line.strip_prefix("export interface ") {
+                let name = rest
+                    .split(|c: char| c.is_whitespace() || c == '{')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| panic!("invalid exported interface declaration: {line}"));
+                let mut declaration = Vec::new();
+                let mut brace_depth = 0isize;
+                loop {
+                    let declaration_line = lines[index];
+                    brace_depth += declaration_line.matches('{').count() as isize;
+                    brace_depth -= declaration_line.matches('}').count() as isize;
+                    declaration.push(declaration_line);
+                    index += 1;
+                    if brace_depth == 0 {
+                        break;
+                    }
+                    assert!(index < lines.len(), "unterminated declaration for `{name}`");
+                }
+                insert_unique(
+                    &mut declarations,
+                    name.to_string(),
+                    format!(
+                        "interface:{}",
+                        declaration.join("\n").replace(name, "$TYPE")
+                    ),
+                );
+                continue;
+            }
             if let Some(rest) = line.strip_prefix("export declare const ") {
                 let (name, ty) = rest
                     .strip_suffix(';')
                     .and_then(|declaration| declaration.split_once(": "))
                     .unwrap_or_else(|| panic!("invalid exported const declaration: {line}"));
                 insert_unique(&mut declarations, name.to_string(), format!("const:{ty}"));
+            } else if let Some(rest) = line
+                .strip_prefix("export type {")
+                .and_then(|rest| rest.strip_suffix("};"))
+            {
+                for alias in rest.split(',') {
+                    let alias = alias.trim();
+                    let (source, exported) = alias.split_once(" as ").unwrap_or((alias, alias));
+                    assert!(
+                        aliases
+                            .insert(exported.to_string(), (source.to_string(), true))
+                            .is_none(),
+                        "duplicate type alias for `{exported}`"
+                    );
+                }
             } else if let Some(rest) = line
                 .strip_prefix("export {")
                 .and_then(|rest| rest.strip_suffix("};"))
@@ -8366,7 +8513,7 @@ mod tests {
         }
 
         let classify = |declaration: &str, type_only: bool| {
-            if type_only {
+            if type_only || declaration.starts_with("interface:") {
                 format!("type-only:{declaration}")
             } else if declaration.starts_with("class:") {
                 format!("type+value:{declaration}")
@@ -8460,7 +8607,7 @@ mod tests {
         )?;
         let current_records = javascript_type_layout_records(native_classes, &[], &[])?;
         validate_javascript_type_layout_records(&previous_records, &current_records)?;
-        let context = javascript::create_javascript_projection_context_with_records(
+        let mut context = javascript::create_javascript_projection_context_with_records(
             previous_records
                 .iter()
                 .chain(&current_records)
@@ -8468,6 +8615,15 @@ mod tests {
             previous_records.iter().cloned(),
             "@microsoft/dynwinrt",
         )?;
+        let merged_records = previous_records
+            .iter()
+            .chain(current_records.iter())
+            .map(|record| (record.identity.clone(), record.clone()))
+            .collect::<BTreeMap<_, _>>()
+            .into_values()
+            .collect::<Vec<_>>();
+        context.configure_implementation_helpers(&merged_records);
+        context.configure_runtime_classes(&merged_records);
         let projected_names = context
             .output_targets()
             .map(|target| (target.identity.clone(), target.projected_name.clone()))
@@ -9495,7 +9651,18 @@ mod tests {
         let phase_one_projected_name = phase_one_windows.projected_name.clone();
         let phase_one_root = fs::read_to_string(phased.join("index.d.ts")).unwrap();
         assert_eq!(
-            phase_one_root.matches(&phase_one_projected_name).count(),
+            phase_one_root
+                .matches(&format!("export {{ {phase_one_projected_name} }}"))
+                .count(),
+            1,
+            "{phase_one_root}"
+        );
+        assert_eq!(
+            phase_one_root
+                .matches(&format!(
+                    "export type {{ {phase_one_projected_name}WritableProps }}"
+                ))
+                .count(),
             1,
             "{phase_one_root}"
         );
@@ -9550,6 +9717,9 @@ mod tests {
             expected_windows_dts
                 .push_str("export { IID_FoundationWidget as IID_WindowsFoundationWidgetClass };\n");
         }
+        expected_windows_dts.push_str(
+            "export type { FoundationWidgetWritableProps as WindowsFoundationWidgetClassWritableProps };\n",
+        );
         assert_eq!(phase_two_windows_js, expected_windows_js);
         assert_eq!(phase_two_windows_dts, expected_windows_dts);
 
