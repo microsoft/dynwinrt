@@ -13,13 +13,26 @@ const scopeStorage = (() => {\n\
   } catch {}\n\
   return null;\n\
 })();\n\
+const runStorage = (() => {\n\
+  try {\n\
+    if (typeof require === 'function') {\n\
+      const { AsyncLocalStorage } = require('node:async_hooks');\n\
+      if (typeof AsyncLocalStorage === 'function') return new AsyncLocalStorage();\n\
+    }\n\
+  } catch {}\n\
+  return null;\n\
+})();\n\
 let fallbackScope = null;\n\
+let fallbackRun = null;\n\
 const trackedScopes = new WeakMap();\n\
 const scopePendingCancelled = new WeakMap();\n\
 function getActiveScope() {\n\
   let scope = scopeStorage ? (scopeStorage.getStore() ?? null) : fallbackScope;\n\
   while (scope && scope._closed) scope = scope._parent;\n\
   return scope;\n\
+}\n\
+function getActiveRun() {\n\
+  return runStorage ? (runStorage.getStore() ?? null) : fallbackRun;\n\
 }\n\
 function setActiveScope(scope) {\n\
   if (scopeStorage) scopeStorage.enterWith(scope);\n\
@@ -58,6 +71,39 @@ const isNativePromise = (() => {\n\
   } catch {}\n\
   return (v) => (typeof Promise === 'function' && v instanceof Promise) || Object.prototype.toString.call(v) === '[object Promise]';\n\
 })();\n\
+function observeNativePromise(promise) {\n\
+  let ctor;\n\
+  try { ctor = promise.constructor; } catch { ctor = undefined; }\n\
+  if (ctor === Promise) return promise;\n\
+  return new Promise((resolve, reject) => {\n\
+    try {\n\
+      Promise.prototype.then.call(promise, resolve, reject);\n\
+    } catch (speciesError) {\n\
+      const ownDesc = Object.getOwnPropertyDescriptor(promise, 'constructor');\n\
+      const canShadow = ownDesc ? ownDesc.configurable === true : Object.isExtensible(promise);\n\
+      if (!canShadow) {\n\
+        reject(speciesError);\n\
+        return;\n\
+      }\n\
+      try {\n\
+        Object.defineProperty(promise, 'constructor', {\n\
+          value: Promise,\n\
+          writable: true,\n\
+          enumerable: false,\n\
+          configurable: true,\n\
+        });\n\
+        Promise.prototype.then.call(promise, resolve, reject);\n\
+      } catch (fallbackError) {\n\
+        reject(fallbackError);\n\
+      } finally {\n\
+        try {\n\
+          if (ownDesc) Object.defineProperty(promise, 'constructor', ownDesc);\n\
+          else delete promise.constructor;\n\
+        } catch {}\n\
+      }\n\
+    }\n\
+  });\n\
+}\n\
 function rejectThenableResult(value, label) {\n\
   if (value !== null && (typeof value === 'object' || typeof value === 'function')) {\n\
     if (isNativePromise(value)) {\n\
@@ -687,23 +733,376 @@ function releaseProjected(...values) {\n\
   }\n\
   if (hasError) throw firstError;\n\
 }\n\
-function createProjectedLifetimeScopeImpl(activate) {\n\
+const ProjectedLifetimeErrorCode = Object.freeze({\n\
+  SCOPE_DISPOSED: 'DYNWINRT_SCOPE_DISPOSED',\n\
+  SCOPE_LIFO_VIOLATION: 'DYNWINRT_SCOPE_LIFO_VIOLATION',\n\
+  SCOPE_PENDING_ASYNC: 'DYNWINRT_SCOPE_PENDING_ASYNC',\n\
+  SCOPE_ASYNC_TIMEOUT: 'DYNWINRT_SCOPE_ASYNC_TIMEOUT',\n\
+});\n\
+function createScopeError(code, message) {\n\
+  return Object.assign(new Error(message), { code });\n\
+}\n\
+function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
   const previousScope = activate ? getActiveScope() : null;\n\
+  const ownerRun = activate ? getActiveRun() : null;\n\
   const managed = !activate;\n\
   const registry = new Map();\n\
   const pendingCancelled = new Set();\n\
+  const activeRuns = new Set();\n\
+  const lifoChildren = new Set();\n\
+  const treeChildren = new Set();\n\
   let disposed = false;\n\
+  let disposing = false;\n\
+  let finalizePending = false;\n\
   let closed = false;\n\
-  let childCount = 0;\n\
   let parentTracked = false;\n\
+  let runTracked = false;\n\
+  let treeParentTracked = false;\n\
+  const finalizeScope = () => {\n\
+    finalizePending = false;\n\
+    const parentToNotify = treeParentTracked ? treeParent : null;\n\
+    if (treeParentTracked) {\n\
+      treeParentTracked = false;\n\
+      treeParent._removeTreeChild(scope);\n\
+    }\n\
+    disposed = true;\n\
+    parentToNotify?._tryFinalize?.();\n\
+  };\n\
+  const pruneOwnPendingCancelled = () => {\n\
+    for (const entry of [...pendingCancelled]) {\n\
+      let done = false;\n\
+      try { done = entry.isSettled() === true; } catch { done = false; }\n\
+      if (done) {\n\
+        pendingCancelled.delete(entry);\n\
+        try { entry.release?.(); } catch {}\n\
+      }\n\
+    }\n\
+    return pendingCancelled.size;\n\
+  };\n\
+  const checkOwnLifo = () => {\n\
+    if (!managed && !closed && (getActiveScope() !== scope || lifoChildren.size > 0)) {\n\
+      throw createScopeError(\n\
+        ProjectedLifetimeErrorCode.SCOPE_LIFO_VIOLATION,\n\
+        'Projection lifetime scopes must be disposed in LIFO order.',\n\
+      );\n\
+    }\n\
+  };\n\
+  const checkLifo = () => {\n\
+    if (!closed && ((!managed && getActiveScope() !== scope) || scope._hasActiveLifoChild())) {\n\
+      throw createScopeError(\n\
+        ProjectedLifetimeErrorCode.SCOPE_LIFO_VIOLATION,\n\
+        'Projection lifetime scopes must be disposed in LIFO order.',\n\
+      );\n\
+    }\n\
+  };\n\
+  const assertNotInsideOwnRun = () => {\n\
+    for (let cur = getActiveRun(); cur; cur = cur.parentRun) {\n\
+      if (scope._containsRun(cur)) {\n\
+        throw createScopeError(\n\
+          ProjectedLifetimeErrorCode.SCOPE_PENDING_ASYNC,\n\
+          'Cannot call disposeAsync() on a projection lifetime scope from inside its own active scope.run() callback.',\n\
+        );\n\
+      }\n\
+    }\n\
+  };\n\
+  const drainOwnActiveRuns = async (deadline, onBeforeConsume) => {\n\
+    while (activeRuns.size > 0) {\n\
+      const snapshot = [...activeRuns];\n\
+      for (const entry of snapshot) {\n\
+        if (entry.isSettled()) {\n\
+          onBeforeConsume();\n\
+          activeRuns.delete(entry);\n\
+          continue;\n\
+        }\n\
+        for (let cur = getActiveRun(); cur; cur = cur.parentRun) {\n\
+          if (cur === entry) {\n\
+            throw createScopeError(\n\
+              ProjectedLifetimeErrorCode.SCOPE_PENDING_ASYNC,\n\
+              'Cannot call disposeAsync() on a projection lifetime scope from inside its own active scope.run() callback.',\n\
+            );\n\
+          }\n\
+        }\n\
+        const remaining = deadline === undefined ? undefined : Math.max(0, deadline - nowMs());\n\
+        const settled = await entry.wait(remaining);\n\
+        onBeforeConsume();\n\
+        if (settled !== true) {\n\
+          throw createScopeError(\n\
+            ProjectedLifetimeErrorCode.SCOPE_ASYNC_TIMEOUT,\n\
+            'Timed out waiting for an active async callback in a projection lifetime scope to settle before disposing.',\n\
+          );\n\
+        }\n\
+        activeRuns.delete(entry);\n\
+      }\n\
+    }\n\
+  };\n\
+  const drainOwnPendingCancelled = async (deadline, onBeforeConsume) => {\n\
+    while (pendingCancelled.size > 0) {\n\
+      const snapshot = [...pendingCancelled];\n\
+      for (const entry of snapshot) {\n\
+        let alreadyDone = false;\n\
+        try { alreadyDone = entry.isSettled() === true; } catch { alreadyDone = false; }\n\
+        if (alreadyDone) {\n\
+          onBeforeConsume();\n\
+          pendingCancelled.delete(entry);\n\
+          try { entry.release?.(); } catch {}\n\
+          continue;\n\
+        }\n\
+        const remaining = deadline === undefined ? undefined : Math.max(0, deadline - nowMs());\n\
+        const settled = await entry.wait(remaining);\n\
+        onBeforeConsume();\n\
+        if (settled !== true) {\n\
+          throw createScopeError(\n\
+            ProjectedLifetimeErrorCode.SCOPE_ASYNC_TIMEOUT,\n\
+            'Timed out waiting for a cancelled WinRT async operation to reach terminal state before disposing projection lifetime scope.',\n\
+          );\n\
+        }\n\
+        pendingCancelled.delete(entry);\n\
+        try { entry.release?.(); } catch {}\n\
+      }\n\
+    }\n\
+  };\n\
   const scope = {\n\
     get disposed() { return disposed; },\n\
+    get _disposing() { return disposing; },\n\
     get _closed() { return closed; },\n\
-    get _parent() { return previousScope; },\n\
-    _addChild() { childCount += 1; },\n\
-    _removeChild() { if (childCount > 0) childCount -= 1; },\n\
+    get _parent() { return previousScope ?? treeParent ?? null; },\n\
+    _tryFinalize() {\n\
+      if (!disposed && !disposing && finalizePending && treeChildren.size === 0 && registry.size === 0 && lifoChildren.size === 0) {\n\
+        finalizeScope();\n\
+      }\n\
+    },\n\
+    _pendingCancelledCount() {\n\
+      if (disposed) return 0;\n\
+      let count = pruneOwnPendingCancelled();\n\
+      for (const child of [...treeChildren]) {\n\
+        count += child._pendingCancelledCount();\n\
+      }\n\
+      for (const child of [...lifoChildren]) {\n\
+        count += child._pendingCancelledCount();\n\
+      }\n\
+      return count;\n\
+    },\n\
+    _activeRunCount() {\n\
+      if (disposed) return 0;\n\
+      let count = activeRuns.size;\n\
+      for (const child of [...treeChildren]) {\n\
+        count += child._activeRunCount();\n\
+      }\n\
+      for (const child of [...lifoChildren]) {\n\
+        count += child._activeRunCount();\n\
+      }\n\
+      return count;\n\
+    },\n\
+    _containsRun(runEntry) {\n\
+      if (activeRuns.has(runEntry)) return true;\n\
+      for (const child of treeChildren) {\n\
+        if (child._containsRun(runEntry)) return true;\n\
+      }\n\
+      for (const child of lifoChildren) {\n\
+        if (child._containsRun(runEntry)) return true;\n\
+      }\n\
+      return false;\n\
+    },\n\
+    get pendingAsyncCount() {\n\
+      if (disposed) return 0;\n\
+      return scope._pendingCancelledCount() + scope._activeRunCount();\n\
+    },\n\
+    get hasPendingAsync() { return scope.pendingAsyncCount > 0; },\n\
+    _addChild(child) { lifoChildren.add(child); },\n\
+    _removeChild(child) { lifoChildren.delete(child); },\n\
+    _hasActiveLifoChild() {\n\
+      if (lifoChildren.size > 0) return true;\n\
+      for (const child of treeChildren) {\n\
+        if (child._hasActiveLifoChild()) return true;\n\
+      }\n\
+      return false;\n\
+    },\n\
+    _hasActiveRun() {\n\
+      if (activeRuns.size > 0) return true;\n\
+      for (const child of treeChildren) {\n\
+        if (child._hasActiveRun()) return true;\n\
+      }\n\
+      for (const child of lifoChildren) {\n\
+        if (child._hasActiveRun()) return true;\n\
+      }\n\
+      return false;\n\
+    },\n\
+    _addTreeChild(child) { treeChildren.add(child); },\n\
+    _removeTreeChild(child) { treeChildren.delete(child); },\n\
+    _unwindLeakedLifo(fallbackParent) {\n\
+      for (const child of [...lifoChildren].reverse()) {\n\
+        child._unwindLeakedLifo(scope);\n\
+      }\n\
+      if (runTracked) {\n\
+        runTracked = false;\n\
+        ownerRun.lifoChildren.delete(scope);\n\
+      }\n\
+      const adoptParent = previousScope && !previousScope.disposed ? previousScope : fallbackParent;\n\
+      if (parentTracked) {\n\
+        parentTracked = false;\n\
+        previousScope._removeChild(scope);\n\
+      }\n\
+      if (!treeParentTracked && adoptParent && adoptParent !== scope && !adoptParent.disposed) {\n\
+        treeParent = adoptParent;\n\
+        treeParent._addTreeChild(scope);\n\
+        treeParentTracked = true;\n\
+      }\n\
+      if (!closed) {\n\
+        const wasActive = getActiveScope() === scope;\n\
+        closed = true;\n\
+        if (!managed && wasActive) setActiveScope(previousScope);\n\
+      }\n\
+      if (scope.pendingAsyncCount === 0 && !disposed && !disposing) {\n\
+        try { scope.dispose(); } catch {}\n\
+      }\n\
+    },\n\
+    async _drainPendingAsync(deadline, onBeforeConsume) {\n\
+      if (disposed) return;\n\
+      for (const child of [...treeChildren].reverse()) {\n\
+        await child._drainPendingAsync(deadline, onBeforeConsume);\n\
+      }\n\
+      for (const child of [...lifoChildren].reverse()) {\n\
+        await child._drainPendingAsync(deadline, onBeforeConsume);\n\
+      }\n\
+      await drainOwnActiveRuns(deadline, onBeforeConsume);\n\
+      await drainOwnPendingCancelled(deadline, onBeforeConsume);\n\
+    },\n\
+    createChildScope() {\n\
+      if (disposed || closed) {\n\
+        throw createScopeError(\n\
+          ProjectedLifetimeErrorCode.SCOPE_DISPOSED,\n\
+          'Cannot create a child scope on a disposed projection scope.',\n\
+        );\n\
+      }\n\
+      return createProjectedLifetimeScopeImpl(false, scope);\n\
+    },\n\
+    run(fn) {\n\
+      if (typeof fn !== 'function') {\n\
+        throw new TypeError('ProjectedLifetimeScope.run: expected a callback function');\n\
+      }\n\
+      if (disposed || closed) {\n\
+        throw createScopeError(\n\
+          ProjectedLifetimeErrorCode.SCOPE_DISPOSED,\n\
+          'Cannot run a callback in a disposed projection scope.',\n\
+        );\n\
+      }\n\
+      let runSettled = false;\n\
+      let resolveRunDone;\n\
+      const runDonePromise = new Promise((r) => { resolveRunDone = r; });\n\
+      const runLifoChildren = new Set();\n\
+      const finishRun = () => {\n\
+        if (runSettled) return;\n\
+        runSettled = true;\n\
+        activeRuns.delete(runEntry);\n\
+        resolveRunDone(true);\n\
+      };\n\
+      const unwindRunLifo = () => {\n\
+        const leaked = [...runLifoChildren];\n\
+        for (let i = leaked.length - 1; i >= 0; i--) {\n\
+          leaked[i]._unwindLeakedLifo(scope);\n\
+        }\n\
+        runLifoChildren.clear();\n\
+        return leaked.length;\n\
+      };\n\
+      const runEntry = {\n\
+        scope,\n\
+        parentRun: getActiveRun(),\n\
+        lifoChildren: runLifoChildren,\n\
+        get settled() { return runSettled; },\n\
+        isSettled: () => runSettled,\n\
+        wait: (ms) => (runSettled ? Promise.resolve(true) : raceWithTimeout(runDonePromise, ms)),\n\
+      };\n\
+      activeRuns.add(runEntry);\n\
+      let result;\n\
+      let trackedPromise = null;\n\
+      let isAsync = false;\n\
+      const invoke = () => {\n\
+        result = fn(scope);\n\
+        if (result !== null && (typeof result === 'object' || typeof result === 'function')) {\n\
+          if (isNativePromise(result)) {\n\
+            isAsync = true;\n\
+            if (!scopeStorage || !runStorage) {\n\
+              observeNativePromise(result).then(undefined, () => {});\n\
+              throw new TypeError('ProjectedLifetimeScope.run: async/thenable callbacks require Node.js AsyncLocalStorage (node:async_hooks)');\n\
+            }\n\
+            trackedPromise = observeNativePromise(result);\n\
+          } else {\n\
+            const then = result.then;\n\
+            if (typeof then === 'function') {\n\
+              isAsync = true;\n\
+              if (!scopeStorage || !runStorage) {\n\
+                throw new TypeError('ProjectedLifetimeScope.run: async/thenable callbacks require Node.js AsyncLocalStorage (node:async_hooks)');\n\
+              }\n\
+              trackedPromise = new Promise((resolve, reject) => {\n\
+                then.call(result, resolve, reject);\n\
+              });\n\
+            }\n\
+          }\n\
+        }\n\
+      };\n\
+      try {\n\
+        if (scopeStorage && runStorage) {\n\
+          runStorage.run(runEntry, () => scopeStorage.run(scope, invoke));\n\
+        } else {\n\
+          const previousScope = fallbackScope;\n\
+          const previousRun = fallbackRun;\n\
+          fallbackScope = scope;\n\
+          fallbackRun = runEntry;\n\
+          try { invoke(); }\n\
+          finally {\n\
+            fallbackScope = previousScope;\n\
+            fallbackRun = previousRun;\n\
+          }\n\
+        }\n\
+      } catch (error) {\n\
+        unwindRunLifo();\n\
+        finishRun();\n\
+        throw error;\n\
+      }\n\
+      if (!isAsync) {\n\
+        const leakedCount = unwindRunLifo();\n\
+        finishRun();\n\
+        if (leakedCount > 0) {\n\
+          throw createScopeError(\n\
+            ProjectedLifetimeErrorCode.SCOPE_LIFO_VIOLATION,\n\
+            'Projection lifetime scopes created inside scope.run() must be disposed before run() returns.',\n\
+          );\n\
+        }\n\
+        return result;\n\
+      }\n\
+      return (async () => {\n\
+        let value;\n\
+        let failed = false;\n\
+        let failure;\n\
+        let leakedCount = 0;\n\
+        try {\n\
+          try {\n\
+            value = await trackedPromise;\n\
+          } catch (error) {\n\
+            failed = true;\n\
+            failure = error;\n\
+          }\n\
+          leakedCount = unwindRunLifo();\n\
+        } finally {\n\
+          finishRun();\n\
+        }\n\
+        if (failed) throw failure;\n\
+        if (leakedCount > 0) {\n\
+          throw createScopeError(\n\
+            ProjectedLifetimeErrorCode.SCOPE_LIFO_VIOLATION,\n\
+            'Projection lifetime scopes created inside scope.run() must be disposed before run() settles.',\n\
+          );\n\
+        }\n\
+        return value;\n\
+      })();\n\
+    },\n\
     track(value, typeName) {\n\
-      if (disposed || closed) throw new Error('Cannot track values in a disposed projection scope.');\n\
+      if (disposed || closed) {\n\
+        throw createScopeError(\n\
+          ProjectedLifetimeErrorCode.SCOPE_DISPOSED,\n\
+          'Cannot track values in a disposed projection scope.',\n\
+        );\n\
+      }\n\
       if (registry.has(value)) return;\n\
       registry.set(value, typeName);\n\
       let scopes = trackedScopes.get(value);\n\
@@ -715,64 +1114,80 @@ function createProjectedLifetimeScopeImpl(activate) {\n\
       removeTracking(scope, value);\n\
     },\n\
     dispose() {\n\
-      if (disposed) return;\n\
-      if (!managed && !closed && (getActiveScope() !== scope || childCount > 0)) throw new Error('Projection lifetime scopes must be disposed in LIFO order.');\n\
-      for (const entry of [...pendingCancelled]) {\n\
-        let done = false;\n\
-        try { done = entry.isSettled() === true; } catch { done = false; }\n\
-        if (done) {\n\
-          pendingCancelled.delete(entry);\n\
-          try { entry.release?.(); } catch {}\n\
+      if (disposed || disposing) return;\n\
+      checkLifo();\n\
+      const cancelledCount = scope._pendingCancelledCount();\n\
+      const activeRunCount = scope._activeRunCount();\n\
+      if (cancelledCount > 0) {\n\
+        throw createScopeError(\n\
+          ProjectedLifetimeErrorCode.SCOPE_PENDING_ASYNC,\n\
+          'Cannot dispose projection lifetime scope while a cancelled WinRT async operation is still winding down; await completion or disposeAsync() and retry.',\n\
+        );\n\
+      }\n\
+      if (activeRunCount > 0) {\n\
+        throw createScopeError(\n\
+          ProjectedLifetimeErrorCode.SCOPE_PENDING_ASYNC,\n\
+          'Cannot dispose projection lifetime scope while an active scope.run() callback is still running; await completion or disposeAsync() and retry.',\n\
+        );\n\
+      }\n\
+      disposing = true;\n\
+      try {\n\
+        if (!closed) {\n\
+          const wasActive = getActiveScope() === scope;\n\
+          closed = true;\n\
+          if (parentTracked) {\n\
+            parentTracked = false;\n\
+            previousScope._removeChild(scope);\n\
+            if (!treeParentTracked && previousScope && !previousScope.disposed) {\n\
+              treeParent = previousScope;\n\
+              treeParent._addTreeChild(scope);\n\
+              treeParentTracked = true;\n\
+            }\n\
+          }\n\
+          if (runTracked) {\n\
+            runTracked = false;\n\
+            ownerRun.lifoChildren.delete(scope);\n\
+          }\n\
+          if (!managed && wasActive) setActiveScope(previousScope);\n\
         }\n\
-      }\n\
-      if (pendingCancelled.size > 0) {\n\
-        throw new Error('Cannot dispose projection lifetime scope while a cancelled WinRT async operation is still winding down; await completion or disposeAsync() and retry.');\n\
-      }\n\
-      if (!closed) {\n\
-        const wasActive = getActiveScope() === scope;\n\
-        closed = true;\n\
-        if (parentTracked) {\n\
-          parentTracked = false;\n\
-          previousScope._removeChild();\n\
+        let hasError = false;\n\
+        let firstError;\n\
+        let hasDisposingChild = false;\n\
+        for (const child of [...treeChildren].reverse()) {\n\
+          if (child._disposing) {\n\
+            hasDisposingChild = true;\n\
+            continue;\n\
+          }\n\
+          try { child.dispose(); }\n\
+          catch (error) { if (!hasError) { hasError = true; firstError = error; } }\n\
         }\n\
-        if (!managed && wasActive) setActiveScope(previousScope);\n\
+        for (const [value] of [...registry].reverse()) {\n\
+          try { value.release(); scope.untrack(value); }\n\
+          catch (error) { if (!hasError) { hasError = true; firstError = error; } }\n\
+        }\n\
+        if (hasError) throw firstError;\n\
+        if (hasDisposingChild || treeChildren.size > 0) {\n\
+          finalizePending = true;\n\
+        } else {\n\
+          finalizeScope();\n\
+        }\n\
+      } finally {\n\
+        disposing = false;\n\
       }\n\
-      let firstError;\n\
-      for (const [value] of [...registry].reverse()) {\n\
-        try { value.release(); scope.untrack(value); }\n\
-        catch (error) { firstError ??= error; }\n\
-      }\n\
-      if (firstError !== undefined) throw firstError;\n\
-      disposed = true;\n\
     },\n\
     async disposeAsync(timeoutMs) {\n\
-      if (disposed) return;\n\
-      if (!managed && !closed && (getActiveScope() !== scope || childCount > 0)) throw new Error('Projection lifetime scopes must be disposed in LIFO order.');\n\
+      if (disposed || disposing) return;\n\
+      assertNotInsideOwnRun();\n\
+      if (!scope._hasActiveRun()) checkLifo();\n\
+      else checkOwnLifo();\n\
       if (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > Number.MAX_SAFE_INTEGER)) {\n\
         throw new RangeError('disposeAsync: timeoutMs must be a non-negative finite number <= Number.MAX_SAFE_INTEGER.');\n\
       }\n\
       const deadline = timeoutMs === undefined ? undefined : nowMs() + timeoutMs;\n\
-      while (pendingCancelled.size > 0) {\n\
-        const snapshot = [...pendingCancelled];\n\
-        for (const entry of snapshot) {\n\
-          let alreadyDone = false;\n\
-          try { alreadyDone = entry.isSettled() === true; } catch { alreadyDone = false; }\n\
-          if (alreadyDone) {\n\
-            pendingCancelled.delete(entry);\n\
-            try { entry.release?.(); } catch {}\n\
-            continue;\n\
-          }\n\
-          const remaining = deadline === undefined ? undefined : Math.max(0, deadline - nowMs());\n\
-          const settled = await entry.wait(remaining);\n\
-          if (!managed && !closed && (getActiveScope() !== scope || childCount > 0)) {\n\
-            throw new Error('Projection lifetime scopes must be disposed in LIFO order.');\n\
-          }\n\
-          if (settled !== true) {\n\
-            throw new Error('Timed out waiting for a cancelled WinRT async operation to reach terminal state before disposing projection lifetime scope.');\n\
-          }\n\
-          pendingCancelled.delete(entry);\n\
-          try { entry.release?.(); } catch {}\n\
-        }\n\
+      while (true) {\n\
+        checkOwnLifo();\n\
+        if (scope.pendingAsyncCount === 0) break;\n\
+        await scope._drainPendingAsync(deadline, checkOwnLifo);\n\
       }\n\
       scope.dispose();\n\
     },\n\
@@ -784,10 +1199,18 @@ function createProjectedLifetimeScopeImpl(activate) {\n\
   if (typeof Symbol !== 'undefined' && typeof Symbol.asyncDispose === 'symbol') {\n\
     scope[Symbol.asyncDispose] = () => scope.disposeAsync();\n\
   }\n\
+  if (treeParent) {\n\
+    treeParent._addTreeChild(scope);\n\
+    treeParentTracked = true;\n\
+  }\n\
   if (activate) {\n\
     if (previousScope && !previousScope._closed) {\n\
-      previousScope._addChild();\n\
+      previousScope._addChild(scope);\n\
       parentTracked = true;\n\
+    }\n\
+    if (ownerRun && !ownerRun.settled) {\n\
+      ownerRun.lifoChildren.add(scope);\n\
+      runTracked = true;\n\
     }\n\
     setActiveScope(scope);\n\
   }\n\
@@ -1198,6 +1621,7 @@ exports.projectOwnedDelegate = projectOwnedDelegate;\n\
 exports.projectOwnedDelegateArray = projectOwnedDelegateArray;\n\
 exports.projectAs = projectAs;\n\
 exports.releaseProjected = releaseProjected;\n\
+exports.ProjectedLifetimeErrorCode = ProjectedLifetimeErrorCode;\n\
 exports.createProjectedLifetimeScope = createProjectedLifetimeScope;\n\
 exports.withProjectedLifetimeScope = withProjectedLifetimeScope;\n\
 exports.isTypedArray = isTypedArray;\n\
@@ -1257,8 +1681,19 @@ type _AsyncDisposableProjectedLifetimeScope = SymbolConstructor extends {{\n\
 }}\n\
   ? {{ [K in AsyncDisposeSymbol]: () => Promise<void> }}\n\
   : {{}};\n\
+export declare const ProjectedLifetimeErrorCode: {{\n\
+  readonly SCOPE_DISPOSED: 'DYNWINRT_SCOPE_DISPOSED';\n\
+  readonly SCOPE_LIFO_VIOLATION: 'DYNWINRT_SCOPE_LIFO_VIOLATION';\n\
+  readonly SCOPE_PENDING_ASYNC: 'DYNWINRT_SCOPE_PENDING_ASYNC';\n\
+  readonly SCOPE_ASYNC_TIMEOUT: 'DYNWINRT_SCOPE_ASYNC_TIMEOUT';\n\
+}};\n\
+export type ProjectedLifetimeErrorCode = (typeof ProjectedLifetimeErrorCode)[keyof typeof ProjectedLifetimeErrorCode];\n\
 export type ProjectedLifetimeScope = {{\n\
   readonly disposed: boolean;\n\
+  readonly pendingAsyncCount: number;\n\
+  readonly hasPendingAsync: boolean;\n\
+  createChildScope(): ProjectedLifetimeScope;\n\
+  run<T>(fn: (scope: ProjectedLifetimeScope) => T): T;\n\
   dispose(): void;\n\
   disposeAsync(timeoutMs?: number): Promise<void>;\n\
 }} & _DisposableProjectedLifetimeScope & _AsyncDisposableProjectedLifetimeScope;\n\
@@ -1319,8 +1754,19 @@ type _AsyncDisposableProjectedLifetimeScope = SymbolConstructor extends {\n\
 }\n\
   ? { [K in AsyncDisposeSymbol]: () => Promise<void> }\n\
   : {};\n\
+export declare const ProjectedLifetimeErrorCode: {\n\
+  readonly SCOPE_DISPOSED: 'DYNWINRT_SCOPE_DISPOSED';\n\
+  readonly SCOPE_LIFO_VIOLATION: 'DYNWINRT_SCOPE_LIFO_VIOLATION';\n\
+  readonly SCOPE_PENDING_ASYNC: 'DYNWINRT_SCOPE_PENDING_ASYNC';\n\
+  readonly SCOPE_ASYNC_TIMEOUT: 'DYNWINRT_SCOPE_ASYNC_TIMEOUT';\n\
+};\n\
+export type ProjectedLifetimeErrorCode = (typeof ProjectedLifetimeErrorCode)[keyof typeof ProjectedLifetimeErrorCode];\n\
 export type ProjectedLifetimeScope = {\n\
   readonly disposed: boolean;\n\
+  readonly pendingAsyncCount: number;\n\
+  readonly hasPendingAsync: boolean;\n\
+  createChildScope(): ProjectedLifetimeScope;\n\
+  run<T>(fn: (scope: ProjectedLifetimeScope) => T): T;\n\
   dispose(): void;\n\
   disposeAsync(timeoutMs?: number): Promise<void>;\n\
 } & _DisposableProjectedLifetimeScope & _AsyncDisposableProjectedLifetimeScope;\n\
