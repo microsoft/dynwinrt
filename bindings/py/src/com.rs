@@ -8,13 +8,13 @@
 //! WinRT↔COM `IUnknown` bridge, and `PyCapsule` interop (`to_capsule` / `from_capsule`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
-use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyOSError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::PySequence;
@@ -23,16 +23,56 @@ use windows::core::{IUnknown, Interface as _};
 
 use crate::com_input::{
     ApartmentArg, CLSCTX_ALL, CLSCTX_INPROC_HANDLER, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER,
-    CLSCTX_REMOTE_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, ClsCtxArg, parse_guid,
-    parse_usize,
+    CLSCTX_REMOTE_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, ClsCtxArg,
+    StrictUsizeArg, parse_guid, parse_usize,
+};
+use crate::com_resources::{
+    DynComAllocation, DynComOwnedHandle, adopt_owned_handle, drain_com_apartment_allocations,
+    has_pending_apartment_allocations, malloc_alloc, malloc_get_size, malloc_realloc,
+};
+use crate::com_structs::{
+    DynComNativeStruct, DynComNativeStructArray, DynComNativeUnion, parse_native_struct_descriptor,
+    parse_native_union_descriptor,
 };
 use crate::com_value::{
-    ComOwner, DynComValue, FOREIGN_DROP_DRAIN_TIMEOUT, ForeignComDropQueue, PyOutputContract,
-    current_thread_foreign_drops, current_tracked_live_handles, decrement_tracked_handle,
-    drain_com_apartment_values, drain_foreign_com_drops, enqueue_foreign_com_drop,
-    has_pending_apartment_values, increment_tracked_handle, wait_for_foreign_com_drops,
+    ComInvocationPin, ComOwner, DynComValue, FOREIGN_DROP_DRAIN_TIMEOUT, ForeignComDropQueue,
+    PinnedComArg, PyOutputContract, RawComPtr, current_thread_foreign_drops,
+    current_tracked_live_handles, decrement_tracked_handle, drain_com_apartment_values,
+    drain_foreign_com_drops, enqueue_foreign_com_drop, has_pending_apartment_values,
+    increment_tracked_handle, wait_for_foreign_com_drops,
 };
 use crate::errors::{map_dynwinrt_error, map_windows_error};
+
+/// Map a `windows::core::Error` raised by a Classic COM operation to a Python
+/// `OSError(winerror=signed_hr)`, attaching thread-local `IErrorInfo`
+/// (`Source` + `Description`) if any unconsumed `IErrorInfo` remains on the
+/// current OS thread.
+pub(crate) fn map_com_windows_error(error: windows::core::Error) -> PyErr {
+    let hr = error.code();
+    if hr.is_err()
+        && let Some(detail) = dynwinrt::com::try_take_error_info_detail()
+    {
+        let base = error.message();
+        let message = if base.is_empty() {
+            detail
+        } else if base.contains(&detail) {
+            base
+        } else {
+            format!("{base} ({detail})")
+        };
+        return PyOSError::new_err((0, message, Option::<String>::None, hr.0));
+    }
+    map_windows_error(error)
+}
+
+/// Map a `dynwinrt::Error` raised by a Classic COM operation to a Python
+/// exception, preserving signed HRESULT `winerror` and rich `IErrorInfo`.
+pub(crate) fn map_com_error(error: dynwinrt::Error) -> PyErr {
+    match error {
+        dynwinrt::Error::WindowsError(err) => map_com_windows_error(err),
+        other => map_dynwinrt_error(other),
+    }
+}
 use crate::runtime::{
     ApartmentCategory, DynWinRTValue, SameThreadNative, TABLE, WinGUID, current_apartment_category,
     detach_native, drain_all_shared_apartment_owners, is_in_native_callback,
@@ -91,13 +131,19 @@ pub(crate) fn drain_all_com_apartment_state(py: Python<'_>) -> PyResult<bool> {
         if drain_com_apartment_capsules(py)? {
             drained_any = true;
         }
+        if drain_com_apartment_allocations(py)? {
+            drained_any = true;
+        }
         if drain_com_apartment_values(py)? {
             drained_any = true;
         }
         if drain_foreign_com_drops(Some(py)) > 0 {
             drained_any = true;
         }
-        if has_pending_apartment_capsules() || has_pending_apartment_values() {
+        if has_pending_apartment_capsules()
+            || has_pending_apartment_allocations()
+            || has_pending_apartment_values()
+        {
             continue;
         }
         if current_tracked_live_handles() == 0 {
@@ -124,6 +170,17 @@ pub(crate) fn drain_all_com_apartment_state(py: Python<'_>) -> PyResult<bool> {
 
 struct ComApartmentState {
     lease: Option<dynwinrt::com::ExplicitComApartment>,
+    closing: bool,
+}
+
+struct ClosingReset<'a>(&'a Mutex<ComApartmentState>);
+
+impl Drop for ClosingReset<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.closing = false;
+        }
+    }
 }
 
 /// Explicitly scoped Classic COM apartment context manager wrapping
@@ -153,16 +210,22 @@ impl ComApartment {
 
     fn close_impl(&self, py: Python<'_>, operation: &str) -> PyResult<()> {
         self.check_owner_thread(operation)?;
-        let is_active = {
-            let state = self
+        {
+            let mut state = self
                 .state
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("ComApartment state is poisoned"))?;
-            state.lease.is_some()
-        };
-        if !is_active {
-            return Ok(());
+            if state.closing {
+                return Err(PyRuntimeError::new_err(format!(
+                    "{operation} cannot be reentered while ComApartment teardown is already in progress"
+                )));
+            }
+            if state.lease.is_none() {
+                return Ok(());
+            }
+            state.closing = true;
         }
+        let _closing_guard = ClosingReset(&self.state);
         if is_in_native_callback() && total_managed_apartment_depth() <= 1 {
             return Err(PyRuntimeError::new_err(format!(
                 "{operation} cannot uninitialize the final COM apartment during a synchronous native callback"
@@ -194,28 +257,31 @@ impl ComApartment {
 
 impl Drop for ComApartment {
     fn drop(&mut self) {
-        let lease = self
+        let state = self
             .state
             .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .lease
-            .take();
-        let Some(mut lease) = lease else {
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closing {
+            dynwinrt::diagnostics::stderr_ln!(
+                "ComApartment was dropped while teardown was already in progress; CoUninitialize() was skipped."
+            );
+            let _ = state.lease.take();
+            return;
+        }
+        let Some(mut lease) = state.lease.take() else {
             return;
         };
         if thread::current().id() != self.owner_thread {
             dynwinrt::diagnostics::stderr_ln!(
                 "ComApartment was dropped on a different OS thread; CoUninitialize() was not called."
             );
-            // ExplicitComApartment::drop intentionally never calls CoUninitialize().
-            drop(lease);
+            // ExplicitComApartment intentionally never calls CoUninitialize() on drop.
             return;
         }
         if is_in_native_callback() && total_managed_apartment_depth() <= 1 {
             dynwinrt::diagnostics::stderr_ln!(
                 "ComApartment was dropped during a synchronous native callback; CoUninitialize() was skipped."
             );
-            drop(lease);
             return;
         }
         if total_managed_apartment_depth() == 1 {
@@ -223,12 +289,23 @@ impl Drop for ComApartment {
                 dynwinrt::diagnostics::stderr_ln!(
                     "ComApartment was dropped without a usable Python GIL; CoUninitialize() was skipped."
                 );
-                drop(lease);
                 return;
             }
-            let drained = Python::try_attach(|py| drain_all_shared_apartment_owners(py).is_ok());
+            let drained = Python::try_attach(|py| match drain_all_shared_apartment_owners(py) {
+                Ok(()) => true,
+                Err(err) => {
+                    dynwinrt::diagnostics::stderr_ln!(
+                        "ComApartment::drop failed to drain apartment-owned COM/WinRT objects; CoUninitialize() was skipped: {err}"
+                    );
+                    false
+                }
+            });
             if drained != Some(true) {
-                drop(lease);
+                if drained.is_none() {
+                    dynwinrt::diagnostics::stderr_ln!(
+                        "ComApartment::drop could not attach to Python to drain apartment-owned objects; CoUninitialize() was skipped."
+                    );
+                }
                 return;
             }
         }
@@ -247,7 +324,10 @@ impl ComApartment {
             apartment_type_code: apartment_type.code,
             apartment_type: apartment_type.kind,
             owner_thread: thread::current().id(),
-            state: Mutex::new(ComApartmentState { lease: None }),
+            state: Mutex::new(ComApartmentState {
+                lease: None,
+                closing: false,
+            }),
         })
     }
 
@@ -273,6 +353,11 @@ impl ComApartment {
                 .state
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("ComApartment state is poisoned"))?;
+            if state.closing {
+                return Err(PyRuntimeError::new_err(
+                    "ComApartment cannot be entered while teardown is in progress",
+                ));
+            }
             if state.lease.is_some() {
                 return Err(PyRuntimeError::new_err(
                     "ComApartment context is already active",
@@ -312,13 +397,12 @@ impl ComApartment {
         self.close_impl(py, "ComApartment.close()")
     }
 
-    fn __repr__(&self) -> PyResult<String> {
-        self.check_owner_thread("ComApartment.__repr__()")?;
-        Ok(format!(
+    fn __repr__(&self) -> String {
+        format!(
             "ComApartment(apartment_type={:#x}, active={})",
             self.apartment_type_code,
             self.is_active()
-        ))
+        )
     }
 }
 
@@ -350,11 +434,11 @@ fn uninitialize_com(py: Python<'_>) -> PyResult<()> {
     // Reserve the closing manual lease on the live cell before draining so any
     // reentrant initialize_com() during teardown is preserved rather than lost.
     MANUAL_COM_APARTMENT_DEPTH.with(|state| state.set(state.get() - 1));
-    if total_managed_apartment_depth() == 1 {
-        if let Err(err) = drain_all_shared_apartment_owners(py) {
-            MANUAL_COM_APARTMENT_DEPTH.with(|state| state.set(state.get() + 1));
-            return Err(err);
-        }
+    if total_managed_apartment_depth() == 1
+        && let Err(err) = drain_all_shared_apartment_owners(py)
+    {
+        MANUAL_COM_APARTMENT_DEPTH.with(|state| state.set(state.get() + 1));
+        return Err(err);
     }
     if let Err(err) = dynwinrt::com::co_uninitialize() {
         MANUAL_COM_APARTMENT_DEPTH.with(|state| state.set(state.get() + 1));
@@ -383,7 +467,7 @@ fn co_create_instance(
     let result = detach_native(py, (), move |_| {
         dynwinrt::com::co_create_instance_with_clsctx(clsid, iid, clsctx)
     })
-    .map_err(map_dynwinrt_error)?;
+    .map_err(map_com_error)?;
     DynComValue::from_com_winrt_value(result)
 }
 
@@ -402,29 +486,32 @@ fn co_get_class_object(
     let result = detach_native(py, (), move |_| {
         dynwinrt::com::co_get_class_object_with_clsctx(clsid, iid, clsctx)
     })
-    .map_err(map_dynwinrt_error)?;
+    .map_err(map_com_error)?;
     DynComValue::from_com_winrt_value(result)
 }
 
 #[pyfunction]
 fn co_get_malloc(py: Python<'_>) -> PyResult<DynComValue> {
     drain_foreign_com_drops(Some(py));
+    ComOwner::require_initialized()?;
     let result =
-        detach_native(py, (), |_| dynwinrt::com::co_get_malloc()).map_err(map_dynwinrt_error)?;
+        detach_native(py, (), |_| dynwinrt::com::co_get_malloc()).map_err(map_com_error)?;
     DynComValue::from_com_winrt_value(result)
 }
 
 #[pyfunction]
 fn create_error_info(py: Python<'_>) -> PyResult<DynComValue> {
-    let result = detach_native(py, (), |_| dynwinrt::com::create_error_info())
-        .map_err(map_dynwinrt_error)?;
+    ComOwner::require_initialized()?;
+    let result =
+        detach_native(py, (), |_| dynwinrt::com::create_error_info()).map_err(map_com_error)?;
     DynComValue::from_com_winrt_value(result)
 }
 
 #[pyfunction]
 fn get_error_info(py: Python<'_>) -> PyResult<Option<DynComValue>> {
+    ComOwner::require_initialized()?;
     let result =
-        detach_native(py, (), |_| dynwinrt::com::get_error_info()).map_err(map_dynwinrt_error)?;
+        detach_native(py, (), |_| dynwinrt::com::get_error_info()).map_err(map_com_error)?;
     result.map(DynComValue::from_com_winrt_value).transpose()
 }
 
@@ -432,15 +519,31 @@ fn get_error_info(py: Python<'_>) -> PyResult<Option<DynComValue>> {
 #[pyo3(signature = (error_info=None))]
 fn set_error_info(py: Python<'_>, error_info: Option<&Bound<'_, DynComValue>>) -> PyResult<()> {
     let pinned = error_info
-        .map(|value| value.get().pin_receiver("set_error_info()"))
+        .map(|value| value.get().pin_receiver_raw("set_error_info()"))
         .transpose()?;
-    let native_arg = pinned
-        .as_ref()
-        .map(|(unk, _)| dynwinrt::WinRTValue::Object(unk.clone()));
-    detach_native(py, native_arg, |arg| {
-        dynwinrt::com::set_error_info(arg.as_ref())
+    let payload = pinned.map(|(raw, pin)| (RawComPtr(raw), pin));
+    detach_native(py, payload, |arg| {
+        let (native_val, pin) = match arg {
+            Some((ptr, pin)) => {
+                let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                    dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(E_POINTER))
+                });
+                match borrowed {
+                    Ok(b) => (Some(dynwinrt::WinRTValue::Object(b.clone())), Some(pin)),
+                    Err(err) => {
+                        drop(pin);
+                        return Err(err);
+                    }
+                }
+            }
+            None => (None, None),
+        };
+        let res = dynwinrt::com::set_error_info(native_val.as_ref());
+        drop(native_val);
+        drop(pin);
+        res
     })
-    .map_err(map_dynwinrt_error)
+    .map_err(map_com_error)
 }
 
 // ======================================================================
@@ -470,7 +573,7 @@ impl DynComType {
         }
     }
 
-    fn require_param_type(&self, context: &str) -> PyResult<dynwinrt::com::Type> {
+    pub(crate) fn require_param_type(&self, context: &str) -> PyResult<dynwinrt::com::Type> {
         self.inner.clone().ok_or_else(|| {
             PyValueError::new_err(format!(
                 "{context}: void_type() cannot be used as a parameter type"
@@ -682,6 +785,108 @@ impl DynComType {
     }
 
     #[staticmethod]
+    fn delete_object_handle() -> Self {
+        Self::new(
+            dynwinrt::com::Type::owned_handle_output(
+                dynwinrt::com::OwnedHandleCleanup::DeleteObject,
+            ),
+            "delete_object_handle",
+            true,
+        )
+    }
+
+    #[staticmethod]
+    fn bstr_pointer() -> Self {
+        Self::new(dynwinrt::com::Type::bstr_pointer(), "bstr_pointer", true)
+    }
+
+    #[staticmethod]
+    fn native_struct(descriptor: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let (_, layout) = parse_native_struct_descriptor(descriptor)?;
+        if layout.contains_union() {
+            return Err(PyValueError::new_err(format!(
+                "Semantic native struct `{}` contains a union; use DynComType.raw_native_struct()",
+                layout.name()
+            )));
+        }
+        Ok(Self::new(
+            dynwinrt::com::Type::native_struct(layout),
+            "native_struct",
+            false,
+        ))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (descriptor, *, nullable=false))]
+    fn native_struct_pointer(descriptor: &Bound<'_, PyAny>, nullable: bool) -> PyResult<Self> {
+        let (_, layout) = parse_native_struct_descriptor(descriptor)?;
+        if layout.contains_union() {
+            return Err(PyValueError::new_err(format!(
+                "Semantic native struct `{}` contains a union; use DynComType.raw_native_struct_pointer()",
+                layout.name()
+            )));
+        }
+        let typ = if nullable {
+            dynwinrt::com::Type::nullable_native_struct_pointer(layout)
+        } else {
+            dynwinrt::com::Type::native_struct_pointer(layout)
+        };
+        Ok(Self::new(typ, "native_struct_pointer", false))
+    }
+
+    #[staticmethod]
+    fn native_union_pointer(descriptor: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let (_, layout) = parse_native_union_descriptor(descriptor)?;
+        if layout.contains_nested_union() {
+            return Err(PyValueError::new_err(format!(
+                "Semantic native union `{}` contains a nested union; use DynComType.raw_native_union_pointer()",
+                layout.name()
+            )));
+        }
+        Ok(Self::new(
+            dynwinrt::com::Type::native_union_pointer(layout),
+            "native_union_pointer",
+            false,
+        ))
+    }
+
+    #[staticmethod]
+    fn raw_native_struct(descriptor: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let (_, layout) = parse_native_struct_descriptor(descriptor)?;
+        let typ = dynwinrt::com::Type::raw_native_struct(layout).map_err(map_com_error)?;
+        Ok(Self::new(typ, "raw_native_struct", true))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (descriptor, *, nullable=false))]
+    fn raw_native_struct_pointer(descriptor: &Bound<'_, PyAny>, nullable: bool) -> PyResult<Self> {
+        let (_, layout) = parse_native_struct_descriptor(descriptor)?;
+        Ok(Self::new(
+            dynwinrt::com::Type::raw_native_struct_pointer(layout, nullable),
+            "raw_native_struct_pointer",
+            false,
+        ))
+    }
+
+    #[staticmethod]
+    fn raw_native_union(descriptor: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let (_, layout) = parse_native_union_descriptor(descriptor)?;
+        let typ = dynwinrt::com::Type::raw_native_union(layout).map_err(map_com_error)?;
+        Ok(Self::new(typ, "raw_native_union", true))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (descriptor, *, nullable=false))]
+    fn raw_native_union_pointer(descriptor: &Bound<'_, PyAny>, nullable: bool) -> PyResult<Self> {
+        let (_, layout) = parse_native_union_descriptor(descriptor)?;
+        Ok(Self::new(
+            dynwinrt::com::Type::raw_native_union_pointer(layout, nullable),
+            "raw_native_union_pointer",
+            false,
+        ))
+    }
+
+    #[staticmethod]
     fn data_pointer() -> Self {
         Self::new(dynwinrt::com::Type::pointer(), "data_pointer", true)
     }
@@ -702,80 +907,174 @@ impl DynComType {
 }
 
 #[derive(Clone, Copy)]
-enum SigParamDir {
+enum SigParamKind {
     In,
     NullableIn,
     Out,
     OptionalOut,
     InOut,
     NullableInOut,
+    InputBuffer {
+        count_param: usize,
+        actual_length_param: Option<usize>,
+    },
+    InputStringArray {
+        count_param: usize,
+    },
+    CallerOutputBuffer {
+        capacity_param: usize,
+        actual_length_param: Option<usize>,
+    },
+    EnumeratorNextBuffer {
+        capacity_param: usize,
+        fetched_param: usize,
+    },
+    CoTaskMemOutputBuffer {
+        count_param: usize,
+    },
 }
 
-impl SigParamDir {
-    const fn is_output(self) -> bool {
-        matches!(
-            self,
-            Self::Out | Self::OptionalOut | Self::InOut | Self::NullableInOut
-        )
-    }
+#[derive(Clone, Copy)]
+enum SigReturnMeta {
+    HResult,
+    SemanticHResult,
+    EnumeratorNextHResult,
+    Void,
+    Direct(PyOutputContract),
 }
 
 #[derive(Clone)]
-enum SigReturnConv {
-    HResult,
-    SemanticHResult,
-    Void,
-    Direct(dynwinrt::com::Type, PyOutputContract),
+struct MethodContractMeta {
+    output_contracts: Arc<[PyOutputContract]>,
+    input_requires_exclusive: Arc<[bool]>,
+}
+
+impl Default for MethodContractMeta {
+    fn default() -> Self {
+        Self {
+            output_contracts: Arc::from([]),
+            input_requires_exclusive: Arc::from([]),
+        }
+    }
 }
 
 #[pyclass(frozen, from_py_object, module = "dynwinrt.com.unsafe")]
 #[derive(Clone)]
 pub struct DynComMethodSig {
-    params: Vec<(SigParamDir, dynwinrt::com::Type, PyOutputContract)>,
-    return_conv: SigReturnConv,
+    native: dynwinrt::com::MethodSignature,
+    params: Vec<(SigParamKind, PyOutputContract)>,
+    return_meta: SigReturnMeta,
 }
 
 impl DynComMethodSig {
     fn to_native_signature(&self) -> dynwinrt::com::MethodSignature {
-        let mut sig = dynwinrt::com::MethodSignature::new(&TABLE);
-        for (dir, typ, _) in &self.params {
-            sig = match dir {
-                SigParamDir::In => sig.add_in(typ.clone()),
-                SigParamDir::NullableIn => sig.add_nullable_in(typ.clone()),
-                SigParamDir::Out => sig.add_out(typ.clone()),
-                SigParamDir::OptionalOut => sig.add_optional_out(typ.clone()),
-                SigParamDir::InOut => sig.add_in_out(typ.clone()),
-                SigParamDir::NullableInOut => sig.add_nullable_in_out(typ.clone()),
-            };
-        }
-        match &self.return_conv {
-            SigReturnConv::HResult => sig,
-            SigReturnConv::SemanticHResult => sig.preserve_hresult(),
-            SigReturnConv::Void => sig.returns_void(),
-            SigReturnConv::Direct(typ, _) => sig.returns(typ.clone()),
-        }
+        self.native.clone()
     }
 
-    fn output_contracts(&self) -> Arc<[PyOutputContract]> {
-        let mut contracts = Vec::new();
-        match &self.return_conv {
-            SigReturnConv::HResult | SigReturnConv::Void => {}
-            SigReturnConv::SemanticHResult => contracts.push(PyOutputContract::Default),
-            SigReturnConv::Direct(_, contract) => contracts.push(*contract),
-        }
-        for (dir, _, contract) in &self.params {
-            if dir.is_output() {
-                contracts.push(*contract);
+    fn contract_meta(&self) -> MethodContractMeta {
+        let mut hidden_inputs = BTreeSet::new();
+        let mut hidden_outputs = BTreeSet::new();
+        let mut input_actual_outputs = BTreeSet::new();
+
+        for (kind, _) in &self.params {
+            match *kind {
+                SigParamKind::InputBuffer {
+                    count_param,
+                    actual_length_param,
+                } => {
+                    hidden_inputs.insert(count_param);
+                    if let Some(actual) = actual_length_param {
+                        input_actual_outputs.insert(actual);
+                    }
+                }
+                SigParamKind::InputStringArray { count_param } => {
+                    hidden_inputs.insert(count_param);
+                }
+                SigParamKind::CallerOutputBuffer {
+                    capacity_param,
+                    actual_length_param,
+                } => {
+                    hidden_inputs.insert(capacity_param);
+                    if let Some(actual) = actual_length_param {
+                        hidden_outputs.insert(actual);
+                    }
+                }
+                SigParamKind::EnumeratorNextBuffer {
+                    capacity_param,
+                    fetched_param,
+                } => {
+                    hidden_inputs.insert(capacity_param);
+                    hidden_outputs.insert(fetched_param);
+                }
+                SigParamKind::CoTaskMemOutputBuffer { count_param } => {
+                    hidden_outputs.insert(count_param);
+                }
+                _ => {}
             }
         }
-        contracts.into()
+        for idx in input_actual_outputs {
+            hidden_outputs.remove(&idx);
+        }
+
+        let mut output_contracts = Vec::new();
+        match self.return_meta {
+            SigReturnMeta::HResult | SigReturnMeta::Void => {}
+            SigReturnMeta::SemanticHResult | SigReturnMeta::EnumeratorNextHResult => {
+                output_contracts.push(PyOutputContract::Default);
+            }
+            SigReturnMeta::Direct(contract) => output_contracts.push(contract),
+        }
+
+        let mut input_requires_exclusive = Vec::new();
+        for (idx, (kind, contract)) in self.params.iter().enumerate() {
+            match kind {
+                SigParamKind::In | SigParamKind::NullableIn | SigParamKind::OptionalOut => {
+                    if !hidden_inputs.contains(&idx) {
+                        input_requires_exclusive.push(false);
+                    }
+                }
+                SigParamKind::InOut | SigParamKind::NullableInOut => {
+                    if !hidden_inputs.contains(&idx) {
+                        input_requires_exclusive.push(true);
+                    }
+                }
+                SigParamKind::InputBuffer { .. } | SigParamKind::InputStringArray { .. } => {
+                    input_requires_exclusive.push(false);
+                }
+                SigParamKind::CallerOutputBuffer { .. }
+                | SigParamKind::EnumeratorNextBuffer { .. } => {
+                    input_requires_exclusive.push(true);
+                }
+                SigParamKind::Out | SigParamKind::CoTaskMemOutputBuffer { .. } => {}
+            }
+
+            match kind {
+                SigParamKind::CallerOutputBuffer { .. }
+                | SigParamKind::EnumeratorNextBuffer { .. }
+                | SigParamKind::CoTaskMemOutputBuffer { .. } => {
+                    output_contracts.push(PyOutputContract::Default);
+                }
+                SigParamKind::Out
+                | SigParamKind::OptionalOut
+                | SigParamKind::InOut
+                | SigParamKind::NullableInOut
+                    if !hidden_outputs.contains(&idx) =>
+                {
+                    output_contracts.push(*contract);
+                }
+                _ => {}
+            }
+        }
+
+        MethodContractMeta {
+            output_contracts: output_contracts.into(),
+            input_requires_exclusive: input_requires_exclusive.into(),
+        }
     }
 
-    fn push_param(&self, dir: SigParamDir, typ: &DynComType, context: &str) -> PyResult<Self> {
-        let native_typ = typ.require_param_type(context)?;
-        let mut next = self.clone();
-        next.params.push((dir, native_typ, typ.output_contract));
-        Ok(next)
+    #[cfg(test)]
+    fn output_contracts(&self) -> Arc<[PyOutputContract]> {
+        self.contract_meta().output_contracts
     }
 }
 
@@ -784,50 +1083,243 @@ impl DynComMethodSig {
     #[new]
     fn new() -> Self {
         Self {
+            native: dynwinrt::com::MethodSignature::new(&TABLE),
             params: Vec::new(),
-            return_conv: SigReturnConv::HResult,
+            return_meta: SigReturnMeta::HResult,
         }
     }
 
     fn add_in(&self, typ: &DynComType) -> PyResult<Self> {
-        self.push_param(SigParamDir::In, typ, "add_in()")
+        let native_typ = typ.require_param_type("add_in()")?;
+        let mut next = self.clone();
+        next.native = next.native.add_in(native_typ);
+        next.params.push((SigParamKind::In, typ.output_contract));
+        Ok(next)
     }
 
     fn add_nullable_in(&self, typ: &DynComType) -> PyResult<Self> {
-        self.push_param(SigParamDir::NullableIn, typ, "add_nullable_in()")
+        let native_typ = typ.require_param_type("add_nullable_in()")?;
+        let mut next = self.clone();
+        next.native = next.native.add_nullable_in(native_typ);
+        next.params
+            .push((SigParamKind::NullableIn, typ.output_contract));
+        Ok(next)
     }
 
     fn add_out(&self, typ: &DynComType) -> PyResult<Self> {
-        self.push_param(SigParamDir::Out, typ, "add_out()")
+        let native_typ = typ.require_param_type("add_out()")?;
+        let mut next = self.clone();
+        next.native = next.native.add_out(native_typ);
+        next.params.push((SigParamKind::Out, typ.output_contract));
+        Ok(next)
     }
 
     fn add_optional_out(&self, typ: &DynComType) -> PyResult<Self> {
-        self.push_param(SigParamDir::OptionalOut, typ, "add_optional_out()")
+        let native_typ = typ.require_param_type("add_optional_out()")?;
+        let mut next = self.clone();
+        next.native = next.native.add_optional_out(native_typ);
+        next.params
+            .push((SigParamKind::OptionalOut, typ.output_contract));
+        Ok(next)
     }
 
     fn add_in_out(&self, typ: &DynComType) -> PyResult<Self> {
-        self.push_param(SigParamDir::InOut, typ, "add_in_out()")
+        let native_typ = typ.require_param_type("add_in_out()")?;
+        let mut next = self.clone();
+        next.native = next.native.add_in_out(native_typ);
+        next.params.push((SigParamKind::InOut, typ.output_contract));
+        Ok(next)
     }
 
     fn add_nullable_in_out(&self, typ: &DynComType) -> PyResult<Self> {
-        self.push_param(SigParamDir::NullableInOut, typ, "add_nullable_in_out()")
+        let native_typ = typ.require_param_type("add_nullable_in_out()")?;
+        let mut next = self.clone();
+        next.native = next.native.add_nullable_in_out(native_typ);
+        next.params
+            .push((SigParamKind::NullableInOut, typ.output_contract));
+        Ok(next)
+    }
+
+    #[pyo3(signature = (element_type, count_param_index, actual_length_param_index=None, *, count_in_bytes=false))]
+    fn add_input_buffer(
+        &self,
+        element_type: &DynComType,
+        count_param_index: &Bound<'_, PyAny>,
+        actual_length_param_index: Option<&Bound<'_, PyAny>>,
+        count_in_bytes: bool,
+    ) -> PyResult<Self> {
+        let native_typ = element_type.require_param_type("add_input_buffer()")?;
+        let count_param = parse_usize(count_param_index, "count_param_index")?;
+        let actual_length_param = actual_length_param_index
+            .map(|v| parse_usize(v, "actual_length_param_index"))
+            .transpose()?;
+        let unit = if count_in_bytes {
+            dynwinrt::com::BufferCountUnit::Bytes
+        } else {
+            dynwinrt::com::BufferCountUnit::Elements
+        };
+        let mut next = self.clone();
+        next.native = next
+            .native
+            .add_input_buffer(native_typ, count_param, actual_length_param, unit)
+            .map_err(map_com_error)?;
+        next.params.push((
+            SigParamKind::InputBuffer {
+                count_param,
+                actual_length_param,
+            },
+            PyOutputContract::Default,
+        ));
+        Ok(next)
+    }
+
+    #[pyo3(signature = (count_param_index, *, wide=true))]
+    fn add_input_string_array(
+        &self,
+        count_param_index: &Bound<'_, PyAny>,
+        wide: bool,
+    ) -> PyResult<Self> {
+        let count_param = parse_usize(count_param_index, "count_param_index")?;
+        let encoding = if wide {
+            dynwinrt::com::StringEncoding::Utf16
+        } else {
+            dynwinrt::com::StringEncoding::Ansi
+        };
+        let mut next = self.clone();
+        next.native = next
+            .native
+            .add_input_string_array(encoding, count_param)
+            .map_err(map_com_error)?;
+        next.params.push((
+            SigParamKind::InputStringArray { count_param },
+            PyOutputContract::Default,
+        ));
+        Ok(next)
+    }
+
+    #[pyo3(signature = (element_type, capacity_param_index, actual_length_param_index=None, *, count_in_bytes=false, two_call=false))]
+    fn add_caller_output_buffer(
+        &self,
+        element_type: &DynComType,
+        capacity_param_index: &Bound<'_, PyAny>,
+        actual_length_param_index: Option<&Bound<'_, PyAny>>,
+        count_in_bytes: bool,
+        two_call: bool,
+    ) -> PyResult<Self> {
+        let native_typ = element_type.require_param_type("add_caller_output_buffer()")?;
+        let capacity_param = parse_usize(capacity_param_index, "capacity_param_index")?;
+        let actual_length_param = actual_length_param_index
+            .map(|v| parse_usize(v, "actual_length_param_index"))
+            .transpose()?;
+        let unit = if count_in_bytes {
+            dynwinrt::com::BufferCountUnit::Bytes
+        } else {
+            dynwinrt::com::BufferCountUnit::Elements
+        };
+        let mut next = self.clone();
+        next.native = next
+            .native
+            .add_caller_output_buffer(
+                native_typ,
+                capacity_param,
+                actual_length_param,
+                unit,
+                two_call,
+            )
+            .map_err(map_com_error)?;
+        next.params.push((
+            SigParamKind::CallerOutputBuffer {
+                capacity_param,
+                actual_length_param,
+            },
+            PyOutputContract::Default,
+        ));
+        Ok(next)
+    }
+
+    fn add_enumerator_next_buffer(
+        &self,
+        element_type: &DynComType,
+        capacity_param_index: &Bound<'_, PyAny>,
+        fetched_param_index: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let native_typ = element_type.require_param_type("add_enumerator_next_buffer()")?;
+        let capacity_param = parse_usize(capacity_param_index, "capacity_param_index")?;
+        let fetched_param = parse_usize(fetched_param_index, "fetched_param_index")?;
+        let mut next = self.clone();
+        next.native = next
+            .native
+            .add_enumerator_next_buffer(native_typ, capacity_param, fetched_param)
+            .map_err(map_com_error)?;
+        next.params.push((
+            SigParamKind::EnumeratorNextBuffer {
+                capacity_param,
+                fetched_param,
+            },
+            PyOutputContract::Default,
+        ));
+        Ok(next)
+    }
+
+    #[pyo3(signature = (element_type, count_param_index, *, count_in_bytes=false))]
+    fn add_co_task_mem_output_buffer(
+        &self,
+        element_type: &DynComType,
+        count_param_index: &Bound<'_, PyAny>,
+        count_in_bytes: bool,
+    ) -> PyResult<Self> {
+        let native_typ = element_type.require_param_type("add_co_task_mem_output_buffer()")?;
+        let count_param = parse_usize(count_param_index, "count_param_index")?;
+        let unit = if count_in_bytes {
+            dynwinrt::com::BufferCountUnit::Bytes
+        } else {
+            dynwinrt::com::BufferCountUnit::Elements
+        };
+        let mut next = self.clone();
+        next.native = next
+            .native
+            .add_callee_allocated_buffer(
+                native_typ,
+                count_param,
+                unit,
+                dynwinrt::com::BufferAllocator::CoTaskMem,
+            )
+            .map_err(map_com_error)?;
+        next.params.push((
+            SigParamKind::CoTaskMemOutputBuffer { count_param },
+            PyOutputContract::Default,
+        ));
+        Ok(next)
     }
 
     fn hresult(&self) -> Self {
         let mut next = self.clone();
-        next.return_conv = SigReturnConv::HResult;
+        next.native = next.native.returns_hresult();
+        next.return_meta = SigReturnMeta::HResult;
         next
     }
 
     fn semantic_hresult(&self) -> Self {
         let mut next = self.clone();
-        next.return_conv = SigReturnConv::SemanticHResult;
+        next.native = next.native.preserve_hresult();
+        next.return_meta = SigReturnMeta::SemanticHResult;
+        next
+    }
+
+    #[pyo3(signature = (vtable_index = StrictUsizeArg::ENUMERATOR_NEXT_SLOT))]
+    fn enumerator_next_hresult(&self, vtable_index: StrictUsizeArg) -> Self {
+        let mut next = self.clone();
+        next.native = next
+            .native
+            .preserve_enumerator_next_hresult_at(vtable_index.0);
+        next.return_meta = SigReturnMeta::EnumeratorNextHResult;
         next
     }
 
     fn void_return(&self) -> Self {
         let mut next = self.clone();
-        next.return_conv = SigReturnConv::Void;
+        next.native = next.native.returns_void();
+        next.return_meta = SigReturnMeta::Void;
         next
     }
 
@@ -835,11 +1327,13 @@ impl DynComMethodSig {
         let mut next = self.clone();
         match &ret_type.inner {
             None => {
-                next.return_conv = SigReturnConv::Void;
+                next.native = next.native.returns_void();
+                next.return_meta = SigReturnMeta::Void;
                 Ok(next)
             }
             Some(typ) if ret_type.supports_direct_return => {
-                next.return_conv = SigReturnConv::Direct(typ.clone(), ret_type.output_contract);
+                next.native = next.native.returns(typ.clone());
+                next.return_meta = SigReturnMeta::Direct(ret_type.output_contract);
                 Ok(next)
             }
             Some(_) => Err(PyValueError::new_err(format!(
@@ -853,7 +1347,7 @@ impl DynComMethodSig {
 #[pyclass(frozen, module = "dynwinrt.com.unsafe")]
 pub struct DynComInterface {
     inner: dynwinrt::com::Interface,
-    output_contracts: Arc<RwLock<BTreeMap<usize, Arc<[PyOutputContract]>>>>,
+    method_meta: Arc<RwLock<BTreeMap<usize, MethodContractMeta>>>,
 }
 
 #[pymethods]
@@ -869,7 +1363,7 @@ impl DynComInterface {
         };
         Ok(Self {
             inner: dynwinrt::com::register_interface(&TABLE, &name, guid, base),
-            output_contracts: Arc::new(RwLock::new(BTreeMap::new())),
+            method_meta: Arc::new(RwLock::new(BTreeMap::new())),
         })
     }
 
@@ -883,7 +1377,7 @@ impl DynComInterface {
                 guid,
                 dynwinrt::com::InterfaceBase::IUnknown,
             ),
-            output_contracts: Arc::new(RwLock::new(BTreeMap::new())),
+            method_meta: Arc::new(RwLock::new(BTreeMap::new())),
         })
     }
 
@@ -897,7 +1391,7 @@ impl DynComInterface {
                 guid,
                 dynwinrt::com::InterfaceBase::IInspectable,
             ),
-            output_contracts: Arc::new(RwLock::new(BTreeMap::new())),
+            method_meta: Arc::new(RwLock::new(BTreeMap::new())),
         })
     }
 
@@ -917,10 +1411,10 @@ impl DynComInterface {
             .inner
             .clone()
             .add_base_interface(guid)
-            .map_err(map_dynwinrt_error)?;
+            .map_err(map_com_error)?;
         Ok(Self {
             inner,
-            output_contracts: Arc::clone(&self.output_contracts),
+            method_meta: Arc::clone(&self.method_meta),
         })
     }
 
@@ -931,41 +1425,39 @@ impl DynComInterface {
         sig: &DynComMethodSig,
     ) -> PyResult<Self> {
         let slot = parse_usize(vtable_index, "vtable_index")?;
-        let contracts = sig.output_contracts();
-        let mut contracts_map = self
-            .output_contracts
+        let meta = sig.contract_meta();
+        let mut meta_map = self
+            .method_meta
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let inner = self
             .inner
             .clone()
             .add_method_at(slot, &name, sig.to_native_signature())
-            .map_err(map_dynwinrt_error)?;
-        contracts_map.insert(slot, contracts);
-        drop(contracts_map);
+            .map_err(map_com_error)?;
+        meta_map.insert(slot, meta);
+        drop(meta_map);
         Ok(Self {
             inner,
-            output_contracts: Arc::clone(&self.output_contracts),
+            method_meta: Arc::clone(&self.method_meta),
         })
     }
 
     fn method(&self, vtable_index: &Bound<'_, PyAny>) -> PyResult<DynComMethodHandle> {
         let slot = parse_usize(vtable_index, "vtable_index")?;
-        let contracts_map = self
-            .output_contracts
+        let meta_map = self
+            .method_meta
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let handle = self.inner.method(slot).ok_or_else(|| {
             PyRuntimeError::new_err(format!("No COM method at vtable index {slot}"))
         })?;
-        let contracts = contracts_map
-            .get(&slot)
-            .cloned()
-            .unwrap_or_else(|| Arc::from([]));
-        drop(contracts_map);
+        let meta = meta_map.get(&slot).cloned().unwrap_or_default();
+        drop(meta_map);
         Ok(DynComMethodHandle {
             inner: handle,
-            output_contracts: contracts,
+            output_contracts: meta.output_contracts,
+            input_requires_exclusive: meta.input_requires_exclusive,
         })
     }
 
@@ -982,6 +1474,28 @@ impl DynComInterface {
 pub struct DynComMethodHandle {
     inner: dynwinrt::com::MethodHandle,
     output_contracts: Arc<[PyOutputContract]>,
+    input_requires_exclusive: Arc<[bool]>,
+}
+
+/// Holds all pinned COM invocation inputs and leases so both normal completion
+/// and early argument-preparation errors drop `pinned_args` BEFORE `arg_pins`
+/// and `receiver_pin`, always while detached off the Python GIL.
+struct DetachedInvokeCleanup {
+    pinned_args: Vec<PinnedComArg>,
+    arg_pins: Vec<ComInvocationPin>,
+    receiver_pin: Option<ComInvocationPin>,
+}
+
+// Safety: holds only pure native COM/WinRT values and invocation leases; never
+// touches Python objects and is executed synchronously on the same OS thread.
+unsafe impl SameThreadNative for DetachedInvokeCleanup {}
+
+impl DetachedInvokeCleanup {
+    fn release(self) {
+        drop(self.pinned_args);
+        drop(self.arg_pins);
+        drop(self.receiver_pin);
+    }
 }
 
 impl DynComMethodHandle {
@@ -993,45 +1507,74 @@ impl DynComMethodHandle {
         operation: &str,
     ) -> PyResult<Vec<DynComValue>> {
         drain_foreign_com_drops(Some(py));
-        let (object, _receiver_pin) = receiver.get().pin_receiver(operation)?;
-        let mut native_args = Vec::new();
+        let (raw_obj, receiver_pin) = receiver.get().pin_receiver_raw(operation)?;
+        let mut pinned_args = Vec::new();
         let mut arg_pins = Vec::new();
-        if let Some(args) = args {
-            let seq = args.cast::<PySequence>().map_err(|_| {
-                PyTypeError::new_err(format!(
-                    "{operation} args must be a sequence of DynComValue"
-                ))
-            })?;
-            let len = seq.len()?;
-            native_args.reserve(len);
-            arg_pins.reserve(len);
-            for index in 0..len {
-                let item = seq.get_item(index)?;
-                let com_arg = item.cast::<DynComValue>().map_err(|_| {
+        let prepare_res: PyResult<()> = (|| {
+            if let Some(args) = args {
+                let seq = args.cast::<PySequence>().map_err(|_| {
                     PyTypeError::new_err(format!(
-                        "{operation} argument {index} must be a DynComValue, not {}",
-                        item.get_type()
-                            .name()
-                            .map_or_else(|_| "unknown".to_string(), |n| n.to_string())
+                        "{operation} args must be a sequence of DynComValue"
                     ))
                 })?;
-                let (native_val, pin) = com_arg.get().pin_argument(operation)?;
-                native_args.push(native_val);
-                arg_pins.push(pin);
+                let len = seq.len()?;
+                pinned_args.reserve(len);
+                arg_pins.reserve(len);
+                for index in 0..len {
+                    let item = seq.get_item(index)?;
+                    let com_arg = item.cast::<DynComValue>().map_err(|_| {
+                        PyTypeError::new_err(format!(
+                            "{operation} argument {index} must be a DynComValue, not {}",
+                            item.get_type()
+                                .name()
+                                .map_or_else(|_| "unknown".to_string(), |n| n.to_string())
+                        ))
+                    })?;
+                    let exclusive_hint = self
+                        .input_requires_exclusive
+                        .get(index)
+                        .copied()
+                        .unwrap_or(false);
+                    let (pinned_val, pin) = com_arg
+                        .get()
+                        .pin_argument_with_mode(operation, exclusive_hint)?;
+                    pinned_args.push(pinned_val);
+                    arg_pins.push(pin);
+                }
             }
+            Ok(())
+        })();
+        let cleanup = DetachedInvokeCleanup {
+            pinned_args,
+            arg_pins,
+            receiver_pin: Some(receiver_pin),
+        };
+        if let Err(err) = prepare_res {
+            detach_native(py, cleanup, DetachedInvokeCleanup::release);
+            return Err(err);
         }
         let method = &self.inner;
-        let args_slice = native_args.as_slice();
         let raw_results = detach_native(
             py,
-            (method, &object, args_slice),
-            move |(method, object, args_slice)| unsafe {
-                method.invoke_values_with_output_kinds(object.as_raw(), args_slice)
+            (method, RawComPtr(raw_obj), cleanup),
+            move |(method, raw_obj, mut cleanup)| {
+                let native_args: Vec<dynwinrt::com::Value> = cleanup
+                    .pinned_args
+                    .drain(..)
+                    .map(|arg| match arg {
+                        PinnedComArg::Owned(v) => v,
+                        PinnedComArg::Shared(arc) => arc.0.clone(),
+                    })
+                    .collect();
+                let res = unsafe {
+                    method.invoke_values_with_output_kinds(raw_obj.0, native_args.as_slice())
+                };
+                drop(native_args);
+                cleanup.release();
+                res
             },
         )
-        .map_err(map_dynwinrt_error)?;
-        drop(arg_pins);
-        drop(_receiver_pin);
+        .map_err(map_com_error)?;
         DynComValue::from_invoke_outputs(raw_results, &self.output_contracts)
     }
 }
@@ -1069,26 +1612,41 @@ impl DynComMethodHandle {
 // WinRT <-> Classic COM bridge helpers
 // ======================================================================
 
+fn clone_com_receiver_detached(
+    py: Python<'_>,
+    com_val: &Bound<'_, DynComValue>,
+    operation: &str,
+) -> PyResult<IUnknown> {
+    let (raw_ptr, pin) = com_val.get().pin_receiver_raw(operation)?;
+    detach_native(py, (RawComPtr(raw_ptr), pin), |(ptr, pin)| {
+        let res = (|| {
+            let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }
+                .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
+            Ok::<IUnknown, windows::core::Error>(borrowed.clone())
+        })();
+        drop(pin);
+        res
+    })
+    .map_err(map_com_windows_error)
+}
+
 fn extract_iunknown_from_any(
+    py: Python<'_>,
     value: &Bound<'_, PyAny>,
     operation: &str,
-) -> PyResult<(IUnknown, Option<crate::com_value::ComInvocationPin>)> {
+) -> PyResult<IUnknown> {
     if let Ok(com_val) = value.cast::<DynComValue>() {
-        let (unk, pin) = com_val.get().pin_receiver(operation)?;
-        return Ok((unk, Some(pin)));
+        return clone_com_receiver_detached(py, com_val, operation);
     }
     if let Ok(winrt_val) = value.cast::<DynWinRTValue>() {
-        let unk = winrt_val.get().extract_com_iunknown(operation)?;
-        return Ok((unk, None));
+        return winrt_val.get().extract_com_iunknown(operation);
     }
     if let Some(inner) = value.getattr_opt("_obj")? {
         if let Ok(com_val) = inner.cast::<DynComValue>() {
-            let (unk, pin) = com_val.get().pin_receiver(operation)?;
-            return Ok((unk, Some(pin)));
+            return clone_com_receiver_detached(py, com_val, operation);
         }
         if let Ok(winrt_val) = inner.cast::<DynWinRTValue>() {
-            let unk = winrt_val.get().extract_com_iunknown(operation)?;
-            return Ok((unk, None));
+            return winrt_val.get().extract_com_iunknown(operation);
         }
     }
     Err(PyTypeError::new_err(format!(
@@ -1166,11 +1724,6 @@ struct ComCapsuleContext {
 // route back to the owning thread via foreign_drops.
 unsafe impl Send for ComCapsuleContext {}
 unsafe impl Sync for ComCapsuleContext {}
-
-struct RawComPtr(*mut c_void);
-
-// Safety: only passed synchronously on the same OS thread through detach_native.
-unsafe impl SameThreadNative for RawComPtr {}
 
 fn track_capsule_if_in_apartment(ctx: &Arc<ComCapsuleContext>) -> bool {
     if total_managed_apartment_depth() == 0 {
@@ -1262,7 +1815,15 @@ fn drain_com_apartment_capsules(py: Python<'_>) -> PyResult<bool> {
             // C-API / ctypes callers cannot retrieve a dangling IUnknown*. Do NOT
             // clear destructor or context here: under free-threaded CPython,
             // capsule_dealloc may already be entering com_capsule_destructor, which
-            // synchronizes on CAPSULE_REGISTRY -> ctx.inner and reclaims the Arc.
+            // synchronizes on CAPSULE_REGISTRY -> ctx.inner and reclaims the Arc
+            // (and keeps `_owned_name` valid until deallocation).
+            //
+            // Free-threaded caveat (CPython 3.14t/3.15t): CPython's
+            // PyCapsule_SetPointer / PyCapsule_SetName write the PyCapsule header
+            // fields non-atomically without an internal lock. All dynwinrt.com
+            // callers serialize header inspection and mutation under
+            // CAPSULE_REGISTRY; external C-API callers must not concurrently read
+            // a capsule while it is being drained or adopted.
             if guard.capsule_obj != 0 {
                 let cap_ptr = guard.capsule_obj as *mut ffi::PyObject;
                 unsafe {
@@ -1417,24 +1978,31 @@ fn validate_capsule_name_str(name: &str) -> PyResult<&str> {
     Ok(name)
 }
 
-fn mark_capsule_consumed_unlocked(
+/// Mark a `dynwinrt.com`-created PyCapsule as consumed without detaching its
+/// `ComCapsuleContext` or `com_capsule_destructor`. Retaining the context until
+/// `capsule_dealloc` satisfies CPython's requirement that any custom capsule
+/// name buffer (`_owned_name`) outlives the capsule object and prevents UAFs
+/// against cached `PyCapsule_GetName()` pointers or concurrent `repr(cap)` on
+/// free-threaded builds.
+fn mark_our_capsule_consumed_unlocked(
     py: Python<'_>,
     capsule_ptr: *mut ffi::PyObject,
-    reclaim_our_ctx: bool,
-) -> PyResult<Option<Arc<ComCapsuleContext>>> {
-    let reclaimed = if reclaim_our_ctx {
-        let ctx_ptr = unsafe { ffi::PyCapsule_GetContext(capsule_ptr) };
-        if !ctx_ptr.is_null() {
-            if unsafe { ffi::PyCapsule_SetContext(capsule_ptr, std::ptr::null_mut()) } != 0 {
-                return Err(PyErr::fetch(py));
-            }
-            Some(unsafe { Arc::from_raw(ctx_ptr.cast::<ComCapsuleContext>()) })
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+) -> PyResult<()> {
+    if unsafe { ffi::PyCapsule_SetPointer(capsule_ptr, consumed_sentinel_ptr()) } != 0 {
+        return Err(PyErr::fetch(py));
+    }
+    if unsafe { ffi::PyCapsule_SetName(capsule_ptr, ADOPTED_CAPSULE_NAME_CSTR.as_ptr()) } != 0 {
+        return Err(PyErr::fetch(py));
+    }
+    Ok(())
+}
+
+/// Mark a foreign PyCapsule as consumed, clearing its destructor so the
+/// original producer cannot double-release the adopted COM interface.
+fn mark_foreign_capsule_consumed_unlocked(
+    py: Python<'_>,
+    capsule_ptr: *mut ffi::PyObject,
+) -> PyResult<()> {
     if unsafe { ffi::PyCapsule_SetPointer(capsule_ptr, consumed_sentinel_ptr()) } != 0 {
         return Err(PyErr::fetch(py));
     }
@@ -1444,7 +2012,7 @@ fn mark_capsule_consumed_unlocked(
     if unsafe { ffi::PyCapsule_SetDestructor(capsule_ptr, None) } != 0 {
         return Err(PyErr::fetch(py));
     }
-    Ok(reclaimed)
+    Ok(())
 }
 
 #[pyfunction]
@@ -1457,7 +2025,7 @@ fn to_capsule<'py>(
     drain_foreign_com_drops(Some(py));
     let name_str = validate_capsule_name_str(name)?;
     let owner = ComOwner::require_initialized()?;
-    let (unk, _pin) = extract_iunknown_from_any(value, "to_capsule()")?;
+    let unk = extract_iunknown_from_any(py, value, "to_capsule()")?;
     let owned_name = if name_str == DEFAULT_CAPSULE_NAME {
         None
     } else {
@@ -1756,8 +2324,8 @@ fn from_capsule(
             raw_ptr,
             mut guard,
         } => {
-            let mut finalize_our_adoption = || -> PyResult<Option<Arc<ComCapsuleContext>>> {
-                let (reclaimed, was_tracked) = {
+            let mut finalize_our_adoption = || -> PyResult<()> {
+                let was_tracked = {
                     let _reg = CAPSULE_REGISTRY
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1769,14 +2337,14 @@ fn from_capsule(
                     inner.raw_unk = 0;
                     inner.capsule_obj = 0;
                     let was_tracked = std::mem::replace(&mut inner.tracked, false);
-                    let reclaimed = mark_capsule_consumed_unlocked(py, capsule.as_ptr(), true)?;
-                    (reclaimed, was_tracked)
+                    mark_our_capsule_consumed_unlocked(py, capsule.as_ptr())?;
+                    was_tracked
                 };
                 guard.disarm();
                 if was_tracked {
                     decrement_tracked_handle(&ctx.foreign_drops);
                 }
-                Ok(reclaimed)
+                Ok(())
             };
 
             if let Some(target_iid) = target_iid {
@@ -1784,22 +2352,25 @@ fn from_capsule(
                     let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }
                         .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
                     let mut out = std::ptr::null_mut();
-                    unsafe { borrowed.query(&target_iid, &mut out) }.ok()?;
+                    let hr = unsafe { borrowed.query(&target_iid, &mut out) };
+                    if hr.is_err() {
+                        return Err(dynwinrt::com::com_error_from_hresult(hr));
+                    }
                     if out.is_null() {
-                        return Err(windows::core::Error::from_hresult(E_NOINTERFACE));
+                        return Err(dynwinrt::com::com_error_from_hresult(E_NOINTERFACE));
                     }
                     Ok(unsafe { IUnknown::from_raw(out) })
                 })
-                .map_err(map_windows_error)?;
+                .map_err(map_com_windows_error)?;
                 if adopt {
-                    let _reclaimed = finalize_our_adoption()?;
+                    finalize_our_adoption()?;
                     detach_native(py, RawComPtr(raw_ptr), |ptr| {
                         drop(unsafe { IUnknown::from_raw(ptr.0) });
                     });
                 }
                 DynComValue::from_com_object(queried)
             } else if adopt {
-                let _reclaimed = finalize_our_adoption()?;
+                finalize_our_adoption()?;
                 let adopted = unsafe { IUnknown::from_raw(raw_ptr) };
                 DynComValue::from_com_object(adopted)
             } else {
@@ -1830,7 +2401,7 @@ fn from_capsule(
                         "PyCapsule has already been consumed or modified",
                     ));
                 }
-                let _ = mark_capsule_consumed_unlocked(py, capsule.as_ptr(), false)?;
+                mark_foreign_capsule_consumed_unlocked(py, capsule.as_ptr())?;
                 guard.release_locked(&mut reg);
                 Ok(())
             };
@@ -1840,13 +2411,16 @@ fn from_capsule(
                     let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }
                         .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
                     let mut out = std::ptr::null_mut();
-                    unsafe { borrowed.query(&target_iid, &mut out) }.ok()?;
+                    let hr = unsafe { borrowed.query(&target_iid, &mut out) };
+                    if hr.is_err() {
+                        return Err(dynwinrt::com::com_error_from_hresult(hr));
+                    }
                     if out.is_null() {
-                        return Err(windows::core::Error::from_hresult(E_NOINTERFACE));
+                        return Err(dynwinrt::com::com_error_from_hresult(E_NOINTERFACE));
                     }
                     Ok(unsafe { IUnknown::from_raw(out) })
                 })
-                .map_err(map_windows_error)?;
+                .map_err(map_com_windows_error)?;
                 if adopt {
                     consume_foreign()?;
                     detach_native(py, RawComPtr(raw_ptr), |ptr| {
@@ -1895,6 +2469,11 @@ pub(crate) fn register_com_submodule(parent: &Bound<'_, PyModule>) -> PyResult<(
 
     // Classes
     m.add_class::<ComApartment>()?;
+    m.add_class::<DynComNativeStruct>()?;
+    m.add_class::<DynComNativeStructArray>()?;
+    m.add_class::<DynComNativeUnion>()?;
+    m.add_class::<DynComOwnedHandle>()?;
+    m.add_class::<DynComAllocation>()?;
     m.add_class::<DynComType>()?;
     m.add_class::<DynComMethodSig>()?;
     m.add_class::<DynComInterface>()?;
@@ -1910,6 +2489,10 @@ pub(crate) fn register_com_submodule(parent: &Bound<'_, PyModule>) -> PyResult<(
     m.add_function(wrap_pyfunction!(create_error_info, &m)?)?;
     m.add_function(wrap_pyfunction!(get_error_info, &m)?)?;
     m.add_function(wrap_pyfunction!(set_error_info, &m)?)?;
+    m.add_function(wrap_pyfunction!(adopt_owned_handle, &m)?)?;
+    m.add_function(wrap_pyfunction!(malloc_alloc, &m)?)?;
+    m.add_function(wrap_pyfunction!(malloc_get_size, &m)?)?;
+    m.add_function(wrap_pyfunction!(malloc_realloc, &m)?)?;
     m.add_function(wrap_pyfunction!(from_winrt, &m)?)?;
     m.add_function(wrap_pyfunction!(to_winrt, &m)?)?;
     m.add_function(wrap_pyfunction!(to_capsule, &m)?)?;
@@ -2017,7 +2600,7 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let mut apt =
-                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::MultiThreaded)
+                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::SingleThreaded)
                     .expect("enter_com_apartment")
                     .into_explicit();
             let malloc = DynComValue::from_com_winrt_value(
@@ -2065,7 +2648,7 @@ mod tests {
                 iid,
                 dynwinrt::com::InterfaceBase::IUnknown,
             ),
-            output_contracts: Arc::new(RwLock::new(BTreeMap::new())),
+            method_meta: Arc::new(RwLock::new(BTreeMap::new())),
         });
 
         let barrier = Arc::new(std::sync::Barrier::new(4));
@@ -2077,18 +2660,21 @@ mod tests {
                 barrier.wait();
                 for slot in 3usize..67 {
                     loop {
-                        let contracts_map = iface
-                            .output_contracts
+                        let meta_map = iface
+                            .method_meta
                             .read()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         if iface.inner.method(slot).is_some() {
-                            let contracts = contracts_map
+                            let meta = meta_map
                                 .get(&slot)
                                 .expect("method handle must never be visible before its contracts");
-                            assert_eq!(&**contracts, &[PyOutputContract::CoTaskMemWideString]);
+                            assert_eq!(
+                                &*meta.output_contracts,
+                                &[PyOutputContract::CoTaskMemWideString]
+                            );
                             break;
                         }
-                        drop(contracts_map);
+                        drop(meta_map);
                         thread::yield_now();
                     }
                 }
@@ -2097,9 +2683,9 @@ mod tests {
 
         barrier.wait();
         for slot in 3usize..67 {
-            let contracts = sig.output_contracts();
-            let mut contracts_map = iface
-                .output_contracts
+            let meta = sig.contract_meta();
+            let mut meta_map = iface
+                .method_meta
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let _ = iface
@@ -2107,11 +2693,596 @@ mod tests {
                 .clone()
                 .add_method_at(slot, &format!("M{slot}"), sig.to_native_signature())
                 .expect("add_method_at");
-            contracts_map.insert(slot, contracts);
+            meta_map.insert(slot, meta);
         }
 
         for reader in readers {
             reader.join().expect("reader thread");
         }
+    }
+
+    #[test]
+    fn custom_named_capsule_keeps_owned_name_alive_until_dealloc() {
+        Python::initialize();
+        Python::attach(|py| {
+            let mut apt =
+                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::SingleThreaded)
+                    .expect("enter_com_apartment")
+                    .into_explicit();
+            let malloc = DynComValue::from_com_winrt_value(
+                dynwinrt::com::co_get_malloc().expect("co_get_malloc"),
+            )
+            .expect("from_com_winrt_value");
+            let py_malloc = Py::new(py, malloc).expect("Py::new");
+            let cap = to_capsule(py, py_malloc.bind(py).as_any(), "custom.Lifetime.Name")
+                .expect("to_capsule");
+
+            let (old_name_ptr, weak_ctx) = unsafe {
+                let name_ptr = ffi::PyCapsule_GetName(cap.as_ptr());
+                assert!(!name_ptr.is_null());
+                assert_eq!(
+                    CStr::from_ptr(name_ptr).to_str(),
+                    Ok("custom.Lifetime.Name")
+                );
+                let ctx_ptr = ffi::PyCapsule_GetContext(cap.as_ptr()).cast::<ComCapsuleContext>();
+                assert!(!ctx_ptr.is_null());
+                Arc::increment_strong_count(ctx_ptr);
+                let arc = Arc::from_raw(ctx_ptr);
+                (name_ptr, Arc::downgrade(&arc))
+            };
+            assert_eq!(weak_ctx.strong_count(), 1);
+
+            let adopted = from_capsule(py, &cap, None, "custom.Lifetime.Name", true)
+                .expect("adopt custom-named capsule");
+            // Context (and its `_owned_name: Option<CString>`) MUST remain alive
+            // until `cap` itself is deallocated.
+            assert_eq!(
+                weak_ctx.strong_count(),
+                1,
+                "ComCapsuleContext must outlive adoption until PyCapsule dealloc"
+            );
+            unsafe {
+                assert_eq!(
+                    CStr::from_ptr(old_name_ptr).to_str(),
+                    Ok("custom.Lifetime.Name"),
+                    "original custom capsule name CString must not be freed while capsule is alive"
+                );
+                let new_name = ffi::PyCapsule_GetName(cap.as_ptr());
+                assert_eq!(CStr::from_ptr(new_name), ADOPTED_CAPSULE_NAME_CSTR);
+            }
+            let repr = cap.repr().expect("repr(cap)").to_string();
+            assert!(repr.contains(ADOPTED_CAPSULE_NAME), "{repr}");
+
+            // Once `cap` itself drops, com_capsule_destructor reclaims the context cleanly.
+            drop(cap);
+            assert_eq!(
+                weak_ctx.strong_count(),
+                0,
+                "ComCapsuleContext must be reclaimed once PyCapsule is deallocated"
+            );
+
+            adopted.release_for_test(py).expect("release adopted");
+            py_malloc.borrow(py).release_for_test(py).expect("release");
+            apt.dispose().expect("dispose");
+        });
+    }
+
+    #[test]
+    fn com_apartment_close_and_shared_drain_reject_reentrancy_and_allow_cross_thread_repr() {
+        const CHILD_ENV: &str = "DYNWINRT_PY_TEST_COM_APT_REENTRANCY";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let status = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "com::tests::com_apartment_close_and_shared_drain_reject_reentrancy_and_allow_cross_thread_repr",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .status()
+                .expect("spawn child test process");
+            assert!(status.success(), "child process test failed: {status}");
+            return;
+        }
+
+        Python::initialize();
+        Python::attach(|py| {
+            // Register a minimal stub `dynwinrt.dynwinrt` module in this isolated
+            // child process so `drain_all_shared_apartment_owners` exercises both
+            // COM and WinRT teardown paths.
+            py.run(
+                c"
+import sys, types
+pkg = types.ModuleType('dynwinrt')
+sub = types.ModuleType('dynwinrt.dynwinrt')
+sub._reentrant_hook = None
+def _drain():
+    hook = sub._reentrant_hook
+    if hook is not None:
+        sub._reentrant_hook = None
+        hook()
+    return False
+sub._dynwinrt_drain_apartment_owners = _drain
+pkg.dynwinrt = sub
+sys.modules['dynwinrt'] = pkg
+sys.modules['dynwinrt.dynwinrt'] = sub
+",
+                None,
+                None,
+            )
+            .expect("register test module");
+
+            let apt = ComApartment::new(ApartmentArg::MULTITHREADED).expect("ComApartment::new");
+            let py_apt = Py::new(py, apt).expect("Py::new");
+            let entered = ComApartment::__enter__(py_apt.clone_ref(py), py).expect("__enter__");
+
+            // Cross-thread repr must succeed without raising.
+            let apt_for_thread = entered.clone_ref(py);
+            let cross_repr = py.detach(move || {
+                thread::spawn(move || Python::attach(|py| apt_for_thread.borrow(py).__repr__()))
+                    .join()
+                    .expect("worker thread")
+            });
+            assert!(cross_repr.contains("ComApartment("), "{cross_repr}");
+            assert!(cross_repr.contains("active=true"), "{cross_repr}");
+
+            // Trigger REAL reentrancy during final teardown via the drain hook!
+            let locals = pyo3::types::PyDict::new(py);
+            locals.set_item("apt", entered.bind(py)).expect("set apt");
+            py.run(
+                c"
+import sys
+sub = sys.modules['dynwinrt.dynwinrt']
+sub._reentrant_hook = lambda _apt=apt: _apt.close()
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .expect("install reentrant hook");
+
+            let err = entered
+                .borrow(py)
+                .close(py)
+                .err()
+                .expect("reentrant close during drain must fail closed");
+            assert!(
+                err.is_instance_of::<PyRuntimeError>(py),
+                "expected RuntimeError, got {err}"
+            );
+            assert!(err.to_string().contains("reenter"), "{err}");
+
+            // Also verify direct drain_all_shared_apartment_owners reentrancy guard
+            // when entered directly (independent of ComApartmentState.closing).
+            py.run(
+                c"
+import sys
+sub = sys.modules['dynwinrt.dynwinrt']
+sub._reentrant_hook = None
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .expect("clear hook");
+
+            // After the reentrant attempt fails closed, the apartment remains
+            // active and closes cleanly once the hook is cleared.
+            assert!(entered.borrow(py).is_active());
+            entered.borrow(py).close(py).expect("clean close");
+            assert!(!entered.borrow(py).is_active());
+        });
+    }
+
+    #[test]
+    fn get_error_info_preserves_tls_when_thread_is_uninitialized() {
+        const CHILD_ENV: &str = "DYNWINRT_PY_TEST_COM_UNINIT_ERROR_INFO";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let status = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "com::tests::get_error_info_preserves_tls_when_thread_is_uninitialized",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .status()
+                .expect("spawn child test process");
+            assert!(status.success(), "child process test failed: {status}");
+            return;
+        }
+
+        Python::initialize();
+        Python::attach(|py| {
+            // Fresh process with no COM initialization: oleaut32!CreateErrorInfo /
+            // SetErrorInfo succeed without CoInitializeEx.
+            assert_eq!(
+                current_apartment_category(),
+                ApartmentCategory::Uninitialized
+            );
+            let created = dynwinrt::com::create_error_info().expect("native create_error_info");
+            dynwinrt::com::set_error_info(Some(&created)).expect("native set_error_info");
+
+            // Python wrappers must reject uninitialized threads BEFORE calling GetErrorInfo(0).
+            let err = get_error_info(py)
+                .err()
+                .expect("get_error_info must fail uninitialized");
+            assert!(err.is_instance_of::<pyo3::exceptions::PyOSError>(py));
+            assert!(co_get_malloc(py).is_err());
+            assert!(create_error_info(py).is_err());
+
+            // Verify TLS IErrorInfo was NOT popped by the failed get_error_info() call!
+            let mut apt =
+                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::MultiThreaded)
+                    .expect("enter_com_apartment")
+                    .into_explicit();
+            let preserved = get_error_info(py)
+                .expect("get_error_info after init")
+                .expect("TLS IErrorInfo must still be present");
+            preserved.release_for_test(py).expect("release");
+            drop(created);
+            apt.dispose().expect("dispose");
+        });
+    }
+
+    #[test]
+    fn method_sig_buffer_contracts_match_core_result_counts() {
+        Python::initialize();
+        Python::attach(|py| {
+            let p0 = pyo3::types::PyInt::new(py, 0usize);
+            let p1 = pyo3::types::PyInt::new(py, 1usize);
+            let p2 = pyo3::types::PyInt::new(py, 2usize);
+            let slot3 = pyo3::types::PyInt::new(py, 3usize);
+
+            // 1. ISequentialStream::Write(pv: InputBuffer(u8, 1, Some(2), bytes), cb: u32, pcbWritten: Out u32)
+            let write_sig = DynComMethodSig::new()
+                .add_input_buffer(&DynComType::u8(), p1.as_any(), Some(p2.as_any()), true)
+                .unwrap()
+                .add_in(&DynComType::u32())
+                .unwrap()
+                .add_out(&DynComType::u32())
+                .unwrap();
+            let write_iface = DynComInterface::register_iunknown(
+                "Test.IStreamWrite".to_owned(),
+                pyo3::types::PyString::new(py, "0c733a30-2a1c-11ce-ade5-00aa0044773d").as_any(),
+            )
+            .unwrap()
+            .add_method_at(slot3.as_any(), "Write".to_owned(), &write_sig)
+            .unwrap();
+            let write_handle = write_iface.method(slot3.as_any()).unwrap();
+            assert_eq!(
+                write_handle.output_contracts.len(),
+                write_handle.inner.result_count()
+            );
+            assert_eq!(write_handle.output_contracts.len(), 1); // pcbWritten
+
+            // 2. ISequentialStream::Read(pv: CallerOutputBuffer(u8, 1, Some(2), bytes), cb: u32, pcbRead: Out u32)
+            let read_sig = DynComMethodSig::new()
+                .add_caller_output_buffer(
+                    &DynComType::u8(),
+                    p1.as_any(),
+                    Some(p2.as_any()),
+                    true,
+                    false,
+                )
+                .unwrap()
+                .add_in(&DynComType::u32())
+                .unwrap()
+                .add_out(&DynComType::u32())
+                .unwrap();
+            let read_iface = DynComInterface::register_iunknown(
+                "Test.IStreamRead".to_owned(),
+                pyo3::types::PyString::new(py, "0c733a30-2a1c-11ce-ade5-00aa0044773d").as_any(),
+            )
+            .unwrap()
+            .add_method_at(slot3.as_any(), "Read".to_owned(), &read_sig)
+            .unwrap();
+            let read_handle = read_iface.method(slot3.as_any()).unwrap();
+            assert_eq!(
+                read_handle.output_contracts.len(),
+                read_handle.inner.result_count()
+            );
+            assert_eq!(read_handle.output_contracts.len(), 1); // ComBufferValue (pcbRead hidden)
+
+            // 3. IEnumString::Next(celt: u32, rgelt: EnumeratorNextBuffer(co_task_mem_wide_string, 0, 2), pceltFetched: Out u32)
+            let enum_sig = DynComMethodSig::new()
+                .add_in(&DynComType::u32())
+                .unwrap()
+                .add_enumerator_next_buffer(
+                    &DynComType::co_task_mem_wide_string(),
+                    p0.as_any(),
+                    p2.as_any(),
+                )
+                .unwrap()
+                .add_out(&DynComType::u32())
+                .unwrap()
+                .enumerator_next_hresult(StrictUsizeArg::ENUMERATOR_NEXT_SLOT);
+            let enum_iface = DynComInterface::register_iunknown(
+                "Test.IEnumString".to_owned(),
+                pyo3::types::PyString::new(py, "00000101-0000-0000-c000-000000000046").as_any(),
+            )
+            .unwrap()
+            .add_method_at(slot3.as_any(), "Next".to_owned(), &enum_sig)
+            .unwrap();
+            let enum_handle = enum_iface.method(slot3.as_any()).unwrap();
+            assert_eq!(
+                enum_handle.output_contracts.len(),
+                enum_handle.inner.result_count()
+            );
+            assert_eq!(enum_handle.output_contracts.len(), 2); // HRESULT + ComBufferValue
+
+            // 4. CoTaskMem callee-allocated output buffer
+            let callee_sig = DynComMethodSig::new()
+                .add_co_task_mem_output_buffer(&DynComType::u32(), p1.as_any(), false)
+                .unwrap()
+                .add_out(&DynComType::u32())
+                .unwrap();
+            let callee_iface = DynComInterface::register_iunknown(
+                "Test.ICalleeBuf".to_owned(),
+                pyo3::types::PyString::new(py, "22222222-3333-4444-5555-666666666666").as_any(),
+            )
+            .unwrap()
+            .add_method_at(slot3.as_any(), "GetItems".to_owned(), &callee_sig)
+            .unwrap();
+            let callee_handle = callee_iface.method(slot3.as_any()).unwrap();
+            assert_eq!(
+                callee_handle.output_contracts.len(),
+                callee_handle.inner.result_count()
+            );
+            assert_eq!(callee_handle.output_contracts.len(), 1);
+        });
+    }
+
+    #[test]
+    fn native_sink_exercises_bstr_embedded_nul_hstring_two_call_and_ierrorinfo() {
+        Python::initialize();
+        Python::attach(|py| {
+            let mut apt =
+                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::SingleThreaded)
+                    .expect("enter_com_apartment")
+                    .into_explicit();
+
+            let iid_str = "6e391b92-b040-494f-a9c6-72bf1942d811";
+            let slot3 = pyo3::types::PyInt::new(py, 3usize);
+            let slot4 = pyo3::types::PyInt::new(py, 4usize);
+            let slot5 = pyo3::types::PyInt::new(py, 5usize);
+            let slot6 = pyo3::types::PyInt::new(py, 6usize);
+
+            // Slot 3: EchoBstr(In BSTR, Out BSTR, InOut BSTR) -> HRESULT
+            let bstr_sig = DynComMethodSig::new()
+                .add_in(&DynComType::bstr(false))
+                .unwrap()
+                .add_out(&DynComType::bstr(false))
+                .unwrap()
+                .add_in_out(&DynComType::bstr(false))
+                .unwrap();
+            // Slot 4: EchoHString(In HSTRING, Out HSTRING) -> HRESULT
+            let hs_sig = DynComMethodSig::new()
+                .add_in(&DynComType::hstring())
+                .unwrap()
+                .add_out(&DynComType::hstring())
+                .unwrap();
+            // Slot 5: FailWithErrorInfo() -> E_ACCESSDENIED with TLS IErrorInfo
+            let fail_sig = DynComMethodSig::new();
+            // Slot 6: CalleeCoTaskMem(Out ptr, Out u32) -> HRESULT
+            let p1 = pyo3::types::PyInt::new(py, 1usize);
+            let ctm_sig = DynComMethodSig::new()
+                .add_co_task_mem_output_buffer(&DynComType::u32(), p1.as_any(), false)
+                .unwrap()
+                .add_out(&DynComType::u32())
+                .unwrap();
+
+            let iface = DynComInterface::register_iunknown(
+                "Test.IPyComPhase12Sink".to_owned(),
+                pyo3::types::PyString::new(py, iid_str).as_any(),
+            )
+            .unwrap()
+            .add_method_at(slot3.as_any(), "EchoBstr".to_owned(), &bstr_sig)
+            .unwrap()
+            .add_method_at(slot4.as_any(), "EchoHString".to_owned(), &hs_sig)
+            .unwrap()
+            .add_method_at(slot5.as_any(), "FailWithErrorInfo".to_owned(), &fail_sig)
+            .unwrap()
+            .add_method_at(slot6.as_any(), "CalleeCoTaskMem".to_owned(), &ctm_sig)
+            .unwrap();
+
+            let sink_unk = dynwinrt::com::create_sink(
+                &iface.inner,
+                Arc::new(|_iid, slot, args, _contract| match slot {
+                    3 => {
+                        let dynwinrt::com::Value::Bstr(in_bstr) = &args[0] else {
+                            panic!("expected BSTR in");
+                        };
+                        let dynwinrt::com::Value::Bstr(inout_bstr) = &args[1] else {
+                            panic!("expected BSTR inout");
+                        };
+                        assert_eq!(in_bstr.as_deref(), Some("a\0b"));
+                        assert_eq!(inout_bstr.as_deref(), Some("orig\0val"));
+                        dynwinrt::com::SinkCallbackResult::with_outputs(
+                            windows::core::HRESULT(0),
+                            vec![
+                                dynwinrt::com::Value::Bstr(dynwinrt::com::BstrValue::new(
+                                    "out\0bstr",
+                                )),
+                                dynwinrt::com::Value::Bstr(dynwinrt::com::BstrValue::new(
+                                    "replaced\0bstr",
+                                )),
+                            ],
+                        )
+                    }
+                    4 => {
+                        let dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::HString(hs)) =
+                            &args[0]
+                        else {
+                            panic!("expected HSTRING in");
+                        };
+                        assert_eq!(hs.to_string(), "hs\0in");
+                        dynwinrt::com::SinkCallbackResult::with_output(
+                            windows::core::HRESULT(0),
+                            dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::HString(
+                                windows::core::HSTRING::from("hs\0out"),
+                            )),
+                        )
+                    }
+                    5 => {
+                        let created = dynwinrt::com::create_error_info().unwrap();
+                        let creator: windows::Win32::System::Ole::ICreateErrorInfo =
+                            created.as_object().unwrap().cast().unwrap();
+                        let src: Vec<u16> =
+                            "DynWinRT.PyComSink".encode_utf16().chain(Some(0)).collect();
+                        let desc: Vec<u16> = "Detailed sink COM failure"
+                            .encode_utf16()
+                            .chain(Some(0))
+                            .collect();
+                        unsafe {
+                            creator
+                                .SetSource(windows::core::PCWSTR(src.as_ptr()))
+                                .unwrap();
+                            creator
+                                .SetDescription(windows::core::PCWSTR(desc.as_ptr()))
+                                .unwrap();
+                        }
+                        dynwinrt::com::set_error_info(Some(&created)).unwrap();
+                        dynwinrt::com::SinkCallbackResult::hresult(windows::core::HRESULT(
+                            0x80070005u32 as i32,
+                        ))
+                    }
+                    6 => {
+                        let bytes: Vec<u8> = [10u32, 20u32, 30u32]
+                            .into_iter()
+                            .flat_map(u32::to_ne_bytes)
+                            .collect();
+                        dynwinrt::com::SinkCallbackResult::with_output(
+                            windows::core::HRESULT(0),
+                            dynwinrt::com::Value::Buffer(
+                                dynwinrt::com::ComBufferValue::from_owned_bytes(bytes, 3),
+                            ),
+                        )
+                    }
+                    other => panic!("unexpected slot {other}"),
+                }),
+            )
+            .expect("create_sink");
+
+            let receiver = Py::new(py, DynComValue::from_com_object(sink_unk).unwrap()).unwrap();
+
+            // 1. BSTR with embedded NULs (In + Out + InOut replacement)
+            let bstr_in = Py::new(
+                py,
+                DynComValue::new_scalar(
+                    dynwinrt::com::Value::Bstr(dynwinrt::com::BstrValue::new("a\0b")),
+                    crate::com_value::ComValueKind::Bstr,
+                ),
+            )
+            .unwrap();
+            let bstr_inout = Py::new(
+                py,
+                DynComValue::new_scalar(
+                    dynwinrt::com::Value::Bstr(dynwinrt::com::BstrValue::new("orig\0val")),
+                    crate::com_value::ComValueKind::Bstr,
+                ),
+            )
+            .unwrap();
+            let bstr_args = pyo3::types::PyList::new(py, [bstr_in, bstr_inout]).unwrap();
+            let bstr_res = iface
+                .method(slot3.as_any())
+                .unwrap()
+                .invoke_all(py, receiver.bind(py), Some(bstr_args.as_any()))
+                .expect("EchoBstr");
+            assert_eq!(bstr_res.len(), 2);
+            let out_py = Py::new(py, bstr_res.into_iter().next().unwrap()).unwrap();
+            assert_eq!(
+                out_py
+                    .bind(py)
+                    .call_method0("to_bstr")
+                    .unwrap()
+                    .extract::<Option<String>>()
+                    .unwrap(),
+                Some("out\0bstr".to_owned())
+            );
+
+            // 2. HSTRING with embedded NUL (and confirm it cannot be projected as pointer)
+            let hs_in = Py::new(
+                py,
+                DynComValue::new_scalar(
+                    dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::HString(
+                        windows::core::HSTRING::from("hs\0in"),
+                    )),
+                    crate::com_value::ComValueKind::HString,
+                ),
+            )
+            .unwrap();
+            let hs_args = pyo3::types::PyList::new(py, [hs_in]).unwrap();
+            let hs_out = iface
+                .method(slot4.as_any())
+                .unwrap()
+                .invoke(py, receiver.bind(py), Some(hs_args.as_any()))
+                .expect("EchoHString")
+                .expect("HSTRING output");
+            let hs_py = Py::new(py, hs_out).unwrap();
+            assert_eq!(
+                hs_py
+                    .bind(py)
+                    .call_method0("to_str")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "hs\0out"
+            );
+            assert!(hs_py.bind(py).call_method0("to_pointer").is_err());
+            assert!(hs_py.bind(py).call_method0("to_handle").is_err());
+
+            // 3. Rich IErrorInfo propagation through DynComMethodHandle.invoke()
+            let err = iface
+                .method(slot5.as_any())
+                .unwrap()
+                .invoke(py, receiver.bind(py), None)
+                .err()
+                .expect("FailWithErrorInfo must raise OSError");
+            assert!(err.is_instance_of::<PyOSError>(py));
+            let winerror: i32 = err
+                .value(py)
+                .getattr("winerror")
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert_eq!(winerror, 0x80070005u32 as i32);
+            let msg = err.to_string();
+            assert!(msg.contains("DynWinRT.PyComSink"), "{msg}");
+            assert!(msg.contains("Detailed sink COM failure"), "{msg}");
+            assert!(get_error_info(py).unwrap().is_none());
+
+            // 4. Callee-allocated CoTaskMem output buffer
+            let ctm_out = iface
+                .method(slot6.as_any())
+                .unwrap()
+                .invoke(py, receiver.bind(py), None)
+                .expect("CalleeCoTaskMem")
+                .expect("buffer output");
+            let ctm_py = Py::new(py, ctm_out).unwrap();
+            assert_eq!(
+                ctm_py
+                    .bind(py)
+                    .call_method0("buffer_count")
+                    .unwrap()
+                    .extract::<usize>()
+                    .unwrap(),
+                3
+            );
+            let raw_bytes: Vec<u8> = ctm_py
+                .bind(py)
+                .call_method0("to_bytes")
+                .unwrap()
+                .extract()
+                .unwrap();
+            let ints: Vec<u32> = raw_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_ne_bytes(*c))
+                .collect();
+            assert_eq!(ints, vec![10, 20, 30]);
+
+            receiver.borrow(py).release_for_test(py).expect("release");
+            apt.dispose().expect("dispose");
+        });
     }
 }
