@@ -775,6 +775,39 @@ both `Object` auto-projection and unsealed base-class auto-downcasting while
 migrating legacy code that calls `.release()` directly on `Object` returns or
 relies on pre-W6-1 base-class `instanceof`.
 
+### Opt-In Tree-Shakable ESM & On-Demand Runtime-Class Registration
+
+For applications bundled with `esbuild`, Rollup, Vite, or Node SEA that want
+zero-config tree-shaking without custom post-generation pruning scripts, pass
+`--module-format esm` (and optionally `--runtime-classes on-demand`, which is
+the default when `--module-format esm` is selected):
+
+```bash
+dynwinrt-codegen generate \
+  --namespace Windows.Foundation --namespace Windows.Globalization \
+  --lang js --module-format esm --output ./generated
+```
+
+- **Default (`--module-format cjs --runtime-classes eager`)** is unchanged for
+  full backward compatibility.
+- **`--module-format esm`** emits pure ES modules (`"type": "module"`,
+  `"sideEffects": false`), direct static `export { ... } from './...js'`
+  re-exports in `index.js` (no `__lazy` Proxy wrappers or `require()` calls),
+  native `node:async_hooks` / `node:util` imports in `lifetime.js`, and
+  TypeScript declarations compatible with `moduleResolution: "NodeNext"` and
+  `"Bundler"` (`verbatimModuleSyntax: true`, `skipLibCheck: false`).
+- **`--runtime-classes on-demand`** removes all static `require()` / `import`
+  class thunks from `_runtime_classes.js` so unused generated classes are
+  completely tree-shaken out of bundles. Imported projectable classes
+  self-register on module evaluation, and `registerRuntimeClass` /
+  `registerRuntimeClasses([Button, Grid, TextBlock])` are re-exported from the
+  root barrel so apps can explicitly pre-register concrete subclasses expected
+  from dynamic `Object` or unsealed base-class returns without constructing them
+  directly.
+- Both flags apply to WinRT JavaScript generation (`--lang js`) and are
+  persisted in `.dynwinrt-js-types` so incremental runs fail closed rather than
+  mixing incompatible module formats or registration modes.
+
 ```ts
 import {
   Button,

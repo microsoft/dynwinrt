@@ -558,6 +558,14 @@ fn render_class_dts(
         out.push_str(&format!(
             "declare class {composable_ident} extends {members_ident} {{\n",
         ));
+        if let Some(ref reg) = class.runtime_class_registration {
+            out.push_str("    /** @internal */\n");
+            out.push_str("    static readonly _runtimeClassName: string;\n");
+            if !reg.ancestor_classes.is_empty() {
+                out.push_str("    /** @internal */\n");
+                out.push_str("    static readonly _ancestorRuntimeClasses: readonly string[];\n");
+            }
+        }
         render_members_dts(out, &class_level_members, &static_extras, false);
         for method in &composable.base_methods {
             out.push_str(&method.dts_signature);
@@ -596,6 +604,14 @@ fn render_class_dts(
     ));
     out.push_str("    /** @internal */\n");
     out.push_str("    readonly _obj: DynWinRtValue;\n");
+    if let Some(ref reg) = class.runtime_class_registration {
+        out.push_str("    /** @internal */\n");
+        out.push_str("    static readonly _runtimeClassName: string;\n");
+        if !reg.ancestor_classes.is_empty() {
+            out.push_str("    /** @internal */\n");
+            out.push_str("    static readonly _ancestorRuntimeClasses: readonly string[];\n");
+        }
+    }
 
     render_members_dts(out, &class.members, &extra_overloads, false);
 

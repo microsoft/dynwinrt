@@ -174,9 +174,7 @@ pub(super) fn inject_js_helpers(code: String, needs_unwrap: bool, flags_helper: 
         }
         cursor += line.len();
     }
-    let Some(insert_at) = last_import_end else {
-        return code;
-    };
+    let insert_at = last_import_end.unwrap_or_else(|| code.find('\n').map_or(0, |pos| pos + 1));
     let flags_code = if add_flags {
         format!(
             "const {flags_helper} = (value) => {{\n\

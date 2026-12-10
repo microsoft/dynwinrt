@@ -158,6 +158,37 @@ fn resolve_dependencies_for_lang_with_session(
     }
 }
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum CliModuleFormat {
+    Cjs,
+    Esm,
+}
+
+impl CliModuleFormat {
+    fn into_format(self) -> javascript::JavaScriptModuleFormat {
+        match self {
+            Self::Cjs => javascript::JavaScriptModuleFormat::Cjs,
+            Self::Esm => javascript::JavaScriptModuleFormat::Esm,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum CliRuntimeClassesMode {
+    Eager,
+    #[value(name = "on-demand")]
+    OnDemand,
+}
+
+impl CliRuntimeClassesMode {
+    fn into_mode(self) -> javascript::JavaScriptRuntimeClassesMode {
+        match self {
+            Self::Eager => javascript::JavaScriptRuntimeClassesMode::Eager,
+            Self::OnDemand => javascript::JavaScriptRuntimeClassesMode::OnDemand,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Print supported machine-readable capabilities, one per line.
@@ -324,6 +355,20 @@ enum Commands {
         /// (requires --lang js or --lang py). Transitional escape hatch for legacy callers.
         #[arg(long)]
         raw_object_returns: bool,
+
+        /// JavaScript module format for WinRT bindings (`cjs` default, or `esm` for pure
+        /// tree-shakable native ES modules with `"type": "module"` and `"sideEffects": false`).
+        /// Requires --lang js; defaults --runtime-classes to `on-demand` when set to `esm`.
+        #[arg(long = "module-format", value_enum, value_name = "FORMAT")]
+        module_format: Option<CliModuleFormat>,
+
+        /// Runtime-class auto-projection registration strategy for JavaScript WinRT bindings
+        /// (`eager` registers all generated projectable classes in `_runtime_classes.js`;
+        /// `on-demand` avoids static class references so bundlers can tree-shake unused classes,
+        /// self-registering imported classes and exporting `registerRuntimeClasses`).
+        /// Defaults to `eager` for `cjs` and `on-demand` for `esm`. Requires --lang js.
+        #[arg(long = "runtime-classes", value_enum, value_name = "MODE")]
+        runtime_classes: Option<CliRuntimeClassesMode>,
     },
 }
 
@@ -634,6 +679,8 @@ fn run() -> Result<(), String> {
             winappsdk_bootstrap_path,
             native_dll_path,
             raw_object_returns,
+            module_format,
+            runtime_classes,
         } => {
             if lang != "py" && (pyi || no_pyi) {
                 return Err("--pyi and --no-pyi require --lang py".into());
@@ -641,6 +688,25 @@ fn run() -> Result<(), String> {
             if lang != "py" && emit_wheel {
                 return Err("--emit-wheel requires --lang py".into());
             }
+            if lang != "js" && module_format.is_some() {
+                return Err("--module-format requires --lang js".into());
+            }
+            if lang != "js" && runtime_classes.is_some() {
+                return Err("--runtime-classes requires --lang js".into());
+            }
+            let effective_module_format = module_format
+                .map(CliModuleFormat::into_format)
+                .unwrap_or(javascript::JavaScriptModuleFormat::Cjs);
+            let effective_runtime_classes = runtime_classes
+                .map(CliRuntimeClassesMode::into_mode)
+                .unwrap_or(match effective_module_format {
+                    javascript::JavaScriptModuleFormat::Esm => {
+                        javascript::JavaScriptRuntimeClassesMode::OnDemand
+                    }
+                    javascript::JavaScriptModuleFormat::Cjs => {
+                        javascript::JavaScriptRuntimeClassesMode::Eager
+                    }
+                });
             if !matches!(lang.as_str(), "js" | "py") && raw_object_returns {
                 return Err("--raw-object-returns requires --lang js or --lang py".into());
             }
@@ -1221,6 +1287,49 @@ fn run() -> Result<(), String> {
                 );
             }
 
+            if lang == "js" {
+                if effective_module_format == javascript::JavaScriptModuleFormat::Esm {
+                    if has_com_selection || !win32_namespaces.is_empty() {
+                        return Err(
+                            "--module-format esm is currently supported only for WinRT JavaScript \
+                             bindings, not Classic COM or flat Win32 targets."
+                                .into(),
+                        );
+                    }
+                    if has_com_output_view(&output_view.scoped("com"))?
+                        || !win32_output::namespace_paths(&output_view)?.is_empty()
+                    {
+                        return Err(format!(
+                            "Cannot generate --module-format esm WinRT bindings into '{}' because \
+                             it already contains Classic COM or flat Win32 outputs. Clean the \
+                             output directory or choose a separate --output directory.",
+                            output_view.logical_root().display()
+                        ));
+                    }
+                }
+                if runtime_classes.is_some()
+                    && !has_winrt_selection
+                    && (has_com_selection || !win32_namespaces.is_empty())
+                {
+                    return Err(
+                        "--runtime-classes applies only to WinRT JavaScript bindings, not \
+                         Classic COM or flat Win32 targets."
+                            .into(),
+                    );
+                }
+                if (has_com_selection || !win32_namespaces.is_empty())
+                    && existing_javascript_module_format_view(&output_view)?
+                        == Some(javascript::JavaScriptModuleFormat::Esm)
+                {
+                    return Err(format!(
+                        "Cannot generate Classic COM or flat Win32 outputs into '{}' because \
+                         existing WinRT bindings there use --module-format esm. Use a separate \
+                         --output directory or regenerate the WinRT bindings with --module-format cjs.",
+                        output_view.logical_root().display()
+                    ));
+                }
+            }
+
             if !win32_namespaces.is_empty() {
                 win32_output::generate(
                     &output_view,
@@ -1593,6 +1702,8 @@ fn run() -> Result<(), String> {
                 &import_name,
                 pyi,
                 raw_object_returns,
+                effective_module_format,
+                effective_runtime_classes,
                 &doc_table,
                 &existing_python_identities,
             )?;
@@ -1797,6 +1908,8 @@ fn generate_for_types(
         runtime_import_name,
         pyi,
         false,
+        javascript::JavaScriptModuleFormat::Cjs,
+        javascript::JavaScriptRuntimeClassesMode::Eager,
         doc_table,
         existing_python_identities,
     )?;
@@ -1823,6 +1936,8 @@ fn generate_for_types_with_structs_session_view(
     runtime_import_name: &str,
     pyi: bool,
     raw_object_returns: bool,
+    module_format: javascript::JavaScriptModuleFormat,
+    runtime_classes_mode: javascript::JavaScriptRuntimeClassesMode,
     doc_table: &DocTable,
     existing_python_identities: &[python::PythonTypeIdentity],
 ) -> Result<GeneratedTypesSummary, String> {
@@ -1862,6 +1977,30 @@ fn generate_for_types_with_structs_session_view(
     } else {
         (JavaScriptTypeInventory::default(), BTreeMap::new())
     };
+    if lang != "py" && output.is_file(JAVASCRIPT_TYPE_INVENTORY) {
+        if previous_javascript_inventory.module_format != module_format {
+            return Err(format!(
+                "Existing JavaScript bindings in '{}' use --module-format {}, which conflicts \
+                 with requested --module-format {}. Pass --module-format {} to match the existing \
+                 output, or clean the output directory and regenerate.",
+                output.logical_root().display(),
+                previous_javascript_inventory.module_format.as_str(),
+                module_format.as_str(),
+                previous_javascript_inventory.module_format.as_str(),
+            ));
+        }
+        if previous_javascript_inventory.runtime_classes != runtime_classes_mode {
+            return Err(format!(
+                "Existing JavaScript bindings in '{}' use --runtime-classes {}, which conflicts \
+                 with requested --runtime-classes {}. Pass --runtime-classes {} to match the \
+                 existing output, or clean the output directory and regenerate.",
+                output.logical_root().display(),
+                previous_javascript_inventory.runtime_classes.as_str(),
+                runtime_classes_mode.as_str(),
+                previous_javascript_inventory.runtime_classes.as_str(),
+            ));
+        }
+    }
     let previous_javascript_records = previous_javascript_inventory.records;
 
     // Newly-merged dependency types haven't been doc-annotated yet. Apply doc table
@@ -1910,6 +2049,8 @@ fn generate_for_types_with_structs_session_view(
         context.configure_implementation_helpers(&merged_records);
         context.configure_runtime_classes(&merged_records);
         context.set_raw_object_returns(raw_object_returns);
+        context.set_module_format(module_format);
+        context.set_runtime_classes_mode(runtime_classes_mode);
         let projected_names = context
             .output_targets()
             .into_iter()
@@ -2289,12 +2430,19 @@ fn generate_for_types_with_structs_session_view(
                 &previous_javascript_records,
                 &current_javascript_records,
             )?;
-            write_javascript_type_inventory_view(output, &emitted_records)?;
+            write_javascript_type_inventory_view(
+                output,
+                &emitted_records,
+                module_format,
+                runtime_classes_mode,
+            )?;
             write_runtime_classes_module_view(output, context, &emitted_records)?;
             write_js_barrel_and_manifest_with_runtime_view(
                 output,
                 &mut plan,
                 context.runtime_import_name(),
+                module_format,
+                runtime_classes_mode,
             )?;
         }
     }
@@ -2498,7 +2646,46 @@ const JAVASCRIPT_TYPE_INVENTORY_VERSION: u32 = 1;
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct JavaScriptTypeInventory {
     version: u32,
+    #[serde(
+        default,
+        skip_serializing_if = "javascript::JavaScriptModuleFormat::is_default"
+    )]
+    module_format: javascript::JavaScriptModuleFormat,
+    #[serde(
+        default,
+        skip_serializing_if = "javascript::JavaScriptRuntimeClassesMode::is_default"
+    )]
+    runtime_classes: javascript::JavaScriptRuntimeClassesMode,
     records: Vec<javascript::JavaScriptTypeLayoutRecord>,
+}
+
+fn existing_javascript_module_format_view(
+    output: &OutputView<'_>,
+) -> Result<Option<javascript::JavaScriptModuleFormat>, String> {
+    if !output.is_file(JAVASCRIPT_TYPE_INVENTORY) {
+        return Ok(None);
+    }
+    let content = output
+        .read_to_string(JAVASCRIPT_TYPE_INVENTORY)
+        .map_err(|error| {
+            format!(
+                "Failed to read {}: {error}",
+                output.display_path(JAVASCRIPT_TYPE_INVENTORY).display()
+            )
+        })?;
+    let inventory = serde_json::from_str::<JavaScriptTypeInventory>(&content).map_err(|error| {
+        format!(
+            "Invalid JavaScript type inventory {}: {error}",
+            output.display_path(JAVASCRIPT_TYPE_INVENTORY).display()
+        )
+    })?;
+    if inventory.version != JAVASCRIPT_TYPE_INVENTORY_VERSION {
+        return Err(format!(
+            "Unsupported or invalid JavaScript type inventory in {}",
+            output.display_path(JAVASCRIPT_TYPE_INVENTORY).display()
+        ));
+    }
+    Ok(Some(inventory.module_format))
 }
 
 fn ensure_javascript_layout_inventory_view(output: &OutputView<'_>) -> Result<(), String> {
@@ -2546,6 +2733,7 @@ fn check_javascript_layout_inventory_view(output: &OutputView<'_>) -> Result<(),
                     | "lifetime.js"
                     | "lifetime.d.ts"
                     | "_runtime_classes.js"
+                    | "_runtime_classes.d.ts"
                     | "package.json"
             ) {
                 continue;
@@ -2827,7 +3015,11 @@ fn read_javascript_type_inventory_view(
         ));
     }
     validate_javascript_type_layout_records(&inventory.records, &[])?;
-    let cached_helpers = validate_javascript_inventory_files_view(output, &inventory.records)?;
+    let cached_helpers = validate_javascript_inventory_files_view(
+        output,
+        &inventory.records,
+        inventory.module_format,
+    )?;
     hydrate_legacy_javascript_helpers_view(output, &mut inventory.records)?;
     Ok((inventory, cached_helpers))
 }
@@ -2904,9 +3096,42 @@ fn hydrate_legacy_javascript_helpers_view(
     Ok(())
 }
 
+fn js_module_exports_implementation(
+    content: &str,
+    module_format: javascript::JavaScriptModuleFormat,
+    kind: javascript::JavaScriptTypeKind,
+    implementation_name: &str,
+) -> bool {
+    match module_format {
+        javascript::JavaScriptModuleFormat::Cjs => match kind {
+            javascript::JavaScriptTypeKind::Delegate => {
+                content.contains(&format!("exports.IID_{implementation_name} ="))
+            }
+            javascript::JavaScriptTypeKind::Struct => {
+                content.contains(&format!("exports.pack{implementation_name} ="))
+            }
+            _ => content.contains(&format!("exports.{implementation_name} =")),
+        },
+        javascript::JavaScriptModuleFormat::Esm => match kind {
+            javascript::JavaScriptTypeKind::Delegate => {
+                content.contains(&format!("export const IID_{implementation_name} ="))
+            }
+            javascript::JavaScriptTypeKind::Struct => {
+                content.contains(&format!("export function pack{implementation_name}("))
+            }
+            _ => {
+                content.contains(&format!("export class {implementation_name} "))
+                    || content.contains(&format!("export const {implementation_name} ="))
+                    || content.contains(&format!("export function {implementation_name}("))
+            }
+        },
+    }
+}
+
 fn validate_javascript_inventory_files_view(
     output: &OutputView<'_>,
     records: &[javascript::JavaScriptTypeLayoutRecord],
+    module_format: javascript::JavaScriptModuleFormat,
 ) -> Result<RetainedStructHelperCache, String> {
     let context = javascript::create_javascript_projection_context_with_records(
         records.iter().map(|record| record.identity.clone()),
@@ -3041,23 +3266,17 @@ fn validate_javascript_inventory_files_view(
         .iter()
         .map(|record| (&record.identity, record))
         .collect::<HashMap<_, _>>();
-    let expected_export_by_canonical: HashMap<&str, (&str, String)> = targets
-        .iter()
-        .map(|target| {
-            let record = records_by_identity[&target.identity];
-            let export = if target.identity.kind == javascript::JavaScriptTypeKind::Delegate {
-                format!("exports.IID_{} =", record.implementation_name)
-            } else if target.identity.kind == javascript::JavaScriptTypeKind::Struct {
-                format!("exports.pack{} =", record.implementation_name)
-            } else {
-                format!("exports.{} =", record.implementation_name)
-            };
-            (
-                target.canonical_module.as_str(),
-                (record.implementation_name.as_str(), export),
-            )
-        })
-        .collect();
+    let expected_export_by_canonical: HashMap<&str, (javascript::JavaScriptTypeKind, &str)> =
+        targets
+            .iter()
+            .map(|target| {
+                let record = records_by_identity[&target.identity];
+                (
+                    target.canonical_module.as_str(),
+                    (target.identity.kind, record.implementation_name.as_str()),
+                )
+            })
+            .collect();
 
     struct ScannedJsModule {
         canonical: String,
@@ -3089,7 +3308,9 @@ fn validate_javascript_inventory_files_view(
         }
         let export_present = expected_export_by_canonical
             .get(canonical.as_str())
-            .is_none_or(|(_, export)| content.contains(export.as_str()));
+            .is_none_or(|(kind, impl_name)| {
+                js_module_exports_implementation(&content, module_format, *kind, impl_name)
+            });
         let struct_helpers = generated_struct_helper_identities(&content);
         ScannedJsModule {
             canonical: canonical.clone(),
@@ -3162,8 +3383,8 @@ fn validate_javascript_inventory_files_view(
                     output.display_path(&js_rel).display()
                 )
             })?;
-            let (_, export) = &expected_export_by_canonical[target.canonical_module.as_str()];
-            if !js.contains(export.as_str()) {
+            let (kind, impl_name) = &expected_export_by_canonical[target.canonical_module.as_str()];
+            if !js_module_exports_implementation(&js, module_format, *kind, impl_name) {
                 return Err(format!(
                     "JavaScript type inventory implementation `{}` is missing from '{}'",
                     record.implementation_name,
@@ -3279,22 +3500,32 @@ fn write_retained_javascript_projected_aliases_view(
         })?;
         let implementation = &record.implementation_name;
         let new = &target.projected_name;
+        let module_format = context.module_format();
         if target.projected_name != record.implementation_name
             && record.identity.kind == javascript::JavaScriptTypeKind::Delegate
         {
-            if !js.contains(&format!("exports.IID_{implementation} =")) {
+            if !js_module_exports_implementation(
+                &js,
+                module_format,
+                javascript::JavaScriptTypeKind::Delegate,
+                implementation,
+            ) {
                 return Err(format!(
                     "Retained delegate module '{}' does not export IID_{implementation}",
                     output.display_path(&js_rel).display()
                 ));
             }
-            append(
-                &mut js,
-                format!(
+            let js_alias = match module_format {
+                javascript::JavaScriptModuleFormat::Cjs => format!(
                     "exports.IID_{new} = exports.IID_{implementation};\n\
                      exports.{new}_PARAM_TYPES = exports.{implementation}_PARAM_TYPES;\n"
                 ),
-            );
+                javascript::JavaScriptModuleFormat::Esm => format!(
+                    "export {{ IID_{implementation} as IID_{new}, \
+                     {implementation}_PARAM_TYPES as {new}_PARAM_TYPES }};\n"
+                ),
+            };
+            append(&mut js, js_alias);
             append(
                 &mut dts,
                 format!(
@@ -3306,20 +3537,30 @@ fn write_retained_javascript_projected_aliases_view(
         } else if target.projected_name != record.implementation_name
             && record.identity.kind == javascript::JavaScriptTypeKind::Struct
         {
-            if !js.contains(&format!("exports.pack{implementation} =")) {
+            if !js_module_exports_implementation(
+                &js,
+                module_format,
+                javascript::JavaScriptTypeKind::Struct,
+                implementation,
+            ) {
                 return Err(format!(
                     "Retained struct module '{}' does not export `pack{implementation}`",
                     output.display_path(&js_rel).display()
                 ));
             }
-            append(
-                &mut js,
-                format!(
+            let js_alias = match module_format {
+                javascript::JavaScriptModuleFormat::Cjs => format!(
                     "exports.pack{new} = exports.pack{implementation};\n\
                      exports.unpack{new} = exports.unpack{implementation};\n\
                      exports.{new}_Type = exports.{implementation}_Type;\n"
                 ),
-            );
+                javascript::JavaScriptModuleFormat::Esm => format!(
+                    "export {{ pack{implementation} as pack{new}, \
+                     unpack{implementation} as unpack{new}, \
+                     {implementation}_Type as {new}_Type }};\n"
+                ),
+            };
+            append(&mut js, js_alias);
             append(
                 &mut dts,
                 format!(
@@ -3330,29 +3571,54 @@ fn write_retained_javascript_projected_aliases_view(
                 ),
             );
         } else if target.projected_name != record.implementation_name {
-            if !js.contains(&format!("exports.{implementation} =")) {
+            if !js_module_exports_implementation(
+                &js,
+                module_format,
+                record.identity.kind,
+                implementation,
+            ) {
                 return Err(format!(
                     "Retained JavaScript module '{}' does not export `{implementation}`",
                     output.display_path(&js_rel).display()
                 ));
             }
             append(
-                &mut js,
-                format!("exports.{new} = exports.{implementation};\n"),
-            );
-            append(
                 &mut dts,
                 format!("export {{ {implementation} as {new} }};\n"),
             );
-            if js.contains(&format!("exports.IID_{implementation} =")) {
-                append(
-                    &mut js,
-                    format!("exports.IID_{new} = exports.IID_{implementation};\n"),
-                );
-                append(
-                    &mut dts,
-                    format!("export {{ IID_{implementation} as IID_{new} }};\n"),
-                );
+            match module_format {
+                javascript::JavaScriptModuleFormat::Cjs => {
+                    append(
+                        &mut js,
+                        format!("exports.{new} = exports.{implementation};\n"),
+                    );
+                    if js.contains(&format!("exports.IID_{implementation} =")) {
+                        append(
+                            &mut js,
+                            format!("exports.IID_{new} = exports.IID_{implementation};\n"),
+                        );
+                        append(
+                            &mut dts,
+                            format!("export {{ IID_{implementation} as IID_{new} }};\n"),
+                        );
+                    }
+                }
+                javascript::JavaScriptModuleFormat::Esm => {
+                    append(
+                        &mut js,
+                        format!("export {{ {implementation} as {new} }};\n"),
+                    );
+                    if js.contains(&format!("export const IID_{implementation} =")) {
+                        append(
+                            &mut js,
+                            format!("export {{ IID_{implementation} as IID_{new} }};\n"),
+                        );
+                        append(
+                            &mut dts,
+                            format!("export {{ IID_{implementation} as IID_{new} }};\n"),
+                        );
+                    }
+                }
             }
         }
         let previous_helpers_by_key: HashMap<&str, &javascript::ImplementationHelper> = record
@@ -3366,13 +3632,17 @@ fn write_retained_javascript_projected_aliases_view(
             };
             if helper.name != previous.implementation_name {
                 if helper.is_value_export() {
-                    append(
-                        &mut js,
-                        format!(
+                    let helper_alias = match module_format {
+                        javascript::JavaScriptModuleFormat::Cjs => format!(
                             "exports.{} = exports.{};\n",
                             helper.name, previous.implementation_name
                         ),
-                    );
+                        javascript::JavaScriptModuleFormat::Esm => format!(
+                            "export {{ {} as {} }};\n",
+                            previous.implementation_name, helper.name
+                        ),
+                    };
+                    append(&mut js, helper_alias);
                 }
                 append(
                     &mut dts,
@@ -3400,9 +3670,13 @@ fn write_retained_javascript_projected_aliases_view(
 fn write_javascript_type_inventory_view(
     output: &OutputView<'_>,
     records: &[javascript::JavaScriptTypeLayoutRecord],
+    module_format: javascript::JavaScriptModuleFormat,
+    runtime_classes: javascript::JavaScriptRuntimeClassesMode,
 ) -> Result<(), String> {
     let inventory = JavaScriptTypeInventory {
         version: JAVASCRIPT_TYPE_INVENTORY_VERSION,
+        module_format,
+        runtime_classes,
         records: records.to_vec(),
     };
     let content = serde_json::to_string_pretty(&inventory)
@@ -3505,7 +3779,10 @@ fn generated_struct_helper_identities(content: &str) -> Vec<(String, String)> {
     content
         .lines()
         .filter_map(|line| {
-            let declaration = line.trim_start().strip_prefix("const ")?;
+            let trimmed = line.trim_start();
+            let declaration = trimmed
+                .strip_prefix("export const ")
+                .or_else(|| trimmed.strip_prefix("const "))?;
             let (name, value) = declaration.split_once("_Type = DynWinRtType.structType('")?;
             let (identity, _) = value.split_once('\'')?;
             (!name.is_empty() && !identity.is_empty())
@@ -3663,10 +3940,16 @@ fn load_effective_generation_plan_view(
                 continue;
             }
             indexed_modules.insert(module.clone());
-            if module == "lifetime" {
-                let mut retained = GeneratedModule::retained("lifetime");
-                retained.public_exports.extend(names);
-                plan.insert(retained)?;
+            if module == "lifetime" || module == "_runtime_classes" {
+                let retained = plan
+                    .modules
+                    .entry(module.clone())
+                    .or_insert_with(|| GeneratedModule::retained(&module));
+                if type_only {
+                    retained.public_type_exports.extend(names);
+                } else {
+                    retained.public_exports.extend(names);
+                }
             } else if let Some(retained) = plan.modules.get_mut(&module) {
                 if type_only {
                     retained.public_type_exports.extend(names);
@@ -3892,27 +4175,47 @@ fn emit_javascript_projected_file(
                 projected.name
             )
         })?;
-    let mut js = render_js::render(&projected);
+    let module_format = context.module_format();
+    let mut js = render_js::render_with_format(&projected, module_format);
     let mut dts = render_dts::render(&projected);
     let lifetime = javascript::root_relative_module(&target.canonical_module, "lifetime");
-    js = js.replace(
-        "require('./lifetime.js')",
-        &format!("require('{lifetime}.js')"),
-    );
     let runtime_classes =
         javascript::root_relative_module(&target.canonical_module, "_runtime_classes");
-    js = js.replace(
-        "require('./_runtime_classes.js')",
-        &format!("require('{runtime_classes}.js')"),
-    );
+    match module_format {
+        javascript::JavaScriptModuleFormat::Cjs => {
+            js = js.replace(
+                "require('./lifetime.js')",
+                &format!("require('{lifetime}.js')"),
+            );
+            js = js.replace(
+                "require('./_runtime_classes.js')",
+                &format!("require('{runtime_classes}.js')"),
+            );
+        }
+        javascript::JavaScriptModuleFormat::Esm => {
+            js = js.replace("from './lifetime.js'", &format!("from '{lifetime}.js'"));
+            js = js.replace(
+                "from './_runtime_classes.js'",
+                &format!("from '{runtime_classes}.js'"),
+            );
+        }
+    }
     if target.collides {
         if target.identity.kind == javascript::JavaScriptTypeKind::Delegate {
-            js.push_str(&format!(
-                "exports.IID_{native} = exports.IID_{projected};\n\
-                 exports.{native}_PARAM_TYPES = exports.{projected}_PARAM_TYPES;\n",
-                native = target.identity.name,
-                projected = target.projected_name,
-            ));
+            match module_format {
+                javascript::JavaScriptModuleFormat::Cjs => js.push_str(&format!(
+                    "exports.IID_{native} = exports.IID_{projected};\n\
+                     exports.{native}_PARAM_TYPES = exports.{projected}_PARAM_TYPES;\n",
+                    native = target.identity.name,
+                    projected = target.projected_name,
+                )),
+                javascript::JavaScriptModuleFormat::Esm => js.push_str(&format!(
+                    "export {{ IID_{projected} as IID_{native}, \
+                     {projected}_PARAM_TYPES as {native}_PARAM_TYPES }};\n",
+                    native = target.identity.name,
+                    projected = target.projected_name,
+                )),
+            }
             dts.push_str(&format!(
                 "\nexport {{ IID_{projected} as IID_{native}, \
                  {projected}_PARAM_TYPES as {native}_PARAM_TYPES }};\n\
@@ -3921,13 +4224,22 @@ fn emit_javascript_projected_file(
                 native = target.identity.name,
             ));
         } else if target.identity.kind == javascript::JavaScriptTypeKind::Struct {
-            js.push_str(&format!(
-                "exports.pack{native} = exports.pack{projected};\n\
-                 exports.unpack{native} = exports.unpack{projected};\n\
-                 exports.{native}_Type = exports.{projected}_Type;\n",
-                native = target.identity.name,
-                projected = target.projected_name,
-            ));
+            match module_format {
+                javascript::JavaScriptModuleFormat::Cjs => js.push_str(&format!(
+                    "exports.pack{native} = exports.pack{projected};\n\
+                     exports.unpack{native} = exports.unpack{projected};\n\
+                     exports.{native}_Type = exports.{projected}_Type;\n",
+                    native = target.identity.name,
+                    projected = target.projected_name,
+                )),
+                javascript::JavaScriptModuleFormat::Esm => js.push_str(&format!(
+                    "export {{ pack{projected} as pack{native}, \
+                     unpack{projected} as unpack{native}, \
+                     {projected}_Type as {native}_Type }};\n",
+                    native = target.identity.name,
+                    projected = target.projected_name,
+                )),
+            }
             dts.push_str(&format!(
                 "\nexport {{ pack{projected} as pack{native}, \
                  unpack{projected} as unpack{native}, \
@@ -3937,20 +4249,46 @@ fn emit_javascript_projected_file(
                 native = target.identity.name,
             ));
         } else {
-            if js.contains(&format!("exports.{} =", target.projected_name)) {
-                js.push_str(&format!(
-                    "exports.{native} = {projected};\n",
-                    native = target.identity.name,
-                    projected = target.projected_name,
-                ));
+            if js_module_exports_implementation(
+                &js,
+                module_format,
+                target.identity.kind,
+                &target.projected_name,
+            ) {
+                match module_format {
+                    javascript::JavaScriptModuleFormat::Cjs => js.push_str(&format!(
+                        "exports.{native} = {projected};\n",
+                        native = target.identity.name,
+                        projected = target.projected_name,
+                    )),
+                    javascript::JavaScriptModuleFormat::Esm => js.push_str(&format!(
+                        "export {{ {projected} as {native} }};\n",
+                        native = target.identity.name,
+                        projected = target.projected_name,
+                    )),
+                }
             }
-            let projected_iid = format!("exports.IID_{} =", target.projected_name);
-            if js.contains(&projected_iid) {
-                js.push_str(&format!(
-                    "exports.IID_{native} = exports.IID_{projected};\n",
-                    native = target.identity.name,
-                    projected = target.projected_name,
-                ));
+            let has_projected_iid = match module_format {
+                javascript::JavaScriptModuleFormat::Cjs => {
+                    js.contains(&format!("exports.IID_{} =", target.projected_name))
+                }
+                javascript::JavaScriptModuleFormat::Esm => {
+                    js.contains(&format!("export const IID_{} =", target.projected_name))
+                }
+            };
+            if has_projected_iid {
+                match module_format {
+                    javascript::JavaScriptModuleFormat::Cjs => js.push_str(&format!(
+                        "exports.IID_{native} = exports.IID_{projected};\n",
+                        native = target.identity.name,
+                        projected = target.projected_name,
+                    )),
+                    javascript::JavaScriptModuleFormat::Esm => js.push_str(&format!(
+                        "export {{ IID_{projected} as IID_{native} }};\n",
+                        native = target.identity.name,
+                        projected = target.projected_name,
+                    )),
+                }
             }
             dts.push_str(&format!(
                 "\nexport {{ {projected} as {native} }};\n",
@@ -3968,11 +4306,18 @@ fn emit_javascript_projected_file(
     }
     for alias in &target.compatibility_aliases {
         if target.identity.kind == javascript::JavaScriptTypeKind::Delegate {
-            js.push_str(&format!(
-                "exports.IID_{alias} = exports.IID_{projected};\n\
-                 exports.{alias}_PARAM_TYPES = exports.{projected}_PARAM_TYPES;\n",
-                projected = target.projected_name,
-            ));
+            match module_format {
+                javascript::JavaScriptModuleFormat::Cjs => js.push_str(&format!(
+                    "exports.IID_{alias} = exports.IID_{projected};\n\
+                     exports.{alias}_PARAM_TYPES = exports.{projected}_PARAM_TYPES;\n",
+                    projected = target.projected_name,
+                )),
+                javascript::JavaScriptModuleFormat::Esm => js.push_str(&format!(
+                    "export {{ IID_{projected} as IID_{alias}, \
+                     {projected}_PARAM_TYPES as {alias}_PARAM_TYPES }};\n",
+                    projected = target.projected_name,
+                )),
+            }
             dts.push_str(&format!(
                 "\nexport {{ IID_{projected} as IID_{alias}, \
                  {projected}_PARAM_TYPES as {alias}_PARAM_TYPES }};\n\
@@ -3980,12 +4325,20 @@ fn emit_javascript_projected_file(
                 projected = target.projected_name,
             ));
         } else if target.identity.kind == javascript::JavaScriptTypeKind::Struct {
-            js.push_str(&format!(
-                "exports.pack{alias} = exports.pack{projected};\n\
-                 exports.unpack{alias} = exports.unpack{projected};\n\
-                 exports.{alias}_Type = exports.{projected}_Type;\n",
-                projected = target.projected_name,
-            ));
+            match module_format {
+                javascript::JavaScriptModuleFormat::Cjs => js.push_str(&format!(
+                    "exports.pack{alias} = exports.pack{projected};\n\
+                     exports.unpack{alias} = exports.unpack{projected};\n\
+                     exports.{alias}_Type = exports.{projected}_Type;\n",
+                    projected = target.projected_name,
+                )),
+                javascript::JavaScriptModuleFormat::Esm => js.push_str(&format!(
+                    "export {{ pack{projected} as pack{alias}, \
+                     unpack{projected} as unpack{alias}, \
+                     {projected}_Type as {alias}_Type }};\n",
+                    projected = target.projected_name,
+                )),
+            }
             dts.push_str(&format!(
                 "\nexport {{ pack{projected} as pack{alias}, \
                  unpack{projected} as unpack{alias}, \
@@ -3994,17 +4347,42 @@ fn emit_javascript_projected_file(
                 projected = target.projected_name,
             ));
         } else {
-            if js.contains(&format!("exports.{} =", target.projected_name)) {
-                js.push_str(&format!(
-                    "exports.{alias} = {projected};\n",
-                    projected = target.projected_name,
-                ));
+            if js_module_exports_implementation(
+                &js,
+                module_format,
+                target.identity.kind,
+                &target.projected_name,
+            ) {
+                match module_format {
+                    javascript::JavaScriptModuleFormat::Cjs => js.push_str(&format!(
+                        "exports.{alias} = {projected};\n",
+                        projected = target.projected_name,
+                    )),
+                    javascript::JavaScriptModuleFormat::Esm => js.push_str(&format!(
+                        "export {{ {projected} as {alias} }};\n",
+                        projected = target.projected_name,
+                    )),
+                }
             }
-            if js.contains(&format!("exports.IID_{} =", target.projected_name)) {
-                js.push_str(&format!(
-                    "exports.IID_{alias} = exports.IID_{projected};\n",
-                    projected = target.projected_name,
-                ));
+            let has_projected_iid = match module_format {
+                javascript::JavaScriptModuleFormat::Cjs => {
+                    js.contains(&format!("exports.IID_{} =", target.projected_name))
+                }
+                javascript::JavaScriptModuleFormat::Esm => {
+                    js.contains(&format!("export const IID_{} =", target.projected_name))
+                }
+            };
+            if has_projected_iid {
+                match module_format {
+                    javascript::JavaScriptModuleFormat::Cjs => js.push_str(&format!(
+                        "exports.IID_{alias} = exports.IID_{projected};\n",
+                        projected = target.projected_name,
+                    )),
+                    javascript::JavaScriptModuleFormat::Esm => js.push_str(&format!(
+                        "export {{ IID_{projected} as IID_{alias} }};\n",
+                        projected = target.projected_name,
+                    )),
+                }
             }
             dts.push_str(&format!(
                 "\nexport {{ {projected} as {alias} }};\n",
@@ -4507,15 +4885,26 @@ fn generate_js_files_with_structs_view(
         if emitted_class_names.contains(&class.name) {
             continue;
         }
-        let mut stub_js = format!(
-            "// Generated by dynwinrt-codegen \u{2014} do not edit\n\
-             // Placeholder for a class whose default interface has no IID in\n\
-             // the loaded winmd graph. Any attempt to use it will throw.\n\
-             const __unavailable = () => {{ throw new Error(\"'{name}' has no default interface in the loaded winmd graph and cannot be constructed. Add its owning package to `additionalWinmds` / `additionalRefs`.\"); }};\n\
-             class {name} {{ constructor() {{ __unavailable(); }} }}\n\
-             exports.{name} = {name};\n",
-            name = class.name,
-        );
+        let module_format = context.module_format();
+        let mut stub_js = match module_format {
+            javascript::JavaScriptModuleFormat::Cjs => format!(
+                "// Generated by dynwinrt-codegen \u{2014} do not edit\n\
+                 // Placeholder for a class whose default interface has no IID in\n\
+                 // the loaded winmd graph. Any attempt to use it will throw.\n\
+                 const __unavailable = () => {{ throw new Error(\"'{name}' has no default interface in the loaded winmd graph and cannot be constructed. Add its owning package to `additionalWinmds` / `additionalRefs`.\"); }};\n\
+                 class {name} {{ constructor() {{ __unavailable(); }} }}\n\
+                 exports.{name} = {name};\n",
+                name = class.name,
+            ),
+            javascript::JavaScriptModuleFormat::Esm => format!(
+                "// Generated by dynwinrt-codegen \u{2014} do not edit\n\
+                 // Placeholder for a class whose default interface has no IID in\n\
+                 // the loaded winmd graph. Any attempt to use it will throw.\n\
+                 const __unavailable = () => {{ throw new Error(\"'{name}' has no default interface in the loaded winmd graph and cannot be constructed. Add its owning package to `additionalWinmds` / `additionalRefs`.\"); }};\n\
+                 export class {name} {{ constructor() {{ __unavailable(); }} }}\n",
+                name = class.name,
+            ),
+        };
         let mut stub_dts = format!(
             "// Generated by dynwinrt-codegen \u{2014} do not edit\n\
              // Placeholder: throwing at construction. Typed as a class so
@@ -4531,11 +4920,18 @@ fn generate_js_files_with_structs_view(
             )
         })?;
         if target.collides {
-            stub_js.push_str(&format!(
-                "exports.{native} = {projected};\n",
-                native = target.identity.name,
-                projected = target.projected_name,
-            ));
+            match module_format {
+                javascript::JavaScriptModuleFormat::Cjs => stub_js.push_str(&format!(
+                    "exports.{native} = {projected};\n",
+                    native = target.identity.name,
+                    projected = target.projected_name,
+                )),
+                javascript::JavaScriptModuleFormat::Esm => stub_js.push_str(&format!(
+                    "export {{ {projected} as {native} }};\n",
+                    native = target.identity.name,
+                    projected = target.projected_name,
+                )),
+            }
             stub_dts.push_str(&format!(
                 "export {{ {projected} as {native} }};\n",
                 projected = target.projected_name,
@@ -4543,10 +4939,16 @@ fn generate_js_files_with_structs_view(
             ));
         }
         for alias in &target.compatibility_aliases {
-            stub_js.push_str(&format!(
-                "exports.{alias} = {projected};\n",
-                projected = target.projected_name,
-            ));
+            match module_format {
+                javascript::JavaScriptModuleFormat::Cjs => stub_js.push_str(&format!(
+                    "exports.{alias} = {projected};\n",
+                    projected = target.projected_name,
+                )),
+                javascript::JavaScriptModuleFormat::Esm => stub_js.push_str(&format!(
+                    "export {{ {projected} as {alias} }};\n",
+                    projected = target.projected_name,
+                )),
+            }
             stub_dts.push_str(&format!(
                 "export {{ {projected} as {alias} }};\n",
                 projected = target.projected_name,
@@ -4598,6 +5000,8 @@ fn write_js_barrel_and_manifest(
         &OutputView::direct(output_dir),
         plan,
         "@microsoft/dynwinrt",
+        javascript::JavaScriptModuleFormat::Cjs,
+        javascript::JavaScriptRuntimeClassesMode::Eager,
     )
 }
 
@@ -4605,10 +5009,32 @@ fn write_js_barrel_and_manifest_with_runtime_view(
     output: &OutputView<'_>,
     plan: &mut dynwinrt_codegen::codegen::projected::GenerationPlan,
     runtime_import: &str,
+    module_format: javascript::JavaScriptModuleFormat,
+    runtime_classes_mode: javascript::JavaScriptRuntimeClassesMode,
 ) -> Result<(), String> {
     use dynwinrt_codegen::codegen::projected::GeneratedModule;
 
-    write_lifetime_module_with_runtime_view(output, runtime_import)?;
+    write_lifetime_module_with_runtime_view(output, runtime_import, module_format)?;
+    if runtime_classes_mode == javascript::JavaScriptRuntimeClassesMode::OnDemand {
+        let rc_mod = plan
+            .modules
+            .entry("_runtime_classes".into())
+            .or_insert_with(|| GeneratedModule::retained("_runtime_classes"));
+        rc_mod.public_exports.extend(
+            ["registerRuntimeClass", "registerRuntimeClasses"]
+                .into_iter()
+                .map(str::to_string),
+        );
+        rc_mod.public_type_exports.extend(
+            [
+                "ProjectableRuntimeClass",
+                "RuntimeClassLoader",
+                "RuntimeClassEntry",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        );
+    }
     let lifetime = plan
         .modules
         .entry("lifetime".into())
@@ -4641,22 +5067,31 @@ fn write_js_barrel_and_manifest_with_runtime_view(
     plan.validate_dependencies()?;
     let index_content = plan.render_root_index();
 
-    let js_content = typescript::esm_index_to_cjs_static_getter(&index_content);
-    output.ensure_safe_destination("index.js")?;
-    output.write_str("index.js", &js_content)?;
+    match module_format {
+        javascript::JavaScriptModuleFormat::Cjs => {
+            let js_content = typescript::esm_index_to_cjs_static_getter(&index_content);
+            output.ensure_safe_destination("index.js")?;
+            output.write_str("index.js", &js_content)?;
 
-    let mjs_content = typescript::esm_index_to_esm(&index_content);
-    output.ensure_safe_destination("index.mjs")?;
-    output.write_str("index.mjs", &mjs_content)?;
+            let mjs_content = typescript::esm_index_to_esm(&index_content);
+            output.ensure_safe_destination("index.mjs")?;
+            output.write_str("index.mjs", &mjs_content)?;
 
-    let proxy_content = typescript::esm_index_to_cjs_lazy(&index_content);
-    output.ensure_safe_destination("index.proxy.js")?;
-    output.write_str("index.proxy.js", &proxy_content)?;
+            let proxy_content = typescript::esm_index_to_cjs_lazy(&index_content);
+            output.ensure_safe_destination("index.proxy.js")?;
+            output.write_str("index.proxy.js", &proxy_content)?;
+        }
+        javascript::JavaScriptModuleFormat::Esm => {
+            let js_content = typescript::esm_index_to_native_esm(&index_content);
+            output.ensure_safe_destination("index.js")?;
+            output.write_str("index.js", &js_content)?;
+        }
+    }
 
     output.ensure_safe_destination("index.d.ts")?;
     output.write_str("index.d.ts", &index_content)?;
 
-    write_bindings_manifest_with_plan_view(output, Some(plan))?;
+    write_bindings_manifest_with_plan_view(output, Some(plan), module_format)?;
 
     println!("Generated {}", output.stage_path("index.js").display());
     Ok(())
@@ -4673,12 +5108,13 @@ fn has_winrt_root_view(output: &OutputView<'_>) -> bool {
 }
 
 pub(crate) fn write_bindings_manifest_view(output: &OutputView<'_>) -> Result<(), String> {
-    write_bindings_manifest_with_plan_view(output, None)
+    write_bindings_manifest_with_plan_view(output, None, javascript::JavaScriptModuleFormat::Cjs)
 }
 
 fn write_bindings_manifest_with_plan_view(
     output: &OutputView<'_>,
     plan: Option<&dynwinrt_codegen::codegen::projected::GenerationPlan>,
+    module_format: javascript::JavaScriptModuleFormat,
 ) -> Result<(), String> {
     let has_winrt_root = has_winrt_root_view(output);
     let winrt_subpath_names = if let Some(plan) = plan {
@@ -4688,16 +5124,23 @@ fn write_bindings_manifest_with_plan_view(
     } else {
         BTreeSet::new()
     };
-    let has_com_output = has_com_output_view(&output.scoped("com"))?;
-    let win32_namespaces = win32_output::namespace_paths(output)?;
-    let content = package::render_bindings_package_json_with_win32(
-        &package::BindingsPackageManifestInput {
-            has_winrt_root,
-            has_com_output,
-            winrt_subpath_names: &winrt_subpath_names,
-        },
-        &win32_namespaces,
-    );
+    let content = match module_format {
+        javascript::JavaScriptModuleFormat::Esm => {
+            package::render_winrt_esm_package_json(&winrt_subpath_names)
+        }
+        javascript::JavaScriptModuleFormat::Cjs => {
+            let has_com_output = has_com_output_view(&output.scoped("com"))?;
+            let win32_namespaces = win32_output::namespace_paths(output)?;
+            package::render_bindings_package_json_with_win32(
+                &package::BindingsPackageManifestInput {
+                    has_winrt_root,
+                    has_com_output,
+                    winrt_subpath_names: &winrt_subpath_names,
+                },
+                &win32_namespaces,
+            )
+        }
+    };
     output.ensure_safe_destination("package.json")?;
     output.write_str("package.json", &content)?;
     Ok(())
@@ -4705,7 +5148,11 @@ fn write_bindings_manifest_with_plan_view(
 
 #[cfg(test)]
 fn write_lifetime_module(output_dir: &Path) -> Result<(), String> {
-    write_lifetime_module_with_runtime_view(&OutputView::direct(output_dir), "@microsoft/dynwinrt")
+    write_lifetime_module_with_runtime_view(
+        &OutputView::direct(output_dir),
+        "@microsoft/dynwinrt",
+        javascript::JavaScriptModuleFormat::Cjs,
+    )
 }
 
 fn write_runtime_classes_module_view(
@@ -4713,22 +5160,42 @@ fn write_runtime_classes_module_view(
     context: &javascript::JavaScriptProjectionContext,
     records: &[javascript::JavaScriptTypeLayoutRecord],
 ) -> Result<(), String> {
-    let content = javascript::runtime_classes::render_runtime_classes_module(context, records);
+    let content = javascript::runtime_classes::render_runtime_classes_module_with_options(
+        context,
+        records,
+        context.module_format(),
+        context.runtime_classes_mode(),
+    );
     output.ensure_safe_destination("_runtime_classes.js")?;
     output
         .write_str("_runtime_classes.js", &content)
         .map_err(|e| format!("Failed to write _runtime_classes.js: {e}"))?;
+    if context.runtime_classes_mode() == javascript::JavaScriptRuntimeClassesMode::OnDemand {
+        output.ensure_safe_destination("_runtime_classes.d.ts")?;
+        output
+            .write_str(
+                "_runtime_classes.d.ts",
+                &javascript::runtime_classes::runtime_classes_module_dts(
+                    context.runtime_import_name(),
+                ),
+            )
+            .map_err(|e| format!("Failed to write _runtime_classes.d.ts: {e}"))?;
+    }
     Ok(())
 }
 
 fn write_lifetime_module_with_runtime_view(
     output: &OutputView<'_>,
     runtime_import: &str,
+    module_format: javascript::JavaScriptModuleFormat,
 ) -> Result<(), String> {
     output.ensure_safe_destination("lifetime.js")?;
     output.ensure_safe_destination("lifetime.d.ts")?;
     output
-        .write_str("lifetime.js", javascript::lifetime::LIFETIME_MODULE_JS)
+        .write_str(
+            "lifetime.js",
+            javascript::lifetime::lifetime_module_js(module_format),
+        )
         .map_err(|e| format!("Failed to write lifetime.js: {e}"))?;
     output
         .write_str(
@@ -4758,6 +5225,9 @@ fn collect_subpath_names_from_dir_view(
             .into_iter()
             .map(|target| target.canonical_module.clone())
             .collect::<BTreeSet<_>>();
+        if output.is_file("_runtime_classes.d.ts") {
+            names.insert("_runtime_classes".into());
+        }
         if output.is_file("lifetime.js") {
             names.insert("lifetime".into());
         }
@@ -7849,6 +8319,8 @@ fn print_capabilities() {
         "python.native-dll-bundle",
         "javascript.winappsdk-bootstrap-config",
         "javascript.native-dll-bundle",
+        "javascript.module-format",
+        "javascript.runtime-classes",
         "input.winmd",
         "input.ref",
         "input.winmd-list",
@@ -7962,7 +8434,12 @@ mod tests {
         output_dir: &Path,
         records: &[javascript::JavaScriptTypeLayoutRecord],
     ) -> Result<(), String> {
-        write_javascript_type_inventory_view(&OutputView::direct(output_dir), records)
+        write_javascript_type_inventory_view(
+            &OutputView::direct(output_dir),
+            records,
+            javascript::JavaScriptModuleFormat::Cjs,
+            javascript::JavaScriptRuntimeClassesMode::Eager,
+        )
     }
 
     fn emitted_javascript_type_records(

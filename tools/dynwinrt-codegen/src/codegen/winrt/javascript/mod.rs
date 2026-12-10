@@ -386,6 +386,52 @@ fn reserve_flags_u32_conflicts(names: &mut BTreeSet<String>, name: &str) {
     names.insert(format!("_{name}"));
 }
 
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum JavaScriptModuleFormat {
+    #[default]
+    Cjs,
+    Esm,
+}
+
+impl JavaScriptModuleFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cjs => "cjs",
+            Self::Esm => "esm",
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Cjs)
+    }
+}
+
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum JavaScriptRuntimeClassesMode {
+    #[default]
+    Eager,
+    OnDemand,
+}
+
+impl JavaScriptRuntimeClassesMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Eager => "eager",
+            Self::OnDemand => "on-demand",
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Eager)
+    }
+}
+
 /// Immutable naming and import configuration for one JavaScript WinRT projection.
 ///
 /// A context owns the complete native-identity-to-module mapping. Keeping it
@@ -399,6 +445,8 @@ pub struct JavaScriptProjectionContext {
     helper_flags_u32_conflicts: Arc<BTreeSet<String>>,
     runtime_classes: Arc<HashMap<JavaScriptTypeIdentity, JavaScriptRuntimeClassRecord>>,
     raw_object_returns: bool,
+    module_format: JavaScriptModuleFormat,
+    runtime_classes_mode: JavaScriptRuntimeClassesMode,
     pub(crate) flags_helper: String,
 }
 
@@ -621,6 +669,22 @@ impl JavaScriptProjectionContext {
 
     pub fn raw_object_returns(&self) -> bool {
         self.raw_object_returns
+    }
+
+    pub fn set_module_format(&mut self, format: JavaScriptModuleFormat) {
+        self.module_format = format;
+    }
+
+    pub fn module_format(&self) -> JavaScriptModuleFormat {
+        self.module_format
+    }
+
+    pub fn set_runtime_classes_mode(&mut self, mode: JavaScriptRuntimeClassesMode) {
+        self.runtime_classes_mode = mode;
+    }
+
+    pub fn runtime_classes_mode(&self) -> JavaScriptRuntimeClassesMode {
+        self.runtime_classes_mode
     }
 
     pub fn configure_runtime_classes(&mut self, records: &[JavaScriptTypeLayoutRecord]) {
@@ -1657,6 +1721,8 @@ pub fn create_javascript_projection_context_with_records(
         helper_flags_u32_conflicts: Arc::new(BTreeSet::new()),
         runtime_classes: Arc::new(HashMap::new()),
         raw_object_returns: false,
+        module_format: JavaScriptModuleFormat::Cjs,
+        runtime_classes_mode: JavaScriptRuntimeClassesMode::Eager,
         flags_helper: "_flagsU32".into(),
     };
     let previous_values = previous_by_identity.into_values().collect::<Vec<_>>();

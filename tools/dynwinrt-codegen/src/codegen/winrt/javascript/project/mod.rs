@@ -1127,8 +1127,8 @@ pub fn project_class(
         let launched_callback_types = project_winui_abi_types(spec.launched_callback_params);
         let unpackaged_resource_setup = if bootstrap.supports_unpackaged_resources {
             format!(
-                "if (!hasPackageIdentity()) {{ const _resourceManager = (__get_{resource_manager}()).createInstance(getWinappsdkResourcePriPath()); _app.onResourceManagerRequested((_sender, args) => {{ if (args === null) throw new Error('WinUI ResourceManagerRequested did not supply event arguments'); args.customResourceManager = _resourceManager; }}); }}",
-                resource_manager = spec.resource_manager.name,
+                "if (!hasPackageIdentity()) {{ const _resourceManager = {resource_manager}.createInstance(getWinappsdkResourcePriPath()); _app.onResourceManagerRequested((_sender, args) => {{ if (args === null) throw new Error('WinUI ResourceManagerRequested did not supply event arguments'); args.customResourceManager = _resourceManager; }}); }}",
+                resource_manager = ref_marker(spec.resource_manager.name),
             )
         } else {
             String::new()
@@ -1210,11 +1210,11 @@ pub fn project_class(
             is_static: true,
             invoke_expr: String::new(),
             sync_return_expr: Some(format!(
-                "(() => {{ const _provider = (__get_{provider}()).create(); let _resourcesInitialized = false; let _launchedOwner, _launchedValue; try {{ _launchedOwner = DynWinRtDelegate.create(WinGuid.parse('{callback_iid}'), [{callback_types}], () => {{ const _app = {class_name}.current; if (_app === null) throw new Error('WinUI Application.Current is unavailable during OnLaunched'); if (!_resourcesInitialized) {{ _app.resources.mergedDictionaries.append((__get_{resources}()).create()); _resourcesInitialized = true; }} onLaunched?.(); }}); _launchedValue = _launchedOwner.toValue(); const _app = {class_name}._fromNative(DynWinRtValue.createXamlApplication(_unwrap(_provider), _launchedValue)); {unpackaged_resource_setup} return _app; }} finally {{ _launchedValue?.release(); _launchedOwner?.release(); {release}(_provider); }} }})()",
+                "(() => {{ const _provider = {provider}.create(); let _resourcesInitialized = false; let _launchedOwner, _launchedValue; try {{ _launchedOwner = DynWinRtDelegate.create(WinGuid.parse('{callback_iid}'), [{callback_types}], () => {{ const _app = {class_name}.current; if (_app === null) throw new Error('WinUI Application.Current is unavailable during OnLaunched'); if (!_resourcesInitialized) {{ _app.resources.mergedDictionaries.append({resources}.create()); _resourcesInitialized = true; }} onLaunched?.(); }}); _launchedValue = _launchedOwner.toValue(); const _app = {class_name}._fromNative(DynWinRtValue.createXamlApplication(_unwrap(_provider), _launchedValue)); {unpackaged_resource_setup} return _app; }} finally {{ _launchedValue?.release(); _launchedOwner?.release(); {release}(_provider); }} }})()",
                 callback_iid = spec.launched_callback_iid,
                 callback_types = launched_callback_types,
-                provider = spec.metadata_provider.name,
-                resources = spec.controls_resources.name,
+                provider = ref_marker(spec.metadata_provider.name),
+                resources = ref_marker(spec.controls_resources.name),
                 class_name = class.name,
             )),
             async_convert_v: None,
@@ -1796,6 +1796,21 @@ pub fn project_class(
         None
     };
 
+    let runtime_class_registration = (context.runtime_classes_mode()
+        == super::JavaScriptRuntimeClassesMode::OnDemand
+        && class
+            .default_interface
+            .as_ref()
+            .is_some_and(|di| !di.iid.is_empty()))
+    .then(|| ProjectedRuntimeClassRegistration {
+        full_name: class.full_name.clone(),
+        ancestor_classes: class
+            .ancestor_classes
+            .iter()
+            .map(|ancestor| format!("{}.{}", ancestor.namespace, ancestor.name))
+            .collect(),
+    });
+
     let doc = build_doc_info(class.doc.as_deref(), class.deprecated.as_deref(), None, &[]);
 
     ProjectedFile {
@@ -1814,6 +1829,7 @@ pub fn project_class(
             static_accessors,
             is_closable,
             composable,
+            runtime_class_registration,
         }],
         enums: vec![],
         ifaces: vec![],
@@ -2482,6 +2498,20 @@ pub fn project_interface_with_required(
         && context.metadata_type_name(&iface.namespace, &iface.name) == "IElementFactory"
     {
         imports[0].symbols.push("DynWinRtElementFactory".into());
+        let ui_element_iid_expr = if context.module_format() == super::JavaScriptModuleFormat::Esm {
+            imports.push(ProjectedImport {
+                symbols: vec!["IID_UIElement".into()],
+                from: "./UIElement.js".into(),
+                runtime_only: true,
+                dts_only: false,
+                is_runtime_package: false,
+            });
+            ref_marker("IID_UIElement")
+        } else {
+            "(__load_UIElement()).IID_UIElement".into()
+        };
+        let get_args_ref = ref_marker("ElementFactoryGetArgs");
+        let recycle_args_ref = ref_marker("ElementFactoryRecycleArgs");
         members.push(ProjectedMember::Method(ProjectedMethod {
             name: "create".into(),
             doc: Some(DocInfo {
@@ -2519,7 +2549,7 @@ pub fn project_interface_with_required(
             is_static: true,
             invoke_expr: String::new(),
             sync_return_expr: Some(format!(
-                "(() => {{ const elements = new Map(); const implementation = DynWinRtElementFactory.create((__load_UIElement()).IID_UIElement, (args) => {{ const element = getElement((__get_ElementFactoryGetArgs())._fromNative(args)); const nativeElement = _unwrap(element); elements.set(nativeElement.identityRaw(), element); return nativeElement; }}, (args) => {{ const projectedArgs = (__get_ElementFactoryRecycleArgs())._fromNative(args); const projectedElement = projectedArgs.element; const identity = _unwrap(projectedElement).identityRaw(); const element = elements.get(identity) ?? projectedElement; elements.delete(identity); const recycleArgs = Object.create(projectedArgs); Object.defineProperty(recycleArgs, 'element', {{ value: element }}); recycleElement(recycleArgs); }}); const factory = new {0}(implementation.toValue()); Object.defineProperty(factory, 'releaseCallbacks', {{ value: () => implementation.releaseCallbacks() }}); return factory; }})()",
+                "(() => {{ const elements = new Map(); const implementation = DynWinRtElementFactory.create({ui_element_iid_expr}, (args) => {{ const element = getElement({get_args_ref}._fromNative(args)); const nativeElement = _unwrap(element); elements.set(nativeElement.identityRaw(), element); return nativeElement; }}, (args) => {{ const projectedArgs = {recycle_args_ref}._fromNative(args); const projectedElement = projectedArgs.element; const identity = _unwrap(projectedElement).identityRaw(); const element = elements.get(identity) ?? projectedElement; elements.delete(identity); const recycleArgs = Object.create(projectedArgs); Object.defineProperty(recycleArgs, 'element', {{ value: element }}); recycleElement(recycleArgs); }}); const factory = new {0}(implementation.toValue()); Object.defineProperty(factory, 'releaseCallbacks', {{ value: () => implementation.releaseCallbacks() }}); return factory; }})()",
                 iface.name,
             )),
             async_convert_v: None,

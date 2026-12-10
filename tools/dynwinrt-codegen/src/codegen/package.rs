@@ -310,6 +310,38 @@ pub fn render_bindings_package_json_with_win32(
     }
 }
 
+/// Render a pure native ESM WinRT `package.json` (`"type": "module"`,
+/// `"sideEffects": false`, clean conditional `exports` with `"types"` first).
+pub fn render_winrt_esm_package_json(winrt_subpath_names: &BTreeSet<String>) -> String {
+    let mut out = String::new();
+    out.push_str("{\n");
+    out.push_str("  \"name\": \"@winapp/bindings\",\n");
+    out.push_str("  \"type\": \"module\",\n");
+    out.push_str("  \"sideEffects\": false,\n");
+    out.push_str("  \"main\": \"./index.js\",\n");
+    out.push_str("  \"types\": \"./index.d.ts\",\n");
+    out.push_str("  \"exports\": {\n");
+
+    out.push_str("    \".\": {\n");
+    out.push_str("      \"types\": \"./index.d.ts\",\n");
+    out.push_str("      \"import\": \"./index.js\",\n");
+    out.push_str("      \"default\": \"./index.js\"\n");
+    out.push_str("    }");
+
+    for name in winrt_subpath_names {
+        out.push_str(",\n");
+        out.push_str(&format!("    \"./{}\": {{\n", name));
+        out.push_str(&format!("      \"types\": \"./{}.d.ts\",\n", name));
+        out.push_str(&format!("      \"import\": \"./{}.js\",\n", name));
+        out.push_str(&format!("      \"default\": \"./{}.js\"\n", name));
+        out.push_str("    }");
+    }
+
+    out.push_str("\n  }\n");
+    out.push_str("}\n");
+    out
+}
+
 pub fn render_python_pyproject(input: &PythonPackageManifestInput<'_>) -> String {
     render_python_pyproject_with_platforms(input, false, &[])
 }
@@ -1043,6 +1075,33 @@ mod tests {
                 "expected error for invalid PEP 440 version {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn winrt_esm_package_sets_module_type_side_effects_false_and_clean_exports() {
+        let subpaths = BTreeSet::from([
+            "_runtime_classes".to_string(),
+            "lifetime".to_string(),
+            "windows/foundation/Uri".to_string(),
+        ]);
+        let rendered = render_winrt_esm_package_json(&subpaths);
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).expect("valid JSON");
+        assert_eq!(parsed["type"], "module");
+        assert_eq!(parsed["sideEffects"], false);
+        assert_eq!(parsed["main"], "./index.js");
+        assert_eq!(parsed["types"], "./index.d.ts");
+        assert_eq!(parsed["exports"]["."]["types"], "./index.d.ts");
+        assert_eq!(parsed["exports"]["."]["import"], "./index.js");
+        assert_eq!(parsed["exports"]["."]["default"], "./index.js");
+        assert!(parsed["exports"].get("./proxy").is_none());
+        assert_eq!(
+            parsed["exports"]["./windows/foundation/Uri"]["import"],
+            "./windows/foundation/Uri.js"
+        );
+        assert_eq!(
+            parsed["exports"]["./windows/foundation/Uri"]["types"],
+            "./windows/foundation/Uri.d.ts"
+        );
     }
 
     #[test]
