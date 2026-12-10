@@ -7,6 +7,9 @@ use pyo3::prelude::*;
 
 mod array_buffer;
 mod async_runtime;
+mod com;
+mod com_input;
+mod com_value;
 mod delegate_method;
 mod errors;
 mod implementation;
@@ -1383,6 +1386,7 @@ _Coroutine.register(_DynWinRTAsyncWithProgress)
             m
         )?)?;
         m.add_function(wrap_pyfunction!(super::runtime::get_computer_name, m)?)?;
+        super::com::register_com_submodule(m)?;
         #[cfg(feature = "test-hooks")]
         {
             m.add_class::<super::winui_test_hooks::TestSlowCancelResource>()?;

@@ -484,6 +484,12 @@ impl Drop for NativeCallbackGuard {
     }
 }
 
+pub(crate) fn is_in_native_callback() -> bool {
+    NATIVE_CALLBACK_DEPTH
+        .try_with(|depth| depth.get() != 0)
+        .unwrap_or(false)
+}
+
 struct PendingRetryGuard;
 
 impl PendingRetryGuard {
@@ -643,7 +649,7 @@ unsafe extern "system" {
     ) -> windows::core::HRESULT;
 }
 
-fn current_apartment_category() -> ApartmentCategory {
+pub(crate) fn current_apartment_category() -> ApartmentCategory {
     let mut apartment_type = APTTYPE::default();
     let mut qualifier = APTTYPEQUALIFIER::default();
     // Inspect the raw HRESULT directly instead of using windows' CoGetApartmentType().ok(),
@@ -2098,6 +2104,11 @@ unsafe impl SameThreadNative for &dynwinrt::WinRTValue {}
 unsafe impl SameThreadNative for Vec<dynwinrt::WinRTValue> {}
 unsafe impl SameThreadNative for &[dynwinrt::WinRTValue] {}
 unsafe impl SameThreadNative for &[(dynwinrt::WinRTValue, dynwinrt::WinRTValue)] {}
+unsafe impl SameThreadNative for dynwinrt::com::Value {}
+unsafe impl SameThreadNative for &[dynwinrt::com::Value] {}
+unsafe impl SameThreadNative for dynwinrt::com::PointerOutputKind {}
+unsafe impl SameThreadNative for Vec<(dynwinrt::com::Value, dynwinrt::com::PointerOutputKind)> {}
+unsafe impl SameThreadNative for &dynwinrt::com::MethodHandle {}
 unsafe impl SameThreadNative for dynwinrt::ArrayData {}
 unsafe impl SameThreadNative for &dynwinrt::ArrayData {}
 unsafe impl SameThreadNative for dynwinrt::ValueTypeData {}
@@ -4166,6 +4177,24 @@ impl DynWinRTValue {
             _ => Err(PyRuntimeError::new_err(format!(
                 "Cannot convert {:?} to number",
                 value.get_type_kind()
+            ))),
+        }
+    }
+
+    /// Extract an owned `+1` `IUnknown` from a live COM-object `DynWinRTValue`
+    /// with full apartment/thread checks (Rust-internal WinRT↔COM bridge).
+    pub(crate) fn extract_com_iunknown(&self, operation: &str) -> PyResult<IUnknown> {
+        let value_arc = self.snapshot_live_arc()?;
+        match &*value_arc {
+            dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => {
+                Ok(object.clone())
+            }
+            dynwinrt::WinRTValue::Async(info) => {
+                info.info.cast::<IUnknown>().map_err(map_windows_error)
+            }
+            other => Err(PyTypeError::new_err(format!(
+                "{operation} requires a live COM object DynWinRTValue, got {}",
+                value_kind(other)
             ))),
         }
     }

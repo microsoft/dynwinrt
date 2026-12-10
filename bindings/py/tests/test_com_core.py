@@ -1,0 +1,1113 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+"""Comprehensive tests for W7-1 Python Classic COM core runtime (`dynwinrt.com`
+and `dynwinrt.com.unsafe`) using live stock-Windows COM servers (no mocks)."""
+
+from __future__ import annotations
+
+import ctypes
+import gc
+import subprocess
+import sys
+import threading
+import uuid
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import dynwinrt
+from dynwinrt import DynWinRTMethodSig, DynWinRTType, DynWinRTValue, WinGUID
+import dynwinrt.com as com
+import dynwinrt.com.unsafe as com_unsafe
+from dynwinrt.com import (
+    CLSCTX_ALL,
+    CLSCTX_INPROC_HANDLER,
+    CLSCTX_INPROC_SERVER,
+    CLSCTX_LOCAL_SERVER,
+    CLSCTX_REMOTE_SERVER,
+    COINIT_APARTMENTTHREADED,
+    COINIT_MULTITHREADED,
+    ComApartment,
+    from_capsule,
+    from_winrt,
+    initialize_com,
+    project_as,
+    to_capsule,
+    to_winrt,
+    uninitialize_com,
+)
+from dynwinrt.com.unsafe import (
+    DynComInterface,
+    DynComMethodHandle,
+    DynComMethodSig,
+    DynComType,
+    DynComValue,
+    co_create_instance,
+    co_get_class_object,
+    co_get_malloc,
+    create_error_info,
+    get_error_info,
+    projection_iid,
+    register_projection,
+    set_error_info,
+)
+
+# Stock-Windows Classic COM CLSIDs & IIDs
+IID_IUNKNOWN = "00000000-0000-0000-C000-000000000046"
+IID_ICLASS_FACTORY = "00000001-0000-0000-C000-000000000046"
+IID_IMALLOC = "00000002-0000-0000-C000-000000000046"
+IID_ICREATE_ERROR_INFO = "22F03340-547D-101B-8E65-08002B2BD119"
+IID_IERROR_INFO = "1CF2B120-547D-101B-8E65-08002B2BD119"
+
+CLSID_SHELL_LINK = "00021401-0000-0000-C000-000000000046"
+IID_ISHELL_LINK_W = "000214F9-0000-0000-C000-000000000046"
+
+CLSID_TASKBAR_LIST = "56FDF344-FD6D-11D0-958A-006097C9A090"
+IID_ITASKBAR_LIST = "56FDF342-FD6D-11D0-958A-006097C9A090"
+IID_ITASKBAR_LIST3 = "EA1AFB91-9E28-4B86-90E9-9E9F8A5EEFAF"
+
+IID_IURI_FACTORY = "44A9796F-723E-4FDF-A218-033E75B0C084"
+IID_IURI = "9E365E57-48B2-4160-956F-C7385120BBFC"
+
+RPC_E_CHANGED_MODE = -2147417850  # 0x80010106
+E_NOINTERFACE = -2147467262  # 0x80004002
+REGDB_E_CLASSNOTREG = -2147221164  # 0x80040154
+CO_E_NOTINITIALIZED = -2147221008  # 0x800401F0
+
+
+def _run_in_thread(fn: Any) -> Any:
+    """Run `fn()` on a fresh OS thread with no pre-existing COM apartment."""
+    result: list[Any] = []
+    error: list[BaseException] = []
+
+    def target() -> None:
+        try:
+            result.append(fn())
+        except BaseException as exc:  # noqa: BLE001
+            error.append(exc)
+
+    thread = threading.Thread(target=target)
+    thread.start()
+    thread.join(timeout=30)
+    assert not thread.is_alive(), "worker thread timed out"
+    if error:
+        raise error[0]
+    return result[0]
+
+
+def _iunknown_refcount(raw_ptr: int) -> int:
+    """Probe current COM refcount by AddRef() then Release() via vtable slots 1 & 2."""
+    vtable_ptr = ctypes.c_void_p.from_address(raw_ptr).value
+    assert vtable_ptr
+    ptr_size = ctypes.sizeof(ctypes.c_void_p)
+    addref_addr = ctypes.c_void_p.from_address(vtable_ptr + 1 * ptr_size).value
+    release_addr = ctypes.c_void_p.from_address(vtable_ptr + 2 * ptr_size).value
+    assert addref_addr and release_addr
+    proto = ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
+    addref = proto(addref_addr)
+    release = proto(release_addr)
+    addref(raw_ptr)
+    return int(release(raw_ptr))
+
+
+def _capsule_raw_ptr(cap: Any, name: bytes = b"dynwinrt.com.IUnknown") -> int:
+    get_ptr = ctypes.pythonapi.PyCapsule_GetPointer
+    get_ptr.argtypes = [ctypes.py_object, ctypes.c_char_p]
+    get_ptr.restype = ctypes.c_void_p
+    ptr = get_ptr(cap, name)
+    assert ptr
+    return int(ptr)
+
+
+# ======================================================================
+# 1. Strict WinRT root isolation & export partitioning
+# ======================================================================
+
+
+def test_winrt_root_has_zero_com_leakage():
+    root_all = set(dynwinrt.__all__)
+    native_all = set(dynwinrt.dynwinrt.__all__)
+
+    forbidden = {
+        "_com",
+        "com",
+        "ComApartment",
+        "COINIT_MULTITHREADED",
+        "COINIT_APARTMENTTHREADED",
+        "CLSCTX_INPROC_SERVER",
+        "CLSCTX_ALL",
+        "initialize_com",
+        "uninitialize_com",
+        "co_create_instance",
+        "co_get_class_object",
+        "co_get_malloc",
+        "create_error_info",
+        "get_error_info",
+        "set_error_info",
+        "DynComType",
+        "DynComMethodSig",
+        "DynComInterface",
+        "DynComMethodHandle",
+        "DynComValue",
+        "to_capsule",
+        "from_capsule",
+        "from_winrt",
+        "to_winrt",
+        "register_projection",
+        "projection_iid",
+    }
+    assert root_all.isdisjoint(forbidden)
+    assert native_all.isdisjoint(forbidden)
+    assert not any(name.startswith(("DynCom", "ComApartment", "COINIT_", "CLSCTX_")) for name in root_all)
+
+    # DynWinRTValue must not grow a COM sidecar surface.
+    assert not hasattr(DynWinRTValue, "to_com_value")
+    assert not hasattr(DynWinRTValue, "from_com_value")
+    assert not hasattr(DynWinRTValue, "bind_com_apartment")
+
+    # Tier 1 Safe surface (`dynwinrt.com`) must exclude unsafe primitives.
+    com_all = set(com.__all__)
+    for unsafe_name in (
+        "DynComType",
+        "DynComMethodSig",
+        "DynComInterface",
+        "DynComMethodHandle",
+        "DynComValue",
+        "co_create_instance",
+        "co_get_class_object",
+        "co_get_malloc",
+    ):
+        assert unsafe_name not in com_all
+        assert unsafe_name in com_unsafe.__all__
+
+
+def test_com_constants_values():
+    assert COINIT_MULTITHREADED == 0x0
+    assert COINIT_APARTMENTTHREADED == 0x2
+    assert CLSCTX_INPROC_SERVER == 0x1
+    assert CLSCTX_INPROC_HANDLER == 0x2
+    assert CLSCTX_LOCAL_SERVER == 0x4
+    assert CLSCTX_REMOTE_SERVER == 0x10
+    assert CLSCTX_ALL == 0x17
+
+
+# ======================================================================
+# 2. ComApartment, initialize_com / uninitialize_com, drain & affinity
+# ======================================================================
+
+
+def test_com_apartment_mta_sta_nested_and_changed_mode():
+    def worker() -> None:
+        # Default is MTA
+        apt_default = ComApartment()
+        assert apt_default.apartment_type == COINIT_MULTITHREADED
+        assert not apt_default.is_active
+
+        with apt_default as entered:
+            assert entered is apt_default
+            assert apt_default.is_active
+            # Nested MTA succeeds
+            with ComApartment(COINIT_MULTITHREADED) as nested:
+                assert nested.is_active
+                # Conflicting STA inside MTA raises OSError(RPC_E_CHANGED_MODE)
+                with pytest.raises(OSError) as exc_info:
+                    with ComApartment(COINIT_APARTMENTTHREADED):
+                        pass
+                assert exc_info.value.winerror == RPC_E_CHANGED_MODE
+            assert not nested.is_active
+            assert apt_default.is_active
+
+        assert not apt_default.is_active
+        # Explicit close() is idempotent
+        apt_default.close()
+        apt_default.close()
+
+        # After MTA closes on this fresh thread, STA can be entered cleanly
+        with ComApartment(COINIT_APARTMENTTHREADED) as sta:
+            assert sta.apartment_type == COINIT_APARTMENTTHREADED
+            assert sta.is_active
+            with pytest.raises(OSError) as exc_info:
+                with ComApartment(COINIT_MULTITHREADED):
+                    pass
+            assert exc_info.value.winerror == RPC_E_CHANGED_MODE
+            # Explicit early close inside `with` works and __exit__ is idempotent
+            sta.close()
+            assert not sta.is_active
+        assert not sta.is_active
+
+    _run_in_thread(worker)
+
+
+def test_com_apartment_drains_owned_values_on_outermost_exit():
+    def worker() -> None:
+        leaked_ref: list[DynComValue] = []
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            malloc_outer = co_get_malloc()
+            leaked_ref.append(malloc_outer)
+            with ComApartment(COINIT_APARTMENTTHREADED):
+                malloc_inner = co_get_malloc()
+                leaked_ref.append(malloc_inner)
+            # Inner nested exit must NOT drain values while outer apartment is still active
+            assert not malloc_outer.is_released()
+            assert not malloc_inner.is_released()
+        # Outermost exit must drain all apartment-owned COM values before CoUninitialize
+        assert leaked_ref[0].is_released()
+        assert leaked_ref[1].is_released()
+        with pytest.raises(RuntimeError, match="released"):
+            leaked_ref[0].cast(IID_IUNKNOWN)
+
+    _run_in_thread(worker)
+
+
+def test_com_apartment_and_value_reject_cross_thread_use():
+    def worker() -> None:
+        with ComApartment(COINIT_APARTMENTTHREADED) as apt:
+            malloc = co_get_malloc()
+
+            # Closing ComApartment from another thread is rejected
+            def bad_close() -> None:
+                with pytest.raises(RuntimeError, match="OS thread"):
+                    apt.close()
+
+            _run_in_thread(bad_close)
+            assert apt.is_active
+
+            # Using or releasing an apartment-bound DynComValue from another thread is rejected
+            def bad_use() -> None:
+                with ComApartment(COINIT_MULTITHREADED):
+                    with pytest.raises(RuntimeError, match="owning COM apartment thread"):
+                        malloc.cast(IID_IUNKNOWN)
+                    with pytest.raises(RuntimeError, match="owning COM apartment thread"):
+                        malloc.release()
+
+            _run_in_thread(bad_use)
+            assert not malloc.is_released()
+            # Still usable on its owner thread
+            unk = malloc.cast(IID_IUNKNOWN)
+            unk.release()
+            malloc.release()
+
+    _run_in_thread(worker)
+
+
+def test_initialize_com_and_uninitialize_com_balanced():
+    def worker() -> None:
+        with pytest.raises(RuntimeError, match="initialize_com"):
+            uninitialize_com()
+
+        initialize_com(COINIT_APARTMENTTHREADED)
+        val = co_get_malloc()
+        assert not val.is_released()
+        uninitialize_com()
+        assert val.is_released()
+
+        with pytest.raises(RuntimeError, match="initialize_com"):
+            uninitialize_com()
+
+    _run_in_thread(worker)
+
+
+def test_com_apartment_validates_apartment_type_strictly():
+    for bad in (True, False, None, "mta", 0.0):
+        with pytest.raises(TypeError):
+            ComApartment(bad)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            initialize_com(bad)  # type: ignore[arg-type]
+
+    for bad_int in (1, -1, 3, 0x10, 1 << 80):
+        with pytest.raises(ValueError):
+            ComApartment(bad_int)
+        with pytest.raises(ValueError):
+            initialize_com(bad_int)
+
+
+# ======================================================================
+# 3. co_get_malloc() -> IMalloc (direct pointer, usize, i32, void)
+# ======================================================================
+
+
+def test_imalloc_direct_pointer_usize_i32_and_void_conventions():
+    def worker() -> None:
+        imalloc = (
+            DynComInterface.register_iunknown("IMalloc", IID_IMALLOC)
+            .add_method_at(
+                3,
+                "Alloc",
+                DynComMethodSig()
+                .add_in(DynComType.usize_type())
+                .direct(DynComType.data_pointer()),
+            )
+            .add_method_at(
+                5,
+                "Free",
+                DynComMethodSig()
+                .add_in(DynComType.data_pointer())
+                .void_return(),
+            )
+            .add_method_at(
+                6,
+                "GetSize",
+                DynComMethodSig()
+                .add_in(DynComType.data_pointer())
+                .direct(DynComType.usize_type()),
+            )
+            .add_method_at(
+                7,
+                "DidAlloc",
+                DynComMethodSig()
+                .add_in(DynComType.data_pointer())
+                .direct(DynComType.i32()),
+            )
+            .add_method_at(
+                8,
+                "HeapMinimize",
+                DynComMethodSig().direct(DynComType.void_type()),
+            )
+        )
+        assert imalloc.name == "IMalloc"
+        assert imalloc.iid.to_string().upper() == IID_IMALLOC
+
+        m_alloc = imalloc.method(3)
+        m_free = imalloc.method(5)
+        m_get_size = imalloc.method(6)
+        m_did_alloc = imalloc.method(7)
+        m_minimize = imalloc.method(8)
+
+        with ComApartment(COINIT_MULTITHREADED):
+            with co_get_malloc() as malloc:
+                block = m_alloc.invoke(malloc, [DynComValue.from_usize(128)])
+                assert block is not None
+                ptr_addr = block.to_pointer()
+                assert ptr_addr != 0
+
+                did_alloc = m_did_alloc.invoke(malloc, [block])
+                assert did_alloc is not None
+                assert did_alloc.to_int() == 1
+
+                size = m_get_size.invoke(malloc, [DynComValue.from_data_pointer(ptr_addr)])
+                assert size is not None
+                assert size.to_int() >= 128
+
+                assert m_free.invoke(malloc, [block]) is None
+                assert m_minimize.invoke(malloc) is None
+                assert m_minimize.invoke_all(malloc) == []
+
+            assert malloc.is_released()
+
+    _run_in_thread(worker)
+
+
+# ======================================================================
+# 4. create_error_info / set_error_info / get_error_info + IErrorInfo
+# ======================================================================
+
+
+def test_error_info_roundtrip_and_rich_oserror_propagation():
+    def worker() -> None:
+        icreate = (
+            DynComInterface.register_iunknown("ICreateErrorInfo", IID_ICREATE_ERROR_INFO)
+            .add_method_at(3, "SetGUID", DynComMethodSig().add_in(DynComType.refguid()))
+            .add_method_at(4, "SetSource", DynComMethodSig().add_in(DynComType.pwstr()))
+            .add_method_at(5, "SetDescription", DynComMethodSig().add_in(DynComType.pwstr()))
+            .add_method_at(7, "SetHelpContext", DynComMethodSig().add_in(DynComType.u32()))
+        )
+        ierror = (
+            DynComInterface.register_iunknown("IErrorInfo", IID_IERROR_INFO)
+            .add_method_at(3, "GetGUID", DynComMethodSig().add_out(DynComType.guid()))
+            .add_method_at(4, "GetSource", DynComMethodSig().add_out(DynComType.bstr()))
+            .add_method_at(5, "GetDescription", DynComMethodSig().add_out(DynComType.bstr()))
+            .add_method_at(7, "GetHelpContext", DynComMethodSig().add_out(DynComType.u32()))
+        )
+
+        test_guid = uuid.UUID("12345678-9abc-def0-1234-56789abcdef0")
+        with ComApartment(COINIT_MULTITHREADED):
+            # Ensure clean TLS slot first
+            set_error_info(None)
+            assert get_error_info() is None
+
+            with create_error_info() as cei:
+                icreate.method(3).invoke(cei, [DynComValue.from_refguid(test_guid)])
+                icreate.method(4).invoke(cei, [DynComValue.from_pwstr("DynWinRT.TestSource")])
+                icreate.method(5).invoke(
+                    cei, [DynComValue.from_pwstr("Rich COM error description")]
+                )
+                icreate.method(7).invoke(cei, [DynComValue.from_u32(77)])
+
+                with cei.query_interface(IID_IERROR_INFO) as ei:
+                    set_error_info(ei)
+
+            fetched = get_error_info()
+            assert fetched is not None
+            # GetErrorInfo clears TLS slot
+            assert get_error_info() is None
+
+            with fetched:
+                got_guid = ierror.method(3).invoke(fetched)
+                got_source = ierror.method(4).invoke(fetched)
+                got_desc = ierror.method(5).invoke(fetched)
+                got_ctx = ierror.method(7).invoke(fetched)
+
+                assert got_guid is not None
+                assert uuid.UUID(got_guid.to_guid().to_string()) == test_guid
+                assert got_source is not None and got_source.to_str() == "DynWinRT.TestSource"
+                assert (
+                    got_desc is not None
+                    and got_desc.to_str() == "Rich COM error description"
+                )
+                assert got_ctx is not None and got_ctx.to_int() == 77
+
+                # Now place IErrorInfo back on TLS and trigger a failing COM call
+                # that does not overwrite TLS IErrorInfo (CoCreateInstance with
+                # an unregistered CLSID) to verify rich OSError propagation.
+                set_error_info(fetched)
+                bogus_clsid = "11111111-2222-3333-4444-555555555555"
+                with pytest.raises(OSError) as exc_info:
+                    co_create_instance(bogus_clsid, IID_IUNKNOWN)
+                assert exc_info.value.winerror == REGDB_E_CLASSNOTREG
+                assert "DynWinRT.TestSource" in str(exc_info.value)
+                assert "Rich COM error description" in str(exc_info.value)
+
+    _run_in_thread(worker)
+
+
+# ======================================================================
+# 5. IShellLinkW, IClassFactory, ITaskbarList3, project_as & WinRT bridge
+# ======================================================================
+
+
+def test_shell_link_class_factory_and_semantic_hresult():
+    def worker() -> None:
+        ishell_link = (
+            DynComInterface.register_iunknown("IShellLinkW", IID_ISHELL_LINK_W)
+            .add_method_at(
+                6,
+                "GetDescription",
+                DynComMethodSig()
+                .add_in(DynComType.data_pointer())
+                .add_in(DynComType.i32()),
+            )
+            .add_method_at(
+                7,
+                "SetDescription",
+                DynComMethodSig().add_in(DynComType.pwstr()).semantic_hresult(),
+            )
+            .add_method_at(
+                12,
+                "GetHotkey",
+                DynComMethodSig().add_out(DynComType.u16()).semantic_hresult(),
+            )
+            .add_method_at(13, "SetHotkey", DynComMethodSig().add_in(DynComType.u16()))
+            .add_method_at(14, "GetShowCmd", DynComMethodSig().add_out(DynComType.i32()))
+            .add_method_at(15, "SetShowCmd", DynComMethodSig().add_in(DynComType.i32()))
+        )
+        iclass_factory = DynComInterface.register_iunknown(
+            "IClassFactory", IID_ICLASS_FACTORY
+        ).add_method_at(
+            3,
+            "CreateInstance",
+            DynComMethodSig()
+            .add_nullable_in(DynComType.com_object())
+            .add_in(DynComType.refiid())
+            .add_out(DynComType.owned_com_pointer()),
+        )
+
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            # Test co_create_instance accepting str, uuid.UUID, and WinGUID
+            with co_create_instance(
+                uuid.UUID(CLSID_SHELL_LINK),
+                WinGUID.parse(IID_ISHELL_LINK_W),
+                CLSCTX_INPROC_SERVER,
+            ) as link:
+                # semantic_hresult returns HRESULT DynComValue
+                hr_val = ishell_link.method(7).invoke(
+                    link, [DynComValue.from_pwstr("Hello Classic COM — 你好!")]
+                )
+                assert hr_val is not None
+                assert hr_val.to_hresult() == 0
+
+                buf = DynComValue.alloc_buffer(512)
+                ishell_link.method(6).invoke(link, [buf, DynComValue.from_i32(256)])
+                assert buf.read_utf16() == "Hello Classic COM — 你好!"
+
+                ishell_link.method(13).invoke(link, [DynComValue.from_u16(0x0241)])
+                # Multiple results (semantic HRESULT + out u16): invoke() fails closed,
+                # invoke_all() returns both values in order.
+                with pytest.raises(RuntimeError, match="invoke_all"):
+                    ishell_link.method(12).invoke(link)
+                hotkey_res = ishell_link.method(12).invoke_all(link)
+                assert len(hotkey_res) == 2
+                assert hotkey_res[0].to_hresult() == 0
+                assert hotkey_res[1].to_int() == 0x0241
+
+                ishell_link.method(15).invoke(link, [DynComValue.from_i32(3)])
+                show_cmd = ishell_link.method(14).invoke(link)
+                assert show_cmd is not None and show_cmd.to_int() == 3
+
+                # try_cast returns None on E_NOINTERFACE
+                assert link.try_cast("11111111-2222-3333-4444-555555555555") is None
+
+            # Test co_get_class_object + IClassFactory::CreateInstance
+            with co_get_class_object(CLSID_SHELL_LINK, IID_ICLASS_FACTORY) as factory:
+                created = iclass_factory.method(3).invoke(
+                    factory,
+                    [
+                        DynComValue.null_value(),
+                        DynComValue.from_refiid(IID_ISHELL_LINK_W),
+                    ],
+                )
+                assert created is not None and not created.is_null()
+                with created:
+                    ishell_link.method(15).invoke(created, [DynComValue.from_i32(7)])
+                    got = ishell_link.method(14).invoke(created)
+                    assert got is not None and got.to_int() == 7
+
+    _run_in_thread(worker)
+
+
+def test_taskbar_list3_handle_value_and_base_interface():
+    def worker() -> None:
+        itaskbar3 = (
+            DynComInterface.register_iunknown("ITaskbarList3", IID_ITASKBAR_LIST3)
+            .add_base_interface(IID_ITASKBAR_LIST)
+            .add_method_at(3, "HrInit", DynComMethodSig())
+            .add_method_at(
+                9,
+                "SetProgressValue",
+                DynComMethodSig()
+                .add_in(DynComType.handle_value())
+                .add_in(DynComType.u64())
+                .add_in(DynComType.u64())
+                .semantic_hresult(),
+            )
+        )
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            with co_create_instance(
+                CLSID_TASKBAR_LIST, IID_ITASKBAR_LIST3, CLSCTX_INPROC_SERVER
+            ) as taskbar:
+                # HrInit initializes TaskbarList3; SetProgressValue with HWND=0 exercises
+                # handle_value + u64 ABI without requiring a visible top-level window.
+                try:
+                    itaskbar3.method(3).invoke(taskbar)
+                except OSError:
+                    # Headless sessions without an Explorer shell taskbar may fail HrInit.
+                    return
+                # Required handle_value parameter fails closed on NULL HWND=0 before dispatch.
+                with pytest.raises(OSError, match="cannot be null"):
+                    itaskbar3.method(9).invoke(
+                        taskbar,
+                        [
+                            DynComValue.from_handle(0),
+                            DynComValue.from_u64(50),
+                            DynComValue.from_u64(100),
+                        ],
+                    )
+                desktop_hwnd = int(ctypes.windll.user32.GetDesktopWindow())
+                assert desktop_hwnd != 0
+                hr = itaskbar3.method(9).invoke(
+                    taskbar,
+                    [
+                        DynComValue.from_handle(desktop_hwnd),
+                        DynComValue.from_u64(50),
+                        DynComValue.from_u64(100),
+                    ],
+                )
+                assert hr is not None
+                assert isinstance(hr.to_hresult(), int)
+
+    _run_in_thread(worker)
+
+
+def test_project_as_registry_and_winrt_com_bridge():
+    class ProjectedShellLink:
+        _obj: DynComValue
+
+    class ProjectedUriCom:
+        _obj: DynComValue
+
+    class UnregisteredInterface:
+        _obj: DynComValue
+
+    register_projection(ProjectedShellLink, IID_ISHELL_LINK_W)
+    register_projection(ProjectedUriCom, uuid.UUID(IID_IURI))
+    assert projection_iid(ProjectedShellLink).to_string().upper() == IID_ISHELL_LINK_W
+
+    # Duplicate registration fails closed
+    with pytest.raises(TypeError, match="already registered"):
+        register_projection(ProjectedShellLink, IID_ISHELL_LINK_W)
+
+    def worker() -> None:
+        # IUriRuntimeClass vtable: 6=AbsoluteUri, 7=DisplayUri, 8=Domain,
+        # 9=Extension, 10=Fragment, 11=Host.
+        iuri_com = DynComInterface.register_iinspectable("IUriRuntimeClass", IID_IURI).add_method_at(
+            11, "get_Host", DynComMethodSig().add_out(DynComType.hstring())
+        )
+        iuri_factory_winrt = DynWinRTType.register_interface(
+            "IUriRuntimeClassFactory_ComBridge", WinGUID.parse(IID_IURI_FACTORY)
+        ).add_method(
+            "CreateUri",
+            DynWinRTMethodSig()
+            .add_in(DynWinRTType.hstring())
+            .add_out(DynWinRTType.object()),
+        )
+        iuri_winrt = DynWinRTType.register_interface(
+            "IUriRuntimeClass_ComBridge", WinGUID.parse(IID_IURI)
+        ).add_method(
+            "get_AbsoluteUri", DynWinRTMethodSig().add_out(DynWinRTType.hstring())
+        )
+
+        with ComApartment(COINIT_MULTITHREADED):
+            # 1. project_as from DynComValue and from existing COM wrapper
+            raw_link = co_create_instance(CLSID_SHELL_LINK, IID_IUNKNOWN)
+            projected = project_as(raw_link, ProjectedShellLink)
+            assert isinstance(projected, ProjectedShellLink)
+            assert isinstance(projected._obj, DynComValue)
+            # Independent +1 reference: releasing source keeps projected live
+            raw_link.release()
+            assert not projected._obj.is_released()
+            projected2 = project_as(projected, ProjectedShellLink)
+            projected._obj.release()
+            assert not projected2._obj.is_released()
+            projected2._obj.release()
+
+            # 2. WinRT -> Classic COM -> WinRT round-trip with Windows.Foundation.Uri
+            factory = DynWinRTValue.activation_factory("Windows.Foundation.Uri").cast(
+                WinGUID.parse(IID_IURI_FACTORY)
+            )
+            uri_winrt = iuri_factory_winrt.method(6).invoke(
+                factory, [DynWinRTValue.from_hstring("https://example.com/com-bridge")]
+            )
+            try:
+                com_uri = from_winrt(uri_winrt)
+                com_uri_iface = com_uri.cast(IID_IURI)
+                host_val = iuri_com.method(11).invoke(com_uri_iface)
+                assert host_val is not None and host_val.to_str() == "example.com"
+
+                # project_as also accepts DynWinRTValue directly and a wrapper with _obj
+                proj_from_winrt = project_as(uri_winrt, ProjectedUriCom)
+                host_val2 = iuri_com.method(11).invoke(proj_from_winrt._obj)
+                assert host_val2 is not None and host_val2.to_str() == "example.com"
+
+                class FakeWinRtWrapper:
+                    def __init__(self, obj: DynWinRTValue) -> None:
+                        self._obj = obj
+
+                proj_from_wrapper = project_as(FakeWinRtWrapper(uri_winrt), ProjectedUriCom)
+                host_val3 = iuri_com.method(11).invoke(proj_from_wrapper._obj)
+                assert host_val3 is not None and host_val3.to_str() == "example.com"
+
+                # Bridge COM -> WinRT back via to_winrt() and DynComValue.to_winrt_value()
+                roundtripped_winrt = to_winrt(com_uri_iface)
+                assert isinstance(roundtripped_winrt, DynWinRTValue)
+                # Releasing COM values leaves the bridged WinRT value alive
+                com_uri.release()
+                com_uri_iface.release()
+                proj_from_winrt._obj.release()
+                proj_from_wrapper._obj.release()
+
+                abs_uri = iuri_winrt.method(6).invoke(
+                    roundtripped_winrt.cast(WinGUID.parse(IID_IURI)), []
+                )
+                assert abs_uri.to_string() == "https://example.com/com-bridge"
+                roundtripped_winrt.release()
+            finally:
+                uri_winrt.release()
+                factory.release()
+
+            # 3. project_as fail-closed negative checks
+            with pytest.raises(TypeError):
+                project_as(0x1234, ProjectedShellLink)
+            with pytest.raises(TypeError):
+                project_as(None, ProjectedShellLink)
+            with pytest.raises(TypeError):
+                project_as(DynComValue.from_i32(42), ProjectedShellLink)
+            with pytest.raises(TypeError):
+                project_as(co_get_malloc(), UnregisteredInterface)
+            with pytest.raises(TypeError):
+                from_winrt(DynWinRTValue.from_i32(7))
+            with pytest.raises(TypeError):
+                to_winrt(DynComValue.from_i32(7))
+
+    _run_in_thread(worker)
+
+
+# ======================================================================
+# 6. F01 PyCapsule interop (to_capsule / from_capsule)
+# ======================================================================
+
+
+def test_pycapsule_roundtrip_refcounts_adopt_and_gc():
+    def worker() -> None:
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            link = co_create_instance(CLSID_SHELL_LINK, IID_ISHELL_LINK_W)
+            # 1. to_capsule adds +1 ref
+            cap = to_capsule(link)
+            raw_ptr = _capsule_raw_ptr(cap)
+            rc_with_cap = _iunknown_refcount(raw_ptr)
+            assert rc_with_cap >= 2
+
+            # 2. Borrowed from_capsule (adopt=False) adds +1 ref and leaves capsule valid
+            borrowed = from_capsule(cap)
+            assert _iunknown_refcount(raw_ptr) == rc_with_cap + 1
+            borrowed.release()
+            assert _iunknown_refcount(raw_ptr) == rc_with_cap
+
+            # 3. Failed QI with adopt=True must leave capsule intact!
+            with pytest.raises(OSError) as exc_info:
+                from_capsule(cap, iid="11111111-2222-3333-4444-555555555555", adopt=True)
+            assert exc_info.value.winerror == E_NOINTERFACE
+            assert _iunknown_refcount(raw_ptr) == rc_with_cap
+
+            # 4. Successful adopt=True transfers ownership (net refcount delta == 0)
+            #    and disarms the capsule against double-adoption and GC double-release.
+            adopted = from_capsule(cap, adopt=True)
+            assert _iunknown_refcount(raw_ptr) == rc_with_cap
+            with pytest.raises(ValueError, match="invalid or its name does not match"):
+                from_capsule(cap)
+            del cap
+            gc.collect()
+            # Adopted value still holds its reference after capsule GC
+            assert _iunknown_refcount(raw_ptr) == rc_with_cap
+            adopted.release()
+            assert _iunknown_refcount(raw_ptr) == rc_with_cap - 1
+
+            # 5. Unadopted capsule GC cleanly releases its +1 ref
+            cap_gc = to_capsule(link)
+            assert _iunknown_refcount(raw_ptr) == rc_with_cap
+            del cap_gc
+            gc.collect()
+            assert _iunknown_refcount(raw_ptr) == rc_with_cap - 1
+
+            # 6. Custom capsule name validation & mismatch rejection
+            custom_cap = to_capsule(link, name="my.custom.IShellLinkW")
+            with pytest.raises(ValueError, match="invalid or its name does not match"):
+                from_capsule(custom_cap)
+            with pytest.raises(ValueError, match="invalid or its name does not match"):
+                from_capsule(custom_cap, name="wrong.name")
+            qi_adopted = from_capsule(
+                custom_cap,
+                iid=IID_ISHELL_LINK_W,
+                name="my.custom.IShellLinkW",
+                adopt=True,
+            )
+            assert not qi_adopted.is_null()
+            qi_adopted.release()
+
+            # 7. Cross-thread import of our apartment-bound capsule fails closed
+            cap_thread = to_capsule(link)
+
+            def foreign_import() -> None:
+                with ComApartment(COINIT_MULTITHREADED):
+                    with pytest.raises(RuntimeError, match="different thread or COM apartment"):
+                        from_capsule(cap_thread)
+
+            _run_in_thread(foreign_import)
+            del cap_thread
+            gc.collect()
+
+            # 8. Negative validation
+            with pytest.raises(ValueError, match="empty"):
+                to_capsule(link, name="")
+            with pytest.raises(ValueError, match="NUL"):
+                to_capsule(link, name="bad\0name")
+            with pytest.raises(TypeError):
+                to_capsule(12345)
+            with pytest.raises(TypeError):
+                from_capsule("not-a-capsule")  # type: ignore[arg-type]
+
+            link.release()
+            with pytest.raises(RuntimeError, match="released"):
+                to_capsule(link)
+
+    _run_in_thread(worker)
+
+
+def test_from_capsule_rejects_uninitialized_thread():
+    # Tests requiring a truly uninitialized COM apartment must run in a fresh
+    # process because earlier WinRT tests retain a process-wide implicit MTA.
+    script = (
+        "import ctypes, dynwinrt.com as com\n"
+        "new_cap = ctypes.pythonapi.PyCapsule_New\n"
+        "new_cap.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]\n"
+        "new_cap.restype = ctypes.py_object\n"
+        "dummy = new_cap(0x1000, b'dynwinrt.com.IUnknown', None)\n"
+        "try:\n"
+        "    com.from_capsule(dummy)\n"
+        "except OSError as exc:\n"
+        f"    assert exc.winerror == {CO_E_NOTINITIALIZED}, exc\n"
+        "else:\n"
+        "    raise AssertionError('expected CO_E_NOTINITIALIZED OSError')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+# ======================================================================
+# 7. Scalar/boundary/negative validation & fail-closed checks
+# ======================================================================
+
+
+def test_strict_scalar_validation_overflow_and_bool_rejection():
+    # bool must be rejected everywhere an integer/handle/float is expected
+    int_factories = [
+        DynComValue.from_i8,
+        DynComValue.from_u8,
+        DynComValue.from_i16,
+        DynComValue.from_u16,
+        DynComValue.from_i32,
+        DynComValue.from_u32,
+        DynComValue.from_i64,
+        DynComValue.from_u64,
+        DynComValue.from_isize,
+        DynComValue.from_usize,
+        DynComValue.from_hresult,
+        DynComValue.from_handle,
+        DynComValue.from_data_pointer,
+        DynComValue.alloc_buffer,
+        DynComValue.from_f32,
+        DynComValue.from_f64,
+    ]
+    for factory in int_factories:
+        with pytest.raises(TypeError):
+            factory(True)
+        with pytest.raises(TypeError):
+            factory(False)
+
+    # Non-bool rejected for bool / win32_bool
+    with pytest.raises(TypeError):
+        DynComValue.from_bool(1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        DynComValue.from_win32_bool(1)  # type: ignore[arg-type]
+    assert DynComValue.from_bool(True).to_bool() is True
+    assert DynComValue.from_win32_bool(True).to_bool() is True
+    assert DynComValue.from_win32_bool(False).to_int() == 0
+
+    # Integer overflow -> OverflowError
+    with pytest.raises(OverflowError):
+        DynComValue.from_i8(128)
+    with pytest.raises(OverflowError):
+        DynComValue.from_u8(-1)
+    with pytest.raises(OverflowError):
+        DynComValue.from_i16(32768)
+    with pytest.raises(OverflowError):
+        DynComValue.from_u16(65536)
+    with pytest.raises(OverflowError):
+        DynComValue.from_i32(1 << 31)
+    with pytest.raises(OverflowError):
+        DynComValue.from_u32(1 << 32)
+    with pytest.raises(OverflowError):
+        DynComValue.from_i64(1 << 63)
+    with pytest.raises(OverflowError):
+        DynComValue.from_u64(-1)
+    with pytest.raises(OverflowError):
+        DynComValue.from_handle(-1)
+    with pytest.raises(OverflowError):
+        DynComValue.from_handle(1 << 64)
+
+    # SupportsIndex works for custom index types
+    class CustomHandle:
+        def __index__(self) -> int:
+            return 0x1234
+
+    assert DynComValue.from_handle(CustomHandle()).to_handle() == 0x1234
+
+    # Embedded NUL & non-ASCII validation for PWSTR / PSTR
+    with pytest.raises(ValueError, match="NUL"):
+        DynComValue.from_pwstr("abc\0def")
+    with pytest.raises(ValueError, match="NUL"):
+        DynComValue.from_pstr("abc\0def")
+    with pytest.raises(ValueError, match="ASCII"):
+        DynComValue.from_pstr("你好")
+    assert DynComValue.from_pwstr("hello").to_str() == "hello"
+    assert DynComValue.from_pstr("ascii").to_str() == "ascii"
+    assert DynComValue.from_pwstr(None).is_null()
+    assert DynComValue.from_pstr(None).is_null()
+    assert DynComValue.from_bstr(None).to_bstr() is None
+    assert DynComValue.from_bstr("hi").to_bstr() == "hi"
+    assert DynComValue.from_hstring("winrt").to_str() == "winrt"
+
+    # char16 strict validation
+    assert DynComValue.from_char16("A").to_char16() == "A"
+    for bad_c in ("", "AB", "\U0001F600"):
+        with pytest.raises(ValueError):
+            DynComValue.from_char16(bad_c)
+
+    # from_bytes snapshots mutable bytearray instead of aliasing Python memory
+    mutable = bytearray(b"ABCD")
+    snap = DynComValue.from_bytes(mutable)
+    mutable[:] = b"ZZZZ"
+    assert snap.to_bytes() == b"ABCD"
+
+    # clsctx validation
+    with pytest.raises(TypeError):
+        co_create_instance(CLSID_SHELL_LINK, IID_IUNKNOWN, True)
+    with pytest.raises(ValueError):
+        co_create_instance(CLSID_SHELL_LINK, IID_IUNKNOWN, 0)
+    with pytest.raises(OverflowError):
+        co_create_instance(CLSID_SHELL_LINK, IID_IUNKNOWN, 1 << 32)
+
+
+def test_signature_and_interface_fail_closed():
+    # void_type cannot be used as a parameter
+    with pytest.raises(ValueError, match="void_type"):
+        DynComMethodSig().add_in(DynComType.void_type())
+    with pytest.raises(ValueError, match="void_type"):
+        DynComMethodSig().add_out(DynComType.void_type())
+    with pytest.raises(ValueError, match="void_type"):
+        DynComMethodSig().add_in_out(DynComType.void_type())
+
+    # Unsupported direct return types fail closed with ValueError (never panic)
+    for non_direct in (
+        DynComType.guid(),
+        DynComType.bstr(),
+        DynComType.hstring(),
+        DynComType.com_object(),
+        DynComType.interface_type(IID_IUNKNOWN),
+    ):
+        with pytest.raises(ValueError, match="direct native return"):
+            DynComMethodSig().direct(non_direct)
+
+    # Vtable slot bounds and duplicate slot checks
+    iface = DynComInterface.register_iunknown("ITest", IID_ISHELL_LINK_W)
+    with pytest.raises(OSError):
+        iface.add_method_at(2, "BadSlot", DynComMethodSig())
+    with pytest.raises(TypeError):
+        iface.add_method_at(True, "BoolSlot", DynComMethodSig())  # type: ignore[arg-type]
+    iface = iface.add_method_at(3, "Slot3", DynComMethodSig())
+    with pytest.raises(OSError):
+        iface.add_method_at(3, "DupSlot3", DynComMethodSig())
+
+    insp = DynComInterface.register_iinspectable("IInspTest", IID_IURI)
+    with pytest.raises(OSError):
+        insp.add_method_at(5, "BeforeSlot6", DynComMethodSig())
+
+    # Managed COM objects cannot be exported as raw integer pointer via to_pointer()
+    def check_pointer_rejection() -> None:
+        with ComApartment(COINIT_MULTITHREADED):
+            with co_get_malloc() as m:
+                with pytest.raises(TypeError, match="to_capsule"):
+                    m.to_pointer()
+
+    _run_in_thread(check_pointer_rejection)
+
+
+def test_com_packages_mypy_strict_positive_and_negative(tmp_path: Path):
+    positive = tmp_path / "com_positive.py"
+    positive.write_text(
+        """
+from __future__ import annotations
+import uuid
+import dynwinrt.com as com
+import dynwinrt.com.unsafe as com_unsafe
+
+class DummyIface:
+    _obj: com_unsafe.DynComValue
+
+com_unsafe.register_projection(DummyIface, uuid.UUID("00000000-0000-0000-c000-000000000046"))
+
+with com.ComApartment(com.COINIT_MULTITHREADED) as apt:
+    _active: bool = apt.is_active
+    _kind: int = apt.apartment_type
+    val: com_unsafe.DynComValue = com_unsafe.co_get_malloc()
+    with val as owned:
+        cap = com.to_capsule(owned)
+        restored: com_unsafe.DynComValue = com.from_capsule(cap, adopt=True)
+        projected: DummyIface = com.project_as(restored, DummyIface)
+        winrt_val = com.to_winrt(restored)
+        back = com.from_winrt(winrt_val)
+        _ = (projected, back)
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    negative = tmp_path / "com_negative.py"
+    negative.write_text(
+        """
+from __future__ import annotations
+import dynwinrt.com as com
+import dynwinrt.com.unsafe as com_unsafe
+
+com.ComApartment("bad")  # type: ignore[arg-type]
+com_unsafe.DynComValue.from_bool(1)  # type: ignore[arg-type]
+com_unsafe.DynComValue.from_i32("nope")  # type: ignore[arg-type]
+com.from_capsule(123)  # type: ignore[arg-type]
+_leak = com.DynComType  # type: ignore[attr-defined]
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "mypy",
+            "--strict",
+            "--warn-unused-ignores",
+            "--no-incremental",
+            "--cache-dir",
+            str(tmp_path / "mypy_cache"),
+            str(positive),
+            str(negative),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    # Also verify pyright in strict mode (including negative error cases) when installed.
+    pyright_exe = Path(sys.executable).parent / "pyright.exe"
+    if pyright_exe.is_file():
+        pyright_config = tmp_path / "pyrightconfig.json"
+        pyright_config.write_text(
+            '{"typeCheckingMode": "strict", "reportUnnecessaryTypeIgnoreComment": true}\n',
+            encoding="utf-8",
+        )
+        pyright_negative = tmp_path / "com_pyright_negative.py"
+        pyright_negative.write_text(
+            """
+from __future__ import annotations
+import dynwinrt.com as com
+import dynwinrt.com.unsafe as com_unsafe
+
+com.ComApartment("bad")  # pyright: ignore[reportArgumentType]
+com_unsafe.DynComValue.from_bool(1)  # pyright: ignore[reportArgumentType]
+com_unsafe.DynComValue.from_i32("nope")  # pyright: ignore[reportArgumentType]
+com.from_capsule(123)  # pyright: ignore[reportArgumentType]
+com.DynComType  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+""".strip()
+            + "\n",
+            encoding="utf-8",
+        )
+        pr = subprocess.run(
+            [
+                str(pyright_exe),
+                "-p",
+                str(pyright_config),
+                "--pythonpath",
+                sys.executable,
+                str(positive),
+                str(pyright_negative),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert pr.returncode == 0, pr.stdout + pr.stderr
+
+
+def test_wheel_contains_com_typing_metadata():
+    package_dir = Path(dynwinrt.__file__).parent
+    assert (package_dir / "com" / "__init__.py").is_file()
+    assert (package_dir / "com" / "__init__.pyi").is_file()
+    assert (package_dir / "com" / "_projection.py").is_file()
+    assert (package_dir / "com" / "unsafe" / "__init__.py").is_file()
+    assert (package_dir / "com" / "unsafe" / "__init__.pyi").is_file()
+
