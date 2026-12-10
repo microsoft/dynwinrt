@@ -21,7 +21,9 @@ import {
   getWinappsdkResourcePriPath,
   initWinappsdk,
   initializeWithWindow,
+  sameWinrtObject,
   shutdownWinappsdk,
+  toWinrtObject,
 } from '../dist/winrt.js'
 import { DynCom } from '../dist/com-unsafe.js'
 
@@ -297,5 +299,122 @@ test('DynWinRtValue exposes IAsyncInfo asyncId, asyncStatus, asyncErrorCode and 
     closeMethod.invokeAll(closable, [])
     closable.release()
     output.release()
+  }
+})
+
+test('sameWinrtObject compares canonical COM IUnknown identity across views, wrappers, nulls, and rejects invalid/released inputs', (t) => {
+  const uri1 = createUri()
+  const uri2 = createUri()
+  const iuriIid = WinGuid.parse('9E365E57-48B2-4160-956F-C7385120BBFC')
+  const istringableIid = WinGuid.parse('96369F54-8EB6-48F0-ABCE-C1B211E627C3')
+  const iuriView = uri1.cast(iuriIid)
+  const stringableView = uri1.cast(istringableIid)
+  const boxed = toWinrtObject('hello-identity')
+  const ipropIid = WinGuid.parse('4BD682DD-7554-40E9-9A9B-82654EDE7E62')
+  const propView = boxed.cast(ipropIid)
+  const nullVal = DynWinRtValue.nullValue()
+  const xmlFactory = DynWinRtValue.activationFactory('Windows.Data.Xml.Dom.XmlDocument')
+  const activationIid = WinGuid.parse('00000035-0000-0000-C000-000000000046')
+  const activation = DynWinRtType.registerInterface('IActivationFactory', activationIid)
+    .addMethod('ActivateInstance', new DynWinRtMethodSig().addOut(DynWinRtType.object()))
+    .method(6)
+  const xmlDoc = activation.invoke(xmlFactory, [])
+  const xmlNodeIid = WinGuid.parse('1C741D59-2122-47D5-A856-83F3D4214875')
+  const xmlNodeView = xmlDoc.cast(xmlNodeIid)
+
+  try {
+    // Null / undefined equivalence
+    const nullCom = DynCom.nullComValue()
+    try {
+      t.true(sameWinrtObject(null, null))
+      t.true(sameWinrtObject(undefined, undefined))
+      t.true(sameWinrtObject(null, undefined))
+      t.true(sameWinrtObject(nullVal, null))
+      t.true(sameWinrtObject(undefined, nullVal))
+      t.true(sameWinrtObject({ _obj: nullVal }, null))
+      t.true(sameWinrtObject(nullCom, null))
+    } finally {
+      nullCom.release()
+    }
+
+    // Live vs null
+    t.false(sameWinrtObject(uri1, null))
+    t.false(sameWinrtObject(null, uri1))
+    t.false(sameWinrtObject(uri1, undefined))
+    t.false(sameWinrtObject({ _obj: uri1 }, nullVal))
+
+    // Same COM object across distinct interface views & wrapper objects
+    t.true(sameWinrtObject(uri1, uri1))
+    t.true(sameWinrtObject(uri1, iuriView))
+    t.true(sameWinrtObject(iuriView, stringableView))
+    t.true(sameWinrtObject({ _obj: iuriView }, { _obj: stringableView }))
+    t.true(sameWinrtObject(uri1, { _obj: stringableView }))
+    t.true(sameWinrtObject(boxed, propView))
+    t.true(sameWinrtObject(xmlDoc, xmlNodeView))
+
+    // Callable wrapper (function with _obj, like generated delegates)
+    const fnWrapper = Object.assign(() => {}, { _obj: stringableView })
+    t.true(sameWinrtObject(fnWrapper, iuriView))
+
+    // Distinct COM objects
+    t.false(sameWinrtObject(uri1, uri2))
+    t.false(sameWinrtObject({ _obj: iuriView }, { _obj: uri2 }))
+    t.false(sameWinrtObject(uri1, xmlDoc))
+    t.false(sameWinrtObject(boxed, uri1))
+
+    // Invalid JS inputs throw TypeError (including when the other operand is null)
+    const comBstr = DynCom.bstr('classic-com')
+    const comBuf = DynCom.buffer(Buffer.from([1, 2, 3, 4]))
+    try {
+      for (const bad of [
+        42,
+        'str',
+        true,
+        1n,
+        Symbol('s'),
+        {},
+        Object.create(null),
+        () => {},
+        { _obj: null },
+        { _obj: 'not-a-value' },
+        DynWinRtValue.i32(7),
+        DynWinRtValue.hstring('abc'),
+        comBstr,
+        comBuf,
+      ]) {
+        t.throws(() => sameWinrtObject(bad as unknown as DynWinRtValue, uri1), {
+          instanceOf: TypeError,
+        })
+        t.throws(() => sameWinrtObject(null, bad as unknown as DynWinRtValue), {
+          instanceOf: TypeError,
+        })
+      }
+    } finally {
+      comBuf.release()
+      comBstr.release()
+    }
+
+    // Released DynWinRtValue handles are rejected cleanly
+    const temp = createUri()
+    temp.release()
+    t.throws(() => sameWinrtObject(temp, uri1), { message: /released/i })
+    t.throws(() => sameWinrtObject(null, temp), { message: /released/i })
+    t.throws(() => sameWinrtObject({ _obj: temp }, null), { message: /released/i })
+    t.throws(() => sameWinrtObject(temp, temp), { message: /released/i })
+
+    const releasedNull = DynWinRtValue.nullValue()
+    releasedNull.release()
+    t.throws(() => sameWinrtObject(releasedNull, null), { message: /released/i })
+  } finally {
+    xmlNodeView.release()
+    xmlDoc.release()
+    xmlFactory.release()
+    nullVal.release()
+    propView.release()
+    boxed.release()
+    stringableView.release()
+    iuriView.release()
+    uri2.release()
+    uri1.release()
   }
 })

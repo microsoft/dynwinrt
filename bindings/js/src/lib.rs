@@ -88,7 +88,7 @@ mod winrt_methods;
 pub use winrt_methods::{raw_get_i32, raw_get_string, DynWinRTMethodHandle, DynWinRTMethodSig};
 mod value;
 pub(crate) use value::com_value;
-pub use value::DynWinRTValue;
+pub use value::{same_winrt_object, DynWinRTValue};
 mod winrt_array;
 pub use winrt_array::DynWinRTArray;
 mod winrt_struct;

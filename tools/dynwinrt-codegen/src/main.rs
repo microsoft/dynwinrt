@@ -2395,8 +2395,11 @@ fn generate_for_types_with_structs_session_view(
                 )?;
             }
         } else {
+            let context = javascript_context.as_ref().expect("JavaScript context");
+            ensure_non_self_reexporting_runtime_import(output, context.runtime_import_name())?;
+            ensure_writable_runtime_module_files_view(output, module_format)?;
             let mut plan = generate_js_files_with_structs_view(
-                javascript_context.as_ref().expect("JavaScript context"),
+                context,
                 output,
                 &all_classes,
                 &all_interfaces,
@@ -2409,7 +2412,6 @@ fn generate_for_types_with_structs_session_view(
                 &delegate_signatures,
                 &delegate_sig_refs,
             )?;
-            let context = javascript_context.as_ref().expect("JavaScript context");
             write_retained_javascript_projected_aliases_view(
                 context,
                 output,
@@ -2732,6 +2734,9 @@ fn check_javascript_layout_inventory_view(output: &OutputView<'_>) -> Result<(),
                     | "index.getter.js"
                     | "lifetime.js"
                     | "lifetime.d.ts"
+                    | "_runtime.js"
+                    | "_runtime.mjs"
+                    | "_runtime.d.ts"
                     | "_runtime_classes.js"
                     | "_runtime_classes.d.ts"
                     | "_winappsdk.js"
@@ -2855,6 +2860,7 @@ fn javascript_type_layout_records_with_structs(
                 ),
                 "type".into(),
             );
+            record.implementation_helpers = javascript::class_implementation_helper_records(class);
             record.reserved_symbols =
                 javascript::implementation_reserved_symbols(std::slice::from_ref(class), &[]);
             record.runtime_class = Some(javascript::JavaScriptRuntimeClassRecord {
@@ -3251,6 +3257,7 @@ fn validate_javascript_inventory_files_view(
                         | "index.proxy.js"
                         | "index.getter.js"
                         | "lifetime.js"
+                        | "_runtime.js"
                         | "_runtime_classes.js"
                         | "_winappsdk.js"
                         | "_native_dlls.js"
@@ -3773,6 +3780,10 @@ fn emitted_javascript_type_records_view(
             .with_compatibility_aliases(compatibility_aliases);
             record.implementation_helpers =
                 context.implementation_helpers(&target.identity).to_vec();
+            record.helper_compatibility_aliases = context
+                .helper_compatibility_aliases(&target.identity)
+                .cloned()
+                .unwrap_or_default();
             record.reserved_symbols = reserved_by_identity
                 .get(&target.identity)
                 .map(|symbols| (*symbols).clone())
@@ -4154,15 +4165,10 @@ fn write_generation_plan_modules_view(
     Ok(())
 }
 
-fn emit_javascript_projected_file(
+fn prepare_javascript_projected_file(
     context: &javascript::JavaScriptProjectionContext,
-    mut projected: dynwinrt_codegen::codegen::projected::ProjectedFile,
-) -> Result<dynwinrt_codegen::codegen::projected::GeneratedModule, String> {
-    use dynwinrt_codegen::codegen::projected::{GeneratedModule, PlannedImport};
-
-    let public_exports = projected.public_exports();
-    let public_type_exports = projected.public_type_exports();
-    let internal_exports = projected.internal_exports();
+    projected: &mut dynwinrt_codegen::codegen::projected::ProjectedFile,
+) -> Result<(javascript::JavaScriptOutputTarget, Vec<Option<String>>), String> {
     let dependencies = projected
         .imports
         .iter()
@@ -4182,17 +4188,29 @@ fn emit_javascript_projected_file(
                 })
         })
         .collect::<Vec<_>>();
-    let target = context
-        .configure_projected_file(&mut projected)
-        .ok_or_else(|| {
-            format!(
-                "JavaScript module layout does not contain projected type `{}`",
-                projected.name
-            )
-        })?;
+    let target = context.configure_projected_file(projected).ok_or_else(|| {
+        format!(
+            "JavaScript module layout does not contain projected type `{}`",
+            projected.name
+        )
+    })?;
+    Ok((target, dependencies))
+}
+
+fn render_javascript_projected_file(
+    context: &javascript::JavaScriptProjectionContext,
+    projected: &dynwinrt_codegen::codegen::projected::ProjectedFile,
+    target: &javascript::JavaScriptOutputTarget,
+    dependencies: &[Option<String>],
+) -> dynwinrt_codegen::codegen::projected::GeneratedModule {
+    use dynwinrt_codegen::codegen::projected::{GeneratedModule, PlannedImport};
+
+    let public_exports = projected.public_exports();
+    let public_type_exports = projected.public_type_exports();
+    let internal_exports = projected.internal_exports();
     let module_format = context.module_format();
-    let mut js = render_js::render_with_format(&projected, module_format);
-    let mut dts = render_dts::render(&projected);
+    let mut js = render_js::render_with_format(projected, module_format);
+    let mut dts = render_dts::render(projected);
     let lifetime = javascript::root_relative_module(&target.canonical_module, "lifetime");
     let runtime_classes =
         javascript::root_relative_module(&target.canonical_module, "_runtime_classes");
@@ -4415,6 +4433,23 @@ fn emit_javascript_projected_file(
             }
         }
     }
+    if let Some(wp) = projected
+        .classes
+        .first()
+        .and_then(|class| class.writable_props.as_ref())
+        && let Some(aliases) = context
+            .helper_compatibility_aliases(&target.identity)
+            .and_then(|by_key| by_key.get("writable-props"))
+    {
+        for alias_wp in aliases {
+            if alias_wp != &wp.name && !has_dts_export_named(&dts, alias_wp) {
+                dts.push_str(&format!(
+                    "export type {{ {wp_name} as {alias_wp} }};\n",
+                    wp_name = wp.name,
+                ));
+            }
+        }
+    }
     let imports = projected
         .imports
         .iter()
@@ -4425,7 +4460,7 @@ fn emit_javascript_projected_file(
             runtime_only: import.runtime_only,
             dts_only: import.dts_only,
             is_runtime_package: import.is_runtime_package,
-            canonical_dependency,
+            canonical_dependency: canonical_dependency.clone(),
         })
         .collect();
     let (primary_export, primary_exports, primary_type_exports) = match target.identity.kind {
@@ -4444,9 +4479,9 @@ fn emit_javascript_projected_file(
             BTreeSet::new(),
         ),
     };
-    Ok(GeneratedModule {
+    GeneratedModule {
         canonical_module: target.canonical_module.clone(),
-        package_subpath: target.canonical_module,
+        package_subpath: target.canonical_module.clone(),
         javascript: Some(js),
         declarations: Some(dts),
         imports,
@@ -4456,8 +4491,63 @@ fn emit_javascript_projected_file(
         primary_exports,
         primary_type_exports,
         internal_exports,
-        compatibility_aliases: target.compatibility_aliases,
-    })
+        compatibility_aliases: target.compatibility_aliases.clone(),
+    }
+}
+
+fn has_dts_export_named(dts: &str, target: &str) -> bool {
+    fn leading_ident(s: &str) -> &str {
+        s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("")
+    }
+    for line in dts.lines() {
+        let trimmed = line.trim();
+        for prefix in [
+            "export interface ",
+            "export declare class ",
+            "export declare const ",
+            "export declare function ",
+            "export declare namespace ",
+            "export enum ",
+            "export type ",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                if !rest.starts_with('{') && leading_ident(rest) == target {
+                    return true;
+                }
+            }
+        }
+        let braces = trimmed
+            .strip_prefix("export type {")
+            .or_else(|| trimmed.strip_prefix("export {"))
+            .and_then(|rest| rest.split('}').next());
+        if let Some(inner) = braces {
+            for item in inner.split(',') {
+                let item = item.trim();
+                let exported = item
+                    .split_once(" as ")
+                    .map_or(item, |(_, alias)| alias.trim());
+                if exported == target {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn emit_javascript_projected_file(
+    context: &javascript::JavaScriptProjectionContext,
+    mut projected: dynwinrt_codegen::codegen::projected::ProjectedFile,
+) -> Result<dynwinrt_codegen::codegen::projected::GeneratedModule, String> {
+    let (target, dependencies) = prepare_javascript_projected_file(context, &mut projected)?;
+    Ok(render_javascript_projected_file(
+        context,
+        &projected,
+        &target,
+        &dependencies,
+    ))
 }
 
 struct VerifiedOutputDirs {
@@ -4766,10 +4856,10 @@ fn generate_js_files_with_structs_view(
         Interface(&'a meta::InterfaceMeta),
         Enum(&'a TypeMeta),
         Struct(&'a TypeMeta),
-        Class(&'a meta::ClassMeta),
     }
 
     let mut work_items: Vec<JsWorkItem<'_>> = Vec::new();
+    let mut class_work_items: Vec<&meta::ClassMeta> = Vec::new();
     for iface in shared_interfaces {
         if class_names.contains(iface.name.as_str()) {
             continue;
@@ -4843,7 +4933,7 @@ fn generate_js_files_with_structs_view(
         if !class_is_usable(class) {
             continue;
         }
-        work_items.push(JsWorkItem::Class(class));
+        class_work_items.push(class);
         emitted_class_names.insert(class.name.clone());
     }
 
@@ -4874,24 +4964,44 @@ fn generate_js_files_with_structs_view(
                     None => Ok(None),
                 }
             }
-            JsWorkItem::Class(class) => {
-                let projected = project::project_class(
-                    context,
-                    class,
-                    known_types,
-                    delegate_type_names,
-                    shared_iids,
-                    delegate_sigs,
-                    delegate_sig_refs,
-                );
-                emit_javascript_projected_file(context, projected).map(Some)
-            }
         },
     );
     for module in projected_modules {
         if let Some(module) = module? {
             plan.insert(module)?;
         }
+    }
+
+    let mut projected_classes = parallel_map_indexed_with_init(
+        &class_work_items,
+        || project::set_import_name(&runtime_import),
+        |class| {
+            project::project_class(
+                context,
+                class,
+                known_types,
+                delegate_type_names,
+                shared_iids,
+                delegate_sigs,
+                delegate_sig_refs,
+            )
+        },
+    );
+    project::link_writable_props_inheritance(context, &class_work_items, &mut projected_classes);
+    let prepared_classes = projected_classes
+        .into_iter()
+        .map(|mut projected| {
+            let (target, dependencies) =
+                prepare_javascript_projected_file(context, &mut projected)?;
+            Ok::<_, String>((projected, target, dependencies))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let class_modules =
+        parallel_map_indexed(&prepared_classes, |(projected, target, dependencies)| {
+            render_javascript_projected_file(context, projected, target, dependencies)
+        });
+    for module in class_modules {
+        plan.insert(module)?;
     }
     // Second pass: emit stubs for genuinely empty class shells (parameterized
     // synthetics from the projection layer that carry no methods). Stubs keep
@@ -5034,6 +5144,7 @@ fn write_js_barrel_and_manifest_with_runtime_view(
     use dynwinrt_codegen::codegen::projected::GeneratedModule;
 
     write_lifetime_module_with_runtime_view(output, runtime_import, module_format)?;
+    write_runtime_module_with_format_view(output, runtime_import, module_format)?;
     if runtime_classes_mode == javascript::JavaScriptRuntimeClassesMode::OnDemand {
         let rc_mod = plan
             .modules
@@ -5126,6 +5237,24 @@ fn has_winrt_root_view(output: &OutputView<'_>) -> bool {
         .any(|name| output.is_file(name))
 }
 
+fn winrt_runtime_files(
+    module_format: javascript::JavaScriptModuleFormat,
+) -> &'static [&'static str] {
+    match module_format {
+        javascript::JavaScriptModuleFormat::Cjs => GENERATED_WINRT_RUNTIME_FILES,
+        javascript::JavaScriptModuleFormat::Esm => GENERATED_WINRT_RUNTIME_FILES_ESM,
+    }
+}
+
+fn has_winrt_runtime_view(
+    output: &OutputView<'_>,
+    module_format: javascript::JavaScriptModuleFormat,
+) -> bool {
+    winrt_runtime_files(module_format)
+        .iter()
+        .all(|name| output.is_file(name))
+}
+
 pub(crate) fn write_bindings_manifest_view(output: &OutputView<'_>) -> Result<(), String> {
     write_bindings_manifest_with_plan_view(output, None, javascript::JavaScriptModuleFormat::Cjs)
 }
@@ -5136,6 +5265,7 @@ fn write_bindings_manifest_with_plan_view(
     module_format: javascript::JavaScriptModuleFormat,
 ) -> Result<(), String> {
     let has_winrt_root = has_winrt_root_view(output);
+    let has_winrt_runtime = has_winrt_root && has_winrt_runtime_view(output, module_format);
     let winrt_subpath_names = if let Some(plan) = plan {
         plan.package_subpaths()
     } else if has_winrt_root {
@@ -5145,7 +5275,7 @@ fn write_bindings_manifest_with_plan_view(
     };
     let content = match module_format {
         javascript::JavaScriptModuleFormat::Esm => {
-            package::render_winrt_esm_package_json(&winrt_subpath_names)
+            package::render_winrt_esm_package_json(&winrt_subpath_names, has_winrt_runtime)
         }
         javascript::JavaScriptModuleFormat::Cjs => {
             let has_com_output = has_com_output_view(&output.scoped("com"))?;
@@ -5153,6 +5283,7 @@ fn write_bindings_manifest_with_plan_view(
             package::render_bindings_package_json_with_win32(
                 &package::BindingsPackageManifestInput {
                     has_winrt_root,
+                    has_winrt_runtime,
                     has_com_output,
                     winrt_subpath_names: &winrt_subpath_names,
                 },
@@ -5225,13 +5356,223 @@ fn write_lifetime_module_with_runtime_view(
     Ok(())
 }
 
+const GENERATED_WINRT_RUNTIME_FILES: &[&str] = &["_runtime.js", "_runtime.mjs", "_runtime.d.ts"];
+const GENERATED_WINRT_RUNTIME_FILES_ESM: &[&str] = &["_runtime.js", "_runtime.d.ts"];
+const SELF_REEXPORT_RUNTIME_NAMES: &[&str] = &[
+    "_runtime",
+    "_runtime.js",
+    "_runtime.mjs",
+    "_runtime.cjs",
+    "_runtime.d.ts",
+];
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component);
+                }
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
+fn paths_match_for_host(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let strip_verbatim = |p: &Path| {
+            let s = p.to_string_lossy();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_ascii_lowercase()
+        };
+        strip_verbatim(left) == strip_verbatim(right)
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
+fn ensure_non_self_reexporting_runtime_import(
+    output: &OutputView<'_>,
+    runtime_import: &str,
+) -> Result<(), String> {
+    let trimmed = runtime_import.trim();
+    let spec = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    if spec.eq_ignore_ascii_case("@winapp/bindings/runtime") {
+        return Err(format!(
+            "Refusing to emit generated ./runtime subpath that self-reexports --import-name {runtime_import:?}; choose a distinct runtime module path or package name"
+        ));
+    }
+
+    let normalized_spec = spec.replace('\\', "/");
+    let candidate_path = if let Some(rest) = normalized_spec.strip_prefix("file:///") {
+        #[cfg(windows)]
+        {
+            Some(PathBuf::from(rest))
+        }
+        #[cfg(not(windows))]
+        {
+            Some(PathBuf::from(format!("/{rest}")))
+        }
+    } else if normalized_spec.starts_with("./")
+        || normalized_spec.starts_with("../")
+        || normalized_spec == "."
+        || normalized_spec == ".."
+    {
+        Some(PathBuf::from(&normalized_spec))
+    } else {
+        let path = Path::new(&normalized_spec);
+        path.is_absolute().then(|| path.to_path_buf())
+    };
+
+    let Some(candidate_path) = candidate_path else {
+        return Ok(());
+    };
+
+    let logical_root = if output.logical_root().is_absolute() {
+        normalize_lexical_path(&output.logical_root())
+    } else if let Ok(cwd) = std::env::current_dir() {
+        normalize_lexical_path(&cwd.join(output.logical_root()))
+    } else {
+        normalize_lexical_path(&output.logical_root())
+    };
+    let mut base_roots = vec![logical_root.clone()];
+    if let Ok(canonical_root) = fs::canonicalize(output.logical_root()) {
+        let canonical_root = normalize_lexical_path(&canonical_root);
+        if !base_roots
+            .iter()
+            .any(|root| paths_match_for_host(root, &canonical_root))
+        {
+            base_roots.push(canonical_root);
+        }
+    }
+
+    for base_root in &base_roots {
+        let resolved = if candidate_path.is_absolute() {
+            normalize_lexical_path(&candidate_path)
+        } else {
+            normalize_lexical_path(&base_root.join(&candidate_path))
+        };
+        for target in SELF_REEXPORT_RUNTIME_NAMES {
+            if paths_match_for_host(&resolved, &base_root.join(target)) {
+                return Err(format!(
+                    "Refusing to emit generated ./runtime subpath that self-reexports --import-name {runtime_import:?}; choose a distinct runtime module path or package name"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_writable_runtime_module_files_view(
+    output: &OutputView<'_>,
+    module_format: javascript::JavaScriptModuleFormat,
+) -> Result<(), String> {
+    for name in winrt_runtime_files(module_format) {
+        let rel = Path::new(name);
+        output.ensure_safe_destination(rel)?;
+        match output.symlink_metadata(rel) {
+            Ok(metadata) if is_link_or_reparse_point(&metadata) => {
+                return Err(format!(
+                    "Refusing to write generated JavaScript through linked file '{}'",
+                    output.display_path(rel).display()
+                ));
+            }
+            Ok(metadata) if metadata.is_file() => {
+                let existing = output.read_to_string(rel).ok();
+                if !existing
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with("// Generated by dynwinrt-codegen"))
+                {
+                    return Err(format!(
+                        "Refusing to overwrite non-generated JavaScript binding '{}'",
+                        output.display_path(rel).display()
+                    ));
+                }
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                return Err(format!(
+                    "Refusing to overwrite directory '{}' with generated runtime subpath file",
+                    output.display_path(rel).display()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "Failed to inspect generated JavaScript destination {}: {error}",
+                    output.display_path(rel).display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn write_runtime_module_with_runtime_view(
+    output: &OutputView<'_>,
+    runtime_import: &str,
+) -> Result<(), String> {
+    write_runtime_module_with_format_view(
+        output,
+        runtime_import,
+        javascript::JavaScriptModuleFormat::Cjs,
+    )
+}
+
+fn write_runtime_module_with_format_view(
+    output: &OutputView<'_>,
+    runtime_import: &str,
+    module_format: javascript::JavaScriptModuleFormat,
+) -> Result<(), String> {
+    ensure_non_self_reexporting_runtime_import(output, runtime_import)?;
+    ensure_writable_runtime_module_files_view(output, module_format)?;
+    match module_format {
+        javascript::JavaScriptModuleFormat::Cjs => {
+            write_generated_javascript_file_view(
+                output,
+                Path::new("_runtime.js"),
+                &package::render_winrt_runtime_js(runtime_import),
+            )
+            .map_err(|e| format!("Failed to write _runtime.js: {e}"))?;
+            write_generated_javascript_file_view(
+                output,
+                Path::new("_runtime.mjs"),
+                &package::render_winrt_runtime_mjs(runtime_import),
+            )
+            .map_err(|e| format!("Failed to write _runtime.mjs: {e}"))?;
+        }
+        javascript::JavaScriptModuleFormat::Esm => {
+            write_generated_javascript_file_view(
+                output,
+                Path::new("_runtime.js"),
+                &package::render_winrt_runtime_mjs(runtime_import),
+            )
+            .map_err(|e| format!("Failed to write _runtime.js: {e}"))?;
+        }
+    }
+    write_generated_javascript_file_view(
+        output,
+        Path::new("_runtime.d.ts"),
+        &package::render_winrt_runtime_dts(runtime_import),
+    )
+    .map_err(|e| format!("Failed to write _runtime.d.ts: {e}"))?;
+    Ok(())
+}
+
 /// Enumerate generated `.js` modules recursively and return package subpaths
 /// without extensions. Excludes root/nested barrels and the domain-specific
 /// Classic COM tree, which is added separately.
 fn collect_subpath_names_from_dir_view(
     output: &OutputView<'_>,
 ) -> Result<BTreeSet<String>, String> {
-    const BARREL_STEMS: &[&str] = &["index", "index.getter", "index.proxy"];
+    const BARREL_STEMS: &[&str] = &["index", "index.getter", "index.proxy", "_runtime"];
     if output.is_file(JAVASCRIPT_TYPE_INVENTORY) {
         let inventory = read_javascript_type_inventory_view(output)?.0;
         let context = javascript::create_javascript_projection_context_with_options(
@@ -8629,12 +8970,55 @@ mod tests {
                 );
                 continue;
             }
+            if let Some(rest) = line.strip_prefix("export interface ") {
+                let name = rest
+                    .split(|c: char| c.is_whitespace() || c == '{')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| panic!("invalid exported interface declaration: {line}"));
+                let mut declaration = Vec::new();
+                let mut brace_depth = 0isize;
+                loop {
+                    let declaration_line = lines[index];
+                    brace_depth += declaration_line.matches('{').count() as isize;
+                    brace_depth -= declaration_line.matches('}').count() as isize;
+                    declaration.push(declaration_line);
+                    index += 1;
+                    if brace_depth == 0 {
+                        break;
+                    }
+                    assert!(index < lines.len(), "unterminated declaration for `{name}`");
+                }
+                insert_unique(
+                    &mut declarations,
+                    name.to_string(),
+                    format!(
+                        "interface:{}",
+                        declaration.join("\n").replace(name, "$TYPE")
+                    ),
+                );
+                continue;
+            }
             if let Some(rest) = line.strip_prefix("export declare const ") {
                 let (name, ty) = rest
                     .strip_suffix(';')
                     .and_then(|declaration| declaration.split_once(": "))
                     .unwrap_or_else(|| panic!("invalid exported const declaration: {line}"));
                 insert_unique(&mut declarations, name.to_string(), format!("const:{ty}"));
+            } else if let Some(rest) = line
+                .strip_prefix("export type {")
+                .and_then(|rest| rest.strip_suffix("};"))
+            {
+                for alias in rest.split(',') {
+                    let alias = alias.trim();
+                    let (source, exported) = alias.split_once(" as ").unwrap_or((alias, alias));
+                    assert!(
+                        aliases
+                            .insert(exported.to_string(), (source.to_string(), true))
+                            .is_none(),
+                        "duplicate type alias for `{exported}`"
+                    );
+                }
             } else if let Some(rest) = line
                 .strip_prefix("export {")
                 .and_then(|rest| rest.strip_suffix("};"))
@@ -8670,7 +9054,7 @@ mod tests {
         }
 
         let classify = |declaration: &str, type_only: bool| {
-            if type_only {
+            if type_only || declaration.starts_with("interface:") {
                 format!("type-only:{declaration}")
             } else if declaration.starts_with("class:") {
                 format!("type+value:{declaration}")
@@ -8764,7 +9148,7 @@ mod tests {
         )?;
         let current_records = javascript_type_layout_records(native_classes, &[], &[])?;
         validate_javascript_type_layout_records(&previous_records, &current_records)?;
-        let context = javascript::create_javascript_projection_context_with_records(
+        let mut context = javascript::create_javascript_projection_context_with_records(
             previous_records
                 .iter()
                 .chain(&current_records)
@@ -8772,6 +9156,15 @@ mod tests {
             previous_records.iter().cloned(),
             "@microsoft/dynwinrt",
         )?;
+        let merged_records = previous_records
+            .iter()
+            .chain(current_records.iter())
+            .map(|record| (record.identity.clone(), record.clone()))
+            .collect::<BTreeMap<_, _>>()
+            .into_values()
+            .collect::<Vec<_>>();
+        context.configure_implementation_helpers(&merged_records);
+        context.configure_runtime_classes(&merged_records);
         let projected_names = context
             .output_targets()
             .map(|target| (target.identity.clone(), target.projected_name.clone()))
@@ -9075,6 +9468,192 @@ mod tests {
         assert!(!package.contains("\"./ContosoAlphaWidget\""));
         assert!(package.contains("\"./contoso/alpha/Widget\""));
 
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn runtime_subpath_refuses_to_overwrite_non_generated_files() {
+        for filename in ["_runtime.js", "_runtime.mjs", "_runtime.d.ts"] {
+            let output = test_directory(&format!("manual-runtime-{}", filename.replace('.', "-")));
+            fs::create_dir_all(&output).unwrap();
+            let user_content = "// user-authored module\nmodule.exports = { custom: true };\n";
+            fs::write(output.join(filename), user_content).unwrap();
+
+            let view = OutputView::direct(&output);
+            let error = write_runtime_module_with_runtime_view(&view, "@microsoft/dynwinrt")
+                .expect_err("non-generated _runtime file must not be overwritten");
+            assert!(
+                error.contains("Refusing to overwrite non-generated"),
+                "{error}"
+            );
+            assert_eq!(
+                fs::read_to_string(output.join(filename)).unwrap(),
+                user_content
+            );
+            for other in ["_runtime.js", "_runtime.mjs", "_runtime.d.ts"] {
+                if other != filename {
+                    assert!(
+                        !output.join(other).exists(),
+                        "pre-check must prevent partial writes of {other} when {filename} is user-authored"
+                    );
+                }
+            }
+            fs::remove_dir_all(output).unwrap();
+        }
+    }
+
+    #[test]
+    fn runtime_subpath_rejects_self_reexporting_import_names() {
+        let output = test_directory("self-reexport-runtime");
+        fs::create_dir_all(&output).unwrap();
+        let leaf = output.file_name().unwrap().to_string_lossy().to_string();
+        let abs_runtime = output
+            .join("_runtime.js")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let view = OutputView::direct(&output);
+
+        for self_spec in [
+            "./_runtime",
+            "./_runtime.js",
+            "./_runtime.mjs",
+            "./_runtime.cjs",
+            "./_runtime.d.ts",
+            "././_runtime.js",
+            "./sub/../_runtime.js",
+            &format!("../{leaf}/_runtime.js"),
+            &abs_runtime,
+            "@winapp/bindings/runtime",
+        ] {
+            let error = write_runtime_module_with_runtime_view(&view, self_spec)
+                .expect_err(&format!("expected self-reexport {self_spec:?} to fail"));
+            assert!(error.contains("self-reexports"), "{self_spec}: {error}");
+            for emitted in ["_runtime.js", "_runtime.mjs", "_runtime.d.ts"] {
+                assert!(
+                    !output.join(emitted).exists(),
+                    "failed self-reexport {self_spec:?} must not emit {emitted}"
+                );
+            }
+        }
+
+        // Distinct relative and package specifiers (including legacy ./runtime.js) must succeed.
+        for valid_spec in [
+            "./runtime.js",
+            "../_runtime.js",
+            "./mock-runtime.js",
+            "@microsoft/dynwinrt",
+        ] {
+            write_runtime_module_with_runtime_view(&view, valid_spec)
+                .unwrap_or_else(|e| panic!("valid runtime import {valid_spec:?} failed: {e}"));
+        }
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn esm_runtime_subpath_enforces_guards_and_emits_pure_esm() {
+        for filename in ["_runtime.js", "_runtime.d.ts"] {
+            let output = test_directory(&format!(
+                "manual-esm-runtime-{}",
+                filename.replace('.', "-")
+            ));
+            fs::create_dir_all(&output).unwrap();
+            let user_content = "// user-authored esm module\nexport const custom = true;\n";
+            fs::write(output.join(filename), user_content).unwrap();
+
+            let view = OutputView::direct(&output);
+            let error = write_runtime_module_with_format_view(
+                &view,
+                "@microsoft/dynwinrt",
+                javascript::JavaScriptModuleFormat::Esm,
+            )
+            .expect_err("non-generated ESM _runtime file must not be overwritten");
+            assert!(
+                error.contains("Refusing to overwrite non-generated"),
+                "{error}"
+            );
+            assert_eq!(
+                fs::read_to_string(output.join(filename)).unwrap(),
+                user_content
+            );
+            fs::remove_dir_all(output).unwrap();
+        }
+
+        let output = test_directory("esm-runtime-subpath");
+        fs::create_dir_all(&output).unwrap();
+        let view = OutputView::direct(&output);
+        let self_err = write_runtime_module_with_format_view(
+            &view,
+            "./_runtime.js",
+            javascript::JavaScriptModuleFormat::Esm,
+        )
+        .expect_err("self-reexporting ESM runtime import must fail");
+        assert!(self_err.contains("self-reexports"), "{self_err}");
+        assert!(!output.join("_runtime.js").exists());
+        assert!(!output.join("_runtime.d.ts").exists());
+
+        write_runtime_module_with_format_view(
+            &view,
+            "@microsoft/dynwinrt",
+            javascript::JavaScriptModuleFormat::Esm,
+        )
+        .unwrap();
+        let runtime_js = fs::read_to_string(output.join("_runtime.js")).unwrap();
+        let runtime_dts = fs::read_to_string(output.join("_runtime.d.ts")).unwrap();
+        assert!(
+            runtime_js.contains("export * from \"@microsoft/dynwinrt\";"),
+            "{runtime_js}"
+        );
+        assert!(!runtime_js.contains("require("), "{runtime_js}");
+        assert!(
+            runtime_dts.contains("export * from \"@microsoft/dynwinrt\";"),
+            "{runtime_dts}"
+        );
+        assert!(!output.join("_runtime.mjs").exists());
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn manifest_only_rewrite_omits_runtime_export_for_legacy_winrt_output() {
+        let output = test_directory("legacy-winrt-manifest-rewrite");
+        fs::create_dir_all(output.join("windows/foundation")).unwrap();
+        fs::write(
+            output.join("lifetime.js"),
+            "// legacy lifetime without _runtime.*\n",
+        )
+        .unwrap();
+        fs::write(
+            output.join("windows/foundation/Uri.js"),
+            "// Generated by dynwinrt-codegen — do not edit\n",
+        )
+        .unwrap();
+
+        let view = OutputView::direct(&output);
+        write_bindings_manifest_view(&view).unwrap();
+        let legacy_pkg: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(output.join("package.json")).unwrap())
+                .unwrap();
+        let legacy_exports = legacy_pkg["exports"].as_object().unwrap();
+        assert!(legacy_exports.contains_key("."));
+        assert!(legacy_exports.contains_key("./proxy"));
+        assert!(
+            !legacy_exports.contains_key("./runtime"),
+            "legacy WinRT output without _runtime.* must not advertise ./runtime: {legacy_pkg}"
+        );
+
+        // Once generated _runtime.* files exist, manifest rewrite advertises ./runtime.
+        write_runtime_module_with_runtime_view(&view, "@microsoft/dynwinrt").unwrap();
+        write_bindings_manifest_view(&view).unwrap();
+        let upgraded_pkg: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(output.join("package.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            upgraded_pkg["exports"]["./runtime"],
+            serde_json::json!({
+                "types": "./_runtime.d.ts",
+                "import": "./_runtime.mjs",
+                "require": "./_runtime.js"
+            })
+        );
         fs::remove_dir_all(output).unwrap();
     }
 
@@ -9676,7 +10255,18 @@ mod tests {
         let phase_one_projected_name = phase_one_windows.projected_name.clone();
         let phase_one_root = fs::read_to_string(phased.join("index.d.ts")).unwrap();
         assert_eq!(
-            phase_one_root.matches(&phase_one_projected_name).count(),
+            phase_one_root
+                .matches(&format!("export {{ {phase_one_projected_name} }}"))
+                .count(),
+            1,
+            "{phase_one_root}"
+        );
+        assert_eq!(
+            phase_one_root
+                .matches(&format!(
+                    "export type {{ {phase_one_projected_name}WritableProps }}"
+                ))
+                .count(),
             1,
             "{phase_one_root}"
         );
@@ -9731,6 +10321,9 @@ mod tests {
             expected_windows_dts
                 .push_str("export { IID_FoundationWidget as IID_WindowsFoundationWidgetClass };\n");
         }
+        expected_windows_dts.push_str(
+            "export type { FoundationWidgetWritableProps as WindowsFoundationWidgetClassWritableProps };\n",
+        );
         assert_eq!(phase_two_windows_js, expected_windows_js);
         assert_eq!(phase_two_windows_dts, expected_windows_dts);
 
@@ -9959,6 +10552,11 @@ mod tests {
                     "types": "./index.d.ts",
                     "require": "./index.proxy.js"
                 },
+                "./runtime": {
+                    "types": "./_runtime.d.ts",
+                    "import": "./_runtime.mjs",
+                    "require": "./_runtime.js"
+                },
                 "./contoso/Widget": {
                     "types": "./contoso/Widget.d.ts",
                     "default": "./contoso/Widget.js"
@@ -10010,6 +10608,9 @@ mod tests {
             "index.mjs",
             "index.proxy.js",
             "index.d.ts",
+            "_runtime.js",
+            "_runtime.mjs",
+            "_runtime.d.ts",
             "package.json",
         ] {
             assert_eq!(

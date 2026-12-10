@@ -718,12 +718,29 @@ fn esm_on_demand_tree_shaking_graph_tsc_and_live_windows_runtime() {
     assert_eq!(pkg["exports"]["."]["types"], "./index.d.ts");
     assert_eq!(pkg["exports"]["."]["import"], "./index.js");
     assert_eq!(pkg["exports"]["."]["default"], "./index.js");
+    assert_eq!(
+        pkg["exports"]["./runtime"],
+        serde_json::json!({
+            "types": "./_runtime.d.ts",
+            "import": "./_runtime.js",
+            "default": "./_runtime.js"
+        })
+    );
     assert!(pkg["exports"].get("./proxy").is_none());
     assert!(pkg["exports"].get("./_runtime_classes").is_some());
     assert!(pkg["exports"].get("./lifetime").is_some());
     assert!(!out.join("index.mjs").exists());
     assert!(!out.join("index.proxy.js").exists());
+    assert!(!out.join("_runtime.mjs").exists());
+    assert!(out.join("_runtime.js").is_file());
+    assert!(out.join("_runtime.d.ts").is_file());
     assert!(out.join("_runtime_classes.d.ts").is_file());
+    let runtime_js = fs::read_to_string(out.join("_runtime.js")).unwrap();
+    assert!(
+        runtime_js.contains("export * from \"@microsoft/dynwinrt\";"),
+        "{runtime_js}"
+    );
+    assert!(!runtime_js.contains("require("), "{runtime_js}");
 
     // 2. Every emitted .js file must be pure native ESM: zero require(), exports., module.exports, __lazy, or unresolved ref markers.
     let all_js = collect_js_files(&out);
@@ -908,6 +925,8 @@ import { _dynwinrtProjectableRuntimeClass as _uriBrand } from './windows/foundat
 // @ts-expect-error Brand key type cannot be value-imported under verbatimModuleSyntax.
 import { _DynWinRtProjectableRuntimeClassKey } from './_runtime_classes.js';
 import type { DynWinRtValue } from '@microsoft/dynwinrt';
+import { sameWinrtObject } from './_runtime.js';
+import { ProjectedLifetimeErrorCode } from './lifetime.js';
 import {
   Calendar,
   PropertySet,
@@ -920,14 +939,24 @@ import {
   registerRuntimeClasses,
   releaseProjected,
   withProjectedLifetimeScope,
+  type CalendarWritableProps,
   type ProjectableRuntimeClass,
   type RuntimeClassEntry,
+  type UriWritableProps,
 } from './index.js';
 
 const uri: Uri = new Uri('https://example.com');
 const cal: Calendar = new Calendar();
 const xml: XmlDocument = new XmlDocument();
 const ps: PropertySet = new PropertySet();
+
+const sameCheck: boolean = sameWinrtObject(uri, uri);
+const calProps: CalendarWritableProps = { year: 2026, month: 12 };
+const uriProps: UriWritableProps = {};
+// @ts-expect-error Wrong property type is rejected on CalendarWritableProps.
+const badCalPropsType: CalendarWritableProps = { year: '2026' };
+// @ts-expect-error Readonly property is not present on CalendarWritableProps.
+const badCalPropsReadonly: CalendarWritableProps = { dayOfWeek: 1 };
 
 registerRuntimeClasses([Uri, Calendar, XmlDocument, PropertySet]);
 registerRuntimeClasses([
@@ -942,6 +971,11 @@ registerRuntimeClass('Windows.Globalization.Calendar', () => Calendar);
 const entryCheck: RuntimeClassEntry = Uri;
 const ctorCheck: ProjectableRuntimeClass<Uri> = Uri;
 const scope = createProjectedLifetimeScope();
+const childScope = scope.createChildScope();
+const pendingCount: number = childScope.pendingAsyncCount;
+const hasPending: boolean = childScope.hasPendingAsync;
+const ranInChild: string = childScope.run(() => uri.host);
+const disposedCode: ProjectedLifetimeErrorCode = ProjectedLifetimeErrorCode.SCOPE_DISPOSED;
 const viaScope: Promise<string> = withProjectedLifetimeScope(async () => uri.host);
 const casted: Uri = projectAs(uri, Uri);
 releaseProjected(uri, cal, xml, ps, casted);
@@ -964,7 +998,22 @@ registerRuntimeClasses([{}]);
 // @ts-expect-error Loader must return a ProjectableRuntimeClass, not a number.
 registerRuntimeClass('Windows.Foundation.Uri', () => 42);
 
-void [entryCheck, ctorCheck, viaScope, PropertyValue, Pretender];
+void [
+  sameCheck,
+  calProps,
+  uriProps,
+  badCalPropsType,
+  badCalPropsReadonly,
+  entryCheck,
+  ctorCheck,
+  pendingCount,
+  hasPending,
+  ranInChild,
+  disposedCode,
+  viaScope,
+  PropertyValue,
+  Pretender,
+];
 "#,
         )
         .unwrap();
@@ -1021,6 +1070,9 @@ void [entryCheck, ctorCheck, viaScope, PropertyValue, Pretender];
 
     let live_esm = r#"
 import assert from 'node:assert/strict';
+import { sameWinrtObject } from './_runtime.js';
+import { sameWinrtObject as sameFromPkgRuntime } from '@winapp/bindings/runtime';
+import { ProjectedLifetimeErrorCode } from './lifetime.js';
 import {
   Calendar,
   PropertySet,
@@ -1033,8 +1085,11 @@ import {
   withProjectedLifetimeScope,
 } from './index.js';
 
+assert.equal(sameWinrtObject, sameFromPkgRuntime);
+
 // 1. Direct Uri + Calendar + circular XmlDocument graph execution in native ESM.
 const scope = createProjectedLifetimeScope();
+let child;
 try {
   const uri = new Uri('https://example.com/hello?a=1');
   assert.equal(uri.host, 'example.com');
@@ -1049,12 +1104,22 @@ try {
   assert.equal(xml.documentElement.tagName, 'root');
   assert.equal(xml.documentElement.innerText, 'esm-ok');
 
-  // 2. Real Windows PropertySet Object auto-projection via on-demand self-registration!
+  // 2. Real Windows PropertySet Object auto-projection via on-demand self-registration + sameWinrtObject!
   const ps = new PropertySet();
   ps.insert('site', uri);
   const lookedUp = ps.lookup('site');
   assert.ok(lookedUp instanceof Uri, 'PropertySet.lookup() must auto-project to Uri via self-registration');
   assert.equal(lookedUp.host, 'example.com');
+  assert.equal(sameWinrtObject(uri, lookedUp), true);
+  assert.equal(sameWinrtObject(uri, cal), false);
+
+  // 3. Tree-scoped child lifetime scope + run() + pendingAsyncCount/hasPendingAsync in native ESM!
+  child = scope.createChildScope();
+  assert.equal(child.pendingAsyncCount, 0);
+  assert.equal(child.hasPendingAsync, false);
+  const childHost = child.run(() => new Uri('https://child.example.test/x').host);
+  assert.equal(childHost, 'child.example.test');
+  assert.equal(child.disposed, false);
 
   // Explicit idempotent registerRuntimeClasses works cleanly; static-only PropertyValue is rejected.
   registerRuntimeClasses([Uri, Calendar, XmlDocument, PropertySet]);
@@ -1062,8 +1127,13 @@ try {
 } finally {
   scope.dispose();
 }
+assert.equal(child.disposed, true, 'disposing parent scope must recursively dispose child scope');
+assert.throws(
+  () => child.run(() => {}),
+  (err) => err?.code === ProjectedLifetimeErrorCode.SCOPE_DISPOSED,
+);
 
-// 3. Async withProjectedLifetimeScope verifies real node:async_hooks AsyncLocalStorage in native ESM!
+// 4. Async withProjectedLifetimeScope verifies real node:async_hooks AsyncLocalStorage in native ESM!
 const asyncResult = await withProjectedLifetimeScope(async () => {
   const u1 = new Uri('https://one.example.test/a');
   await new Promise((r) => setTimeout(r, 10));

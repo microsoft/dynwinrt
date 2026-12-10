@@ -810,6 +810,7 @@ fn w6_1_overload_dispatch_prefers_concrete_types_over_winrt_auto_boxable() {
             is_closable: false,
             composable: None,
             runtime_class_registration: None,
+            writable_props: None,
         }],
         enums: vec![],
         ifaces: vec![],

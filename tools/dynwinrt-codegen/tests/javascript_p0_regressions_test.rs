@@ -896,6 +896,7 @@ fn b11_overload_dispatch_handles_classes_structs_uint8array_bigint_and_cross_int
             is_closable: false,
             composable: None,
             runtime_class_registration: None,
+            writable_props: None,
         }],
         enums: vec![],
         ifaces: vec![],

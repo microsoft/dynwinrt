@@ -761,6 +761,25 @@ released wrappers from any active scope. Projects that never create a scope do
 not retain projected values. Direct runtime users can also release an individual
 `DynWinRtValue` with `value.release()`.
 
+For component trees or long-lived object graphs, `scope.createChildScope()`
+creates a detached child scope owned by `scope` that can be disposed in any
+order relative to sibling scopes; disposing a parent scope recursively disposes
+all remaining live child scopes (in reverse creation order) before releasing
+the parent's own values. `scope.run(fn)` temporarily binds `scope` as the active
+ambient scope without disposing it when `fn` returns. `scope.pendingAsyncCount`
+and `scope.hasPendingAsync` report unsettled cancelled WinRT async operations
+blocking disposal across the scope and its live descendants, and scope lifecycle
+errors carry stable `.code` values exported on `ProjectedLifetimeErrorCode`
+from the generated `lifetime` module (`DYNWINRT_SCOPE_DISPOSED`,
+`DYNWINRT_SCOPE_LIFO_VIOLATION`, `DYNWINRT_SCOPE_PENDING_ASYNC`,
+`DYNWINRT_SCOPE_ASYNC_TIMEOUT`). Generated WinRT JS packages also expose a
+`./runtime` subpath (`_runtime.js`, `_runtime.mjs`, `_runtime.d.ts`) re-exporting
+the configured `@microsoft/dynwinrt` runtime, including `sameWinrtObject(a, b)`
+for canonical COM `IUnknown` identity comparison across `IUnknown`-backed
+`DynWinRtValue` objects (WinRT objects, `IUnknown`-rooted WinRT delegates, and
+COM interface wrappers carried in `DynWinRtValue`) while rejecting non-object
+values and COM sidecar payloads.
+
 Generated `Object` (`IInspectable`) and unsealed base-class returns
 automatically project to the concrete generated runtime class via
 `IInspectable::GetRuntimeClassName()` (backed by the generated lazy
@@ -802,8 +821,9 @@ dynwinrt-codegen generate \
 - **`--module-format esm`** emits pure ES modules (`"type": "module"`,
   `"sideEffects": false`), direct static `export { ... } from './...js'`
   re-exports in `index.js` (no `__lazy` Proxy wrappers or `require()` calls),
-  native `node:async_hooks` / `node:util` imports in `lifetime.js`, and
-  TypeScript declarations compatible with `moduleResolution: "NodeNext"` and
+  native `node:async_hooks` / `node:util` imports in `lifetime.js`, a pure ESM
+  `./runtime` subpath (`_runtime.js` + `_runtime.d.ts` via `export * from ...`),
+  and TypeScript declarations compatible with `moduleResolution: "NodeNext"` and
   `"Bundler"` (`verbatimModuleSyntax: true`, `skipLibCheck: false`).
 - **`--runtime-classes on-demand`** removes all static `require()` / `import`
   class thunks from `_runtime_classes.js` so unused generated classes are
@@ -927,6 +947,27 @@ exact literal reverse keys in `.d.ts` without altering `Object.keys()` /
 widened delegate/raw union overload followed by the clean plain-callback
 overload so both inline contextual typing and `Parameters<Obj['onEvent']>` work
 strictly.
+
+### Writable property companion types (`.d.ts`)
+
+Every non-static-only generated WinRT runtime class emits an additive,
+zero-runtime-cost TypeScript interface `<ClassName>WritableProps` in its `.d.ts`
+module and re-exports it as `export type { <ClassName>WritableProps }` from the
+root `index.d.ts` barrel:
+
+- Contains only **writable instance properties** (excluding readonly properties
+  and static properties), marked optional (`prop?: SetterType`) using the exact
+  setter parameter type (`WinRtAutoBoxable` for `Object` setters, nullable
+  `IReference<T>` unions, `IBuffer | Uint8Array`, etc.).
+- Derived classes extend their nearest generated ancestor's companion interface
+  (`export interface TextBlockWritableProps extends FrameworkElementWritableProps`),
+  using a collision-safe local mapped omit helper if a derived class shadows a
+  base property with a different type or readonly getter. Classes with no own
+  writable properties emit an empty interface (`export interface UriWritableProps {}`
+  or `extends BaseWritableProps {}`) so generic prop-extraction helpers work
+  uniformly.
+- Static-only utility classes (`PropertyValue`, `CryptographicBuffer`, etc.) do
+  not emit `*WritableProps`, and generated `.js` / `.mjs` files are unchanged.
 
 ### Creating WinRT collections
 

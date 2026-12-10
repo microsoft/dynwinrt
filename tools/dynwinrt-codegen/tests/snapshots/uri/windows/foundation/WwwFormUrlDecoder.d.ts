@@ -34,6 +34,8 @@ export declare class WwwFormUrlDecoder {
     first(): IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce;
 }
 
+export interface WwwFormUrlDecoderWritableProps {}
+
 export declare class IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635 {
     /** @internal */
     readonly _obj: DynWinRtValue;

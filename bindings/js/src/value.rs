@@ -6,8 +6,8 @@ use crate::{
   DynWinRTArray, DynWinRTStruct, DynWinRTType, WinGUID, TABLE,
 };
 use napi::{
-  bindgen_prelude::{BigInt, Either, PromiseRaw, Unknown},
-  Env,
+  bindgen_prelude::{BigInt, Either, FromNapiValue, PromiseRaw, Unknown},
+  sys, Env, JsValue, ValueType,
 };
 use napi_derive::napi;
 use windows::core::{IUnknown, Interface, HSTRING};
@@ -66,6 +66,7 @@ pub struct DynWinRtCancelOptions {
 native_class! {
   pub struct DynWinRTValue {
     winrt: dynwinrt::WinRTValue,
+    released: bool,
     storage: Option<js_storage::CallStorage>,
     com: com_value::ComValueState,
     async_state: Option<std::sync::Arc<async_promise::SharedJsAsyncState>>,
@@ -917,4 +918,111 @@ impl DynWinRTValue {
       _ => Err(napi::Error::from_reason("Value is not a Struct")),
     }
   }
+}
+
+fn is_dynwinrt_value_instance(value: &Unknown<'_>) -> bool {
+  matches!(value.get_type(), Ok(ValueType::Object))
+    && crate::winrt_implementation::require_instance::<DynWinRTValue>(value, "").is_ok()
+}
+
+fn extract_same_object_operand(
+  env: Env,
+  value: &Unknown<'_>,
+  arg_name: &str,
+) -> napi::Result<dynwinrt::WinRTValue> {
+  let ty = value.get_type()?;
+  if ty == ValueType::Null || ty == ValueType::Undefined {
+    return Ok(dynwinrt::WinRTValue::Null);
+  }
+
+  let raw_env = env.raw();
+  let native_raw = if is_dynwinrt_value_instance(value) {
+    value.raw()
+  } else if ty == ValueType::Object || ty == ValueType::Function {
+    let mut has_obj = false;
+    napi::check_status!(
+      unsafe { sys::napi_has_named_property(raw_env, value.raw(), c"_obj".as_ptr(), &mut has_obj) },
+      "sameWinrtObject: failed to inspect wrapper _obj"
+    )?;
+    if !has_obj {
+      return Err(crate::winrt_error::throw_type_error(
+        env,
+        format!(
+          "sameWinrtObject({arg_name}): expected a DynWinRtValue, WinRtObject, null, or undefined"
+        ),
+      ));
+    }
+    let mut inner = std::ptr::null_mut();
+    napi::check_status!(
+      unsafe { sys::napi_get_named_property(raw_env, value.raw(), c"_obj".as_ptr(), &mut inner) },
+      "sameWinrtObject: failed to read wrapper _obj"
+    )?;
+    let inner_unknown = unsafe { Unknown::from_napi_value(raw_env, inner) }?;
+    if !is_dynwinrt_value_instance(&inner_unknown) {
+      return Err(crate::winrt_error::throw_type_error(
+        env,
+        format!("sameWinrtObject({arg_name}): wrapper '_obj' property must be a DynWinRtValue"),
+      ));
+    }
+    inner_unknown.raw()
+  } else {
+    return Err(crate::winrt_error::throw_type_error(
+      env,
+      format!(
+        "sameWinrtObject({arg_name}): expected a DynWinRtValue, WinRtObject, null, or undefined"
+      ),
+    ));
+  };
+
+  unsafe {
+    crate::native_class_ref::with_ref::<DynWinRTValue, _>(raw_env, native_raw, |native| {
+      if native.is_released() {
+        return Err(napi::Error::from_reason(format!(
+          "sameWinrtObject({arg_name}): cannot compare a released DynWinRtValue"
+        )));
+      }
+      if native.has_com_payload() {
+        return Err(crate::winrt_error::throw_type_error(
+          env,
+          format!("sameWinrtObject({arg_name}): expected a WinRT value, not a Classic COM payload"),
+        ));
+      }
+      let winrt = native.checked_winrt_value()?;
+      match winrt {
+        dynwinrt::WinRTValue::Null
+        | dynwinrt::WinRTValue::Object(_)
+        | dynwinrt::WinRTValue::Async(_) => Ok(winrt.clone()),
+        other => Err(crate::winrt_error::throw_type_error(
+          env,
+          format!(
+            "sameWinrtObject({arg_name}): expected a WinRT object or null, got {:?}",
+            other.get_type_kind()
+          ),
+        )),
+      }
+    })
+  }
+}
+
+/// Compare two `IUnknown`-backed `DynWinRtValue` object references by canonical
+/// COM `IUnknown` identity (`QueryInterface(IID_IUnknown)` pointer comparison).
+///
+/// Accepts `DynWinRtValue` (including WinRT objects, `IUnknown`-rooted WinRT
+/// delegates, and Classic COM interface wrappers carried in `DynWinRtValue`),
+/// generated `WinRtObject` wrappers (via `._obj`), `null`, or `undefined`.
+/// Throws `TypeError` for non-object values, Classic COM sidecar payloads, and
+/// unrelated JS inputs, and rejects released `DynWinRtValue` handles.
+#[napi(
+  ts_args_type = "a: DynWinRtValue | { readonly _obj: DynWinRtValue } | null | undefined, b: DynWinRtValue | { readonly _obj: DynWinRtValue } | null | undefined"
+)]
+pub fn same_winrt_object(env: Env, a: Unknown, b: Unknown) -> napi::Result<bool> {
+  let val_a = extract_same_object_operand(env, &a, "a")?;
+  let val_b = extract_same_object_operand(env, &b, "b")?;
+  val_a.same_object(&val_b).map_err(|error| match error {
+    dynwinrt::Error::ExpectObjectTypeError(kind) => crate::winrt_error::throw_type_error(
+      env,
+      format!("sameWinrtObject: expected a WinRT object or null, got {kind:?}"),
+    ),
+    other => crate::winrt_error::throw_dynwinrt(env, other),
+  })
 }

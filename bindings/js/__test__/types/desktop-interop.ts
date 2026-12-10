@@ -25,6 +25,7 @@ import {
   getWindowIdFromWindow,
   initWinappsdk,
   initializeWithWindow,
+  sameWinrtObject,
   shutdownWinappsdk,
 } from '../../dist/winrt.js'
 
@@ -82,7 +83,11 @@ function positiveUsage(value: DynWinRtValue, wrapper: DynWinRtObject, hwndBuf: B
   const asWinRtObj: WinRtObject = wrapper
   const asLegacyObj: DynWinRtObject = asWinRtObj
   const asInput: WinRtObjectInput = asWinRtObj
-  void [runtimeClassName, unboxedDirect, unboxedPreserved, asLegacyObj, asInput]
+  const same1: boolean = sameWinrtObject(value, wrapper)
+  const same2: boolean = sameWinrtObject(wrapper, null)
+  const same3: boolean = sameWinrtObject(undefined, null)
+  const same4: boolean = sameWinrtObject(value, undefined)
+  void [runtimeClassName, unboxedDirect, unboxedPreserved, asLegacyObj, asInput, same1, same2, same3, same4]
 
   function checkDisposable(
     impl: DynWinRtImplementation,
@@ -139,6 +144,12 @@ function negativeUsage(value: DynWinRtValue, buf: Buffer): void {
   initWinappsdk(1)
   // @ts-expect-error DynWinRtWinAppSdkContext has a private constructor
   new DynWinRtWinAppSdkContext()
+  // @ts-expect-error sameWinrtObject rejects string primitive
+  sameWinrtObject('not-an-object', value)
+  // @ts-expect-error sameWinrtObject rejects plain object without _obj
+  sameWinrtObject(value, {})
+  // @ts-expect-error sameWinrtObject rejects numeric primitive
+  sameWinrtObject(123, null)
 }
 
 void [positiveUsage, negativeUsage]

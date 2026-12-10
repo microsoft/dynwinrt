@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use self::ir::ProjectedFile;
 use super::shared::implementation_symbols::{
-    HelperOwner, allocate_helpers, allocate_single_owner_helpers,
+    HelperOwner, allocate_helpers, allocate_single_owner_helpers, class_writable_props_helper,
 };
 pub use super::shared::implementation_symbols::{ImplementationHelper, interface_helpers};
 use super::shared::structs::{collect_used_structs_from_class, collect_used_structs_from_iface};
@@ -110,6 +110,25 @@ pub fn resolve_dependencies_with_structs_session(
             extra
         },
     )
+}
+
+/// Returns true when a WinRT runtime class can represent instances (as opposed
+/// to static-only utility classes or unusable synthetic stubs) and therefore
+/// emits an additive `<ClassName>WritableProps` companion type in `.d.ts`.
+pub fn class_emits_writable_props(class: &ClassMeta) -> bool {
+    let has_default_iid = class
+        .default_interface
+        .as_ref()
+        .is_some_and(|di| !di.iid.is_empty());
+    has_default_iid || !class.required_interfaces.is_empty() || !class.factory_interfaces.is_empty()
+}
+
+pub fn class_implementation_helper_records(class: &ClassMeta) -> Vec<ImplementationHelper> {
+    if class_emits_writable_props(class) {
+        vec![class_writable_props_helper(&class.name)]
+    } else {
+        Vec::new()
+    }
 }
 
 pub fn implementation_helper_records(interface: &InterfaceMeta) -> Vec<ImplementationHelper> {
@@ -276,6 +295,8 @@ pub struct JavaScriptTypeLayoutRecord {
     pub compatibility_aliases: BTreeSet<String>,
     #[serde(default)]
     pub implementation_helpers: Vec<ImplementationHelper>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub helper_compatibility_aliases: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
     pub reserved_symbols: BTreeSet<String>,
     #[serde(default)]
@@ -296,6 +317,7 @@ impl JavaScriptTypeLayoutRecord {
             abi_identity: abi_identity.into(),
             compatibility_aliases: BTreeSet::new(),
             implementation_helpers: Vec::new(),
+            helper_compatibility_aliases: BTreeMap::new(),
             reserved_symbols: BTreeSet::new(),
             runtime_class: None,
         }
@@ -336,6 +358,12 @@ impl JavaScriptTypeLayoutRecord {
                 .len()
                 == self.implementation_helpers.len()
             && self
+                .helper_compatibility_aliases
+                .iter()
+                .all(|(key, aliases)| {
+                    !key.is_empty() && aliases.iter().all(|alias| is_metadata_identifier(alias))
+                })
+            && self
                 .reserved_symbols
                 .iter()
                 .all(|name| is_metadata_identifier(name))
@@ -372,6 +400,13 @@ struct JavaScriptModuleLayout {
     delegates_by_projected_name: HashMap<String, JavaScriptTypeIdentity>,
     lowercase_projected_names: std::collections::HashSet<String>,
     flags_u32_conflicts: BTreeSet<String>,
+    previous_helper_history: HashMap<
+        JavaScriptTypeIdentity,
+        (
+            Vec<ImplementationHelper>,
+            BTreeMap<String, BTreeSet<String>>,
+        ),
+    >,
 }
 
 fn reserve_flags_u32_conflicts(names: &mut BTreeSet<String>, name: &str) {
@@ -450,6 +485,8 @@ pub struct JavaScriptProjectionContext {
     layout: Arc<JavaScriptModuleLayout>,
     runtime_import_name: String,
     implementation_helpers: Arc<BTreeMap<String, Vec<ImplementationHelper>>>,
+    helper_compatibility_aliases:
+        Arc<HashMap<JavaScriptTypeIdentity, BTreeMap<String, BTreeSet<String>>>>,
     helper_flags_u32_conflicts: Arc<BTreeSet<String>>,
     runtime_classes: Arc<HashMap<JavaScriptTypeIdentity, JavaScriptRuntimeClassRecord>>,
     raw_object_returns: bool,
@@ -582,8 +619,52 @@ impl JavaScriptProjectionContext {
         for helper in allocated.values().flatten() {
             reserve_flags_u32_conflicts(&mut helper_conflicts, &helper.name);
         }
+        let mut helper_aliases = HashMap::new();
+        for (identity, (previous_helpers, previous_aliases)) in &self.layout.previous_helper_history
+        {
+            let current_by_key: HashMap<&str, &ImplementationHelper> = allocated
+                .get(&identity.to_inventory_line())
+                .map(|helpers| {
+                    helpers
+                        .iter()
+                        .map(|helper| (helper.key.as_str(), helper))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut merged_aliases = previous_aliases.clone();
+            for prev_helper in previous_helpers {
+                let Some(curr_helper) = current_by_key.get(prev_helper.key.as_str()) else {
+                    continue;
+                };
+                let entry = merged_aliases.entry(prev_helper.key.clone()).or_default();
+                if prev_helper.name != curr_helper.name {
+                    entry.insert(prev_helper.name.clone());
+                }
+                if prev_helper.implementation_name != curr_helper.name {
+                    entry.insert(prev_helper.implementation_name.clone());
+                }
+                entry.remove(&curr_helper.name);
+            }
+            for (key, aliases) in &mut merged_aliases {
+                if let Some(curr_helper) = current_by_key.get(key.as_str()) {
+                    aliases.remove(&curr_helper.name);
+                }
+            }
+            merged_aliases.retain(|_, aliases| !aliases.is_empty());
+            if !merged_aliases.is_empty() {
+                helper_aliases.insert(identity.clone(), merged_aliases);
+            }
+        }
         self.implementation_helpers = Arc::new(allocated);
+        self.helper_compatibility_aliases = Arc::new(helper_aliases);
         self.helper_flags_u32_conflicts = Arc::new(helper_conflicts);
+    }
+
+    pub fn helper_compatibility_aliases(
+        &self,
+        identity: &JavaScriptTypeIdentity,
+    ) -> Option<&BTreeMap<String, BTreeSet<String>>> {
+        self.helper_compatibility_aliases.get(identity)
     }
 
     pub fn implementation_helpers(
@@ -673,6 +754,44 @@ impl JavaScriptProjectionContext {
                 |helper| helper.name.clone(),
             )
     }
+
+    pub(crate) fn writable_props_helper_name(&self, class: &ClassMeta) -> Option<String> {
+        if !class_emits_writable_props(class) {
+            return None;
+        }
+        let native = self.metadata_type_name(&class.namespace, &class.name);
+        let identity =
+            JavaScriptTypeIdentity::new(&class.namespace, native, JavaScriptTypeKind::Class);
+        Some(
+            self.implementation_helpers(&identity)
+                .iter()
+                .find(|helper| helper.key == "writable-props")
+                .map_or_else(
+                    || {
+                        let owner = HelperOwner {
+                            identity: identity.to_inventory_line(),
+                            projected_name: class.name.clone(),
+                            qualified_name: disambiguated_projected_name(&identity),
+                            helpers: vec![class_writable_props_helper(&class.name)],
+                        };
+                        allocate_single_owner_helpers(
+                            owner,
+                            &self.layout.lowercase_projected_names,
+                            implementation_reserved_symbols(std::slice::from_ref(class), &[]),
+                            true,
+                        )
+                        .into_iter()
+                        .find(|helper| helper.key == "writable-props")
+                        .map_or_else(
+                            || format!("{}WritableProps", class.name),
+                            |helper| helper.name,
+                        )
+                    },
+                    |helper| helper.name.clone(),
+                ),
+        )
+    }
+
     pub fn runtime_import_name(&self) -> &str {
         &self.runtime_import_name
     }
@@ -1656,20 +1775,54 @@ pub fn create_javascript_projection_context_with_options(
             if projected_names.contains_key(identity) {
                 continue;
             }
-            let is_taken =
-                |candidate: &str, owners: &HashMap<String, JavaScriptTypeIdentity>| -> bool {
-                    let lower = candidate.to_ascii_lowercase();
-                    reserved_root_names.contains(&lower) || owners.contains_key(&lower)
-                };
+            let own_helper_conflicts: std::collections::HashSet<String> = {
+                let mut set = std::collections::HashSet::new();
+                if let Some(prev) = previous_by_identity.get(identity) {
+                    for helper in &prev.implementation_helpers {
+                        set.insert(helper.name.to_ascii_lowercase());
+                        set.insert(helper.implementation_name.to_ascii_lowercase());
+                    }
+                    for alias in prev.helper_compatibility_aliases.values().flatten() {
+                        set.insert(alias.to_ascii_lowercase());
+                    }
+                }
+                if colliding_pass {
+                    match identity.kind {
+                        JavaScriptTypeKind::Class => {
+                            set.insert(
+                                format!("{}WritableProps", identity.name).to_ascii_lowercase(),
+                            );
+                        }
+                        JavaScriptTypeKind::Interface => {
+                            set.insert(format!("{}Handlers", identity.name).to_ascii_lowercase());
+                        }
+                        JavaScriptTypeKind::Delegate => {
+                            for suffix in ["Create", "FromValue", "Callable"] {
+                                set.insert(
+                                    format!("{}{suffix}", identity.name).to_ascii_lowercase(),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                set
+            };
+            let is_taken = |candidate: &str| {
+                let key = candidate.to_ascii_lowercase();
+                reserved_root_names.contains(&key)
+                    || normalized_projected_owners.contains_key(&key)
+                    || own_helper_conflicts.contains(&key)
+            };
             let mut projected = if colliding_pass {
                 qualified_projected_name(identity)
             } else {
                 identity.name.clone()
             };
-            if is_taken(&projected, &normalized_projected_owners) {
+            if is_taken(&projected) {
                 projected = disambiguated_projected_name(identity);
             }
-            if is_taken(&projected, &normalized_projected_owners) {
+            if is_taken(&projected) {
                 projected = hashed_projected_name(projected, identity);
             }
             let normalized = projected.to_ascii_lowercase();
@@ -1753,6 +1906,22 @@ pub fn create_javascript_projection_context_with_options(
                 .or_insert_with(|| identity.clone());
         }
     }
+    let previous_helper_history = previous_by_identity
+        .iter()
+        .filter(|(_, record)| {
+            !record.implementation_helpers.is_empty()
+                || !record.helper_compatibility_aliases.is_empty()
+        })
+        .map(|(identity, record)| {
+            (
+                identity.clone(),
+                (
+                    record.implementation_helpers.clone(),
+                    record.helper_compatibility_aliases.clone(),
+                ),
+            )
+        })
+        .collect();
     let projected_owners = projected_names
         .into_iter()
         .map(|(identity, projected)| (projected, identity))
@@ -1765,9 +1934,11 @@ pub fn create_javascript_projection_context_with_options(
             delegates_by_projected_name,
             lowercase_projected_names,
             flags_u32_conflicts,
+            previous_helper_history,
         }),
         runtime_import_name: runtime_import_name.into(),
         implementation_helpers: Arc::new(BTreeMap::new()),
+        helper_compatibility_aliases: Arc::new(HashMap::new()),
         helper_flags_u32_conflicts: Arc::new(BTreeSet::new()),
         runtime_classes: Arc::new(HashMap::new()),
         raw_object_returns: false,

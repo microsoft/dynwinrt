@@ -25,6 +25,18 @@ pub fn generate_index(
     sorted_classes.sort_by(|a, b| a.name.cmp(&b.name));
     for class in sorted_classes {
         if seen.insert(class.name.clone()) {
+            let wp_name = format!("{}WritableProps", class.name);
+            let wp_collides = classes.iter().any(|c| c.name == wp_name)
+                || interfaces.iter().any(|i| i.name == wp_name)
+                || enums
+                    .iter()
+                    .any(|e| matches!(e, TypeMeta::Enum { name, .. } if name == &wp_name));
+            if super::class_emits_writable_props(class) && !wp_collides {
+                out.push_str(&format!(
+                    "export type {{ {} }} from './{}.js';\n",
+                    wp_name, class.name
+                ));
+            }
             let struct_names: Vec<_> = collect_used_structs_from_class(class)
                 .iter()
                 .flat_map(|s| ts_pack_export_names(s))

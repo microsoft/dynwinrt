@@ -93,8 +93,28 @@ pub fn render(file: &ProjectedFile) -> String {
 
     // Classes
     let mut reserved_dts_idents = collect_file_reserved_dts_identifiers(file);
+    let omit_helper_ident = file
+        .classes
+        .iter()
+        .any(|c| {
+            c.writable_props
+                .as_ref()
+                .is_some_and(|wp| wp.extends.is_some() && !wp.omit_from_extends.is_empty())
+        })
+        .then(|| alloc_internal_dts_ident(&mut reserved_dts_idents, "_DynWinRtOmit".into()));
+    if let Some(ref omit_ident) = omit_helper_ident {
+        body.push_str(&format!(
+            "type {omit_ident}<T, K extends keyof T> = {{ [P in keyof T as P extends K ? never : P]: T[P] }};\n\n"
+        ));
+    }
     for class in &file.classes {
-        render_class_dts(&mut body, class, file, &mut reserved_dts_idents);
+        render_class_dts(
+            &mut body,
+            class,
+            file,
+            &mut reserved_dts_idents,
+            omit_helper_ident.as_deref(),
+        );
         for ri in &class.required_ifaces {
             body.push('\n');
             render_required_iface_dts(&mut body, ri);
@@ -113,7 +133,17 @@ pub fn render(file: &ProjectedFile) -> String {
 
     // Now emit only the imports whose symbols are actually used in the body,
     // merging multiple entries from the same module specifier.
-    emit_pruned_dts_imports(&mut out, &file.imports, &body);
+    let type_only_symbols: std::collections::HashSet<&str> = file
+        .classes
+        .iter()
+        .filter_map(|class| {
+            class
+                .writable_props
+                .as_ref()
+                .and_then(|wp| wp.extends.as_deref())
+        })
+        .collect();
+    emit_pruned_dts_imports(&mut out, &file.imports, &body, &type_only_symbols);
     let uses_projectable_brand = file
         .classes
         .iter()
@@ -155,40 +185,65 @@ fn collect_dts_identifiers(body: &str) -> std::collections::HashSet<&str> {
     idents
 }
 
-fn emit_pruned_dts_imports(out: &mut String, imports: &[ProjectedImport], body: &str) {
+fn emit_pruned_dts_imports(
+    out: &mut String,
+    imports: &[ProjectedImport],
+    body: &str,
+    type_only_symbols: &std::collections::HashSet<&str>,
+) {
     let used_idents = collect_dts_identifiers(body);
     let mut seen_symbols: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
+    let mut grouped_type_only: Vec<(String, Vec<String>)> = Vec::new();
     for imp in imports {
         if imp.runtime_only {
             continue;
         }
-        let used: Vec<String> = imp
-            .symbols
-            .iter()
-            .filter(|s| {
-                let is_used =
-                    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                        used_idents.contains(s.as_str())
-                    } else {
-                        symbol_used_in_dts(s, body)
-                    };
-                is_used && seen_symbols.insert((*s).clone())
-            })
-            .cloned()
-            .collect();
-        if used.is_empty() {
-            continue;
+        let mut used_value = Vec::new();
+        let mut used_type = Vec::new();
+        for s in &imp.symbols {
+            let is_used =
+                if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    used_idents.contains(s.as_str())
+                } else {
+                    symbol_used_in_dts(s, body)
+                };
+            if is_used && seen_symbols.insert(s.clone()) {
+                if type_only_symbols.contains(s.as_str()) {
+                    used_type.push(s.clone());
+                } else {
+                    used_value.push(s.clone());
+                }
+            }
         }
-        if let Some((_, existing)) = grouped.iter_mut().find(|(from, _)| from == &imp.from) {
-            existing.extend(used);
-        } else {
-            grouped.push((imp.from.clone(), used));
+        if !used_value.is_empty() {
+            if let Some((_, existing)) = grouped.iter_mut().find(|(from, _)| from == &imp.from) {
+                existing.extend(used_value);
+            } else {
+                grouped.push((imp.from.clone(), used_value));
+            }
+        }
+        if !used_type.is_empty() {
+            if let Some((_, existing)) = grouped_type_only
+                .iter_mut()
+                .find(|(from, _)| from == &imp.from)
+            {
+                existing.extend(used_type);
+            } else {
+                grouped_type_only.push((imp.from.clone(), used_type));
+            }
         }
     }
     for (from, symbols) in grouped {
         out.push_str(&format!(
             "import {{ {} }} from '{}';\n",
+            symbols.join(", "),
+            from
+        ));
+    }
+    for (from, symbols) in grouped_type_only {
+        out.push_str(&format!(
+            "import type {{ {} }} from '{}';\n",
             symbols.join(", "),
             from
         ));
@@ -219,7 +274,7 @@ fn render_delegate_dts(out: &mut String, file: &ProjectedFile) {
         body.push_str(&d.projection.factory_declarations);
     }
 
-    emit_pruned_dts_imports(out, &file.imports, &body);
+    emit_pruned_dts_imports(out, &file.imports, &body, &std::collections::HashSet::new());
     out.push('\n');
     out.push_str(&body);
 }
@@ -288,6 +343,12 @@ fn collect_file_reserved_dts_identifiers(
     }
     for c in &file.classes {
         reserved.insert(c.name.clone());
+        if let Some(ref wp) = c.writable_props {
+            reserved.insert(wp.name.clone());
+            if let Some(ref base) = wp.extends {
+                reserved.insert(base.clone());
+            }
+        }
         for ri in &c.required_ifaces {
             reserved.insert(ri.name.clone());
         }
@@ -410,6 +471,7 @@ fn render_class_dts(
     class: &ProjectedClass,
     file: &ProjectedFile,
     reserved_idents: &mut std::collections::HashSet<String>,
+    omit_helper_ident: Option<&str>,
 ) {
     // Exported IID constants (e.g. `IID_<ClassName>`) must appear in the .d.ts
     // so consumers importing them get a real type instead of "no exported member".
@@ -596,30 +658,73 @@ fn render_class_dts(
             "export declare const {}: typeof {composable_ident};\n",
             class.name
         ));
+    } else {
+        if let Some(ref doc) = class.doc {
+            out.push_str(&render_tsdoc(doc, ""));
+        }
+        let extends = if class.is_closable {
+            " extends _WinRtDisposableBase"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "export declare class {}{} {{\n",
+            class.name, extends
+        ));
+        out.push_str("    /** @internal */\n");
+        out.push_str("    readonly _obj: DynWinRtValue;\n");
+        if class.runtime_class_registration.is_some() {
+            out.push_str("    /** @internal */\n");
+            out.push_str("    static readonly [_dynwinrtProjectableRuntimeClass]: true;\n");
+        }
+
+        render_members_dts(out, &class.members, &extra_overloads, false);
+
+        out.push_str("}\n");
+    }
+
+    if let Some(ref wp) = class.writable_props {
+        render_writable_props_dts(out, wp, omit_helper_ident);
+    }
+}
+
+fn render_writable_props_dts(
+    out: &mut String,
+    wp: &ProjectedWritableProps,
+    omit_helper_ident: Option<&str>,
+) {
+    out.push('\n');
+    let extends_clause = match wp.extends.as_deref() {
+        Some(base) if wp.omit_from_extends.is_empty() => format!(" extends {base}"),
+        Some(base) => {
+            let omit_ident = omit_helper_ident.unwrap_or("_DynWinRtOmit");
+            let omitted = wp
+                .omit_from_extends
+                .iter()
+                .map(|name| format!("'{name}'"))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            format!(" extends {omit_ident}<{base}, {omitted}>")
+        }
+        None => String::new(),
+    };
+    if wp.props.is_empty() {
+        out.push_str(&format!(
+            "export interface {}{} {{}}\n",
+            wp.name, extends_clause
+        ));
         return;
     }
-
-    if let Some(ref doc) = class.doc {
-        out.push_str(&render_tsdoc(doc, ""));
-    }
-    let extends = if class.is_closable {
-        " extends _WinRtDisposableBase"
-    } else {
-        ""
-    };
     out.push_str(&format!(
-        "export declare class {}{} {{\n",
-        class.name, extends
+        "export interface {}{} {{\n",
+        wp.name, extends_clause
     ));
-    out.push_str("    /** @internal */\n");
-    out.push_str("    readonly _obj: DynWinRtValue;\n");
-    if class.runtime_class_registration.is_some() {
-        out.push_str("    /** @internal */\n");
-        out.push_str("    static readonly [_dynwinrtProjectableRuntimeClass]: true;\n");
+    for prop in &wp.props {
+        if let Some(ref doc) = prop.doc {
+            out.push_str(&render_tsdoc(doc, "    "));
+        }
+        out.push_str(&format!("    {}?: {};\n", prop.name, prop.ts_type));
     }
-
-    render_members_dts(out, &class.members, &extra_overloads, false);
-
     out.push_str("}\n");
 }
 

@@ -416,6 +416,27 @@ pub struct ProjectedRuntimeClassRegistration {
     pub ancestor_classes: Vec<String>,
 }
 
+#[derive(Clone)]
+pub struct ProjectedWritableProp {
+    pub name: String,
+    pub ts_type: String,
+    pub doc: Option<DocInfo>,
+}
+
+#[derive(Clone)]
+pub struct ProjectedWritableProps {
+    /// Allocated export name for the companion interface (e.g. `TextBlockWritableProps`).
+    pub name: String,
+    /// Optional generated base class companion type to extend (e.g. `FrameworkElementWritableProps`).
+    pub extends: Option<String>,
+    /// Property names inherited from `extends` that are shadowed on this class
+    /// (with a different setter type or hidden by a readonly/non-property member)
+    /// and therefore omitted from the base interface via `Omit<Base, ...>`.
+    pub omit_from_extends: Vec<String>,
+    /// Writable instance properties declared directly on this interface body.
+    pub props: Vec<ProjectedWritableProp>,
+}
+
 pub struct ProjectedClass {
     pub name: String,
     pub doc: Option<DocInfo>,
@@ -431,6 +452,9 @@ pub struct ProjectedClass {
     pub composable: Option<ProjectedComposableSupport>,
     /// On-demand runtime-class self-registration metadata (`None` in eager mode or for non-projectable classes).
     pub runtime_class_registration: Option<ProjectedRuntimeClassRegistration>,
+    /// Additive `.d.ts` companion interface describing writable instance properties
+    /// (`None` for static-only classes).
+    pub writable_props: Option<ProjectedWritableProps>,
 }
 
 pub struct DirectClosableDispose {
@@ -503,6 +527,11 @@ impl ProjectedFile {
             .iter()
             .flat_map(|iface| iface.implementation.exports.iter().cloned())
             .collect::<BTreeSet<_>>();
+        for class in &self.classes {
+            if let Some(ref writable_props) = class.writable_props {
+                exports.insert(writable_props.name.clone());
+            }
+        }
         for delegate in &self.delegates {
             exports.extend(
                 delegate
