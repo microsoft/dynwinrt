@@ -343,8 +343,9 @@ export declare function registerRuntimeClass<C extends ProjectableRuntimeClass>(
 /**\n\
  * Register one or more generated projectable WinRT runtime class constructors\n\
  * or explicit registration entries in a single call. Bare constructor entries\n\
- * accept generated projectable constructors directly; for custom JS subclasses,\n\
- * pass an explicit `{{ fullName, ctor, ancestors }}` entry.\n\
+ * require exact generated projectable constructors; explicit\n\
+ * `[fullName, ctorOrLoader, ancestors?]` or `{{ fullName, load, ancestors? }}`\n\
+ * entries register custom loaders or factories.\n\
  */\n\
 export declare function registerRuntimeClasses(\n\
   ctorsOrEntries: Iterable<RuntimeClassEntry>,\n\

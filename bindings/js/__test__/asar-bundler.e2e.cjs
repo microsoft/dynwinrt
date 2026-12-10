@@ -271,7 +271,7 @@ test('winappsdk runtime resolves unpacked Bootstrap DLLs from app.asar.unpacked,
   rmSync(stagingDll)
   assert.throws(
     () => stagingHelpers.createInitializer(() => {})(),
-    /externalize the generated package \(required for Node ESM bundles\), or for Node CJS bundles copy its _native\//,
+    /externalize the generated package \(required when bundling CommonJS registrars into Node ESM\), or copy its _native\//,
   )
 })
 
