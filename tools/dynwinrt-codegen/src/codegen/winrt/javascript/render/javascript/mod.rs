@@ -647,22 +647,14 @@ fn render_class_js(out: &mut String, class: &ProjectedClass) {
     }
     if let Some(ref reg) = class.runtime_class_registration {
         let full_lit = serde_json::to_string(&reg.full_name).expect("fullName string");
-        out.push_str(&format!("    static _runtimeClassName = {full_lit};\n"));
-        if !reg.ancestor_classes.is_empty() {
+        let register = ref_marker("registerRuntimeClass");
+        if reg.ancestor_classes.is_empty() {
+            out.push_str(&format!("    static {{ {register}({full_lit}, this); }}\n"));
+        } else {
             let ancestors_lit =
                 serde_json::to_string(&reg.ancestor_classes).expect("ancestors array");
             out.push_str(&format!(
-                "    static _ancestorRuntimeClasses = Object.freeze({ancestors_lit});\n"
-            ));
-        }
-        let register = ref_marker("registerRuntimeClass");
-        if reg.ancestor_classes.is_empty() {
-            out.push_str(&format!(
-                "    static {{ {register}(this._runtimeClassName, this); }}\n"
-            ));
-        } else {
-            out.push_str(&format!(
-                "    static {{ {register}(this._runtimeClassName, this, this._ancestorRuntimeClasses); }}\n"
+                "    static {{ {register}({full_lit}, this, {ancestors_lit}); }}\n"
             ));
         }
     }

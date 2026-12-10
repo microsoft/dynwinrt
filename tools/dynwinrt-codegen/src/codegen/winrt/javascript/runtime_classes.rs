@@ -85,6 +85,7 @@ function projectBorrowedClass(value, declaredFullName, DeclaredCtor) {\n\
 }\n";
 
 const REGISTER_HELPERS_JS: &str = "\
+const __ctorMeta = new WeakMap();\n\
 function registerRuntimeClass(fullName, ctorOrLoader, ancestors) {\n\
     if (typeof fullName !== 'string' || fullName.length === 0) {\n\
         throw new TypeError('registerRuntimeClass: fullName must be a non-empty string');\n\
@@ -92,9 +93,9 @@ function registerRuntimeClass(fullName, ctorOrLoader, ancestors) {\n\
     if (typeof ctorOrLoader !== 'function') {\n\
         throw new TypeError('registerRuntimeClass: ctorOrLoader must be a generated class constructor or loader function');\n\
     }\n\
-    const load = typeof ctorOrLoader._fromNativeBorrowed === 'function'\n\
-        ? () => ctorOrLoader\n\
-        : ctorOrLoader;\n\
+    const isCtor = typeof ctorOrLoader._fromNativeBorrowed === 'function';\n\
+    const load = isCtor ? () => ctorOrLoader : ctorOrLoader;\n\
+    const existingMeta = isCtor ? __ctorMeta.get(ctorOrLoader) : undefined;\n\
     let resolvedAncestors = null;\n\
     if (ancestors !== undefined && ancestors !== null) {\n\
         if (!Array.isArray(ancestors)) {\n\
@@ -109,8 +110,11 @@ function registerRuntimeClass(fullName, ctorOrLoader, ancestors) {\n\
                 resolvedAncestors.push(ancestor);\n\
             }\n\
         }\n\
-    } else if (Array.isArray(ctorOrLoader._ancestorRuntimeClasses) && ctorOrLoader._ancestorRuntimeClasses.length > 0) {\n\
-        resolvedAncestors = [...ctorOrLoader._ancestorRuntimeClasses];\n\
+    } else if (existingMeta && existingMeta.ancestors !== null) {\n\
+        resolvedAncestors = [...existingMeta.ancestors];\n\
+    }\n\
+    if (isCtor && !existingMeta) {\n\
+        __ctorMeta.set(ctorOrLoader, { fullName, ancestors: resolvedAncestors });\n\
     }\n\
     __classes[fullName] = { load, ancestors: resolvedAncestors };\n\
 }\n\
@@ -120,11 +124,11 @@ function registerRuntimeClasses(ctorsOrEntries) {\n\
     }\n\
     for (const entry of ctorsOrEntries) {\n\
         if (typeof entry === 'function') {\n\
-            if (!Object.hasOwn(entry, '_runtimeClassName') || typeof entry._runtimeClassName !== 'string' || typeof entry._fromNativeBorrowed !== 'function') {\n\
+            const meta = __ctorMeta.get(entry);\n\
+            if (!meta) {\n\
                 throw new TypeError('registerRuntimeClasses: constructor must be a generated projectable runtime class');\n\
             }\n\
-            const ancestors = Object.hasOwn(entry, '_ancestorRuntimeClasses') ? entry._ancestorRuntimeClasses : undefined;\n\
-            registerRuntimeClass(entry._runtimeClassName, entry, ancestors);\n\
+            registerRuntimeClass(meta.fullName, entry, meta.ancestors);\n\
         } else if (Array.isArray(entry)) {\n\
             if (entry.length < 2 || entry.length > 3) {\n\
                 throw new TypeError('registerRuntimeClasses: tuple entry must be [fullName, ctorOrLoader, ancestors?]');\n\
@@ -299,8 +303,6 @@ pub fn runtime_classes_module_dts(runtime_import: &str) -> String {
 import type {{ DynWinRtValue, WinRtObject }} from '{runtime_import}';\n\
 export interface ProjectableRuntimeClass<T extends WinRtObject = WinRtObject> {{\n\
   readonly prototype: T;\n\
-  readonly _runtimeClassName: string;\n\
-  readonly _ancestorRuntimeClasses?: readonly string[];\n\
 }}\n\
 export type RuntimeClassLoader<T extends WinRtObject = WinRtObject> =\n\
   | ProjectableRuntimeClass<T>\n\
@@ -323,9 +325,14 @@ export type RuntimeClassEntry<T extends WinRtObject = WinRtObject> =\n\
  * dynamic `IInspectable::GetRuntimeClassName()` projection on `Object` and\n\
  * unsealed base-class returns.\n\
  */\n\
-export declare function registerRuntimeClass(\n\
+export declare function registerRuntimeClass<C extends ProjectableRuntimeClass>(\n\
   fullName: string,\n\
-  ctorOrLoader: RuntimeClassLoader,\n\
+  loader: () => (C extends (...args: never[]) => unknown ? never : C),\n\
+  ancestors?: readonly string[],\n\
+): void;\n\
+export declare function registerRuntimeClass<C extends ProjectableRuntimeClass>(\n\
+  fullName: string,\n\
+  ctor: C extends (...args: never[]) => unknown ? never : C,\n\
   ancestors?: readonly string[],\n\
 ): void;\n\
 /**\n\

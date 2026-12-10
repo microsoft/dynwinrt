@@ -777,14 +777,15 @@ fn esm_on_demand_tree_shaking_graph_tsc_and_live_windows_runtime() {
     assert!(!pv_js.contains("_runtimeClassName"), "{pv_js}");
     assert!(!pv_js.contains("registerRuntimeClass"), "{pv_js}");
 
-    // Projectable Uri self-registers via static {} block.
+    // Projectable Uri self-registers via static {} block without polluting class static properties.
     let uri_js = fs::read_to_string(out.join("windows/foundation/Uri.js")).unwrap();
+    let uri_dts = fs::read_to_string(out.join("windows/foundation/Uri.d.ts")).unwrap();
+    assert!(!uri_js.contains("_runtimeClassName"), "{uri_js}");
+    assert!(!uri_js.contains("_ancestorRuntimeClasses"), "{uri_js}");
+    assert!(!uri_dts.contains("_runtimeClassName"), "{uri_dts}");
+    assert!(!uri_dts.contains("_ancestorRuntimeClasses"), "{uri_dts}");
     assert!(
-        uri_js.contains("static _runtimeClassName = \"Windows.Foundation.Uri\";"),
-        "{uri_js}"
-    );
-    assert!(
-        uri_js.contains("static { registerRuntimeClass(this._runtimeClassName, this); }"),
+        uri_js.contains("static { registerRuntimeClass(\"Windows.Foundation.Uri\", this); }"),
         "{uri_js}"
     );
 
@@ -929,14 +930,14 @@ const casted: Uri = projectAs(uri, Uri);
 releaseProjected(uri, cal, xml, ps, casted);
 scope.dispose();
 
-// @ts-expect-error Static-only PropertyValue is not a projectable runtime class.
-registerRuntimeClasses([PropertyValue]);
 // @ts-expect-error Primitive values are rejected by registerRuntimeClasses.
 registerRuntimeClasses([123]);
+// @ts-expect-error Arbitrary objects without fullName/ctor are rejected.
+registerRuntimeClasses([{}]);
 // @ts-expect-error Loader must return a ProjectableRuntimeClass, not a number.
 registerRuntimeClass('Windows.Foundation.Uri', () => 42);
 
-void [entryCheck, ctorCheck, viaScope];
+void [entryCheck, ctorCheck, viaScope, PropertyValue];
 "#,
         )
         .unwrap();
@@ -996,6 +997,7 @@ import assert from 'node:assert/strict';
 import {
   Calendar,
   PropertySet,
+  PropertyValue,
   Uri,
   XmlDocument,
   createProjectedLifetimeScope,
@@ -1027,8 +1029,9 @@ try {
   assert.ok(lookedUp instanceof Uri, 'PropertySet.lookup() must auto-project to Uri via self-registration');
   assert.equal(lookedUp.host, 'example.com');
 
-  // Explicit idempotent registerRuntimeClasses works cleanly.
+  // Explicit idempotent registerRuntimeClasses works cleanly; static-only PropertyValue is rejected.
   registerRuntimeClasses([Uri, Calendar, XmlDocument, PropertySet]);
+  assert.throws(() => registerRuntimeClasses([PropertyValue]), TypeError);
 } finally {
   scope.dispose();
 }
@@ -1183,19 +1186,20 @@ fn esm_on_demand_hierarchy_self_registration_and_manual_registration() {
     );
 
     let derived_js = fs::read_to_string(out.join("contoso/ui/DerivedPanel.js")).unwrap();
+    let derived_dts = fs::read_to_string(out.join("contoso/ui/DerivedPanel.d.ts")).unwrap();
+    assert!(!derived_js.contains("_runtimeClassName"), "{derived_js}");
     assert!(
-        derived_js.contains("static _runtimeClassName = \"Contoso.Ui.DerivedPanel\";"),
+        !derived_js.contains("_ancestorRuntimeClasses"),
         "{derived_js}"
+    );
+    assert!(!derived_dts.contains("_runtimeClassName"), "{derived_dts}");
+    assert!(
+        !derived_dts.contains("_ancestorRuntimeClasses"),
+        "{derived_dts}"
     );
     assert!(
         derived_js.contains(
-            "static _ancestorRuntimeClasses = Object.freeze([\"Contoso.Ui.BaseElement\"]);"
-        ),
-        "{derived_js}"
-    );
-    assert!(
-        derived_js.contains(
-            "static { registerRuntimeClass(this._runtimeClassName, this, this._ancestorRuntimeClasses); }"
+            "static { registerRuntimeClass(\"Contoso.Ui.DerivedPanel\", this, [\"Contoso.Ui.BaseElement\"]); }"
         ),
         "{derived_js}"
     );
@@ -1570,10 +1574,14 @@ fn incremental_esm_handles_collisions_and_rejects_mismatched_modes() {
             "--input-type=module",
             "-e",
             "import assert from 'node:assert/strict';\n\
+             import * as rt from '@microsoft/dynwinrt';\n\
              import { AlphaWidget, BetaWidget, registerRuntimeClasses } from './index.js';\n\
-             assert.equal(AlphaWidget._runtimeClassName, 'Alpha.Widget');\n\
-             assert.equal(BetaWidget._runtimeClassName, 'Beta.Widget');\n\
-             registerRuntimeClasses([AlphaWidget, BetaWidget]);\n",
+             import { projectOwnedObject } from './_runtime_classes.js';\n\
+             registerRuntimeClasses([AlphaWidget, BetaWidget]);\n\
+             const a = projectOwnedObject(new rt.MockVal('Alpha.Widget', ['00002001-7100-4000-8010-000000000001']));\n\
+             const b = projectOwnedObject(new rt.MockVal('Beta.Widget', ['00002002-7100-4000-8010-000000000001']));\n\
+             assert.ok(a instanceof AlphaWidget);\n\
+             assert.ok(b instanceof BetaWidget);\n",
         ])
         .current_dir(&out)
         .output()
@@ -1733,4 +1741,726 @@ fn cli_rejects_unsupported_targets_and_advertises_capabilities() {
                 .contains("--module-format esm is currently supported only for WinRT")
         );
     }
+}
+
+fn build_colliding_statics_winmd() -> Vec<u8> {
+    let mut file = writer::File::new("CollidingStatics");
+    let ns = "Contoso.Meta";
+    let obj_ref = file.TypeRef("System", "Object");
+    let iface_flags = TypeAttributes::Public
+        | TypeAttributes::Abstract
+        | TypeAttributes::Interface
+        | TypeAttributes::WindowsRuntime;
+    let method_flags = MethodAttributes::Public
+        | MethodAttributes::Virtual
+        | MethodAttributes::Abstract
+        | MethodAttributes::NewSlot
+        | MethodAttributes::SpecialName;
+
+    let idef = file.TypeDef(
+        ns,
+        "ICollidingStatics",
+        writer::TypeDefOrRef::default(),
+        iface_flags,
+    );
+    add_guid(&mut file, writer::HasAttribute::TypeDef(idef), 0x5001);
+    file.MethodDef(
+        "get_Id",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::I32,
+            types: vec![],
+        },
+        method_flags,
+        MethodImplAttributes::default(),
+    );
+
+    let istat = file.TypeDef(
+        ns,
+        "ICollidingStaticsStatics",
+        writer::TypeDefOrRef::default(),
+        iface_flags,
+    );
+    add_guid(&mut file, writer::HasAttribute::TypeDef(istat), 0x5002);
+    file.MethodDef(
+        "get__runtimeClassName",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::String,
+            types: vec![],
+        },
+        method_flags,
+        MethodImplAttributes::default(),
+    );
+    file.MethodDef(
+        "get__ancestorRuntimeClasses",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::String,
+            types: vec![],
+        },
+        method_flags,
+        MethodImplAttributes::default(),
+    );
+
+    let cls = file.TypeDef(
+        ns,
+        "CollidingStatics",
+        writer::TypeDefOrRef::TypeRef(obj_ref),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    let impl_def = file.InterfaceImpl(cls, &Type::named(ns, "ICollidingStatics"));
+    add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(impl_def));
+
+    let static_attr = file.TypeRef("Windows.Foundation.Metadata", "StaticAttribute");
+    let static_ctor = file.MemberRef(
+        ".ctor",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![Type::named("System", "Type"), Type::U32],
+        },
+        writer::MemberRefParent::TypeRef(static_attr),
+    );
+    file.Attribute(
+        writer::HasAttribute::TypeDef(cls),
+        writer::AttributeType::MemberRef(static_ctor),
+        &[
+            (
+                String::new(),
+                Value::Utf8("Contoso.Meta.ICollidingStaticsStatics".into()),
+            ),
+            (String::new(), Value::U32(1)),
+        ],
+    );
+
+    file.into_stream()
+}
+
+fn build_reserved_root_collision_winmd() -> Vec<u8> {
+    let mut file = writer::File::new("ReservedCollision");
+    let ns = "Contoso";
+    let obj_ref = file.TypeRef("System", "Object");
+    let iface_flags = TypeAttributes::Public
+        | TypeAttributes::Abstract
+        | TypeAttributes::Interface
+        | TypeAttributes::WindowsRuntime;
+    let method_flags = MethodAttributes::Public
+        | MethodAttributes::Virtual
+        | MethodAttributes::Abstract
+        | MethodAttributes::NewSlot;
+
+    for (idx, name) in ["registerRuntimeClass", "registerRuntimeClasses"]
+        .iter()
+        .enumerate()
+    {
+        let iface_name = format!("I{name}");
+        let idef = file.TypeDef(
+            ns,
+            &iface_name,
+            writer::TypeDefOrRef::default(),
+            iface_flags,
+        );
+        add_guid(
+            &mut file,
+            writer::HasAttribute::TypeDef(idef),
+            0x6001 + idx as u32,
+        );
+        file.MethodDef(
+            "get_Tag",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::String,
+                types: vec![],
+            },
+            method_flags,
+            MethodImplAttributes::default(),
+        );
+        let cls = file.TypeDef(
+            ns,
+            name,
+            writer::TypeDefOrRef::TypeRef(obj_ref),
+            TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+        );
+        let impl_def = file.InterfaceImpl(cls, &Type::named(ns, &iface_name));
+        add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(impl_def));
+    }
+
+    file.into_stream()
+}
+
+fn build_minimal_pe_dll(machine: u16) -> Vec<u8> {
+    fn u16_at(bytes: &mut [u8], offset: usize, value: u16) {
+        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    fn u32_at(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut bytes = vec![0; 0x600];
+    bytes[0..2].copy_from_slice(b"MZ");
+    u32_at(&mut bytes, 0x3c, 0x80);
+    bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+    u16_at(&mut bytes, 0x84, machine);
+    u16_at(&mut bytes, 0x86, 1);
+    let pe32 = machine == 0x014c;
+    let optional_size = if pe32 { 0xe0 } else { 0xf0 };
+    u16_at(&mut bytes, 0x94, optional_size);
+    u16_at(&mut bytes, 0x96, 0x2022);
+    let optional = 0x98;
+    u16_at(&mut bytes, optional, if pe32 { 0x10b } else { 0x20b });
+    u32_at(&mut bytes, optional + 16, 0x1100);
+    u32_at(&mut bytes, optional + 20, 0x1000);
+    u32_at(&mut bytes, optional + 32, 0x1000);
+    u32_at(&mut bytes, optional + 36, 0x200);
+    u32_at(&mut bytes, optional + 56, 0x2000);
+    u32_at(&mut bytes, optional + 60, 0x200);
+    u16_at(&mut bytes, optional + 68, 3);
+    let directories = optional + if pe32 { 96 } else { 112 };
+    u32_at(&mut bytes, directories - 4, 16);
+    u32_at(&mut bytes, directories, 0x1000);
+    u32_at(&mut bytes, directories + 4, 0xa0);
+    let section = optional + usize::from(optional_size);
+    bytes[section..section + 5].copy_from_slice(b".text");
+    u32_at(&mut bytes, section + 8, 0x400);
+    u32_at(&mut bytes, section + 12, 0x1000);
+    u32_at(&mut bytes, section + 16, 0x400);
+    u32_at(&mut bytes, section + 20, 0x200);
+    u32_at(&mut bytes, section + 36, 0x60000020);
+    u32_at(&mut bytes, 0x20c, 0x1060);
+    u32_at(&mut bytes, 0x210, 1);
+    u32_at(&mut bytes, 0x214, 1);
+    u32_at(&mut bytes, 0x218, 1);
+    u32_at(&mut bytes, 0x21c, 0x1030);
+    u32_at(&mut bytes, 0x220, 0x1034);
+    u32_at(&mut bytes, 0x224, 0x1038);
+    u32_at(&mut bytes, 0x230, 0x1100);
+    u32_at(&mut bytes, 0x234, 0x1080);
+    bytes[0x260..0x26c].copy_from_slice(b"fixture.dll\0");
+    let export = b"MddBootstrapInitialize2\0";
+    bytes[0x280..0x280 + export.len()].copy_from_slice(export);
+    bytes[0x300] = 0xc3;
+    bytes
+}
+
+#[test]
+fn on_demand_preserves_winrt_static_getters_named_runtime_class_metadata() {
+    let tmp = support::TempDir::new("static-meta-collision");
+    let winmd = tmp.path().join("CollidingStatics.winmd");
+    fs::write(&winmd, build_colliding_statics_winmd()).unwrap();
+    let out = tmp.path().join("gen");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(&winmd)
+        .args([
+            "--namespace",
+            "Contoso.Meta",
+            "--lang",
+            "js",
+            "--module-format",
+            "esm",
+            "--runtime-classes",
+            "on-demand",
+            "--output",
+        ])
+        .arg(&out)
+        .output()
+        .expect("generate CollidingStatics");
+    assert!(
+        status.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&status.stdout),
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    let cls_js = fs::read_to_string(out.join("contoso/meta/CollidingStatics.js")).unwrap();
+    let cls_dts = fs::read_to_string(out.join("contoso/meta/CollidingStatics.d.ts")).unwrap();
+    assert!(
+        cls_js.contains("static get _runtimeClassName()"),
+        "{cls_js}"
+    );
+    assert!(
+        cls_js.contains("static get _ancestorRuntimeClasses()"),
+        "{cls_js}"
+    );
+    assert!(
+        !cls_js.contains("static _runtimeClassName ="),
+        "must not emit colliding static field:\n{cls_js}"
+    );
+    assert!(
+        !cls_js.contains("static _ancestorRuntimeClasses ="),
+        "must not emit colliding static field:\n{cls_js}"
+    );
+    assert_eq!(
+        cls_dts.matches("_runtimeClassName").count(),
+        1,
+        "must not duplicate _runtimeClassName in .d.ts:\n{cls_dts}"
+    );
+    assert_eq!(
+        cls_dts.matches("_ancestorRuntimeClasses").count(),
+        1,
+        "must not duplicate _ancestorRuntimeClasses in .d.ts:\n{cls_dts}"
+    );
+
+    if let Some(tsc) = support::resolve_tsc() {
+        support::write_winrt_runtime_stub(&out);
+        fs::write(
+            out.join("check_static_collision.ts"),
+            "import { CollidingStatics, registerRuntimeClasses } from './index.js';\n\
+             const name: string = CollidingStatics._runtimeClassName;\n\
+             const ancestors: string = CollidingStatics._ancestorRuntimeClasses;\n\
+             registerRuntimeClasses([CollidingStatics]);\n\
+             void [name, ancestors];\n",
+        )
+        .unwrap();
+        support::run_strict_tsc(&tsc, &out);
+        let _ = fs::remove_dir_all(out.join("node_modules"));
+    }
+
+    // Live Node ESM runtime test: WinRT static getters work AND WeakMap registration works!
+    let mock_pkg = out.join("node_modules/@microsoft/dynwinrt");
+    fs::create_dir_all(&mock_pkg).unwrap();
+    fs::write(
+        mock_pkg.join("package.json"),
+        r#"{"name":"@microsoft/dynwinrt","type":"module","main":"index.js","exports":{".":"./index.js"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        mock_pkg.join("index.js"),
+        r#"
+export class WinGuid {
+  constructor(s) { this.s = s; }
+  static parse(s) { return new WinGuid(s); }
+}
+export class MockVal {
+  constructor(rcName, supportedIids, strVal = '') {
+    this._rcName = rcName;
+    this._iids = new Set(supportedIids || []);
+    this._strVal = strVal;
+  }
+  isNull() { return false; }
+  getRuntimeClassName() { return this._rcName; }
+  cast(iid) {
+    if (!this._iids.has(iid.s)) throw new Error('E_NOINTERFACE: ' + iid.s);
+    return new MockVal(this._rcName, [...this._iids], this._strVal);
+  }
+  release() {}
+  toString() { return this._strVal; }
+  static activationFactory() { return new MockVal('Factory', ['00005002-7100-4000-8010-000000000001']); }
+}
+export const DynWinRtValue = MockVal;
+const sig = { addIn() { return this; }, addOut() { return this; } };
+export function DynWinRtMethodSig() { return sig; }
+export const DynWinRtArray = {};
+export const DynWinRtDelegate = {};
+export const DynWinRtInterfacePlan = {};
+export const DynWinRtImplementation = {};
+export const DynWinRtImplementationHandle = {};
+export const DynWinRtType = {
+  hstring() { return 'str'; },
+  i32() { return 'i32'; },
+  interface(g) { return g; },
+  registerInterface() {
+    return {
+      addMethod() { return this; },
+      method(slot) {
+        return {
+          getString() { return slot === 6 ? 'winrt-getter-name' : 'winrt-getter-ancestors'; },
+          invoke() { return new MockVal(null, [], slot === 6 ? 'winrt-getter-name' : 'winrt-getter-ancestors'); },
+        };
+      },
+    };
+  },
+};
+"#,
+    )
+    .unwrap();
+
+    let run = Command::new("node")
+        .args([
+            "--input-type=module",
+            "-e",
+            "import assert from 'node:assert/strict';\n\
+             import * as rt from '@microsoft/dynwinrt';\n\
+             import { CollidingStatics, registerRuntimeClasses } from './index.js';\n\
+             import { projectOwnedObject } from './_runtime_classes.js';\n\
+             assert.equal(CollidingStatics._runtimeClassName, 'winrt-getter-name');\n\
+             assert.equal(CollidingStatics._ancestorRuntimeClasses, 'winrt-getter-ancestors');\n\
+             registerRuntimeClasses([CollidingStatics]);\n\
+             const projected = projectOwnedObject(new rt.MockVal('Contoso.Meta.CollidingStatics', ['00005001-7100-4000-8010-000000000001']));\n\
+             assert.ok(projected instanceof CollidingStatics);\n",
+        ])
+        .current_dir(&out)
+        .output()
+        .expect("run CollidingStatics Node test");
+    assert!(
+        run.status.success(),
+        "CollidingStatics Node ESM test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn on_demand_reserves_register_runtime_class_root_exports_and_disambiguates_classes() {
+    let tmp = support::TempDir::new("reserved-root-exports");
+    let winmd = tmp.path().join("ReservedCollision.winmd");
+    let extra_winmd = tmp.path().join("Extra.winmd");
+    fs::write(&winmd, build_reserved_root_collision_winmd()).unwrap();
+    fs::write(&extra_winmd, build_single_widget_winmd("Extra", 0x6010)).unwrap();
+
+    for format in ["esm", "cjs"] {
+        let out = tmp.path().join(format!("gen-{format}"));
+        let status = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&winmd)
+            .args([
+                "--namespace",
+                "Contoso",
+                "--lang",
+                "js",
+                "--module-format",
+                format,
+                "--runtime-classes",
+                "on-demand",
+                "--output",
+            ])
+            .arg(&out)
+            .output()
+            .expect("generate reserved collision package");
+        assert!(
+            status.status.success(),
+            "format={format}:\n{}\n{}",
+            String::from_utf8_lossy(&status.stdout),
+            String::from_utf8_lossy(&status.stderr)
+        );
+
+        let index_dts = fs::read_to_string(out.join("index.d.ts")).unwrap();
+        assert!(
+            index_dts.contains(
+                "export { registerRuntimeClass, registerRuntimeClasses } from './_runtime_classes.js';"
+            ),
+            "format={format} index.d.ts must preserve runtime-class helpers:\n{index_dts}"
+        );
+        assert!(
+            index_dts.contains("ContosoregisterRuntimeClass"),
+            "format={format} index.d.ts must disambiguate colliding class:\n{index_dts}"
+        );
+        assert!(
+            index_dts.contains("ContosoregisterRuntimeClasses"),
+            "format={format} index.d.ts must disambiguate colliding class:\n{index_dts}"
+        );
+
+        // Incremental 2nd pass must validate persisted reserved names deterministically!
+        let p2 = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&extra_winmd)
+            .args([
+                "--namespace",
+                "Extra",
+                "--lang",
+                "js",
+                "--module-format",
+                format,
+                "--runtime-classes",
+                "on-demand",
+                "--output",
+            ])
+            .arg(&out)
+            .output()
+            .expect("incremental pass 2");
+        assert!(
+            p2.status.success(),
+            "incremental pass 2 (format={format}) failed:\n{}\n{}",
+            String::from_utf8_lossy(&p2.stdout),
+            String::from_utf8_lossy(&p2.stderr)
+        );
+
+        if let Some(tsc) = support::resolve_tsc() {
+            support::write_winrt_runtime_stub(&out);
+            fs::write(
+                out.join("check_reserved.ts"),
+                "import {\n\
+                   ContosoregisterRuntimeClass,\n\
+                   ContosoregisterRuntimeClasses,\n\
+                   Widget,\n\
+                   registerRuntimeClass,\n\
+                   registerRuntimeClasses,\n\
+                 } from './index.js';\n\
+                 registerRuntimeClass('Contoso.registerRuntimeClass', ContosoregisterRuntimeClass);\n\
+                 registerRuntimeClasses([ContosoregisterRuntimeClass, ContosoregisterRuntimeClasses, Widget]);\n",
+            )
+            .unwrap();
+            support::run_strict_tsc(&tsc, &out);
+            let _ = fs::remove_dir_all(out.join("node_modules"));
+        }
+
+        if format == "esm" {
+            write_mock_esm_runtime(&out);
+            let run = Command::new("node")
+                .args([
+                    "--input-type=module",
+                    "-e",
+                    "import assert from 'node:assert/strict';\n\
+                     import * as rt from '@microsoft/dynwinrt';\n\
+                     import { ContosoregisterRuntimeClass, ContosoregisterRuntimeClasses, registerRuntimeClass, registerRuntimeClasses } from './index.js';\n\
+                     import { projectOwnedObject } from './_runtime_classes.js';\n\
+                     assert.equal(typeof registerRuntimeClass, 'function');\n\
+                     assert.equal(typeof registerRuntimeClasses, 'function');\n\
+                     registerRuntimeClasses([ContosoregisterRuntimeClass, ContosoregisterRuntimeClasses]);\n\
+                     const a = projectOwnedObject(new rt.MockVal('Contoso.registerRuntimeClass', ['00006001-7100-4000-8010-000000000001']));\n\
+                     const b = projectOwnedObject(new rt.MockVal('Contoso.registerRuntimeClasses', ['00006002-7100-4000-8010-000000000001']));\n\
+                     assert.ok(a instanceof ContosoregisterRuntimeClass);\n\
+                     assert.ok(b instanceof ContosoregisterRuntimeClasses);\n",
+                ])
+                .current_dir(&out)
+                .output()
+                .expect("run ESM reserved collision Node test");
+            assert!(
+                run.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr)
+            );
+        } else {
+            write_mock_cjs_runtime(&out);
+            let run = Command::new("node")
+                .args([
+                    "-e",
+                    "'use strict';\n\
+                     const assert = require('node:assert/strict');\n\
+                     const rt = require('@microsoft/dynwinrt');\n\
+                     const { ContosoregisterRuntimeClass, ContosoregisterRuntimeClasses, registerRuntimeClass, registerRuntimeClasses } = require('./index.js');\n\
+                     const { projectOwnedObject } = require('./_runtime_classes.js');\n\
+                     assert.equal(typeof registerRuntimeClass, 'function');\n\
+                     assert.equal(typeof registerRuntimeClasses, 'function');\n\
+                     registerRuntimeClasses([ContosoregisterRuntimeClass, ContosoregisterRuntimeClasses]);\n\
+                     const a = projectOwnedObject(new rt.MockVal('Contoso.registerRuntimeClass', ['00006001-7100-4000-8010-000000000001']));\n\
+                     const b = projectOwnedObject(new rt.MockVal('Contoso.registerRuntimeClasses', ['00006002-7100-4000-8010-000000000001']));\n\
+                     assert.ok(a instanceof ContosoregisterRuntimeClass);\n\
+                     assert.ok(b instanceof ContosoregisterRuntimeClasses);\n",
+                ])
+                .current_dir(&out)
+                .output()
+                .expect("run CJS reserved collision Node test");
+            assert!(
+                run.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn bootstrapped_esm_uses_scoped_side_effects_array_and_treeshakes_unused_classes_in_esbuild() {
+    let Some(winmd) = support::resolve_windows_winmd() else {
+        return;
+    };
+    let tmp = support::TempDir::new("bootstrapped-esm-treeshake");
+    let inputs = tmp.path().join("inputs");
+    for (arch, machine) in [("x64", 0x8664u16), ("arm64", 0xaa64u16)] {
+        let dir = inputs.join(arch);
+        fs::create_dir_all(&dir).unwrap();
+        let pe = build_minimal_pe_dll(machine);
+        fs::write(dir.join("Microsoft.WindowsAppRuntime.Bootstrap.dll"), &pe).unwrap();
+        fs::write(dir.join("Contoso.Component.dll"), &pe).unwrap();
+    }
+
+    // 1. WinAppSDK-only ESM package -> sideEffects: ["./_winappsdk.cjs"]
+    let wasdk_out = tmp.path().join("wasdk-only");
+    let s1 = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(&winmd)
+        .args([
+            "--class-name",
+            "Windows.Foundation.Uri,Windows.Globalization.Calendar",
+            "--lang",
+            "js",
+            "--module-format",
+            "esm",
+            "--winappsdk-version",
+            "2.5",
+            "--winappsdk-bootstrap-path",
+        ])
+        .arg(inputs.join("x64/Microsoft.WindowsAppRuntime.Bootstrap.dll"))
+        .arg("--winappsdk-bootstrap-path")
+        .arg(inputs.join("arm64/Microsoft.WindowsAppRuntime.Bootstrap.dll"))
+        .args(["--output"])
+        .arg(&wasdk_out)
+        .output()
+        .expect("generate WinAppSDK-only ESM");
+    assert!(
+        s1.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&s1.stdout),
+        String::from_utf8_lossy(&s1.stderr)
+    );
+    let wasdk_pkg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(wasdk_out.join("package.json")).unwrap()).unwrap();
+    assert_eq!(wasdk_pkg["type"], "module");
+    assert_eq!(
+        wasdk_pkg["sideEffects"],
+        serde_json::json!(["./_winappsdk.cjs"])
+    );
+
+    // 2. Native-DLL-only ESM package -> sideEffects: ["./_native_dlls.cjs"]
+    let native_out = tmp.path().join("native-only");
+    let s2 = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(&winmd)
+        .args([
+            "--class-name",
+            "Windows.Foundation.Uri,Windows.Globalization.Calendar",
+            "--lang",
+            "js",
+            "--module-format",
+            "esm",
+            "--native-dll-path",
+        ])
+        .arg(inputs.join("x64/Contoso.Component.dll"))
+        .arg("--native-dll-path")
+        .arg(inputs.join("arm64/Contoso.Component.dll"))
+        .args(["--output"])
+        .arg(&native_out)
+        .output()
+        .expect("generate native-DLL-only ESM");
+    assert!(
+        s2.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&s2.stdout),
+        String::from_utf8_lossy(&s2.stderr)
+    );
+    let native_pkg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(native_out.join("package.json")).unwrap())
+            .unwrap();
+    assert_eq!(native_pkg["type"], "module");
+    assert_eq!(
+        native_pkg["sideEffects"],
+        serde_json::json!(["./_native_dlls.cjs"])
+    );
+
+    // 3. Combined WinAppSDK + native-DLL ESM package -> sideEffects: ["./_native_dlls.cjs", "./_winappsdk.cjs"]
+    let both_out = tmp.path().join("both");
+    let s3 = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(&winmd)
+        .args([
+            "--class-name",
+            "Windows.Foundation.Uri,Windows.Globalization.Calendar,Windows.Data.Xml.Dom.XmlDocument",
+            "--lang",
+            "js",
+            "--module-format",
+            "esm",
+            "--winappsdk-version",
+            "2.5",
+            "--winappsdk-bootstrap-path",
+        ])
+        .arg(inputs.join("x64/Microsoft.WindowsAppRuntime.Bootstrap.dll"))
+        .arg("--winappsdk-bootstrap-path")
+        .arg(inputs.join("arm64/Microsoft.WindowsAppRuntime.Bootstrap.dll"))
+        .arg("--native-dll-path")
+        .arg(inputs.join("x64/Contoso.Component.dll"))
+        .arg("--native-dll-path")
+        .arg(inputs.join("arm64/Contoso.Component.dll"))
+        .args(["--output"])
+        .arg(&both_out)
+        .output()
+        .expect("generate combined WinAppSDK + native-DLL ESM");
+    assert!(
+        s3.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&s3.stdout),
+        String::from_utf8_lossy(&s3.stderr)
+    );
+
+    let both_pkg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(both_out.join("package.json")).unwrap()).unwrap();
+    assert_eq!(both_pkg["type"], "module");
+    assert_eq!(
+        both_pkg["sideEffects"],
+        serde_json::json!(["./_native_dlls.cjs", "./_winappsdk.cjs"])
+    );
+
+    let uri_js = fs::read_to_string(both_out.join("windows/foundation/Uri.js")).unwrap();
+    assert!(
+        uri_js.contains("import '../../_winappsdk.cjs';"),
+        "{uri_js}"
+    );
+    assert!(
+        uri_js.contains("import '../../_native_dlls.cjs';"),
+        "{uri_js}"
+    );
+    assert!(!uri_js.contains("require("), "{uri_js}");
+
+    // 4. Live esbuild verification: BOTH bootstrap side effects are preserved AND unused classes are 100% tree-shaken!
+    let Some(esbuild) = find_runnable_esbuild() else {
+        assert!(
+            !require_js_runtime(),
+            "DYNWINRT_REQUIRE_JS_RUNTIME=1 requires runnable esbuild to verify bootstrapped ESM tree-shaking"
+        );
+        return;
+    };
+    let entry = tmp.path().join("entry_bootstrapped.mjs");
+    let bundle = tmp.path().join("bundle_bootstrapped.mjs");
+    let index_spec = both_out
+        .join("index.js")
+        .to_string_lossy()
+        .replace('\\', "/");
+    fs::write(
+        &entry,
+        format!(
+            "import {{ Uri }} from '{index_spec}';\nconsole.log(new Uri('https://example.com').host);\n"
+        ),
+    )
+    .unwrap();
+
+    let mut cmd = if esbuild
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+    {
+        let mut c = Command::new("cmd");
+        c.arg("/c").arg(&esbuild);
+        c
+    } else {
+        Command::new(&esbuild)
+    };
+    let res = cmd
+        .arg(&entry)
+        .args([
+            "--bundle",
+            "--format=esm",
+            "--platform=node",
+            "--external:@microsoft/dynwinrt",
+            "--external:@microsoft/dynwinrt/winappsdk",
+            "--tree-shaking=true",
+        ])
+        .arg(format!("--outfile={}", bundle.display()))
+        .output()
+        .expect("run esbuild on bootstrapped ESM package");
+    assert!(
+        res.status.success(),
+        "esbuild failed on bootstrapped ESM package:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&res.stdout),
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let bundled = fs::read_to_string(&bundle).unwrap();
+    assert!(
+        bundled.contains("__registerWinAppSdkConfig"),
+        "esbuild must preserve _winappsdk.cjs bootstrap side effect:\n{bundled}"
+    );
+    assert!(
+        bundled.contains("registerNativeDlls"),
+        "esbuild must preserve _native_dlls.cjs side effect:\n{bundled}"
+    );
+    assert!(bundled.contains("Windows.Foundation.Uri"));
+    assert!(
+        !bundled.contains("Windows.Globalization.Calendar"),
+        "unused Calendar class must be tree-shaken out of bootstrapped ESM bundle"
+    );
+    assert!(
+        !bundled.contains("Windows.Data.Xml.Dom.XmlDocument"),
+        "unused XmlDocument class must be tree-shaken out of bootstrapped ESM bundle"
+    );
 }

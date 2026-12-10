@@ -2035,10 +2035,11 @@ fn generate_for_types_with_structs_session_view(
             .iter()
             .chain(current_javascript_records.iter())
             .map(|record| record.identity.clone());
-        let mut context = javascript::create_javascript_projection_context_with_records(
+        let mut context = javascript::create_javascript_projection_context_with_options(
             identities,
             previous_javascript_records.iter().cloned(),
             runtime_import_name,
+            runtime_classes_mode,
         )?;
         let helper_records = previous_javascript_records
             .iter()
@@ -2050,7 +2051,6 @@ fn generate_for_types_with_structs_session_view(
         context.configure_runtime_classes(&merged_records);
         context.set_raw_object_returns(raw_object_returns);
         context.set_module_format(module_format);
-        context.set_runtime_classes_mode(runtime_classes_mode);
         let projected_names = context
             .output_targets()
             .into_iter()
@@ -3019,14 +3019,20 @@ fn read_javascript_type_inventory_view(
         output,
         &inventory.records,
         inventory.module_format,
+        inventory.runtime_classes,
     )?;
-    hydrate_legacy_javascript_helpers_view(output, &mut inventory.records)?;
+    hydrate_legacy_javascript_helpers_view(
+        output,
+        &mut inventory.records,
+        inventory.runtime_classes,
+    )?;
     Ok((inventory, cached_helpers))
 }
 
 fn hydrate_legacy_javascript_helpers_view(
     output: &OutputView<'_>,
     records: &mut [javascript::JavaScriptTypeLayoutRecord],
+    runtime_classes_mode: javascript::JavaScriptRuntimeClassesMode,
 ) -> Result<(), String> {
     if !output.is_file("index.d.ts") {
         return Ok(());
@@ -3037,8 +3043,11 @@ fn hydrate_legacy_javascript_helpers_view(
             output.display_path("index.d.ts").display()
         )
     })?;
-    let context = javascript::create_javascript_projection_context(
+    let context = javascript::create_javascript_projection_context_with_options(
         records.iter().map(|record| record.identity.clone()),
+        std::iter::empty::<javascript::JavaScriptTypeLayoutRecord>(),
+        "@microsoft/dynwinrt",
+        runtime_classes_mode,
     )?;
     let mut exports_by_module: HashMap<String, Vec<String>> = HashMap::new();
     for line in index.lines() {
@@ -3132,11 +3141,13 @@ fn validate_javascript_inventory_files_view(
     output: &OutputView<'_>,
     records: &[javascript::JavaScriptTypeLayoutRecord],
     module_format: javascript::JavaScriptModuleFormat,
+    runtime_classes_mode: javascript::JavaScriptRuntimeClassesMode,
 ) -> Result<RetainedStructHelperCache, String> {
-    let context = javascript::create_javascript_projection_context_with_records(
+    let context = javascript::create_javascript_projection_context_with_options(
         records.iter().map(|record| record.identity.clone()),
         records.iter().cloned(),
         "@microsoft/dynwinrt",
+        runtime_classes_mode,
     )?;
     let targets = context.output_targets().cloned().collect::<Vec<_>>();
     let target_layout = targets
@@ -5214,11 +5225,15 @@ fn collect_subpath_names_from_dir_view(
 ) -> Result<BTreeSet<String>, String> {
     const BARREL_STEMS: &[&str] = &["index", "index.getter", "index.proxy"];
     if output.is_file(JAVASCRIPT_TYPE_INVENTORY) {
-        let records = read_javascript_type_inventory_view(output)?.0.records;
-        let context = javascript::create_javascript_projection_context_with_records(
-            records.iter().map(|record| record.identity.clone()),
-            records.iter().cloned(),
+        let inventory = read_javascript_type_inventory_view(output)?.0;
+        let context = javascript::create_javascript_projection_context_with_options(
+            inventory
+                .records
+                .iter()
+                .map(|record| record.identity.clone()),
+            inventory.records.iter().cloned(),
             "@microsoft/dynwinrt",
+            inventory.runtime_classes,
         )?;
         let mut names = context
             .output_targets()

@@ -1237,7 +1237,11 @@ fn decorate_javascript_package(output: &OutputView<'_>, manifest: &Manifest) -> 
     let mut package: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("Invalid generated package.json: {error}"))?;
     package["version"] = manifest.generator_version.clone().into();
-    package["sideEffects"] = true.into();
+    super::winappsdk_output::mark_javascript_side_effect(
+        output,
+        &mut package,
+        "./_native_dlls.cjs",
+    );
     package["os"] = serde_json::json!(["win32"]);
 
     let bundle_cpus: BTreeSet<String> = manifest.configuration.dlls.keys().cloned().collect();

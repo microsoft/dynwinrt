@@ -1128,6 +1128,30 @@ fn wire_javascript_with_mode(
     Ok(())
 }
 
+pub(crate) fn mark_javascript_side_effect(
+    output: &OutputView<'_>,
+    package: &mut serde_json::Value,
+    side_effect_module: &str,
+) {
+    let use_scoped_array = package.get("type").and_then(|v| v.as_str()) == Some("module")
+        || output.is_file("_runtime_classes.d.ts");
+    if !use_scoped_array {
+        package["sideEffects"] = true.into();
+        return;
+    }
+    let mut entries: BTreeSet<String> = package
+        .get("sideEffects")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    entries.insert(side_effect_module.into());
+    package["sideEffects"] = serde_json::json!(entries.into_iter().collect::<Vec<_>>());
+}
+
 fn decorate_javascript_package(output: &OutputView<'_>, manifest: &Manifest) -> Result<(), String> {
     let bytes = output.read("package.json").map_err(|error| {
         format!(
@@ -1138,7 +1162,7 @@ fn decorate_javascript_package(output: &OutputView<'_>, manifest: &Manifest) -> 
     let mut package: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("Invalid generated package.json: {error}"))?;
     package["version"] = manifest.generator_version.clone().into();
-    package["sideEffects"] = true.into();
+    mark_javascript_side_effect(output, &mut package, "./_winappsdk.cjs");
     package["os"] = serde_json::json!(["win32"]);
     let bundle_cpus: BTreeSet<String> = manifest.configuration.dlls.keys().cloned().collect();
     let merged_cpus: Vec<String> = if let Some(existing) = package["cpu"].as_array() {
