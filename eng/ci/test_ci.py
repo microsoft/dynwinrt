@@ -1435,7 +1435,73 @@ class ReleasePipelineTests(unittest.TestCase):
                 self.assertEqual(custom_creds["registries"]["dynwinrt-cargo"]["token"], expected_auth)
                 self.assertFalse((unused_profile / ".cargo").exists())
 
-                # 3. Missing, whitespace, or unexpanded $(System.AccessToken) fails closed without writing files
+                # 3. Quoted dotted table headers (basic/literal/escaped) are replaced cleanly into valid TOML
+                for header_case, header_line in (
+                    ("double-quoted-left", '["registries".dynwinrt-cargo]'),
+                    ("single-quoted-both", "['registries'.'dynwinrt-cargo'] # comment"),
+                    ("escaped-basic", r'[registries."dynwinrt\u002dcargo"]'),
+                ):
+                    with self.subTest(quoted_header=header_case):
+                        q_home = root / f"quoted-home-{header_case}"
+                        q_home.mkdir()
+                        (q_home / "credentials.toml").write_text(
+                            '[registry]\n'
+                            'token = "crates-io-token"\n\n'
+                            f'{header_line}\n'
+                            'token = "stale-quoted-token"\n\n'
+                            '[registries.other-feed]\n'
+                            'token = "other-feed-token"\n',
+                            encoding="utf-8",
+                        )
+                        q_repo = root / f"quoted-repo-{header_case}"
+                        q_repo.mkdir()
+                        q_env = {
+                            **os.environ,
+                            "USERPROFILE": str(unused_profile),
+                            "CARGO_HOME": str(q_home),
+                            "SYSTEM_ACCESSTOKEN": secret,
+                        }
+                        q_res = subprocess.run(
+                            [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                             "-File", str(script_path), "-RepositoryRoot", str(q_repo)],
+                            cwd=agent_temp, env=q_env, text=True, encoding="utf-8", capture_output=True,
+                        )
+                        self.assertEqual(q_res.returncode, 0, q_res.stdout + q_res.stderr)
+                        q_creds = tomllib.loads((q_home / "credentials.toml").read_text(encoding="utf-8"))
+                        self.assertEqual(q_creds["registry"]["token"], "crates-io-token")
+                        self.assertEqual(q_creds["registries"]["other-feed"]["token"], "other-feed-token")
+                        self.assertEqual(q_creds["registries"]["dynwinrt-cargo"]["token"], expected_auth)
+
+                # 4. Unsupported inline/dotted forms or unparseable headers fail closed without modifying files
+                for bad_toml_case, bad_toml in (
+                    ("inline-registries", 'registries = { dynwinrt-cargo = { token = "old" } }\n'),
+                    ("registries-inline-entry", '[registries]\ndynwinrt-cargo = { token = "old" }\n'),
+                    ("top-level-dotted", 'registries.dynwinrt-cargo.token = "old"\n'),
+                    ("malformed-header", '[registries."unclosed]\ntoken = "old"\n'),
+                ):
+                    with self.subTest(unsupported_creds=bad_toml_case):
+                        u_home = root / f"unsupported-home-{bad_toml_case}"
+                        u_home.mkdir()
+                        u_creds_file = u_home / "credentials.toml"
+                        u_creds_file.write_text(bad_toml, encoding="utf-8")
+                        u_repo = root / f"unsupported-repo-{bad_toml_case}"
+                        u_repo.mkdir()
+                        u_env = {
+                            **os.environ,
+                            "USERPROFILE": str(unused_profile),
+                            "CARGO_HOME": str(u_home),
+                            "SYSTEM_ACCESSTOKEN": secret,
+                        }
+                        u_res = subprocess.run(
+                            [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                             "-File", str(script_path), "-RepositoryRoot", str(u_repo)],
+                            cwd=agent_temp, env=u_env, text=True, encoding="utf-8", capture_output=True,
+                        )
+                        self.assertNotEqual(u_res.returncode, 0)
+                        self.assertEqual(u_creds_file.read_text(encoding="utf-8"), bad_toml)
+                        self.assertFalse((u_repo / ".cargo").exists())
+
+                # 5. Missing, whitespace, or unexpanded $(System.AccessToken) fails closed without writing files
                 for bad_token_case, bad_token in (
                     ("missing", None),
                     ("whitespace", "   "),
