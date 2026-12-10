@@ -745,6 +745,10 @@ export type WinRtObjectInput = DynWinRtValue | WinRtObject | null;
 export type DynWinRtObject = WinRtObject;
 /** @deprecated Use `WinRtObjectInput` or `WinRtAutoBoxable` instead. */
 export type DynWinRtObjectInput = WinRtObjectInput;
+export declare function sameWinrtObject(
+  a: DynWinRtValue | WinRtObject | null | undefined,
+  b: DynWinRtValue | WinRtObject | null | undefined,
+): boolean;
 
 export interface WinRtDateTime { universalTime: bigint; }
 export interface WinRtTimeSpan { duration: bigint; }

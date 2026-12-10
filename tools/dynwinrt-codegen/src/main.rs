@@ -2545,6 +2545,9 @@ fn check_javascript_layout_inventory_view(output: &OutputView<'_>) -> Result<(),
                     | "index.getter.js"
                     | "lifetime.js"
                     | "lifetime.d.ts"
+                    | "runtime.js"
+                    | "runtime.mjs"
+                    | "runtime.d.ts"
                     | "_runtime_classes.js"
                     | "package.json"
             ) {
@@ -3013,6 +3016,7 @@ fn validate_javascript_inventory_files_view(
                         | "index.proxy.js"
                         | "index.getter.js"
                         | "lifetime.js"
+                        | "runtime.js"
                         | "_runtime_classes.js"
                 )
             {
@@ -4609,6 +4613,7 @@ fn write_js_barrel_and_manifest_with_runtime_view(
     use dynwinrt_codegen::codegen::projected::GeneratedModule;
 
     write_lifetime_module_with_runtime_view(output, runtime_import)?;
+    write_runtime_module_with_runtime_view(output, runtime_import)?;
     let lifetime = plan
         .modules
         .entry("lifetime".into())
@@ -4739,13 +4744,41 @@ fn write_lifetime_module_with_runtime_view(
     Ok(())
 }
 
+fn write_runtime_module_with_runtime_view(
+    output: &OutputView<'_>,
+    runtime_import: &str,
+) -> Result<(), String> {
+    output.ensure_safe_destination("runtime.js")?;
+    output.ensure_safe_destination("runtime.mjs")?;
+    output.ensure_safe_destination("runtime.d.ts")?;
+    output
+        .write_str(
+            "runtime.js",
+            &package::render_winrt_runtime_js(runtime_import),
+        )
+        .map_err(|e| format!("Failed to write runtime.js: {e}"))?;
+    output
+        .write_str(
+            "runtime.mjs",
+            &package::render_winrt_runtime_mjs(runtime_import),
+        )
+        .map_err(|e| format!("Failed to write runtime.mjs: {e}"))?;
+    output
+        .write_str(
+            "runtime.d.ts",
+            &package::render_winrt_runtime_dts(runtime_import),
+        )
+        .map_err(|e| format!("Failed to write runtime.d.ts: {e}"))?;
+    Ok(())
+}
+
 /// Enumerate generated `.js` modules recursively and return package subpaths
 /// without extensions. Excludes root/nested barrels and the domain-specific
 /// Classic COM tree, which is added separately.
 fn collect_subpath_names_from_dir_view(
     output: &OutputView<'_>,
 ) -> Result<BTreeSet<String>, String> {
-    const BARREL_STEMS: &[&str] = &["index", "index.getter", "index.proxy"];
+    const BARREL_STEMS: &[&str] = &["index", "index.getter", "index.proxy", "runtime"];
     if output.is_file(JAVASCRIPT_TYPE_INVENTORY) {
         let records = read_javascript_type_inventory_view(output)?.0.records;
         let context = javascript::create_javascript_projection_context_with_records(
@@ -9459,6 +9492,11 @@ mod tests {
                     "types": "./index.d.ts",
                     "require": "./index.proxy.js"
                 },
+                "./runtime": {
+                    "types": "./runtime.d.ts",
+                    "import": "./runtime.mjs",
+                    "require": "./runtime.js"
+                },
                 "./contoso/Widget": {
                     "types": "./contoso/Widget.d.ts",
                     "default": "./contoso/Widget.js"
@@ -9510,6 +9548,9 @@ mod tests {
             "index.mjs",
             "index.proxy.js",
             "index.d.ts",
+            "runtime.js",
+            "runtime.mjs",
+            "runtime.d.ts",
             "package.json",
         ] {
             assert_eq!(

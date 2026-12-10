@@ -752,6 +752,23 @@ released wrappers from any active scope. Projects that never create a scope do
 not retain projected values. Direct runtime users can also release an individual
 `DynWinRtValue` with `value.release()`.
 
+For component trees or long-lived object graphs, `scope.createChildScope()`
+creates a detached child scope owned by `scope` that can be disposed in any
+order relative to sibling scopes; disposing a parent scope recursively disposes
+all remaining live child scopes (in reverse creation order) before releasing
+the parent's own values. `scope.run(fn)` temporarily binds `scope` as the active
+ambient scope without disposing it when `fn` returns. `scope.pendingAsyncCount`
+and `scope.hasPendingAsync` report unsettled cancelled WinRT async operations
+blocking disposal across the scope and its live descendants, and scope lifecycle
+errors carry stable `.code` values exported on `ProjectedLifetimeErrorCode`
+from the generated `lifetime` module (`DYNWINRT_SCOPE_DISPOSED`,
+`DYNWINRT_SCOPE_LIFO_VIOLATION`, `DYNWINRT_SCOPE_PENDING_ASYNC`,
+`DYNWINRT_SCOPE_ASYNC_TIMEOUT`). Generated WinRT JS packages also expose a
+`./runtime` subpath (`runtime.js`, `runtime.mjs`, `runtime.d.ts`) re-exporting
+the configured `@microsoft/dynwinrt` runtime, including `sameWinrtObject(a, b)`
+for canonical COM `IUnknown` identity comparison across distinct interface views
+and `projectAs` projections.
+
 Generated `Object` (`IInspectable`) and unsealed base-class returns
 automatically project to the concrete generated runtime class via
 `IInspectable::GetRuntimeClassName()` (backed by the generated lazy
