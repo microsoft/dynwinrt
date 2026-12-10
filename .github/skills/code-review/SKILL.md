@@ -195,7 +195,13 @@ than forcing every change through recent bug patterns.
 - **Locking & callback reentrancy:** Never hold Rust mutexes across COM calls
   (`get_Status`, `put_Completed`, `Release`) or host callbacks, and check
   reentrant calls from callbacks into `wait()`, `close()`, or shutdown gates for
-  self-wait deadlocks.
+  self-wait deadlocks. When a lifecycle manager (such as `ComApartment`) uses
+  `#[pyclass(frozen)]` plus an internal `Mutex` unlocked across teardown/drain
+  callbacks (unlike `&mut self` `RoApartment`, which gets PyO3's automatic
+  `Already borrowed` guard), require an explicit `closing` / thread-local
+  re-entrancy guard before invoking teardown drains so re-entrant `close()`
+  fails closed instead of recursing (`RecursionError`), deadlocking on drain
+  barriers, or uninitializing COM mid-drain.
 - **Python GIL detachment & TOCTOU safety:** Before releasing the GIL
   (`py.detach` / `detach_native`), drop `PyRef`/`PyRefMut` borrows (or use
   `#[pyclass(frozen)]`) and never retain slices/pointers into mutable Python
@@ -213,7 +219,13 @@ than forcing every change through recent bug patterns.
 - **Free-threaded Python (`gil_used = false`) & Node teardown lifecycle:** Under
   free-threaded Python (3.13t/3.14t/3.15t), module/class-level lazy caches,
   generated registries, and shared mutable `#[pyclass]` or Python state are no
-  longer serialized by the GIL and require explicit synchronization. In Node
+  longer serialized by the GIL and require explicit synchronization. For
+  `PyCapsule` interop (`PyCapsule_New` / `PyCapsule_SetName`), verify any
+  heap-allocated `CString` backing a custom `capsule->name` strictly outlives
+  the `PyCapsule` object (`capsule_dealloc`) and is never freed early on
+  `adopt=True`—CPython does not copy capsule names, and under free-threaded
+  `3.14t`/`3.15t` even pure-Python `repr(cap)` (`capsule_repr`) reads
+  `capsule->name` concurrently without holding Rust locks (UAF). In Node
   bindings, verify long-lived TSFNs use `weak`/unref semantics where appropriate
   so they do not keep the event loop alive, and register
   `napi_add_env_cleanup_hook` for worker/env teardown. In JS N-API factories
