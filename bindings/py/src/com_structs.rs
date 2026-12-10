@@ -1707,6 +1707,17 @@ fn released_struct_array_err(name: &str) -> PyErr {
     ))
 }
 
+fn validate_struct_element_bytes(
+    layout: &Arc<dynwinrt::com::NativeStructLayout>,
+    bytes: &[u8],
+) -> PyResult<()> {
+    if !layout.size_field_offsets().is_empty() {
+        dynwinrt::com::NativeStructValue::new(Arc::clone(layout), bytes.to_vec())
+            .map_err(map_dynwinrt_error)?;
+    }
+    Ok(())
+}
+
 impl NativeStructArrayInner {
     fn lock_state(&self) -> PyResult<MutexGuard<'_, Option<AlignedBytes>>> {
         self.state
@@ -1757,6 +1768,11 @@ impl NativeStructArrayInner {
         let storage = guard
             .as_ref()
             .ok_or_else(|| released_struct_array_err(self.layout.name()))?;
+        if !self.layout.size_field_offsets().is_empty() {
+            for chunk in storage.as_slice().chunks_exact(self.layout.size()) {
+                validate_struct_element_bytes(&self.layout, chunk)?;
+            }
+        }
         let mut current = self.lease.load(Ordering::Acquire);
         loop {
             if current < 0 {
@@ -1798,6 +1814,11 @@ impl NativeStructArrayInner {
             .as_mut()
             .ok_or_else(|| released_struct_array_err(self.layout.name()))?;
         self.ensure_no_buffer_exports("exclusively invoke on")?;
+        if !self.layout.size_field_offsets().is_empty() {
+            for chunk in storage.as_slice().chunks_exact(self.layout.size()) {
+                validate_struct_element_bytes(&self.layout, chunk)?;
+            }
+        }
         if self
             .lease
             .compare_exchange(0, -1, Ordering::AcqRel, Ordering::Acquire)
@@ -1989,6 +2010,7 @@ impl DynComNativeStructArray {
                 )));
             }
             let src = elem.get().inner.snapshot_bytes_checked()?;
+            validate_struct_element_bytes(&layout, &src)?;
             aligned.as_mut_slice()[index * elem_size..(index + 1) * elem_size]
                 .copy_from_slice(&src);
         }
@@ -2088,6 +2110,7 @@ impl DynComNativeStructArray {
             )));
         }
         let src = value.inner.snapshot_bytes_checked()?;
+        validate_struct_element_bytes(&self.inner.layout, &src)?;
         let mut guard = self.inner.lock_state()?;
         let storage = guard
             .as_mut()

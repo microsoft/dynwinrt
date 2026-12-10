@@ -35,10 +35,11 @@ use crate::com_structs::{
     parse_native_union_descriptor,
 };
 use crate::com_value::{
-    ComOwner, DynComValue, FOREIGN_DROP_DRAIN_TIMEOUT, ForeignComDropQueue, PyOutputContract,
-    current_thread_foreign_drops, current_tracked_live_handles, decrement_tracked_handle,
-    drain_com_apartment_values, drain_foreign_com_drops, enqueue_foreign_com_drop,
-    has_pending_apartment_values, increment_tracked_handle, wait_for_foreign_com_drops,
+    ComOwner, DynComValue, FOREIGN_DROP_DRAIN_TIMEOUT, ForeignComDropQueue, PinnedComArg,
+    PinnedComArgs, PyOutputContract, RawComPtr, current_thread_foreign_drops,
+    current_tracked_live_handles, decrement_tracked_handle, drain_com_apartment_values,
+    drain_foreign_com_drops, enqueue_foreign_com_drop, has_pending_apartment_values,
+    increment_tracked_handle, wait_for_foreign_com_drops,
 };
 use crate::errors::{map_dynwinrt_error, map_windows_error};
 
@@ -73,10 +74,10 @@ pub(crate) fn map_com_error(error: dynwinrt::Error) -> PyErr {
     }
 }
 use crate::runtime::{
-    ApartmentCategory, DynWinRTValue, SameThreadNative, TABLE, WinGUID, current_apartment_category,
-    detach_native, drain_all_shared_apartment_owners, is_in_native_callback,
-    log_unsafe_native_owner_drop, python_gil_usable, record_shared_apartment_enter,
-    record_shared_apartment_leave, total_managed_apartment_depth,
+    ApartmentCategory, DynWinRTValue, TABLE, WinGUID, current_apartment_category, detach_native,
+    drain_all_shared_apartment_owners, is_in_native_callback, log_unsafe_native_owner_drop,
+    python_gil_usable, record_shared_apartment_enter, record_shared_apartment_leave,
+    total_managed_apartment_depth,
 };
 
 const DEFAULT_CAPSULE_NAME: &str = "dynwinrt.com.IUnknown";
@@ -518,13 +519,22 @@ fn get_error_info(py: Python<'_>) -> PyResult<Option<DynComValue>> {
 #[pyo3(signature = (error_info=None))]
 fn set_error_info(py: Python<'_>, error_info: Option<&Bound<'_, DynComValue>>) -> PyResult<()> {
     let pinned = error_info
-        .map(|value| value.get().pin_receiver("set_error_info()"))
+        .map(|value| value.get().pin_receiver_raw("set_error_info()"))
         .transpose()?;
-    let native_arg = pinned
-        .as_ref()
-        .map(|(unk, _)| dynwinrt::WinRTValue::Object(unk.clone()));
-    detach_native(py, native_arg, |arg| {
-        dynwinrt::com::set_error_info(arg.as_ref())
+    let raw_arg = pinned.as_ref().map(|(raw, _)| RawComPtr(*raw));
+    detach_native(py, raw_arg, |arg| {
+        let native_val = match arg {
+            Some(ptr) => {
+                let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                    dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(E_POINTER))
+                })?;
+                Some(dynwinrt::WinRTValue::Object(borrowed.clone()))
+            }
+            None => None,
+        };
+        let res = dynwinrt::com::set_error_info(native_val.as_ref());
+        drop(native_val);
+        res
     })
     .map_err(map_com_error)
 }
@@ -1469,8 +1479,8 @@ impl DynComMethodHandle {
         operation: &str,
     ) -> PyResult<Vec<DynComValue>> {
         drain_foreign_com_drops(Some(py));
-        let (object, _receiver_pin) = receiver.get().pin_receiver(operation)?;
-        let mut native_args = Vec::new();
+        let (raw_obj, _receiver_pin) = receiver.get().pin_receiver_raw(operation)?;
+        let mut pinned_args = Vec::new();
         let mut arg_pins = Vec::new();
         if let Some(args) = args {
             let seq = args.cast::<PySequence>().map_err(|_| {
@@ -1479,7 +1489,7 @@ impl DynComMethodHandle {
                 ))
             })?;
             let len = seq.len()?;
-            native_args.reserve(len);
+            pinned_args.reserve(len);
             arg_pins.reserve(len);
             for index in 0..len {
                 let item = seq.get_item(index)?;
@@ -1496,20 +1506,31 @@ impl DynComMethodHandle {
                     .get(index)
                     .copied()
                     .unwrap_or(false);
-                let (native_val, pin) = com_arg
+                let (pinned_val, pin) = com_arg
                     .get()
                     .pin_argument_with_mode(operation, exclusive_hint)?;
-                native_args.push(native_val);
+                pinned_args.push(pinned_val);
                 arg_pins.push(pin);
             }
         }
         let method = &self.inner;
-        let args_slice = native_args.as_slice();
         let raw_results = detach_native(
             py,
-            (method, &object, args_slice),
-            move |(method, object, args_slice)| unsafe {
-                method.invoke_values_with_output_kinds(object.as_raw(), args_slice)
+            (method, RawComPtr(raw_obj), PinnedComArgs(pinned_args)),
+            move |(method, raw_obj, pinned_args)| {
+                let native_args: Vec<dynwinrt::com::Value> = pinned_args
+                    .0
+                    .into_iter()
+                    .map(|arg| match arg {
+                        PinnedComArg::Owned(v) => v,
+                        PinnedComArg::Shared(arc) => arc.0.clone(),
+                    })
+                    .collect();
+                let res = unsafe {
+                    method.invoke_values_with_output_kinds(raw_obj.0, native_args.as_slice())
+                };
+                drop(native_args);
+                res
             },
         )
         .map_err(map_com_error)?;
@@ -1552,13 +1573,28 @@ impl DynComMethodHandle {
 // WinRT <-> Classic COM bridge helpers
 // ======================================================================
 
+fn clone_com_receiver_detached(
+    py: Python<'_>,
+    com_val: &Bound<'_, DynComValue>,
+    operation: &str,
+) -> PyResult<(IUnknown, Option<crate::com_value::ComInvocationPin>)> {
+    let (raw_ptr, pin) = com_val.get().pin_receiver_raw(operation)?;
+    let unk = detach_native(py, RawComPtr(raw_ptr), |ptr| {
+        let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }
+            .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
+        Ok::<IUnknown, windows::core::Error>(borrowed.clone())
+    })
+    .map_err(map_com_windows_error)?;
+    Ok((unk, Some(pin)))
+}
+
 fn extract_iunknown_from_any(
+    py: Python<'_>,
     value: &Bound<'_, PyAny>,
     operation: &str,
 ) -> PyResult<(IUnknown, Option<crate::com_value::ComInvocationPin>)> {
     if let Ok(com_val) = value.cast::<DynComValue>() {
-        let (unk, pin) = com_val.get().pin_receiver(operation)?;
-        return Ok((unk, Some(pin)));
+        return clone_com_receiver_detached(py, com_val, operation);
     }
     if let Ok(winrt_val) = value.cast::<DynWinRTValue>() {
         let unk = winrt_val.get().extract_com_iunknown(operation)?;
@@ -1566,8 +1602,7 @@ fn extract_iunknown_from_any(
     }
     if let Some(inner) = value.getattr_opt("_obj")? {
         if let Ok(com_val) = inner.cast::<DynComValue>() {
-            let (unk, pin) = com_val.get().pin_receiver(operation)?;
-            return Ok((unk, Some(pin)));
+            return clone_com_receiver_detached(py, com_val, operation);
         }
         if let Ok(winrt_val) = inner.cast::<DynWinRTValue>() {
             let unk = winrt_val.get().extract_com_iunknown(operation)?;
@@ -1649,11 +1684,6 @@ struct ComCapsuleContext {
 // route back to the owning thread via foreign_drops.
 unsafe impl Send for ComCapsuleContext {}
 unsafe impl Sync for ComCapsuleContext {}
-
-struct RawComPtr(*mut c_void);
-
-// Safety: only passed synchronously on the same OS thread through detach_native.
-unsafe impl SameThreadNative for RawComPtr {}
 
 fn track_capsule_if_in_apartment(ctx: &Arc<ComCapsuleContext>) -> bool {
     if total_managed_apartment_depth() == 0 {
@@ -1955,7 +1985,7 @@ fn to_capsule<'py>(
     drain_foreign_com_drops(Some(py));
     let name_str = validate_capsule_name_str(name)?;
     let owner = ComOwner::require_initialized()?;
-    let (unk, _pin) = extract_iunknown_from_any(value, "to_capsule()")?;
+    let (unk, _pin) = extract_iunknown_from_any(py, value, "to_capsule()")?;
     let owned_name = if name_str == DEFAULT_CAPSULE_NAME {
         None
     } else {
@@ -2530,7 +2560,7 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let mut apt =
-                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::MultiThreaded)
+                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::SingleThreaded)
                     .expect("enter_com_apartment")
                     .into_explicit();
             let malloc = DynComValue::from_com_winrt_value(
@@ -2636,7 +2666,7 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let mut apt =
-                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::MultiThreaded)
+                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::SingleThreaded)
                     .expect("enter_com_apartment")
                     .into_explicit();
             let malloc = DynComValue::from_com_winrt_value(
@@ -2966,7 +2996,7 @@ sub._reentrant_hook = None
         Python::initialize();
         Python::attach(|py| {
             let mut apt =
-                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::MultiThreaded)
+                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::SingleThreaded)
                     .expect("enter_com_apartment")
                     .into_explicit();
 

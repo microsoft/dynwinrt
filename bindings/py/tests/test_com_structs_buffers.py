@@ -1169,9 +1169,16 @@ def test_live_com_owned_handle_output_adopts_and_releases_hbitmap():
         gdi32.GetObjectW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
         gdi32.GetObjectW.restype = ctypes.c_int
 
-        # Minimal live COM object implementing IUnknown + slot 3 GetBitmap(HBITMAP* out)
-        # to exercise the full Python invoke -> PointerOutputKind::OwnedHandle ->
-        # AdoptedInvokeOutput::OwnedHandle -> take_owned_handle -> DynComOwnedHandle path.
+        # Minimal live COM object implementing conforming IUnknown + slot 3
+        # GetBitmap(HBITMAP* out) to exercise the full Python invoke ->
+        # PointerOutputKind::OwnedHandle -> AdoptedInvokeOutput::OwnedHandle ->
+        # take_owned_handle -> DynComOwnedHandle path.
+        IID_IUNKNOWN_BYTES = uuid.UUID("00000000-0000-0000-C000-000000000046").bytes_le
+        IID_BITMAP_PRODUCER = "9f4307c2-0d5b-4382-b8b8-13d55ef85d77"
+        IID_BITMAP_PRODUCER_BYTES = uuid.UUID(IID_BITMAP_PRODUCER).bytes_le
+        E_POINTER = -2147467261
+        E_NOINTERFACE = -2147467262
+
         produced_handles: list[int] = []
 
         QI_FN = ctypes.WINFUNCTYPE(
@@ -1184,9 +1191,18 @@ def test_live_com_owned_handle_output_adopts_and_releases_hbitmap():
 
         refcount = [1]
 
-        def _qi(_this: int, _iid: int, out_ppv: Any) -> int:
+        def _qi(this: int, iid_ptr: int, out_ppv: Any) -> int:
+            if not out_ppv:
+                return E_POINTER
             out_ppv[0] = None
-            return -2147467262  # E_NOINTERFACE
+            if not iid_ptr:
+                return E_POINTER
+            requested = ctypes.string_at(iid_ptr, 16)
+            if requested in (IID_IUNKNOWN_BYTES, IID_BITMAP_PRODUCER_BYTES):
+                refcount[0] += 1
+                out_ppv[0] = this
+                return 0
+            return E_NOINTERFACE
 
         def _addref(_this: int) -> int:
             refcount[0] += 1
@@ -1217,7 +1233,7 @@ def test_live_com_owned_handle_output_adopts_and_releases_hbitmap():
         com_obj = ctypes.c_void_p(ctypes.addressof(vtable))
 
         iface = DynComInterface.register_iunknown(
-            "Test.IBitmapProducer", "9f4307c2-0d5b-4382-b8b8-13d55ef85d77"
+            "Test.IBitmapProducer", IID_BITMAP_PRODUCER
         ).add_method_at(
             3,
             "GetBitmap",
@@ -1228,6 +1244,11 @@ def test_live_com_owned_handle_output_adopts_and_releases_hbitmap():
         with ComApartment(COINIT_MULTITHREADED):
             cap = _make_capsule(ctypes.addressof(com_obj), b"test.IBitmapProducer")
             with from_capsule(cap, name="test.IBitmapProducer", adopt=True) as producer:
+                # Verify conforming QueryInterface on the fixture
+                with producer.cast(IID_BITMAP_PRODUCER) as same_iface:
+                    assert not same_iface.is_null()
+                assert producer.try_cast("11111111-2222-3333-4444-555555555555") is None
+
                 out_val = iface.method(3).invoke(producer)
                 assert out_val is not None
                 assert len(produced_handles) == 1
@@ -1242,5 +1263,98 @@ def test_live_com_owned_handle_output_adopts_and_releases_hbitmap():
 
                 assert owned.is_released
                 assert gdi32.GetObjectW(raw_bmp, 32, bmp_info) == 0
+
+    _run_in_thread(worker)
+
+
+def test_malloc_realloc_zeroes_newly_grown_tail_bytes():
+    def worker() -> None:
+        with ComApartment(COINIT_MULTITHREADED):
+            with co_get_malloc() as imalloc:
+                # Poison recycled heap blocks with 0xAB so an unzeroed HeapReAlloc
+                # tail would expose non-zero heap bytes.
+                poison_blocks = []
+                for _ in range(8):
+                    blk = malloc_alloc(imalloc, 256)
+                    assert blk is not None
+                    blk.write_bytes(b"\xab" * 256)
+                    poison_blocks.append(blk)
+                for blk in poison_blocks:
+                    blk.release()
+
+                alloc = malloc_alloc(imalloc, 16)
+                assert alloc is not None
+                alloc.write_bytes(b"0123456789abcdef")
+
+                grown = malloc_realloc(imalloc, alloc, 256)
+                assert grown is not None
+                assert alloc.is_released
+                assert grown.byte_size == 256
+                data = grown.read_bytes()
+                assert data[:16] == b"0123456789abcdef"
+                assert data[16:] == b"\x00" * (256 - 16)
+
+                # Shrinking preserves prefix and keeps exact byte_size
+                shrunk = malloc_realloc(imalloc, grown, 8)
+                assert shrunk is not None
+                assert grown.is_released
+                assert shrunk.read_bytes() == b"01234567"
+                shrunk.release()
+
+    _run_in_thread(worker)
+
+
+def test_native_struct_array_enforces_size_of_layout_in_from_structs_set_and_pointer():
+    good = DynComNativeStruct(SIZED_POD_DESCRIPTOR)
+    good["flags"] = 42
+
+    bad = DynComNativeStruct(SIZED_POD_DESCRIPTOR)
+    bad["cbSize"] = 999  # Corrupt sizeOfLayout field
+
+    # 1. from_structs() rejects invalid cbSize
+    with pytest.raises(OSError, match="size field"):
+        DynComNativeStructArray.from_structs(SIZED_POD_DESCRIPTOR, [good, bad])
+
+    # 2. arr[i] = bad rejects invalid cbSize and leaves existing array intact
+    with DynComNativeStructArray.from_structs(SIZED_POD_DESCRIPTOR, [good, good]) as arr:
+        with pytest.raises(OSError, match="size field"):
+            arr[1] = bad
+        assert arr[0]["cbSize"] == 16 and arr[0]["flags"] == 42
+        assert arr[1]["cbSize"] == 16 and arr[1]["flags"] == 42
+
+    # 3. memoryview(bytearray) snapshot via DynComValue.from_bytes uses dual-lock critical section
+    backing = bytearray(b"hello-mv")
+    mv = memoryview(backing)
+    try:
+        val = DynComValue.from_bytes(mv)
+        backing[:] = b"mutated!"
+        assert val.to_bytes() == b"hello-mv"
+    finally:
+        mv.release()
+
+
+def test_interface_array_and_take_com_list_off_gil_paths():
+    def worker() -> None:
+        IID_IUNKNOWN = "00000000-0000-0000-C000-000000000046"
+        IID_IMALLOC = "00000002-0000-0000-C000-000000000046"
+        with ComApartment(COINIT_MULTITHREADED):
+            with co_get_malloc() as m1, co_get_malloc() as m2:
+                # Valid interface array runs QI off-GIL
+                with DynComValue.from_interface_array(IID_IMALLOC, [m1, m2]) as arr_val:
+                    assert arr_val.buffer_count() == 2
+                # Unsupported IID fails cleanly with E_NOINTERFACE off-GIL
+                with pytest.raises(OSError):
+                    DynComValue.from_interface_array(
+                        "11111111-2222-3333-4444-555555555555", [m1]
+                    )
+                # take_com_list on a non-COM buffer rejects with TypeError and leaves value live
+                with DynComValue.from_input_buffer(b"abcd") as non_com:
+                    with pytest.raises(TypeError):
+                        non_com.take_com_list()
+                    assert not non_com.is_released()
+                    assert non_com.to_bytes() == b"abcd"
+                # Valid IUnknown interface array also works
+                with DynComValue.from_interface_array(IID_IUNKNOWN, [m1]) as unk_arr:
+                    assert unk_arr.buffer_count() == 1
 
     _run_in_thread(worker)

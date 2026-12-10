@@ -365,7 +365,22 @@ pub(crate) fn snapshot_bytes_like(data: &Bound<'_, PyAny>, name: &str) -> PyResu
             }
             // Snapshot inside a critical section while attached so free-threaded
             // CPython cannot mutate the exporter concurrently or across py.detach().
-            pyo3::sync::critical_section::with_critical_section(data, || buf.to_vec(py))
+            // When `data` is a `memoryview`, lock both the view and its underlying
+            // backing object (e.g. `bytearray`) just like `snapshot_contiguous_1d_buffer`.
+            let lock_target: Option<Bound<'_, PyAny>> =
+                if data.is_instance_of::<pyo3::types::PyMemoryView>() {
+                    data.getattr("obj").ok().filter(|inner| !inner.is_none())
+                } else {
+                    None
+                };
+            match lock_target.as_ref() {
+                Some(target) if !target.is(data) => {
+                    pyo3::sync::critical_section::with_critical_section2(data, target, || {
+                        buf.to_vec(py)
+                    })
+                }
+                _ => pyo3::sync::critical_section::with_critical_section(data, || buf.to_vec(py)),
+            }
         }
         Err(err)
             if err.is_instance_of::<PyTypeError>(py) || err.is_instance_of::<PyBufferError>(py) =>

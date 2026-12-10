@@ -28,11 +28,11 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Registry::{HKEY, RegCloseKey};
 use windows::Win32::UI::WindowsAndMessaging::{HICON, HMENU};
-use windows::core::{HRESULT, Interface as _, PCWSTR};
+use windows::core::{HRESULT, IUnknown, Interface as _, PCWSTR};
 
 use crate::com_input::{StrictUsizeArg, parse_handle, parse_usize, snapshot_bytes_like};
 use crate::com_value::{
-    ComOwner, DynComValue, ForeignComDropQueue, current_thread_foreign_drops,
+    ComOwner, DynComValue, ForeignComDropQueue, RawComPtr, current_thread_foreign_drops,
     decrement_tracked_handle, enqueue_foreign_imalloc_drop, increment_tracked_handle,
 };
 use crate::errors::map_windows_error;
@@ -541,6 +541,7 @@ pub(crate) enum AllocationBacking {
     },
     IMalloc {
         allocator: IMalloc,
+        allocator_identity: usize,
         ptr: *mut c_void,
         byte_size: Option<usize>,
     },
@@ -669,27 +670,50 @@ pub(crate) fn drain_com_apartment_allocations(py: Python<'_>) -> PyResult<bool> 
     if batch.is_empty() {
         return Ok(false);
     }
+    // Preflight: fail closed before releasing if any allocation has an in-flight
+    // call or release/reallocation in progress.
     for weak in &batch {
-        if let Some(inner) = weak.upgrade()
-            && inner.lease.load(Ordering::Acquire) != 0
-        {
-            let _ = COM_APARTMENT_ALLOCATIONS.try_with(|list| {
-                if let Ok(mut entries) = list.try_borrow_mut() {
-                    entries.extend(batch);
-                }
-            });
-            return Err(PyRuntimeError::new_err(
-                "Cannot close ComApartment while a DynComAllocation is leased by an in-flight COM invocation",
-            ));
+        if let Some(inner) = weak.upgrade() {
+            let busy = inner.lease.load(Ordering::Acquire) != 0
+                || inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .releasing;
+            if busy {
+                let _ = COM_APARTMENT_ALLOCATIONS.try_with(|list| {
+                    if let Ok(mut entries) = list.try_borrow_mut() {
+                        entries.extend(batch);
+                    }
+                });
+                return Err(PyRuntimeError::new_err(
+                    "Cannot close ComApartment while a DynComAllocation is leased or being released/reallocated",
+                ));
+            }
         }
     }
     let mut drained_any = false;
+    let mut remaining_on_error: Vec<Weak<AllocationInner>> = Vec::new();
+    let mut first_error: Option<PyErr> = None;
     for weak in batch.into_iter().rev() {
         let Some(inner) = weak.upgrade() else {
             continue;
         };
         drained_any = true;
-        inner.release_detached(py)?;
+        if let Err(err) = inner.release_detached(py) {
+            remaining_on_error.push(Arc::downgrade(&inner));
+            if first_error.is_none() {
+                first_error = Some(err);
+            }
+        }
+    }
+    if let Some(err) = first_error {
+        let _ = COM_APARTMENT_ALLOCATIONS.try_with(|list| {
+            if let Ok(mut entries) = list.try_borrow_mut() {
+                entries.extend(remaining_on_error);
+            }
+        });
+        return Err(err);
     }
     Ok(drained_any)
 }
@@ -698,6 +722,14 @@ struct DetachedAllocFree(AllocationBacking);
 
 // Safety: pure native Win32/COM heap pointers; never touches Python objects.
 unsafe impl SameThreadNative for DetachedAllocFree {}
+
+/// Drops an `AllocationBacking` (e.g. releasing its `IMalloc` interface pointer
+/// without calling `IMalloc::Free` after `Realloc` already consumed the pointer)
+/// off the Python GIL and outside any internal mutex.
+struct DetachedBackingDrop(Option<AllocationBacking>);
+
+// Safety: pure native COM/Win32 allocation metadata; never touches Python objects.
+unsafe impl SameThreadNative for DetachedBackingDrop {}
 
 fn free_allocation_backing(
     backing: AllocationBacking,
@@ -959,22 +991,20 @@ impl DynComAllocation {
     }
 
     pub(crate) fn from_imalloc(
+        owner: ComOwner,
         allocator: IMalloc,
+        allocator_identity: usize,
         ptr: *mut c_void,
         byte_size: Option<usize>,
-    ) -> PyResult<Self> {
-        if ptr.is_null() {
-            return Err(PyValueError::new_err(
-                "IMalloc allocation pointer must be non-null",
-            ));
-        }
-        let owner = ComOwner::require_initialized()?;
+    ) -> Self {
+        debug_assert!(!ptr.is_null());
         let inner = Arc::new(AllocationInner {
             owner: Some(owner),
             foreign_drops: current_thread_foreign_drops(),
             state: Mutex::new(AllocationState {
                 backing: Some(AllocationBacking::IMalloc {
                     allocator,
+                    allocator_identity,
                     ptr,
                     byte_size,
                 }),
@@ -991,7 +1021,7 @@ impl DynComAllocation {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .tracked = true;
         }
-        Ok(Self { inner })
+        Self { inner }
     }
 }
 
@@ -1103,12 +1133,12 @@ impl DynComAllocation {
 
     #[getter]
     fn is_released(&self) -> bool {
-        self.inner
+        let state = self
+            .inner
             .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .backing
-            .is_none()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.backing.is_none() && !state.releasing
     }
 
     #[pyo3(signature = (length=None, *, offset=StrictUsizeArg::ZERO))]
@@ -1314,14 +1344,28 @@ struct SameThreadIMalloc(IMalloc);
 unsafe impl SameThreadNative for SameThreadIMalloc {}
 
 fn extract_imalloc(
+    py: Python<'_>,
     value: &Bound<'_, DynComValue>,
     op: &str,
-) -> PyResult<(IMalloc, crate::com_value::ComInvocationPin)> {
-    let (unk, pin) = value.get().pin_receiver(op)?;
-    let allocator: IMalloc = unk.cast().map_err(|err| {
+) -> PyResult<(IMalloc, usize, crate::com_value::ComInvocationPin)> {
+    let (raw_unk, pin) = value.get().pin_receiver_raw(op)?;
+    let (imalloc, identity) = detach_native(py, RawComPtr(raw_unk), move |ptr| {
+        let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+            windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
+        })?;
+        let allocator: IMalloc = borrowed.cast()?;
+        let canonical: IUnknown = allocator.cast()?;
+        let identity = canonical.as_raw() as usize;
+        drop(canonical);
+        Ok::<(SameThreadIMalloc, usize), windows::core::Error>((
+            SameThreadIMalloc(allocator),
+            identity,
+        ))
+    })
+    .map_err(|err| {
         PyTypeError::new_err(format!("{op} requires a live IMalloc DynComValue ({err})"))
     })?;
-    Ok((allocator, pin))
+    Ok((imalloc.0, identity, pin))
 }
 
 #[pyfunction]
@@ -1336,19 +1380,30 @@ pub(crate) fn malloc_alloc(
             "malloc_alloc() byte_size exceeds maximum supported allocation size",
         ));
     }
-    let (imalloc, _pin) = extract_imalloc(allocator, "malloc_alloc()")?;
-    let imalloc_for_call = SameThreadIMalloc(imalloc.clone());
-    let ptr = detach_native(py, imalloc_for_call, move |m| {
+    let owner = ComOwner::require_initialized()?;
+    let (imalloc, identity, _pin) = extract_imalloc(py, allocator, "malloc_alloc()")?;
+    let alloc_out = detach_native(py, SameThreadIMalloc(imalloc), move |m| {
         let raw = unsafe { m.0.Alloc(size) };
-        if !raw.is_null() && size > 0 {
-            unsafe { std::ptr::write_bytes(raw.cast::<u8>(), 0, size) };
+        if raw.is_null() {
+            drop(m);
+            None
+        } else {
+            if size > 0 {
+                unsafe { std::ptr::write_bytes(raw.cast::<u8>(), 0, size) };
+            }
+            Some((m, raw as usize))
         }
-        raw as usize
     });
-    if ptr == 0 {
+    let Some((imalloc, ptr)) = alloc_out else {
         return Ok(None);
-    }
-    DynComAllocation::from_imalloc(imalloc, ptr as *mut c_void, Some(size)).map(Some)
+    };
+    Ok(Some(DynComAllocation::from_imalloc(
+        owner,
+        imalloc.0,
+        identity,
+        ptr as *mut c_void,
+        Some(size),
+    )))
 }
 
 #[pyfunction]
@@ -1357,18 +1412,22 @@ pub(crate) fn malloc_get_size(
     allocator: &Bound<'_, DynComValue>,
     allocation: &Bound<'_, DynComAllocation>,
 ) -> PyResult<Option<usize>> {
-    let (imalloc, _pin) = extract_imalloc(allocator, "malloc_get_size()")?;
-    let (raw_ptr, _lease) = {
-        let state = allocation
-            .get()
-            .inner
+    let (imalloc, actual_identity, _pin) = extract_imalloc(py, allocator, "malloc_get_size()")?;
+    let alloc_inner = Arc::clone(&allocation.get().inner);
+    let acquired = (|| -> PyResult<(usize, AllocationLease)> {
+        let state = alloc_inner
             .state
             .lock()
             .map_err(|_| PyRuntimeError::new_err("DynComAllocation state is poisoned"))?;
+        if state.releasing {
+            return Err(PyRuntimeError::new_err(
+                "DynComAllocation is currently being released or reallocated",
+            ));
+        }
         let backing = state.backing.as_ref().ok_or_else(released_alloc_err)?;
-        allocation.get().inner.verify_owner("malloc_get_size()")?;
+        alloc_inner.verify_owner("malloc_get_size()")?;
         let AllocationBacking::IMalloc {
-            allocator: expected,
+            allocator_identity,
             ptr,
             ..
         } = backing
@@ -1377,20 +1436,40 @@ pub(crate) fn malloc_get_size(
                 "malloc_get_size() requires an IMalloc-backed DynComAllocation",
             ));
         };
-        let expected_unk: windows::core::IUnknown = expected.cast().map_err(map_windows_error)?;
-        let actual_unk: windows::core::IUnknown = imalloc.cast().map_err(map_windows_error)?;
-        if expected_unk.as_raw() != actual_unk.as_raw() {
+        if *allocator_identity != actual_identity {
             return Err(PyValueError::new_err(
                 "DynComAllocation belongs to a different IMalloc instance",
             ));
         }
-        let ptr = *ptr as usize;
-        drop(state);
-        let (_, lease) = allocation.get().inner.acquire_exclusive_pointer()?;
-        (ptr, lease)
+        if alloc_inner
+            .lease
+            .compare_exchange(0, -1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(PyRuntimeError::new_err(
+                "Cannot inspect DynComAllocation while a native COM invocation is in flight",
+            ));
+        }
+        let raw_ptr = *ptr as usize;
+        Ok((
+            raw_ptr,
+            AllocationLease {
+                inner: Arc::clone(&alloc_inner),
+                exclusive: true,
+            },
+        ))
+    })();
+    let (raw_ptr, _lease) = match acquired {
+        Ok(v) => v,
+        Err(err) => {
+            detach_native(py, SameThreadIMalloc(imalloc), drop);
+            return Err(err);
+        }
     };
-    let size = detach_native(py, SameThreadIMalloc(imalloc), move |m| unsafe {
-        m.0.GetSize(Some(raw_ptr as *const c_void))
+    let size = detach_native(py, SameThreadIMalloc(imalloc), move |m| {
+        let size = unsafe { m.0.GetSize(Some(raw_ptr as *const c_void)) };
+        drop(m);
+        size
     });
     Ok((size != usize::MAX).then_some(size))
 }
@@ -1414,16 +1493,17 @@ pub(crate) fn malloc_realloc(
         }
         return malloc_alloc(py, allocator, byte_size);
     };
-    let (imalloc, _pin) = extract_imalloc(allocator, "malloc_realloc()")?;
+    let owner = ComOwner::require_initialized()?;
+    let (imalloc, actual_identity, _pin) = extract_imalloc(py, allocator, "malloc_realloc()")?;
     let alloc_inner = Arc::clone(&alloc.get().inner);
-    let old_ptr = {
+    let prepared = (|| -> PyResult<(usize, Option<usize>)> {
         let mut state = alloc_inner
             .state
             .lock()
             .map_err(|_| PyRuntimeError::new_err("DynComAllocation state is poisoned"))?;
         if state.releasing {
             return Err(PyRuntimeError::new_err(
-                "DynComAllocation is currently being released",
+                "DynComAllocation is currently being released or reallocated",
             ));
         }
         alloc_inner.verify_owner("malloc_realloc()")?;
@@ -1433,8 +1513,9 @@ pub(crate) fn malloc_realloc(
             ));
         }
         let Some(AllocationBacking::IMalloc {
-            allocator: expected,
+            allocator_identity,
             ptr,
+            byte_size,
             ..
         }) = state.backing.as_ref()
         else {
@@ -1442,21 +1523,39 @@ pub(crate) fn malloc_realloc(
                 "malloc_realloc() requires an IMalloc-backed DynComAllocation",
             ));
         };
-        let expected_unk: windows::core::IUnknown = expected.cast().map_err(map_windows_error)?;
-        let actual_unk: windows::core::IUnknown = imalloc.cast().map_err(map_windows_error)?;
-        if expected_unk.as_raw() != actual_unk.as_raw() {
+        if *allocator_identity != actual_identity {
             return Err(PyValueError::new_err(
                 "DynComAllocation belongs to a different IMalloc instance",
             ));
         }
         let raw_ptr = *ptr as usize;
+        let old_byte_size = *byte_size;
         state.releasing = true;
-        raw_ptr
+        Ok((raw_ptr, old_byte_size))
+    })();
+    let (old_ptr, old_byte_size) = match prepared {
+        Ok(v) => v,
+        Err(err) => {
+            detach_native(py, SameThreadIMalloc(imalloc), drop);
+            return Err(err);
+        }
     };
 
-    let imalloc_for_call = SameThreadIMalloc(imalloc.clone());
-    let new_ptr = detach_native(py, imalloc_for_call, move |m| {
-        (unsafe { m.0.Realloc(Some(old_ptr as *const c_void), new_size) }) as usize
+    let (kept_imalloc, new_ptr) = detach_native(py, SameThreadIMalloc(imalloc), move |m| {
+        let raw = unsafe { m.0.Realloc(Some(old_ptr as *const c_void), new_size) };
+        if raw.is_null() {
+            drop(m);
+            (None, 0usize)
+        } else {
+            if let Some(old_size) = old_byte_size
+                && new_size > old_size
+            {
+                unsafe {
+                    std::ptr::write_bytes(raw.cast::<u8>().add(old_size), 0, new_size - old_size);
+                }
+            }
+            (Some(m), raw as usize)
+        }
     });
 
     let mut state = alloc_inner
@@ -1465,19 +1564,36 @@ pub(crate) fn malloc_realloc(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     state.releasing = false;
     if new_ptr != 0 {
-        // Reallocation succeeded: old allocation is consumed.
+        // Reallocation succeeded: old allocation is consumed; drop old IMalloc
+        // interface reference off-GIL without calling Free().
         let was_tracked = std::mem::replace(&mut state.tracked, false);
-        state.backing = None;
+        let old_backing = state.backing.take();
         drop(state);
+        if old_backing.is_some() {
+            detach_native(py, DetachedBackingDrop(old_backing), |p| drop(p.0));
+        }
         if was_tracked {
             decrement_tracked_handle(&alloc_inner.foreign_drops);
         }
-        DynComAllocation::from_imalloc(imalloc, new_ptr as *mut c_void, Some(new_size)).map(Some)
+        let imalloc = kept_imalloc
+            .expect("retained IMalloc for non-null realloc")
+            .0;
+        let new_byte_size = old_byte_size.map(|_| new_size);
+        Ok(Some(DynComAllocation::from_imalloc(
+            owner,
+            imalloc,
+            actual_identity,
+            new_ptr as *mut c_void,
+            new_byte_size,
+        )))
     } else if new_size == 0 {
         // IMalloc::Realloc(pv, 0) frees the old block and returns NULL.
         let was_tracked = std::mem::replace(&mut state.tracked, false);
-        state.backing = None;
+        let old_backing = state.backing.take();
         drop(state);
+        if old_backing.is_some() {
+            detach_native(py, DetachedBackingDrop(old_backing), |p| drop(p.0));
+        }
         if was_tracked {
             decrement_tracked_handle(&alloc_inner.foreign_drops);
         }
@@ -1632,6 +1748,56 @@ mod tests {
                 0,
                 "OwnedHandleGuard must delete HBITMAP when an earlier slot fails conversion"
             );
+        });
+    }
+
+    #[test]
+    fn drain_allocations_checks_releasing_preserves_remaining_and_is_released_is_not_transient() {
+        Python::initialize();
+        Python::attach(|py| {
+            let size = pyo3::types::PyInt::new(py, 32usize);
+            let a1 = DynComAllocation::alloc_co_task_mem(size.as_any()).expect("a1");
+            let a2 = DynComAllocation::alloc_co_task_mem(size.as_any()).expect("a2");
+
+            // Simulate transient state during in-flight release_detached: backing
+            // has been taken while `releasing == true`. `is_released` MUST stay false!
+            let saved_backing = {
+                let mut state = a1.inner.state.lock().unwrap();
+                state.releasing = true;
+                state.backing.take()
+            };
+            assert!(
+                !a1.is_released(),
+                "is_released must not transiently flicker true while releasing is in progress"
+            );
+
+            // Track both in COM_APARTMENT_ALLOCATIONS: preflight MUST fail closed
+            // because `a1` has `releasing == true`, and BOTH must stay registered!
+            COM_APARTMENT_ALLOCATIONS.with(|list| {
+                let mut entries = list.borrow_mut();
+                entries.push(Arc::downgrade(&a1.inner));
+                entries.push(Arc::downgrade(&a2.inner));
+            });
+            let err = drain_com_apartment_allocations(py)
+                .err()
+                .expect("drain must reject allocation with releasing == true");
+            assert!(err.is_instance_of::<PyRuntimeError>(py));
+            assert!(
+                has_pending_apartment_allocations(),
+                "failed preflight must restore pending allocations"
+            );
+            assert!(!a2.is_released());
+
+            // Restore a1 backing and clear releasing; retry drain releases both cleanly.
+            {
+                let mut state = a1.inner.state.lock().unwrap();
+                state.backing = saved_backing;
+                state.releasing = false;
+            }
+            assert!(drain_com_apartment_allocations(py).expect("retry drain"));
+            assert!(!has_pending_apartment_allocations());
+            assert!(a1.is_released());
+            assert!(a2.is_released());
         });
     }
 }
