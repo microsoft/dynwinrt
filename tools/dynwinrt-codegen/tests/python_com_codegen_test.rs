@@ -1333,3 +1333,117 @@ def check_bad(obj: IBoolInt) -> None:
         );
     }
 }
+
+#[test]
+fn winrt_no_pyi_after_typed_classic_com_preserves_com_stubs_and_incremental_generation() {
+    let Some(win32_winmd) = resolve_win32_winmd() else {
+        return;
+    };
+    let Some(windows_winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    let tmp = support::TempDir::new("py-com-then-winrt-no-pyi");
+    let out = tmp.path().join("gen");
+
+    // 1. Generate typed Classic COM (ISequentialStream) into a fresh output directory.
+    let com_gen = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            win32_winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Win32.System.Com",
+            "--class-name",
+            "ISequentialStream",
+            "--lang",
+            "py",
+            "--output",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("generate typed ISequentialStream");
+    assert!(
+        com_gen.status.success(),
+        "typed Classic COM generation failed:\n{}",
+        String::from_utf8_lossy(&com_gen.stderr)
+    );
+    let seq_pyi = out.join("com/windows/win32/system/com/i_sequential_stream.pyi");
+    let runtime_pyi = out.join("com/_com_runtime.pyi");
+    let com_py_typed = out.join("com/py.typed");
+    assert!(seq_pyi.is_file());
+    assert!(runtime_pyi.is_file());
+    assert!(com_py_typed.is_file());
+
+    // 2. Generate WinRT Windows.Foundation.Uri with --lang py --no-pyi into the SAME output directory
+    //    (with no prior WinRT .dynwinrt-generated-files inventory).
+    let winrt_gen = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            windows_winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Foundation",
+            "--class-name",
+            "Uri",
+            "--lang",
+            "py",
+            "--no-pyi",
+            "--output",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("generate WinRT Uri --no-pyi");
+    assert!(
+        winrt_gen.status.success(),
+        "WinRT --no-pyi generation failed:\n{}",
+        String::from_utf8_lossy(&winrt_gen.stderr)
+    );
+
+    // Typed Classic COM stubs and py.typed MUST remain completely intact!
+    assert!(
+        seq_pyi.is_file(),
+        "WinRT --no-pyi must NOT delete com/windows/win32/system/com/i_sequential_stream.pyi"
+    );
+    assert!(
+        runtime_pyi.is_file(),
+        "WinRT --no-pyi must NOT delete com/_com_runtime.pyi"
+    );
+    assert!(
+        com_py_typed.is_file(),
+        "WinRT --no-pyi must NOT delete com/py.typed"
+    );
+    assert!(
+        out.join("com/__init__.pyi").is_file(),
+        "WinRT --no-pyi must NOT delete com/__init__.pyi"
+    );
+
+    // 3. Subsequent incremental typed Classic COM generation MUST succeed cleanly.
+    let com_inc = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            win32_winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Win32.System.Com",
+            "--class-name",
+            "IMalloc",
+            "--lang",
+            "py",
+            "--output",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("incremental typed Classic COM IMalloc");
+    assert!(
+        com_inc.status.success(),
+        "subsequent incremental Classic COM generation failed:\n{}",
+        String::from_utf8_lossy(&com_inc.stderr)
+    );
+    assert!(seq_pyi.is_file());
+    assert!(runtime_pyi.is_file());
+    assert!(com_py_typed.is_file());
+    assert!(
+        out.join("com/windows/win32/system/com/i_malloc.pyi")
+            .is_file()
+    );
+}

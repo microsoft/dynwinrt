@@ -7739,12 +7739,6 @@ fn collect_generated_python_files_with_utf8_trust_view(
         let at_root = current.as_os_str().is_empty();
         for entry in output.read_dir(current)? {
             if entry.is_dir {
-                if at_root
-                    && entry.file_name == "com"
-                    && output.is_file(Path::new("com").join(com_output_py::COM_PY_MANIFEST_FILE))
-                {
-                    continue;
-                }
                 if entry.relative_path == package_prefix
                     || is_generated_python_namespace_view(output, &entry.relative_path)?
                     || (at_root && entry.file_name == "src")
@@ -7848,10 +7842,23 @@ fn is_safe_relative_path(path: &Path) -> bool {
             .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
 
+fn is_manifest_owned_py_com_dir_view(output: &OutputView<'_>, rel_dir: &Path) -> bool {
+    rel_dir
+        .parent()
+        .is_none_or(|parent| parent.as_os_str().is_empty())
+        && rel_dir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("com"))
+        && output.is_file(rel_dir.join(com_output_py::COM_PY_MANIFEST_FILE))
+}
+
 fn is_generated_python_namespace_view(
     output: &OutputView<'_>,
     rel_dir: &Path,
 ) -> Result<bool, String> {
+    if is_manifest_owned_py_com_dir_view(output, rel_dir) {
+        return Ok(false);
+    }
     let init = rel_dir.join("__init__.py");
     if !output.is_file(&init) {
         return Ok(false);
@@ -12411,6 +12418,93 @@ from .third.facade import IWidgetHandlers as IWidgetHandlers, Stable as PublicSt
             !with_com.iter().any(|p| p.starts_with("com")),
             "recognized Classic COM com/ package must be excluded from WinRT inventory: {with_com:?}"
         );
+    }
+
+    #[test]
+    fn winrt_stub_removal_and_cleanup_preserve_manifest_owned_com_and_clean_pure_winrt_com() {
+        // 1. Manifest-owned Classic COM under `com/` MUST be preserved by both
+        // `remove_all_generated_python_stubs` and `clean_python_generated_output`
+        // (even without a prior WinRT inventory file).
+        let with_com = test_directory("winrt-cleanup-preserves-com");
+        let com_nested = with_com.join("com/windows/win32/system/com");
+        fs::create_dir_all(&com_nested).unwrap();
+        let com_manifest = with_com
+            .join("com")
+            .join(com_output_py::COM_PY_MANIFEST_FILE);
+        fs::write(
+            &com_manifest,
+            "{\"version\":1,\"pyi\":true,\"owns_py_typed\":true,\"roots\":{}}\n",
+        )
+        .unwrap();
+        fs::write(with_com.join("com/__init__.py"), GENERATED_PYTHON_HEADER).unwrap();
+        fs::write(with_com.join("com/__init__.pyi"), GENERATED_PYTHON_HEADER).unwrap();
+        fs::write(with_com.join("com/py.typed"), "").unwrap();
+        fs::write(
+            with_com.join("com/_com_runtime.pyi"),
+            GENERATED_PYTHON_HEADER,
+        )
+        .unwrap();
+        fs::write(
+            com_nested.join("i_sequential_stream.py"),
+            GENERATED_PYTHON_HEADER,
+        )
+        .unwrap();
+        fs::write(
+            com_nested.join("i_sequential_stream.pyi"),
+            GENERATED_PYTHON_HEADER,
+        )
+        .unwrap();
+
+        // Also seed a WinRT stub at root to confirm WinRT cleanup still works.
+        fs::write(
+            with_com.join("winrt_only.pyi"),
+            format!("{GENERATED_PYTHON_HEADER}class WinRT: ...\n"),
+        )
+        .unwrap();
+
+        remove_all_generated_python_stubs(&with_com).unwrap();
+        assert!(!with_com.join("winrt_only.pyi").exists());
+        assert!(com_manifest.is_file());
+        assert!(with_com.join("com/py.typed").is_file());
+        assert!(with_com.join("com/__init__.pyi").is_file());
+        assert!(with_com.join("com/_com_runtime.pyi").is_file());
+        assert!(com_nested.join("i_sequential_stream.pyi").is_file());
+
+        clean_python_generated_output(&with_com).unwrap();
+        assert!(com_manifest.is_file());
+        assert!(with_com.join("com/py.typed").is_file());
+        assert!(with_com.join("com/__init__.py").is_file());
+        assert!(with_com.join("com/__init__.pyi").is_file());
+        assert!(with_com.join("com/_com_runtime.pyi").is_file());
+        assert!(com_nested.join("i_sequential_stream.py").is_file());
+        assert!(com_nested.join("i_sequential_stream.pyi").is_file());
+
+        // 2. Pure-WinRT `com/` namespace (NO COM manifest) MUST still be cleaned
+        // by both `remove_all_generated_python_stubs` and `clean_python_generated_output`.
+        let pure_winrt = test_directory("winrt-cleanup-cleans-pure-com");
+        let pure_com = pure_winrt.join("com");
+        fs::create_dir_all(&pure_com).unwrap();
+        fs::write(pure_com.join("__init__.py"), GENERATED_PYTHON_HEADER).unwrap();
+        fs::write(pure_com.join("__init__.pyi"), GENERATED_PYTHON_HEADER).unwrap();
+        fs::write(
+            pure_com.join("widget.py"),
+            format!("{GENERATED_PYTHON_HEADER}class Widget: ...\n"),
+        )
+        .unwrap();
+        fs::write(
+            pure_com.join("widget.pyi"),
+            format!("{GENERATED_PYTHON_HEADER}class Widget: ...\n"),
+        )
+        .unwrap();
+
+        remove_all_generated_python_stubs(&pure_winrt).unwrap();
+        assert!(!pure_com.join("__init__.pyi").exists());
+        assert!(!pure_com.join("widget.pyi").exists());
+        assert!(pure_com.join("widget.py").is_file());
+
+        clean_python_generated_output(&pure_winrt).unwrap();
+        assert!(!pure_com.join("__init__.py").exists());
+        assert!(!pure_com.join("widget.py").exists());
     }
 
     #[test]
