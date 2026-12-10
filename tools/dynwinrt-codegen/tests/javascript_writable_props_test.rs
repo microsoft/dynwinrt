@@ -1270,3 +1270,174 @@ void [derivedProps, baseProps, otherProps, badOther];
     support::write_winrt_runtime_stub(&dir_b);
     run_strict_tsc_verbatim(&tsc, &dir_b, "consumer.mts");
 }
+
+fn build_namespace_helper_collision_winmd() -> Vec<u8> {
+    let mut file = writer::File::new("NamespaceHelperCollision");
+    let ns = "PropsWritable";
+    let other_ns = "Other";
+    let obj_ref = file.TypeRef("System", "Object");
+    let iface_flags = TypeAttributes::Public
+        | TypeAttributes::Abstract
+        | TypeAttributes::Interface
+        | TypeAttributes::WindowsRuntime;
+    let unsealed_flags = TypeAttributes::Public | TypeAttributes::WindowsRuntime;
+    let sealed_flags =
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime;
+
+    let iprops = file.TypeDef(ns, "IProps", writer::TypeDefOrRef::default(), iface_flags);
+    add_guid(&mut file, writer::HasAttribute::TypeDef(iprops), 0x6001);
+    add_rw_prop(&mut file, "Title", Type::String);
+
+    let iderived = file.TypeDef(ns, "IDerived", writer::TypeDefOrRef::default(), iface_flags);
+    add_guid(&mut file, writer::HasAttribute::TypeDef(iderived), 0x6002);
+    add_rw_prop(&mut file, "Subtitle", Type::String);
+
+    let iother = file.TypeDef(
+        other_ns,
+        "IProps",
+        writer::TypeDefOrRef::default(),
+        iface_flags,
+    );
+    add_guid(&mut file, writer::HasAttribute::TypeDef(iother), 0x6003);
+    add_rw_prop(&mut file, "Tag", Type::String);
+
+    let props_cls = file.TypeDef(
+        ns,
+        "Props",
+        writer::TypeDefOrRef::TypeRef(obj_ref),
+        unsealed_flags,
+    );
+    let props_impl = file.InterfaceImpl(props_cls, &Type::named(ns, "IProps"));
+    add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(props_impl));
+
+    let derived_cls = file.TypeDef(
+        ns,
+        "Derived",
+        writer::TypeDefOrRef::TypeDef(props_cls),
+        sealed_flags,
+    );
+    let derived_impl = file.InterfaceImpl(derived_cls, &Type::named(ns, "IDerived"));
+    add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(derived_impl));
+
+    let other_cls = file.TypeDef(
+        other_ns,
+        "Props",
+        writer::TypeDefOrRef::TypeRef(obj_ref),
+        sealed_flags,
+    );
+    let other_impl = file.InterfaceImpl(other_cls, &Type::named(other_ns, "IProps"));
+    add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(other_impl));
+
+    file.into_stream()
+}
+
+#[test]
+fn disambiguated_class_name_does_not_steal_own_writable_props_helper_across_three_passes() {
+    let Some(tsc) = support::resolve_tsc() else {
+        return;
+    };
+    let tmp = support::TempDir::new("writable-props-ns-self-collision");
+    let winmd = tmp.path().join("ns-self-collision.winmd");
+    fs::write(&winmd, build_namespace_helper_collision_winmd()).expect("write winmd");
+    let exe = env!("CARGO_BIN_EXE_dynwinrt-codegen");
+
+    let inc = tmp.path().join("incremental");
+    let clean = tmp.path().join("clean");
+
+    // Pass 1: PropsWritable.Props + PropsWritable.Derived
+    // Pass 2: Other.Props (disambiguating PropsWritable.Props must NOT claim `PropsWritableProps`)
+    // Pass 3: regenerate PropsWritable.Props only while PropsWritable.Derived stays retained
+    for args in [
+        vec![
+            "--namespace",
+            "PropsWritable",
+            "--class-name",
+            "Props,Derived",
+        ],
+        vec!["--namespace", "Other", "--class-name", "Props"],
+        vec!["--namespace", "PropsWritable", "--class-name", "Props"],
+    ] {
+        let out = Command::new(exe)
+            .args(["generate", "--lang", "js"])
+            .args(&args)
+            .arg("--winmd")
+            .arg(&winmd)
+            .arg("--output")
+            .arg(&inc)
+            .output()
+            .expect("spawn incremental codegen");
+        assert!(
+            out.status.success(),
+            "incremental ({args:?}) failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Clean single-pass of the same three classes must match index.d.ts byte-for-byte.
+    let out_clean = Command::new(exe)
+        .args([
+            "generate",
+            "--lang",
+            "js",
+            "--class-name",
+            "PropsWritable.Props,PropsWritable.Derived,Other.Props",
+        ])
+        .arg("--winmd")
+        .arg(&winmd)
+        .arg("--output")
+        .arg(&clean)
+        .output()
+        .expect("spawn clean codegen");
+    assert!(
+        out_clean.status.success(),
+        "clean codegen failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_clean.stdout),
+        String::from_utf8_lossy(&out_clean.stderr)
+    );
+
+    let inc_index = fs::read_to_string(inc.join("index.d.ts")).expect("read inc index.d.ts");
+    let clean_index = fs::read_to_string(clean.join("index.d.ts")).expect("read clean index.d.ts");
+    assert_eq!(
+        inc_index, clean_index,
+        "incremental and clean index.d.ts must match identically"
+    );
+
+    let props_dts =
+        fs::read_to_string(inc.join("props-writable/Props.d.ts")).expect("read Props.d.ts");
+    assert!(
+        props_dts.contains("export declare class PropsWritablePropsClass {")
+            && props_dts.contains("export interface PropsWritablePropsClassWritableProps {")
+            && props_dts.contains(
+                "export type { PropsWritablePropsClassWritableProps as PropsWritableProps };"
+            ),
+        "PropsWritable.Props must step to PropsWritablePropsClass and preserve PropsWritableProps alias:\n{props_dts}"
+    );
+
+    let consumer = r#"import type {
+  DerivedWritableProps,
+  OtherPropsWritableProps,
+  PropsWritablePropsClass,
+  PropsWritablePropsClassWritableProps,
+} from './index.js';
+
+declare const baseInst: PropsWritablePropsClass;
+const _t: string = baseInst.title;
+
+const derivedProps: DerivedWritableProps = { title: 'hello', subtitle: 'world' };
+const baseProps: PropsWritablePropsClassWritableProps = derivedProps;
+const otherProps: OtherPropsWritableProps = { tag: 'other' };
+// @ts-expect-error title expects string
+const badDerived: DerivedWritableProps = { title: 42 };
+// @ts-expect-error _obj is not a writable property (DerivedWritableProps must extend interface, not class)
+const badObj: DerivedWritableProps = { _obj: baseInst._obj };
+
+void [_t, derivedProps, baseProps, otherProps, badDerived, badObj];
+"#;
+
+    for dir in [&inc, &clean] {
+        fs::write(dir.join("consumer.mts"), consumer).expect("write consumer.mts");
+        support::write_winrt_runtime_stub(dir);
+        run_strict_tsc_verbatim(&tsc, dir, "consumer.mts");
+    }
+}

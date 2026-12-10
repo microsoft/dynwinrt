@@ -1674,15 +1674,53 @@ pub fn create_javascript_projection_context_with_records(
             if projected_names.contains_key(identity) {
                 continue;
             }
+            let own_helper_conflicts: std::collections::HashSet<String> = {
+                let mut set = std::collections::HashSet::new();
+                if let Some(prev) = previous_by_identity.get(identity) {
+                    for helper in &prev.implementation_helpers {
+                        set.insert(helper.name.to_ascii_lowercase());
+                        set.insert(helper.implementation_name.to_ascii_lowercase());
+                    }
+                    for alias in prev.helper_compatibility_aliases.values().flatten() {
+                        set.insert(alias.to_ascii_lowercase());
+                    }
+                }
+                if colliding_pass {
+                    match identity.kind {
+                        JavaScriptTypeKind::Class => {
+                            set.insert(
+                                format!("{}WritableProps", identity.name).to_ascii_lowercase(),
+                            );
+                        }
+                        JavaScriptTypeKind::Interface => {
+                            set.insert(format!("{}Handlers", identity.name).to_ascii_lowercase());
+                        }
+                        JavaScriptTypeKind::Delegate => {
+                            for suffix in ["Create", "FromValue", "Callable"] {
+                                set.insert(
+                                    format!("{}{suffix}", identity.name).to_ascii_lowercase(),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                set
+            };
+            let is_taken = |candidate: &str| {
+                let key = candidate.to_ascii_lowercase();
+                normalized_projected_owners.contains_key(&key)
+                    || own_helper_conflicts.contains(&key)
+            };
             let mut projected = if colliding_pass {
                 qualified_projected_name(identity)
             } else {
                 identity.name.clone()
             };
-            if normalized_projected_owners.contains_key(&projected.to_ascii_lowercase()) {
+            if is_taken(&projected) {
                 projected = disambiguated_projected_name(identity);
             }
-            if normalized_projected_owners.contains_key(&projected.to_ascii_lowercase()) {
+            if is_taken(&projected) {
                 projected = hashed_projected_name(projected, identity);
             }
             let normalized = projected.to_ascii_lowercase();
