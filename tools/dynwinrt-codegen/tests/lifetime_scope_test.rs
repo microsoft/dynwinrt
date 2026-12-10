@@ -223,6 +223,10 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
 
 // ProjectedLifetimeScope.dispose() fails closed while a cancelled async op is unsettled,
 // and disposeAsync() drains then disposes cleanly.
+const __watchdog = setTimeout(() => {
+  console.error('LIFETIME_TEST_TIMEOUT');
+  process.exit(2);
+}, 15000);
 (async () => {
   const drainScope = lifetime.createProjectedLifetimeScope();
   const tracked = { released: 0, release() { this.released += 1; } };
@@ -1028,14 +1032,953 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
       if (unhandled !== 0) {
         throw new Error(`vm rejected Promise caused ${unhandled} unhandledRejection(s)`);
       }
+
+      // vm fallback also supports tree child scopes and synchronous scope.run(),
+      // and rejects async/thenable callbacks in scope.run() with TypeError.
+      const vmRoot = vmLifetime.createProjectedLifetimeScope();
+      const vmChild = vmRoot.createChildScope();
+      const vmChildVal = { released: 0, release() { this.released += 1; } };
+      const vmRunRes = vmChild.run((s) => {
+        if (s !== vmChild) throw new Error('vm child.run did not pass child scope');
+        vmLifetime.trackProjectedValue(vmChildVal, 'VmChild');
+        return 'vm-child-ok';
+      });
+      if (vmRunRes !== 'vm-child-ok' || vmChild.disposed || vmChildVal.released !== 0) {
+        throw new Error('vm child.run disposed child prematurely');
+      }
+      let vmRunPromiseRejected = false;
+      try {
+        vmChild.run(() => Promise.reject(new Error('vm-run-async')));
+      } catch (e) {
+        vmRunPromiseRejected = e?.name === 'TypeError' && /AsyncLocalStorage/.test(e.message);
+      }
+      if (!vmRunPromiseRejected) {
+        throw new Error('vm child.run(Promise) must fail closed with TypeError');
+      }
+      let vmRunThenableRejected = false;
+      try {
+        vmChild.run(() => ({ then(r) { r(1); } }));
+      } catch (e) {
+        vmRunThenableRejected = e?.name === 'TypeError' && /AsyncLocalStorage/.test(e.message);
+      }
+      if (!vmRunThenableRejected) {
+        throw new Error('vm child.run(thenable) must fail closed with TypeError');
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      if (unhandled !== 0) {
+        throw new Error(`vm child.run rejected Promise caused ${unhandled} unhandledRejection(s)`);
+      }
+      vmRoot.dispose();
+      if (!vmChild.disposed || !vmRoot.disposed || vmChildVal.released !== 1) {
+        throw new Error('vm root.dispose did not recursively dispose child');
+      }
     } finally {
       process.off('unhandledRejection', onUnhandled);
     }
   }
-})().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+
+  // JS-DX PR 1: ProjectedLifetimeErrorCode frozen object + stable error codes on all error paths.
+  {
+    const EC = lifetime.ProjectedLifetimeErrorCode;
+    if (
+      !Object.isFrozen(EC) ||
+      EC.SCOPE_DISPOSED !== 'DYNWINRT_SCOPE_DISPOSED' ||
+      EC.SCOPE_LIFO_VIOLATION !== 'DYNWINRT_SCOPE_LIFO_VIOLATION' ||
+      EC.SCOPE_PENDING_ASYNC !== 'DYNWINRT_SCOPE_PENDING_ASYNC' ||
+      EC.SCOPE_ASYNC_TIMEOUT !== 'DYNWINRT_SCOPE_ASYNC_TIMEOUT'
+    ) {
+      throw new Error(`ProjectedLifetimeErrorCode mismatch: ${JSON.stringify(EC)}`);
+    }
+
+    // LIFO violation code
+    const lifoOuter = lifetime.createProjectedLifetimeScope();
+    const lifoInner = lifetime.createProjectedLifetimeScope();
+    let lifoCode = null;
+    try { lifoOuter.dispose(); } catch (e) { lifoCode = e.code; }
+    if (lifoCode !== EC.SCOPE_LIFO_VIOLATION) {
+      throw new Error(`expected SCOPE_LIFO_VIOLATION, got ${lifoCode}`);
+    }
+    lifoInner.dispose();
+    lifoOuter.dispose();
+
+    // Disposed scope errors: track, createChildScope, run
+    let trackCode = null;
+    try { lifoOuter.track({ release() {} }, 'AfterDispose'); } catch (e) { trackCode = e.code; }
+    if (trackCode !== EC.SCOPE_DISPOSED) {
+      throw new Error(`expected SCOPE_DISPOSED on track, got ${trackCode}`);
+    }
+    let childCode = null;
+    try { lifoOuter.createChildScope(); } catch (e) { childCode = e.code; }
+    if (childCode !== EC.SCOPE_DISPOSED) {
+      throw new Error(`expected SCOPE_DISPOSED on createChildScope, got ${childCode}`);
+    }
+    let runCode = null;
+    try { lifoOuter.run(() => {}); } catch (e) { runCode = e.code; }
+    if (runCode !== EC.SCOPE_DISPOSED) {
+      throw new Error(`expected SCOPE_DISPOSED on run, got ${runCode}`);
+    }
+  }
+
+  // JS-DX PR 1: Tree-scoped child scopes — out-of-order sibling disposal, reverse-creation
+  // recursive parent disposal, nested run() tracking, and async ALS propagation without auto-dispose.
+  {
+    const order = [];
+    const mkVal = (name) => ({
+      released: 0,
+      release() {
+        this.released += 1;
+        order.push(name);
+      },
+    });
+
+    const root = lifetime.createProjectedLifetimeScope();
+    const rootVal = mkVal('root');
+    lifetime.trackProjectedValue(rootVal, 'Root');
+
+    const childA = root.createChildScope();
+    const childB = root.createChildScope();
+    const childC = root.createChildScope();
+    const grandC = childC.createChildScope();
+
+    const valA = mkVal('A');
+    const valB = mkVal('B');
+    const valC = mkVal('C');
+    const valGrandC = mkVal('GrandC');
+    const valRootAfter = mkVal('rootAfter');
+
+    // Nested parent.run -> child.run routes tracked values cleanly without disposing either scope.
+    const nestedResult = root.run((r) => {
+      if (r !== root) throw new Error('root.run passed wrong scope');
+      const innerRes = childA.run((a) => {
+        if (a !== childA) throw new Error('childA.run passed wrong scope');
+        lifetime.trackProjectedValue(valA, 'A');
+        return 10;
+      });
+      childB.run(() => lifetime.trackProjectedValue(valB, 'B'));
+      childC.run(() => {
+        lifetime.trackProjectedValue(valC, 'C');
+        grandC.run(() => lifetime.trackProjectedValue(valGrandC, 'GrandC'));
+      });
+      // Back in root ambient scope after nested child.run() calls.
+      lifetime.trackProjectedValue(valRootAfter, 'RootAfter');
+      return innerRes + 5;
+    });
+    if (nestedResult !== 15 || root.disposed || childA.disposed || childB.disposed || childC.disposed) {
+      throw new Error('scope.run() unexpectedly disposed scope or lost return value');
+    }
+
+    // Out-of-order sibling disposal: dispose middle sibling B while A and C stay alive.
+    childB.dispose();
+    if (!childB.disposed || valB.released !== 1 || childA.disposed || childC.disposed || valA.released !== 0 || valC.released !== 0) {
+      throw new Error('disposing middle sibling B affected A or C');
+    }
+
+    // Async callback in child.run() propagates child ambient scope across awaits without auto-disposing.
+    const asyncChildVal = mkVal('A-async');
+    const asyncRet = await childA.run(async (s) => {
+      await new Promise((r) => setTimeout(r, 10));
+      lifetime.trackProjectedValue(asyncChildVal, 'AAsync');
+      return s === childA ? 'async-ok' : 'wrong-scope';
+    });
+    if (asyncRet !== 'async-ok' || childA.disposed || asyncChildVal.released !== 0) {
+      throw new Error('async child.run() did not preserve scope without auto-disposing');
+    }
+
+    // Disposing root recursively disposes remaining live children in reverse creation order
+    // (childC -> grandC before childC values, then childA -> asyncChildVal then valA, then root values).
+    root.dispose();
+    if (!root.disposed || !childA.disposed || !childC.disposed || !grandC.disposed) {
+      throw new Error('root.dispose() did not dispose all live descendants');
+    }
+    const expectedOrder = ['B', 'GrandC', 'C', 'A-async', 'A', 'rootAfter', 'root'];
+    if (JSON.stringify(order) !== JSON.stringify(expectedOrder)) {
+      throw new Error(`unexpected recursive disposal order: got ${JSON.stringify(order)}, expected ${JSON.stringify(expectedOrder)}`);
+    }
+
+    // Non-function callback to run() throws TypeError
+    const tmpScope = lifetime.createProjectedLifetimeScope();
+    let runTypeErr = false;
+    try { tmpScope.run(123); } catch (e) { runTypeErr = e instanceof TypeError; }
+    if (!runTypeErr) throw new Error('scope.run(nonFunction) must throw TypeError');
+    tmpScope.dispose();
+  }
+
+  // JS-DX PR 1: pendingAsyncCount / hasPendingAsync (including descendants), fail-closed
+  // parent.dispose() with SCOPE_PENDING_ASYNC, and parent.disposeAsync(timeout) with SCOPE_ASYNC_TIMEOUT.
+  {
+    const EC = lifetime.ProjectedLifetimeErrorCode;
+    const parent = lifetime.createProjectedLifetimeScope();
+    const siblingClean = parent.createChildScope();
+    const siblingAsync = parent.createChildScope();
+    const cleanVal = { released: 0, release() { this.released += 1; } };
+    const asyncSiblingVal = { released: 0, release() { this.released += 1; } };
+    const parentVal = { released: 0, release() { this.released += 1; } };
+
+    lifetime.trackProjectedValue(parentVal, 'ParentVal');
+    siblingClean.run(() => lifetime.trackProjectedValue(cleanVal, 'CleanVal'));
+
+    if (parent.pendingAsyncCount !== 0 || parent.hasPendingAsync !== false) {
+      throw new Error('fresh scope should have pendingAsyncCount === 0');
+    }
+
+    let isOpTerminal = false;
+    let resolveOpWait;
+    const opWaitPromise = new Promise((r) => { resolveOpWait = r; });
+    siblingAsync.run(() => {
+      lifetime.trackProjectedValue(asyncSiblingVal, 'AsyncSiblingVal');
+      const op = lifetime.createProgressAsync(
+        undefined,
+        () => ({
+          toPromise() { return new Promise(() => {}); },
+          onProgress() {},
+          cancel() {},
+          isTerminal() { return isOpTerminal; },
+          waitTerminal(ms) {
+            if (ms !== undefined && ms <= 30) {
+              return new Promise((r) => setTimeout(() => r(isOpTerminal), ms));
+            }
+            return opWaitPromise;
+          },
+          release() {},
+        }),
+      );
+      op.cancel({ force: true });
+      op.catch(() => {});
+    });
+
+    if (
+      siblingAsync.pendingAsyncCount !== 1 ||
+      siblingAsync.hasPendingAsync !== true ||
+      siblingClean.pendingAsyncCount !== 0 ||
+      siblingClean.hasPendingAsync !== false ||
+      parent.pendingAsyncCount !== 1 ||
+      parent.hasPendingAsync !== true
+    ) {
+      throw new Error(
+        `unexpected pendingAsyncCount: parent=${parent.pendingAsyncCount} async=${siblingAsync.pendingAsyncCount} clean=${siblingClean.pendingAsyncCount}`,
+      );
+    }
+
+    // parent.dispose() must fail closed with SCOPE_PENDING_ASYNC without touching siblingClean.
+    let pendingErrCode = null;
+    try { parent.dispose(); } catch (e) { pendingErrCode = e.code; }
+    if (
+      pendingErrCode !== EC.SCOPE_PENDING_ASYNC ||
+      parent.disposed ||
+      siblingClean.disposed ||
+      cleanVal.released !== 0 ||
+      parentVal.released !== 0
+    ) {
+      throw new Error(`parent.dispose() failed to fail closed cleanly: code=${pendingErrCode}`);
+    }
+
+    // parent.disposeAsync(20) must time out with SCOPE_ASYNC_TIMEOUT without touching siblingClean.
+    let timeoutErrCode = null;
+    try { await parent.disposeAsync(20); } catch (e) { timeoutErrCode = e.code; }
+    if (
+      timeoutErrCode !== EC.SCOPE_ASYNC_TIMEOUT ||
+      parent.disposed ||
+      siblingClean.disposed ||
+      cleanVal.released !== 0
+    ) {
+      throw new Error(`parent.disposeAsync(20) did not time out cleanly: code=${timeoutErrCode}`);
+    }
+
+    // Once op settles, parent.disposeAsync() drains and disposes the entire tree cleanly.
+    setTimeout(() => {
+      isOpTerminal = true;
+      resolveOpWait(true);
+    }, 20);
+    await parent.disposeAsync(1000);
+    if (
+      !parent.disposed ||
+      !siblingClean.disposed ||
+      !siblingAsync.disposed ||
+      parent.pendingAsyncCount !== 0 ||
+      parent.hasPendingAsync !== false ||
+      cleanVal.released !== 1 ||
+      asyncSiblingVal.released !== 1 ||
+      parentVal.released !== 1
+    ) {
+      throw new Error('parent.disposeAsync() did not drain and dispose full tree');
+    }
+  }
+
+  // Round 1 review: orphan LIFO scope inside child.run() rejects with SCOPE_LIFO_VIOLATION,
+  // unwinds cleanly, and enforces active LIFO child checks across tree scopes.
+  {
+    const EC = lifetime.ProjectedLifetimeErrorCode;
+    const root = lifetime.createProjectedLifetimeScope();
+    const child = root.createChildScope();
+
+    // Returning an undisposed LIFO scope from child.run() rejects with SCOPE_LIFO_VIOLATION
+    const leakedVal = { released: 0, release() { this.released += 1; } };
+    let orphanCode = null;
+    try {
+      child.run(() => {
+        const lifo = lifetime.createProjectedLifetimeScope();
+        lifetime.trackProjectedValue(leakedVal, 'LeakedVal');
+        return lifo;
+      });
+    } catch (e) {
+      orphanCode = e.code;
+    }
+    if (orphanCode !== EC.SCOPE_LIFO_VIOLATION) {
+      throw new Error(`expected SCOPE_LIFO_VIOLATION for orphan LIFO in run(), got ${orphanCode}`);
+    }
+    if (leakedVal.released !== 1) {
+      throw new Error(`unwound orphan LIFO scope did not release tracked value: released=${leakedVal.released}`);
+    }
+
+    // Throwing after opening a LIFO scope inside child.run() preserves original error and unwinds link
+    let thrownMsg = null;
+    try {
+      child.run(() => {
+        lifetime.createProjectedLifetimeScope();
+        throw new Error('sync-boom');
+      });
+    } catch (e) {
+      thrownMsg = e.message;
+    }
+    if (thrownMsg !== 'sync-boom') {
+      throw new Error(`expected original error sync-boom, got ${thrownMsg}`);
+    }
+
+    // Active LIFO scope inside child.run() blocks child.dispose() and root.dispose() with SCOPE_LIFO_VIOLATION
+    let childLifoBlocked = null;
+    let rootLifoBlocked = null;
+    child.run(() => {
+      const innerLifo = lifetime.createProjectedLifetimeScope();
+      try {
+        try { child.dispose(); } catch (e) { childLifoBlocked = e.code; }
+        try { root.dispose(); } catch (e) { rootLifoBlocked = e.code; }
+      } finally {
+        innerLifo.dispose();
+      }
+    });
+    if (childLifoBlocked !== EC.SCOPE_LIFO_VIOLATION || rootLifoBlocked !== EC.SCOPE_LIFO_VIOLATION) {
+      throw new Error(`active LIFO inside child.run must block child/root dispose: child=${childLifoBlocked} root=${rootLifoBlocked}`);
+    }
+
+    // Active run blocks sync disposal of child/root with SCOPE_PENDING_ASYNC;
+    // tree child _parent still walks up to live ancestor root when a captured ALS snapshot
+    // fires after child.dispose().
+    let syncSelfDisposeCode = null;
+    let capturedSnap;
+    child.run(() => {
+      try { child.dispose(); } catch (e) { syncSelfDisposeCode = e.code; }
+      capturedSnap = AsyncLocalStorage.snapshot();
+    });
+    if (syncSelfDisposeCode !== EC.SCOPE_PENDING_ASYNC || child.disposed) {
+      throw new Error(`child.dispose() inside child.run() must fail closed with SCOPE_PENDING_ASYNC, got ${syncSelfDisposeCode}`);
+    }
+    child.dispose();
+    const fallbackToRoot = { released: 0, release() { this.released += 1; } };
+    capturedSnap(() => lifetime.trackProjectedValue(fallbackToRoot, 'FallbackToRoot'));
+    if (!child.disposed || fallbackToRoot.released !== 0) {
+      throw new Error('value tracked in closed child ALS snapshot should live in parent root');
+    }
+    root.dispose();
+    if (!root.disposed || fallbackToRoot.released !== 1) {
+      throw new Error('root.dispose() did not release value inherited via tree child _parent');
+    }
+  }
+
+  // Round 2 review #1 & #2:
+  // (a) sync prefix of child.run(async () => { root.run(() => root.dispose()); await ...; })
+  //     fails closed with SCOPE_PENDING_ASYNC instead of disposing root/child;
+  // (b) async child.run() returning an undisposed LIFO scope rejects with SCOPE_LIFO_VIOLATION,
+  //     unwinds/releases cleanly, and does not wedge root.dispose();
+  // (c) concurrent overlapping child.run(async ...) unwinds only its own leaked LIFO scope.
+  {
+    const EC = lifetime.ProjectedLifetimeErrorCode;
+    const root = lifetime.createProjectedLifetimeScope();
+    const child = root.createChildScope();
+
+    // (a) sync prefix disposal blocked
+    let prefixErrCode = null;
+    try {
+      await child.run(async () => {
+        root.run(() => root.dispose());
+        await Promise.resolve();
+      });
+    } catch (e) {
+      prefixErrCode = e.code;
+    }
+    if (prefixErrCode !== EC.SCOPE_PENDING_ASYNC || root.disposed || child.disposed || root.pendingAsyncCount !== 0) {
+      throw new Error(`sync prefix disposal must fail closed with SCOPE_PENDING_ASYNC: code=${prefixErrCode} rootDisposed=${root.disposed} pending=${root.pendingAsyncCount}`);
+    }
+
+    // (b) async leaked LIFO on fulfillment
+    const asyncLeakedVal = { released: 0, release() { this.released += 1; } };
+    let asyncLeakCode = null;
+    try {
+      await child.run(async () => {
+        await Promise.resolve();
+        const lifo = lifetime.createProjectedLifetimeScope();
+        lifetime.trackProjectedValue(asyncLeakedVal, 'AsyncLeakedVal');
+        return lifo;
+      });
+    } catch (e) {
+      asyncLeakCode = e.code;
+    }
+    if (asyncLeakCode !== EC.SCOPE_LIFO_VIOLATION || asyncLeakedVal.released !== 1 || root.pendingAsyncCount !== 0) {
+      throw new Error(`async leaked LIFO failed: code=${asyncLeakCode} released=${asyncLeakedVal.released} pending=${root.pendingAsyncCount}`);
+    }
+
+    // (b2) async leaked LIFO on rejection preserves original error and unwinds leaked LIFO
+    const asyncRejectLeakedVal = { released: 0, release() { this.released += 1; } };
+    let asyncRejectMsg = null;
+    try {
+      await child.run(async () => {
+        await Promise.resolve();
+        lifetime.createProjectedLifetimeScope();
+        lifetime.trackProjectedValue(asyncRejectLeakedVal, 'AsyncRejectLeakedVal');
+        throw new Error('async-original-error');
+      });
+    } catch (e) {
+      asyncRejectMsg = e.message;
+    }
+    if (asyncRejectMsg !== 'async-original-error' || asyncRejectLeakedVal.released !== 1) {
+      throw new Error(`async reject leaked LIFO mismatch: msg=${asyncRejectMsg} released=${asyncRejectLeakedVal.released}`);
+    }
+
+    // (c) concurrent overlapping child.run(async ...): one leaks, one disposes cleanly
+    const cleanConcurrentVal = { released: 0, release() { this.released += 1; } };
+    const leakConcurrentVal = { released: 0, release() { this.released += 1; } };
+    let releaseCleanRun;
+    const cleanGate = new Promise((r) => { releaseCleanRun = r; });
+    const cleanTask = child.run(async () => {
+      const own = lifetime.createProjectedLifetimeScope();
+      try {
+        lifetime.trackProjectedValue(cleanConcurrentVal, 'CleanConcurrent');
+        await cleanGate;
+        if (cleanConcurrentVal.released !== 0) {
+          throw new Error('sibling run unwound another run\'s LIFO scope');
+        }
+      } finally {
+        own.dispose();
+      }
+      return 'clean-ok';
+    });
+    const leakTask = child.run(async () => {
+      await Promise.resolve();
+      const leaked = lifetime.createProjectedLifetimeScope();
+      lifetime.trackProjectedValue(leakConcurrentVal, 'LeakConcurrent');
+      return leaked;
+    });
+    let leakTaskCode = null;
+    try { await leakTask; } catch (e) { leakTaskCode = e.code; }
+    if (leakTaskCode !== EC.SCOPE_LIFO_VIOLATION || leakConcurrentVal.released !== 1 || cleanConcurrentVal.released !== 0) {
+      throw new Error(`concurrent leak isolation failed: code=${leakTaskCode} leakRel=${leakConcurrentVal.released} cleanRel=${cleanConcurrentVal.released}`);
+    }
+    releaseCleanRun();
+    const cleanRes = await cleanTask;
+    if (cleanRes !== 'clean-ok' || cleanConcurrentVal.released !== 1) {
+      throw new Error(`concurrent clean run failed: res=${cleanRes} rel=${cleanConcurrentVal.released}`);
+    }
+
+    root.dispose();
+    if (!root.disposed || !child.disposed) {
+      throw new Error('root.dispose() wedged after async leaked LIFO cleanup');
+    }
+  }
+
+  // Round 2 review #3: leaked LIFO scope with an active nested async run OR throwing .release()
+  // stays owned by parent so parent reports pendingAsyncCount > 0 and drains/retries cleanup.
+  {
+    const EC = lifetime.ProjectedLifetimeErrorCode;
+
+    // (a) Leaked LIFO scope with an active nested async run
+    const parent1 = lifetime.createProjectedLifetimeScope();
+    const child1 = parent1.createChildScope();
+    const earlyVal = { released: 0, release() { this.released += 1; } };
+    const lateVal = { released: 0, release() { this.released += 1; } };
+    let releaseNested;
+    const nestedGate = new Promise((r) => { releaseNested = r; });
+
+    let leakWithRunCode = null;
+    try {
+      child1.run(() => {
+        const leaked = lifetime.createProjectedLifetimeScope();
+        lifetime.trackProjectedValue(earlyVal, 'EarlyOnLeaked');
+        leaked.run(async () => {
+          await nestedGate;
+          lifetime.trackProjectedValue(lateVal, 'LateOnLeaked');
+        });
+        return leaked;
+      });
+    } catch (e) {
+      leakWithRunCode = e.code;
+    }
+    if (leakWithRunCode !== EC.SCOPE_LIFO_VIOLATION) {
+      throw new Error(`expected SCOPE_LIFO_VIOLATION, got ${leakWithRunCode}`);
+    }
+    if (parent1.pendingAsyncCount !== 1 || !parent1.hasPendingAsync || earlyVal.released !== 0) {
+      throw new Error(`parent lost ownership of leaked LIFO scope with active run: pending=${parent1.pendingAsyncCount} earlyRel=${earlyVal.released}`);
+    }
+    let syncBlockedCode = null;
+    try { parent1.dispose(); } catch (e) { syncBlockedCode = e.code; }
+    if (syncBlockedCode !== EC.SCOPE_PENDING_ASYNC || parent1.disposed) {
+      throw new Error(`parent.dispose() must block with SCOPE_PENDING_ASYNC, got ${syncBlockedCode}`);
+    }
+    setTimeout(() => releaseNested(), 20);
+    await parent1.disposeAsync(1000);
+    if (!parent1.disposed || !child1.disposed || earlyVal.released !== 1 || lateVal.released !== 1) {
+      throw new Error(`parent.disposeAsync() did not drain leaked LIFO scope: early=${earlyVal.released} late=${lateVal.released}`);
+    }
+
+    // (b) Leaked LIFO scope with throwing .release() stays owned by parent for retry
+    const parent2 = lifetime.createProjectedLifetimeScope();
+    const child2 = parent2.createChildScope();
+    let releaseAttempts = 0;
+    const flakyLeakedVal = {
+      release() {
+        releaseAttempts += 1;
+        if (releaseAttempts === 1) throw new Error('flaky-leaked-release');
+      },
+    };
+    let leakFlakyCode = null;
+    try {
+      child2.run(() => {
+        const leaked = lifetime.createProjectedLifetimeScope();
+        lifetime.trackProjectedValue(flakyLeakedVal, 'FlakyLeaked');
+        return leaked;
+      });
+    } catch (e) {
+      leakFlakyCode = e.code;
+    }
+    if (leakFlakyCode !== EC.SCOPE_LIFO_VIOLATION || releaseAttempts !== 1) {
+      throw new Error(`expected first release attempt during unwind: code=${leakFlakyCode} attempts=${releaseAttempts}`);
+    }
+    parent2.dispose();
+    if (!parent2.disposed || !child2.disposed || releaseAttempts !== 2) {
+      throw new Error(`parent.dispose() did not retain and retry leaked LIFO scope: disposed=${parent2.disposed} attempts=${releaseAttempts}`);
+    }
+  }
+
+  // Round 3 review #1: failed explicit LIFO dispose() inside child.run() stays owned by parent
+  // so root.dispose() retries and releases the failed handle instead of abandoning it.
+  {
+    const root = lifetime.createProjectedLifetimeScope();
+    const child = root.createChildScope();
+    let lifo = null;
+    let attempts = 0;
+    const flakyVal = {
+      release() {
+        attempts += 1;
+        if (attempts === 1) throw new Error('explicit-lifo-fail-once');
+      },
+    };
+    let caughtExplicit = null;
+    child.run(() => {
+      lifo = lifetime.createProjectedLifetimeScope();
+      lifetime.trackProjectedValue(flakyVal, 'ExplicitFlaky');
+      try {
+        lifo.dispose();
+      } catch (e) {
+        caughtExplicit = e.message;
+      }
+    });
+    if (caughtExplicit !== 'explicit-lifo-fail-once' || !lifo || lifo.disposed || attempts !== 1) {
+      throw new Error(`explicit LIFO dispose setup failed: caught=${caughtExplicit} disposed=${lifo?.disposed} attempts=${attempts}`);
+    }
+    root.dispose();
+    if (!root.disposed || !child.disposed || !lifo.disposed || attempts !== 2) {
+      throw new Error(`root.dispose() did not retry failed explicit LIFO scope: root=${root.disposed} lifo=${lifo.disposed} attempts=${attempts}`);
+    }
+  }
+
+  // Round 4 review #1: parent.dispose() called re-entrantly while a child/LIFO scope is mid-dispose()
+  // must defer parent finalization until the child finishes:
+  // (a) if the child's release hook throws once, parent stays undisposed and retrying parent.dispose() retries the child;
+  // (b) if the child's release hook succeeds, child finalization cascades and marks both child and parent disposed.
+  {
+    // (a) child hook calls parent.dispose() re-entrantly and then throws once
+    const parent1 = lifetime.createProjectedLifetimeScope();
+    const parentVal1 = { released: 0, release() { this.released += 1; } };
+    lifetime.trackProjectedValue(parentVal1, 'ParentVal1');
+    const lifo1 = lifetime.createProjectedLifetimeScope();
+    let lifo1Attempts = 0;
+    const flakyReentrant = {
+      release() {
+        lifo1Attempts += 1;
+        if (lifo1Attempts === 1) {
+          parent1.dispose();
+          throw new Error('reentrant-child-fail-once');
+        }
+      },
+    };
+    lifetime.trackProjectedValue(flakyReentrant, 'FlakyReentrant');
+    let caughtErr = null;
+    try {
+      lifo1.dispose();
+    } catch (e) {
+      caughtErr = e.message;
+    }
+    if (
+      caughtErr !== 'reentrant-child-fail-once' ||
+      parent1.disposed ||
+      lifo1.disposed ||
+      parentVal1.released !== 1 ||
+      lifo1Attempts !== 1
+    ) {
+      throw new Error(
+        `re-entrant throwing child must keep parent undisposed: caught=${caughtErr} parent=${parent1.disposed} lifo=${lifo1.disposed} parentRel=${parentVal1.released} attempts=${lifo1Attempts}`,
+      );
+    }
+    parent1.dispose();
+    if (!parent1.disposed || !lifo1.disposed || parentVal1.released !== 1 || lifo1Attempts !== 2) {
+      throw new Error(
+        `retrying parent.dispose() did not retry failed mid-dispose child: parent=${parent1.disposed} lifo=${lifo1.disposed} parentRel=${parentVal1.released} attempts=${lifo1Attempts}`,
+      );
+    }
+
+    // (b) child hook calls parent.dispose() re-entrantly and succeeds -> both finalize automatically
+    const parent2 = lifetime.createProjectedLifetimeScope();
+    const parentVal2 = { released: 0, release() { this.released += 1; } };
+    lifetime.trackProjectedValue(parentVal2, 'ParentVal2');
+    const lifo2 = lifetime.createProjectedLifetimeScope();
+    const okReentrant = {
+      released: 0,
+      release() {
+        this.released += 1;
+        parent2.dispose();
+      },
+    };
+    lifetime.trackProjectedValue(okReentrant, 'OkReentrant');
+    lifo2.dispose();
+    if (!parent2.disposed || !lifo2.disposed || parentVal2.released !== 1 || okReentrant.released !== 1) {
+      throw new Error(
+        `re-entrant succeeding child did not finalize both scopes: parent=${parent2.disposed} lifo=${lifo2.disposed} parentRel=${parentVal2.released} childRel=${okReentrant.released}`,
+      );
+    }
+  }
+
+  // Round 2 #4 + Round 3 #2: Promise subclass with abrupt [Symbol.species] getter:
+  // extensible resolved/rejected subclasses observe cleanly with zero unhandledRejection and
+  // pendingAsyncCount === 0; frozen/non-extensible subclasses still clear pendingAsyncCount cleanly
+  // (in ECMA-262/V8 an unobservable frozen rejected Promise subclass cannot suppress native unhandledRejection).
+  {
+    class AbruptSpeciesPromise extends Promise {
+      static get [Symbol.species]() {
+        throw new Error('species-boom');
+      }
+    }
+    class ValidSpeciesPromise extends Promise {
+      static get [Symbol.species]() {
+        return Promise;
+      }
+    }
+    let unhandled = 0;
+    const onUnhandled = () => { unhandled += 1; };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const root = lifetime.createProjectedLifetimeScope();
+      const child = root.createChildScope();
+
+      const abruptResolved = await child.run(() => AbruptSpeciesPromise.resolve(42));
+      if (abruptResolved !== 42 || child.pendingAsyncCount !== 0 || root.pendingAsyncCount !== 0) {
+        throw new Error(`AbruptSpeciesPromise resolve failed: val=${abruptResolved} pending=${root.pendingAsyncCount}`);
+      }
+
+      const abruptRejInstance = AbruptSpeciesPromise.reject(new Error('abrupt-sub-reject'));
+      let abruptRejErr = null;
+      try {
+        await child.run(() => abruptRejInstance);
+      } catch (e) {
+        abruptRejErr = e.message;
+      }
+      if (
+        abruptRejErr !== 'abrupt-sub-reject' ||
+        Object.prototype.hasOwnProperty.call(abruptRejInstance, 'constructor') ||
+        child.pendingAsyncCount !== 0 ||
+        root.pendingAsyncCount !== 0
+      ) {
+        throw new Error(`AbruptSpeciesPromise reject mismatch: err=${abruptRejErr} hasOwnCtor=${Object.prototype.hasOwnProperty.call(abruptRejInstance, 'constructor')} pending=${root.pendingAsyncCount}`);
+      }
+
+      let frozenErr = null;
+      try {
+        await child.run(() => Object.freeze(AbruptSpeciesPromise.resolve(99)));
+      } catch (e) {
+        frozenErr = e.message;
+      }
+      if (frozenErr !== 'species-boom' || child.pendingAsyncCount !== 0 || root.pendingAsyncCount !== 0) {
+        throw new Error(`frozen AbruptSpeciesPromise leaked pendingAsyncCount: err=${frozenErr} pending=${root.pendingAsyncCount}`);
+      }
+
+      const validRes = await child.run(() => ValidSpeciesPromise.resolve(42));
+      if (validRes !== 42 || child.pendingAsyncCount !== 0 || root.pendingAsyncCount !== 0) {
+        throw new Error(`ValidSpeciesPromise resolve failed: val=${validRes} pending=${root.pendingAsyncCount}`);
+      }
+
+      let validRej = null;
+      try {
+        await child.run(() => ValidSpeciesPromise.reject(new Error('species-reject')));
+      } catch (e) {
+        validRej = e.message;
+      }
+      if (validRej !== 'species-reject' || child.pendingAsyncCount !== 0 || root.pendingAsyncCount !== 0) {
+        throw new Error(`ValidSpeciesPromise reject leaked pendingAsyncCount: msg=${validRej} pending=${root.pendingAsyncCount}`);
+      }
+
+      await new Promise((r) => setTimeout(r, 20));
+      if (unhandled !== 0) {
+        throw new Error(`AbruptSpeciesPromise triggered ${unhandled} unhandledRejection(s)`);
+      }
+
+      root.dispose();
+      if (!root.disposed || !child.disposed) {
+        throw new Error('root.dispose() failed after Promise subclass runs');
+      }
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  }
+
+  // External review #1 (Medium): self-deadlock prevention on scope.run(async () => await scope.disposeAsync())
+  // and child.run(async () => await parent.disposeAsync()), plus nested descendant runs.
+  {
+    const EC = lifetime.ProjectedLifetimeErrorCode;
+    const parent = lifetime.createProjectedLifetimeScope();
+    const child = parent.createChildScope();
+    const grand = child.createChildScope();
+    const sibling = parent.createChildScope();
+    const trackedVal = { released: 0, release() { this.released += 1; } };
+    const siblingVal = { released: 0, release() { this.released += 1; } };
+    child.run(() => lifetime.trackProjectedValue(trackedVal, 'ChildSelfDeadlock'));
+    sibling.run(() => lifetime.trackProjectedValue(siblingVal, 'SiblingVal'));
+
+    // 1. Direct self-call: scope.run(async () => await scope.disposeAsync())
+    let selfCode = null;
+    const t0 = Date.now();
+    try {
+      await child.run(async () => {
+        await Promise.resolve();
+        await child.disposeAsync(5000);
+      });
+    } catch (e) {
+      selfCode = e.code;
+    }
+    if (selfCode !== EC.SCOPE_PENDING_ASYNC || Date.now() - t0 >= 1000 || child.disposed) {
+      throw new Error(`self disposeAsync inside run() did not fail closed immediately: code=${selfCode} disposed=${child.disposed}`);
+    }
+
+    // 2. Parent from child: child.run(async () => await parent.disposeAsync())
+    let parentFromChildCode = null;
+    const t1 = Date.now();
+    try {
+      await child.run(async () => {
+        await parent.disposeAsync(5000);
+      });
+    } catch (e) {
+      parentFromChildCode = e.code;
+    }
+    if (parentFromChildCode !== EC.SCOPE_PENDING_ASYNC || Date.now() - t1 >= 1000 || parent.disposed || child.disposed) {
+      throw new Error(`parent.disposeAsync inside child.run() did not fail closed immediately: code=${parentFromChildCode} parentDisposed=${parent.disposed}`);
+    }
+
+    // 3. Managed ancestor & grandchild chain: grand.run(async () => await child.disposeAsync()) and root via sibling nesting
+    let nestedChainCode = null;
+    try {
+      await grand.run(async () => {
+        await sibling.run(async () => {
+          await parent.disposeAsync();
+        });
+      });
+    } catch (e) {
+      nestedChainCode = e.code;
+    }
+    if (nestedChainCode !== EC.SCOPE_PENDING_ASYNC || parent.disposed || child.disposed || grand.disposed) {
+      throw new Error(`nested chain parent.disposeAsync did not fail closed with SCOPE_PENDING_ASYNC: code=${nestedChainCode}`);
+    }
+
+    // 4. Unrelated sibling disposal from inside child.run() must still succeed cleanly
+    await child.run(async () => {
+      await sibling.disposeAsync();
+    });
+    if (!sibling.disposed || siblingVal.released !== 1 || child.disposed || parent.disposed) {
+      throw new Error('disposing unrelated sibling from inside child.run() failed');
+    }
+
+    // 5. Outer parent.disposeAsync() succeeds cleanly after inner runs settle
+    await parent.disposeAsync();
+    if (!parent.disposed || !child.disposed || !grand.disposed || trackedVal.released !== 1) {
+      throw new Error('outer parent.disposeAsync() failed after rejected self-deadlock calls');
+    }
+  }
+
+  // External review #2 (Low): sync dispose() distinguishes active scope.run() message vs pending cancelled WinRT async.
+  {
+    const EC = lifetime.ProjectedLifetimeErrorCode;
+    const parent = lifetime.createProjectedLifetimeScope();
+    const child = parent.createChildScope();
+    let releaseRun;
+    const gate = new Promise((r) => { releaseRun = r; });
+
+    const runPromise = child.run(async () => {
+      await gate;
+    });
+
+    // Only activeRuns present (zero pendingCancelled) -> mentions active scope.run()
+    let runOnlyErr = null;
+    try { parent.dispose(); } catch (e) { runOnlyErr = e; }
+    if (
+      !runOnlyErr ||
+      runOnlyErr.code !== EC.SCOPE_PENDING_ASYNC ||
+      !/scope\.run\(\)/.test(runOnlyErr.message) ||
+      /cancelled WinRT async operation/.test(runOnlyErr.message)
+    ) {
+      throw new Error(`expected active scope.run() message when only activeRuns exist, got: ${runOnlyErr?.code} ${runOnlyErr?.message}`);
+    }
+
+    // Add a pending cancelled WinRT async op -> preserves existing cancelled WinRT async message
+    let isOpTerminal = false;
+    let resolveOpWait;
+    const opWaitPromise = new Promise((r) => { resolveOpWait = r; });
+    const op = lifetime.createProgressAsync(
+      undefined,
+      () => ({
+        toPromise() { return new Promise(() => {}); },
+        onProgress() {},
+        cancel() {},
+        isTerminal() { return isOpTerminal; },
+        waitTerminal() { return opWaitPromise; },
+        release() {},
+      }),
+    );
+    op.cancel({ force: true });
+    op.catch(() => {});
+
+    let bothErr = null;
+    try { parent.dispose(); } catch (e) { bothErr = e; }
+    if (
+      !bothErr ||
+      bothErr.code !== EC.SCOPE_PENDING_ASYNC ||
+      !/while a cancelled WinRT async operation is still winding down/.test(bothErr.message)
+    ) {
+      throw new Error(`expected existing cancelled WinRT async message when pendingCancelled exists, got: ${bothErr?.code} ${bothErr?.message}`);
+    }
+
+    releaseRun();
+    await runPromise;
+    isOpTerminal = true;
+    resolveOpWait(true);
+    await parent.disposeAsync(1000);
+    if (!parent.disposed || !child.disposed) {
+      throw new Error('parent.disposeAsync() did not clean up after message check');
+    }
+  }
+
+  // Round 1 review: in-flight async child.run() blocks sync parent.dispose() with SCOPE_PENDING_ASYNC,
+  // times out parent.disposeAsync(shortMs) with SCOPE_ASYNC_TIMEOUT, and await parent.disposeAsync()
+  // waits for completion and releases late-created values.
+  {
+    const EC = lifetime.ProjectedLifetimeErrorCode;
+    const parent = lifetime.createProjectedLifetimeScope();
+    const child = parent.createChildScope();
+    const lateVal = { released: 0, release() { this.released += 1; } };
+    let releaseRun;
+    const gate = new Promise((r) => { releaseRun = r; });
+
+    const runPromise = child.run(async () => {
+      await gate;
+      lifetime.trackProjectedValue(lateVal, 'LateAsyncRunVal');
+      return 'async-run-done';
+    });
+
+    if (parent.pendingAsyncCount !== 1 || !parent.hasPendingAsync || child.pendingAsyncCount !== 1) {
+      throw new Error(`expected pendingAsyncCount=1 during in-flight async run: parent=${parent.pendingAsyncCount} child=${child.pendingAsyncCount}`);
+    }
+
+    let syncDisposeCode = null;
+    try { parent.dispose(); } catch (e) { syncDisposeCode = e.code; }
+    if (syncDisposeCode !== EC.SCOPE_PENDING_ASYNC || parent.disposed || child.disposed) {
+      throw new Error(`expected SCOPE_PENDING_ASYNC from sync parent.dispose(), got ${syncDisposeCode}`);
+    }
+
+    let timeoutCode = null;
+    try { await parent.disposeAsync(20); } catch (e) { timeoutCode = e.code; }
+    if (timeoutCode !== EC.SCOPE_ASYNC_TIMEOUT || parent.disposed || child.disposed) {
+      throw new Error(`expected SCOPE_ASYNC_TIMEOUT from parent.disposeAsync(20), got ${timeoutCode}`);
+    }
+
+    setTimeout(() => releaseRun(), 20);
+    await parent.disposeAsync(1000);
+    const runOut = await runPromise;
+    if (
+      runOut !== 'async-run-done' ||
+      !parent.disposed ||
+      !child.disposed ||
+      parent.pendingAsyncCount !== 0 ||
+      lateVal.released !== 1
+    ) {
+      throw new Error(`parent.disposeAsync() did not drain async run and release late value: released=${lateVal.released}`);
+    }
+  }
+
+  // Round 1 review: re-entrant parent.dispose() / child.dispose() from a child's .release() hook
+  // must not double-release or overflow the stack.
+  {
+    const parent = lifetime.createProjectedLifetimeScope();
+    const child = parent.createChildScope();
+    const parentVal = { released: 0, release() { this.released += 1; } };
+    lifetime.trackProjectedValue(parentVal, 'ParentVal');
+    const reentrantChildVal = {
+      released: 0,
+      release() {
+        this.released += 1;
+        parent.dispose();
+        child.dispose();
+      },
+    };
+    child.run(() => lifetime.trackProjectedValue(reentrantChildVal, 'ReentrantChildVal'));
+    parent.dispose();
+    if (!parent.disposed || !child.disposed || reentrantChildVal.released !== 1 || parentVal.released !== 1) {
+      throw new Error(
+        `re-entrant dispose mismatch: parent=${parent.disposed} child=${child.disposed} childRel=${reentrantChildVal.released} parentRel=${parentVal.released}`,
+      );
+    }
+  }
+
+  // Round 1 review: `throw undefined` from a tracked .release() hook must propagate undefined,
+  // leave scope undisposed, and succeed cleanly on retry.
+  {
+    const scope = lifetime.createProjectedLifetimeScope();
+    let attempts = 0;
+    const undefThrower = {
+      release() {
+        attempts += 1;
+        if (attempts === 1) throw undefined;
+      },
+    };
+    lifetime.trackProjectedValue(undefThrower, 'UndefThrower');
+    let caught = false;
+    let caughtValue = 'sentinel';
+    try {
+      scope.dispose();
+    } catch (e) {
+      caught = true;
+      caughtValue = e;
+    }
+    if (!caught || caughtValue !== undefined || scope.disposed) {
+      throw new Error(`throw undefined was lost or falsely disposed scope: caught=${caught} val=${String(caughtValue)} disposed=${scope.disposed}`);
+    }
+    scope.dispose();
+    if (!scope.disposed || attempts !== 2) {
+      throw new Error(`retry after throw undefined failed: disposed=${scope.disposed} attempts=${attempts}`);
+    }
+  }
+  console.log('__LIFETIME_SUITE_DONE__');
+})()
+  .catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  })
+  .finally(() => {
+    clearTimeout(__watchdog);
+  });
 "#;
     let script_path = output.join("_lifetime_test.cjs");
     fs::write(&script_path, script).expect("write lifetime test script");
@@ -1045,11 +1988,11 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
         .output()
         .expect("run lifetime scope test");
     let _ = fs::remove_file(&script_path);
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(
-        result.status.success(),
-        "lifetime scope script failed:\n{}{}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
+        result.status.success() && stdout.contains("__LIFETIME_SUITE_DONE__"),
+        "lifetime scope script failed or exited before completion:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 
     if let Some(tsc) = support::resolve_tsc() {
@@ -1060,11 +2003,24 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
     createProjectedLifetimeScope,
     withProjectedLifetimeScope,
 } from './index.js';
-import type { ProjectedLifetimeScope } from './lifetime.js';
+import {
+    ProjectedLifetimeErrorCode,
+    type ProjectedLifetimeScope,
+} from './lifetime.js';
+import * as runtimeSubpath from './_runtime.js';
 
 const syncVal: number = withProjectedLifetimeScope((scope: ProjectedLifetimeScope) => {
     const _d: boolean = scope.disposed;
-    void _d;
+    const _count: number = scope.pendingAsyncCount;
+    const _hasPending: boolean = scope.hasPendingAsync;
+    const child: ProjectedLifetimeScope = scope.createChildScope();
+    const childSync: number = child.run((s: ProjectedLifetimeScope) => {
+        void s.pendingAsyncCount;
+        return 7;
+    });
+    const childAsync: Promise<string> = child.run(async () => 'ok');
+    child.dispose();
+    void [_d, _count, _hasPending, childSync, childAsync];
     return 42;
 });
 const asyncVal: Promise<string> = withProjectedLifetimeScope(async (scope) => {
@@ -1079,17 +2035,475 @@ const thenableVal: Promise<number> = withProjectedLifetimeScope(
     }),
 );
 const manualScope: ProjectedLifetimeScope = createProjectedLifetimeScope();
+const errCode: ProjectedLifetimeErrorCode = ProjectedLifetimeErrorCode.SCOPE_DISPOSED;
+const errCode2: ProjectedLifetimeErrorCode = 'DYNWINRT_SCOPE_PENDING_ASYNC';
+const _rtValue: typeof runtimeSubpath.DynWinRtValue = runtimeSubpath.DynWinRtValue;
+const _same: boolean = runtimeSubpath.sameWinrtObject(null, undefined);
+const _aptFn: typeof runtimeSubpath.enterRoApartment = runtimeSubpath.enterRoApartment;
 
 // @ts-expect-error Sync callback returns number, not string.
 const badSync: string = withProjectedLifetimeScope(() => 123);
 // @ts-expect-error Async callback returns Promise<string>, not string.
 const badAsync: string = withProjectedLifetimeScope(async () => 'ok');
+// @ts-expect-error child.run returns number, not string.
+const badRun: string = manualScope.run(() => 123);
+// @ts-expect-error Invalid ProjectedLifetimeErrorCode literal.
+const badCode: ProjectedLifetimeErrorCode = 'NOT_A_CODE';
+// @ts-expect-error pendingAsyncCount is readonly.
+manualScope.pendingAsyncCount = 1;
+// @ts-expect-error hasPendingAsync is readonly.
+manualScope.hasPendingAsync = true;
+// @ts-expect-error sameWinrtObject rejects string primitive via ./runtime subpath.
+runtimeSubpath.sameWinrtObject('bad', null);
 
-void [syncVal, asyncVal, thenableVal, manualScope, badSync, badAsync];
+void [syncVal, asyncVal, thenableVal, manualScope, errCode, errCode2, _rtValue, _same, _aptFn, badSync, badAsync, badRun, badCode];
 "#,
         )
         .unwrap();
         support::run_strict_tsc(&tsc, &output);
     }
     let _ = fs::remove_dir_all(&output);
+}
+
+#[test]
+fn lifetime_dts_const_matches_default_runtime_import() {
+    assert_eq!(
+        dynwinrt_codegen::codegen::winrt::javascript::lifetime::lifetime_module_dts(
+            "@microsoft/dynwinrt"
+        ),
+        dynwinrt_codegen::codegen::winrt::javascript::lifetime::LIFETIME_MODULE_DTS
+    );
+}
+
+#[test]
+fn generated_runtime_subpath_emits_cjs_esm_dts_and_exports_entry() {
+    if !Path::new(WINDOWS_WINMD).exists() {
+        eprintln!("Skipping: Windows.winmd not found");
+        return;
+    }
+    let node = if Path::new(VS_NODE).exists() {
+        PathBuf::from(VS_NODE)
+    } else {
+        PathBuf::from("node")
+    };
+    let output = std::env::temp_dir().join(format!(
+        "dynwinrt-codegen-runtime-subpath-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&output);
+
+    let status = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args([
+            "generate",
+            "--namespace",
+            "Windows.Foundation",
+            "--class-name",
+            "Uri",
+            "--import-name",
+            "./mock-runtime.js",
+            "--output",
+        ])
+        .arg(&output)
+        .status()
+        .expect("spawn dynwinrt-codegen");
+    assert!(status.success());
+
+    let pkg: serde_json::Value =
+        serde_json::from_slice(&fs::read(output.join("package.json")).unwrap()).unwrap();
+    assert_eq!(
+        pkg["exports"]["./runtime"],
+        serde_json::json!({
+            "types": "./_runtime.d.ts",
+            "import": "./_runtime.mjs",
+            "require": "./_runtime.js"
+        })
+    );
+    assert!(output.join("_runtime.js").is_file());
+    assert!(output.join("_runtime.mjs").is_file());
+    assert!(output.join("_runtime.d.ts").is_file());
+
+    let index_dts = fs::read_to_string(output.join("index.d.ts")).unwrap();
+    assert!(
+        !index_dts.contains("_runtime.js"),
+        "root barrel must remain unchanged and not re-export ./runtime:\n{index_dts}"
+    );
+
+    // Verify both CJS require and ESM import of ./runtime resolve the configured runtime_import.
+    fs::write(
+        output.join("mock-runtime.js"),
+        "'use strict';\nmodule.exports.sameWinrtObject = () => true;\nmodule.exports.enterRoApartment = () => ({ dispose() {} });\n",
+    )
+    .unwrap();
+    let check_cjs = Command::new(&node)
+        .args([
+            "-e",
+            "const rt = require(process.argv[1]); if (typeof rt.sameWinrtObject !== 'function' || typeof rt.enterRoApartment !== 'function') process.exit(1);",
+        ])
+        .arg(output.join("_runtime.js"))
+        .output()
+        .expect("run CJS _runtime check");
+    assert!(
+        check_cjs.status.success(),
+        "CJS _runtime.js failed: {}",
+        String::from_utf8_lossy(&check_cjs.stderr)
+    );
+
+    let check_esm = Command::new(&node)
+        .args([
+            "--input-type=module",
+            "-e",
+            "import { pathToFileURL } from 'node:url'; const rt = await import(pathToFileURL(process.argv[1]).href); if (typeof rt.sameWinrtObject !== 'function' || typeof rt.enterRoApartment !== 'function') process.exit(1);",
+        ])
+        .arg(output.join("_runtime.mjs"))
+        .output()
+        .expect("run ESM _runtime check");
+    assert!(
+        check_esm.status.success(),
+        "ESM _runtime.mjs failed: {}",
+        String::from_utf8_lossy(&check_esm.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&output);
+}
+
+#[test]
+fn cli_rejects_self_reexporting_runtime_import_and_preserves_user_runtime_file() {
+    if !Path::new(WINDOWS_WINMD).exists() {
+        eprintln!("Skipping: Windows.winmd not found");
+        return;
+    }
+    let exe = env!("CARGO_BIN_EXE_dynwinrt-codegen");
+
+    // 1. `--import-name ./_runtime.js` fails closed before publishing any files.
+    let self_out = std::env::temp_dir().join(format!(
+        "dynwinrt-codegen-self-runtime-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&self_out);
+    let self_res = Command::new(exe)
+        .args([
+            "generate",
+            "--namespace",
+            "Windows.Foundation",
+            "--class-name",
+            "Uri",
+            "--import-name",
+            "./_runtime.js",
+            "--output",
+        ])
+        .arg(&self_out)
+        .output()
+        .expect("spawn dynwinrt-codegen self-reexport");
+    assert!(
+        !self_res.status.success(),
+        "self-reexporting --import-name ./_runtime.js must fail closed"
+    );
+    let self_stderr = String::from_utf8_lossy(&self_res.stderr);
+    assert!(
+        self_stderr.contains("self-reexports"),
+        "unexpected stderr: {self_stderr}"
+    );
+    assert!(
+        !self_out.join("_runtime.js").exists() && !self_out.join("package.json").exists(),
+        "failed self-reexport must not write partial output"
+    );
+    let _ = fs::remove_dir_all(&self_out);
+
+    // 2. Pre-existing user-authored _runtime.js is never overwritten.
+    let user_out = std::env::temp_dir().join(format!(
+        "dynwinrt-codegen-user-runtime-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&user_out);
+    fs::create_dir_all(&user_out).unwrap();
+    let user_js = "// user runtime helper\nmodule.exports = { keep: true };\n";
+    fs::write(user_out.join("_runtime.js"), user_js).unwrap();
+    let user_res = Command::new(exe)
+        .args([
+            "generate",
+            "--namespace",
+            "Windows.Foundation",
+            "--class-name",
+            "Uri",
+            "--output",
+        ])
+        .arg(&user_out)
+        .output()
+        .expect("spawn dynwinrt-codegen user _runtime.js");
+    assert!(
+        !user_res.status.success(),
+        "codegen must refuse to overwrite user-authored _runtime.js"
+    );
+    assert_eq!(
+        fs::read_to_string(user_out.join("_runtime.js")).unwrap(),
+        user_js
+    );
+    assert!(!user_out.join("_runtime.mjs").exists());
+    let _ = fs::remove_dir_all(&user_out);
+
+    // 3. Existing `--import-name ./runtime.js` workflow remains 100% supported and leaves user runtime.js intact.
+    let legacy_out = std::env::temp_dir().join(format!(
+        "dynwinrt-codegen-legacy-runtime-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&legacy_out);
+    fs::create_dir_all(&legacy_out).unwrap();
+    fs::write(legacy_out.join("runtime.js"), user_js).unwrap();
+    let legacy_res = Command::new(exe)
+        .args([
+            "generate",
+            "--namespace",
+            "Windows.Foundation",
+            "--class-name",
+            "Uri",
+            "--import-name",
+            "./runtime.js",
+            "--output",
+        ])
+        .arg(&legacy_out)
+        .output()
+        .expect("spawn dynwinrt-codegen legacy --import-name ./runtime.js");
+    assert!(
+        legacy_res.status.success(),
+        "legacy --import-name ./runtime.js must continue to succeed: {}",
+        String::from_utf8_lossy(&legacy_res.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(legacy_out.join("runtime.js")).unwrap(),
+        user_js
+    );
+    assert!(legacy_out.join("_runtime.js").is_file());
+    let _ = fs::remove_dir_all(&legacy_out);
+}
+
+#[test]
+fn live_winrt_runtime_subpath_tree_scopes_same_object_and_view_management_events() {
+    if !Path::new(WINDOWS_WINMD).exists() {
+        eprintln!("Skipping: Windows.winmd not found");
+        return;
+    }
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let js_pkg = workspace_root.join("bindings").join("js");
+    let require_runtime = std::env::var("DYNWINRT_REQUIRE_JS_RUNTIME")
+        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE"))
+        .unwrap_or(false);
+    if !js_pkg.join("dist").join("winrt.js").is_file() {
+        assert!(
+            !require_runtime,
+            "DYNWINRT_REQUIRE_JS_RUNTIME=1 but bindings/js/dist/winrt.js is missing"
+        );
+        eprintln!("Skipping live Node test: bindings/js/dist/winrt.js not built");
+        return;
+    }
+
+    let node = if Path::new(VS_NODE).exists() {
+        PathBuf::from(VS_NODE)
+    } else {
+        PathBuf::from("node")
+    };
+    let root = std::env::temp_dir().join(format!(
+        "dynwinrt-codegen-js-dx-live-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let bindings_dir = root.join("bindings");
+
+    for (ns, cls) in [
+        ("Windows.Foundation", "Uri"),
+        ("Windows.UI.ViewManagement", "AccessibilitySettings"),
+        ("Windows.UI.ViewManagement", "UISettings"),
+    ] {
+        let status = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args([
+                "generate",
+                "--namespace",
+                ns,
+                "--class-name",
+                cls,
+                "--output",
+            ])
+            .arg(&bindings_dir)
+            .status()
+            .expect("spawn dynwinrt-codegen");
+        assert!(status.success(), "codegen failed for {ns}.{cls}");
+    }
+
+    // Wire node_modules/@microsoft/dynwinrt -> built bindings/js and node_modules/@winapp/bindings -> generated bindings
+    let scope_dir = root.join("node_modules/@microsoft");
+    fs::create_dir_all(&scope_dir).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&js_pkg, scope_dir.join("dynwinrt")).unwrap();
+
+    let winapp_scope = root.join("node_modules/@winapp");
+    fs::create_dir_all(&winapp_scope).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&bindings_dir, winapp_scope.join("bindings")).unwrap();
+
+    fs::write(
+        root.join("package.json"),
+        r##"{
+  "name": "js-dx-live-consumer",
+  "private": true,
+  "imports": {
+    "#winapp/bindings": "@winapp/bindings",
+    "#winapp/bindings/runtime": "@winapp/bindings/runtime"
+  }
+}
+"##,
+    )
+    .unwrap();
+
+    let script = r##"
+'use strict';
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { Worker, isMainThread, workerData } = require('node:worker_threads');
+
+const ERROR_NOT_FOUND_HR = 0x80070490 | 0;
+
+async function exerciseWinRt(label, bindingsDir) {
+  const bindings = require(path.join(bindingsDir, 'index.js'));
+  const rtCjs = require('@winapp/bindings/runtime');
+  const rtEsm = await import('@winapp/bindings/runtime');
+  const rtDirectEsm = await import(pathToFileURL(path.join(bindingsDir, '_runtime.mjs')).href);
+
+  assert.equal(typeof rtCjs.sameWinrtObject, 'function');
+  assert.equal(typeof rtCjs.enterRoApartment, 'function');
+  assert.equal(typeof rtEsm.sameWinrtObject, 'function');
+  assert.equal(typeof rtEsm.enterRoApartment, 'function');
+  assert.equal(rtEsm.sameWinrtObject, rtCjs.sameWinrtObject);
+  assert.equal(rtDirectEsm.sameWinrtObject, rtCjs.sameWinrtObject);
+
+  const {
+    Uri,
+    IStringable,
+    IUriRuntimeClassWithAbsoluteCanonicalUri,
+    AccessibilitySettings,
+    UISettings,
+    createProjectedLifetimeScope,
+    projectAs,
+    releaseProjected,
+  } = bindings;
+
+  // 1. Tree-scoped child scopes + sameWinrtObject across real generated projections
+  const root = createProjectedLifetimeScope();
+  try {
+    const childA = root.createChildScope();
+    const childB = root.createChildScope();
+
+    const { uri1, uri1Stringable, uri1Canon } = childA.run(() => {
+      const uri1 = new Uri('https://example.com/path');
+      const uri1Stringable = projectAs(uri1, IStringable);
+      const uri1Canon = projectAs(uri1, IUriRuntimeClassWithAbsoluteCanonicalUri);
+      return { uri1, uri1Stringable, uri1Canon };
+    });
+    const uri2 = childB.run(() => new Uri('https://example.com/path'));
+
+    assert.equal(rtCjs.sameWinrtObject(uri1, uri1Stringable), true);
+    assert.equal(rtCjs.sameWinrtObject(uri1Stringable, uri1Canon), true);
+    assert.equal(rtCjs.sameWinrtObject(uri1, uri2), false);
+    assert.equal(rtCjs.sameWinrtObject(uri1, null), false);
+    assert.equal(rtCjs.sameWinrtObject(null, undefined), true);
+
+    // Disposing childA releases uri1 views while childB's uri2 remains live
+    childA.dispose();
+    assert.throws(() => rtCjs.sameWinrtObject(uri1, uri2), /released/i);
+    assert.equal(uri2.host, 'example.com');
+    assert.equal(rtCjs.sameWinrtObject(uri2, uri2), true);
+
+    // 2. AccessibilitySettings & UISettings TypedEventHandler<Class, Object> verification
+    const a11y = new AccessibilitySettings();
+    assert.equal(typeof a11y.highContrast, 'boolean');
+    assert.equal(typeof a11y.highContrastScheme, 'string');
+    let a11yErr = null;
+    try {
+      a11y.onHighContrastChanged(() => {});
+    } catch (err) {
+      a11yErr = err;
+    }
+    assert.ok(a11yErr, `[${label}] expected AccessibilitySettings.onHighContrastChanged to fail without CoreWindow`);
+    assert.equal(a11yErr.hresult, ERROR_NOT_FOUND_HR);
+
+    // UISettings.onColorValuesChanged shares the exact TypedEventHandler<Class, Object> ABI
+    const ui = new UISettings();
+    assert.equal(typeof ui.animationsEnabled, 'boolean');
+    const unsub1 = ui.onColorValuesChanged(() => {});
+    unsub1();
+    unsub1();
+    const unsub2 = ui.onColorValuesChanged(() => {});
+    ui.offColorValuesChanged(unsub2);
+    const unsubOnce = ui.onceColorValuesChanged(() => {});
+    unsubOnce();
+
+    // Explicit releaseProjected works cleanly alongside childB still owned by root
+    const extra = new Uri('https://example.org');
+    releaseProjected(extra);
+    assert.throws(() => rtCjs.sameWinrtObject(extra, null), /released/i);
+  } finally {
+    root.dispose();
+  }
+}
+
+if (isMainThread) {
+  const bindingsDir = process.argv[2];
+  (async () => {
+    // Verify consumer subpath import "#winapp/bindings/runtime" resolves via package.json exports["./runtime"]
+    const viaImportCjs = require('#winapp/bindings/runtime');
+    const viaImportEsm = await import('#winapp/bindings/runtime');
+    assert.equal(typeof viaImportCjs.sameWinrtObject, 'function');
+    assert.equal(viaImportEsm.sameWinrtObject, viaImportCjs.sameWinrtObject);
+
+    await exerciseWinRt('main-default', bindingsDir);
+
+    // Run full exercise inside an explicit STA worker (enterRoApartment(0))
+    await new Promise((resolve, reject) => {
+      const worker = new Worker(__filename, { workerData: { bindingsDir } });
+      worker.on('error', reject);
+      worker.on('exit', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`STA worker exited with code ${code}`));
+      });
+    });
+  })().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+} else {
+  const { bindingsDir } = workerData;
+  const rt = require('@winapp/bindings/runtime');
+  (async () => {
+    const apt = rt.enterRoApartment(0);
+    try {
+      await exerciseWinRt('sta-worker', bindingsDir);
+    } finally {
+      apt.dispose();
+    }
+  })().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
+"##;
+
+    let script_path = root.join("live_test.cjs");
+    fs::write(&script_path, script).unwrap();
+    let result = Command::new(&node)
+        .current_dir(&root)
+        .arg(&script_path)
+        .arg(&bindings_dir)
+        .output()
+        .expect("run live js-dx test");
+    let _ = fs::remove_dir_all(&root);
+    assert!(
+        result.status.success(),
+        "live js-dx test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
 }

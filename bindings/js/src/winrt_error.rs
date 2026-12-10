@@ -226,3 +226,18 @@ pub(crate) fn throw_windows_with_message(
     WinRtErrorPayload::from_windows_with_message(error, message),
   )
 }
+
+pub(crate) fn throw_type_error(env: Env, message: impl Into<String>) -> napi::Error {
+  let message = message.into();
+  let mut pending = false;
+  if unsafe { sys::napi_is_exception_pending(env.raw(), &mut pending) } == sys::Status::napi_ok
+    && pending
+  {
+    return napi::Error::new(napi::Status::PendingException, String::new());
+  }
+  if env.throw_type_error(&message, None).is_ok() {
+    napi::Error::new(napi::Status::PendingException, String::new())
+  } else {
+    napi::Error::new(napi::Status::InvalidArg, message)
+  }
+}

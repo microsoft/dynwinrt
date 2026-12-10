@@ -271,6 +271,69 @@ impl WinRTValue {
         }
     }
 
+    /// Compare two WinRT object (or null) values using canonical COM `IUnknown` identity.
+    ///
+    /// Both `Null` (or null `Object` pointers) return `Ok(true)`; one null and one live
+    /// object return `Ok(false)`. Two live objects are queried for `IID_IUnknown` and
+    /// their canonical `IUnknown*` addresses are compared. Non-object, non-null values
+    /// return `Err(Error::ExpectObjectTypeError)`.
+    pub fn same_object(&self, other: &Self) -> result::Result<bool> {
+        enum ObjectOperand<'a> {
+            Null,
+            Object(&'a IUnknown),
+            Async(&'a windows_future::IAsyncInfo),
+        }
+
+        fn classify(value: &WinRTValue) -> result::Result<ObjectOperand<'_>> {
+            match value {
+                WinRTValue::Null => Ok(ObjectOperand::Null),
+                WinRTValue::Object(obj) => {
+                    if obj.as_raw().is_null() {
+                        Ok(ObjectOperand::Null)
+                    } else {
+                        Ok(ObjectOperand::Object(obj))
+                    }
+                }
+                WinRTValue::Async(info) => {
+                    if info.info.as_raw().is_null() {
+                        Ok(ObjectOperand::Null)
+                    } else {
+                        Ok(ObjectOperand::Async(&info.info))
+                    }
+                }
+                _ => Err(result::Error::ExpectObjectTypeError(value.get_type_kind())),
+            }
+        }
+
+        fn query_canonical_unknown(operand: &ObjectOperand<'_>) -> result::Result<IUnknown> {
+            let mut ptr = std::ptr::null_mut();
+            let hr = match operand {
+                ObjectOperand::Object(obj) => unsafe { obj.query(&IUnknown::IID, &mut ptr) },
+                ObjectOperand::Async(info) => unsafe { info.query(&IUnknown::IID, &mut ptr) },
+                ObjectOperand::Null => unreachable!(),
+            };
+            hr.ok()?;
+            if ptr.is_null() {
+                return Err(result::Error::WindowsError(
+                    windows_core::Error::from_hresult(windows_core::HRESULT(0x80004003_u32 as i32)),
+                ));
+            }
+            Ok(unsafe { IUnknown::from_raw(ptr) })
+        }
+
+        let a = classify(self)?;
+        let b = classify(other)?;
+        match (&a, &b) {
+            (ObjectOperand::Null, ObjectOperand::Null) => Ok(true),
+            (ObjectOperand::Null, _) | (_, ObjectOperand::Null) => Ok(false),
+            _ => {
+                let unk_a = query_canonical_unknown(&a)?;
+                let unk_b = query_canonical_unknown(&b)?;
+                Ok(unk_a.as_raw() == unk_b.as_raw())
+            }
+        }
+    }
+
     pub fn get_type_kind(&self) -> TypeKind {
         match self {
             WinRTValue::Bool(_) => TypeKind::Bool,
@@ -377,5 +440,71 @@ impl WinRTValue {
             WinRTValue::Struct(data) => Some(data),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata_table::MetadataTable;
+    use windows::core::HSTRING;
+
+    fn create_test_uri(raw: &str) -> WinRTValue {
+        let table = MetadataTable::new();
+        let factory = WinRTValue::from_activation_factory(&HSTRING::from("Windows.Foundation.Uri"))
+            .expect("activate Uri factory");
+        let factory_iid = GUID::from_u128(0x44A9796F_723E_4FDF_A218_033E75B0C084);
+        let factory_iface = table
+            .register_interface("IUriRuntimeClassFactory", factory_iid)
+            .add_method(
+                "CreateUri",
+                crate::MethodSignature::new(&table)
+                    .add_in(table.hstring())
+                    .add_out(table.object()),
+            );
+        let cast_factory = factory.cast(&factory_iid).expect("cast Uri factory");
+        factory_iface
+            .method(6)
+            .expect("CreateUri method")
+            .invoke(
+                cast_factory.as_object().unwrap().as_raw(),
+                &[WinRTValue::HString(HSTRING::from(raw))],
+            )
+            .expect("CreateUri")
+            .into_iter()
+            .next()
+            .expect("Uri return value")
+    }
+
+    #[test]
+    fn same_object_handles_canonical_identity_nulls_and_non_objects() {
+        assert!(WinRTValue::Null.same_object(&WinRTValue::Null).unwrap());
+
+        let uri1 = create_test_uri("https://example.com/a");
+        let uri2 = create_test_uri("https://example.com/a");
+
+        // Distinct interface views of the same COM object have identical canonical IUnknown.
+        let iuri_iid = GUID::from_u128(0x9E365E57_48B2_4160_956F_C7385120BBFC);
+        let istringable_iid = GUID::from_u128(0x96369F54_8EB6_48F0_ABCE_C1B211E627C3);
+        let as_iuri = uri1.cast(&iuri_iid).expect("cast to IUriRuntimeClass");
+        let as_stringable = uri1.cast(&istringable_iid).expect("cast to IStringable");
+
+        assert!(uri1.same_object(&uri1).unwrap());
+        assert!(as_iuri.same_object(&as_stringable).unwrap());
+        assert!(uri1.same_object(&as_stringable).unwrap());
+        assert!(!uri1.same_object(&uri2).unwrap());
+        assert!(!as_iuri.same_object(&uri2).unwrap());
+
+        assert!(!uri1.same_object(&WinRTValue::Null).unwrap());
+        assert!(!WinRTValue::Null.same_object(&uri1).unwrap());
+
+        assert!(matches!(
+            WinRTValue::I32(1).same_object(&uri1),
+            Err(result::Error::ExpectObjectTypeError(TypeKind::I32))
+        ));
+        assert!(matches!(
+            WinRTValue::Null.same_object(&WinRTValue::HString(HSTRING::from("hi"))),
+            Err(result::Error::ExpectObjectTypeError(TypeKind::HString))
+        ));
     }
 }

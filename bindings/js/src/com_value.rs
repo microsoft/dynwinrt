@@ -416,6 +416,7 @@ impl DynWinRTValue {
       .then(|| std::sync::Arc::new(crate::async_promise::SharedJsAsyncState::new()));
     Self {
       winrt: value,
+      released: false,
       storage: None,
       com: ComValueState {
         inputs,
@@ -424,6 +425,10 @@ impl DynWinRTValue {
       async_state,
       memory_buffer_parent: None,
     }
+  }
+
+  pub(crate) fn is_released(&self) -> bool {
+    self.released
   }
 
   pub(crate) fn memory_buffer_parent(
@@ -582,6 +587,7 @@ impl DynWinRTValue {
     }
     self.release_native_pointer_output()?;
     self.winrt = dynwinrt::WinRTValue::Null;
+    self.released = true;
     self.storage = None;
     self.com.pointer.owner = None;
     self.com.pointer.provenance = PointerProvenance::None;
@@ -787,6 +793,7 @@ impl DynWinRTValue {
       .then(|| std::sync::Arc::new(crate::async_promise::SharedJsAsyncState::new()));
     Self {
       winrt: value,
+      released: false,
       storage: None,
       com: ComValueState {
         pointer: NativePointerState {
