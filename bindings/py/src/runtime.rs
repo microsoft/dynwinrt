@@ -442,6 +442,7 @@ fn native_apartment_diagnostic(message: &str) {
 
 thread_local! {
     static MANAGED_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static TOTAL_MANAGED_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
     static MANAGED_STA_EPOCH: Cell<u64> = const { Cell::new(0) };
     static NEXT_STA_EPOCH: Cell<u64> = const { Cell::new(1) };
     static MANUAL_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -484,6 +485,12 @@ impl Drop for NativeCallbackGuard {
     }
 }
 
+pub(crate) fn is_in_native_callback() -> bool {
+    NATIVE_CALLBACK_DEPTH
+        .try_with(|depth| depth.get() != 0)
+        .unwrap_or(false)
+}
+
 struct PendingRetryGuard;
 
 impl PendingRetryGuard {
@@ -518,7 +525,7 @@ fn check_reentrant_uninitialize(operation: &str) -> PyResult<()> {
             ))
         })?;
     let final_apartment = if callback_active {
-        MANAGED_APARTMENT_DEPTH
+        TOTAL_MANAGED_APARTMENT_DEPTH
             .try_with(|depth| depth.get() <= 1)
             .map_err(|_| {
                 PyRuntimeError::new_err(
@@ -643,7 +650,7 @@ unsafe extern "system" {
     ) -> windows::core::HRESULT;
 }
 
-fn current_apartment_category() -> ApartmentCategory {
+pub(crate) fn current_apartment_category() -> ApartmentCategory {
     let mut apartment_type = APTTYPE::default();
     let mut qualifier = APTTYPEQUALIFIER::default();
     // Inspect the raw HRESULT directly instead of using windows' CoGetApartmentType().ok(),
@@ -693,8 +700,8 @@ fn thread_is_already_sta() -> bool {
     current_apartment_category() == ApartmentCategory::Sta
 }
 
-fn current_managed_sta_epoch() -> u64 {
-    MANAGED_APARTMENT_DEPTH
+pub(crate) fn current_managed_sta_epoch() -> u64 {
+    TOTAL_MANAGED_APARTMENT_DEPTH
         .try_with(|depth| {
             if depth.get() > 0 {
                 MANAGED_STA_EPOCH.get()
@@ -703,6 +710,41 @@ fn current_managed_sta_epoch() -> u64 {
             }
         })
         .unwrap_or(0)
+}
+
+pub(crate) fn total_managed_apartment_depth() -> usize {
+    TOTAL_MANAGED_APARTMENT_DEPTH
+        .try_with(Cell::get)
+        .unwrap_or(0)
+}
+
+pub(crate) fn record_shared_apartment_enter(is_sta: bool, was_already_sta: bool) {
+    let _ = TOTAL_MANAGED_APARTMENT_DEPTH.try_with(|total| {
+        let current = total.get();
+        if current == 0 {
+            if is_sta && !was_already_sta {
+                let epoch = NEXT_STA_EPOCH.get();
+                NEXT_STA_EPOCH.set(epoch.checked_add(1).unwrap_or(1));
+                MANAGED_STA_EPOCH.set(epoch);
+            } else {
+                MANAGED_STA_EPOCH.set(0);
+            }
+        }
+        total.set(current + 1);
+    });
+}
+
+pub(crate) fn record_shared_apartment_leave() {
+    let _ = TOTAL_MANAGED_APARTMENT_DEPTH.try_with(|total| {
+        let current = total.get();
+        if current > 0 {
+            let next = current - 1;
+            total.set(next);
+            if next == 0 {
+                MANAGED_STA_EPOCH.set(0);
+            }
+        }
+    });
 }
 
 pub(crate) fn current_native_owner_thread(owns_com: bool) -> Option<NativeOwner> {
@@ -812,18 +854,9 @@ fn enter_managed_apartment(apartment_type: i32) -> PyResult<()> {
     // external or outer STA (where RoInitialize returns S_FALSE).
     let was_already_sta = init_type == RO_INIT_SINGLETHREADED && thread_is_already_sta();
     unsafe { RoInitialize(init_type) }.map_err(map_windows_error)?;
+    record_shared_apartment_enter(init_type == RO_INIT_SINGLETHREADED, was_already_sta);
     MANAGED_APARTMENT_DEPTH.with(|depth| {
-        let current = depth.get();
-        if current == 0 {
-            if init_type == RO_INIT_SINGLETHREADED && !was_already_sta {
-                let epoch = NEXT_STA_EPOCH.get();
-                NEXT_STA_EPOCH.set(epoch.checked_add(1).unwrap_or(1));
-                MANAGED_STA_EPOCH.set(epoch);
-            } else {
-                MANAGED_STA_EPOCH.set(0);
-            }
-        }
-        depth.set(current + 1);
+        depth.set(depth.get() + 1);
     });
     Ok(())
 }
@@ -839,37 +872,56 @@ fn leave_managed_apartment_with_drain(
             "no successful dynwinrt RoInitialize call remains on this thread",
         ));
     }
-    if depth == 1 {
+    if total_managed_apartment_depth() == 1 {
         drain()?;
     }
     // Releasing an owner can run Python finalizers that successfully initialize again.
     MANAGED_APARTMENT_DEPTH.with(|state| {
-        let next = state.get() - 1;
-        state.set(next);
-        if next == 0 {
-            MANAGED_STA_EPOCH.set(0);
-        }
+        state.set(state.get() - 1);
     });
+    record_shared_apartment_leave();
     unsafe { windows::Win32::System::WinRT::RoUninitialize() };
     Ok(())
 }
 
-fn drain_apartment_owners(py: Python<'_>) -> PyResult<()> {
+fn drain_winrt_apartment_owners(py: Python<'_>) -> PyResult<bool> {
     let owner = NativeOwner::current();
-    crate::async_runtime::drain_pending_cancelled_for_owner(
+    let drained_before = crate::async_runtime::drain_pending_cancelled_for_owner(
         py,
         owner,
         crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT,
     )?;
-    py.import("dynwinrt.dynwinrt")?
+    let drained_registry = py
+        .import("dynwinrt.dynwinrt")?
         .getattr("_dynwinrt_drain_apartment_owners")?
-        .call0()?;
-    crate::async_runtime::drain_pending_cancelled_for_owner(
+        .call0()?
+        .is_truthy()?;
+    let drained_after = crate::async_runtime::drain_pending_cancelled_for_owner(
         py,
         owner,
         crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT,
     )?;
-    Ok(())
+    Ok(drained_before || drained_registry || drained_after)
+}
+
+/// Quiescent fixed-point final teardown across both Classic COM and WinRT
+/// apartment registries so objects spawned in one registry while draining the
+/// other are also drained before `CoUninitialize()` / `RoUninitialize()`.
+pub(crate) fn drain_all_shared_apartment_owners(py: Python<'_>) -> PyResult<()> {
+    for _ in 0..1024 {
+        let drained_com = crate::com::drain_all_com_apartment_state(py)?;
+        let drained_winrt = drain_winrt_apartment_owners(py)?;
+        if !drained_com && !drained_winrt {
+            return Ok(());
+        }
+    }
+    Err(PyRuntimeError::new_err(
+        "COM apartment cleanup did not settle across Classic COM and WinRT registries; retry on the owner thread.",
+    ))
+}
+
+fn drain_apartment_owners(py: Python<'_>) -> PyResult<()> {
+    drain_all_shared_apartment_owners(py)
 }
 
 fn leave_managed_apartment(py: Python<'_>, operation: &str) -> PyResult<()> {
@@ -891,6 +943,7 @@ pub(crate) fn test_ro_uninitialize_with_cancelled_drain(py: Python<'_>) -> PyRes
             NativeOwner::current(),
             std::time::Duration::from_millis(50),
         )
+        .map(|_| ())
     });
     if result.is_err() {
         MANUAL_APARTMENT_DEPTH.with(|state| state.set(state.get() + 1));
@@ -1508,7 +1561,7 @@ pub fn retry_pending_apartment_close(py: Python<'_>) -> PyResult<()> {
 
 #[pyfunction]
 pub(crate) fn _managed_apartment_depth() -> usize {
-    managed_apartment_depth()
+    total_managed_apartment_depth()
 }
 
 // ======================================================================
@@ -2098,6 +2151,11 @@ unsafe impl SameThreadNative for &dynwinrt::WinRTValue {}
 unsafe impl SameThreadNative for Vec<dynwinrt::WinRTValue> {}
 unsafe impl SameThreadNative for &[dynwinrt::WinRTValue] {}
 unsafe impl SameThreadNative for &[(dynwinrt::WinRTValue, dynwinrt::WinRTValue)] {}
+unsafe impl SameThreadNative for dynwinrt::com::Value {}
+unsafe impl SameThreadNative for &[dynwinrt::com::Value] {}
+unsafe impl SameThreadNative for dynwinrt::com::PointerOutputKind {}
+unsafe impl SameThreadNative for Vec<(dynwinrt::com::Value, dynwinrt::com::PointerOutputKind)> {}
+unsafe impl SameThreadNative for &dynwinrt::com::MethodHandle {}
 unsafe impl SameThreadNative for dynwinrt::ArrayData {}
 unsafe impl SameThreadNative for &dynwinrt::ArrayData {}
 unsafe impl SameThreadNative for dynwinrt::ValueTypeData {}
@@ -3591,7 +3649,8 @@ fn delegate_helper<'py>(
 }
 
 pub(crate) fn track_native_owner(py: Python<'_>, owner: Py<PyAny>) -> PyResult<()> {
-    if managed_apartment_depth() == 0 && ACTIVE_PROJECTED_SCOPES.load(Ordering::Acquire) == 0 {
+    if total_managed_apartment_depth() == 0 && ACTIVE_PROJECTED_SCOPES.load(Ordering::Acquire) == 0
+    {
         return Ok(());
     }
     if let Some(track) = TRACK_NATIVE.get(py) {
@@ -3695,7 +3754,7 @@ pub(crate) fn callback_native_argument(
         let is_agile =
             detach_native(py, &value, native_value_is_agile_core).map_err(map_dynwinrt_error)?;
         let output = Py::new(py, DynWinRTValue::new_managed(value, is_agile))?;
-        if !is_agile && managed_apartment_depth() > 0 {
+        if !is_agile && total_managed_apartment_depth() > 0 {
             let track = TRACK_APARTMENT_CALLBACK_COPY.get(py).ok_or_else(|| {
                 PyRuntimeError::new_err("native callback lifetime tracker is missing")
             })?;
@@ -4166,6 +4225,24 @@ impl DynWinRTValue {
             _ => Err(PyRuntimeError::new_err(format!(
                 "Cannot convert {:?} to number",
                 value.get_type_kind()
+            ))),
+        }
+    }
+
+    /// Extract an owned `+1` `IUnknown` from a live COM-object `DynWinRTValue`
+    /// with full apartment/thread checks (Rust-internal WinRT↔COM bridge).
+    pub(crate) fn extract_com_iunknown(&self, operation: &str) -> PyResult<IUnknown> {
+        let value_arc = self.snapshot_live_arc()?;
+        match &*value_arc {
+            dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => {
+                Ok(object.clone())
+            }
+            dynwinrt::WinRTValue::Async(info) => {
+                info.info.cast::<IUnknown>().map_err(map_windows_error)
+            }
+            other => Err(PyTypeError::new_err(format!(
+                "{operation} requires a live COM object DynWinRTValue, got {}",
+                value_kind(other)
             ))),
         }
     }

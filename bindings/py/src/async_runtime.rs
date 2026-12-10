@@ -365,11 +365,12 @@ fn drain_cancelled_entries(
 
 /// Drain all cancelled native async operations owned by `owner` before
 /// closing its final managed `RoApartment` / `ro_uninitialize`.
+/// Returns `Ok(true)` if any pending cancelled entries were found and drained.
 pub(crate) fn drain_pending_cancelled_for_owner(
     py: Python<'_>,
     owner: NativeOwner,
     timeout: Duration,
-) -> PyResult<()> {
+) -> PyResult<bool> {
     let entries: Vec<PendingCancelledEntry> = {
         let mut pending = PENDING_CANCELLED_OPS
             .lock()
@@ -381,7 +382,9 @@ pub(crate) fn drain_pending_cancelled_for_owner(
             .cloned()
             .collect()
     };
-    drain_cancelled_entries(py, entries, ReleaseTarget::Apartment, timeout)
+    let had_entries = !entries.is_empty();
+    drain_cancelled_entries(py, entries, ReleaseTarget::Apartment, timeout)?;
+    Ok(had_entries)
 }
 
 /// Drain cancelled native async operations tracked by one `ProjectedLifetimeScope`.
