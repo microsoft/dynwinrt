@@ -1472,12 +1472,19 @@ class ReleasePipelineTests(unittest.TestCase):
                         self.assertEqual(q_creds["registries"]["other-feed"]["token"], "other-feed-token")
                         self.assertEqual(q_creds["registries"]["dynwinrt-cargo"]["token"], expected_auth)
 
-                # 4. Unsupported inline/dotted forms or unparseable headers fail closed without modifying files
+                # 4. Unsupported inline/dotted/multiline forms, malformed assignments/headers, or conflicting
+                #    array-of-tables headers fail closed without modifying files
                 for bad_toml_case, bad_toml in (
                     ("inline-registries", 'registries = { dynwinrt-cargo = { token = "old" } }\n'),
                     ("registries-inline-entry", '[registries]\ndynwinrt-cargo = { token = "old" }\n'),
                     ("top-level-dotted", 'registries.dynwinrt-cargo.token = "old"\n'),
                     ("malformed-header", '[registries."unclosed]\ntoken = "old"\n'),
+                    (
+                        "multiline-string-in-other-feed",
+                        '[registries.other-feed]\ntoken = """first\n[registries.dynwinrt-cargo]\nkeep me\n"""\n',
+                    ),
+                    ("unterminated-string-in-registry", '[registry]\ntoken = "unterminated\n'),
+                    ("array-of-tables-target", '[[registries.dynwinrt-cargo]]\ntoken = "old"\n'),
                 ):
                     with self.subTest(unsupported_creds=bad_toml_case):
                         u_home = root / f"unsupported-home-{bad_toml_case}"

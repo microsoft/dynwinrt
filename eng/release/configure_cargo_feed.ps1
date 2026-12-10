@@ -179,6 +179,159 @@ function Parse-TomlKeyPath {
     }
 }
 
+function Read-TomlSingleLineScalar {
+    param(
+        [Parameter(Mandatory = $true)][string]$Line,
+        [Parameter(Mandatory = $true)][int]$StartIndex
+    )
+
+    $index = $StartIndex
+    $length = $Line.Length
+    while ($index -lt $length -and ($Line[$index] -eq ' ' -or $Line[$index] -eq "`t")) {
+        $index++
+    }
+    if ($index -ge $length) {
+        return -1
+    }
+
+    $ch = $Line[$index]
+    if ($ch -eq '"') {
+        if ($index + 2 -lt $length -and $Line.Substring($index, 3) -ceq '"""') {
+            return -1
+        }
+        $index++
+        while ($index -lt $length) {
+            $c = $Line[$index]
+            $index++
+            if ($c -eq '"') {
+                return $index
+            }
+            if ($c -eq '\') {
+                if ($index -ge $length) { return -1 }
+                $esc = $Line[$index]
+                $index++
+                switch -CaseSensitive ($esc) {
+                    { $_ -cin @('b', 't', 'n', 'f', 'r', '"', '\') } { }
+                    'u' {
+                        if ($index + 4 -gt $length) { return -1 }
+                        $hex = $Line.Substring($index, 4)
+                        if ($hex -notmatch '^[0-9A-Fa-f]{4}$') { return -1 }
+                        $cp = [Convert]::ToInt32($hex, 16)
+                        if ($cp -ge 0xD800 -and $cp -le 0xDFFF) { return -1 }
+                        $index += 4
+                    }
+                    'U' {
+                        if ($index + 8 -gt $length) { return -1 }
+                        $hex = $Line.Substring($index, 8)
+                        if ($hex -notmatch '^[0-9A-Fa-f]{8}$') { return -1 }
+                        $cp = [Convert]::ToInt32($hex, 16)
+                        if ($cp -lt 0 -or $cp -gt 0x10FFFF -or ($cp -ge 0xD800 -and $cp -le 0xDFFF)) { return -1 }
+                        $index += 8
+                    }
+                    default { return -1 }
+                }
+            } elseif (([int]$c -lt 0x20 -and [int]$c -ne 0x09) -or [int]$c -eq 0x7F) {
+                return -1
+            }
+        }
+        return -1
+    }
+
+    if ($ch -eq "'") {
+        if ($index + 2 -lt $length -and $Line.Substring($index, 3) -ceq "'''") {
+            return -1
+        }
+        $index++
+        while ($index -lt $length) {
+            $c = $Line[$index]
+            $index++
+            if ($c -eq "'") {
+                return $index
+            }
+            if (([int]$c -lt 0x20 -and [int]$c -ne 0x09) -or [int]$c -eq 0x7F) {
+                return -1
+            }
+        }
+        return -1
+    }
+
+    $tokenStart = $index
+    while ($index -lt $length -and $Line[$index] -notin @(' ', "`t", ',', ']', '#')) {
+        $index++
+    }
+    if ($index -eq $tokenStart) {
+        return -1
+    }
+    $raw = $Line.Substring($tokenStart, $index - $tokenStart)
+    if ($raw -ceq 'true' -or $raw -ceq 'false' -or
+        $raw -cmatch '^[+-]?(?:0|[1-9](?:_?[0-9])*)$' -or
+        $raw -cmatch '^0(?:x[0-9A-Fa-f](?:_?[0-9A-Fa-f])*|o[0-7](?:_?[0-7])*|b[01](?:_?[01])*)$' -or
+        $raw -cmatch '^[+-]?(?:0|[1-9](?:_?[0-9])*)(?:\.[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9](?:_?[0-9])*)?|[eE][+-]?[0-9](?:_?[0-9])*)$') {
+        return $index
+    }
+    return -1
+}
+
+function Test-TomlSingleLineValue {
+    param(
+        [Parameter(Mandatory = $true)][string]$Line,
+        [Parameter(Mandatory = $true)][int]$StartIndex
+    )
+
+    $index = $StartIndex
+    $length = $Line.Length
+    while ($index -lt $length -and ($Line[$index] -eq ' ' -or $Line[$index] -eq "`t")) {
+        $index++
+    }
+    if ($index -ge $length) {
+        return $false
+    }
+
+    if ($Line[$index] -eq '[') {
+        $index++
+        while ($true) {
+            while ($index -lt $length -and ($Line[$index] -eq ' ' -or $Line[$index] -eq "`t")) {
+                $index++
+            }
+            if ($index -ge $length) {
+                return $false
+            }
+            if ($Line[$index] -eq ']') {
+                $index++
+                break
+            }
+            $next = Read-TomlSingleLineScalar -Line $Line -StartIndex $index
+            if ($next -lt 0) {
+                return $false
+            }
+            $index = $next
+            while ($index -lt $length -and ($Line[$index] -eq ' ' -or $Line[$index] -eq "`t")) {
+                $index++
+            }
+            if ($index -lt $length -and $Line[$index] -eq ',') {
+                $index++
+                continue
+            }
+            if ($index -lt $length -and $Line[$index] -eq ']') {
+                $index++
+                break
+            }
+            return $false
+        }
+    } else {
+        $next = Read-TomlSingleLineScalar -Line $Line -StartIndex $index
+        if ($next -lt 0) {
+            return $false
+        }
+        $index = $next
+    }
+
+    while ($index -lt $length -and ($Line[$index] -eq ' ' -or $Line[$index] -eq "`t")) {
+        $index++
+    }
+    return ($index -eq $length -or $Line[$index] -eq '#')
+}
+
 $feedUrl = "sparse+https://pkgs.dev.azure.com/microsoft/pde-oss/_packaging/dynwinrt-cargo/Cargo/index/"
 $utf8NoBom = [Text.UTF8Encoding]::new($false)
 
@@ -237,19 +390,12 @@ if (Test-Path -LiteralPath $credsPath -PathType Leaf) {
             continue
         }
 
-        if ($skipSection) {
-            if ($trimmed.Contains('"""') -or $trimmed.Contains("'''")) {
-                throw "Unsupported multiline string inside [registries.dynwinrt-cargo] at ${credsPath}:${lineNumber}; refusing to modify credentials.toml"
-            }
-            continue
+        $parsedKey = Parse-TomlKeyPath -Line $trimmed -StartIndex 0 -StopToken '='
+        if ($null -eq $parsedKey -or -not (Test-TomlSingleLineValue -Line $trimmed -StartIndex $parsedKey.NextIndex)) {
+            throw "Unsupported or malformed TOML assignment at ${credsPath}:${lineNumber}; refusing to modify credentials.toml"
         }
 
-        $parsedKey = Parse-TomlKeyPath -Line $trimmed -StartIndex 0 -StopToken '='
-        if ($null -eq $parsedKey) {
-            if ($currentSection.Count -eq 0 -or ($currentSection.Count -eq 1 -and $currentSection[0] -ceq 'registries')) {
-                throw "Unsupported TOML syntax in root/[registries] scope at ${credsPath}:${lineNumber}; refusing to modify credentials.toml"
-            }
-            $keptLines.Add($line)
+        if ($skipSection) {
             continue
         }
 
