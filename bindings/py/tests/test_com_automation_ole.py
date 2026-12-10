@@ -16,6 +16,8 @@ import ctypes
 import gc
 import json
 import struct
+import subprocess
+import sys
 import threading
 import uuid
 from collections.abc import Sequence
@@ -2240,3 +2242,137 @@ def test_cross_thread_safearray_and_variant_dispatch_fails_closed_while_same_thr
             assert ref["count"] == 0
 
     _run_in_thread(worker)
+
+
+def test_non_com_automation_containers_roundtrip_without_com_or_sta_drain_and_eq_not_implemented():
+    """Verify non-COM container round-trips work without COM initialization, do not
+    bind/drain on STA exit, and __eq__ returns NotImplemented for mismatched types."""
+    # Part 1: Fresh subprocess with strictly uninitialized COM (CoGetApartmentType == CO_E_NOTINITIALIZED)
+    script = """
+import ctypes
+from dynwinrt.com import (
+    DynComDispatchParams,
+    DynComSafeArray,
+    DynComVariant,
+)
+
+CO_E_NOTINITIALIZED = -2147221008  # 0x800401F0
+ole32 = ctypes.WinDLL("ole32")
+ole32.CoGetApartmentType.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+ole32.CoGetApartmentType.restype = ctypes.c_long
+
+apt_type = ctypes.c_int()
+apt_qual = ctypes.c_int()
+assert ole32.CoGetApartmentType(ctypes.byref(apt_type), ctypes.byref(apt_qual)) == CO_E_NOTINITIALIZED
+
+# Repro 1: DynComDispatchParams([DynComVariant.from_unknown(None)]).arguments()
+with DynComVariant.from_unknown(None) as v_unk_none, DynComVariant.from_dispatch(None) as v_disp_none:
+    with DynComDispatchParams([v_unk_none, v_disp_none]) as dp:
+        args = dp.arguments()
+        assert len(args) == 2
+        with args[0], args[1]:
+            assert args[0].kind == "unknown" and args[0].to_interface() is None
+            assert args[1].kind == "dispatch" and args[1].to_interface() is None
+
+# Repro 2: DynComVariant.from_safe_array(DynComSafeArray.from_variant([DynComVariant.from_i32(7)])).to_safe_array()
+with DynComVariant.from_i32(7) as v7:
+    with DynComSafeArray.from_variant([v7]) as sa_v:
+        with DynComVariant.from_safe_array(sa_v) as v_sa:
+            with v_sa.to_safe_array() as sa2:
+                vs = sa2.to_variants()
+                assert len(vs) == 1
+                with vs[0]:
+                    assert vs[0].to_int() == 7
+
+# Repro 3: DynComSafeArray.from_variant([DynComVariant.from_unknown(None)]).to_variants() / .to_list()
+with DynComVariant.from_unknown(None) as v_none:
+    with DynComSafeArray.from_variant([v_none]) as sa_v:
+        vs = sa_v.to_variants()
+        assert len(vs) == 1
+        with vs[0]:
+            assert vs[0].to_interface() is None
+        lst = sa_v.to_list()
+        assert len(lst) == 1
+        with lst[0]:
+            assert lst[0].to_interface() is None
+
+# Repro 4: DynComVariant.from_safe_array(DynComSafeArray.from_unknown([None])).to_safe_array()
+with DynComSafeArray.from_unknown([None]) as sa_unk:
+    with DynComVariant.from_safe_array(sa_unk) as v_sa_unk:
+        with v_sa_unk.to_safe_array() as sa_unk2:
+            assert sa_unk2.to_interfaces() == [None]
+            assert sa_unk2.to_list() == [None]
+
+assert ole32.CoGetApartmentType(ctypes.byref(apt_type), ctypes.byref(apt_qual)) == CO_E_NOTINITIALIZED
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"uninitialized-COM repro subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+    # Part 2: Inside an STA ComApartment, non-COM extracted containers must NOT bind
+    # to the STA, must NOT drain on ComApartment.__exit__, and must remain readable
+    # from another thread!
+    def sta_worker() -> None:
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            with DynComVariant.from_i32(7) as v7:
+                with DynComSafeArray.from_variant([v7]) as sa1:
+                    with DynComVariant.from_safe_array(sa1) as var_sa:
+                        sa2 = var_sa.to_safe_array()
+            with DynComVariant.from_unknown(None) as v_none:
+                with DynComDispatchParams([v_none]) as dp:
+                    dp_args = dp.arguments()
+                with DynComSafeArray.from_variant([v_none]) as sa_v_none:
+                    sa_v_none_items = sa_v_none.to_variants()
+            with DynComSafeArray.from_unknown([None]) as sa_unk_none:
+                with DynComVariant.from_safe_array(sa_unk_none) as var_unk_sa:
+                    sa_unk2 = var_unk_sa.to_safe_array()
+
+        assert sa2.is_released is False
+        assert dp_args[0].is_released is False
+        assert sa_v_none_items[0].is_released is False
+        assert sa_unk2.is_released is False
+
+        def read_other_thread() -> tuple[int, Any, Any, list[Any]]:
+            vs = sa2.to_variants()
+            try:
+                val = vs[0].to_int()
+            finally:
+                for item in vs:
+                    item.release()
+            return (
+                val,
+                dp_args[0].to_interface(),
+                sa_v_none_items[0].to_interface(),
+                sa_unk2.to_interfaces(),
+            )
+
+        assert _run_in_thread(read_other_thread) == (7, None, None, [None])
+        sa2.release()
+        dp_args[0].release()
+        sa_v_none_items[0].release()
+        sa_unk2.release()
+
+    _run_in_thread(sta_worker)
+
+    # Part 3: __eq__ returns NotImplemented for mismatched types so Python can
+    # delegate to the right-hand operand's __eq__.
+    class AlwaysEqual:
+        def __eq__(self, other: object) -> bool:
+            return True
+
+    bound = DynComSafeArrayBound(0, 4)
+    assert bound.__eq__(123) is NotImplemented
+    assert (bound == 123) is False
+    assert (bound != 123) is True
+    assert (bound == AlwaysEqual()) is True
+
+    with DynComFormatEtc.hglobal(1) as fmt:
+        assert fmt.__eq__(123) is NotImplemented
+        assert (fmt == 123) is False
+        assert (fmt != 123) is True
+        assert (fmt == AlwaysEqual()) is True

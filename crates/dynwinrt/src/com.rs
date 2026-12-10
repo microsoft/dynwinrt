@@ -2084,43 +2084,13 @@ impl ComBufferValue {
     pub fn may_hold_com_interfaces(&self) -> bool {
         match &self.storage {
             ComBufferStorage::InterfaceArray { values, .. } => !values.is_empty(),
-            ComBufferStorage::OwnedCom { values } => !values.is_empty(),
+            ComBufferStorage::OwnedCom { values } => {
+                values.iter().any(|v| !matches!(v, WinRTValue::Null))
+            }
             ComBufferStorage::VariantArray { values }
-            | ComBufferStorage::OwnedVariants { values } => values.iter().any(|v| {
-                !matches!(
-                    v.variant_type(),
-                    Ok(VariantType::Empty
-                        | VariantType::Null
-                        | VariantType::I8
-                        | VariantType::U8
-                        | VariantType::I16
-                        | VariantType::U16
-                        | VariantType::I32
-                        | VariantType::U32
-                        | VariantType::Int
-                        | VariantType::UInt
-                        | VariantType::I64
-                        | VariantType::U64
-                        | VariantType::F32
-                        | VariantType::F64
-                        | VariantType::Bool
-                        | VariantType::Bstr)
-                        | Ok(VariantType::SafeArray(
-                            SafeArrayElementType::I8
-                                | SafeArrayElementType::U8
-                                | SafeArrayElementType::I16
-                                | SafeArrayElementType::U16
-                                | SafeArrayElementType::I32
-                                | SafeArrayElementType::U32
-                                | SafeArrayElementType::I64
-                                | SafeArrayElementType::U64
-                                | SafeArrayElementType::F32
-                                | SafeArrayElementType::F64
-                                | SafeArrayElementType::Bool
-                                | SafeArrayElementType::Bstr
-                        ))
-                )
-            }),
+            | ComBufferStorage::OwnedVariants { values } => {
+                values.iter().any(VariantValue::may_hold_com_interfaces)
+            }
             _ => false,
         }
     }

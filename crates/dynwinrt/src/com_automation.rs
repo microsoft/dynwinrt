@@ -564,6 +564,19 @@ impl VariantValue {
         unsafe { self.record().vt.0 }
     }
 
+    /// Zero-callback ABI-only check indicating whether this `VARIANT` may hold
+    /// COM interface pointers. Never invokes `AddRef`, `QueryInterface`,
+    /// `Release`, `VariantCopy`, or `SafeArrayLock`/`SafeArrayAccessData`.
+    ///
+    /// Fails closed (`true`) if the internal access lock cannot be acquired or
+    /// if the `VARTYPE` or `SAFEARRAY` header is unsupported.
+    pub fn may_hold_com_interfaces(&self) -> bool {
+        let Ok(_access) = self.inner.access_lock.lock() else {
+            return true;
+        };
+        raw_variant_may_hold_com_interfaces(unsafe { &*self.raw() })
+    }
+
     pub fn data(&self) -> result::Result<VariantData> {
         let _access = self.inner.access_lock.lock()?;
         let typ = self.variant_type()?;
@@ -861,49 +874,19 @@ impl DispatchParamsValue {
         self.inner.arguments.len()
     }
 
-    /// ABI-only VARTYPE tag inspection (O(n) in top-level argument count; zero
-    /// native calls and no recursive inspection) indicating whether any
+    /// ABI-only VARTYPE/pointer inspection (O(n) in top-level argument count;
+    /// zero native calls and no recursive inspection) indicating whether any
     /// contained argument may hold a COM interface pointer.
+    ///
+    /// Fails closed (`true`) if the internal access lock cannot be acquired.
     pub fn may_hold_com_interfaces(&self) -> bool {
-        self.inner.arguments.iter().any(|raw| {
-            let record = unsafe {
-                &*((&raw.Anonymous.Anonymous as *const ManuallyDrop<VARIANT_0_0>)
-                    .cast::<VARIANT_0_0>())
-            };
-            !matches!(
-                variant_type(record.vt.0),
-                Ok(VariantType::Empty
-                    | VariantType::Null
-                    | VariantType::I8
-                    | VariantType::U8
-                    | VariantType::I16
-                    | VariantType::U16
-                    | VariantType::I32
-                    | VariantType::U32
-                    | VariantType::Int
-                    | VariantType::UInt
-                    | VariantType::I64
-                    | VariantType::U64
-                    | VariantType::F32
-                    | VariantType::F64
-                    | VariantType::Bool
-                    | VariantType::Bstr)
-                    | Ok(VariantType::SafeArray(
-                        SafeArrayElementType::I8
-                            | SafeArrayElementType::U8
-                            | SafeArrayElementType::I16
-                            | SafeArrayElementType::U16
-                            | SafeArrayElementType::I32
-                            | SafeArrayElementType::U32
-                            | SafeArrayElementType::I64
-                            | SafeArrayElementType::U64
-                            | SafeArrayElementType::F32
-                            | SafeArrayElementType::F64
-                            | SafeArrayElementType::Bool
-                            | SafeArrayElementType::Bstr
-                    ))
-            )
-        })
+        let Ok(_access) = self.inner.access_lock.lock() else {
+            return true;
+        };
+        self.inner
+            .arguments
+            .iter()
+            .any(raw_variant_may_hold_com_interfaces)
     }
 
     #[doc(hidden)]
@@ -1071,6 +1054,92 @@ fn drop_excep_bstr(value: &mut ManuallyDrop<BSTR>) {
     let owned = unsafe { ManuallyDrop::take(value) };
     *value = ManuallyDrop::new(BSTR::new());
     drop(owned);
+}
+
+fn raw_safe_array_is_empty(parray: *mut SAFEARRAY) -> Option<bool> {
+    if parray.is_null() {
+        return Some(true);
+    }
+    let c_dims = unsafe { (*parray).cDims } as usize;
+    if c_dims == 0 {
+        return Some(true);
+    }
+    if c_dims > MAX_SAFEARRAY_RANK {
+        return None;
+    }
+    let bounds_offset = std::mem::offset_of!(SAFEARRAY, rgsabound);
+    let bounds_ptr = unsafe {
+        parray
+            .cast::<u8>()
+            .add(bounds_offset)
+            .cast::<SAFEARRAYBOUND>()
+    };
+    for dim in 0..c_dims {
+        if unsafe { (*bounds_ptr.add(dim)).cElements } == 0 {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Zero-callback ABI-only inspection of a raw `VARIANT` indicating whether it
+/// may hold COM interface pointers. Never calls `AddRef`, `QueryInterface`,
+/// `Release`, `VariantCopy`, or `SafeArrayAccessData`/`SafeArrayLock`.
+///
+/// Fails closed (`true`) on unknown/unsupported `VARTYPE`s or invalid array
+/// headers.
+fn raw_variant_may_hold_com_interfaces(raw: &VARIANT) -> bool {
+    let record = unsafe {
+        &*((&raw.Anonymous.Anonymous as *const ManuallyDrop<VARIANT_0_0>).cast::<VARIANT_0_0>())
+    };
+    match variant_type(record.vt.0) {
+        Ok(
+            VariantType::Empty
+            | VariantType::Null
+            | VariantType::I8
+            | VariantType::U8
+            | VariantType::I16
+            | VariantType::U16
+            | VariantType::I32
+            | VariantType::U32
+            | VariantType::Int
+            | VariantType::UInt
+            | VariantType::I64
+            | VariantType::U64
+            | VariantType::F32
+            | VariantType::F64
+            | VariantType::Bool
+            | VariantType::Bstr,
+        ) => false,
+        Ok(VariantType::Unknown) => unsafe { record.Anonymous.punkVal.is_some() },
+        Ok(VariantType::Dispatch) => unsafe { record.Anonymous.pdispVal.is_some() },
+        Ok(VariantType::SafeArray(
+            SafeArrayElementType::I8
+            | SafeArrayElementType::U8
+            | SafeArrayElementType::I16
+            | SafeArrayElementType::U16
+            | SafeArrayElementType::I32
+            | SafeArrayElementType::U32
+            | SafeArrayElementType::I64
+            | SafeArrayElementType::U64
+            | SafeArrayElementType::F32
+            | SafeArrayElementType::F64
+            | SafeArrayElementType::Bool
+            | SafeArrayElementType::Bstr,
+        )) => false,
+        Ok(VariantType::SafeArray(
+            SafeArrayElementType::Unknown
+            | SafeArrayElementType::Dispatch
+            | SafeArrayElementType::Variant,
+        )) => {
+            let parray = unsafe { record.Anonymous.parray };
+            match raw_safe_array_is_empty(parray) {
+                Some(true) => false,
+                Some(false) | None => true,
+            }
+        }
+        Err(_) => true,
+    }
 }
 
 fn variant_type(vartype: u16) -> result::Result<VariantType> {
@@ -3185,5 +3254,272 @@ mod tests {
         waiter2.join().unwrap();
         drop(native_guard);
         drop(read_guard);
+    }
+
+    #[test]
+    fn variant_and_dispatch_params_may_hold_com_interfaces_is_zero_callback_and_accurate() {
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+        use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, E_POINTER};
+        use windows::Win32::System::Com::{IDispatch_Vtbl, ITypeInfo};
+        use windows::Win32::System::Variant::VT_DATE;
+        use windows_core::{HRESULT, IUnknown_Vtbl, PCWSTR};
+
+        #[repr(C)]
+        struct ProbeDispatch {
+            vtable: *const IDispatch_Vtbl,
+            ref_count: AtomicU32,
+            qi_calls: Arc<AtomicU32>,
+            addref_calls: Arc<AtomicU32>,
+            release_calls: Arc<AtomicU32>,
+        }
+
+        unsafe extern "system" fn probe_qi(
+            this: *mut c_void,
+            iid: *const GUID,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            let obj = unsafe { &*this.cast::<ProbeDispatch>() };
+            obj.qi_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            if out.is_null() {
+                return E_POINTER;
+            }
+            if !iid.is_null() {
+                let requested = unsafe { *iid };
+                if requested == IUnknown::IID || requested == IDispatch::IID {
+                    unsafe {
+                        probe_addref(this);
+                        *out = this;
+                    }
+                    return HRESULT(0);
+                }
+            }
+            unsafe { *out = std::ptr::null_mut() };
+            E_NOINTERFACE
+        }
+
+        unsafe extern "system" fn probe_addref(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*this.cast::<ProbeDispatch>() };
+            obj.addref_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            obj.ref_count.fetch_add(1, AtomicOrdering::SeqCst) + 1
+        }
+
+        unsafe extern "system" fn probe_release(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*this.cast::<ProbeDispatch>() };
+            obj.release_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            let remaining = obj.ref_count.fetch_sub(1, AtomicOrdering::SeqCst) - 1;
+            if remaining == 0 {
+                drop(unsafe { Box::from_raw(this.cast::<ProbeDispatch>()) });
+            }
+            remaining
+        }
+
+        unsafe extern "system" fn probe_get_type_info_count(
+            _this: *mut c_void,
+            pctinfo: *mut u32,
+        ) -> HRESULT {
+            if !pctinfo.is_null() {
+                unsafe { *pctinfo = 0 };
+            }
+            E_NOTIMPL
+        }
+
+        unsafe extern "system" fn probe_get_type_info(
+            _this: *mut c_void,
+            _itinfo: u32,
+            _lcid: u32,
+            pptinfo: *mut *mut c_void,
+        ) -> HRESULT {
+            if !pptinfo.is_null() {
+                unsafe { *pptinfo = std::ptr::null_mut() };
+            }
+            let _ = std::mem::size_of::<ITypeInfo>();
+            E_NOTIMPL
+        }
+
+        unsafe extern "system" fn probe_get_ids_of_names(
+            _this: *mut c_void,
+            _riid: *const GUID,
+            _rgsznames: *const PCWSTR,
+            _cnames: u32,
+            _lcid: u32,
+            _rgdispid: *mut i32,
+        ) -> HRESULT {
+            E_NOTIMPL
+        }
+
+        unsafe extern "system" fn probe_invoke(
+            _this: *mut c_void,
+            _dispidmember: i32,
+            _riid: *const GUID,
+            _lcid: u32,
+            _wflags: windows::Win32::System::Com::DISPATCH_FLAGS,
+            _pdispparams: *const DISPPARAMS,
+            _pvarresult: *mut VARIANT,
+            _pexcepinfo: *mut EXCEPINFO,
+            _puargerr: *mut u32,
+        ) -> HRESULT {
+            E_NOTIMPL
+        }
+
+        static PROBE_DISPATCH_VTBL: IDispatch_Vtbl = IDispatch_Vtbl {
+            base__: IUnknown_Vtbl {
+                QueryInterface: probe_qi,
+                AddRef: probe_addref,
+                Release: probe_release,
+            },
+            GetTypeInfoCount: probe_get_type_info_count,
+            GetTypeInfo: probe_get_type_info,
+            GetIDsOfNames: probe_get_ids_of_names,
+            Invoke: probe_invoke,
+        };
+
+        let qi_calls = Arc::new(AtomicU32::new(0));
+        let addref_calls = Arc::new(AtomicU32::new(0));
+        let release_calls = Arc::new(AtomicU32::new(0));
+        let raw = Box::into_raw(Box::new(ProbeDispatch {
+            vtable: &PROBE_DISPATCH_VTBL,
+            ref_count: AtomicU32::new(1),
+            qi_calls: Arc::clone(&qi_calls),
+            addref_calls: Arc::clone(&addref_calls),
+            release_calls: Arc::clone(&release_calls),
+        }))
+        .cast::<c_void>();
+        let unk = unsafe { IUnknown::from_raw(raw) };
+
+        // Scalars & null interface variants -> false
+        assert!(!VariantValue::empty().may_hold_com_interfaces());
+        assert!(!VariantValue::null().may_hold_com_interfaces());
+        assert!(!VariantValue::from_i32(7).may_hold_com_interfaces());
+        assert!(
+            !VariantValue::from_bstr("hi")
+                .unwrap()
+                .may_hold_com_interfaces()
+        );
+        let var_unk_null = VariantValue::from_unknown(None);
+        let var_disp_null = VariantValue::from_dispatch(None).unwrap();
+        assert!(!var_unk_null.may_hold_com_interfaces());
+        assert!(!var_disp_null.may_hold_com_interfaces());
+
+        // Non-null VT_UNKNOWN / VT_DISPATCH -> true with ZERO COM callbacks!
+        let var_unk = VariantValue::from_unknown(Some(&unk));
+        let var_disp = VariantValue::from_dispatch(Some(&unk)).unwrap();
+        let dp_null_only = DispatchParamsValue::new(
+            &[
+                var_unk_null.clone(),
+                var_disp_null.clone(),
+                VariantValue::from_i32(7),
+            ],
+            &[],
+        )
+        .unwrap();
+        let dp_with_com =
+            DispatchParamsValue::new(&[var_unk_null.clone(), var_unk.clone()], &[]).unwrap();
+
+        qi_calls.store(0, AtomicOrdering::SeqCst);
+        addref_calls.store(0, AtomicOrdering::SeqCst);
+        release_calls.store(0, AtomicOrdering::SeqCst);
+
+        assert!(var_unk.may_hold_com_interfaces());
+        assert!(var_disp.may_hold_com_interfaces());
+        assert!(!dp_null_only.may_hold_com_interfaces());
+        assert!(dp_with_com.may_hold_com_interfaces());
+
+        assert_eq!(qi_calls.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(addref_calls.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(release_calls.load(AtomicOrdering::SeqCst), 0);
+
+        // Scalar SAFEARRAY in VARIANT -> false
+        let sa_i32 = SafeArrayValue::new(
+            SafeArrayElementType::I32,
+            vec![SafeArrayBound::new(0, 2).unwrap()],
+            vec![SafeArrayElementValue::I32(1), SafeArrayElementValue::I32(2)],
+        )
+        .unwrap();
+        assert!(
+            !VariantValue::from_safe_array(&sa_i32)
+                .unwrap()
+                .may_hold_com_interfaces()
+        );
+
+        // Empty 1D and 2D SAFEARRAY(VARIANT) / SAFEARRAY(UNKNOWN) in VARIANT -> false
+        let sa_empty_var_1d = SafeArrayValue::new(
+            SafeArrayElementType::Variant,
+            vec![SafeArrayBound::new(0, 0).unwrap()],
+            vec![],
+        )
+        .unwrap();
+        let sa_empty_var_2d = SafeArrayValue::new(
+            SafeArrayElementType::Variant,
+            vec![
+                SafeArrayBound::new(0, 3).unwrap(),
+                SafeArrayBound::new(0, 0).unwrap(),
+            ],
+            vec![],
+        )
+        .unwrap();
+        let sa_empty_unk = SafeArrayValue::new(
+            SafeArrayElementType::Unknown,
+            vec![SafeArrayBound::new(0, 0).unwrap()],
+            vec![],
+        )
+        .unwrap();
+        assert!(
+            !VariantValue::from_safe_array(&sa_empty_var_1d)
+                .unwrap()
+                .may_hold_com_interfaces()
+        );
+        assert!(
+            !VariantValue::from_safe_array(&sa_empty_var_2d)
+                .unwrap()
+                .may_hold_com_interfaces()
+        );
+        assert!(
+            !VariantValue::from_safe_array(&sa_empty_unk)
+                .unwrap()
+                .may_hold_com_interfaces()
+        );
+
+        // Non-empty SAFEARRAY(VARIANT) in VARIANT -> conservatively true (zero callbacks)
+        let sa_nonempty_var = SafeArrayValue::new(
+            SafeArrayElementType::Variant,
+            vec![SafeArrayBound::new(0, 1).unwrap()],
+            vec![SafeArrayElementValue::Variant(VariantValue::from_i32(7))],
+        )
+        .unwrap();
+        assert!(
+            VariantValue::from_safe_array(&sa_nonempty_var)
+                .unwrap()
+                .may_hold_com_interfaces()
+        );
+
+        // Unsupported VARTYPE (VT_DATE) fails closed -> true
+        let mut raw_date = unsafe { VariantInit() };
+        unsafe {
+            let record = &mut *((&mut raw_date.Anonymous.Anonymous
+                as *mut ManuallyDrop<VARIANT_0_0>)
+                .cast::<VARIANT_0_0>());
+            record.vt = VT_DATE;
+        }
+        assert!(raw_variant_may_hold_com_interfaces(&raw_date));
+        let _ = unsafe { VariantClear(&mut raw_date) };
+
+        // Active cross-thread lock_native() causes may_hold_com_interfaces() to fail closed (true)
+        let var_scalar = VariantValue::from_i32(9);
+        let _native_guard = var_scalar.lock_native().unwrap();
+        let var_scalar_ptr = &var_scalar as *const VariantValue as usize;
+        let locked_result = std::thread::spawn(move || {
+            let v = unsafe { &*(var_scalar_ptr as *const VariantValue) };
+            v.may_hold_com_interfaces()
+        })
+        .join()
+        .unwrap();
+        assert!(locked_result);
+        drop(_native_guard);
+
+        drop(dp_with_com);
+        drop(dp_null_only);
+        drop(var_disp);
+        drop(var_unk);
+        drop(unk);
     }
 }

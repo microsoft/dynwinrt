@@ -3808,6 +3808,7 @@ impl DynComValue {
     /// Consume an owned VARIANT buffer (such as an `IEnumVARIANT::Next` result)
     /// into independent apartment-tracked `DynComVariant` instances.
     fn take_variant_list(&self, py: Python<'_>) -> PyResult<Vec<DynComVariant>> {
+        let parent_has_com = self.inner.owner.is_some();
         let (taken_value, was_tracked) = {
             let mut state = self
                 .inner
@@ -3857,7 +3858,7 @@ impl DynComValue {
                 NativeSend(
                     list.into_iter()
                         .map(|v| {
-                            let has_com = variant_has_com_interfaces_off_gil(&v);
+                            let has_com = parent_has_com && variant_has_com_interfaces_off_gil(&v);
                             (v, has_com)
                         })
                         .collect::<Vec<_>>(),

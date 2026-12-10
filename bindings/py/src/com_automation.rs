@@ -25,7 +25,7 @@ use std::thread::{self, ThreadId};
 
 use pyo3::exceptions::{PyOSError, PyOverflowError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyList, PySequence, PyString, PyTuple};
+use pyo3::types::{PyBool, PyByteArray, PyBytes, PyList, PySequence, PyString, PyTuple};
 use windows::Win32::Foundation::E_POINTER;
 use windows::Win32::System::Com::{IDispatch, TYMED_HGLOBAL};
 use windows::core::{HRESULT, IUnknown, Interface as _};
@@ -95,52 +95,17 @@ impl<S> Drop for ReleasingReset<'_, S> {
     }
 }
 
-/// Pure O(1) ABI-only VARTYPE classification (ZERO COM callbacks: never calls
-/// `AddRef`, `QueryInterface`, `VariantCopy`, `SafeArrayAccessData`, or
+/// Zero-callback ABI-only VARTYPE/pointer classification delegating directly to
+/// core `VariantValue::may_hold_com_interfaces()` (never invokes `AddRef`,
+/// `QueryInterface`, `Release`, `VariantCopy`, `SafeArrayAccessData`, or
 /// `SafeArrayCopy`).
 ///
-/// Fails closed: `VT_UNKNOWN`, `VT_DISPATCH`, `VT_ARRAY` of interface/variant
-/// elements, or any unknown/error `VARTYPE` conservatively returns `true` so
-/// apartment ownership and owner-thread teardown are always enforced.
+/// `VT_UNKNOWN(NULL)`, `VT_DISPATCH(NULL)`, scalar `VARIANT`s, scalar
+/// `SAFEARRAY`s, and empty `SAFEARRAY`s return `false`; non-null interfaces,
+/// non-empty interface/variant `SAFEARRAY`s, and unknown/error `VARTYPE`s
+/// conservatively return `true`.
 pub(crate) fn variant_has_com_interfaces_off_gil(value: &dynwinrt::com::VariantValue) -> bool {
-    use dynwinrt::com::{SafeArrayElementType, VariantType};
-    match value.variant_type() {
-        Ok(
-            VariantType::Empty
-            | VariantType::Null
-            | VariantType::I8
-            | VariantType::U8
-            | VariantType::I16
-            | VariantType::U16
-            | VariantType::I32
-            | VariantType::U32
-            | VariantType::Int
-            | VariantType::UInt
-            | VariantType::I64
-            | VariantType::U64
-            | VariantType::F32
-            | VariantType::F64
-            | VariantType::Bool
-            | VariantType::Bstr,
-        ) => false,
-        Ok(VariantType::SafeArray(
-            SafeArrayElementType::I8
-            | SafeArrayElementType::U8
-            | SafeArrayElementType::I16
-            | SafeArrayElementType::U16
-            | SafeArrayElementType::I32
-            | SafeArrayElementType::U32
-            | SafeArrayElementType::I64
-            | SafeArrayElementType::U64
-            | SafeArrayElementType::F32
-            | SafeArrayElementType::F64
-            | SafeArrayElementType::Bool
-            | SafeArrayElementType::Bstr,
-        )) => false,
-        Ok(VariantType::Unknown | VariantType::Dispatch | VariantType::SafeArray(_)) | Err(_) => {
-            true
-        }
-    }
+    value.may_hold_com_interfaces()
 }
 
 /// Pure O(1) ABI-only element-VARTYPE classification (ZERO COM callbacks).
@@ -879,25 +844,30 @@ impl DynComVariant {
         py: Python<'_>,
         op: &str,
     ) -> PyResult<(dynwinrt::com::VariantData, bool)> {
+        let parent_has_com = self.inner.has_com_owner();
         let (val, lease) = self.inner.acquire_shared(op)?;
-        let res = detach_native(py, NativeSend((val, lease)), |NativeSend((val, lease))| {
-            // Core VariantInner::access_lock serializes cross-thread VariantCopy /
-            // SafeArrayCopy while permitting same-thread reentrant COM callbacks.
-            let data_res = val.data().map(|data| {
-                let has_com = match &data {
-                    dynwinrt::com::VariantData::SafeArray(sa) => {
-                        safe_array_has_com_interfaces_off_gil(sa)
-                    }
-                    dynwinrt::com::VariantData::Unknown(Some(_))
-                    | dynwinrt::com::VariantData::Dispatch(Some(_)) => true,
-                    _ => false,
-                };
-                NativeSend((data, has_com))
-            });
-            drop(val);
-            drop(lease);
-            data_res
-        })
+        let res = detach_native(
+            py,
+            NativeSend((val, lease)),
+            move |NativeSend((val, lease))| {
+                // Core VariantInner::access_lock serializes cross-thread VariantCopy /
+                // SafeArrayCopy while permitting same-thread reentrant COM callbacks.
+                let data_res = val.data().map(|data| {
+                    let has_com = match &data {
+                        dynwinrt::com::VariantData::SafeArray(sa) => {
+                            parent_has_com && safe_array_has_com_interfaces_off_gil(sa)
+                        }
+                        dynwinrt::com::VariantData::Unknown(Some(_))
+                        | dynwinrt::com::VariantData::Dispatch(Some(_)) => true,
+                        _ => false,
+                    };
+                    NativeSend((data, has_com))
+                });
+                drop(val);
+                drop(lease);
+                data_res
+            },
+        )
         .map_err(map_com_error)?;
         Ok(res.0)
     }
@@ -1354,10 +1324,14 @@ impl DynComSafeArrayBound {
         self.inner.length()
     }
 
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        other
-            .cast::<DynComSafeArrayBound>()
-            .is_ok_and(|o| o.get().inner == self.inner)
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> Py<PyAny> {
+        let Ok(other) = other.cast::<DynComSafeArrayBound>() else {
+            return py.NotImplemented();
+        };
+        PyBool::new(py, other.get().inner == self.inner)
+            .to_owned()
+            .into_any()
+            .unbind()
     }
 
     fn __hash__(&self) -> isize {
@@ -1676,16 +1650,21 @@ impl DynComSafeArray {
         py: Python<'_>,
         op: &str,
     ) -> PyResult<Vec<(dynwinrt::com::SafeArrayElementValue, bool)>> {
+        let parent_has_com = self.inner.has_com_owner();
         let (sa, lease) = self.inner.acquire_shared(op)?;
-        let out = detach_native(py, NativeSend((sa, lease)), |NativeSend((sa, lease))| {
-            let res = sa.elements().map(|elems| {
-                NativeSend(
+        let out = detach_native(
+            py,
+            NativeSend((sa, lease)),
+            move |NativeSend((sa, lease))| {
+                let res =
+                    sa.elements().map(|elems| {
+                        NativeSend(
                     elems
                         .into_iter()
                         .map(|elem| {
                             let has_com = match &elem {
                                 dynwinrt::com::SafeArrayElementValue::Variant(v) => {
-                                    variant_has_com_interfaces_off_gil(v)
+                                    parent_has_com && variant_has_com_interfaces_off_gil(v)
                                 }
                                 dynwinrt::com::SafeArrayElementValue::Unknown(Some(_))
                                 | dynwinrt::com::SafeArrayElementValue::Dispatch(Some(_)) => true,
@@ -1695,11 +1674,12 @@ impl DynComSafeArray {
                         })
                         .collect::<Vec<_>>(),
                 )
-            });
-            drop(sa);
-            drop(lease);
-            res
-        })
+                    });
+                drop(sa);
+                drop(lease);
+                res
+            },
+        )
         .map_err(map_com_error)?;
         Ok(out.0)
     }
@@ -2766,6 +2746,10 @@ fn released_dispatch_params_err() -> PyErr {
 }
 
 impl DispatchParamsHolderInner {
+    pub(crate) fn has_com_owner(&self) -> bool {
+        self.owner.is_some()
+    }
+
     fn verify_owner(&self, op: &str) -> PyResult<()> {
         if let Some(owner) = self.owner {
             owner.verify_current(op)?;
@@ -3044,18 +3028,20 @@ impl DynComDispatchParams {
     }
 
     fn arguments(&self, py: Python<'_>) -> PyResult<Vec<DynComVariant>> {
+        let parent_has_com = self.inner.has_com_owner();
         let (params, lease) = self
             .inner
             .acquire_shared("DynComDispatchParams.arguments()")?;
         let extracted = detach_native(
             py,
             NativeSend((params, lease)),
-            |NativeSend((params, lease))| {
+            move |NativeSend((params, lease))| {
                 let res = params.arguments().map(|list| {
                     NativeSend(
                         list.into_iter()
                             .map(|v| {
-                                let has_com = variant_has_com_interfaces_off_gil(&v);
+                                let has_com =
+                                    parent_has_com && variant_has_com_interfaces_off_gil(&v);
                                 (v, has_com)
                             })
                             .collect::<Vec<_>>(),
@@ -4727,20 +4713,18 @@ impl DynComFormatEtc {
         state.value.is_none() && !state.releasing
     }
 
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> Py<PyAny> {
         let Ok(other) = other.cast::<DynComFormatEtc>() else {
-            return false;
+            return py.NotImplemented();
         };
-        if Arc::ptr_eq(&self.inner, &other.get().inner) {
-            return true;
-        }
-        let Ok(a) = self.read_value() else {
-            return false;
+        let eq = if Arc::ptr_eq(&self.inner, &other.get().inner) {
+            true
+        } else if let (Ok(a), Ok(b)) = (self.read_value(), other.get().read_value()) {
+            a == b
+        } else {
+            false
         };
-        let Ok(b) = other.get().read_value() else {
-            return false;
-        };
-        a == b
+        PyBool::new(py, eq).to_owned().into_any().unbind()
     }
 
     fn release(&self) -> PyResult<()> {
