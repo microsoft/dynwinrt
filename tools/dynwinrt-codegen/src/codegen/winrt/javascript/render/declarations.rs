@@ -93,8 +93,28 @@ pub fn render(file: &ProjectedFile) -> String {
 
     // Classes
     let mut reserved_dts_idents = collect_file_reserved_dts_identifiers(file);
+    let omit_helper_ident = file
+        .classes
+        .iter()
+        .any(|c| {
+            c.writable_props
+                .as_ref()
+                .is_some_and(|wp| wp.extends.is_some() && !wp.omit_from_extends.is_empty())
+        })
+        .then(|| alloc_internal_dts_ident(&mut reserved_dts_idents, "_DynWinRtOmit".into()));
+    if let Some(ref omit_ident) = omit_helper_ident {
+        body.push_str(&format!(
+            "type {omit_ident}<T, K extends keyof T> = {{ [P in keyof T as P extends K ? never : P]: T[P] }};\n\n"
+        ));
+    }
     for class in &file.classes {
-        render_class_dts(&mut body, class, file, &mut reserved_dts_idents);
+        render_class_dts(
+            &mut body,
+            class,
+            file,
+            &mut reserved_dts_idents,
+            omit_helper_ident.as_deref(),
+        );
         for ri in &class.required_ifaces {
             body.push('\n');
             render_required_iface_dts(&mut body, ri);
@@ -438,6 +458,7 @@ fn render_class_dts(
     class: &ProjectedClass,
     file: &ProjectedFile,
     reserved_idents: &mut std::collections::HashSet<String>,
+    omit_helper_ident: Option<&str>,
 ) {
     // Exported IID constants (e.g. `IID_<ClassName>`) must appear in the .d.ts
     // so consumers importing them get a real type instead of "no exported member".
@@ -642,22 +663,27 @@ fn render_class_dts(
     }
 
     if let Some(ref wp) = class.writable_props {
-        render_writable_props_dts(out, wp);
+        render_writable_props_dts(out, wp, omit_helper_ident);
     }
 }
 
-fn render_writable_props_dts(out: &mut String, wp: &ProjectedWritableProps) {
+fn render_writable_props_dts(
+    out: &mut String,
+    wp: &ProjectedWritableProps,
+    omit_helper_ident: Option<&str>,
+) {
     out.push('\n');
     let extends_clause = match wp.extends.as_deref() {
         Some(base) if wp.omit_from_extends.is_empty() => format!(" extends {base}"),
         Some(base) => {
+            let omit_ident = omit_helper_ident.unwrap_or("_DynWinRtOmit");
             let omitted = wp
                 .omit_from_extends
                 .iter()
                 .map(|name| format!("'{name}'"))
                 .collect::<Vec<_>>()
                 .join(" | ");
-            format!(" extends Omit<{base}, {omitted}>")
+            format!(" extends {omit_ident}<{base}, {omitted}>")
         }
         None => String::new(),
     };

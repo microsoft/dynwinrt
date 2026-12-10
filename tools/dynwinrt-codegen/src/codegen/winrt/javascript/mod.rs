@@ -295,6 +295,8 @@ pub struct JavaScriptTypeLayoutRecord {
     pub compatibility_aliases: BTreeSet<String>,
     #[serde(default)]
     pub implementation_helpers: Vec<ImplementationHelper>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub helper_compatibility_aliases: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
     pub reserved_symbols: BTreeSet<String>,
     #[serde(default)]
@@ -315,6 +317,7 @@ impl JavaScriptTypeLayoutRecord {
             abi_identity: abi_identity.into(),
             compatibility_aliases: BTreeSet::new(),
             implementation_helpers: Vec::new(),
+            helper_compatibility_aliases: BTreeMap::new(),
             reserved_symbols: BTreeSet::new(),
             runtime_class: None,
         }
@@ -355,6 +358,12 @@ impl JavaScriptTypeLayoutRecord {
                 .len()
                 == self.implementation_helpers.len()
             && self
+                .helper_compatibility_aliases
+                .iter()
+                .all(|(key, aliases)| {
+                    !key.is_empty() && aliases.iter().all(|alias| is_metadata_identifier(alias))
+                })
+            && self
                 .reserved_symbols
                 .iter()
                 .all(|name| is_metadata_identifier(name))
@@ -391,6 +400,13 @@ struct JavaScriptModuleLayout {
     delegates_by_projected_name: HashMap<String, JavaScriptTypeIdentity>,
     lowercase_projected_names: std::collections::HashSet<String>,
     flags_u32_conflicts: BTreeSet<String>,
+    previous_helper_history: HashMap<
+        JavaScriptTypeIdentity,
+        (
+            Vec<ImplementationHelper>,
+            BTreeMap<String, BTreeSet<String>>,
+        ),
+    >,
 }
 
 fn reserve_flags_u32_conflicts(names: &mut BTreeSet<String>, name: &str) {
@@ -415,6 +431,8 @@ pub struct JavaScriptProjectionContext {
     layout: Arc<JavaScriptModuleLayout>,
     runtime_import_name: String,
     implementation_helpers: Arc<BTreeMap<String, Vec<ImplementationHelper>>>,
+    helper_compatibility_aliases:
+        Arc<HashMap<JavaScriptTypeIdentity, BTreeMap<String, BTreeSet<String>>>>,
     helper_flags_u32_conflicts: Arc<BTreeSet<String>>,
     runtime_classes: Arc<HashMap<JavaScriptTypeIdentity, JavaScriptRuntimeClassRecord>>,
     raw_object_returns: bool,
@@ -539,8 +557,52 @@ impl JavaScriptProjectionContext {
         for helper in allocated.values().flatten() {
             reserve_flags_u32_conflicts(&mut helper_conflicts, &helper.name);
         }
+        let mut helper_aliases = HashMap::new();
+        for (identity, (previous_helpers, previous_aliases)) in &self.layout.previous_helper_history
+        {
+            let current_by_key: HashMap<&str, &ImplementationHelper> = allocated
+                .get(&identity.to_inventory_line())
+                .map(|helpers| {
+                    helpers
+                        .iter()
+                        .map(|helper| (helper.key.as_str(), helper))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut merged_aliases = previous_aliases.clone();
+            for prev_helper in previous_helpers {
+                let Some(curr_helper) = current_by_key.get(prev_helper.key.as_str()) else {
+                    continue;
+                };
+                let entry = merged_aliases.entry(prev_helper.key.clone()).or_default();
+                if prev_helper.name != curr_helper.name {
+                    entry.insert(prev_helper.name.clone());
+                }
+                if prev_helper.implementation_name != curr_helper.name {
+                    entry.insert(prev_helper.implementation_name.clone());
+                }
+                entry.remove(&curr_helper.name);
+            }
+            for (key, aliases) in &mut merged_aliases {
+                if let Some(curr_helper) = current_by_key.get(key.as_str()) {
+                    aliases.remove(&curr_helper.name);
+                }
+            }
+            merged_aliases.retain(|_, aliases| !aliases.is_empty());
+            if !merged_aliases.is_empty() {
+                helper_aliases.insert(identity.clone(), merged_aliases);
+            }
+        }
         self.implementation_helpers = Arc::new(allocated);
+        self.helper_compatibility_aliases = Arc::new(helper_aliases);
         self.helper_flags_u32_conflicts = Arc::new(helper_conflicts);
+    }
+
+    pub fn helper_compatibility_aliases(
+        &self,
+        identity: &JavaScriptTypeIdentity,
+    ) -> Option<&BTreeMap<String, BTreeSet<String>>> {
+        self.helper_compatibility_aliases.get(identity)
     }
 
     pub fn implementation_helpers(
@@ -1696,6 +1758,22 @@ pub fn create_javascript_projection_context_with_records(
                 .or_insert_with(|| identity.clone());
         }
     }
+    let previous_helper_history = previous_by_identity
+        .iter()
+        .filter(|(_, record)| {
+            !record.implementation_helpers.is_empty()
+                || !record.helper_compatibility_aliases.is_empty()
+        })
+        .map(|(identity, record)| {
+            (
+                identity.clone(),
+                (
+                    record.implementation_helpers.clone(),
+                    record.helper_compatibility_aliases.clone(),
+                ),
+            )
+        })
+        .collect();
     let projected_owners = projected_names
         .into_iter()
         .map(|(identity, projected)| (projected, identity))
@@ -1708,9 +1786,11 @@ pub fn create_javascript_projection_context_with_records(
             delegates_by_projected_name,
             lowercase_projected_names,
             flags_u32_conflicts,
+            previous_helper_history,
         }),
         runtime_import_name: runtime_import_name.into(),
         implementation_helpers: Arc::new(BTreeMap::new()),
+        helper_compatibility_aliases: Arc::new(HashMap::new()),
         helper_flags_u32_conflicts: Arc::new(BTreeSet::new()),
         runtime_classes: Arc::new(HashMap::new()),
         raw_object_returns: false,

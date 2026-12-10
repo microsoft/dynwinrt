@@ -3485,6 +3485,10 @@ fn emitted_javascript_type_records_view(
             .with_compatibility_aliases(compatibility_aliases);
             record.implementation_helpers =
                 context.implementation_helpers(&target.identity).to_vec();
+            record.helper_compatibility_aliases = context
+                .helper_compatibility_aliases(&target.identity)
+                .cloned()
+                .unwrap_or_default();
             record.reserved_symbols = reserved_by_identity
                 .get(&target.identity)
                 .map(|symbols| (*symbols).clone())
@@ -3890,6 +3894,7 @@ fn prepare_javascript_projected_file(
 }
 
 fn render_javascript_projected_file(
+    context: &javascript::JavaScriptProjectionContext,
     projected: &dynwinrt_codegen::codegen::projected::ProjectedFile,
     target: &javascript::JavaScriptOutputTarget,
     dependencies: &[Option<String>],
@@ -4023,28 +4028,22 @@ fn render_javascript_projected_file(
                     projected = target.projected_name,
                 ));
             }
-            if let Some(wp) = projected
-                .classes
-                .first()
-                .and_then(|class| class.writable_props.as_ref())
-            {
-                let alias_wp = format!("{alias}WritableProps");
-                let alias_conflicts = alias_wp == wp.name
-                    || dts.contains(&format!("interface {alias_wp}"))
-                    || projected
-                        .imports
-                        .iter()
-                        .any(|import| import.symbols.contains(&alias_wp))
-                    || projected
-                        .structs
-                        .iter()
-                        .any(|structure| structure.name == alias_wp);
-                if !alias_conflicts {
-                    dts.push_str(&format!(
-                        "export type {{ {wp_name} as {alias_wp} }};\n",
-                        wp_name = wp.name,
-                    ));
-                }
+        }
+    }
+    if let Some(wp) = projected
+        .classes
+        .first()
+        .and_then(|class| class.writable_props.as_ref())
+        && let Some(aliases) = context
+            .helper_compatibility_aliases(&target.identity)
+            .and_then(|by_key| by_key.get("writable-props"))
+    {
+        for alias_wp in aliases {
+            if alias_wp != &wp.name && !has_dts_export_named(&dts, alias_wp) {
+                dts.push_str(&format!(
+                    "export type {{ {wp_name} as {alias_wp} }};\n",
+                    wp_name = wp.name,
+                ));
             }
         }
     }
@@ -4093,12 +4092,55 @@ fn render_javascript_projected_file(
     }
 }
 
+fn has_dts_export_named(dts: &str, target: &str) -> bool {
+    fn leading_ident(s: &str) -> &str {
+        s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("")
+    }
+    for line in dts.lines() {
+        let trimmed = line.trim();
+        for prefix in [
+            "export interface ",
+            "export declare class ",
+            "export declare const ",
+            "export declare function ",
+            "export declare namespace ",
+            "export enum ",
+            "export type ",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                if !rest.starts_with('{') && leading_ident(rest) == target {
+                    return true;
+                }
+            }
+        }
+        let braces = trimmed
+            .strip_prefix("export type {")
+            .or_else(|| trimmed.strip_prefix("export {"))
+            .and_then(|rest| rest.split('}').next());
+        if let Some(inner) = braces {
+            for item in inner.split(',') {
+                let item = item.trim();
+                let exported = item
+                    .split_once(" as ")
+                    .map_or(item, |(_, alias)| alias.trim());
+                if exported == target {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn emit_javascript_projected_file(
     context: &javascript::JavaScriptProjectionContext,
     mut projected: dynwinrt_codegen::codegen::projected::ProjectedFile,
 ) -> Result<dynwinrt_codegen::codegen::projected::GeneratedModule, String> {
     let (target, dependencies) = prepare_javascript_projected_file(context, &mut projected)?;
     Ok(render_javascript_projected_file(
+        context,
         &projected,
         &target,
         &dependencies,
@@ -4553,7 +4595,7 @@ fn generate_js_files_with_structs_view(
         .collect::<Result<Vec<_>, _>>()?;
     let class_modules =
         parallel_map_indexed(&prepared_classes, |(projected, target, dependencies)| {
-            render_javascript_projected_file(projected, target, dependencies)
+            render_javascript_projected_file(context, projected, target, dependencies)
         });
     for module in class_modules {
         plan.insert(module)?;

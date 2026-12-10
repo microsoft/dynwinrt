@@ -609,9 +609,9 @@ fn shadowed_and_readonly_hidden_base_properties_use_omit_and_pass_strict_tsc() {
     );
     assert!(
         mid_dts.contains(
-            "export interface MidControlWritableProps extends Omit<BaseControlWritableProps, 'mode' | 'size'> {"
+            "export interface MidControlWritableProps extends _DynWinRtOmit<BaseControlWritableProps, 'mode' | 'size'> {"
         ),
-        "expected Omit<'mode' | 'size'> on MidControlWritableProps:\n{mid_dts}"
+        "expected _DynWinRtOmit<'mode' | 'size'> on MidControlWritableProps:\n{mid_dts}"
     );
 
     let leaf_dts = fs::read_to_string(out.join("contoso/ui/LeafControl.d.ts")).expect("read Leaf");
@@ -916,4 +916,357 @@ void [_t, _c, widgetProps, realClassProps, badWidgetProps, badRealClassProps];
         support::write_winrt_runtime_stub(dir);
         run_strict_tsc_verbatim(&tsc, dir, "collision-consumer.mts");
     }
+}
+
+fn build_class_named_omit_winmd() -> Vec<u8> {
+    let mut file = writer::File::new("WritablePropsOmitClass");
+    let ns = "Contoso.Shadow";
+    let obj_ref = file.TypeRef("System", "Object");
+    let iface_flags = TypeAttributes::Public
+        | TypeAttributes::Abstract
+        | TypeAttributes::Interface
+        | TypeAttributes::WindowsRuntime;
+    let unsealed_flags = TypeAttributes::Public | TypeAttributes::WindowsRuntime;
+    let sealed_flags =
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime;
+
+    let ibase = file.TypeDef(
+        ns,
+        "IBaseNode",
+        writer::TypeDefOrRef::default(),
+        iface_flags,
+    );
+    add_guid(&mut file, writer::HasAttribute::TypeDef(ibase), 0x4001);
+    add_rw_prop(&mut file, "Label", Type::String);
+    add_rw_prop(&mut file, "Size", Type::I32);
+    add_rw_prop(&mut file, "Mode", Type::I32);
+
+    let iomit = file.TypeDef(ns, "IOmit", writer::TypeDefOrRef::default(), iface_flags);
+    add_guid(&mut file, writer::HasAttribute::TypeDef(iomit), 0x4002);
+    add_rw_prop(&mut file, "Size", Type::String);
+    add_ro_prop(&mut file, "Mode", Type::I32);
+    add_rw_prop(&mut file, "Extra", Type::String);
+
+    let base_cls = file.TypeDef(
+        ns,
+        "BaseNode",
+        writer::TypeDefOrRef::TypeRef(obj_ref),
+        unsealed_flags,
+    );
+    let base_impl = file.InterfaceImpl(base_cls, &Type::named(ns, "IBaseNode"));
+    add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(base_impl));
+
+    let omit_cls = file.TypeDef(
+        ns,
+        "Omit",
+        writer::TypeDefOrRef::TypeDef(base_cls),
+        sealed_flags,
+    );
+    let omit_impl = file.InterfaceImpl(omit_cls, &Type::named(ns, "IOmit"));
+    add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(omit_impl));
+
+    file.into_stream()
+}
+
+#[test]
+fn class_named_omit_shadowing_base_property_passes_strict_tsc() {
+    let Some(tsc) = support::resolve_tsc() else {
+        return;
+    };
+    let tmp = support::TempDir::new("writable-props-omit-class");
+    let winmd = tmp.path().join("omit-class.winmd");
+    fs::write(&winmd, build_class_named_omit_winmd()).expect("write winmd");
+    let out = tmp.path().join("out");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args([
+            "generate",
+            "--lang",
+            "js",
+            "--namespace",
+            "Contoso.Shadow",
+            "--class-name",
+            "BaseNode,Omit",
+        ])
+        .arg("--winmd")
+        .arg(&winmd)
+        .arg("--output")
+        .arg(&out)
+        .output()
+        .expect("spawn codegen");
+    assert!(
+        output.status.success(),
+        "codegen failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let omit_dts = fs::read_to_string(out.join("contoso/shadow/Omit.d.ts")).expect("read Omit");
+    assert!(
+        omit_dts.contains("type _DynWinRtOmit<T, K extends keyof T>"),
+        "expected local _DynWinRtOmit helper in Omit.d.ts:\n{omit_dts}"
+    );
+    assert!(
+        omit_dts.contains(
+            "export interface OmitWritableProps extends _DynWinRtOmit<BaseNodeWritableProps, 'mode' | 'size'> {"
+        ),
+        "OmitWritableProps must not reference shadowed global Omit:\n{omit_dts}"
+    );
+
+    fs::write(
+        out.join("omit-consumer.mts"),
+        r#"import type { BaseNodeWritableProps, Omit, OmitWritableProps } from './index.js';
+
+declare const inst: Omit;
+const _size: string = inst.size;
+const _mode: number = inst.mode;
+
+const baseProps: BaseNodeWritableProps = { label: 'a', size: 1, mode: 2 };
+const omitProps: OmitWritableProps = { label: 'b', size: 'wide', extra: 'ok' };
+// @ts-expect-error size was shadowed from number to string on Omit
+const badSize: OmitWritableProps = { size: 10 };
+// @ts-expect-error mode was hidden as readonly on Omit
+const badMode: OmitWritableProps = { mode: 2 };
+
+void [_size, _mode, baseProps, omitProps, badSize, badMode];
+"#,
+    )
+    .expect("write omit-consumer.mts");
+
+    support::write_winrt_runtime_stub(&out);
+    run_strict_tsc_verbatim(&tsc, &out, "omit-consumer.mts");
+}
+
+fn build_three_pass_winmd() -> Vec<u8> {
+    let mut file = writer::File::new("WritablePropsThreePass");
+    let ns = "Contoso";
+    let other_ns = "Other";
+    let obj_ref = file.TypeRef("System", "Object");
+    let iface_flags = TypeAttributes::Public
+        | TypeAttributes::Abstract
+        | TypeAttributes::Interface
+        | TypeAttributes::WindowsRuntime;
+    let unsealed_flags = TypeAttributes::Public | TypeAttributes::WindowsRuntime;
+    let sealed_flags =
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime;
+
+    let ibase = file.TypeDef(ns, "IBase", writer::TypeDefOrRef::default(), iface_flags);
+    add_guid(&mut file, writer::HasAttribute::TypeDef(ibase), 0x5001);
+    add_rw_prop(&mut file, "Title", Type::String);
+
+    let iderived = file.TypeDef(ns, "IDerived", writer::TypeDefOrRef::default(), iface_flags);
+    add_guid(&mut file, writer::HasAttribute::TypeDef(iderived), 0x5002);
+    add_rw_prop(&mut file, "Subtitle", Type::String);
+
+    let ibase_wp = file.TypeDef(
+        ns,
+        "IBaseWritableProps",
+        writer::TypeDefOrRef::default(),
+        iface_flags,
+    );
+    add_guid(&mut file, writer::HasAttribute::TypeDef(ibase_wp), 0x5003);
+    add_rw_prop(&mut file, "Count", Type::I32);
+
+    let iother_base = file.TypeDef(
+        other_ns,
+        "IBase",
+        writer::TypeDefOrRef::default(),
+        iface_flags,
+    );
+    add_guid(
+        &mut file,
+        writer::HasAttribute::TypeDef(iother_base),
+        0x5004,
+    );
+    add_rw_prop(&mut file, "Tag", Type::String);
+
+    let base_cls = file.TypeDef(
+        ns,
+        "Base",
+        writer::TypeDefOrRef::TypeRef(obj_ref),
+        unsealed_flags,
+    );
+    let base_impl = file.InterfaceImpl(base_cls, &Type::named(ns, "IBase"));
+    add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(base_impl));
+
+    let derived_cls = file.TypeDef(
+        ns,
+        "Derived",
+        writer::TypeDefOrRef::TypeDef(base_cls),
+        sealed_flags,
+    );
+    let derived_impl = file.InterfaceImpl(derived_cls, &Type::named(ns, "IDerived"));
+    add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(derived_impl));
+
+    let base_wp_cls = file.TypeDef(
+        ns,
+        "BaseWritableProps",
+        writer::TypeDefOrRef::TypeRef(obj_ref),
+        sealed_flags,
+    );
+    let base_wp_impl = file.InterfaceImpl(base_wp_cls, &Type::named(ns, "IBaseWritableProps"));
+    add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(base_wp_impl));
+
+    let other_base_cls = file.TypeDef(
+        other_ns,
+        "Base",
+        writer::TypeDefOrRef::TypeRef(obj_ref),
+        sealed_flags,
+    );
+    let other_base_impl = file.InterfaceImpl(other_base_cls, &Type::named(other_ns, "IBase"));
+    add_default_attr(
+        &mut file,
+        writer::HasAttribute::InterfaceImpl(other_base_impl),
+    );
+
+    file.into_stream()
+}
+
+#[test]
+fn three_pass_incremental_regeneration_preserves_subpath_writable_props_aliases() {
+    let Some(tsc) = support::resolve_tsc() else {
+        return;
+    };
+    let tmp = support::TempDir::new("writable-props-three-pass");
+    let winmd = tmp.path().join("three-pass.winmd");
+    fs::write(&winmd, build_three_pass_winmd()).expect("write winmd");
+    let exe = env!("CARGO_BIN_EXE_dynwinrt-codegen");
+
+    // Scenario A: Pass 1 (Base + Derived) -> Pass 2 (add real class BaseWritableProps) ->
+    // Pass 3 (regenerate Base only while Derived stays retained) -> Pass 4 (idempotent Base regen).
+    let dir_a = tmp.path().join("helper-collision");
+    for args in [
+        vec!["--namespace", "Contoso", "--class-name", "Base,Derived"],
+        vec![
+            "--namespace",
+            "Contoso",
+            "--class-name",
+            "BaseWritableProps",
+        ],
+        vec!["--namespace", "Contoso", "--class-name", "Base"],
+        vec!["--namespace", "Contoso", "--class-name", "Base"],
+    ] {
+        let out = Command::new(exe)
+            .args(["generate", "--lang", "js"])
+            .args(&args)
+            .arg("--winmd")
+            .arg(&winmd)
+            .arg("--output")
+            .arg(&dir_a)
+            .output()
+            .expect("spawn codegen");
+        assert!(
+            out.status.success(),
+            "Scenario A ({args:?}) failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let base_dts_a = fs::read_to_string(dir_a.join("contoso/Base.d.ts")).expect("read Base.d.ts");
+    assert!(
+        base_dts_a.contains("export interface ContosoBaseClassWritablePropsHelper"),
+        "{base_dts_a}"
+    );
+    assert!(
+        base_dts_a
+            .contains("export type { ContosoBaseClassWritablePropsHelper as BaseWritableProps };"),
+        "regenerated Base.d.ts must preserve subpath alias BaseWritableProps for retained Derived.d.ts:\n{base_dts_a}"
+    );
+    let derived_dts_a =
+        fs::read_to_string(dir_a.join("contoso/Derived.d.ts")).expect("read Derived.d.ts");
+    assert!(
+        derived_dts_a.contains("import type { BaseWritableProps } from './Base.js';"),
+        "{derived_dts_a}"
+    );
+    let index_a = fs::read_to_string(dir_a.join("index.d.ts")).expect("read index.d.ts");
+    assert!(
+        index_a.contains("export { BaseWritableProps } from './contoso/BaseWritableProps.js';")
+            && index_a.contains(
+                "export type { ContosoBaseClassWritablePropsHelper } from './contoso/Base.js';"
+            ),
+        "{index_a}"
+    );
+
+    fs::write(
+        dir_a.join("consumer.mts"),
+        r#"import {
+  Base,
+  BaseWritableProps,
+  Derived,
+  type BaseWritablePropsWritableProps,
+  type ContosoBaseClassWritablePropsHelper,
+  type DerivedWritableProps,
+} from './index.js';
+
+declare const base: Base;
+declare const derived: Derived;
+declare const realCls: BaseWritableProps;
+const _t: string = base.title;
+const _s: string = derived.subtitle;
+const _c: number = realCls.count;
+
+const derivedProps: DerivedWritableProps = { title: 'hi', subtitle: 'there' };
+const baseProps: ContosoBaseClassWritablePropsHelper = derivedProps;
+const realClsProps: BaseWritablePropsWritableProps = { count: 7 };
+// @ts-expect-error title expects string
+const badDerived: DerivedWritableProps = { title: 123 };
+
+void [_t, _s, _c, derivedProps, baseProps, realClsProps, badDerived];
+"#,
+    )
+    .expect("write Scenario A consumer");
+    support::write_winrt_runtime_stub(&dir_a);
+    run_strict_tsc_verbatim(&tsc, &dir_a, "consumer.mts");
+
+    // Scenario B: Pass 1 (Contoso.Base + Contoso.Derived) -> Pass 2 (add Other.Base) ->
+    // Pass 3 (regenerate Contoso.Base only while Contoso.Derived stays retained).
+    let dir_b = tmp.path().join("class-collision");
+    for args in [
+        vec!["--namespace", "Contoso", "--class-name", "Base,Derived"],
+        vec!["--namespace", "Other", "--class-name", "Base"],
+        vec!["--namespace", "Contoso", "--class-name", "Base"],
+    ] {
+        let out = Command::new(exe)
+            .args(["generate", "--lang", "js"])
+            .args(&args)
+            .arg("--winmd")
+            .arg(&winmd)
+            .arg("--output")
+            .arg(&dir_b)
+            .output()
+            .expect("spawn codegen");
+        assert!(
+            out.status.success(),
+            "Scenario B ({args:?}) failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let base_dts_b = fs::read_to_string(dir_b.join("contoso/Base.d.ts")).expect("read Base.d.ts");
+    assert!(
+        base_dts_b.contains("export type { ContosoBaseWritableProps as BaseWritableProps };"),
+        "regenerated colliding Base.d.ts must preserve subpath alias BaseWritableProps for retained Derived.d.ts:\n{base_dts_b}"
+    );
+
+    fs::write(
+        dir_b.join("consumer.mts"),
+        r#"import type {
+  ContosoBaseWritableProps,
+  DerivedWritableProps,
+  OtherBaseWritableProps,
+} from './index.js';
+
+const derivedProps: DerivedWritableProps = { title: 'a', subtitle: 'b' };
+const baseProps: ContosoBaseWritableProps = derivedProps;
+const otherProps: OtherBaseWritableProps = { tag: 'x' };
+// @ts-expect-error subtitle does not exist on OtherBaseWritableProps
+const badOther: OtherBaseWritableProps = { subtitle: 'b' };
+void [derivedProps, baseProps, otherProps, badOther];
+"#,
+    )
+    .expect("write Scenario B consumer");
+    support::write_winrt_runtime_stub(&dir_b);
+    run_strict_tsc_verbatim(&tsc, &dir_b, "consumer.mts");
 }

@@ -899,8 +899,8 @@ root `index.d.ts` barrel:
   `IReference<T>` unions, `IBuffer | Uint8Array`, etc.).
 - Derived classes extend their nearest generated ancestor's companion interface
   (`export interface TextBlockWritableProps extends FrameworkElementWritableProps`),
-  using `Omit<BaseWritableProps, ...>` if a derived class shadows a base
-  property with a different type or readonly getter. Classes with no own
+  using a collision-safe local mapped omit helper if a derived class shadows a
+  base property with a different type or readonly getter. Classes with no own
   writable properties emit an empty interface (`export interface UriWritableProps {}`
   or `extends BaseWritableProps {}`) so generic prop-extraction helpers work
   uniformly.
