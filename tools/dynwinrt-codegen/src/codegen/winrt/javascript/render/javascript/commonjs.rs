@@ -624,7 +624,10 @@ fn extract_export_decl_name(line: &str) -> Option<String> {
 ///     identifier into a body string.
 ///   * The render layer (this function) decides how to spell it based on the
 ///     import classification of the surrounding file.
-fn resolve_ref_markers(body: &str, lazy_symbols: &std::collections::HashSet<String>) -> String {
+pub(super) fn resolve_ref_markers(
+    body: &str,
+    lazy_symbols: &std::collections::HashSet<String>,
+) -> String {
     // Fast path: no markers present.
     if !body.contains(crate::codegen::winrt::javascript::signature::REF_MARKER_PREFIX) {
         return body.to_string();

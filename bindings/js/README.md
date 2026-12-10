@@ -312,16 +312,25 @@ Electron ASAR-aware and bundler-safe:
     Rollup, Vite, or webpack because generated WinRT CommonJS barrels
     (`index.js`) use static `require('./...')` string literals.
   - **DLL-carrying generated packages** (generated with `--native-dll-path`
-    and/or `--winappsdk-bootstrap-path`): externalize the generated package in
-    your bundler (recommended, and **required for Node ESM bundles** because
-    bundling generated CommonJS registrars into ESM fails on `require()` /
-    `__dirname`). For **Node CJS bundles**, you may alternatively copy the
-    generated package's `_native/` directory alongside the emitted CJS bundle
-    (`<bundleDir>/_native/...`). Because `_native_dlls.cjs` and `_winappsdk.cjs`
-    resolve `_native/` relative to `__dirname` and verify SHA-256 digests before
-    registering or initializing DLLs, bundling those modules into another
-    directory without copying `_native/` fails closed with an explicit bundler
-    diagnostic.
+    and/or `--winappsdk-bootstrap-path`):
+    - **Default CommonJS output (`--module-format cjs`)**: externalize the
+      generated package in your bundler (recommended, and **required for Node
+      ESM bundles** because bundling the generated CommonJS registrars
+      `_native_dlls.cjs` / `_winappsdk.cjs` into ESM fails on `require()` /
+      `__dirname`). For **Node CJS bundles**, you may alternatively copy the
+      generated package's `_native/` directory alongside the emitted CJS bundle
+      (`<bundleDir>/_native/...`).
+    - **Native ESM output (`--module-format esm`)**: emits pure ESM registrars
+      (`_native_dlls.js` / `_winappsdk.js`) using static ES imports and
+      `fileURLToPath(import.meta.url)` with scoped `package.json`
+      `"sideEffects"` entries, so you can bundle and tree-shake generated
+      classes directly into a Node ESM bundle while externalizing
+      `@microsoft/dynwinrt` (and `@microsoft/dynwinrt/winappsdk`) and copying
+      the generated package's `_native/` directory beside the emitted bundle.
+    - In both formats, the registrars resolve `_native/` relative to the module
+      or bundle directory and verify SHA-256 digests before registering or
+      initializing DLLs; bundling without copying `_native/` fails closed with
+      an explicit bundler diagnostic.
 
 ### Standalone WinRT interface implementations
 
@@ -793,6 +802,40 @@ lines alongside `index.js` before bundling with `esbuild`. Pass
 both `Object` auto-projection and unsealed base-class auto-downcasting while
 migrating legacy code that calls `.release()` directly on `Object` returns or
 relies on pre-W6-1 base-class `instanceof`.
+
+### Opt-In Tree-Shakable ESM & On-Demand Runtime-Class Registration
+
+For applications bundled with `esbuild`, Rollup, Vite, or Node SEA that want
+zero-config tree-shaking without custom post-generation pruning scripts, pass
+`--module-format esm` (and optionally `--runtime-classes on-demand`, which is
+the default when `--module-format esm` is selected):
+
+```bash
+dynwinrt-codegen generate \
+  --namespace Windows.Foundation --namespace Windows.Globalization \
+  --lang js --module-format esm --output ./generated
+```
+
+- **Default (`--module-format cjs --runtime-classes eager`)** is unchanged for
+  full backward compatibility.
+- **`--module-format esm`** emits pure ES modules (`"type": "module"`,
+  `"sideEffects": false`), direct static `export { ... } from './...js'`
+  re-exports in `index.js` (no `__lazy` Proxy wrappers or `require()` calls),
+  native `node:async_hooks` / `node:util` imports in `lifetime.js`, a pure ESM
+  `./runtime` subpath (`_runtime.js` + `_runtime.d.ts` via `export * from ...`),
+  and TypeScript declarations compatible with `moduleResolution: "NodeNext"` and
+  `"Bundler"` (`verbatimModuleSyntax: true`, `skipLibCheck: false`).
+- **`--runtime-classes on-demand`** removes all static `require()` / `import`
+  class thunks from `_runtime_classes.js` so unused generated classes are
+  completely tree-shaken out of bundles. Imported projectable classes
+  self-register on module evaluation, and `registerRuntimeClass` /
+  `registerRuntimeClasses([Button, Grid, TextBlock])` are re-exported from the
+  root barrel so apps can explicitly pre-register concrete subclasses expected
+  from dynamic `Object` or unsealed base-class returns without constructing them
+  directly.
+- Both flags apply to WinRT JavaScript generation (`--lang js`) and are
+  persisted in `.dynwinrt-js-types` so incremental runs fail closed rather than
+  mixing incompatible module formats or registration modes.
 
 ```ts
 import {

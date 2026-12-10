@@ -421,6 +421,60 @@ fn reserve_flags_u32_conflicts(names: &mut BTreeSet<String>, name: &str) {
     names.insert(format!("_{name}"));
 }
 
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum JavaScriptModuleFormat {
+    #[default]
+    Cjs,
+    Esm,
+}
+
+impl JavaScriptModuleFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cjs => "cjs",
+            Self::Esm => "esm",
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Cjs)
+    }
+}
+
+pub const ON_DEMAND_RESERVED_ROOT_EXPORTS: &[&str] = &[
+    "registerRuntimeClass",
+    "registerRuntimeClasses",
+    "ProjectableRuntimeClass",
+    "RuntimeClassLoader",
+    "RuntimeClassEntry",
+];
+
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum JavaScriptRuntimeClassesMode {
+    #[default]
+    Eager,
+    OnDemand,
+}
+
+impl JavaScriptRuntimeClassesMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Eager => "eager",
+            Self::OnDemand => "on-demand",
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Eager)
+    }
+}
+
 /// Immutable naming and import configuration for one JavaScript WinRT projection.
 ///
 /// A context owns the complete native-identity-to-module mapping. Keeping it
@@ -436,6 +490,8 @@ pub struct JavaScriptProjectionContext {
     helper_flags_u32_conflicts: Arc<BTreeSet<String>>,
     runtime_classes: Arc<HashMap<JavaScriptTypeIdentity, JavaScriptRuntimeClassRecord>>,
     raw_object_returns: bool,
+    module_format: JavaScriptModuleFormat,
+    runtime_classes_mode: JavaScriptRuntimeClassesMode,
     pub(crate) flags_helper: String,
 }
 
@@ -544,9 +600,15 @@ impl JavaScriptProjectionContext {
                 format!("{}_PARAM_TYPES", target.projected_name),
             ]
         });
+        let on_demand_reserved = (self.runtime_classes_mode
+            == JavaScriptRuntimeClassesMode::OnDemand)
+            .then_some(ON_DEMAND_RESERVED_ROOT_EXPORTS)
+            .into_iter()
+            .flatten()
+            .map(|name| (*name).to_string());
         let allocated = allocate_helpers(
             owners,
-            reserved.chain(
+            reserved.chain(on_demand_reserved).chain(
                 records
                     .iter()
                     .flat_map(|record| record.reserved_symbols.iter().cloned()),
@@ -740,6 +802,22 @@ impl JavaScriptProjectionContext {
 
     pub fn raw_object_returns(&self) -> bool {
         self.raw_object_returns
+    }
+
+    pub fn set_module_format(&mut self, format: JavaScriptModuleFormat) {
+        self.module_format = format;
+    }
+
+    pub fn module_format(&self) -> JavaScriptModuleFormat {
+        self.module_format
+    }
+
+    pub fn set_runtime_classes_mode(&mut self, mode: JavaScriptRuntimeClassesMode) {
+        self.runtime_classes_mode = mode;
+    }
+
+    pub fn runtime_classes_mode(&self) -> JavaScriptRuntimeClassesMode {
+        self.runtime_classes_mode
     }
 
     pub fn configure_runtime_classes(&mut self, records: &[JavaScriptTypeLayoutRecord]) {
@@ -1629,6 +1707,20 @@ pub fn create_javascript_projection_context_with_records(
     previous_records: impl IntoIterator<Item = JavaScriptTypeLayoutRecord>,
     runtime_import_name: impl Into<String>,
 ) -> Result<JavaScriptProjectionContext, String> {
+    create_javascript_projection_context_with_options(
+        identities,
+        previous_records,
+        runtime_import_name,
+        JavaScriptRuntimeClassesMode::Eager,
+    )
+}
+
+pub fn create_javascript_projection_context_with_options(
+    identities: impl IntoIterator<Item = JavaScriptTypeIdentity>,
+    previous_records: impl IntoIterator<Item = JavaScriptTypeLayoutRecord>,
+    runtime_import_name: impl Into<String>,
+    runtime_classes_mode: JavaScriptRuntimeClassesMode,
+) -> Result<JavaScriptProjectionContext, String> {
     let identities = identities.into_iter().collect::<BTreeSet<_>>();
     if let Some(identity) = identities.iter().find(|identity| !identity.is_safe()) {
         return Err(format!(
@@ -1640,6 +1732,14 @@ pub fn create_javascript_projection_context_with_records(
     for identity in &identities {
         *counts.entry(identity.name.clone()).or_default() += 1;
     }
+
+    let reserved_root_names: std::collections::HashSet<String> = match runtime_classes_mode {
+        JavaScriptRuntimeClassesMode::OnDemand => ON_DEMAND_RESERVED_ROOT_EXPORTS
+            .iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect(),
+        JavaScriptRuntimeClassesMode::Eager => std::collections::HashSet::new(),
+    };
 
     let mut previous_by_identity = BTreeMap::new();
     for record in previous_records {
@@ -1667,10 +1767,11 @@ pub fn create_javascript_projection_context_with_records(
     // Assign collision-derived names first so a unique native short name can
     // never claim another type's natural qualified name in a fresh layout.
     for colliding_pass in [true, false] {
-        for identity in identities
-            .iter()
-            .filter(|identity| (counts[&identity.name] > 1) == colliding_pass)
-        {
+        for identity in identities.iter().filter(|identity| {
+            let collides_with_peer_or_reserved = counts[&identity.name] > 1
+                || reserved_root_names.contains(&identity.name.to_ascii_lowercase());
+            collides_with_peer_or_reserved == colliding_pass
+        }) {
             if projected_names.contains_key(identity) {
                 continue;
             }
@@ -1709,7 +1810,8 @@ pub fn create_javascript_projection_context_with_records(
             };
             let is_taken = |candidate: &str| {
                 let key = candidate.to_ascii_lowercase();
-                normalized_projected_owners.contains_key(&key)
+                reserved_root_names.contains(&key)
+                    || normalized_projected_owners.contains_key(&key)
                     || own_helper_conflicts.contains(&key)
             };
             let mut projected = if colliding_pass {
@@ -1724,6 +1826,12 @@ pub fn create_javascript_projection_context_with_records(
                 projected = hashed_projected_name(projected, identity);
             }
             let normalized = projected.to_ascii_lowercase();
+            if reserved_root_names.contains(&normalized) {
+                return Err(format!(
+                    "JavaScript projected name `{projected}` for `{}.{}` collides with a reserved root export",
+                    identity.namespace, identity.name
+                ));
+            }
             if let Some(existing) = normalized_projected_owners.get(&normalized) {
                 return Err(format!(
                     "JavaScript projected name collision: `{}.{}` and `{}.{}` both map to `{projected}`",
@@ -1785,7 +1893,9 @@ pub fn create_javascript_projection_context_with_records(
         targets.insert(identity, target);
     }
     let mut delegates_by_projected_name = HashMap::new();
-    let mut lowercase_projected_names = std::collections::HashSet::with_capacity(targets.len());
+    let mut lowercase_projected_names =
+        std::collections::HashSet::with_capacity(targets.len() + reserved_root_names.len());
+    lowercase_projected_names.extend(reserved_root_names);
     let mut flags_u32_conflicts = BTreeSet::new();
     for (identity, target) in &targets {
         lowercase_projected_names.insert(target.projected_name.to_ascii_lowercase());
@@ -1832,6 +1942,8 @@ pub fn create_javascript_projection_context_with_records(
         helper_flags_u32_conflicts: Arc::new(BTreeSet::new()),
         runtime_classes: Arc::new(HashMap::new()),
         raw_object_returns: false,
+        module_format: JavaScriptModuleFormat::Cjs,
+        runtime_classes_mode,
         flags_helper: "_flagsU32".into(),
     };
     let previous_values = previous_by_identity.into_values().collect::<Vec<_>>();
