@@ -118,9 +118,12 @@ than forcing every change through recent bug patterns.
   `@`-only codes (`n`/`N`) in standard mode.
 - **Raw pointer provenance & slice invariants:** Derive interior raw pointers
   only *after* `Box::into_raw` (never retain `&mut` or raw pointers across a
-  `Box` move), and verify `slice::from_raw_parts` byte and element lengths
-  satisfy `<= isize::MAX` (especially `u32 -> usize` conversions on 32-bit
-  `i686`).
+  `Box` move), verify `slice::from_raw_parts` byte and element lengths satisfy
+  `<= isize::MAX` (especially `u32 -> usize` conversions on 32-bit `i686`), and
+  zero the uninitialized `[old_size..new_size]` tail of grown Win32/COM
+  allocations (`IMalloc::Realloc` / `HeapReAlloc` without `HEAP_ZERO_MEMORY`)
+  before exposing it via `slice::from_raw_parts` (avoiding Rust UB and heap
+  disclosure).
 - **`Send` / `Sync` safety proofs:** Audit manual `unsafe impl Send/Sync` and
   raw-pointer wrappers for thread affinity, aliasing, and drop-thread invariants.
 - **Cross-architecture portability (`x64` / `i686` / `arm64`):** Check `i686`
@@ -188,14 +191,23 @@ than forcing every change through recent bug patterns.
   (avoiding windows where `completion.is_completed()` flips before
   `on_complete` updates `confirmed_terminal`) and that teardown cannot proceed
   while any retained COM reference on that thread remains unpruned (prune after
-  or re-check retained emptiness before `RoUninitialize`).
+  or re-check retained emptiness before `RoUninitialize`). Every per-thread
+  apartment-teardown drain (`drain_com_apartment_*`) that `std::mem::take`s a
+  registry batch must re-insert remaining un-drained entries on error rather
+  than `?`-short-circuiting and dropping them (which strands
+  `tracked_live_handles > 0` and stalls retries on the foreign-drop barrier
+  timeout).
 - **Per-scope isolation:** Per-scope cleanup (e.g., `ProjectedLifetimeScope`)
   must not scan thread-global state in a way that disrupts unrelated concurrent
   tasks on the same event loop.
 - **Locking & callback reentrancy:** Never hold Rust mutexes across COM calls
   (`get_Status`, `put_Completed`, `Release`) or host callbacks, and check
   reentrant calls from callbacks into `wait()`, `close()`, or shutdown gates for
-  self-wait deadlocks. When a lifecycle manager (such as `ComApartment`) uses
+  self-wait deadlocks. In Python COM wrappers, verify `IUnknown::Release()` and
+  `QueryInterface()` are never invoked while holding an internal `Mutex` or the
+  Python GIL—move COM drops and QI outside locks and inside `detach_native`
+  (e.g., `take_com_list`, `from_interface_array`, `malloc_realloc`,
+  `malloc_get_size`). When a lifecycle manager (such as `ComApartment`) uses
   `#[pyclass(frozen)]` plus an internal `Mutex` unlocked across teardown/drain
   callbacks (unlike `&mut self` `RoApartment`, which gets PyO3's automatic
   `Already borrowed` guard), require an explicit `closing` / thread-local
@@ -277,7 +289,11 @@ than forcing every change through recent bug patterns.
   `DynWinRtImplementationHandle.value`) and self-managed internal temporaries
   (e.g., transient `MapView` snapshots) via `withoutProjectedLifetimeScope`; and
   ensure deterministic early release always untracks from active scopes (e.g.,
-  via `releaseProjected`, never bare `_obj.release()`).
+  via `releaseProjected`, never bare `_obj.release()`). In JS
+  `ProjectedLifetimeScope.run()` + `disposeAsync()`, check for self-wait across
+  the active `AsyncLocalStorage` `runEntry` ancestor chain so
+  `scope.run(async () => await scope.disposeAsync())` (or awaiting a managed
+  ancestor's `disposeAsync()`) fails closed instead of deadlocking forever.
 - **Borrowed vs owned discipline:** Never promote borrowed pointers or handles
   into owned wrappers without explicit ownership transfer, and never double-free
   transferred resources.
@@ -441,7 +457,10 @@ than forcing every change through recent bug patterns.
   failures invoke native tools (such as `cargo-llvm-cov`) installed locally.
 - **Apartment-isolated tests:** Tests requiring a truly uninitialized COM
   apartment must run in a separate subprocess because in-process tests may
-  retain a process-wide MTA.
+  retain a process-wide MTA. In parallel Rust unit tests on Windows, avoid
+  in-process `CoInitializeEx(MTA)` + `CoUninitialize()` (which tears down the
+  process-wide implicit MTA observed by sibling parallel test threads); use
+  per-thread STA or a subprocess.
 - **Documentation & PR accuracy:** Confirm README, architecture docs, and PR
   descriptions match observed runtime behavior, failure modes, escape hatches,
   and compatibility boundaries.
