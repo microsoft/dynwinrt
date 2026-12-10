@@ -1357,4 +1357,182 @@ def test_interface_array_and_take_com_list_off_gil_paths():
                 with DynComValue.from_interface_array(IID_IUNKNOWN, [m1]) as unk_arr:
                     assert unk_arr.buffer_count() == 1
 
+                # Custom PySequence subclass yielding a fresh COM object on index 0
+                # and failing on index 1 exercises off-GIL cleanup of pinned COM
+                # args/pins on error.
+                class FailingArgSequence(list):
+                    def __init__(self) -> None:
+                        super().__init__([None, None])
+
+                    def __getitem__(self, idx: int):
+                        if idx == 0:
+                            # Fresh unreferenced DynComValue so arg_pin/pinned_arg
+                            # can become the last owner before index 1 fails.
+                            return co_get_malloc()
+                        raise ValueError("boom on second argument")
+
+                with pytest.raises(ValueError, match="boom on second argument"):
+                    DynComValue.from_interface_array(IID_IMALLOC, FailingArgSequence())
+
+                sig = (
+                    DynComMethodSig()
+                    .add_in(DynComType.interface_type(IID_IMALLOC))
+                    .add_in(DynComType.u32())
+                )
+                iface = DynComInterface.register_iunknown(
+                    "ITestArgFail", IID_IMALLOC
+                ).add_method_at(3, "FailMethod", sig)
+                method = iface.method(3)
+                with pytest.raises(ValueError, match="boom on second argument"):
+                    method.invoke(m1, FailingArgSequence())
+
+    _run_in_thread(worker)
+
+
+def test_native_struct_array_pointer_invalid_cbsize_and_reusable_after_error():
+    def worker() -> None:
+        desc = {
+            "name": "Test.SizedArrayPtr",
+            "initializers": [{"kind": "sizeOfLayout", "field": "cbSize"}],
+            "x86": {
+                "size": 8,
+                "alignment": 4,
+                "fields": [
+                    {"name": "cbSize", "offset": 0, "count": 1, "type": {"kind": "u32"}},
+                    {"name": "val", "offset": 4, "count": 1, "type": {"kind": "u32"}},
+                ],
+            },
+            "x64": {
+                "size": 8,
+                "alignment": 4,
+                "fields": [
+                    {"name": "cbSize", "offset": 0, "count": 1, "type": {"kind": "u32"}},
+                    {"name": "val", "offset": 4, "count": 1, "type": {"kind": "u32"}},
+                ],
+            },
+            "arm64": {
+                "size": 8,
+                "alignment": 4,
+                "fields": [
+                    {"name": "cbSize", "offset": 0, "count": 1, "type": {"kind": "u32"}},
+                    {"name": "val", "offset": 4, "count": 1, "type": {"kind": "u32"}},
+                ],
+            },
+        }
+        IID_MUTATOR = "44444444-5555-6666-7777-888888888888"
+        IID_IUNKNOWN_BYTES = uuid.UUID("00000000-0000-0000-C000-000000000046").bytes_le
+        IID_MUTATOR_BYTES = uuid.UUID(IID_MUTATOR).bytes_le
+
+        refcount = [1]
+        QI_FN = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+        ADDREF_FN = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
+        RELEASE_FN = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
+        CORRUPT_FN = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _qi(this_ptr, riid_ptr, ppv):
+            if not ppv:
+                return -2147467261  # E_POINTER
+            riid = ctypes.string_at(riid_ptr, 16)
+            if riid in (IID_IUNKNOWN_BYTES, IID_MUTATOR_BYTES):
+                refcount[0] += 1
+                ppv[0] = this_ptr
+                return 0
+            ppv[0] = 0
+            return -2147467262  # E_NOINTERFACE
+
+        def _addref(_this_ptr):
+            refcount[0] += 1
+            return refcount[0]
+
+        def _release(_this_ptr):
+            refcount[0] -= 1
+            return refcount[0]
+
+        call_count = [0]
+
+        def _corrupt(_this_ptr, arr_ptr):
+            call_count[0] += 1
+            # Overwrite element 1's cbSize (at byte offset 8) with invalid 999.
+            ctypes.c_uint32.from_address(arr_ptr + 8).value = 999
+            return 0
+
+        class VTable(ctypes.Structure):
+            _fields_ = [
+                ("QueryInterface", QI_FN),
+                ("AddRef", ADDREF_FN),
+                ("Release", RELEASE_FN),
+                ("CorruptElement1", CORRUPT_FN),
+            ]
+
+        class ComObj(ctypes.Structure):
+            _fields_ = [("lpVtbl", ctypes.POINTER(VTable))]
+
+        qi_cb = QI_FN(_qi)
+        addref_cb = ADDREF_FN(_addref)
+        release_cb = RELEASE_FN(_release)
+        corrupt_cb = CORRUPT_FN(_corrupt)
+        vtbl = VTable(qi_cb, addref_cb, release_cb, corrupt_cb)
+        obj = ComObj(ctypes.pointer(vtbl))
+        obj_addr = ctypes.addressof(obj)
+
+        PyCapsule_New = ctypes.pythonapi.PyCapsule_New
+        PyCapsule_New.restype = ctypes.py_object
+        PyCapsule_New.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+
+        with ComApartment(COINIT_MULTITHREADED):
+            cap = PyCapsule_New(ctypes.c_void_p(obj_addr), b"dynwinrt.com.IUnknown", None)
+            with from_capsule(cap, adopt=True) as receiver, DynComNativeStructArray(desc, 2) as arr:
+                sig_ptr = DynComMethodSig().add_in(DynComType.data_pointer())
+                sig_buf = (
+                    DynComMethodSig()
+                    .add_input_buffer(DynComType.native_struct(desc), 1)
+                    .add_in(DynComType.u32())
+                )
+                iface = (
+                    DynComInterface.register_iunknown("ITestBadCbSizeArr", IID_MUTATOR)
+                    .add_method_at(3, "CorruptElement1", sig_ptr)
+                    .add_method_at(4, "ReadBuf", sig_buf)
+                )
+                m_ptr = iface.method(3)
+                m_buf = iface.method(4)
+
+                # Call 1 succeeds (valid cbSize == 8) and native code corrupts element 1's cbSize.
+                with DynComValue.from_native_struct_array_pointer(arr) as ptr_val:
+                    m_ptr.invoke(receiver, [ptr_val])
+                assert call_count[0] == 1
+
+                # Call 2 via exclusive pointer MUST fail cbSize validation BEFORE invoking native code.
+                with DynComValue.from_native_struct_array_pointer(arr) as ptr_val:
+                    with pytest.raises(OSError, match="size field"):
+                        m_ptr.invoke(receiver, [ptr_val])
+                assert call_count[0] == 1
+
+                # Call 3 via shared buffer input MUST also fail cbSize validation BEFORE invoking native code.
+                with (
+                    DynComValue.from_native_struct_array(arr) as buf_val,
+                    DynComValue.from_u32(2) as cnt_val,
+                ):
+                    with pytest.raises(OSError, match="size field"):
+                        m_buf.invoke(receiver, [buf_val, cnt_val])
+                assert call_count[0] == 1
+
+                # Both failed acquisitions must have released their leases so `arr`
+                # can be repaired via `set()` and reused cleanly.
+                with DynComNativeStruct(desc) as repaired:
+                    repaired["val"] = 77
+                    arr[1] = repaired
+                assert arr[1]["cbSize"] == 8
+                assert arr[1]["val"] == 77
+
+                # Also verify single DynComNativeStruct pointer rejects corrupted cbSize
+                # and releases its lease cleanly.
+                with DynComNativeStruct(desc) as single:
+                    single["cbSize"] = 999
+                    with DynComValue.from_native_struct_pointer(single) as sptr:
+                        with pytest.raises(OSError, match="size field"):
+                            m_ptr.invoke(receiver, [sptr])
+                    assert call_count[0] == 1
+                    single["cbSize"] = 8
+                    assert single["cbSize"] == 8
+
     _run_in_thread(worker)

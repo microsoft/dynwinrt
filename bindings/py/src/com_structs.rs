@@ -1132,13 +1132,6 @@ impl NativeStructInner {
         let storage = guard
             .as_mut()
             .ok_or_else(|| released_struct_err(self.layout.name()))?;
-        if !self.layout.size_field_offsets().is_empty() {
-            dynwinrt::com::NativeStructValue::new(
-                Arc::clone(&self.layout),
-                storage.as_slice().to_vec(),
-            )
-            .map_err(map_dynwinrt_error)?;
-        }
         if self
             .lease
             .compare_exchange(0, -1, Ordering::AcqRel, Ordering::Acquire)
@@ -1149,14 +1142,19 @@ impl NativeStructInner {
                 self.layout.name()
             )));
         }
+        let pin = NativeStructLease {
+            inner: Arc::clone(self),
+            exclusive: true,
+        };
+        if !self.layout.size_field_offsets().is_empty() {
+            dynwinrt::com::NativeStructValue::new(
+                Arc::clone(&self.layout),
+                storage.as_slice().to_vec(),
+            )
+            .map_err(map_dynwinrt_error)?;
+        }
         let ptr = storage.as_mut_ptr().cast::<c_void>();
-        Ok((
-            ptr,
-            NativeStructLease {
-                inner: Arc::clone(self),
-                exclusive: true,
-            },
-        ))
+        Ok((ptr, pin))
     }
 
     pub(crate) fn release(&self) -> PyResult<()> {
@@ -1768,11 +1766,6 @@ impl NativeStructArrayInner {
         let storage = guard
             .as_ref()
             .ok_or_else(|| released_struct_array_err(self.layout.name()))?;
-        if !self.layout.size_field_offsets().is_empty() {
-            for chunk in storage.as_slice().chunks_exact(self.layout.size()) {
-                validate_struct_element_bytes(&self.layout, chunk)?;
-            }
-        }
         let mut current = self.lease.load(Ordering::Acquire);
         loop {
             if current < 0 {
@@ -1798,6 +1791,11 @@ impl NativeStructArrayInner {
             inner: Arc::clone(self),
             exclusive: false,
         };
+        if !self.layout.size_field_offsets().is_empty() {
+            for chunk in storage.as_slice().chunks_exact(self.layout.size()) {
+                validate_struct_element_bytes(&self.layout, chunk)?;
+            }
+        }
         let buffer = dynwinrt::com::ComBufferValue::native_struct_input(
             storage.as_slice().to_vec(),
             &self.layout,
@@ -1814,11 +1812,6 @@ impl NativeStructArrayInner {
             .as_mut()
             .ok_or_else(|| released_struct_array_err(self.layout.name()))?;
         self.ensure_no_buffer_exports("exclusively invoke on")?;
-        if !self.layout.size_field_offsets().is_empty() {
-            for chunk in storage.as_slice().chunks_exact(self.layout.size()) {
-                validate_struct_element_bytes(&self.layout, chunk)?;
-            }
-        }
         if self
             .lease
             .compare_exchange(0, -1, Ordering::AcqRel, Ordering::Acquire)
@@ -1829,22 +1822,24 @@ impl NativeStructArrayInner {
                 self.layout.name()
             )));
         }
+        let pin = NativeStructArrayLease {
+            inner: Arc::clone(self),
+            exclusive: true,
+        };
         // Re-check exports after publishing the exclusive lease under the lock.
         if self.active_buffer_exports() > 0 {
-            self.lease.store(0, Ordering::Release);
             return Err(PyBufferError::new_err(format!(
                 "Cannot exclusively invoke on DynComNativeStructArray `{}` while an exported memoryview is active",
                 self.layout.name()
             )));
         }
+        if !self.layout.size_field_offsets().is_empty() {
+            for chunk in storage.as_slice().chunks_exact(self.layout.size()) {
+                validate_struct_element_bytes(&self.layout, chunk)?;
+            }
+        }
         let ptr = storage.as_mut_ptr().cast::<c_void>();
-        Ok((
-            ptr,
-            NativeStructArrayLease {
-                inner: Arc::clone(self),
-                exclusive: true,
-            },
-        ))
+        Ok((ptr, pin))
     }
 
     pub(crate) fn release(&self) -> PyResult<()> {
@@ -2847,6 +2842,120 @@ mod tests {
             drop(lease);
             arr.inner.release().expect("release once idle");
             assert!(arr.is_released());
+        });
+    }
+
+    const SIZED_DESC: &str = r#"{"name":"Test.SizedPod","initializers":[{"kind":"sizeOfLayout","field":"cbSize"}],"x86":{"size":8,"alignment":4,"fields":[{"name":"cbSize","offset":0,"count":1,"type":{"kind":"u32"}},{"name":"val","offset":4,"count":1,"type":{"kind":"u32"}}]},"x64":{"size":8,"alignment":4,"fields":[{"name":"cbSize","offset":0,"count":1,"type":{"kind":"u32"}},{"name":"val","offset":4,"count":1,"type":{"kind":"u32"}}]},"arm64":{"size":8,"alignment":4,"fields":[{"name":"cbSize","offset":0,"count":1,"type":{"kind":"u32"}},{"name":"val","offset":4,"count":1,"type":{"kind":"u32"}}]}}"#;
+
+    #[test]
+    fn struct_and_array_acquire_lease_before_reading_cbsize_and_release_lease_on_error() {
+        Python::initialize();
+        Python::attach(|py| {
+            let desc = PyString::new(py, SIZED_DESC);
+
+            // 1) DynComNativeStruct: exclusive lease must be checked BEFORE reading cbSize.
+            let st = DynComNativeStruct::new(desc.as_any(), None).expect("new sized struct");
+            let (raw_ptr, lease) = st
+                .inner
+                .acquire_exclusive_pointer()
+                .expect("initial exclusive pointer");
+            // Simulate in-flight native code mutating cbSize to an invalid value.
+            unsafe {
+                std::ptr::write_unaligned(raw_ptr.cast::<u32>(), 999);
+            }
+            let err_excl = st
+                .inner
+                .acquire_exclusive_pointer()
+                .err()
+                .expect("competing exclusive acquire must fail");
+            assert!(
+                err_excl.is_instance_of::<PyRuntimeError>(py),
+                "expected lease RuntimeError, got: {err_excl}"
+            );
+            let err_shared = st
+                .inner
+                .acquire_shared_lease()
+                .err()
+                .expect("competing shared acquire must fail");
+            assert!(
+                err_shared.is_instance_of::<PyRuntimeError>(py),
+                "expected lease RuntimeError, got: {err_shared}"
+            );
+            drop(lease);
+
+            // Now idle with invalid cbSize: acquire_exclusive_pointer must fail
+            // validation AND release the lease so the struct remains mutable/releasable.
+            let cb_err = st
+                .inner
+                .acquire_exclusive_pointer()
+                .err()
+                .expect("invalid cbSize must fail");
+            assert!(
+                !cb_err.is_instance_of::<PyRuntimeError>(py),
+                "expected cbSize validation error, got: {cb_err}"
+            );
+            assert_eq!(st.inner.lease.load(Ordering::Acquire), 0);
+            st.inner.release().expect("release after failed validation");
+
+            // 2) DynComNativeStructArray: same invariant for both exclusive pointer and shared input.
+            let count = pyo3::types::PyInt::new(py, 2usize);
+            let arr =
+                DynComNativeStructArray::new(desc.as_any(), count.as_any()).expect("new array");
+            let (arr_ptr, arr_lease) = arr
+                .inner
+                .acquire_exclusive_pointer()
+                .expect("initial array exclusive pointer");
+            // Simulate in-flight native code mutating element 1's cbSize to an invalid value.
+            unsafe {
+                std::ptr::write_unaligned(arr_ptr.cast::<u8>().add(8).cast::<u32>(), 999);
+            }
+            let arr_excl_err = arr
+                .inner
+                .acquire_exclusive_pointer()
+                .err()
+                .expect("competing exclusive acquire must fail");
+            assert!(
+                arr_excl_err.is_instance_of::<PyRuntimeError>(py),
+                "expected lease RuntimeError, got: {arr_excl_err}"
+            );
+            let arr_shared_err = arr
+                .inner
+                .acquire_shared_input()
+                .err()
+                .expect("competing shared acquire must fail");
+            assert!(
+                arr_shared_err.is_instance_of::<PyRuntimeError>(py),
+                "expected lease RuntimeError, got: {arr_shared_err}"
+            );
+            drop(arr_lease);
+
+            // Now idle with invalid cbSize in element 1: both acquire_exclusive_pointer
+            // and acquire_shared_input must fail validation and restore lease == 0.
+            let arr_cb_excl = arr
+                .inner
+                .acquire_exclusive_pointer()
+                .err()
+                .expect("invalid element cbSize must fail exclusive pointer");
+            assert!(
+                !arr_cb_excl.is_instance_of::<PyRuntimeError>(py),
+                "expected cbSize validation error, got: {arr_cb_excl}"
+            );
+            assert_eq!(arr.inner.lease.load(Ordering::Acquire), 0);
+
+            let arr_cb_shared = arr
+                .inner
+                .acquire_shared_input()
+                .err()
+                .expect("invalid element cbSize must fail shared input");
+            assert!(
+                !arr_cb_shared.is_instance_of::<PyRuntimeError>(py),
+                "expected cbSize validation error, got: {arr_cb_shared}"
+            );
+            assert_eq!(arr.inner.lease.load(Ordering::Acquire), 0);
+
+            arr.inner
+                .release()
+                .expect("release array after failed cbSize validation");
         });
     }
 }

@@ -35,8 +35,8 @@ use crate::com_structs::{
     parse_native_union_descriptor,
 };
 use crate::com_value::{
-    ComOwner, DynComValue, FOREIGN_DROP_DRAIN_TIMEOUT, ForeignComDropQueue, PinnedComArg,
-    PinnedComArgs, PyOutputContract, RawComPtr, current_thread_foreign_drops,
+    ComInvocationPin, ComOwner, DynComValue, FOREIGN_DROP_DRAIN_TIMEOUT, ForeignComDropQueue,
+    PinnedComArg, PyOutputContract, RawComPtr, current_thread_foreign_drops,
     current_tracked_live_handles, decrement_tracked_handle, drain_com_apartment_values,
     drain_foreign_com_drops, enqueue_foreign_com_drop, has_pending_apartment_values,
     increment_tracked_handle, wait_for_foreign_com_drops,
@@ -74,10 +74,10 @@ pub(crate) fn map_com_error(error: dynwinrt::Error) -> PyErr {
     }
 }
 use crate::runtime::{
-    ApartmentCategory, DynWinRTValue, TABLE, WinGUID, current_apartment_category, detach_native,
-    drain_all_shared_apartment_owners, is_in_native_callback, log_unsafe_native_owner_drop,
-    python_gil_usable, record_shared_apartment_enter, record_shared_apartment_leave,
-    total_managed_apartment_depth,
+    ApartmentCategory, DynWinRTValue, SameThreadNative, TABLE, WinGUID, current_apartment_category,
+    detach_native, drain_all_shared_apartment_owners, is_in_native_callback,
+    log_unsafe_native_owner_drop, python_gil_usable, record_shared_apartment_enter,
+    record_shared_apartment_leave, total_managed_apartment_depth,
 };
 
 const DEFAULT_CAPSULE_NAME: &str = "dynwinrt.com.IUnknown";
@@ -521,19 +521,26 @@ fn set_error_info(py: Python<'_>, error_info: Option<&Bound<'_, DynComValue>>) -
     let pinned = error_info
         .map(|value| value.get().pin_receiver_raw("set_error_info()"))
         .transpose()?;
-    let raw_arg = pinned.as_ref().map(|(raw, _)| RawComPtr(*raw));
-    detach_native(py, raw_arg, |arg| {
-        let native_val = match arg {
-            Some(ptr) => {
+    let payload = pinned.map(|(raw, pin)| (RawComPtr(raw), pin));
+    detach_native(py, payload, |arg| {
+        let (native_val, pin) = match arg {
+            Some((ptr, pin)) => {
                 let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
                     dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(E_POINTER))
-                })?;
-                Some(dynwinrt::WinRTValue::Object(borrowed.clone()))
+                });
+                match borrowed {
+                    Ok(b) => (Some(dynwinrt::WinRTValue::Object(b.clone())), Some(pin)),
+                    Err(err) => {
+                        drop(pin);
+                        return Err(err);
+                    }
+                }
             }
-            None => None,
+            None => (None, None),
         };
         let res = dynwinrt::com::set_error_info(native_val.as_ref());
         drop(native_val);
+        drop(pin);
         res
     })
     .map_err(map_com_error)
@@ -1470,6 +1477,27 @@ pub struct DynComMethodHandle {
     input_requires_exclusive: Arc<[bool]>,
 }
 
+/// Holds all pinned COM invocation inputs and leases so both normal completion
+/// and early argument-preparation errors drop `pinned_args` BEFORE `arg_pins`
+/// and `receiver_pin`, always while detached off the Python GIL.
+struct DetachedInvokeCleanup {
+    pinned_args: Vec<PinnedComArg>,
+    arg_pins: Vec<ComInvocationPin>,
+    receiver_pin: Option<ComInvocationPin>,
+}
+
+// Safety: holds only pure native COM/WinRT values and invocation leases; never
+// touches Python objects and is executed synchronously on the same OS thread.
+unsafe impl SameThreadNative for DetachedInvokeCleanup {}
+
+impl DetachedInvokeCleanup {
+    fn release(self) {
+        drop(self.pinned_args);
+        drop(self.arg_pins);
+        drop(self.receiver_pin);
+    }
+}
+
 impl DynComMethodHandle {
     fn invoke_common(
         &self,
@@ -1479,48 +1507,60 @@ impl DynComMethodHandle {
         operation: &str,
     ) -> PyResult<Vec<DynComValue>> {
         drain_foreign_com_drops(Some(py));
-        let (raw_obj, _receiver_pin) = receiver.get().pin_receiver_raw(operation)?;
+        let (raw_obj, receiver_pin) = receiver.get().pin_receiver_raw(operation)?;
         let mut pinned_args = Vec::new();
         let mut arg_pins = Vec::new();
-        if let Some(args) = args {
-            let seq = args.cast::<PySequence>().map_err(|_| {
-                PyTypeError::new_err(format!(
-                    "{operation} args must be a sequence of DynComValue"
-                ))
-            })?;
-            let len = seq.len()?;
-            pinned_args.reserve(len);
-            arg_pins.reserve(len);
-            for index in 0..len {
-                let item = seq.get_item(index)?;
-                let com_arg = item.cast::<DynComValue>().map_err(|_| {
+        let prepare_res: PyResult<()> = (|| {
+            if let Some(args) = args {
+                let seq = args.cast::<PySequence>().map_err(|_| {
                     PyTypeError::new_err(format!(
-                        "{operation} argument {index} must be a DynComValue, not {}",
-                        item.get_type()
-                            .name()
-                            .map_or_else(|_| "unknown".to_string(), |n| n.to_string())
+                        "{operation} args must be a sequence of DynComValue"
                     ))
                 })?;
-                let exclusive_hint = self
-                    .input_requires_exclusive
-                    .get(index)
-                    .copied()
-                    .unwrap_or(false);
-                let (pinned_val, pin) = com_arg
-                    .get()
-                    .pin_argument_with_mode(operation, exclusive_hint)?;
-                pinned_args.push(pinned_val);
-                arg_pins.push(pin);
+                let len = seq.len()?;
+                pinned_args.reserve(len);
+                arg_pins.reserve(len);
+                for index in 0..len {
+                    let item = seq.get_item(index)?;
+                    let com_arg = item.cast::<DynComValue>().map_err(|_| {
+                        PyTypeError::new_err(format!(
+                            "{operation} argument {index} must be a DynComValue, not {}",
+                            item.get_type()
+                                .name()
+                                .map_or_else(|_| "unknown".to_string(), |n| n.to_string())
+                        ))
+                    })?;
+                    let exclusive_hint = self
+                        .input_requires_exclusive
+                        .get(index)
+                        .copied()
+                        .unwrap_or(false);
+                    let (pinned_val, pin) = com_arg
+                        .get()
+                        .pin_argument_with_mode(operation, exclusive_hint)?;
+                    pinned_args.push(pinned_val);
+                    arg_pins.push(pin);
+                }
             }
+            Ok(())
+        })();
+        let cleanup = DetachedInvokeCleanup {
+            pinned_args,
+            arg_pins,
+            receiver_pin: Some(receiver_pin),
+        };
+        if let Err(err) = prepare_res {
+            detach_native(py, cleanup, DetachedInvokeCleanup::release);
+            return Err(err);
         }
         let method = &self.inner;
         let raw_results = detach_native(
             py,
-            (method, RawComPtr(raw_obj), PinnedComArgs(pinned_args)),
-            move |(method, raw_obj, pinned_args)| {
-                let native_args: Vec<dynwinrt::com::Value> = pinned_args
-                    .0
-                    .into_iter()
+            (method, RawComPtr(raw_obj), cleanup),
+            move |(method, raw_obj, mut cleanup)| {
+                let native_args: Vec<dynwinrt::com::Value> = cleanup
+                    .pinned_args
+                    .drain(..)
                     .map(|arg| match arg {
                         PinnedComArg::Owned(v) => v,
                         PinnedComArg::Shared(arc) => arc.0.clone(),
@@ -1530,12 +1570,11 @@ impl DynComMethodHandle {
                     method.invoke_values_with_output_kinds(raw_obj.0, native_args.as_slice())
                 };
                 drop(native_args);
+                cleanup.release();
                 res
             },
         )
         .map_err(map_com_error)?;
-        drop(arg_pins);
-        drop(_receiver_pin);
         DynComValue::from_invoke_outputs(raw_results, &self.output_contracts)
     }
 }
@@ -1577,36 +1616,37 @@ fn clone_com_receiver_detached(
     py: Python<'_>,
     com_val: &Bound<'_, DynComValue>,
     operation: &str,
-) -> PyResult<(IUnknown, Option<crate::com_value::ComInvocationPin>)> {
+) -> PyResult<IUnknown> {
     let (raw_ptr, pin) = com_val.get().pin_receiver_raw(operation)?;
-    let unk = detach_native(py, RawComPtr(raw_ptr), |ptr| {
-        let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }
-            .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
-        Ok::<IUnknown, windows::core::Error>(borrowed.clone())
+    detach_native(py, (RawComPtr(raw_ptr), pin), |(ptr, pin)| {
+        let res = (|| {
+            let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }
+                .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
+            Ok::<IUnknown, windows::core::Error>(borrowed.clone())
+        })();
+        drop(pin);
+        res
     })
-    .map_err(map_com_windows_error)?;
-    Ok((unk, Some(pin)))
+    .map_err(map_com_windows_error)
 }
 
 fn extract_iunknown_from_any(
     py: Python<'_>,
     value: &Bound<'_, PyAny>,
     operation: &str,
-) -> PyResult<(IUnknown, Option<crate::com_value::ComInvocationPin>)> {
+) -> PyResult<IUnknown> {
     if let Ok(com_val) = value.cast::<DynComValue>() {
         return clone_com_receiver_detached(py, com_val, operation);
     }
     if let Ok(winrt_val) = value.cast::<DynWinRTValue>() {
-        let unk = winrt_val.get().extract_com_iunknown(operation)?;
-        return Ok((unk, None));
+        return winrt_val.get().extract_com_iunknown(operation);
     }
     if let Some(inner) = value.getattr_opt("_obj")? {
         if let Ok(com_val) = inner.cast::<DynComValue>() {
             return clone_com_receiver_detached(py, com_val, operation);
         }
         if let Ok(winrt_val) = inner.cast::<DynWinRTValue>() {
-            let unk = winrt_val.get().extract_com_iunknown(operation)?;
-            return Ok((unk, None));
+            return winrt_val.get().extract_com_iunknown(operation);
         }
     }
     Err(PyTypeError::new_err(format!(
@@ -1985,7 +2025,7 @@ fn to_capsule<'py>(
     drain_foreign_com_drops(Some(py));
     let name_str = validate_capsule_name_str(name)?;
     let owner = ComOwner::require_initialized()?;
-    let (unk, _pin) = extract_iunknown_from_any(py, value, "to_capsule()")?;
+    let unk = extract_iunknown_from_any(py, value, "to_capsule()")?;
     let owned_name = if name_str == DEFAULT_CAPSULE_NAME {
         None
     } else {

@@ -621,11 +621,18 @@ pub(crate) enum PinnedComArg {
     Shared(Arc<ComValueHolder>),
 }
 
-pub(crate) struct PinnedComArgs(pub(crate) Vec<PinnedComArg>);
+/// Drops a list of `ComInvocationPin`s off the Python GIL so even if a pin holds
+/// the last `Arc<ComValueInner>`, `IUnknown::Release()` never runs while attached.
+pub(crate) struct DetachedPinList(pub(crate) Vec<ComInvocationPin>);
 
-// Safety: holds only pure native COM/WinRT values (or Arcs thereof), never any
-// Python `'py` handle; passed synchronously on the same OS thread.
-unsafe impl SameThreadNative for PinnedComArgs {}
+// Safety: holds only Arc<ComValueInner> and pure native lease handles; never touches Python objects.
+unsafe impl SameThreadNative for DetachedPinList {}
+
+impl DetachedPinList {
+    pub(crate) fn release(self) {
+        drop(self.0);
+    }
+}
 
 struct DetachedReleasePayload {
     value: Option<Arc<ComValueHolder>>,
@@ -822,6 +829,9 @@ pub(crate) struct ComInvocationPin {
     exclusive: bool,
     _external: ExternalLease,
 }
+
+// Safety: holds only Arc<ComValueInner> and pure native lease handles; never touches Python objects.
+unsafe impl SameThreadNative for ComInvocationPin {}
 
 impl Drop for ComInvocationPin {
     fn drop(&mut self) {
@@ -1580,14 +1590,18 @@ impl DynComValue {
     }
 
     pub(crate) fn to_winrt_value_impl(&self, py: Python<'_>) -> PyResult<Py<DynWinRTValue>> {
-        let (raw_obj, _pin) = self.pin_receiver_raw("DynComValue.to_winrt_value()")?;
-        let detached = detach_native(py, RawComPtr(raw_obj), |ptr| {
-            let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
-                dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
-                    windows::Win32::Foundation::E_POINTER,
-                ))
-            })?;
-            DetachedValue::resolve(dynwinrt::WinRTValue::Object(borrowed.clone()))
+        let (raw_obj, pin) = self.pin_receiver_raw("DynComValue.to_winrt_value()")?;
+        let detached = detach_native(py, (RawComPtr(raw_obj), pin), |(ptr, pin)| {
+            let res = (|| {
+                let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                    dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
+                        windows::Win32::Foundation::E_POINTER,
+                    ))
+                })?;
+                DetachedValue::resolve(dynwinrt::WinRTValue::Object(borrowed.clone()))
+            })();
+            drop(pin);
+            res
         })
         .map_err(map_dynwinrt_error)?;
         tracked_detached_value(py, detached)
@@ -1596,20 +1610,24 @@ impl DynComValue {
     fn cast_impl(&self, py: Python<'_>, iid: &Bound<'_, PyAny>, operation: &str) -> PyResult<Self> {
         drain_foreign_com_drops(Some(py));
         let target_iid = parse_guid(iid, "iid")?;
-        let (raw_obj, _pin) = self.pin_receiver_raw(operation)?;
-        let queried = detach_native(py, RawComPtr(raw_obj), move |ptr| {
-            let object = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
-                windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
-            })?;
-            let mut raw = std::ptr::null_mut();
-            let hr = unsafe { object.query(&target_iid, &mut raw) };
-            if hr.is_err() {
-                return Err(dynwinrt::com::com_error_from_hresult(hr));
-            }
-            if raw.is_null() {
-                return Err(dynwinrt::com::com_error_from_hresult(E_NOINTERFACE));
-            }
-            Ok(unsafe { IUnknown::from_raw(raw) })
+        let (raw_obj, pin) = self.pin_receiver_raw(operation)?;
+        let queried = detach_native(py, (RawComPtr(raw_obj), pin), move |(ptr, pin)| {
+            let res = (|| {
+                let object = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                    windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
+                })?;
+                let mut raw = std::ptr::null_mut();
+                let hr = unsafe { object.query(&target_iid, &mut raw) };
+                if hr.is_err() {
+                    return Err(dynwinrt::com::com_error_from_hresult(hr));
+                }
+                if raw.is_null() {
+                    return Err(dynwinrt::com::com_error_from_hresult(E_NOINTERFACE));
+                }
+                Ok(unsafe { IUnknown::from_raw(raw) })
+            })();
+            drop(pin);
+            res
         })
         .map_err(map_com_windows_error)?;
         Self::from_com_object(queried)
@@ -2228,34 +2246,51 @@ impl DynComValue {
         let len = seq.len()?;
         let mut raw_ptrs = Vec::with_capacity(len);
         let mut pins = Vec::with_capacity(len);
-        for index in 0..len {
-            let item = seq.get_item(index)?;
-            let com_val = item.cast::<DynComValue>().map_err(|_| {
-                PyTypeError::new_err(format!(
-                    "from_interface_array() element {index} must be a DynComValue"
-                ))
-            })?;
-            let (raw_unk, pin) = com_val.get().pin_receiver_raw("from_interface_array()")?;
-            raw_ptrs.push(raw_unk as usize);
-            pins.push(pin);
-        }
-        // Perform COM AddRef / QueryInterface off-GIL and outside any mutex.
-        let value = detach_native(py, RawPtrList(raw_ptrs), move |ptrs| {
-            let mut unks = Vec::with_capacity(ptrs.0.len());
-            for addr in ptrs.0 {
-                let raw = addr as *mut c_void;
-                let borrowed = unsafe { IUnknown::from_raw_borrowed(&raw) }.ok_or_else(|| {
-                    dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
-                        windows::Win32::Foundation::E_POINTER,
+        let gather_res: PyResult<()> = (|| {
+            for index in 0..len {
+                let item = seq.get_item(index)?;
+                let com_val = item.cast::<DynComValue>().map_err(|_| {
+                    PyTypeError::new_err(format!(
+                        "from_interface_array() element {index} must be a DynComValue"
                     ))
                 })?;
-                unks.push(borrowed.clone());
+                let (raw_unk, pin) = com_val.get().pin_receiver_raw("from_interface_array()")?;
+                raw_ptrs.push(raw_unk as usize);
+                pins.push(pin);
             }
-            dynwinrt::com::ComBufferValue::interface_array(guid, unks)
-                .map(dynwinrt::com::Value::Buffer)
-        })
+            Ok(())
+        })();
+        if let Err(err) = gather_res {
+            if !pins.is_empty() {
+                detach_native(py, DetachedPinList(pins), DetachedPinList::release);
+            }
+            return Err(err);
+        }
+        // Perform COM AddRef / QueryInterface and pin drops off-GIL and outside any mutex.
+        let value = detach_native(
+            py,
+            (RawPtrList(raw_ptrs), DetachedPinList(pins)),
+            move |(ptrs, pins)| {
+                let res = (|| {
+                    let mut unks = Vec::with_capacity(ptrs.0.len());
+                    for addr in ptrs.0 {
+                        let raw = addr as *mut c_void;
+                        let borrowed =
+                            unsafe { IUnknown::from_raw_borrowed(&raw) }.ok_or_else(|| {
+                                dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
+                                    windows::Win32::Foundation::E_POINTER,
+                                ))
+                            })?;
+                        unks.push(borrowed.clone());
+                    }
+                    dynwinrt::com::ComBufferValue::interface_array(guid, unks)
+                        .map(dynwinrt::com::Value::Buffer)
+                })();
+                pins.release();
+                res
+            },
+        )
         .map_err(map_com_error)?;
-        drop(pins);
         Self::new_apartment_bound(value, ComValueKind::Buffer)
     }
 
@@ -2285,23 +2320,27 @@ impl DynComValue {
     /// QueryInterface for `iid`, returning `None` on `E_NOINTERFACE`.
     fn try_cast(&self, py: Python<'_>, iid: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
         let target_iid = parse_guid(iid, "iid")?;
-        let (raw_obj, _pin) = self.pin_receiver_raw("DynComValue.try_cast()")?;
-        let queried = detach_native(py, RawComPtr(raw_obj), move |ptr| {
-            let object = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
-                windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
-            })?;
-            let mut raw = std::ptr::null_mut();
-            let hr = unsafe { object.query(&target_iid, &mut raw) };
-            if hr == E_NOINTERFACE {
-                return Ok(None);
-            }
-            if hr.is_err() {
-                return Err(dynwinrt::com::com_error_from_hresult(hr));
-            }
-            if raw.is_null() {
-                return Ok(None);
-            }
-            Ok(Some(unsafe { IUnknown::from_raw(raw) }))
+        let (raw_obj, pin) = self.pin_receiver_raw("DynComValue.try_cast()")?;
+        let queried = detach_native(py, (RawComPtr(raw_obj), pin), move |(ptr, pin)| {
+            let res = (|| {
+                let object = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                    windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
+                })?;
+                let mut raw = std::ptr::null_mut();
+                let hr = unsafe { object.query(&target_iid, &mut raw) };
+                if hr == E_NOINTERFACE {
+                    return Ok(None);
+                }
+                if hr.is_err() {
+                    return Err(dynwinrt::com::com_error_from_hresult(hr));
+                }
+                if raw.is_null() {
+                    return Ok(None);
+                }
+                Ok(Some(unsafe { IUnknown::from_raw(raw) }))
+            })();
+            drop(pin);
+            res
         })
         .map_err(map_com_windows_error)?;
         queried.map(Self::from_com_object).transpose()

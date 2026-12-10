@@ -1347,25 +1347,29 @@ fn extract_imalloc(
     py: Python<'_>,
     value: &Bound<'_, DynComValue>,
     op: &str,
-) -> PyResult<(IMalloc, usize, crate::com_value::ComInvocationPin)> {
+) -> PyResult<(IMalloc, usize)> {
     let (raw_unk, pin) = value.get().pin_receiver_raw(op)?;
-    let (imalloc, identity) = detach_native(py, RawComPtr(raw_unk), move |ptr| {
-        let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
-            windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
-        })?;
-        let allocator: IMalloc = borrowed.cast()?;
-        let canonical: IUnknown = allocator.cast()?;
-        let identity = canonical.as_raw() as usize;
-        drop(canonical);
-        Ok::<(SameThreadIMalloc, usize), windows::core::Error>((
-            SameThreadIMalloc(allocator),
-            identity,
-        ))
+    let (imalloc, identity) = detach_native(py, (RawComPtr(raw_unk), pin), move |(ptr, pin)| {
+        let res = (|| {
+            let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
+            })?;
+            let allocator: IMalloc = borrowed.cast()?;
+            let canonical: IUnknown = allocator.cast()?;
+            let identity = canonical.as_raw() as usize;
+            drop(canonical);
+            Ok::<(SameThreadIMalloc, usize), windows::core::Error>((
+                SameThreadIMalloc(allocator),
+                identity,
+            ))
+        })();
+        drop(pin);
+        res
     })
     .map_err(|err| {
         PyTypeError::new_err(format!("{op} requires a live IMalloc DynComValue ({err})"))
     })?;
-    Ok((imalloc.0, identity, pin))
+    Ok((imalloc.0, identity))
 }
 
 #[pyfunction]
@@ -1381,7 +1385,7 @@ pub(crate) fn malloc_alloc(
         ));
     }
     let owner = ComOwner::require_initialized()?;
-    let (imalloc, identity, _pin) = extract_imalloc(py, allocator, "malloc_alloc()")?;
+    let (imalloc, identity) = extract_imalloc(py, allocator, "malloc_alloc()")?;
     let alloc_out = detach_native(py, SameThreadIMalloc(imalloc), move |m| {
         let raw = unsafe { m.0.Alloc(size) };
         if raw.is_null() {
@@ -1412,7 +1416,7 @@ pub(crate) fn malloc_get_size(
     allocator: &Bound<'_, DynComValue>,
     allocation: &Bound<'_, DynComAllocation>,
 ) -> PyResult<Option<usize>> {
-    let (imalloc, actual_identity, _pin) = extract_imalloc(py, allocator, "malloc_get_size()")?;
+    let (imalloc, actual_identity) = extract_imalloc(py, allocator, "malloc_get_size()")?;
     let alloc_inner = Arc::clone(&allocation.get().inner);
     let acquired = (|| -> PyResult<(usize, AllocationLease)> {
         let state = alloc_inner
@@ -1494,7 +1498,7 @@ pub(crate) fn malloc_realloc(
         return malloc_alloc(py, allocator, byte_size);
     };
     let owner = ComOwner::require_initialized()?;
-    let (imalloc, actual_identity, _pin) = extract_imalloc(py, allocator, "malloc_realloc()")?;
+    let (imalloc, actual_identity) = extract_imalloc(py, allocator, "malloc_realloc()")?;
     let alloc_inner = Arc::clone(&alloc.get().inner);
     let prepared = (|| -> PyResult<(usize, Option<usize>)> {
         let mut state = alloc_inner
