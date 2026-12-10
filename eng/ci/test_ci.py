@@ -1384,47 +1384,82 @@ class ReleasePipelineTests(unittest.TestCase):
                 self.assertNotIn(expected_auth, res.stdout + res.stderr)
 
                 project_cfg = tomllib.loads((fake_repo / ".cargo" / "config.toml").read_text(encoding="utf-8"))
+                self.assertEqual(project_cfg["registry"]["global-credential-providers"], ["cargo:token"])
                 self.assertEqual(project_cfg["registries"]["dynwinrt-cargo"]["index"], expected_feed)
+                self.assertEqual(project_cfg["registries"]["dynwinrt-cargo"]["credential-provider"], "cargo:token")
                 self.assertEqual(project_cfg["source"]["crates-io"]["replace-with"], "dynwinrt-cargo")
                 self.assertEqual(project_cfg["source"]["dynwinrt-cargo"]["registry"], expected_feed)
 
-                user_cfg = tomllib.loads((user_profile / ".cargo" / "config.toml").read_text(encoding="utf-8"))
-                self.assertEqual(user_cfg["registry"]["global-credential-providers"], ["cargo:token"])
+                self.assertFalse((user_profile / ".cargo" / "config.toml").exists())
                 user_creds = tomllib.loads((user_profile / ".cargo" / "credentials.toml").read_text(encoding="utf-8"))
                 self.assertEqual(user_creds["registries"]["dynwinrt-cargo"]["token"], expected_auth)
 
-                # 2. Explicit CARGO_HOME distinct from USERPROFILE\.cargo gets configured too
+                # 2. Explicit CARGO_HOME preserves pre-existing config.toml & unrelated credentials,
+                #    replaces any stale dynwinrt-cargo token, and does NOT touch USERPROFILE\.cargo
                 custom_cargo_home = root / "custom-cargo-home"
+                custom_cargo_home.mkdir()
+                existing_home_config = '[http]\nproxy = "http://proxy.internal:8080"\n'
+                (custom_cargo_home / "config.toml").write_text(existing_home_config, encoding="utf-8")
+                (custom_cargo_home / "credentials.toml").write_text(
+                    '[registry]\n'
+                    'token = "crates-io-token"\n\n'
+                    '[registries.dynwinrt-cargo]\n'
+                    'token = "stale-token"\n\n'
+                    '[registries.other-feed]\n'
+                    'token = "other-feed-token"\n',
+                    encoding="utf-8",
+                )
+                unused_profile = root / "unused-userprofile"
+                unused_profile.mkdir()
                 repo2 = root / "repo2"
                 repo2.mkdir()
-                env2 = {**env, "CARGO_HOME": str(custom_cargo_home)}
+                env2 = {
+                    **os.environ,
+                    "USERPROFILE": str(unused_profile),
+                    "CARGO_HOME": str(custom_cargo_home),
+                    "SYSTEM_ACCESSTOKEN": secret,
+                }
                 res2 = subprocess.run(
                     [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                      "-File", str(script_path), "-RepositoryRoot", str(repo2)],
                     cwd=agent_temp, env=env2, text=True, encoding="utf-8", capture_output=True,
                 )
                 self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
-                custom_cfg = tomllib.loads((custom_cargo_home / "config.toml").read_text(encoding="utf-8"))
-                custom_creds = tomllib.loads((custom_cargo_home / "credentials.toml").read_text(encoding="utf-8"))
-                self.assertEqual(custom_cfg["registry"]["global-credential-providers"], ["cargo:token"])
-                self.assertEqual(custom_creds["registries"]["dynwinrt-cargo"]["token"], expected_auth)
-
-                # 3. Missing SYSTEM_ACCESSTOKEN fails closed without writing partial .cargo files
-                repo3 = root / "repo3"
-                repo3.mkdir()
-                user_profile3 = root / "userprofile3"
-                user_profile3.mkdir()
-                env3 = {**os.environ, "USERPROFILE": str(user_profile3)}
-                env3.pop("CARGO_HOME", None)
-                env3.pop("SYSTEM_ACCESSTOKEN", None)
-                res3 = subprocess.run(
-                    [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                     "-File", str(script_path), "-RepositoryRoot", str(repo3)],
-                    cwd=agent_temp, env=env3, text=True, encoding="utf-8", capture_output=True,
+                self.assertEqual(
+                    (custom_cargo_home / "config.toml").read_text(encoding="utf-8"),
+                    existing_home_config,
                 )
-                self.assertNotEqual(res3.returncode, 0)
-                self.assertFalse((repo3 / ".cargo").exists())
-                self.assertFalse((user_profile3 / ".cargo").exists())
+                custom_creds = tomllib.loads((custom_cargo_home / "credentials.toml").read_text(encoding="utf-8"))
+                self.assertEqual(custom_creds["registry"]["token"], "crates-io-token")
+                self.assertEqual(custom_creds["registries"]["other-feed"]["token"], "other-feed-token")
+                self.assertEqual(custom_creds["registries"]["dynwinrt-cargo"]["token"], expected_auth)
+                self.assertFalse((unused_profile / ".cargo").exists())
+
+                # 3. Missing, whitespace, or unexpanded $(System.AccessToken) fails closed without writing files
+                for bad_token_case, bad_token in (
+                    ("missing", None),
+                    ("whitespace", "   "),
+                    ("unexpanded", "$(System.AccessToken)"),
+                ):
+                    with self.subTest(bad_token=bad_token_case):
+                        repo3 = root / f"repo3-{bad_token_case}"
+                        repo3.mkdir()
+                        user_profile3 = root / f"userprofile3-{bad_token_case}"
+                        user_profile3.mkdir()
+                        env3 = {**os.environ, "USERPROFILE": str(user_profile3)}
+                        env3.pop("CARGO_HOME", None)
+                        if bad_token is None:
+                            env3.pop("SYSTEM_ACCESSTOKEN", None)
+                        else:
+                            env3["SYSTEM_ACCESSTOKEN"] = bad_token
+                        res3 = subprocess.run(
+                            [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                             "-File", str(script_path), "-RepositoryRoot", str(repo3)],
+                            cwd=agent_temp, env=env3, text=True, encoding="utf-8", capture_output=True,
+                        )
+                        self.assertNotEqual(res3.returncode, 0)
+                        self.assertFalse((repo3 / ".cargo").exists())
+                        self.assertFalse((user_profile3 / ".cargo").exists())
 
     def test_collect_python_tag_verification_under_windows_powershell(self):
         _, pipeline = self.load_release_pipeline()
