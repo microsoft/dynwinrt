@@ -2,7 +2,7 @@
 # Licensed under the MIT License.
 
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from types import TracebackType
 from typing import Any, Literal, SupportsIndex, TypeAlias, final
 from uuid import UUID
@@ -17,6 +17,11 @@ from dynwinrt.com import (
     COINIT_APARTMENTTHREADED as COINIT_APARTMENTTHREADED,
     COINIT_MULTITHREADED as COINIT_MULTITHREADED,
     ComApartment as ComApartment,
+    DynComAllocation as DynComAllocation,
+    DynComNativeStruct as DynComNativeStruct,
+    DynComNativeStructArray as DynComNativeStructArray,
+    DynComNativeUnion as DynComNativeUnion,
+    DynComOwnedHandle as DynComOwnedHandle,
     from_capsule as from_capsule,
     from_winrt as from_winrt,
     initialize_com as initialize_com,
@@ -32,6 +37,7 @@ else:
     _Buffer: TypeAlias = Any
 
 _GuidLike: TypeAlias = WinGUID | UUID | str
+_DescriptorLike: TypeAlias = str | Mapping[str, Any]
 
 __all__ = [
     "COINIT_MULTITHREADED",
@@ -42,6 +48,11 @@ __all__ = [
     "CLSCTX_REMOTE_SERVER",
     "CLSCTX_ALL",
     "ComApartment",
+    "DynComNativeStruct",
+    "DynComNativeStructArray",
+    "DynComNativeUnion",
+    "DynComOwnedHandle",
+    "DynComAllocation",
     "initialize_com",
     "uninitialize_com",
     "co_create_instance",
@@ -50,6 +61,10 @@ __all__ = [
     "create_error_info",
     "get_error_info",
     "set_error_info",
+    "adopt_owned_handle",
+    "malloc_alloc",
+    "malloc_get_size",
+    "malloc_realloc",
     "DynComType",
     "DynComMethodSig",
     "DynComInterface",
@@ -79,6 +94,25 @@ def co_get_malloc() -> DynComValue: ...
 def create_error_info() -> DynComValue: ...
 def get_error_info() -> DynComValue | None: ...
 def set_error_info(error_info: DynComValue | None = ...) -> None: ...
+def adopt_owned_handle(
+    handle: SupportsIndex,
+    cleanup: str,
+    *,
+    thread_affine: bool | None = ...,
+) -> DynComOwnedHandle: ...
+def malloc_alloc(
+    allocator: DynComValue,
+    byte_size: SupportsIndex,
+) -> DynComAllocation | None: ...
+def malloc_get_size(
+    allocator: DynComValue,
+    allocation: DynComAllocation,
+) -> int | None: ...
+def malloc_realloc(
+    allocator: DynComValue,
+    allocation: DynComAllocation | None,
+    byte_size: SupportsIndex,
+) -> DynComAllocation | None: ...
 def register_projection(interface_cls: type[Any], iid: _GuidLike) -> None: ...
 def projection_iid(interface_cls: type[Any]) -> WinGUID: ...
 
@@ -126,7 +160,11 @@ class DynComType:
     @staticmethod
     def handle_value() -> DynComType: ...
     @staticmethod
+    def delete_object_handle() -> DynComType: ...
+    @staticmethod
     def bstr(*, nullable: bool = ...) -> DynComType: ...
+    @staticmethod
+    def bstr_pointer() -> DynComType: ...
     @staticmethod
     def hstring() -> DynComType: ...
     @staticmethod
@@ -144,6 +182,32 @@ class DynComType:
     @staticmethod
     def co_task_mem_wide_string() -> DynComType: ...
     @staticmethod
+    def native_struct(descriptor: _DescriptorLike) -> DynComType: ...
+    @staticmethod
+    def native_struct_pointer(
+        descriptor: _DescriptorLike,
+        *,
+        nullable: bool = ...,
+    ) -> DynComType: ...
+    @staticmethod
+    def native_union_pointer(descriptor: _DescriptorLike) -> DynComType: ...
+    @staticmethod
+    def raw_native_struct(descriptor: _DescriptorLike) -> DynComType: ...
+    @staticmethod
+    def raw_native_struct_pointer(
+        descriptor: _DescriptorLike,
+        *,
+        nullable: bool = ...,
+    ) -> DynComType: ...
+    @staticmethod
+    def raw_native_union(descriptor: _DescriptorLike) -> DynComType: ...
+    @staticmethod
+    def raw_native_union_pointer(
+        descriptor: _DescriptorLike,
+        *,
+        nullable: bool = ...,
+    ) -> DynComType: ...
+    @staticmethod
     def data_pointer() -> DynComType: ...
     @staticmethod
     def void_type() -> DynComType: ...
@@ -158,8 +222,48 @@ class DynComMethodSig:
     def add_optional_out(self, typ: DynComType) -> DynComMethodSig: ...
     def add_in_out(self, typ: DynComType) -> DynComMethodSig: ...
     def add_nullable_in_out(self, typ: DynComType) -> DynComMethodSig: ...
+    def add_input_buffer(
+        self,
+        element_type: DynComType,
+        count_param_index: SupportsIndex,
+        actual_length_param_index: SupportsIndex | None = ...,
+        *,
+        count_in_bytes: bool = ...,
+    ) -> DynComMethodSig: ...
+    def add_input_string_array(
+        self,
+        count_param_index: SupportsIndex,
+        *,
+        wide: bool = ...,
+    ) -> DynComMethodSig: ...
+    def add_caller_output_buffer(
+        self,
+        element_type: DynComType,
+        capacity_param_index: SupportsIndex,
+        actual_length_param_index: SupportsIndex | None = ...,
+        *,
+        count_in_bytes: bool = ...,
+        two_call: bool = ...,
+    ) -> DynComMethodSig: ...
+    def add_enumerator_next_buffer(
+        self,
+        element_type: DynComType,
+        capacity_param_index: SupportsIndex,
+        fetched_param_index: SupportsIndex,
+    ) -> DynComMethodSig: ...
+    def add_co_task_mem_output_buffer(
+        self,
+        element_type: DynComType,
+        count_param_index: SupportsIndex,
+        *,
+        count_in_bytes: bool = ...,
+    ) -> DynComMethodSig: ...
     def hresult(self) -> DynComMethodSig: ...
     def semantic_hresult(self) -> DynComMethodSig: ...
+    def enumerator_next_hresult(
+        self,
+        vtable_index: SupportsIndex = ...,
+    ) -> DynComMethodSig: ...
     def void_return(self) -> DynComMethodSig: ...
     def direct(self, ret_type: DynComType) -> DynComMethodSig: ...
 
@@ -265,6 +369,51 @@ class DynComValue:
     def from_bytes(data: _Buffer) -> DynComValue: ...
     @staticmethod
     def from_winrt_value(value: DynWinRTValue) -> DynComValue: ...
+    @staticmethod
+    def from_native_struct(value: DynComNativeStruct) -> DynComValue: ...
+    @staticmethod
+    def from_native_struct_pointer(value: DynComNativeStruct) -> DynComValue: ...
+    @staticmethod
+    def from_native_struct_array(value: DynComNativeStructArray) -> DynComValue: ...
+    @staticmethod
+    def from_native_struct_array_pointer(
+        value: DynComNativeStructArray,
+    ) -> DynComValue: ...
+    @staticmethod
+    def from_native_union(value: DynComNativeUnion) -> DynComValue: ...
+    @staticmethod
+    def from_owned_handle(value: DynComOwnedHandle) -> DynComValue: ...
+    @staticmethod
+    def from_allocation(value: DynComAllocation) -> DynComValue: ...
+    @staticmethod
+    def null_buffer() -> DynComValue: ...
+    @staticmethod
+    def from_input_buffer(
+        data: _Buffer,
+        *,
+        element_size: SupportsIndex | None = ...,
+    ) -> DynComValue: ...
+    @staticmethod
+    def from_caller_output_buffer(
+        element_type: DynComType,
+        count: SupportsIndex,
+    ) -> DynComValue: ...
+    @staticmethod
+    def from_enumerator_output_buffer(
+        element_type: DynComType,
+        count: SupportsIndex,
+    ) -> DynComValue: ...
+    @staticmethod
+    def from_wide_string_array(values: Sequence[str] | None) -> DynComValue: ...
+    @staticmethod
+    def from_ansi_string_array(values: Sequence[str] | None) -> DynComValue: ...
+    @staticmethod
+    def from_interface_array(
+        iid: _GuidLike,
+        values: Sequence[DynComValue],
+    ) -> DynComValue: ...
+    @staticmethod
+    def from_bstr_array(values: Sequence[str]) -> DynComValue: ...
     def to_winrt_value(self) -> DynWinRTValue: ...
     def cast(self, iid: _GuidLike) -> DynComValue: ...
     def query_interface(self, iid: _GuidLike) -> DynComValue: ...
@@ -290,5 +439,16 @@ class DynComValue:
     def to_handle(self) -> int: ...
     def to_pointer(self) -> int: ...
     def to_bytes(self) -> bytes: ...
+    def buffer_count(self) -> int: ...
+    def to_native_struct(self) -> DynComNativeStruct: ...
+    def to_native_struct_array(
+        self,
+        descriptor: _DescriptorLike,
+    ) -> DynComNativeStructArray: ...
+    def to_native_union(self) -> DynComNativeUnion: ...
+    def to_string_list(self) -> list[str]: ...
+    def take_com_list(self) -> list[DynComValue]: ...
+    def take_owned_handle(self) -> DynComOwnedHandle: ...
+    def take_allocation(self) -> DynComAllocation: ...
     def read_utf16(self) -> str: ...
     def read_ansi(self) -> str: ...

@@ -1857,6 +1857,10 @@ CO_E_NOTINITIALIZED = -2147221008
 IID_IERROR_INFO = "1CF2B120-547D-101B-8E65-08002B2BD119"
 
 oleaut32 = ctypes.WinDLL("oleaut32")
+oleaut32.CreateErrorInfo.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+oleaut32.CreateErrorInfo.restype = ctypes.c_long
+oleaut32.SetErrorInfo.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+oleaut32.SetErrorInfo.restype = ctypes.c_long
 cei = ctypes.c_void_p()
 assert oleaut32.CreateErrorInfo(ctypes.byref(cei)) == 0 and cei.value
 

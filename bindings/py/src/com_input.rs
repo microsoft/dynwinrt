@@ -49,6 +49,22 @@ impl<'a, 'py> FromPyObject<'a, 'py> for ApartmentArg {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct StrictUsizeArg(pub(crate) usize);
+
+impl StrictUsizeArg {
+    pub(crate) const ENUMERATOR_NEXT_SLOT: Self = Self(3);
+    pub(crate) const ZERO: Self = Self(0);
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for StrictUsizeArg {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        parse_usize(&ob, "value").map(Self)
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct ClsCtxArg(pub(crate) u32);
 
 impl ClsCtxArg {
@@ -336,7 +352,7 @@ pub(crate) fn encode_pstr(text: &str) -> PyResult<Box<[u8]>> {
 }
 
 pub(crate) fn snapshot_bytes_like(data: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<u8>> {
-    if let Ok(bytes) = data.cast::<PyBytes>() {
+    if let Ok(bytes) = data.cast_exact::<PyBytes>() {
         return Ok(bytes.as_bytes().to_vec());
     }
     let py = data.py();
@@ -347,9 +363,9 @@ pub(crate) fn snapshot_bytes_like(data: &Bound<'_, PyAny>, name: &str) -> PyResu
                     "{name}: expected bytes, bytearray, or a 1D 1-byte buffer such as memoryview"
                 )));
             }
-            // Snapshot while attached so mutable Python buffers are never read
-            // or pointed to across py.detach().
-            buf.to_vec(py)
+            // Snapshot inside a critical section while attached so free-threaded
+            // CPython cannot mutate the exporter concurrently or across py.detach().
+            pyo3::sync::critical_section::with_critical_section(data, || buf.to_vec(py))
         }
         Err(err)
             if err.is_instance_of::<PyTypeError>(py) || err.is_instance_of::<PyBufferError>(py) =>
@@ -360,4 +376,105 @@ pub(crate) fn snapshot_bytes_like(data: &Bound<'_, PyAny>, name: &str) -> PyResu
         }
         Err(err) => Err(err),
     }
+}
+
+struct RawPyBufferGuard {
+    view: ffi::Py_buffer,
+}
+
+impl Drop for RawPyBufferGuard {
+    fn drop(&mut self) {
+        unsafe { ffi::PyBuffer_Release(&mut self.view) };
+    }
+}
+
+/// Snapshot any contiguous 1D Python buffer (including typed `array.array`,
+/// `memoryview`, `bytearray`, or `ctypes` buffers) into a freshly allocated
+/// `Vec<u8>` while holding a free-threaded critical section on both the
+/// exporter and any underlying `memoryview.obj`.
+pub(crate) fn snapshot_contiguous_1d_buffer(
+    data: &Bound<'_, PyAny>,
+    name: &str,
+) -> PyResult<(Vec<u8>, usize)> {
+    if let Ok(bytes) = data.cast_exact::<PyBytes>() {
+        return Ok((bytes.as_bytes().to_vec(), 1));
+    }
+    let py = data.py();
+    let mut raw_view: ffi::Py_buffer = unsafe { std::mem::zeroed() };
+    let rc = unsafe { ffi::PyObject_GetBuffer(data.as_ptr(), &mut raw_view, ffi::PyBUF_FULL_RO) };
+    if rc != 0 {
+        let err = PyErr::fetch(py);
+        if err.is_instance_of::<PyTypeError>(py) || err.is_instance_of::<PyBufferError>(py) {
+            return Err(PyTypeError::new_err(format!(
+                "{name}: expected bytes, bytearray, memoryview, or a 1D contiguous buffer"
+            )));
+        }
+        return Err(err);
+    }
+    let guard = RawPyBufferGuard { view: raw_view };
+    if !guard.view.suboffsets.is_null()
+        || unsafe { ffi::PyBuffer_IsContiguous(&guard.view, b'C' as std::ffi::c_char) } == 0
+    {
+        return Err(PyBufferError::new_err(format!(
+            "{name}: requires a C-contiguous 1D buffer"
+        )));
+    }
+    if guard.view.ndim != 1 {
+        return Err(PyTypeError::new_err(format!(
+            "{name}: requires a 1D buffer, got {}D",
+            guard.view.ndim
+        )));
+    }
+    let byte_len = usize::try_from(guard.view.len)
+        .map_err(|_| PyBufferError::new_err("buffer reported a negative byte length"))?;
+    let itemsize = usize::try_from(guard.view.itemsize)
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| PyBufferError::new_err("buffer reported a non-positive itemsize"))?;
+    if byte_len == 0 {
+        return Ok((Vec::new(), itemsize));
+    }
+    if guard.view.buf.is_null() {
+        return Err(PyBufferError::new_err(
+            "non-empty Python buffer has a null data pointer",
+        ));
+    }
+    let lock_target: Option<Bound<'_, PyAny>> = if !guard.view.obj.is_null() {
+        let view_obj = unsafe { pyo3::Borrowed::from_ptr(py, guard.view.obj) }.to_owned();
+        if view_obj.is_instance_of::<pyo3::types::PyMemoryView>() {
+            view_obj
+                .getattr("obj")
+                .ok()
+                .filter(|inner| !inner.is_none())
+        } else {
+            Some(view_obj)
+        }
+    } else {
+        None
+    };
+
+    let mut out = vec![0u8; byte_len];
+    let copy = || {
+        let copy_rc = unsafe {
+            ffi::PyBuffer_ToContiguous(
+                out.as_mut_ptr().cast(),
+                std::ptr::addr_of!(guard.view).cast_mut(),
+                byte_len as ffi::Py_ssize_t,
+                b'C' as std::ffi::c_char,
+            )
+        };
+        if copy_rc != 0 {
+            return Err(PyErr::fetch(py));
+        }
+        Ok(())
+    };
+    match lock_target.as_ref() {
+        Some(target) if !target.is(data) => {
+            pyo3::sync::critical_section::with_critical_section2(data, target, copy)?;
+        }
+        _ => {
+            pyo3::sync::critical_section::with_critical_section(data, copy)?;
+        }
+    }
+    Ok((out, itemsize))
 }
