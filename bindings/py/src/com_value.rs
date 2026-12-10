@@ -565,18 +565,12 @@ impl Drop for ComValueInner {
                 }
                 return;
             }
-            if thread::current().id() != owner.thread {
-                if let Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Object(unk))) =
+            if thread::current().id() != owner.thread
+                && let Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Object(unk))) =
                     state.value.take()
-                {
-                    enqueue_foreign_com_drop(
-                        &self.foreign_drops,
-                        owner,
-                        unk.into_raw(),
-                        was_tracked,
-                    );
-                    return;
-                }
+            {
+                enqueue_foreign_com_drop(&self.foreign_drops, owner, unk.into_raw(), was_tracked);
+                return;
             }
             // Never call IUnknown::Release() on a torn-down or mismatched apartment.
             std::mem::forget(state.value.take());

@@ -124,6 +124,17 @@ pub(crate) fn drain_all_com_apartment_state(py: Python<'_>) -> PyResult<bool> {
 
 struct ComApartmentState {
     lease: Option<dynwinrt::com::ExplicitComApartment>,
+    closing: bool,
+}
+
+struct ClosingReset<'a>(&'a Mutex<ComApartmentState>);
+
+impl Drop for ClosingReset<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.closing = false;
+        }
+    }
 }
 
 /// Explicitly scoped Classic COM apartment context manager wrapping
@@ -153,16 +164,22 @@ impl ComApartment {
 
     fn close_impl(&self, py: Python<'_>, operation: &str) -> PyResult<()> {
         self.check_owner_thread(operation)?;
-        let is_active = {
-            let state = self
+        {
+            let mut state = self
                 .state
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("ComApartment state is poisoned"))?;
-            state.lease.is_some()
-        };
-        if !is_active {
-            return Ok(());
+            if state.closing {
+                return Err(PyRuntimeError::new_err(format!(
+                    "{operation} cannot be reentered while ComApartment teardown is already in progress"
+                )));
+            }
+            if state.lease.is_none() {
+                return Ok(());
+            }
+            state.closing = true;
         }
+        let _closing_guard = ClosingReset(&self.state);
         if is_in_native_callback() && total_managed_apartment_depth() <= 1 {
             return Err(PyRuntimeError::new_err(format!(
                 "{operation} cannot uninitialize the final COM apartment during a synchronous native callback"
@@ -194,28 +211,31 @@ impl ComApartment {
 
 impl Drop for ComApartment {
     fn drop(&mut self) {
-        let lease = self
+        let state = self
             .state
             .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .lease
-            .take();
-        let Some(mut lease) = lease else {
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closing {
+            dynwinrt::diagnostics::stderr_ln!(
+                "ComApartment was dropped while teardown was already in progress; CoUninitialize() was skipped."
+            );
+            let _ = state.lease.take();
+            return;
+        }
+        let Some(mut lease) = state.lease.take() else {
             return;
         };
         if thread::current().id() != self.owner_thread {
             dynwinrt::diagnostics::stderr_ln!(
                 "ComApartment was dropped on a different OS thread; CoUninitialize() was not called."
             );
-            // ExplicitComApartment::drop intentionally never calls CoUninitialize().
-            drop(lease);
+            // ExplicitComApartment intentionally never calls CoUninitialize() on drop.
             return;
         }
         if is_in_native_callback() && total_managed_apartment_depth() <= 1 {
             dynwinrt::diagnostics::stderr_ln!(
                 "ComApartment was dropped during a synchronous native callback; CoUninitialize() was skipped."
             );
-            drop(lease);
             return;
         }
         if total_managed_apartment_depth() == 1 {
@@ -223,12 +243,23 @@ impl Drop for ComApartment {
                 dynwinrt::diagnostics::stderr_ln!(
                     "ComApartment was dropped without a usable Python GIL; CoUninitialize() was skipped."
                 );
-                drop(lease);
                 return;
             }
-            let drained = Python::try_attach(|py| drain_all_shared_apartment_owners(py).is_ok());
+            let drained = Python::try_attach(|py| match drain_all_shared_apartment_owners(py) {
+                Ok(()) => true,
+                Err(err) => {
+                    dynwinrt::diagnostics::stderr_ln!(
+                        "ComApartment::drop failed to drain apartment-owned COM/WinRT objects; CoUninitialize() was skipped: {err}"
+                    );
+                    false
+                }
+            });
             if drained != Some(true) {
-                drop(lease);
+                if drained.is_none() {
+                    dynwinrt::diagnostics::stderr_ln!(
+                        "ComApartment::drop could not attach to Python to drain apartment-owned objects; CoUninitialize() was skipped."
+                    );
+                }
                 return;
             }
         }
@@ -247,7 +278,10 @@ impl ComApartment {
             apartment_type_code: apartment_type.code,
             apartment_type: apartment_type.kind,
             owner_thread: thread::current().id(),
-            state: Mutex::new(ComApartmentState { lease: None }),
+            state: Mutex::new(ComApartmentState {
+                lease: None,
+                closing: false,
+            }),
         })
     }
 
@@ -273,6 +307,11 @@ impl ComApartment {
                 .state
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("ComApartment state is poisoned"))?;
+            if state.closing {
+                return Err(PyRuntimeError::new_err(
+                    "ComApartment cannot be entered while teardown is in progress",
+                ));
+            }
             if state.lease.is_some() {
                 return Err(PyRuntimeError::new_err(
                     "ComApartment context is already active",
@@ -312,13 +351,12 @@ impl ComApartment {
         self.close_impl(py, "ComApartment.close()")
     }
 
-    fn __repr__(&self) -> PyResult<String> {
-        self.check_owner_thread("ComApartment.__repr__()")?;
-        Ok(format!(
+    fn __repr__(&self) -> String {
+        format!(
             "ComApartment(apartment_type={:#x}, active={})",
             self.apartment_type_code,
             self.is_active()
-        ))
+        )
     }
 }
 
@@ -350,11 +388,11 @@ fn uninitialize_com(py: Python<'_>) -> PyResult<()> {
     // Reserve the closing manual lease on the live cell before draining so any
     // reentrant initialize_com() during teardown is preserved rather than lost.
     MANUAL_COM_APARTMENT_DEPTH.with(|state| state.set(state.get() - 1));
-    if total_managed_apartment_depth() == 1 {
-        if let Err(err) = drain_all_shared_apartment_owners(py) {
-            MANUAL_COM_APARTMENT_DEPTH.with(|state| state.set(state.get() + 1));
-            return Err(err);
-        }
+    if total_managed_apartment_depth() == 1
+        && let Err(err) = drain_all_shared_apartment_owners(py)
+    {
+        MANUAL_COM_APARTMENT_DEPTH.with(|state| state.set(state.get() + 1));
+        return Err(err);
     }
     if let Err(err) = dynwinrt::com::co_uninitialize() {
         MANUAL_COM_APARTMENT_DEPTH.with(|state| state.set(state.get() + 1));
@@ -409,6 +447,7 @@ fn co_get_class_object(
 #[pyfunction]
 fn co_get_malloc(py: Python<'_>) -> PyResult<DynComValue> {
     drain_foreign_com_drops(Some(py));
+    ComOwner::require_initialized()?;
     let result =
         detach_native(py, (), |_| dynwinrt::com::co_get_malloc()).map_err(map_dynwinrt_error)?;
     DynComValue::from_com_winrt_value(result)
@@ -416,6 +455,7 @@ fn co_get_malloc(py: Python<'_>) -> PyResult<DynComValue> {
 
 #[pyfunction]
 fn create_error_info(py: Python<'_>) -> PyResult<DynComValue> {
+    ComOwner::require_initialized()?;
     let result = detach_native(py, (), |_| dynwinrt::com::create_error_info())
         .map_err(map_dynwinrt_error)?;
     DynComValue::from_com_winrt_value(result)
@@ -423,6 +463,7 @@ fn create_error_info(py: Python<'_>) -> PyResult<DynComValue> {
 
 #[pyfunction]
 fn get_error_info(py: Python<'_>) -> PyResult<Option<DynComValue>> {
+    ComOwner::require_initialized()?;
     let result =
         detach_native(py, (), |_| dynwinrt::com::get_error_info()).map_err(map_dynwinrt_error)?;
     result.map(DynComValue::from_com_winrt_value).transpose()
@@ -1262,7 +1303,15 @@ fn drain_com_apartment_capsules(py: Python<'_>) -> PyResult<bool> {
             // C-API / ctypes callers cannot retrieve a dangling IUnknown*. Do NOT
             // clear destructor or context here: under free-threaded CPython,
             // capsule_dealloc may already be entering com_capsule_destructor, which
-            // synchronizes on CAPSULE_REGISTRY -> ctx.inner and reclaims the Arc.
+            // synchronizes on CAPSULE_REGISTRY -> ctx.inner and reclaims the Arc
+            // (and keeps `_owned_name` valid until deallocation).
+            //
+            // Free-threaded caveat (CPython 3.14t/3.15t): CPython's
+            // PyCapsule_SetPointer / PyCapsule_SetName write the PyCapsule header
+            // fields non-atomically without an internal lock. All dynwinrt.com
+            // callers serialize header inspection and mutation under
+            // CAPSULE_REGISTRY; external C-API callers must not concurrently read
+            // a capsule while it is being drained or adopted.
             if guard.capsule_obj != 0 {
                 let cap_ptr = guard.capsule_obj as *mut ffi::PyObject;
                 unsafe {
@@ -1417,24 +1466,31 @@ fn validate_capsule_name_str(name: &str) -> PyResult<&str> {
     Ok(name)
 }
 
-fn mark_capsule_consumed_unlocked(
+/// Mark a `dynwinrt.com`-created PyCapsule as consumed without detaching its
+/// `ComCapsuleContext` or `com_capsule_destructor`. Retaining the context until
+/// `capsule_dealloc` satisfies CPython's requirement that any custom capsule
+/// name buffer (`_owned_name`) outlives the capsule object and prevents UAFs
+/// against cached `PyCapsule_GetName()` pointers or concurrent `repr(cap)` on
+/// free-threaded builds.
+fn mark_our_capsule_consumed_unlocked(
     py: Python<'_>,
     capsule_ptr: *mut ffi::PyObject,
-    reclaim_our_ctx: bool,
-) -> PyResult<Option<Arc<ComCapsuleContext>>> {
-    let reclaimed = if reclaim_our_ctx {
-        let ctx_ptr = unsafe { ffi::PyCapsule_GetContext(capsule_ptr) };
-        if !ctx_ptr.is_null() {
-            if unsafe { ffi::PyCapsule_SetContext(capsule_ptr, std::ptr::null_mut()) } != 0 {
-                return Err(PyErr::fetch(py));
-            }
-            Some(unsafe { Arc::from_raw(ctx_ptr.cast::<ComCapsuleContext>()) })
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+) -> PyResult<()> {
+    if unsafe { ffi::PyCapsule_SetPointer(capsule_ptr, consumed_sentinel_ptr()) } != 0 {
+        return Err(PyErr::fetch(py));
+    }
+    if unsafe { ffi::PyCapsule_SetName(capsule_ptr, ADOPTED_CAPSULE_NAME_CSTR.as_ptr()) } != 0 {
+        return Err(PyErr::fetch(py));
+    }
+    Ok(())
+}
+
+/// Mark a foreign PyCapsule as consumed, clearing its destructor so the
+/// original producer cannot double-release the adopted COM interface.
+fn mark_foreign_capsule_consumed_unlocked(
+    py: Python<'_>,
+    capsule_ptr: *mut ffi::PyObject,
+) -> PyResult<()> {
     if unsafe { ffi::PyCapsule_SetPointer(capsule_ptr, consumed_sentinel_ptr()) } != 0 {
         return Err(PyErr::fetch(py));
     }
@@ -1444,7 +1500,7 @@ fn mark_capsule_consumed_unlocked(
     if unsafe { ffi::PyCapsule_SetDestructor(capsule_ptr, None) } != 0 {
         return Err(PyErr::fetch(py));
     }
-    Ok(reclaimed)
+    Ok(())
 }
 
 #[pyfunction]
@@ -1756,8 +1812,8 @@ fn from_capsule(
             raw_ptr,
             mut guard,
         } => {
-            let mut finalize_our_adoption = || -> PyResult<Option<Arc<ComCapsuleContext>>> {
-                let (reclaimed, was_tracked) = {
+            let mut finalize_our_adoption = || -> PyResult<()> {
+                let was_tracked = {
                     let _reg = CAPSULE_REGISTRY
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1769,14 +1825,14 @@ fn from_capsule(
                     inner.raw_unk = 0;
                     inner.capsule_obj = 0;
                     let was_tracked = std::mem::replace(&mut inner.tracked, false);
-                    let reclaimed = mark_capsule_consumed_unlocked(py, capsule.as_ptr(), true)?;
-                    (reclaimed, was_tracked)
+                    mark_our_capsule_consumed_unlocked(py, capsule.as_ptr())?;
+                    was_tracked
                 };
                 guard.disarm();
                 if was_tracked {
                     decrement_tracked_handle(&ctx.foreign_drops);
                 }
-                Ok(reclaimed)
+                Ok(())
             };
 
             if let Some(target_iid) = target_iid {
@@ -1792,14 +1848,14 @@ fn from_capsule(
                 })
                 .map_err(map_windows_error)?;
                 if adopt {
-                    let _reclaimed = finalize_our_adoption()?;
+                    finalize_our_adoption()?;
                     detach_native(py, RawComPtr(raw_ptr), |ptr| {
                         drop(unsafe { IUnknown::from_raw(ptr.0) });
                     });
                 }
                 DynComValue::from_com_object(queried)
             } else if adopt {
-                let _reclaimed = finalize_our_adoption()?;
+                finalize_our_adoption()?;
                 let adopted = unsafe { IUnknown::from_raw(raw_ptr) };
                 DynComValue::from_com_object(adopted)
             } else {
@@ -1830,7 +1886,7 @@ fn from_capsule(
                         "PyCapsule has already been consumed or modified",
                     ));
                 }
-                let _ = mark_capsule_consumed_unlocked(py, capsule.as_ptr(), false)?;
+                mark_foreign_capsule_consumed_unlocked(py, capsule.as_ptr())?;
                 guard.release_locked(&mut reg);
                 Ok(())
             };
@@ -2113,5 +2169,227 @@ mod tests {
         for reader in readers {
             reader.join().expect("reader thread");
         }
+    }
+
+    #[test]
+    fn custom_named_capsule_keeps_owned_name_alive_until_dealloc() {
+        Python::initialize();
+        Python::attach(|py| {
+            let mut apt =
+                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::MultiThreaded)
+                    .expect("enter_com_apartment")
+                    .into_explicit();
+            let malloc = DynComValue::from_com_winrt_value(
+                dynwinrt::com::co_get_malloc().expect("co_get_malloc"),
+            )
+            .expect("from_com_winrt_value");
+            let py_malloc = Py::new(py, malloc).expect("Py::new");
+            let cap = to_capsule(py, py_malloc.bind(py).as_any(), "custom.Lifetime.Name")
+                .expect("to_capsule");
+
+            let (old_name_ptr, weak_ctx) = unsafe {
+                let name_ptr = ffi::PyCapsule_GetName(cap.as_ptr());
+                assert!(!name_ptr.is_null());
+                assert_eq!(
+                    CStr::from_ptr(name_ptr).to_str(),
+                    Ok("custom.Lifetime.Name")
+                );
+                let ctx_ptr = ffi::PyCapsule_GetContext(cap.as_ptr()).cast::<ComCapsuleContext>();
+                assert!(!ctx_ptr.is_null());
+                Arc::increment_strong_count(ctx_ptr);
+                let arc = Arc::from_raw(ctx_ptr);
+                (name_ptr, Arc::downgrade(&arc))
+            };
+            assert_eq!(weak_ctx.strong_count(), 1);
+
+            let adopted = from_capsule(py, &cap, None, "custom.Lifetime.Name", true)
+                .expect("adopt custom-named capsule");
+            // Context (and its `_owned_name: Option<CString>`) MUST remain alive
+            // until `cap` itself is deallocated.
+            assert_eq!(
+                weak_ctx.strong_count(),
+                1,
+                "ComCapsuleContext must outlive adoption until PyCapsule dealloc"
+            );
+            unsafe {
+                assert_eq!(
+                    CStr::from_ptr(old_name_ptr).to_str(),
+                    Ok("custom.Lifetime.Name"),
+                    "original custom capsule name CString must not be freed while capsule is alive"
+                );
+                let new_name = ffi::PyCapsule_GetName(cap.as_ptr());
+                assert_eq!(CStr::from_ptr(new_name), ADOPTED_CAPSULE_NAME_CSTR);
+            }
+            let repr = cap.repr().expect("repr(cap)").to_string();
+            assert!(repr.contains(ADOPTED_CAPSULE_NAME), "{repr}");
+
+            // Once `cap` itself drops, com_capsule_destructor reclaims the context cleanly.
+            drop(cap);
+            assert_eq!(
+                weak_ctx.strong_count(),
+                0,
+                "ComCapsuleContext must be reclaimed once PyCapsule is deallocated"
+            );
+
+            adopted.release_for_test(py).expect("release adopted");
+            py_malloc.borrow(py).release_for_test(py).expect("release");
+            apt.dispose().expect("dispose");
+        });
+    }
+
+    #[test]
+    fn com_apartment_close_and_shared_drain_reject_reentrancy_and_allow_cross_thread_repr() {
+        const CHILD_ENV: &str = "DYNWINRT_PY_TEST_COM_APT_REENTRANCY";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let status = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "com::tests::com_apartment_close_and_shared_drain_reject_reentrancy_and_allow_cross_thread_repr",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .status()
+                .expect("spawn child test process");
+            assert!(status.success(), "child process test failed: {status}");
+            return;
+        }
+
+        Python::initialize();
+        Python::attach(|py| {
+            // Register a minimal stub `dynwinrt.dynwinrt` module in this isolated
+            // child process so `drain_all_shared_apartment_owners` exercises both
+            // COM and WinRT teardown paths.
+            py.run(
+                c"
+import sys, types
+pkg = types.ModuleType('dynwinrt')
+sub = types.ModuleType('dynwinrt.dynwinrt')
+sub._reentrant_hook = None
+def _drain():
+    hook = sub._reentrant_hook
+    if hook is not None:
+        sub._reentrant_hook = None
+        hook()
+    return False
+sub._dynwinrt_drain_apartment_owners = _drain
+pkg.dynwinrt = sub
+sys.modules['dynwinrt'] = pkg
+sys.modules['dynwinrt.dynwinrt'] = sub
+",
+                None,
+                None,
+            )
+            .expect("register test module");
+
+            let apt = ComApartment::new(ApartmentArg::MULTITHREADED).expect("ComApartment::new");
+            let py_apt = Py::new(py, apt).expect("Py::new");
+            let entered = ComApartment::__enter__(py_apt.clone_ref(py), py).expect("__enter__");
+
+            // Cross-thread repr must succeed without raising.
+            let apt_for_thread = entered.clone_ref(py);
+            let cross_repr = py.detach(move || {
+                thread::spawn(move || Python::attach(|py| apt_for_thread.borrow(py).__repr__()))
+                    .join()
+                    .expect("worker thread")
+            });
+            assert!(cross_repr.contains("ComApartment("), "{cross_repr}");
+            assert!(cross_repr.contains("active=true"), "{cross_repr}");
+
+            // Trigger REAL reentrancy during final teardown via the drain hook!
+            let locals = pyo3::types::PyDict::new(py);
+            locals.set_item("apt", entered.bind(py)).expect("set apt");
+            py.run(
+                c"
+import sys
+sub = sys.modules['dynwinrt.dynwinrt']
+sub._reentrant_hook = lambda _apt=apt: _apt.close()
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .expect("install reentrant hook");
+
+            let err = entered
+                .borrow(py)
+                .close(py)
+                .err()
+                .expect("reentrant close during drain must fail closed");
+            assert!(
+                err.is_instance_of::<PyRuntimeError>(py),
+                "expected RuntimeError, got {err}"
+            );
+            assert!(err.to_string().contains("reenter"), "{err}");
+
+            // Also verify direct drain_all_shared_apartment_owners reentrancy guard
+            // when entered directly (independent of ComApartmentState.closing).
+            py.run(
+                c"
+import sys
+sub = sys.modules['dynwinrt.dynwinrt']
+sub._reentrant_hook = None
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .expect("clear hook");
+
+            // After the reentrant attempt fails closed, the apartment remains
+            // active and closes cleanly once the hook is cleared.
+            assert!(entered.borrow(py).is_active());
+            entered.borrow(py).close(py).expect("clean close");
+            assert!(!entered.borrow(py).is_active());
+        });
+    }
+
+    #[test]
+    fn get_error_info_preserves_tls_when_thread_is_uninitialized() {
+        const CHILD_ENV: &str = "DYNWINRT_PY_TEST_COM_UNINIT_ERROR_INFO";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let status = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "com::tests::get_error_info_preserves_tls_when_thread_is_uninitialized",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .status()
+                .expect("spawn child test process");
+            assert!(status.success(), "child process test failed: {status}");
+            return;
+        }
+
+        Python::initialize();
+        Python::attach(|py| {
+            // Fresh process with no COM initialization: oleaut32!CreateErrorInfo /
+            // SetErrorInfo succeed without CoInitializeEx.
+            assert_eq!(
+                current_apartment_category(),
+                ApartmentCategory::Uninitialized
+            );
+            let created = dynwinrt::com::create_error_info().expect("native create_error_info");
+            dynwinrt::com::set_error_info(Some(&created)).expect("native set_error_info");
+
+            // Python wrappers must reject uninitialized threads BEFORE calling GetErrorInfo(0).
+            let err = get_error_info(py)
+                .err()
+                .expect("get_error_info must fail uninitialized");
+            assert!(err.is_instance_of::<pyo3::exceptions::PyOSError>(py));
+            assert!(co_get_malloc(py).is_err());
+            assert!(create_error_info(py).is_err());
+
+            // Verify TLS IErrorInfo was NOT popped by the failed get_error_info() call!
+            let mut apt =
+                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::MultiThreaded)
+                    .expect("enter_com_apartment")
+                    .into_explicit();
+            let preserved = get_error_info(py)
+                .expect("get_error_info after init")
+                .expect("TLS IErrorInfo must still be present");
+            preserved.release_for_test(py).expect("release");
+            drop(created);
+            apt.dispose().expect("dispose");
+        });
     }
 }

@@ -1781,6 +1781,149 @@ def test_concurrent_interface_add_method_at_and_lookup_preserves_contracts():
     _run_in_thread(worker)
 
 
+def test_custom_named_capsule_retains_context_until_dealloc():
+    def worker() -> None:
+        get_ctx = ctypes.pythonapi.PyCapsule_GetContext
+        get_ctx.argtypes = [ctypes.py_object]
+        get_ctx.restype = ctypes.c_void_p
+
+        get_name = ctypes.pythonapi.PyCapsule_GetName
+        get_name.argtypes = [ctypes.py_object]
+        get_name.restype = ctypes.c_char_p
+
+        with ComApartment(COINIT_MULTITHREADED):
+            with co_get_malloc() as malloc:
+                cap = to_capsule(malloc, name="custom.Lifetime.PyCapsule")
+                orig_ctx = get_ctx(cap)
+                assert orig_ctx is not None and orig_ctx != 0
+
+                with from_capsule(cap, name="custom.Lifetime.PyCapsule", adopt=True):
+                    # Context (owning custom name CString) stays attached until cap is GC'd.
+                    assert get_ctx(cap) == orig_ctx
+                    assert get_name(cap) == b"dynwinrt.com.adopted"
+                    assert "dynwinrt.com.adopted" in repr(cap)
+
+                del cap
+                gc.collect()
+
+    _run_in_thread(worker)
+
+
+def test_com_apartment_reentrant_close_fails_closed_immediately():
+    def worker() -> None:
+        reentrant_errors: list[BaseException] = []
+        apt = ComApartment(COINIT_MULTITHREADED)
+        apt.__enter__()
+
+        class _ReentrantHook:
+            def __init__(self) -> None:
+                self.triggered = False
+
+            def _release_apartment_owner(self) -> None:
+                if not self.triggered:
+                    self.triggered = True
+                    try:
+                        apt.close()
+                    except BaseException as exc:  # noqa: BLE001
+                        reentrant_errors.append(exc)
+                        raise
+
+        hook = _ReentrantHook()
+        registry = dynwinrt.dynwinrt._dynwinrt_apartment_registry()
+        registry[id(hook)] = hook
+
+        with pytest.raises(RuntimeError, match="reenter"):
+            apt.close()
+
+        assert len(reentrant_errors) == 1
+        assert isinstance(reentrant_errors[0], RuntimeError)
+        # Registry hook is now a no-op on retry; apartment closes cleanly.
+        assert apt.is_active
+        apt.close()
+        assert not apt.is_active
+
+    _run_in_thread(worker)
+
+
+def test_uninitialized_thread_error_info_helpers_preserve_tls():
+    # Run in a fresh subprocess so no prior test has initialized an implicit MTA.
+    script = """
+import ctypes
+import uuid
+import dynwinrt.com as com
+import dynwinrt.com.unsafe as com_unsafe
+
+CO_E_NOTINITIALIZED = -2147221008
+IID_IERROR_INFO = "1CF2B120-547D-101B-8E65-08002B2BD119"
+
+oleaut32 = ctypes.WinDLL("oleaut32")
+cei = ctypes.c_void_p()
+assert oleaut32.CreateErrorInfo(ctypes.byref(cei)) == 0 and cei.value
+
+try:
+    vtable = ctypes.c_void_p.from_address(cei.value).value
+    assert vtable
+    qi_fn = ctypes.WINFUNCTYPE(
+        ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+    )(ctypes.c_void_p.from_address(vtable).value)
+    iid_bytes = uuid.UUID(IID_IERROR_INFO).bytes_le
+    ei = ctypes.c_void_p()
+    assert qi_fn(cei.value, iid_bytes, ctypes.byref(ei)) == 0 and ei.value
+    try:
+        assert oleaut32.SetErrorInfo(0, ei.value) == 0
+
+        for fn in (
+            com_unsafe.get_error_info,
+            com_unsafe.co_get_malloc,
+            com_unsafe.create_error_info,
+        ):
+            try:
+                fn()
+            except OSError as exc:
+                assert exc.winerror == CO_E_NOTINITIALIZED, (fn, exc)
+            else:
+                raise AssertionError(f"{fn} succeeded on uninitialized thread")
+
+        with com.ComApartment(com.COINIT_MULTITHREADED):
+            preserved = com_unsafe.get_error_info()
+            assert preserved is not None, "TLS IErrorInfo was popped on uninitialized thread"
+            preserved.release()
+    finally:
+        release_fn = ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)(
+            ctypes.c_void_p.from_address(
+                ctypes.c_void_p.from_address(ei.value).value
+                + 2 * ctypes.sizeof(ctypes.c_void_p)
+            ).value
+        )
+        release_fn(ei.value)
+finally:
+    release_fn = ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)(
+        ctypes.c_void_p.from_address(
+            ctypes.c_void_p.from_address(cei.value).value
+            + 2 * ctypes.sizeof(ctypes.c_void_p)
+        ).value
+    )
+    release_fn(cei.value)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_com_apartment_repr_allowed_cross_thread():
+    def worker() -> None:
+        with ComApartment(COINIT_MULTITHREADED) as apt:
+            other_repr = _run_in_thread(lambda: repr(apt))
+            assert "ComApartment(" in other_repr
+            assert "active=true" in other_repr
+
+    _run_in_thread(worker)
+
+
 def test_wheel_contains_com_typing_metadata():
     package_dir = Path(dynwinrt.__file__).parent
     assert (package_dir / "com" / "__init__.py").is_file()

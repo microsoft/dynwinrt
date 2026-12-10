@@ -904,10 +904,31 @@ fn drain_winrt_apartment_owners(py: Python<'_>) -> PyResult<bool> {
     Ok(drained_before || drained_registry || drained_after)
 }
 
+thread_local! {
+    static SHARED_APARTMENT_DRAIN_IN_PROGRESS: Cell<bool> = const { Cell::new(false) };
+}
+
+struct SharedApartmentDrainGuard;
+
+impl Drop for SharedApartmentDrainGuard {
+    fn drop(&mut self) {
+        let _ = SHARED_APARTMENT_DRAIN_IN_PROGRESS.try_with(|flag| flag.set(false));
+    }
+}
+
 /// Quiescent fixed-point final teardown across both Classic COM and WinRT
 /// apartment registries so objects spawned in one registry while draining the
 /// other are also drained before `CoUninitialize()` / `RoUninitialize()`.
 pub(crate) fn drain_all_shared_apartment_owners(py: Python<'_>) -> PyResult<()> {
+    let already_draining = SHARED_APARTMENT_DRAIN_IN_PROGRESS
+        .try_with(|flag| flag.replace(true))
+        .unwrap_or(false);
+    if already_draining {
+        return Err(PyRuntimeError::new_err(
+            "COM/WinRT apartment teardown cannot be reentered on the same thread",
+        ));
+    }
+    let _guard = SharedApartmentDrainGuard;
     for _ in 0..1024 {
         let drained_com = crate::com::drain_all_com_apartment_state(py)?;
         let drained_winrt = drain_winrt_apartment_owners(py)?;
