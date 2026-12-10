@@ -1356,18 +1356,246 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
       throw new Error(`active LIFO inside child.run must block child/root dispose: child=${childLifoBlocked} root=${rootLifoBlocked}`);
     }
 
-    // Tree child _parent walks up to live ancestor root when child is disposed during child.run()
-    const fallbackToRoot = { released: 0, release() { this.released += 1; } };
+    // Active run blocks sync disposal of child/root with SCOPE_PENDING_ASYNC;
+    // tree child _parent still walks up to live ancestor root when a captured ALS snapshot
+    // fires after child.dispose().
+    let syncSelfDisposeCode = null;
+    let capturedSnap;
     child.run(() => {
-      child.dispose();
-      lifetime.trackProjectedValue(fallbackToRoot, 'FallbackToRoot');
+      try { child.dispose(); } catch (e) { syncSelfDisposeCode = e.code; }
+      capturedSnap = AsyncLocalStorage.snapshot();
     });
+    if (syncSelfDisposeCode !== EC.SCOPE_PENDING_ASYNC || child.disposed) {
+      throw new Error(`child.dispose() inside child.run() must fail closed with SCOPE_PENDING_ASYNC, got ${syncSelfDisposeCode}`);
+    }
+    child.dispose();
+    const fallbackToRoot = { released: 0, release() { this.released += 1; } };
+    capturedSnap(() => lifetime.trackProjectedValue(fallbackToRoot, 'FallbackToRoot'));
     if (!child.disposed || fallbackToRoot.released !== 0) {
-      throw new Error('value tracked after child.dispose() inside child.run() should live in parent root');
+      throw new Error('value tracked in closed child ALS snapshot should live in parent root');
     }
     root.dispose();
     if (!root.disposed || fallbackToRoot.released !== 1) {
       throw new Error('root.dispose() did not release value inherited via tree child _parent');
+    }
+  }
+
+  // Round 2 review #1 & #2:
+  // (a) sync prefix of child.run(async () => { root.run(() => root.dispose()); await ...; })
+  //     fails closed with SCOPE_PENDING_ASYNC instead of disposing root/child;
+  // (b) async child.run() returning an undisposed LIFO scope rejects with SCOPE_LIFO_VIOLATION,
+  //     unwinds/releases cleanly, and does not wedge root.dispose();
+  // (c) concurrent overlapping child.run(async ...) unwinds only its own leaked LIFO scope.
+  {
+    const EC = lifetime.ProjectedLifetimeErrorCode;
+    const root = lifetime.createProjectedLifetimeScope();
+    const child = root.createChildScope();
+
+    // (a) sync prefix disposal blocked
+    let prefixErrCode = null;
+    try {
+      await child.run(async () => {
+        root.run(() => root.dispose());
+        await Promise.resolve();
+      });
+    } catch (e) {
+      prefixErrCode = e.code;
+    }
+    if (prefixErrCode !== EC.SCOPE_PENDING_ASYNC || root.disposed || child.disposed || root.pendingAsyncCount !== 0) {
+      throw new Error(`sync prefix disposal must fail closed with SCOPE_PENDING_ASYNC: code=${prefixErrCode} rootDisposed=${root.disposed} pending=${root.pendingAsyncCount}`);
+    }
+
+    // (b) async leaked LIFO on fulfillment
+    const asyncLeakedVal = { released: 0, release() { this.released += 1; } };
+    let asyncLeakCode = null;
+    try {
+      await child.run(async () => {
+        await Promise.resolve();
+        const lifo = lifetime.createProjectedLifetimeScope();
+        lifetime.trackProjectedValue(asyncLeakedVal, 'AsyncLeakedVal');
+        return lifo;
+      });
+    } catch (e) {
+      asyncLeakCode = e.code;
+    }
+    if (asyncLeakCode !== EC.SCOPE_LIFO_VIOLATION || asyncLeakedVal.released !== 1 || root.pendingAsyncCount !== 0) {
+      throw new Error(`async leaked LIFO failed: code=${asyncLeakCode} released=${asyncLeakedVal.released} pending=${root.pendingAsyncCount}`);
+    }
+
+    // (b2) async leaked LIFO on rejection preserves original error and unwinds leaked LIFO
+    const asyncRejectLeakedVal = { released: 0, release() { this.released += 1; } };
+    let asyncRejectMsg = null;
+    try {
+      await child.run(async () => {
+        await Promise.resolve();
+        lifetime.createProjectedLifetimeScope();
+        lifetime.trackProjectedValue(asyncRejectLeakedVal, 'AsyncRejectLeakedVal');
+        throw new Error('async-original-error');
+      });
+    } catch (e) {
+      asyncRejectMsg = e.message;
+    }
+    if (asyncRejectMsg !== 'async-original-error' || asyncRejectLeakedVal.released !== 1) {
+      throw new Error(`async reject leaked LIFO mismatch: msg=${asyncRejectMsg} released=${asyncRejectLeakedVal.released}`);
+    }
+
+    // (c) concurrent overlapping child.run(async ...): one leaks, one disposes cleanly
+    const cleanConcurrentVal = { released: 0, release() { this.released += 1; } };
+    const leakConcurrentVal = { released: 0, release() { this.released += 1; } };
+    let releaseCleanRun;
+    const cleanGate = new Promise((r) => { releaseCleanRun = r; });
+    const cleanTask = child.run(async () => {
+      const own = lifetime.createProjectedLifetimeScope();
+      try {
+        lifetime.trackProjectedValue(cleanConcurrentVal, 'CleanConcurrent');
+        await cleanGate;
+        if (cleanConcurrentVal.released !== 0) {
+          throw new Error('sibling run unwound another run\'s LIFO scope');
+        }
+      } finally {
+        own.dispose();
+      }
+      return 'clean-ok';
+    });
+    const leakTask = child.run(async () => {
+      await Promise.resolve();
+      const leaked = lifetime.createProjectedLifetimeScope();
+      lifetime.trackProjectedValue(leakConcurrentVal, 'LeakConcurrent');
+      return leaked;
+    });
+    let leakTaskCode = null;
+    try { await leakTask; } catch (e) { leakTaskCode = e.code; }
+    if (leakTaskCode !== EC.SCOPE_LIFO_VIOLATION || leakConcurrentVal.released !== 1 || cleanConcurrentVal.released !== 0) {
+      throw new Error(`concurrent leak isolation failed: code=${leakTaskCode} leakRel=${leakConcurrentVal.released} cleanRel=${cleanConcurrentVal.released}`);
+    }
+    releaseCleanRun();
+    const cleanRes = await cleanTask;
+    if (cleanRes !== 'clean-ok' || cleanConcurrentVal.released !== 1) {
+      throw new Error(`concurrent clean run failed: res=${cleanRes} rel=${cleanConcurrentVal.released}`);
+    }
+
+    root.dispose();
+    if (!root.disposed || !child.disposed) {
+      throw new Error('root.dispose() wedged after async leaked LIFO cleanup');
+    }
+  }
+
+  // Round 2 review #3: leaked LIFO scope with an active nested async run OR throwing .release()
+  // stays owned by parent so parent reports pendingAsyncCount > 0 and drains/retries cleanup.
+  {
+    const EC = lifetime.ProjectedLifetimeErrorCode;
+
+    // (a) Leaked LIFO scope with an active nested async run
+    const parent1 = lifetime.createProjectedLifetimeScope();
+    const child1 = parent1.createChildScope();
+    const earlyVal = { released: 0, release() { this.released += 1; } };
+    const lateVal = { released: 0, release() { this.released += 1; } };
+    let releaseNested;
+    const nestedGate = new Promise((r) => { releaseNested = r; });
+
+    let leakWithRunCode = null;
+    try {
+      child1.run(() => {
+        const leaked = lifetime.createProjectedLifetimeScope();
+        lifetime.trackProjectedValue(earlyVal, 'EarlyOnLeaked');
+        leaked.run(async () => {
+          await nestedGate;
+          lifetime.trackProjectedValue(lateVal, 'LateOnLeaked');
+        });
+        return leaked;
+      });
+    } catch (e) {
+      leakWithRunCode = e.code;
+    }
+    if (leakWithRunCode !== EC.SCOPE_LIFO_VIOLATION) {
+      throw new Error(`expected SCOPE_LIFO_VIOLATION, got ${leakWithRunCode}`);
+    }
+    if (parent1.pendingAsyncCount !== 1 || !parent1.hasPendingAsync || earlyVal.released !== 0) {
+      throw new Error(`parent lost ownership of leaked LIFO scope with active run: pending=${parent1.pendingAsyncCount} earlyRel=${earlyVal.released}`);
+    }
+    let syncBlockedCode = null;
+    try { parent1.dispose(); } catch (e) { syncBlockedCode = e.code; }
+    if (syncBlockedCode !== EC.SCOPE_PENDING_ASYNC || parent1.disposed) {
+      throw new Error(`parent.dispose() must block with SCOPE_PENDING_ASYNC, got ${syncBlockedCode}`);
+    }
+    setTimeout(() => releaseNested(), 20);
+    await parent1.disposeAsync(1000);
+    if (!parent1.disposed || !child1.disposed || earlyVal.released !== 1 || lateVal.released !== 1) {
+      throw new Error(`parent.disposeAsync() did not drain leaked LIFO scope: early=${earlyVal.released} late=${lateVal.released}`);
+    }
+
+    // (b) Leaked LIFO scope with throwing .release() stays owned by parent for retry
+    const parent2 = lifetime.createProjectedLifetimeScope();
+    const child2 = parent2.createChildScope();
+    let releaseAttempts = 0;
+    const flakyLeakedVal = {
+      release() {
+        releaseAttempts += 1;
+        if (releaseAttempts === 1) throw new Error('flaky-leaked-release');
+      },
+    };
+    let leakFlakyCode = null;
+    try {
+      child2.run(() => {
+        const leaked = lifetime.createProjectedLifetimeScope();
+        lifetime.trackProjectedValue(flakyLeakedVal, 'FlakyLeaked');
+        return leaked;
+      });
+    } catch (e) {
+      leakFlakyCode = e.code;
+    }
+    if (leakFlakyCode !== EC.SCOPE_LIFO_VIOLATION || releaseAttempts !== 1) {
+      throw new Error(`expected first release attempt during unwind: code=${leakFlakyCode} attempts=${releaseAttempts}`);
+    }
+    parent2.dispose();
+    if (!parent2.disposed || !child2.disposed || releaseAttempts !== 2) {
+      throw new Error(`parent.dispose() did not retain and retry leaked LIFO scope: disposed=${parent2.disposed} attempts=${releaseAttempts}`);
+    }
+  }
+
+  // Round 2 review #4: Promise subclass with abrupt [Symbol.species] getter must not leak pendingAsyncCount.
+  {
+    class AbruptSpeciesPromise extends Promise {
+      static get [Symbol.species]() {
+        throw new Error('species-boom');
+      }
+    }
+    class ValidSpeciesPromise extends Promise {
+      static get [Symbol.species]() {
+        return Promise;
+      }
+    }
+    const root = lifetime.createProjectedLifetimeScope();
+    const child = root.createChildScope();
+
+    let abruptErr = null;
+    try {
+      await child.run(() => AbruptSpeciesPromise.resolve(42));
+    } catch (e) {
+      abruptErr = e.message;
+    }
+    if (abruptErr !== 'species-boom' || child.pendingAsyncCount !== 0 || root.pendingAsyncCount !== 0) {
+      throw new Error(`AbruptSpeciesPromise leaked pendingAsyncCount: err=${abruptErr} pending=${root.pendingAsyncCount}`);
+    }
+
+    const validRes = await child.run(() => ValidSpeciesPromise.resolve(42));
+    if (validRes !== 42 || child.pendingAsyncCount !== 0 || root.pendingAsyncCount !== 0) {
+      throw new Error(`ValidSpeciesPromise resolve failed: val=${validRes} pending=${root.pendingAsyncCount}`);
+    }
+
+    let validRej = null;
+    try {
+      await child.run(() => ValidSpeciesPromise.reject(new Error('species-reject')));
+    } catch (e) {
+      validRej = e.message;
+    }
+    if (validRej !== 'species-reject' || child.pendingAsyncCount !== 0 || root.pendingAsyncCount !== 0) {
+      throw new Error(`ValidSpeciesPromise reject leaked pendingAsyncCount: msg=${validRej} pending=${root.pendingAsyncCount}`);
+    }
+
+    root.dispose();
+    if (!root.disposed || !child.disposed) {
+      throw new Error('root.dispose() failed after Promise subclass runs');
     }
   }
 
