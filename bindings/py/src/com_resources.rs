@@ -1347,29 +1347,35 @@ fn extract_imalloc(
     py: Python<'_>,
     value: &Bound<'_, DynComValue>,
     op: &str,
-) -> PyResult<(IMalloc, usize)> {
+) -> PyResult<(IMalloc, usize, crate::com_value::ComInvocationPin)> {
     let (raw_unk, pin) = value.get().pin_receiver_raw(op)?;
-    let (imalloc, identity) = detach_native(py, (RawComPtr(raw_unk), pin), move |(ptr, pin)| {
-        let res = (|| {
-            let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
-                windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
-            })?;
-            let allocator: IMalloc = borrowed.cast()?;
-            let canonical: IUnknown = allocator.cast()?;
-            let identity = canonical.as_raw() as usize;
-            drop(canonical);
-            Ok::<(SameThreadIMalloc, usize), windows::core::Error>((
-                SameThreadIMalloc(allocator),
-                identity,
-            ))
-        })();
-        drop(pin);
-        res
-    })
-    .map_err(|err| {
-        PyTypeError::new_err(format!("{op} requires a live IMalloc DynComValue ({err})"))
-    })?;
-    Ok((imalloc.0, identity))
+    let (imalloc, identity, pin) =
+        detach_native(py, (RawComPtr(raw_unk), pin), move |(ptr, pin)| {
+            let res = (|| {
+                let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                    windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
+                })?;
+                let allocator: IMalloc = borrowed.cast()?;
+                let canonical: IUnknown = allocator.cast()?;
+                let identity = canonical.as_raw() as usize;
+                drop(canonical);
+                Ok::<(SameThreadIMalloc, usize), windows::core::Error>((
+                    SameThreadIMalloc(allocator),
+                    identity,
+                ))
+            })();
+            match res {
+                Ok((allocator, identity)) => Ok((allocator, identity, pin)),
+                Err(err) => {
+                    drop(pin);
+                    Err(err)
+                }
+            }
+        })
+        .map_err(|err| {
+            PyTypeError::new_err(format!("{op} requires a live IMalloc DynComValue ({err})"))
+        })?;
+    Ok((imalloc.0, identity, pin))
 }
 
 #[pyfunction]
@@ -1385,29 +1391,28 @@ pub(crate) fn malloc_alloc(
         ));
     }
     let owner = ComOwner::require_initialized()?;
-    let (imalloc, identity) = extract_imalloc(py, allocator, "malloc_alloc()")?;
-    let alloc_out = detach_native(py, SameThreadIMalloc(imalloc), move |m| {
+    let (imalloc, identity, pin) = extract_imalloc(py, allocator, "malloc_alloc()")?;
+    let alloc_out = detach_native(py, (SameThreadIMalloc(imalloc), pin), move |(m, pin)| {
         let raw = unsafe { m.0.Alloc(size) };
         if raw.is_null() {
             drop(m);
+            drop(pin);
             None
         } else {
             if size > 0 {
                 unsafe { std::ptr::write_bytes(raw.cast::<u8>(), 0, size) };
             }
-            Some((m, raw as usize))
+            Some((m, raw as usize, pin))
         }
     });
-    let Some((imalloc, ptr)) = alloc_out else {
+    let Some((imalloc, ptr, pin)) = alloc_out else {
         return Ok(None);
     };
-    Ok(Some(DynComAllocation::from_imalloc(
-        owner,
-        imalloc.0,
-        identity,
-        ptr as *mut c_void,
-        Some(size),
-    )))
+    // Keep the allocator pinned until the new allocation is registered with the apartment.
+    let alloc =
+        DynComAllocation::from_imalloc(owner, imalloc.0, identity, ptr as *mut c_void, Some(size));
+    detach_native(py, pin, drop);
+    Ok(Some(alloc))
 }
 
 #[pyfunction]
@@ -1416,7 +1421,7 @@ pub(crate) fn malloc_get_size(
     allocator: &Bound<'_, DynComValue>,
     allocation: &Bound<'_, DynComAllocation>,
 ) -> PyResult<Option<usize>> {
-    let (imalloc, actual_identity) = extract_imalloc(py, allocator, "malloc_get_size()")?;
+    let (imalloc, actual_identity, pin) = extract_imalloc(py, allocator, "malloc_get_size()")?;
     let alloc_inner = Arc::clone(&allocation.get().inner);
     let acquired = (|| -> PyResult<(usize, AllocationLease)> {
         let state = alloc_inner
@@ -1466,13 +1471,17 @@ pub(crate) fn malloc_get_size(
     let (raw_ptr, _lease) = match acquired {
         Ok(v) => v,
         Err(err) => {
-            detach_native(py, SameThreadIMalloc(imalloc), drop);
+            detach_native(py, (SameThreadIMalloc(imalloc), pin), |(m, pin)| {
+                drop(m);
+                drop(pin);
+            });
             return Err(err);
         }
     };
-    let size = detach_native(py, SameThreadIMalloc(imalloc), move |m| {
+    let size = detach_native(py, (SameThreadIMalloc(imalloc), pin), move |(m, pin)| {
         let size = unsafe { m.0.GetSize(Some(raw_ptr as *const c_void)) };
         drop(m);
+        drop(pin);
         size
     });
     Ok((size != usize::MAX).then_some(size))
@@ -1498,7 +1507,7 @@ pub(crate) fn malloc_realloc(
         return malloc_alloc(py, allocator, byte_size);
     };
     let owner = ComOwner::require_initialized()?;
-    let (imalloc, actual_identity) = extract_imalloc(py, allocator, "malloc_realloc()")?;
+    let (imalloc, actual_identity, pin) = extract_imalloc(py, allocator, "malloc_realloc()")?;
     let alloc_inner = Arc::clone(&alloc.get().inner);
     let prepared = (|| -> PyResult<(usize, Option<usize>)> {
         let mut state = alloc_inner
@@ -1540,27 +1549,35 @@ pub(crate) fn malloc_realloc(
     let (old_ptr, old_byte_size) = match prepared {
         Ok(v) => v,
         Err(err) => {
-            detach_native(py, SameThreadIMalloc(imalloc), drop);
+            detach_native(py, (SameThreadIMalloc(imalloc), pin), |(m, pin)| {
+                drop(m);
+                drop(pin);
+            });
             return Err(err);
         }
     };
 
-    let (kept_imalloc, new_ptr) = detach_native(py, SameThreadIMalloc(imalloc), move |m| {
-        let raw = unsafe { m.0.Realloc(Some(old_ptr as *const c_void), new_size) };
-        if raw.is_null() {
-            drop(m);
-            (None, 0usize)
-        } else {
-            if let Some(old_size) = old_byte_size
-                && new_size > old_size
-            {
-                unsafe {
-                    std::ptr::write_bytes(raw.cast::<u8>().add(old_size), 0, new_size - old_size);
+    let (kept_imalloc, new_ptr, pin) =
+        detach_native(py, (SameThreadIMalloc(imalloc), pin), move |(m, pin)| {
+            let raw = unsafe { m.0.Realloc(Some(old_ptr as *const c_void), new_size) };
+            if raw.is_null() {
+                drop(m);
+                (None, 0usize, pin)
+            } else {
+                if let Some(old_size) = old_byte_size
+                    && new_size > old_size
+                {
+                    unsafe {
+                        std::ptr::write_bytes(
+                            raw.cast::<u8>().add(old_size),
+                            0,
+                            new_size - old_size,
+                        );
+                    }
                 }
+                (Some(m), raw as usize, pin)
             }
-            (Some(m), raw as usize)
-        }
-    });
+        });
 
     let mut state = alloc_inner
         .state
@@ -1568,14 +1585,12 @@ pub(crate) fn malloc_realloc(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     state.releasing = false;
     if new_ptr != 0 {
-        // Reallocation succeeded: old allocation is consumed; drop old IMalloc
-        // interface reference off-GIL without calling Free().
+        // Reallocation succeeded: consume old allocation, register the new
+        // allocation while the allocator is still pinned, then release the old
+        // IMalloc reference and allocator pin off-GIL.
         let was_tracked = std::mem::replace(&mut state.tracked, false);
         let old_backing = state.backing.take();
         drop(state);
-        if old_backing.is_some() {
-            detach_native(py, DetachedBackingDrop(old_backing), |p| drop(p.0));
-        }
         if was_tracked {
             decrement_tracked_handle(&alloc_inner.foreign_drops);
         }
@@ -1583,27 +1598,35 @@ pub(crate) fn malloc_realloc(
             .expect("retained IMalloc for non-null realloc")
             .0;
         let new_byte_size = old_byte_size.map(|_| new_size);
-        Ok(Some(DynComAllocation::from_imalloc(
+        let new_alloc = DynComAllocation::from_imalloc(
             owner,
             imalloc,
             actual_identity,
             new_ptr as *mut c_void,
             new_byte_size,
-        )))
+        );
+        detach_native(py, (DetachedBackingDrop(old_backing), pin), |(b, pin)| {
+            drop(b.0);
+            drop(pin);
+        });
+        Ok(Some(new_alloc))
     } else if new_size == 0 {
         // IMalloc::Realloc(pv, 0) frees the old block and returns NULL.
         let was_tracked = std::mem::replace(&mut state.tracked, false);
         let old_backing = state.backing.take();
         drop(state);
-        if old_backing.is_some() {
-            detach_native(py, DetachedBackingDrop(old_backing), |p| drop(p.0));
-        }
+        detach_native(py, (DetachedBackingDrop(old_backing), pin), |(b, pin)| {
+            drop(b.0);
+            drop(pin);
+        });
         if was_tracked {
             decrement_tracked_handle(&alloc_inner.foreign_drops);
         }
         Ok(None)
     } else {
         // Reallocation failed: original allocation remains valid and owned!
+        drop(state);
+        detach_native(py, pin, drop);
         Ok(None)
     }
 }

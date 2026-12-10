@@ -1428,6 +1428,9 @@ def test_native_struct_array_pointer_invalid_cbsize_and_reusable_after_error():
         ADDREF_FN = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
         RELEASE_FN = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
         CORRUPT_FN = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)
+        READBUF_FN = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32
+        )
 
         def _qi(this_ptr, riid_ptr, ppv):
             if not ppv:
@@ -1449,6 +1452,7 @@ def test_native_struct_array_pointer_invalid_cbsize_and_reusable_after_error():
             return refcount[0]
 
         call_count = [0]
+        readbuf_count = [0]
 
         def _corrupt(_this_ptr, arr_ptr):
             call_count[0] += 1
@@ -1456,12 +1460,17 @@ def test_native_struct_array_pointer_invalid_cbsize_and_reusable_after_error():
             ctypes.c_uint32.from_address(arr_ptr + 8).value = 999
             return 0
 
+        def _readbuf(_this_ptr, _buf_ptr, _count):
+            readbuf_count[0] += 1
+            return -2147467259  # E_FAIL
+
         class VTable(ctypes.Structure):
             _fields_ = [
                 ("QueryInterface", QI_FN),
                 ("AddRef", ADDREF_FN),
                 ("Release", RELEASE_FN),
                 ("CorruptElement1", CORRUPT_FN),
+                ("ReadBuf", READBUF_FN),
             ]
 
         class ComObj(ctypes.Structure):
@@ -1471,7 +1480,8 @@ def test_native_struct_array_pointer_invalid_cbsize_and_reusable_after_error():
         addref_cb = ADDREF_FN(_addref)
         release_cb = RELEASE_FN(_release)
         corrupt_cb = CORRUPT_FN(_corrupt)
-        vtbl = VTable(qi_cb, addref_cb, release_cb, corrupt_cb)
+        readbuf_cb = READBUF_FN(_readbuf)
+        vtbl = VTable(qi_cb, addref_cb, release_cb, corrupt_cb, readbuf_cb)
         obj = ComObj(ctypes.pointer(vtbl))
         obj_addr = ctypes.addressof(obj)
 
@@ -1515,6 +1525,7 @@ def test_native_struct_array_pointer_invalid_cbsize_and_reusable_after_error():
                     with pytest.raises(OSError, match="size field"):
                         m_buf.invoke(receiver, [buf_val, cnt_val])
                 assert call_count[0] == 1
+                assert readbuf_count[0] == 0
 
                 # Both failed acquisitions must have released their leases so `arr`
                 # can be repaired via `set()` and reused cleanly.
