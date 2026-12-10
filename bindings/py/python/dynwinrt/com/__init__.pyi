@@ -3,7 +3,7 @@
 
 import sys
 from types import TracebackType
-from typing import Any, Final, Literal, SupportsIndex, TypeAlias, TypeVar, final
+from typing import Final, Literal, SupportsIndex, TypeAlias, TypeVar, final
 from uuid import UUID
 
 from dynwinrt import DynWinRTValue, WinGUID
@@ -12,7 +12,7 @@ from dynwinrt.com.unsafe import DynComValue
 if sys.version_info >= (3, 13):
     from types import CapsuleType as _CapsuleType
 else:
-    _CapsuleType: TypeAlias = Any
+    class _CapsuleType: ...
 
 _T = TypeVar("_T")
 _GuidLike: TypeAlias = WinGUID | UUID | str

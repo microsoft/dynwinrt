@@ -6,9 +6,10 @@
 from __future__ import annotations
 
 from importlib import import_module as _import_module
+import threading
 from typing import Any, TypeVar, cast
 from uuid import UUID
-from weakref import WeakKeyDictionary
+import weakref
 
 from dynwinrt import DynWinRTValue, WinGUID
 
@@ -17,7 +18,10 @@ _DynComValue: type[Any] = _native_com.DynComValue
 
 _T = TypeVar("_T")
 
-_PROJECTIONS: WeakKeyDictionary[type[Any], WinGUID] = WeakKeyDictionary()
+_LOCK = threading.RLock()
+# Keyed by id(cls) with strict `ref() is cls` checks so custom metaclass
+# __eq__ / __hash__ implementations cannot spoof a registered COM type.
+_PROJECTIONS: dict[int, tuple[weakref.ref[type[Any]], WinGUID]] = {}
 
 
 def register_projection(interface_cls: type[Any], iid: WinGUID | UUID | str) -> None:
@@ -25,28 +29,40 @@ def register_projection(interface_cls: type[Any], iid: WinGUID | UUID | str) -> 
     if not isinstance(interface_cls, type):
         raise TypeError("A COM projection requires a class type and an exact IID")
     parsed_iid: WinGUID = _native_com.parse_guid_value(iid)
+    key = id(interface_cls)
+
+    def _cleanup(
+        dead_ref: weakref.ref[type[Any]],
+        entry_key: int = key,
+    ) -> None:
+        with _LOCK:
+            entry = _PROJECTIONS.get(entry_key)
+            if entry is not None and entry[0] is dead_ref:
+                del _PROJECTIONS[entry_key]
+
     try:
-        already_registered = interface_cls in _PROJECTIONS
+        ref: weakref.ref[type[Any]] = weakref.ref(interface_cls, _cleanup)
     except TypeError as exc:
         raise TypeError(
             "COM projection class must support weak references"
         ) from exc
-    if already_registered:
-        raise TypeError("The COM projection is already registered")
-    _PROJECTIONS[interface_cls] = parsed_iid
+
+    with _LOCK:
+        existing = _PROJECTIONS.get(key)
+        if existing is not None and existing[0]() is interface_cls:
+            raise TypeError("The COM projection is already registered")
+        _PROJECTIONS[key] = (ref, parsed_iid)
 
 
 def projection_iid(interface_cls: type[Any]) -> WinGUID:
     """Return the registered IID for a generated Classic COM interface class."""
     if not isinstance(interface_cls, type):
         raise TypeError("Expected a registered generated safe COM interface type")
-    try:
-        iid = _PROJECTIONS.get(interface_cls)
-    except TypeError:
-        iid = None
-    if iid is None:
-        raise TypeError("Expected a registered generated safe COM interface type")
-    return iid
+    with _LOCK:
+        entry = _PROJECTIONS.get(id(interface_cls))
+        if entry is None or entry[0]() is not interface_cls:
+            raise TypeError("Expected a registered generated safe COM interface type")
+        return entry[1]
 
 
 def project_as(value: object, interface_cls: type[_T]) -> _T:

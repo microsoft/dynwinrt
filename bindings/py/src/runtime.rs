@@ -442,6 +442,7 @@ fn native_apartment_diagnostic(message: &str) {
 
 thread_local! {
     static MANAGED_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static TOTAL_MANAGED_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
     static MANAGED_STA_EPOCH: Cell<u64> = const { Cell::new(0) };
     static NEXT_STA_EPOCH: Cell<u64> = const { Cell::new(1) };
     static MANUAL_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -524,7 +525,7 @@ fn check_reentrant_uninitialize(operation: &str) -> PyResult<()> {
             ))
         })?;
     let final_apartment = if callback_active {
-        MANAGED_APARTMENT_DEPTH
+        TOTAL_MANAGED_APARTMENT_DEPTH
             .try_with(|depth| depth.get() <= 1)
             .map_err(|_| {
                 PyRuntimeError::new_err(
@@ -699,8 +700,8 @@ fn thread_is_already_sta() -> bool {
     current_apartment_category() == ApartmentCategory::Sta
 }
 
-fn current_managed_sta_epoch() -> u64 {
-    MANAGED_APARTMENT_DEPTH
+pub(crate) fn current_managed_sta_epoch() -> u64 {
+    TOTAL_MANAGED_APARTMENT_DEPTH
         .try_with(|depth| {
             if depth.get() > 0 {
                 MANAGED_STA_EPOCH.get()
@@ -709,6 +710,41 @@ fn current_managed_sta_epoch() -> u64 {
             }
         })
         .unwrap_or(0)
+}
+
+pub(crate) fn total_managed_apartment_depth() -> usize {
+    TOTAL_MANAGED_APARTMENT_DEPTH
+        .try_with(Cell::get)
+        .unwrap_or(0)
+}
+
+pub(crate) fn record_shared_apartment_enter(is_sta: bool, was_already_sta: bool) {
+    let _ = TOTAL_MANAGED_APARTMENT_DEPTH.try_with(|total| {
+        let current = total.get();
+        if current == 0 {
+            if is_sta && !was_already_sta {
+                let epoch = NEXT_STA_EPOCH.get();
+                NEXT_STA_EPOCH.set(epoch.checked_add(1).unwrap_or(1));
+                MANAGED_STA_EPOCH.set(epoch);
+            } else {
+                MANAGED_STA_EPOCH.set(0);
+            }
+        }
+        total.set(current + 1);
+    });
+}
+
+pub(crate) fn record_shared_apartment_leave() {
+    let _ = TOTAL_MANAGED_APARTMENT_DEPTH.try_with(|total| {
+        let current = total.get();
+        if current > 0 {
+            let next = current - 1;
+            total.set(next);
+            if next == 0 {
+                MANAGED_STA_EPOCH.set(0);
+            }
+        }
+    });
 }
 
 pub(crate) fn current_native_owner_thread(owns_com: bool) -> Option<NativeOwner> {
@@ -818,18 +854,9 @@ fn enter_managed_apartment(apartment_type: i32) -> PyResult<()> {
     // external or outer STA (where RoInitialize returns S_FALSE).
     let was_already_sta = init_type == RO_INIT_SINGLETHREADED && thread_is_already_sta();
     unsafe { RoInitialize(init_type) }.map_err(map_windows_error)?;
+    record_shared_apartment_enter(init_type == RO_INIT_SINGLETHREADED, was_already_sta);
     MANAGED_APARTMENT_DEPTH.with(|depth| {
-        let current = depth.get();
-        if current == 0 {
-            if init_type == RO_INIT_SINGLETHREADED && !was_already_sta {
-                let epoch = NEXT_STA_EPOCH.get();
-                NEXT_STA_EPOCH.set(epoch.checked_add(1).unwrap_or(1));
-                MANAGED_STA_EPOCH.set(epoch);
-            } else {
-                MANAGED_STA_EPOCH.set(0);
-            }
-        }
-        depth.set(current + 1);
+        depth.set(depth.get() + 1);
     });
     Ok(())
 }
@@ -845,22 +872,19 @@ fn leave_managed_apartment_with_drain(
             "no successful dynwinrt RoInitialize call remains on this thread",
         ));
     }
-    if depth == 1 {
+    if total_managed_apartment_depth() == 1 {
         drain()?;
     }
     // Releasing an owner can run Python finalizers that successfully initialize again.
     MANAGED_APARTMENT_DEPTH.with(|state| {
-        let next = state.get() - 1;
-        state.set(next);
-        if next == 0 {
-            MANAGED_STA_EPOCH.set(0);
-        }
+        state.set(state.get() - 1);
     });
+    record_shared_apartment_leave();
     unsafe { windows::Win32::System::WinRT::RoUninitialize() };
     Ok(())
 }
 
-fn drain_apartment_owners(py: Python<'_>) -> PyResult<()> {
+pub(crate) fn drain_winrt_apartment_owners(py: Python<'_>) -> PyResult<()> {
     let owner = NativeOwner::current();
     crate::async_runtime::drain_pending_cancelled_for_owner(
         py,
@@ -875,6 +899,12 @@ fn drain_apartment_owners(py: Python<'_>) -> PyResult<()> {
         owner,
         crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT,
     )?;
+    Ok(())
+}
+
+fn drain_apartment_owners(py: Python<'_>) -> PyResult<()> {
+    drain_winrt_apartment_owners(py)?;
+    crate::com::drain_all_com_apartment_state(py)?;
     Ok(())
 }
 
@@ -1514,7 +1544,7 @@ pub fn retry_pending_apartment_close(py: Python<'_>) -> PyResult<()> {
 
 #[pyfunction]
 pub(crate) fn _managed_apartment_depth() -> usize {
-    managed_apartment_depth()
+    total_managed_apartment_depth()
 }
 
 // ======================================================================
@@ -3602,7 +3632,8 @@ fn delegate_helper<'py>(
 }
 
 pub(crate) fn track_native_owner(py: Python<'_>, owner: Py<PyAny>) -> PyResult<()> {
-    if managed_apartment_depth() == 0 && ACTIVE_PROJECTED_SCOPES.load(Ordering::Acquire) == 0 {
+    if total_managed_apartment_depth() == 0 && ACTIVE_PROJECTED_SCOPES.load(Ordering::Acquire) == 0
+    {
         return Ok(());
     }
     if let Some(track) = TRACK_NATIVE.get(py) {
@@ -3706,7 +3737,7 @@ pub(crate) fn callback_native_argument(
         let is_agile =
             detach_native(py, &value, native_value_is_agile_core).map_err(map_dynwinrt_error)?;
         let output = Py::new(py, DynWinRTValue::new_managed(value, is_agile))?;
-        if !is_agile && managed_apartment_depth() > 0 {
+        if !is_agile && total_managed_apartment_depth() > 0 {
             let track = TRACK_APARTMENT_CALLBACK_COPY.get(py).ok_or_else(|| {
                 PyRuntimeError::new_err("native callback lifetime tracker is missing")
             })?;
