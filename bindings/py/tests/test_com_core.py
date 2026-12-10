@@ -1668,6 +1668,119 @@ def test_cotaskmem_wide_string_vs_generic_cotaskmem_pointer_live():
     _run_in_thread(worker)
 
 
+def test_quiescent_final_teardown_drains_cross_registry_spawns():
+    def worker() -> None:
+        # 1. ComApartment exit: a WinRT apartment owner whose teardown spawns a new
+        #    Classic COM IShellLinkW must trigger a follow-up COM drain pass before
+        #    CoUninitialize() completes.
+        spawned_com: list[DynComValue] = []
+
+        class WinRtTeardownHook:
+            def _release_apartment_owner(self) -> None:
+                spawned_com.append(co_create_instance(CLSID_SHELL_LINK, IID_ISHELL_LINK_W))
+
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            hook = WinRtTeardownHook()
+            dynwinrt.dynwinrt._dynwinrt_track_native(hook)
+        assert len(spawned_com) == 1
+        assert spawned_com[0].is_released()
+
+        # 2. RoApartment exit: a WinRT teardown hook that spawns a Classic COM object
+        #    and bridges it back into WinRT must drain BOTH before RoUninitialize().
+        spawned_pair: list[Any] = []
+
+        class RoTeardownHook:
+            def _release_apartment_owner(self) -> None:
+                com_link = co_create_instance(CLSID_SHELL_LINK, IID_ISHELL_LINK_W)
+                winrt_alias = to_winrt(com_link)
+                spawned_pair.extend([com_link, winrt_alias])
+
+        with dynwinrt.RoApartment(dynwinrt.RO_INIT_SINGLETHREADED):
+            hook2 = RoTeardownHook()
+            dynwinrt.dynwinrt._dynwinrt_track_native(hook2)
+        assert len(spawned_pair) == 2
+        assert spawned_pair[0].is_released()
+        assert spawned_pair[1].is_released()
+
+    _run_in_thread(worker)
+
+
+def test_concurrent_interface_add_method_at_and_lookup_preserves_contracts():
+    IID_ISHELL_ITEM = "43826D1E-E718-42EE-BC55-A1E261C37BFE"
+    SIGDN_FILESYSPATH = 0x80058000
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    def worker() -> None:
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            iid_bytes = uuid.UUID(IID_ISHELL_ITEM).bytes_le
+            riid = _GUID.from_buffer_copy(iid_bytes)
+            ppv = ctypes.c_void_p()
+            shell32 = ctypes.windll.shell32
+            shell32.SHCreateItemFromParsingName.argtypes = [
+                ctypes.c_wchar_p,
+                ctypes.c_void_p,
+                ctypes.POINTER(_GUID),
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            shell32.SHCreateItemFromParsingName.restype = ctypes.c_long
+            hr = shell32.SHCreateItemFromParsingName(
+                r"C:\Windows", None, ctypes.byref(riid), ctypes.byref(ppv)
+            )
+            assert hr == 0 and ppv.value
+            new_cap = ctypes.pythonapi.PyCapsule_New
+            new_cap.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+            new_cap.restype = ctypes.py_object
+            cap = new_cap(ppv.value, b"shell.IShellItem.race", None)
+
+            with from_capsule(cap, name="shell.IShellItem.race", adopt=True) as item:
+                sig = (
+                    DynComMethodSig()
+                    .add_in(DynComType.u32())
+                    .add_out(DynComType.co_task_mem_wide_string())
+                )
+                for _ in range(15):
+                    iface = DynComInterface.register_iunknown("IShellItem_Race", IID_ISHELL_ITEM)
+                    barrier = threading.Barrier(3)
+                    observed: list[DynComMethodHandle] = []
+                    obs_lock = threading.Lock()
+
+                    def reader() -> None:
+                        barrier.wait(timeout=10)
+                        while True:
+                            try:
+                                handle = iface.method(5)
+                            except RuntimeError:
+                                continue
+                            with obs_lock:
+                                observed.append(handle)
+                            return
+
+                    readers = [threading.Thread(target=reader) for _ in range(2)]
+                    for t in readers:
+                        t.start()
+                    barrier.wait(timeout=10)
+                    iface.add_method_at(5, "GetDisplayName", sig)
+                    for t in readers:
+                        t.join(timeout=15)
+
+                    assert len(observed) == 2
+                    for handle in observed:
+                        val = handle.invoke(item, [DynComValue.from_u32(SIGDN_FILESYSPATH)])
+                        assert val is not None
+                        with val:
+                            # If contract lookup had raced empty, to_str() would raise TypeError!
+                            assert val.to_str().lower() == r"c:\windows"
+
+    _run_in_thread(worker)
+
+
 def test_wheel_contains_com_typing_metadata():
     package_dir = Path(dynwinrt.__file__).parent
     assert (package_dir / "com" / "__init__.py").is_file()
@@ -1675,4 +1788,3 @@ def test_wheel_contains_com_typing_metadata():
     assert (package_dir / "com" / "_projection.py").is_file()
     assert (package_dir / "com" / "unsafe" / "__init__.py").is_file()
     assert (package_dir / "com" / "unsafe" / "__init__.pyi").is_file()
-

@@ -326,9 +326,10 @@ pub(crate) fn has_pending_apartment_values() -> bool {
 }
 
 /// Drain every live apartment-owned `DynComValue` on the current thread before
-/// `CoUninitialize()` / `RoUninitialize()` runs.
-pub(crate) fn drain_com_apartment_values(py: Python<'_>) -> PyResult<()> {
-    drain_foreign_com_drops(Some(py));
+/// `CoUninitialize()` / `RoUninitialize()` runs. Returns `true` if any value or
+/// queued foreign drop was drained during this pass.
+pub(crate) fn drain_com_apartment_values(py: Python<'_>) -> PyResult<bool> {
+    let mut drained_any = drain_foreign_com_drops(Some(py)) > 0;
     for _ in 0..1024 {
         let batch = COM_APARTMENT_OWNED
             .try_with(|list| {
@@ -346,8 +347,10 @@ pub(crate) fn drain_com_apartment_values(py: Python<'_>) -> PyResult<()> {
                 )
             })??;
         if batch.is_empty() {
-            drain_foreign_com_drops(Some(py));
-            return Ok(());
+            if drain_foreign_com_drops(Some(py)) > 0 {
+                drained_any = true;
+            }
+            return Ok(drained_any);
         }
 
         // Preflight: fail closed before releasing if any value has an in-flight call.
@@ -372,6 +375,7 @@ pub(crate) fn drain_com_apartment_values(py: Python<'_>) -> PyResult<()> {
             let Some(inner) = weak.upgrade() else {
                 continue;
             };
+            drained_any = true;
             if let Err(err) = inner.release_detached(py) {
                 remaining_on_error.push(Arc::downgrade(&inner));
                 if first_error.is_none() {
@@ -387,7 +391,9 @@ pub(crate) fn drain_com_apartment_values(py: Python<'_>) -> PyResult<()> {
             });
             return Err(err);
         }
-        drain_foreign_com_drops(Some(py));
+        if drain_foreign_com_drops(Some(py)) > 0 {
+            drained_any = true;
+        }
     }
     Err(PyRuntimeError::new_err(
         "COM apartment cleanup did not settle; retry on the owner thread.",

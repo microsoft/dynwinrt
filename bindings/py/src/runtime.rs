@@ -884,28 +884,44 @@ fn leave_managed_apartment_with_drain(
     Ok(())
 }
 
-pub(crate) fn drain_winrt_apartment_owners(py: Python<'_>) -> PyResult<()> {
+fn drain_winrt_apartment_owners(py: Python<'_>) -> PyResult<bool> {
     let owner = NativeOwner::current();
-    crate::async_runtime::drain_pending_cancelled_for_owner(
+    let drained_before = crate::async_runtime::drain_pending_cancelled_for_owner(
         py,
         owner,
         crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT,
     )?;
-    py.import("dynwinrt.dynwinrt")?
+    let drained_registry = py
+        .import("dynwinrt.dynwinrt")?
         .getattr("_dynwinrt_drain_apartment_owners")?
-        .call0()?;
-    crate::async_runtime::drain_pending_cancelled_for_owner(
+        .call0()?
+        .is_truthy()?;
+    let drained_after = crate::async_runtime::drain_pending_cancelled_for_owner(
         py,
         owner,
         crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT,
     )?;
-    Ok(())
+    Ok(drained_before || drained_registry || drained_after)
+}
+
+/// Quiescent fixed-point final teardown across both Classic COM and WinRT
+/// apartment registries so objects spawned in one registry while draining the
+/// other are also drained before `CoUninitialize()` / `RoUninitialize()`.
+pub(crate) fn drain_all_shared_apartment_owners(py: Python<'_>) -> PyResult<()> {
+    for _ in 0..1024 {
+        let drained_com = crate::com::drain_all_com_apartment_state(py)?;
+        let drained_winrt = drain_winrt_apartment_owners(py)?;
+        if !drained_com && !drained_winrt {
+            return Ok(());
+        }
+    }
+    Err(PyRuntimeError::new_err(
+        "COM apartment cleanup did not settle across Classic COM and WinRT registries; retry on the owner thread.",
+    ))
 }
 
 fn drain_apartment_owners(py: Python<'_>) -> PyResult<()> {
-    drain_winrt_apartment_owners(py)?;
-    crate::com::drain_all_com_apartment_state(py)?;
-    Ok(())
+    drain_all_shared_apartment_owners(py)
 }
 
 fn leave_managed_apartment(py: Python<'_>, operation: &str) -> PyResult<()> {
@@ -927,6 +943,7 @@ pub(crate) fn test_ro_uninitialize_with_cancelled_drain(py: Python<'_>) -> PyRes
             NativeOwner::current(),
             std::time::Duration::from_millis(50),
         )
+        .map(|_| ())
     });
     if result.is_err() {
         MANUAL_APARTMENT_DEPTH.with(|state| state.set(state.get() + 1));

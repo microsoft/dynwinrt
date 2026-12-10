@@ -35,7 +35,7 @@ use crate::com_value::{
 use crate::errors::{map_dynwinrt_error, map_windows_error};
 use crate::runtime::{
     ApartmentCategory, DynWinRTValue, SameThreadNative, TABLE, WinGUID, current_apartment_category,
-    detach_native, drain_winrt_apartment_owners, is_in_native_callback,
+    detach_native, drain_all_shared_apartment_owners, is_in_native_callback,
     log_unsafe_native_owner_drop, python_gil_usable, record_shared_apartment_enter,
     record_shared_apartment_leave, total_managed_apartment_depth,
 };
@@ -84,17 +84,24 @@ fn has_pending_apartment_capsules() -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn drain_all_com_apartment_state(py: Python<'_>) -> PyResult<()> {
+pub(crate) fn drain_all_com_apartment_state(py: Python<'_>) -> PyResult<bool> {
     let deadline = Instant::now() + FOREIGN_DROP_DRAIN_TIMEOUT;
+    let mut drained_any = false;
     for _ in 0..1024 {
-        drain_com_apartment_capsules(py)?;
-        drain_com_apartment_values(py)?;
-        drain_foreign_com_drops(Some(py));
+        if drain_com_apartment_capsules(py)? {
+            drained_any = true;
+        }
+        if drain_com_apartment_values(py)? {
+            drained_any = true;
+        }
+        if drain_foreign_com_drops(Some(py)) > 0 {
+            drained_any = true;
+        }
         if has_pending_apartment_capsules() || has_pending_apartment_values() {
             continue;
         }
         if current_tracked_live_handles() == 0 {
-            return Ok(());
+            return Ok(drained_any);
         }
         // All upgradeable strong refs have been released, yet tracked_live_handles > 0:
         // a foreign thread dropped the last Arc strong count just before Weak::upgrade
@@ -104,6 +111,7 @@ pub(crate) fn drain_all_com_apartment_state(py: Python<'_>) -> PyResult<()> {
                 "Timed out waiting for foreign-thread COM handle drop to arrive before CoUninitialize",
             ));
         }
+        drained_any = true;
     }
     Err(PyRuntimeError::new_err(
         "COM apartment cleanup did not settle; retry on the owner thread.",
@@ -161,8 +169,7 @@ impl ComApartment {
             )));
         }
         if total_managed_apartment_depth() == 1 {
-            drain_all_com_apartment_state(py)?;
-            drain_winrt_apartment_owners(py)?;
+            drain_all_shared_apartment_owners(py)?;
         }
         let mut lease = {
             let mut state = self
@@ -219,10 +226,7 @@ impl Drop for ComApartment {
                 drop(lease);
                 return;
             }
-            let drained = Python::try_attach(|py| {
-                drain_all_com_apartment_state(py).is_ok()
-                    && drain_winrt_apartment_owners(py).is_ok()
-            });
+            let drained = Python::try_attach(|py| drain_all_shared_apartment_owners(py).is_ok());
             if drained != Some(true) {
                 drop(lease);
                 return;
@@ -347,9 +351,7 @@ fn uninitialize_com(py: Python<'_>) -> PyResult<()> {
     // reentrant initialize_com() during teardown is preserved rather than lost.
     MANUAL_COM_APARTMENT_DEPTH.with(|state| state.set(state.get() - 1));
     if total_managed_apartment_depth() == 1 {
-        let drain_result =
-            drain_all_com_apartment_state(py).and_then(|()| drain_winrt_apartment_owners(py));
-        if let Err(err) = drain_result {
+        if let Err(err) = drain_all_shared_apartment_owners(py) {
             MANUAL_COM_APARTMENT_DEPTH.with(|state| state.set(state.get() + 1));
             return Err(err);
         }
@@ -930,15 +932,17 @@ impl DynComInterface {
     ) -> PyResult<Self> {
         let slot = parse_usize(vtable_index, "vtable_index")?;
         let contracts = sig.output_contracts();
+        let mut contracts_map = self
+            .output_contracts
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let inner = self
             .inner
             .clone()
             .add_method_at(slot, &name, sig.to_native_signature())
             .map_err(map_dynwinrt_error)?;
-        self.output_contracts
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(slot, contracts);
+        contracts_map.insert(slot, contracts);
+        drop(contracts_map);
         Ok(Self {
             inner,
             output_contracts: Arc::clone(&self.output_contracts),
@@ -947,16 +951,18 @@ impl DynComInterface {
 
     fn method(&self, vtable_index: &Bound<'_, PyAny>) -> PyResult<DynComMethodHandle> {
         let slot = parse_usize(vtable_index, "vtable_index")?;
+        let contracts_map = self
+            .output_contracts
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let handle = self.inner.method(slot).ok_or_else(|| {
             PyRuntimeError::new_err(format!("No COM method at vtable index {slot}"))
         })?;
-        let contracts = self
-            .output_contracts
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        let contracts = contracts_map
             .get(&slot)
             .cloned()
             .unwrap_or_else(|| Arc::from([]));
+        drop(contracts_map);
         Ok(DynComMethodHandle {
             inner: handle,
             output_contracts: contracts,
@@ -1189,7 +1195,7 @@ fn track_capsule_if_in_apartment(ctx: &Arc<ComCapsuleContext>) -> bool {
     pushed
 }
 
-fn drain_com_apartment_capsules(py: Python<'_>) -> PyResult<()> {
+fn drain_com_apartment_capsules(py: Python<'_>) -> PyResult<bool> {
     let batch = COM_APARTMENT_CAPSULES
         .try_with(|list| {
             list.try_borrow_mut()
@@ -1206,7 +1212,7 @@ fn drain_com_apartment_capsules(py: Python<'_>) -> PyResult<()> {
             )
         })??;
     if batch.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     // Preflight: fail closed if any tracked capsule is mid-adoption or actively borrowed.
     for weak in &batch {
@@ -1233,6 +1239,7 @@ fn drain_com_apartment_capsules(py: Python<'_>) -> PyResult<()> {
         }
     }
     let current = ComOwner::current();
+    let mut drained_any = false;
     for weak in batch.into_iter().rev() {
         let Some(ctx) = weak.upgrade() else {
             continue;
@@ -1271,6 +1278,7 @@ fn drain_com_apartment_capsules(py: Python<'_>) -> PyResult<()> {
             }
             (raw_unk, was_tracked)
         };
+        drained_any = true;
         if raw_unk != 0 {
             if ctx.owner == current {
                 detach_native(py, RawComPtr(raw_unk as *mut c_void), |ptr| {
@@ -1284,7 +1292,7 @@ fn drain_com_apartment_capsules(py: Python<'_>) -> PyResult<()> {
             decrement_tracked_handle(&ctx.foreign_drops);
         }
     }
-    Ok(())
+    Ok(drained_any)
 }
 
 /// Save active Python exception across a C destructor and restore it on drop.
@@ -2039,5 +2047,71 @@ mod tests {
             py_malloc.borrow(py).release_for_test(py).expect("release");
             apt.dispose().expect("dispose");
         });
+    }
+
+    #[test]
+    fn concurrent_add_method_at_and_lookup_publish_output_contracts_atomically() {
+        Python::initialize();
+        let iid = windows::core::GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
+        let sig = DynComMethodSig::new()
+            .add_in(&DynComType::u32())
+            .unwrap()
+            .add_out(&DynComType::co_task_mem_wide_string())
+            .unwrap();
+        let iface = Arc::new(DynComInterface {
+            inner: dynwinrt::com::register_interface(
+                &TABLE,
+                "IShellItem_ConcurrentPublish",
+                iid,
+                dynwinrt::com::InterfaceBase::IUnknown,
+            ),
+            output_contracts: Arc::new(RwLock::new(BTreeMap::new())),
+        });
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut readers = Vec::new();
+        for _ in 0..3 {
+            let iface = Arc::clone(&iface);
+            let barrier = Arc::clone(&barrier);
+            readers.push(thread::spawn(move || {
+                barrier.wait();
+                for slot in 3usize..67 {
+                    loop {
+                        let contracts_map = iface
+                            .output_contracts
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if iface.inner.method(slot).is_some() {
+                            let contracts = contracts_map
+                                .get(&slot)
+                                .expect("method handle must never be visible before its contracts");
+                            assert_eq!(&**contracts, &[PyOutputContract::CoTaskMemWideString]);
+                            break;
+                        }
+                        drop(contracts_map);
+                        thread::yield_now();
+                    }
+                }
+            }));
+        }
+
+        barrier.wait();
+        for slot in 3usize..67 {
+            let contracts = sig.output_contracts();
+            let mut contracts_map = iface
+                .output_contracts
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = iface
+                .inner
+                .clone()
+                .add_method_at(slot, &format!("M{slot}"), sig.to_native_signature())
+                .expect("add_method_at");
+            contracts_map.insert(slot, contracts);
+        }
+
+        for reader in readers {
+            reader.join().expect("reader thread");
+        }
     }
 }
