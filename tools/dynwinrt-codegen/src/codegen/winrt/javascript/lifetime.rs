@@ -71,6 +71,39 @@ const isNativePromise = (() => {\n\
   } catch {}\n\
   return (v) => (typeof Promise === 'function' && v instanceof Promise) || Object.prototype.toString.call(v) === '[object Promise]';\n\
 })();\n\
+function observeNativePromise(promise) {\n\
+  let ctor;\n\
+  try { ctor = promise.constructor; } catch { ctor = undefined; }\n\
+  if (ctor === Promise) return promise;\n\
+  return new Promise((resolve, reject) => {\n\
+    try {\n\
+      Promise.prototype.then.call(promise, resolve, reject);\n\
+    } catch (speciesError) {\n\
+      const ownDesc = Object.getOwnPropertyDescriptor(promise, 'constructor');\n\
+      const canShadow = ownDesc ? ownDesc.configurable === true : Object.isExtensible(promise);\n\
+      if (!canShadow) {\n\
+        reject(speciesError);\n\
+        return;\n\
+      }\n\
+      try {\n\
+        Object.defineProperty(promise, 'constructor', {\n\
+          value: Promise,\n\
+          writable: true,\n\
+          enumerable: false,\n\
+          configurable: true,\n\
+        });\n\
+        Promise.prototype.then.call(promise, resolve, reject);\n\
+      } catch (fallbackError) {\n\
+        reject(fallbackError);\n\
+      } finally {\n\
+        try {\n\
+          if (ownDesc) Object.defineProperty(promise, 'constructor', ownDesc);\n\
+          else delete promise.constructor;\n\
+        } catch {}\n\
+      }\n\
+    }\n\
+  });\n\
+}\n\
 function rejectThenableResult(value, label) {\n\
   if (value !== null && (typeof value === 'object' || typeof value === 'function')) {\n\
     if (isNativePromise(value)) {\n\
@@ -928,10 +961,10 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
           if (isNativePromise(result)) {\n\
             isAsync = true;\n\
             if (!scopeStorage || !runStorage) {\n\
-              (async () => { try { await result; } catch {} })();\n\
+              observeNativePromise(result).then(undefined, () => {});\n\
               throw new TypeError('ProjectedLifetimeScope.run: async/thenable callbacks require Node.js AsyncLocalStorage (node:async_hooks)');\n\
             }\n\
-            trackedPromise = result;\n\
+            trackedPromise = observeNativePromise(result);\n\
           } else {\n\
             const then = result.then;\n\
             if (typeof then === 'function') {\n\
@@ -1036,6 +1069,11 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
           if (parentTracked) {\n\
             parentTracked = false;\n\
             previousScope._removeChild(scope);\n\
+            if (!treeParentTracked && previousScope && !previousScope.disposed) {\n\
+              treeParent = previousScope;\n\
+              treeParent._addTreeChild(scope);\n\
+              treeParentTracked = true;\n\
+            }\n\
           }\n\
           if (runTracked) {\n\
             runTracked = false;\n\

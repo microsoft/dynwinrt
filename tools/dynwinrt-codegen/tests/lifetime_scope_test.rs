@@ -1553,7 +1553,40 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
     }
   }
 
-  // Round 2 review #4: Promise subclass with abrupt [Symbol.species] getter must not leak pendingAsyncCount.
+  // Round 3 review #1: failed explicit LIFO dispose() inside child.run() stays owned by parent
+  // so root.dispose() retries and releases the failed handle instead of abandoning it.
+  {
+    const root = lifetime.createProjectedLifetimeScope();
+    const child = root.createChildScope();
+    let lifo = null;
+    let attempts = 0;
+    const flakyVal = {
+      release() {
+        attempts += 1;
+        if (attempts === 1) throw new Error('explicit-lifo-fail-once');
+      },
+    };
+    let caughtExplicit = null;
+    child.run(() => {
+      lifo = lifetime.createProjectedLifetimeScope();
+      lifetime.trackProjectedValue(flakyVal, 'ExplicitFlaky');
+      try {
+        lifo.dispose();
+      } catch (e) {
+        caughtExplicit = e.message;
+      }
+    });
+    if (caughtExplicit !== 'explicit-lifo-fail-once' || !lifo || lifo.disposed || attempts !== 1) {
+      throw new Error(`explicit LIFO dispose setup failed: caught=${caughtExplicit} disposed=${lifo?.disposed} attempts=${attempts}`);
+    }
+    root.dispose();
+    if (!root.disposed || !child.disposed || !lifo.disposed || attempts !== 2) {
+      throw new Error(`root.dispose() did not retry failed explicit LIFO scope: root=${root.disposed} lifo=${lifo.disposed} attempts=${attempts}`);
+    }
+  }
+
+  // Round 2 #4 + Round 3 #2: Promise subclass with abrupt [Symbol.species] getter (resolved,
+  // rejected, and frozen) must never leak pendingAsyncCount or trigger unhandledRejection.
   {
     class AbruptSpeciesPromise extends Promise {
       static get [Symbol.species]() {
@@ -1565,37 +1598,70 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
         return Promise;
       }
     }
-    const root = lifetime.createProjectedLifetimeScope();
-    const child = root.createChildScope();
-
-    let abruptErr = null;
+    let unhandled = 0;
+    const onUnhandled = () => { unhandled += 1; };
+    process.on('unhandledRejection', onUnhandled);
     try {
-      await child.run(() => AbruptSpeciesPromise.resolve(42));
-    } catch (e) {
-      abruptErr = e.message;
-    }
-    if (abruptErr !== 'species-boom' || child.pendingAsyncCount !== 0 || root.pendingAsyncCount !== 0) {
-      throw new Error(`AbruptSpeciesPromise leaked pendingAsyncCount: err=${abruptErr} pending=${root.pendingAsyncCount}`);
-    }
+      const root = lifetime.createProjectedLifetimeScope();
+      const child = root.createChildScope();
 
-    const validRes = await child.run(() => ValidSpeciesPromise.resolve(42));
-    if (validRes !== 42 || child.pendingAsyncCount !== 0 || root.pendingAsyncCount !== 0) {
-      throw new Error(`ValidSpeciesPromise resolve failed: val=${validRes} pending=${root.pendingAsyncCount}`);
-    }
+      const abruptResolved = await child.run(() => AbruptSpeciesPromise.resolve(42));
+      if (abruptResolved !== 42 || child.pendingAsyncCount !== 0 || root.pendingAsyncCount !== 0) {
+        throw new Error(`AbruptSpeciesPromise resolve failed: val=${abruptResolved} pending=${root.pendingAsyncCount}`);
+      }
 
-    let validRej = null;
-    try {
-      await child.run(() => ValidSpeciesPromise.reject(new Error('species-reject')));
-    } catch (e) {
-      validRej = e.message;
-    }
-    if (validRej !== 'species-reject' || child.pendingAsyncCount !== 0 || root.pendingAsyncCount !== 0) {
-      throw new Error(`ValidSpeciesPromise reject leaked pendingAsyncCount: msg=${validRej} pending=${root.pendingAsyncCount}`);
-    }
+      const abruptRejInstance = AbruptSpeciesPromise.reject(new Error('abrupt-sub-reject'));
+      let abruptRejErr = null;
+      try {
+        await child.run(() => abruptRejInstance);
+      } catch (e) {
+        abruptRejErr = e.message;
+      }
+      if (
+        abruptRejErr !== 'abrupt-sub-reject' ||
+        Object.prototype.hasOwnProperty.call(abruptRejInstance, 'constructor') ||
+        child.pendingAsyncCount !== 0 ||
+        root.pendingAsyncCount !== 0
+      ) {
+        throw new Error(`AbruptSpeciesPromise reject mismatch: err=${abruptRejErr} hasOwnCtor=${Object.prototype.hasOwnProperty.call(abruptRejInstance, 'constructor')} pending=${root.pendingAsyncCount}`);
+      }
 
-    root.dispose();
-    if (!root.disposed || !child.disposed) {
-      throw new Error('root.dispose() failed after Promise subclass runs');
+      let frozenErr = null;
+      try {
+        await child.run(() => Object.freeze(AbruptSpeciesPromise.resolve(99)));
+      } catch (e) {
+        frozenErr = e.message;
+      }
+      if (frozenErr !== 'species-boom' || child.pendingAsyncCount !== 0 || root.pendingAsyncCount !== 0) {
+        throw new Error(`frozen AbruptSpeciesPromise leaked pendingAsyncCount: err=${frozenErr} pending=${root.pendingAsyncCount}`);
+      }
+
+      const validRes = await child.run(() => ValidSpeciesPromise.resolve(42));
+      if (validRes !== 42 || child.pendingAsyncCount !== 0 || root.pendingAsyncCount !== 0) {
+        throw new Error(`ValidSpeciesPromise resolve failed: val=${validRes} pending=${root.pendingAsyncCount}`);
+      }
+
+      let validRej = null;
+      try {
+        await child.run(() => ValidSpeciesPromise.reject(new Error('species-reject')));
+      } catch (e) {
+        validRej = e.message;
+      }
+      if (validRej !== 'species-reject' || child.pendingAsyncCount !== 0 || root.pendingAsyncCount !== 0) {
+        throw new Error(`ValidSpeciesPromise reject leaked pendingAsyncCount: msg=${validRej} pending=${root.pendingAsyncCount}`);
+      }
+
+      await new Promise((r) => setTimeout(r, 20));
+      if (unhandled !== 0) {
+        throw new Error(`AbruptSpeciesPromise triggered ${unhandled} unhandledRejection(s)`);
+      }
+
+      root.dispose();
+      if (!root.disposed || !child.disposed) {
+        throw new Error('root.dispose() failed after Promise subclass runs');
+      }
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
     }
   }
 
