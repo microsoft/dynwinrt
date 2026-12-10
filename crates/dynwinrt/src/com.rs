@@ -143,7 +143,7 @@ pub enum NativeStructFieldType {
 }
 
 impl NativeStructFieldType {
-    fn size_alignment(&self) -> (usize, usize) {
+    pub fn size_alignment(&self) -> (usize, usize) {
         match self {
             Self::Scalar(scalar) => match scalar {
                 NativeStructScalar::I8 | NativeStructScalar::U8 => (1, 1),
@@ -249,6 +249,22 @@ impl NativeStructField {
             count,
             typ,
         })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub const fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub const fn count(&self) -> u32 {
+        self.count
+    }
+
+    pub fn field_type(&self) -> &NativeStructFieldType {
+        &self.typ
     }
 }
 
@@ -408,6 +424,14 @@ impl NativeStructLayout {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub fn fields(&self) -> &[NativeStructField] {
+        &self.fields
+    }
+
+    pub fn size_field_offsets(&self) -> &[usize] {
+        &self.size_field_offsets
     }
 
     pub fn homogeneous_aggregate(&self) -> Option<NativeHomogeneousAggregate> {
@@ -1153,7 +1177,7 @@ pub enum NativeUnionFieldType {
 }
 
 impl NativeUnionFieldType {
-    fn size_alignment(&self) -> (usize, usize) {
+    pub fn size_alignment(&self) -> (usize, usize) {
         match self {
             Self::Scalar(value) => NativeStructFieldType::Scalar(*value).size_alignment(),
             Self::Guid => NativeStructFieldType::Guid.size_alignment(),
@@ -1204,6 +1228,14 @@ impl NativeUnionField {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub const fn count(&self) -> u32 {
+        self.count
+    }
+
+    pub fn field_type(&self) -> &NativeUnionFieldType {
+        &self.typ
     }
 }
 
@@ -1300,6 +1332,10 @@ impl NativeUnionLayout {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub fn fields(&self) -> &[NativeUnionField] {
+        &self.fields
     }
 
     pub fn has_field(&self, name: &str) -> bool {
@@ -2032,6 +2068,10 @@ impl ComBufferValue {
         Self {
             storage: ComBufferStorage::OwnedVariants { values },
         }
+    }
+
+    pub fn has_com_values(&self) -> bool {
+        matches!(self.storage, ComBufferStorage::OwnedCom { .. })
     }
 
     pub fn into_com_values(self) -> result::Result<Vec<WinRTValue>> {
@@ -6268,6 +6308,11 @@ impl MethodSignature {
         self
     }
 
+    pub fn returns_hresult(mut self) -> Self {
+        self.return_plan = ComReturnPlan::HResult;
+        self
+    }
+
     pub fn preserve_hresult(mut self) -> Self {
         self.return_plan = ComReturnPlan::SemanticHResult;
         self
@@ -8098,15 +8143,11 @@ pub fn create_object_handle(
     Ok((identity, control))
 }
 
-/// Convert a failing COM `HRESULT` into a `windows_core::Error`, capturing
-/// thread-local `IErrorInfo` (`GetSource` + `GetDescription`) BEFORE
-/// `windows_core::Error::from_hresult` / `HRESULT::ok()` consumes the TLS slot
-/// and discards `GetSource()`.
-pub(crate) fn com_error_from_hresult(hr: HRESULT) -> windows_core::Error {
-    if !hr.is_err() {
-        return windows_core::Error::from_hresult(hr);
-    }
-
+/// Consume thread-local `IErrorInfo` (`GetErrorInfo(0)`) if present on the
+/// current OS thread and format its `Source` and `Description` into a concise
+/// detail string. Returns `None` if no `IErrorInfo` is set or both fields are
+/// empty.
+pub fn try_take_error_info_detail() -> Option<String> {
     windows_link::link!("oleaut32.dll" "system" fn GetErrorInfo(
         reserved: u32,
         error_info: *mut *mut c_void
@@ -8115,11 +8156,11 @@ pub(crate) fn com_error_from_hresult(hr: HRESULT) -> windows_core::Error {
     let mut raw = std::ptr::null_mut();
     let status = unsafe { GetErrorInfo(0, &mut raw) };
     if status != HRESULT(0) || raw.is_null() {
-        return windows_core::Error::from_hresult(hr);
+        return None;
     }
     let unknown = unsafe { IUnknown::from_raw(raw) };
     let Ok(info) = unknown.cast::<IErrorInfo>() else {
-        return windows_core::Error::from_hresult(hr);
+        return None;
     };
     let description = unsafe { info.GetDescription() }
         .ok()
@@ -8131,11 +8172,25 @@ pub(crate) fn com_error_from_hresult(hr: HRESULT) -> windows_core::Error {
         .and_then(|value| String::try_from(&value).ok())
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
-    let detail = match (source, description) {
-        (Some(source), Some(description)) => format!("{source}: {description}"),
-        (None, Some(description)) => description,
-        (Some(source), None) => source,
-        (None, None) => return windows_core::Error::from_hresult(hr),
+    match (source, description) {
+        (Some(source), Some(description)) => Some(format!("{source}: {description}")),
+        (None, Some(description)) => Some(description),
+        (Some(source), None) => Some(source),
+        (None, None) => None,
+    }
+}
+
+/// Convert a failing COM `HRESULT` into a `windows_core::Error`, capturing
+/// thread-local `IErrorInfo` (`GetSource` + `GetDescription`) BEFORE
+/// `windows_core::Error::from_hresult` / `HRESULT::ok()` consumes the TLS slot
+/// and discards `GetSource()`.
+pub fn com_error_from_hresult(hr: HRESULT) -> windows_core::Error {
+    if !hr.is_err() {
+        return windows_core::Error::from_hresult(hr);
+    }
+
+    let Some(detail) = try_take_error_info_detail() else {
+        return windows_core::Error::from_hresult(hr);
     };
     // TLS IErrorInfo has already been consumed above, so `from_hresult(hr)`
     // formats the base Windows system message for `hr`.

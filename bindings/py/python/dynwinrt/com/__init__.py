@@ -21,6 +21,11 @@ CLSCTX_REMOTE_SERVER: int = _native_com.CLSCTX_REMOTE_SERVER
 CLSCTX_ALL: int = _native_com.CLSCTX_ALL
 
 ComApartment = _native_com.ComApartment
+DynComNativeStruct = _native_com.DynComNativeStruct
+DynComNativeStructArray = _native_com.DynComNativeStructArray
+DynComNativeUnion = _native_com.DynComNativeUnion
+DynComOwnedHandle = _native_com.DynComOwnedHandle
+DynComAllocation = _native_com.DynComAllocation
 initialize_com = _native_com.initialize_com
 uninitialize_com = _native_com.uninitialize_com
 to_capsule = _native_com.to_capsule
@@ -37,6 +42,11 @@ __all__ = [
     "CLSCTX_REMOTE_SERVER",
     "CLSCTX_ALL",
     "ComApartment",
+    "DynComNativeStruct",
+    "DynComNativeStructArray",
+    "DynComNativeUnion",
+    "DynComOwnedHandle",
+    "DynComAllocation",
     "initialize_com",
     "uninitialize_com",
     "project_as",

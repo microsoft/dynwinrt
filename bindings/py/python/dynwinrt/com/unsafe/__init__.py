@@ -17,6 +17,11 @@ from .. import (
     COINIT_APARTMENTTHREADED as COINIT_APARTMENTTHREADED,
     COINIT_MULTITHREADED as COINIT_MULTITHREADED,
     ComApartment as ComApartment,
+    DynComAllocation as DynComAllocation,
+    DynComNativeStruct as DynComNativeStruct,
+    DynComNativeStructArray as DynComNativeStructArray,
+    DynComNativeUnion as DynComNativeUnion,
+    DynComOwnedHandle as DynComOwnedHandle,
     from_capsule as from_capsule,
     from_winrt as from_winrt,
     initialize_com as initialize_com,
@@ -38,6 +43,10 @@ co_get_malloc = _native_com.co_get_malloc
 create_error_info = _native_com.create_error_info
 get_error_info = _native_com.get_error_info
 set_error_info = _native_com.set_error_info
+adopt_owned_handle = _native_com.adopt_owned_handle
+malloc_alloc = _native_com.malloc_alloc
+malloc_get_size = _native_com.malloc_get_size
+malloc_realloc = _native_com.malloc_realloc
 
 DynComType = _native_com.DynComType
 DynComMethodSig = _native_com.DynComMethodSig
@@ -54,6 +63,11 @@ __all__ = [
     "CLSCTX_REMOTE_SERVER",
     "CLSCTX_ALL",
     "ComApartment",
+    "DynComNativeStruct",
+    "DynComNativeStructArray",
+    "DynComNativeUnion",
+    "DynComOwnedHandle",
+    "DynComAllocation",
     "initialize_com",
     "uninitialize_com",
     "co_create_instance",
@@ -62,6 +76,10 @@ __all__ = [
     "create_error_info",
     "get_error_info",
     "set_error_info",
+    "adopt_owned_handle",
+    "malloc_alloc",
+    "malloc_get_size",
+    "malloc_realloc",
     "DynComType",
     "DynComMethodSig",
     "DynComInterface",
