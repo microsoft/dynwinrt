@@ -766,8 +766,10 @@ from the generated `lifetime` module (`DYNWINRT_SCOPE_DISPOSED`,
 `DYNWINRT_SCOPE_ASYNC_TIMEOUT`). Generated WinRT JS packages also expose a
 `./runtime` subpath (`runtime.js`, `runtime.mjs`, `runtime.d.ts`) re-exporting
 the configured `@microsoft/dynwinrt` runtime, including `sameWinrtObject(a, b)`
-for canonical COM `IUnknown` identity comparison across distinct interface views
-and `projectAs` projections.
+for canonical COM `IUnknown` identity comparison across `IUnknown`-backed
+`DynWinRtValue` objects (WinRT objects, `IUnknown`-rooted WinRT delegates, and
+COM interface wrappers carried in `DynWinRtValue`) while rejecting non-object
+values and COM sidecar payloads.
 
 Generated `Object` (`IInspectable`) and unsealed base-class returns
 automatically project to the concrete generated runtime class via

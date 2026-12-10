@@ -532,7 +532,7 @@ writeFacade('winrt', winrtExports, [
   'export interface WinRtIconId { value: bigint }',
   '/** Bind a WinRT desktop UI object to an owner `HWND` via `IInitializeWithWindow::Initialize`. */',
   "export declare function initializeWithWindow(obj: import('./index.js').DynWinRtValue | WinRtObject, hwnd: WinRtHwndInput): void",
-  '/** Compare two WinRT object references by canonical COM `IUnknown` identity (`QueryInterface(IID_IUnknown)`). */',
+  '/** Compare two `IUnknown`-backed `DynWinRtValue` objects (WinRT objects, WinRT delegates, or COM interface wrappers) by canonical COM `IUnknown` identity (`QueryInterface(IID_IUnknown)`), rejecting non-object values and COM sidecar payloads. */',
   "export declare function sameWinrtObject(a: import('./index.js').DynWinRtValue | WinRtObject | null | undefined, b: import('./index.js').DynWinRtValue | WinRtObject | null | undefined): boolean",
   '/** Convert a Win32 `HWND` to a `Microsoft.UI.WindowId`. */',
   'export declare function getWindowIdFromWindow(hwnd: WinRtHwndInput): WinRtWindowId',

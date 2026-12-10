@@ -447,7 +447,7 @@ fn javascript_bootstrap_rejects_non_package_imports_before_writing() {
 fn javascript_file_imports_remain_supported_without_bootstrap() {
     for runtime in [
         "../../bindings/js/dist/winrt.js",
-        "./runtime.js",
+        "./custom-runtime.js",
         "C:/runtime/winrt.js",
         "@microsoft/dynwinrt/dist/winrt.js",
     ] {

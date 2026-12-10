@@ -12,6 +12,7 @@ pub struct PackageManifestInput<'a> {
 
 pub struct BindingsPackageManifestInput<'a> {
     pub has_winrt_root: bool,
+    pub has_winrt_runtime: bool,
     pub has_com_output: bool,
     pub winrt_subpath_names: &'a BTreeSet<String>,
 }
@@ -290,6 +291,7 @@ pub fn normalize_pep440_version(version: &str) -> Result<String, String> {
 pub fn render_package_json(input: &PackageManifestInput<'_>) -> String {
     render_bindings_package_json(&BindingsPackageManifestInput {
         has_winrt_root: true,
+        has_winrt_runtime: true,
         has_com_output: false,
         winrt_subpath_names: input.subpath_names,
     })
@@ -731,13 +733,16 @@ fn render_winrt_package(
     out.push_str("    \"./proxy\": {\n");
     out.push_str("      \"types\": \"./index.d.ts\",\n");
     out.push_str("      \"require\": \"./index.proxy.js\"\n");
-    out.push_str("    },\n");
-
-    out.push_str("    \"./runtime\": {\n");
-    out.push_str("      \"types\": \"./runtime.d.ts\",\n");
-    out.push_str("      \"import\": \"./runtime.mjs\",\n");
-    out.push_str("      \"require\": \"./runtime.js\"\n");
     out.push_str("    }");
+
+    if input.has_winrt_runtime {
+        out.push_str(",\n");
+        out.push_str("    \"./runtime\": {\n");
+        out.push_str("      \"types\": \"./runtime.d.ts\",\n");
+        out.push_str("      \"import\": \"./runtime.mjs\",\n");
+        out.push_str("      \"require\": \"./runtime.js\"\n");
+        out.push_str("    }");
+    }
 
     for name in input.winrt_subpath_names {
         out.push_str(",\n");
@@ -909,17 +914,37 @@ mod tests {
         let winrt = BTreeSet::from(["Uri".to_string()]);
         let out = render_bindings_package_json(&BindingsPackageManifestInput {
             has_winrt_root: true,
+            has_winrt_runtime: true,
             has_com_output: true,
             winrt_subpath_names: &winrt,
         });
 
         assert!(out.contains("\"./Uri\""));
+        assert!(out.contains("\"./runtime\""));
         assert!(out.contains("\"./com\""));
         assert!(out.contains("\"./com/*\""));
         assert!(out.contains("\"types\": \"./com/*.d.ts\""));
         assert!(out.contains("\"import\": \"./com/*.js\""));
         assert!(out.contains("\"require\": \"./com/index.js\""));
         assert!(out.contains("\"require\": \"./com/*.js\""));
+    }
+
+    #[test]
+    fn winrt_root_without_runtime_files_omits_runtime_export() {
+        let winrt = BTreeSet::from(["windows/foundation/Uri".to_string()]);
+        let out = render_bindings_package_json(&BindingsPackageManifestInput {
+            has_winrt_root: true,
+            has_winrt_runtime: false,
+            has_com_output: true,
+            winrt_subpath_names: &winrt,
+        });
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let exports = parsed["exports"].as_object().unwrap();
+        assert!(exports.contains_key("."));
+        assert!(exports.contains_key("./proxy"));
+        assert!(!exports.contains_key("./runtime"));
+        assert!(exports.contains_key("./windows/foundation/Uri"));
+        assert!(exports.contains_key("./com"));
     }
 
     #[test]
@@ -930,6 +955,7 @@ mod tests {
                 let names = BTreeSet::from(["windows/foundation/Uri".to_string()]);
                 let input = BindingsPackageManifestInput {
                     has_winrt_root,
+                    has_winrt_runtime: has_winrt_root,
                     has_com_output,
                     winrt_subpath_names: &names,
                 };
@@ -937,6 +963,7 @@ mod tests {
                 let output: serde_json::Value = serde_json::from_str(&output).unwrap();
                 let exports = output["exports"].as_object().unwrap();
                 assert_eq!(exports.contains_key("."), has_winrt_root);
+                assert_eq!(exports.contains_key("./runtime"), has_winrt_root);
                 assert_eq!(exports.contains_key("./com"), has_com_output);
                 assert!(exports.contains_key("./win32"));
                 assert_eq!(
@@ -960,6 +987,7 @@ mod tests {
         let winrt = BTreeSet::new();
         let out = render_bindings_package_json(&BindingsPackageManifestInput {
             has_winrt_root: false,
+            has_winrt_runtime: false,
             has_com_output: true,
             winrt_subpath_names: &winrt,
         });

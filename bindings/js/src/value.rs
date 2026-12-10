@@ -1004,11 +1004,14 @@ fn extract_same_object_operand(
   }
 }
 
-/// Compare two WinRT object references by canonical COM `IUnknown` identity.
+/// Compare two `IUnknown`-backed `DynWinRtValue` object references by canonical
+/// COM `IUnknown` identity (`QueryInterface(IID_IUnknown)` pointer comparison).
 ///
-/// Accepts `DynWinRtValue`, generated `WinRtObject` wrappers (via `._obj`),
-/// `null`, or `undefined`. Throws `TypeError` for non-WinRT inputs and rejects
-/// released `DynWinRtValue` handles.
+/// Accepts `DynWinRtValue` (including WinRT objects, `IUnknown`-rooted WinRT
+/// delegates, and Classic COM interface wrappers carried in `DynWinRtValue`),
+/// generated `WinRtObject` wrappers (via `._obj`), `null`, or `undefined`.
+/// Throws `TypeError` for non-object values, Classic COM sidecar payloads, and
+/// unrelated JS inputs, and rejects released `DynWinRtValue` handles.
 #[napi(
   ts_args_type = "a: DynWinRtValue | { readonly _obj: DynWinRtValue } | null | undefined, b: DynWinRtValue | { readonly _obj: DynWinRtValue } | null | undefined"
 )]
