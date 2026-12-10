@@ -96,8 +96,8 @@ fn bool_before_int_overload_emits_bool_branch_first_even_when_int_has_lower_slot
         .expect("bool branch must exist");
     let int_pos = rendered
         .py
-        .find("isinstance(args[0], int) and not isinstance(args[0], bool)")
-        .expect("int branch must exist");
+        .find("is_strict_index(args[0])")
+        .expect("int branch must use is_strict_index");
     assert!(
         bool_pos < int_pos,
         "bool branch MUST precede int branch in runtime dispatcher:\n{}",
@@ -106,19 +106,20 @@ fn bool_before_int_overload_emits_bool_branch_first_even_when_int_has_lower_slot
 
     let pyi_bool = rendered
         .pyi
-        .find("def set_value(self, value: bool) -> None: ...")
-        .expect("bool overload stub");
+        .find("def set_value(self, value: bool, /) -> None: ...")
+        .expect("bool positional-only overload stub");
     let pyi_int = rendered
         .pyi
-        .find("def set_value(self, value: SupportsIndex) -> None: ...")
-        .expect("int overload stub");
+        .find("def set_value(self, value: SupportsIndex, /) -> None: ...")
+        .expect("int positional-only overload stub");
     assert!(
         pyi_bool < pyi_int,
         "bool @overload must precede int @overload"
     );
 
-    // Verify at real Python runtime that `True` dispatches to the bool slot (4)
-    // and `1` dispatches to the i32 slot (3), even though `isinstance(True, int)`.
+    // Verify at real Python runtime that `True` dispatches to the bool slot (4),
+    // `1` and a `SupportsIndex`-only object dispatch to the i32 slot (3), and
+    // keyword arguments are rejected matching the positional-only `.pyi` stub.
     let tmp = std::env::temp_dir().join(format!("dynwinrt-py-bool-int-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let pkg = tmp.join("com").join("tests").join("com");
@@ -160,7 +161,7 @@ class _FakeValue:
     def __init__(self, kind, val): self.kind, self.val = kind, val
     def cast(self, iid): return self
     @staticmethod
-    def from_i32(v): return ('i32', v)
+    def from_i32(v): return ('i32', int(v.__index__()))
     @staticmethod
     def from_bool(v): return ('bool', v)
 
@@ -185,17 +186,28 @@ sys.modules['dynwinrt'] = m_root
 sys.modules['dynwinrt.com'] = m_com
 sys.modules['dynwinrt.com.unsafe'] = m_unsafe
 
+class IndexOnly:
+    def __init__(self, n): self._n = n
+    def __index__(self): return self._n
+
 from com.tests.com.i_bool_int_overload import IBoolIntOverload
 obj = IBoolIntOverload._from_com_native(_FakeValue('obj', None))
 obj.set_value(True)
 obj.set_value(False)
 obj.set_value(1)
 obj.set_value(0)
+obj.set_value(IndexOnly(99))
+try:
+    obj.set_value(value=1)
+    raise AssertionError('keyword argument must be rejected for positional-only overload')
+except TypeError:
+    pass
 assert calls == [
     (4, [('bool', True)]),
     (4, [('bool', False)]),
     (3, [('i32', 1)]),
     (3, [('i32', 0)]),
+    (3, [('i32', 99)]),
 ], f'unexpected dispatch calls: {calls}'
 "#;
     let output = std::process::Command::new("python")
@@ -744,4 +756,277 @@ fn semantic_hresult_and_special_method_kinds_render_exhaustively() {
         .map(|(_, content)| content.as_str())
         .expect("union stub emitted");
     assert!(union_pyi.contains("Literal[\"asInt\", \"asPtr\"]"));
+}
+
+#[test]
+fn dispatch_invoke_consumes_w7_3_result_and_excep_info_without_double_unwrap() {
+    let iface = base_interface(
+        "IFakeDispatch",
+        vec![ProjectedComMethod {
+            name: "Invoke".into(),
+            vtable_index: 6,
+            params: vec![
+                in_param("dispIdMember", ComType::Primitive(ComPrimitive::I32)),
+                in_param("riid", ComType::GuidPointer),
+                in_param("lcid", ComType::Primitive(ComPrimitive::U32)),
+                in_param("wFlags", ComType::Primitive(ComPrimitive::U16)),
+                in_param("pDispParams", ComType::DispatchParams),
+                ProjectedComParam {
+                    name: "pVarResult".into(),
+                    typ: ComType::Variant,
+                    direction: ComParamDirection::OptionalOut,
+                    surface_input: false,
+                    surface_result: true,
+                    nullable: false,
+                },
+                ProjectedComParam {
+                    name: "pExcepInfo".into(),
+                    typ: ComType::ExcepInfo,
+                    direction: ComParamDirection::OptionalOut,
+                    surface_input: false,
+                    surface_result: false,
+                    nullable: false,
+                },
+                ProjectedComParam {
+                    name: "puArgErr".into(),
+                    typ: ComType::Primitive(ComPrimitive::U32),
+                    direction: ComParamDirection::OptionalOut,
+                    surface_input: false,
+                    surface_result: false,
+                    nullable: false,
+                },
+            ],
+            return_convention: ComReturnConvention::DispatchInvokeHResult,
+            results: vec![ProjectedComResult {
+                typ: ComType::Variant,
+                source: ResultSource::Param(5),
+                conversion: ResultConversion::Variant,
+            }],
+            string_buffer: None,
+            typed_buffers: vec![],
+            shared_counts: vec![],
+            kind: ProjectedComMethodKind::DispatchInvoke {
+                result_param_index: 5,
+                excep_info_param_index: 6,
+                arg_err_param_index: 7,
+            },
+            doc: None,
+        }],
+    );
+
+    let finalized = finalize_py_interface(&iface, &BTreeSet::new()).unwrap();
+    let rendered = render_py_com_interface(&finalized).unwrap();
+
+    assert!(
+        rendered
+            .py
+            .contains("with _IFakeDispatch.method(6).invoke_dispatch("),
+        "IDispatch::Invoke must scope DynComDispatchInvokeResult with `with`:\n{}",
+        rendered.py
+    );
+    assert!(
+        rendered.py.contains("return _call.take_result()"),
+        "IDispatch::Invoke must return _call.take_result() directly without double-unwrap:\n{}",
+        rendered.py
+    );
+    assert!(
+        !rendered.py.contains("take_variant()"),
+        "IDispatch::Invoke must NOT double-unwrap DynComVariant:\n{}",
+        rendered.py
+    );
+    assert!(
+        !rendered.py.contains("if not isinstance(result, bool):"),
+        "IDispatch::Invoke must not emit redundant pyright-flagged isinstance checks:\n{}",
+        rendered.py
+    );
+
+    let tmp = std::env::temp_dir().join(format!(
+        "dynwinrt-py-dispatch-invoke-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let pkg = tmp.join("com").join("tests").join("com");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(tmp.join("com").join("__init__.py"), "").unwrap();
+    std::fs::write(tmp.join("com").join("tests").join("__init__.py"), "").unwrap();
+    std::fs::write(pkg.join("__init__.py"), "").unwrap();
+    std::fs::write(
+        tmp.join("com").join("_com_runtime.py"),
+        super::super::runtime::render_com_runtime_py(),
+    )
+    .unwrap();
+    std::fs::write(pkg.join("i_fake_dispatch.py"), &rendered.py).unwrap();
+
+    let script = r#"
+import sys, types
+
+class _FakeVariant:
+    """Matches W7-3 DynComVariant (intentionally has NO .take_variant() method)."""
+    def __init__(self, v): self.value = v
+
+class _FakeExcepInfo:
+    """Matches W7-3 DynComExcepInfo (intentionally has NO .take_excep_info() method)."""
+    def __init__(self, description): self.description = description
+
+class _FakeDispatchInvokeResult:
+    def __init__(self, hresult, result=None, excep_info=None, arg_err=None, finalization_error=None):
+        self.hresult = hresult
+        self._result = result
+        self._excep_info = excep_info
+        self.arg_err = arg_err
+        self.finalization_error = finalization_error
+        self.released = False
+    def take_result(self):
+        v, self._result = self._result, None
+        return v
+    def take_excep_info(self):
+        e, self._excep_info = self._excep_info, None
+        return e
+    def __enter__(self): return self
+    def __exit__(self, et, ev, tb):
+        self.released = True
+        return False
+
+next_results = []
+class _FakeGuid:
+    @staticmethod
+    def parse(s): return s
+class _FakeWinRTValue: pass
+class _FakeMethodHandle:
+    def invoke_dispatch(self, obj, args): return next_results.pop(0)
+class _FakeInterface:
+    @staticmethod
+    def register_iunknown(name, iid): return _FakeInterface()
+    def add_method_at(self, slot, name, sig): return self
+    def method(self, slot): return _FakeMethodHandle()
+class _FakeSig:
+    def add_in(self, t): return self
+    def add_optional_out(self, t): return self
+    def capture_dispatch_invoke_hresult(self): return self
+class _FakeType:
+    @staticmethod
+    def i32(): return 'i32'
+    @staticmethod
+    def u32(): return 'u32'
+    @staticmethod
+    def u16(): return 'u16'
+    @staticmethod
+    def refguid(): return 'refguid'
+    @staticmethod
+    def dispatch_params(): return 'dp'
+    @staticmethod
+    def variant(): return 'var'
+    @staticmethod
+    def excep_info(): return 'ex'
+class _FakeValue:
+    def cast(self, iid): return self
+    @staticmethod
+    def from_i32(v): return v
+    @staticmethod
+    def from_u32(v): return v
+    @staticmethod
+    def from_u16(v): return v
+    @staticmethod
+    def from_refguid(v): return v
+    @staticmethod
+    def from_dispatch_params(v): return v
+    @staticmethod
+    def from_bool(v):
+        if not isinstance(v, bool):
+            raise TypeError('must be bool')
+        return v
+
+m_root = types.ModuleType('dynwinrt')
+m_root.WinGUID = _FakeGuid
+m_root.DynWinRTValue = _FakeWinRTValue
+m_com = types.ModuleType('dynwinrt.com')
+m_com.DynComAllocation = object
+m_com.DynComNativeStruct = object
+m_com.DynComOwnedHandle = object
+m_com.from_winrt = lambda v: v
+m_com.project_as = lambda v, cls: cls._from_com_native(v)
+m_unsafe = types.ModuleType('dynwinrt.com.unsafe')
+m_unsafe.DynComInterface = _FakeInterface
+m_unsafe.DynComMethodHandle = _FakeMethodHandle
+m_unsafe.DynComMethodSig = _FakeSig
+m_unsafe.DynComType = _FakeType
+m_unsafe.DynComValue = _FakeValue
+m_unsafe.projection_iid = lambda cls: cls.IID
+m_unsafe.register_projection = lambda cls, iid: None
+sys.modules['dynwinrt'] = m_root
+sys.modules['dynwinrt.com'] = m_com
+sys.modules['dynwinrt.com.unsafe'] = m_unsafe
+
+from com.tests.com.i_fake_dispatch import IFakeDispatch
+disp = IFakeDispatch._from_com_native(_FakeValue())
+
+# 1. Success returning DynComVariant directly (no double-unwrap)
+expected_var = _FakeVariant('msxml6-ok')
+call_ok = _FakeDispatchInvokeResult(0, result=expected_var)
+next_results.append(call_ok)
+got = disp.invoke(1, '00000000-0000-0000-0000-000000000000', 0, 1, object())
+assert got is expected_var
+assert call_ok.released is True
+
+# 2. Success returning None
+call_none = _FakeDispatchInvokeResult(0, result=None)
+next_results.append(call_none)
+assert disp.invoke(1, '00000000-0000-0000-0000-000000000000', 0, 1, object(), result=False) is None
+assert call_none.released is True
+
+# 3. Failure with DynComExcepInfo + arg_err + finalization_error (no double-unwrap)
+excep = _FakeExcepInfo('xml parse error')
+call_err = _FakeDispatchInvokeResult(
+    -2147352567,
+    excep_info=excep,
+    arg_err=2,
+    finalization_error='deferred boom',
+)
+next_results.append(call_err)
+try:
+    disp.invoke(1, '00000000-0000-0000-0000-000000000000', 0, 1, object())
+    raise AssertionError('expected OSError')
+except OSError as err:
+    assert err.winerror == -2147352567
+    assert getattr(err, 'hresult') == -2147352567
+    assert getattr(err, 'excep_info') is excep
+    assert getattr(err, 'arg_err') == 2
+    assert 'xml parse error' in str(err)
+    assert isinstance(err.__cause__, RuntimeError)
+    assert 'deferred boom' in str(err.__cause__)
+assert call_err.released is True
+"#;
+    let output = std::process::Command::new("python")
+        .env("PYTHONPATH", &tmp)
+        .args(["-c", script])
+        .output();
+    let _ = std::fs::remove_dir_all(&tmp);
+    if let Ok(output) = output {
+        assert!(
+            output.status.success(),
+            "Python IDispatch::Invoke W7-3 contract check failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn interface_safearray_uses_keyword_only_interface_iid() {
+    let typ = ComType::SafeArray {
+        element: SafeArrayElement::Interface { iid: [0u8; 16] },
+    };
+    let rendered = super::super::types::abi_type_py(&typ);
+    assert!(
+        rendered.contains("interface_iid=WinGUID.parse("),
+        "DynComType.safe_array must pass interface_iid as keyword argument: {rendered}"
+    );
+    let nullable = super::super::types::safe_array_abi_type_py(
+        SafeArrayElement::Interface { iid: [0u8; 16] },
+        true,
+    );
+    assert!(
+        nullable.contains("interface_iid=WinGUID.parse(") && nullable.contains("nullable=True"),
+        "nullable interface SAFEARRAY must pass keyword arguments: {nullable}"
+    );
 }

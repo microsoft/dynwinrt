@@ -219,7 +219,7 @@ pub(super) fn render_interface_pyi(
                     format!("    def {}(self) -> {ret}: ...", overload.public_name)
                 } else {
                     format!(
-                        "    def {}(self, {}) -> {ret}: ...",
+                        "    def {}(self, {}, /) -> {ret}: ...",
                         overload.public_name,
                         params.join(", ")
                     )

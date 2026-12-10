@@ -90,11 +90,10 @@ pub(super) fn abi_type_py(typ: &ComType) -> String {
 pub(super) fn safe_array_abi_type_py(element: SafeArrayElement, nullable: bool) -> String {
     match element {
         SafeArrayElement::Interface { iid } => format!(
-            "DynComType.safe_array('unknown', WinGUID.parse('{}'){} )",
+            "DynComType.safe_array('unknown', interface_iid=WinGUID.parse('{}'){})",
             super::super::project::format_guid(&iid),
             if nullable { ", nullable=True" } else { "" }
-        )
-        .replace(" )", ")"),
+        ),
         SafeArrayElement::I8
         | SafeArrayElement::U8
         | SafeArrayElement::I16

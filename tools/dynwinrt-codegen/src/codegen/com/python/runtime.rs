@@ -56,6 +56,7 @@ __all__ = [
     "try_project_as",
     "supports_interface",
     "unwrap_com_input",
+    "is_strict_index",
     "require_strict_int",
     "normalize_string_buffer_count",
     "normalize_non_negative_count",
@@ -176,6 +177,12 @@ def unwrap_com_input(value: object, *, nullable: bool = False) -> DynComValue:
     raise TypeError(
         f"Expected a DynComValue or generated COM wrapper, not {type(value).__name__}"
     )
+
+
+def is_strict_index(value: object) -> bool:
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, int) or isinstance(value, SupportsIndex)
 
 
 def require_strict_int(value: SupportsIndex, name: str) -> int:
@@ -345,8 +352,7 @@ def activate_winrt_interop(class_name: str, iid: WinGUID, interface_cls: type[_T
 
 
 def raise_dispatch_invoke_error(call: Any) -> NoReturn:
-    excep_val = call.take_excep_info()
-    excep_info = None if excep_val is None else excep_val.take_excep_info()
+    excep_info = call.take_excep_info()
     hresult = int(call.hresult)
     hr_hex = f"0x{(hresult & 0xFFFFFFFF):08X}"
     description = getattr(excep_info, "description", None)
@@ -393,6 +399,7 @@ __all__ = [
     "try_project_as",
     "supports_interface",
     "unwrap_com_input",
+    "is_strict_index",
     "require_strict_int",
     "normalize_string_buffer_count",
     "normalize_non_negative_count",
@@ -427,6 +434,7 @@ def claim_owned_or_cast(obj: object, iid: WinGUID) -> DynComValue: ...
 def try_project_as(obj: DynComValue, interface_cls: type[_T]) -> _T | None: ...
 def supports_interface(obj: DynComValue, interface_cls: type[object]) -> bool: ...
 def unwrap_com_input(value: object, *, nullable: bool = ...) -> DynComValue: ...
+def is_strict_index(value: object) -> bool: ...
 def require_strict_int(value: SupportsIndex, name: str) -> int: ...
 def normalize_string_buffer_count(value: SupportsIndex, name: str) -> int: ...
 def normalize_non_negative_count(value: SupportsIndex, name: str) -> int: ...

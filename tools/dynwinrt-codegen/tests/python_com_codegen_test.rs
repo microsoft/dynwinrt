@@ -835,3 +835,501 @@ with ComApartment(COINIT_APARTMENTTHREADED):
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+#[test]
+fn hand_written_files_and_py_typed_are_never_overwritten_or_deleted() {
+    let Some(winmd) = resolve_win32_winmd() else {
+        return;
+    };
+    let tmp = support::TempDir::new("py-com-ownership");
+
+    // 1. Pre-existing hand-written module file under com/ must fail closed with zero partial writes.
+    let case_module = tmp.path().join("case_module");
+    let target_mod = case_module.join("com/windows/win32/system/com/i_sequential_stream.py");
+    fs::create_dir_all(target_mod.parent().unwrap()).unwrap();
+    let user_mod_src = "# hand-written user module\nUSER_SENTINEL = 1\n";
+    fs::write(&target_mod, user_mod_src).unwrap();
+    let run_mod = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Win32.System.Com",
+            "--class-name",
+            "ISequentialStream",
+            "--lang",
+            "py",
+            "--output",
+            case_module.to_str().unwrap(),
+        ])
+        .output()
+        .expect("invoke dynwinrt-codegen");
+    assert!(!run_mod.status.success());
+    let mod_err = String::from_utf8_lossy(&run_mod.stderr);
+    assert!(
+        mod_err.contains("Refusing to overwrite non-generated Python COM file"),
+        "unexpected stderr:\n{mod_err}"
+    );
+    assert_eq!(fs::read_to_string(&target_mod).unwrap(), user_mod_src);
+    assert!(
+        !case_module
+            .join("com/.dynwinrt-com-py-manifest.json")
+            .exists()
+    );
+
+    // 2. Pre-existing hand-written com/__init__.py must fail closed and stay untouched.
+    let case_root_init = tmp.path().join("case_root_init");
+    let root_init = case_root_init.join("com/__init__.py");
+    fs::create_dir_all(root_init.parent().unwrap()).unwrap();
+    let user_init_src = "# custom com package init\nCUSTOM = True\n";
+    fs::write(&root_init, user_init_src).unwrap();
+    let run_root_init = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Win32.System.Com",
+            "--class-name",
+            "ISequentialStream",
+            "--lang",
+            "py",
+            "--output",
+            case_root_init.to_str().unwrap(),
+        ])
+        .output()
+        .expect("invoke dynwinrt-codegen");
+    assert!(!run_root_init.status.success());
+    let init_err = String::from_utf8_lossy(&run_root_init.stderr);
+    assert!(
+        init_err.contains("Refusing to overwrite non-generated Python COM file"),
+        "unexpected stderr:\n{init_err}"
+    );
+    assert_eq!(fs::read_to_string(&root_init).unwrap(), user_init_src);
+
+    // 3. Pre-existing hand-written nested __init__.py must fail closed and stay untouched.
+    let case_nested_init = tmp.path().join("case_nested_init");
+    let nested_init = case_nested_init.join("com/windows/win32/__init__.py");
+    fs::create_dir_all(nested_init.parent().unwrap()).unwrap();
+    fs::write(&nested_init, user_init_src).unwrap();
+    let run_nested_init = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Win32.System.Com",
+            "--class-name",
+            "ISequentialStream",
+            "--lang",
+            "py",
+            "--output",
+            case_nested_init.to_str().unwrap(),
+        ])
+        .output()
+        .expect("invoke dynwinrt-codegen");
+    assert!(!run_nested_init.status.success());
+    assert_eq!(fs::read_to_string(&nested_init).unwrap(), user_init_src);
+    assert!(
+        !case_nested_init
+            .join("com/.dynwinrt-com-py-manifest.json")
+            .exists()
+    );
+
+    // 4. Pre-existing hand-written com/py.typed must NEVER be overwritten (--pyi) or deleted (--no-pyi).
+    let case_py_typed = tmp.path().join("case_py_typed");
+    let py_typed = case_py_typed.join("com/py.typed");
+    fs::create_dir_all(py_typed.parent().unwrap()).unwrap();
+    fs::write(&py_typed, "partial\n").unwrap();
+
+    let run_pyi = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Win32.System.Com",
+            "--class-name",
+            "ISequentialStream",
+            "--lang",
+            "py",
+            "--output",
+            case_py_typed.to_str().unwrap(),
+        ])
+        .output()
+        .expect("invoke dynwinrt-codegen --pyi");
+    assert!(!run_pyi.status.success());
+    let py_typed_err = String::from_utf8_lossy(&run_pyi.stderr);
+    assert!(
+        py_typed_err.contains("Refusing to overwrite existing non-generated"),
+        "unexpected stderr:\n{py_typed_err}"
+    );
+    assert_eq!(fs::read_to_string(&py_typed).unwrap(), "partial\n");
+    assert!(
+        !case_py_typed
+            .join("com/.dynwinrt-com-py-manifest.json")
+            .exists()
+    );
+
+    let run_no_pyi = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Win32.System.Com",
+            "--class-name",
+            "ISequentialStream",
+            "--lang",
+            "py",
+            "--no-pyi",
+            "--output",
+            case_py_typed.to_str().unwrap(),
+        ])
+        .output()
+        .expect("invoke dynwinrt-codegen --no-pyi");
+    assert!(
+        run_no_pyi.status.success(),
+        "--no-pyi should preserve unowned py.typed and succeed: {}",
+        String::from_utf8_lossy(&run_no_pyi.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&py_typed).unwrap(),
+        "partial\n",
+        "--no-pyi must NOT delete pre-existing user py.typed"
+    );
+}
+
+#[test]
+fn no_pyi_mode_switching_keeps_manifest_consistent_and_enforces_typed_invariant() {
+    let Some(winmd) = resolve_win32_winmd() else {
+        return;
+    };
+    let tmp = support::TempDir::new("py-com-no-pyi-switch");
+    let out = tmp.path().join("gen");
+
+    // Pass 1: Generate ISequentialStream + IStream in typed mode.
+    for name in ["ISequentialStream", "IStream"] {
+        let res = Command::new(codegen_bin())
+            .args([
+                "generate",
+                "--winmd",
+                winmd.to_str().unwrap(),
+                "--namespace",
+                "Windows.Win32.System.Com",
+                "--class-name",
+                name,
+                "--lang",
+                "py",
+                "--output",
+                out.to_str().unwrap(),
+            ])
+            .output()
+            .expect("pass 1 generate");
+        assert!(
+            res.status.success(),
+            "Pass 1 {name} failed:\n{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+    assert!(out.join("com/py.typed").is_file());
+    assert!(out.join("com/_com_runtime.pyi").is_file());
+    assert!(
+        out.join("com/windows/win32/system/com/i_stream.pyi")
+            .is_file()
+    );
+
+    // Pass 2: Switch to --no-pyi on ISequentialStream alone.
+    let pass2 = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Win32.System.Com",
+            "--class-name",
+            "ISequentialStream",
+            "--lang",
+            "py",
+            "--no-pyi",
+            "--output",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("pass 2 --no-pyi");
+    assert!(
+        pass2.status.success(),
+        "Pass 2 --no-pyi failed:\n{}",
+        String::from_utf8_lossy(&pass2.stderr)
+    );
+    assert!(!out.join("com/py.typed").exists());
+    assert!(!out.join("com/_com_runtime.pyi").exists());
+    assert!(
+        !out.join("com/windows/win32/system/com/i_stream.pyi")
+            .exists()
+    );
+    assert!(
+        out.join("com/windows/win32/system/com/i_stream.py")
+            .is_file()
+    );
+
+    let manifest_after_pass2: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(out.join("com/.dynwinrt-com-py-manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest_after_pass2["pyi"], false);
+    assert_eq!(manifest_after_pass2["owns_py_typed"], false);
+    let istream_files = manifest_after_pass2["roots"]["Windows.Win32.System.Com.IStream"]
+        .as_array()
+        .unwrap();
+    assert!(
+        istream_files
+            .iter()
+            .all(|v| !v.as_str().unwrap().ends_with(".pyi")),
+        "retained IStream must not hold stranded .pyi entries after --no-pyi: {istream_files:?}"
+    );
+
+    // Pass 3a: Running typed incremental ISequentialStream while retained IStream lacks .pyi
+    // must fail closed cleanly with an actionable diagnostic (NOT missing _com_runtime.pyi).
+    let pass3_partial = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Win32.System.Com",
+            "--class-name",
+            "ISequentialStream",
+            "--lang",
+            "py",
+            "--output",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("pass 3a partial typed");
+    assert!(!pass3_partial.status.success());
+    let err3a = String::from_utf8_lossy(&pass3_partial.stderr);
+    assert!(
+        err3a.contains("Typed incremental Python COM generation requires retained .pyi modules")
+            && err3a.contains("Windows.Win32.System.Com.IStream"),
+        "expected actionable typed-incremental error:\n{err3a}"
+    );
+    assert!(
+        !out.join("com/py.typed").exists(),
+        "failed pass 3a must leave Pass 2 untouched"
+    );
+
+    // Pass 3b: Regenerating both roots together in typed mode via --spec restores full .pyi cleanly.
+    let spec_path = tmp.path().join("restore_typed.json");
+    fs::write(
+        &spec_path,
+        serde_json::json!({
+            "version": 1,
+            "classes": [
+                "Windows.Win32.System.Com.ISequentialStream",
+                "Windows.Win32.System.Com.IStream"
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let pass3_full = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            winmd.to_str().unwrap(),
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--lang",
+            "py",
+            "--output",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("pass 3b full typed restore");
+    assert!(
+        pass3_full.status.success(),
+        "Pass 3b typed restore failed:\n{}",
+        String::from_utf8_lossy(&pass3_full.stderr)
+    );
+    assert!(out.join("com/py.typed").is_file());
+    assert!(out.join("com/_com_runtime.pyi").is_file());
+    assert!(
+        out.join("com/windows/win32/system/com/i_stream.pyi")
+            .is_file()
+    );
+    assert!(
+        out.join("com/windows/win32/system/com/i_sequential_stream.pyi")
+            .is_file()
+    );
+
+    // Single-root round-trip: --pyi -> --no-pyi -> --pyi succeeds cleanly all 3 passes.
+    let single_out = tmp.path().join("single");
+    for extra in [&[][..], &["--no-pyi"][..], &[][..]] {
+        let mut cmd = Command::new(codegen_bin());
+        cmd.args([
+            "generate",
+            "--winmd",
+            winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Win32.System.Com",
+            "--class-name",
+            "IMalloc",
+            "--lang",
+            "py",
+            "--output",
+            single_out.to_str().unwrap(),
+        ]);
+        cmd.args(extra);
+        let res = cmd.output().expect("single-root pass");
+        assert!(
+            res.status.success(),
+            "single-root pass {:?} failed:\n{}",
+            extra,
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+    assert!(single_out.join("com/py.typed").is_file());
+    assert!(
+        single_out
+            .join("com/windows/win32/system/com/i_malloc.pyi")
+            .is_file()
+    );
+}
+
+#[test]
+fn overload_pyi_stubs_enforce_positional_only_and_supports_index_under_mypy_and_pyright() {
+    let tmp = support::TempDir::new("py-com-overload-typing");
+    let out_dir = tmp.path().join("generated");
+    let stubs_dir = tmp.path().join("runtime_stubs");
+    stage_python_runtime_stubs(&stubs_dir);
+
+    let pkg = out_dir.join("com/tests");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(out_dir.join("com/__init__.py"), "").unwrap();
+    fs::write(out_dir.join("com/__init__.pyi"), "").unwrap();
+    fs::write(out_dir.join("com/py.typed"), "").unwrap();
+    fs::write(pkg.join("__init__.py"), "").unwrap();
+    fs::write(pkg.join("__init__.pyi"), "").unwrap();
+
+    // Verify a generated positional-only overload stub with Bool before SupportsIndex.
+    fs::write(
+        pkg.join("i_bool_int.pyi"),
+        r#"# Generated by dynwinrt-codegen — do not edit
+from __future__ import annotations
+
+from typing import SupportsIndex, overload
+
+class IBoolInt:
+    @overload
+    def set_value(self, value: bool, /) -> None: ...
+    @overload
+    def set_value(self, value: SupportsIndex, /) -> None: ...
+"#,
+    )
+    .unwrap();
+
+    let positive = tmp.path().join("overload_pos.py");
+    fs::write(
+        &positive,
+        r#"from __future__ import annotations
+
+from com.tests.i_bool_int import IBoolInt
+
+
+class IndexOnly:
+    def __index__(self) -> int:
+        return 7
+
+
+def check(obj: IBoolInt) -> None:
+    obj.set_value(True)
+    obj.set_value(1)
+    obj.set_value(IndexOnly())
+"#,
+    )
+    .unwrap();
+
+    let negative_mypy = tmp.path().join("overload_neg_mypy.py");
+    fs::write(
+        &negative_mypy,
+        r#"from __future__ import annotations
+
+from com.tests.i_bool_int import IBoolInt
+
+
+def check_bad(obj: IBoolInt) -> None:
+    obj.set_value(value=1)  # type: ignore[call-overload]
+"#,
+    )
+    .unwrap();
+
+    let negative_pyright = tmp.path().join("overload_neg_pyright.py");
+    fs::write(
+        &negative_pyright,
+        r#"from __future__ import annotations
+
+from com.tests.i_bool_int import IBoolInt
+
+
+def check_bad(obj: IBoolInt) -> None:
+    obj.set_value(value=1)  # pyright: ignore[reportCallIssue]
+"#,
+    )
+    .unwrap();
+
+    let mypy_path = std::env::join_paths([&out_dir, &stubs_dir]).unwrap();
+    if let Some(python) = common::resolve_mypy() {
+        let res = Command::new(&python)
+            .env("MYPYPATH", &mypy_path)
+            .args([
+                "-m",
+                "mypy",
+                "--strict",
+                "--warn-unused-ignores",
+                "--no-incremental",
+                "--cache-dir",
+                tmp.path().join("mypy_cache").to_str().unwrap(),
+                positive.to_str().unwrap(),
+                negative_mypy.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run mypy");
+        assert!(
+            res.status.success(),
+            "mypy overload typing failed:\n{}\n{}",
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    if let Some(pyright) = common::resolve_pyright() {
+        let cfg = tmp.path().join("pyrightconfig.json");
+        fs::write(
+            &cfg,
+            serde_json::json!({
+                "extraPaths": [out_dir, stubs_dir],
+                "typeCheckingMode": "strict",
+                "reportUnnecessaryTypeIgnoreComment": true,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let res = Command::new(&pyright)
+            .args([
+                "-p",
+                cfg.to_str().unwrap(),
+                positive.to_str().unwrap(),
+                negative_pyright.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run pyright");
+        assert!(
+            res.status.success(),
+            "pyright overload typing failed:\n{}\n{}",
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+}

@@ -436,7 +436,6 @@ fn render_interface_py(
                     *excep_info_param_index,
                     *arg_err_param_index,
                     &iface_var,
-                    self_identity,
                 );
             }
             ProjectedComMethodKind::EnumeratorNext { .. } => {
@@ -556,6 +555,7 @@ fn render_interface_py(
         "ISIZE_FMT",
         "USIZE_FMT",
         "unwrap_com_input",
+        "is_strict_index",
         "normalize_string_buffer_count",
         "normalize_non_negative_count",
         "normalize_enumerator_count",
@@ -588,7 +588,9 @@ fn render_interface_py(
     ));
 
     for en in &meta.referenced_enums {
-        if full_code_probe.contains(&en.name) {
+        let used_in_runtime = full_code_probe.contains(&format!("coerce_enum({},", en.name))
+            || full_code_probe.contains(&format!("unpack_enum_array({},", en.name));
+        if used_in_runtime {
             let import = relative_module_import(&meta.namespace, &en.namespace, &en.name);
             out.push_str(&format!("from {import} import {}\n", en.name));
         }
@@ -1675,9 +1677,7 @@ pub(super) fn sort_overload_branches<'a>(
 fn dispatch_shape_check_py(shape: PyDispatchShape, index: usize) -> String {
     match shape {
         PyDispatchShape::Bool => format!("isinstance(args[{index}], bool)"),
-        PyDispatchShape::Int => {
-            format!("isinstance(args[{index}], int) and not isinstance(args[{index}], bool)")
-        }
+        PyDispatchShape::Int => format!("is_strict_index(args[{index}])"),
         PyDispatchShape::Float => {
             format!(
                 "isinstance(args[{index}], (int, float)) and not isinstance(args[{index}], bool)"
@@ -1685,7 +1685,7 @@ fn dispatch_shape_check_py(shape: PyDispatchShape, index: usize) -> String {
         }
         PyDispatchShape::Str => format!("isinstance(args[{index}], str)"),
         PyDispatchShape::Object => format!(
-            "args[{index}] is not None and not isinstance(args[{index}], (bool, int, float, str, bytes, bytearray, memoryview))"
+            "args[{index}] is not None and not is_strict_index(args[{index}]) and not isinstance(args[{index}], (bool, int, float, str, bytes, bytearray, memoryview))"
         ),
     }
 }
@@ -1891,7 +1891,6 @@ fn emit_dispatch_invoke_method_py(
     excep_info_param_index: usize,
     arg_err_param_index: usize,
     iface_var: &str,
-    self_identity: (&str, &str),
 ) {
     let method = &py_method.semantic;
     let inputs = input_params(method);
@@ -1910,11 +1909,6 @@ fn emit_dispatch_invoke_method_py(
         params.join(", ")
     ));
     emit_docstring_py(out, &py_method.doc);
-    for opt in ["result", "excep_info", "arg_err"] {
-        out.push_str(&format!(
-            "        if not isinstance({opt}, bool):\n            raise TypeError('IDispatch::Invoke option `{opt}` must be bool')\n"
-        ));
-    }
     let args = method
         .params
         .iter()
@@ -1951,28 +1945,24 @@ fn emit_dispatch_invoke_method_py(
             }
         })
         .collect::<Vec<_>>();
+    let result_entry = method
+        .results
+        .iter()
+        .find(|result| result.source == ResultSource::Param(result_param_index))
+        .expect("optional dispatch result has a projected result");
+    assert_eq!(
+        result_entry.conversion,
+        ResultConversion::Variant,
+        "IDispatch::Invoke optional result must project as Variant"
+    );
     out.push_str(&format!(
-        "        _call = {iface_var}.method({}).invoke_dispatch(self._obj, [{}])\n",
+        "        with {iface_var}.method({}).invoke_dispatch(self._obj, [{}]) as _call:\n",
         method.vtable_index,
         args.join(", ")
     ));
-    out.push_str("        _result_val = _call.take_result()\n");
-    out.push_str("        if _call.hresult < 0:\n");
-    out.push_str("            raise_dispatch_invoke_error(_call)\n");
-    let result_index = method
-        .results
-        .iter()
-        .position(|result| result.source == ResultSource::Param(result_param_index))
-        .expect("optional dispatch result has a projected result");
-    let conversion = unwrap_method_result_py(
-        method,
-        &method.results[result_index],
-        "_result_val",
-        self_identity,
-    );
-    out.push_str(&format!(
-        "        return None if _result_val is None else {conversion}\n"
-    ));
+    out.push_str("            if _call.hresult < 0:\n");
+    out.push_str("                raise_dispatch_invoke_error(_call)\n");
+    out.push_str("            return _call.take_result()\n");
 }
 
 fn emit_enumerator_next_method_py(

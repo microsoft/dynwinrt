@@ -1323,15 +1323,20 @@ fn run() -> Result<(), String> {
 
                 if !dry_run {
                     com_view.ensure_safe_parent(".dynwinrt-write-check")?;
-                    if !pyi {
-                        com_output_py::remove_generated_py_com_stubs_view(&com_view)?;
-                    }
                     let manifest_update = com_output_py::prepare_py_com_manifest_view(
                         &com_view,
                         &root_files,
                         &planned_files,
+                        pyi,
                     )?;
+                    let remove_py_typed = manifest_update.remove_py_typed;
                     com_output_py::apply_py_com_manifest_view(&com_view, manifest_update)?;
+                    if !pyi {
+                        com_output_py::remove_generated_py_com_stubs_view(
+                            &com_view,
+                            remove_py_typed,
+                        )?;
+                    }
                     for (file_name, content) in &planned_files {
                         com_view.ensure_safe_destination(file_name)?;
                         com_view
@@ -7734,7 +7739,10 @@ fn collect_generated_python_files_with_utf8_trust_view(
         let at_root = current.as_os_str().is_empty();
         for entry in output.read_dir(current)? {
             if entry.is_dir {
-                if at_root && entry.file_name == "com" {
+                if at_root
+                    && entry.file_name == "com"
+                    && output.is_file(Path::new("com").join(com_output_py::COM_PY_MANIFEST_FILE))
+                {
                     continue;
                 }
                 if entry.relative_path == package_prefix
@@ -12367,6 +12375,42 @@ from .third.facade import IWidgetHandlers as IWidgetHandlers, Stable as PublicSt
                 );
             }
         }
+    }
+
+    #[test]
+    fn python_collector_excludes_com_only_when_com_manifest_is_present() {
+        // Without com/.dynwinrt-com-py-manifest.json, a pure-WinRT `com/`
+        // generated namespace directory must remain tracked by the WinRT collector.
+        let pure_winrt = test_directory("pure-winrt-com-ns");
+        let com_dir = pure_winrt.join("com");
+        fs::create_dir_all(&com_dir).unwrap();
+        fs::write(com_dir.join("__init__.py"), GENERATED_PYTHON_HEADER).unwrap();
+        fs::write(
+            com_dir.join("widget.py"),
+            format!("{GENERATED_PYTHON_HEADER}class Widget: ...\n"),
+        )
+        .unwrap();
+
+        let pure_files = collect_generated_python_files(&pure_winrt, false, false).unwrap();
+        assert!(
+            pure_files
+                .iter()
+                .any(|p| p == &Path::new("com").join("widget.py")),
+            "pure-WinRT com/ namespace must NOT be excluded without COM manifest: {pure_files:?}"
+        );
+
+        // Once com/.dynwinrt-com-py-manifest.json exists, the collector skips
+        // the Classic COM package directory.
+        fs::write(
+            com_dir.join(com_output_py::COM_PY_MANIFEST_FILE),
+            "{\"version\":1,\"pyi\":true,\"owns_py_typed\":true,\"roots\":{}}\n",
+        )
+        .unwrap();
+        let with_com = collect_generated_python_files(&pure_winrt, false, false).unwrap();
+        assert!(
+            !with_com.iter().any(|p| p.starts_with("com")),
+            "recognized Classic COM com/ package must be excluded from WinRT inventory: {with_com:?}"
+        );
     }
 
     #[test]
