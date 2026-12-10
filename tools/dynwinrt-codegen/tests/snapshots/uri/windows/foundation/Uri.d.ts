@@ -43,3 +43,5 @@ export declare class Uri {
     get absoluteCanonicalUri(): string;
     get displayIri(): string;
 }
+
+export interface UriWritableProps {}

@@ -56,6 +56,8 @@ impl ImplementationHelper {
         let suffix = symbol.strip_prefix(owner)?;
         let key = if suffix == "Handlers" {
             "handlers".into()
+        } else if suffix == "WritableProps" {
+            "writable-props".into()
         } else if let Some(index) = suffix.strip_prefix("ImplementationDelegate") {
             if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
                 return None;
@@ -66,6 +68,10 @@ impl ImplementationHelper {
         };
         Some(Self::new(owner, key, suffix))
     }
+}
+
+pub fn class_writable_props_helper(class_name: &str) -> ImplementationHelper {
+    ImplementationHelper::new(class_name, "writable-props", "WritableProps")
 }
 
 pub fn interface_helpers(interface: &InterfaceMeta, python: bool) -> Vec<ImplementationHelper> {
