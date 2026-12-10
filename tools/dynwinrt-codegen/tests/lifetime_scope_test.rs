@@ -1585,8 +1585,76 @@ for (const bad of [async () => {}, function* () {}, async function* () {}, 42, n
     }
   }
 
-  // Round 2 #4 + Round 3 #2: Promise subclass with abrupt [Symbol.species] getter (resolved,
-  // rejected, and frozen) must never leak pendingAsyncCount or trigger unhandledRejection.
+  // Round 4 review #1: parent.dispose() called re-entrantly while a child/LIFO scope is mid-dispose()
+  // must defer parent finalization until the child finishes:
+  // (a) if the child's release hook throws once, parent stays undisposed and retrying parent.dispose() retries the child;
+  // (b) if the child's release hook succeeds, child finalization cascades and marks both child and parent disposed.
+  {
+    // (a) child hook calls parent.dispose() re-entrantly and then throws once
+    const parent1 = lifetime.createProjectedLifetimeScope();
+    const parentVal1 = { released: 0, release() { this.released += 1; } };
+    lifetime.trackProjectedValue(parentVal1, 'ParentVal1');
+    const lifo1 = lifetime.createProjectedLifetimeScope();
+    let lifo1Attempts = 0;
+    const flakyReentrant = {
+      release() {
+        lifo1Attempts += 1;
+        if (lifo1Attempts === 1) {
+          parent1.dispose();
+          throw new Error('reentrant-child-fail-once');
+        }
+      },
+    };
+    lifetime.trackProjectedValue(flakyReentrant, 'FlakyReentrant');
+    let caughtErr = null;
+    try {
+      lifo1.dispose();
+    } catch (e) {
+      caughtErr = e.message;
+    }
+    if (
+      caughtErr !== 'reentrant-child-fail-once' ||
+      parent1.disposed ||
+      lifo1.disposed ||
+      parentVal1.released !== 1 ||
+      lifo1Attempts !== 1
+    ) {
+      throw new Error(
+        `re-entrant throwing child must keep parent undisposed: caught=${caughtErr} parent=${parent1.disposed} lifo=${lifo1.disposed} parentRel=${parentVal1.released} attempts=${lifo1Attempts}`,
+      );
+    }
+    parent1.dispose();
+    if (!parent1.disposed || !lifo1.disposed || parentVal1.released !== 1 || lifo1Attempts !== 2) {
+      throw new Error(
+        `retrying parent.dispose() did not retry failed mid-dispose child: parent=${parent1.disposed} lifo=${lifo1.disposed} parentRel=${parentVal1.released} attempts=${lifo1Attempts}`,
+      );
+    }
+
+    // (b) child hook calls parent.dispose() re-entrantly and succeeds -> both finalize automatically
+    const parent2 = lifetime.createProjectedLifetimeScope();
+    const parentVal2 = { released: 0, release() { this.released += 1; } };
+    lifetime.trackProjectedValue(parentVal2, 'ParentVal2');
+    const lifo2 = lifetime.createProjectedLifetimeScope();
+    const okReentrant = {
+      released: 0,
+      release() {
+        this.released += 1;
+        parent2.dispose();
+      },
+    };
+    lifetime.trackProjectedValue(okReentrant, 'OkReentrant');
+    lifo2.dispose();
+    if (!parent2.disposed || !lifo2.disposed || parentVal2.released !== 1 || okReentrant.released !== 1) {
+      throw new Error(
+        `re-entrant succeeding child did not finalize both scopes: parent=${parent2.disposed} lifo=${lifo2.disposed} parentRel=${parentVal2.released} childRel=${okReentrant.released}`,
+      );
+    }
+  }
+
+  // Round 2 #4 + Round 3 #2: Promise subclass with abrupt [Symbol.species] getter:
+  // extensible resolved/rejected subclasses observe cleanly with zero unhandledRejection and
+  // pendingAsyncCount === 0; frozen/non-extensible subclasses still clear pendingAsyncCount cleanly
+  // (in ECMA-262/V8 an unobservable frozen rejected Promise subclass cannot suppress native unhandledRejection).
   {
     class AbruptSpeciesPromise extends Promise {
       static get [Symbol.species]() {

@@ -753,10 +753,21 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
   const treeChildren = new Set();\n\
   let disposed = false;\n\
   let disposing = false;\n\
+  let finalizePending = false;\n\
   let closed = false;\n\
   let parentTracked = false;\n\
   let runTracked = false;\n\
   let treeParentTracked = false;\n\
+  const finalizeScope = () => {\n\
+    finalizePending = false;\n\
+    const parentToNotify = treeParentTracked ? treeParent : null;\n\
+    if (treeParentTracked) {\n\
+      treeParentTracked = false;\n\
+      treeParent._removeTreeChild(scope);\n\
+    }\n\
+    disposed = true;\n\
+    parentToNotify?._tryFinalize?.();\n\
+  };\n\
   const pruneOwnPendingCancelled = () => {\n\
     for (const entry of [...pendingCancelled]) {\n\
       let done = false;\n\
@@ -834,8 +845,14 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
   };\n\
   const scope = {\n\
     get disposed() { return disposed; },\n\
+    get _disposing() { return disposing; },\n\
     get _closed() { return closed; },\n\
     get _parent() { return previousScope ?? treeParent ?? null; },\n\
+    _tryFinalize() {\n\
+      if (!disposed && !disposing && finalizePending && treeChildren.size === 0 && registry.size === 0 && lifoChildren.size === 0) {\n\
+        finalizeScope();\n\
+      }\n\
+    },\n\
     get pendingAsyncCount() {\n\
       if (disposed) return 0;\n\
       let count = pruneOwnPendingCancelled() + activeRuns.size;\n\
@@ -1083,7 +1100,12 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
         }\n\
         let hasError = false;\n\
         let firstError;\n\
+        let hasDisposingChild = false;\n\
         for (const child of [...treeChildren].reverse()) {\n\
+          if (child._disposing) {\n\
+            hasDisposingChild = true;\n\
+            continue;\n\
+          }\n\
           try { child.dispose(); }\n\
           catch (error) { if (!hasError) { hasError = true; firstError = error; } }\n\
         }\n\
@@ -1092,11 +1114,11 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
           catch (error) { if (!hasError) { hasError = true; firstError = error; } }\n\
         }\n\
         if (hasError) throw firstError;\n\
-        if (treeParentTracked) {\n\
-          treeParentTracked = false;\n\
-          treeParent._removeTreeChild(scope);\n\
+        if (hasDisposingChild || treeChildren.size > 0) {\n\
+          finalizePending = true;\n\
+        } else {\n\
+          finalizeScope();\n\
         }\n\
-        disposed = true;\n\
       } finally {\n\
         disposing = false;\n\
       }\n\
