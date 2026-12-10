@@ -891,7 +891,8 @@ fn esm_on_demand_tree_shaking_graph_tsc_and_live_windows_runtime() {
         support::write_winrt_runtime_stub(&out);
         fs::write(
             out.join("consumer_esm.ts"),
-            r#"import {
+            r#"import type { DynWinRtValue } from '@microsoft/dynwinrt';
+import {
   Calendar,
   PropertySet,
   PropertyValue,
@@ -930,6 +931,16 @@ const casted: Uri = projectAs(uri, Uri);
 releaseProjected(uri, cal, xml, ps, casted);
 scope.dispose();
 
+class Pretender {
+  declare readonly _obj: DynWinRtValue;
+}
+
+// @ts-expect-error Structural pretenders without the generated projectable brand are rejected.
+registerRuntimeClasses([Pretender]);
+// @ts-expect-error Structural pretenders are rejected by registerRuntimeClass too.
+registerRuntimeClass('Contoso.Pretender', Pretender);
+// @ts-expect-error Static-only PropertyValue is not a projectable runtime class.
+registerRuntimeClasses([PropertyValue]);
 // @ts-expect-error Primitive values are rejected by registerRuntimeClasses.
 registerRuntimeClasses([123]);
 // @ts-expect-error Arbitrary objects without fullName/ctor are rejected.
@@ -937,7 +948,7 @@ registerRuntimeClasses([{}]);
 // @ts-expect-error Loader must return a ProjectableRuntimeClass, not a number.
 registerRuntimeClass('Windows.Foundation.Uri', () => 42);
 
-void [entryCheck, ctorCheck, viaScope, PropertyValue];
+void [entryCheck, ctorCheck, viaScope, PropertyValue, Pretender];
 "#,
         )
         .unwrap();
@@ -2302,10 +2313,12 @@ fn bootstrapped_esm_uses_scoped_side_effects_array_and_treeshakes_unused_classes
     assert_eq!(wasdk_pkg["type"], "module");
     assert_eq!(
         wasdk_pkg["sideEffects"],
-        serde_json::json!(["./_winappsdk.cjs"])
+        serde_json::json!(["./_winappsdk.js"])
     );
+    assert!(wasdk_out.join("_winappsdk.js").is_file());
+    assert!(!wasdk_out.join("_winappsdk.cjs").exists());
 
-    // 2. Native-DLL-only ESM package -> sideEffects: ["./_native_dlls.cjs"]
+    // 2. Native-DLL-only ESM package -> sideEffects: ["./_native_dlls.js"]
     let native_out = tmp.path().join("native-only");
     let s2 = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
         .args(["generate", "--winmd"])
@@ -2338,10 +2351,12 @@ fn bootstrapped_esm_uses_scoped_side_effects_array_and_treeshakes_unused_classes
     assert_eq!(native_pkg["type"], "module");
     assert_eq!(
         native_pkg["sideEffects"],
-        serde_json::json!(["./_native_dlls.cjs"])
+        serde_json::json!(["./_native_dlls.js"])
     );
+    assert!(native_out.join("_native_dlls.js").is_file());
+    assert!(!native_out.join("_native_dlls.cjs").exists());
 
-    // 3. Combined WinAppSDK + native-DLL ESM package -> sideEffects: ["./_native_dlls.cjs", "./_winappsdk.cjs"]
+    // 3. Combined WinAppSDK + native-DLL ESM package -> sideEffects: ["./_native_dlls.js", "./_winappsdk.js"]
     let both_out = tmp.path().join("both");
     let s3 = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
         .args(["generate", "--winmd"])
@@ -2380,21 +2395,71 @@ fn bootstrapped_esm_uses_scoped_side_effects_array_and_treeshakes_unused_classes
     assert_eq!(both_pkg["type"], "module");
     assert_eq!(
         both_pkg["sideEffects"],
-        serde_json::json!(["./_native_dlls.cjs", "./_winappsdk.cjs"])
+        serde_json::json!(["./_native_dlls.js", "./_winappsdk.js"])
+    );
+    assert!(both_out.join("_winappsdk.js").is_file());
+    assert!(both_out.join("_native_dlls.js").is_file());
+    assert!(!both_out.join("_winappsdk.cjs").exists());
+    assert!(!both_out.join("_native_dlls.cjs").exists());
+
+    // Incremental pass without re-passing bootstrap/native-dll flags preserves ESM registrars cleanly!
+    let s3_inc = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(&winmd)
+        .args([
+            "--class-name",
+            "Windows.Foundation.Collections.PropertySet",
+            "--lang",
+            "js",
+            "--module-format",
+            "esm",
+            "--output",
+        ])
+        .arg(&both_out)
+        .output()
+        .expect("incremental pass on bootstrapped ESM");
+    assert!(
+        s3_inc.status.success(),
+        "incremental bootstrapped ESM pass failed:\n{}\n{}",
+        String::from_utf8_lossy(&s3_inc.stdout),
+        String::from_utf8_lossy(&s3_inc.stderr)
     );
 
+    for rel in [
+        "_winappsdk.js",
+        "_native_dlls.js",
+        "index.js",
+        "windows/foundation/Uri.js",
+    ] {
+        let src = fs::read_to_string(both_out.join(rel)).unwrap();
+        assert!(
+            !src.contains("require("),
+            "ESM file {rel} must not use require():\n{src}"
+        );
+    }
     let uri_js = fs::read_to_string(both_out.join("windows/foundation/Uri.js")).unwrap();
+    assert!(uri_js.contains("import '../../_winappsdk.js';"), "{uri_js}");
     assert!(
-        uri_js.contains("import '../../_winappsdk.cjs';"),
+        uri_js.contains("import '../../_native_dlls.js';"),
         "{uri_js}"
     );
+    let wasdk_js = fs::read_to_string(both_out.join("_winappsdk.js")).unwrap();
+    assert!(!wasdk_js.contains("import './_winappsdk.js'"), "{wasdk_js}");
     assert!(
-        uri_js.contains("import '../../_native_dlls.cjs';"),
-        "{uri_js}"
+        !wasdk_js.contains("import './_native_dlls.js'"),
+        "{wasdk_js}"
     );
-    assert!(!uri_js.contains("require("), "{uri_js}");
+    let native_js = fs::read_to_string(both_out.join("_native_dlls.js")).unwrap();
+    assert!(
+        !native_js.contains("import './_native_dlls.js'"),
+        "{native_js}"
+    );
+    assert!(
+        !native_js.contains("import './_winappsdk.js'"),
+        "{native_js}"
+    );
 
-    // 4. Live esbuild verification: BOTH bootstrap side effects are preserved AND unused classes are 100% tree-shaken!
+    // 4. Live esbuild bundling AND actual `node bundle.mjs` execution for both root & subpath imports!
     let Some(esbuild) = find_runnable_esbuild() else {
         assert!(
             !require_js_runtime(),
@@ -2402,65 +2467,175 @@ fn bootstrapped_esm_uses_scoped_side_effects_array_and_treeshakes_unused_classes
         );
         return;
     };
-    let entry = tmp.path().join("entry_bootstrapped.mjs");
-    let bundle = tmp.path().join("bundle_bootstrapped.mjs");
+
+    let exec_dir = tmp.path().join("bundle-exec");
+    fs::create_dir_all(&exec_dir).unwrap();
+    fn copy_dir_recursive(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let target = dst.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_dir_recursive(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    copy_dir_recursive(&both_out.join("_native"), &exec_dir.join("_native"));
+
+    let ext_rt = exec_dir.join("node_modules/@microsoft/dynwinrt");
+    fs::create_dir_all(&ext_rt).unwrap();
+    fs::write(
+        ext_rt.join("package.json"),
+        r#"{
+  "name": "@microsoft/dynwinrt",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./winappsdk": "./winappsdk.js"
+  }
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        ext_rt.join("index.js"),
+        r#"
+export const recordedDllDirs = [];
+export function addComponentDllDirectory(dir) { recordedDllDirs.push(dir); }
+export class WinGuid { static parse(s) { return s; } }
+export class DynWinRtValue {
+  static activationFactory() { return { cast() { return {}; } }; }
+  static hstring(s) { return s; }
+}
+export function DynWinRtMethodSig() { return { addIn() { return this; }, addOut() { return this; } }; }
+export const DynWinRtArray = {};
+export const DynWinRtDelegate = {};
+export const DynWinRtInterfacePlan = {};
+export const DynWinRtImplementation = {};
+export const DynWinRtImplementationHandle = {};
+export const DynWinRtType = {
+  hstring() { return 'str'; },
+  i32() { return 'i32'; },
+  u32() { return 'u32'; },
+  boolType() { return 'bool'; },
+  interface(g) { return g; },
+  runtimeClass(n, d) { return { n, d }; },
+  arrayType(e) { return ['arr', e]; },
+  parameterized(g, a) { return { iid() { return g; }, a }; },
+  registerInterface() { return { addMethod() { return this; }, method() { return { invoke() { return {}; } }; } }; },
+};
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ext_rt.join("winappsdk.js"),
+        r#"
+export const recordedConfigs = [];
+export function __registerWinAppSdkConfig(file, config) {
+  recordedConfigs.push({ file, config });
+}
+"#,
+    )
+    .unwrap();
+
     let index_spec = both_out
         .join("index.js")
         .to_string_lossy()
         .replace('\\', "/");
-    fs::write(
-        &entry,
-        format!(
-            "import {{ Uri }} from '{index_spec}';\nconsole.log(new Uri('https://example.com').host);\n"
-        ),
-    )
-    .unwrap();
+    let subpath_spec = both_out
+        .join("windows/foundation/Uri.js")
+        .to_string_lossy()
+        .replace('\\', "/");
 
-    let mut cmd = if esbuild
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
-    {
-        let mut c = Command::new("cmd");
-        c.arg("/c").arg(&esbuild);
-        c
-    } else {
-        Command::new(&esbuild)
-    };
-    let res = cmd
-        .arg(&entry)
-        .args([
-            "--bundle",
-            "--format=esm",
-            "--platform=node",
-            "--external:@microsoft/dynwinrt",
-            "--external:@microsoft/dynwinrt/winappsdk",
-            "--tree-shaking=true",
-        ])
-        .arg(format!("--outfile={}", bundle.display()))
-        .output()
-        .expect("run esbuild on bootstrapped ESM package");
-    assert!(
-        res.status.success(),
-        "esbuild failed on bootstrapped ESM package:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&res.stdout),
-        String::from_utf8_lossy(&res.stderr)
-    );
-    let bundled = fs::read_to_string(&bundle).unwrap();
-    assert!(
-        bundled.contains("__registerWinAppSdkConfig"),
-        "esbuild must preserve _winappsdk.cjs bootstrap side effect:\n{bundled}"
-    );
-    assert!(
-        bundled.contains("registerNativeDlls"),
-        "esbuild must preserve _native_dlls.cjs side effect:\n{bundled}"
-    );
-    assert!(bundled.contains("Windows.Foundation.Uri"));
-    assert!(
-        !bundled.contains("Windows.Globalization.Calendar"),
-        "unused Calendar class must be tree-shaken out of bootstrapped ESM bundle"
-    );
-    assert!(
-        !bundled.contains("Windows.Data.Xml.Dom.XmlDocument"),
-        "unused XmlDocument class must be tree-shaken out of bootstrapped ESM bundle"
-    );
+    for (label, import_spec) in [("root", index_spec), ("subpath", subpath_spec)] {
+        let entry = tmp.path().join(format!("entry_{label}.mjs"));
+        let bundle = exec_dir.join(format!("bundle_{label}.mjs"));
+        fs::write(
+            &entry,
+            format!(
+                "import assert from 'node:assert/strict';\n\
+                 import {{ recordedDllDirs }} from '@microsoft/dynwinrt';\n\
+                 import {{ recordedConfigs }} from '@microsoft/dynwinrt/winappsdk';\n\
+                 import {{ Uri }} from '{import_spec}';\n\
+                 assert.equal(typeof Uri, 'function');\n\
+                 assert.equal(recordedConfigs.length, 1, 'WinAppSDK config must register once');\n\
+                 assert.equal(recordedConfigs[0].config.major, 2);\n\
+                 assert.equal(recordedConfigs[0].config.minor, 5);\n\
+                 assert.equal(recordedDllDirs.length, 1, 'Native component DLL directory must register once');\n\
+                 assert.ok(recordedDllDirs[0].endsWith(process.arch), recordedDllDirs[0]);\n"
+            ),
+        )
+        .unwrap();
+
+        let mut cmd = if esbuild
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+        {
+            let mut c = Command::new("cmd");
+            c.arg("/c").arg(&esbuild);
+            c
+        } else {
+            Command::new(&esbuild)
+        };
+        let res = cmd
+            .arg(&entry)
+            .args([
+                "--bundle",
+                "--format=esm",
+                "--platform=node",
+                "--external:@microsoft/dynwinrt",
+                "--external:@microsoft/dynwinrt/winappsdk",
+                "--tree-shaking=true",
+            ])
+            .arg(format!("--outfile={}", bundle.display()))
+            .output()
+            .expect("run esbuild on bootstrapped ESM package");
+        assert!(
+            res.status.success(),
+            "esbuild ({label}) failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        );
+
+        let bundled = fs::read_to_string(&bundle).unwrap();
+        assert!(
+            !bundled.contains("__commonJS"),
+            "ESM bundle ({label}) must not wrap registrars in __commonJS:\n{bundled}"
+        );
+        assert!(
+            bundled.contains("__registerWinAppSdkConfig"),
+            "esbuild ({label}) must preserve _winappsdk.js side effect:\n{bundled}"
+        );
+        assert!(
+            bundled.contains("registerNativeDlls"),
+            "esbuild ({label}) must preserve _native_dlls.js side effect:\n{bundled}"
+        );
+        assert!(bundled.contains("Windows.Foundation.Uri"));
+        assert!(
+            !bundled.contains("Windows.Globalization.Calendar"),
+            "unused Calendar must be tree-shaken out ({label})"
+        );
+        assert!(
+            !bundled.contains("Windows.Data.Xml.Dom.XmlDocument"),
+            "unused XmlDocument must be tree-shaken out ({label})"
+        );
+        assert!(
+            !bundled.contains("Windows.Foundation.Collections.PropertySet"),
+            "unused PropertySet must be tree-shaken out ({label})"
+        );
+
+        // Execute `node bundle.mjs` to prove zero Dynamic require errors and live registration!
+        let run = Command::new("node")
+            .arg(&bundle)
+            .current_dir(&exec_dir)
+            .output()
+            .expect("execute bootstrapped ESM bundle in Node");
+        assert!(
+            run.status.success(),
+            "Executing bootstrapped ESM bundle ({label}) failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
 }

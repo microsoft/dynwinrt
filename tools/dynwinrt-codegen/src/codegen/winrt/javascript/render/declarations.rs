@@ -114,6 +114,15 @@ pub fn render(file: &ProjectedFile) -> String {
     // Now emit only the imports whose symbols are actually used in the body,
     // merging multiple entries from the same module specifier.
     emit_pruned_dts_imports(&mut out, &file.imports, &body);
+    if file
+        .classes
+        .iter()
+        .any(|class| class.runtime_class_registration.is_some())
+    {
+        out.push_str(
+            "import type { _dynwinrtProjectableRuntimeClass } from './_runtime_classes.js';\n",
+        );
+    }
     if !out.ends_with('\n') || out.len() > 50 {
         out.push('\n');
     }
@@ -558,6 +567,10 @@ fn render_class_dts(
         out.push_str(&format!(
             "declare class {composable_ident} extends {members_ident} {{\n",
         ));
+        if class.runtime_class_registration.is_some() {
+            out.push_str("    /** @internal */\n");
+            out.push_str("    static readonly [_dynwinrtProjectableRuntimeClass]: true;\n");
+        }
         render_members_dts(out, &class_level_members, &static_extras, false);
         for method in &composable.base_methods {
             out.push_str(&method.dts_signature);
@@ -596,6 +609,10 @@ fn render_class_dts(
     ));
     out.push_str("    /** @internal */\n");
     out.push_str("    readonly _obj: DynWinRtValue;\n");
+    if class.runtime_class_registration.is_some() {
+        out.push_str("    /** @internal */\n");
+        out.push_str("    static readonly [_dynwinrtProjectableRuntimeClass]: true;\n");
+    }
 
     render_members_dts(out, &class.members, &extra_overloads, false);
 

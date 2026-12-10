@@ -2734,6 +2734,8 @@ fn check_javascript_layout_inventory_view(output: &OutputView<'_>) -> Result<(),
                     | "lifetime.d.ts"
                     | "_runtime_classes.js"
                     | "_runtime_classes.d.ts"
+                    | "_winappsdk.js"
+                    | "_native_dlls.js"
                     | "package.json"
             ) {
                 continue;
@@ -3250,6 +3252,8 @@ fn validate_javascript_inventory_files_view(
                         | "index.getter.js"
                         | "lifetime.js"
                         | "_runtime_classes.js"
+                        | "_winappsdk.js"
+                        | "_native_dlls.js"
                 )
             {
                 continue;
@@ -4192,6 +4196,10 @@ fn emit_javascript_projected_file(
     let lifetime = javascript::root_relative_module(&target.canonical_module, "lifetime");
     let runtime_classes =
         javascript::root_relative_module(&target.canonical_module, "_runtime_classes");
+    dts = dts.replace(
+        "from './_runtime_classes.js'",
+        &format!("from '{runtime_classes}.js'"),
+    );
     match module_format {
         javascript::JavaScriptModuleFormat::Cjs => {
             js = js.replace(
