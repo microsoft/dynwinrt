@@ -90,6 +90,7 @@ impl TypeHandle {
     // -----------------------------------------------------------------------
 
     /// Get a MethodHandle by vtable index (6 = first user method).
+    #[inline]
     pub fn method(&self, vtable_index: usize) -> Option<MethodHandle> {
         match self.kind {
             TypeKind::Interface(iid) => self.table.method_by_vtable_index(&iid, vtable_index),
@@ -141,14 +142,14 @@ impl TypeHandle {
         match self.kind {
             kind if kind.is_com_pointer() => true,
             TypeKind::ArrayOfIUnknown => true,
-            TypeKind::Struct(_) => (0..self.field_count())
-                .any(|index| self.field_type(index).contains_com_references()),
+            TypeKind::Struct(id) => self.table.struct_contains_com_refs(id),
             TypeKind::Array(_) => self.array_element_type().contains_com_references(),
             _ => false,
         }
     }
 
     /// Create a zero-initialized ValueTypeData. Only valid for Struct types.
+    #[inline]
     pub fn default_value(&self) -> ValueTypeData {
         ValueTypeData::new(self)
     }

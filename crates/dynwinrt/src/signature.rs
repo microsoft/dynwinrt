@@ -12,11 +12,8 @@ use std::sync::Arc;
 use windows::core::{GUID, HSTRING};
 
 use crate::{
-    metadata_table::{MetadataTable, TypeHandle, TypeKind},
-    native_call::{
-        AbiMethodSignature, Method as NativeMethod, MethodInfo, MethodReturn, OutputCleanup,
-        ParamKind, Parameter, ParameterType, PreparedCall,
-    },
+    metadata_table::{MetadataTable, TypeHandle},
+    native_call::{AbiMethodSignature, Method as NativeMethod, ParameterType, PreparedMethod},
     value::WinRTValue,
 };
 
@@ -83,41 +80,13 @@ impl MethodSignature {
         }
     }
 
+    pub(crate) fn build_prepared(self, index: usize) -> Arc<PreparedMethod> {
+        self.0.build_prepared(index)
+    }
+
     pub(crate) fn build_registered(self, index: usize) -> RegisteredMethod {
-        let (info, prepared) = self.0.build(index).into_parts();
-        let parameters = info
-            .parameters
-            .into_iter()
-            .map(|parameter| {
-                let direction = match parameter.kind {
-                    ParamKind::In => WinRtParameterDirection::In,
-                    ParamKind::Out => WinRtParameterDirection::Out,
-                    ParamKind::OutFillArray => WinRtParameterDirection::FillArray,
-                    ParamKind::OptionalOut | ParamKind::InOut => {
-                        unreachable!("WinRT signature direction")
-                    }
-                };
-                debug_assert!(parameter.canonical_format_input.is_none());
-                RegisteredParameter {
-                    typ: parameter
-                        .typ
-                        .as_winrt()
-                        .expect("WinRT signature parameter")
-                        .kind(),
-                    direction,
-                    output_cleanup: parameter.output_cleanup,
-                    value_index: parameter.value_index,
-                    input_index: parameter.input_index,
-                }
-            })
-            .collect();
-        debug_assert!(matches!(info.return_kind, MethodReturn::HResult));
         RegisteredMethod {
-            index: info.index,
-            parameters,
-            input_count: info.input_count,
-            out_count: info.out_count,
-            prepared,
+            prepared: self.0.build_prepared(index),
         }
     }
 
@@ -153,57 +122,15 @@ impl MethodSignature {
     }
 }
 
-#[derive(Debug)]
-struct RegisteredParameter {
-    typ: TypeKind,
-    direction: WinRtParameterDirection,
-    output_cleanup: OutputCleanup,
-    value_index: usize,
-    input_index: Option<usize>,
-}
-
 /// Table-local method metadata must not retain owning TypeHandles.
 #[derive(Debug)]
 pub(crate) struct RegisteredMethod {
-    index: usize,
-    parameters: Vec<RegisteredParameter>,
-    input_count: usize,
-    out_count: usize,
-    prepared: Arc<PreparedCall>,
+    prepared: Arc<PreparedMethod>,
 }
 
 impl RegisteredMethod {
-    pub(crate) fn vtable_index(&self) -> usize {
-        self.index
-    }
-
-    pub(crate) fn bind(&self, table: &Arc<MetadataTable>) -> Method {
-        let parameters = self
-            .parameters
-            .iter()
-            .map(|parameter| Parameter {
-                typ: ParameterType::winrt(table.make(parameter.typ)),
-                kind: match parameter.direction {
-                    WinRtParameterDirection::In => ParamKind::In,
-                    WinRtParameterDirection::Out => ParamKind::Out,
-                    WinRtParameterDirection::FillArray => ParamKind::OutFillArray,
-                },
-                output_cleanup: parameter.output_cleanup,
-                canonical_format_input: None,
-                value_index: parameter.value_index,
-                input_index: parameter.input_index,
-            })
-            .collect();
-        Method(NativeMethod::from_parts(
-            MethodInfo {
-                index: self.index,
-                parameters,
-                input_count: self.input_count,
-                out_count: self.out_count,
-                return_kind: MethodReturn::HResult,
-            },
-            Arc::clone(&self.prepared),
-        ))
+    pub(crate) fn prepared(&self) -> &Arc<PreparedMethod> {
+        &self.prepared
     }
 }
 
@@ -211,13 +138,28 @@ impl RegisteredMethod {
 pub struct Method(NativeMethod);
 
 impl Method {
-    #[cfg(test)]
-    pub(crate) fn prepared_call(&self) -> &Arc<PreparedCall> {
-        self.0.prepared_call()
-    }
-
     pub fn call_getter_i32(&self, obj: *mut std::ffi::c_void) -> windows_core::Result<i32> {
         self.0.call_getter_i32(obj)
+    }
+
+    pub fn call_getter_u32(&self, obj: *mut std::ffi::c_void) -> windows_core::Result<u32> {
+        self.0.call_getter_u32(obj)
+    }
+
+    pub fn call_getter_i64(&self, obj: *mut std::ffi::c_void) -> windows_core::Result<i64> {
+        self.0.call_getter_i64(obj)
+    }
+
+    pub fn call_getter_u64(&self, obj: *mut std::ffi::c_void) -> windows_core::Result<u64> {
+        self.0.call_getter_u64(obj)
+    }
+
+    pub fn call_getter_f32(&self, obj: *mut std::ffi::c_void) -> windows_core::Result<f32> {
+        self.0.call_getter_f32(obj)
+    }
+
+    pub fn call_getter_f64(&self, obj: *mut std::ffi::c_void) -> windows_core::Result<f64> {
+        self.0.call_getter_f64(obj)
     }
 
     pub fn call_getter_bool(&self, obj: *mut std::ffi::c_void) -> windows_core::Result<bool> {
@@ -270,6 +212,22 @@ impl Method {
         self.0.call_setter_u32(obj, value)
     }
 
+    pub fn call_setter_i64(
+        &self,
+        obj: *mut std::ffi::c_void,
+        value: i64,
+    ) -> windows_core::Result<()> {
+        self.0.call_setter_i64(obj, value)
+    }
+
+    pub fn call_setter_u64(
+        &self,
+        obj: *mut std::ffi::c_void,
+        value: u64,
+    ) -> windows_core::Result<()> {
+        self.0.call_setter_u64(obj, value)
+    }
+
     pub fn call_setter_f32(
         &self,
         obj: *mut std::ffi::c_void,
@@ -284,6 +242,22 @@ impl Method {
         value: f64,
     ) -> windows_core::Result<()> {
         self.0.call_setter_f64(obj, value)
+    }
+
+    pub fn call_setter_object(
+        &self,
+        obj: *mut std::ffi::c_void,
+        value: &WinRTValue,
+    ) -> windows_core::Result<()> {
+        self.0.call_setter_object(obj, value)
+    }
+
+    pub fn call_dynamic_single(
+        &self,
+        obj: *mut std::ffi::c_void,
+        args: &[WinRTValue],
+    ) -> windows_core::Result<Option<WinRTValue>> {
+        self.0.call_dynamic_single(obj, args)
     }
 
     pub fn call_dynamic(
