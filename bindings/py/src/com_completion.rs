@@ -57,30 +57,54 @@ struct ActiveCompletionEntry {
     dispatcher: Weak<CompletionDispatcher>,
 }
 
-/// Global pointer-free registry of active completions (no COM pointers and no
-/// strong `Py<PyAny>`) so both `atexit` and explicit `shutdown_python_callbacks()`
-/// can close signals and settle live `asyncio.Future`s across threads safely.
-static ALL_ACTIVE_COMPLETIONS: LazyLock<Mutex<Vec<ActiveCompletionEntry>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+struct ActiveCompletionRegistry {
+    closed: bool,
+    entries: Vec<ActiveCompletionEntry>,
+}
 
-fn register_active_completion(
+/// Global pointer-free registry of active completions (no COM pointers and no
+/// strong `Py<PyAny>`) synchronized with a monotonic `closed` flag so
+/// `activate_audio_interface_async` registration and `shutdown_live_completions` /
+/// `close_all_completion_signals` cannot race (eliminating TOCTOU across
+/// `loop.create_future()` and detached `plan.start()`).
+static ALL_ACTIVE_COMPLETIONS: LazyLock<Mutex<ActiveCompletionRegistry>> = LazyLock::new(|| {
+    Mutex::new(ActiveCompletionRegistry {
+        closed: false,
+        entries: Vec::new(),
+    })
+});
+
+fn is_completion_registry_closed() -> bool {
+    let closed = ALL_ACTIVE_COMPLETIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .closed;
+    closed || !crate::runtime::python_callback_available()
+}
+
+fn try_register_active_completion(
     token: u64,
     owner_thread: std::thread::ThreadId,
     signal: &Arc<CompletionSignal>,
     dispatcher: &Arc<CompletionDispatcher>,
-) {
-    let mut list = ALL_ACTIVE_COMPLETIONS
+) -> bool {
+    let mut reg = ALL_ACTIVE_COMPLETIONS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if list.len() >= 128 {
-        list.retain(|entry| entry.signal.strong_count() > 0 || entry.dispatcher.strong_count() > 0);
+    if reg.closed || !crate::runtime::python_callback_available() {
+        return false;
     }
-    list.push(ActiveCompletionEntry {
+    if reg.entries.len() >= 128 {
+        reg.entries
+            .retain(|entry| entry.signal.strong_count() > 0 || entry.dispatcher.strong_count() > 0);
+    }
+    reg.entries.push(ActiveCompletionEntry {
         token,
         owner_thread,
         signal: Arc::downgrade(signal),
         dispatcher: Arc::downgrade(dispatcher),
     });
+    true
 }
 
 /// Close every live native completion signal across all threads during
@@ -88,10 +112,11 @@ fn register_active_completion(
 /// touching Python refcounts.
 pub(crate) fn close_all_completion_signals() {
     let entries = {
-        let mut list = ALL_ACTIVE_COMPLETIONS
+        let mut reg = ALL_ACTIVE_COMPLETIONS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::take(&mut *list)
+        reg.closed = true;
+        std::mem::take(&mut reg.entries)
     };
     for entry in entries {
         if let Some(signal) = entry.signal.upgrade() {
@@ -831,10 +856,11 @@ pub(crate) fn _abort_com_completion_for_shutdown(py: Python<'_>, token: u64) -> 
 /// thread's open `asyncio` event loop so no live Future is ever stranded pending.
 pub(crate) fn shutdown_live_completions(py: Python<'_>) {
     let entries = {
-        let mut list = ALL_ACTIVE_COMPLETIONS
+        let mut reg = ALL_ACTIVE_COMPLETIONS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::take(&mut *list)
+        reg.closed = true;
+        std::mem::take(&mut reg.entries)
     };
     let current_thread = std::thread::current().id();
     let abort_cb = wrap_pyfunction!(_abort_com_completion_for_shutdown, py)
@@ -1147,6 +1173,13 @@ fn start_with_plan(
         }
     };
 
+    if let Err(err) =
+        future.call_method1("add_done_callback", (ComCompletionDoneCallback { token },))
+    {
+        detach_native(py, SameThreadPlan(plan), drop);
+        return Err(err);
+    }
+
     let dispatch_callback = match wrap_pyfunction!(_dispatch_com_completion, py) {
         Ok(cb) => cb.into_any().unbind(),
         Err(err) => {
@@ -1186,7 +1219,22 @@ fn start_with_plan(
             });
         });
     });
-    register_active_completion(token, owner.thread, &signal, &dispatcher);
+
+    // Atomically verify shutdown has not begun and register under the same
+    // mutex that `shutdown_live_completions` drains (eliminating TOCTOU across
+    // `create_future()` / `add_done_callback()`).
+    if !try_register_active_completion(token, owner.thread, &signal, &dispatcher) {
+        dispatcher.active.store(false, Ordering::Release);
+        signal.close();
+        detach_native(py, SameThreadPlan(plan), drop);
+        return Err(map_completion_error(
+            py,
+            CompletionError::contract(
+                "dispatch",
+                "Python callbacks have been shut down; register completions before shutdown_python_callbacks()",
+            ),
+        ));
+    }
     #[cfg(feature = "test-hooks")]
     test_hooks::observe_signal(Arc::downgrade(&signal));
 
@@ -1226,26 +1274,66 @@ fn start_with_plan(
         }
     };
 
-    if let Err(err) =
-        future.call_method1("add_done_callback", (ComCompletionDoneCallback { token },))
-    {
+    // If shutdown ran while detached inside `plan.start()`, abort cleanly without
+    // publishing a dead pending record.
+    if is_completion_registry_closed() || !dispatcher.active.load(Ordering::Acquire) {
         dispatcher.active.store(false, Ordering::Release);
         signal.close();
         detach_native(py, native, drop);
-        return Err(err);
+        return Err(map_completion_error(
+            py,
+            CompletionError::contract(
+                "dispatch",
+                "Python callbacks were shut down during native completion start",
+            ),
+        ));
     }
 
     let pending = PendingCompletion {
         owner,
         future: future.clone().unbind(),
         event_loop: event_loop.unbind(),
-        dispatcher,
+        dispatcher: Arc::clone(&dispatcher),
         signal: Arc::clone(&signal),
         native: Some(native),
         target,
     };
 
     reservation.publish(py, pending)?;
+
+    // Re-check after publishing so a concurrent free-threaded shutdown that raced
+    // between the pre-publish check and `reservation.publish()` cannot strand
+    // `pending` in `OWNER_COMPLETIONS`.
+    if is_completion_registry_closed() || !dispatcher.active.load(Ordering::Acquire) {
+        let taken = OWNER_COMPLETIONS
+            .try_with(|cell| {
+                let Ok(mut table) = cell.try_borrow_mut() else {
+                    return None;
+                };
+                match table.records.get(&token) {
+                    Some(OwnerRecord::Pending(_)) => match table.records.remove(&token) {
+                        Some(OwnerRecord::Pending(pending)) => Some(pending),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            })
+            .ok()
+            .flatten();
+        if let Some(mut abandoned) = taken {
+            abandoned.disarm();
+            abandoned.release_native_with_py(py);
+            drop(abandoned);
+        }
+        return Err(map_completion_error(
+            py,
+            CompletionError::contract(
+                "dispatch",
+                "Python callbacks were shut down during native completion start",
+            ),
+        ));
+    }
+
     signal.publish();
     Ok(future.unbind())
 }

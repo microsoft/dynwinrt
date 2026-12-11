@@ -819,15 +819,31 @@ def test_fixture_audio_render_capture_provenance_and_poison() -> None:
             assert isinstance(extracted_sa_py, DynComSafeArray)
             assert extracted_ifaces[0] is not None
 
+            # Deeply nested (6-layer Variant<SafeArray<Variant<...>>>, depth=12 > 8)
+            # extraction must fail closed by conservatively inheriting parent provenance.
+            deep_outer = DynComVariant.from_unknown(alias)
+            deep_layers: list[Any] = [deep_outer]
+            for _ in range(6):
+                deep_sa = DynComSafeArray.from_variant([deep_outer])
+                deep_layers.append(deep_sa)
+                deep_outer = DynComVariant.from_safe_array(deep_sa)
+                deep_layers.append(deep_outer)
+            deep_dp = DynComDispatchParams([deep_outer])
+            deep_extracted = deep_dp.arguments()[0]
+
             # Now poison `media` and release the original wrapper.
             fm.configure("mediaUnlockHr", 0x80004005)
             with pytest.raises(OSError):
                 media_plan.read_copy(media)
             media.release()
 
-            # Every pre-existing alias, clone, and extracted child MUST see poison.
+            # Every pre-existing alias, clone, and extracted child (including deep!) MUST see poison.
             with pytest.raises(OSError, match="poisoned"):
                 media_plan.read_copy(alias)
+            with pytest.raises(OSError, match="poisoned"):
+                DynComValue.from_variant(deep_extracted)
+            with pytest.raises(OSError, match="poisoned"):
+                DynComValue.from_dispatch_params(deep_dp)
             with pytest.raises(OSError, match="poisoned"):
                 DynComValue.from_variant(input_var)
             with pytest.raises(OSError, match="poisoned"):
@@ -860,6 +876,9 @@ def test_fixture_audio_render_capture_provenance_and_poison() -> None:
             clean_wrapped_2.release()
 
             for item in (
+                deep_extracted,
+                deep_dp,
+                *reversed(deep_layers),
                 extracted_ifaces[0],
                 extracted_unk_py,
                 extracted_unk,
@@ -1109,6 +1128,85 @@ t.join(timeout=10.0)
 assert not t.is_alive(), "worker thread hung waiting for shutdown settlement"
 assert not worker_errors, f"worker error: {worker_errors}"
 _com._test_com_completion_release()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+@pytest.mark.skipif(not _HAS_TEST_HOOKS, reason="requires test-hooks build")
+def test_create_future_concurrent_shutdown_toctou_fails_closed() -> None:
+    """Pausing inside `loop.create_future()` while another thread runs
+    `shutdown_python_callbacks()` to completion must fail closed with
+    RuntimeError and leave zero pending/live operations (never return a dead
+    pending Future)."""
+    code = r"""
+import asyncio
+import threading
+import dynwinrt
+import dynwinrt.com as com
+from importlib import import_module
+
+_com = import_module("dynwinrt.dynwinrt")._com
+IID_IAUDIO_CLIENT = "1cb9ad4c-dbfa-4c32-b178-c2f568a703b2"
+
+entered_create_future = threading.Event()
+shutdown_done = threading.Event()
+shutdown_errors = []
+
+def run_shutdown():
+    try:
+        assert entered_create_future.wait(timeout=10.0)
+        dynwinrt.shutdown_python_callbacks()
+    except BaseException as exc:
+        shutdown_errors.append(exc)
+    finally:
+        shutdown_done.set()
+
+t = threading.Thread(target=run_shutdown)
+t.start()
+
+with com.ComApartment(com.COINIT_APARTMENTTHREADED):
+    _com._test_com_completion_configure("held")
+
+    async def run_main():
+        loop = asyncio.get_running_loop()
+        orig_create_future = loop.create_future
+
+        def paused_create_future():
+            entered_create_future.set()
+            assert shutdown_done.wait(timeout=10.0)
+            return orig_create_future()
+
+        loop.create_future = paused_create_future
+        try:
+            try:
+                fut = com.activate_audio_interface_async(
+                    "dynwinrt-test-render", IID_IAUDIO_CLIENT
+                )
+            except RuntimeError as exc:
+                assert getattr(exc, "stage", None) == "dispatch", getattr(exc, "stage", None)
+            else:
+                raise AssertionError(f"Expected RuntimeError after concurrent shutdown, got {fut!r}")
+        finally:
+            loop.create_future = orig_create_future
+
+        s = _com._test_com_completion_stats()
+        assert s["pending"] == 0, s
+        assert s["start_calls"] == 0, s
+        assert s["operation_created"] == 0, s
+        assert s["signals_live"] == 0, s
+
+    asyncio.run(run_main())
+
+t.join(timeout=10.0)
+assert not t.is_alive()
+assert not shutdown_errors, f"shutdown errors: {shutdown_errors}"
 """
     proc = subprocess.run(
         [sys.executable, "-c", code],

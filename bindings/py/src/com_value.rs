@@ -36,7 +36,8 @@ use crate::com_automation::{
     FormatEtcLease, NativeSend, PropVariantHolderInner, PropVariantLease, SafeArrayHolderInner,
     SafeArrayLease, StgMediumHolderInner, StgMediumLease, VariantHolderInner, VariantLease,
     capture_safearray_context_slots_off_gil, capture_variant_context_slots_off_gil,
-    drop_detached_if_attached, run_detached_if_attached, variant_has_com_interfaces_off_gil,
+    drop_detached_if_attached, resolve_extracted_context_slots, run_detached_if_attached,
+    variant_has_com_interfaces_off_gil,
 };
 use crate::com_borrowed::{
     OwnedContextSlot, clone_slots_on_owner_thread, ensure_slots_idle_off_gil,
@@ -3720,11 +3721,29 @@ impl DynComValue {
         let (variant, context_slots) = if context_slots.is_empty()
             && let Some(owner) = owner
         {
-            detach_native(py, NativeSend(variant), move |NativeSend(v)| {
-                let slots = capture_variant_context_slots_off_gil(&v, owner);
-                NativeSend((v, slots))
-            })
-            .0
+            let (variant, captured) =
+                detach_native(py, NativeSend(variant), move |NativeSend(v)| {
+                    let slots = capture_variant_context_slots_off_gil(&v, owner);
+                    NativeSend((v, slots))
+                })
+                .0;
+            let resolved = match resolve_extracted_context_slots(
+                py,
+                had_owner,
+                captured,
+                &[],
+                "DynComValue.take_variant()",
+            ) {
+                Ok(slots) => slots,
+                Err(err) => {
+                    detach_native(py, NativeSend(variant), drop);
+                    if was_tracked {
+                        decrement_tracked_handle(&self.inner.foreign_drops);
+                    }
+                    return Err(err);
+                }
+            };
+            (variant, resolved)
         } else {
             (variant, context_slots)
         };
@@ -3795,11 +3814,29 @@ impl DynComValue {
         let (safe_array, context_slots) = if context_slots.is_empty()
             && let Some(owner) = owner
         {
-            detach_native(py, NativeSend(safe_array), move |NativeSend(sa)| {
-                let slots = capture_safearray_context_slots_off_gil(&sa, owner);
-                NativeSend((sa, slots))
-            })
-            .0
+            let (safe_array, captured) =
+                detach_native(py, NativeSend(safe_array), move |NativeSend(sa)| {
+                    let slots = capture_safearray_context_slots_off_gil(&sa, owner);
+                    NativeSend((sa, slots))
+                })
+                .0;
+            let resolved = match resolve_extracted_context_slots(
+                py,
+                had_owner,
+                captured,
+                &[],
+                "DynComValue.take_safe_array()",
+            ) {
+                Ok(slots) => slots,
+                Err(err) => {
+                    detach_native(py, NativeSend(safe_array), drop);
+                    if was_tracked {
+                        decrement_tracked_handle(&self.inner.foreign_drops);
+                    }
+                    return Err(err);
+                }
+            };
+            (safe_array, resolved)
         } else {
             (safe_array, context_slots)
         };
@@ -4155,10 +4192,8 @@ impl DynComValue {
             let was_tracked = std::mem::replace(&mut state.tracked, false);
             (taken, old_slots, was_tracked)
         };
-        let extracted = detach_native(
-            py,
-            NativeSend((taken_value, old_slots)),
-            move |NativeSend((taken, old_slots))| {
+        let extracted =
+            match detach_native(py, NativeSend(taken_value), move |NativeSend(taken)| {
                 let res = match Arc::try_unwrap(taken) {
                     Ok(ComValueHolder(dynwinrt::com::Value::Buffer(buf))) => buf.into_variants(),
                     Ok(ComValueHolder(other)) => {
@@ -4174,45 +4209,64 @@ impl DynComValue {
                         )),
                     },
                 };
-                let out = res.map(|list| {
+                res.map(|list| {
                     NativeSend(
                         list.into_iter()
                             .map(|v| {
                                 let has_com =
                                     parent_has_com && variant_has_com_interfaces_off_gil(&v);
-                                let slots = if has_com {
-                                    owner
-                                        .map(|o| capture_variant_context_slots_off_gil(&v, o))
-                                        .unwrap_or_default()
+                                let captured = if has_com {
+                                    owner.and_then(|o| capture_variant_context_slots_off_gil(&v, o))
                                 } else {
-                                    Vec::new()
+                                    Some(Vec::new())
                                 };
-                                (v, has_com, slots)
+                                (v, has_com, captured)
                             })
                             .collect::<Vec<_>>(),
                     )
-                });
-                drop(old_slots);
-                out
-            },
-        )
-        .map_err(|err| {
-            if was_tracked {
-                decrement_tracked_handle(&self.inner.foreign_drops);
-            }
-            map_com_error(err)
-        })?
-        .0;
+                })
+            }) {
+                Ok(list) => list.0,
+                Err(err) => {
+                    if !old_slots.is_empty() {
+                        detach_native(py, NativeSend(old_slots), drop);
+                    }
+                    if was_tracked {
+                        decrement_tracked_handle(&self.inner.foreign_drops);
+                    }
+                    return Err(map_com_error(err));
+                }
+            };
 
-        let mut out = Vec::with_capacity(extracted.len());
+        let mut out: Vec<DynComVariant> = Vec::with_capacity(extracted.len());
         let mut iter = extracted.into_iter();
-        while let Some((var, has_com, slots)) = iter.next() {
+        while let Some((var, has_com, captured)) = iter.next() {
+            let slots = match resolve_extracted_context_slots(
+                py,
+                has_com,
+                captured,
+                &old_slots,
+                "DynComValue.take_variant_list()",
+            ) {
+                Ok(slots) => slots,
+                Err(err) => {
+                    let rest: Vec<_> = iter.collect();
+                    detach_native(py, NativeSend((var, rest, old_slots)), drop);
+                    for existing in out {
+                        let _ = existing.inner.release_detached(py);
+                    }
+                    if was_tracked {
+                        decrement_tracked_handle(&self.inner.foreign_drops);
+                    }
+                    return Err(err);
+                }
+            };
             match DynComVariant::from_core_with_slots(var, has_com, slots) {
                 Ok(v) => out.push(v),
                 Err(err) => {
                     let rest: Vec<_> = iter.collect();
-                    if !rest.is_empty() {
-                        detach_native(py, NativeSend(rest), drop);
+                    if !rest.is_empty() || !old_slots.is_empty() {
+                        detach_native(py, NativeSend((rest, old_slots)), drop);
                     }
                     for existing in out {
                         let _ = existing.inner.release_detached(py);
@@ -4223,6 +4277,9 @@ impl DynComValue {
                     return Err(err);
                 }
             }
+        }
+        if !old_slots.is_empty() {
+            detach_native(py, NativeSend(old_slots), drop);
         }
         if was_tracked {
             decrement_tracked_handle(&self.inner.foreign_drops);

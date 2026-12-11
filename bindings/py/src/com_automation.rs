@@ -148,11 +148,17 @@ const MAX_CONTEXT_CAPTURE_DEPTH: usize = 8;
 
 /// Recursively capture canonical `OwnedContextSlot` provenance for any COM
 /// interfaces held inside `value` (including nested `VT_ARRAY` / `VT_VARIANT`).
+///
+/// Returns `Some(slots)` ONLY when every nested container was completely
+/// inspected; returns `None` if recursion depth was exhausted or native
+/// inspection failed, requiring callers to fail closed (conservatively inherit
+/// parent provenance or reject parentless native outputs).
+///
 /// MUST be called off-GIL on the verified owning COM apartment thread (`owner`).
 pub(crate) fn capture_variant_context_slots_off_gil(
     value: &dynwinrt::com::VariantValue,
     owner: ComOwner,
-) -> Vec<OwnedContextSlot> {
+) -> Option<Vec<OwnedContextSlot>> {
     capture_variant_context_slots_depth(value, owner, MAX_CONTEXT_CAPTURE_DEPTH)
 }
 
@@ -160,32 +166,37 @@ fn capture_variant_context_slots_depth(
     value: &dynwinrt::com::VariantValue,
     owner: ComOwner,
     depth: usize,
-) -> Vec<OwnedContextSlot> {
-    if depth == 0 || !variant_has_com_interfaces_off_gil(value) {
-        return Vec::new();
+) -> Option<Vec<OwnedContextSlot>> {
+    if !variant_has_com_interfaces_off_gil(value) {
+        return Some(Vec::new());
     }
-    let Ok(data) = value.data() else {
-        return Vec::new();
-    };
+    if depth == 0 {
+        return None;
+    }
+    let data = value.data().ok()?;
     match data {
         dynwinrt::com::VariantData::Unknown(Some(unk))
         | dynwinrt::com::VariantData::Dispatch(Some(unk)) => {
-            vec![OwnedContextSlot::for_object_off_gil(&unk, owner)]
+            Some(vec![OwnedContextSlot::for_object_off_gil(&unk, owner)])
         }
         dynwinrt::com::VariantData::SafeArray(sa) => {
             capture_safearray_context_slots_depth(&sa, owner, depth - 1)
         }
-        _ => Vec::new(),
+        _ => Some(Vec::new()),
     }
 }
 
 /// Recursively capture canonical `OwnedContextSlot` provenance for any COM
 /// interfaces held inside a `SAFEARRAY` (including nested `VT_VARIANT` arrays).
+///
+/// Returns `Some(slots)` ONLY when inspection completed cleanly; returns `None`
+/// on depth exhaustion or read failure so callers fail closed.
+///
 /// MUST be called off-GIL on the verified owning COM apartment thread (`owner`).
 pub(crate) fn capture_safearray_context_slots_off_gil(
     value: &dynwinrt::com::SafeArrayValue,
     owner: ComOwner,
-) -> Vec<OwnedContextSlot> {
+) -> Option<Vec<OwnedContextSlot>> {
     capture_safearray_context_slots_depth(value, owner, MAX_CONTEXT_CAPTURE_DEPTH)
 }
 
@@ -193,13 +204,14 @@ fn capture_safearray_context_slots_depth(
     value: &dynwinrt::com::SafeArrayValue,
     owner: ComOwner,
     depth: usize,
-) -> Vec<OwnedContextSlot> {
-    if depth == 0 || !safe_array_has_com_interfaces_off_gil(value) {
-        return Vec::new();
+) -> Option<Vec<OwnedContextSlot>> {
+    if !safe_array_has_com_interfaces_off_gil(value) {
+        return Some(Vec::new());
     }
-    let Ok(elems) = value.elements() else {
-        return Vec::new();
-    };
+    if depth == 0 {
+        return None;
+    }
+    let elems = value.elements().ok()?;
     let mut slots = Vec::new();
     for elem in elems {
         match elem {
@@ -208,12 +220,36 @@ fn capture_safearray_context_slots_depth(
                 slots.push(OwnedContextSlot::for_object_off_gil(&unk, owner));
             }
             dynwinrt::com::SafeArrayElementValue::Variant(v) => {
-                slots.extend(capture_variant_context_slots_depth(&v, owner, depth - 1));
+                slots.extend(capture_variant_context_slots_depth(&v, owner, depth - 1)?);
             }
             _ => {}
         }
     }
-    slots
+    Some(slots)
+}
+
+pub(crate) fn resolve_extracted_context_slots(
+    py: Python<'_>,
+    has_com: bool,
+    captured: Option<Vec<OwnedContextSlot>>,
+    parent_slots: &[OwnedContextSlot],
+    op: &str,
+) -> PyResult<Vec<OwnedContextSlot>> {
+    if !has_com {
+        if let Some(slots) = captured
+            && !slots.is_empty()
+        {
+            detach_native(py, NativeSend(slots), drop);
+        }
+        return Ok(Vec::new());
+    }
+    match captured {
+        Some(slots) => Ok(slots),
+        None if !parent_slots.is_empty() => clone_slots_on_owner_thread(parent_slots, op),
+        None => Err(PyRuntimeError::new_err(format!(
+            "{op}: cannot verify borrowed-copy context provenance for deeply nested or unreadable COM Automation value"
+        ))),
+    }
 }
 
 /// Zero-callback pure-ABI `PROPVARIANT` classification delegating directly to
@@ -811,22 +847,24 @@ impl VariantHolderInner {
     }
 
     pub(crate) fn clone_context_slots(&self, op: &str) -> PyResult<Vec<OwnedContextSlot>> {
-        let slots = {
-            let state = self.lock_state()?;
-            if state.releasing {
-                return Err(PyRuntimeError::new_err(
-                    "DynComVariant is currently being released",
-                ));
-            }
-            if state.value.is_none() {
-                return Err(released_variant_err());
-            }
-            self.verify_owner(op)?;
-            clone_slots_on_owner_thread(&state.context_slots, op)?
-        };
+        let slots = self.clone_context_slots_unchecked(op)?;
         // Drop the holder MutexGuard BEFORE checking context status or creating errors.
         ensure_slots_idle_py(&slots)?;
         Ok(slots)
+    }
+
+    fn clone_context_slots_unchecked(&self, op: &str) -> PyResult<Vec<OwnedContextSlot>> {
+        let state = self.lock_state()?;
+        if state.releasing {
+            return Err(PyRuntimeError::new_err(
+                "DynComVariant is currently being released",
+            ));
+        }
+        if state.value.is_none() {
+            return Err(released_variant_err());
+        }
+        self.verify_owner(op)?;
+        clone_slots_on_owner_thread(&state.context_slots, op)
     }
 
     pub(crate) fn acquire_dispatch(
@@ -975,40 +1013,73 @@ impl DynComVariant {
     ) -> PyResult<(dynwinrt::com::VariantData, bool, Vec<OwnedContextSlot>)> {
         let parent_has_com = self.inner.has_com_owner();
         let owner = self.inner.owner;
-        let (val, lease) = self.inner.acquire_shared(op)?;
-        let res = detach_native(
+        let parent_slots = if capture_slots && parent_has_com {
+            self.inner.clone_context_slots_unchecked(op)?
+        } else {
+            Vec::new()
+        };
+        let (val, lease) = match self.inner.acquire_shared(op) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if !parent_slots.is_empty() {
+                    detach_native(py, NativeSend(parent_slots), drop);
+                }
+                return Err(err);
+            }
+        };
+        let res = match detach_native(
             py,
             NativeSend((val, lease)),
             move |NativeSend((val, lease))| {
                 // Core VariantInner::access_lock serializes cross-thread VariantCopy /
                 // SafeArrayCopy while permitting same-thread reentrant COM callbacks.
                 let data_res = val.data().map(|data| {
-                    let (has_com, slots) = match &data {
+                    let (has_com, captured) = match &data {
                         dynwinrt::com::VariantData::SafeArray(sa) => {
                             let has_com =
                                 parent_has_com && safe_array_has_com_interfaces_off_gil(sa);
-                            let slots = if capture_slots && has_com {
-                                owner
-                                    .map(|o| capture_safearray_context_slots_off_gil(sa, o))
-                                    .unwrap_or_default()
+                            let captured = if capture_slots && has_com {
+                                owner.and_then(|o| capture_safearray_context_slots_off_gil(sa, o))
                             } else {
-                                Vec::new()
+                                Some(Vec::new())
                             };
-                            (has_com, slots)
+                            (has_com, captured)
                         }
                         dynwinrt::com::VariantData::Unknown(Some(_))
-                        | dynwinrt::com::VariantData::Dispatch(Some(_)) => (true, Vec::new()),
-                        _ => (false, Vec::new()),
+                        | dynwinrt::com::VariantData::Dispatch(Some(_)) => (true, Some(Vec::new())),
+                        _ => (false, Some(Vec::new())),
                     };
-                    NativeSend((data, has_com, slots))
+                    NativeSend((data, has_com, captured))
                 });
                 drop(val);
                 drop(lease);
                 data_res
             },
-        )
-        .map_err(map_com_error)?;
-        Ok(res.0)
+        ) {
+            Ok(res) => res.0,
+            Err(err) => {
+                if !parent_slots.is_empty() {
+                    detach_native(py, NativeSend(parent_slots), drop);
+                }
+                return Err(map_com_error(err));
+            }
+        };
+        let (data, has_com, captured) = res;
+        let resolved = if capture_slots {
+            match resolve_extracted_context_slots(py, has_com, captured, &parent_slots, op) {
+                Ok(slots) => slots,
+                Err(err) => {
+                    detach_native(py, NativeSend((data, parent_slots)), drop);
+                    return Err(err);
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        if !parent_slots.is_empty() {
+            detach_native(py, NativeSend(parent_slots), drop);
+        }
+        Ok((data, has_com, resolved))
     }
 }
 
@@ -1724,22 +1795,24 @@ impl SafeArrayHolderInner {
     }
 
     pub(crate) fn clone_context_slots(&self, op: &str) -> PyResult<Vec<OwnedContextSlot>> {
-        let slots = {
-            let state = self.lock_state()?;
-            if state.releasing {
-                return Err(PyRuntimeError::new_err(
-                    "DynComSafeArray is currently being released",
-                ));
-            }
-            if state.value.is_none() {
-                return Err(released_safearray_err());
-            }
-            self.verify_owner(op)?;
-            clone_slots_on_owner_thread(&state.context_slots, op)?
-        };
+        let slots = self.clone_context_slots_unchecked(op)?;
         // Drop the holder MutexGuard BEFORE checking context status or creating errors.
         ensure_slots_idle_py(&slots)?;
         Ok(slots)
+    }
+
+    fn clone_context_slots_unchecked(&self, op: &str) -> PyResult<Vec<OwnedContextSlot>> {
+        let state = self.lock_state()?;
+        if state.releasing {
+            return Err(PyRuntimeError::new_err(
+                "DynComSafeArray is currently being released",
+            ));
+        }
+        if state.value.is_none() {
+            return Err(released_safearray_err());
+        }
+        self.verify_owner(op)?;
+        clone_slots_on_owner_thread(&state.context_slots, op)
     }
 
     pub(crate) fn acquire_dispatch(
@@ -1904,17 +1977,24 @@ impl DynComSafeArray {
         py: Python<'_>,
         op: &str,
         capture_slots: bool,
-    ) -> PyResult<
-        Vec<(
-            dynwinrt::com::SafeArrayElementValue,
-            bool,
-            Vec<OwnedContextSlot>,
-        )>,
-    > {
+    ) -> PyResult<Vec<SafeArrayElementWithSlots>> {
         let parent_has_com = self.inner.has_com_owner();
         let owner = self.inner.owner;
-        let (sa, lease) = self.inner.acquire_shared(op)?;
-        let out = detach_native(
+        let parent_slots = if capture_slots && parent_has_com {
+            self.inner.clone_context_slots_unchecked(op)?
+        } else {
+            Vec::new()
+        };
+        let (sa, lease) = match self.inner.acquire_shared(op) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if !parent_slots.is_empty() {
+                    detach_native(py, NativeSend(parent_slots), drop);
+                }
+                return Err(err);
+            }
+        };
+        let raw_elems = match detach_native(
             py,
             NativeSend((sa, lease)),
             move |NativeSend((sa, lease))| {
@@ -1923,28 +2003,26 @@ impl DynComSafeArray {
                         elems
                             .into_iter()
                             .map(|elem| {
-                                let (has_com, slots) = match &elem {
+                                let (has_com, captured) = match &elem {
                                     dynwinrt::com::SafeArrayElementValue::Variant(v) => {
                                         let has_com =
                                             parent_has_com && variant_has_com_interfaces_off_gil(v);
-                                        let slots = if capture_slots && has_com {
-                                            owner
-                                                .map(|o| {
-                                                    capture_variant_context_slots_off_gil(v, o)
-                                                })
-                                                .unwrap_or_default()
+                                        let captured = if capture_slots && has_com {
+                                            owner.and_then(|o| {
+                                                capture_variant_context_slots_off_gil(v, o)
+                                            })
                                         } else {
-                                            Vec::new()
+                                            Some(Vec::new())
                                         };
-                                        (has_com, slots)
+                                        (has_com, captured)
                                     }
                                     dynwinrt::com::SafeArrayElementValue::Unknown(Some(_))
                                     | dynwinrt::com::SafeArrayElementValue::Dispatch(Some(_)) => {
-                                        (true, Vec::new())
+                                        (true, Some(Vec::new()))
                                     }
-                                    _ => (false, Vec::new()),
+                                    _ => (false, Some(Vec::new())),
                                 };
-                                (elem, has_com, slots)
+                                (elem, has_com, captured)
                             })
                             .collect::<Vec<_>>(),
                     )
@@ -1953,9 +2031,37 @@ impl DynComSafeArray {
                 drop(lease);
                 res
             },
-        )
-        .map_err(map_com_error)?;
-        Ok(out.0)
+        ) {
+            Ok(out) => out.0,
+            Err(err) => {
+                if !parent_slots.is_empty() {
+                    detach_native(py, NativeSend(parent_slots), drop);
+                }
+                return Err(map_com_error(err));
+            }
+        };
+
+        let mut resolved = Vec::with_capacity(raw_elems.len());
+        let mut iter = raw_elems.into_iter();
+        while let Some((elem, has_com, captured)) = iter.next() {
+            let slots = if capture_slots {
+                match resolve_extracted_context_slots(py, has_com, captured, &parent_slots, op) {
+                    Ok(slots) => slots,
+                    Err(err) => {
+                        let rest: Vec<_> = iter.collect();
+                        detach_native(py, NativeSend((elem, rest, resolved, parent_slots)), drop);
+                        return Err(err);
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            resolved.push((elem, has_com, slots));
+        }
+        if !parent_slots.is_empty() {
+            detach_native(py, NativeSend(parent_slots), drop);
+        }
+        Ok(resolved)
     }
 }
 
@@ -3167,21 +3273,23 @@ impl DispatchParamsHolderInner {
     }
 
     pub(crate) fn ensure_context_idle(&self, op: &str) -> PyResult<()> {
-        let slots = {
-            let state = self.lock_state()?;
-            if state.releasing {
-                return Err(PyRuntimeError::new_err(
-                    "DynComDispatchParams is currently being released",
-                ));
-            }
-            if state.value.is_none() {
-                return Err(released_dispatch_params_err());
-            }
-            self.verify_owner(op)?;
-            clone_slots_on_owner_thread(&state.context_slots, op)?
-        };
+        let slots = self.clone_context_slots_unchecked(op)?;
         // Drop the holder MutexGuard BEFORE checking context status or creating errors.
         ensure_slots_idle_py(&slots)
+    }
+
+    fn clone_context_slots_unchecked(&self, op: &str) -> PyResult<Vec<OwnedContextSlot>> {
+        let state = self.lock_state()?;
+        if state.releasing {
+            return Err(PyRuntimeError::new_err(
+                "DynComDispatchParams is currently being released",
+            ));
+        }
+        if state.value.is_none() {
+            return Err(released_dispatch_params_err());
+        }
+        self.verify_owner(op)?;
+        clone_slots_on_owner_thread(&state.context_slots, op)
     }
 
     pub(crate) fn acquire_dispatch(
@@ -3454,10 +3562,22 @@ impl DynComDispatchParams {
     fn arguments(&self, py: Python<'_>) -> PyResult<Vec<DynComVariant>> {
         let parent_has_com = self.inner.has_com_owner();
         let owner = self.inner.owner;
-        let (params, lease) = self
-            .inner
-            .acquire_shared("DynComDispatchParams.arguments()")?;
-        let extracted = detach_native(
+        let op = "DynComDispatchParams.arguments()";
+        let parent_slots = if parent_has_com {
+            self.inner.clone_context_slots_unchecked(op)?
+        } else {
+            Vec::new()
+        };
+        let (params, lease) = match self.inner.acquire_shared(op) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if !parent_slots.is_empty() {
+                    detach_native(py, NativeSend(parent_slots), drop);
+                }
+                return Err(err);
+            }
+        };
+        let extracted = match detach_native(
             py,
             NativeSend((params, lease)),
             move |NativeSend((params, lease))| {
@@ -3467,14 +3587,12 @@ impl DynComDispatchParams {
                             .map(|v| {
                                 let has_com =
                                     parent_has_com && variant_has_com_interfaces_off_gil(&v);
-                                let slots = if has_com {
-                                    owner
-                                        .map(|o| capture_variant_context_slots_off_gil(&v, o))
-                                        .unwrap_or_default()
+                                let captured = if has_com {
+                                    owner.and_then(|o| capture_variant_context_slots_off_gil(&v, o))
                                 } else {
-                                    Vec::new()
+                                    Some(Vec::new())
                                 };
-                                (v, has_com, slots)
+                                (v, has_com, captured)
                             })
                             .collect::<Vec<_>>(),
                     )
@@ -3483,19 +3601,37 @@ impl DynComDispatchParams {
                 drop(lease);
                 res
             },
-        )
-        .map_err(map_com_error)?
-        .0;
+        ) {
+            Ok(list) => list.0,
+            Err(err) => {
+                if !parent_slots.is_empty() {
+                    detach_native(py, NativeSend(parent_slots), drop);
+                }
+                return Err(map_com_error(err));
+            }
+        };
 
-        let mut out = Vec::with_capacity(extracted.len());
+        let mut out: Vec<DynComVariant> = Vec::with_capacity(extracted.len());
         let mut iter = extracted.into_iter();
-        while let Some((var, has_com, slots)) = iter.next() {
+        while let Some((var, has_com, captured)) = iter.next() {
+            let slots =
+                match resolve_extracted_context_slots(py, has_com, captured, &parent_slots, op) {
+                    Ok(slots) => slots,
+                    Err(err) => {
+                        let rest: Vec<_> = iter.collect();
+                        detach_native(py, NativeSend((var, rest, parent_slots)), drop);
+                        for existing in out {
+                            let _ = existing.inner.release_detached(py);
+                        }
+                        return Err(err);
+                    }
+                };
             match DynComVariant::from_core_with_slots(var, has_com, slots) {
                 Ok(item) => out.push(item),
                 Err(err) => {
                     let rest: Vec<_> = iter.collect();
-                    if !rest.is_empty() {
-                        detach_native(py, NativeSend(rest), drop);
+                    if !rest.is_empty() || !parent_slots.is_empty() {
+                        detach_native(py, NativeSend((rest, parent_slots)), drop);
                     }
                     for existing in out {
                         let _ = existing.inner.release_detached(py);
@@ -3503,6 +3639,9 @@ impl DynComDispatchParams {
                     return Err(err);
                 }
             }
+        }
+        if !parent_slots.is_empty() {
+            detach_native(py, NativeSend(parent_slots), drop);
         }
         Ok(out)
     }
@@ -3963,14 +4102,30 @@ impl DynComDispatchInvokeResult {
         let Some(var) = taken else {
             return Ok(None);
         };
-        let (var, context_slots) = if has_com && let Some(owner) = self.inner.owner {
+        let (var, captured) = if has_com && let Some(owner) = self.inner.owner {
             detach_native(py, NativeSend(var), move |NativeSend(var)| {
                 let slots = capture_variant_context_slots_off_gil(&var, owner);
                 NativeSend((var, slots))
             })
             .0
         } else {
-            (var, Vec::new())
+            (var, Some(Vec::new()))
+        };
+        let context_slots = match resolve_extracted_context_slots(
+            py,
+            has_com,
+            captured,
+            &[],
+            "DynComDispatchInvokeResult.take_result()",
+        ) {
+            Ok(slots) => slots,
+            Err(err) => {
+                detach_native(py, NativeSend(var), drop);
+                if was_tracked {
+                    decrement_tracked_handle(&self.inner.foreign_drops);
+                }
+                return Err(err);
+            }
         };
         // Register the promoted DynComVariant BEFORE decrementing the old
         // tracking count so tracked_live_handles never transiently dips to 0.
