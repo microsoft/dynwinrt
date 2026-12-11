@@ -13,6 +13,7 @@ mod com_borrowed;
 mod com_completion;
 mod com_input;
 mod com_resources;
+mod com_sink;
 mod com_structs;
 mod com_value;
 mod delegate_method;

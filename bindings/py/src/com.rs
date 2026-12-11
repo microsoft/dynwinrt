@@ -46,6 +46,11 @@ use crate::com_resources::{
     DynComAllocation, DynComOwnedHandle, adopt_owned_handle, drain_com_apartment_allocations,
     has_pending_apartment_allocations, malloc_alloc, malloc_get_size, malloc_realloc,
 };
+use crate::com_sink::{
+    DynComSinkHandle, copy_callback_ansi_string, copy_callback_bstr, copy_callback_guid,
+    copy_callback_wide_string, create_object_handle, create_sink_handle, drain_com_apartment_sinks,
+    has_pending_apartment_sinks,
+};
 use crate::com_structs::{
     DynComNativeStruct, DynComNativeStructArray, DynComNativeUnion, parse_native_struct_descriptor,
     parse_native_union_descriptor,
@@ -147,6 +152,11 @@ pub(crate) fn drain_all_com_apartment_state(py: Python<'_>) -> PyResult<bool> {
         if drain_com_apartment_completions(py)? {
             drained_any = true;
         }
+        // Disconnect and release COM sinks first so handler -> COM host -> sink
+        // cycles break before COM host values are released prior to CoUninitialize.
+        if drain_com_apartment_sinks(py)? {
+            drained_any = true;
+        }
         if drain_com_apartment_capsules(py)? {
             drained_any = true;
         }
@@ -163,6 +173,7 @@ pub(crate) fn drain_all_com_apartment_state(py: Python<'_>) -> PyResult<bool> {
             drained_any = true;
         }
         if has_pending_apartment_completions()
+            || has_pending_apartment_sinks()
             || has_pending_apartment_capsules()
             || has_pending_apartment_allocations()
             || has_pending_apartment_automation()
@@ -1505,6 +1516,12 @@ impl DynComMethodSig {
 pub struct DynComInterface {
     inner: dynwinrt::com::Interface,
     method_meta: Arc<RwLock<BTreeMap<usize, MethodContractMeta>>>,
+}
+
+impl DynComInterface {
+    pub(crate) fn inner(&self) -> &dynwinrt::com::Interface {
+        &self.inner
+    }
 }
 
 #[pymethods]
@@ -3122,6 +3139,7 @@ pub(crate) fn register_com_submodule(parent: &Bound<'_, PyModule>) -> PyResult<(
     m.add_class::<DynComAudioFormat>()?;
     m.add_class::<DynComCapturePacketCopy>()?;
     m.add_class::<DynComBitmapCopy>()?;
+    m.add_class::<DynComSinkHandle>()?;
     m.add_class::<DynComType>()?;
     m.add_class::<DynComMethodSig>()?;
     m.add_class::<DynComInterface>()?;
@@ -3143,6 +3161,12 @@ pub(crate) fn register_com_submodule(parent: &Bound<'_, PyModule>) -> PyResult<(
     m.add_function(wrap_pyfunction!(malloc_alloc, &m)?)?;
     m.add_function(wrap_pyfunction!(malloc_get_size, &m)?)?;
     m.add_function(wrap_pyfunction!(malloc_realloc, &m)?)?;
+    m.add_function(wrap_pyfunction!(create_sink_handle, &m)?)?;
+    m.add_function(wrap_pyfunction!(create_object_handle, &m)?)?;
+    m.add_function(wrap_pyfunction!(copy_callback_wide_string, &m)?)?;
+    m.add_function(wrap_pyfunction!(copy_callback_ansi_string, &m)?)?;
+    m.add_function(wrap_pyfunction!(copy_callback_guid, &m)?)?;
+    m.add_function(wrap_pyfunction!(copy_callback_bstr, &m)?)?;
     m.add_function(wrap_pyfunction!(from_winrt, &m)?)?;
     m.add_function(wrap_pyfunction!(to_winrt, &m)?)?;
     m.add_function(wrap_pyfunction!(to_capsule, &m)?)?;

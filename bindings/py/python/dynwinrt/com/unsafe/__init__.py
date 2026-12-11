@@ -32,6 +32,7 @@ from .. import (
     DynComPropVariant as DynComPropVariant,
     DynComSafeArray as DynComSafeArray,
     DynComSafeArrayBound as DynComSafeArrayBound,
+    DynComSinkHandle as DynComSinkHandle,
     DynComStatStg as DynComStatStg,
     DynComStgMedium as DynComStgMedium,
     DynComVariant as DynComVariant,
@@ -61,6 +62,12 @@ adopt_owned_handle = _native_com.adopt_owned_handle
 malloc_alloc = _native_com.malloc_alloc
 malloc_get_size = _native_com.malloc_get_size
 malloc_realloc = _native_com.malloc_realloc
+create_sink_handle = _native_com.create_sink_handle
+create_object_handle = _native_com.create_object_handle
+copy_callback_wide_string = _native_com.copy_callback_wide_string
+copy_callback_ansi_string = _native_com.copy_callback_ansi_string
+copy_callback_guid = _native_com.copy_callback_guid
+copy_callback_bstr = _native_com.copy_callback_bstr
 
 DynComType = _native_com.DynComType
 DynComMethodSig = _native_com.DynComMethodSig
@@ -97,6 +104,7 @@ __all__ = [
     "DynComAudioFormat",
     "DynComCapturePacketCopy",
     "DynComBitmapCopy",
+    "DynComSinkHandle",
     "initialize_com",
     "uninitialize_com",
     "activate_audio_interface_async",
@@ -110,6 +118,12 @@ __all__ = [
     "malloc_alloc",
     "malloc_get_size",
     "malloc_realloc",
+    "create_sink_handle",
+    "create_object_handle",
+    "copy_callback_wide_string",
+    "copy_callback_ansi_string",
+    "copy_callback_guid",
+    "copy_callback_bstr",
     "DynComType",
     "DynComMethodSig",
     "DynComInterface",
