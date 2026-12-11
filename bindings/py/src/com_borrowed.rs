@@ -239,6 +239,9 @@ impl OwnedContextSlot {
             return Ok(existing);
         }
         let created = Identity::for_object(object)?;
+        // `Identity::for_object` invokes canonical QI(IUnknown) + temporary Release,
+        // which may synchronously reenter and tear down/mutate an external apartment.
+        self.verify_owner_native()?;
         *unsafe { &*self.slot_raw }.borrow_mut() = Some(created.clone());
         Ok(created)
     }
@@ -292,7 +295,11 @@ impl OwnedContextSlot {
         }
         if dynwinrt::com::borrowed::has_live_contexts()? {
             self.ensure_identity_off_gil()?;
-            if let Some(found) = Identity::lookup(object)? {
+            let found = Identity::lookup(object)?;
+            // `Identity::lookup` invokes canonical QI(IUnknown) + temporary Release,
+            // which may synchronously reenter and tear down/mutate an external apartment.
+            self.verify_owner_native()?;
+            if let Some(found) = found {
                 *unsafe { &*self.slot_raw }.borrow_mut() = Some(found.clone());
                 return found.ensure_idle();
             }

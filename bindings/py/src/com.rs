@@ -7263,4 +7263,492 @@ class UninitIndex:
         });
         handle.join().expect("guarded AddRef admission worker");
     }
+
+    #[test]
+    fn identity_lookup_qi_apartment_teardown_fails_closed_before_dispatch() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED as WIN_STA, CoInitializeEx, CoUninitialize, DISPATCH_FLAGS,
+            DISPPARAMS, EXCEPINFO, IDispatch, IDispatch_Vtbl,
+        };
+
+        // Benign COM anchor object keeping `has_live_contexts() == true` elsewhere.
+        #[repr(C)]
+        struct AnchorObj {
+            vtable: *const windows::core::IUnknown_Vtbl,
+            refs: AtomicU32,
+        }
+        unsafe extern "system" fn an_qi(
+            this: *mut c_void,
+            iid: *const windows::core::GUID,
+            out: *mut *mut c_void,
+        ) -> windows::core::HRESULT {
+            if out.is_null() {
+                return E_POINTER;
+            }
+            if !iid.is_null() && unsafe { *iid } == IUnknown::IID {
+                unsafe {
+                    an_addref(this);
+                    *out = this;
+                }
+                return windows::core::HRESULT(0);
+            }
+            unsafe { *out = std::ptr::null_mut() };
+            E_NOINTERFACE
+        }
+        unsafe extern "system" fn an_addref(this: *mut c_void) -> u32 {
+            unsafe { &*this.cast::<AnchorObj>() }
+                .refs
+                .fetch_add(1, AtomicOrdering::SeqCst)
+                + 1
+        }
+        unsafe extern "system" fn an_release(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*this.cast::<AnchorObj>() };
+            let rem = obj.refs.fetch_sub(1, AtomicOrdering::SeqCst) - 1;
+            if rem == 0 {
+                drop(unsafe { Box::from_raw(this.cast::<AnchorObj>()) });
+            }
+            rem
+        }
+        static AN_VTBL: windows::core::IUnknown_Vtbl = windows::core::IUnknown_Vtbl {
+            QueryInterface: an_qi,
+            AddRef: an_addref,
+            Release: an_release,
+        };
+
+        // Receiver whose canonical `QI(IUnknown)` or temporary `Release` during
+        // `Identity::lookup` calls `CoUninitialize()` when armed.
+        #[repr(C)]
+        struct LookupRecvVtbl {
+            base: windows::core::IUnknown_Vtbl,
+            ping: unsafe extern "system" fn(*mut c_void) -> windows::core::HRESULT,
+        }
+        #[repr(C)]
+        struct LookupRecv {
+            vtable: *const LookupRecvVtbl,
+            refs: AtomicU32,
+            iid: windows::core::GUID,
+            arm_qi_uninit: Arc<AtomicBool>,
+            arm_release_uninit: Arc<AtomicBool>,
+            uninit_fired: Arc<AtomicU32>,
+            vtable_calls: Arc<AtomicU32>,
+        }
+        unsafe extern "system" fn lr_qi(
+            this: *mut c_void,
+            iid: *const windows::core::GUID,
+            out: *mut *mut c_void,
+        ) -> windows::core::HRESULT {
+            if out.is_null() {
+                return E_POINTER;
+            }
+            let obj = unsafe { &*this.cast::<LookupRecv>() };
+            if !iid.is_null() {
+                let id = unsafe { *iid };
+                if id == IUnknown::IID && obj.arm_qi_uninit.swap(false, AtomicOrdering::SeqCst) {
+                    unsafe { CoUninitialize() };
+                    obj.uninit_fired.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+                if id == IUnknown::IID || id == obj.iid {
+                    unsafe {
+                        lr_addref(this);
+                        *out = this;
+                    }
+                    return windows::core::HRESULT(0);
+                }
+            }
+            unsafe { *out = std::ptr::null_mut() };
+            E_NOINTERFACE
+        }
+        unsafe extern "system" fn lr_addref(this: *mut c_void) -> u32 {
+            unsafe { &*this.cast::<LookupRecv>() }
+                .refs
+                .fetch_add(1, AtomicOrdering::SeqCst)
+                + 1
+        }
+        unsafe extern "system" fn lr_release(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*this.cast::<LookupRecv>() };
+            if obj.arm_release_uninit.swap(false, AtomicOrdering::SeqCst) {
+                unsafe { CoUninitialize() };
+                obj.uninit_fired.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+            let rem = obj.refs.fetch_sub(1, AtomicOrdering::SeqCst) - 1;
+            if rem == 0 {
+                drop(unsafe { Box::from_raw(this.cast::<LookupRecv>()) });
+            }
+            rem
+        }
+        unsafe extern "system" fn lr_ping(this: *mut c_void) -> windows::core::HRESULT {
+            unsafe { &*this.cast::<LookupRecv>() }
+                .vtable_calls
+                .fetch_add(1, AtomicOrdering::SeqCst);
+            windows::core::HRESULT(0)
+        }
+        static LR_VTBL: LookupRecvVtbl = LookupRecvVtbl {
+            base: windows::core::IUnknown_Vtbl {
+                QueryInterface: lr_qi,
+                AddRef: lr_addref,
+                Release: lr_release,
+            },
+            ping: lr_ping,
+        };
+
+        // Conforming `IDispatch` receiver whose `QI(IUnknown)` calls `CoUninitialize()` when armed.
+        #[repr(C)]
+        struct LookupDispatch {
+            vtable: *const IDispatch_Vtbl,
+            refs: AtomicU32,
+            arm_qi_uninit: Arc<AtomicBool>,
+            uninit_fired: Arc<AtomicU32>,
+            vtable_calls: Arc<AtomicU32>,
+        }
+        unsafe extern "system" fn ld_qi(
+            this: *mut c_void,
+            iid: *const windows::core::GUID,
+            out: *mut *mut c_void,
+        ) -> windows::core::HRESULT {
+            if out.is_null() {
+                return E_POINTER;
+            }
+            let obj = unsafe { &*this.cast::<LookupDispatch>() };
+            if !iid.is_null() {
+                let id = unsafe { *iid };
+                if id == IUnknown::IID && obj.arm_qi_uninit.swap(false, AtomicOrdering::SeqCst) {
+                    unsafe { CoUninitialize() };
+                    obj.uninit_fired.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+                if id == IUnknown::IID || id == IDispatch::IID {
+                    unsafe {
+                        ld_addref(this);
+                        *out = this;
+                    }
+                    return windows::core::HRESULT(0);
+                }
+            }
+            unsafe { *out = std::ptr::null_mut() };
+            E_NOINTERFACE
+        }
+        unsafe extern "system" fn ld_addref(this: *mut c_void) -> u32 {
+            unsafe { &*this.cast::<LookupDispatch>() }
+                .refs
+                .fetch_add(1, AtomicOrdering::SeqCst)
+                + 1
+        }
+        unsafe extern "system" fn ld_release(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*this.cast::<LookupDispatch>() };
+            let rem = obj.refs.fetch_sub(1, AtomicOrdering::SeqCst) - 1;
+            if rem == 0 {
+                drop(unsafe { Box::from_raw(this.cast::<LookupDispatch>()) });
+            }
+            rem
+        }
+        unsafe extern "system" fn ld_get_type_info_count(
+            _this: *mut c_void,
+            _pctinfo: *mut u32,
+        ) -> windows::core::HRESULT {
+            windows::Win32::Foundation::E_NOTIMPL
+        }
+        unsafe extern "system" fn ld_get_type_info(
+            _this: *mut c_void,
+            _itinfo: u32,
+            _lcid: u32,
+            _pptinfo: *mut *mut c_void,
+        ) -> windows::core::HRESULT {
+            windows::Win32::Foundation::E_NOTIMPL
+        }
+        unsafe extern "system" fn ld_get_ids(
+            _this: *mut c_void,
+            _riid: *const windows::core::GUID,
+            _rgsznames: *const windows::core::PCWSTR,
+            _cnames: u32,
+            _lcid: u32,
+            _rgdispid: *mut i32,
+        ) -> windows::core::HRESULT {
+            windows::Win32::Foundation::E_NOTIMPL
+        }
+        unsafe extern "system" fn ld_invoke(
+            this: *mut c_void,
+            _dispid: i32,
+            _riid: *const windows::core::GUID,
+            _lcid: u32,
+            _wflags: DISPATCH_FLAGS,
+            _pdispparams: *const DISPPARAMS,
+            _pvarresult: *mut windows::Win32::System::Variant::VARIANT,
+            _pexcepinfo: *mut EXCEPINFO,
+            _puargerr: *mut u32,
+        ) -> windows::core::HRESULT {
+            unsafe { &*this.cast::<LookupDispatch>() }
+                .vtable_calls
+                .fetch_add(1, AtomicOrdering::SeqCst);
+            windows::core::HRESULT(0)
+        }
+        static LD_VTBL: IDispatch_Vtbl = IDispatch_Vtbl {
+            base__: windows::core::IUnknown_Vtbl {
+                QueryInterface: ld_qi,
+                AddRef: ld_addref,
+                Release: ld_release,
+            },
+            GetTypeInfoCount: ld_get_type_info_count,
+            GetTypeInfo: ld_get_type_info,
+            GetIDsOfNames: ld_get_ids,
+            Invoke: ld_invoke,
+        };
+
+        let handle = thread::spawn(move || {
+            Python::initialize();
+            Python::attach(|py| {
+                unsafe {
+                    CoInitializeEx(None, WIN_STA)
+                        .ok()
+                        .expect("CoInitializeEx STA")
+                };
+
+                // Keep a live borrowed-copy context alive elsewhere so `has_live_contexts() == true`.
+                let anchor_raw = Box::into_raw(Box::new(AnchorObj {
+                    vtable: &AN_VTBL,
+                    refs: AtomicU32::new(1),
+                }))
+                .cast::<c_void>();
+                let anchor_unk = unsafe { IUnknown::from_raw(anchor_raw) };
+                let live_context = dynwinrt::com::borrowed::Identity::for_object(&anchor_unk)
+                    .expect("establish live borrowed-copy anchor context");
+                assert!(dynwinrt::com::borrowed::has_live_contexts().unwrap());
+
+                let arm_qi_uninit = Arc::new(AtomicBool::new(false));
+                let arm_release_uninit = Arc::new(AtomicBool::new(false));
+                let arm_disp_qi_uninit = Arc::new(AtomicBool::new(false));
+                let uninit_fired = Arc::new(AtomicU32::new(0));
+                let vtable_calls = Arc::new(AtomicU32::new(0));
+                let disp_vtable_calls = Arc::new(AtomicU32::new(0));
+
+                let recv_iid =
+                    windows::core::GUID::from_u128(0x5a4c8d11_912f_4a62_83b4_0e7d6c5b4a12);
+                let recv_raw = Box::into_raw(Box::new(LookupRecv {
+                    vtable: &LR_VTBL,
+                    refs: AtomicU32::new(1),
+                    iid: recv_iid,
+                    arm_qi_uninit: Arc::clone(&arm_qi_uninit),
+                    arm_release_uninit: Arc::clone(&arm_release_uninit),
+                    uninit_fired: Arc::clone(&uninit_fired),
+                    vtable_calls: Arc::clone(&vtable_calls),
+                }))
+                .cast::<c_void>();
+                let recv_unk = unsafe { IUnknown::from_raw(recv_raw) };
+
+                let disp_raw = Box::into_raw(Box::new(LookupDispatch {
+                    vtable: &LD_VTBL,
+                    refs: AtomicU32::new(1),
+                    arm_qi_uninit: Arc::clone(&arm_disp_qi_uninit),
+                    uninit_fired: Arc::clone(&uninit_fired),
+                    vtable_calls: Arc::clone(&disp_vtable_calls),
+                }))
+                .cast::<c_void>();
+                let disp_unk = unsafe { IUnknown::from_raw(disp_raw) };
+
+                let py_recv = Py::new(py, DynComValue::from_com_object(recv_unk).unwrap()).unwrap();
+                let py_disp = Py::new(py, DynComValue::from_com_object(disp_unk).unwrap()).unwrap();
+
+                let slot3 = pyo3::types::PyInt::new(py, 3usize);
+                let ping_sig = DynComMethodSig::new();
+                let ping_iface = DynComInterface::register_iunknown(
+                    "Test.ILookupTeardown".to_owned(),
+                    pyo3::types::PyString::new(py, "5a4c8d11-912f-4a62-83b4-0e7d6c5b4a12").as_any(),
+                )
+                .unwrap()
+                .add_method_at(slot3.as_any(), "Ping".into(), &ping_sig)
+                .unwrap();
+
+                // 1. Scalar fast path (`invoke_void_hr`): QI(IUnknown) inside Identity::lookup
+                //    tears down STA -> must fail closed before entering slot 3.
+                arm_qi_uninit.store(true, AtomicOrdering::SeqCst);
+                let err = ping_iface
+                    .method(slot3.as_any())
+                    .unwrap()
+                    .invoke_void_hr(py, py_recv.bind(py))
+                    .err()
+                    .expect(
+                        "invoke_void_hr() must fail closed when Identity::lookup QI tears down STA",
+                    );
+                assert!(
+                    err.to_string().contains("different COM apartment"),
+                    "expected apartment-owner mismatch error: {err}"
+                );
+                assert_eq!(uninit_fired.load(AtomicOrdering::SeqCst), 1);
+                assert_eq!(vtable_calls.load(AtomicOrdering::SeqCst), 0);
+                unsafe { CoInitializeEx(None, WIN_STA).ok().expect("re-init STA") };
+
+                // 2. Scalar fast path (`invoke_void_hr`): temporary Release inside Identity::lookup
+                //    tears down STA -> must fail closed before entering slot 3.
+                arm_release_uninit.store(true, AtomicOrdering::SeqCst);
+                let err = ping_iface
+                    .method(slot3.as_any())
+                    .unwrap()
+                    .invoke_void_hr(py, py_recv.bind(py))
+                    .err()
+                    .expect(
+                        "invoke_void_hr() must fail closed when Identity::lookup Release tears down STA",
+                    );
+                assert!(
+                    err.to_string().contains("different COM apartment"),
+                    "expected apartment-owner mismatch error: {err}"
+                );
+                assert_eq!(uninit_fired.load(AtomicOrdering::SeqCst), 2);
+                assert_eq!(vtable_calls.load(AtomicOrdering::SeqCst), 0);
+                unsafe { CoInitializeEx(None, WIN_STA).ok().expect("re-init STA") };
+
+                // 3. General `invoke_common` (`invoke`): QI(IUnknown) inside Identity::lookup
+                //    tears down STA -> must fail closed before entering slot 3.
+                arm_qi_uninit.store(true, AtomicOrdering::SeqCst);
+                let err = ping_iface
+                    .method(slot3.as_any())
+                    .unwrap()
+                    .invoke(py, py_recv.bind(py), None)
+                    .err()
+                    .expect("invoke() must fail closed when Identity::lookup QI tears down STA");
+                assert!(
+                    err.to_string().contains("different COM apartment"),
+                    "expected apartment-owner mismatch error: {err}"
+                );
+                assert_eq!(uninit_fired.load(AtomicOrdering::SeqCst), 3);
+                assert_eq!(vtable_calls.load(AtomicOrdering::SeqCst), 0);
+                unsafe { CoInitializeEx(None, WIN_STA).ok().expect("re-init STA") };
+
+                // 4. `invoke_dispatch`: QI(IUnknown) inside Identity::lookup tears down STA
+                //    -> must fail closed before entering IDispatch::Invoke slot 6.
+                let disp_slot6 = pyo3::types::PyInt::new(py, 6usize);
+                let disp_sig = DynComMethodSig::new()
+                    .add_in(&DynComType::i32())
+                    .unwrap()
+                    .add_in(&DynComType::refguid())
+                    .unwrap()
+                    .add_in(&DynComType::u32())
+                    .unwrap()
+                    .add_in(&DynComType::u16())
+                    .unwrap()
+                    .add_in(&DynComType::dispatch_params())
+                    .unwrap()
+                    .add_optional_out(&DynComType::variant())
+                    .unwrap()
+                    .add_optional_out(&DynComType::excep_info())
+                    .unwrap()
+                    .add_optional_out(&DynComType::u32())
+                    .unwrap()
+                    .capture_dispatch_invoke_hresult();
+                let disp_iface = DynComInterface::register_iunknown(
+                    "Test.ILookupDispatch".to_owned(),
+                    pyo3::types::PyString::new(py, "00020400-0000-0000-c000-000000000046").as_any(),
+                )
+                .unwrap()
+                .add_method_at(disp_slot6.as_any(), "Invoke".into(), &disp_sig)
+                .unwrap();
+
+                let dp_val = dynwinrt::com::DispatchParamsValue::new(&[], &[]).unwrap();
+                let py_dp = Py::new(
+                    py,
+                    DynComValue::new_scalar(
+                        dynwinrt::com::Value::DispatchParams(dp_val),
+                        crate::com_value::ComValueKind::DispatchParams,
+                    ),
+                )
+                .unwrap();
+                let disp_args = pyo3::types::PyList::new(
+                    py,
+                    [
+                        Py::new(
+                            py,
+                            DynComValue::new_scalar(
+                                dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::I32(1)),
+                                crate::com_value::ComValueKind::I32,
+                            ),
+                        )
+                        .unwrap(),
+                        Py::new(
+                            py,
+                            DynComValue::new_scalar(
+                                dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(
+                                    std::ptr::null_mut(),
+                                )),
+                                crate::com_value::ComValueKind::RefGuid,
+                            ),
+                        )
+                        .unwrap(),
+                        Py::new(
+                            py,
+                            DynComValue::new_scalar(
+                                dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::U32(0)),
+                                crate::com_value::ComValueKind::U32,
+                            ),
+                        )
+                        .unwrap(),
+                        Py::new(
+                            py,
+                            DynComValue::new_scalar(
+                                dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::U16(1)),
+                                crate::com_value::ComValueKind::U16,
+                            ),
+                        )
+                        .unwrap(),
+                        py_dp.clone_ref(py),
+                        Py::new(
+                            py,
+                            DynComValue::new_scalar(
+                                dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Bool(false)),
+                                crate::com_value::ComValueKind::Bool,
+                            ),
+                        )
+                        .unwrap(),
+                        Py::new(
+                            py,
+                            DynComValue::new_scalar(
+                                dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Bool(false)),
+                                crate::com_value::ComValueKind::Bool,
+                            ),
+                        )
+                        .unwrap(),
+                        Py::new(
+                            py,
+                            DynComValue::new_scalar(
+                                dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Bool(false)),
+                                crate::com_value::ComValueKind::Bool,
+                            ),
+                        )
+                        .unwrap(),
+                    ],
+                )
+                .unwrap();
+
+                arm_disp_qi_uninit.store(true, AtomicOrdering::SeqCst);
+                let err = disp_iface
+                    .method(disp_slot6.as_any())
+                    .unwrap()
+                    .invoke_dispatch(py, py_disp.bind(py), Some(disp_args.as_any()))
+                    .err()
+                    .expect(
+                        "invoke_dispatch() must fail closed when Identity::lookup QI tears down STA",
+                    );
+                assert!(
+                    err.to_string().contains("different COM apartment"),
+                    "expected apartment-owner mismatch error: {err}"
+                );
+                assert_eq!(uninit_fired.load(AtomicOrdering::SeqCst), 4);
+                assert_eq!(disp_vtable_calls.load(AtomicOrdering::SeqCst), 0);
+                unsafe { CoInitializeEx(None, WIN_STA).ok().expect("re-init STA") };
+
+                py_dp.borrow(py).release_for_test(py).expect("release dp");
+                py_recv
+                    .borrow(py)
+                    .release_for_test(py)
+                    .expect("release recv");
+                py_disp
+                    .borrow(py)
+                    .release_for_test(py)
+                    .expect("release disp");
+                drop(live_context);
+                drop(anchor_unk);
+                unsafe { CoUninitialize() };
+            });
+        });
+        handle
+            .join()
+            .expect("Identity::lookup QI teardown admission worker");
+    }
 }
