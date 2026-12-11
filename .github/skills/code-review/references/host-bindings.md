@@ -25,12 +25,15 @@ Related docs:
     before commit. Audit indirect COM `QueryInterface` / `IAgileObject` callers
     (collection, array, struct coercion/probing) as well as direct method calls
     for GIL deadlocks.
-  - Owner-thread `Drop`/`tp_dealloc` releasing COM/OLE resources
-    (`Release`/`VariantClear`/`PropVariantClear`/`SafeArrayDestroy`) must detach
-    the GIL when attached (`PyGILState_Check() != 0`) while keeping
-    Python-backed storage (e.g., `PyBackedBytes`) attached. Invocation receiver,
-    argument, and apartment pins must stay alive through native output
-    classification and ownership publication.
+  - Owner-thread `Drop`/`tp_dealloc`, callback-output rollback, and early `?`
+    error paths releasing COM/OLE resources (`Release`/`VariantClear`/
+    `PropVariantClear`/`SafeArrayDestroy`) or calling OS-lock-acquiring cleanup
+    such as Win32 `FreeLibrary` (DLL loader lock ↔ GIL deadlock) must detach the
+    GIL when attached (`PyGILState_Check() != 0`) while keeping Python-backed
+    storage (e.g., `PyBackedBytes`) attached. Invocation receiver, argument, and
+    apartment pins must stay alive through native output classification and
+    ownership publication, and pinned outputs/return values must drop *before*
+    releasing the leases/pins that keep their backing storage alive.
 - **Free-threaded Python (`gil_used = false`) & C-API lifetimes:** Under
   free-threaded Python (3.13t/3.14t/3.15t), module/class-level lazy caches,
   generated registries, and shared mutable `#[pyclass]` or Python state require
@@ -86,6 +89,21 @@ Related docs:
   `DynWinRTMethodHandle::invoke` / `invoke_all`, audit fast-path entrypoints
   (`get_obj`, `invoke_i32`, `invoke_hstring`, `invoke_scheduled`) so fast paths
   do not bypass it.
+- **Zero-`AddRef` borrowed receivers under synchronous host reentrancy:**
+  Zero-`AddRef` receiver fast paths (especially in `napi-rs`, where
+  `napi_unwrap` does not enforce runtime `&self` vs `&mut self` exclusivity)
+  must guard the receiver—not only arguments—against synchronous host
+  reentrancy calling `receiver.release()` (via an interior-mutable in-flight
+  borrow guard or deferred drop), covering both the native vtable call and any
+  post-call raw-pointer bookkeeping (e.g., `attach_memory_buffer_parent`).
+- **Complete receiver boundary coverage & interop carrier provenance:** When a
+  runtime attaches state/context invariants (e.g., borrowed-copy idle/poison
+  state or apartment affinity) to COM/WinRT handles, audit *every* receiver
+  boundary (`cast`/`try_cast`, `to_capsule`/`from_capsule`,
+  `to_winrt`/`from_winrt`, `set_error_info`, allocators, sink callback
+  outputs)—not only `invoke`—and ensure interop carriers (`PyCapsule`,
+  cross-layer value bridges, `Clone`, derived `cast()` views) retain that
+  provenance instead of stripping it and allowing state laundering.
 - **`ProjectedLifetimeScope` tracking atomicity, isolation & untrack sync:**
   Populate all native handles/fields on a wrapper before registering it with
   `ProjectedLifetimeScope` so partial init or tracking failures cannot leak;
@@ -100,6 +118,11 @@ Related docs:
 - **Borrowed vs owned discipline:** Never promote borrowed pointers or handles
   into owned wrappers without explicit ownership transfer, and never double-free
   transferred resources.
+- **Callback-borrowed raw pointer scoping & lock-held dereference:** Tie raw
+  pointers borrowed from native callbacks to an active callback scope
+  invalidated on every exit path (normal return and exception), and hold the
+  storage lock/lease across the native dereference in pointer-reading helpers
+  (`copy_callback_*`) so concurrent `release()` cannot race freed memory.
 - **No silent error swallowing or over-broad error remapping:** Scrutinize
   `let _ = ...`, catch-all handlers, and broad remaps (`Err(_) => TypeError`)
   that discard `HRESULT`, `GetLastError()`, or cleanup failures—or disguise

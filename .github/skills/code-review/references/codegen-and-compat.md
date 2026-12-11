@@ -14,6 +14,11 @@ Related docs:
 - **IR vs renderer boundary:** Native ABI semantics and contract validation live
   in the core and projection IR layers; renderers consume validated IR and must
   not infer ABI rules.
+- **Safe generated bindings `*.abi` / `*.unsafe` isolation:** Keep safe
+  generated bindings strictly isolated from `*.unsafe` modules (routing codegen
+  FFI plumbing through `*.abi` or internal runtime subpaths) and enforce an
+  automated zero-`unsafe`-import check across generated
+  `.py`/`.pyi`/`.js`/`.d.ts` files.
 - **Backward compatibility & existing generated bindings:** Apply the
   Compatibility Gate in [`SKILL.md`](../SKILL.md) (baseline: latest supported
   published release and previously shipped generated bindings, not an earlier PR
