@@ -916,15 +916,15 @@ fn take_array_bytes(
   value: &DynWinRTValue,
   width: usize,
 ) -> napi::Result<Vec<u8>> {
-  let bytes = {
+  let snapshot = {
     let buffer = value
       .com_buffer()
       .ok_or_else(|| napi::Error::from_reason("Value is not an owned COM array result"))?;
-    buffer
-      .snapshot_bytes()
-      .map_err(|error| com_error_opt(env, error))?
-      .ok_or_else(|| napi::Error::from_reason("Borrowed COM arrays cannot be consumed"))?
+    buffer.snapshot_bytes()
   };
+  let bytes = snapshot
+    .map_err(|error| com_error_opt(env, error))?
+    .ok_or_else(|| napi::Error::from_reason("Borrowed COM arrays cannot be consumed"))?;
   if width == 0 || bytes.len() % width != 0 {
     return Err(napi::Error::from_reason(
       "COM array result has an invalid scalar element width",
@@ -6735,15 +6735,15 @@ impl DynCom {
     value: &DynWinRTValue,
     element_type: &DynComType,
   ) -> napi::Result<BigInt> {
-    value
-      .com_buffer()
-      .ok_or_else(|| napi::Error::from_reason("Value is not a COM buffer"))
-      .and_then(|buffer| {
-        buffer
-          .element_count(&element_type.0)
-          .map(|count| BigInt::from(count as u64))
-          .map_err(|error| com_error_in(env, error))
-      })
+    let count = {
+      let buffer = value
+        .com_buffer()
+        .ok_or_else(|| napi::Error::from_reason("Value is not a COM buffer"))?;
+      buffer.element_count(&element_type.0)
+    };
+    count
+      .map(|count| BigInt::from(count as u64))
+      .map_err(|error| com_error_in(env, error))
   }
 
   #[napi]

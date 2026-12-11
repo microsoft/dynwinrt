@@ -693,3 +693,23 @@ fn com_argument_typed_struct_fields_keep_independent_snapshot_bindings() {
   assert_rejected(&array, "poisoned");
   with_com_invocation_args(&[&outer.to_value().unwrap()], |_| Ok(())).unwrap();
 }
+
+#[test]
+fn poisoned_com_context_error_projection_allows_reentrant_release() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let fixture = CopyFixture::default();
+  let value = Rc::new(media(&fixture));
+  poison(&fixture, &value);
+  let fired = Rc::new(AtomicUsize::new(0));
+  let v_hook = value.clone();
+  let f_hook = fired.clone();
+  crate::value::com_value::set_test_error_projection_hook(move || {
+    f_hook.fetch_add(1, Ordering::SeqCst);
+    v_hook.release().unwrap();
+  });
+  let error = value.check_com_input_state().unwrap_err();
+  assert!(error.reason.contains("poisoned"), "{}", error.reason);
+  assert_eq!(fired.load(Ordering::SeqCst), 1);
+  assert!(value.is_released());
+}

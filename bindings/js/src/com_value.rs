@@ -447,11 +447,34 @@ thread_local! {
     std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+#[cfg(test)]
+thread_local! {
+  static TEST_ERROR_PROJECTION_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_error_projection_hook(hook: impl FnOnce() + 'static) {
+  TEST_ERROR_PROJECTION_HOOK.with(|slot| {
+    *slot.borrow_mut() = Some(Box::new(hook));
+  });
+}
+
+#[cfg(test)]
+pub(crate) fn run_test_error_projection_hook() {
+  let hook = TEST_ERROR_PROJECTION_HOOK.with(|slot| slot.borrow_mut().take());
+  if let Some(hook) = hook {
+    hook();
+  }
+}
+
 fn throw_optional_hresult(
   env: Option<napi::Env>,
   hresult: Option<i32>,
   message: String,
 ) -> napi::Error {
+  #[cfg(test)]
+  run_test_error_projection_hook();
   match (env, hresult) {
     (Some(env), Some(hr)) => crate::winrt_error::throw_payload(
       env,
@@ -462,6 +485,8 @@ fn throw_optional_hresult(
 }
 
 fn throw_dynwinrt_opt(env: Option<napi::Env>, error: dynwinrt::Error) -> napi::Error {
+  #[cfg(test)]
+  run_test_error_projection_hook();
   match env {
     Some(env) => crate::winrt_error::throw_dynwinrt(env, error),
     None => napi::Error::from_reason(error.message()),
@@ -551,7 +576,8 @@ impl ComApartmentBinding {
       ));
     }
     self.ensure_identity_opt(env)?;
-    if let Some(context) = self.context.borrow().as_ref() {
+    let context = self.context.borrow().clone();
+    if let Some(context) = context {
       context
         .ensure_idle()
         .map_err(|error| throw_dynwinrt_opt(env, error))?;
@@ -1047,27 +1073,23 @@ impl DynWinRTValue {
         "Classic COM object must be apartment-bound before native invocation",
       ));
     }
-    let (binding, object) = {
-      let _guard = self.acquire_borrow_guard()?;
-      let binding = {
-        let state = self.state.borrow();
-        state.ensure_com_apartment()?;
-        let binding = state
-          .com
-          .apartment
-          .as_ref()
-          .expect("checked apartment")
-          .clone();
-        binding.ensure_identity_opt(env)?;
-        if let Some(context) = binding.context.borrow().as_ref() {
-          return Ok(context.clone());
-        }
-        binding
-      };
-      let object = unsafe { (&*self.state.as_ptr()).winrt.as_object() }
-        .ok_or_else(|| napi::Error::from_reason("COM object is released"))?;
-      (binding, object)
+    let binding = {
+      let state = self.state.borrow();
+      state.ensure_com_apartment()?;
+      state
+        .com
+        .apartment
+        .as_ref()
+        .expect("checked apartment")
+        .clone()
     };
+    binding.ensure_identity_opt(env)?;
+    if let Some(context) = binding.context.borrow().clone() {
+      return Ok(context);
+    }
+    let object = self
+      .winrt_as_object()
+      .ok_or_else(|| napi::Error::from_reason("COM object is released"))?;
     let context = dynwinrt::com::borrowed::Identity::for_object(&object)
       .map_err(|error| throw_dynwinrt_opt(env, error))?;
     *binding.context.borrow_mut() = Some(context.clone());
@@ -1083,24 +1105,20 @@ impl DynWinRTValue {
         "Classic COM object must be apartment-bound before native invocation",
       ));
     }
-    let (binding, object) = {
-      let _guard = self.acquire_borrow_guard()?;
-      let binding = {
-        let state = self.state.borrow();
-        state.ensure_com_apartment()?;
-        let binding = state
-          .com
-          .apartment
-          .as_ref()
-          .expect("checked apartment")
-          .clone();
-        binding.ensure_identity_opt(env)?;
-        binding
-      };
-      let object = unsafe { (&*self.state.as_ptr()).winrt.as_object() }
-        .ok_or_else(|| napi::Error::from_reason("COM object is released"))?;
-      (binding, object)
+    let binding = {
+      let state = self.state.borrow();
+      state.ensure_com_apartment()?;
+      state
+        .com
+        .apartment
+        .as_ref()
+        .expect("checked apartment")
+        .clone()
     };
+    binding.ensure_identity_opt(env)?;
+    let object = self
+      .winrt_as_object()
+      .ok_or_else(|| napi::Error::from_reason("COM object is released"))?;
     binding
       .refresh_context(&object)
       .map_err(|error| throw_dynwinrt_opt(env, error))?;
@@ -1323,15 +1341,28 @@ impl DynWinRTValue {
     if self.released.get() {
       return Ok(());
     }
-    let state = self.state.borrow();
-    if let Some(inputs) = &state.com.inputs {
+    let (inputs, binding, automation_error) = {
+      let state = self.state.borrow();
+      let inputs = state
+        .com
+        .inputs
+        .as_ref()
+        .map(com_input::InputBindings::copy_bookkeeping);
+      let binding = state.com.apartment.clone();
+      let automation_error = match &state.com.payload {
+        ComPayload::Automation(automation) => automation.ensure_owner_thread().err(),
+        _ => None,
+      };
+      (inputs, binding, automation_error)
+    };
+    if let Some(inputs) = inputs {
       inputs.ensure_idle_opt(env)?;
     }
-    if let Some(binding) = &state.com.apartment {
+    if let Some(binding) = binding {
       binding.ensure_idle_opt(env)?;
     }
-    if let ComPayload::Automation(automation) = &state.com.payload {
-      automation.ensure_owner_thread()?;
+    if let Some(error) = automation_error {
+      return Err(error);
     }
     Ok(())
   }
@@ -1586,5 +1617,140 @@ mod tests {
     value.release().unwrap();
     assert!(value.is_null());
     assert!(!value.has_com_payload());
+  }
+
+  #[test]
+  fn error_projection_during_com_state_and_context_checks_drops_all_borrows() {
+    use std::ffi::c_void;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use windows::core::{GUID, HRESULT};
+
+    #[repr(C)]
+    struct FailingIdentityVtbl {
+      qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+      add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+      release: unsafe extern "system" fn(*mut c_void) -> u32,
+    }
+
+    #[repr(C)]
+    struct FailingIdentityObj {
+      vtbl: *const FailingIdentityVtbl,
+      refs: AtomicU32,
+    }
+
+    unsafe extern "system" fn qi(
+      _this: *mut c_void,
+      _iid: *const GUID,
+      out: *mut *mut c_void,
+    ) -> HRESULT {
+      *out = std::ptr::null_mut();
+      HRESULT(0x80004002u32 as i32) // E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+      (*(this as *const FailingIdentityObj))
+        .refs
+        .fetch_add(1, Ordering::Relaxed)
+        + 1
+    }
+
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+      let prev = (*(this as *const FailingIdentityObj))
+        .refs
+        .fetch_sub(1, Ordering::Release);
+      if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        drop(Box::from_raw(this as *mut FailingIdentityObj));
+      }
+      prev - 1
+    }
+
+    static VTBL: FailingIdentityVtbl = FailingIdentityVtbl {
+      qi,
+      add_ref,
+      release,
+    };
+
+    let make_failing_value = || {
+      let raw = Box::into_raw(Box::new(FailingIdentityObj {
+        vtbl: &VTBL,
+        refs: AtomicU32::new(1),
+      }));
+      let unknown = unsafe { IUnknown::from_raw(raw.cast()) };
+      let binding = ComApartmentBinding::for_object(&unknown);
+      assert!(binding.identity_error.is_some());
+      let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(unknown));
+      value.set_com_binding(Some(binding));
+      value
+    };
+
+    // 1. check_com_input_state_opt via InputBindings StoredError::into_napi:
+    // reentrant release() + inputs re-lock must neither panic with BorrowMutError nor deadlock.
+    {
+      let value = Rc::new(make_failing_value());
+      let failed_inputs =
+        com_input::InputBindings::capture(&dynwinrt::com::Value::WinRt(value.clone_winrt()));
+      let inputs_for_hook = failed_inputs.copy_bookkeeping();
+      value.set_input_bindings(Some(failed_inputs));
+      let fired = Rc::new(AtomicUsize::new(0));
+      let v_hook = value.clone();
+      let f_hook = fired.clone();
+      set_test_error_projection_hook(move || {
+        f_hook.fetch_add(1, Ordering::SeqCst);
+        v_hook.release().unwrap();
+        // Verify InputBindings MutexGuard was dropped before error projection.
+        assert!(inputs_for_hook.ensure_idle().is_err());
+      });
+      assert!(value.check_com_input_state().is_err());
+      assert_eq!(fired.load(Ordering::SeqCst), 1);
+      assert!(value.is_released());
+    }
+
+    // 2. check_com_input_state_opt via ComApartmentBinding::ensure_idle_opt (identity_error).
+    {
+      let value = Rc::new(make_failing_value());
+      value.set_input_bindings(None);
+      let fired = Rc::new(AtomicUsize::new(0));
+      let v_hook = value.clone();
+      let f_hook = fired.clone();
+      set_test_error_projection_hook(move || {
+        f_hook.fetch_add(1, Ordering::SeqCst);
+        v_hook.release().unwrap();
+      });
+      assert!(value.check_com_input_state().is_err());
+      assert_eq!(fired.load(Ordering::SeqCst), 1);
+      assert!(value.is_released());
+    }
+
+    // 3. com_context_opt via ComApartmentBinding::ensure_identity_opt.
+    {
+      let value = Rc::new(make_failing_value());
+      let fired = Rc::new(AtomicUsize::new(0));
+      let v_hook = value.clone();
+      let f_hook = fired.clone();
+      set_test_error_projection_hook(move || {
+        f_hook.fetch_add(1, Ordering::SeqCst);
+        v_hook.release().unwrap();
+      });
+      assert!(value.com_context().is_err());
+      assert_eq!(fired.load(Ordering::SeqCst), 1);
+      assert!(value.is_released());
+    }
+
+    // 4. existing_com_context_opt via ComApartmentBinding::ensure_identity_opt.
+    {
+      let value = Rc::new(make_failing_value());
+      let fired = Rc::new(AtomicUsize::new(0));
+      let v_hook = value.clone();
+      let f_hook = fired.clone();
+      set_test_error_projection_hook(move || {
+        f_hook.fetch_add(1, Ordering::SeqCst);
+        v_hook.release().unwrap();
+      });
+      assert!(value.ensure_tracked_com_idle().is_err());
+      assert_eq!(fired.load(Ordering::SeqCst), 1);
+      assert!(value.is_released());
+    }
   }
 }
