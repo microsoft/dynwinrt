@@ -42,8 +42,7 @@ pub fn winrt_implementation_test_delegate_result(
   foreign_thread: Option<bool>,
 ) -> napi::Result<WinRtImplementationTestDelegateCall> {
   let object = value
-    .winrt()
-    .as_object()
+    .winrt_as_object()
     .ok_or_else(|| napi::Error::from_reason("Expected a delegate"))?;
   let mut pointer = std::ptr::null_mut();
   unsafe {
@@ -99,12 +98,11 @@ pub fn winrt_implementation_test_stats() -> WinRtImplementationTestStats {
 #[napi]
 pub fn winrt_implementation_test_retain(value: &DynWinRTValue) -> napi::Result<()> {
   value
-    .winrt()
-    .as_object()
+    .winrt_as_object()
     .ok_or_else(|| napi::Error::from_reason("Expected an object"))?
     .cast::<IStringable>()
     .map_err(|error| napi::Error::from_reason(error.message()))?;
-  let previous = RETAINED.lock().unwrap().replace(value.winrt().clone());
+  let previous = RETAINED.lock().unwrap().replace(value.clone_winrt());
   drop(previous);
   Ok(())
 }
@@ -237,8 +235,7 @@ pub fn winrt_implementation_test_background_instance() -> napi::Result<DynWinRTV
 #[napi]
 pub fn winrt_implementation_test_background_progress(value: &DynWinRTValue) -> napi::Result<u32> {
   value
-    .winrt()
-    .as_object()
+    .winrt_as_object()
     .ok_or_else(|| napi::Error::from_reason("Expected an object"))?
     .cast::<IBackgroundTaskInstance>()
     .and_then(|instance| instance.Progress())
@@ -260,8 +257,7 @@ pub fn winrt_implementation_test_invoke_async_handler_foreign(
   use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
   let object = handler
-    .winrt()
-    .as_object()
+    .winrt_as_object()
     .ok_or_else(|| napi::Error::from_reason("Expected a WinRT completion handler object"))?;
   let mut agile = std::ptr::null_mut();
   unsafe { object.query(&windows_core::imp::IAgileObject::IID, &mut agile) }

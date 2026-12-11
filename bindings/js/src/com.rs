@@ -141,7 +141,7 @@ fn parse_clsid(clsid: &str) -> napi::Result<windows::core::GUID> {
 }
 
 fn callback_string_pointer(value: &DynWinRTValue) -> napi::Result<*const std::ffi::c_void> {
-  match value.winrt() {
+  match &*value.winrt() {
     dynwinrt::WinRTValue::RawPtr(value) => Ok(value.cast_const()),
     dynwinrt::WinRTValue::Null => Ok(std::ptr::null()),
     _ => Err(napi::Error::from_reason(
@@ -517,7 +517,7 @@ fn create_com_object_core(
   }
   .map_err(|error| com_error_in(env, error))?;
 
-  let mut value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(object));
+  let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(object));
   if let Err(error) = value.bind_current_com_apartment_in(env) {
     control.disconnect();
     return Err(error);
@@ -588,7 +588,7 @@ impl DynComSink {
       .as_ref()
       .ok_or_else(|| napi::Error::from_reason("COM sink handle has been released or disposed"))?
       .clone();
-    let mut value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(object));
+    let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(object));
     value.bind_current_com_apartment_in(env)?;
     value.set_com_sink_control(Some(self.control.clone()));
     Ok(value)
@@ -641,7 +641,7 @@ fn bind_com_result(
   env: Option<Env>,
   result: dynwinrt::Result<dynwinrt::WinRTValue>,
 ) -> napi::Result<DynWinRTValue> {
-  let mut value = result
+  let value = result
     .map(DynWinRTValue::new)
     .map_err(|error| com_error_opt(env, error))?;
   match env {
@@ -694,15 +694,15 @@ fn set_error_info_impl(env: Option<Env>, value: Option<&DynWinRTValue>) -> napi:
   if let Some(value) = value {
     value.ensure_existing_com_apartment()?;
   }
-  dynwinrt::com::set_error_info(value.map(|value| value.winrt()))
-    .map_err(|error| com_error_opt(env, error))
+  let cloned = value.map(DynWinRTValue::clone_winrt);
+  dynwinrt::com::set_error_info(cloned.as_ref()).map_err(|error| com_error_opt(env, error))
 }
 
 fn get_error_info_impl(env: Option<Env>) -> napi::Result<Option<DynWinRTValue>> {
   dynwinrt::com::get_error_info()
     .map_err(|error| com_error_opt(env, error))?
     .map(|value| {
-      let mut value = DynWinRTValue::new(value);
+      let value = DynWinRTValue::new(value);
       match env {
         Some(env) => value.bind_current_com_apartment_in(env)?,
         None => value.bind_current_com_apartment()?,
@@ -720,9 +720,10 @@ pub(super) fn try_cast_impl(
   const E_NOINTERFACE: windows::core::HRESULT = windows::core::HRESULT(0x80004002u32 as i32);
 
   value.ensure_existing_com_apartment()?;
-  match value.winrt().cast(&iid.0) {
+  let cloned = value.clone_winrt();
+  match cloned.cast(&iid.0) {
     Ok(value) => {
-      let mut value = DynWinRTValue::new(value);
+      let value = DynWinRTValue::new(value);
       match env {
         Some(env) => value.bind_current_com_apartment_in(env)?,
         None => value.bind_current_com_apartment()?,
@@ -750,7 +751,7 @@ fn apartment_bound_com_object_opt(
   env: Option<Env>,
   value: IUnknown,
 ) -> napi::Result<DynWinRTValue> {
-  let mut value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(value));
+  let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(value));
   match env {
     Some(env) => value.bind_current_com_apartment_in(env)?,
     None => value.bind_current_com_apartment()?,
@@ -912,14 +913,13 @@ fn com_buffer(env: Env, value: Unknown) -> napi::Result<DynWinRTValue> {
 
 fn take_array_bytes(
   env: Option<Env>,
-  value: &mut DynWinRTValue,
+  value: &DynWinRTValue,
   width: usize,
 ) -> napi::Result<Vec<u8>> {
-  let buffer = value
-    .com_buffer()
-    .ok_or_else(|| napi::Error::from_reason("Value is not an owned COM array result"))?;
-  let bytes = buffer
-    .snapshot_bytes()
+  let bytes = value
+    .inspect_com_buffer("Value is not an owned COM array result", |buffer| {
+      buffer.snapshot_bytes()
+    })?
     .map_err(|error| com_error_opt(env, error))?
     .ok_or_else(|| napi::Error::from_reason("Borrowed COM arrays cannot be consumed"))?;
   if width == 0 || bytes.len() % width != 0 {
@@ -1260,7 +1260,7 @@ fn handle_value(value: Unknown) -> napi::Result<BigInt> {
 
 fn adopt_com_pointer(
   env: Env,
-  value: &mut DynWinRTValue,
+  value: &DynWinRTValue,
   iid: Option<&WinGUID>,
 ) -> napi::Result<DynWinRTValue> {
   value.ensure_existing_com_apartment()?;
@@ -1277,7 +1277,7 @@ fn adopt_com_pointer(
       .cast(&iid.0)
       .map(DynWinRTValue::new)
       .map_err(|error| com_error_in(env, error))
-      .and_then(|mut value| {
+      .and_then(|value| {
         value.bind_current_com_apartment_in(env)?;
         if binding.is_some() {
           value.set_com_binding(binding);
@@ -1285,7 +1285,7 @@ fn adopt_com_pointer(
         Ok(value)
       }),
     None => {
-      let mut value = DynWinRTValue::new(adopted);
+      let value = DynWinRTValue::new(adopted);
       value.bind_current_com_apartment_in(env)?;
       if binding.is_some() {
         value.set_com_binding(binding);
@@ -1300,7 +1300,8 @@ fn project_winrt_async(
   value: &DynWinRTValue,
   async_type: &DynWinRTType,
 ) -> napi::Result<DynWinRTValue> {
-  dynwinrt::com::project_winrt_async(value.winrt(), async_type.type_handle())
+  let cloned = value.clone_winrt();
+  dynwinrt::com::project_winrt_async(&cloned, async_type.type_handle())
     .map(DynWinRTValue::new)
     .map_err(|error| com_error_in(env, error))
 }
@@ -1315,13 +1316,14 @@ fn explicit_raw_com_pointer(
       "{operation}(): Buffer and Uint8Array backing addresses are not accepted; pass explicit numeric pointer bits",
     )));
   }
-  match value.winrt() {
+  let ptr = match &*value.winrt() {
     dynwinrt::WinRTValue::RawPtr(ptr) => Ok(*ptr),
     dynwinrt::WinRTValue::Null => Ok(std::ptr::null_mut()),
     _ => Err(napi::Error::from_reason(format!(
       "{operation}(): expected bigint, number, null, or undefined",
     ))),
-  }
+  };
+  ptr
 }
 
 fn unsafe_adopt_owned_com_pointer(
@@ -1345,7 +1347,7 @@ fn adopt_owned_com_pointer_bits(
     .cast(&iid.0)
     .map(DynWinRTValue::new)
     .map_err(|error| com_error_opt(env, error))
-    .and_then(|mut value| {
+    .and_then(|value| {
       match env {
         Some(env) => value.bind_current_com_apartment_in(env)?,
         None => value.bind_current_com_apartment()?,
@@ -1377,7 +1379,7 @@ fn borrow_com_pointer_bits(
     .cast(&iid.0)
     .map(DynWinRTValue::new)
     .map_err(|error| com_error_opt(env, error))
-    .and_then(|mut value| {
+    .and_then(|value| {
       match env {
         Some(env) => value.bind_current_com_apartment_in(env)?,
         None => value.bind_current_com_apartment()?,
@@ -1386,7 +1388,7 @@ fn borrow_com_pointer_bits(
     })
 }
 
-fn adopt_co_task_mem_pointer(value: &mut DynWinRTValue) -> napi::Result<DynWinRTValue> {
+fn adopt_co_task_mem_pointer(value: &DynWinRTValue) -> napi::Result<DynWinRTValue> {
   let ptr = take_native_output_pointer(
     value,
     PointerProvenance::CoTaskMemOutput,
@@ -1403,7 +1405,7 @@ fn adopt_co_task_mem_pointer(value: &mut DynWinRTValue) -> napi::Result<DynWinRT
 
 fn as_pointer_bigint(value: &DynWinRTValue) -> napi::Result<BigInt> {
   validate_pointer_owner(value)?;
-  let bits = match value.winrt() {
+  let bits = match &*value.winrt() {
     dynwinrt::WinRTValue::Object(_) => {
       return Err(napi::Error::from_reason(
         "Managed COM objects cannot be exported as raw pointer addresses",
@@ -1420,7 +1422,7 @@ fn as_pointer_bigint(value: &DynWinRTValue) -> napi::Result<BigInt> {
   Ok(BigInt::from(bits as u64))
 }
 
-fn take_co_task_mem_wide_string(value: &mut DynWinRTValue) -> napi::Result<String> {
+fn take_co_task_mem_wide_string(value: &DynWinRTValue) -> napi::Result<String> {
   let ptr = take_native_output_pointer(value, PointerProvenance::CoTaskMemOutput, "wide-string")?;
   if ptr.is_null() {
     return Ok(String::new());
@@ -1431,7 +1433,7 @@ fn take_co_task_mem_wide_string(value: &mut DynWinRTValue) -> napi::Result<Strin
   result
 }
 
-fn take_co_task_mem_ansi_string(value: &mut DynWinRTValue) -> napi::Result<String> {
+fn take_co_task_mem_ansi_string(value: &DynWinRTValue) -> napi::Result<String> {
   let ptr = take_native_output_pointer(value, PointerProvenance::CoTaskMemOutput, "ANSI-string")?;
   if ptr.is_null() {
     return Ok(String::new());
@@ -1442,7 +1444,7 @@ fn take_co_task_mem_ansi_string(value: &mut DynWinRTValue) -> napi::Result<Strin
   result
 }
 
-fn take_bstr(value: &mut DynWinRTValue) -> napi::Result<String> {
+fn take_bstr(value: &DynWinRTValue) -> napi::Result<String> {
   let ptr = take_native_output_pointer(value, PointerProvenance::BstrOutput, "BSTR")?;
   if ptr.is_null() {
     return Ok(String::new());
@@ -1452,7 +1454,7 @@ fn take_bstr(value: &mut DynWinRTValue) -> napi::Result<String> {
 }
 
 fn take_owned_handle(
-  value: &mut DynWinRTValue,
+  value: &DynWinRTValue,
   cleanup: dynwinrt::com::OwnedHandleCleanup,
   description: &str,
 ) -> napi::Result<DynComOwnedHandle> {
@@ -1502,13 +1504,9 @@ impl ComInputGuard {
     Ok(Self {
       pins: args
         .iter()
-        .filter_map(|arg| arg.input_bindings())
-        .map(super::com_input::InputBindings::pin)
+        .filter_map(|arg| arg.pin_input_bindings())
         .collect::<napi::Result<Vec<_>>>()?,
-      bindings: args
-        .iter()
-        .filter_map(|arg| arg.com_binding().cloned())
-        .collect(),
+      bindings: args.iter().filter_map(|arg| arg.com_binding()).collect(),
     })
   }
 
@@ -1573,10 +1571,11 @@ fn with_com_invocation_args_guarded<T>(
 }
 
 pub(super) fn take_native_output_pointer(
-  value: &mut DynWinRTValue,
+  value: &DynWinRTValue,
   expected: PointerProvenance,
   description: &str,
 ) -> napi::Result<*mut std::ffi::c_void> {
+  value.ensure_not_actively_borrowed()?;
   if value.has_pointer_owner() {
     return Err(napi::Error::from_reason(format!(
       "Cannot consume an owner-backed {description} pointer"
@@ -1588,7 +1587,7 @@ pub(super) fn take_native_output_pointer(
       value.pointer_provenance(), expected
     )));
   }
-  match std::mem::replace(value.winrt_mut(), dynwinrt::WinRTValue::Null) {
+  match value.replace_winrt(dynwinrt::WinRTValue::Null)? {
     dynwinrt::WinRTValue::RawPtr(ptr) => {
       value.clear_pointer_provenance();
       Ok(ptr)
@@ -1598,7 +1597,7 @@ pub(super) fn take_native_output_pointer(
       Ok(std::ptr::null_mut())
     }
     other => {
-      *value.winrt_mut() = other;
+      let _ = value.replace_winrt(other);
       Err(napi::Error::from_reason(format!(
         "Expected a {description} raw pointer"
       )))
@@ -2054,8 +2053,7 @@ fn optional_com_object(
     .map(|value| {
       value.admit_com_input()?;
       value
-        .winrt()
-        .as_object()
+        .winrt_as_object()
         .ok_or_else(|| napi::Error::from_reason(format!("{name} requires a COM object or null")))
     })
     .transpose()
@@ -2524,8 +2522,7 @@ impl DynComMethodHandle {
       }
       let receiver_guard = ComInputGuard::pin(env, &[obj])?;
       let view = obj
-        .winrt()
-        .as_object()
+        .winrt_as_object()
         .ok_or_else(|| napi::Error::from_reason("COM invocation requires a live object"))?;
       receiver_guard.check(env)?;
       return with_com_invocation_args_guarded(env, &args, |args, check| {
@@ -2551,10 +2548,8 @@ impl DynComMethodHandle {
       None => obj.com_context_opt_for_test()?,
     };
     let view = obj
-      .winrt()
-      .as_object()
-      .ok_or_else(|| napi::Error::from_reason("COM invocation requires a live object"))?
-      .clone();
+      .winrt_as_object()
+      .ok_or_else(|| napi::Error::from_reason("COM invocation requires a live object"))?;
     with_com_invocation_args_guarded(env, &args, |args, check| {
       let result = unsafe {
         dynwinrt::com::borrowed::invoke_managed_guarded(&self.0, &context, &view, args, check)
@@ -2564,7 +2559,7 @@ impl DynComMethodHandle {
         .values
         .into_iter()
         .map(|(value, kind)| {
-          let mut value = DynWinRTValue::from_com_value(value, kind);
+          let value = DynWinRTValue::from_com_value(value, kind);
           if let Some(context) = result.output_context.as_ref() {
             value.retain_com_context(context.clone())?;
           }
@@ -2600,8 +2595,7 @@ impl DynComMethodHandle {
     obj.ensure_tracked_com_idle_in(env)?;
     let receiver_guard = ComInputGuard::pin(Some(env), &[obj])?;
     let view = obj
-      .winrt()
-      .as_object()
+      .winrt_as_object()
       .ok_or_else(|| napi::Error::from_reason("getString() requires a COM object"))?;
     receiver_guard.check(Some(env))?;
     unsafe { self.0.call_getter_hstring(view.as_raw()) }
@@ -2640,8 +2634,7 @@ impl DynComMethodHandle {
     obj.ensure_tracked_com_idle_in(env)?;
     let receiver_guard = ComInputGuard::pin(Some(env), &[obj])?;
     let view = obj
-      .winrt()
-      .as_object()
+      .winrt_as_object()
       .ok_or_else(|| napi::Error::from_reason("invokeDispatch() requires a COM object"))?;
     receiver_guard.check(Some(env))?;
     with_com_invocation_args_guarded(Some(env), &args, |args, check| {
@@ -2721,8 +2714,7 @@ impl DynComRaw {
     }
     let receiver_guard = ComInputGuard::pin(env, &[obj])?;
     let view = obj
-      .winrt()
-      .as_object()
+      .winrt_as_object()
       .ok_or_else(|| napi::Error::from_reason("invokeAllTracked() requires a COM object"))?;
     receiver_guard.check(env)?;
     with_com_invocation_args_guarded(env, &args, |args, check| {
@@ -4064,8 +4056,7 @@ fn malloc_allocator(
 ) -> napi::Result<windows::Win32::System::Com::IMalloc> {
   value.ensure_existing_com_apartment()?;
   value
-    .winrt()
-    .as_object()
+    .winrt_as_object()
     .ok_or_else(|| napi::Error::from_reason("IMalloc operation requires a COM object"))?
     .cast()
     .map_err(|error| com_windows_error_opt(env, error))
@@ -4075,7 +4066,8 @@ fn malloc_pointer_value(pointer: *mut std::ffi::c_void) -> DynWinRTValue {
   DynWinRTValue::with_borrowed_pointer(dynwinrt::WinRTValue::RawPtr(pointer))
 }
 
-fn take_malloc_return_pointer(value: &mut DynWinRTValue) -> napi::Result<*mut std::ffi::c_void> {
+fn take_malloc_return_pointer(value: &DynWinRTValue) -> napi::Result<*mut std::ffi::c_void> {
+  value.ensure_not_actively_borrowed()?;
   if value.has_pointer_owner()
     || value.pointer_provenance() != PointerProvenance::UnclassifiedOutput
   {
@@ -4083,7 +4075,7 @@ fn take_malloc_return_pointer(value: &mut DynWinRTValue) -> napi::Result<*mut st
       "IMalloc allocation requires an unowned direct pointer return",
     ));
   }
-  match std::mem::replace(value.winrt_mut(), dynwinrt::WinRTValue::Null) {
+  match value.replace_winrt(dynwinrt::WinRTValue::Null)? {
     dynwinrt::WinRTValue::RawPtr(pointer) => {
       value.clear_pointer_provenance();
       Ok(pointer)
@@ -4093,7 +4085,7 @@ fn take_malloc_return_pointer(value: &mut DynWinRTValue) -> napi::Result<*mut st
       Ok(std::ptr::null_mut())
     }
     other => {
-      *value.winrt_mut() = other;
+      let _ = value.replace_winrt(other);
       Err(napi::Error::from_reason(
         "IMalloc allocation result is not a native pointer",
       ))
@@ -4135,7 +4127,7 @@ fn take_malloc_allocation_pointer(
 fn take_malloc_allocation(
   env: Env,
   allocator: &DynWinRTValue,
-  value: &mut DynWinRTValue,
+  value: &DynWinRTValue,
 ) -> napi::Result<Option<DynComAllocation>> {
   let allocator = malloc_allocator(Some(env), allocator)?;
   let pointer = take_malloc_return_pointer(value)?;
@@ -4147,7 +4139,7 @@ fn finish_malloc_reallocation(
   allocator: &DynWinRTValue,
   allocation: Option<&mut DynComAllocation>,
   size: BigInt,
-  value: &mut DynWinRTValue,
+  value: &DynWinRTValue,
 ) -> napi::Result<Option<DynComAllocation>> {
   let allocator = malloc_allocator(Some(env), allocator)?;
   if let Some(allocation) = allocation.as_deref() {
@@ -5642,7 +5634,7 @@ impl DynCom {
     callback: Function<'static, Vec<DynWinRTValue>, ()>,
   ) -> napi::Result<ClassInstance<'env, DynComSink>> {
     let (value, control, id) = create_com_object_core(*env, vec![interface], callback, false)?;
-    let object = value.winrt().as_object();
+    let object = value.winrt_as_object();
     let sink = DynComSink {
       env_key: env.raw() as usize,
       id,
@@ -5675,7 +5667,7 @@ impl DynCom {
     callback: Function<'static, Vec<DynWinRTValue>, ()>,
   ) -> napi::Result<ClassInstance<'env, DynComSink>> {
     let (value, control, id) = create_com_object_core(*env, interfaces, callback, true)?;
-    let object = value.winrt().as_object();
+    let object = value.winrt_as_object();
     let sink = DynComSink {
       env_key: env.raw() as usize,
       id,
@@ -6238,7 +6230,7 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn bind_com_object(env: Env, value: &mut DynWinRTValue) -> napi::Result<()> {
+  pub fn bind_com_object(env: Env, value: &DynWinRTValue) -> napi::Result<()> {
     value.bind_current_com_apartment_in(env)
   }
 
@@ -6286,7 +6278,7 @@ impl DynCom {
   pub fn take_malloc_allocation(
     env: Env,
     allocator: &DynWinRTValue,
-    value: &mut DynWinRTValue,
+    value: &DynWinRTValue,
   ) -> napi::Result<Option<DynComAllocation>> {
     self::take_malloc_allocation(env, allocator, value)
   }
@@ -6297,7 +6289,7 @@ impl DynCom {
     allocator: &DynWinRTValue,
     allocation: Option<&mut DynComAllocation>,
     size: BigInt,
-    value: &mut DynWinRTValue,
+    value: &DynWinRTValue,
   ) -> napi::Result<Option<DynComAllocation>> {
     self::finish_malloc_reallocation(env, allocator, allocation, size, value)
   }
@@ -6353,7 +6345,7 @@ impl DynCom {
 
   #[napi]
   pub fn is_null_native_struct_pointer(value: &DynWinRTValue) -> bool {
-    value.native_struct().is_none() && value.winrt().is_null_object()
+    !value.has_native_struct() && value.winrt().is_null_object()
   }
 
   #[napi]
@@ -6404,8 +6396,7 @@ impl DynCom {
       .into_iter()
       .map(|value| {
         value
-          .winrt()
-          .as_object()
+          .winrt_as_object()
           .ok_or_else(|| napi::Error::from_reason("COM interface arrays require managed objects"))
       })
       .collect::<napi::Result<Vec<_>>>()?;
@@ -6488,7 +6479,7 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_buffer(env: Env, value: &mut DynWinRTValue) -> napi::Result<Buffer> {
+  pub fn take_buffer(env: Env, value: &DynWinRTValue) -> napi::Result<Buffer> {
     let buffer = value
       .take_com_buffer()
       .ok_or_else(|| napi::Error::from_reason("Value is not an owned COM buffer result"))?;
@@ -6500,7 +6491,7 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_i8_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<i8>> {
+  pub fn take_i8_array(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<i8>> {
     Ok(
       take_array_bytes(Some(env), value, 1)?
         .into_iter()
@@ -6510,12 +6501,12 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_u8_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<u8>> {
+  pub fn take_u8_array(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<u8>> {
     take_array_bytes(Some(env), value, 1)
   }
 
   #[napi]
-  pub fn take_i16_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<i16>> {
+  pub fn take_i16_array(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<i16>> {
     Ok(
       take_array_bytes(Some(env), value, 2)?
         .chunks_exact(2)
@@ -6525,7 +6516,7 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_u16_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<u16>> {
+  pub fn take_u16_array(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<u16>> {
     Ok(
       take_array_bytes(Some(env), value, 2)?
         .chunks_exact(2)
@@ -6535,7 +6526,7 @@ impl DynCom {
   }
 
   #[napi(js_name = "takeI32Array")]
-  pub fn take_i32_array_js(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<i32>> {
+  pub fn take_i32_array_js(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<i32>> {
     Ok(
       take_array_bytes(Some(env), value, 4)?
         .chunks_exact(4)
@@ -6545,7 +6536,7 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_u32_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<u32>> {
+  pub fn take_u32_array(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<u32>> {
     Ok(
       take_array_bytes(Some(env), value, 4)?
         .chunks_exact(4)
@@ -6555,7 +6546,7 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_i64_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<BigInt>> {
+  pub fn take_i64_array(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<BigInt>> {
     Ok(
       take_array_bytes(Some(env), value, 8)?
         .chunks_exact(8)
@@ -6565,7 +6556,7 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_u64_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<BigInt>> {
+  pub fn take_u64_array(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<BigInt>> {
     Ok(
       take_array_bytes(Some(env), value, 8)?
         .chunks_exact(8)
@@ -6575,7 +6566,7 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_f32_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<f64>> {
+  pub fn take_f32_array(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<f64>> {
     Ok(
       take_array_bytes(Some(env), value, 4)?
         .chunks_exact(4)
@@ -6585,7 +6576,7 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_f64_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<f64>> {
+  pub fn take_f64_array(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<f64>> {
     Ok(
       take_array_bytes(Some(env), value, 8)?
         .chunks_exact(8)
@@ -6595,7 +6586,7 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_bool_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<bool>> {
+  pub fn take_bool_array(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<bool>> {
     Ok(
       take_array_bytes(Some(env), value, 1)?
         .into_iter()
@@ -6605,7 +6596,7 @@ impl DynCom {
   }
 
   #[napi(js_name = "takeGuidArray")]
-  pub fn take_guid_array_js(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<String>> {
+  pub fn take_guid_array_js(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<String>> {
     Ok(
       take_array_bytes(Some(env), value, std::mem::size_of::<windows::core::GUID>())?
         .chunks_exact(std::mem::size_of::<windows::core::GUID>())
@@ -6621,7 +6612,7 @@ impl DynCom {
   #[napi]
   pub fn take_native_struct_array(
     env: Env,
-    value: &mut DynWinRTValue,
+    value: &DynWinRTValue,
     descriptor: String,
   ) -> napi::Result<Vec<DynComNativeStruct>> {
     let layout = native_struct_layout(&descriptor)?;
@@ -6637,7 +6628,7 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_com_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<DynWinRTValue>> {
+  pub fn take_com_array(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<DynWinRTValue>> {
     value.admit_com_input_in(env)?;
     value
       .take_com_buffer()
@@ -6655,7 +6646,7 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_bstr_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<String>> {
+  pub fn take_bstr_array(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<String>> {
     value
       .take_com_buffer()
       .ok_or_else(|| napi::Error::from_reason("Value is not an owned BSTR array result"))?
@@ -6666,16 +6657,13 @@ impl DynCom {
   #[napi]
   pub fn take_co_task_mem_wide_string_array(
     env: Env,
-    value: &mut DynWinRTValue,
+    value: &DynWinRTValue,
   ) -> napi::Result<Vec<String>> {
     Self::take_bstr_array(env, value)
   }
 
   #[napi]
-  pub fn take_variant_array(
-    env: Env,
-    value: &mut DynWinRTValue,
-  ) -> napi::Result<Vec<DynComVariant>> {
+  pub fn take_variant_array(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<DynComVariant>> {
     value.admit_com_input_in(env)?;
     value
       .take_com_buffer()
@@ -6686,7 +6674,7 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_win32_bool_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<bool>> {
+  pub fn take_win32_bool_array(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<bool>> {
     Ok(
       take_array_bytes(Some(env), value, 4)?
         .chunks_exact(4)
@@ -6696,7 +6684,7 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_isize_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<BigInt>> {
+  pub fn take_isize_array(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<BigInt>> {
     #[cfg(target_pointer_width = "64")]
     {
       Self::take_i64_array(env, value)
@@ -6713,7 +6701,7 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_usize_array(env: Env, value: &mut DynWinRTValue) -> napi::Result<Vec<BigInt>> {
+  pub fn take_usize_array(env: Env, value: &DynWinRTValue) -> napi::Result<Vec<BigInt>> {
     #[cfg(target_pointer_width = "64")]
     {
       Self::take_u64_array(env, value)
@@ -6731,10 +6719,9 @@ impl DynCom {
 
   #[napi]
   pub fn buffer_count(value: &DynWinRTValue) -> napi::Result<BigInt> {
-    value
-      .com_buffer()
-      .map(|buffer| BigInt::from(buffer.count() as u64))
-      .ok_or_else(|| napi::Error::from_reason("Value is not a COM buffer result"))
+    value.inspect_com_buffer("Value is not a COM buffer result", |buffer| {
+      BigInt::from(buffer.count() as u64)
+    })
   }
 
   #[napi]
@@ -6743,15 +6730,7 @@ impl DynCom {
     value: &DynWinRTValue,
     element_type: &DynComType,
   ) -> napi::Result<BigInt> {
-    value
-      .com_buffer()
-      .ok_or_else(|| napi::Error::from_reason("Value is not a COM buffer"))
-      .and_then(|buffer| {
-        buffer
-          .element_count(&element_type.0)
-          .map(|count| BigInt::from(count as u64))
-          .map_err(|error| com_error_in(env, error))
-      })
+    Self::buffer_element_count_impl(Some(env), value, element_type)
   }
 
   #[napi]
@@ -6809,20 +6788,17 @@ impl DynCom {
     value: &DynWinRTValue,
   ) -> napi::Result<DynComNativeStruct> {
     let expected = native_struct_layout(&descriptor)?;
-    let value = value
-      .native_struct()
-      .ok_or_else(|| napi::Error::from_reason("Value is not a native COM struct"))?;
-    if value.layout() != &expected {
-      return Err(napi::Error::from_reason(format!(
-        "Native struct type mismatch: expected `{}`, received `{}`",
-        expected.name(),
-        value.layout().name()
-      )));
-    }
-    Ok(DynComNativeStruct {
-      descriptor,
-      bytes: value.bytes().to_vec(),
-    })
+    let bytes = value.with_native_struct("Value is not a native COM struct", |value| {
+      if value.layout() != &expected {
+        return Err(napi::Error::from_reason(format!(
+          "Native struct type mismatch: expected `{}`, received `{}`",
+          expected.name(),
+          value.layout().name()
+        )));
+      }
+      Ok(value.bytes().to_vec())
+    })??;
+    Ok(DynComNativeStruct { descriptor, bytes })
   }
 
   #[napi(js_name = "createNativeUnion")]
@@ -6919,98 +6895,92 @@ impl DynCom {
   }
 
   #[napi(js_name = "takeVariant")]
-  pub fn take_variant_js(env: Env, value: &mut DynWinRTValue) -> napi::Result<DynComVariant> {
+  pub fn take_variant_js(env: Env, value: &DynWinRTValue) -> napi::Result<DynComVariant> {
     Self::take_variant_impl(Some(env), value)
   }
 
   #[napi(js_name = "takeSafeArray")]
-  pub fn take_safe_array_js(env: Env, value: &mut DynWinRTValue) -> napi::Result<DynComSafeArray> {
+  pub fn take_safe_array_js(env: Env, value: &DynWinRTValue) -> napi::Result<DynComSafeArray> {
     Self::take_safe_array_impl(Some(env), value)
   }
 
   #[napi]
   pub fn take_nullable_safe_array(
     env: Env,
-    value: &mut DynWinRTValue,
+    value: &DynWinRTValue,
   ) -> napi::Result<Option<DynComSafeArray>> {
-    if value.automation().is_none() && value.winrt().is_null_object() {
+    if !value.has_automation() && value.winrt().is_null_object() {
       return Ok(None);
     }
     Self::take_safe_array_js(env, value).map(Some)
   }
 
   #[napi]
-  pub fn take_prop_variant(value: &mut DynWinRTValue) -> napi::Result<DynComPropVariant> {
-    let result = value
-      .automation_mut()
-      .ok_or_else(|| napi::Error::from_reason("Value is not a COM PROPVARIANT"))?
-      .take_prop_variant()?;
-    value.clear_automation();
+  pub fn take_prop_variant(value: &DynWinRTValue) -> napi::Result<DynComPropVariant> {
+    let result = value.take_automation_with(
+      "Value is not a COM PROPVARIANT",
+      crate::com_value::AutomationValue::take_prop_variant,
+    )?;
     Ok(DynComPropVariant::new(result))
   }
 
   #[napi]
-  pub fn take_excep_info(value: &mut DynWinRTValue) -> napi::Result<DynComExcepInfo> {
-    let result = value
-      .automation_mut()
-      .ok_or_else(|| napi::Error::from_reason("Value is not COM EXCEPINFO"))?
-      .take_excep_info()?;
-    value.clear_automation();
+  pub fn take_excep_info(value: &DynWinRTValue) -> napi::Result<DynComExcepInfo> {
+    let result = value.take_automation_with(
+      "Value is not COM EXCEPINFO",
+      crate::com_value::AutomationValue::take_excep_info,
+    )?;
     Ok(DynComExcepInfo::new(result))
   }
 
   #[napi]
-  pub fn take_stat_stg(value: &mut DynWinRTValue) -> napi::Result<DynComStatStg> {
-    let result = value
-      .automation_mut()
-      .ok_or_else(|| napi::Error::from_reason("Value is not COM STATSTG"))?
-      .take_stat_stg()?;
-    value.clear_automation();
+  pub fn take_stat_stg(value: &DynWinRTValue) -> napi::Result<DynComStatStg> {
+    let result = value.take_automation_with(
+      "Value is not COM STATSTG",
+      crate::com_value::AutomationValue::take_stat_stg,
+    )?;
     Ok(DynComStatStg::new(result))
   }
 
   #[napi]
-  pub fn take_format_etc(value: &mut DynWinRTValue) -> napi::Result<DynComFormatEtc> {
-    let result = value
-      .automation_mut()
-      .ok_or_else(|| napi::Error::from_reason("Value is not COM FORMATETC"))?
-      .take_format_etc()?;
-    value.clear_automation();
+  pub fn take_format_etc(value: &DynWinRTValue) -> napi::Result<DynComFormatEtc> {
+    let result = value.take_automation_with(
+      "Value is not COM FORMATETC",
+      crate::com_value::AutomationValue::take_format_etc,
+    )?;
     Ok(DynComFormatEtc { value: result })
   }
 
   #[napi]
-  pub fn take_stg_medium(value: &mut DynWinRTValue) -> napi::Result<DynComStgMedium> {
-    let result = value
-      .automation_mut()
-      .ok_or_else(|| napi::Error::from_reason("Value is not COM STGMEDIUM"))?
-      .take_stg_medium()?;
-    value.clear_automation();
+  pub fn take_stg_medium(value: &DynWinRTValue) -> napi::Result<DynComStgMedium> {
+    let result = value.take_automation_with(
+      "Value is not COM STGMEDIUM",
+      crate::com_value::AutomationValue::take_stg_medium,
+    )?;
     Ok(DynComStgMedium { value: result })
   }
 
   #[napi]
-  pub fn take_audio_format(value: &mut DynWinRTValue) -> napi::Result<DynComAudioFormat> {
-    let result = value
-      .automation_mut()
-      .ok_or_else(|| napi::Error::from_reason("Value is not a COM WAVEFORMATEX"))?
-      .take_audio_format()?;
-    value.clear_automation();
+  pub fn take_audio_format(value: &DynWinRTValue) -> napi::Result<DynComAudioFormat> {
+    let result = value.take_automation_with(
+      "Value is not a COM WAVEFORMATEX",
+      crate::com_value::AutomationValue::take_audio_format,
+    )?;
     Ok(DynComAudioFormat { value: result })
   }
 
   #[napi]
   pub fn take_nullable_audio_format(
-    value: &mut DynWinRTValue,
+    value: &DynWinRTValue,
   ) -> napi::Result<Option<DynComAudioFormat>> {
-    if value.automation().is_none() && value.winrt().is_null_object() {
+    if !value.has_automation() && value.winrt().is_null_object() {
       return Ok(None);
     }
     Self::take_audio_format(value).map(Some)
   }
 
   #[napi]
-  pub fn take_delete_object_handle(value: &mut DynWinRTValue) -> napi::Result<DynComOwnedHandle> {
+  pub fn take_delete_object_handle(value: &DynWinRTValue) -> napi::Result<DynComOwnedHandle> {
     take_owned_handle(
       value,
       dynwinrt::com::OwnedHandleCleanup::DeleteObject,
@@ -7049,7 +7019,7 @@ impl DynCom {
   #[napi]
   pub fn adopt_com_pointer(
     env: Env,
-    value: &mut DynWinRTValue,
+    value: &DynWinRTValue,
     iid: Option<&WinGUID>,
   ) -> napi::Result<DynWinRTValue> {
     self::adopt_com_pointer(env, value, iid)
@@ -7065,7 +7035,7 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn adopt_co_task_mem_pointer(value: &mut DynWinRTValue) -> napi::Result<DynWinRTValue> {
+  pub fn adopt_co_task_mem_pointer(value: &DynWinRTValue) -> napi::Result<DynWinRTValue> {
     self::adopt_co_task_mem_pointer(value)
   }
 
@@ -7095,23 +7065,23 @@ impl DynCom {
   }
 
   #[napi]
-  pub fn take_co_task_mem_wide_string(value: &mut DynWinRTValue) -> napi::Result<String> {
+  pub fn take_co_task_mem_wide_string(value: &DynWinRTValue) -> napi::Result<String> {
     self::take_co_task_mem_wide_string(value)
   }
 
   #[napi]
-  pub fn take_co_task_mem_ansi_string(value: &mut DynWinRTValue) -> napi::Result<String> {
+  pub fn take_co_task_mem_ansi_string(value: &DynWinRTValue) -> napi::Result<String> {
     self::take_co_task_mem_ansi_string(value)
   }
 
   #[napi]
-  pub fn take_bstr(value: &mut DynWinRTValue) -> napi::Result<String> {
+  pub fn take_bstr(value: &DynWinRTValue) -> napi::Result<String> {
     self::take_bstr(value)
   }
 
   #[napi]
   pub fn to_u32(value: &DynWinRTValue) -> napi::Result<u32> {
-    match value.winrt() {
+    match &*value.winrt() {
       dynwinrt::WinRTValue::U32(value) => Ok(*value),
       _ => Err(napi::Error::from_reason("Value is not a u32")),
     }
@@ -7119,7 +7089,7 @@ impl DynCom {
 
   #[napi]
   pub fn to_i64_bigint(value: &DynWinRTValue) -> napi::Result<BigInt> {
-    match value.winrt() {
+    match &*value.winrt() {
       dynwinrt::WinRTValue::I64(value) => Ok(BigInt::from(*value)),
       _ => Err(napi::Error::from_reason("Value is not an i64")),
     }
@@ -7127,7 +7097,7 @@ impl DynCom {
 
   #[napi]
   pub fn to_u64_bigint(value: &DynWinRTValue) -> napi::Result<BigInt> {
-    match value.winrt() {
+    match &*value.winrt() {
       dynwinrt::WinRTValue::U64(value) => Ok(BigInt::from(*value)),
       _ => Err(napi::Error::from_reason("Value is not a u64")),
     }
@@ -7136,12 +7106,12 @@ impl DynCom {
   #[napi]
   pub fn to_isize_bigint(value: &DynWinRTValue) -> napi::Result<BigInt> {
     #[cfg(target_pointer_width = "64")]
-    let result = match value.winrt() {
+    let result = match &*value.winrt() {
       dynwinrt::WinRTValue::I64(value) => Some(BigInt::from(*value)),
       _ => None,
     };
     #[cfg(target_pointer_width = "32")]
-    let result = match value.winrt() {
+    let result = match &*value.winrt() {
       dynwinrt::WinRTValue::I32(value) => Some(BigInt::from(i64::from(*value))),
       _ => None,
     };
@@ -7151,12 +7121,12 @@ impl DynCom {
   #[napi]
   pub fn to_usize_bigint(value: &DynWinRTValue) -> napi::Result<BigInt> {
     #[cfg(target_pointer_width = "64")]
-    let result = match value.winrt() {
+    let result = match &*value.winrt() {
       dynwinrt::WinRTValue::U64(value) => Some(BigInt::from(*value)),
       _ => None,
     };
     #[cfg(target_pointer_width = "32")]
-    let result = match value.winrt() {
+    let result = match &*value.winrt() {
       dynwinrt::WinRTValue::U32(value) => Some(BigInt::from(u64::from(*value))),
       _ => None,
     };
@@ -7257,13 +7227,25 @@ impl DynCom {
     Ok(DynComNativeUnion { descriptor, value })
   }
 
-  fn take_variant_impl(env: Option<Env>, value: &mut DynWinRTValue) -> napi::Result<DynComVariant> {
+  fn buffer_element_count_impl(
+    env: Option<Env>,
+    value: &DynWinRTValue,
+    element_type: &DynComType,
+  ) -> napi::Result<BigInt> {
+    value
+      .inspect_com_buffer("Value is not a COM buffer", |buffer| {
+        buffer.element_count(&element_type.0)
+      })?
+      .map(|count| BigInt::from(count as u64))
+      .map_err(|error| com_error_opt(env, error))
+  }
+
+  fn take_variant_impl(env: Option<Env>, value: &DynWinRTValue) -> napi::Result<DynComVariant> {
     value.admit_com_input_opt(env)?;
-    let result = value
-      .automation_mut()
-      .ok_or_else(|| napi::Error::from_reason("Value is not a COM VARIANT"))?
-      .take_variant()?;
-    value.clear_automation();
+    let result = value.take_automation_with(
+      "Value is not a COM VARIANT",
+      crate::com_value::AutomationValue::take_variant,
+    )?;
     let result = DynComVariant::new(result);
     value.set_input_bindings(None);
     Ok(result)
@@ -7271,14 +7253,13 @@ impl DynCom {
 
   fn take_safe_array_impl(
     env: Option<Env>,
-    value: &mut DynWinRTValue,
+    value: &DynWinRTValue,
   ) -> napi::Result<DynComSafeArray> {
     value.admit_com_input_opt(env)?;
-    let result = value
-      .automation_mut()
-      .ok_or_else(|| napi::Error::from_reason("Value is not a COM SAFEARRAY"))?
-      .take_safe_array()?;
-    value.clear_automation();
+    let result = value.take_automation_with(
+      "Value is not a COM SAFEARRAY",
+      crate::com_value::AutomationValue::take_safe_array,
+    )?;
     let result = DynComSafeArray::new(result);
     value.set_input_bindings(None);
     Ok(result)
@@ -7386,7 +7367,7 @@ impl DynCom {
   }
 
   #[cfg(test)]
-  fn take_i32_array(value: &mut DynWinRTValue) -> napi::Result<Vec<i32>> {
+  fn take_i32_array(value: &DynWinRTValue) -> napi::Result<Vec<i32>> {
     Ok(
       take_array_bytes(None, value, 4)?
         .chunks_exact(4)
@@ -7396,7 +7377,7 @@ impl DynCom {
   }
 
   #[cfg(test)]
-  fn take_guid_array(value: &mut DynWinRTValue) -> napi::Result<Vec<String>> {
+  fn take_guid_array(value: &DynWinRTValue) -> napi::Result<Vec<String>> {
     Ok(
       take_array_bytes(None, value, std::mem::size_of::<windows::core::GUID>())?
         .chunks_exact(std::mem::size_of::<windows::core::GUID>())
@@ -7410,7 +7391,7 @@ impl DynCom {
   }
 
   #[cfg(test)]
-  fn take_variant(value: &mut DynWinRTValue) -> napi::Result<DynComVariant> {
+  fn take_variant(value: &DynWinRTValue) -> napi::Result<DynComVariant> {
     Self::take_variant_impl(None, value)
   }
 
@@ -7421,8 +7402,7 @@ impl DynCom {
       .into_iter()
       .map(|value| {
         value
-          .winrt()
-          .as_object()
+          .winrt_as_object()
           .ok_or_else(|| napi::Error::from_reason("COM interface arrays require managed objects"))
       })
       .collect::<napi::Result<Vec<_>>>()?;
@@ -7453,7 +7433,7 @@ impl DynCom {
   }
 
   #[cfg(test)]
-  fn take_safe_array(value: &mut DynWinRTValue) -> napi::Result<DynComSafeArray> {
+  fn take_safe_array(value: &DynWinRTValue) -> napi::Result<DynComSafeArray> {
     Self::take_safe_array_impl(None, value)
   }
 }
@@ -8083,36 +8063,35 @@ mod tests {
       dynwinrt::com::PointerOutputKind::CoTaskMem,
     );
 
-    assert_eq!(take_co_task_mem_wide_string(&mut value).unwrap(), text);
-    assert!(matches!(value.winrt(), dynwinrt::WinRTValue::Null));
+    assert_eq!(take_co_task_mem_wide_string(&value).unwrap(), text);
+    assert!(matches!(&*value.winrt(), dynwinrt::WinRTValue::Null));
   }
 
   #[test]
   fn consuming_native_output_pointer_clears_source_value() {
     let ptr = 0x1234usize as *mut std::ffi::c_void;
-    let mut value = DynWinRTValue::from_com_result(
+    let value = DynWinRTValue::from_com_result(
       dynwinrt::WinRTValue::RawPtr(ptr),
       dynwinrt::com::PointerOutputKind::Com,
     );
 
     assert_eq!(
-      take_native_output_pointer(&mut value, PointerProvenance::ComOutput, "test").unwrap(),
+      take_native_output_pointer(&value, PointerProvenance::ComOutput, "test").unwrap(),
       ptr
     );
-    assert!(matches!(value.winrt(), dynwinrt::WinRTValue::Null));
-    assert!(take_native_output_pointer(&mut value, PointerProvenance::ComOutput, "test").is_err());
+    assert!(matches!(&*value.winrt(), dynwinrt::WinRTValue::Null));
+    assert!(take_native_output_pointer(&value, PointerProvenance::ComOutput, "test").is_err());
   }
 
   #[test]
   fn borrowed_pointer_cannot_be_adopted() {
     let ptr = 0x1234usize as *mut std::ffi::c_void;
-    let mut value = DynWinRTValue::with_borrowed_pointer(dynwinrt::WinRTValue::RawPtr(ptr));
+    let value = DynWinRTValue::with_borrowed_pointer(dynwinrt::WinRTValue::RawPtr(ptr));
 
-    let error =
-      take_native_output_pointer(&mut value, PointerProvenance::ComOutput, "COM interface")
-        .unwrap_err();
+    let error = take_native_output_pointer(&value, PointerProvenance::ComOutput, "COM interface")
+      .unwrap_err();
     assert!(error.reason.contains("Borrowed"));
-    assert!(matches!(value.winrt(), dynwinrt::WinRTValue::RawPtr(raw) if *raw == ptr));
+    assert!(matches!(&*value.winrt(), dynwinrt::WinRTValue::RawPtr(raw) if *raw == ptr));
   }
 
   #[test]
@@ -8197,27 +8176,25 @@ mod tests {
       as_pointer_bigint(&value).unwrap().get_u64(),
       (false, 0x1234, true)
     );
-    let error =
-      take_native_output_pointer(&mut value, PointerProvenance::ComOutput, "COM interface")
-        .unwrap_err();
+    let error = take_native_output_pointer(&value, PointerProvenance::ComOutput, "COM interface")
+      .unwrap_err();
     assert!(error.reason.contains("UnclassifiedOutput"));
-    assert!(matches!(value.winrt(), dynwinrt::WinRTValue::RawPtr(raw) if *raw == ptr));
+    assert!(matches!(&*value.winrt(), dynwinrt::WinRTValue::RawPtr(raw) if *raw == ptr));
   }
 
   #[test]
   fn pointer_output_requires_the_exact_allocator_provenance() {
     let ptr = unsafe { windows::Win32::System::Com::CoTaskMemAlloc(1) };
     assert!(!ptr.is_null());
-    let mut value = DynWinRTValue::from_com_result(
+    let value = DynWinRTValue::from_com_result(
       dynwinrt::WinRTValue::RawPtr(ptr),
       dynwinrt::com::PointerOutputKind::CoTaskMem,
     );
 
-    let error =
-      take_native_output_pointer(&mut value, PointerProvenance::ComOutput, "COM interface")
-        .unwrap_err();
+    let error = take_native_output_pointer(&value, PointerProvenance::ComOutput, "COM interface")
+      .unwrap_err();
     assert!(error.reason.contains("CoTaskMemOutput"));
-    assert!(matches!(value.winrt(), dynwinrt::WinRTValue::RawPtr(raw) if *raw == ptr));
+    assert!(matches!(&*value.winrt(), dynwinrt::WinRTValue::RawPtr(raw) if *raw == ptr));
   }
 
   #[test]
@@ -8226,7 +8203,7 @@ mod tests {
     let bitmap = unsafe { windows::Win32::Graphics::Gdi::CreateBitmap(1, 1, 1, 1, None) };
     assert!(!bitmap.is_invalid());
     let ptr = bitmap.0;
-    let mut value = DynWinRTValue::from_com_result(
+    let value = DynWinRTValue::from_com_result(
       dynwinrt::WinRTValue::RawPtr(ptr),
       dynwinrt::com::PointerOutputKind::OwnedHandle(
         dynwinrt::com::OwnedHandleCleanup::DeleteObject,
@@ -8234,12 +8211,12 @@ mod tests {
     );
 
     let mut owner = take_owned_handle(
-      &mut value,
+      &value,
       dynwinrt::com::OwnedHandleCleanup::DeleteObject,
       "test bitmap",
     )
     .unwrap();
-    assert!(matches!(value.winrt(), dynwinrt::WinRTValue::Null));
+    assert!(matches!(&*value.winrt(), dynwinrt::WinRTValue::Null));
     assert!(!owner.is_released());
     owner.release().unwrap();
     assert!(owner.is_released());
@@ -8268,32 +8245,32 @@ mod tests {
 
   #[test]
   fn delete_object_owned_handle_rejects_other_pointer_provenance() {
-    let mut value = DynWinRTValue::from_com_result(
+    let value = DynWinRTValue::from_com_result(
       dynwinrt::WinRTValue::RawPtr(0x1234usize as *mut std::ffi::c_void),
       dynwinrt::com::PointerOutputKind::CoTaskMem,
     );
     assert!(take_owned_handle(
-      &mut value,
+      &value,
       dynwinrt::com::OwnedHandleCleanup::DeleteObject,
       "test bitmap",
     )
     .unwrap_err()
     .reason
     .contains("CoTaskMemOutput"));
-    *value.winrt_mut() = dynwinrt::WinRTValue::Null;
+    let _ = value.replace_winrt(dynwinrt::WinRTValue::Null).unwrap();
     value.clear_pointer_provenance();
   }
 
   #[test]
   fn takes_and_frees_bstr() {
     let raw = windows::core::BSTR::from("dynwinrt").into_raw();
-    let mut value = DynWinRTValue::from_com_result(
+    let value = DynWinRTValue::from_com_result(
       dynwinrt::WinRTValue::RawPtr(raw as *mut std::ffi::c_void),
       dynwinrt::com::PointerOutputKind::Bstr,
     );
 
-    assert_eq!(take_bstr(&mut value).unwrap(), "dynwinrt");
-    assert!(matches!(value.winrt(), dynwinrt::WinRTValue::Null));
+    assert_eq!(take_bstr(&value).unwrap(), "dynwinrt");
+    assert!(matches!(&*value.winrt(), dynwinrt::WinRTValue::Null));
   }
 
   #[test]
@@ -8329,13 +8306,13 @@ mod tests {
     let unsigned = DynCom::usize(BigInt::from(1u64)).unwrap();
     #[cfg(target_pointer_width = "64")]
     {
-      assert!(matches!(signed.winrt(), dynwinrt::WinRTValue::I64(-1)));
-      assert!(matches!(unsigned.winrt(), dynwinrt::WinRTValue::U64(1)));
+      assert!(matches!(&*signed.winrt(), dynwinrt::WinRTValue::I64(-1)));
+      assert!(matches!(&*unsigned.winrt(), dynwinrt::WinRTValue::U64(1)));
     }
     #[cfg(target_pointer_width = "32")]
     {
-      assert!(matches!(signed.winrt(), dynwinrt::WinRTValue::I32(-1)));
-      assert!(matches!(unsigned.winrt(), dynwinrt::WinRTValue::U32(1)));
+      assert!(matches!(&*signed.winrt(), dynwinrt::WinRTValue::I32(-1)));
+      assert!(matches!(&*unsigned.winrt(), dynwinrt::WinRTValue::U32(1)));
     }
   }
 
@@ -8353,7 +8330,7 @@ mod tests {
       value.has_pointer_owner(),
       "iid_pointer must be owner-backed (NativePointerOwner::Guid) so it frees on drop"
     );
-    match value.winrt() {
+    match &*value.winrt() {
       dynwinrt::WinRTValue::RawPtr(ptr) => {
         assert!(!ptr.is_null());
         let read = unsafe { *(*ptr as *const GUID) };
@@ -8369,11 +8346,11 @@ mod tests {
     // boxes (distinct addresses) — proving there is no shared static cache.
     let a = iid_pointer(&WinGUID(guid));
     let b = iid_pointer(&WinGUID(guid));
-    let pa = match a.winrt() {
+    let pa = match &*a.winrt() {
       dynwinrt::WinRTValue::RawPtr(p) => *p as usize,
       _ => 0,
     };
-    let pb = match b.winrt() {
+    let pb = match &*b.winrt() {
       dynwinrt::WinRTValue::RawPtr(p) => *p as usize,
       _ => 0,
     };
@@ -8381,5 +8358,122 @@ mod tests {
       pa, pb,
       "each iid_pointer call must own its own boxed GUID, not share a static one"
     );
+  }
+
+  #[test]
+  fn buffer_element_count_allows_reentrant_release_inside_variant_addref_and_release() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use windows::core::{IUnknown, Interface, GUID, HRESULT};
+
+    #[repr(C)]
+    struct ReentrantUnknownVtbl {
+      qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+      add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+      release: unsafe extern "system" fn(*mut c_void) -> u32,
+    }
+
+    #[repr(C)]
+    struct ReentrantUnknown {
+      vtbl: *const ReentrantUnknownVtbl,
+      refs: AtomicU32,
+      destroyed: Rc<AtomicUsize>,
+      on_add_ref: RefCell<Option<Box<dyn FnOnce()>>>,
+      on_release: RefCell<Option<Box<dyn FnOnce()>>>,
+    }
+
+    unsafe extern "system" fn qi(
+      this: *mut c_void,
+      iid: *const GUID,
+      out: *mut *mut c_void,
+    ) -> HRESULT {
+      if *iid == IUnknown::IID {
+        add_ref(this);
+        *out = this;
+        HRESULT(0)
+      } else {
+        *out = std::ptr::null_mut();
+        HRESULT(0x80004002u32 as i32)
+      }
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+      let obj = &*(this as *const ReentrantUnknown);
+      let next = obj.refs.fetch_add(1, Ordering::Relaxed) + 1;
+      let hook = obj.on_add_ref.borrow_mut().take();
+      if let Some(hook) = hook {
+        hook();
+      }
+      next
+    }
+
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+      let obj = &*(this as *const ReentrantUnknown);
+      let prev = obj.refs.fetch_sub(1, Ordering::Release);
+      if prev > 1 {
+        let hook = obj.on_release.borrow_mut().take();
+        if let Some(hook) = hook {
+          hook();
+        }
+      }
+      if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        obj.destroyed.fetch_add(1, Ordering::SeqCst);
+        drop(Box::from_raw(this as *mut ReentrantUnknown));
+      }
+      prev - 1
+    }
+
+    static VTBL: ReentrantUnknownVtbl = ReentrantUnknownVtbl {
+      qi,
+      add_ref,
+      release,
+    };
+
+    for hook_on_release in [false, true] {
+      let destroyed = Rc::new(AtomicUsize::new(0));
+      let raw = Box::into_raw(Box::new(ReentrantUnknown {
+        vtbl: &VTBL,
+        refs: AtomicU32::new(1),
+        destroyed: destroyed.clone(),
+        on_add_ref: RefCell::new(None),
+        on_release: RefCell::new(None),
+      }));
+      let unknown = unsafe { IUnknown::from_raw(raw.cast()) };
+      let variant = DynComVariant::new(dynwinrt::com::VariantValue::from_unknown(Some(&unknown)));
+      drop(unknown);
+      let array = Rc::new(DynCom::variant_array(vec![&variant]).unwrap());
+      drop(variant);
+      // Buffer holds the sole COM reference to `ReentrantUnknown`.
+      assert_eq!(destroyed.load(Ordering::SeqCst), 0);
+
+      let fired = Rc::new(AtomicUsize::new(0));
+      let array_for_hook = array.clone();
+      let fired_for_hook = fired.clone();
+      let hook: Box<dyn FnOnce()> = Box::new(move || {
+        fired_for_hook.fetch_add(1, Ordering::SeqCst);
+        array_for_hook.release().unwrap();
+      });
+      unsafe {
+        if hook_on_release {
+          *(*raw).on_release.borrow_mut() = Some(hook);
+        } else {
+          *(*raw).on_add_ref.borrow_mut() = Some(hook);
+        }
+      }
+
+      let count = DynCom::buffer_element_count_impl(
+        None,
+        &array,
+        &DynComType(dynwinrt::com::Type::variant()),
+      )
+      .unwrap();
+      assert_eq!(count.get_u64(), (false, 1, true));
+      assert_eq!(fired.load(Ordering::SeqCst), 1);
+      assert!(array.is_released());
+      assert!(!array.has_com_payload());
+      assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    }
   }
 }

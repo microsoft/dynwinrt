@@ -149,7 +149,7 @@ impl DynWinRtElementFactory {
             |env, raw_result| unsafe {
               crate::native_class_ref::with_ref::<DynWinRTValue, _>(env, raw_result, |value| {
                 value
-                  .checked_winrt_value()?
+                  .clone_checked_winrt_value()?
                   .cast(&element_iid)
                   .map_err(|error| napi::Error::from_reason(error.message()))
               })

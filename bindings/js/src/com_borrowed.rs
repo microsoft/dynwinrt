@@ -121,7 +121,7 @@ impl DynComBorrowedCopyTestFixture {
       .fixture
       .object(&kind)
       .map_err(|error| native_error(env, error))?;
-    let mut value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(object));
+    let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(object));
     value.bind_current_com_apartment_in(env)?;
     Ok(value)
   }
@@ -159,8 +159,7 @@ impl DynComBorrowedCopyTestFixture {
     self.check()?;
     object.ensure_com_apartment()?;
     let object = object
-      .winrt()
-      .as_object()
+      .winrt_as_object()
       .ok_or_else(|| invalid("Probe requires a managed COM sink"))?;
     self
       .fixture
@@ -181,10 +180,8 @@ impl DynComBorrowedCopyPlan {
     let bytes = com::stage_copy_bytes(data)?;
     let context = object.com_context_in(env)?;
     let view = object
-      .winrt()
-      .as_object()
-      .ok_or_else(|| invalid("COM object is released"))?
-      .clone();
+      .winrt_as_object()
+      .ok_or_else(|| invalid("COM object is released"))?;
     self
       .0
       .write_frames_copy(&context, &view, &bytes)
@@ -196,10 +193,8 @@ impl DynComBorrowedCopyPlan {
     let frames = crate::js_numbers::js_u32(frames, "Silence frame count")?;
     let context = object.com_context_in(env)?;
     let view = object
-      .winrt()
-      .as_object()
-      .ok_or_else(|| invalid("COM object is released"))?
-      .clone();
+      .winrt_as_object()
+      .ok_or_else(|| invalid("COM object is released"))?;
     self
       .0
       .write_silence(&context, &view, frames)
@@ -214,10 +209,8 @@ impl DynComBorrowedCopyPlan {
   ) -> napi::Result<Option<DynComCapturePacketCopy>> {
     let context = object.com_context_in(env)?;
     let view = object
-      .winrt()
-      .as_object()
-      .ok_or_else(|| invalid("COM object is released"))?
-      .clone();
+      .winrt_as_object()
+      .ok_or_else(|| invalid("COM object is released"))?;
     self
       .0
       .read_packet_copy(&context, &view)
@@ -244,10 +237,8 @@ impl DynComBorrowedCopyPlan {
   pub fn read_copy(&self, env: Env, object: &DynWinRTValue) -> napi::Result<Buffer> {
     let context = object.com_context_in(env)?;
     let view = object
-      .winrt()
-      .as_object()
-      .ok_or_else(|| invalid("COM object is released"))?
-      .clone();
+      .winrt_as_object()
+      .ok_or_else(|| invalid("COM object is released"))?;
     self
       .0
       .read_copy(&context, &view)
@@ -265,10 +256,8 @@ impl DynComBorrowedCopyPlan {
     let bytes = com::stage_copy_bytes(data)?;
     let context = object.com_context_in(env)?;
     let view = object
-      .winrt()
-      .as_object()
-      .ok_or_else(|| invalid("COM object is released"))?
-      .clone();
+      .winrt_as_object()
+      .ok_or_else(|| invalid("COM object is released"))?;
     self
       .0
       .replace_copy(&context, &view, &bytes)
@@ -295,10 +284,8 @@ impl DynComBorrowedCopyPlan {
     ];
     let context = object.com_context_in(env)?;
     let view = object
-      .winrt()
-      .as_object()
-      .ok_or_else(|| invalid("COM object is released"))?
-      .clone();
+      .winrt_as_object()
+      .ok_or_else(|| invalid("COM object is released"))?;
     self
       .0
       .read_locked_bgra8_copy(&context, &view, rect)

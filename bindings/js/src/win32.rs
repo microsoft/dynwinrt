@@ -299,20 +299,37 @@ impl DynWin32Resource {
   }
 }
 
-pub struct DynWin32Function(Arc<dynwinrt::win32::CallPlan>);
+pub struct DynWin32Function {
+  plan: Arc<dynwinrt::win32::CallPlan>,
+  return_type: Option<dynwinrt::win32::Type>,
+  has_return_aggregate: bool,
+  capture_last_error: bool,
+  return_delivery_guaranteed: bool,
+}
 boundary::carrier!(DynWin32Function, 4, "DynWin32Function");
 
 impl DynWin32Function {
+  #[cfg(feature = "test-hooks")]
+  pub(super) fn from_test_plan(plan: Arc<dynwinrt::win32::CallPlan>) -> Self {
+    Self {
+      plan,
+      return_type: None,
+      has_return_aggregate: false,
+      capture_last_error: false,
+      return_delivery_guaranteed: false,
+    }
+  }
+
   pub fn bind(spec: DynWin32FunctionSpec) -> napi::Result<Self> {
     bind_function(spec)
   }
 
   pub fn dll(&self) -> String {
-    self.0.dll().to_string()
+    self.plan.dll().to_string()
   }
 
   pub fn entry_point(&self) -> String {
-    self.0.entry_point().to_string()
+    self.plan.entry_point().to_string()
   }
 
   pub fn invoke(
@@ -321,6 +338,62 @@ impl DynWin32Function {
     args: Vec<&DynWin32Value>,
   ) -> napi::Result<DynWin32CallResult> {
     self.invoke_impl(env, args)
+  }
+
+  pub fn invoke_u32(&self, env: napi::Env, args: Vec<&DynWin32Value>) -> napi::Result<u32> {
+    self.validate_direct_scalar_plan("invokeU32", Some(dynwinrt::win32::Type::U32), "u32")?;
+    let result = self.invoke_core(env, args)?;
+    match result.return_value {
+      Some(dynwinrt::win32::Value::U32(value)) => Ok(value),
+      other => Err(napi::Error::from_reason(format!(
+        "DynWin32Function {}!{}: invokeU32 expected a u32 return value, got {other:?}",
+        self.plan.dll(),
+        self.plan.entry_point(),
+      ))),
+    }
+  }
+
+  pub fn invoke_i32(&self, env: napi::Env, args: Vec<&DynWin32Value>) -> napi::Result<i32> {
+    self.validate_direct_scalar_plan("invokeI32", Some(dynwinrt::win32::Type::I32), "i32")?;
+    let result = self.invoke_core(env, args)?;
+    match result.return_value {
+      Some(dynwinrt::win32::Value::I32(value)) => Ok(value),
+      other => Err(napi::Error::from_reason(format!(
+        "DynWin32Function {}!{}: invokeI32 expected an i32 return value, got {other:?}",
+        self.plan.dll(),
+        self.plan.entry_point(),
+      ))),
+    }
+  }
+
+  pub fn invoke_bool32(&self, env: napi::Env, args: Vec<&DynWin32Value>) -> napi::Result<bool> {
+    self.validate_direct_scalar_plan(
+      "invokeBool32",
+      Some(dynwinrt::win32::Type::Bool32),
+      "bool32",
+    )?;
+    let result = self.invoke_core(env, args)?;
+    match result.return_value {
+      Some(dynwinrt::win32::Value::Bool(value)) => Ok(value),
+      other => Err(napi::Error::from_reason(format!(
+        "DynWin32Function {}!{}: invokeBool32 expected a bool32 return value, got {other:?}",
+        self.plan.dll(),
+        self.plan.entry_point(),
+      ))),
+    }
+  }
+
+  pub fn invoke_void(&self, env: napi::Env, args: Vec<&DynWin32Value>) -> napi::Result<()> {
+    self.validate_direct_scalar_plan("invokeVoid", None, "void")?;
+    let result = self.invoke_core(env, args)?;
+    match result.return_value {
+      None => Ok(()),
+      Some(other) => Err(napi::Error::from_reason(format!(
+        "DynWin32Function {}!{}: invokeVoid expected no return value, got {other:?}",
+        self.plan.dll(),
+        self.plan.entry_point(),
+      ))),
+    }
   }
 
   pub fn invoke_with_subsystem(
@@ -336,11 +409,89 @@ impl DynWin32Function {
 }
 
 impl DynWin32Function {
+  fn validate_direct_scalar_plan(
+    &self,
+    method: &str,
+    expected_return: Option<dynwinrt::win32::Type>,
+    expected_label: &str,
+  ) -> napi::Result<()> {
+    if self.plan.output_count() != 0 {
+      return Err(napi::Error::from_reason(format!(
+        "DynWin32Function {}!{}: {method} requires a zero-output Win32 function plan (found {} outputs)",
+        self.plan.dll(),
+        self.plan.entry_point(),
+        self.plan.output_count(),
+      )));
+    }
+    if self.capture_last_error {
+      return Err(napi::Error::from_reason(format!(
+        "DynWin32Function {}!{}: {method} cannot be used when captureLastError is enabled; use invoke() to inspect lastError",
+        self.plan.dll(),
+        self.plan.entry_point(),
+      )));
+    }
+    if self.has_return_aggregate || self.return_type != expected_return {
+      return Err(napi::Error::from_reason(format!(
+        "DynWin32Function {}!{}: {method} requires a {expected_label} return type",
+        self.plan.dll(),
+        self.plan.entry_point(),
+      )));
+    }
+    if !self.return_delivery_guaranteed {
+      return Err(napi::Error::from_reason(format!(
+        "DynWin32Function {}!{}: {method} requires a call contract that guarantees direct scalar return delivery; use invoke() instead",
+        self.plan.dll(),
+        self.plan.entry_point(),
+      )));
+    }
+    Ok(())
+  }
+
   fn invoke_impl(
     &self,
     env: napi::Env,
     args: Vec<&DynWin32Value>,
   ) -> napi::Result<DynWin32CallResult> {
+    let result = self.invoke_core(env, args)?;
+    Ok(DynWin32CallResult {
+      return_value: result.return_value.map(DynWin32Value::new),
+      outputs: Some(result.outputs.into_iter().map(DynWin32Value::new).collect()),
+      last_error: result.last_error,
+      succeeded: result.succeeded,
+    })
+  }
+
+  fn invoke_core(
+    &self,
+    env: napi::Env,
+    args: Vec<&DynWin32Value>,
+  ) -> napi::Result<dynwinrt::win32::CallResult> {
+    if !args.iter().any(|value| value.pointer_owner.is_some()) {
+      return match args.as_slice() {
+        [] => self.dispatch_plan(env, &[]),
+        [a0] => self.dispatch_plan(env, &[a0.value.clone()]),
+        [a0, a1] => self.dispatch_plan(env, &[a0.value.clone(), a1.value.clone()]),
+        [a0, a1, a2] => {
+          self.dispatch_plan(env, &[a0.value.clone(), a1.value.clone(), a2.value.clone()])
+        }
+        [a0, a1, a2, a3] => self.dispatch_plan(
+          env,
+          &[
+            a0.value.clone(),
+            a1.value.clone(),
+            a2.value.clone(),
+            a3.value.clone(),
+          ],
+        ),
+        many => {
+          let values = many
+            .iter()
+            .map(|value| value.value.clone())
+            .collect::<Vec<_>>();
+          self.dispatch_plan(env, &values)
+        }
+      };
+    }
     let owners = args
       .iter()
       .filter_map(|value| match &value.pointer_owner {
@@ -366,7 +517,7 @@ impl DynWin32Function {
     env: napi::Env,
     args: &[&DynWin32Value],
     validate_inputs: &dyn Fn() -> napi::Result<()>,
-  ) -> napi::Result<DynWin32CallResult> {
+  ) -> napi::Result<dynwinrt::win32::CallResult> {
     for value in args {
       value.validate()?;
     }
@@ -416,38 +567,38 @@ impl DynWin32Function {
       .map(|value| value.value.clone())
       .collect::<Vec<_>>();
     validate_inputs()?;
-    let failure = if self.0.has_owned_result_cleanup() {
+    self.dispatch_plan(env, &values)
+  }
+
+  fn dispatch_plan(
+    &self,
+    env: napi::Env,
+    values: &[dynwinrt::win32::Value],
+  ) -> napi::Result<dynwinrt::win32::CallResult> {
+    let failure = if self.plan.has_owned_result_cleanup() {
       Some(call_error::PreparedCallError::new(
         env,
         format!(
           "DynWin32Function {}!{}: ",
-          self.0.dll(),
-          self.0.entry_point()
+          self.plan.dll(),
+          self.plan.entry_point()
         ),
       )?)
     } else {
       None
     };
-    let result = match unsafe { self.0.invoke(&values) } {
-      Ok(result) => result,
-      Err(error) => {
-        return Err(match failure {
-          Some(failure) => failure.raise(error),
-          None => napi::Error::from_reason(format!(
-            "DynWin32Function {}!{}: {}",
-            self.0.dll(),
-            self.0.entry_point(),
-            error.message()
-          )),
-        });
-      }
-    };
-    Ok(DynWin32CallResult {
-      return_value: result.return_value.map(DynWin32Value::new),
-      outputs: Some(result.outputs.into_iter().map(DynWin32Value::new).collect()),
-      last_error: result.last_error,
-      succeeded: result.succeeded,
-    })
+    match unsafe { self.plan.invoke(values) } {
+      Ok(result) => Ok(result),
+      Err(error) => Err(match failure {
+        Some(failure) => failure.raise(error),
+        None => napi::Error::from_reason(format!(
+          "DynWin32Function {}!{}: {}",
+          self.plan.dll(),
+          self.plan.entry_point(),
+          error.message()
+        )),
+      }),
+    }
   }
 }
 
@@ -666,8 +817,7 @@ impl DynWin32 {
       })
     })?;
     let pointer = owner
-      .winrt()
-      .as_object()
+      .winrt_as_object()
       .ok_or_else(|| napi::Error::from_reason("Managed value is not a COM object"))?
       .as_raw();
     Ok(DynWin32Value {
@@ -1921,6 +2071,9 @@ fn bind_function(spec: DynWin32FunctionSpec) -> napi::Result<DynWin32Function> {
     .map(parse_type)
     .transpose()?
     .filter(|_| return_aggregate.is_none());
+  let has_return_aggregate = return_aggregate.is_some();
+  let return_cleanup = parse_cleanup(spec.return_cleanup.as_deref().unwrap_or("none"))?;
+  let capture_last_error = spec.capture_last_error.unwrap_or(false);
   let plan = unsafe {
     dynwinrt::win32::CallPlan::new_with_described_pointees(
       dynwinrt::win32::CallPlanSpec {
@@ -1928,9 +2081,9 @@ fn bind_function(spec: DynWin32FunctionSpec) -> napi::Result<DynWin32Function> {
         entry_point: spec.entry_point,
         parameters,
         return_type,
-        return_cleanup: parse_cleanup(spec.return_cleanup.as_deref().unwrap_or("none"))?,
+        return_cleanup,
         success_rule: parse_success_rule(spec.success_rule.as_deref().unwrap_or("always"))?,
-        capture_last_error: spec.capture_last_error.unwrap_or(false),
+        capture_last_error,
         calling_convention: parse_calling_convention(
           spec.calling_convention.as_deref().unwrap_or("system"),
         )?,
@@ -1942,7 +2095,64 @@ fn bind_function(spec: DynWin32FunctionSpec) -> napi::Result<DynWin32Function> {
     )
   }
   .map_err(|error| napi::Error::from_reason(error.message()))?;
-  Ok(DynWin32Function(plan))
+  let return_delivery_guaranteed = direct_scalar_return_delivery_guaranteed(
+    return_type,
+    has_return_aggregate,
+    return_cleanup,
+    spec.call_contract_descriptor.as_deref(),
+  )?;
+  Ok(DynWin32Function {
+    plan,
+    return_type,
+    has_return_aggregate,
+    capture_last_error,
+    return_delivery_guaranteed,
+  })
+}
+
+fn direct_scalar_return_delivery_guaranteed(
+  return_type: Option<dynwinrt::win32::Type>,
+  has_return_aggregate: bool,
+  return_cleanup: dynwinrt::win32::Cleanup,
+  call_contract_descriptor: Option<&str>,
+) -> napi::Result<bool> {
+  if has_return_aggregate || return_cleanup != dynwinrt::win32::Cleanup::None {
+    return Ok(false);
+  }
+  let Some(typ) = return_type else {
+    return Ok(true);
+  };
+  if !matches!(
+    typ,
+    dynwinrt::win32::Type::U32 | dynwinrt::win32::Type::I32 | dynwinrt::win32::Type::Bool32
+  ) {
+    return Ok(false);
+  }
+  let Some(descriptor) = call_contract_descriptor else {
+    return Ok(true);
+  };
+  let contract = dynwinrt::win32::CallContract::decode(descriptor)
+    .map_err(|error| napi::Error::from_reason(error.to_string()))?;
+  if contract.version == 1 {
+    // Legacy v1 contracts only carry parameter output rules; scalar returns
+    // upgrade to Delivered(Value) on both success and failure.
+    return Ok(true);
+  }
+  Ok(
+    contract
+      .result(dynwinrt::win32::ResultTarget::Return {})
+      .is_some_and(|result| {
+        result.policies().all(|policy| {
+          matches!(
+            policy,
+            dynwinrt::win32::ResultPolicy::Defined {
+              ownership: dynwinrt::win32::ResultOwnership::Value {},
+              delivery: dynwinrt::win32::Delivery::Deliver,
+            }
+          )
+        })
+      }),
+  )
 }
 
 fn parse_type(value: &str) -> napi::Result<dynwinrt::win32::Type> {

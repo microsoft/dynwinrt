@@ -87,6 +87,11 @@ impl MethodHandle {
         self.method.index
     }
 
+    /// Number of declared WinRT output parameters on this method.
+    pub fn out_count(&self) -> usize {
+        self.method.out_count
+    }
+
     /// True when this method handle targets `Windows.Foundation.IMemoryBuffer::CreateReference`.
     pub fn is_memory_buffer_create_reference(&self) -> bool {
         self.is_memory_buffer_create_reference
@@ -366,6 +371,7 @@ mod tests {
             MethodSignature::new(&table).add_out(table.i32_type()),
         );
         assert_eq!(handle.vtable_index(), 19);
+        assert_eq!(handle.out_count(), 1);
         assert_eq!(handle.interface_iid(), windows_core::GUID::zeroed());
         let weak_method = Arc::downgrade(&handle.method);
         drop(table);

@@ -34,6 +34,7 @@ pub(super) fn winrt_has_interfaces(value: &dynwinrt::WinRTValue) -> bool {
   }
 }
 
+#[derive(Clone)]
 struct StoredError {
   hresult: Option<i32>,
   message: String,
@@ -62,6 +63,8 @@ impl StoredError {
   }
 
   fn into_napi(&self, env: Option<napi::Env>) -> napi::Error {
+    #[cfg(test)]
+    crate::value::com_value::run_test_error_projection_hook();
     match (env, self.hresult) {
       (Some(env), Some(hr)) => crate::winrt_error::throw_payload(
         env,
@@ -193,18 +196,25 @@ impl InputBindings {
   }
 
   pub(super) fn bind_current_apartment_opt(&self, env: Option<napi::Env>) -> napi::Result<()> {
-    let children = {
+    let result = {
       let state = self.locked()?;
-      if let Some(error) = &state.error {
-        return Err(error.into_napi(env));
+      if let Some(error) = state.error.clone() {
+        Err(error)
+      } else {
+        state.owner.get_or_init(|| std::thread::current().id());
+        self.ensure_owner()?;
+        Ok(
+          state
+            .children
+            .iter()
+            .map(Self::pin)
+            .collect::<napi::Result<Vec<_>>>()?,
+        )
       }
-      state.owner.get_or_init(|| std::thread::current().id());
-      self.ensure_owner()?;
-      state
-        .children
-        .iter()
-        .map(Self::pin)
-        .collect::<napi::Result<Vec<_>>>()?
+    };
+    let children = match result {
+      Ok(children) => children,
+      Err(error) => return Err(error.into_napi(env)),
     };
     for child in children {
       child.bind_current_apartment_opt(env)?;
@@ -218,11 +228,7 @@ impl InputBindings {
     Self::with_children(
       values
         .iter()
-        .map(|value| {
-          value
-            .input_bindings()
-            .map_or_else(Self::deferred, Self::copy_bookkeeping)
-        })
+        .map(|value| value.copy_input_bindings().unwrap_or_else(Self::deferred))
         .collect(),
       None,
     )
@@ -413,19 +419,24 @@ impl InputBindings {
   }
 
   pub(super) fn ensure_idle_opt(&self, env: Option<napi::Env>) -> napi::Result<()> {
-    let (children, bindings) = {
+    let result = {
       let state = self.locked()?;
-      if let Some(error) = &state.error {
-        return Err(error.into_napi(env));
+      if let Some(error) = state.error.clone() {
+        Err(error)
+      } else {
+        Ok((
+          state
+            .children
+            .iter()
+            .map(Self::pin)
+            .collect::<napi::Result<Vec<_>>>()?,
+          state.bindings.to_vec(),
+        ))
       }
-      (
-        state
-          .children
-          .iter()
-          .map(Self::pin)
-          .collect::<napi::Result<Vec<_>>>()?,
-        state.bindings.to_vec(),
-      )
+    };
+    let (children, bindings) = match result {
+      Ok(parts) => parts,
+      Err(error) => return Err(error.into_napi(env)),
     };
     for child in children {
       child.ensure_idle_opt(env)?;

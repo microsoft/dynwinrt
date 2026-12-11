@@ -82,7 +82,7 @@ fn failed_explicit_bitmap_release_preserves_owner_for_retry() {
   let error = value.release().unwrap_err();
   assert!(error.reason.contains("DeleteObject failed"));
   assert!(matches!(
-    value.winrt(),
+    &*value.winrt(),
     dynwinrt::WinRTValue::RawPtr(raw) if *raw == pointer
   ));
   assert_eq!(
@@ -93,7 +93,7 @@ fn failed_explicit_bitmap_release_preserves_owner_for_retry() {
   );
 
   value.release().unwrap();
-  assert!(matches!(value.winrt(), dynwinrt::WinRTValue::Null));
+  assert!(matches!(&*value.winrt(), dynwinrt::WinRTValue::Null));
   assert_eq!(
     value.pointer_provenance(),
     crate::com_value::PointerProvenance::None
@@ -116,7 +116,7 @@ fn actual_delete_object_failure_preserves_generic_owner() {
   let error = value.release().unwrap_err();
   assert!(error.reason.contains("DeleteObject failed"));
   assert!(matches!(
-    value.winrt(),
+    &*value.winrt(),
     dynwinrt::WinRTValue::RawPtr(raw) if *raw == pointer
   ));
   assert_eq!(
@@ -126,7 +126,7 @@ fn actual_delete_object_failure_preserves_generic_owner() {
     )
   );
 
-  *value.winrt_mut() = dynwinrt::WinRTValue::Null;
+  let _ = value.replace_winrt(dynwinrt::WinRTValue::Null).unwrap();
   value.clear_pointer_provenance();
 }
 

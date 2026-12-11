@@ -484,19 +484,16 @@ pub fn with_byte_view<'env>(
 ) -> napi::Result<Unknown<'env>> {
   let lease = unsafe {
     crate::native_class_ref::with_ref::<DynWinRTValue, _>(env.raw(), value.raw(), |raw| {
-      let winrt = raw.checked_winrt_value()?;
-      let apartment_bound = raw.com_binding().is_some()
-        || raw
-          .input_bindings()
-          .is_some_and(|inputs| inputs.is_apartment_bound());
-      match dynwinrt::acquire_ibuffer_lease(winrt) {
+      let winrt = raw.clone_checked_winrt_value()?;
+      let apartment_bound = raw.com_binding().is_some() || raw.has_apartment_bound_inputs();
+      match dynwinrt::acquire_ibuffer_lease(&winrt) {
         Ok(lease) => Ok(CheckedByteLease::IBuffer(CheckedIBufferLease {
           lease,
-          agile: !apartment_bound && winrt_object_is_agile(winrt),
+          agile: !apartment_bound && winrt_object_is_agile(&winrt),
         })),
         Err(dynwinrt::Error::WindowsError(err)) if err.code() == E_NOINTERFACE => {
           let parent = raw.memory_buffer_parent().and_then(|weak| weak.upgrade());
-          let lease = dynwinrt::acquire_memory_buffer_lease_with_parent(winrt, parent.as_ref())
+          let lease = dynwinrt::acquire_memory_buffer_lease_with_parent(&winrt, parent.as_ref())
             .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))?;
           let agile = !apartment_bound && lease.is_agile();
           Ok(CheckedByteLease::MemoryBuffer(CheckedMemoryBufferLease {

@@ -305,7 +305,7 @@ fn value_sidecar_is_deferred_until_com_and_cast_aliases_keep_their_own_reference
   assert!(value
     .com_binding()
     .unwrap()
-    .shares_identity_slot(alias.com_binding().unwrap()));
+    .shares_identity_slot(&alias.com_binding().unwrap()));
   value.release().unwrap();
   assert!(alive());
   alias.ensure_com_apartment().unwrap();
@@ -435,7 +435,7 @@ fn unbound_winrt_values_first_enter_com_on_the_consumer_thread() {
       assert!(value
         .com_binding()
         .unwrap()
-        .shares_identity_slot(extracted.com_binding().unwrap()));
+        .shares_identity_slot(&extracted.com_binding().unwrap()));
       for input in [&array_value, &snapshot, &value, &async_value] {
         let inputs = input.input_bindings().unwrap();
         assert!(inputs.is_apartment_bound());
@@ -692,4 +692,24 @@ fn com_argument_typed_struct_fields_keep_independent_snapshot_bindings() {
   assert_rejected(&field, "poisoned");
   assert_rejected(&array, "poisoned");
   with_com_invocation_args(&[&outer.to_value().unwrap()], |_| Ok(())).unwrap();
+}
+
+#[test]
+fn poisoned_com_context_error_projection_allows_reentrant_release() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let fixture = CopyFixture::default();
+  let value = Rc::new(media(&fixture));
+  poison(&fixture, &value);
+  let fired = Rc::new(AtomicUsize::new(0));
+  let v_hook = value.clone();
+  let f_hook = fired.clone();
+  crate::value::com_value::set_test_error_projection_hook(move || {
+    f_hook.fetch_add(1, Ordering::SeqCst);
+    v_hook.release().unwrap();
+  });
+  let error = value.check_com_input_state().unwrap_err();
+  assert!(error.reason.contains("poisoned"), "{}", error.reason);
+  assert_eq!(fired.load(Ordering::SeqCst), 1);
+  assert!(value.is_released());
 }

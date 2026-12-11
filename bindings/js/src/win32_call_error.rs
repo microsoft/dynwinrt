@@ -202,7 +202,7 @@ pub fn win32_call_error_retry_cleanup(value: &DynWin32CallError) -> napi::Result
 pub fn win32_test_cleanup_failure(env: Env) -> napi::Result<()> {
   let plan = dynwinrt::win32::test_cleanup_failure_plan()
     .map_err(|error| napi::Error::from_reason(error.message()))?;
-  super::DynWin32Function(plan)
+  super::DynWin32Function::from_test_plan(plan)
     .invoke(env, Vec::new())
     .map(|_| ())
 }

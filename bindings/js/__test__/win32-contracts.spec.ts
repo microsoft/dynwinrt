@@ -1425,3 +1425,182 @@ test.serial('Win32 IOCP submission errors release reservations and leave resourc
     unlinkSync(path)
   }
 })
+
+test('Win32 direct scalar fast paths bypass call-result allocation while enforcing contracts and leases', (t) => {
+  const getPid = DynWin32Function.bind({
+    dll: 'kernel32.dll',
+    entryPoint: 'GetCurrentProcessId',
+    parameters: [],
+    returnType: 'u32',
+  })
+  const mulDiv = DynWin32Function.bind({
+    dll: 'kernel32.dll',
+    entryPoint: 'MulDiv',
+    parameters: Array.from({ length: 3 }, () => ({ type: 'i32', direction: 'in' })),
+    returnType: 'i32',
+  })
+  const isWindow = DynWin32Function.bind({
+    dll: 'user32.dll',
+    entryPoint: 'IsWindow',
+    parameters: [{ type: 'handle', direction: 'in', nullable: true }],
+    returnType: 'bool32',
+  })
+  const setLastError = DynWin32Function.bind({
+    dll: 'kernel32.dll',
+    entryPoint: 'SetLastError',
+    parameters: [{ type: 'u32', direction: 'in' }],
+    returnType: 'void',
+  })
+
+  t.is(getPid.invokeU32([]), process.pid)
+  t.is(mulDiv.invokeI32([DynWin32.i32(6), DynWin32.i32(7), DynWin32.i32(3)]), 14)
+  t.is(isWindow.invokeBool32([DynWin32.handle(0n, true)]), false)
+  t.is(setLastError.invokeVoid([DynWin32.u32(0)]), undefined)
+
+  // Resource consumption and lease safety remain enforced on direct scalar invokes.
+  const key = openKey()
+  try {
+    const closePlan = consumeKey()
+    t.is(closePlan.invokeI32([DynWin32.resource(key, 'regCloseKey')]), 0)
+    t.true(key.closed)
+    t.throws(() => closePlan.invokeI32([DynWin32.resource(key, 'regCloseKey')]), { message: /closed/ })
+  } finally {
+    key.close()
+  }
+
+  // v3 call-contract result-delivery admission fails closed BEFORE native dispatch
+  // (preventing consuming calls from committing side effects when return delivery is not guaranteed).
+  const v3Key = openKey()
+  try {
+    const deliveredPolicy = { kind: 'defined', ownership: { kind: 'value' }, delivery: 'deliver' }
+    const discardedPolicy = { kind: 'defined', ownership: { kind: 'value' }, delivery: 'discard' }
+    const undefinedPolicy = { kind: 'undefined' }
+    const makeCloseWithContract = (contract: Record<string, unknown>) =>
+      DynWin32Function.bind({
+        dll: 'advapi32.dll',
+        entryPoint: 'RegCloseKey',
+        parameters: [
+          {
+            type: 'handle',
+            direction: 'in',
+            consumesResource: true,
+            resourceCleanup: 'regCloseKey',
+          },
+        ],
+        returnType: 'i32',
+        successRule: 'zero',
+        callContractDescriptor: JSON.stringify(contract),
+      })
+
+    for (const nonGuaranteed of [
+      {
+        version: 3,
+        results: [{ target: { kind: 'return' }, onSuccess: undefinedPolicy, onFailure: deliveredPolicy }],
+      },
+      {
+        version: 3,
+        results: [{ target: { kind: 'return' }, onSuccess: deliveredPolicy, onFailure: undefinedPolicy }],
+      },
+      {
+        version: 3,
+        results: [{ target: { kind: 'return' }, onSuccess: discardedPolicy, onFailure: deliveredPolicy }],
+      },
+      {
+        version: 3,
+        results: [
+          {
+            target: { kind: 'return' },
+            onSuccess: deliveredPolicy,
+            onFailure: deliveredPolicy,
+            overrides: [{ when: { succeeded: false }, policy: undefinedPolicy }],
+          },
+        ],
+      },
+    ]) {
+      const blocked = makeCloseWithContract(nonGuaranteed)
+      t.throws(() => blocked.invokeI32([DynWin32.resource(v3Key, 'regCloseKey')]), {
+        message: /guarantees direct scalar return delivery/,
+      })
+      // Native RegCloseKey must NOT have executed and the handle must remain open.
+      t.false(v3Key.closed)
+    }
+
+    const guaranteed = makeCloseWithContract({
+      version: 3,
+      results: [{ target: { kind: 'return' }, onSuccess: deliveredPolicy, onFailure: deliveredPolicy }],
+    })
+    t.is(guaranteed.invokeI32([DynWin32.resource(v3Key, 'regCloseKey')]), 0)
+    t.true(v3Key.closed)
+  } finally {
+    v3Key.close()
+  }
+
+  // Fail-closed pre-dispatch validation for return-type mismatch, non-zero outputs, and captureLastError.
+  t.throws(() => getPid.invokeI32([]), { message: /i32 return type/ })
+  t.throws(() => getPid.invokeBool32([]), { message: /bool32 return type/ })
+  t.throws(() => getPid.invokeVoid([]), { message: /void return type/ })
+  t.throws(() => mulDiv.invokeU32([DynWin32.i32(1), DynWin32.i32(2), DynWin32.i32(1)]), { message: /u32 return type/ })
+  t.throws(() => setLastError.invokeU32([DynWin32.u32(0)]), { message: /u32 return type/ })
+
+  const withOutput = DynWin32Function.bind({
+    dll: 'advapi32.dll',
+    entryPoint: 'RegOpenKeyExW',
+    parameters: [
+      { type: 'handle', direction: 'in' },
+      { type: 'pointer', direction: 'in' },
+      { type: 'u32', direction: 'in' },
+      { type: 'u32', direction: 'in' },
+      { type: 'handle', direction: 'out', cleanup: 'regCloseKey' },
+    ],
+    returnType: 'i32',
+    successRule: 'zero',
+  })
+  t.throws(() => withOutput.invokeI32([]), { message: /zero-output/ })
+
+  const withLastError = DynWin32Function.bind({
+    dll: 'kernel32.dll',
+    entryPoint: 'CloseHandle',
+    parameters: [{ type: 'handle', direction: 'in', nullable: true }],
+    returnType: 'bool32',
+    successRule: 'nonzero',
+    captureLastError: true,
+  })
+  t.throws(() => withLastError.invokeBool32([DynWin32.handle(0n, true)]), { message: /captureLastError/ })
+
+  // Carrier branding and user-thrown argument errors are preserved.
+  t.throws(() => DynWin32Function.prototype.invokeU32.call(DynWin32.i32(1), []), {
+    message: /native DynWin32Function/,
+  })
+  const sentinel = { tag: 'direct-scalar-sentinel' }
+  const throwingArgs = [DynWin32.i32(1)]
+  Object.defineProperty(throwingArgs, 0, {
+    get() {
+      throw sentinel
+    },
+  })
+  let caught: unknown
+  try {
+    mulDiv.invokeI32(throwingArgs)
+  } catch (error) {
+    caught = error
+  }
+  t.is(caught, sentinel)
+
+  // Strict declaration checks (positive and @ts-expect-error negative).
+  const typecheck = () => {
+    const pid: number = getPid.invokeU32([])
+    const prod: number = mulDiv.invokeI32([DynWin32.i32(2), DynWin32.i32(3), DynWin32.i32(1)])
+    const valid: boolean = isWindow.invokeBool32([DynWin32.handle(0n, true)])
+    const nothing: void = setLastError.invokeVoid([DynWin32.u32(0)])
+    // @ts-expect-error invokeBool32 returns boolean, not number
+    const badBool: number = isWindow.invokeBool32([DynWin32.handle(0n, true)])
+    // @ts-expect-error invokeVoid returns void, not number
+    const badVoid: number = setLastError.invokeVoid([DynWin32.u32(0)])
+    // @ts-expect-error invokeU32 expects DynWin32Value[], not number[]
+    getPid.invokeU32([1])
+    // @ts-expect-error invokeI32 expects DynWin32Value[], not missing argument
+    mulDiv.invokeI32()
+    return [pid, prod, valid, nothing, badBool, badVoid]
+  }
+  t.is(typeof typecheck, 'function')
+})

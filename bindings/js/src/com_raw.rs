@@ -61,20 +61,55 @@ pub(super) struct RawInvocationLease {
   _storage: Arc<RawAllocationStorage>,
 }
 
+struct RawComSlot {
+  owner_thread: ThreadId,
+  value: std::mem::ManuallyDrop<IUnknown>,
+}
+
+impl RawComSlot {
+  fn new(owner_thread: ThreadId, value: IUnknown) -> Arc<Self> {
+    Arc::new(Self {
+      owner_thread,
+      value: std::mem::ManuallyDrop::new(value),
+    })
+  }
+
+  fn into_inner(self) -> IUnknown {
+    let mut this = std::mem::ManuallyDrop::new(self);
+    // Safety: `this` is wrapped in `ManuallyDrop` so `RawComSlot::drop` does
+    // not run and `this.value` is moved out exactly once.
+    unsafe { std::mem::ManuallyDrop::take(&mut this.value) }
+  }
+}
+
+impl Drop for RawComSlot {
+  fn drop(&mut self) {
+    // Safety: `Drop::drop` runs at most once and only when `into_inner` did
+    // not consume `self`.
+    let value = unsafe { std::mem::ManuallyDrop::take(&mut self.value) };
+    if std::thread::current().id() != self.owner_thread || super::winui_dispatcher_loop_exited() {
+      std::mem::forget(value);
+    } else {
+      drop(value);
+    }
+  }
+}
+
 pub(super) struct RawComInvocationLease {
-  _value: IUnknown,
+  _slot: Arc<RawComSlot>,
 }
 
 pub(super) struct RawComReference {
   owner_thread: ThreadId,
-  value: Mutex<Option<IUnknown>>,
+  value: Mutex<Option<Arc<RawComSlot>>>,
 }
 
 impl RawComReference {
   fn new(value: IUnknown) -> Arc<Self> {
+    let owner_thread = std::thread::current().id();
     Arc::new(Self {
-      owner_thread: std::thread::current().id(),
-      value: Mutex::new(Some(value)),
+      owner_thread,
+      value: Mutex::new(Some(RawComSlot::new(owner_thread, value))),
     })
   }
 
@@ -88,11 +123,20 @@ impl RawComReference {
     }
   }
 
-  fn lock_value(&self) -> napi::Result<MutexGuard<'_, Option<IUnknown>>> {
+  fn lock_value(&self) -> napi::Result<MutexGuard<'_, Option<Arc<RawComSlot>>>> {
     self
       .value
       .lock()
       .map_err(|_| napi::Error::from_reason("Raw COM reference lock is poisoned"))
+  }
+
+  fn live_slot(&self) -> napi::Result<Arc<RawComSlot>> {
+    self.ensure_owner_thread()?;
+    self
+      .lock_value()?
+      .as_ref()
+      .cloned()
+      .ok_or_else(|| napi::Error::from_reason("Raw COM reference has been consumed or released"))
   }
 
   pub(super) fn validate_live(&self) -> napi::Result<()> {
@@ -111,37 +155,39 @@ impl RawComReference {
     self
       .lock_value()?
       .as_ref()
-      .map(|value| value.as_raw() as usize)
+      .map(|slot| slot.value.as_raw() as usize)
       .ok_or_else(|| napi::Error::from_reason("Raw COM reference has been consumed or released"))
   }
 
   fn clone_value(&self) -> napi::Result<IUnknown> {
-    self.ensure_owner_thread()?;
-    self
-      .lock_value()?
-      .as_ref()
-      .cloned()
-      .ok_or_else(|| napi::Error::from_reason("Raw COM reference has been consumed or released"))
+    // Drop the mutex guard before COM AddRef so reentrant callbacks touching
+    // this RawComReference never deadlock on `self.value`.
+    let slot = self.live_slot()?;
+    Ok((*slot.value).clone())
   }
 
   pub(super) fn acquire_invocation_lease(&self) -> napi::Result<RawComInvocationLease> {
     self
-      .clone_value()
-      .map(|value| RawComInvocationLease { _value: value })
+      .live_slot()
+      .map(|slot| RawComInvocationLease { _slot: slot })
   }
 
   fn take_value(&self) -> napi::Result<IUnknown> {
     self.ensure_owner_thread()?;
-    self
+    let slot = self
       .lock_value()?
       .take()
-      .ok_or_else(|| napi::Error::from_reason("Raw COM reference has been consumed or released"))
+      .ok_or_else(|| napi::Error::from_reason("Raw COM reference has been consumed or released"))?;
+    Ok(match Arc::try_unwrap(slot) {
+      Ok(slot) => slot.into_inner(),
+      Err(slot) => (*slot.value).clone(),
+    })
   }
 
   fn release(&self) -> napi::Result<()> {
     self.ensure_owner_thread()?;
-    let value = self.lock_value()?.take();
-    drop(value);
+    let slot = self.lock_value()?.take();
+    drop(slot);
     Ok(())
   }
 
@@ -152,47 +198,77 @@ impl RawComReference {
 
   fn transfer_to_memory(&self, memory: &RawAllocation, offset: usize) -> napi::Result<()> {
     self.ensure_owner_thread()?;
-    let mut value = self.lock_value()?;
-    let address = value
-      .as_ref()
-      .map(|value| value.as_raw() as usize)
-      .ok_or_else(|| napi::Error::from_reason("Raw COM reference has been consumed or released"))?;
-    memory.write_usize(offset, address)?;
-    let value = value
-      .take()
-      .expect("validated live COM reference remains present");
-    std::mem::forget(value);
-    Ok(())
+    let leased_slot = {
+      let mut value = self.lock_value()?;
+      let Some(slot) = value.as_ref() else {
+        return Err(napi::Error::from_reason(
+          "Raw COM reference has been consumed or released",
+        ));
+      };
+      if Arc::strong_count(slot) == 1 {
+        let address = slot.value.as_raw() as usize;
+        memory.write_usize(offset, address)?;
+        let slot = value
+          .take()
+          .expect("validated live COM reference remains present");
+        drop(value);
+        match Arc::try_unwrap(slot) {
+          Ok(slot) => std::mem::forget(slot.into_inner()),
+          Err(_) => {
+            unreachable!("unique RawComSlot on owner thread cannot gain a lease under lock")
+          }
+        }
+        return Ok(());
+      }
+      slot.clone()
+    };
+
+    // An invocation lease is active: acquire the destination's `+1` COM
+    // reference outside the mutex before publishing to memory or disarming `self`.
+    let transferred = (*leased_slot.value).clone();
+    let result = {
+      let mut value = self.lock_value()?;
+      match value.as_ref() {
+        Some(current) if Arc::ptr_eq(current, &leased_slot) => {
+          let address = transferred.as_raw() as usize;
+          memory.write_usize(offset, address).map(|()| value.take())
+        }
+        _ => Err(napi::Error::from_reason(
+          "Raw COM reference has been consumed or released",
+        )),
+      }
+    };
+    match result {
+      Ok(disarmed) => {
+        std::mem::forget(transferred);
+        drop(disarmed);
+        drop(leased_slot);
+        Ok(())
+      }
+      Err(error) => {
+        drop(transferred);
+        drop(leased_slot);
+        Err(error)
+      }
+    }
   }
 
   fn finalize_owner(&self) {
-    let value = match self.value.lock() {
+    let slot = match self.value.lock() {
       Ok(mut value) => value.take(),
       Err(poisoned) => poisoned.into_inner().take(),
     };
-    if let Some(value) = value {
-      if std::thread::current().id() != self.owner_thread || super::winui_dispatcher_loop_exited() {
-        std::mem::forget(value);
-      } else {
-        drop(value);
-      }
-    }
+    drop(slot);
   }
 }
 
 impl Drop for RawComReference {
   fn drop(&mut self) {
-    let value = match self.value.get_mut() {
+    let slot = match self.value.get_mut() {
       Ok(value) => value.take(),
       Err(poisoned) => poisoned.into_inner().take(),
     };
-    if let Some(value) = value {
-      if std::thread::current().id() != self.owner_thread || super::winui_dispatcher_loop_exited() {
-        std::mem::forget(value);
-      } else {
-        drop(value);
-      }
-    }
+    drop(slot);
   }
 }
 
@@ -519,8 +595,7 @@ enum RawPointerKind {
 fn clone_managed_com_value(value: &DynWinRTValue, context: &str) -> napi::Result<IUnknown> {
   value.ensure_existing_com_apartment()?;
   value
-    .winrt()
-    .as_object()
+    .winrt_as_object()
     .ok_or_else(|| napi::Error::from_reason(format!("{context}: expected a live interface object")))
 }
 
@@ -564,7 +639,7 @@ fn query_owned_com_value(
 }
 
 fn managed_from_owned_com_value(env: Option<Env>, value: IUnknown) -> napi::Result<DynWinRTValue> {
-  let mut value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(value));
+  let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(value));
   match env {
     Some(env) => value.bind_current_com_apartment_in(env)?,
     None => value.bind_current_com_apartment()?,
@@ -1195,18 +1270,18 @@ impl DynComRawStructLayout {
 
   #[napi]
   pub fn read_value_bytes(&self, value: &DynWinRTValue) -> napi::Result<Buffer> {
-    let Some(value) = value.native_struct() else {
-      return Err(napi::Error::from_reason(
-        "Raw struct value does not contain native struct storage",
-      ));
-    };
-    if value.layout() != &self.layout {
-      return Err(napi::Error::from_reason(format!(
-        "Raw struct value identity mismatch: expected `{}`",
-        self.layout.name()
-      )));
-    }
-    Ok(Buffer::from(value.bytes().to_vec()))
+    value.with_native_struct(
+      "Raw struct value does not contain native struct storage",
+      |value| {
+        if value.layout() != &self.layout {
+          return Err(napi::Error::from_reason(format!(
+            "Raw struct value identity mismatch: expected `{}`",
+            self.layout.name()
+          )));
+        }
+        Ok(Buffer::from(value.bytes().to_vec()))
+      },
+    )?
   }
 }
 
@@ -1326,23 +1401,23 @@ impl DynComRawUnionLayout {
 
   #[napi]
   pub fn read_value_bytes(&self, value: &DynWinRTValue) -> napi::Result<Buffer> {
-    let Some(value) = value.automation() else {
-      return Err(napi::Error::from_reason(
-        "Raw union value does not contain native union storage",
-      ));
-    };
-    let dynwinrt::com::Value::NativeUnion(value) = value.to_com_value()? else {
-      return Err(napi::Error::from_reason(
-        "Raw union value does not contain native union storage",
-      ));
-    };
-    if value.layout() != &self.layout {
-      return Err(napi::Error::from_reason(format!(
-        "Raw union value identity mismatch: expected `{}`",
-        self.layout.name()
-      )));
-    }
-    Ok(Buffer::from(value.bytes().to_vec()))
+    value.with_automation(
+      "Raw union value does not contain native union storage",
+      |automation| {
+        let Some(value) = automation.native_union()? else {
+          return Err(napi::Error::from_reason(
+            "Raw union value does not contain native union storage",
+          ));
+        };
+        if value.layout() != &self.layout {
+          return Err(napi::Error::from_reason(format!(
+            "Raw union value identity mismatch: expected `{}`",
+            self.layout.name()
+          )));
+        }
+        Ok(Buffer::from(value.bytes().to_vec()))
+      },
+    )?
   }
 
   #[napi]
@@ -3187,7 +3262,10 @@ mod tests {
 
   fn preserved_hresult(values: &[DynWinRTValue]) -> i32 {
     match values.first().map(|value| value.winrt()) {
-      Some(dynwinrt::WinRTValue::HResult(value)) => value.0,
+      Some(value) if matches!(&*value, dynwinrt::WinRTValue::HResult(_)) => match &*value {
+        dynwinrt::WinRTValue::HResult(hr) => hr.0,
+        _ => unreachable!(),
+      },
       other => panic!("expected preserved HRESULT, found {other:?}"),
     }
   }
@@ -5613,7 +5691,7 @@ mod tests {
     let mutated_second = 0x5555666677778888u64.wrapping_add(0x0102030405060708);
     assert!(matches!(
       mutation_result.as_slice(),
-      [value] if matches!(value.winrt(), dynwinrt::WinRTValue::U64(value)
+      [value] if matches!(&*value.winrt(), dynwinrt::WinRTValue::U64(value)
         if *value == mutated_first ^ mutated_second)
     ));
     assert_eq!(guarded_original[0], 0xa5);
@@ -5876,7 +5954,10 @@ mod tests {
       &[&input],
     )
     .unwrap();
-    assert!(matches!(by_value[0].winrt(), dynwinrt::WinRTValue::U32(42)));
+    assert!(matches!(
+      &*by_value[0].winrt(),
+      dynwinrt::WinRTValue::U32(42)
+    ));
 
     let pointer = invoke_raw_aggregate_method(
       &table,
@@ -5887,7 +5968,10 @@ mod tests {
       &[&input],
     )
     .unwrap();
-    assert!(matches!(pointer[0].winrt(), dynwinrt::WinRTValue::U32(42)));
+    assert!(matches!(
+      &*pointer[0].winrt(),
+      dynwinrt::WinRTValue::U32(42)
+    ));
 
     let output = invoke_raw_aggregate_method(
       &table,
@@ -6577,7 +6661,7 @@ mod tests {
     assert_eq!(null.address_bits().unwrap(), 0);
     assert!(null.is_null().unwrap());
     assert!(matches!(
-      null.to_value().unwrap().winrt(),
+      &*null.to_value().unwrap().winrt(),
       dynwinrt::WinRTValue::RawPtr(pointer) if pointer.is_null()
     ));
   }
@@ -6780,5 +6864,272 @@ mod tests {
     }));
     assert!(panic.is_err());
     assert!(memory.allocation.deallocated());
+  }
+
+  #[test]
+  fn raw_com_pointer_invocation_lease_and_clone_allow_reentrant_release_without_deadlock_or_borrow_error(
+  ) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering as AtomicOrdering};
+    use windows::core::{GUID, HRESULT};
+
+    #[repr(C)]
+    struct ReentrantRawComVtbl {
+      qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+      add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+      release: unsafe extern "system" fn(*mut c_void) -> u32,
+    }
+
+    #[repr(C)]
+    struct ReentrantRawComObj {
+      vtbl: *const ReentrantRawComVtbl,
+      refs: AtomicU32,
+      add_refs: AtomicUsize,
+      destroyed: Rc<AtomicUsize>,
+      on_add_ref: RefCell<Option<Box<dyn FnOnce()>>>,
+      on_release: RefCell<Option<Box<dyn FnOnce()>>>,
+    }
+
+    unsafe extern "system" fn qi(
+      this: *mut c_void,
+      iid: *const GUID,
+      out: *mut *mut c_void,
+    ) -> HRESULT {
+      if *iid == IUnknown::IID {
+        add_ref(this);
+        *out = this;
+        HRESULT(0)
+      } else {
+        *out = std::ptr::null_mut();
+        HRESULT(0x80004002u32 as i32)
+      }
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+      let obj = &*(this as *const ReentrantRawComObj);
+      obj.add_refs.fetch_add(1, AtomicOrdering::SeqCst);
+      let next = obj.refs.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+      let hook = obj.on_add_ref.borrow_mut().take();
+      if let Some(hook) = hook {
+        hook();
+      }
+      next
+    }
+
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+      let obj = &*(this as *const ReentrantRawComObj);
+      let prev = obj.refs.fetch_sub(1, AtomicOrdering::Release);
+      if prev == 1 {
+        let hook = obj.on_release.borrow_mut().take();
+        if let Some(hook) = hook {
+          hook();
+        }
+        std::sync::atomic::fence(AtomicOrdering::Acquire);
+        obj.destroyed.fetch_add(1, AtomicOrdering::SeqCst);
+        drop(Box::from_raw(this as *mut ReentrantRawComObj));
+      }
+      prev - 1
+    }
+
+    static VTBL: ReentrantRawComVtbl = ReentrantRawComVtbl {
+      qi,
+      add_ref,
+      release,
+    };
+
+    let make_owner = || {
+      let destroyed = Rc::new(AtomicUsize::new(0));
+      let raw = Box::into_raw(Box::new(ReentrantRawComObj {
+        vtbl: &VTBL,
+        refs: AtomicU32::new(1),
+        add_refs: AtomicUsize::new(0),
+        destroyed: destroyed.clone(),
+        on_add_ref: RefCell::new(None),
+        on_release: RefCell::new(None),
+      }));
+      let unknown = unsafe { IUnknown::from_raw(raw.cast()) };
+      let owner = Rc::new(DynComRawOwnedComPointer {
+        state: RawComReference::new(unknown),
+      });
+      let arg = Rc::new(owner.pointer().unwrap().to_value().unwrap());
+      (raw, owner, arg, destroyed)
+    };
+
+    // 1. collect_invocation_leases acquires a RawCom lease with 0 COM AddRef and
+    // keeps the object alive across reentrant arg.release() + owner.release().
+    {
+      let (raw, owner, arg, destroyed) = make_owner();
+      let add_refs_before = unsafe { (*raw).add_refs.load(AtomicOrdering::SeqCst) };
+      let leases = crate::com_value::collect_invocation_leases(&[&arg]).unwrap();
+      assert_eq!(
+        unsafe { (*raw).add_refs.load(AtomicOrdering::SeqCst) },
+        add_refs_before,
+        "acquire_invocation_lease must not call COM AddRef"
+      );
+      arg.release().unwrap();
+      owner.release().unwrap();
+      assert!(arg.is_released());
+      assert!(owner.released().unwrap());
+      assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 0);
+      drop(leases);
+      assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    // 2. Reentrant arg.release() + owner.release() inside RawComReference::clone_value()
+    // (retain()) never deadlocks on RawComReference's mutex or panics with BorrowMutError.
+    {
+      let (raw, owner, arg, destroyed) = make_owner();
+      let fired = Rc::new(AtomicUsize::new(0));
+      let owner_hook = owner.clone();
+      let arg_hook = arg.clone();
+      let fired_hook = fired.clone();
+      unsafe {
+        *(*raw).on_add_ref.borrow_mut() = Some(Box::new(move || {
+          fired_hook.fetch_add(1, AtomicOrdering::SeqCst);
+          arg_hook.release().unwrap();
+          owner_hook.release().unwrap();
+        }));
+      }
+      let retained = owner.retain().unwrap();
+      assert_eq!(fired.load(AtomicOrdering::SeqCst), 1);
+      assert!(arg.is_released());
+      assert!(owner.released().unwrap());
+      assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 0);
+      retained.release().unwrap();
+      assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    // 3. Reentrant intoManaged() while a lease is held drops the mutex before
+    // cloning IUnknown, allowing AddRef callbacks to release arg and query owner.
+    {
+      let (raw, owner, arg, destroyed) = make_owner();
+      let leases = crate::com_value::collect_invocation_leases(&[&arg]).unwrap();
+      let fired = Rc::new(AtomicUsize::new(0));
+      let owner_hook = owner.clone();
+      let arg_hook = arg.clone();
+      let fired_hook = fired.clone();
+      unsafe {
+        *(*raw).on_add_ref.borrow_mut() = Some(Box::new(move || {
+          fired_hook.fetch_add(1, AtomicOrdering::SeqCst);
+          arg_hook.release().unwrap();
+          assert!(owner_hook.released().unwrap());
+        }));
+      }
+      let managed = owner.into_managed_impl(None, None).unwrap();
+      assert_eq!(fired.load(AtomicOrdering::SeqCst), 1);
+      assert!(arg.is_released());
+      managed.release().unwrap();
+      assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 0);
+      drop(leases);
+      assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    // 4a. Leased transfer_to_memory acquires destination's +1 BEFORE publishing
+    // to memory or disarming owner; releasing adopted destination leaves lease intact.
+    {
+      let (raw, owner, arg, destroyed) = make_owner();
+      let leases = crate::com_value::collect_invocation_leases(&[&arg]).unwrap();
+      let slot_mem = Rc::new(raw_memory(
+        std::mem::size_of::<usize>(),
+        std::mem::align_of::<usize>(),
+      ));
+      let fired = Rc::new(AtomicUsize::new(0));
+      let owner_hook = owner.clone();
+      let mem_hook = slot_mem.clone();
+      let fired_hook = fired.clone();
+      unsafe {
+        *(*raw).on_add_ref.borrow_mut() = Some(Box::new(move || {
+          fired_hook.fetch_add(1, AtomicOrdering::SeqCst);
+          assert_eq!(
+            mem_hook
+              .read_pointer(number(0))
+              .unwrap()
+              .address_bits()
+              .unwrap(),
+            0,
+            "destination memory must not be published before AddRef completes"
+          );
+          assert!(
+            !owner_hook.released().unwrap(),
+            "owner must not be disarmed before AddRef completes"
+          );
+        }));
+      }
+      owner.transfer_to(&slot_mem, None).unwrap();
+      assert_eq!(fired.load(AtomicOrdering::SeqCst), 1);
+      assert!(owner.released().unwrap());
+      let mut transferred_ptr = slot_mem.read_pointer(number(0)).unwrap();
+      assert_eq!(transferred_ptr.address_bits().unwrap(), raw as usize);
+      let adopted =
+        DynComRawOwnedComPointer::assume_transferred(&mut transferred_ptr, None).unwrap();
+      adopted.release().unwrap();
+      assert_eq!(
+        destroyed.load(AtomicOrdering::SeqCst),
+        0,
+        "releasing adopted destination must not consume the active lease's reference"
+      );
+      drop(leases);
+      assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    // 4b. Reentrant owner.release() inside leased transfer_to_memory AddRef fails
+    // without publishing destination memory or double-releasing the lease's reference.
+    {
+      let (raw, owner, arg, destroyed) = make_owner();
+      let leases = crate::com_value::collect_invocation_leases(&[&arg]).unwrap();
+      let slot_mem = raw_memory(std::mem::size_of::<usize>(), std::mem::align_of::<usize>());
+      let fired = Rc::new(AtomicUsize::new(0));
+      let owner_hook = owner.clone();
+      let fired_hook = fired.clone();
+      unsafe {
+        *(*raw).on_add_ref.borrow_mut() = Some(Box::new(move || {
+          fired_hook.fetch_add(1, AtomicOrdering::SeqCst);
+          owner_hook.release().unwrap();
+        }));
+      }
+      assert!(owner.transfer_to(&slot_mem, None).is_err());
+      assert_eq!(fired.load(AtomicOrdering::SeqCst), 1);
+      assert_eq!(
+        slot_mem
+          .read_pointer(number(0))
+          .unwrap()
+          .address_bits()
+          .unwrap(),
+        0
+      );
+      assert!(owner.released().unwrap());
+      assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 0);
+      drop(leases);
+      assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    // 4c. Reentrant destination memory release inside leased transfer_to_memory AddRef
+    // fails cleanly, returns the extra +1, and leaves owner armed.
+    {
+      let (raw, owner, arg, destroyed) = make_owner();
+      let leases = crate::com_value::collect_invocation_leases(&[&arg]).unwrap();
+      let slot_mem = Rc::new(raw_memory(
+        std::mem::size_of::<usize>(),
+        std::mem::align_of::<usize>(),
+      ));
+      let fired = Rc::new(AtomicUsize::new(0));
+      let mem_hook = slot_mem.clone();
+      let fired_hook = fired.clone();
+      unsafe {
+        *(*raw).on_add_ref.borrow_mut() = Some(Box::new(move || {
+          fired_hook.fetch_add(1, AtomicOrdering::SeqCst);
+          mem_hook.release().unwrap();
+        }));
+      }
+      assert!(owner.transfer_to(&slot_mem, None).is_err());
+      assert_eq!(fired.load(AtomicOrdering::SeqCst), 1);
+      assert!(!owner.released().unwrap());
+      assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 0);
+      owner.release().unwrap();
+      assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 0);
+      drop(leases);
+      assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 1);
+    }
   }
 }
