@@ -1,0 +1,721 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+"""Tests for Perf Wave P5 Python binding fast paths, UTF-16 bridge, lazy asyncio,
+apartment-scoped activation factory cache, Rust weakref tracking, and fused wrapping."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import textwrap
+import threading
+import weakref
+
+import pytest
+
+import dynwinrt as dw
+from dynwinrt import (
+    AsyncEventScope,
+    DynWinRTImplementation,
+    DynWinRTImplementationMethod,
+    DynWinRTInterfacePlan,
+    DynWinRTMethodSig,
+    DynWinRTStruct,
+    DynWinRTType,
+    DynWinRTValue,
+    DynWinRTArray,
+    RO_INIT_SINGLETHREADED,
+    RoApartment,
+    WinGUID,
+    projected_lifetime_scope,
+)
+from dynwinrt.dynwinrt import (
+    _dynwinrt_projected_from_native,
+    _dynwinrt_projected_from_native_exact,
+)
+
+IID_IURI_FACTORY = WinGUID.parse("44a9796f-723e-4fdf-a218-033e75b0c084")
+IID_IURI_ESCAPE_STATICS = WinGUID.parse("c1d432ba-c824-4452-a7fd-512bc3bbe9a1")
+IID_IURI = WinGUID.parse("9e365e57-48b2-4160-956f-c7385120bbfc")
+IID_IURI_CANONICAL = WinGUID.parse("758d9661-221c-480f-a339-50656673f46f")
+IID_IPROPERTY_VALUE_STATICS = WinGUID.parse("629bdbc8-d932-4ff4-96b9-8d96c5c1e858")
+IID_IPROPERTY_VALUE = WinGUID.parse("4bd682dd-7554-40e9-9a9b-82654ede7e62")
+IID_IBUFFER_FACTORY = WinGUID.parse("71af914d-c10f-484b-bc50-14bc623b3a27")
+IID_IBUFFER = WinGUID.parse("905a0fe0-bc53-11df-8c49-001e4fc686da")
+
+
+def _run_subprocess(code: str) -> str:
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", textwrap.dedent(code)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        f"subprocess exited with {result.returncode}\n"
+        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+    return result.stdout
+
+
+# ======================================================================
+# 1. Lazy import asyncio
+# ======================================================================
+
+
+def test_import_dynwinrt_and_sync_calls_do_not_load_asyncio():
+    out = _run_subprocess(
+        """
+        import sys
+        import dynwinrt as dw
+
+        assert "asyncio" not in sys.modules, "import dynwinrt eagerly imported asyncio"
+
+        iid_fac = dw.WinGUID.parse("44a9796f-723e-4fdf-a218-033e75b0c084")
+        iid_uri = dw.WinGUID.parse("9e365e57-48b2-4160-956f-c7385120bbfc")
+        fac_t = dw.DynWinRTType.register_interface("ILazyAsyncUriFac", iid_fac).add_method(
+            "CreateUri",
+            dw.DynWinRTMethodSig().add_in(dw.DynWinRTType.hstring()).add_out(dw.DynWinRTType.object()),
+        )
+        with dw.RoApartment(), dw.projected_lifetime_scope():
+            fac = dw.DynWinRTValue._cached_activation_factory("Windows.Foundation.Uri", iid_fac)
+            uri = fac_t.method(6).invoke_hstring(fac, "https://example.com/")
+            assert not uri.is_null()
+        assert "asyncio" not in sys.modules, "sync WinRT calls imported asyncio"
+        print("OK")
+        """
+    )
+    assert out.strip() == "OK"
+
+
+def test_lazy_asyncio_still_works_for_async_event_scope_and_winrt_coroutines():
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        async with AsyncEventScope(loop=loop) as events:
+            unsubscribed = []
+
+            def subscribe(_cb):
+                return lambda: unsubscribed.append(True)
+
+            async def handler():
+                pass
+
+            stop = events.subscribe(subscribe, handler)
+            stop()
+            assert unsubscribed == [True]
+
+    asyncio.run(_run())
+
+
+# ======================================================================
+# 2. Direct UTF-16 PyUnicode <-> HSTRING bridge
+# ======================================================================
+
+
+UTF16_TEST_STRINGS = [
+    "",
+    "a",
+    "https://example.com:8080/path?q=1#frag",
+    "caf\u00e9 na\u00efve \u00ff",  # Latin-1 (1BYTE_KIND)
+    "a\x00b\x00\x00c",  # embedded NULs (1BYTE_KIND)
+    "你好世界\x00テスト\u2603",  # BMP CJK + NUL + symbol (2BYTE_KIND)
+    "\ufeffleading BOM BMP",  # leading U+FEFF (2BYTE_KIND)
+    "hello 😀🚀🎉\x00world",  # astral emoji + NUL (4BYTE_KIND)
+    "\ufeff😀 leading BOM astral",  # leading U+FEFF + astral (4BYTE_KIND)
+    "x" * 255,
+    "x" * 256,
+    "x" * 257,
+    "x" * 600,
+    "\u00e9" * 600,
+    "中" * 600,
+    "😀" * 127,
+    "😀" * 128,
+    "😀" * 129,
+    "😀" * 600,
+]
+
+
+@pytest.mark.parametrize("text", UTF16_TEST_STRINGS)
+def test_utf16_direct_roundtrip_value_struct_and_array(text: str):
+    v = DynWinRTValue.from_hstring(text)
+    assert v.to_string() == text
+    assert str(v) == text
+
+    st_t = DynWinRTType.struct_type("Tests.P5Utf16Struct", [DynWinRTType.hstring()])
+    st = DynWinRTStruct.create(st_t)
+    st.set_hstring(0, text)
+    assert st.get_hstring(0) == text
+
+    arr = DynWinRTArray.from_string_values([text, "tail"])
+    assert arr.to_string_list() == [text, "tail"]
+
+
+def test_utf16_lone_surrogate_lossy_decode():
+    v = DynWinRTValue.from_hstring("\ud800")
+    assert v.to_string() == "\ufffd"
+
+
+# ======================================================================
+# 3. Complete DynWinRTMethodHandle fast-path surface
+# ======================================================================
+
+
+def test_fast_getters_setters_typed_invokes_and_on_iid_against_real_winrt():
+    uri_fac_t = (
+        DynWinRTType.register_interface("IP5UriFactory", IID_IURI_FACTORY)
+        .add_method(
+            "CreateUri",
+            DynWinRTMethodSig()
+            .add_in(DynWinRTType.hstring())
+            .add_out(DynWinRTType.object()),
+        )
+        .add_method(
+            "CreateWithRelativeUri",
+            DynWinRTMethodSig()
+            .add_in(DynWinRTType.hstring())
+            .add_in(DynWinRTType.hstring())
+            .add_out(DynWinRTType.object()),
+        )
+    )
+    uri_escape_t = (
+        DynWinRTType.register_interface("IP5UriEscapeStatics", IID_IURI_ESCAPE_STATICS)
+        .add_method(
+            "UnescapeComponent",
+            DynWinRTMethodSig()
+            .add_in(DynWinRTType.hstring())
+            .add_out(DynWinRTType.hstring()),
+        )
+        .add_method(
+            "EscapeComponent",
+            DynWinRTMethodSig()
+            .add_in(DynWinRTType.hstring())
+            .add_out(DynWinRTType.hstring()),
+        )
+    )
+    uri_t = DynWinRTType.register_interface("IP5Uri", IID_IURI)
+    for name, typ in [
+        ("get_AbsoluteUri", DynWinRTType.hstring()),
+        ("get_DisplayUri", DynWinRTType.hstring()),
+        ("get_Domain", DynWinRTType.hstring()),
+        ("get_Extension", DynWinRTType.hstring()),
+        ("get_Fragment", DynWinRTType.hstring()),
+        ("get_Host", DynWinRTType.hstring()),
+        ("get_Password", DynWinRTType.hstring()),
+        ("get_Path", DynWinRTType.hstring()),
+        ("get_Query", DynWinRTType.hstring()),
+        ("get_QueryParsed", DynWinRTType.object()),
+        ("get_RawUri", DynWinRTType.hstring()),
+        ("get_SchemeName", DynWinRTType.hstring()),
+        ("get_UserName", DynWinRTType.hstring()),
+        ("get_Port", DynWinRTType.i32_type()),
+        ("get_Suspicious", DynWinRTType.bool_type()),
+    ]:
+        uri_t = uri_t.add_method(name, DynWinRTMethodSig().add_out(typ))
+    uri_t = uri_t.add_method(
+        "Equals",
+        DynWinRTMethodSig()
+        .add_in(DynWinRTType.interface(IID_IURI))
+        .add_out(DynWinRTType.bool_type()),
+    )
+
+    uri_canon_t = DynWinRTType.register_interface(
+        "IP5UriCanonical", IID_IURI_CANONICAL
+    ).add_method(
+        "get_AbsoluteCanonicalUri",
+        DynWinRTMethodSig().add_out(DynWinRTType.hstring()),
+    )
+
+    buf_fac_t = DynWinRTType.register_interface(
+        "IP5BufferFactory", IID_IBUFFER_FACTORY
+    ).add_method(
+        "Create",
+        DynWinRTMethodSig()
+        .add_in(DynWinRTType.u32_type())
+        .add_out(DynWinRTType.object()),
+    )
+    buf_t = (
+        DynWinRTType.register_interface("IP5Buffer", IID_IBUFFER)
+        .add_method("get_Capacity", DynWinRTMethodSig().add_out(DynWinRTType.u32_type()))
+        .add_method("get_Length", DynWinRTMethodSig().add_out(DynWinRTType.u32_type()))
+        .add_method("put_Length", DynWinRTMethodSig().add_in(DynWinRTType.u32_type()))
+    )
+
+    pv_statics_t = DynWinRTType.register_interface(
+        "IP5PropertyValueStatics", IID_IPROPERTY_VALUE_STATICS
+    )
+    for name, in_t in [
+        ("CreateEmpty", None),
+        ("CreateUInt8", DynWinRTType.u8_type()),
+        ("CreateInt16", DynWinRTType.i16_type()),
+        ("CreateUInt16", DynWinRTType.u16_type()),
+        ("CreateInt32", DynWinRTType.i32_type()),
+        ("CreateUInt32", DynWinRTType.u32_type()),
+        ("CreateInt64", DynWinRTType.i64_type()),
+        ("CreateUInt64", DynWinRTType.u64_type()),
+        ("CreateSingle", DynWinRTType.f32_type()),
+        ("CreateDouble", DynWinRTType.f64_type()),
+        ("CreateChar16", DynWinRTType.char16()),
+        ("CreateBoolean", DynWinRTType.bool_type()),
+        ("CreateString", DynWinRTType.hstring()),
+        ("CreateInspectable", DynWinRTType.object()),
+    ]:
+        sig = DynWinRTMethodSig()
+        if in_t is not None:
+            sig = sig.add_in(in_t)
+        pv_statics_t = pv_statics_t.add_method(name, sig.add_out(DynWinRTType.object()))
+
+    pv_t = DynWinRTType.register_interface("IP5PropertyValue", IID_IPROPERTY_VALUE)
+    for name, out_t in [
+        ("get_Type", DynWinRTType.i32_type()),
+        ("get_IsNumericScalar", DynWinRTType.bool_type()),
+        ("GetUInt8", DynWinRTType.u8_type()),
+        ("GetInt16", DynWinRTType.i16_type()),
+        ("GetUInt16", DynWinRTType.u16_type()),
+        ("GetInt32", DynWinRTType.i32_type()),
+        ("GetUInt32", DynWinRTType.u32_type()),
+        ("GetInt64", DynWinRTType.i64_type()),
+        ("GetUInt64", DynWinRTType.u64_type()),
+        ("GetSingle", DynWinRTType.f32_type()),
+        ("GetDouble", DynWinRTType.f64_type()),
+        ("GetChar16", DynWinRTType.char16()),
+        ("GetBoolean", DynWinRTType.bool_type()),
+        ("GetString", DynWinRTType.hstring()),
+    ]:
+        pv_t = pv_t.add_method(name, DynWinRTMethodSig().add_out(out_t))
+
+    with RoApartment(), projected_lifetime_scope():
+        # Uri: invoke_hstring, invoke_2_hstring, invoke_hstring_to_str, invoke_obj_to_bool, get_string_on_iid
+        uri_fac = DynWinRTValue._cached_activation_factory(
+            "Windows.Foundation.Uri", IID_IURI_FACTORY
+        )
+        u1 = uri_fac_t.method(6).invoke_hstring(
+            uri_fac, "https://example.com:8080/a/b?k=v"
+        ).cast(IID_IURI)
+        u2 = uri_fac_t.method(7).invoke_2_hstring(
+            uri_fac, "https://example.com:8080/a/", "b?k=v"
+        ).cast(IID_IURI)
+        u3 = uri_fac_t.method(6).invoke_hstring(
+            uri_fac, "https://other.example.com/"
+        ).cast(IID_IURI)
+
+        assert uri_t.method(11).get_string(u1) == "example.com"
+        assert uri_t.method(19).get_i32(u1) == 8080
+        assert uri_t.method(20).get_bool(u1) is False
+        assert not uri_t.method(15).get_obj(u1).is_null()
+        assert uri_t.method(21).invoke_obj_to_bool(u1, u2) is True
+        assert uri_t.method(21).invoke_obj_to_bool(u1, u3) is False
+        assert (
+            uri_canon_t.method(6).get_string_on_iid(u1, IID_IURI_CANONICAL)
+            == "https://example.com:8080/a/b?k=v"
+        )
+        assert (
+            uri_t.method(15).get_obj_on_iid(u1, IID_IURI).is_null() is False
+        )
+        # IID mismatch fails closed
+        with pytest.raises(RuntimeError, match="does not match"):
+            uri_canon_t.method(6).get_string_on_iid(u1, IID_IURI)
+
+        esc_fac = DynWinRTValue._cached_activation_factory(
+            "Windows.Foundation.Uri", IID_IURI_ESCAPE_STATICS
+        )
+        assert (
+            uri_escape_t.method(7).invoke_hstring_to_str(esc_fac, "hello world 😀")
+            == "hello%20world%20%F0%9F%98%80"
+        )
+
+        # Buffer: invoke_u32, get_u32, set_u32, get_u32_on_iid
+        buf_fac = DynWinRTValue._cached_activation_factory(
+            "Windows.Storage.Streams.Buffer", IID_IBUFFER_FACTORY
+        )
+        buf = buf_fac_t.method(6).invoke_u32(buf_fac, 64).cast(IID_IBUFFER)
+        assert buf_t.method(6).get_u32(buf) == 64
+        assert buf_t.method(7).get_u32(buf) == 0
+        buf_t.method(8).set_u32(buf, 32)
+        assert buf_t.method(7).get_u32(buf) == 32
+        assert buf_t.method(7).get_u32_on_iid(buf, IID_IBUFFER) == 32
+
+        # PropertyValue: invoke_{i32,u32,f64,bool,hstring,obj} + get_{i32,u32,i64,u64,f32,f64,bool,string} + *_on_iid
+        pv_fac = DynWinRTValue._cached_activation_factory(
+            "Windows.Foundation.PropertyValue", IID_IPROPERTY_VALUE_STATICS
+        )
+        pv_i32 = pv_statics_t.method(10).invoke_i32(pv_fac, -42)
+        assert pv_t.method(11).get_i32_on_iid(pv_i32, IID_IPROPERTY_VALUE) == -42
+        assert pv_t.method(11).get_i32(pv_i32.cast(IID_IPROPERTY_VALUE)) == -42
+
+        pv_u32 = pv_statics_t.method(11).invoke_u32(pv_fac, 3_000_000_000)
+        assert pv_t.method(12).get_u32_on_iid(pv_u32, IID_IPROPERTY_VALUE) == 3_000_000_000
+
+        pv_i64 = pv_statics_t.method(12).invoke(pv_fac, [DynWinRTValue.from_i64(-(1 << 50))])
+        assert pv_t.method(13).get_i64(pv_i64.cast(IID_IPROPERTY_VALUE)) == -(1 << 50)
+
+        pv_u64 = pv_statics_t.method(13).invoke(pv_fac, [DynWinRTValue.from_u64(1 << 62)])
+        assert pv_t.method(14).get_u64(pv_u64.cast(IID_IPROPERTY_VALUE)) == (1 << 62)
+
+        pv_f32 = pv_statics_t.method(14).invoke(pv_fac, [DynWinRTValue.from_f32(1.5)])
+        assert pv_t.method(15).get_f32(pv_f32.cast(IID_IPROPERTY_VALUE)) == pytest.approx(1.5)
+
+        pv_f64 = pv_statics_t.method(15).invoke_f64(pv_fac, 3.1415926535)
+        assert pv_t.method(16).get_f64_on_iid(pv_f64, IID_IPROPERTY_VALUE) == pytest.approx(
+            3.1415926535
+        )
+        assert pv_t.method(16).get_f64(pv_f64.cast(IID_IPROPERTY_VALUE)) == pytest.approx(
+            3.1415926535
+        )
+
+        pv_bool = pv_statics_t.method(17).invoke_bool(pv_fac, True)
+        assert pv_t.method(18).get_bool_on_iid(pv_bool, IID_IPROPERTY_VALUE) is True
+
+        pv_str = pv_statics_t.method(18).invoke_hstring(pv_fac, "hello 😀\x00utf16")
+        assert pv_t.method(19).get_string_on_iid(pv_str, IID_IPROPERTY_VALUE) == "hello 😀\x00utf16"
+
+        pv_obj = pv_statics_t.method(19).invoke_obj(pv_fac, u1)
+        assert pv_obj.identity_raw() == u1.identity_raw()
+
+
+def test_all_fast_setters_and_released_arg_rejection():
+    iid = WinGUID.parse("6f0a5c11-4422-4a91-9e10-9a1b2c3d4e5f")
+    methods_spec = [
+        ("put_Str", 6, DynWinRTMethodSig().add_in(DynWinRTType.hstring())),
+        ("put_Bool", 7, DynWinRTMethodSig().add_in(DynWinRTType.bool_type())),
+        ("put_I32", 8, DynWinRTMethodSig().add_in(DynWinRTType.i32_type())),
+        ("put_U32", 9, DynWinRTMethodSig().add_in(DynWinRTType.u32_type())),
+        ("put_I64", 10, DynWinRTMethodSig().add_in(DynWinRTType.i64_type())),
+        ("put_U64", 11, DynWinRTMethodSig().add_in(DynWinRTType.u64_type())),
+        ("put_F32", 12, DynWinRTMethodSig().add_in(DynWinRTType.f32_type())),
+        ("put_F64", 13, DynWinRTMethodSig().add_in(DynWinRTType.f64_type())),
+        ("put_Obj", 14, DynWinRTMethodSig().add_in(DynWinRTType.object())),
+    ]
+    iface = DynWinRTType.register_interface("IP5AllSetters", iid)
+    plan_methods = []
+    for name, slot, sig in methods_spec:
+        iface = iface.add_method(name, sig)
+        plan_methods.append(DynWinRTImplementationMethod(name, slot, sig))
+
+    recorded: dict[int, object] = {}
+
+    def on_call(_iface_idx: int, slot: int, args: list[DynWinRTValue]) -> list[DynWinRTValue]:
+        v = args[0]
+        if slot == 6:
+            recorded[slot] = v.to_string()
+        elif slot == 7:
+            recorded[slot] = v.to_bool()
+        elif slot == 8:
+            recorded[slot] = v.to_number()
+        elif slot == 9:
+            recorded[slot] = v.to_u32()
+        elif slot == 10:
+            recorded[slot] = v.to_i64()
+        elif slot == 11:
+            recorded[slot] = v.to_u64()
+        elif slot in (12, 13):
+            recorded[slot] = v.to_f64()
+        elif slot == 14:
+            recorded[slot] = None if v.is_null() else v.identity_raw()
+        return []
+
+    plan = DynWinRTInterfacePlan.create("IP5AllSetters", iface, plan_methods)
+    with DynWinRTImplementation.create([plan], on_call) as impl:
+        obj = impl.to_value().cast(iid)
+        iface.method(6).set_hstring(obj, "hello 😀\x00中")
+        iface.method(7).set_bool(obj, True)
+        iface.method(8).set_i32(obj, -12345)
+        iface.method(9).set_u32(obj, 3_500_000_000)
+        iface.method(10).set_i64(obj, -(1 << 55))
+        iface.method(11).set_u64(obj, (1 << 63) + 7)
+        iface.method(12).set_f32(obj, 2.5)
+        iface.method(13).set_f64(obj, -9.25)
+        iface.method(14).set_obj(obj, DynWinRTValue.null_value())
+
+        assert recorded[6] == "hello 😀\x00中"
+        assert recorded[7] is True
+        assert recorded[8] == -12345
+        assert recorded[9] == 3_500_000_000
+        assert recorded[10] == -(1 << 55)
+        assert recorded[11] == (1 << 63) + 7
+        assert recorded[12] == pytest.approx(2.5)
+        assert recorded[13] == pytest.approx(-9.25)
+        assert recorded[14] is None
+
+        # Released argument must fail closed before native dispatch.
+        released = DynWinRTValue.from_hstring("gone")
+        released.release()
+        with pytest.raises(RuntimeError, match="released"):
+            iface.method(14).set_obj(obj, released)
+        obj.release()
+
+
+# ======================================================================
+# 4. Apartment-scoped activation factory cache lifecycle
+# ======================================================================
+
+
+def test_cached_activation_factory_survives_sta_cycles_and_release_isolation():
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            for _cycle in range(5):
+                with RoApartment(RO_INIT_SINGLETHREADED):
+                    f1 = DynWinRTValue._cached_activation_factory(
+                        "Windows.Foundation.Uri", IID_IURI_FACTORY
+                    )
+                    f2 = DynWinRTValue._cached_activation_factory(
+                        "Windows.Foundation.Uri", IID_IURI_FACTORY
+                    )
+                    assert f1.identity_raw() == f2.identity_raw()
+                    # Releasing caller's handle must not invalidate cache or f2.
+                    f1.release()
+                    assert not f2.is_released()
+                    f3 = DynWinRTValue._cached_activation_factory(
+                        "Windows.Foundation.Uri", IID_IURI_FACTORY
+                    )
+                    assert f3.identity_raw() == f2.identity_raw()
+                    # Nested STA apartment shares cache and leaves cleanly.
+                    with RoApartment(RO_INIT_SINGLETHREADED):
+                        f4 = DynWinRTValue._cached_activation_factory(
+                            "Windows.Foundation.Uri", IID_IURI_FACTORY
+                        )
+                        assert f4.identity_raw() == f2.identity_raw()
+                        f4.release()
+                    f3.release()
+                    f2.release()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+        assert not t.is_alive()
+    assert not errors, errors
+
+
+def test_cached_activation_factory_does_not_cache_failures_and_tears_down_cleanly():
+    out = _run_subprocess(
+        """
+        import dynwinrt as dw
+
+        iid_fac = dw.WinGUID.parse("44a9796f-723e-4fdf-a218-033e75b0c084")
+        bogus_iid = dw.WinGUID.parse("11111111-2222-3333-4444-555555555555")
+
+        # Invalid class / invalid IID must fail and not poison cache.
+        for cls_name, iid in [("No.Such.Class.P5", iid_fac), ("Windows.Foundation.Uri", bogus_iid)]:
+            try:
+                dw.DynWinRTValue._cached_activation_factory(cls_name, iid)
+            except OSError:
+                pass
+            else:
+                raise AssertionError("expected OSError for invalid factory lookup")
+
+        # Implicit MTA cache populate + clean process exit (atexit clears cache).
+        f = dw.DynWinRTValue._cached_activation_factory("Windows.Foundation.Uri", iid_fac)
+        assert not f.is_null()
+        f.release()
+        print("OK")
+        """
+    )
+    assert out.strip() == "OK"
+
+
+# ======================================================================
+# 5. Rust weakref tracking compaction + fused _dynwinrt_projected_from_native_exact
+# ======================================================================
+
+
+def test_rust_weakref_scope_tracking_compacts_temporaries_and_drains_live():
+    with RoApartment(), projected_lifetime_scope() as scope:
+        refs = []
+        for _ in range(250):
+            temp = DynWinRTValue._cached_activation_factory(
+                "Windows.Foundation.Uri", IID_IURI_FACTORY
+            )
+            refs.append(weakref.ref(temp))
+            del temp
+        gc.collect()
+        assert all(r() is None for r in refs)
+        assert not scope._native_refs
+
+        kept = DynWinRTValue._cached_activation_factory(
+            "Windows.Foundation.Uri", IID_IURI_FACTORY
+        )
+        assert id(kept) in scope._native_refs
+    assert kept.is_released()
+    assert not scope._native_refs
+
+
+def test_projected_from_native_exact_wraps_caches_tracks_and_fails_closed():
+    uri_fac_t = DynWinRTType.register_interface(
+        "IP5ExactUriFactory", IID_IURI_FACTORY
+    ).add_method(
+        "CreateUri",
+        DynWinRTMethodSig()
+        .add_in(DynWinRTType.hstring())
+        .add_out(DynWinRTType.object()),
+    )
+
+    class _ExactUri:
+        _dynwinrt_full_name = "Windows.Foundation.Uri"
+
+    with RoApartment(), projected_lifetime_scope() as scope:
+        fac = DynWinRTValue._cached_activation_factory(
+            "Windows.Foundation.Uri", IID_IURI_FACTORY
+        )
+        raw1 = uri_fac_t.method(6).invoke_hstring(fac, "https://example.com/exact")
+        w1 = _dynwinrt_projected_from_native_exact(_ExactUri, raw1, closable=True)
+        assert isinstance(w1, _ExactUri)
+        assert w1._obj is raw1
+        assert w1._closed is False
+        assert w1._dynwinrt_native_ready is True
+        # Promoted from _native_refs to _registry.
+        assert id(raw1) not in scope._native_refs
+        assert id(raw1) in scope._registry
+
+        # Second handle to the same COM object hits identity cache and releases redundant handle.
+        raw2 = raw1.cast(IID_IURI)
+        w2 = _dynwinrt_projected_from_native_exact(_ExactUri, raw2)
+        assert w2 is w1
+        assert raw2.is_released()
+        assert not raw1.is_released()
+
+        # Fail closed on null, scalar, and released values.
+        with pytest.raises(RuntimeError):
+            _dynwinrt_projected_from_native_exact(_ExactUri, DynWinRTValue.null_value())
+        with pytest.raises(RuntimeError):
+            _dynwinrt_projected_from_native_exact(_ExactUri, DynWinRTValue.from_i32(7))
+        with pytest.raises(RuntimeError):
+            _dynwinrt_projected_from_native_exact(_ExactUri, raw2)
+
+    assert raw1.is_released()
+    assert not scope._native_refs
+
+
+def test_p5_typing_stubs_pass_strict_mypy_and_pyright(tmp_path):
+    positive = tmp_path / "positive.py"
+    positive.write_text(
+        textwrap.dedent(
+            """
+            from dynwinrt import DynWinRTMethodHandle, DynWinRTValue, WinGUID
+
+            def use_fast_paths(
+                m: DynWinRTMethodHandle,
+                obj: DynWinRTValue,
+                iid: WinGUID,
+            ) -> None:
+                _s: str = m.get_string(obj)
+                _i32: int = m.get_i32(obj)
+                _u32: int = m.get_u32(obj)
+                _i64: int = m.get_i64(obj)
+                _u64: int = m.get_u64(obj)
+                _f32: float = m.get_f32(obj)
+                _f64: float = m.get_f64(obj)
+                _b: bool = m.get_bool(obj)
+                _o: DynWinRTValue = m.get_obj(obj)
+
+                _s2: str = m.get_string_on_iid(obj, iid)
+                _i32_2: int = m.get_i32_on_iid(obj, iid)
+                _u32_2: int = m.get_u32_on_iid(obj, iid)
+                _b2: bool = m.get_bool_on_iid(obj, iid)
+                _f64_2: float = m.get_f64_on_iid(obj, iid)
+                _o2: DynWinRTValue = m.get_obj_on_iid(obj, iid)
+
+                m.set_hstring(obj, "abc")
+                m.set_bool(obj, True)
+                m.set_i32(obj, -1)
+                m.set_u32(obj, 1)
+                m.set_i64(obj, -2)
+                m.set_u64(obj, 2)
+                m.set_f32(obj, 1.5)
+                m.set_f64(obj, 2.5)
+                m.set_obj(obj, obj)
+
+                _v1: DynWinRTValue = m.invoke_hstring(obj, "a")
+                _v2: DynWinRTValue = m.invoke_2_hstring(obj, "a", "b")
+                _s3: str = m.invoke_hstring_to_str(obj, "a")
+                _v3: DynWinRTValue = m.invoke_i32(obj, 1)
+                _v4: DynWinRTValue = m.invoke_u32(obj, 2)
+                _v5: DynWinRTValue = m.invoke_f64(obj, 3.0)
+                _v6: DynWinRTValue = m.invoke_bool(obj, False)
+                _v7: DynWinRTValue = m.invoke_obj(obj, obj)
+                _b3: bool = m.invoke_obj_to_bool(obj, obj)
+                _fac: DynWinRTValue = DynWinRTValue._cached_activation_factory("Windows.Foundation.Uri", iid)
+            """
+        ),
+        encoding="utf-8",
+    )
+    negative = tmp_path / "negative.py"
+    negative.write_text(
+        textwrap.dedent(
+            """
+            from dynwinrt import DynWinRTMethodHandle, DynWinRTValue, WinGUID
+
+            def bad_calls(m: DynWinRTMethodHandle, obj: DynWinRTValue, iid: WinGUID) -> None:
+                m.set_hstring(obj, 123)
+                m.get_string_on_iid(obj, "not-a-guid")
+                m.invoke_2_hstring(obj, "only-one")
+                DynWinRTValue._cached_activation_factory("Windows.Foundation.Uri", "not-a-guid")
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    pos_mypy = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "mypy",
+            "--strict",
+            "--no-incremental",
+            "--cache-dir",
+            str(tmp_path / "mypy-cache"),
+            str(positive),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert pos_mypy.returncode == 0, pos_mypy.stdout + pos_mypy.stderr
+
+    neg_mypy = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "mypy",
+            "--strict",
+            "--no-incremental",
+            "--cache-dir",
+            str(tmp_path / "mypy-cache"),
+            str(negative),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert neg_mypy.returncode == 1, neg_mypy.stdout + neg_mypy.stderr
+    assert neg_mypy.stdout.count("error:") == 4, neg_mypy.stdout
+
+    pyright_bin = Path(sys.executable).with_name("pyright.exe")
+    pyright_cmd = str(pyright_bin) if pyright_bin.is_file() else shutil.which("pyright")
+    if pyright_cmd:
+        pos_pyright = subprocess.run(
+            [pyright_cmd, "--pythonpath", sys.executable, str(positive)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert pos_pyright.returncode == 0, pos_pyright.stdout + pos_pyright.stderr
+
+        neg_pyright = subprocess.run(
+            [pyright_cmd, "--pythonpath", sys.executable, str(negative)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert neg_pyright.returncode == 1, neg_pyright.stdout + neg_pyright.stderr
+        assert "4 errors" in neg_pyright.stdout, neg_pyright.stdout
