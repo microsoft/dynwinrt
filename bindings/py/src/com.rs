@@ -14,11 +14,14 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
-use pyo3::exceptions::{PyOSError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::asyncio::CancelledError as PyCancelledError;
+use pyo3::exceptions::{
+    PyBufferError, PyIndexError, PyOSError, PyRuntimeError, PyTypeError, PyValueError,
+};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::PySequence;
-use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER};
+use windows::Win32::Foundation::{CO_E_NOTINITIALIZED, E_NOINTERFACE, E_POINTER};
 use windows::core::{IUnknown, Interface as _};
 
 use crate::com_automation::{
@@ -94,6 +97,86 @@ pub(crate) fn map_com_error(error: dynwinrt::Error) -> PyErr {
     match error {
         dynwinrt::Error::WindowsError(err) => map_com_windows_error(err),
         other => map_dynwinrt_error(other),
+    }
+}
+
+/// Pure-Rust error snapshot captured strictly OFF-GIL inside `detach_native`
+/// immediately after a failing COM operation and BEFORE dropping native args,
+/// context slots, or invocation pins. Holds zero live `windows::core::Error`
+/// or COM pointers so converting to `PyErr` after reattaching never invokes
+/// COM `QueryInterface`, `GetSource`, `GetDescription`, or `Release` on-GIL.
+pub(crate) enum DetachedComError {
+    OsError { hresult: i32, message: String },
+    Canceled,
+    IndexOutOfBounds { index: usize, len: usize },
+    Buffer(String),
+    Runtime(String),
+}
+
+// Safety: holds only owned Rust primitives and Strings; never holds Python
+// objects or live COM pointers.
+unsafe impl SameThreadNative for DetachedComError {}
+
+impl DetachedComError {
+    pub(crate) fn capture_windows_off_gil(error: windows::core::Error) -> Self {
+        let hr = error.code();
+        let detail = if hr.is_err() {
+            dynwinrt::com::try_take_error_info_detail()
+        } else {
+            None
+        };
+        let base = error.message();
+        // Explicitly dispose any embedded COM IRestrictedErrorInfo off-GIL.
+        drop(error);
+        let message = if let Some(detail) = detail {
+            if base.is_empty() {
+                detail
+            } else if base.contains(&detail) {
+                base
+            } else {
+                format!("{base} ({detail})")
+            }
+        } else if hr == CO_E_NOTINITIALIZED {
+            const HINT: &str = "COM/WinRT is not initialized on this thread; ordinary WinRT APIs \
+                initialize an implicit MTA automatically, or use `with dynwinrt.RoApartment():` \
+                (`RO_INIT_SINGLETHREADED` for STA/UI threads) when explicit apartment control is needed.";
+            match base.trim_end() {
+                "" => HINT.to_owned(),
+                text => format!("{text} {HINT}"),
+            }
+        } else {
+            base
+        };
+        Self::OsError {
+            hresult: hr.0,
+            message,
+        }
+    }
+
+    pub(crate) fn capture_off_gil(error: dynwinrt::Error) -> Self {
+        match error {
+            dynwinrt::Error::WindowsError(err) => Self::capture_windows_off_gil(err),
+            dynwinrt::Error::Canceled => Self::Canceled,
+            dynwinrt::Error::IndexOutOfBounds { index, len } => {
+                Self::IndexOutOfBounds { index, len }
+            }
+            dynwinrt::Error::MemoryBufferInUse { .. } => Self::Buffer(error.message()),
+            other => Self::Runtime(other.message()),
+        }
+    }
+
+    pub(crate) fn into_py_err(self) -> PyErr {
+        match self {
+            Self::OsError { hresult, message } => {
+                PyOSError::new_err((0, message, Option::<String>::None, hresult))
+            }
+            Self::Canceled => PyCancelledError::new_err("WinRT async operation was canceled"),
+            Self::IndexOutOfBounds { index, len } => {
+                PyIndexError::new_err(format!("Index {index} out of bounds (len {len})"))
+            }
+            Self::Buffer(message) => PyBufferError::new_err(message),
+            Self::Runtime(message) => PyRuntimeError::new_err(message),
+        }
     }
 }
 use crate::runtime::{
@@ -2159,14 +2242,9 @@ impl DynComMethodHandle {
             py,
             (method, RawComPtr(raw_obj), cleanup),
             move |(method, raw_obj, mut cleanup)| {
-                let native_args: Vec<dynwinrt::com::Value> = cleanup
-                    .pinned_args
-                    .drain(..)
-                    .map(|arg| match arg {
-                        PinnedComArg::Owned(v) => v,
-                        PinnedComArg::Shared(arc) => arc.0.clone(),
-                    })
-                    .collect();
+                // Keep `native_args` alive until after `DetachedComError::capture_off_gil`
+                // so releasing COM arguments on error cannot clobber TLS `IErrorInfo`.
+                let mut native_args: Vec<dynwinrt::com::Value> = Vec::new();
                 let res: dynwinrt::Result<
                     Vec<(
                         dynwinrt::com::Value,
@@ -2188,6 +2266,14 @@ impl DynComMethodHandle {
                     if method.has_context_effect() {
                         let context =
                             receiver_slot.get_or_create_identity_off_gil(borrowed_view)?;
+                        native_args = cleanup
+                            .pinned_args
+                            .drain(..)
+                            .map(|arg| match arg {
+                                PinnedComArg::Owned(v) => v,
+                                PinnedComArg::Shared(arc) => arc.0.clone(),
+                            })
+                            .collect();
                         let managed = unsafe {
                             dynwinrt::com::borrowed::invoke_managed(
                                 method,
@@ -2275,7 +2361,17 @@ impl DynComMethodHandle {
                         }
                         Ok(out)
                     } else {
-                        receiver_slot.ensure_tracked_idle_off_gil_verified(borrowed_view)?;
+                        // Full late owner + idle verification is required here because
+                        // Python `Sequence` callbacks ran after pinning the receiver.
+                        receiver_slot.ensure_tracked_idle_off_gil(borrowed_view)?;
+                        native_args = cleanup
+                            .pinned_args
+                            .drain(..)
+                            .map(|arg| match arg {
+                                PinnedComArg::Owned(v) => v,
+                                PinnedComArg::Shared(arc) => arc.0.clone(),
+                            })
+                            .collect();
                         let pairs = unsafe {
                             method
                                 .invoke_values_with_output_kinds(raw_obj.0, native_args.as_slice())
@@ -2316,9 +2412,10 @@ impl DynComMethodHandle {
                         Ok(out)
                     }
                 })();
-                drop(native_args);
-                let classified = res.map(|triples| {
-                    NativeSend(
+                // Capture COM error / TLS `IErrorInfo` and dispose `windows::core::Error`
+                // strictly off-GIL BEFORE releasing `native_args` or `cleanup`.
+                let classified = match res {
+                    Ok(triples) => Ok(NativeSend(
                         triples
                             .into_iter()
                             .map(|(value, kind, slot)| {
@@ -2326,12 +2423,14 @@ impl DynComMethodHandle {
                                 (value, kind, has_com, slot)
                             })
                             .collect::<Vec<_>>(),
-                    )
-                });
+                    )),
+                    Err(err) => Err(DetachedComError::capture_off_gil(err)),
+                };
+                drop(native_args);
                 // Keep `receiver_pin` and `arg_pins` alive across Python publication only
-                // when outputs need apartment registration / context slots, on context-effect
-                // calls, or on errors (to preserve exact TLS IErrorInfo ordering). All other
-                // successful calls drop `cleanup` right here in a single `detach_native`.
+                // when outputs need apartment registration / context slots or on context-effect
+                // successes. Errors and pure-value calls release `cleanup` right here in a
+                // single `detach_native`.
                 let keep_cleanup = match &classified {
                     Ok(quads) => {
                         method.has_context_effect()
@@ -2339,7 +2438,7 @@ impl DynComMethodHandle {
                                 output_requires_post_publish_cleanup(value, *kind, *has_com, slot)
                             })
                     }
-                    Err(_) => true,
+                    Err(_) => false,
                 };
                 let remaining_cleanup = if keep_cleanup {
                     Some(cleanup)
@@ -2354,7 +2453,7 @@ impl DynComMethodHandle {
             Ok(quads) => {
                 DynComValue::from_invoke_outputs_detached(py, quads.0, &self.output_contracts)
             }
-            Err(err) => Err(map_com_error(err)),
+            Err(err) => Err(err.into_py_err()),
         };
         if let Some(cleanup) = cleanup {
             detach_native(py, cleanup, DetachedInvokeCleanup::release);
@@ -2375,6 +2474,12 @@ impl DynComMethodHandle {
         })
     }
 
+    /// Execute a validated pure-scalar COM fast path in a single `detach_native`.
+    ///
+    /// # Precondition
+    /// Callers MUST finish all Python argument conversions (`SupportsIndex`,
+    /// `f64`, `bool`, etc.) BEFORE calling `invoke_fast_raw`, so zero Python
+    /// code runs between `pin_receiver_with_context()` and `detach_native()`.
     fn invoke_fast_raw(
         &self,
         py: Python<'_>,
@@ -2395,7 +2500,7 @@ impl DynComMethodHandle {
                 args,
             ),
             move |(method, (raw_obj, receiver_pin, receiver_slot), args)| {
-                let res: dynwinrt::Result<Option<dynwinrt::WinRTValue>> = (|| {
+                let res: Result<Option<dynwinrt::WinRTValue>, DetachedComError> = (|| {
                     let borrowed_view = unsafe { IUnknown::from_raw_borrowed(&raw_obj.0) }
                         .ok_or_else(|| {
                             dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
@@ -2449,14 +2554,17 @@ impl DynComMethodHandle {
                             "COM scalar fast path result count mismatch: received {actual} output(s)"
                         ))),
                     }
-                })();
-                // Drop context slot before receiver pin while still off-GIL in this single detach.
+                })()
+                .map_err(DetachedComError::capture_off_gil);
+                // Drop context slot before receiver pin while still off-GIL in this single
+                // detach, strictly AFTER `DetachedComError::capture_off_gil` has consumed
+                // TLS `IErrorInfo` and disposed any `windows::core::Error`.
                 receiver_slot.release_while_pinned();
                 drop(receiver_pin);
                 res
             },
         );
-        result.map_err(map_com_error)
+        result.map_err(DetachedComError::into_py_err)
     }
 
     fn require_getter(
@@ -2572,48 +2680,56 @@ impl DynComMethodHandle {
             py,
             (method, RawComPtr(raw_obj), cleanup),
             move |(method, raw_obj, mut cleanup)| {
-                let native_args: Vec<dynwinrt::com::Value> = cleanup
-                    .pinned_args
-                    .drain(..)
-                    .map(|arg| match arg {
-                        PinnedComArg::Owned(v) => v,
-                        PinnedComArg::Shared(arc) => arc.0.clone(),
-                    })
-                    .collect();
+                let mut native_args: Vec<dynwinrt::com::Value> = Vec::new();
                 let res = (|| {
                     ensure_slots_idle_off_gil(&cleanup.arg_slots)?;
-                    if let Some(receiver_slot) = cleanup.receiver_slot.as_ref() {
-                        let borrowed_view = unsafe { IUnknown::from_raw_borrowed(&raw_obj.0) }
-                            .ok_or_else(|| {
-                                dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
-                                    E_POINTER,
-                                ))
-                            })?;
-                        receiver_slot.ensure_tracked_idle_off_gil_verified(borrowed_view)?;
-                    }
+                    let receiver_slot = cleanup
+                        .receiver_slot
+                        .as_ref()
+                        .ok_or_else(|| borrowed_invalid_argument("Missing receiver context"))?;
+                    let borrowed_view = unsafe { IUnknown::from_raw_borrowed(&raw_obj.0) }
+                        .ok_or_else(|| {
+                            dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
+                                E_POINTER,
+                            ))
+                        })?;
+                    // Full late owner + idle verification is required here because
+                    // Python `Sequence` callbacks ran after pinning the receiver.
+                    receiver_slot.ensure_tracked_idle_off_gil(borrowed_view)?;
+                    native_args = cleanup
+                        .pinned_args
+                        .drain(..)
+                        .map(|arg| match arg {
+                            PinnedComArg::Owned(v) => v,
+                            PinnedComArg::Shared(arc) => arc.0.clone(),
+                        })
+                        .collect();
                     unsafe { method.invoke_dispatch(raw_obj.0, native_args.as_slice()) }
                 })();
+                let classified = match res {
+                    Ok(invoke_result) => {
+                        let (hresult, result, excep_info, arg_err, finalization_error) =
+                            invoke_result.into_parts();
+                        let result_has_com = result
+                            .as_ref()
+                            .is_some_and(variant_has_com_interfaces_off_gil);
+                        Ok(NativeSend((
+                            hresult,
+                            result,
+                            result_has_com,
+                            excep_info,
+                            arg_err,
+                            finalization_error.map(|e| e.message()),
+                        )))
+                    }
+                    Err(err) => Err(DetachedComError::capture_off_gil(err)),
+                };
                 drop(native_args);
-                let classified = res.map(|invoke_result| {
-                    let (hresult, result, excep_info, arg_err, finalization_error) =
-                        invoke_result.into_parts();
-                    let result_has_com = result
-                        .as_ref()
-                        .is_some_and(variant_has_com_interfaces_off_gil);
-                    NativeSend((
-                        hresult,
-                        result,
-                        result_has_com,
-                        excep_info,
-                        arg_err,
-                        finalization_error.map(|e| e.message()),
-                    ))
-                });
                 let keep_cleanup = match &classified {
                     Ok(NativeSend((_, result, result_has_com, _, _, _))) => {
                         result.is_some() && *result_has_com
                     }
-                    Err(_) => true,
+                    Err(_) => false,
                 };
                 let remaining_cleanup = if keep_cleanup {
                     Some(cleanup)
@@ -2640,7 +2756,7 @@ impl DynComMethodHandle {
                 arg_err,
                 finalization_error,
             ),
-            Err(err) => Err(map_com_error(err)),
+            Err(err) => Err(err.into_py_err()),
         };
         if let Some(cleanup) = cleanup {
             detach_native(py, cleanup, DetachedInvokeCleanup::release);
@@ -5714,5 +5830,900 @@ sub._reentrant_hook = None
             receiver.borrow(py).release_for_test(py).expect("release");
             apt.dispose().expect("dispose");
         });
+    }
+
+    #[test]
+    fn late_owner_check_rejects_apartment_change_from_sequence_and_scalar_arg_callbacks() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED as WIN_STA, CoInitializeEx, CoUninitialize,
+        };
+
+        let handle = thread::spawn(move || {
+            Python::initialize();
+            Python::attach(|py| {
+                unsafe {
+                    CoInitializeEx(None, WIN_STA)
+                        .ok()
+                        .expect("CoInitializeEx STA")
+                };
+                let dispatched = Arc::new(AtomicBool::new(false));
+                let dispatched_sink = Arc::clone(&dispatched);
+
+                let iid_str = "d904a520-61b2-4e7a-9b34-1847f6c1a2e0";
+                let slot3 = pyo3::types::PyInt::new(py, 3usize);
+                let slot4 = pyo3::types::PyInt::new(py, 4usize);
+                let sig_set_i32 = DynComMethodSig::new().add_in(&DynComType::i32()).unwrap();
+                let sig_scalar2 = DynComMethodSig::new()
+                    .add_in(&DynComType::i64())
+                    .unwrap()
+                    .add_in(&DynComType::u32())
+                    .unwrap()
+                    .add_out(&DynComType::u64())
+                    .unwrap();
+                let iface = DynComInterface::register_iunknown(
+                    "Test.ILateOwnerSink".to_owned(),
+                    pyo3::types::PyString::new(py, iid_str).as_any(),
+                )
+                .unwrap()
+                .add_method_at(slot3.as_any(), "SetI32".into(), &sig_set_i32)
+                .unwrap()
+                .add_method_at(slot4.as_any(), "Scalar2".into(), &sig_scalar2)
+                .unwrap();
+
+                let sink_unk = dynwinrt::com::create_sink(
+                    &iface.inner,
+                    Arc::new(move |_iid, slot, _args, _contract| {
+                        dispatched_sink.store(true, AtomicOrdering::SeqCst);
+                        if slot == 4 {
+                            dynwinrt::com::SinkCallbackResult::with_output(
+                                windows::core::HRESULT(0),
+                                dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::U64(0)),
+                            )
+                        } else {
+                            dynwinrt::com::SinkCallbackResult::hresult(windows::core::HRESULT(0))
+                        }
+                    }),
+                )
+                .expect("create_sink");
+
+                // Also build a conforming IDispatch vtable at slot 6 so invoke_dispatch is tested.
+                let disp_dispatched = Arc::new(AtomicBool::new(false));
+                let disp_flag = Arc::clone(&disp_dispatched);
+                let disp_slot6 = pyo3::types::PyInt::new(py, 6usize);
+                let disp_sig = DynComMethodSig::new()
+                    .add_in(&DynComType::i32())
+                    .unwrap()
+                    .add_in(&DynComType::refguid())
+                    .unwrap()
+                    .add_in(&DynComType::u32())
+                    .unwrap()
+                    .add_in(&DynComType::u16())
+                    .unwrap()
+                    .add_in(&DynComType::dispatch_params())
+                    .unwrap()
+                    .add_optional_out(&DynComType::variant())
+                    .unwrap()
+                    .add_optional_out(&DynComType::excep_info())
+                    .unwrap()
+                    .add_optional_out(&DynComType::u32())
+                    .unwrap()
+                    .capture_dispatch_invoke_hresult();
+                let disp_iface = DynComInterface::register_iunknown(
+                    "Test.ILateOwnerDispatch".to_owned(),
+                    pyo3::types::PyString::new(py, "00020400-0000-0000-c000-000000000046").as_any(),
+                )
+                .unwrap()
+                .add_method_at(disp_slot6.as_any(), "Invoke".into(), &disp_sig)
+                .unwrap();
+
+                #[repr(C)]
+                struct ProbeDispatch {
+                    vtable: *const windows::Win32::System::Com::IDispatch_Vtbl,
+                    refs: std::sync::atomic::AtomicU32,
+                    dispatched: Arc<AtomicBool>,
+                }
+                unsafe extern "system" fn pd_qi(
+                    this: *mut c_void,
+                    iid: *const windows::core::GUID,
+                    out: *mut *mut c_void,
+                ) -> windows::core::HRESULT {
+                    if out.is_null() {
+                        return E_POINTER;
+                    }
+                    let id = unsafe { *iid };
+                    if id == IUnknown::IID || id == windows::Win32::System::Com::IDispatch::IID {
+                        unsafe {
+                            pd_addref(this);
+                            *out = this;
+                        }
+                        return windows::core::HRESULT(0);
+                    }
+                    unsafe { *out = std::ptr::null_mut() };
+                    E_NOINTERFACE
+                }
+                unsafe extern "system" fn pd_addref(this: *mut c_void) -> u32 {
+                    unsafe { &*this.cast::<ProbeDispatch>() }
+                        .refs
+                        .fetch_add(1, AtomicOrdering::SeqCst)
+                        + 1
+                }
+                unsafe extern "system" fn pd_release(this: *mut c_void) -> u32 {
+                    let obj = unsafe { &*this.cast::<ProbeDispatch>() };
+                    let rem = obj.refs.fetch_sub(1, AtomicOrdering::SeqCst) - 1;
+                    if rem == 0 {
+                        drop(unsafe { Box::from_raw(this.cast::<ProbeDispatch>()) });
+                    }
+                    rem
+                }
+                unsafe extern "system" fn pd_get_type_info_count(
+                    _this: *mut c_void,
+                    _pctinfo: *mut u32,
+                ) -> windows::core::HRESULT {
+                    windows::Win32::Foundation::E_NOTIMPL
+                }
+                unsafe extern "system" fn pd_get_type_info(
+                    _this: *mut c_void,
+                    _itinfo: u32,
+                    _lcid: u32,
+                    _pptinfo: *mut *mut c_void,
+                ) -> windows::core::HRESULT {
+                    windows::Win32::Foundation::E_NOTIMPL
+                }
+                unsafe extern "system" fn pd_get_ids(
+                    _this: *mut c_void,
+                    _riid: *const windows::core::GUID,
+                    _rgsznames: *const windows::core::PCWSTR,
+                    _cnames: u32,
+                    _lcid: u32,
+                    _rgdispid: *mut i32,
+                ) -> windows::core::HRESULT {
+                    windows::Win32::Foundation::E_NOTIMPL
+                }
+                unsafe extern "system" fn pd_invoke(
+                    this: *mut c_void,
+                    _dispid: i32,
+                    _riid: *const windows::core::GUID,
+                    _lcid: u32,
+                    _wflags: windows::Win32::System::Com::DISPATCH_FLAGS,
+                    _pdispparams: *const windows::Win32::System::Com::DISPPARAMS,
+                    _pvarresult: *mut windows::Win32::System::Variant::VARIANT,
+                    _pexcepinfo: *mut windows::Win32::System::Com::EXCEPINFO,
+                    _puargerr: *mut u32,
+                ) -> windows::core::HRESULT {
+                    unsafe { &*this.cast::<ProbeDispatch>() }
+                        .dispatched
+                        .store(true, AtomicOrdering::SeqCst);
+                    windows::core::HRESULT(0)
+                }
+                static PD_VTBL: windows::Win32::System::Com::IDispatch_Vtbl =
+                    windows::Win32::System::Com::IDispatch_Vtbl {
+                        base__: windows::core::IUnknown_Vtbl {
+                            QueryInterface: pd_qi,
+                            AddRef: pd_addref,
+                            Release: pd_release,
+                        },
+                        GetTypeInfoCount: pd_get_type_info_count,
+                        GetTypeInfo: pd_get_type_info,
+                        GetIDsOfNames: pd_get_ids,
+                        Invoke: pd_invoke,
+                    };
+                let disp_raw = Box::into_raw(Box::new(ProbeDispatch {
+                    vtable: &PD_VTBL,
+                    refs: std::sync::atomic::AtomicU32::new(1),
+                    dispatched: disp_flag,
+                }))
+                .cast::<c_void>();
+                let disp_unk = unsafe { IUnknown::from_raw(disp_raw) };
+
+                let receiver =
+                    Py::new(py, DynComValue::from_com_object(sink_unk).unwrap()).unwrap();
+                let disp_receiver =
+                    Py::new(py, DynComValue::from_com_object(disp_unk).unwrap()).unwrap();
+                let arg_i32 = Py::new(
+                    py,
+                    DynComValue::new_scalar(
+                        dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::I32(7)),
+                        crate::com_value::ComValueKind::I32,
+                    ),
+                )
+                .unwrap();
+
+                let helpers = pyo3::types::PyDict::new(py);
+                py.run(
+                    c"
+import collections.abc, ctypes
+
+ole32 = ctypes.WinDLL('ole32')
+ole32.CoUninitialize.argtypes = []
+ole32.CoUninitialize.restype = None
+
+class UninitSeq(collections.abc.Sequence):
+    def __init__(self, items):
+        self._items = items
+    def __len__(self):
+        return len(self._items)
+    def __getitem__(self, idx):
+        if idx == 0:
+            ole32.CoUninitialize()
+        return self._items[idx]
+
+class UninitIndex:
+    def __init__(self, val):
+        self._val = val
+    def __index__(self):
+        ole32.CoUninitialize()
+        return self._val
+",
+                    Some(&helpers),
+                    Some(&helpers),
+                )
+                .expect("define Python mutating callbacks");
+
+                let uninit_seq_cls = helpers.get_item("UninitSeq").unwrap().unwrap();
+                let uninit_idx_cls = helpers.get_item("UninitIndex").unwrap().unwrap();
+
+                // 1. invoke(): Sequence.__getitem__ tears down STA after receiver pin
+                let seq = uninit_seq_cls
+                    .call1((pyo3::types::PyList::new(py, [arg_i32.clone_ref(py)]).unwrap(),))
+                    .unwrap();
+                let err = iface
+                    .method(slot3.as_any())
+                    .unwrap()
+                    .invoke(py, receiver.bind(py), Some(&seq))
+                    .err()
+                    .expect("invoke() must fail closed after Sequence.__getitem__ CoUninitialize");
+                assert!(
+                    !dispatched.load(AtomicOrdering::SeqCst),
+                    "invoke() must never enter vtable after apartment teardown: {err}"
+                );
+                unsafe { CoInitializeEx(None, WIN_STA).ok().expect("re-init STA") };
+
+                // 2. invoke_all(): Sequence.__getitem__ tears down STA after receiver pin
+                let seq2 = uninit_seq_cls
+                    .call1((pyo3::types::PyList::new(py, [arg_i32.clone_ref(py)]).unwrap(),))
+                    .unwrap();
+                let err = iface
+                    .method(slot3.as_any())
+                    .unwrap()
+                    .invoke_all(py, receiver.bind(py), Some(&seq2))
+                    .err()
+                    .expect(
+                        "invoke_all() must fail closed after Sequence.__getitem__ CoUninitialize",
+                    );
+                assert!(
+                    !dispatched.load(AtomicOrdering::SeqCst),
+                    "invoke_all() must never enter vtable after apartment teardown: {err}"
+                );
+                unsafe { CoInitializeEx(None, WIN_STA).ok().expect("re-init STA") };
+
+                // 3. invoke_dispatch(): Sequence.__getitem__ tears down STA after receiver pin
+                let disp_params = Py::new(
+                    py,
+                    DynComValue::new_scalar(
+                        dynwinrt::com::Value::DispatchParams(
+                            dynwinrt::com::DispatchParamsValue::new(&[], &[]).unwrap(),
+                        ),
+                        crate::com_value::ComValueKind::DispatchParams,
+                    ),
+                )
+                .unwrap();
+                let disp_args = pyo3::types::PyList::new(
+                    py,
+                    [
+                        Py::new(
+                            py,
+                            DynComValue::new_scalar(
+                                dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::I32(1)),
+                                crate::com_value::ComValueKind::I32,
+                            ),
+                        )
+                        .unwrap(),
+                        Py::new(
+                            py,
+                            DynComValue::new_scalar(
+                                dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(
+                                    std::ptr::null_mut(),
+                                )),
+                                crate::com_value::ComValueKind::RefGuid,
+                            ),
+                        )
+                        .unwrap(),
+                        Py::new(
+                            py,
+                            DynComValue::new_scalar(
+                                dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::U32(0)),
+                                crate::com_value::ComValueKind::U32,
+                            ),
+                        )
+                        .unwrap(),
+                        Py::new(
+                            py,
+                            DynComValue::new_scalar(
+                                dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::U16(1)),
+                                crate::com_value::ComValueKind::U16,
+                            ),
+                        )
+                        .unwrap(),
+                        disp_params,
+                        Py::new(
+                            py,
+                            DynComValue::new_scalar(
+                                dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Bool(false)),
+                                crate::com_value::ComValueKind::Bool,
+                            ),
+                        )
+                        .unwrap(),
+                        Py::new(
+                            py,
+                            DynComValue::new_scalar(
+                                dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Bool(false)),
+                                crate::com_value::ComValueKind::Bool,
+                            ),
+                        )
+                        .unwrap(),
+                        Py::new(
+                            py,
+                            DynComValue::new_scalar(
+                                dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Bool(false)),
+                                crate::com_value::ComValueKind::Bool,
+                            ),
+                        )
+                        .unwrap(),
+                    ],
+                )
+                .unwrap();
+                let seq_disp = uninit_seq_cls.call1((disp_args,)).unwrap();
+                let err = disp_iface
+                    .method(disp_slot6.as_any())
+                    .unwrap()
+                    .invoke_dispatch(py, disp_receiver.bind(py), Some(&seq_disp))
+                    .err()
+                    .expect(
+                        "invoke_dispatch() must fail closed after Sequence.__getitem__ CoUninitialize",
+                    );
+                assert!(
+                    !disp_dispatched.load(AtomicOrdering::SeqCst),
+                    "invoke_dispatch() must never enter vtable after apartment teardown: {err}"
+                );
+                unsafe { CoInitializeEx(None, WIN_STA).ok().expect("re-init STA") };
+
+                // 4. Scalar fast paths: __index__ tears down STA BEFORE pin_receiver_with_context
+                let bad_idx = uninit_idx_cls.call1((12i32,)).unwrap();
+                let err = iface
+                    .method(slot3.as_any())
+                    .unwrap()
+                    .invoke_i32_void(py, receiver.bind(py), &bad_idx)
+                    .err()
+                    .expect("invoke_i32_void() must fail closed after __index__ CoUninitialize");
+                assert!(
+                    !dispatched.load(AtomicOrdering::SeqCst),
+                    "invoke_i32_void() must never enter vtable after apartment teardown: {err}"
+                );
+                unsafe { CoInitializeEx(None, WIN_STA).ok().expect("re-init STA") };
+
+                let bad_idx2 = uninit_idx_cls.call1((1u32,)).unwrap();
+                let err = iface
+                    .method(slot4.as_any())
+                    .unwrap()
+                    .invoke_scalar2(
+                        py,
+                        receiver.bind(py),
+                        pyo3::types::PyInt::new(py, 10i64).as_any(),
+                        &bad_idx2,
+                    )
+                    .err()
+                    .expect("invoke_scalar2() must fail closed after __index__ CoUninitialize");
+                assert!(
+                    !dispatched.load(AtomicOrdering::SeqCst),
+                    "invoke_scalar2() must never enter vtable after apartment teardown: {err}"
+                );
+                unsafe { CoInitializeEx(None, WIN_STA).ok().expect("re-init STA") };
+
+                receiver.borrow(py).release_for_test(py).expect("release");
+                disp_receiver
+                    .borrow(py)
+                    .release_for_test(py)
+                    .expect("release dispatch");
+                unsafe { CoUninitialize() };
+            });
+        });
+        handle.join().expect("late owner verification worker");
+    }
+
+    #[test]
+    fn error_info_is_captured_and_released_off_gil_before_cleanup_drops() {
+        use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering as AtomicOrdering};
+        use windows::Win32::System::Com::{IErrorInfo, IErrorInfo_Vtbl, SetErrorInfo};
+
+        #[derive(Default)]
+        struct ErrorInfoStats {
+            seq: AtomicUsize,
+            get_source_calls: AtomicU32,
+            get_description_calls: AtomicU32,
+            final_release_calls: AtomicU32,
+            gil_on_get_source: AtomicI32,
+            gil_on_get_description: AtomicI32,
+            gil_on_final_release: AtomicI32,
+            get_description_seq: AtomicUsize,
+            final_release_seq: AtomicUsize,
+            cleanup_release_seq: AtomicUsize,
+        }
+
+        #[repr(C)]
+        struct GilCheckingErrorInfo {
+            vtable: *const IErrorInfo_Vtbl,
+            refs: AtomicU32,
+            stats: Arc<ErrorInfoStats>,
+        }
+
+        unsafe extern "system" fn ei_qi(
+            this: *mut c_void,
+            iid: *const windows::core::GUID,
+            out: *mut *mut c_void,
+        ) -> windows::core::HRESULT {
+            if out.is_null() {
+                return E_POINTER;
+            }
+            let id = unsafe { *iid };
+            if id == IUnknown::IID || id == IErrorInfo::IID {
+                unsafe {
+                    ei_addref(this);
+                    *out = this;
+                }
+                return windows::core::HRESULT(0);
+            }
+            unsafe { *out = std::ptr::null_mut() };
+            E_NOINTERFACE
+        }
+        unsafe extern "system" fn ei_addref(this: *mut c_void) -> u32 {
+            unsafe { &*this.cast::<GilCheckingErrorInfo>() }
+                .refs
+                .fetch_add(1, AtomicOrdering::SeqCst)
+                + 1
+        }
+        unsafe extern "system" fn ei_release(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*this.cast::<GilCheckingErrorInfo>() };
+            let rem = obj.refs.fetch_sub(1, AtomicOrdering::SeqCst) - 1;
+            if rem == 0 {
+                #[cfg(not(Py_GIL_DISABLED))]
+                let held = unsafe { ffi::PyGILState_Check() };
+                #[cfg(Py_GIL_DISABLED)]
+                let held = 0;
+                obj.stats
+                    .gil_on_final_release
+                    .store(held, AtomicOrdering::SeqCst);
+                let step = obj.stats.seq.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                obj.stats
+                    .final_release_seq
+                    .store(step, AtomicOrdering::SeqCst);
+                obj.stats
+                    .final_release_calls
+                    .fetch_add(1, AtomicOrdering::SeqCst);
+                drop(unsafe { Box::from_raw(this.cast::<GilCheckingErrorInfo>()) });
+            }
+            rem
+        }
+        unsafe extern "system" fn ei_get_guid(
+            _this: *mut c_void,
+            pguid: *mut windows::core::GUID,
+        ) -> windows::core::HRESULT {
+            if !pguid.is_null() {
+                unsafe { *pguid = windows::core::GUID::zeroed() };
+            }
+            windows::core::HRESULT(0)
+        }
+        unsafe extern "system" fn ei_get_source(
+            this: *mut c_void,
+            pbstr: *mut *mut c_void,
+        ) -> windows::core::HRESULT {
+            let obj = unsafe { &*this.cast::<GilCheckingErrorInfo>() };
+            #[cfg(not(Py_GIL_DISABLED))]
+            let held = unsafe { ffi::PyGILState_Check() };
+            #[cfg(Py_GIL_DISABLED)]
+            let held = 0;
+            obj.stats
+                .gil_on_get_source
+                .store(held, AtomicOrdering::SeqCst);
+            obj.stats
+                .get_source_calls
+                .fetch_add(1, AtomicOrdering::SeqCst);
+            if !pbstr.is_null() {
+                let b = windows::core::BSTR::from("DynWinRT.OffGilErrorInfo");
+                unsafe { *pbstr = b.into_raw().cast_mut().cast() };
+            }
+            windows::core::HRESULT(0)
+        }
+        unsafe extern "system" fn ei_get_description(
+            this: *mut c_void,
+            pbstr: *mut *mut c_void,
+        ) -> windows::core::HRESULT {
+            let obj = unsafe { &*this.cast::<GilCheckingErrorInfo>() };
+            #[cfg(not(Py_GIL_DISABLED))]
+            let held = unsafe { ffi::PyGILState_Check() };
+            #[cfg(Py_GIL_DISABLED)]
+            let held = 0;
+            obj.stats
+                .gil_on_get_description
+                .store(held, AtomicOrdering::SeqCst);
+            let step = obj.stats.seq.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+            obj.stats
+                .get_description_seq
+                .store(step, AtomicOrdering::SeqCst);
+            obj.stats
+                .get_description_calls
+                .fetch_add(1, AtomicOrdering::SeqCst);
+            if !pbstr.is_null() {
+                let b = windows::core::BSTR::from("IErrorInfo captured strictly off-GIL");
+                unsafe { *pbstr = b.into_raw().cast_mut().cast() };
+            }
+            windows::core::HRESULT(0)
+        }
+        unsafe extern "system" fn ei_get_help_file(
+            _this: *mut c_void,
+            pbstr: *mut *mut c_void,
+        ) -> windows::core::HRESULT {
+            if !pbstr.is_null() {
+                unsafe { *pbstr = std::ptr::null_mut() };
+            }
+            windows::core::HRESULT(0)
+        }
+        unsafe extern "system" fn ei_get_help_context(
+            _this: *mut c_void,
+            pdw: *mut u32,
+        ) -> windows::core::HRESULT {
+            if !pdw.is_null() {
+                unsafe { *pdw = 0 };
+            }
+            windows::core::HRESULT(0)
+        }
+
+        static EI_VTBL: IErrorInfo_Vtbl = IErrorInfo_Vtbl {
+            base__: windows::core::IUnknown_Vtbl {
+                QueryInterface: ei_qi,
+                AddRef: ei_addref,
+                Release: ei_release,
+            },
+            GetGUID: ei_get_guid,
+            GetSource: ei_get_source,
+            GetDescription: ei_get_description,
+            GetHelpFile: ei_get_help_file,
+            GetHelpContext: ei_get_help_context,
+        };
+
+        // COM argument whose Release() actively clobbers TLS IErrorInfo and records its sequence.
+        #[repr(C)]
+        struct ClobberingArg {
+            vtable: *const windows::core::IUnknown_Vtbl,
+            refs: AtomicU32,
+            stats: Arc<ErrorInfoStats>,
+            arm_clobber: AtomicU32,
+        }
+        unsafe extern "system" fn ca_qi(
+            this: *mut c_void,
+            iid: *const windows::core::GUID,
+            out: *mut *mut c_void,
+        ) -> windows::core::HRESULT {
+            if out.is_null() {
+                return E_POINTER;
+            }
+            if !iid.is_null() && unsafe { *iid } == IUnknown::IID {
+                unsafe {
+                    ca_addref(this);
+                    *out = this;
+                }
+                return windows::core::HRESULT(0);
+            }
+            unsafe { *out = std::ptr::null_mut() };
+            E_NOINTERFACE
+        }
+        unsafe extern "system" fn ca_addref(this: *mut c_void) -> u32 {
+            unsafe { &*this.cast::<ClobberingArg>() }
+                .refs
+                .fetch_add(1, AtomicOrdering::SeqCst)
+                + 1
+        }
+        unsafe extern "system" fn ca_release(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*this.cast::<ClobberingArg>() };
+            if obj.arm_clobber.swap(0, AtomicOrdering::SeqCst) != 0 {
+                let _ = unsafe { SetErrorInfo(0, None) };
+                let step = obj.stats.seq.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                obj.stats
+                    .cleanup_release_seq
+                    .store(step, AtomicOrdering::SeqCst);
+            }
+            let rem = obj.refs.fetch_sub(1, AtomicOrdering::SeqCst) - 1;
+            if rem == 0 {
+                drop(unsafe { Box::from_raw(this.cast::<ClobberingArg>()) });
+            }
+            rem
+        }
+        static CA_VTBL: windows::core::IUnknown_Vtbl = windows::core::IUnknown_Vtbl {
+            QueryInterface: ca_qi,
+            AddRef: ca_addref,
+            Release: ca_release,
+        };
+
+        let install_custom_ei = |stats: &Arc<ErrorInfoStats>| {
+            let raw = Box::into_raw(Box::new(GilCheckingErrorInfo {
+                vtable: &EI_VTBL,
+                refs: AtomicU32::new(1),
+                stats: Arc::clone(stats),
+            }))
+            .cast::<c_void>();
+            let ei = unsafe { IErrorInfo::from_raw(raw) };
+            unsafe { SetErrorInfo(0, &ei).expect("SetErrorInfo") };
+            drop(ei);
+        };
+
+        let handle = thread::spawn(move || {
+            Python::initialize();
+            Python::attach(|py| {
+                let mut apt = dynwinrt::com::enter_com_apartment(
+                    dynwinrt::com::ApartmentType::SingleThreaded,
+                )
+                .expect("enter_com_apartment")
+                .into_explicit();
+
+                // Part A: Live failing C-ABI COM object via BOTH invoke_void_hr() (fast path)
+                // and invoke() with a TLS-clobbering COM argument (general path). Using a direct
+                // C-ABI vtable ensures `[in]` `arg` is borrowed without callee AddRef/Release so
+                // `ClobberingArg::Release` runs strictly during caller `drop(native_args)`.
+                let stats_a = Arc::new(ErrorInfoStats::default());
+                let test_iid =
+                    windows::core::GUID::from_u128(0x3f8d7a10_2b91_4d4a_8c3e_9a712b5c4d01);
+
+                #[repr(C)]
+                struct FailingComVtbl {
+                    base: windows::core::IUnknown_Vtbl,
+                    fail_fast: unsafe extern "system" fn(*mut c_void) -> windows::core::HRESULT,
+                    fail_with_arg: unsafe extern "system" fn(
+                        *mut c_void,
+                        *mut c_void,
+                    )
+                        -> windows::core::HRESULT,
+                }
+                #[repr(C)]
+                struct FailingComObj {
+                    vtable: *const FailingComVtbl,
+                    refs: AtomicU32,
+                    iid: windows::core::GUID,
+                    stats: Arc<ErrorInfoStats>,
+                }
+                unsafe extern "system" fn fc_qi(
+                    this: *mut c_void,
+                    iid: *const windows::core::GUID,
+                    out: *mut *mut c_void,
+                ) -> windows::core::HRESULT {
+                    if out.is_null() {
+                        return E_POINTER;
+                    }
+                    let obj = unsafe { &*this.cast::<FailingComObj>() };
+                    let id = unsafe { *iid };
+                    if id == IUnknown::IID || id == obj.iid {
+                        unsafe {
+                            fc_addref(this);
+                            *out = this;
+                        }
+                        return windows::core::HRESULT(0);
+                    }
+                    unsafe { *out = std::ptr::null_mut() };
+                    E_NOINTERFACE
+                }
+                unsafe extern "system" fn fc_addref(this: *mut c_void) -> u32 {
+                    unsafe { &*this.cast::<FailingComObj>() }
+                        .refs
+                        .fetch_add(1, AtomicOrdering::SeqCst)
+                        + 1
+                }
+                unsafe extern "system" fn fc_release(this: *mut c_void) -> u32 {
+                    let obj = unsafe { &*this.cast::<FailingComObj>() };
+                    let rem = obj.refs.fetch_sub(1, AtomicOrdering::SeqCst) - 1;
+                    if rem == 0 {
+                        drop(unsafe { Box::from_raw(this.cast::<FailingComObj>()) });
+                    }
+                    rem
+                }
+                unsafe extern "system" fn fc_fail_fast(
+                    this: *mut c_void,
+                ) -> windows::core::HRESULT {
+                    let obj = unsafe { &*this.cast::<FailingComObj>() };
+                    let raw = Box::into_raw(Box::new(GilCheckingErrorInfo {
+                        vtable: &EI_VTBL,
+                        refs: AtomicU32::new(1),
+                        stats: Arc::clone(&obj.stats),
+                    }))
+                    .cast::<c_void>();
+                    let ei = unsafe { IErrorInfo::from_raw(raw) };
+                    unsafe { SetErrorInfo(0, &ei).expect("SetErrorInfo") };
+                    drop(ei);
+                    windows::Win32::Foundation::E_FAIL
+                }
+                unsafe extern "system" fn fc_fail_with_arg(
+                    this: *mut c_void,
+                    arg: *mut c_void,
+                ) -> windows::core::HRESULT {
+                    let hr = unsafe { fc_fail_fast(this) };
+                    if !arg.is_null() {
+                        unsafe { &*arg.cast::<ClobberingArg>() }
+                            .arm_clobber
+                            .store(1, AtomicOrdering::SeqCst);
+                    }
+                    hr
+                }
+                static FC_VTBL: FailingComVtbl = FailingComVtbl {
+                    base: windows::core::IUnknown_Vtbl {
+                        QueryInterface: fc_qi,
+                        AddRef: fc_addref,
+                        Release: fc_release,
+                    },
+                    fail_fast: fc_fail_fast,
+                    fail_with_arg: fc_fail_with_arg,
+                };
+
+                let slot3 = pyo3::types::PyInt::new(py, 3usize);
+                let slot4 = pyo3::types::PyInt::new(py, 4usize);
+                let sig_void_hr = DynComMethodSig::new();
+                let sig_obj_in = DynComMethodSig::new()
+                    .add_in(&DynComType::com_object())
+                    .unwrap();
+                let iface = DynComInterface::register_iunknown(
+                    "Test.IOffGilErrorInfoSink".to_owned(),
+                    pyo3::types::PyString::new(py, "3f8d7a10-2b91-4d4a-8c3e-9a712b5c4d01").as_any(),
+                )
+                .unwrap()
+                .add_method_at(slot3.as_any(), "FailFast".into(), &sig_void_hr)
+                .unwrap()
+                .add_method_at(slot4.as_any(), "FailWithArg".into(), &sig_obj_in)
+                .unwrap();
+
+                let failing_raw = Box::into_raw(Box::new(FailingComObj {
+                    vtable: &FC_VTBL,
+                    refs: AtomicU32::new(1),
+                    iid: test_iid,
+                    stats: Arc::clone(&stats_a),
+                }))
+                .cast::<c_void>();
+                let failing_unk = unsafe { IUnknown::from_raw(failing_raw) };
+
+                let receiver =
+                    Py::new(py, DynComValue::from_com_object(failing_unk).unwrap()).unwrap();
+
+                // A1: Fast path `invoke_void_hr`
+                let err = iface
+                    .method(slot3.as_any())
+                    .unwrap()
+                    .invoke_void_hr(py, receiver.bind(py))
+                    .err()
+                    .expect("invoke_void_hr must fail");
+                assert!(err.is_instance_of::<PyOSError>(py));
+                assert!(
+                    err.to_string().contains("DynWinRT.OffGilErrorInfo"),
+                    "{err}"
+                );
+                assert!(
+                    err.to_string()
+                        .contains("IErrorInfo captured strictly off-GIL"),
+                    "{err}"
+                );
+                assert_eq!(stats_a.get_source_calls.load(AtomicOrdering::SeqCst), 1);
+                assert_eq!(
+                    stats_a.get_description_calls.load(AtomicOrdering::SeqCst),
+                    1
+                );
+                assert_eq!(stats_a.final_release_calls.load(AtomicOrdering::SeqCst), 1);
+                assert_eq!(stats_a.gil_on_get_source.load(AtomicOrdering::SeqCst), 0);
+                assert_eq!(
+                    stats_a.gil_on_get_description.load(AtomicOrdering::SeqCst),
+                    0
+                );
+                assert_eq!(stats_a.gil_on_final_release.load(AtomicOrdering::SeqCst), 0);
+                assert!(get_error_info(py).unwrap().is_none());
+
+                // A2: General `invoke` with COM argument whose cleanup Release clobbers TLS
+                let arg_raw = Box::into_raw(Box::new(ClobberingArg {
+                    vtable: &CA_VTBL,
+                    refs: AtomicU32::new(1),
+                    stats: Arc::clone(&stats_a),
+                    arm_clobber: AtomicU32::new(0),
+                }));
+                let arg_unk = unsafe { IUnknown::from_raw(arg_raw.cast::<c_void>()) };
+                let py_arg = Py::new(py, DynComValue::from_com_object(arg_unk).unwrap()).unwrap();
+                let args = pyo3::types::PyList::new(py, [py_arg.clone_ref(py)]).unwrap();
+                let err = iface
+                    .method(slot4.as_any())
+                    .unwrap()
+                    .invoke(py, receiver.bind(py), Some(args.as_any()))
+                    .err()
+                    .expect("invoke with arg must fail");
+                assert!(
+                    err.to_string().contains("DynWinRT.OffGilErrorInfo"),
+                    "{err}"
+                );
+                assert!(
+                    err.to_string()
+                        .contains("IErrorInfo captured strictly off-GIL"),
+                    "{err}"
+                );
+                assert_eq!(
+                    stats_a.get_description_calls.load(AtomicOrdering::SeqCst),
+                    2
+                );
+                assert_eq!(stats_a.final_release_calls.load(AtomicOrdering::SeqCst), 2);
+                assert_eq!(
+                    stats_a.gil_on_get_description.load(AtomicOrdering::SeqCst),
+                    0
+                );
+                assert_eq!(stats_a.gil_on_final_release.load(AtomicOrdering::SeqCst), 0);
+                let desc_seq = stats_a.get_description_seq.load(AtomicOrdering::SeqCst);
+                let rel_seq = stats_a.final_release_seq.load(AtomicOrdering::SeqCst);
+                let cleanup_seq = stats_a.cleanup_release_seq.load(AtomicOrdering::SeqCst);
+                assert!(
+                    desc_seq > 0 && rel_seq > 0 && cleanup_seq > rel_seq && cleanup_seq > desc_seq,
+                    "IErrorInfo capture/release must complete BEFORE arg cleanup Release (desc={desc_seq}, ei_rel={rel_seq}, cleanup={cleanup_seq})"
+                );
+
+                // Part B: Direct `DetachedComError::capture_off_gil` on a raw
+                // `windows::core::Error::from_hresult(E_FAIL)` with custom IErrorInfo still on TLS,
+                // proving capture_off_gil itself runs GetSource/GetDescription/Release strictly
+                // off-GIL BEFORE simulated receiver_pin cleanup clobbers TLS, and `into_py_err()`
+                // on-GIL invokes zero COM calls.
+                let stats_b = Arc::new(ErrorInfoStats::default());
+                let stats_b_in = Arc::clone(&stats_b);
+                let detached_err = detach_native(py, (), move |_| {
+                    install_custom_ei(&stats_b_in);
+                    let err = DetachedComError::capture_off_gil(dynwinrt::Error::WindowsError(
+                        windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL),
+                    ));
+                    // Simulate receiver_pin / cleanup clobbering TLS after capture_off_gil.
+                    let _ = unsafe { SetErrorInfo(0, None) };
+                    let step = stats_b_in.seq.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                    stats_b_in
+                        .cleanup_release_seq
+                        .store(step, AtomicOrdering::SeqCst);
+                    err
+                });
+                assert_eq!(stats_b.get_source_calls.load(AtomicOrdering::SeqCst), 1);
+                assert_eq!(
+                    stats_b.get_description_calls.load(AtomicOrdering::SeqCst),
+                    1
+                );
+                assert_eq!(stats_b.final_release_calls.load(AtomicOrdering::SeqCst), 1);
+                assert_eq!(stats_b.gil_on_get_source.load(AtomicOrdering::SeqCst), 0);
+                assert_eq!(
+                    stats_b.gil_on_get_description.load(AtomicOrdering::SeqCst),
+                    0
+                );
+                assert_eq!(stats_b.gil_on_final_release.load(AtomicOrdering::SeqCst), 0);
+                assert!(
+                    stats_b.final_release_seq.load(AtomicOrdering::SeqCst)
+                        < stats_b.cleanup_release_seq.load(AtomicOrdering::SeqCst)
+                );
+
+                // Converting DetachedComError -> PyErr on-GIL must NOT touch COM or IErrorInfo.
+                let py_err = detached_err.into_py_err();
+                assert!(py_err.is_instance_of::<PyOSError>(py));
+                assert!(
+                    py_err.to_string().contains("DynWinRT.OffGilErrorInfo"),
+                    "{py_err}"
+                );
+                assert!(
+                    py_err
+                        .to_string()
+                        .contains("IErrorInfo captured strictly off-GIL"),
+                    "{py_err}"
+                );
+                assert_eq!(
+                    stats_b.get_description_calls.load(AtomicOrdering::SeqCst),
+                    1
+                );
+                assert_eq!(stats_b.final_release_calls.load(AtomicOrdering::SeqCst), 1);
+
+                py_arg.borrow(py).release_for_test(py).expect("release arg");
+                receiver.borrow(py).release_for_test(py).expect("release");
+                apt.dispose().expect("dispose");
+            });
+        });
+        handle.join().expect("off-GIL IErrorInfo capture worker");
     }
 }

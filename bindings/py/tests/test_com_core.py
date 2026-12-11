@@ -2089,3 +2089,90 @@ def test_com_method_handle_scalar_fast_paths_live_and_fail_closed():
                 assert get_error_info() is None
 
     _run_in_thread(worker)
+
+
+def test_late_apartment_teardown_during_arg_extraction_fails_closed_before_dispatch():
+    import collections.abc
+
+    ole32 = ctypes.WinDLL("ole32")
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    ole32.CoUninitialize.argtypes = []
+    ole32.CoUninitialize.restype = None
+
+    def worker() -> None:
+        assert ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED) == 0
+        dispatched = False
+
+        def on_call(slot: int, *args: Any) -> int:
+            nonlocal dispatched
+            dispatched = True
+            return 0
+
+        iid_sink = "8c5d91a0-7f12-432b-b95e-3d8a7e1c4b22"
+        iface = (
+            DynComInterface.register_iunknown("ILateCheckSink", iid_sink)
+            .add_method_at(3, "SetVal", DynComMethodSig().add_in(DynComType.i32()))
+            .add_method_at(
+                4,
+                "AddTwo",
+                DynComMethodSig()
+                .add_in(DynComType.i64())
+                .add_in(DynComType.u32())
+                .add_out(DynComType.u64()),
+            )
+        )
+        m_set = iface.method(3)
+        m_add = iface.method(4)
+        sink_handle = com_abi.create_sink_handle(iface, on_call)
+        recv = sink_handle.to_value()
+        arg_val = DynComValue.from_i32(42)
+
+        class _UninitSeq(collections.abc.Sequence):  # type: ignore[type-arg]
+            def __init__(self, items: list[DynComValue]) -> None:
+                self._items = items
+
+            def __len__(self) -> int:
+                return len(self._items)
+
+            def __getitem__(self, idx: Any) -> Any:
+                if idx == 0:
+                    ole32.CoUninitialize()
+                return self._items[idx]
+
+        class _UninitIndex:
+            def __index__(self) -> int:
+                ole32.CoUninitialize()
+                return 7
+
+        try:
+            # 1. invoke() late owner check catches external CoUninitialize in Sequence.__getitem__
+            with pytest.raises(OSError) as exc1:
+                m_set.invoke(recv, _UninitSeq([arg_val]))
+            assert exc1.value.winerror == -2147024809  # E_INVALIDARG
+            assert dispatched is False
+            assert ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED) == 0
+
+            # 2. invoke_all() late owner check catches external CoUninitialize in Sequence.__getitem__
+            with pytest.raises(OSError) as exc2:
+                m_set.invoke_all(recv, _UninitSeq([arg_val]))
+            assert exc2.value.winerror == -2147024809  # E_INVALIDARG
+            assert dispatched is False
+            assert ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED) == 0
+
+            # 3. Scalar fast paths parse __index__ BEFORE pinning receiver
+            with pytest.raises(RuntimeError, match="owning COM apartment"):
+                m_set.invoke_i32_void(recv, _UninitIndex())
+            assert dispatched is False
+            assert ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED) == 0
+
+            with pytest.raises(RuntimeError, match="owning COM apartment"):
+                m_add.invoke_scalar2(recv, 10, _UninitIndex())
+            assert dispatched is False
+            assert ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED) == 0
+        finally:
+            recv.release()
+            sink_handle.dispose()
+            ole32.CoUninitialize()
+
+    _run_in_thread(worker)

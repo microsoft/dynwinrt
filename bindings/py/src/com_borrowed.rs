@@ -276,9 +276,11 @@ impl OwnedContextSlot {
         self.ensure_tracked_idle_off_gil_verified(object)
     }
 
-    /// Like `ensure_tracked_idle_off_gil`, for callers that synchronously
-    /// verified `self.owner == ComOwner::current()` on this OS thread immediately
-    /// before entering `detach_native` with no intervening COM calls.
+    /// Like `ensure_tracked_idle_off_gil`, strictly for callers that
+    /// synchronously verified `self.owner == ComOwner::current()` on this OS
+    /// thread immediately before entering `detach_native`, with ZERO
+    /// intervening Python callbacks (`__len__`, `__getitem__`, `__index__`,
+    /// etc.) or COM calls that could mutate the thread's COM apartment.
     pub(crate) fn ensure_tracked_idle_off_gil_verified(
         &self,
         object: &IUnknown,
