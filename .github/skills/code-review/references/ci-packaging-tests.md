@@ -13,15 +13,25 @@ Related docs:
 - **Binary & import-table hygiene:** Production `.node` and `.pyd` artifacts
   must not leak `test-hooks` exports or add unintended static/delay PE DLL
   imports; lazy system helpers must load via `LOAD_LIBRARY_SEARCH_SYSTEM32` and
-  stay green under `npm run test:imports` and `verify-runtime-artifact.mjs`.
+  stay green under `npm run test:imports`, `verify-runtime-artifact.mjs`, and
+  `bindings/js/scripts/check-ui-helper-imports.mjs`.
 - **Untrusted input boundaries:** Check untrusted buffer lengths, offsets, WinMD
   metadata, and CLI/CI paths against integer overflow, arbitrary pointer
   adoption, and path or command injection.
 - **Codegen, packaging & DLL-loading filesystem safety and ownership:** For
   codegen output, wheel/package emission, and native DLL fallback loading, check
-  symlink/reparse-point escapes, path traversal (`..`), Windows long-path
-  prefixes, ownership boundaries across incremental regeneration modes, and
-  cleanup of obsolete legacy packaging artifacts.
+  symlink/reparse-point escapes (including walker-internal `scandir` and
+  ancestor paths under Windows long-path prefixes), path traversal (`..`), and
+  cleanup of obsolete legacy packaging artifacts. Before overwriting or removing
+  any file (including `py.typed`), verify generated-header/manifest ownership;
+  preflight manifest consistency and clean orphan `__init__.py`/`.pyi` files
+  across `--pyi`/`--no-pyi` switches; and share one manifest-aware ownership
+  boundary across *all* collectors and no-inventory cleanup fallbacks when
+  multiple domains (e.g., WinRT + Classic COM) share `--output`.
+- **Packaging version chain & real import validation:** Verify PEP 440
+  consistency end-to-end (Cargo -> wheel filename -> `METADATA` ->
+  `Requires-Dist` lower bound, ensuring `+local` never enters `>=`) and confirm
+  built packages actually `import` rather than checking ZIP structure alone.
 - **Release & change-classification contracts:** When adding paths, packages, or
   artifacts, verify `eng/ci/classify_changes.py`, runtime artifact merging, and
   wheel verification scripts remain aligned.

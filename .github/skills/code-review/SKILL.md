@@ -15,12 +15,13 @@ through recent bug patterns.
 
 ## Subsystem & reference routing
 
-Load only the domain references matching the files touched by the diff:
+Load only the domain references matching the files touched by the diff; when a
+diff spans multiple rows, load **every** matching row:
 
 | Changed area | Read before reviewing |
 | --- | --- |
-| Core Rust, `unsafe`, FFI, COM/WinRT threading & apartments (`crates/dynwinrt/src/`, `libffi`, `RoApartment`, `ComApartment`, async) | [`references/rust-abi-ffi.md`](references/rust-abi-ffi.md) |
-| Classic COM (`crates/dynwinrt/src/com*.rs`, `bindings/*/src/com*.rs`, `tools/dynwinrt-codegen/src/codegen/com/`) | [`classic-com-abi`](../classic-com-abi/SKILL.md), [`classic-com-support.md`](../../../docs/architecture/classic-com-support.md), [`classic-com-raw-unsafe.md`](../../../docs/architecture/classic-com-raw-unsafe.md), [`classic-com-contract-evidence-registry.md`](../../../docs/architecture/classic-com-contract-evidence-registry.md) & [`references/rust-abi-ffi.md`](references/rust-abi-ffi.md) |
+| Core Rust, `unsafe`, FFI, WinRT types/collections, threading & apartments (`crates/dynwinrt/src/`, `libffi`, `RoApartment`, `ComApartment`, async) | [`references/rust-abi-ffi.md`](references/rust-abi-ffi.md) & [`winrt-collections.md`](../../../docs/architecture/winrt-collections.md) |
+| Classic COM (`crates/dynwinrt/src/com*.rs`, `bindings/*/src/com*.rs`, `tools/dynwinrt-codegen/src/codegen/com/`) | [`classic-com-abi`](../classic-com-abi/SKILL.md), [`classic-com-support.md`](../../../docs/architecture/classic-com-support.md), [`classic-com-raw-unsafe.md`](../../../docs/architecture/classic-com-raw-unsafe.md), [`classic-com-generated-unsafe.md`](../../../docs/architecture/classic-com-generated-unsafe.md), [`classic-com-contract-evidence-registry.md`](../../../docs/architecture/classic-com-contract-evidence-registry.md) & [`references/rust-abi-ffi.md`](references/rust-abi-ffi.md) |
 | Flat Win32 (`crates/dynwinrt/src/win32*.rs`, `bindings/js/src/win32*.rs`, `tools/dynwinrt-codegen/src/codegen/win32/`) | [`flat-win32-contracts.md`](../../../docs/architecture/flat-win32-contracts.md) & [`references/codegen-and-compat.md`](references/codegen-and-compat.md) |
 | WinRT interface implementations & delegates (`winrt_implementation/`, `delegate*.rs`, `native_callback.rs`) | [`winrt-interface-implementations.md`](../../../docs/architecture/winrt-interface-implementations.md) & [`references/rust-abi-ffi.md`](references/rust-abi-ffi.md) |
 | JS N-API & Python PyO3 host bindings, lifetimes & ergonomics (`bindings/js/`, `bindings/py/`, `crates/dynwinrt/src/system_helpers.rs`) | [`references/host-bindings.md`](references/host-bindings.md), [`javascript-binding-internals.md`](../../../docs/architecture/javascript-binding-internals.md) & [`lazy-system-helpers.md`](../../../docs/architecture/lazy-system-helpers.md) |
@@ -34,7 +35,8 @@ Load only the domain references matching the files touched by the diff:
   affects all async/STA callers).
 - **Subsystem separation:** Keep WinRT, Classic COM, and Flat Win32 semantic
   models, contract registries, and entrypoints separate; the `@microsoft/dynwinrt`
-  root entrypoint stays WinRT-only.
+  and Python `dynwinrt` root entrypoints stay WinRT-only, with Classic COM and
+  Flat Win32 in separate subpaths or subpackages.
 - **Fail closed on incomplete contracts:** Reject unsupported shapes or fall back
   cleanly to raw handles whenever metadata, layout, or ownership contracts are
   incomplete.
@@ -57,12 +59,13 @@ Load only the domain references matching the files touched by the diff:
 5. **Review budget & delta check (re-reviews & rebases):** Run one full review
    per PR. On subsequent fix-up commits (unless a full re-review is requested),
    run a focused delta check verifying each original finding is resolved and
-   auditing the fix-up diff as a fresh risk surface for new regressions (fixes
-   often introduce concurrency or ownership bugs). On re-reviews, focus on
-   **High** / **Critical** defects and avoid introducing new Medium/Low polish
-   churn. When a PR rebases across concurrent `main` changes, inspect the
-   intersection of their invariants (e.g., GIL detachment × buffer protocol,
-   implicit MTA × async drain).
+   auditing the fix-up diff as a fresh risk surface for any newly introduced
+   functional or safety regression (including **Medium**—fixes often introduce
+   concurrency or ownership bugs), while restricting checks on untouched code to
+   **High** / **Critical** defects rather than new Medium/Low polish churn. When
+   a PR rebases across concurrent `main` changes, inspect the intersection of
+   their invariants (e.g., GIL detachment × buffer protocol, implicit MTA ×
+   async drain).
 6. **Challenge design soundness before details** and inspect CI status down to
    individual failing steps so infrastructure/artifact flakes are separated from
    real regressions. Keep reviews single-reviewer by default; use a targeted
@@ -125,7 +128,8 @@ When running unattended (for example, as an automated PR reviewer):
   - **Smallest fix:** clean design-level (and preferably subtractive) fix.
 - Include a brief verification summary with **What was exercised** (noting base
   vs PR comparison when applicable) and an honest **Not exercised** list.
-- Report CI status accurately down to failing steps (separating infrastructure
-  flakes from code defects) and end with a clear merge verdict.
+- Report CI status accurately down to failing steps—verifying checks match the
+  current PR head SHA (never cite stale runs) and separating infrastructure
+  flakes from code defects—and end with a clear merge verdict.
 - Never leak internal review round IDs or review provenance into production
   comments, commit messages, or documentation.
