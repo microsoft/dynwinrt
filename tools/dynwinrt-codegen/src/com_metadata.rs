@@ -634,7 +634,6 @@ struct ComParseContext<'a> {
     index: &'a reader::Index,
     by_namespace: Option<&'a OnceLock<HashMap<String, Vec<RowKey>>>>,
     caches: Option<&'a RwLock<ComParseCaches>>,
-    base_interface_rows: Option<&'a HashSet<RowKey>>,
     cache_parsed_interfaces: bool,
 }
 
@@ -644,7 +643,6 @@ impl<'a> ComParseContext<'a> {
             index,
             by_namespace: None,
             caches: None,
-            base_interface_rows: None,
             cache_parsed_interfaces: false,
         }
     }
@@ -654,7 +652,6 @@ impl<'a> ComParseContext<'a> {
             index,
             by_namespace: None,
             caches: Some(caches),
-            base_interface_rows: None,
             cache_parsed_interfaces: true,
         }
     }
@@ -666,6 +663,7 @@ fn build_interface_namespace_buckets(index: &reader::Index) -> HashMap<String, V
         if !def
             .flags()
             .contains(windows_metadata::TypeAttributes::Interface)
+            || def.generic_params().next().is_some()
         {
             continue;
         }
@@ -680,28 +678,6 @@ fn build_interface_namespace_buckets(index: &reader::Index) -> HashMap<String, V
         .into_iter()
         .map(|(ns, rows)| (ns.to_string(), rows))
         .collect()
-}
-
-fn collect_base_interface_rows(index: &reader::Index) -> HashSet<RowKey> {
-    let mut bases = HashSet::new();
-    for def in index.all() {
-        if !def
-            .flags()
-            .contains(windows_metadata::TypeAttributes::Interface)
-        {
-            continue;
-        }
-        for implementation in def.interface_impls() {
-            if let windows_metadata::Type::Name(name) = implementation.interface(&[])
-                && !matches!(name.name.as_str(), "IUnknown" | "IInspectable")
-                && let Some(base_def) = index.get(&name.namespace, &name.name).next()
-            {
-                let row = base_def.to_row();
-                bases.insert((row.file, row.pos));
-            }
-        }
-    }
-    bases
 }
 
 /// Immutable command/session-scoped snapshot of loaded COM `.winmd` files.
@@ -810,7 +786,6 @@ impl ComMetadataSession {
             index: &self.index,
             by_namespace: Some(&self.by_namespace),
             caches: Some(&self.caches),
-            base_interface_rows: None,
             cache_parsed_interfaces: true,
         }
     }
@@ -963,9 +938,9 @@ pub fn parse_all_com_interfaces_with_com_session(
 }
 
 fn parse_all_com_interfaces_from_ctx(ctx: ComParseContext<'_>) -> Vec<ComInterfaceMeta> {
-    let base_rows = collect_base_interface_rows(ctx.index);
+    // Base interface methods are still memoized lazily on first derived-interface
+    // visit (`store_on_miss = true`), while leaf interfaces skip caching/deep-cloning.
     let bulk_ctx = ComParseContext {
-        base_interface_rows: Some(&base_rows),
         cache_parsed_interfaces: false,
         ..ctx
     };
@@ -1157,6 +1132,9 @@ fn resolve_com_base_chain_cached(
     let index = ctx.index;
     let resolved = resolve_com_base_chain(namespace, name, |current_namespace, current_name| {
         let current_def = index.get(current_namespace, current_name).next()?;
+        if current_def.generic_params().next().is_some() {
+            return None;
+        }
         current_def
             .interface_impls()
             .map(|implementation| match implementation.interface(&[]) {
@@ -1225,6 +1203,7 @@ fn parse_com_interface_from_ctx(
     if !def
         .flags()
         .contains(windows_metadata::TypeAttributes::Interface)
+        || def.generic_params().next().is_some()
     {
         return None;
     }
@@ -1298,11 +1277,8 @@ fn parse_com_interface_from_def(
     if slot != own_methods_start {
         return None;
     }
-    let def_row = (def.to_row().file, def.to_row().pos);
-    let cache_own = ctx
-        .base_interface_rows
-        .is_none_or(|bases| bases.contains(&def_row));
-    let (own_methods, own_raw_methods) = parse_methods_cached(ctx, def, slot, cache_own);
+    let (own_methods, own_raw_methods) =
+        parse_methods_cached(ctx, def, slot, ctx.cache_parsed_interfaces);
     methods.extend(own_methods);
     raw_methods.extend(own_raw_methods);
 
@@ -5278,6 +5254,7 @@ fn build_runtime_class_default_iid_map(
             || def
                 .flags()
                 .contains(windows_metadata::TypeAttributes::Interface)
+            || def.generic_params().next().is_some()
         {
             continue;
         }
@@ -7450,5 +7427,168 @@ mod tests {
         );
         // Parsing interfaces and coclasses must not trigger SHA-256 hashing.
         assert!(session.files.get().is_none());
+    }
+
+    #[test]
+    fn bulk_com_parse_skips_open_generic_interfaces_without_panicking() {
+        use windows_metadata::{
+            GenericParamAttributes, MethodAttributes, MethodCallAttributes, Signature, Type,
+            TypeAttributes, TypeName, writer,
+        };
+
+        let mut file = writer::File::new("MixedGenericCom.winmd");
+        let guid_attr_type = file.TypeRef("Windows.Win32.Foundation.Metadata", "GuidAttribute");
+        let guid_ctor = file.MemberRef(
+            ".ctor",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::Void,
+                types: vec![
+                    Type::U32,
+                    Type::U16,
+                    Type::U16,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                ],
+            },
+            writer::MemberRefParent::TypeRef(guid_attr_type),
+        );
+        let add_guid = |file: &mut writer::File, target: writer::HasAttribute, id: u32| {
+            file.Attribute(
+                target,
+                writer::AttributeType::MemberRef(guid_ctor),
+                &[
+                    (String::new(), windows_metadata::Value::U32(id)),
+                    (String::new(), windows_metadata::Value::U16(0)),
+                    (String::new(), windows_metadata::Value::U16(0)),
+                    (String::new(), windows_metadata::Value::U8(0)),
+                    (String::new(), windows_metadata::Value::U8(0)),
+                    (String::new(), windows_metadata::Value::U8(0)),
+                    (String::new(), windows_metadata::Value::U8(0)),
+                    (String::new(), windows_metadata::Value::U8(0)),
+                    (String::new(), windows_metadata::Value::U8(0)),
+                    (String::new(), windows_metadata::Value::U8(0)),
+                    (String::new(), windows_metadata::Value::U8(0)),
+                ],
+            );
+        };
+
+        // Open generic interfaces `IParent<T>` and `IChild<T> : IParent<T>` (mirrors
+        // WinRT's `IVector<T> : IIterable<T>` whose InterfaceImpl uses ELEMENT_TYPE_VAR).
+        let parent_generic = file.TypeDef(
+            "Tests.Mixed",
+            "IParent`1",
+            writer::TypeDefOrRef::default(),
+            TypeAttributes::Public
+                | TypeAttributes::Abstract
+                | TypeAttributes::Interface
+                | TypeAttributes::WindowsRuntime,
+        );
+        file.GenericParam(
+            "T",
+            writer::TypeOrMethodDef::TypeDef(parent_generic),
+            0,
+            GenericParamAttributes::default(),
+        );
+
+        let child_generic = file.TypeDef(
+            "Tests.Mixed",
+            "IChild`1",
+            writer::TypeDefOrRef::default(),
+            TypeAttributes::Public
+                | TypeAttributes::Abstract
+                | TypeAttributes::Interface
+                | TypeAttributes::WindowsRuntime,
+        );
+        file.GenericParam(
+            "T",
+            writer::TypeOrMethodDef::TypeDef(child_generic),
+            0,
+            GenericParamAttributes::default(),
+        );
+        file.InterfaceImpl(
+            child_generic,
+            &Type::Name(TypeName {
+                namespace: "Tests.Mixed".into(),
+                name: "IParent`1".into(),
+                generics: vec![Type::Generic(0)],
+            }),
+        );
+
+        // Normal IUnknown-rooted Classic COM base + derived interfaces in the same metadata set.
+        let iunknown_ty = Type::named("Windows.Win32.System.Com", "IUnknown");
+        let base_com = file.TypeDef(
+            "Tests.Mixed",
+            "IBaseCom",
+            writer::TypeDefOrRef::default(),
+            TypeAttributes::Public | TypeAttributes::Abstract | TypeAttributes::Interface,
+        );
+        add_guid(&mut file, writer::HasAttribute::TypeDef(base_com), 0x301);
+        file.InterfaceImpl(base_com, &iunknown_ty);
+        file.MethodDef(
+            "Ping",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::I32,
+                types: vec![],
+            },
+            MethodAttributes::Public | MethodAttributes::Abstract,
+            Default::default(),
+        );
+
+        let derived_com = file.TypeDef(
+            "Tests.Mixed",
+            "IDerivedCom",
+            writer::TypeDefOrRef::default(),
+            TypeAttributes::Public | TypeAttributes::Abstract | TypeAttributes::Interface,
+        );
+        add_guid(&mut file, writer::HasAttribute::TypeDef(derived_com), 0x302);
+        file.InterfaceImpl(derived_com, &Type::named("Tests.Mixed", "IBaseCom"));
+        file.MethodDef(
+            "Pong",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::I32,
+                types: vec![],
+            },
+            MethodAttributes::Public | MethodAttributes::Abstract,
+            Default::default(),
+        );
+
+        let (session, _) = ComMetadataSession::from_single_bytes(file.into_stream()).unwrap();
+
+        // Bulk parse must not panic on `IChild<T> : IParent<T>` and must return exact COM interfaces.
+        let mut parsed = parse_all_com_interfaces_with_com_session(&session);
+        parsed.sort_by(|left, right| left.interface.name.cmp(&right.interface.name));
+        let names: Vec<&str> = parsed.iter().map(|i| i.interface.name.as_str()).collect();
+        assert_eq!(names, vec!["IBaseCom", "IDerivedCom"]);
+
+        for interface in &parsed {
+            let uncached = parse_com_interface_from_index(
+                session.index(),
+                &interface.interface.namespace,
+                &interface.interface.name,
+            )
+            .expect("uncached parse");
+            assert_eq!(interface.interface.iid, uncached.interface.iid);
+            assert_eq!(interface.base_chain, uncached.base_chain);
+            assert_eq!(interface.raw_methods, uncached.raw_methods);
+        }
+
+        // Direct lookups of open generic interfaces (with or without arity suffix) must also fail closed without panicking.
+        assert!(
+            parse_com_interface_with_com_session(&session, "Tests.Mixed", "IChild`1").is_none()
+        );
+        assert!(parse_com_interface_with_com_session(&session, "Tests.Mixed", "IChild").is_none());
+        assert!(parse_com_interface_with_com_session(&session, "Tests.Mixed", "IParent").is_none());
+
+        // Base interface methods should be lazily cached after parsing derived COM interface.
+        assert!(!session.caches.read().unwrap().interface_methods.is_empty());
     }
 }
