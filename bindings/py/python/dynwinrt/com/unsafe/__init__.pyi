@@ -2,7 +2,7 @@
 # Licensed under the MIT License.
 
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from types import TracebackType
 from typing import Any, Literal, SupportsIndex, TypeAlias, final
 from uuid import UUID
@@ -30,6 +30,7 @@ from dynwinrt.com import (
     DynComPropVariant as DynComPropVariant,
     DynComSafeArray as DynComSafeArray,
     DynComSafeArrayBound as DynComSafeArrayBound,
+    DynComSinkHandle as DynComSinkHandle,
     DynComStatStg as DynComStatStg,
     DynComStgMedium as DynComStgMedium,
     DynComVariant as DynComVariant,
@@ -75,6 +76,7 @@ __all__ = [
     "DynComFormatEtc",
     "DynComStgMedium",
     "DynComAudioFormat",
+    "DynComSinkHandle",
     "initialize_com",
     "uninitialize_com",
     "co_create_instance",
@@ -87,6 +89,12 @@ __all__ = [
     "malloc_alloc",
     "malloc_get_size",
     "malloc_realloc",
+    "create_sink_handle",
+    "create_object_handle",
+    "copy_callback_wide_string",
+    "copy_callback_ansi_string",
+    "copy_callback_guid",
+    "copy_callback_bstr",
     "DynComType",
     "DynComMethodSig",
     "DynComInterface",
@@ -135,6 +143,18 @@ def malloc_realloc(
     allocation: DynComAllocation | None,
     byte_size: SupportsIndex,
 ) -> DynComAllocation | None: ...
+def create_sink_handle(
+    interface: DynComInterface,
+    callback: Callable[..., Any],
+) -> DynComSinkHandle: ...
+def create_object_handle(
+    interfaces: Sequence[DynComInterface],
+    callback: Callable[..., Any],
+) -> DynComSinkHandle: ...
+def copy_callback_wide_string(value: DynComValue) -> str | None: ...
+def copy_callback_ansi_string(value: DynComValue) -> str | None: ...
+def copy_callback_guid(value: DynComValue) -> WinGUID: ...
+def copy_callback_bstr(value: DynComValue) -> str | None: ...
 def register_projection(interface_cls: type[Any], iid: _GuidLike) -> None: ...
 def projection_iid(interface_cls: type[Any]) -> WinGUID: ...
 

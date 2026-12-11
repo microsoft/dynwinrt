@@ -1316,6 +1316,104 @@ impl ComValueInner {
         Ok((PinnedComArg::Shared(value), pin))
     }
 
+    pub(crate) fn pin_callback_output(
+        self: &Arc<Self>,
+        operation: &str,
+    ) -> PyResult<(PinnedComArg, ComInvocationPin)> {
+        let state = self.lock_live_state(operation)?;
+        if state.releasing {
+            return Err(PyRuntimeError::new_err(
+                "DynComValue is currently being released",
+            ));
+        }
+        match state.storage.as_ref() {
+            None => {
+                let value = Arc::clone(state.value.as_ref().ok_or_else(released_com_error)?);
+                let pin = self.acquire_shared_lease(ExternalLease::None)?;
+                Ok((PinnedComArg::Shared(value), pin))
+            }
+            Some(OwnedComStorage::NativeStructRef {
+                inner,
+                as_pointer: false,
+            }) => {
+                let (val, lease) = inner.acquire_shared_lease()?;
+                let pin = self.acquire_shared_lease(ExternalLease::NativeStruct(lease))?;
+                Ok((
+                    PinnedComArg::Owned(dynwinrt::com::Value::NativeStruct(val)),
+                    pin,
+                ))
+            }
+            Some(OwnedComStorage::VariantRef(inner)) => {
+                let (val, lease) = inner.acquire_dispatch(operation)?;
+                let pin = self.acquire_shared_lease(ExternalLease::Variant(lease))?;
+                Ok((PinnedComArg::Owned(dynwinrt::com::Value::Variant(val)), pin))
+            }
+            Some(OwnedComStorage::OwnedHandleRef(inner)) => {
+                let (addr, lease) = inner.pin_handle()?;
+                let pin = self.acquire_shared_lease(ExternalLease::OwnedHandle(lease))?;
+                Ok((
+                    PinnedComArg::Owned(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(
+                        std::ptr::with_exposed_provenance_mut(addr),
+                    ))),
+                    pin,
+                ))
+            }
+            Some(OwnedComStorage::OwnedHandle { owner_thread, .. }) => {
+                check_owned_handle_thread(*owner_thread, operation)?;
+                let value = Arc::clone(state.value.as_ref().ok_or_else(released_com_error)?);
+                let pin = self.acquire_shared_lease(ExternalLease::None)?;
+                Ok((PinnedComArg::Shared(value), pin))
+            }
+            Some(OwnedComStorage::ImmutableBytes(_)) => {
+                let value = Arc::clone(state.value.as_ref().ok_or_else(released_com_error)?);
+                let pin = self.acquire_shared_lease(ExternalLease::None)?;
+                Ok((PinnedComArg::Shared(value), pin))
+            }
+            Some(OwnedComStorage::ScratchBuffer { .. }) if state.kind == ComValueKind::Buffer => {
+                let value = Arc::clone(state.value.as_ref().ok_or_else(released_com_error)?);
+                let pin = self.acquire_shared_lease(ExternalLease::None)?;
+                Ok((PinnedComArg::Shared(value), pin))
+            }
+            Some(_) => Err(PyTypeError::new_err(format!(
+                "{operation}: cannot return {:?} DynComValue backed by temporary local storage as a COM sink output; \
+                 return an owned BSTR, HSTRING, GUID, NativeStruct, Variant, Buffer, COM interface, or numeric pointer/handle",
+                state.kind
+            ))),
+        }
+    }
+
+    pub(crate) fn callback_raw_pointer(&self, operation: &str) -> PyResult<*const c_void> {
+        let state = self.lock_live_state(operation)?;
+        if self.lease.load(Ordering::Acquire) < 0 {
+            return Err(PyRuntimeError::new_err(
+                "Cannot read pointer while a native COM invocation is in flight",
+            ));
+        }
+        if !matches!(
+            state.kind,
+            ComValueKind::DataPointer
+                | ComValueKind::Null
+                | ComValueKind::Pwstr
+                | ComValueKind::Pstr
+                | ComValueKind::RefGuid
+        ) {
+            return Err(PyTypeError::new_err(format!(
+                "{operation} requires a callback pointer DynComValue, not {:?}",
+                state.kind
+            )));
+        }
+        match state.value_ref() {
+            Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(ptr))) => {
+                Ok(ptr.cast_const())
+            }
+            Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null)) => Ok(std::ptr::null()),
+            _ => Err(PyTypeError::new_err(format!(
+                "{operation} requires a native pointer DynComValue, not {:?}",
+                state.kind
+            ))),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn pin_argument(
         self: &Arc<Self>,
@@ -1749,7 +1847,7 @@ impl DynComValue {
             .collect()
     }
 
-    fn from_plain_value(value: dynwinrt::com::Value, has_com: bool) -> PyResult<Self> {
+    pub(crate) fn from_plain_value(value: dynwinrt::com::Value, has_com: bool) -> PyResult<Self> {
         match value {
             dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Object(object)) => {
                 Self::from_com_object(object)
@@ -1900,6 +1998,29 @@ impl DynComValue {
         operation: &str,
     ) -> PyResult<(*mut c_void, ComInvocationPin)> {
         self.inner.pin_com_receiver_raw(operation)
+    }
+
+    pub(crate) fn pin_callback_output(
+        &self,
+        operation: &str,
+    ) -> PyResult<(PinnedComArg, ComInvocationPin)> {
+        self.inner.pin_callback_output(operation)
+    }
+
+    pub(crate) fn callback_raw_pointer(&self, operation: &str) -> PyResult<*const c_void> {
+        self.inner.callback_raw_pointer(operation)
+    }
+
+    pub(crate) fn callback_bstr(&self) -> PyResult<Option<String>> {
+        let state = self.inner.lock_live_state("copy_callback_bstr()")?;
+        match state.value_ref() {
+            Some(dynwinrt::com::Value::Bstr(bstr)) => Ok(bstr.as_deref().map(str::to_owned)),
+            Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null)) => Ok(None),
+            _ => Err(PyTypeError::new_err(format!(
+                "copy_callback_bstr() requires a BSTR DynComValue, not {:?}",
+                state.kind
+            ))),
+        }
     }
 
     pub(crate) fn pin_argument_with_mode(
