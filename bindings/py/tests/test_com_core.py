@@ -1,8 +1,8 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Comprehensive tests for W7-1 Python Classic COM core runtime (`dynwinrt.com`
-and `dynwinrt.com.unsafe`) using live stock-Windows COM servers (no mocks)."""
+"""Comprehensive tests for W7-1 Python Classic COM core runtime (`dynwinrt.com`,
+`dynwinrt.com.abi`, and `dynwinrt.com.unsafe`) using live stock-Windows COM servers (no mocks)."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ import pytest
 import dynwinrt
 from dynwinrt import DynWinRTMethodSig, DynWinRTType, DynWinRTValue, WinGUID
 import dynwinrt.com as com
+import dynwinrt.com.abi as com_abi
 import dynwinrt.com.unsafe as com_unsafe
 from dynwinrt.com import (
     CLSCTX_ALL,
@@ -32,13 +33,14 @@ from dynwinrt.com import (
     ComApartment,
     from_capsule,
     from_winrt,
+    get_error_info,
     initialize_com,
     project_as,
     to_capsule,
     to_winrt,
     uninitialize_com,
 )
-from dynwinrt.com.unsafe import (
+from dynwinrt.com.abi import (
     DynComInterface,
     DynComMethodHandle,
     DynComMethodSig,
@@ -48,7 +50,6 @@ from dynwinrt.com.unsafe import (
     co_get_class_object,
     co_get_malloc,
     create_error_info,
-    get_error_info,
     projection_iid,
     register_projection,
     set_error_info,
@@ -167,9 +168,16 @@ def test_winrt_root_has_zero_com_leakage():
     assert not hasattr(DynWinRTValue, "from_com_value")
     assert not hasattr(DynWinRTValue, "bind_com_apartment")
 
-    # Tier 1 Safe surface (`dynwinrt.com`) must exclude unsafe primitives.
+    # Tier 1 Safe surface (`dynwinrt.com`) must exclude ABI and unsafe primitives.
     com_all = set(com.__all__)
-    for unsafe_name in (
+    abi_all = set(com_abi.__all__)
+    unsafe_all = set(com_unsafe.__all__)
+
+    assert "get_error_info" in com_all
+    assert "get_error_info" in abi_all
+    assert com.get_error_info is com_abi.get_error_info
+
+    for abi_name in (
         "DynComType",
         "DynComMethodSig",
         "DynComInterface",
@@ -178,9 +186,40 @@ def test_winrt_root_has_zero_com_leakage():
         "co_create_instance",
         "co_get_class_object",
         "co_get_malloc",
+        "create_error_info",
+        "set_error_info",
+        "register_projection",
+        "projection_iid",
     ):
-        assert unsafe_name not in com_all
-        assert unsafe_name in com_unsafe.__all__
+        assert abi_name not in com_all
+        assert abi_name in abi_all
+        assert abi_name not in unsafe_all
+
+    # `dynwinrt.com.abi` must not bloat by re-exporting safe `dynwinrt.com` value types.
+    for safe_only_name in (
+        "ComApartment",
+        "COINIT_MULTITHREADED",
+        "CLSCTX_INPROC_SERVER",
+        "initialize_com",
+        "uninitialize_com",
+        "project_as",
+        "to_capsule",
+        "from_capsule",
+        "from_winrt",
+        "to_winrt",
+    ):
+        assert safe_only_name in com_all
+        assert safe_only_name not in abi_all
+        assert safe_only_name not in unsafe_all
+
+    # `dynwinrt.com.unsafe` holds strictly unsafe primitives only.
+    assert unsafe_all == {"adopt_owned_handle"}
+
+    # `dynwinrt.com` runtime and stub files must never import `dynwinrt.com.unsafe`.
+    com_pkg_dir = Path(com.__file__).resolve().parent
+    for fname in ("__init__.py", "__init__.pyi"):
+        text = (com_pkg_dir / fname).read_text(encoding="utf-8")
+        assert "com.unsafe" not in text, f"dynwinrt.com/{fname} must not import dynwinrt.com.unsafe"
 
 
 def test_com_constants_values():
@@ -1004,24 +1043,25 @@ def test_com_packages_mypy_strict_positive_and_negative(tmp_path: Path):
 from __future__ import annotations
 import uuid
 import dynwinrt.com as com
-import dynwinrt.com.unsafe as com_unsafe
+import dynwinrt.com.abi as com_abi
 
 class DummyIface:
-    _obj: com_unsafe.DynComValue
+    _obj: com_abi.DynComValue
 
-com_unsafe.register_projection(DummyIface, uuid.UUID("00000000-0000-0000-c000-000000000046"))
+com_abi.register_projection(DummyIface, uuid.UUID("00000000-0000-0000-c000-000000000046"))
 
 with com.ComApartment(com.COINIT_MULTITHREADED) as apt:
     _active: bool = apt.is_active
     _kind: int = apt.apartment_type
-    val: com_unsafe.DynComValue = com_unsafe.co_get_malloc()
+    _err: com_abi.DynComValue | None = com.get_error_info()
+    val: com_abi.DynComValue = com_abi.co_get_malloc()
     with val as owned:
         cap = com.to_capsule(owned)
-        restored: com_unsafe.DynComValue = com.from_capsule(cap, adopt=True)
+        restored: com_abi.DynComValue = com.from_capsule(cap, adopt=True)
         projected: DummyIface = com.project_as(restored, DummyIface)
         winrt_val = com.to_winrt(restored)
         back = com.from_winrt(winrt_val)
-        _ = (projected, back)
+        _ = (projected, back, _err)
 """.strip()
         + "\n",
         encoding="utf-8",
@@ -1031,13 +1071,15 @@ with com.ComApartment(com.COINIT_MULTITHREADED) as apt:
         """
 from __future__ import annotations
 import dynwinrt.com as com
+import dynwinrt.com.abi as com_abi
 import dynwinrt.com.unsafe as com_unsafe
 
 com.ComApartment("bad")  # type: ignore[arg-type]
-com_unsafe.DynComValue.from_bool(1)  # type: ignore[arg-type]
-com_unsafe.DynComValue.from_i32("nope")  # type: ignore[arg-type]
+com_abi.DynComValue.from_bool(1)  # type: ignore[arg-type]
+com_abi.DynComValue.from_i32("nope")  # type: ignore[arg-type]
 com.from_capsule(123)  # type: ignore[arg-type]
 _leak = com.DynComType  # type: ignore[attr-defined]
+_leak_unsafe = com_unsafe.DynComType  # type: ignore[attr-defined]
 """.strip()
         + "\n",
         encoding="utf-8",
@@ -1078,13 +1120,15 @@ _leak = com.DynComType  # type: ignore[attr-defined]
             """
 from __future__ import annotations
 import dynwinrt.com as com
+import dynwinrt.com.abi as com_abi
 import dynwinrt.com.unsafe as com_unsafe
 
 com.ComApartment("bad")  # pyright: ignore[reportArgumentType]
-com_unsafe.DynComValue.from_bool(1)  # pyright: ignore[reportArgumentType]
-com_unsafe.DynComValue.from_i32("nope")  # pyright: ignore[reportArgumentType]
+com_abi.DynComValue.from_bool(1)  # pyright: ignore[reportArgumentType]
+com_abi.DynComValue.from_i32("nope")  # pyright: ignore[reportArgumentType]
 com.from_capsule(123)  # pyright: ignore[reportArgumentType]
 com.DynComType  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+com_unsafe.DynComType  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 """.strip()
             + "\n",
             encoding="utf-8",
@@ -1851,7 +1895,7 @@ def test_uninitialized_thread_error_info_helpers_preserve_tls():
 import ctypes
 import uuid
 import dynwinrt.com as com
-import dynwinrt.com.unsafe as com_unsafe
+import dynwinrt.com.abi as com_abi
 
 CO_E_NOTINITIALIZED = -2147221008
 IID_IERROR_INFO = "1CF2B120-547D-101B-8E65-08002B2BD119"
@@ -1877,9 +1921,10 @@ try:
         assert oleaut32.SetErrorInfo(0, ei.value) == 0
 
         for fn in (
-            com_unsafe.get_error_info,
-            com_unsafe.co_get_malloc,
-            com_unsafe.create_error_info,
+            com.get_error_info,
+            com_abi.get_error_info,
+            com_abi.co_get_malloc,
+            com_abi.create_error_info,
         ):
             try:
                 fn()
@@ -1889,7 +1934,7 @@ try:
                 raise AssertionError(f"{fn} succeeded on uninitialized thread")
 
         with com.ComApartment(com.COINIT_MULTITHREADED):
-            preserved = com_unsafe.get_error_info()
+            preserved = com.get_error_info()
             assert preserved is not None, "TLS IErrorInfo was popped on uninitialized thread"
             preserved.release()
     finally:

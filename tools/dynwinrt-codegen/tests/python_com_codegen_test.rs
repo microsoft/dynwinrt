@@ -257,7 +257,7 @@ fn real_win32_w7_1_2_package_passes_mypy_strict_and_pyright_strict() {
 
 from dynwinrt import DynWinRTValue, WinGUID
 from dynwinrt.com import CLSCTX_INPROC_SERVER, DynComAllocation
-from dynwinrt.com.unsafe import DynComValue
+from dynwinrt.com.abi import DynComValue
 from com import (
     IClassFactory,
     IDataTransferManagerInterop,
@@ -637,7 +637,7 @@ fn live_windows_com_smoke_test_when_runtime_wheel_is_installed() {
     };
     let python = common::resolve_python();
     let probe = Command::new(&python)
-        .args(["-c", "import dynwinrt.com, dynwinrt.com.unsafe"])
+        .args(["-c", "import dynwinrt.com, dynwinrt.com.abi"])
         .output();
     if !matches!(probe, Ok(out) if out.status.success()) {
         eprintln!(
@@ -696,7 +696,7 @@ from pathlib import Path
 sys.path.insert(0, os.environ["DYNWINRT_GEN_OUT"])
 
 from dynwinrt.com import COINIT_APARTMENTTHREADED, ComApartment, from_capsule, project_as
-from dynwinrt.com.unsafe import (
+from dynwinrt.com.abi import (
     DynComInterface,
     DynComMethodSig,
     DynComType,
@@ -1502,34 +1502,44 @@ def _install_stub_runtime():
         "DynComFormatEtc",
         "DynComStgMedium",
         "DynComAudioFormat",
+        "DynComCapturePacketCopy",
+        "DynComBitmapCopy",
+        "DynComSinkHandle",
     ):
         setattr(com_mod, _name, type(_name, (), {}))
     com_mod.from_winrt = lambda x: x
     com_mod.project_as = lambda v, cls: v
-    unsafe_mod = types.ModuleType("dynwinrt.com.unsafe")
+    abi_mod = types.ModuleType("dynwinrt.com.abi")
     for _name in (
         "DynComInterface",
         "DynComMethodHandle",
         "DynComMethodSig",
         "DynComType",
         "DynComValue",
+        "DynComBorrowedCopyPlan",
+        "DynComAsync",
     ):
-        setattr(unsafe_mod, _name, type(_name, (), {}))
-    unsafe_mod.co_create_instance = lambda *a, **k: None
-    unsafe_mod.co_get_class_object = lambda *a, **k: None
-    unsafe_mod.co_get_malloc = lambda *a, **k: None
-    unsafe_mod.create_error_info = lambda *a, **k: None
-    unsafe_mod.get_error_info = lambda *a, **k: None
-    unsafe_mod.set_error_info = lambda *a, **k: None
-    unsafe_mod.adopt_owned_handle = lambda *a, **k: None
-    unsafe_mod.malloc_alloc = lambda *a, **k: None
-    unsafe_mod.malloc_get_size = lambda *a, **k: None
-    unsafe_mod.malloc_realloc = lambda *a, **k: None
-    unsafe_mod.projection_iid = lambda cls: getattr(cls, "IID", None)
-    unsafe_mod.register_projection = lambda cls, iid: None
+        setattr(abi_mod, _name, type(_name, (), {}))
+    abi_mod.co_create_instance = lambda *a, **k: None
+    abi_mod.co_get_class_object = lambda *a, **k: None
+    abi_mod.co_get_malloc = lambda *a, **k: None
+    abi_mod.create_error_info = lambda *a, **k: None
+    abi_mod.get_error_info = lambda *a, **k: None
+    abi_mod.set_error_info = lambda *a, **k: None
+    abi_mod.malloc_alloc = lambda *a, **k: None
+    abi_mod.malloc_get_size = lambda *a, **k: None
+    abi_mod.malloc_realloc = lambda *a, **k: None
+    abi_mod.create_sink_handle = lambda *a, **k: None
+    abi_mod.create_object_handle = lambda *a, **k: None
+    abi_mod.copy_callback_wide_string = lambda *a, **k: None
+    abi_mod.copy_callback_ansi_string = lambda *a, **k: None
+    abi_mod.copy_callback_guid = lambda *a, **k: None
+    abi_mod.copy_callback_bstr = lambda *a, **k: None
+    abi_mod.projection_iid = lambda cls: getattr(cls, "IID", None)
+    abi_mod.register_projection = lambda cls, iid: None
     sys.modules["dynwinrt"] = dyn
     sys.modules["dynwinrt.com"] = com_mod
-    sys.modules["dynwinrt.com.unsafe"] = unsafe_mod
+    sys.modules["dynwinrt.com.abi"] = abi_mod
 "#;
 
 #[test]
@@ -1689,7 +1699,7 @@ print("com-wheel-ok")
     let runtime_site = Command::new(&python)
         .args([
             "-c",
-            "import pathlib, dynwinrt, dynwinrt.com, dynwinrt.com.unsafe; print(pathlib.Path(dynwinrt.__file__).resolve().parent.parent)",
+            "import pathlib, dynwinrt, dynwinrt.com, dynwinrt.com.abi; print(pathlib.Path(dynwinrt.__file__).resolve().parent.parent)",
         ])
         .output()
         .ok()
@@ -2814,12 +2824,12 @@ fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
         "{}",
         summary["regeneration_command"]
     );
-    // Python does not yet emit Phase 3 borrowed-copy / audio-context code, so
-    // safeConsumedExactEntries truthfully excludes those 16 unconsumed entries.
+    // Python now consumes Phase 3 borrowed-copy and audio-context exact entries,
+    // reaching full 431 / 431 parity with JS safeConsumedExactEntries.
     assert_eq!(summary["safeEvidence"]["safeComplete"], 5721);
-    assert_eq!(summary["safeEvidence"]["standardDerived"], 5356);
-    assert_eq!(summary["safeEvidence"]["exactRegistryDependent"], 365);
-    assert_eq!(summary["safeEvidence"]["safeConsumedExactEntries"], 415);
+    assert_eq!(summary["safeEvidence"]["standardDerived"], 5355);
+    assert_eq!(summary["safeEvidence"]["exactRegistryDependent"], 366);
+    assert_eq!(summary["safeEvidence"]["safeConsumedExactEntries"], 431);
 
     let support_csv =
         fs::read_to_string(cap_dir.join("classic-com-interface-support.csv")).unwrap();
@@ -2893,6 +2903,7 @@ for path in sorted(root.rglob("*")):
         continue
     if path.suffix in (".py", ".pyi"):
         src = path.read_text(encoding="utf-8")
+        assert "com.unsafe" not in src, f"Safe generated Python COM file {path} must not import dynwinrt.com.unsafe"
         ast.parse(src, filename=str(path))
         compile(src, str(path), "exec", dont_inherit=True)
         if path.suffix == ".py":
@@ -2913,4 +2924,377 @@ print(f"compiled {py_count} .py and {pyi_count} .pyi modules")
         String::from_utf8_lossy(&compiled.stdout),
         String::from_utf8_lossy(&compiled.stderr)
     );
+}
+
+#[test]
+fn phase3_sinks_borrowed_copy_and_native_audio_completion_pass_mypy_and_pyright_strict() {
+    let Some(win32_winmd) = resolve_win32_winmd() else {
+        return;
+    };
+    let tmp = support::TempDir::new("py-com-phase3-typecheck");
+    let out_dir = tmp.path().join("generated");
+    let stubs_dir = tmp.path().join("stubs");
+    stage_python_runtime_stubs(&stubs_dir);
+
+    let targets = [
+        "Windows.Win32.UI.Shell.FileOpenDialog",
+        "Windows.Win32.UI.Shell.IFileDialogEvents",
+        "Windows.Win32.System.Ole.IDropTarget",
+        "Windows.Win32.Graphics.Imaging.IWICImagingFactory",
+        "Windows.Win32.Graphics.Imaging.IWICBitmap",
+        "Windows.Win32.Media.Audio.IAudioClient",
+        "Windows.Win32.Media.Audio.IAudioClient2",
+        "Windows.Win32.Media.Audio.IAudioClient3",
+        "Windows.Win32.Media.Audio.IAudioRenderClient",
+        "Windows.Win32.Media.Audio.IAudioCaptureClient",
+        "Windows.Win32.Media.MediaFoundation.IMFMediaBuffer",
+        "Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync",
+    ];
+    let generated = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            win32_winmd.to_str().unwrap(),
+            "--class-name",
+            &targets.join(","),
+            "--lang",
+            "py",
+            "--output",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("generate Phase 3 Python COM targets");
+    assert!(
+        generated.status.success(),
+        "Phase 3 Python COM generation failed:\n{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+
+    // 1. Assert ZERO `dynwinrt.com.unsafe` imports across ALL generated safe `.py`/`.pyi` files.
+    let com_root = out_dir.join("com");
+    let mut generated_files = Vec::new();
+    fn collect_files(dir: &Path, acc: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                collect_files(&path, acc);
+            } else if matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("py" | "pyi")
+            ) {
+                acc.push(path);
+            }
+        }
+    }
+    collect_files(&com_root, &mut generated_files);
+    assert!(!generated_files.is_empty());
+    for file in &generated_files {
+        let content = fs::read_to_string(file).unwrap();
+        assert!(
+            !content.contains("com.unsafe"),
+            "Safe generated COM file {} must never import dynwinrt.com.unsafe",
+            file.display()
+        );
+    }
+
+    // 2. Verify ContextEffect on IAudioClient/2/3 and copy-only isolation on render/capture/mf.
+    for client in [
+        "i_audio_client.py",
+        "i_audio_client2.py",
+        "i_audio_client3.py",
+    ] {
+        let src =
+            fs::read_to_string(com_root.join("windows/win32/media/audio").join(client)).unwrap();
+        assert!(
+            src.contains(".with_context_effect(")
+                && src.contains("audio-initialize")
+                && src.contains("audio-get-service"),
+            "missing ContextEffect on {client}"
+        );
+    }
+    for (rel, expected_fn) in [
+        (
+            "windows/win32/media/audio/i_audio_render_client.py",
+            "def write_frames_copy(",
+        ),
+        (
+            "windows/win32/media/audio/i_audio_capture_client.py",
+            "def read_packet_copy(",
+        ),
+        (
+            "windows/win32/media/media_foundation/imf_media_buffer.py",
+            "def read_copy(",
+        ),
+    ] {
+        let src = fs::read_to_string(com_root.join(rel)).unwrap();
+        assert!(src.contains(expected_fn), "missing {expected_fn} in {rel}");
+        assert!(
+            !src.contains(".add_method_at("),
+            "copy-only facade {rel} must not publish unsafe native vtable methods"
+        );
+    }
+    let wic_bmp_py =
+        fs::read_to_string(com_root.join("windows/win32/graphics/imaging/iwic_bitmap.py")).unwrap();
+    assert!(wic_bmp_py.contains("def read_locked_bgra8_copy("));
+    assert!(wic_bmp_py.contains("def lock("));
+
+    // 3. Verify IMF2DBuffer / IMF2DBuffer2 still fail closed.
+    for blocked in ["IMF2DBuffer", "IMF2DBuffer2"] {
+        let blocked_out = tmp.path().join(format!("blocked_{blocked}"));
+        let res = Command::new(codegen_bin())
+            .args([
+                "generate",
+                "--winmd",
+                win32_winmd.to_str().unwrap(),
+                "--namespace",
+                "Windows.Win32.Media.MediaFoundation",
+                "--class-name",
+                blocked,
+                "--lang",
+                "py",
+                "--output",
+                blocked_out.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run blocked MF buffer");
+        assert!(
+            !res.status.success(),
+            "{blocked} must fail closed for Python COM"
+        );
+    }
+
+    // 4. Strict mypy + pyright positive & negative verification of all Phase 3 surfaces.
+    let positive_file = tmp.path().join("phase3_positive.py");
+    fs::write(
+        &positive_file,
+        r#"from __future__ import annotations
+
+import asyncio
+from typing import assert_type
+
+from dynwinrt.com import DynComBitmapCopy, DynComCapturePacketCopy, DynComSinkHandle
+from dynwinrt.com.abi import DynComValue
+from com import (
+    FDE_OVERWRITE_RESPONSE,
+    FDE_SHAREVIOLATION_RESPONSE,
+    FileOpenDialog,
+    IAudioCaptureClient,
+    IAudioClient,
+    IAudioEndpointVolume,
+    IAudioRenderClient,
+    IDropTarget,
+    IFileDialogEvents,
+    IFileDialogEventsHandlers,
+    IMFMediaBuffer,
+    IWICBitmap,
+    POINTL,
+    activate_audio_interface_async,
+    create_pointl,
+)
+
+
+class MyDialogEvents:
+    def on_file_ok(self, pfd: DynComValue) -> int | None:
+        return 0
+
+    def on_folder_changing(self, pfd: DynComValue, folder: DynComValue) -> int | None:
+        return None
+
+    def on_folder_change(self, pfd: DynComValue) -> int | None:
+        return None
+
+    def on_selection_change(self, pfd: DynComValue) -> int | None:
+        return None
+
+    def on_share_violation(
+        self, pfd: DynComValue, psi: DynComValue
+    ) -> FDE_SHAREVIOLATION_RESPONSE:
+        return FDE_SHAREVIOLATION_RESPONSE.FDESVR_DEFAULT
+
+    def on_type_change(self, pfd: DynComValue) -> int | None:
+        return None
+
+    def on_overwrite(
+        self, pfd: DynComValue, psi: DynComValue
+    ) -> FDE_OVERWRITE_RESPONSE:
+        return FDE_OVERWRITE_RESPONSE.FDEOR_DEFAULT
+
+
+async def check_phase3(
+    dialog: FileOpenDialog,
+    bmp: IWICBitmap,
+    render_client: IAudioRenderClient,
+    capture_client: IAudioCaptureClient,
+    mf_buf: IMFMediaBuffer,
+) -> None:
+    proto_ref: IFileDialogEventsHandlers = MyDialogEvents()
+    with IFileDialogEvents.implement(proto_ref) as events:
+        assert_type(events, IFileDialogEvents)
+        assert_type(events.native_value, DynComValue)
+        assert_type(events.sink_handle, DynComSinkHandle | None)
+        cookie: int = dialog.advise(events)
+        dialog.unadvise(cookie)
+
+    ev_desc = IFileDialogEvents.implementation(
+        {
+            "on_file_ok": lambda pfd: 0,
+            "on_folder_changing": lambda pfd, folder: None,
+            "on_folder_change": lambda pfd: None,
+            "on_selection_change": lambda pfd: None,
+            "on_share_violation": lambda pfd, psi: 0,
+            "on_type_change": lambda pfd: None,
+            "on_overwrite": lambda pfd, psi: 0,
+        }
+    )
+    with IDropTarget.implement(
+        {
+            "drag_enter": lambda data_obj, key_state, pt, effect: effect,
+            "drag_over": lambda key_state, pt, effect: effect,
+            "drag_leave": lambda: None,
+            "drop": lambda data_obj, key_state, pt, effect: effect,
+        },
+        ev_desc,
+    ) as target:
+        assert_type(target, IDropTarget)
+        assert_type(target.as_interface(IFileDialogEvents), IFileDialogEvents)
+        pt: POINTL = create_pointl()
+        _eff = target.drag_over(0, pt, 0)
+        _ = _eff
+
+    assert_type(bmp.read_locked_bgra8_copy(0, 0, 4, 2), DynComBitmapCopy)
+    render_client.write_frames_copy(b"\x00" * 16)
+    render_client.write_silence(4)
+    assert_type(capture_client.read_packet_copy(), DynComCapturePacketCopy | None)
+    assert_type(mf_buf.read_copy(), bytes)
+    mf_buf.replace_copy(b"abcd")
+
+    fut_client: asyncio.Future[IAudioClient] = activate_audio_interface_async(
+        "dev", IAudioClient
+    )
+    client: IAudioClient = await fut_client
+    fut_vol: asyncio.Future[IAudioEndpointVolume] = activate_audio_interface_async(
+        "dev", IAudioEndpointVolume
+    )
+    vol: IAudioEndpointVolume = await fut_vol
+    _ = (client, vol)
+"#,
+    )
+    .unwrap();
+
+    let negative_file = tmp.path().join("phase3_negative.py");
+    fs::write(
+        &negative_file,
+        r#"from __future__ import annotations
+
+from com import (
+    IAudioClient,
+    IAudioRenderClient,
+    IFileDialogEvents,
+    IMFMediaBuffer,
+    IWICBitmap,
+    activate_audio_interface_async,
+)
+
+
+def check_phase3_errors(
+    bmp: IWICBitmap,
+    render_client: IAudioRenderClient,
+    mf_buf: IMFMediaBuffer,
+) -> None:
+    IFileDialogEvents.implement({})  # type: ignore[arg-type]
+    bmp.read_locked_bgra8_copy(0, 0, 2.5, 2)  # type: ignore[arg-type]
+    render_client.write_frames_copy("not-a-buffer")  # type: ignore[arg-type]
+    render_client.write_silence(1.5)  # type: ignore[arg-type]
+    mf_buf.replace_copy(123)  # type: ignore[arg-type]
+    activate_audio_interface_async(123, IAudioClient)  # type: ignore[arg-type]
+"#,
+    )
+    .unwrap();
+
+    let negative_pyright = tmp.path().join("phase3_negative_pyright.py");
+    fs::write(
+        &negative_pyright,
+        r#"from __future__ import annotations
+
+from com import (
+    IAudioClient,
+    IAudioRenderClient,
+    IFileDialogEvents,
+    IMFMediaBuffer,
+    IWICBitmap,
+    activate_audio_interface_async,
+)
+
+
+def check_phase3_errors(
+    bmp: IWICBitmap,
+    render_client: IAudioRenderClient,
+    mf_buf: IMFMediaBuffer,
+) -> None:
+    IFileDialogEvents.implement({})  # pyright: ignore[reportArgumentType]
+    bmp.read_locked_bgra8_copy(0, 0, 2.5, 2)  # pyright: ignore[reportArgumentType]
+    render_client.write_frames_copy("not-a-buffer")  # pyright: ignore[reportArgumentType]
+    render_client.write_silence(1.5)  # pyright: ignore[reportArgumentType]
+    mf_buf.replace_copy(123)  # pyright: ignore[reportArgumentType]
+    activate_audio_interface_async(123, IAudioClient)  # pyright: ignore[reportArgumentType]
+"#,
+    )
+    .unwrap();
+
+    let mypy_path = std::env::join_paths([&out_dir, &stubs_dir]).unwrap();
+    if let Some(python) = common::resolve_mypy() {
+        let result = Command::new(&python)
+            .env("MYPYPATH", &mypy_path)
+            .args([
+                "-m",
+                "mypy",
+                "--strict",
+                "--warn-unused-ignores",
+                "--no-incremental",
+                "--cache-dir",
+                tmp.path().join("mypy_cache").to_str().unwrap(),
+                out_dir.join("com").to_str().unwrap(),
+                positive_file.to_str().unwrap(),
+                negative_file.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run mypy --strict");
+        assert!(
+            result.status.success(),
+            "mypy --strict failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    if let Some(pyright) = common::resolve_pyright() {
+        let cfg = tmp.path().join("pyrightconfig.json");
+        fs::write(
+            &cfg,
+            serde_json::json!({
+                "extraPaths": [out_dir, stubs_dir],
+                "typeCheckingMode": "strict",
+                "reportUnnecessaryTypeIgnoreComment": true,
+            })
+            .to_string(),
+        )
+        .expect("write pyrightconfig.json");
+        let result = Command::new(&pyright)
+            .args([
+                "-p",
+                cfg.to_str().unwrap(),
+                out_dir.join("com").to_str().unwrap(),
+                positive_file.to_str().unwrap(),
+                negative_pyright.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run pyright");
+        assert!(
+            result.status.success(),
+            "pyright strict failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 }

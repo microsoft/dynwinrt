@@ -1335,7 +1335,7 @@ impl DynComAllocation {
 }
 
 // ======================================================================
-// IMalloc safe allocation helpers (`dynwinrt.com.unsafe`)
+// IMalloc safe allocation helpers (`dynwinrt.com.abi`)
 // ======================================================================
 
 struct SameThreadIMalloc(IMalloc);

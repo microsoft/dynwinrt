@@ -1338,6 +1338,79 @@ fallback, its successful loader reference is transferred to the same owner
 (one reference per required implementation DLL), rather than leaked per call.
 Imports, ordinary WinRT activation, and COM apartment initialization do not
 load or retain WinUI or CoreMessaging.
+
+## Classic COM support
+
+Classic COM bindings are isolated from the WinRT package root (`dynwinrt`
+remains WinRT-only) and split across three layers:
+
+| Module | Purpose |
+| --- | --- |
+| `dynwinrt.com` | Safe user-facing COM API: `ComApartment`, `initialize_com` / `uninitialize_com`, `COINIT_*` / `CLSCTX_*`, `project_as`, `get_error_info`, `activate_audio_interface_async`, capsule/WinRT interop (`to_capsule`, `from_capsule`, `from_winrt`, `to_winrt`), and managed POD/Automation/OLE/copy/sink types (`DynComNativeStruct`, `DynComVariant`, `DynComSafeArray`, `DynComPropVariant`, `DynComBitmapCopy`, `DynComCapturePacketCopy`, `DynComSinkHandle`, etc.). Never imports `dynwinrt.com.unsafe`. |
+| `dynwinrt.com.abi` | Low-level dynamic COM ABI & codegen plumbing: `DynComType`, `DynComMethodSig`, `DynComInterface`, `DynComMethodHandle`, `DynComValue`, `DynComBorrowedCopyPlan`, `DynComAsync`, activation/allocator/error/sink helpers (`co_create_instance`, `co_get_class_object`, `co_get_malloc`, `create_error_info`, `get_error_info`, `set_error_info`, `malloc_*`, `create_sink_handle`, `create_object_handle`, `copy_callback_*`), and projection registration (`register_projection`, `projection_iid`). Safe generated Python COM bindings import only `dynwinrt.com` and `dynwinrt.com.abi`. |
+| `dynwinrt.com.unsafe` | Strictly unsafe ownership adoption (`adopt_owned_handle`) and future raw-memory / `*Unsafe` primitives. Never imported by `dynwinrt.com` or safe generated COM bindings. |
+
+### Generating and packaging Python Classic COM bindings
+
+Generate typed `.py` + `.pyi` bindings from `Windows.Win32.winmd` with
+`--lang py` (add `--emit-wheel` to build an offline-installable PEP 427 wheel):
+
+```powershell
+dynwinrt-codegen generate `
+  --winmd $win32Winmd `
+  --class-name "Windows.Win32.UI.Shell.TaskbarList,Windows.Win32.UI.Shell.FileOpenDialog,Windows.Win32.UI.Shell.IFileDialogEvents,Windows.Win32.Graphics.Imaging.IWICBitmap,Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync" `
+  --lang py `
+  --emit-wheel `
+  --output generated_com
+```
+
+### Apartments, `project_as`, sinks, borrowed-copy, and native audio completion
+
+```python
+import asyncio
+from dynwinrt.com import COINIT_APARTMENTTHREADED, ComApartment, project_as
+from generated_com.com import (
+    FileOpenDialog,
+    IAudioClient,
+    IFileDialogEvents,
+    IWICBitmap,
+    TaskbarList,
+    ITaskbarList3,
+    activate_audio_interface_async,
+)
+
+with ComApartment(COINIT_APARTMENTTHREADED):
+    with TaskbarList() as tb:
+        with project_as(tb, ITaskbarList3) as t3:
+            t3.hr_init()
+
+    # Synchronous COM sinks (accepts either a Protocol object or handler dict;
+    # pass additional Interface.implementation(...) descriptors for multi-interface objects)
+    with FileOpenDialog() as dialog:
+        with IFileDialogEvents.implement({
+            "on_file_ok": lambda pfd: 0,
+            "on_folder_changing": lambda pfd, folder: None,
+            "on_folder_change": lambda pfd: None,
+            "on_selection_change": lambda pfd: None,
+            "on_share_violation": lambda pfd, psi: 0,
+            "on_type_change": lambda pfd: None,
+            "on_overwrite": lambda pfd, psi: 0,
+        }) as events:
+            cookie = dialog.advise(events)
+            dialog.unadvise(cookie)
+
+    # Bounded owned-copy transactions (no native pointer escapes the transaction)
+    # copy = wic_bitmap.read_locked_bgra8_copy(0, 0, width, height)
+    # render_client.write_frames_copy(pcm_bytes) / render_client.write_silence(frames)
+    # packet = capture_client.read_packet_copy()
+    # raw = mf_buffer.read_copy() / mf_buffer.replace_copy(new_bytes)
+
+    # Bounded native one-shot audio activation (returns asyncio.Future[T])
+    # client = await activate_audio_interface_async(device_path, IAudioClient)
+```
+
+See the [Classic COM usage guide](../../docs/guides/windows/classic-com-usage.md)
+for full ownership, threading, and contract details.
 When a WinUI metadata provider loads Controls before XAML, the runtime resolves
 the actual `Application` activation factory to establish this lifetime before
 returning the provider's factory; it does not create an Application or start

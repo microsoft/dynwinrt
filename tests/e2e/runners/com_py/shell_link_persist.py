@@ -16,7 +16,7 @@ def main() -> None:
     setup_generated_imports()
 
     from dynwinrt.com import COINIT_APARTMENTTHREADED, ComApartment, project_as
-    from dynwinrt.com.unsafe import co_create_instance
+    from dynwinrt.com.abi import co_create_instance
     from com import (
         IPersistFile,
         IShellLinkW,

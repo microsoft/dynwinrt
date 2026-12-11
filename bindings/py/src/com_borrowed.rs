@@ -633,7 +633,7 @@ impl DynComBitmapCopy {
 }
 
 // ======================================================================
-// DynComBorrowedCopyPlan (`dynwinrt.com.unsafe`)
+// DynComBorrowedCopyPlan (`dynwinrt.com.abi`)
 // ======================================================================
 
 struct BorrowedReceiverLease {
@@ -667,7 +667,7 @@ fn borrowed_view(raw_ptr: &RawComPtr) -> dynwinrt::Result<&IUnknown> {
 
 /// Validated, closed Classic COM borrowed-copy transaction plan wrapping
 /// `dynwinrt::com::borrowed::BorrowedCopyPlan`.
-#[pyclass(frozen, module = "dynwinrt.com.unsafe")]
+#[pyclass(frozen, module = "dynwinrt.com.abi")]
 pub struct DynComBorrowedCopyPlan(BorrowedCopyPlan);
 
 // Safety: BorrowedCopyPlan contains only immutable validated MethodHandles,

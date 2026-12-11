@@ -14,8 +14,13 @@ GUID_WIC_PIXEL_FORMAT_32BPP_BGRA = "6fddc324-4e03-4bfe-b185-3d77768dc90f"
 def main() -> None:
     setup_generated_imports()
 
-    from dynwinrt.com import COINIT_APARTMENTTHREADED, ComApartment, project_as
-    from dynwinrt.com.unsafe import co_create_instance
+    from dynwinrt.com import (
+        COINIT_APARTMENTTHREADED,
+        ComApartment,
+        DynComBitmapCopy,
+        project_as,
+    )
+    from dynwinrt.com.abi import co_create_instance
     from com import IWICBitmap, IWICImagingFactory, WICBitmapCreateCacheOption
 
     with ComApartment(COINIT_APARTMENTTHREADED):
@@ -50,6 +55,27 @@ def main() -> None:
                     assert bmp.get_resolution() == (144.0, 96.0)
                     copied = bmp.copy_pixels(None, stride, len(pixels))
                     assert copied == pixels
+
+                    # Phase 3 bounded borrowed-copy transaction: full bitmap & cropped sub-rect.
+                    full_copy = bmp.read_locked_bgra8_copy(0, 0, width, height)
+                    assert isinstance(full_copy, DynComBitmapCopy)
+                    assert full_copy.width == width
+                    assert full_copy.height == height
+                    assert full_copy.stride == stride
+                    assert full_copy.data == pixels
+
+                    sub_copy = bmp.read_locked_bgra8_copy(1, 1, 2, 1)
+                    assert sub_copy.width == 2
+                    assert sub_copy.height == 1
+                    assert sub_copy.stride == 8
+                    assert sub_copy.data == pixels[stride + 4 : stride + 12]
+
+                    try:
+                        bmp.read_locked_bgra8_copy(0, 0, width + 1, height)
+                    except OSError:
+                        pass
+                    else:
+                        raise AssertionError("Out-of-bounds read_locked_bgra8_copy must fail")
 
             # Also create an empty cached bitmap via create_bitmap.
             with factory.create_bitmap(

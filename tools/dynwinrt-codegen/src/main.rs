@@ -1297,13 +1297,6 @@ fn run() -> Result<(), String> {
                 ));
             }
             if lang == "py" && has_com_selection {
-                if native_audio_completion {
-                    return Err(
-                        "Native COM completion (`Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync`) \
-                         is not yet supported for `--lang py` (Phase 3); use `--lang js`."
-                            .into(),
-                    );
-                }
                 let layout =
                     PythonOutputLayout::new(&output_view.logical_root(), final_output_dir)?;
                 let has_existing_winrt =
@@ -1405,7 +1398,29 @@ fn run() -> Result<(), String> {
                 let com_session = get_com_session()
                     .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd}"))?;
 
-                let mut generated = Vec::with_capacity(com_interfaces.len() + com_coclasses.len());
+                let mut generated = Vec::with_capacity(
+                    com_interfaces.len()
+                        + com_coclasses.len()
+                        + usize::from(native_audio_completion),
+                );
+                if native_audio_completion {
+                    let out =
+                        com::generate_py_audio_completion_files_with_session(&winmd, com_session)?;
+                    let module = com::canonical_py_module_path(
+                        com_metadata::completion::AUDIO_NAMESPACE,
+                        com_metadata::completion::AUDIO_EXPORT,
+                    )?;
+                    let mut files = vec![(format!("{module}.py"), out.py)];
+                    if pyi {
+                        files.push((format!("{module}.pyi"), out.pyi));
+                    }
+                    files.extend(out.extra_files);
+                    generated.push(com_output_py::PlannedPyComRoot {
+                        root: "Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync".into(),
+                        name: com_metadata::completion::AUDIO_EXPORT.into(),
+                        files,
+                    });
+                }
                 for com_iface in &com_interfaces {
                     let root = format!(
                         "{}.{}",

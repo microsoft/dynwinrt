@@ -23,6 +23,7 @@ import pytest
 
 import dynwinrt
 import dynwinrt.com as com
+import dynwinrt.com.abi as com_abi
 import dynwinrt.com.unsafe as com_unsafe
 from dynwinrt import WinGUID
 from dynwinrt.com import (
@@ -35,22 +36,22 @@ from dynwinrt.com import (
     DynComNativeUnion,
     DynComOwnedHandle,
     from_capsule,
+    get_error_info,
 )
-from dynwinrt.com.unsafe import (
+from dynwinrt.com.abi import (
     DynComInterface,
     DynComMethodSig,
     DynComType,
     DynComValue,
-    adopt_owned_handle,
     co_create_instance,
     co_get_malloc,
     create_error_info,
-    get_error_info,
     malloc_alloc,
     malloc_get_size,
     malloc_realloc,
     set_error_info,
 )
+from dynwinrt.com.unsafe import adopt_owned_handle
 
 # Stock-Windows Classic COM CLSIDs & IIDs
 CLSID_SHELL_LINK = "00021401-0000-0000-C000-000000000046"
@@ -238,21 +239,28 @@ def test_phase12_exports_stay_isolated_from_winrt_root():
         "DynComOwnedHandle",
         "DynComAllocation",
     }
-    phase12_unsafe_only = {
-        "adopt_owned_handle",
+    phase12_abi_only = {
         "malloc_alloc",
         "malloc_get_size",
         "malloc_realloc",
     }
+    phase12_unsafe_only = {
+        "adopt_owned_handle",
+    }
 
     assert phase12_safe.issubset(set(com.__all__))
-    assert phase12_safe.issubset(set(com_unsafe.__all__))
+    assert phase12_safe.isdisjoint(set(com_abi.__all__))
+    assert phase12_safe.isdisjoint(set(com_unsafe.__all__))
+    assert phase12_abi_only.isdisjoint(set(com.__all__))
+    assert phase12_abi_only.issubset(set(com_abi.__all__))
+    assert phase12_abi_only.isdisjoint(set(com_unsafe.__all__))
     assert phase12_unsafe_only.isdisjoint(set(com.__all__))
+    assert phase12_unsafe_only.isdisjoint(set(com_abi.__all__))
     assert phase12_unsafe_only.issubset(set(com_unsafe.__all__))
 
     # Zero leakage into WinRT root.
     root_all = set(dynwinrt.__all__) | set(dynwinrt.dynwinrt.__all__)
-    assert root_all.isdisjoint(phase12_safe | phase12_unsafe_only)
+    assert root_all.isdisjoint(phase12_safe | phase12_abi_only | phase12_unsafe_only)
 
     # Safe handle & allocation classes cannot be forged via __new__.
     with pytest.raises(TypeError):
@@ -912,6 +920,7 @@ def test_phase12_stubs_mypy_and_pyright_strict(tmp_path: Path):
         """
 from __future__ import annotations
 import dynwinrt.com as com
+import dynwinrt.com.abi as com_abi
 import dynwinrt.com.unsafe as com_unsafe
 
 desc: dict[str, object] = {"name": "P"}
@@ -947,16 +956,16 @@ with com_unsafe.adopt_owned_handle(1, "CloseHandle") as oh:
     _rel: bool = oh.is_released
 
 sig = (
-    com_unsafe.DynComMethodSig()
-    .add_input_buffer(com_unsafe.DynComType.u8(), 1, 2, count_in_bytes=True)
-    .add_caller_output_buffer(com_unsafe.DynComType.u8(), 1, 2, count_in_bytes=True, two_call=True)
-    .add_enumerator_next_buffer(com_unsafe.DynComType.co_task_mem_wide_string(), 0, 2)
-    .add_co_task_mem_output_buffer(com_unsafe.DynComType.u32(), 1)
+    com_abi.DynComMethodSig()
+    .add_input_buffer(com_abi.DynComType.u8(), 1, 2, count_in_bytes=True)
+    .add_caller_output_buffer(com_abi.DynComType.u8(), 1, 2, count_in_bytes=True, two_call=True)
+    .add_enumerator_next_buffer(com_abi.DynComType.co_task_mem_wide_string(), 0, 2)
+    .add_co_task_mem_output_buffer(com_abi.DynComType.u32(), 1)
     .enumerator_next_hresult()
 )
-_v1: com_unsafe.DynComValue = com_unsafe.DynComValue.from_input_buffer(b"abc")
-_v2: com_unsafe.DynComValue = com_unsafe.DynComValue.from_caller_output_buffer(
-    com_unsafe.DynComType.u8(), 8
+_v1: com_abi.DynComValue = com_abi.DynComValue.from_input_buffer(b"abc")
+_v2: com_abi.DynComValue = com_abi.DynComValue.from_caller_output_buffer(
+    com_abi.DynComType.u8(), 8
 )
 _ = (sig, _v1, _v2, _sz, _al, _raw, _copy, _txt, _n, _af, _ub, _ak, _bs, _rb, _u16, _hv, _ck, _rel)
 """.strip()

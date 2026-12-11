@@ -1205,6 +1205,295 @@ pub(super) fn nullable_result_param<'a>(
         .then_some(&method.params[index])
 }
 
+pub(super) fn unwrap_callback_arg_py(param: &ProjectedComParam, expression: &str) -> String {
+    match &param.typ {
+        ComType::Bstr => format!("copy_callback_bstr({expression})"),
+        ComType::GuidPointer => {
+            if param.nullable {
+                format!("(None if {expression}.is_null() else copy_callback_guid({expression}))")
+            } else {
+                format!("copy_callback_guid({expression})")
+            }
+        }
+        ComType::NativePod { .. } => format!("{expression}.to_native_struct()"),
+        ComType::NativePodPointer { .. } => {
+            format!("(None if {expression}.is_null() else {expression}.to_native_struct())")
+        }
+        ComType::TypedBuffer { element } => match element.as_ref() {
+            ComType::NativePod { layout } => format!(
+                "{expression}.to_native_struct_array({})",
+                native_pod_layout_py(layout)
+            ),
+            ComType::Primitive(_)
+            | ComType::NativeIsize
+            | ComType::NativeUsize
+            | ComType::Win32Bool
+            | ComType::HResult
+            | ComType::Guid
+            | ComType::GuidPointer
+            | ComType::HString
+            | ComType::Enum { .. }
+            | ComType::ScalarAlias { .. }
+            | ComType::RawPointer
+            | ComType::ExactNullPointer
+            | ComType::AllocatorPointer
+            | ComType::ConsumedAllocatorPointer
+            | ComType::InspectedAllocatorPointer
+            | ComType::PointerAlias { .. }
+            | ComType::NativePodPointer { .. }
+            | ComType::NativeUnionPointer { .. }
+            | ComType::Bstr
+            | ComType::Variant
+            | ComType::VariantByValue
+            | ComType::SafeArray { .. }
+            | ComType::PropVariant
+            | ComType::DispatchParams
+            | ComType::ExcepInfo
+            | ComType::StatStg
+            | ComType::FormatEtc
+            | ComType::StgMedium
+            | ComType::AudioFormat
+            | ComType::ManagedInterface { .. }
+            | ComType::CoTaskMemWideString
+            | ComType::StringArray { .. }
+            | ComType::TypedBuffer { .. }
+            | ComType::OwningArray { .. } => format!("{expression}.to_bytes()"),
+        },
+        ComType::PointerAlias {
+            kind: PointerAliasKind::StringPointer(StringEncoding::Wide),
+            ..
+        } => format!("copy_callback_wide_string({expression})"),
+        ComType::PointerAlias {
+            kind: PointerAliasKind::StringPointer(StringEncoding::Ansi),
+            ..
+        } => format!("copy_callback_ansi_string({expression})"),
+        ComType::PointerAlias {
+            kind: PointerAliasKind::HandleValue | PointerAliasKind::DataPointer,
+            ..
+        }
+        | ComType::Primitive(_)
+        | ComType::NativeIsize
+        | ComType::NativeUsize
+        | ComType::Win32Bool
+        | ComType::HResult
+        | ComType::Guid
+        | ComType::HString
+        | ComType::Enum { .. }
+        | ComType::ScalarAlias { .. }
+        | ComType::RawPointer
+        | ComType::ExactNullPointer
+        | ComType::AllocatorPointer
+        | ComType::ConsumedAllocatorPointer
+        | ComType::InspectedAllocatorPointer
+        | ComType::NativeUnionPointer { .. }
+        | ComType::Variant
+        | ComType::VariantByValue
+        | ComType::SafeArray { .. }
+        | ComType::PropVariant
+        | ComType::DispatchParams
+        | ComType::ExcepInfo
+        | ComType::StatStg
+        | ComType::FormatEtc
+        | ComType::StgMedium
+        | ComType::AudioFormat
+        | ComType::ManagedInterface { .. }
+        | ComType::CoTaskMemWideString
+        | ComType::StringArray { .. }
+        | ComType::OwningArray { .. } => unwrap_value_py(&param.typ, expression),
+    }
+}
+
+pub(super) fn wrap_callback_result_py(
+    method: &ProjectedComMethod,
+    result: &ProjectedComResult,
+    variable: &str,
+) -> String {
+    match result.source {
+        ResultSource::Param(index) => {
+            let param = &method.params[index];
+            let wrapped = wrap_arg_py(&param.typ, variable);
+            if !param.nullable {
+                return wrapped;
+            }
+            match &param.typ {
+                ComType::NativePodPointer { .. } | ComType::AudioFormat => {
+                    format!("(DynComValue.null_value() if {variable} is None else {wrapped})")
+                }
+                ComType::ManagedInterface { .. } => {
+                    format!("unwrap_com_input({variable}, nullable=True)")
+                }
+                ComType::Bstr => format!("DynComValue.from_bstr({variable})"),
+                ComType::TypedBuffer { .. } => {
+                    format!("(DynComValue.null_buffer() if {variable} is None else {wrapped})")
+                }
+                ComType::GuidPointer => format!("DynComValue.from_refguid({variable})"),
+                ComType::RawPointer => {
+                    format!(
+                        "(DynComValue.from_data_pointer(None) if {variable} is None else {wrapped})"
+                    )
+                }
+                ComType::PointerAlias { kind, .. } => match kind {
+                    PointerAliasKind::StringPointer(StringEncoding::Wide) => {
+                        format!("DynComValue.from_pwstr({variable})")
+                    }
+                    PointerAliasKind::StringPointer(StringEncoding::Ansi) => {
+                        format!("DynComValue.from_pstr({variable})")
+                    }
+                    PointerAliasKind::HandleValue | PointerAliasKind::DataPointer => {
+                        format!(
+                            "(DynComValue.from_data_pointer(None) if {variable} is None else {wrapped})"
+                        )
+                    }
+                },
+                ComType::AllocatorPointer
+                | ComType::ConsumedAllocatorPointer
+                | ComType::InspectedAllocatorPointer => wrapped,
+                ComType::StringArray { encoding, .. } => match encoding {
+                    StringEncoding::Wide => format!(
+                        "(DynComValue.from_wide_string_array(None) if {variable} is None else {wrapped})"
+                    ),
+                    StringEncoding::Ansi => format!(
+                        "(DynComValue.from_ansi_string_array(None) if {variable} is None else {wrapped})"
+                    ),
+                },
+                ComType::Primitive(_)
+                | ComType::NativeIsize
+                | ComType::NativeUsize
+                | ComType::Win32Bool
+                | ComType::HResult
+                | ComType::Guid
+                | ComType::HString
+                | ComType::Enum { .. }
+                | ComType::ScalarAlias { .. }
+                | ComType::ExactNullPointer
+                | ComType::NativePod { .. }
+                | ComType::NativeUnionPointer { .. }
+                | ComType::Variant
+                | ComType::VariantByValue
+                | ComType::SafeArray { .. }
+                | ComType::PropVariant
+                | ComType::DispatchParams
+                | ComType::ExcepInfo
+                | ComType::StatStg
+                | ComType::FormatEtc
+                | ComType::StgMedium
+                | ComType::CoTaskMemWideString
+                | ComType::OwningArray { .. } => {
+                    unreachable!("nullable callback result was validated")
+                }
+            }
+        }
+        ResultSource::DirectReturn => wrap_arg_py(&result.typ, variable),
+    }
+}
+
+pub(super) fn callback_param_type_pyi(param: &ProjectedComParam) -> String {
+    match &param.typ {
+        ComType::Bstr => "str | None".into(),
+        ComType::GuidPointer => {
+            if param.nullable {
+                "WinGUID | None".into()
+            } else {
+                "WinGUID".into()
+            }
+        }
+        ComType::NativePod { layout } => layout.name.clone(),
+        ComType::NativePodPointer { layout } => format!("{} | None", layout.name),
+        ComType::PointerAlias {
+            kind: PointerAliasKind::StringPointer(_),
+            ..
+        } => "str | None".into(),
+        ComType::PointerAlias {
+            kind: PointerAliasKind::HandleValue | PointerAliasKind::DataPointer,
+            ..
+        } => "int".into(),
+        ComType::TypedBuffer { element } => match element.as_ref() {
+            ComType::NativePod { layout } => format!("{}Array", layout.name),
+            ComType::Primitive(_)
+            | ComType::NativeIsize
+            | ComType::NativeUsize
+            | ComType::Win32Bool
+            | ComType::HResult
+            | ComType::Guid
+            | ComType::GuidPointer
+            | ComType::HString
+            | ComType::Enum { .. }
+            | ComType::ScalarAlias { .. }
+            | ComType::RawPointer
+            | ComType::ExactNullPointer
+            | ComType::AllocatorPointer
+            | ComType::ConsumedAllocatorPointer
+            | ComType::InspectedAllocatorPointer
+            | ComType::PointerAlias { .. }
+            | ComType::NativePodPointer { .. }
+            | ComType::NativeUnionPointer { .. }
+            | ComType::Bstr
+            | ComType::Variant
+            | ComType::VariantByValue
+            | ComType::SafeArray { .. }
+            | ComType::PropVariant
+            | ComType::DispatchParams
+            | ComType::ExcepInfo
+            | ComType::StatStg
+            | ComType::FormatEtc
+            | ComType::StgMedium
+            | ComType::AudioFormat
+            | ComType::ManagedInterface { .. }
+            | ComType::CoTaskMemWideString
+            | ComType::StringArray { .. }
+            | ComType::TypedBuffer { .. }
+            | ComType::OwningArray { .. } => "bytes".into(),
+        },
+        ComType::Primitive(_)
+        | ComType::NativeIsize
+        | ComType::NativeUsize
+        | ComType::Win32Bool
+        | ComType::HResult
+        | ComType::Guid
+        | ComType::HString
+        | ComType::Enum { .. }
+        | ComType::ScalarAlias { .. }
+        | ComType::RawPointer
+        | ComType::ExactNullPointer
+        | ComType::AllocatorPointer
+        | ComType::ConsumedAllocatorPointer
+        | ComType::InspectedAllocatorPointer
+        | ComType::NativeUnionPointer { .. }
+        | ComType::Variant
+        | ComType::VariantByValue
+        | ComType::SafeArray { .. }
+        | ComType::PropVariant
+        | ComType::DispatchParams
+        | ComType::ExcepInfo
+        | ComType::StatStg
+        | ComType::FormatEtc
+        | ComType::StgMedium
+        | ComType::AudioFormat
+        | ComType::ManagedInterface { .. }
+        | ComType::CoTaskMemWideString
+        | ComType::StringArray { .. }
+        | ComType::OwningArray { .. } => output_type_pyi(&param.typ),
+    }
+}
+
+pub(super) fn callback_output_type_pyi(
+    method: &ProjectedComMethod,
+    result: &ProjectedComResult,
+) -> String {
+    match result.source {
+        ResultSource::Param(index) => {
+            let param = &method.params[index];
+            let base = input_type_pyi(&param.typ);
+            if param.nullable && base != "None" {
+                format!("{base} | None")
+            } else {
+                base
+            }
+        }
+        ResultSource::DirectReturn => input_type_pyi(&result.typ),
+    }
+}
+
 pub(super) fn scalar_type_pyi(underlying: ComScalarRepr) -> &'static str {
     match underlying {
         ComScalarRepr::Primitive(ComPrimitive::Bool) => "bool",

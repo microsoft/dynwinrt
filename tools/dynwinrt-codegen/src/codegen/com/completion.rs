@@ -7,7 +7,7 @@
 use crate::com_metadata::{ComInterfaceMeta, RawComMethod, completion::*, raw_method_shape};
 
 use super::{
-    ComGeneratedOutput,
+    ComGeneratedOutput, PyComGeneratedOutput,
     ir::{
         NativeCompletionHandler, NativeCompletionResult, NativeCompletionResultParameter,
         NativeCompletionStartParameter, ProjectedNativeCompletion,
@@ -185,6 +185,51 @@ pub fn generate_audio_completion_files_with_session(
         extras.insert(format!("{module}.js"), files.js);
         extras.insert(format!("{module}.d.ts"), files.dts);
         for (path, content) in files.extra_files {
+            if let Some(existing) = extras.insert(path.clone(), content.clone())
+                && existing != content
+            {
+                return Err(format!("Conflicting native completion dependency: {path}"));
+            }
+        }
+    }
+    output.extra_files = extras.into_iter().collect();
+    Ok(output)
+}
+
+pub fn generate_py_audio_completion_files(
+    winmd_paths: &str,
+) -> Result<PyComGeneratedOutput, String> {
+    let session = crate::com_metadata::ComMetadataSession::open(winmd_paths)
+        .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd_paths}"))?;
+    generate_py_audio_completion_files_with_session(winmd_paths, &session)
+}
+
+pub fn generate_py_audio_completion_files_with_session(
+    winmd_paths: &str,
+    session: &crate::com_metadata::ComMetadataSession,
+) -> Result<PyComGeneratedOutput, String> {
+    let facts = parse_audio_completion_with_session(session)?;
+    let projected = project(&facts)?;
+    let py_projected = super::python::overloads::finalize_py_native_completion(projected);
+    let mut output = super::python::render::render_py_native_completion(&py_projected)?;
+    let mut extras = output
+        .extra_files
+        .drain(..)
+        .collect::<std::collections::BTreeMap<_, _>>();
+    // Validate and emit every method of each result projection. A partially
+    // supported result type must not become a safe entry point.
+    for target in &facts.targets {
+        let files =
+            super::generate_py_com_interface_files_with_session(target, winmd_paths, session)?;
+        let module =
+            super::canonical_py_module_path(&target.interface.namespace, &target.interface.name)?;
+        for (path, content) in [
+            (format!("{module}.py"), files.py),
+            (format!("{module}.pyi"), files.pyi),
+        ]
+        .into_iter()
+        .chain(files.extra_files)
+        {
             if let Some(existing) = extras.insert(path.clone(), content.clone())
                 && existing != content
             {

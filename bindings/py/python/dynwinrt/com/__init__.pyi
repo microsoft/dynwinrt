@@ -9,7 +9,7 @@ from typing import Any, ClassVar, Final, Literal, SupportsIndex, TypeAlias, Type
 from uuid import UUID
 
 from dynwinrt import DynWinRTValue, WinGUID
-from dynwinrt.com.unsafe import DynComValue
+from dynwinrt.com.abi import DynComValue
 
 if sys.version_info >= (3, 13):
     from types import CapsuleType as _CapsuleType
@@ -61,6 +61,7 @@ __all__ = [
     "from_capsule",
     "from_winrt",
     "to_winrt",
+    "get_error_info",
 ]
 
 COINIT_MULTITHREADED: Final[int]
@@ -869,3 +870,4 @@ def from_capsule(
 ) -> DynComValue: ...
 def from_winrt(value: object) -> DynComValue: ...
 def to_winrt(value: object) -> DynWinRTValue: ...
+def get_error_info() -> DynComValue | None: ...

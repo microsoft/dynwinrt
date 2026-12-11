@@ -421,6 +421,7 @@ if ("com-py" -in $Lang) {
         "Windows.Win32.UI.Shell.IInitializeWithWindow",
         "Windows.Win32.UI.Shell.FileOperation",
         "Windows.Win32.UI.Shell.FileOpenDialog",
+        "Windows.Win32.UI.Shell.IFileDialogEvents",
         "Windows.Win32.System.Com.IPersistFile",
         "Windows.Win32.System.Com.ISequentialStream",
         "Windows.Win32.System.Com.IStream",
@@ -434,7 +435,13 @@ if ("com-py" -in $Lang) {
         "Windows.Win32.System.WinRT.ISystemMediaTransportControlsInterop",
         "Windows.Win32.Graphics.Imaging.IWICImagingFactory",
         "Windows.Win32.Graphics.Imaging.IWICBitmap",
-        "Windows.Win32.System.Ole.ICreateErrorInfo"
+        "Windows.Win32.System.Ole.ICreateErrorInfo",
+        "Windows.Win32.System.Ole.IDropTarget",
+        "Windows.Win32.Media.Audio.IAudioClient",
+        "Windows.Win32.Media.Audio.IAudioRenderClient",
+        "Windows.Win32.Media.Audio.IAudioCaptureClient",
+        "Windows.Win32.Media.MediaFoundation.IMFMediaBuffer",
+        "Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync"
     )
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
@@ -582,9 +589,16 @@ if ("com" -in $Lang) {
 }
 
 if ("com-py" -in $Lang) {
-    Write-Host "`n--- Generated Python Classic COM name check ---" -ForegroundColor Yellow
+    Write-Host "`n--- Generated Python Classic COM name & unsafe-boundary check ---" -ForegroundColor Yellow
     & $pythonExe (Join-Path $PSScriptRoot "check_generated_python.py") (Join-Path $comPyBindingsDir "com")
     if ($LASTEXITCODE -ne 0) { Write-Error "Generated Python Classic COM name check failed"; exit 1 }
+    $unsafeViolations = Get-ChildItem -Path (Join-Path $comPyBindingsDir "com") -Recurse -File -Include *.py,*.pyi |
+        Select-String -Pattern "com\.unsafe" -SimpleMatch:$false
+    if ($unsafeViolations) {
+        $unsafeViolations | ForEach-Object { Write-Host $_.ToString() -ForegroundColor Red }
+        Write-Error "Safe generated Python COM files must never import dynwinrt.com.unsafe"
+        exit 1
+    }
 
     Write-Host "`n--- Python Classic COM static type check ---" -ForegroundColor Yellow
     $comPyTypecheck = Invoke-StrictPythonComTypecheck `
@@ -604,6 +618,8 @@ if ("com-py" -in $Lang) {
         "data_object.py",
         "wic_imaging_factory.py",
         "shell_dialogs.py",
+        "sinks.py",
+        "audio_completion.py",
         "com_infrastructure.py",
         "winrt_interop.py"
     )

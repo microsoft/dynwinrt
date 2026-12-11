@@ -10,24 +10,42 @@
 use std::collections::BTreeSet;
 
 use super::super::ir::{
-    ActivationPlan, ComType, NativePodLayout, NativeUnionLayout, PointerAliasKind,
-    ProjectedComEnum, ProjectedComMethod, ProjectedComMethodKind, ProjectedEnumValue,
-    ResultConversion, ResultSource, StringEncoding,
+    ActivationPlan, ComSinkReturnConvention, ComType, CopyArguments, CopyResult, NativePodLayout,
+    NativeUnionLayout, PointerAliasKind, ProjectedComEnum, ProjectedComMethod,
+    ProjectedComMethodKind, ProjectedEnumValue, ResultConversion, ResultSource, StringEncoding,
 };
-use super::layout::relative_module_import;
+use super::layout::{com_runtime_relative_import, relative_module_import};
 use super::naming::{py_enum_member_name, py_unique_param_names, to_snake_case};
 use super::overloads::{
     PyDispatchShape, PyOverloadDispatch, PyProjectedCoclass, PyProjectedInterface,
-    PyProjectedMethod,
+    PyProjectedMethod, PyProjectedNativeCompletion, PyProjectedSinkMethod,
 };
 use super::render::{
     GENERATED_HEADER, collect_enumerator_interfaces, collect_pointer_aliases,
     collect_scalar_aliases, input_params, sort_overload_branches, surface_param_names,
 };
 use super::types::{
-    method_result_type_pyi, native_pod_layout_py, native_union_layout_py, param_input_type_pyi,
-    py_string_literal, result_type_pyi, scalar_type_pyi,
+    callback_output_type_pyi, callback_param_type_pyi, method_result_type_pyi,
+    native_pod_layout_py, native_union_layout_py, param_input_type_pyi, py_string_literal,
+    result_type_pyi, scalar_type_pyi,
 };
+
+pub(super) fn render_native_completion_pyi(plan: &PyProjectedNativeCompletion) -> String {
+    let function_name = plan.function_name.as_str();
+    format!(
+        "{GENERATED_HEADER}from __future__ import annotations\n\n\
+         import asyncio\n\
+         from typing import TypeVar\n\n\
+         _T = TypeVar(\"_T\")\n\n\
+         __all__ = [{name_lit}]\n\n\
+         def {function_name}(\n\
+         {i4}device_interface_path: str,\n\
+         {i4}interface_class: type[_T],\n\
+         ) -> asyncio.Future[_T]: ...\n",
+        name_lit = py_string_literal(function_name),
+        i4 = "    ",
+    )
+}
 
 pub(super) fn render_coclass_pyi(meta: &PyProjectedCoclass) -> String {
     let primary = &meta.primary_interface;
@@ -405,6 +423,99 @@ pub(super) fn render_interface_pyi(
         }
     }
 
+    let mut borrowed_body = String::new();
+    if let Some(copy) = meta
+        .borrowed_storage
+        .as_ref()
+        .and_then(|storage| storage.copy.as_ref())
+    {
+        for operation in &copy.operations {
+            let params = match operation.arguments {
+                CopyArguments::None => "",
+                CopyArguments::Bytes => ", data: _Buffer",
+                CopyArguments::Frames => ", frames: SupportsIndex",
+                CopyArguments::Rectangle => {
+                    ", x: SupportsIndex, y: SupportsIndex, width: SupportsIndex, height: SupportsIndex"
+                }
+            };
+            let ret = match operation.result {
+                CopyResult::Void => "None",
+                CopyResult::Bytes => "bytes",
+                CopyResult::Packet => "DynComCapturePacketCopy | None",
+                CopyResult::Bitmap => "DynComBitmapCopy",
+            };
+            borrowed_body.push_str(&format!(
+                "    def {}(self{params}) -> {ret}: ...\n",
+                operation.name
+            ));
+        }
+    }
+
+    let mut sink_defs = String::new();
+    let mut sink_class_methods = String::new();
+    if let Some(sink) = &meta.sink {
+        sink_defs.push_str(&format!("class {}Handlers(Protocol):\n", meta.name));
+        let mut dict_lines = String::new();
+        for sink_method in &sink.methods {
+            let method = &meta
+                .methods
+                .iter()
+                .find(|method| method.semantic.vtable_index == sink_method.vtable_index)
+                .expect("validated sink method")
+                .semantic;
+            let inputs = input_params(method);
+            let names = surface_param_names(&inputs);
+            let param_types: Vec<String> = inputs
+                .iter()
+                .map(|(_, param)| callback_param_type_pyi(param))
+                .collect();
+            let ret = pyi_sink_return_type(method, sink_method);
+            if inputs.is_empty() {
+                sink_defs.push_str(&format!(
+                    "    def {}(self) -> {ret}: ...\n",
+                    sink_method.handler_name
+                ));
+            } else {
+                let sig_params = names
+                    .iter()
+                    .zip(&param_types)
+                    .map(|(name, typ)| format!("{name}: {typ}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                sink_defs.push_str(&format!(
+                    "    def {}(self, {sig_params}, /) -> {ret}: ...\n",
+                    sink_method.handler_name
+                ));
+            }
+            dict_lines.push_str(&format!(
+                "    {}: Callable[[{}], {ret}]\n",
+                sink_method.handler_name,
+                param_types.join(", ")
+            ));
+        }
+        sink_defs.push('\n');
+        sink_defs.push_str(&format!("class _{}HandlerMap(TypedDict):\n", meta.name));
+        sink_defs.push_str(&dict_lines);
+        sink_defs.push('\n');
+
+        sink_class_methods.push_str("    @property\n");
+        sink_class_methods.push_str("    def native_value(self) -> DynComValue: ...\n");
+        sink_class_methods.push_str("    @property\n");
+        sink_class_methods.push_str("    def sink_handle(self) -> DynComSinkHandle | None: ...\n");
+        sink_class_methods
+            .push_str("    def as_interface(self, interface_cls: type[_T]) -> _T: ...\n");
+        sink_class_methods.push_str("    @classmethod\n");
+        sink_class_methods.push_str(&format!(
+            "    def implementation(cls, handlers: {0}Handlers | _{0}HandlerMap) -> ComImplementationDescriptor: ...\n",
+            meta.name
+        ));
+        sink_class_methods.push_str("    @classmethod\n");
+        sink_class_methods.push_str(&format!(
+            "    def implement(cls, handlers: {0}Handlers | _{0}HandlerMap, *additional: ComImplementationDescriptor) -> Self: ...\n",
+            meta.name
+        ));
+    }
+
     let pointer_aliases = collect_pointer_aliases(meta);
     let scalar_aliases = collect_scalar_aliases(meta);
     let runtime_types = collect_runtime_types(meta);
@@ -430,7 +541,9 @@ pub(super) fn render_interface_pyi(
         aliases_body.push_str(&format!("{name}: TypeAlias = {target}\n"));
     }
 
-    let probe = format!("{aliases_body}\n{methods_body}");
+    let probe = format!(
+        "{aliases_body}\n{sink_defs}\n{sink_class_methods}\n{borrowed_body}\n{methods_body}"
+    );
     let runtime_types: Vec<&'static str> = runtime_types
         .into_iter()
         .filter(|typ| probe.contains(typ))
@@ -438,10 +551,14 @@ pub(super) fn render_interface_pyi(
     let needs_buffer = probe.contains("_Buffer");
     let needs_guid_like = probe.contains("_GuidLike");
     let needs_com_input = probe.contains("_ComInput");
+    let needs_callable = probe.contains("Callable[");
     let needs_sequence = probe.contains("Sequence[");
     let needs_supports_index = probe.contains("SupportsIndex");
     let needs_overload = probe.contains("@overload");
     let needs_type_var = probe.contains("_T");
+    let needs_typed_dict = probe.contains("TypedDict");
+    let needs_protocol = needs_com_input || meta.sink.is_some();
+    let needs_sink_result = probe.contains("ComSinkResult[");
     let needs_type_alias = needs_buffer
         || needs_guid_like
         || needs_com_input
@@ -454,8 +571,18 @@ pub(super) fn render_interface_pyi(
     if needs_buffer {
         out.push_str("import sys\n");
     }
+    let mut abc_imports = BTreeSet::new();
+    if needs_callable {
+        abc_imports.insert("Callable");
+    }
     if needs_sequence {
-        out.push_str("from collections.abc import Sequence\n");
+        abc_imports.insert("Sequence");
+    }
+    if !abc_imports.is_empty() {
+        out.push_str(&format!(
+            "from collections.abc import {}\n",
+            abc_imports.into_iter().collect::<Vec<_>>().join(", ")
+        ));
     }
     out.push_str("from types import TracebackType\n");
 
@@ -463,7 +590,7 @@ pub(super) fn render_interface_pyi(
     if needs_buffer {
         typing_imports.insert("Any");
     }
-    if needs_com_input {
+    if needs_protocol {
         typing_imports.insert("Protocol");
     }
     if needs_supports_index {
@@ -471,6 +598,9 @@ pub(super) fn render_interface_pyi(
     }
     if needs_type_alias {
         typing_imports.insert("TypeAlias");
+    }
+    if needs_typed_dict {
+        typing_imports.insert("TypedDict");
     }
     if needs_type_var {
         typing_imports.insert("TypeVar");
@@ -493,7 +623,18 @@ pub(super) fn render_interface_pyi(
             runtime_types.join(", ")
         ));
     }
-    out.push_str("from dynwinrt.com.unsafe import DynComValue\n");
+    out.push_str("from dynwinrt.com.abi import DynComValue\n");
+    if meta.sink.is_some() {
+        let mut rt_imports = vec!["ComImplementationDescriptor"];
+        if needs_sink_result {
+            rt_imports.push("ComSinkResult");
+        }
+        out.push_str(&format!(
+            "from {} import {}\n",
+            com_runtime_relative_import(&meta.namespace),
+            rt_imports.join(", ")
+        ));
+    }
 
     for en in &meta.referenced_enums {
         if probe.contains(&en.name) {
@@ -558,6 +699,9 @@ pub(super) fn render_interface_pyi(
     }
 
     let mut exports = vec![format!("IID_{}", meta.name), meta.name.clone()];
+    if meta.sink.is_some() {
+        exports.push(format!("{}Handlers", meta.name));
+    }
     for layout in native_pods {
         let snake = to_snake_case(&layout.name);
         exports.push(layout.name.clone());
@@ -580,6 +724,9 @@ pub(super) fn render_interface_pyi(
 
     out.push_str(&format!("IID_{}: Final[WinGUID]\n\n", meta.name));
     out.push_str(&format!("__all__ = [{exports_literal}]\n\n"));
+    if !sink_defs.is_empty() {
+        out.push_str(&sink_defs);
+    }
 
     out.push_str(&format!("class {}:\n", meta.name));
     out.push_str("    IID: ClassVar[WinGUID]\n");
@@ -593,6 +740,7 @@ pub(super) fn render_interface_pyi(
     out.push_str(
         "    def from_value(cls, value: DynComValue | DynWinRTValue | object) -> Self: ...\n",
     );
+    out.push_str(&sink_class_methods);
     out.push_str("    def release(self) -> None: ...\n");
     out.push_str("    def __enter__(self) -> Self: ...\n");
     out.push_str("    def __exit__(\n");
@@ -608,8 +756,61 @@ pub(super) fn render_interface_pyi(
             out.push_str("    def create(cls) -> Self: ...\n");
         }
     }
+    out.push_str(&borrowed_body);
     out.push_str(&methods_body);
     out
+}
+
+fn pyi_sink_return_type(
+    method: &ProjectedComMethod,
+    sink_method: &PyProjectedSinkMethod,
+) -> String {
+    let output_types: Vec<String> = method
+        .results
+        .iter()
+        .filter(|result| matches!(result.source, ResultSource::Param(_)))
+        .map(|result| callback_output_type_pyi(method, result))
+        .collect();
+    match sink_method.return_convention {
+        ComSinkReturnConvention::HResult => match sink_method.output_count {
+            0 => "SupportsIndex | None".into(),
+            1 => {
+                let value = &output_types[0];
+                format!("{value} | tuple[SupportsIndex, {value}]")
+            }
+            _ => {
+                let tuple_type = format!("tuple[{}]", output_types.join(", "));
+                format!("{tuple_type} | ComSinkResult[{tuple_type}]")
+            }
+        },
+        ComSinkReturnConvention::SemanticHResult => {
+            if sink_method.output_count == 0 {
+                "SupportsIndex".into()
+            } else {
+                format!("tuple[SupportsIndex, {}]", output_types.join(", "))
+            }
+        }
+        ComSinkReturnConvention::Void => match sink_method.output_count {
+            0 => "None".into(),
+            1 => output_types[0].clone(),
+            _ => format!("tuple[{}]", output_types.join(", ")),
+        },
+        ComSinkReturnConvention::Direct => {
+            let direct = method
+                .results
+                .iter()
+                .find(|result| matches!(result.source, ResultSource::DirectReturn))
+                .expect("validated direct sink return");
+            let direct_type = callback_output_type_pyi(method, direct);
+            if sink_method.output_count == 0 {
+                direct_type
+            } else {
+                let mut all = vec![direct_type];
+                all.extend(output_types);
+                format!("tuple[{}]", all.join(", "))
+            }
+        }
+    }
 }
 
 fn emit_method_stub(out: &mut String, py_name: &str, params: &[String], ret: &str) {
@@ -712,6 +913,26 @@ fn pyi_return_type(method: &ProjectedComMethod) -> String {
 
 fn collect_runtime_types(meta: &PyProjectedInterface) -> Vec<&'static str> {
     let mut types = BTreeSet::new();
+    if meta.sink.is_some() {
+        types.insert("DynComSinkHandle");
+    }
+    if let Some(copy) = meta
+        .borrowed_storage
+        .as_ref()
+        .and_then(|storage| storage.copy.as_ref())
+    {
+        for operation in &copy.operations {
+            match operation.result {
+                CopyResult::Packet => {
+                    types.insert("DynComCapturePacketCopy");
+                }
+                CopyResult::Bitmap => {
+                    types.insert("DynComBitmapCopy");
+                }
+                CopyResult::Void | CopyResult::Bytes => {}
+            }
+        }
+    }
     for py_method in &meta.methods {
         let method = &py_method.semantic;
         for result in &method.results {

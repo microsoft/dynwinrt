@@ -1314,7 +1314,7 @@ fn start_with_contract(
 }
 
 // ======================================================================
-// Public Python surface (`dynwinrt.com` and `dynwinrt.com.unsafe`)
+// Public Python surface (`dynwinrt.com` and `dynwinrt.com.abi`)
 // ======================================================================
 
 /// Activate a WASAPI audio interface asynchronously via `MMDevAPI.dll!ActivateAudioInterfaceAsync`
@@ -1336,8 +1336,8 @@ pub(crate) fn activate_audio_interface_async(
 }
 
 /// Low-level descriptor-driven native one-shot COM completion facade
-/// (`dynwinrt.com.unsafe.DynComAsync`).
-#[pyclass(frozen, module = "dynwinrt.com.unsafe")]
+/// (`dynwinrt.com.abi.DynComAsync`).
+#[pyclass(frozen, module = "dynwinrt.com.abi")]
 pub struct DynComAsync;
 
 #[pymethods]

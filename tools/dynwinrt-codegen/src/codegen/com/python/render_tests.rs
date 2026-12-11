@@ -172,19 +172,24 @@ m_com = types.ModuleType('dynwinrt.com')
 m_com.DynComAllocation = object
 m_com.DynComNativeStruct = object
 m_com.DynComOwnedHandle = object
+m_com.DynComSinkHandle = object
 m_com.from_winrt = lambda v: v
 m_com.project_as = lambda v, cls: cls._from_com_native(v)
-m_unsafe = types.ModuleType('dynwinrt.com.unsafe')
-m_unsafe.DynComInterface = _FakeInterface
-m_unsafe.DynComMethodHandle = _FakeMethodHandle
-m_unsafe.DynComMethodSig = _FakeSig
-m_unsafe.DynComType = _FakeType
-m_unsafe.DynComValue = _FakeValue
-m_unsafe.projection_iid = lambda cls: cls.IID
-m_unsafe.register_projection = lambda cls, iid: None
+m_abi = types.ModuleType('dynwinrt.com.abi')
+m_abi.DynComAsync = object
+m_abi.DynComBorrowedCopyPlan = object
+m_abi.DynComInterface = _FakeInterface
+m_abi.DynComMethodHandle = _FakeMethodHandle
+m_abi.DynComMethodSig = _FakeSig
+m_abi.DynComType = _FakeType
+m_abi.DynComValue = _FakeValue
+m_abi.create_object_handle = lambda *a, **k: None
+m_abi.create_sink_handle = lambda *a, **k: None
+m_abi.projection_iid = lambda cls: cls.IID
+m_abi.register_projection = lambda cls, iid: None
 sys.modules['dynwinrt'] = m_root
 sys.modules['dynwinrt.com'] = m_com
-sys.modules['dynwinrt.com.unsafe'] = m_unsafe
+sys.modules['dynwinrt.com.abi'] = m_abi
 
 class IndexOnly:
     def __init__(self, n): self._n = n
@@ -268,23 +273,238 @@ fn colliding_overloads_emit_only_slot_suffixed_methods_and_no_unsuffixed_method(
 }
 
 #[test]
-fn copy_only_borrowed_storage_facade_fails_closed_for_python() {
+fn copy_only_borrowed_storage_facade_renders_bounded_methods_and_no_unsafe_imports() {
     let mut iface = base_interface("IAudioRenderClient", Vec::new());
     iface.borrowed_storage = Some(ProjectedBorrowedStorage {
         copy: Some(ProjectedBorrowedCopy {
-            descriptor: "{}".into(),
-            operations: vec![ProjectedBorrowedOperation {
-                op: dynwinrt_com_contracts::OperationId::WriteSilence,
-                arguments: CopyArguments::Frames,
-                result: CopyResult::Void,
-            }],
+            descriptor: "{\"version\":2,\"id\":\"audio-render\"}".into(),
+            operations: vec![
+                ProjectedBorrowedOperation {
+                    op: dynwinrt_com_contracts::OperationId::WriteFramesCopy,
+                    arguments: CopyArguments::Bytes,
+                    result: CopyResult::Void,
+                },
+                ProjectedBorrowedOperation {
+                    op: dynwinrt_com_contracts::OperationId::WriteSilence,
+                    arguments: CopyArguments::Frames,
+                    result: CopyResult::Void,
+                },
+            ],
         }),
         context_effects: BTreeMap::new(),
         copy_only: true,
         evidence_dependencies: crate::contract_registry::EvidenceDependencies::default(),
     });
-    let err = finalize_py_interface(&iface, &BTreeSet::new()).unwrap_err();
-    assert!(err.contains("bounded owned-copy"), "{err}");
+    let finalized = finalize_py_interface(&iface, &BTreeSet::new()).unwrap();
+    let rendered = render_py_com_interface(&finalized).unwrap();
+
+    assert!(
+        rendered
+            .py
+            .contains("def write_frames_copy(self, data: Any) -> None:")
+    );
+    assert!(
+        rendered
+            .py
+            .contains("def write_silence(self, frames: SupportsIndex) -> None:")
+    );
+    assert!(
+        rendered
+            .py
+            .contains("_BORROWED_COPY_PLAN = LazyBorrowedCopyPlan(")
+    );
+    assert!(!rendered.py.contains(".add_method_at("));
+    assert!(!rendered.py.contains("com.unsafe"));
+    assert!(
+        rendered
+            .pyi
+            .contains("def write_frames_copy(self, data: _Buffer) -> None: ...")
+    );
+    assert!(
+        rendered
+            .pyi
+            .contains("def write_silence(self, frames: SupportsIndex) -> None: ...")
+    );
+    assert!(!rendered.pyi.contains("com.unsafe"));
+}
+
+#[test]
+fn sink_and_context_effect_and_native_completion_render_from_ir() {
+    let mut iface = base_interface(
+        "ISampleSink",
+        vec![
+            ProjectedComMethod {
+                name: "OnNotify".into(),
+                vtable_index: 3,
+                params: vec![
+                    in_param(
+                        "pszName",
+                        ComType::PointerAlias {
+                            namespace: "Windows.Win32.Foundation".into(),
+                            name: "PWSTR".into(),
+                            kind: PointerAliasKind::StringPointer(StringEncoding::Wide),
+                        },
+                    ),
+                    in_param("riid", ComType::GuidPointer),
+                ],
+                return_convention: ComReturnConvention::HResult,
+                results: vec![],
+                string_buffer: None,
+                typed_buffers: vec![],
+                shared_counts: vec![],
+                kind: ProjectedComMethodKind::Normal,
+                doc: None,
+            },
+            ProjectedComMethod {
+                name: "Compute".into(),
+                vtable_index: 4,
+                params: vec![
+                    in_param("input", ComType::Primitive(ComPrimitive::I32)),
+                    out_param("output", ComType::Primitive(ComPrimitive::U32)),
+                ],
+                return_convention: ComReturnConvention::HResult,
+                results: vec![ProjectedComResult {
+                    typ: ComType::Primitive(ComPrimitive::U32),
+                    source: ResultSource::Param(1),
+                    conversion: ResultConversion::Value,
+                }],
+                string_buffer: None,
+                typed_buffers: vec![],
+                shared_counts: vec![],
+                kind: ProjectedComMethodKind::Normal,
+                doc: None,
+            },
+            ProjectedComMethod {
+                name: "OnDirect".into(),
+                vtable_index: 5,
+                params: vec![in_param("flag", ComType::Primitive(ComPrimitive::Bool))],
+                return_convention: ComReturnConvention::Direct(ComType::Primitive(
+                    ComPrimitive::I32,
+                )),
+                results: vec![ProjectedComResult {
+                    typ: ComType::Primitive(ComPrimitive::I32),
+                    source: ResultSource::DirectReturn,
+                    conversion: ResultConversion::Value,
+                }],
+                string_buffer: None,
+                typed_buffers: vec![],
+                shared_counts: vec![],
+                kind: ProjectedComMethodKind::Normal,
+                doc: None,
+            },
+        ],
+    );
+    iface.base_iids = vec!["11111111-2222-3333-4444-555555555555".into()];
+    iface.sink = Some(crate::codegen::com::ir::ComSinkPlan {
+        methods: vec![
+            crate::codegen::com::ir::ProjectedComSinkMethod {
+                vtable_index: 3,
+                method_name: "OnNotify".into(),
+                return_convention: crate::codegen::com::ir::ComSinkReturnConvention::HResult,
+                output_count: 0,
+            },
+            crate::codegen::com::ir::ProjectedComSinkMethod {
+                vtable_index: 4,
+                method_name: "Compute".into(),
+                return_convention: crate::codegen::com::ir::ComSinkReturnConvention::HResult,
+                output_count: 1,
+            },
+            crate::codegen::com::ir::ProjectedComSinkMethod {
+                vtable_index: 5,
+                method_name: "OnDirect".into(),
+                return_convention: crate::codegen::com::ir::ComSinkReturnConvention::Direct,
+                output_count: 0,
+            },
+        ],
+    });
+    iface.borrowed_storage = Some(ProjectedBorrowedStorage {
+        copy: None,
+        context_effects: BTreeMap::from([(
+            3usize,
+            "{\"version\":1,\"effect\":\"audio-initialize\"}".into(),
+        )]),
+        copy_only: false,
+        evidence_dependencies: crate::contract_registry::EvidenceDependencies::default(),
+    });
+
+    let finalized = finalize_py_interface(&iface, &BTreeSet::new()).unwrap();
+    let rendered = render_py_com_interface(&finalized).unwrap();
+
+    assert!(
+        rendered
+            .py
+            .contains(".add_base_interface(WinGUID.parse('11111111-2222-3333-4444-555555555555'))")
+    );
+    assert!(rendered.py.contains(".with_context_effect("));
+    assert!(rendered.py.contains("copy_callback_wide_string(_a[0])"));
+    assert!(rendered.py.contains("copy_callback_guid(_a[1])"));
+    assert!(
+        rendered
+            .py
+            .contains("def implementation(cls, handlers: Any) -> ComImplementationDescriptor:")
+    );
+    assert!(rendered.py.contains(
+        "def implement(cls, handlers: Any, *additional: ComImplementationDescriptor) -> Self:"
+    ));
+    assert!(rendered.py.contains("class ISampleSinkHandlers(Protocol):"));
+    assert!(!rendered.py.contains("com.unsafe"));
+    assert!(
+        rendered
+            .pyi
+            .contains("class ISampleSinkHandlers(Protocol):")
+    );
+    assert!(
+        rendered
+            .pyi
+            .contains("class _ISampleSinkHandlerMap(TypedDict):")
+    );
+    assert!(rendered.pyi.contains(
+        "def on_notify(self, name: str | None, riid: WinGUID, /) -> SupportsIndex | None: ..."
+    ));
+    assert!(rendered.pyi.contains("def compute(self, input: int, /) -> SupportsIndex | tuple[SupportsIndex, SupportsIndex]: ..."));
+    assert!(
+        rendered
+            .pyi
+            .contains("def on_direct(self, flag: bool, /) -> SupportsIndex: ...")
+    );
+    assert!(!rendered.pyi.contains("com.unsafe"));
+
+    let mut completion = crate::codegen::com::python::overloads::finalize_py_native_completion(
+        crate::codegen::com::ir::ProjectedNativeCompletion {
+            namespace: "Windows.Win32.Media.Audio",
+            version: 1,
+            kind: "audio-activation",
+            library: "MMDevAPI.dll".into(),
+            export: "ActivateAudioInterfaceAsync".into(),
+            calling_convention: "system",
+            has_this: false,
+            start_parameters: vec![],
+            handler: crate::codegen::com::ir::NativeCompletionHandler {
+                iid: "41d949ab-9862-444a-80f6-c261334da5eb".into(),
+                root: "IUnknown",
+                slot: 3,
+                input: "borrowed-operation",
+                return_type: "hresult",
+            },
+            result: crate::codegen::com::ir::NativeCompletionResult {
+                iid: "72a22d78-cde4-431d-b8cc-843a71199b6d".into(),
+                root: "IUnknown",
+                slot: 3,
+                outputs: vec![],
+                return_type: "hresult",
+            },
+            allowed_targets: vec!["1cb9ad4c-dbfa-4c32-b178-c2f568a703b2".into()],
+        },
+    );
+    assert_eq!(completion.function_name, "activate_audio_interface_async");
+    completion.function_name = "renamed_activation".into();
+    let comp_rendered =
+        crate::codegen::com::python::render::render_py_native_completion(&completion).unwrap();
+    assert!(comp_rendered.py.contains("def renamed_activation("));
+    assert!(comp_rendered.pyi.contains("def renamed_activation("));
+    assert!(comp_rendered.pyi.contains("asyncio.Future[_T]"));
+    assert!(!comp_rendered.py.contains("com.unsafe"));
+    assert!(!comp_rendered.pyi.contains("com.unsafe"));
 }
 
 #[test]
@@ -943,19 +1163,24 @@ m_com = types.ModuleType('dynwinrt.com')
 m_com.DynComAllocation = object
 m_com.DynComNativeStruct = object
 m_com.DynComOwnedHandle = object
+m_com.DynComSinkHandle = object
 m_com.from_winrt = lambda v: v
 m_com.project_as = lambda v, cls: cls._from_com_native(v)
-m_unsafe = types.ModuleType('dynwinrt.com.unsafe')
-m_unsafe.DynComInterface = _FakeInterface
-m_unsafe.DynComMethodHandle = _FakeMethodHandle
-m_unsafe.DynComMethodSig = _FakeSig
-m_unsafe.DynComType = _FakeType
-m_unsafe.DynComValue = _FakeValue
-m_unsafe.projection_iid = lambda cls: cls.IID
-m_unsafe.register_projection = lambda cls, iid: None
+m_abi = types.ModuleType('dynwinrt.com.abi')
+m_abi.DynComAsync = object
+m_abi.DynComBorrowedCopyPlan = object
+m_abi.DynComInterface = _FakeInterface
+m_abi.DynComMethodHandle = _FakeMethodHandle
+m_abi.DynComMethodSig = _FakeSig
+m_abi.DynComType = _FakeType
+m_abi.DynComValue = _FakeValue
+m_abi.create_object_handle = lambda *a, **k: None
+m_abi.create_sink_handle = lambda *a, **k: None
+m_abi.projection_iid = lambda cls: cls.IID
+m_abi.register_projection = lambda cls, iid: None
 sys.modules['dynwinrt'] = m_root
 sys.modules['dynwinrt.com'] = m_com
-sys.modules['dynwinrt.com.unsafe'] = m_unsafe
+sys.modules['dynwinrt.com.abi'] = m_abi
 
 from com.tests.com.i_fake_dispatch import IFakeDispatch
 disp = IFakeDispatch._from_com_native(_FakeValue())
@@ -1378,19 +1603,24 @@ m_com.DynComAllocation = object
 m_com.DynComNativeStruct = _FakeStruct
 m_com.DynComNativeStructArray = _FakeStructArray
 m_com.DynComOwnedHandle = object
+m_com.DynComSinkHandle = object
 m_com.from_winrt = lambda v: v
 m_com.project_as = lambda v, cls: cls._from_com_native(v)
-m_unsafe = types.ModuleType('dynwinrt.com.unsafe')
-m_unsafe.DynComInterface = _FakeInterface
-m_unsafe.DynComMethodHandle = _FakeMethodHandle
-m_unsafe.DynComMethodSig = _FakeSig
-m_unsafe.DynComType = _FakeType
-m_unsafe.DynComValue = _FakeValue
-m_unsafe.projection_iid = lambda cls: cls.IID
-m_unsafe.register_projection = lambda cls, iid: None
+m_abi = types.ModuleType('dynwinrt.com.abi')
+m_abi.DynComAsync = object
+m_abi.DynComBorrowedCopyPlan = object
+m_abi.DynComInterface = _FakeInterface
+m_abi.DynComMethodHandle = _FakeMethodHandle
+m_abi.DynComMethodSig = _FakeSig
+m_abi.DynComType = _FakeType
+m_abi.DynComValue = _FakeValue
+m_abi.create_object_handle = lambda *a, **k: None
+m_abi.create_sink_handle = lambda *a, **k: None
+m_abi.projection_iid = lambda cls: cls.IID
+m_abi.register_projection = lambda cls, iid: None
 sys.modules['dynwinrt'] = m_root
 sys.modules['dynwinrt.com'] = m_com
-sys.modules['dynwinrt.com.unsafe'] = m_unsafe
+sys.modules['dynwinrt.com.abi'] = m_abi
 
 from com.tests.com.i_pod_parallel import IPodParallel, create_my_pod_array
 obj = IPodParallel._from_com_native(_FakeValue('obj'))
@@ -1702,19 +1932,24 @@ m_com.DynComAllocation = object
 m_com.DynComNativeStruct = _FakeStruct
 m_com.DynComNativeStructArray = _FakeStructArray
 m_com.DynComOwnedHandle = object
+m_com.DynComSinkHandle = object
 m_com.from_winrt = lambda v: v
 m_com.project_as = lambda v, cls: cls._from_com_native(v)
-m_unsafe = types.ModuleType('dynwinrt.com.unsafe')
-m_unsafe.DynComInterface = _FakeInterface
-m_unsafe.DynComMethodHandle = _FakeMethodHandle
-m_unsafe.DynComMethodSig = _FakeSig
-m_unsafe.DynComType = _FakeType
-m_unsafe.DynComValue = _FakeValue
-m_unsafe.projection_iid = lambda cls: cls.IID
-m_unsafe.register_projection = lambda cls, iid: None
+m_abi = types.ModuleType('dynwinrt.com.abi')
+m_abi.DynComAsync = object
+m_abi.DynComBorrowedCopyPlan = object
+m_abi.DynComInterface = _FakeInterface
+m_abi.DynComMethodHandle = _FakeMethodHandle
+m_abi.DynComMethodSig = _FakeSig
+m_abi.DynComType = _FakeType
+m_abi.DynComValue = _FakeValue
+m_abi.create_object_handle = lambda *a, **k: None
+m_abi.create_sink_handle = lambda *a, **k: None
+m_abi.projection_iid = lambda cls: cls.IID
+m_abi.register_projection = lambda cls, iid: None
 sys.modules['dynwinrt'] = m_root
 sys.modules['dynwinrt.com'] = m_com
-sys.modules['dynwinrt.com.unsafe'] = m_unsafe
+sys.modules['dynwinrt.com.abi'] = m_abi
 
 from com.tests.com.i_pod_len_shadow import IPodLenShadow, create_len_pod_array
 obj = IPodLenShadow._from_com_native(_FakeValue('obj'))

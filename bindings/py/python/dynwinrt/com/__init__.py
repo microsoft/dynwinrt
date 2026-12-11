@@ -47,6 +47,7 @@ to_capsule = _native_com.to_capsule
 from_capsule = _native_com.from_capsule
 from_winrt = _native_com.from_winrt
 to_winrt = _native_com.to_winrt
+get_error_info = _native_com.get_error_info
 
 __all__ = [
     "COINIT_MULTITHREADED",
@@ -84,4 +85,5 @@ __all__ = [
     "from_capsule",
     "from_winrt",
     "to_winrt",
+    "get_error_info",
 ]

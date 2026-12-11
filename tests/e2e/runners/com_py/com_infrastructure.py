@@ -15,13 +15,12 @@ ERROR_GUID = "12345678-1234-5678-90ab-1234567890ab"
 def main() -> None:
     setup_generated_imports()
 
-    from dynwinrt.com import COINIT_APARTMENTTHREADED, ComApartment
-    from dynwinrt.com.unsafe import (
+    from dynwinrt.com import COINIT_APARTMENTTHREADED, ComApartment, get_error_info
+    from dynwinrt.com.abi import (
         co_create_instance,
         co_get_class_object,
         co_get_malloc,
         create_error_info,
-        get_error_info,
         set_error_info,
     )
     from com import (
