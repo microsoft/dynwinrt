@@ -1207,9 +1207,7 @@ fn try_expected_object_iid(typ: &TypeHandle) -> Option<GUID> {
         | TypeKind::Parameterized(_)
         | TypeKind::IAsyncActionWithProgress(_)
         | TypeKind::IAsyncOperation(_)
-        | TypeKind::IAsyncOperationWithProgress(_) => {
-            typ.table().try_iid_kind(typ.kind()).ok().flatten()
-        }
+        | TypeKind::IAsyncOperationWithProgress(_) => typ.table().try_iid_kind_pure(typ.kind()),
         _ => None,
     }
 }

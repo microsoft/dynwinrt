@@ -30,23 +30,29 @@ pub(crate) fn parameterized_iid_hash_count() -> usize {
 
 impl MetadataTable {
     pub(crate) fn compute_parameterized_iid(&self, piid: &GUID, type_args: &[TypeKind]) -> GUID {
-        self.try_compute_parameterized_iid(piid, type_args)
+        self.compute_parameterized_iid_pure(piid, type_args, true)
             .expect("Type has no valid WinRT signature")
     }
 
-    pub(crate) fn try_compute_parameterized_iid(
+    /// Pure-Rust parameterized IID computation returning `Err(failing_kind)` when
+    /// any argument lacks a valid WinRT signature. Never constructs `windows_core::Error`
+    /// or touches thread-local `IErrorInfo`.
+    fn compute_parameterized_iid_pure(
         &self,
         piid: &GUID,
         type_args: &[TypeKind],
-    ) -> crate::result::Result<GUID> {
+        allow_open_generic: bool,
+    ) -> Result<GUID, TypeKind> {
+        let arg_sigs: Result<Vec<String>, TypeKind> = type_args
+            .iter()
+            .map(|a| self.signature_string_kind_pure(*a, allow_open_generic))
+            .collect();
+        let arg_sigs = arg_sigs?;
+
         #[cfg(test)]
         PARAMETERIZED_IID_HASHES.set(PARAMETERIZED_IID_HASHES.get() + 1);
 
-        let arg_sigs: crate::result::Result<Vec<String>> = type_args
-            .iter()
-            .map(|a| self.try_signature_string_kind(*a))
-            .collect();
-        let sig = pinterface_signature_from_strings(&format_guid_braced(piid), &arg_sigs?);
+        let sig = pinterface_signature_from_strings(&format_guid_braced(piid), &arg_sigs);
         let buf = windows_core::imp::ConstBuffer::from_slice(sig.as_bytes());
         Ok(GUID::from_signature(buf))
     }
@@ -65,29 +71,25 @@ impl MetadataTable {
     }
 
     pub(crate) fn signature_string_kind(&self, kind: TypeKind) -> String {
-        self.try_signature_string_kind(kind)
+        self.signature_string_kind_pure(kind, true)
             .expect("Type has no valid WinRT signature")
-    }
-
-    pub(crate) fn try_signature_string_kind(
-        &self,
-        kind: TypeKind,
-    ) -> crate::result::Result<String> {
-        self.try_signature_string_kind_impl(kind, true)
     }
 
     pub(crate) fn try_closed_signature_string_kind(
         &self,
         kind: TypeKind,
     ) -> crate::result::Result<String> {
-        self.try_signature_string_kind_impl(kind, false)
+        self.signature_string_kind_pure(kind, false)
+            .map_err(Self::invalid_signature)
     }
 
-    fn try_signature_string_kind_impl(
+    /// Pure-Rust signature formatter that never constructs `windows_core::Error`
+    /// or disturbs thread-local `IErrorInfo`.
+    fn signature_string_kind_pure(
         &self,
         kind: TypeKind,
         allow_open_generic: bool,
-    ) -> crate::result::Result<String> {
+    ) -> Result<String, TypeKind> {
         if let Some(sig) = kind.signature() {
             return Ok(sig.into());
         }
@@ -100,7 +102,7 @@ impl MetadataTable {
                 Ok(format!(
                     "rc({};{})",
                     name,
-                    self.try_signature_string_kind_impl(default_interface, false)?
+                    self.signature_string_kind_pure(default_interface, false)?
                 ))
             }
             TypeKind::Parameterized(idx) => {
@@ -108,11 +110,11 @@ impl MetadataTable {
                 let piid = match generic_def {
                     TypeKind::Generic { piid, arity } if arity as usize == args.len() => piid,
                     TypeKind::Interface(iid) => iid,
-                    _ => return Err(Self::invalid_signature(kind)),
+                    _ => return Err(kind),
                 };
-                let arg_sigs: crate::result::Result<Vec<String>> = args
+                let arg_sigs: Result<Vec<String>, TypeKind> = args
                     .iter()
-                    .map(|a| self.try_signature_string_kind_impl(*a, false))
+                    .map(|a| self.signature_string_kind_pure(*a, false))
                     .collect();
                 Ok(pinterface_signature_from_strings(
                     &format_guid_braced(&piid),
@@ -120,14 +122,14 @@ impl MetadataTable {
                 ))
             }
             TypeKind::IAsyncAction => Ok(format_guid_braced(&IASYNC_ACTION)),
-            TypeKind::IAsyncActionWithProgress(_) => self.try_pinterface_signature(
+            TypeKind::IAsyncActionWithProgress(_) => self.pinterface_signature_pure(
                 &IASYNC_ACTION_WITH_PROGRESS,
                 &self.async_type_args(kind),
             ),
             TypeKind::IAsyncOperation(_) => {
-                self.try_pinterface_signature(&IASYNC_OPERATION, &self.async_type_args(kind))
+                self.pinterface_signature_pure(&IASYNC_OPERATION, &self.async_type_args(kind))
             }
-            TypeKind::IAsyncOperationWithProgress(_) => self.try_pinterface_signature(
+            TypeKind::IAsyncOperationWithProgress(_) => self.pinterface_signature_pure(
                 &IASYNC_OPERATION_WITH_PROGRESS,
                 &self.async_type_args(kind),
             ),
@@ -136,31 +138,31 @@ impl MetadataTable {
             TypeKind::Enum(idx) => {
                 let name = self.get_enum_name(idx);
                 let underlying =
-                    self.try_signature_string_kind_impl(self.underlying_kind(kind), false)?;
+                    self.signature_string_kind_pure(self.underlying_kind(kind), false)?;
                 Ok(format!("enum({};{})", name, underlying))
             }
             TypeKind::Struct(idx) => {
                 // Extract and release the structs read lock before recursing into
                 // nested struct fields so Windows SRWLOCK cannot self-deadlock.
                 let (name, field_kinds) = self.get_struct_name_and_fields(idx);
-                let field_sigs: crate::result::Result<Vec<String>> = field_kinds
+                let field_sigs: Result<Vec<String>, TypeKind> = field_kinds
                     .iter()
-                    .map(|k| self.try_signature_string_kind_impl(*k, false))
+                    .map(|k| self.signature_string_kind_pure(*k, false))
                     .collect();
                 Ok(format!("struct({};{})", name, field_sigs?.join(";")))
             }
-            _ => Err(Self::invalid_signature(kind)),
+            _ => Err(kind),
         }
     }
 
-    fn try_pinterface_signature(
+    fn pinterface_signature_pure(
         &self,
         piid: &GUID,
         type_args: &[TypeKind],
-    ) -> crate::result::Result<String> {
-        let arg_sigs: crate::result::Result<Vec<String>> = type_args
+    ) -> Result<String, TypeKind> {
+        let arg_sigs: Result<Vec<String>, TypeKind> = type_args
             .iter()
-            .map(|a| self.try_signature_string_kind_impl(*a, false))
+            .map(|a| self.signature_string_kind_pure(*a, false))
             .collect();
         Ok(pinterface_signature_from_strings(
             &format_guid_braced(piid),
@@ -223,71 +225,79 @@ impl MetadataTable {
         }
     }
 
-    /// Non-panicking cached IID lookup used during method preparation so malformed
-    /// parameterized types fail closed instead of panicking at signature build time.
-    pub(crate) fn try_iid_kind(&self, kind: TypeKind) -> crate::result::Result<Option<GUID>> {
+    /// Pure-Rust, non-panicking cached IID probe used during method preparation.
+    ///
+    /// Returns `None` for non-interface or malformed/open parameterized types without
+    /// constructing `windows_core::Error` or modifying thread-local `IErrorInfo`.
+    pub(crate) fn try_iid_kind_pure(&self, kind: TypeKind) -> Option<GUID> {
         match kind {
-            TypeKind::Interface(iid) | TypeKind::Delegate(iid) => Ok(Some(iid)),
+            TypeKind::Interface(iid) | TypeKind::Delegate(iid) => Some(iid),
             TypeKind::RuntimeClass(idx) => {
                 if let Some(iid) = self.get_cached_runtime_class_iid(idx) {
-                    return Ok(Some(iid));
+                    return Some(iid);
                 }
                 let (_, default_interface) = self.get_runtime_class(idx);
-                let Some(iid) = self.try_iid_kind(default_interface)? else {
-                    return Ok(None);
-                };
-                Ok(Some(self.set_cached_runtime_class_iid(idx, iid)))
+                let iid = self.try_iid_kind_pure(default_interface)?;
+                Some(self.set_cached_runtime_class_iid(idx, iid))
             }
-            TypeKind::IAsyncAction => Ok(Some(IASYNC_ACTION)),
+            TypeKind::IAsyncAction => Some(IASYNC_ACTION),
             TypeKind::Parameterized(idx) => {
                 if let Some(iid) = self.get_cached_parameterized_iid(idx) {
-                    return Ok(Some(iid));
+                    return Some(iid);
                 }
                 let (generic_def, args) = self.get_parameterized(idx);
                 let piid = match generic_def {
                     TypeKind::Generic { piid, arity } if arity as usize == args.len() => piid,
                     TypeKind::Interface(iid) => iid,
-                    _ => return Err(Self::invalid_signature(kind)),
+                    _ => return None,
                 };
-                let iid = self.try_compute_parameterized_iid(&piid, &args)?;
-                Ok(Some(self.set_cached_parameterized_iid(idx, iid)))
+                let iid = self
+                    .compute_parameterized_iid_pure(&piid, &args, false)
+                    .ok()?;
+                Some(self.set_cached_parameterized_iid(idx, iid))
             }
             TypeKind::IAsyncOperation(idx) => {
                 if let Some(iid) = self.get_cached_async_unary_iid(idx) {
-                    return Ok(Some(iid));
+                    return Some(iid);
                 }
                 let inner = self.get_inner_type(idx);
-                let iid = self.try_compute_parameterized_iid(&IASYNC_OPERATION, &[inner])?;
-                Ok(Some(self.set_cached_async_unary_iid(idx, iid)))
+                let iid = self
+                    .compute_parameterized_iid_pure(&IASYNC_OPERATION, &[inner], false)
+                    .ok()?;
+                Some(self.set_cached_async_unary_iid(idx, iid))
             }
             TypeKind::IAsyncActionWithProgress(idx) => {
                 if let Some(iid) = self.get_cached_async_unary_iid(idx) {
-                    return Ok(Some(iid));
+                    return Some(iid);
                 }
                 let inner = self.get_inner_type(idx);
-                let iid =
-                    self.try_compute_parameterized_iid(&IASYNC_ACTION_WITH_PROGRESS, &[inner])?;
-                Ok(Some(self.set_cached_async_unary_iid(idx, iid)))
+                let iid = self
+                    .compute_parameterized_iid_pure(&IASYNC_ACTION_WITH_PROGRESS, &[inner], false)
+                    .ok()?;
+                Some(self.set_cached_async_unary_iid(idx, iid))
             }
             TypeKind::IAsyncOperationWithProgress(idx) => {
                 if let Some(iid) = self.get_cached_async_pair_iid(idx) {
-                    return Ok(Some(iid));
+                    return Some(iid);
                 }
                 let (result_type, progress_type) = self.get_inner_type_pair(idx);
-                let iid = self.try_compute_parameterized_iid(
-                    &IASYNC_OPERATION_WITH_PROGRESS,
-                    &[result_type, progress_type],
-                )?;
-                Ok(Some(self.set_cached_async_pair_iid(idx, iid)))
+                let iid = self
+                    .compute_parameterized_iid_pure(
+                        &IASYNC_OPERATION_WITH_PROGRESS,
+                        &[result_type, progress_type],
+                        false,
+                    )
+                    .ok()?;
+                Some(self.set_cached_async_pair_iid(idx, iid))
             }
-            _ => Ok(None),
+            _ => None,
         }
     }
 
     fn invalid_signature(kind: TypeKind) -> crate::result::Error {
         crate::result::Error::WindowsError(windows_core::Error::new(
             windows_core::HRESULT(0x80070057u32 as i32),
-            &format!("Type {kind:?} has no valid WinRT signature"),
+            format!("Type {kind:?} has no valid WinRT signature"),
         ))
     }
 
@@ -574,5 +584,85 @@ mod tests {
         for t in threads {
             t.join().unwrap();
         }
+    }
+
+    #[test]
+    fn registering_invalid_parameterized_array_method_preserves_tls_error_info() {
+        use windows::Win32::System::Com::IErrorInfo;
+        use windows::Win32::System::Ole::ICreateErrorInfo;
+        use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+        use windows_core::PCWSTR;
+
+        let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+
+        // Install a sentinel IErrorInfo on the current thread.
+        let sentinel = crate::com::create_error_info().expect("CreateErrorInfo");
+        let creator: ICreateErrorInfo = sentinel
+            .as_object()
+            .unwrap()
+            .cast()
+            .expect("QI ICreateErrorInfo");
+        let source_wide: Vec<u16> = "DynWinRT.P1.SentinelSource\0".encode_utf16().collect();
+        let desc_wide: Vec<u16> = "DynWinRT.P1.SentinelDescription\0".encode_utf16().collect();
+        unsafe {
+            creator.SetSource(PCWSTR(source_wide.as_ptr())).unwrap();
+            creator.SetDescription(PCWSTR(desc_wide.as_ptr())).unwrap();
+        }
+        crate::com::set_error_info(Some(&sentinel)).expect("SetErrorInfo sentinel");
+
+        let table = MetadataTable::new();
+        let generic_1 = table.generic(IVECTOR, 1);
+        // Malformed arity (0 args for arity-1 generic).
+        let bad_arity = table.parameterized(&generic_1, &[]);
+        // Invalid type argument (WinRT array inside a parameterized interface).
+        let bad_arg = table.parameterized(&generic_1, &[table.array(&table.i32_type())]);
+        // Invalid async result type (array inside IAsyncOperation).
+        let bad_async = table.async_operation(&table.array(&table.u32_type()));
+
+        // Direct pure probe returns None without touching IErrorInfo.
+        assert_eq!(table.try_iid_kind_pure(bad_arity.kind()), None);
+        assert_eq!(table.try_iid_kind_pure(bad_arg.kind()), None);
+        assert_eq!(table.try_iid_kind_pure(bad_async.kind()), None);
+
+        // Register methods taking direct and array forms of these malformed parameterized types
+        // (exercises both AbiMethodSignature::add_in_type and build_prepared under the write lock).
+        let iface_iid = GUID::from_u128(0x5555_6666_7777_8888_9999_aaaa_bbbb_cccc);
+        let iface = table
+            .register_interface("ITlsErrorInfoProbe", iface_iid)
+            .add_method(
+                "BadArrayArg",
+                crate::MethodSignature::new(&table).add_in(table.array(&bad_arg)),
+            )
+            .add_method(
+                "BadArityArray",
+                crate::MethodSignature::new(&table).add_in(table.array(&bad_arity)),
+            )
+            .add_method(
+                "BadDirectParam",
+                crate::MethodSignature::new(&table).add_in(bad_arg.clone()),
+            )
+            .add_method(
+                "BadAsyncArray",
+                crate::MethodSignature::new(&table).add_in(table.array(&bad_async)),
+            );
+        assert!(iface.method(6).is_some());
+        assert!(iface.method(7).is_some());
+        assert!(iface.method(8).is_some());
+        assert!(iface.method(9).is_some());
+
+        // Thread-local IErrorInfo must still be the exact sentinel we installed.
+        let preserved = crate::com::get_error_info()
+            .expect("GetErrorInfo")
+            .expect("sentinel IErrorInfo must not be cleared or overwritten");
+        assert!(preserved.same_object(&sentinel).unwrap());
+        let info: IErrorInfo = preserved.as_object().unwrap().cast().unwrap();
+        assert_eq!(
+            unsafe { info.GetSource() }.unwrap().to_string(),
+            "DynWinRT.P1.SentinelSource"
+        );
+        assert_eq!(
+            unsafe { info.GetDescription() }.unwrap().to_string(),
+            "DynWinRT.P1.SentinelDescription"
+        );
     }
 }

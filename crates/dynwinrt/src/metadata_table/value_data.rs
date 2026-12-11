@@ -3,6 +3,7 @@
 
 use core::ffi::c_void;
 use std::alloc::Layout;
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 use windows_core::{HSTRING, IUnknown, Interface};
 
@@ -14,9 +15,29 @@ const INLINE_STORAGE_BYTES: usize = 32;
 const INLINE_STORAGE_ALIGN: usize = 8;
 
 /// Aligned 32-byte inline buffer guaranteeing 8-byte alignment across x64, i686, and aarch64.
+///
+/// Uses `MaybeUninit<u8>` instead of `[u64; 4]` so native WinRT/COM writes that leave
+/// struct padding bytes uninitialized remain sound across Rust moves and clones.
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
-struct InlineBytes([u64; 4]);
+struct InlineBytes([MaybeUninit<u8>; INLINE_STORAGE_BYTES]);
+
+impl InlineBytes {
+    #[inline]
+    const fn zeroed() -> Self {
+        Self([MaybeUninit::new(0); INLINE_STORAGE_BYTES])
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const u8 {
+        self.0.as_ptr().cast::<u8>()
+    }
+
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.0.as_mut_ptr().cast::<u8>()
+    }
+}
 
 const _: () = {
     assert!(std::mem::size_of::<InlineBytes>() == INLINE_STORAGE_BYTES);
@@ -47,7 +68,7 @@ impl StructStorage {
     #[inline]
     fn alloc_zeroed(layout: Layout) -> windows_core::Result<Self> {
         if Self::fits_inline(layout) {
-            return Ok(Self::Inline(InlineBytes([0; 4])));
+            return Ok(Self::Inline(InlineBytes::zeroed()));
         }
         Self::alloc_heap_zeroed(layout, false)
     }
@@ -58,7 +79,7 @@ impl StructStorage {
         preserve_heap_on_clone: bool,
     ) -> windows_core::Result<Self> {
         if layout.size() == 0 {
-            return Ok(Self::Inline(InlineBytes([0; 4])));
+            return Ok(Self::Inline(InlineBytes::zeroed()));
         }
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
         if ptr.is_null() {
@@ -76,7 +97,7 @@ impl StructStorage {
     #[inline]
     fn as_ptr(&self) -> *const u8 {
         match self {
-            Self::Inline(bytes) => bytes.0.as_ptr().cast::<u8>(),
+            Self::Inline(bytes) => bytes.as_ptr(),
             Self::Heap { ptr, .. } => *ptr,
         }
     }
@@ -84,7 +105,7 @@ impl StructStorage {
     #[inline]
     fn as_mut_ptr(&mut self) -> *mut u8 {
         match self {
-            Self::Inline(bytes) => bytes.0.as_mut_ptr().cast::<u8>(),
+            Self::Inline(bytes) => bytes.as_mut_ptr(),
             Self::Heap { ptr, .. } => *ptr,
         }
     }
@@ -228,7 +249,7 @@ impl ValueTypeData {
     pub(crate) fn new(handle: &TypeHandle) -> Self {
         let (struct_layout, layout) = Self::resolve_layout(handle);
         let storage = if StructStorage::fits_inline(layout) {
-            StructStorage::Inline(InlineBytes([0; 4]))
+            StructStorage::Inline(InlineBytes::zeroed())
         } else {
             StructStorage::alloc_heap_zeroed(layout, false)
                 .expect("ValueTypeData allocation failed")
@@ -745,15 +766,11 @@ impl Clone for ValueTypeData {
                 preserve_heap_on_clone,
             } => {
                 if layout.size() == 0 {
-                    StructStorage::Inline(InlineBytes([0; 4]))
+                    StructStorage::Inline(InlineBytes::zeroed())
                 } else if !*preserve_heap_on_clone && StructStorage::fits_inline(*layout) {
-                    let mut inline = InlineBytes([0; 4]);
+                    let mut inline = InlineBytes::zeroed();
                     unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            *ptr,
-                            inline.0.as_mut_ptr().cast::<u8>(),
-                            layout.size(),
-                        );
+                        std::ptr::copy_nonoverlapping(*ptr, inline.as_mut_ptr(), layout.size());
                     }
                     StructStorage::Inline(inline)
                 } else {
@@ -1075,5 +1092,107 @@ mod tests {
         drop(outer_heap);
         drop(table);
         assert!(weak_table.upgrade().is_none());
+    }
+
+    #[test]
+    fn padded_inline_struct_preserves_fields_across_uninit_padding_moves_and_clones() {
+        #[repr(C)]
+        struct PaddedNative {
+            a: u8,
+            // 3 bytes padding
+            b: i32,
+            c: u8,
+            // 7 bytes padding
+            d: i64,
+        }
+
+        assert_eq!(std::mem::size_of::<PaddedNative>(), 24);
+        assert_eq!(std::mem::align_of::<PaddedNative>(), 8);
+
+        let table = MetadataTable::new();
+        let padded_type = table.struct_type(
+            "Test.PaddedInline",
+            &[
+                table.u8_type(),
+                table.i32_type(),
+                table.u8_type(),
+                table.i64_type(),
+            ],
+        );
+        assert_eq!(padded_type.size_of(), std::mem::size_of::<PaddedNative>());
+        assert_eq!(padded_type.align_of(), std::mem::align_of::<PaddedNative>());
+        assert_eq!(
+            padded_type.field_offset(0),
+            std::mem::offset_of!(PaddedNative, a)
+        );
+        assert_eq!(
+            padded_type.field_offset(1),
+            std::mem::offset_of!(PaddedNative, b)
+        );
+        assert_eq!(
+            padded_type.field_offset(2),
+            std::mem::offset_of!(PaddedNative, c)
+        );
+        assert_eq!(
+            padded_type.field_offset(3),
+            std::mem::offset_of!(PaddedNative, d)
+        );
+
+        // Build a native struct whose padding bytes are genuinely uninitialized.
+        let mut uninit_src = MaybeUninit::<PaddedNative>::uninit();
+        unsafe {
+            let ptr = uninit_src.as_mut_ptr();
+            std::ptr::addr_of_mut!((*ptr).a).write(0x5A);
+            std::ptr::addr_of_mut!((*ptr).b).write(-0x1234_5678);
+            std::ptr::addr_of_mut!((*ptr).c).write(0xC3);
+            std::ptr::addr_of_mut!((*ptr).d).write(0x0123_4567_89AB_CDEF);
+        }
+
+        let mut val = padded_type.default_value();
+        assert!(val.is_inline());
+        assert_eq!((val.as_ptr() as usize) % 8, 0);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                uninit_src.as_ptr().cast::<u8>(),
+                val.as_mut_ptr(),
+                std::mem::size_of::<PaddedNative>(),
+            );
+        }
+
+        // Move by value, clone, and read back all fields.
+        fn move_and_clone(moved: ValueTypeData) -> (ValueTypeData, ValueTypeData) {
+            let cloned = moved.clone();
+            (moved, cloned)
+        }
+        let (moved, cloned) = move_and_clone(val);
+        for candidate in [&moved, &cloned] {
+            assert!(candidate.is_inline());
+            assert_eq!((candidate.as_ptr() as usize) % 8, 0);
+            assert_eq!(candidate.get_field::<u8>(0), 0x5A);
+            assert_eq!(candidate.get_field::<i32>(1), -0x1234_5678);
+            assert_eq!(candidate.get_field::<u8>(2), 0xC3);
+            assert_eq!(candidate.get_field::<i64>(3), 0x0123_4567_89AB_CDEF);
+        }
+
+        // Also exercise heap-backed -> inline transition on Clone with uninitialized padding
+        // and copy_to_abi roundtrip back into a native MaybeUninit<PaddedNative>.
+        let mut heap_val = ValueTypeData::new_heap_backed(&padded_type);
+        assert!(!heap_val.is_inline());
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                uninit_src.as_ptr().cast::<u8>(),
+                heap_val.as_mut_ptr(),
+                std::mem::size_of::<PaddedNative>(),
+            );
+        }
+        let inline_from_heap = heap_val.clone();
+        assert!(inline_from_heap.is_inline());
+        let mut abi_dst = MaybeUninit::<PaddedNative>::uninit();
+        unsafe { inline_from_heap.copy_to_abi(abi_dst.as_mut_ptr().cast()) };
+        let abi_dst = unsafe { abi_dst.assume_init() };
+        assert_eq!(abi_dst.a, 0x5A);
+        assert_eq!(abi_dst.b, -0x1234_5678);
+        assert_eq!(abi_dst.c, 0xC3);
+        assert_eq!(abi_dst.d, 0x0123_4567_89AB_CDEF);
     }
 }
