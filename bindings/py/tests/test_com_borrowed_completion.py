@@ -31,7 +31,7 @@ import pytest
 import dynwinrt
 import dynwinrt.com as com
 import dynwinrt.com.unsafe as com_unsafe
-from dynwinrt import WinGUID
+from dynwinrt import DynWinRTValue, WinGUID
 from dynwinrt.com import (
     COINIT_APARTMENTTHREADED,
     COINIT_MULTITHREADED,
@@ -1016,6 +1016,81 @@ def test_fixture_poisoned_object_blocks_all_receiver_and_laundering_paths() -> N
             winrt_cast.release()
             winrt_val.release()
             assert "drop.media" in f3.events()
+
+            # 4. Agile COM object bridged via to_winrt(): worker thread calling
+            #    cast() / cast_base() / identity_raw() MUST fail closed BEFORE native
+            #    QueryInterface both pre-poison and post-poison (never stripping
+            #    com_context or reviving a poisoned object).
+            f4 = FixtureCls()
+            agile_media = f4.object("agile-media")
+            winrt_agile = to_winrt(agile_media)
+            qi_before_worker_pre = f4.agile_qi_count()
+
+            def try_worker_casts() -> None:
+                with ComApartment(COINIT_MULTITHREADED):
+                    with pytest.raises(OSError, match="different COM apartment or thread"):
+                        winrt_agile.cast(WinGUID.parse(IID_IUNKNOWN))
+                    with pytest.raises(OSError, match="different COM apartment or thread"):
+                        winrt_agile.cast_base(WinGUID.parse(IID_IUNKNOWN))
+                    with pytest.raises(OSError, match="different COM apartment or thread"):
+                        winrt_agile.identity_raw()
+
+            _run_in_thread(try_worker_casts)
+            assert f4.agile_qi_count() == qi_before_worker_pre
+
+            # Poison on owner thread, release agile_media so only winrt_agile keeps it alive.
+            poison_media(f4, agile_media)
+            agile_media.release()
+            assert "drop.agile-media" not in f4.events()
+
+            qi_before_worker_post = f4.agile_qi_count()
+            _run_in_thread(try_worker_casts)
+            assert f4.agile_qi_count() == qi_before_worker_post
+
+            # Back on owner thread, winrt_agile still enforces poisoned state.
+            with pytest.raises(OSError, match="poisoned"):
+                from_winrt(winrt_agile)
+            with pytest.raises(OSError, match="poisoned"):
+                winrt_agile.cast(WinGUID.parse(IID_IUNKNOWN))
+            with pytest.raises(OSError, match="poisoned"):
+                winrt_agile.cast_base(WinGUID.parse(IID_IUNKNOWN))
+            with pytest.raises(OSError, match="poisoned"):
+                winrt_agile.identity_raw()
+
+            winrt_agile.release()
+            assert "drop.agile-media" in f4.events()
+
+    _run_in_thread(work)
+
+
+def test_agile_to_winrt_worker_thread_cast_fails_closed() -> None:
+    """Even in production builds (without test-hooks), an agile COM object
+    bridged via `to_winrt()` must fail closed on worker-thread `cast()` /
+    `cast_base()` so its retained borrowed-copy context slot cannot be stripped."""
+
+    def work() -> None:
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            raw_buf = DynWinRTValue.from_bytes(b"abcd")
+            com_buf = from_winrt(raw_buf)
+            winrt_agile = to_winrt(com_buf)
+            com_buf.release()
+            raw_buf.release()
+
+            # Owner thread cast works and preserves bridging back via from_winrt().
+            owner_cast = winrt_agile.cast(WinGUID.parse(IID_IUNKNOWN))
+            back = from_winrt(owner_cast)
+            back.release()
+            owner_cast.release()
+
+            def worker_cast() -> None:
+                with ComApartment(COINIT_MULTITHREADED):
+                    with pytest.raises(OSError, match="different COM apartment or thread"):
+                        winrt_agile.cast(WinGUID.parse(IID_IUNKNOWN))
+                    with pytest.raises(OSError, match="different COM apartment or thread"):
+                        winrt_agile.cast_base(WinGUID.parse(IID_IUNKNOWN))
+
+            _run_in_thread(worker_cast)
+            winrt_agile.release()
 
     _run_in_thread(work)
 

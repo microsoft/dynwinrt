@@ -3230,9 +3230,7 @@ impl Clone for DynWinRTValue {
                 state.lifecycle,
                 state.async_state.clone(),
                 state.weak_parent.clone(),
-                state.com_context.as_ref().and_then(
-                    crate::com_borrowed::RetainedComContextSlot::try_clone_on_owner_thread,
-                ),
+                state.com_context.clone(),
             )
         };
         let cloned_value = value_arc.map(|v| Arc::new((*v).clone()));
@@ -4410,7 +4408,7 @@ impl DynWinRTValue {
         operation: &str,
     ) -> PyResult<(IUnknown, Option<crate::com_borrowed::OwnedContextSlot>)> {
         let current = self.probe_access_owner();
-        let (value_arc, slot) = {
+        let (value_arc, com_context) = {
             let state = self.lock_state()?;
             self.ensure_live_state(&state, current)?;
             let value_arc = state
@@ -4418,13 +4416,13 @@ impl DynWinRTValue {
                 .as_ref()
                 .map(Arc::clone)
                 .ok_or_else(released_receiver_error)?;
-            let slot = state
-                .com_context
-                .as_ref()
-                .map(|ctx| ctx.clone_slot_on_owner_thread(operation))
-                .transpose()?;
-            (value_arc, slot)
+            (value_arc, state.com_context.clone())
         };
+        let slot = com_context
+            .as_ref()
+            .map(|ctx| ctx.clone_slot_on_owner_thread(operation))
+            .transpose()?;
+        drop(com_context);
         let kind_err = match &*value_arc {
             dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => None,
             dynwinrt::WinRTValue::Async(_) => None,
@@ -5372,21 +5370,10 @@ impl DynWinRTValue {
     }
 
     fn identity_raw(slf: &Bound<'_, Self>) -> PyResult<i64> {
-        let receiver = pin_object_receiver(slf, "identity_raw()")?;
-        detach_native(slf.py(), &receiver, |receiver| {
-            receiver
-                .cast::<IUnknown>()
-                .map(|identity| identity.as_raw() as usize as i64)
-        })
-        .map_err(map_windows_error)
-    }
-
-    /// COM QueryInterface — cast to a different interface.
-    fn cast(slf: &Bound<'_, Self>, iid: &WinGUID) -> PyResult<Py<DynWinRTValue>> {
         let py = slf.py();
         let receiver_cell = slf.get();
         let current = receiver_cell.probe_access_owner();
-        let (value_arc, weak_parent, com_slot) = {
+        let (value_arc, com_context) = {
             let state = receiver_cell.lock_state()?;
             receiver_cell.ensure_live_state(&state, current)?;
             let value_arc = state
@@ -5394,13 +5381,55 @@ impl DynWinRTValue {
                 .as_ref()
                 .map(Arc::clone)
                 .ok_or_else(released_receiver_error)?;
-            let com_slot = match state.com_context.as_ref() {
-                Some(ctx) if ctx.is_same_owner() => {
-                    Some(ctx.clone_slot_on_owner_thread("DynWinRTValue.cast()")?)
+            (value_arc, state.com_context.clone())
+        };
+        let receiver = match &*value_arc {
+            dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => {
+                PinnedReceiver::Object(object.clone())
+            }
+            dynwinrt::WinRTValue::Async(info) => PinnedReceiver::Async(info.clone()),
+            other => {
+                return Err(non_object_receiver_error(
+                    "identity_raw()",
+                    value_kind(other),
+                ));
+            }
+        };
+        detach_native(py, (&receiver, com_context), |(receiver, com_context)| {
+            if let Some(ref ctx) = com_context {
+                match receiver {
+                    PinnedReceiver::Object(object) => ctx.ensure_tracked_idle_off_gil(object)?,
+                    PinnedReceiver::Async(_) => ctx.ensure_tracked_idle_slot_off_gil()?,
                 }
-                _ => None,
-            };
-            (value_arc, state.weak_parent.clone(), com_slot)
+            }
+            let identity = match receiver {
+                PinnedReceiver::Object(object) => object.cast::<IUnknown>(),
+                PinnedReceiver::Async(info) => info.info.cast::<IUnknown>(),
+            }
+            .map_err(dynwinrt::Error::WindowsError)?;
+            Ok::<i64, dynwinrt::Error>(identity.as_raw() as usize as i64)
+        })
+        .map_err(map_dynwinrt_error)
+    }
+
+    /// COM QueryInterface — cast to a different interface.
+    fn cast(slf: &Bound<'_, Self>, iid: &WinGUID) -> PyResult<Py<DynWinRTValue>> {
+        let py = slf.py();
+        let receiver_cell = slf.get();
+        let current = receiver_cell.probe_access_owner();
+        let (value_arc, weak_parent, com_context) = {
+            let state = receiver_cell.lock_state()?;
+            receiver_cell.ensure_live_state(&state, current)?;
+            let value_arc = state
+                .value
+                .as_ref()
+                .map(Arc::clone)
+                .ok_or_else(released_receiver_error)?;
+            (
+                value_arc,
+                state.weak_parent.clone(),
+                state.com_context.clone(),
+            )
         };
         let has_owner = receiver_cell.owner.is_some();
         let access_any_thread = receiver_cell.access_any_thread;
@@ -5411,19 +5440,21 @@ impl DynWinRTValue {
             }
             dynwinrt::WinRTValue::Async(info) => PinnedReceiver::Async(info.clone()),
             other => {
-                if let Some(slot) = com_slot {
-                    detach_native(py, slot, drop);
-                }
                 return Err(non_object_receiver_error("cast()", value_kind(other)));
             }
         };
         let iid = iid.0;
-        let (mut value, com_slot) = detach_native(
+        let (mut value, com_context) = detach_native(
             py,
-            (&receiver, crate::com_automation::NativeSend(com_slot)),
-            move |(receiver, crate::com_automation::NativeSend(com_slot))| {
-                if let Some(ref slot) = com_slot {
-                    slot.ensure_tracked_idle_slot_off_gil()?;
+            (&receiver, com_context),
+            move |(receiver, com_context)| {
+                if let Some(ref ctx) = com_context {
+                    match receiver {
+                        PinnedReceiver::Object(object) => {
+                            ctx.ensure_tracked_idle_off_gil(object)?
+                        }
+                        PinnedReceiver::Async(_) => ctx.ensure_tracked_idle_slot_off_gil()?,
+                    }
                 }
                 let casted = receiver.query(&iid)?;
                 let detached = if has_owner {
@@ -5432,23 +5463,18 @@ impl DynWinRTValue {
                     DetachedValue::resolve_with_policy(casted, release_any_thread)?
                 };
                 Ok::<
-                    crate::com_automation::NativeSend<(
+                    (
                         DetachedValue,
-                        Option<crate::com_borrowed::OwnedContextSlot>,
-                    )>,
+                        Option<crate::com_borrowed::RetainedComContextSlot>,
+                    ),
                     dynwinrt::Error,
-                >(crate::com_automation::NativeSend((detached, com_slot)))
+                >((detached, com_context))
             },
         )
-        .map_err(map_dynwinrt_error)?
-        .0;
+        .map_err(map_dynwinrt_error)?;
         value.weak_parent = weak_parent;
-        match com_slot {
-            Some(slot) => tracked_detached_value_with_com_context(
-                py,
-                value,
-                crate::com_borrowed::RetainedComContextSlot::new(slot),
-            ),
+        match com_context {
+            Some(ctx) => tracked_detached_value_with_com_context(py, value, ctx),
             None => tracked_detached_value(py, value),
         }
     }
@@ -5460,7 +5486,7 @@ impl DynWinRTValue {
         let py = slf.py();
         let receiver_cell = slf.get();
         let current = receiver_cell.probe_access_owner();
-        let (value_arc, weak_parent, com_slot) = {
+        let (value_arc, weak_parent, com_context) = {
             let state = receiver_cell.lock_state()?;
             receiver_cell.ensure_live_state(&state, current)?;
             let value_arc = state
@@ -5468,13 +5494,11 @@ impl DynWinRTValue {
                 .as_ref()
                 .map(Arc::clone)
                 .ok_or_else(released_receiver_error)?;
-            let com_slot = match state.com_context.as_ref() {
-                Some(ctx) if ctx.is_same_owner() => {
-                    Some(ctx.clone_slot_on_owner_thread("DynWinRTValue.cast_base()")?)
-                }
-                _ => None,
-            };
-            (value_arc, state.weak_parent.clone(), com_slot)
+            (
+                value_arc,
+                state.weak_parent.clone(),
+                state.com_context.clone(),
+            )
         };
         let has_owner = receiver_cell.owner.is_some();
         let access_any_thread = receiver_cell.access_any_thread;
@@ -5485,19 +5509,21 @@ impl DynWinRTValue {
             }
             dynwinrt::WinRTValue::Async(info) => PinnedReceiver::Async(info.clone()),
             other => {
-                if let Some(slot) = com_slot {
-                    detach_native(py, slot, drop);
-                }
                 return Err(non_object_receiver_error("cast_base()", value_kind(other)));
             }
         };
         let iid = iid.0;
-        let (mut value, com_slot) = detach_native(
+        let (mut value, com_context) = detach_native(
             py,
-            (&receiver, crate::com_automation::NativeSend(com_slot)),
-            move |(receiver, crate::com_automation::NativeSend(com_slot))| {
-                if let Some(ref slot) = com_slot {
-                    slot.ensure_tracked_idle_slot_off_gil()?;
+            (&receiver, com_context),
+            move |(receiver, com_context)| {
+                if let Some(ref ctx) = com_context {
+                    match receiver {
+                        PinnedReceiver::Object(object) => {
+                            ctx.ensure_tracked_idle_off_gil(object)?
+                        }
+                        PinnedReceiver::Async(_) => ctx.ensure_tracked_idle_slot_off_gil()?,
+                    }
                 }
                 let casted = receiver.query_base(&iid)?;
                 let detached = if has_owner {
@@ -5506,23 +5532,18 @@ impl DynWinRTValue {
                     DetachedValue::resolve_with_policy(casted, release_any_thread)?
                 };
                 Ok::<
-                    crate::com_automation::NativeSend<(
+                    (
                         DetachedValue,
-                        Option<crate::com_borrowed::OwnedContextSlot>,
-                    )>,
+                        Option<crate::com_borrowed::RetainedComContextSlot>,
+                    ),
                     dynwinrt::Error,
-                >(crate::com_automation::NativeSend((detached, com_slot)))
+                >((detached, com_context))
             },
         )
-        .map_err(map_dynwinrt_error)?
-        .0;
+        .map_err(map_dynwinrt_error)?;
         value.weak_parent = weak_parent;
-        match com_slot {
-            Some(slot) => tracked_detached_value_with_com_context(
-                py,
-                value,
-                crate::com_borrowed::RetainedComContextSlot::new(slot),
-            ),
+        match com_context {
+            Some(ctx) => tracked_detached_value_with_com_context(py, value, ctx),
             None => tracked_detached_value(py, value),
         }
     }

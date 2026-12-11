@@ -342,55 +342,13 @@ pub(crate) fn clone_slots_on_owner_thread(
     Ok(cloned)
 }
 
-/// Thread-safe RAII holder for an `OwnedContextSlot` retained on non-COM
-/// carriers (`DynWinRTValue`) that may be released or dropped on a foreign
-/// thread. On the owner thread, drops off-GIL via `drop_detached_if_attached`;
-/// on a foreign thread, routes back through the owner's `ForeignComDropQueue`.
-pub(crate) struct RetainedComContextSlot {
+struct RetainedComContextSlotInner {
     owner: ComOwner,
     slot: Option<OwnedContextSlot>,
     foreign_drops: Option<std::sync::Arc<crate::com_value::ForeignComDropQueue>>,
 }
 
-impl RetainedComContextSlot {
-    pub(crate) fn new(slot: OwnedContextSlot) -> Self {
-        let owner = slot.owner();
-        Self {
-            owner,
-            slot: Some(slot),
-            foreign_drops: crate::com_value::current_thread_foreign_drops(),
-        }
-    }
-
-    pub(crate) fn is_same_owner(&self) -> bool {
-        self.owner == ComOwner::current()
-    }
-
-    pub(crate) fn clone_slot_on_owner_thread(&self, action: &str) -> PyResult<OwnedContextSlot> {
-        let slot = self.slot.as_ref().ok_or_else(|| {
-            PyRuntimeError::new_err(format!("{action}: COM context slot has been released"))
-        })?;
-        slot.clone_on_owner_thread(action)
-    }
-
-    pub(crate) fn try_clone_on_owner_thread(&self) -> Option<Self> {
-        if !self.is_same_owner() {
-            return None;
-        }
-        let cloned = self
-            .slot
-            .as_ref()?
-            .clone_on_owner_thread("RetainedComContextSlot::clone")
-            .ok()?;
-        Some(Self {
-            owner: self.owner,
-            slot: Some(cloned),
-            foreign_drops: self.foreign_drops.clone(),
-        })
-    }
-}
-
-impl Drop for RetainedComContextSlot {
+impl Drop for RetainedComContextSlotInner {
     fn drop(&mut self) {
         let Some(slot) = self.slot.take() else {
             return;
@@ -408,6 +366,55 @@ impl Drop for RetainedComContextSlot {
             std::mem::forget(slot);
             log_unsafe_native_owner_drop();
         }
+    }
+}
+
+/// Thread-safe RAII holder for an `OwnedContextSlot` retained on non-COM
+/// carriers (`DynWinRTValue`) that may be cloned, released, or dropped on a
+/// foreign thread. `Clone` bumps the inner `Arc` infallibly on any thread so
+/// borrowed-copy provenance is never silently dropped; final `Drop` runs
+/// off-GIL on the owner thread or routes through the owner's
+/// `ForeignComDropQueue`.
+#[derive(Clone)]
+pub(crate) struct RetainedComContextSlot {
+    inner: std::sync::Arc<RetainedComContextSlotInner>,
+}
+
+// Safety: `inner` is `Arc<RetainedComContextSlotInner>` (`Send + Sync`) and
+// every dereference of its `OwnedContextSlot` verifies `owner == ComOwner::current()`.
+unsafe impl SameThreadNative for RetainedComContextSlot {}
+
+impl RetainedComContextSlot {
+    pub(crate) fn new(slot: OwnedContextSlot) -> Self {
+        let owner = slot.owner();
+        Self {
+            inner: std::sync::Arc::new(RetainedComContextSlotInner {
+                owner,
+                slot: Some(slot),
+                foreign_drops: crate::com_value::current_thread_foreign_drops(),
+            }),
+        }
+    }
+
+    pub(crate) fn clone_slot_on_owner_thread(&self, action: &str) -> PyResult<OwnedContextSlot> {
+        let slot = self.inner.slot.as_ref().ok_or_else(|| {
+            PyRuntimeError::new_err(format!("{action}: COM context slot has been released"))
+        })?;
+        slot.clone_on_owner_thread(action)
+    }
+
+    pub(crate) fn ensure_tracked_idle_off_gil(&self, object: &IUnknown) -> dynwinrt::Result<()> {
+        let slot = self.inner.slot.as_ref().ok_or_else(|| {
+            borrowed_invalid_argument("COM borrowed-copy context slot has been released")
+        })?;
+        slot.ensure_tracked_idle_off_gil(object)
+    }
+
+    pub(crate) fn ensure_tracked_idle_slot_off_gil(&self) -> dynwinrt::Result<()> {
+        let slot = self.inner.slot.as_ref().ok_or_else(|| {
+            borrowed_invalid_argument("COM borrowed-copy context slot has been released")
+        })?;
+        slot.ensure_tracked_idle_slot_off_gil()
     }
 }
 
@@ -857,9 +864,174 @@ impl DynComBorrowedCopyPlan {
 // ======================================================================
 
 #[cfg(feature = "test-hooks")]
+mod agile_media_fixture {
+    use std::ffi::c_void;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+
+    use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, S_OK};
+    use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface as _};
+
+    const IID_IMF_MEDIA_BUFFER: GUID = GUID::from_u128(0x045fa593_8799_42b8_bc8d_8968c6453507);
+
+    pub(super) struct AgileMediaState {
+        pub(super) unlock_hr: AtomicI32,
+        pub(super) dropped: AtomicBool,
+        pub(super) qi_calls: AtomicUsize,
+    }
+
+    impl Default for AgileMediaState {
+        fn default() -> Self {
+            Self {
+                unlock_hr: AtomicI32::new(0),
+                dropped: AtomicBool::new(false),
+                qi_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct AgileMediaVtable {
+        base: IUnknown_Vtbl,
+        lock: unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut u32, *mut u32) -> HRESULT,
+        unlock: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+        current: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+        set_current: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+        maximum: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct AgileMediaObject {
+        vtable: *const AgileMediaVtable,
+        refs: AtomicU32,
+        data: [u8; 4],
+        state: Arc<AgileMediaState>,
+    }
+
+    unsafe extern "system" fn qi(
+        this: *mut c_void,
+        iid: *const GUID,
+        output: *mut *mut c_void,
+    ) -> HRESULT {
+        if output.is_null() || iid.is_null() {
+            return E_POINTER;
+        }
+        unsafe {
+            *output = std::ptr::null_mut();
+            let obj = &*(this as *const AgileMediaObject);
+            obj.state.qi_calls.fetch_add(1, Ordering::AcqRel);
+            if *iid == IUnknown::IID
+                || *iid == IID_IMF_MEDIA_BUFFER
+                || *iid == windows::core::imp::IAgileObject::IID
+            {
+                obj.refs.fetch_add(1, Ordering::Relaxed);
+                *output = this;
+                S_OK
+            } else {
+                E_NOINTERFACE
+            }
+        }
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        unsafe {
+            let obj = &*(this as *const AgileMediaObject);
+            obj.refs.fetch_add(1, Ordering::Relaxed) + 1
+        }
+    }
+
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        unsafe {
+            let obj = &*(this as *const AgileMediaObject);
+            let prev = obj.refs.fetch_sub(1, Ordering::AcqRel);
+            if prev == 1 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                obj.state.dropped.store(true, Ordering::Release);
+                drop(Box::from_raw(this as *mut AgileMediaObject));
+            }
+            prev.saturating_sub(1)
+        }
+    }
+
+    unsafe extern "system" fn lock(
+        this: *mut c_void,
+        output: *mut *mut u8,
+        maximum: *mut u32,
+        current: *mut u32,
+    ) -> HRESULT {
+        if output.is_null() || maximum.is_null() || current.is_null() {
+            return E_POINTER;
+        }
+        unsafe {
+            let obj = &mut *(this as *mut AgileMediaObject);
+            *output = obj.data.as_mut_ptr();
+            *maximum = obj.data.len() as u32;
+            *current = obj.data.len() as u32;
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn unlock(this: *mut c_void) -> HRESULT {
+        unsafe {
+            let obj = &*(this as *const AgileMediaObject);
+            HRESULT(obj.state.unlock_hr.load(Ordering::Acquire))
+        }
+    }
+
+    unsafe extern "system" fn current(_: *mut c_void, output: *mut u32) -> HRESULT {
+        if output.is_null() {
+            return E_POINTER;
+        }
+        unsafe {
+            *output = 4;
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn set_current(_: *mut c_void, _: u32) -> HRESULT {
+        S_OK
+    }
+
+    unsafe extern "system" fn maximum(_: *mut c_void, output: *mut u32) -> HRESULT {
+        if output.is_null() {
+            return E_POINTER;
+        }
+        unsafe {
+            *output = 4;
+        }
+        S_OK
+    }
+
+    const VTABLE: AgileMediaVtable = AgileMediaVtable {
+        base: IUnknown_Vtbl {
+            QueryInterface: qi,
+            AddRef: add_ref,
+            Release: release,
+        },
+        lock,
+        unlock,
+        current,
+        set_current,
+        maximum,
+    };
+
+    pub(super) fn create(state: Arc<AgileMediaState>) -> IUnknown {
+        state.dropped.store(false, Ordering::Release);
+        let boxed = Box::new(AgileMediaObject {
+            vtable: &VTABLE,
+            refs: AtomicU32::new(1),
+            data: [1, 2, 3, 4],
+            state,
+        });
+        unsafe { IUnknown::from_raw(Box::into_raw(boxed).cast()) }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
 #[pyclass(unsendable, module = "dynwinrt.dynwinrt._com")]
 pub struct DynComBorrowedCopyTestFixture {
     fixture: RefCell<dynwinrt::com::borrowed::testing::CopyFixture>,
+    agile_media: std::sync::Arc<agile_media_fixture::AgileMediaState>,
 }
 
 #[cfg(feature = "test-hooks")]
@@ -869,24 +1041,48 @@ impl DynComBorrowedCopyTestFixture {
     fn new() -> Self {
         Self {
             fixture: RefCell::new(Default::default()),
+            agile_media: std::sync::Arc::new(agile_media_fixture::AgileMediaState::default()),
         }
     }
 
     fn object(&self, kind: &str) -> PyResult<DynComValue> {
+        if kind == "agile-media" {
+            let object = agile_media_fixture::create(std::sync::Arc::clone(&self.agile_media));
+            return DynComValue::from_com_object(object);
+        }
         let object = self.fixture.borrow().object(kind).map_err(map_com_error)?;
         DynComValue::from_com_object(object)
     }
 
     fn configure(&self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let value = parse_u32(value, "value")?;
+        if key == "mediaUnlockHr" {
+            self.agile_media
+                .unlock_hr
+                .store(value as i32, std::sync::atomic::Ordering::Release);
+        }
         self.fixture
             .borrow()
             .configure(key, value)
             .map_err(map_com_error)
     }
 
+    fn agile_qi_count(&self) -> usize {
+        self.agile_media
+            .qi_calls
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn events(&self) -> Vec<String> {
-        self.fixture.borrow().events()
+        let mut events = self.fixture.borrow().events();
+        if self
+            .agile_media
+            .dropped
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            events.push("drop.agile-media".to_string());
+        }
+        events
     }
 
     fn bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
@@ -1325,6 +1521,75 @@ mod tests {
                 );
                 detach_native(py, pin, drop);
                 media.bind(py).get().inner.release_detached(py).unwrap();
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn agile_winrt_value_foreign_clone_preserves_poisoned_com_context() {
+        std::thread::spawn(|| {
+            Python::initialize();
+            let _apt =
+                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::SingleThreaded)
+                    .unwrap();
+            Python::attach(|py| {
+                let fixture = DynComBorrowedCopyTestFixture::new();
+                let agile = Py::new(py, fixture.object("agile-media").unwrap()).unwrap();
+                let winrt_val = agile.bind(py).get().to_winrt_value_impl(py).unwrap();
+
+                // Clone DynWinRTValue on a foreign thread — must NOT drop RetainedComContextSlot!
+                let winrt_for_worker = winrt_val.clone_ref(py);
+                let cloned_on_worker: Py<crate::runtime::DynWinRTValue> = py.detach(move || {
+                    std::thread::spawn(move || {
+                        Python::attach(|py| {
+                            let cloned = winrt_for_worker.bind(py).get().clone();
+                            Py::new(py, cloned).unwrap()
+                        })
+                    })
+                    .join()
+                    .unwrap()
+                });
+
+                // Poison the agile media object on the owner thread and release original handles.
+                let media_desc = _test_com_borrowed_descriptor("media-buffer").unwrap();
+                let plan = DynComBorrowedCopyPlan::prepare(&media_desc).unwrap();
+                let fail_hr = 0x80004005u32.into_pyobject(py).unwrap().into_any();
+                fixture.configure("mediaUnlockHr", &fail_hr).unwrap();
+                assert!(plan.read_copy(py, agile.bind(py)).is_err());
+
+                agile.bind(py).get().inner.release_detached(py).unwrap();
+                winrt_val.bind(py).call_method0("release").unwrap();
+                assert!(!fixture.events().iter().any(|e| e == "drop.agile-media"));
+
+                // The foreign-thread clone MUST still retain its poisoned context slot!
+                let err = match cloned_on_worker
+                    .bind(py)
+                    .get()
+                    .extract_com_iunknown_with_context(py, "test_foreign_clone")
+                {
+                    Err(err) => err,
+                    Ok(_) => panic!("expected poisoned error from foreign-thread clone"),
+                };
+                assert!(err.is_instance_of::<PyOSError>(py));
+                assert!(err.to_string().contains("poisoned"), "{err}");
+
+                // Dropping the final clone on a foreign thread must route OwnedContextSlot
+                // cleanly back through ForeignComDropQueue without panicking or leaking.
+                py.detach(move || {
+                    std::thread::spawn(move || {
+                        Python::attach(|py| {
+                            cloned_on_worker.bind(py).call_method0("release").unwrap();
+                            drop(cloned_on_worker);
+                        });
+                    })
+                    .join()
+                    .unwrap();
+                });
+                crate::com_value::drain_foreign_com_drops(Some(py));
+                assert!(fixture.events().iter().any(|e| e == "drop.agile-media"));
             });
         })
         .join()
