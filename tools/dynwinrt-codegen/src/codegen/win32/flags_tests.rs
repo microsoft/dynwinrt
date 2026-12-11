@@ -169,7 +169,7 @@ const runtime={{DynWin32:{{
   assert.equal(spec.parameters[0].type,'u32')
   assert.equal(spec.parameters[1].type,'u32')
   assert.equal(JSON.parse(spec.callContractDescriptor).version,3)
-  return {{invoke(args){{calls++;received=args;return {{returnValue:9,outputs:[]}}}}}}
+  return {{invoke(args){{calls++;received=args;return {{returnValue:9,outputs:[]}}}},invokeU32(args){{return this.invoke(args).returnValue}}}}
 }}}}}}
 "#,
             serde_json::to_string(&flags_js.1).unwrap()

@@ -4,7 +4,7 @@ const { _claimOwnedOrCast, _fromNativeCast, _registerComClass, _createLazyInterf
 
 const IID_ITaskbarList = WinGuid.parse('56fdf342-fd6d-11d0-958a-006097c9a090');
 
-const [_getITaskbarList, _ITaskbarList] = _createLazyInterface(() => DynCom.registerIUnknownInterface('Windows.Win32.UI.Shell.ITaskbarList', IID_ITaskbarList)
+const [_getITaskbarList, _mITaskbarList] = _createLazyInterface(() => DynCom.registerIUnknownInterface('Windows.Win32.UI.Shell.ITaskbarList', IID_ITaskbarList)
         .addMethodAt(3, 'HrInit', new DynComMethodSig())
         .addMethodAt(4, 'AddTab', new DynComMethodSig().addIn(DynCom.pointerType()))
         .addMethodAt(5, 'DeleteTab', new DynComMethodSig().addIn(DynCom.pointerType()))
@@ -44,23 +44,23 @@ class ITaskbarList {
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist-hrinit} */
     hrInit() {
-        _ITaskbarList.method(3).invoke(this._obj, []);
+        _mITaskbarList(3).invoke(this._obj, []);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist-addtab} */
     addTab(hwnd) {
-        _ITaskbarList.method(4).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd))]);
+        _mITaskbarList(4).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd))]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist-deletetab} */
     deleteTab(hwnd) {
-        _ITaskbarList.method(5).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd))]);
+        _mITaskbarList(5).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd))]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist-activatetab} */
     activateTab(hwnd) {
-        _ITaskbarList.method(6).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd))]);
+        _mITaskbarList(6).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd))]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist-setactivealt} */
     setActiveAlt(hwnd) {
-        _ITaskbarList.method(7).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd))]);
+        _mITaskbarList(7).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd))]);
     }
 }
 _registerComClass(ITaskbarList, IID_ITaskbarList);

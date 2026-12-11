@@ -7,7 +7,7 @@ const { _nativeLayout_THUMBBUTTON, createTHUMBBUTTON, createTHUMBBUTTONArray } =
 
 const IID_ITaskbarList3 = WinGuid.parse('ea1afb91-9e28-4b86-90e9-9e9f8a5eefaf');
 
-const [_getITaskbarList3, _ITaskbarList3] = _createLazyInterface(() => DynCom.registerIUnknownInterface('Windows.Win32.UI.Shell.ITaskbarList3', IID_ITaskbarList3)
+const [_getITaskbarList3, _mITaskbarList3] = _createLazyInterface(() => DynCom.registerIUnknownInterface('Windows.Win32.UI.Shell.ITaskbarList3', IID_ITaskbarList3)
         .addBaseInterface(WinGuid.parse('602d4995-b13a-429b-a66e-1935e44f4317'))
         .addBaseInterface(WinGuid.parse('56fdf342-fd6d-11d0-958a-006097c9a090'))
         .addMethodAt(3, 'HrInit', new DynComMethodSig())
@@ -75,75 +75,75 @@ class ITaskbarList3 {
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist-hrinit} */
     hrInit() {
-        _ITaskbarList3.method(3).invoke(this._obj, []);
+        _mITaskbarList3(3).invoke(this._obj, []);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist-addtab} */
     addTab(hwnd) {
-        _ITaskbarList3.method(4).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd))]);
+        _mITaskbarList3(4).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd))]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist-deletetab} */
     deleteTab(hwnd) {
-        _ITaskbarList3.method(5).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd))]);
+        _mITaskbarList3(5).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd))]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist-activatetab} */
     activateTab(hwnd) {
-        _ITaskbarList3.method(6).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd))]);
+        _mITaskbarList3(6).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd))]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist-setactivealt} */
     setActiveAlt(hwnd) {
-        _ITaskbarList3.method(7).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd))]);
+        _mITaskbarList3(7).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd))]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist2-markfullscreenwindow} */
     markFullscreenWindow(hwnd, fFullscreen) {
-        _ITaskbarList3.method(8).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd)), DynCom.i32(fFullscreen ? 1 : 0)]);
+        _mITaskbarList3(8).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd)), DynCom.i32(fFullscreen ? 1 : 0)]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-setprogressvalue} */
     setProgressValue(hwnd, ullCompleted, ullTotal) {
-        _ITaskbarList3.method(9).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd)), DynCom.u64(BigInt(ullCompleted)), DynCom.u64(BigInt(ullTotal))]);
+        _mITaskbarList3(9).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd)), DynCom.u64(BigInt(ullCompleted)), DynCom.u64(BigInt(ullTotal))]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-setprogressstate} */
     setProgressState(hwnd, tbpFlags) {
-        _ITaskbarList3.method(10).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd)), DynCom.i32(tbpFlags)]);
+        _mITaskbarList3(10).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd)), DynCom.i32(tbpFlags)]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-registertab} */
     registerTab(tab, mdi) {
-        _ITaskbarList3.method(11).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(tab)), DynCom.pointer(DynCom.handleValue(mdi))]);
+        _mITaskbarList3(11).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(tab)), DynCom.pointer(DynCom.handleValue(mdi))]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-unregistertab} */
     unregisterTab(tab) {
-        _ITaskbarList3.method(12).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(tab))]);
+        _mITaskbarList3(12).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(tab))]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-settaborder} */
     setTabOrder(tab, insertBefore) {
-        _ITaskbarList3.method(13).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(tab)), DynCom.pointer(DynCom.handleValue(insertBefore))]);
+        _mITaskbarList3(13).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(tab)), DynCom.pointer(DynCom.handleValue(insertBefore))]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-settabactive} */
     setTabActive(tab, mdi, reserved) {
-        _ITaskbarList3.method(14).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(tab)), DynCom.pointer(DynCom.handleValue(mdi)), DynCom.u32(reserved)]);
+        _mITaskbarList3(14).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(tab)), DynCom.pointer(DynCom.handleValue(mdi)), DynCom.u32(reserved)]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-thumbbaraddbuttons} */
     thumbBarAddButtons(hwnd, pButton) {
-        _ITaskbarList3.method(15).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd)), DynCom.nativeStructBuffer(_nativeLayout_THUMBBUTTON, pButton)]);
+        _mITaskbarList3(15).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd)), DynCom.nativeStructBuffer(_nativeLayout_THUMBBUTTON, pButton)]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-thumbbarupdatebuttons} */
     thumbBarUpdateButtons(hwnd, pButton) {
-        _ITaskbarList3.method(16).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd)), DynCom.nativeStructBuffer(_nativeLayout_THUMBBUTTON, pButton)]);
+        _mITaskbarList3(16).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd)), DynCom.nativeStructBuffer(_nativeLayout_THUMBBUTTON, pButton)]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-thumbbarsetimagelist} */
     thumbBarSetImageList(hwnd, himl) {
-        _ITaskbarList3.method(17).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd)), DynCom.pointer(DynCom.handleValue(himl))]);
+        _mITaskbarList3(17).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd)), DynCom.pointer(DynCom.handleValue(himl))]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-setoverlayicon} */
     setOverlayIcon(hwnd, hIcon, description) {
-        _ITaskbarList3.method(18).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd)), DynCom.pointer(DynCom.handleValue(hIcon)), DynCom.safeWideStringPointer(description)]);
+        _mITaskbarList3(18).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd)), DynCom.pointer(DynCom.handleValue(hIcon)), DynCom.safeWideStringPointer(description)]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-setthumbnailtooltip} */
     setThumbnailTooltip(hwnd, tip) {
-        _ITaskbarList3.method(19).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd)), DynCom.safeWideStringPointer(tip)]);
+        _mITaskbarList3(19).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd)), DynCom.safeWideStringPointer(tip)]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-setthumbnailclip} */
     setThumbnailClip(hwnd, prcClip) {
-        _ITaskbarList3.method(20).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd)), prcClip === null ? DynCom.nullNativeStructPointer() : DynCom.nativeStruct(_nativeLayout_RECT, prcClip)]);
+        _mITaskbarList3(20).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd)), prcClip === null ? DynCom.nullNativeStructPointer() : DynCom.nativeStruct(_nativeLayout_RECT, prcClip)]);
     }
 }
 _registerComClass(ITaskbarList3, IID_ITaskbarList3);

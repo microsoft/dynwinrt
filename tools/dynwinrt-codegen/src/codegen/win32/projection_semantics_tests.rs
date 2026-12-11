@@ -194,7 +194,7 @@ const runtime={DynWin32:native,DynWin32Function:{bind(spec) {
     calls.push({spec,args})
     let reads=0
     return {returnValue:7,get outputs() { assert.equal(++reads,1); return [11] }}
-  }}
+  },invokeU32(args) { return this.invoke(args).returnValue }}
 }}}
 "#,
         r#"
@@ -574,7 +574,7 @@ const wrap=kind=>(value,nullable)=>({kind,value,nullable})
 const runtime={DynWin32:{
   wideString:wrap('wide'),ansiString:wrap('ansi'),wideMultiString:wrap('wide-list'),ansiMultiString:wrap('ansi-list'),
   bool32:wrap('bool32'),u32:wrap('u32'),f64:wrap('f64'),nullPointer:()=>null,toNumber:Number
-},DynWin32Function:{bind(spec){return {invoke(args){calls.push({spec,args});return {returnValue:0,outputs:[]}}}}}}
+},DynWin32Function:{bind(spec){return {invoke(args){calls.push({spec,args});return {returnValue:0,outputs:[]}},invokeU32(args){return this.invoke(args).returnValue}}}}}
 "#,
         r#"
 for (const [name,kind] of [['wideText','wide'],['ansiText','ansi']]) {

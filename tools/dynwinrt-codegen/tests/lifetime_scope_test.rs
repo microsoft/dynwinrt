@@ -2076,6 +2076,139 @@ fn lifetime_dts_const_matches_default_runtime_import() {
 }
 
 #[test]
+fn active_scope_count_skips_als_when_inactive_and_recovers_after_all_scope_paths() {
+    let node = if Path::new(VS_NODE).exists() {
+        PathBuf::from(VS_NODE)
+    } else {
+        PathBuf::from("node")
+    };
+    let output = std::env::temp_dir().join(format!(
+        "dynwinrt-codegen-lifetime-fastcheck-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&output);
+    fs::create_dir_all(&output).unwrap();
+    let lifetime_path = output.join("lifetime.js");
+    fs::write(
+        &lifetime_path,
+        dynwinrt_codegen::codegen::winrt::javascript::lifetime::LIFETIME_MODULE_JS,
+    )
+    .unwrap();
+
+    let script = r#"
+const assert = require('node:assert/strict');
+const { AsyncLocalStorage } = require('node:async_hooks');
+
+let getStoreCalls = 0;
+const origGetStore = AsyncLocalStorage.prototype.getStore;
+AsyncLocalStorage.prototype.getStore = function () {
+  getStoreCalls += 1;
+  return origGetStore.call(this);
+};
+
+const lifetime = require(process.argv[2]);
+
+(async () => {
+  const val = () => ({ released: 0, release() { this.released += 1; } });
+
+  // 1. Before any scope exists: trackProjectedValue makes ZERO ALS getStore() calls.
+  getStoreCalls = 0;
+  for (let i = 0; i < 10; i++) lifetime.trackProjectedValue(val(), 'Before');
+  assert.equal(getStoreCalls, 0, 'inactive trackProjectedValue must not call ALS getStore()');
+
+  // 2. Active scope + nested child + withoutProjectedLifetimeScope + double-dispose.
+  const outer = lifetime.createProjectedLifetimeScope();
+  const child = outer.createChildScope();
+  const vOuter = val();
+  const vWithout = val();
+  const vChild = val();
+  lifetime.trackProjectedValue(vOuter, 'Outer');
+  lifetime.withoutProjectedLifetimeScope(() => lifetime.trackProjectedValue(vWithout, 'Without'));
+  child.run(() => lifetime.trackProjectedValue(vChild, 'Child'));
+  child.dispose();
+  child.dispose(); // idempotent double-dispose must not double-decrement
+  outer.dispose();
+  outer.dispose();
+  assert.equal(vOuter.released, 1);
+  assert.equal(vChild.released, 1);
+  assert.equal(vWithout.released, 0);
+
+  getStoreCalls = 0;
+  for (let i = 0; i < 10; i++) lifetime.trackProjectedValue(val(), 'AfterNested');
+  assert.equal(getStoreCalls, 0, 'activeScopeCount must return to 0 after nested + double dispose');
+
+  // 3. withProjectedLifetimeScope (sync ok, sync throw, async ok, async reject).
+  lifetime.withProjectedLifetimeScope(() => lifetime.trackProjectedValue(val(), 'SyncOk'));
+  assert.throws(() => lifetime.withProjectedLifetimeScope(() => { throw new Error('boom'); }), /boom/);
+  await lifetime.withProjectedLifetimeScope(async () => {
+    await Promise.resolve();
+    lifetime.trackProjectedValue(val(), 'AsyncOk');
+  });
+  await assert.rejects(
+    lifetime.withProjectedLifetimeScope(async () => {
+      await Promise.resolve();
+      throw new Error('async-boom');
+    }),
+    /async-boom/,
+  );
+  getStoreCalls = 0;
+  lifetime.trackProjectedValue(val(), 'AfterWith');
+  assert.equal(getStoreCalls, 0, 'activeScopeCount must return to 0 after withProjectedLifetimeScope');
+
+  // 4. Failed release retry + leaked LIFO unwind inside child.run().
+  const retry = lifetime.createProjectedLifetimeScope();
+  let attempts = 0;
+  lifetime.trackProjectedValue({ release() { attempts += 1; if (attempts === 1) throw new Error('retry-once'); } }, 'Retry');
+  assert.throws(() => retry.dispose(), /retry-once/);
+  retry.dispose();
+  assert.equal(attempts, 2);
+
+  const root = lifetime.createProjectedLifetimeScope();
+  const c = root.createChildScope();
+  assert.throws(
+    () => c.run(() => { lifetime.createProjectedLifetimeScope(); }),
+    { code: lifetime.ProjectedLifetimeErrorCode.SCOPE_LIFO_VIOLATION },
+  );
+  root.dispose();
+
+  getStoreCalls = 0;
+  for (let i = 0; i < 10; i++) lifetime.trackProjectedValue(val(), 'AfterRetryAndUnwind');
+  assert.equal(getStoreCalls, 0, 'activeScopeCount must return to 0 after retry and leaked-LIFO unwind');
+
+  // 5. Creating a new scope after count returned to 0 still tracks normally.
+  const fresh = lifetime.createProjectedLifetimeScope();
+  const vFresh = val();
+  lifetime.trackProjectedValue(vFresh, 'Fresh');
+  fresh.dispose();
+  assert.equal(vFresh.released, 1);
+
+  getStoreCalls = 0;
+  lifetime.trackProjectedValue(val(), 'FinalInactive');
+  assert.equal(getStoreCalls, 0);
+  console.log('__FASTCHECK_OK__');
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+    let script_path = output.join("_fastcheck.cjs");
+    fs::write(&script_path, script).unwrap();
+    let result = Command::new(node)
+        .arg(&script_path)
+        .arg(&lifetime_path)
+        .output()
+        .expect("run fastcheck node test");
+    let _ = fs::remove_dir_all(&output);
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        result.status.success() && stdout.contains("__FASTCHECK_OK__"),
+        "activeScopeCount fast-check test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[test]
 fn generated_runtime_subpath_emits_cjs_esm_dts_and_exports_entry() {
     if !Path::new(WINDOWS_WINMD).exists() {
         eprintln!("Skipping: Windows.winmd not found");

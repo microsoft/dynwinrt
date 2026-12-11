@@ -1428,11 +1428,11 @@ fn param_type_mapping() {
     // JS body: the SetProgressState signature must include u32 (TBPFLAG's underlying) for the enum arg
     // Look for slot 10 invocation:
     assert!(
-        js.contains("method(10)"),
+        js.contains("_mITaskbarList3(10)"),
         ".js must call vtable slot 10 for SetProgressState"
     );
     assert!(
-        js.contains("method(9)"),
+        js.contains("_mITaskbarList3(9)"),
         ".js must call vtable slot 9 for SetProgressValue"
     );
 }
@@ -1680,9 +1680,13 @@ fn js_body_uses_cocreateinstance_and_correct_slots() {
     assert!(js.contains("Windows.Win32.UI.Shell.ITaskbarList3"));
 
     // Base-aware slots
-    assert!(js.contains("method(3)"), "HrInit slot 3");
-    assert!(js.contains("method(9)"), "SetProgressValue slot 9");
-    assert!(js.contains("method(10)"), "SetProgressState slot 10");
+    assert!(js.contains("_mITaskbarList3(3)"), "HrInit slot 3");
+    assert!(js.contains("_mITaskbarList3(9)"), "SetProgressValue slot 9");
+    assert!(
+        js.contains("_mITaskbarList3(10)"),
+        "SetProgressState slot 10"
+    );
+    assert!(!js.contains("new Proxy"), "must not emit Proxy");
 
     // Should NOT contain WinRT `.method(6)` for a user method (that would be
     // the IInspectable-rooted slot for the first user method).
@@ -1883,7 +1887,7 @@ fn qi_only_interface_has_no_create() {
 
     // Slot 3 for GetClassID (only method, IUnknown-rooted)
     assert!(
-        js.contains("method(3)"),
+        js.contains("_mIPersist(3)"),
         "IPersist.GetClassID must invoke slot 3:\n{}",
         js
     );
@@ -1968,6 +1972,14 @@ fn snapshot_itaskbarlist3() {
         ));
     }
 
+    if std::env::var_os("DYNWINRT_UPDATE_SNAPSHOTS").is_some() {
+        for (name, actual) in &generated {
+            let path = snapshot_dir.join(name);
+            fs::write(&path, actual)
+                .unwrap_or_else(|error| panic!("Failed to update {name}: {error}"));
+        }
+    }
+
     let mut mismatches = Vec::new();
     for (name, actual) in &generated {
         let path = snapshot_dir.join(name);
@@ -2018,6 +2030,10 @@ fn snapshot_ishelllinkw_native_pod() {
 
     for (name, actual) in [("IShellLinkW.js", out.js), ("IShellLinkW.d.ts", out.dts)] {
         let path = snapshot_dir.join(name);
+        if std::env::var_os("DYNWINRT_UPDATE_SNAPSHOTS").is_some() {
+            fs::write(&path, &actual)
+                .unwrap_or_else(|error| panic!("Failed to update {name}: {error}"));
+        }
         let expected = fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("Failed to read {}: {error}", path.display()));
         assert_eq!(
@@ -4578,7 +4594,7 @@ fn com_p0_interfaces_generate_with_exact_pointer_and_ownership_contracts() {
                 .contains("DynCom.mallocInspectionPointer(pv)")
             && !malloc_output
                 .js
-                .contains("didAlloc(pv) {\n        const _out = _IMalloc.method(7).invoke(this._obj, [DynCom.mallocAllocationPointer(this._obj, pv)])")
+                .contains("didAlloc(pv) {\n        const _out = _mIMalloc(7).invoke(this._obj, [DynCom.mallocAllocationPointer(this._obj, pv)])")
             && malloc_output
                 .js
                 .contains("DynCom.takeMallocAllocationPointer(this._obj, pv)")

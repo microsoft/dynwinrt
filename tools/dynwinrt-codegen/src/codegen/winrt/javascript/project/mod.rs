@@ -55,11 +55,11 @@ use super::naming::{capitalize, infer_const_type, to_camel_case};
 use super::signature::{
     array_element_kind, build_args_expr, build_args_expr_for_method, build_args_expr_owned,
     build_args_expr_owned_for_method, collect_runtime_class_iid_consts, convert_array_return,
-    convert_return, generate_interface_registration, is_identity_lookup_param, js_argument_kind,
-    normalize_unsigned_flags, normalize_unsigned_flags_array, params_need_owned_inputs,
-    params_need_owned_inputs_for_method, ref_marker, ts_dynwinrt_type, type_contains_ibuffer_input,
-    type_contains_object_input, type_needs_owned_inputs, wrap_arg, wrap_identity_arg,
-    wrap_owned_arg, wrap_owned_identity_arg,
+    convert_return, generate_interface_registration, interface_method_call,
+    is_identity_lookup_param, js_argument_kind, normalize_unsigned_flags,
+    normalize_unsigned_flags_array, params_need_owned_inputs, params_need_owned_inputs_for_method,
+    ref_marker, ts_dynwinrt_type, type_contains_ibuffer_input, type_contains_object_input,
+    type_needs_owned_inputs, wrap_arg, wrap_identity_arg, wrap_owned_arg, wrap_owned_identity_arg,
 };
 
 fn visit_projected_generics(
@@ -976,60 +976,25 @@ pub fn project_class(
     } else {
         format!("{}(obj, '{}')", tracker, class.name)
     };
-    members.push(ProjectedMember::Method(ProjectedMethod {
+    members.push(ProjectedMember::FromNative {
         name: "_fromNative".into(),
-        doc: None,
-        params: vec![ProjectedParam {
-            name: "obj".into(),
-            ts_type: "DynWinRtValue".into(),
-            optional: false,
-            delegate_wrap: None,
-        }],
-        argument_kinds: vec![],
-        return_type: class.name.clone(),
-        async_kind: AsyncKind::None,
-        is_static: true,
-        invoke_expr: String::new(),
-        sync_return_expr: Some(format!(
-            "Object.assign(Object.create({0}.prototype), {{ _obj: {1} }})",
-            class.name, owned_obj
-        )),
-        async_convert_v: None,
-        progress_convert: None,
-        is_void: false,
-        array_return_expr: None,
-        delegate_wraps: vec![],
-        js_only: true,
-        overload_of: None,
-        target_cast_iid: None,
-    }));
-    members.push(ProjectedMember::Method(ProjectedMethod {
+        obj_expr: owned_obj,
+    });
+    if class.is_sealed
+        && class
+            .default_interface
+            .as_ref()
+            .is_some_and(|di| !di.iid.is_empty())
+    {
+        members.push(ProjectedMember::FromNative {
+            name: "_fromNativeExact".into(),
+            obj_expr: format!("{}(obj, '{}')", tracker, class.name),
+        });
+    }
+    members.push(ProjectedMember::FromNative {
         name: "_fromNativeBorrowed".into(),
-        doc: None,
-        params: vec![ProjectedParam {
-            name: "obj".into(),
-            ts_type: "DynWinRtValue".into(),
-            optional: false,
-            delegate_wrap: None,
-        }],
-        argument_kinds: vec![],
-        return_type: class.name.clone(),
-        async_kind: AsyncKind::None,
-        is_static: true,
-        invoke_expr: String::new(),
-        sync_return_expr: Some(format!(
-            "Object.assign(Object.create({0}.prototype), {{ _obj: {1} }})",
-            class.name, borrowed_obj
-        )),
-        async_convert_v: None,
-        progress_convert: None,
-        is_void: false,
-        array_return_expr: None,
-        delegate_wraps: vec![],
-        js_only: true,
-        overload_of: None,
-        target_cast_iid: None,
-    }));
+        obj_expr: borrowed_obj,
+    });
 
     if crate::codegen::winrt::is_buffer_class(&class.namespace, &class.name) {
         members.extend(project_ibuffer_members(
@@ -2604,7 +2569,7 @@ pub fn project_interface_with_required(
         members.extend(project_ibuffer_members(
             &iface.name,
             &format!(
-                "Object.assign(Object.create({0}.prototype), {{ _obj: {caster}(DynWinRtValue.fromBuffer(data), IID_{0}, '{0}') }})",
+                "new {0}({caster}(DynWinRtValue.fromBuffer(data), IID_{0}, '{0}'))",
                 iface.name
             ),
         ));

@@ -4,10 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::ir::{
-    AbiType, AsyncIoKind, Cleanup, Conversion, Direction, EnumDefinition, InputExpression,
-    NativeArchitectureLayout, NativeBuilderFieldKind, NativeFieldType, NativeLayout,
-    NativeOutputFieldKind, NativeScalar, ProjectedApis, ProjectedAsyncFunction, ProjectedFunction,
-    ProjectedNativeBuilder, ReturnShape, RuntimePlan, StringEncoding, Subsystem, SurfaceType,
+    AbiType, AsyncIoKind, Cleanup, Conversion, Delivery, Direction, EnumDefinition,
+    InputExpression, NativeArchitectureLayout, NativeBuilderFieldKind, NativeFieldType,
+    NativeLayout, NativeOutputFieldKind, NativeScalar, ProjectedApis, ProjectedAsyncFunction,
+    ProjectedFunction, ProjectedNativeBuilder, ResultOwnership, ResultPolicy, ResultTarget,
+    ReturnShape, RuntimePlan, StringEncoding, Subsystem, SurfaceType,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,6 +350,98 @@ fn render_runtime_plan(
     output.push_str("  })\n}\n");
 }
 
+fn direct_scalar_return_delivery_guaranteed(runtime: &RuntimePlan) -> bool {
+    if runtime.return_aggregate.is_some() || runtime.return_cleanup != Cleanup::None {
+        return false;
+    }
+    let Some(return_abi) = runtime.return_abi else {
+        return true;
+    };
+    if !matches!(return_abi, AbiType::U32 | AbiType::I32 | AbiType::Bool32) {
+        return false;
+    }
+    if runtime.call_contract.version == 1 {
+        return true;
+    }
+    runtime
+        .call_contract
+        .result(ResultTarget::Return {})
+        .is_some_and(|result| {
+            result.policies().all(|policy| {
+                matches!(
+                    policy,
+                    ResultPolicy::Defined {
+                        ownership: ResultOwnership::Value {},
+                        delivery: Delivery::Deliver,
+                    }
+                )
+            })
+        })
+}
+
+fn direct_scalar_invoke_method(function: &ProjectedFunction) -> Option<&'static str> {
+    if function.subsystem.is_some()
+        || function.runtime.capture_last_error
+        || function
+            .runtime
+            .parameters
+            .iter()
+            .any(|parameter| parameter.direction != Direction::In)
+        || !direct_scalar_return_delivery_guaranteed(&function.runtime)
+    {
+        return None;
+    }
+    let direct_method = match function.runtime.return_abi {
+        None => "invokeVoid",
+        Some(AbiType::U32) => "invokeU32",
+        Some(AbiType::I32) => "invokeI32",
+        Some(AbiType::Bool32) => "invokeBool32",
+        _ => return None,
+    };
+    match &function.return_shape {
+        ReturnShape::Void => Some(direct_method),
+        ReturnShape::Direct {
+            typ,
+            conversion,
+            may_be_unavailable,
+        } => {
+            if *may_be_unavailable || matches!(typ, SurfaceType::NativeStruct(_)) {
+                return None;
+            }
+            match (direct_method, conversion) {
+                ("invokeU32" | "invokeI32", Conversion::Number) => Some(direct_method),
+                ("invokeBool32", Conversion::Boolean) => Some("invokeBool32"),
+                _ => None,
+            }
+        }
+        ReturnShape::Object {
+            status,
+            return_value,
+            return_may_be_unavailable,
+            outputs,
+            last_error,
+        } => {
+            if *return_may_be_unavailable || !outputs.is_empty() || *last_error {
+                return None;
+            }
+            if *status {
+                matches!(direct_method, "invokeU32" | "invokeI32").then_some(direct_method)
+            } else if let Some((typ, conversion)) = return_value {
+                if matches!(typ, SurfaceType::NativeStruct(_)) {
+                    return None;
+                }
+                match (direct_method, conversion) {
+                    ("invokeU32" | "invokeI32", Conversion::Number) => Some(direct_method),
+                    ("invokeBool32", Conversion::Boolean) => Some("invokeBool32"),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn render_function_js(output: &mut String, function: &ProjectedFunction) {
     let plan_name = format!("_{}Plan", function.js_name);
     let bind_name = format!("_bind{}Plan", function.metadata_name);
@@ -387,72 +480,88 @@ fn render_function_js(output: &mut String, function: &ProjectedFunction) {
         .collect::<Vec<_>>()
         .join(", ");
     let plan = format!("{bind_name}()");
-    let invocation = function.subsystem.map_or_else(
-        || format!("{plan}.invoke([{arguments}])"),
-        |subsystem| {
-            format!(
-                "{plan}.invokeWithSubsystem(_subsystem, {:?}, [{arguments}])",
-                subsystem_name(subsystem)
-            )
-        },
-    );
-    output.push_str(&format!(
-        "  const _call = {invocation}\n  const _return = _call.returnValue\n  const _outputs = _call.outputs\n"
-    ));
-    match &function.return_shape {
-        ReturnShape::Void => output.push_str("  return undefined\n"),
-        ReturnShape::Direct {
-            typ,
-            conversion,
-            may_be_unavailable,
-        } => {
-            output.push_str(&format!(
-                "  return {}\n",
-                render_result_conversion(typ, *conversion, "_return", *may_be_unavailable)
-            ));
+    if let Some(direct_method) = direct_scalar_invoke_method(function) {
+        let direct_call = format!("{plan}.{direct_method}([{arguments}])");
+        match &function.return_shape {
+            ReturnShape::Void => {
+                output.push_str(&format!("  {direct_call}\n  return undefined\n"));
+            }
+            ReturnShape::Direct { .. } => {
+                output.push_str(&format!("  return {direct_call}\n"));
+            }
+            ReturnShape::Object { status, .. } => {
+                let field = if *status { "status" } else { "result" };
+                output.push_str(&format!("  return {{\n    {field}: {direct_call},\n  }}\n"));
+            }
         }
-        ReturnShape::Object {
-            status,
-            return_value,
-            return_may_be_unavailable,
-            outputs,
-            last_error,
-        } => {
-            output.push_str("  return {\n");
-            if *status {
+    } else {
+        let invocation = function.subsystem.map_or_else(
+            || format!("{plan}.invoke([{arguments}])"),
+            |subsystem| {
+                format!(
+                    "{plan}.invokeWithSubsystem(_subsystem, {:?}, [{arguments}])",
+                    subsystem_name(subsystem)
+                )
+            },
+        );
+        output.push_str(&format!(
+            "  const _call = {invocation}\n  const _return = _call.returnValue\n  const _outputs = _call.outputs\n"
+        ));
+        match &function.return_shape {
+            ReturnShape::Void => output.push_str("  return undefined\n"),
+            ReturnShape::Direct {
+                typ,
+                conversion,
+                may_be_unavailable,
+            } => {
                 output.push_str(&format!(
-                    "    status: {},\n",
-                    render_optional_conversion(
-                        "_return",
-                        "DynWin32.toNumber(_return)".into(),
-                        *return_may_be_unavailable
-                    )
-                ));
-            } else if let Some((typ, conversion)) = return_value {
-                output.push_str(&format!(
-                    "    result: {},\n",
-                    render_result_conversion(
-                        typ,
-                        *conversion,
-                        "_return",
-                        *return_may_be_unavailable
-                    )
+                    "  return {}\n",
+                    render_result_conversion(typ, *conversion, "_return", *may_be_unavailable)
                 ));
             }
-            for result in outputs {
-                let value = format!("_outputs[{}]", result.output_index);
-                let converted = render_result_conversion(
-                    &result.typ,
-                    result.conversion,
-                    &value,
-                    result.may_be_unavailable,
-                );
-                output.push_str(&format!("    {}: {},\n", result.name, converted,));
+            ReturnShape::Object {
+                status,
+                return_value,
+                return_may_be_unavailable,
+                outputs,
+                last_error,
+            } => {
+                output.push_str("  return {\n");
+                if *status {
+                    output.push_str(&format!(
+                        "    status: {},\n",
+                        render_optional_conversion(
+                            "_return",
+                            "DynWin32.toNumber(_return)".into(),
+                            *return_may_be_unavailable
+                        )
+                    ));
+                } else if let Some((typ, conversion)) = return_value {
+                    output.push_str(&format!(
+                        "    result: {},\n",
+                        render_result_conversion(
+                            typ,
+                            *conversion,
+                            "_return",
+                            *return_may_be_unavailable
+                        )
+                    ));
+                }
+                for result in outputs {
+                    let value = format!("_outputs[{}]", result.output_index);
+                    let converted = render_result_conversion(
+                        &result.typ,
+                        result.conversion,
+                        &value,
+                        result.may_be_unavailable,
+                    );
+                    output.push_str(&format!("    {}: {},\n", result.name, converted,));
+                }
+                if *last_error {
+                    output.push_str("    lastError: _call.lastError,\n");
+                }
+                output.push_str("  }\n");
             }
-            if *last_error {
-                output.push_str("    lastError: _call.lastError,\n");
-            }
-            output.push_str("  }\n");
         }
     }
     output.push_str("}\n");

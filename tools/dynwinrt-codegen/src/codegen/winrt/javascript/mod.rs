@@ -843,6 +843,14 @@ impl JavaScriptProjectionContext {
             .is_some_and(|rc| rc.projectable && !rc.is_sealed)
     }
 
+    pub fn is_sealed_runtime_class(&self, namespace: &str, projected_name: &str) -> bool {
+        let native = self.metadata_type_name(namespace, projected_name);
+        let identity = JavaScriptTypeIdentity::new(namespace, native, JavaScriptTypeKind::Class);
+        self.runtime_classes
+            .get(&identity)
+            .is_some_and(|rc| rc.projectable && rc.is_sealed)
+    }
+
     pub fn runtime_class_full_name(&self, namespace: &str, projected_name: &str) -> String {
         format!(
             "{}.{}",

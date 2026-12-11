@@ -6,7 +6,7 @@ const { _nativeLayout_WIN32_FIND_DATAW, createWIN32_FIND_DATAW } = require('../.
 
 const IID_IShellLinkW = WinGuid.parse('000214f9-0000-0000-c000-000000000046');
 
-const [, _IShellLinkW] = _createLazyInterface(() => DynCom.registerIUnknownInterface('Windows.Win32.UI.Shell.IShellLinkW', IID_IShellLinkW)
+const [, _mIShellLinkW] = _createLazyInterface(() => DynCom.registerIUnknownInterface('Windows.Win32.UI.Shell.IShellLinkW', IID_IShellLinkW)
         .addMethodAt(3, 'GetPath', new DynComMethodSig().addIn(DynCom.pointerType()).addIn(DynCom.i32Type()).addNullableInOut(DynCom.nativeStructPointerType(_nativeLayout_WIN32_FIND_DATAW, true)).addIn(DynCom.u32Type()))
         .addMethodAt(4, 'GetIDList', new DynComMethodSig().addOut(DynCom.coTaskMemPointerType()))
         .addMethodAt(5, 'SetIDList', new DynComMethodSig().addIn(DynCom.pointerType()))
@@ -41,96 +41,96 @@ class IShellLinkW {
     getPath(cch, pfd, fFlags) {
         cch = _normalizeStringBufferCount(cch, 'cch');
         const _buffer = Buffer.alloc(cch * 2);
-        const _out = _IShellLinkW.method(3).invoke(this._obj, [DynCom.pointer(_buffer), DynCom.i32(cch), pfd === null ? DynCom.nullNativeStructPointer() : DynCom.nativeStruct(_nativeLayout_WIN32_FIND_DATAW, pfd), DynCom.u32(fFlags)]);
+        const _out = _mIShellLinkW(3).invoke(this._obj, [DynCom.pointer(_buffer), DynCom.i32(cch), pfd === null ? DynCom.nullNativeStructPointer() : DynCom.nativeStruct(_nativeLayout_WIN32_FIND_DATAW, pfd), DynCom.u32(fFlags)]);
         const _text = _decodeWideString(_buffer);
         return [_text, ((value) => DynCom.isNullNativeStructPointer(value) ? null : DynCom.nativeStructBytes(_nativeLayout_WIN32_FIND_DATAW, value))(_out)];
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-getidlist} */
     getIDList() {
-        const _out = _IShellLinkW.method(4).invoke(this._obj, []);
+        const _out = _mIShellLinkW(4).invoke(this._obj, []);
         return DynCom.adoptCoTaskMemPointer(_out);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-setidlist} */
     setIDList(pidl) {
-        _IShellLinkW.method(5).invoke(this._obj, [DynCom.safeDataPointer(pidl)]);
+        _mIShellLinkW(5).invoke(this._obj, [DynCom.safeDataPointer(pidl)]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-getdescription} */
     getDescription(cch = 260) {
         cch = _normalizeStringBufferCount(cch, 'cch');
         const _buffer = Buffer.alloc(cch * 2);
-        _IShellLinkW.method(6).invoke(this._obj, [DynCom.pointer(_buffer), DynCom.i32(cch)]);
+        _mIShellLinkW(6).invoke(this._obj, [DynCom.pointer(_buffer), DynCom.i32(cch)]);
         const _text = _decodeWideString(_buffer);
         return _text;
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-setdescription} */
     setDescription(name) {
-        _IShellLinkW.method(7).invoke(this._obj, [DynCom.safeWideStringPointer(name)]);
+        _mIShellLinkW(7).invoke(this._obj, [DynCom.safeWideStringPointer(name)]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-getworkingdirectory} */
     getWorkingDirectory(cch = 260) {
         cch = _normalizeStringBufferCount(cch, 'cch');
         const _buffer = Buffer.alloc(cch * 2);
-        _IShellLinkW.method(8).invoke(this._obj, [DynCom.pointer(_buffer), DynCom.i32(cch)]);
+        _mIShellLinkW(8).invoke(this._obj, [DynCom.pointer(_buffer), DynCom.i32(cch)]);
         const _text = _decodeWideString(_buffer);
         return _text;
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-setworkingdirectory} */
     setWorkingDirectory(dir) {
-        _IShellLinkW.method(9).invoke(this._obj, [DynCom.safeWideStringPointer(dir)]);
+        _mIShellLinkW(9).invoke(this._obj, [DynCom.safeWideStringPointer(dir)]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-getarguments} */
     getArguments(cch = 260) {
         cch = _normalizeStringBufferCount(cch, 'cch');
         const _buffer = Buffer.alloc(cch * 2);
-        _IShellLinkW.method(10).invoke(this._obj, [DynCom.pointer(_buffer), DynCom.i32(cch)]);
+        _mIShellLinkW(10).invoke(this._obj, [DynCom.pointer(_buffer), DynCom.i32(cch)]);
         const _text = _decodeWideString(_buffer);
         return _text;
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-setarguments} */
     setArguments(args) {
-        _IShellLinkW.method(11).invoke(this._obj, [DynCom.safeWideStringPointer(args)]);
+        _mIShellLinkW(11).invoke(this._obj, [DynCom.safeWideStringPointer(args)]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-gethotkey} */
     getHotkey() {
-        const _out = _IShellLinkW.method(12).invoke(this._obj, []);
+        const _out = _mIShellLinkW(12).invoke(this._obj, []);
         return DynCom.toNumber(_out);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-sethotkey} */
     setHotkey(wHotkey) {
-        _IShellLinkW.method(13).invoke(this._obj, [DynCom.u16(wHotkey)]);
+        _mIShellLinkW(13).invoke(this._obj, [DynCom.u16(wHotkey)]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-getshowcmd} */
     getShowCmd() {
-        const _out = _IShellLinkW.method(14).invoke(this._obj, []);
+        const _out = _mIShellLinkW(14).invoke(this._obj, []);
         return DynCom.toNumber(_out);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-setshowcmd} */
     setShowCmd(iShowCmd) {
-        _IShellLinkW.method(15).invoke(this._obj, [DynCom.i32(iShowCmd)]);
+        _mIShellLinkW(15).invoke(this._obj, [DynCom.i32(iShowCmd)]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-geticonlocation} */
     getIconLocation(cch = 260) {
         cch = _normalizeStringBufferCount(cch, 'cch');
         const _buffer = Buffer.alloc(cch * 2);
-        const _out = _IShellLinkW.method(16).invoke(this._obj, [DynCom.pointer(_buffer), DynCom.i32(cch)]);
+        const _out = _mIShellLinkW(16).invoke(this._obj, [DynCom.pointer(_buffer), DynCom.i32(cch)]);
         const _text = _decodeWideString(_buffer);
         return [_text, DynCom.toNumber(_out)];
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-seticonlocation} */
     setIconLocation(iconPath, iIcon) {
-        _IShellLinkW.method(17).invoke(this._obj, [DynCom.safeWideStringPointer(iconPath), DynCom.i32(iIcon)]);
+        _mIShellLinkW(17).invoke(this._obj, [DynCom.safeWideStringPointer(iconPath), DynCom.i32(iIcon)]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-setrelativepath} */
     setRelativePath(pathRel, reserved) {
-        _IShellLinkW.method(18).invoke(this._obj, [DynCom.safeWideStringPointer(pathRel), DynCom.u32(reserved)]);
+        _mIShellLinkW(18).invoke(this._obj, [DynCom.safeWideStringPointer(pathRel), DynCom.u32(reserved)]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-resolve} */
     resolve(hwnd, fFlags) {
-        _IShellLinkW.method(19).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd)), DynCom.u32(fFlags)]);
+        _mIShellLinkW(19).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(hwnd)), DynCom.u32(fFlags)]);
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-setpath} */
     setPath(file) {
-        _IShellLinkW.method(20).invoke(this._obj, [DynCom.safeWideStringPointer(file)]);
+        _mIShellLinkW(20).invoke(this._obj, [DynCom.safeWideStringPointer(file)]);
     }
 }
 _registerComClass(IShellLinkW, IID_IShellLinkW);

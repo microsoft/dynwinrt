@@ -990,7 +990,21 @@ fn runtime_class_wrap_expr_impl(
 ) -> String {
     let null_val = mark_owned("DynWinRtValue.nullValue()".into(), own_fn);
     let value = runtime_class_iid_const(context, typ)
-        .map(|(iid, _)| nullable_reference_cast_expr_impl(name, &iid, own_fn))
+        .map(|(iid, _)| {
+            let cast_fallback = nullable_reference_cast_expr_impl(name, &iid, own_fn);
+            if let TypeMeta::RuntimeClass {
+                namespace,
+                name: cls_name,
+                ..
+            } = typ
+                && context.is_sealed_runtime_class(namespace, cls_name)
+            {
+                let cls_ref = ref_marker(cls_name);
+                format!("{name} instanceof {cls_ref} ? {name}._obj : {cast_fallback}")
+            } else {
+                cast_fallback
+            }
+        })
         .unwrap_or_else(|| format!("_unwrap({})", name));
     format!("({name} == null ? {null_val} : {value})")
 }
@@ -1142,6 +1156,32 @@ fn wrap_nullable_class_return(expr: &str, wrapper: &str) -> String {
     )
 }
 
+fn wrap_nullable_exact_class_return(expr: &str, wrapper: &str) -> String {
+    format!(
+        "((v) => v.isNull() ? null : {}._fromNativeExact(v))({})",
+        wrapper, expr
+    )
+}
+
+pub(crate) fn can_use_exact_sealed_return(
+    context: &JavaScriptProjectionContext,
+    typ: &TypeMeta,
+) -> bool {
+    let TypeMeta::RuntimeClass {
+        namespace,
+        name,
+        default_interface,
+    } = typ
+    else {
+        return false;
+    };
+    context.is_sealed_runtime_class(namespace, name)
+        && default_interface
+            .as_deref()
+            .and_then(|di| ts_interface_iid(context, di))
+            .is_some()
+}
+
 fn wrap_nullable_interface_return(expr: &str, wrapper: &str) -> String {
     format!("((v) => v.isNull() ? null : new {}(v))({})", wrapper, expr)
 }
@@ -1205,7 +1245,7 @@ pub(crate) fn convert_array_return(
             let unpack = super::structs::struct_unpack_expr(context, name);
             format!("{}.toValues().map(v => {}(v))", arr_expr, unpack)
         }
-        TypeMeta::RuntimeClass {
+        typ @ TypeMeta::RuntimeClass {
             namespace, name, ..
         } if known_types.contains(name) => {
             let r = resolve_type_name(name, deferred);
@@ -1217,6 +1257,11 @@ pub(crate) fn convert_array_return(
                 format!(
                     "{}.toValues().map(v => {}(v, {}, {}))",
                     arr_expr, project_cls, full_lit, r
+                )
+            } else if can_use_exact_sealed_return(context, typ) {
+                format!(
+                    "{}.toValues().map(v => v.isNull() ? null : {}._fromNativeExact(v))",
+                    arr_expr, r
                 )
             } else {
                 format!(
@@ -1359,9 +1404,11 @@ fn convert_return_impl(
             let wrapper = resolve_type_name(&concrete, deferred);
             unwrap_nullable_reference_return(expr, &wrapper)
         }
-        Some(TypeMeta::RuntimeClass {
-            namespace, name, ..
-        }) if known_types.contains(name) => {
+        Some(
+            typ @ TypeMeta::RuntimeClass {
+                namespace, name, ..
+            },
+        ) if known_types.contains(name) => {
             let r = resolve_type_name(name, deferred);
             if context.is_unsealed_runtime_class(namespace, name) {
                 let full_lit =
@@ -1374,7 +1421,11 @@ fn convert_return_impl(
                 };
                 format!("{}({}, {}, {})", ref_marker(helper), expr, full_lit, r)
             } else if release_source {
-                wrap_nullable_class_return(expr, &r)
+                if can_use_exact_sealed_return(context, typ) {
+                    wrap_nullable_exact_class_return(expr, &r)
+                } else {
+                    wrap_nullable_class_return(expr, &r)
+                }
             } else {
                 format!(
                     "((v) => v.isNull() ? null : {}._fromNativeBorrowed(v))({})",
@@ -1433,14 +1484,31 @@ fn convert_return_impl(
 // Interface registration helper (TypeScript)
 // ======================================================================
 
-/// Generate a `const <var_name> = DynWinRtType.registerInterface(...)` block.
-/// `var_name` controls the JS variable name (e.g. `"_IFoo"` for class-internal use).
+pub(crate) fn interface_getter_name(iface_var: &str) -> String {
+    format!("_get{}", iface_var.strip_prefix('_').unwrap_or(iface_var))
+}
+
+pub(crate) fn interface_method_accessor(iface_var: &str) -> String {
+    format!("_m{}", iface_var.strip_prefix('_').unwrap_or(iface_var))
+}
+
+pub(crate) fn interface_method_call(iface_var: &str, vtable_index: usize) -> String {
+    format!("{}({})", interface_method_accessor(iface_var), vtable_index)
+}
+
+/// Generate a lazy interface registration + dense per-slot method-handle cache.
+/// `var_name` controls the JS base variable name (e.g. `"_IFoo"` produces
+/// `_getIFoo()` and `_mIFoo(slot)`).
 pub(crate) fn generate_interface_registration(
     context: &JavaScriptProjectionContext,
     iface: &InterfaceMeta,
     var_name: &str,
 ) -> String {
-    let cache_name = format!("{}Cache", var_name);
+    let cache_name = var_name;
+    let methods_name = format!("{}M", var_name);
+    let getter_name = interface_getter_name(var_name);
+    let method_name = interface_method_accessor(var_name);
+    let bind_method = ref_marker("bindMethodHandle");
     let mut registration = String::new();
     registration.push_str("DynWinRtType.registerInterface(\n");
     registration.push_str(&format!(
@@ -1459,17 +1527,13 @@ pub(crate) fn generate_interface_registration(
     }
 
     let mut out = String::new();
-    out.push_str(&format!("let {};\n", cache_name));
-    out.push_str(&format!("const {} = new Proxy({{}}, {{\n", var_name));
-    out.push_str("    get(_target, prop) {\n");
-    out.push_str(&format!("        {} ??= {};\n", cache_name, registration));
-    out.push_str(&format!("        const value = {}[prop];\n", cache_name));
+    out.push_str(&format!("let {cache_name}, {methods_name};\n"));
     out.push_str(&format!(
-        "        return typeof value === 'function' ? value.bind({}) : value;\n",
-        cache_name
+        "const {getter_name} = () => ({cache_name} ??= {registration});\n"
     ));
-    out.push_str("    }\n");
-    out.push_str("});\n");
+    out.push_str(&format!(
+        "const {method_name} = (s) => ({methods_name} ??= [])[s] ??= {bind_method}({getter_name}().method(s), DynWinRtValue);\n"
+    ));
     out
 }
 

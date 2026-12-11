@@ -59,10 +59,18 @@ fn projection_properties_feature_detect_fast_accessors() {
             setter("Count", 11, TypeMeta::I32),
             getter("Mode", 12, mode.clone()),
             setter("Mode", 13, mode),
-            setter("Limit", 14, TypeMeta::U32),
-            setter("Ratio", 15, TypeMeta::F32),
-            setter("Scale", 16, TypeMeta::F64),
-            getter("Child", 17, TypeMeta::Object),
+            getter("Limit", 14, TypeMeta::U32),
+            setter("Limit", 15, TypeMeta::U32),
+            getter("Offset", 16, TypeMeta::I64),
+            setter("Offset", 17, TypeMeta::I64),
+            getter("Total", 18, TypeMeta::U64),
+            setter("Total", 19, TypeMeta::U64),
+            getter("Ratio", 20, TypeMeta::F32),
+            setter("Ratio", 21, TypeMeta::F32),
+            getter("Scale", 22, TypeMeta::F64),
+            setter("Scale", 23, TypeMeta::F64),
+            getter("Child", 24, TypeMeta::Object),
+            setter("Child", 25, TypeMeta::Object),
         ],
         ..Default::default()
     };
@@ -76,35 +84,36 @@ fn projection_properties_feature_detect_fast_accessors() {
     );
     let js = render_js::render(&projected);
 
-    for method in [
-        "getString",
-        "getBool",
-        "getI32",
-        "getObj",
-        "setHstring",
-        "setBool",
-        "setI32",
-        "setU32",
-        "setF32",
-        "setF64",
+    assert!(!js.contains("new Proxy("), "must not emit Proxy:\n{js}");
+    assert!(
+        !js.contains("typeof _m."),
+        "must not emit per-call typeof _m. IIFEs:\n{js}"
+    );
+    for expected in [
+        "_mIProjectionFastPaths(6).getString(this._obj)",
+        "_mIProjectionFastPaths(7).setHstring(this._obj, value)",
+        "_mIProjectionFastPaths(8).getBool(this._obj)",
+        "_mIProjectionFastPaths(9).setBool(this._obj, value)",
+        "_mIProjectionFastPaths(10).getI32(this._obj)",
+        "_mIProjectionFastPaths(11).setI32(this._obj, value)",
+        "_mIProjectionFastPaths(12).getI32(this._obj)",
+        "_mIProjectionFastPaths(13).setI32(this._obj, value)",
+        "_mIProjectionFastPaths(14).getU32(this._obj)",
+        "_mIProjectionFastPaths(15).setU32(this._obj, value)",
+        "_mIProjectionFastPaths(16).getI64(this._obj)",
+        "_mIProjectionFastPaths(17).setI64(this._obj, value)",
+        "_mIProjectionFastPaths(18).getU64(this._obj)",
+        "_mIProjectionFastPaths(19).setU64(this._obj, value)",
+        "_mIProjectionFastPaths(20).getF32(this._obj)",
+        "_mIProjectionFastPaths(21).setF32(this._obj, value)",
+        "_mIProjectionFastPaths(22).getF64(this._obj)",
+        "_mIProjectionFastPaths(23).setF64(this._obj, value)",
+        "_mIProjectionFastPaths(24).getObj(this._obj)",
+        "_mIProjectionFastPaths(25).setObj(this._obj,",
     ] {
         assert!(
-            js.contains(&format!("typeof _m.{method} === 'function'")),
-            "missing feature detection for {method}:\n{js}"
-        );
-    }
-    for fallback in [
-        "_m.invoke(this._obj, [DynWinRtValue.hstring(value)])",
-        "_m.invoke(this._obj, [DynWinRtValue.boolValue(value)])",
-        "_m.invoke(this._obj, [DynWinRtValue.i32(value)])",
-        "_m.invoke(this._obj, [DynWinRtValue.u32(value)])",
-        "_m.invoke(this._obj, [DynWinRtValue.f32(value)])",
-        "_m.invoke(this._obj, [DynWinRtValue.f64(value)])",
-        "_m.invoke(this._obj, [])",
-    ] {
-        assert!(
-            js.contains(fallback),
-            "missing generic invoke fallback {fallback}:\n{js}"
+            js.contains(expected),
+            "missing direct cached fast accessor {expected}:\n{js}"
         );
     }
 }
@@ -279,4 +288,203 @@ fn element_factory_projects_js_callback_constructor() {
     assert!(py.contains("def release_callbacks(self):"));
     assert!(pyi.contains("get_element: Callable[['ElementFactoryGetArgs'], 'UIElement']"));
     assert!(pyi.contains("def release_callbacks(self) -> None: ..."));
+}
+
+#[test]
+fn sealed_vs_unsealed_exact_iid_and_slot_handle_caching() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let make_class = |name: &str, is_sealed: bool| ClassMeta {
+        name: name.into(),
+        namespace: "Contoso".into(),
+        full_name: format!("Contoso.{name}"),
+        is_sealed,
+        has_default_constructor: true,
+        default_interface: Some(InterfaceMeta {
+            name: format!("I{name}"),
+            namespace: "Contoso".into(),
+            iid: "11111111-1111-1111-1111-111111111111".into(),
+            methods: vec![MethodMeta {
+                name: "get_Port".into(),
+                raw_name: "get_Port".into(),
+                vtable_index: 6,
+                return_type: Some(TypeMeta::I32),
+                is_property_getter: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        factory_interfaces: vec![InterfaceMeta {
+            name: format!("I{name}Factory"),
+            namespace: "Contoso".into(),
+            iid: "22222222-2222-2222-2222-222222222222".into(),
+            methods: vec![MethodMeta {
+                name: "CreateFromText".into(),
+                raw_name: "CreateFromText".into(),
+                vtable_index: 6,
+                params: vec![ParamMeta {
+                    name: "text".into(),
+                    typ: TypeMeta::String,
+                    direction: ParamDirection::In,
+                }],
+                return_type: Some(TypeMeta::RuntimeClass {
+                    namespace: "Contoso".into(),
+                    name: name.into(),
+                    default_interface: Some(Box::new(TypeMeta::Interface {
+                        namespace: "Contoso".into(),
+                        name: format!("I{name}"),
+                        iid: "11111111-1111-1111-1111-111111111111".into(),
+                    })),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let sealed_js = render_js::render(&project::project_class(
+        &Default::default(),
+        &make_class("SealedItem", true),
+        &HashSet::from(["SealedItem".into()]),
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    assert!(sealed_js.contains("static _fromNativeExact(obj)"));
+    assert!(
+        sealed_js.contains("SealedItem._fromNativeExact(_mISealedItemFactory(6).invokeHstring(")
+    );
+    // ActivateInstance returns IInspectable*, so createDefault() MUST keep _fromNative (full QI).
+    assert!(sealed_js.contains("SealedItem._fromNative(__get_ActivateInstance().invoke("));
+    // static from() borrows an untrusted input, so it MUST keep _fromNativeBorrowed.
+    assert!(sealed_js.contains("SealedItem._fromNativeBorrowed("));
+
+    let unsealed_js = render_js::render(&project::project_class(
+        &Default::default(),
+        &make_class("OpenItem", false),
+        &HashSet::from(["OpenItem".into()]),
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    assert!(
+        !unsealed_js.contains("_fromNativeExact"),
+        "unsealed class must never emit or call _fromNativeExact:\n{unsealed_js}"
+    );
+
+    // Execute generated sealed class in Node to prove lazy registration + 1x method(slot) caching
+    // + zero cast() on factory exact-IID return.
+    let node_script = format!(
+        r#"
+const assert = require('node:assert/strict');
+const lifetime = {{}};
+new Function('exports', {})(lifetime);
+
+let regCalls = 0;
+let methodCalls = 0;
+let castCalls = 0;
+const makeVal = (tag) => ({{
+  tag,
+  cast(iid) {{ castCalls += 1; return makeVal(tag + ':cast:' + iid); }},
+  release() {{}},
+}});
+class FakeMethodHandle {{
+  constructor(slot) {{ this.slot = slot; }}
+  invoke() {{ return makeVal('invoked'); }}
+  getString() {{ return ''; }}
+  getI32() {{ return 8080; }}
+  getU32() {{ return 0; }}
+  getI64() {{ return 0n; }}
+  getU64() {{ return 0n; }}
+  getF32() {{ return 0; }}
+  getF64() {{ return 0; }}
+  getBool() {{ return false; }}
+  getObj() {{ return makeVal('obj'); }}
+  getStringOnIid() {{ return ''; }}
+  getI32OnIid() {{ return 0; }}
+  getBoolOnIid() {{ return false; }}
+  getU32OnIid() {{ return 0; }}
+  getF64OnIid() {{ return 0; }}
+  getObjOnIid() {{ return makeVal('obj'); }}
+  setHstring() {{}}
+  setBool() {{}}
+  setI32() {{}}
+  setU32() {{}}
+  setI64() {{}}
+  setU64() {{}}
+  setF32() {{}}
+  setF64() {{}}
+  setObj() {{}}
+  invokeHstring(_o, s) {{ return makeVal('exact:' + s); }}
+  invokeHstringToString() {{ return ''; }}
+  invoke2Hstring() {{ return makeVal('2s'); }}
+  invokeI32() {{ return makeVal('i32'); }}
+  invokeU32() {{ return makeVal('u32'); }}
+  invokeF64() {{ return makeVal('f64'); }}
+  invokeBool() {{ return makeVal('bool'); }}
+  invokeObj() {{ return makeVal('obj'); }}
+  invokeObjToBool() {{ return true; }}
+}}
+const runtime = {{
+  WinGuid: {{ parse: (s) => s }},
+  DynWinRtMethodSig: class {{ addIn() {{ return this; }} addOut() {{ return this; }} }},
+  DynWinRtType: {{
+    i32: () => 'i32', hstring: () => 'hstring', object: () => 'obj',
+    interface: (g) => g, runtimeClass: (n, d) => [n, d],
+    registerInterface(name) {{
+      if (name !== 'IActivationFactory') regCalls += 1;
+      return {{
+        addMethod() {{ return this; }},
+        method(slot) {{
+          if (name !== 'IActivationFactory') methodCalls += 1;
+          return new FakeMethodHandle(slot);
+        }},
+      }};
+    }},
+  }},
+  DynWinRtValue: {{ activationFactory: () => makeVal('fac') }},
+  DynWinRtArray: class {{}},
+  DynWinRtDelegate: class {{}},
+}};
+const mod = {{}};
+new Function('exports', 'require', {})(mod, (id) => id === './lifetime.js' ? lifetime : runtime);
+assert.equal(regCalls, 0, 'interfaces must remain lazily unregistered at module load');
+
+const item = mod.SealedItem.createFromText('hello');
+assert.equal(item._obj.tag, 'exact:hello');
+assert.equal(castCalls, 1, 'only the cached activation factory cast should run, zero cast on _fromNativeExact');
+for (let i = 0; i < 5; i++) assert.equal(item.port, 8080);
+assert.equal(regCalls, 2, 'factory and default interfaces register once each');
+assert.equal(methodCalls, 2, 'method(slot) must be cached after first call per slot');
+"#,
+        serde_json::to_string(
+            dynwinrt_codegen::codegen::winrt::javascript::lifetime::LIFETIME_MODULE_JS
+        )
+        .unwrap(),
+        serde_json::to_string(&sealed_js).unwrap(),
+    );
+    let mut child = Command::new("node")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn node");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(node_script.as_bytes())
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "node caching test failed:\n{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
 }

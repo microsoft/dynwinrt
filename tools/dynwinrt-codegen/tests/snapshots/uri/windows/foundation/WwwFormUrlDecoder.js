@@ -13,6 +13,7 @@ const __get_castProjectedValueBorrowed = () => __load_lifetime().castProjectedVa
 const __get_castProjectedValueOwned = () => __load_lifetime().castProjectedValueOwned;
 const __get_trackProjectedValue = () => __load_lifetime().trackProjectedValue;
 const __get_withTemporaryCast = () => __load_lifetime().withTemporaryCast;
+const __get_bindMethodHandle = () => __load_lifetime().bindMethodHandle;
 
 const _unwrap = (x) => x?._obj ?? x;
 
@@ -22,52 +23,32 @@ const IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635
 const IID_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb = DynWinRtType.parameterized(WinGuid.parse('faa585ea-6214-4217-afda-7f46de5869b3'), [DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))]).iid();
 const IID_WwwFormUrlDecoder = WinGuid.parse('d45a0451-f225-4542-9296-0e1df5d254df');
 
-let _IWwwFormUrlDecoderRuntimeClassCache;
-const _IWwwFormUrlDecoderRuntimeClass = new Proxy({}, {
-    get(_target, prop) {
-        _IWwwFormUrlDecoderRuntimeClassCache ??= DynWinRtType.registerInterface(
+let _IWwwFormUrlDecoderRuntimeClass, _IWwwFormUrlDecoderRuntimeClassM;
+const _getIWwwFormUrlDecoderRuntimeClass = () => (_IWwwFormUrlDecoderRuntimeClass ??= DynWinRtType.registerInterface(
         "IWwwFormUrlDecoderRuntimeClass", IID_IWwwFormUrlDecoderRuntimeClass)
-        .addMethod("GetFirstValueByName", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.hstring()));
-        const value = _IWwwFormUrlDecoderRuntimeClassCache[prop];
-        return typeof value === 'function' ? value.bind(_IWwwFormUrlDecoderRuntimeClassCache) : value;
-    }
-});
+        .addMethod("GetFirstValueByName", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.hstring())));
+const _mIWwwFormUrlDecoderRuntimeClass = (s) => (_IWwwFormUrlDecoderRuntimeClassM ??= [])[s] ??= (__get_bindMethodHandle())(_getIWwwFormUrlDecoderRuntimeClass().method(s), DynWinRtValue);
 
-let _IWwwFormUrlDecoderRuntimeClassFactoryCache;
-const _IWwwFormUrlDecoderRuntimeClassFactory = new Proxy({}, {
-    get(_target, prop) {
-        _IWwwFormUrlDecoderRuntimeClassFactoryCache ??= DynWinRtType.registerInterface(
+let _IWwwFormUrlDecoderRuntimeClassFactory, _IWwwFormUrlDecoderRuntimeClassFactoryM;
+const _getIWwwFormUrlDecoderRuntimeClassFactory = () => (_IWwwFormUrlDecoderRuntimeClassFactory ??= DynWinRtType.registerInterface(
         "IWwwFormUrlDecoderRuntimeClassFactory", IID_IWwwFormUrlDecoderRuntimeClassFactory)
-        .addMethod("CreateWwwFormUrlDecoder", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.runtimeClass('Windows.Foundation.WwwFormUrlDecoder', DynWinRtType.interface(WinGuid.parse('d45a0451-f225-4542-9296-0e1df5d254df')))));
-        const value = _IWwwFormUrlDecoderRuntimeClassFactoryCache[prop];
-        return typeof value === 'function' ? value.bind(_IWwwFormUrlDecoderRuntimeClassFactoryCache) : value;
-    }
-});
+        .addMethod("CreateWwwFormUrlDecoder", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.runtimeClass('Windows.Foundation.WwwFormUrlDecoder', DynWinRtType.interface(WinGuid.parse('d45a0451-f225-4542-9296-0e1df5d254df'))))));
+const _mIWwwFormUrlDecoderRuntimeClassFactory = (s) => (_IWwwFormUrlDecoderRuntimeClassFactoryM ??= [])[s] ??= (__get_bindMethodHandle())(_getIWwwFormUrlDecoderRuntimeClassFactory().method(s), DynWinRtValue);
 
-let _IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635Cache;
-const _IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635 = new Proxy({}, {
-    get(_target, prop) {
-        _IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635Cache ??= DynWinRtType.registerInterface(
+let _IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635, _IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635M;
+const _getIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635 = () => (_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635 ??= DynWinRtType.registerInterface(
         "IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635", IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635)
         .addMethod("GetAt", new DynWinRtMethodSig().addIn(DynWinRtType.u32()).addOut(DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))))
         .addMethod("get_Size", new DynWinRtMethodSig().addOut(DynWinRtType.u32()))
         .addMethod("IndexOf", new DynWinRtMethodSig().addIn(DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))).addOut(DynWinRtType.u32()).addOut(DynWinRtType.boolType()))
-        .addMethod("GetMany", new DynWinRtMethodSig().addIn(DynWinRtType.u32()).addOutFill(DynWinRtType.arrayType(DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d')))).addOut(DynWinRtType.u32()));
-        const value = _IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635Cache[prop];
-        return typeof value === 'function' ? value.bind(_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635Cache) : value;
-    }
-});
+        .addMethod("GetMany", new DynWinRtMethodSig().addIn(DynWinRtType.u32()).addOutFill(DynWinRtType.arrayType(DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d')))).addOut(DynWinRtType.u32())));
+const _mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635 = (s) => (_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635M ??= [])[s] ??= (__get_bindMethodHandle())(_getIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635().method(s), DynWinRtValue);
 
-let _IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdbCache;
-const _IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb = new Proxy({}, {
-    get(_target, prop) {
-        _IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdbCache ??= DynWinRtType.registerInterface(
+let _IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb, _IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdbM;
+const _getIIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb = () => (_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb ??= DynWinRtType.registerInterface(
         "IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb", IID_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb)
-        .addMethod("First", new DynWinRtMethodSig().addOut(DynWinRtType.parameterized(WinGuid.parse('6a79e863-4300-459a-9966-cbb660963ee1'), [DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))])));
-        const value = _IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdbCache[prop];
-        return typeof value === 'function' ? value.bind(_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdbCache) : value;
-    }
-});
+        .addMethod("First", new DynWinRtMethodSig().addOut(DynWinRtType.parameterized(WinGuid.parse('6a79e863-4300-459a-9966-cbb660963ee1'), [DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))]))));
+const _mIIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb = (s) => (_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdbM ??= [])[s] ??= (__get_bindMethodHandle())(_getIIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb().method(s), DynWinRtValue);
 
 class WwwFormUrlDecoder {
     _obj;
@@ -81,14 +62,11 @@ class WwwFormUrlDecoder {
         }
         throw new TypeError('No matching constructor for WwwFormUrlDecoder.');
     }
-    static _fromNative(obj) {
-        return Object.assign(Object.create(WwwFormUrlDecoder.prototype), { _obj: (__get_castProjectedValueOwned())(obj, IID_IWwwFormUrlDecoderRuntimeClass, 'WwwFormUrlDecoder') });
-    }
-    static _fromNativeBorrowed(obj) {
-        return Object.assign(Object.create(WwwFormUrlDecoder.prototype), { _obj: (__get_castProjectedValueBorrowed())(obj, IID_IWwwFormUrlDecoderRuntimeClass, 'WwwFormUrlDecoder') });
-    }
+    static _fromNative(obj) { const _v = (__get_castProjectedValueOwned())(obj, IID_IWwwFormUrlDecoderRuntimeClass, 'WwwFormUrlDecoder'), _o = Object.create(WwwFormUrlDecoder.prototype); _o._obj = _v; return _o; }
+    static _fromNativeExact(obj) { const _v = (__get_trackProjectedValue())(obj, 'WwwFormUrlDecoder'), _o = Object.create(WwwFormUrlDecoder.prototype); _o._obj = _v; return _o; }
+    static _fromNativeBorrowed(obj) { const _v = (__get_castProjectedValueBorrowed())(obj, IID_IWwwFormUrlDecoderRuntimeClass, 'WwwFormUrlDecoder'), _o = Object.create(WwwFormUrlDecoder.prototype); _o._obj = _v; return _o; }
     static createWwwFormUrlDecoder(query) {
-        return WwwFormUrlDecoder._fromNative(_IWwwFormUrlDecoderRuntimeClassFactory.method(6).invoke(WwwFormUrlDecoder.f_IWwwFormUrlDecoderRuntimeClassFactory(), [DynWinRtValue.hstring(query)]));
+        return WwwFormUrlDecoder._fromNativeExact(_mIWwwFormUrlDecoderRuntimeClassFactory(6).invokeHstring(WwwFormUrlDecoder.f_IWwwFormUrlDecoderRuntimeClassFactory(), query));
     }
     /**
      * Cast a raw WinRT object or projected wrapper to this runtime class (borrows the input).
@@ -97,17 +75,17 @@ class WwwFormUrlDecoder {
         return WwwFormUrlDecoder._fromNativeBorrowed(obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj);
     }
     getFirstValueByName(name) {
-        return _IWwwFormUrlDecoderRuntimeClass.method(6).invoke(this._obj, [DynWinRtValue.hstring(name)]).toString();
+        return _mIWwwFormUrlDecoderRuntimeClass(6).invokeHstringToString(this._obj, name);
     }
     as(InterfaceClass) { return InterfaceClass.from(this._obj); }
     getAt(index) {
-        return (__get_withTemporaryCast())(this._obj, IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635, __target => ((v) => v.isNull() ? null : new (__get_IWwwFormUrlDecoderEntry())(v))(_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635.method(6).invoke(__target, [DynWinRtValue.u32(index)])));
+        return (__get_withTemporaryCast())(this._obj, IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635, __target => ((v) => v.isNull() ? null : new (__get_IWwwFormUrlDecoderEntry())(v))(_mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635(6).invokeU32(__target, index)));
     }
     get size() {
-        return (__get_withTemporaryCast())(this._obj, IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635, __target => _IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635.method(7).invoke(__target, []).toNumber());
+        return _mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635(7).getU32OnIid(this._obj, IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635);
     }
     getMany(startIndex, items) {
-        return (__get_withTemporaryCast())(this._obj, IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635, __target => (() => { const _r = _IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635.method(9).invokeAll(__target, [DynWinRtValue.u32(startIndex), (Array.isArray(items) ? DynWinRtArray.fromObjectValues(items.map(_i => (_i == null ? DynWinRtValue.nullValue() : _unwrap(_i))), DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))).toValue() : _unwrap(items))]); return _r[0].asArray().toValues().map(v => v.isNull() ? null : new (__get_IWwwFormUrlDecoderEntry())(v)).slice(0, _r[1].toNumber()); })());
+        return (__get_withTemporaryCast())(this._obj, IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635, __target => (() => { const _r = _mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635(9).invokeAll(__target, [DynWinRtValue.u32(startIndex), (Array.isArray(items) ? DynWinRtArray.fromObjectValues(items.map(_i => (_i == null ? DynWinRtValue.nullValue() : _unwrap(_i))), DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))).toValue() : _unwrap(items))]); return _r[0].asArray().toValues().map(v => v.isNull() ? null : new (__get_IWwwFormUrlDecoderEntry())(v)).slice(0, _r[1].toNumber()); })());
     }
     /** Alias for {@link size}; matches Array.length / TypedArray.length. */
     get length() { return this.size; }
@@ -133,10 +111,10 @@ class WwwFormUrlDecoder {
      * Return the index of `value`, or -1 if not found.
      */
     indexOf(value) {
-        return (__get_withTemporaryCast())(this._obj, IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635, __target => (() => { const _r = _IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635.method(8).invokeAll(__target, [(value == null ? DynWinRtValue.nullValue() : _unwrap(value))]); return _r[1].toBool() ? _r[0].toNumber() : -1; })());
+        return (__get_withTemporaryCast())(this._obj, IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635, __target => (() => { const _r = _mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635(8).invokeAll(__target, [(value == null ? DynWinRtValue.nullValue() : _unwrap(value))]); return _r[1].toBool() ? _r[0].toNumber() : -1; })());
     }
     first() {
-        return (__get_withTemporaryCast())(this._obj, IID_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb, __target => ((v) => v.isNull() ? null : (__get_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce())._fromOwned(v))(_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb.method(6).invoke(__target, [])));
+        return ((v) => v.isNull() ? null : (__get_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce())._fromOwned(v))(_mIIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb(6).getObjOnIid(this._obj, IID_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb));
     }
 }
 
@@ -149,23 +127,21 @@ class IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635 {
 
     static from(obj) {
         const _src = obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj;
-        return Object.assign(Object.create(IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635.prototype), { _obj: (__get_castProjectedValueBorrowed())(_src, IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635, 'IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635') });
+        const _v = (__get_castProjectedValueBorrowed())(_src, IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635, 'IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635'), _o = Object.create(IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635.prototype); _o._obj = _v; return _o;
     }
 
-    static _fromNativeBorrowed(obj) {
-        return IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635.from(obj);
-    }
+    static _fromNativeBorrowed(obj) { return IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635.from(obj); }
 
     getAt(index) {
-        return ((v) => v.isNull() ? null : new (__get_IWwwFormUrlDecoderEntry())(v))(_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635.method(6).invoke(this._obj, [DynWinRtValue.u32(index)]));
+        return ((v) => v.isNull() ? null : new (__get_IWwwFormUrlDecoderEntry())(v))(_mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635(6).invokeU32(this._obj, index));
     }
 
     get size() {
-        return _IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635.method(7).invoke(this._obj, []).toNumber();
+        return _mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635(7).getU32(this._obj);
     }
 
     getMany(startIndex, items) {
-        return (() => { const _r = _IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635.method(9).invokeAll(this._obj, [DynWinRtValue.u32(startIndex), (Array.isArray(items) ? DynWinRtArray.fromObjectValues(items.map(_i => (_i == null ? DynWinRtValue.nullValue() : _unwrap(_i))), DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))).toValue() : _unwrap(items))]); return _r[0].asArray().toValues().map(v => v.isNull() ? null : new (__get_IWwwFormUrlDecoderEntry())(v)).slice(0, _r[1].toNumber()); })();
+        return (() => { const _r = _mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635(9).invokeAll(this._obj, [DynWinRtValue.u32(startIndex), (Array.isArray(items) ? DynWinRtArray.fromObjectValues(items.map(_i => (_i == null ? DynWinRtValue.nullValue() : _unwrap(_i))), DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))).toValue() : _unwrap(items))]); return _r[0].asArray().toValues().map(v => v.isNull() ? null : new (__get_IWwwFormUrlDecoderEntry())(v)).slice(0, _r[1].toNumber()); })();
     }
 
     /** Alias for {@link size}; matches Array.length / TypedArray.length. */
@@ -196,7 +172,7 @@ class IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635 {
      * Return the index of `value`, or -1 if not found.
      */
     indexOf(value) {
-        return (() => { const _r = _IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635.method(8).invokeAll(this._obj, [(value == null ? DynWinRtValue.nullValue() : _unwrap(value))]); return _r[1].toBool() ? _r[0].toNumber() : -1; })();
+        return (() => { const _r = _mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635(8).invokeAll(this._obj, [(value == null ? DynWinRtValue.nullValue() : _unwrap(value))]); return _r[1].toBool() ? _r[0].toNumber() : -1; })();
     }
 }
 
@@ -209,15 +185,13 @@ class IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb {
 
     static from(obj) {
         const _src = obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj;
-        return Object.assign(Object.create(IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb.prototype), { _obj: (__get_castProjectedValueBorrowed())(_src, IID_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb, 'IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb') });
+        const _v = (__get_castProjectedValueBorrowed())(_src, IID_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb, 'IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb'), _o = Object.create(IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb.prototype); _o._obj = _v; return _o;
     }
 
-    static _fromNativeBorrowed(obj) {
-        return IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb.from(obj);
-    }
+    static _fromNativeBorrowed(obj) { return IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb.from(obj); }
 
     first() {
-        return ((v) => v.isNull() ? null : (__get_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce())._fromOwned(v))(_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb.method(6).invoke(this._obj, []));
+        return ((v) => v.isNull() ? null : (__get_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce())._fromOwned(v))(_mIIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb(6).getObj(this._obj));
     }
 
     [Symbol.iterator]() { return this.first(); }

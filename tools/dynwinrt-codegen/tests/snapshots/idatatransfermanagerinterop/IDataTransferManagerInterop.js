@@ -5,7 +5,7 @@ const { _claimOwnedOrCast, _fromNativeCast, _registerComClass, _createLazyInterf
 const IID_IDataTransferManagerInterop = WinGuid.parse('3a3dcd6c-3eab-43dc-bcde-45671ce800c8');
 const IID_DataTransferManager_default = WinGuid.parse('a5caee9b-8708-49d1-8d36-67d25a8da00c');
 
-const [, _IDataTransferManagerInterop] = _createLazyInterface(() => DynCom.registerIUnknownInterface('Windows.Win32.UI.Shell.IDataTransferManagerInterop', IID_IDataTransferManagerInterop)
+const [, _mIDataTransferManagerInterop] = _createLazyInterface(() => DynCom.registerIUnknownInterface('Windows.Win32.UI.Shell.IDataTransferManagerInterop', IID_IDataTransferManagerInterop)
         .addMethodAt(3, 'GetForWindow', new DynComMethodSig().addIn(DynCom.pointerType()).addIn(DynCom.pointerType()).addOut(DynCom.ownedComPointerType()))
         .addMethodAt(4, 'ShowShareUIForWindow', new DynComMethodSig().addIn(DynCom.pointerType())));
 
@@ -31,13 +31,13 @@ class IDataTransferManagerInterop {
         }
     }
     getForWindow(appWindow) {
-        const _raw = _IDataTransferManagerInterop.method(3).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(appWindow)), DynCom.iidPointer(IID_DataTransferManager_default)]);
+        const _raw = _mIDataTransferManagerInterop(3).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(appWindow)), DynCom.iidPointer(IID_DataTransferManager_default)]);
         const _out = DynCom.adoptComPointer(_raw, IID_DataTransferManager_default);
         return _out;
     }
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-idatatransfermanagerinterop-showshareuiforwindow} */
     showShareUIForWindow(appWindow) {
-        _IDataTransferManagerInterop.method(4).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(appWindow))]);
+        _mIDataTransferManagerInterop(4).invoke(this._obj, [DynCom.pointer(DynCom.handleValue(appWindow))]);
     }
 }
 _registerComClass(IDataTransferManagerInterop, IID_IDataTransferManagerInterop);
