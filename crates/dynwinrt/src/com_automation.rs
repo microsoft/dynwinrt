@@ -721,6 +721,11 @@ impl VariantCopyValue {
     pub(crate) fn as_ref(&self) -> &VARIANT {
         &self.raw
     }
+
+    pub(crate) fn into_raw(self) -> VARIANT {
+        let this = ManuallyDrop::new(self);
+        unsafe { std::ptr::read(&this.raw) }
+    }
 }
 
 impl Drop for VariantCopyValue {
@@ -795,6 +800,21 @@ pub(crate) unsafe fn take_variant_slot(
     let raw = unsafe { slot.cast::<VARIANT>().read() };
     unsafe { slot.cast::<VARIANT>().write(VariantInit()) };
     unsafe { VariantValue::from_owned_raw(raw) }
+}
+
+pub(crate) unsafe fn copy_variant_slot(
+    slot: *const std::ffi::c_void,
+) -> result::Result<VariantValue> {
+    if slot.is_null() {
+        return Err(invalid_argument("VARIANT pointer cannot be null"));
+    }
+    unsafe { validate_variant_slot(slot)? };
+    let mut copy = unsafe { VariantInit() };
+    if let Err(error) = unsafe { VariantCopy(&mut copy, slot.cast::<VARIANT>()) } {
+        let _ = unsafe { VariantClear(&mut copy) };
+        return Err(windows_error(error));
+    }
+    unsafe { VariantValue::from_owned_raw(copy) }
 }
 
 fn validate_raw_variant(raw: &VARIANT) -> result::Result<()> {
