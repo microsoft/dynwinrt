@@ -4,15 +4,16 @@
 #
 # E2E test orchestrator: build, generate, run language-specific runners, collect results.
 # Test logic lives in runners/py_runner.py, runners/ts_runner.ts, runners/com/*.mjs,
-# and runners/implementation_{py.py,js.mjs}.
+# runners/com_py/*.py, and runners/implementation_{py.py,js.mjs}.
 #
 # Usage:
 #   .\tests\e2e\e2e_test.ps1                    # Full (build + generate + test)
 #   .\tests\e2e\e2e_test.ps1 -SkipBuild         # Skip build step
 #   .\tests\e2e\e2e_test.ps1 -SkipBuild -Codegen C:\artifacts\dynwinrt-codegen.exe
-#   .\tests\e2e\e2e_test.ps1 -Lang py           # Python only
-#   .\tests\e2e\e2e_test.ps1 -Lang ts           # TypeScript only
-#   .\tests\e2e\e2e_test.ps1 -Lang com          # Classic COM only
+#   .\tests\e2e\e2e_test.ps1 -Lang py           # Python WinRT only
+#   .\tests\e2e\e2e_test.ps1 -Lang ts           # TypeScript WinRT only
+#   .\tests\e2e\e2e_test.ps1 -Lang com          # Classic COM (JS) only
+#   .\tests\e2e\e2e_test.ps1 -Lang com-py       # Classic COM (Python) only
 #   .\tests\e2e\e2e_test.ps1 -Lang win32        # Contract-driven flat Win32 slice
 #   .\tests\e2e\e2e_test.ps1 -SkipBuild -Suite implementations -Lang py,ts -KeepGenerated
 #   .\tests\e2e\e2e_test.ps1 -SkipBuild -Suite standard  # Existing WinRT/COM cases only
@@ -27,8 +28,8 @@ param(
     [string]$Python,
     [ValidateSet("all", "standard", "implementations")]
     [string]$Suite = "all",
-    [ValidateSet("py", "ts", "com", "win32")]
-    [string[]]$Lang = @("py", "ts", "com", "win32")
+    [ValidateSet("py", "ts", "com", "com-py", "win32")]
+    [string[]]$Lang = @("py", "ts", "com", "com-py", "win32")
 )
 
 $ErrorActionPreference = "Stop"
@@ -56,6 +57,8 @@ $comStreamDir = Join-Path $comBindingsDir "stream"
 $comAutomationDir = Join-Path $comBindingsDir "automation"
 $comInfrastructureDir = Join-Path $comBindingsDir "infrastructure"
 $comSmtcDir = Join-Path $comBindingsDir "smtc"
+$comPyBindingsDir = Join-Path $e2eDir "com_py"
+$comPyWinrtDir = Join-Path $e2eDir "com_py_winrt"
 $win32BindingsDir = Join-Path $e2eDir "win32"
 [string[]]$cargoProfileArgs = @(
     if ($CargoProfile -eq "release") {
@@ -81,7 +84,15 @@ Write-Host "=== dynwinrt E2E Test ===" -ForegroundColor Cyan
 # --------------------------------------------------------------------------
 $venvPython = Join-Path $root "bindings\py\.venv\Scripts\python.exe"
 $pythonExe = if ($Python) {
+    if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
+        throw "Configured -Python does not exist: $Python"
+    }
     (Resolve-Path -LiteralPath $Python).Path
+} elseif ($env:DYNWINRT_TEST_PYTHON) {
+    if (-not (Test-Path -LiteralPath $env:DYNWINRT_TEST_PYTHON -PathType Leaf)) {
+        throw "Configured DYNWINRT_TEST_PYTHON does not exist: $($env:DYNWINRT_TEST_PYTHON)"
+    }
+    (Resolve-Path -LiteralPath $env:DYNWINRT_TEST_PYTHON).Path
 } elseif (Test-Path -LiteralPath $venvPython -PathType Leaf) {
     (Resolve-Path -LiteralPath $venvPython).Path
 } else {
@@ -90,9 +101,9 @@ $pythonExe = if ($Python) {
 $hasPython = [bool]$pythonExe
 $hasNode = [bool](Get-Command node -ErrorAction SilentlyContinue)
 
-if ("py" -in $Lang -and -not $hasPython) {
-    Write-Host "  SKIP Python (not installed)" -ForegroundColor DarkYellow
-    $Lang = $Lang | Where-Object { $_ -ne "py" }
+if (("py" -in $Lang -or "com-py" -in $Lang) -and -not $hasPython) {
+    Write-Host "  SKIP Python E2E (not installed)" -ForegroundColor DarkYellow
+    $Lang = @($Lang | Where-Object { $_ -notin @("py", "com-py") })
 }
 if (("ts" -in $Lang -or "com" -in $Lang -or "win32" -in $Lang) -and -not $hasNode) {
     Write-Host "  SKIP JavaScript E2E (Node.js not installed)" -ForegroundColor DarkYellow
@@ -100,25 +111,44 @@ if (("ts" -in $Lang -or "com" -in $Lang -or "win32" -in $Lang) -and -not $hasNod
 }
 
 function Find-Win32Winmd {
-    if ($env:DYNWINRT_WIN32_WINMD -and (Test-Path $env:DYNWINRT_WIN32_WINMD)) {
+    if ($env:DYNWINRT_WIN32_WINMD) {
+        if (-not (Test-Path -LiteralPath $env:DYNWINRT_WIN32_WINMD -PathType Leaf)) {
+            throw "Configured DYNWINRT_WIN32_WINMD does not exist: $($env:DYNWINRT_WIN32_WINMD)"
+        }
         return (Resolve-Path -LiteralPath $env:DYNWINRT_WIN32_WINMD).Path
     }
 
-    $packageRoot = Join-Path $env:USERPROFILE ".nuget\packages\microsoft.windows.sdk.win32metadata"
-    if (Test-Path $packageRoot) {
-        $candidate = Get-ChildItem $packageRoot -Filter Windows.Win32.winmd -File -Recurse |
-            Sort-Object LastWriteTime -Descending |
-            Select-Object -First 1
-        if ($candidate) { return $candidate.FullName }
+    if ($env:USERPROFILE) {
+        $nugetRoot = Join-Path $env:USERPROFILE ".nuget\packages"
+        if (Test-Path -LiteralPath $nugetRoot -PathType Container) {
+            $candidate = Get-ChildItem -LiteralPath $nugetRoot -Directory -Filter "microsoft.windows.sdk.win32metadata*" -ErrorAction SilentlyContinue |
+                ForEach-Object {
+                    Get-ChildItem -LiteralPath $_.FullName -Filter "Windows.Win32.winmd" -File -Recurse -ErrorAction SilentlyContinue
+                } |
+                Sort-Object LastWriteTime -Descending |
+                Select-Object -First 1
+            if ($candidate) { return $candidate.FullName }
+        }
     }
-
-    $legacyPath = "C:\s\win32metadata\Windows.Win32.winmd"
-    if (Test-Path $legacyPath) { return $legacyPath }
     return $null
 }
 
+$windowsWinmd = $null
+if ($env:DYNWINRT_WINDOWS_WINMD) {
+    if (-not (Test-Path -LiteralPath $env:DYNWINRT_WINDOWS_WINMD -PathType Leaf)) {
+        throw "Configured DYNWINRT_WINDOWS_WINMD does not exist: $($env:DYNWINRT_WINDOWS_WINMD)"
+    }
+    $windowsWinmd = (Resolve-Path -LiteralPath $env:DYNWINRT_WINDOWS_WINMD).Path
+}
+[string[]]$windowsWinmdArgs = @(
+    if ($windowsWinmd) {
+        "--winmd"
+        $windowsWinmd
+    }
+)
+
 $win32Winmd = $null
-if ("com" -in $Lang -or "win32" -in $Lang) {
+if ("com" -in $Lang -or "com-py" -in $Lang -or "win32" -in $Lang) {
     $win32Winmd = Find-Win32Winmd
     if (-not $win32Winmd) {
         if ($langWasExplicit -or $env:DYNWINRT_REQUIRE_WIN32_METADATA -eq "1") {
@@ -126,7 +156,7 @@ if ("com" -in $Lang -or "win32" -in $Lang) {
             exit 1
         }
         Write-Host "  SKIP Classic COM and flat Win32 (Windows.Win32.winmd not found)" -ForegroundColor DarkYellow
-        $Lang = @($Lang | Where-Object { $_ -notin @("com", "win32") })
+        $Lang = @($Lang | Where-Object { $_ -notin @("com", "com-py", "win32") })
     } else {
         $env:DYNWINRT_WIN32_WINMD = $win32Winmd
         Write-Host "  Win32 metadata: $win32Winmd"
@@ -135,8 +165,16 @@ if ("com" -in $Lang -or "win32" -in $Lang) {
 
 if ($Lang.Count -eq 0) { Write-Error "No languages available"; exit 1 }
 
-function Invoke-NodeRunner([string]$runnerPath, [string[]]$runnerArguments = @(), [int]$timeoutSeconds = 180) {
-    $start = [System.Diagnostics.ProcessStartInfo]::new((Get-Command node).Source)
+if ("py" -in $Lang -or "com-py" -in $Lang) {
+    $pyrightPreflight = Resolve-PyrightExecutable
+    if (-not $pyrightPreflight.Ok) {
+        Write-Error $pyrightPreflight.Error
+        exit 1
+    }
+}
+
+function Invoke-ProcessRunner([string]$executable, [string]$runnerPath, [string[]]$runnerArguments = @(), [int]$timeoutSeconds = 180) {
+    $start = [System.Diagnostics.ProcessStartInfo]::new($executable)
     $start.UseShellExecute = $false
     $start.ArgumentList.Add($runnerPath)
     foreach ($argument in $runnerArguments) { $start.ArgumentList.Add($argument) }
@@ -154,6 +192,14 @@ function Invoke-NodeRunner([string]$runnerPath, [string[]]$runnerArguments = @()
     }
 }
 
+function Invoke-NodeRunner([string]$runnerPath, [string[]]$runnerArguments = @(), [int]$timeoutSeconds = 180) {
+    return Invoke-ProcessRunner (Get-Command node).Source $runnerPath $runnerArguments $timeoutSeconds
+}
+
+function Invoke-PythonRunner([string]$runnerPath, [string[]]$runnerArguments = @(), [int]$timeoutSeconds = 180) {
+    return Invoke-ProcessRunner $pythonExe $runnerPath $runnerArguments $timeoutSeconds
+}
+
 # --------------------------------------------------------------------------
 # Build (optional)
 # --------------------------------------------------------------------------
@@ -165,9 +211,9 @@ if (-not $SkipBuild) {
         if ($LASTEXITCODE -ne 0) { Write-Error "dynwinrt-codegen build failed"; exit 1 }
     }
 
-    if ("py" -in $Lang) {
+    if ("py" -in $Lang -or "com-py" -in $Lang) {
         Push-Location (Join-Path $root "bindings\py")
-        if (-not $Python) {
+        if (-not $Python -and -not $env:DYNWINRT_TEST_PYTHON) {
             $venvPython = Join-Path (Get-Location) ".venv\Scripts\python.exe"
             if (-not (Test-Path $venvPython)) {
                 & $pythonExe -m venv .venv
@@ -258,6 +304,7 @@ function Generate($lang, $outDir) {
         $classes = ($byNs[$ns] | Select-Object -Unique) -join ","
         Write-Host "  $lang`: $ns [$classes]"
         & $codegenCommand @codegenArguments generate `
+            @windowsWinmdArgs `
             --namespace $ns `
             --class-name $classes `
             --lang $codegenLang `
@@ -357,11 +404,51 @@ if ("com" -in $Lang) {
     if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM callback generation failed"; exit 1 }
 
     & $codegenCommand @codegenArguments generate `
+        @windowsWinmdArgs `
         --namespace Windows.Media `
         --class-name SystemMediaTransportControls `
         --output $comSmtcDir `
         --import-name $winrtRuntimeImport
     if ($LASTEXITCODE -ne 0) { Write-Error "SMTC WinRT generation failed"; exit 1 }
+}
+
+if ("com-py" -in $Lang) {
+    Write-Host "`n--- Generate (Classic COM Python) ---" -ForegroundColor Yellow
+    $comPyClasses = @(
+        "Windows.Win32.UI.Shell.TaskbarList",
+        "Windows.Win32.UI.Shell.IShellLinkW",
+        "Windows.Win32.UI.Shell.IDataTransferManagerInterop",
+        "Windows.Win32.UI.Shell.IInitializeWithWindow",
+        "Windows.Win32.UI.Shell.FileOperation",
+        "Windows.Win32.UI.Shell.FileOpenDialog",
+        "Windows.Win32.System.Com.IPersistFile",
+        "Windows.Win32.System.Com.ISequentialStream",
+        "Windows.Win32.System.Com.IStream",
+        "Windows.Win32.System.Com.IDispatch",
+        "Windows.Win32.System.Com.IDataObject",
+        "Windows.Win32.System.Com.IMalloc",
+        "Windows.Win32.System.Com.IClassFactory",
+        "Windows.Win32.System.Com.IErrorInfo",
+        "Windows.Win32.System.Com.IEnumString",
+        "Windows.Win32.UI.Shell.PropertiesSystem.IPropertyStore",
+        "Windows.Win32.System.WinRT.ISystemMediaTransportControlsInterop",
+        "Windows.Win32.Graphics.Imaging.IWICImagingFactory",
+        "Windows.Win32.Graphics.Imaging.IWICBitmap",
+        "Windows.Win32.System.Ole.ICreateErrorInfo"
+    )
+    & $codegenCommand @codegenArguments generate `
+        --winmd $win32Winmd `
+        --class-name ($comPyClasses -join ",") `
+        --lang py `
+        --output $comPyBindingsDir
+    if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM Python generation failed"; exit 1 }
+
+    & $codegenCommand @codegenArguments generate `
+        @windowsWinmdArgs `
+        --class-name "Windows.Media.SystemMediaTransportControls,Windows.Storage.Pickers.FileOpenPicker" `
+        --lang py `
+        --output $comPyWinrtDir
+    if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM Python WinRT interop generation failed"; exit 1 }
 }
 
 # --------------------------------------------------------------------------
@@ -491,6 +578,55 @@ if ("com" -in $Lang) {
         language = "com"
         passed = $comPassed
         total = $comRunners.Count
+    }
+}
+
+if ("com-py" -in $Lang) {
+    Write-Host "`n--- Generated Python Classic COM name check ---" -ForegroundColor Yellow
+    & $pythonExe (Join-Path $PSScriptRoot "check_generated_python.py") (Join-Path $comPyBindingsDir "com")
+    if ($LASTEXITCODE -ne 0) { Write-Error "Generated Python Classic COM name check failed"; exit 1 }
+
+    Write-Host "`n--- Python Classic COM static type check ---" -ForegroundColor Yellow
+    $comPyTypecheck = Invoke-StrictPythonComTypecheck `
+        -PythonExe $pythonExe `
+        -GeneratedComRoot $comPyBindingsDir `
+        -ConsumerFile (Join-Path $PSScriptRoot "typecheck\python_com_generated_api.py") `
+        -WorkingDir $e2eDir
+    if (-not $comPyTypecheck.Ok) { Write-Error $comPyTypecheck.Error; exit 1 }
+
+    Write-Host "`n--- Classic COM Python E2E ---" -ForegroundColor Yellow
+    $comPyRunners = @(
+        "taskbarlist.py",
+        "shell_link_persist.py",
+        "property_store.py",
+        "stream.py",
+        "automation_dispatch.py",
+        "data_object.py",
+        "wic_imaging_factory.py",
+        "shell_dialogs.py",
+        "com_infrastructure.py",
+        "winrt_interop.py"
+    )
+    $comPyPassed = 0
+    $comPyFailed = 0
+    foreach ($runner in $comPyRunners) {
+        Write-Host "  $runner"
+        $runnerArgs = @("--generated", $comPyBindingsDir)
+        if ($runner -eq "winrt_interop.py") {
+            $runnerArgs += @("--winrt-generated", $comPyWinrtDir)
+        }
+        $runnerExitCode = Invoke-PythonRunner (Join-Path $runnersDir "com_py\$runner") -runnerArguments $runnerArgs
+        if ($runnerExitCode -eq 0) {
+            $comPyPassed++
+        } else {
+            $comPyFailed++
+        }
+    }
+    if ($comPyFailed -eq 0) { $totalPass++ } else { $totalFail++ }
+    $allResults += [pscustomobject]@{
+        language = "com-py"
+        passed = $comPyPassed
+        total = $comPyRunners.Count
     }
 }
 
