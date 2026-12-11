@@ -196,9 +196,53 @@ pub(super) fn convert_to_cjs_with_lazy(
         }
     }
 
-    // Track every lazy symbol across every sibling so the body rewrite pass
-    // knows what identifiers to rewrap.
-    let mut all_lazy_symbols: std::collections::HashSet<String> = std::collections::HashSet::new();
+    fn alloc_cjs_ident(reserved: &mut std::collections::HashSet<String>, base: String) -> String {
+        if !reserved.contains(&base) {
+            reserved.insert(base.clone());
+            return base;
+        }
+        let mut suffix = 1usize;
+        loop {
+            let candidate = format!("{base}{suffix}");
+            if !reserved.contains(&candidate) {
+                reserved.insert(candidate.clone());
+                return candidate;
+            }
+            suffix += 1;
+        }
+    }
+
+    // Seed the reserved-identifier set with every top-level / body identifier,
+    // export, ref marker, and runtime/sibling import so no emitted CJS helper
+    // (`__lg`, `__m_*`, `__load_*`, `__get_*`) can ever collide with a user symbol.
+    let mut reserved_idents: std::collections::HashSet<String> = bare_idents
+        .iter()
+        .copied()
+        .chain(marked_refs.iter().copied())
+        .map(str::to_string)
+        .collect();
+    for name in &exported_names {
+        reserved_idents.insert(name.clone());
+    }
+    for (symbols, _) in &runtime_imports {
+        for spec in symbols {
+            let (exported, local) = parse_import_specifier(spec);
+            reserved_idents.insert(exported.to_string());
+            reserved_idents.insert(local.to_string());
+        }
+    }
+    for symbols in sibling_symbols.values() {
+        for spec in symbols {
+            let (exported, local) = parse_import_specifier(spec);
+            reserved_idents.insert(exported.to_string());
+            reserved_idents.insert(local.to_string());
+        }
+    }
+
+    // Track every lazy local symbol -> allocated CJS getter identifier so
+    // `resolve_ref_markers_with_getters` rewrites markers to the exact getter.
+    let mut lazy_getters: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     let mut single_lazy_modules: Vec<(&str, &str, &str)> = Vec::new();
     let mut multi_lazy_blocks: Vec<(&str, String, Vec<(&str, &str)>)> = Vec::new();
 
@@ -273,84 +317,50 @@ pub(super) fn convert_to_cjs_with_lazy(
             if lazy.len() == 1 && !transformed_body.contains(&load_ident) {
                 let (exported, local) = lazy[0];
                 single_lazy_modules.push((module.as_str(), exported, local));
-                all_lazy_symbols.insert(local.to_string());
             } else {
-                for &(_, local) in &lazy {
-                    all_lazy_symbols.insert(local.to_string());
-                }
                 multi_lazy_blocks.push((module.as_str(), var_name, lazy));
             }
         }
     }
 
     if single_lazy_modules.len() >= 2 {
-        let mut reserved_idents: std::collections::HashSet<String> = bare_idents
-            .iter()
-            .copied()
-            .chain(marked_refs.iter().copied())
-            .map(str::to_string)
-            .collect();
-        for name in &exported_names {
-            reserved_idents.insert(name.clone());
-        }
-        for (symbols, _) in &runtime_imports {
-            for spec in symbols {
-                let (exported, local) = parse_import_specifier(spec);
-                reserved_idents.insert(exported.to_string());
-                reserved_idents.insert(local.to_string());
-            }
-        }
-        for (module, symbols) in &sibling_symbols {
-            let var_name = sanitize_ident(module);
-            reserved_idents.insert(format!("__m_{var_name}"));
-            reserved_idents.insert(format!("__load_{var_name}"));
-            for spec in symbols {
-                let (exported, local) = parse_import_specifier(spec);
-                reserved_idents.insert(exported.to_string());
-                reserved_idents.insert(local.to_string());
-                reserved_idents.insert(format!("__get_{local}"));
-            }
-        }
-        let lg_ident = if !reserved_idents.contains("__lg") {
-            "__lg".to_string()
-        } else {
-            let mut suffix = 1usize;
-            loop {
-                let candidate = format!("__lg{suffix}");
-                if !reserved_idents.contains(&candidate) {
-                    break candidate;
-                }
-                suffix += 1;
-            }
-        };
+        let lg_ident = alloc_cjs_ident(&mut reserved_idents, "__lg".to_string());
         out.push_str(&format!(
             "const {lg_ident} = (f, k) => {{ let m; return () => (m ??= f())[k]; }};\n"
         ));
         for (module, exported, local) in single_lazy_modules {
+            let getter = alloc_cjs_ident(&mut reserved_idents, format!("__get_{local}"));
             out.push_str(&format!(
-                "const __get_{local} = {lg_ident}(() => require('./{module}.js'), '{exported}');\n"
+                "const {getter} = {lg_ident}(() => require('./{module}.js'), '{exported}');\n"
             ));
+            lazy_getters.insert(local.to_string(), getter);
         }
     } else {
         for (module, exported, local) in single_lazy_modules {
             let var_name = sanitize_ident(module);
+            let cache_ident = alloc_cjs_ident(&mut reserved_idents, format!("__m_{var_name}"));
+            let getter = alloc_cjs_ident(&mut reserved_idents, format!("__get_{local}"));
             out.push_str(&format!(
-                "let __m_{var_name};\nconst __get_{local} = () => (__m_{var_name} ??= require('./{module}.js')).{exported};\n"
+                "let {cache_ident};\nconst {getter} = () => ({cache_ident} ??= require('./{module}.js')).{exported};\n"
             ));
+            lazy_getters.insert(local.to_string(), getter);
         }
     }
     for (module, var_name, lazy) in multi_lazy_blocks {
-        out.push_str(&format!("let __m_{};\n", var_name));
+        let cache_ident = alloc_cjs_ident(&mut reserved_idents, format!("__m_{var_name}"));
+        let load_ident = alloc_cjs_ident(&mut reserved_idents, format!("__load_{var_name}"));
+        out.push_str(&format!("let {cache_ident};\n"));
         out.push_str(&format!(
-            "const __load_{0} = () => (__m_{0} ??= require('./{1}.js'));\n",
-            var_name, module
+            "const {load_ident} = () => ({cache_ident} ??= require('./{module}.js'));\n"
         ));
         for (exported, local) in lazy {
             // Per-symbol getter: returns the *real* value from the loaded
             // sibling module — no Proxy in sight.
+            let getter = alloc_cjs_ident(&mut reserved_idents, format!("__get_{local}"));
             out.push_str(&format!(
-                "const __get_{local} = () => __load_{var_name}().{exported};\n"
+                "const {getter} = () => {load_ident}().{exported};\n"
             ));
+            lazy_getters.insert(local.to_string(), getter);
         }
     }
 
@@ -358,12 +368,9 @@ pub(super) fn convert_to_cjs_with_lazy(
     out.push('\n');
 
     // Resolve `__DWRT_REF__X__` markers embedded in the body by the projection
-    // layer. This is a simple, unambiguous string substitution — no JS
-    // tokenization needed because the marker syntax (`__DWRT_REF__…__`) cannot
-    // legitimately appear in string literals or comments produced by our
-    // codegen. Each marker either turns into `(__get_X())` when X is a lazy
-    // cross-file sibling, or into the bare `X` when X is same-file (self).
-    let rewritten_body = resolve_ref_markers(&transformed_body, &all_lazy_symbols);
+    // layer. Each marker turns into `(<getter>())` when X is a lazy cross-file
+    // sibling, or into the bare `X` when X is same-file (self).
+    let rewritten_body = resolve_ref_markers_with_getters(&transformed_body, &lazy_getters);
     out.push_str(&rewritten_body);
 
     // Trailer — exports.
@@ -630,6 +637,30 @@ export class Host {\n\
             "{cjs}"
         );
     }
+
+    #[test]
+    fn cjs_lazy_getters_and_loaders_avoid_colliding_class_names() {
+        let esm = "\
+import { ev } from './ev.js';\n\
+import { ev as _dwrt_ev, bindMethodHandle } from './lifetime.js';\n\
+export class __get__dwrt_ev {\n\
+  onTick(cb) { return __DWRT_REF___dwrt_ev__.sub(cb); }\n\
+  getEv(v) { return new __DWRT_REF__ev__(v); }\n\
+  bind(m) { return __DWRT_REF__bindMethodHandle__(m); }\n\
+}\n";
+
+        let cjs = convert_to_cjs_with_lazy(esm, &HashSet::new());
+        assert!(
+            !cjs.contains("const __get__dwrt_ev ="),
+            "must not redeclare __get__dwrt_ev:\n{cjs}"
+        );
+        assert!(
+            cjs.contains("const __get__dwrt_ev1 = () => __load_lifetime().ev;"),
+            "{cjs}"
+        );
+        assert!(cjs.contains("(__get__dwrt_ev1()).sub(cb)"), "{cjs}");
+        assert!(cjs.contains("class __get__dwrt_ev {"), "{cjs}");
+    }
 }
 
 /// Parse an ESM named import specifier (`"Foo"` or `"Foo as Bar"`) into
@@ -818,6 +849,20 @@ pub(super) fn resolve_ref_markers(
     body: &str,
     lazy_symbols: &std::collections::HashSet<String>,
 ) -> String {
+    if lazy_symbols.is_empty() {
+        return resolve_ref_markers_with_getters(body, &std::collections::HashMap::new());
+    }
+    let getters: std::collections::HashMap<String, String> = lazy_symbols
+        .iter()
+        .map(|s| (s.clone(), format!("__get_{s}")))
+        .collect();
+    resolve_ref_markers_with_getters(body, &getters)
+}
+
+fn resolve_ref_markers_with_getters(
+    body: &str,
+    lazy_getters: &std::collections::HashMap<String, String>,
+) -> String {
     // Fast path: no markers present.
     if !body.contains(crate::codegen::winrt::javascript::signature::REF_MARKER_PREFIX) {
         return body.to_string();
@@ -860,10 +905,9 @@ pub(super) fn resolve_ref_markers(
             continue;
         }
 
-        if lazy_symbols.contains(name) {
+        if let Some(getter) = lazy_getters.get(name) {
             out.push('(');
-            out.push_str("__get_");
-            out.push_str(name);
+            out.push_str(getter);
             out.push_str("())");
         } else {
             out.push_str(name);

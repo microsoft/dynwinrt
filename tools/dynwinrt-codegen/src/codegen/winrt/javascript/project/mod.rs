@@ -1452,9 +1452,12 @@ pub fn project_class(
     let mut mixin_iface_order: Vec<String> = Vec::new();
     // Track every JS prototype key exported by each candidate shared mixin's
     // `_castProto_<Iface>()` BEFORE flattening skips duplicates, so we never
-    // delegate any key touched by >= 2 mixins (or by an inline member + a mixin)
-    // and thus preserve exact JS `class` last-wins descriptor precedence.
+    // attach a mixin with keys absent from the class's prototype surface and
+    // never delegate any key touched by >= 2 mixins (or by an inline member +
+    // a mixin), preserving exact JS `class` prototype keys and last-wins
+    // descriptor precedence.
     let mut mixin_key_providers: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut mixin_exported_keys: HashMap<String, HashSet<String>> = HashMap::new();
 
     for req_iface in &class.required_interfaces {
         if req_iface.iid.is_empty() {
@@ -1540,6 +1543,9 @@ pub fn project_class(
         interface_aliases.extend(merge_overload_names(&mut ri_members));
 
         if is_shared_mixin {
+            let exported = mixin_exported_keys
+                .entry(req_iface.name.clone())
+                .or_default();
             for member in &ri_members {
                 let in_cast_proto = match member {
                     ProjectedMember::Property(p) => !p.is_static,
@@ -1549,6 +1555,7 @@ pub fn project_class(
                 };
                 if in_cast_proto {
                     for key in member_prototype_keys(member) {
+                        exported.insert(key.clone());
                         mixin_key_providers
                             .entry(key)
                             .or_default()
@@ -1676,14 +1683,36 @@ pub fn project_class(
     }
 
     // Decide which flattened required-interface members can be delegated to
-    // shared `_castProto_<Iface>()` mixins. A candidate member is delegated
-    // ONLY when every JS prototype key it defines has that single mixin as its
-    // sole owner across the class's `members`, inline `required_ifaces`, and
-    // every candidate mixin's exported prototype keys — preserving exact JS
-    // `class` last-wins descriptor precedence whenever two interfaces share a
-    // key (e.g. method `findPeer()` followed by property `get findPeer()`).
+    // shared `_castProto_<Iface>()` mixins:
+    // 1. A candidate mixin is eligible ONLY if every JS prototype key exported
+    //    by `_castProto_<Iface>()` exists on `class Cls`'s actual surviving
+    //    prototype surface (`expected_proto_keys`), so `installInterfaceMixin`
+    //    can never leak undeclared keys (such as `once*`/`off*` from a
+    //    suppressed event) onto `Cls.prototype`.
+    // 2. A candidate member of an eligible mixin is delegated ONLY when every
+    //    JS prototype key it defines has that single mixin as its sole owner
+    //    across `members`, inline `required_ifaces`, and every eligible
+    //    mixin's exported prototype keys — preserving exact JS `class`
+    //    last-wins descriptor precedence whenever two interfaces share a key.
+    let mut expected_proto_keys: HashSet<String> = HashSet::new();
+    for member in &members {
+        for key in member_prototype_keys(member) {
+            expected_proto_keys.insert(key);
+        }
+    }
+    let safe_mixins: HashSet<&str> = mixin_iface_order
+        .iter()
+        .map(String::as_str)
+        .filter(|iface_name| {
+            mixin_exported_keys
+                .get(*iface_name)
+                .is_some_and(|keys| keys.is_subset(&expected_proto_keys))
+        })
+        .collect();
+
     let candidate_owner_by_idx: HashMap<usize, (&str, Option<&str>)> = mixin_member_candidates
         .iter()
+        .filter(|(_, iface_name, _)| safe_mixins.contains(iface_name.as_str()))
         .map(|(idx, iface_name, pre_name)| (*idx, (iface_name.as_str(), pre_name.as_deref())))
         .collect();
     let mut proto_key_owners: HashMap<String, HashSet<Option<&str>>> = HashMap::new();
@@ -1705,13 +1734,18 @@ pub fn project_class(
     for (key, providers) in &mixin_key_providers {
         let entry = proto_key_owners.entry(key.clone()).or_default();
         for iface_name in providers {
-            entry.insert(Some(iface_name.as_str()));
+            if safe_mixins.contains(iface_name.as_str()) {
+                entry.insert(Some(iface_name.as_str()));
+            }
         }
     }
 
     let mut mixin_delegated_members: HashSet<usize> = HashSet::new();
     let mut active_mixins: HashSet<&str> = HashSet::new();
     for (idx, iface_name, pre_name) in &mixin_member_candidates {
+        if !safe_mixins.contains(iface_name.as_str()) {
+            continue;
+        }
         let keys = member_prototype_keys(&members[*idx]);
         let sole_owner = !keys.is_empty()
             && keys.iter().all(|key| {

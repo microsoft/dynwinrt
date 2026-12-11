@@ -1832,3 +1832,386 @@ for (const prop of ['ownId', 'alpha', 'beta', 'gamma', 'delta']) {
         );
     }
 }
+
+#[test]
+fn consumer_class_named_cjs_getter_avoids_duplicate_declaration() {
+    let tmp = support::TempDir::new("bundle-dedup-getter-collision");
+    let winmd = tmp.path().join("GetterCollision.winmd");
+
+    let ns = "Contoso.GetterCollision";
+    let mut file = writer::File::new("GetterCollision");
+    let obj_ref = file.TypeRef("System", "Object");
+    let delegate_ref = file.TypeRef("System", "MulticastDelegate");
+    let iface_flags = TypeAttributes::Public
+        | TypeAttributes::Abstract
+        | TypeAttributes::Interface
+        | TypeAttributes::WindowsRuntime;
+    let method_flags = MethodAttributes::Public
+        | MethodAttributes::Virtual
+        | MethodAttributes::Abstract
+        | MethodAttributes::NewSlot;
+
+    // Sibling class named `ev`
+    let iev = file.TypeDef(ns, "IEvPeer", writer::TypeDefOrRef::default(), iface_flags);
+    add_guid(&mut file, writer::HasAttribute::TypeDef(iev), 0x8301);
+    file.MethodDef(
+        "get_Id",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::I32,
+            types: vec![],
+        },
+        method_flags | MethodAttributes::SpecialName,
+        MethodImplAttributes::default(),
+    );
+    let ev_cls = file.TypeDef(
+        ns,
+        "ev",
+        writer::TypeDefOrRef::TypeRef(obj_ref),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    let ev_def = file.InterfaceImpl(ev_cls, &Type::named(ns, "IEvPeer"));
+    add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(ev_def));
+
+    // WinRT delegate `PulseHandler`
+    let pulse = file.TypeDef(
+        ns,
+        "PulseHandler",
+        writer::TypeDefOrRef::TypeRef(delegate_ref),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    add_guid(&mut file, writer::HasAttribute::TypeDef(pulse), 0x8302);
+    file.MethodDef(
+        ".ctor",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![Type::Object, Type::ISize],
+        },
+        MethodAttributes::Public | MethodAttributes::SpecialName,
+        MethodImplAttributes::default(),
+    );
+    file.Param("object", 1, ParamAttributes::In);
+    file.Param("method", 2, ParamAttributes::In);
+    file.MethodDef(
+        "Invoke",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![Type::I32],
+        },
+        method_flags,
+        MethodImplAttributes::default(),
+    );
+    file.Param("code", 1, ParamAttributes::In);
+
+    // Consumer class named `__get__dwrt_ev` that imports sibling `ev` AND uses an event
+    // (causing `lifetime.js`'s `ev` to alias to `_dwrt_ev`, whose default CJS getter
+    // `__get__dwrt_ev` would collide with `class __get__dwrt_ev` without reservation!)
+    let ic = file.TypeDef(
+        ns,
+        "IGetterConsumer",
+        writer::TypeDefOrRef::default(),
+        iface_flags,
+    );
+    add_guid(&mut file, writer::HasAttribute::TypeDef(ic), 0x8303);
+    file.MethodDef(
+        "GetEv",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::named(ns, "ev"),
+            types: vec![],
+        },
+        method_flags,
+        MethodImplAttributes::default(),
+    );
+    file.MethodDef(
+        "add_Changed",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::I64,
+            types: vec![Type::named(ns, "PulseHandler")],
+        },
+        method_flags | MethodAttributes::SpecialName,
+        MethodImplAttributes::default(),
+    );
+    file.Param("handler", 1, ParamAttributes::In);
+    file.MethodDef(
+        "remove_Changed",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![Type::I64],
+        },
+        method_flags | MethodAttributes::SpecialName,
+        MethodImplAttributes::default(),
+    );
+    file.Param("token", 1, ParamAttributes::In);
+    let c_cls = file.TypeDef(
+        ns,
+        "__get__dwrt_ev",
+        writer::TypeDefOrRef::TypeRef(obj_ref),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    let c_def = file.InterfaceImpl(c_cls, &Type::named(ns, "IGetterConsumer"));
+    add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(c_def));
+
+    fs::write(&winmd, file.into_stream()).unwrap();
+    let out = tmp.path().join("gen_cjs");
+    let run = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(&winmd)
+        .args(["--namespace", ns, "--lang", "js", "--output"])
+        .arg(&out)
+        .output()
+        .expect("run dynwinrt-codegen");
+    assert!(
+        run.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let js_path = out.join("contoso/getter-collision/__get__dwrt_ev.js");
+    let src = fs::read_to_string(&js_path).unwrap();
+    assert!(!src.contains("__DWRT_REF__"), "{src}");
+    assert!(
+        !src.contains("const __get__dwrt_ev ="),
+        "must not redeclare __get__dwrt_ev:\n{src}"
+    );
+    assert!(
+        src.contains("const __get__dwrt_ev1 ="),
+        "expected non-colliding CJS getter __get__dwrt_ev1:\n{src}"
+    );
+
+    let check = Command::new("node")
+        .arg("--check")
+        .arg(&js_path)
+        .output()
+        .expect("run node --check");
+    assert!(
+        check.status.success(),
+        "node --check failed:\n{}\n{src}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    write_mock_runtime(&out, false);
+    let smoke = Command::new("node")
+        .args([
+            "-e",
+            "const assert = require('node:assert/strict'); \
+             const { __get__dwrt_ev } = require('./contoso/getter-collision/__get__dwrt_ev.js'); \
+             assert.equal(typeof __get__dwrt_ev, 'function'); \
+             assert.equal(typeof __get__dwrt_ev.prototype.onChanged, 'function');",
+        ])
+        .current_dir(&out)
+        .output()
+        .expect("run node smoke");
+    assert!(
+        smoke.status.success(),
+        "node smoke failed:\n{}",
+        String::from_utf8_lossy(&smoke.stderr)
+    );
+}
+
+#[test]
+fn shared_mixin_with_suppressed_event_keys_is_not_attached() {
+    let tmp = support::TempDir::new("bundle-dedup-suppressed-event");
+    let winmd = tmp.path().join("SuppressedEvent.winmd");
+
+    let ns = "Contoso.SuppressedEvent";
+    let mut file = writer::File::new("SuppressedEvent");
+    let obj_ref = file.TypeRef("System", "Object");
+    let delegate_ref = file.TypeRef("System", "MulticastDelegate");
+    let iface_flags = TypeAttributes::Public
+        | TypeAttributes::Abstract
+        | TypeAttributes::Interface
+        | TypeAttributes::WindowsRuntime;
+    let method_flags = MethodAttributes::Public
+        | MethodAttributes::Virtual
+        | MethodAttributes::Abstract
+        | MethodAttributes::NewSlot;
+
+    // WinRT delegate `ChangedHandler`
+    let handler = file.TypeDef(
+        ns,
+        "ChangedHandler",
+        writer::TypeDefOrRef::TypeRef(delegate_ref),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    add_guid(&mut file, writer::HasAttribute::TypeDef(handler), 0x8401);
+    file.MethodDef(
+        ".ctor",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![Type::Object, Type::ISize],
+        },
+        MethodAttributes::Public | MethodAttributes::SpecialName,
+        MethodImplAttributes::default(),
+    );
+    file.Param("object", 1, ParamAttributes::In);
+    file.Param("method", 2, ParamAttributes::In);
+    file.MethodDef(
+        "Invoke",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![Type::I32],
+        },
+        method_flags,
+        MethodImplAttributes::default(),
+    );
+    file.Param("code", 1, ParamAttributes::In);
+
+    // >=3-method required interface with event `Changed` (`onChanged`/`onceChanged`/`offChanged`)
+    // plus properties `Alpha` and `Beta`
+    let ireq = file.TypeDef(
+        ns,
+        "IEventSource",
+        writer::TypeDefOrRef::default(),
+        iface_flags,
+    );
+    add_guid(&mut file, writer::HasAttribute::TypeDef(ireq), 0x8402);
+    file.MethodDef(
+        "add_Changed",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::I64,
+            types: vec![Type::named(ns, "ChangedHandler")],
+        },
+        method_flags | MethodAttributes::SpecialName,
+        MethodImplAttributes::default(),
+    );
+    file.Param("handler", 1, ParamAttributes::In);
+    file.MethodDef(
+        "remove_Changed",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![Type::I64],
+        },
+        method_flags | MethodAttributes::SpecialName,
+        MethodImplAttributes::default(),
+    );
+    file.Param("token", 1, ParamAttributes::In);
+    for getter in ["get_Alpha", "get_Beta"] {
+        file.MethodDef(
+            getter,
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::I32,
+                types: vec![],
+            },
+            method_flags | MethodAttributes::SpecialName,
+            MethodImplAttributes::default(),
+        );
+    }
+
+    // Default interface exposes property `get_OnChanged` (`onChanged`), which suppresses
+    // `IEventSource`'s `Changed` event during flattening!
+    let idef = file.TypeDef(
+        ns,
+        "IShadowingHost",
+        writer::TypeDefOrRef::default(),
+        iface_flags,
+    );
+    add_guid(&mut file, writer::HasAttribute::TypeDef(idef), 0x8403);
+    file.MethodDef(
+        "get_OnChanged",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::I32,
+            types: vec![],
+        },
+        method_flags | MethodAttributes::SpecialName,
+        MethodImplAttributes::default(),
+    );
+
+    let host_cls = file.TypeDef(
+        ns,
+        "ShadowingHost",
+        writer::TypeDefOrRef::TypeRef(obj_ref),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    let def_impl = file.InterfaceImpl(host_cls, &Type::named(ns, "IShadowingHost"));
+    add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(def_impl));
+    file.InterfaceImpl(host_cls, &Type::named(ns, "IEventSource"));
+
+    fs::write(&winmd, file.into_stream()).unwrap();
+
+    for (format, is_esm) in [("cjs", false), ("esm", true)] {
+        let out = tmp.path().join(format!("gen_{format}"));
+        let run = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&winmd)
+            .args([
+                "--namespace",
+                ns,
+                "--lang",
+                "js",
+                "--module-format",
+                format,
+                "--output",
+            ])
+            .arg(&out)
+            .output()
+            .expect("run dynwinrt-codegen");
+        assert!(
+            run.status.success(),
+            "codegen ({format}) failed:\n{}\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+
+        let host_js =
+            fs::read_to_string(out.join("contoso/suppressed-event/ShadowingHost.js")).unwrap();
+        assert!(
+            !host_js.contains("_castProto_IEventSource"),
+            "ShadowingHost.js ({format}) must not attach _castProto_IEventSource when event keys are suppressed:\n{host_js}"
+        );
+
+        write_mock_runtime(&out, is_esm);
+        let script = if is_esm {
+            r#"
+import assert from 'node:assert/strict';
+import { ShadowingHost } from './contoso/suppressed-event/ShadowingHost.js';
+assert.equal('onceChanged' in ShadowingHost.prototype, false, 'suppressed onceChanged must not leak');
+assert.equal('offChanged' in ShadowingHost.prototype, false, 'suppressed offChanged must not leak');
+const onChangedDesc = Object.getOwnPropertyDescriptor(ShadowingHost.prototype, 'onChanged');
+assert.equal(typeof onChangedDesc?.get, 'function', 'onChanged must remain the default property getter');
+assert.equal(onChangedDesc?.value, undefined);
+assert.equal(typeof Object.getOwnPropertyDescriptor(ShadowingHost.prototype, 'alpha')?.get, 'function');
+assert.equal(typeof Object.getOwnPropertyDescriptor(ShadowingHost.prototype, 'beta')?.get, 'function');
+"#
+        } else {
+            r#"
+'use strict';
+const assert = require('node:assert/strict');
+const { ShadowingHost } = require('./contoso/suppressed-event/ShadowingHost.js');
+assert.equal('onceChanged' in ShadowingHost.prototype, false, 'suppressed onceChanged must not leak');
+assert.equal('offChanged' in ShadowingHost.prototype, false, 'suppressed offChanged must not leak');
+const onChangedDesc = Object.getOwnPropertyDescriptor(ShadowingHost.prototype, 'onChanged');
+assert.equal(typeof onChangedDesc?.get, 'function', 'onChanged must remain the default property getter');
+assert.equal(onChangedDesc?.value, undefined);
+assert.equal(typeof Object.getOwnPropertyDescriptor(ShadowingHost.prototype, 'alpha')?.get, 'function');
+assert.equal(typeof Object.getOwnPropertyDescriptor(ShadowingHost.prototype, 'beta')?.get, 'function');
+"#
+        };
+        let mut cmd = Command::new("node");
+        if is_esm {
+            cmd.arg("--input-type=module");
+        }
+        let node = cmd
+            .args(["-e", script])
+            .current_dir(&out)
+            .output()
+            .expect("run node");
+        assert!(
+            node.status.success(),
+            "Node suppressed-event test ({format}) failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&node.stdout),
+            String::from_utf8_lossy(&node.stderr)
+        );
+    }
+}
