@@ -817,8 +817,7 @@ impl DynWin32 {
       })
     })?;
     let pointer = owner
-      .winrt()
-      .as_object()
+      .winrt_as_object()
       .ok_or_else(|| napi::Error::from_reason("Managed value is not a COM object"))?
       .as_raw();
     Ok(DynWin32Value {

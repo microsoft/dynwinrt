@@ -65,7 +65,6 @@ pub struct DynWinRtCancelOptions {
 
 pub(crate) struct DynWinRTValueState {
   pub(crate) winrt: dynwinrt::WinRTValue,
-  pub(crate) released: bool,
   pub(crate) storage: Option<js_storage::CallStorage>,
   pub(crate) com: com_value::ComValueState,
   pub(crate) async_state: Option<std::sync::Arc<async_promise::SharedJsAsyncState>>,
@@ -75,6 +74,9 @@ pub(crate) struct DynWinRTValueState {
 native_class! {
   pub struct DynWinRTValue {
     pub(crate) state: std::cell::RefCell<DynWinRTValueState>,
+    // Kept outside `RefCell` so reentrant `release()` while `active_borrows > 0`
+    // marks logical release without ever calling `state.borrow_mut()`.
+    pub(crate) released: std::cell::Cell<bool>,
     pub(crate) active_borrows: std::cell::Cell<u32>,
     pub(crate) deferred_release: std::cell::Cell<bool>,
   }
@@ -88,23 +90,14 @@ native_class! {
 unsafe impl Send for DynWinRTValue {}
 unsafe impl Sync for DynWinRTValue {}
 
-/// Keeps a `DynWinRTValue`'s `WinRTValue::Object` alive across a native COM
-/// call without COM `AddRef`/`Release`. If JS calls `release()` reentrantly
-/// while this guard is active, logical release takes effect immediately and
-/// physical `IUnknown::Release()` runs when the outermost guard drops.
-pub(crate) struct ReceiverBorrowGuard<'a> {
+/// Pins `DynWinRTValue`'s `state` against physical mutation or drop while
+/// `active_borrows > 0`, without holding a `RefCell` borrow across COM calls
+/// (including `AddRef` and `QueryInterface`).
+pub(crate) struct ActiveBorrowGuard<'a> {
   value: &'a DynWinRTValue,
-  raw: *mut std::ffi::c_void,
 }
 
-impl ReceiverBorrowGuard<'_> {
-  #[inline]
-  pub(crate) fn as_raw(&self) -> *mut std::ffi::c_void {
-    self.raw
-  }
-}
-
-impl Drop for ReceiverBorrowGuard<'_> {
+impl Drop for ActiveBorrowGuard<'_> {
   #[inline]
   fn drop(&mut self) {
     let remaining = self.value.active_borrows.get() - 1;
@@ -115,20 +108,68 @@ impl Drop for ReceiverBorrowGuard<'_> {
   }
 }
 
+/// Keeps a `DynWinRTValue`'s `WinRTValue::Object` alive across a native COM
+/// call without COM `AddRef`/`Release`. If JS calls `release()` reentrantly
+/// while this guard is active, logical release takes effect immediately and
+/// physical `IUnknown::Release()` runs when the outermost guard drops.
+pub(crate) struct ReceiverBorrowGuard<'a> {
+  _guard: ActiveBorrowGuard<'a>,
+  raw: *mut std::ffi::c_void,
+}
+
+impl ReceiverBorrowGuard<'_> {
+  #[inline]
+  pub(crate) fn as_raw(&self) -> *mut std::ffi::c_void {
+    self.raw
+  }
+}
+
 pub(crate) enum ObjectOrAsyncReceiver<'a> {
   Object(ReceiverBorrowGuard<'a>),
   Async(windows_future::IAsyncInfo),
 }
 
 impl DynWinRTValue {
-  /// Borrow the WinRT carrier before pinning it in a typed native call. A
-  /// Classic COM sidecar has no WinRT representation; its placeholder is not NULL.
-  /// Callers must drop the returned `Ref` before invoking any COM or JS code.
+  #[inline]
+  pub(crate) fn acquire_borrow_guard(&self) -> napi::Result<ActiveBorrowGuard<'_>> {
+    let next = self
+      .active_borrows
+      .get()
+      .checked_add(1)
+      .ok_or_else(|| napi::Error::from_reason("Active receiver borrow count overflow"))?;
+    self.active_borrows.set(next);
+    Ok(ActiveBorrowGuard { value: self })
+  }
+
+  /// Borrow the WinRT carrier for pure-Rust inspection only (no COM calls, no
+  /// `WinRTValue::clone()`, no `as_object()`). Callers needing an owned clone
+  /// or `IUnknown` must use `clone_checked_winrt_value()` / `checked_as_object()`.
   pub(crate) fn checked_winrt_value(
     &self,
   ) -> napi::Result<std::cell::Ref<'_, dynwinrt::WinRTValue>> {
     let state = self.state.borrow();
-    if !state.released {
+    if self.released.get() {
+      return Ok(std::cell::Ref::map(state, |_| com_value::null_winrt()));
+    }
+    state.ensure_existing_com_apartment()?;
+    if state.has_com_payload() {
+      return Err(napi::Error::from_reason(
+        "Expected a WinRT value, not a Classic COM payload",
+      ));
+    }
+    Ok(std::cell::Ref::map(state, |state| &state.winrt))
+  }
+
+  /// Clone the validated WinRT carrier without holding a `RefCell` borrow
+  /// across COM `AddRef`/`QueryInterface` inside `WinRTValue::clone()`.
+  #[inline]
+  pub(crate) fn clone_checked_winrt_value(&self) -> napi::Result<dynwinrt::WinRTValue> {
+    if self.released.get() {
+      return Ok(dynwinrt::WinRTValue::Null);
+    }
+    let _guard = self.acquire_borrow_guard()?;
+    {
+      let state = self.state.borrow();
       state.ensure_existing_com_apartment()?;
       if state.has_com_payload() {
         return Err(napi::Error::from_reason(
@@ -136,88 +177,244 @@ impl DynWinRTValue {
         ));
       }
     }
-    Ok(std::cell::Ref::map(
-      state,
-      DynWinRTValueState::visible_winrt,
-    ))
+    // Safety: `_guard` holds `active_borrows > 0`, during which no code path
+    // calls `state.borrow_mut()` or mutates/drops `state.winrt`.
+    let cloned = unsafe { (&*self.state.as_ptr()).winrt.clone() };
+    Ok(cloned)
+  }
+
+  /// Extract a COM `IUnknown` (via `AddRef` for `Object` or `QI` for `Async`)
+  /// without holding a `RefCell` borrow across the COM call.
+  #[inline]
+  pub(crate) fn checked_as_object(&self) -> napi::Result<Option<IUnknown>> {
+    if self.released.get() {
+      return Ok(None);
+    }
+    let _guard = self.acquire_borrow_guard()?;
+    {
+      let state = self.state.borrow();
+      state.ensure_existing_com_apartment()?;
+      if state.has_com_payload() {
+        return Err(napi::Error::from_reason(
+          "Expected a WinRT value, not a Classic COM payload",
+        ));
+      }
+    }
+    // Safety: `_guard` pins `state` immutably with zero `borrow_mut()`.
+    let object = unsafe { (&*self.state.as_ptr()).winrt.as_object() };
+    Ok(object)
+  }
+
+  /// Extract a cloned `IUnknown` from a `WinRTValue::Object` only, without
+  /// holding a `RefCell` borrow across `AddRef`.
+  pub(crate) fn checked_object_only(&self, error: &str) -> napi::Result<IUnknown> {
+    if self.released.get() {
+      return Err(napi::Error::from_reason(error));
+    }
+    let _guard = self.acquire_borrow_guard()?;
+    {
+      let state = self.state.borrow();
+      state.ensure_existing_com_apartment()?;
+      if state.has_com_payload() {
+        return Err(napi::Error::from_reason(
+          "Expected a WinRT value, not a Classic COM payload",
+        ));
+      }
+      if !matches!(&state.winrt, dynwinrt::WinRTValue::Object(_)) {
+        return Err(napi::Error::from_reason(error));
+      }
+    }
+    // Safety: `_guard` pins `state` immutably with zero `borrow_mut()`.
+    let object = match unsafe { &(&*self.state.as_ptr()).winrt } {
+      dynwinrt::WinRTValue::Object(object) => object.clone(),
+      _ => unreachable!("validated Object variant"),
+    };
+    Ok(object)
+  }
+
+  /// Extract a cloned `AsyncInfo` without holding a `RefCell` borrow across `AddRef`.
+  pub(crate) fn checked_async_info(&self, error: &str) -> napi::Result<dynwinrt::AsyncInfo> {
+    if self.released.get() {
+      return Err(napi::Error::from_reason(error));
+    }
+    let _guard = self.acquire_borrow_guard()?;
+    {
+      let state = self.state.borrow();
+      state.ensure_existing_com_apartment()?;
+      if state.has_com_payload() {
+        return Err(napi::Error::from_reason(
+          "Expected a WinRT value, not a Classic COM payload",
+        ));
+      }
+      if !matches!(&state.winrt, dynwinrt::WinRTValue::Async(_)) {
+        return Err(napi::Error::from_reason(error));
+      }
+    }
+    let info = match unsafe { &(&*self.state.as_ptr()).winrt } {
+      dynwinrt::WinRTValue::Async(info) => info.clone(),
+      _ => unreachable!("validated Async variant"),
+    };
+    Ok(info)
+  }
+
+  /// Extract an optional cloned `AsyncInfo` (`Ok(None)` when released or non-Async)
+  /// without holding a `RefCell` borrow across `AddRef`.
+  pub(crate) fn checked_async_info_opt(&self) -> napi::Result<Option<dynwinrt::AsyncInfo>> {
+    if self.released.get() {
+      return Ok(None);
+    }
+    let _guard = self.acquire_borrow_guard()?;
+    let is_async = {
+      let state = self.state.borrow();
+      state.ensure_existing_com_apartment()?;
+      if state.has_com_payload() {
+        return Err(napi::Error::from_reason(
+          "Expected a WinRT value, not a Classic COM payload",
+        ));
+      }
+      matches!(&state.winrt, dynwinrt::WinRTValue::Async(_))
+    };
+    if !is_async {
+      return Ok(None);
+    }
+    let info = match unsafe { &(&*self.state.as_ptr()).winrt } {
+      dynwinrt::WinRTValue::Async(info) => info.clone(),
+      _ => unreachable!("validated Async variant"),
+    };
+    Ok(Some(info))
+  }
+
+  /// Extract a cloned `ArrayData` without holding a `RefCell` borrow across COM `AddRef`.
+  pub(crate) fn checked_array_data(&self) -> napi::Result<dynwinrt::ArrayData> {
+    if self.released.get() {
+      return Err(napi::Error::from_reason("Value is not an Array"));
+    }
+    let _guard = self.acquire_borrow_guard()?;
+    {
+      let state = self.state.borrow();
+      state.ensure_existing_com_apartment()?;
+      if state.has_com_payload() {
+        return Err(napi::Error::from_reason(
+          "Expected a WinRT value, not a Classic COM payload",
+        ));
+      }
+      if !matches!(&state.winrt, dynwinrt::WinRTValue::Array(_)) {
+        return Err(napi::Error::from_reason("Value is not an Array"));
+      }
+    }
+    let data = match unsafe { &(&*self.state.as_ptr()).winrt } {
+      dynwinrt::WinRTValue::Array(data) => data.clone(),
+      _ => unreachable!("validated Array variant"),
+    };
+    Ok(data)
+  }
+
+  /// Extract a cloned `ValueTypeData` without holding a `RefCell` borrow across COM `AddRef`.
+  pub(crate) fn checked_struct_data(&self) -> napi::Result<dynwinrt::ValueTypeData> {
+    if self.released.get() {
+      return Err(napi::Error::from_reason("Value is not a Struct"));
+    }
+    let _guard = self.acquire_borrow_guard()?;
+    {
+      let state = self.state.borrow();
+      state.ensure_existing_com_apartment()?;
+      if state.has_com_payload() {
+        return Err(napi::Error::from_reason(
+          "Expected a WinRT value, not a Classic COM payload",
+        ));
+      }
+      if !matches!(&state.winrt, dynwinrt::WinRTValue::Struct(_)) {
+        return Err(napi::Error::from_reason("Value is not a Struct"));
+      }
+    }
+    let data = match unsafe { &(&*self.state.as_ptr()).winrt } {
+      dynwinrt::WinRTValue::Struct(data) => data.clone(),
+      _ => unreachable!("validated Struct variant"),
+    };
+    Ok(data)
   }
 
   /// Borrow a non-null `WinRTValue::Object` raw pointer with zero COM
   /// `AddRef`/`Release`, pinning physical lifetime across reentrant `release()`.
   #[inline]
   pub(crate) fn borrow_object_raw(&self, error: &str) -> napi::Result<ReceiverBorrowGuard<'_>> {
-    let state = self.state.borrow();
-    if state.released {
+    if self.released.get() {
       return Err(napi::Error::from_reason(error));
     }
-    state.ensure_existing_com_apartment()?;
-    if state.has_com_payload() {
-      return Err(napi::Error::from_reason(
-        "Expected a WinRT value, not a Classic COM payload",
-      ));
-    }
-    let raw = match &state.winrt {
-      dynwinrt::WinRTValue::Object(o) => {
-        let raw = o.as_raw();
-        if raw.is_null() {
-          return Err(napi::Error::from_reason(error));
-        }
-        raw
+    let guard = self.acquire_borrow_guard()?;
+    let raw = {
+      let state = self.state.borrow();
+      state.ensure_existing_com_apartment()?;
+      if state.has_com_payload() {
+        return Err(napi::Error::from_reason(
+          "Expected a WinRT value, not a Classic COM payload",
+        ));
       }
-      _ => return Err(napi::Error::from_reason(error)),
+      match &state.winrt {
+        dynwinrt::WinRTValue::Object(o) => {
+          let raw = o.as_raw();
+          if raw.is_null() {
+            return Err(napi::Error::from_reason(error));
+          }
+          raw
+        }
+        _ => return Err(napi::Error::from_reason(error)),
+      }
     };
-    let next = self
-      .active_borrows
-      .get()
-      .checked_add(1)
-      .ok_or_else(|| napi::Error::from_reason("Active receiver borrow count overflow"))?;
-    self.active_borrows.set(next);
-    drop(state);
-    Ok(ReceiverBorrowGuard { value: self, raw })
+    Ok(ReceiverBorrowGuard { _guard: guard, raw })
   }
 
   /// Borrow a `WinRTValue::Object` (zero-`AddRef` guard) or clone `IAsyncInfo`
   /// for `WinRTValue::Async`, always dropping the `RefCell` borrow before any
-  /// COM `QueryInterface` or vtable call.
+  /// COM `AddRef`, `QueryInterface`, or vtable call.
   #[inline]
   pub(crate) fn borrow_object_or_async(
     &self,
     error: &str,
   ) -> napi::Result<ObjectOrAsyncReceiver<'_>> {
-    let state = self.state.borrow();
-    if state.released {
+    if self.released.get() {
       return Err(napi::Error::from_reason(error));
     }
-    state.ensure_existing_com_apartment()?;
-    if state.has_com_payload() {
-      return Err(napi::Error::from_reason(
-        "Expected a WinRT value, not a Classic COM payload",
-      ));
+    let guard = self.acquire_borrow_guard()?;
+    enum Kind {
+      Object(*mut std::ffi::c_void),
+      Async,
     }
-    match &state.winrt {
-      dynwinrt::WinRTValue::Object(o) => {
-        let raw = o.as_raw();
-        if raw.is_null() {
-          return Err(napi::Error::from_reason(error));
-        }
-        let next = self
-          .active_borrows
-          .get()
-          .checked_add(1)
-          .ok_or_else(|| napi::Error::from_reason("Active receiver borrow count overflow"))?;
-        self.active_borrows.set(next);
-        drop(state);
-        Ok(ObjectOrAsyncReceiver::Object(ReceiverBorrowGuard {
-          value: self,
-          raw,
-        }))
+    let kind = {
+      let state = self.state.borrow();
+      state.ensure_existing_com_apartment()?;
+      if state.has_com_payload() {
+        return Err(napi::Error::from_reason(
+          "Expected a WinRT value, not a Classic COM payload",
+        ));
       }
-      dynwinrt::WinRTValue::Async(a) => {
-        let info = a.info.clone();
-        drop(state);
+      match &state.winrt {
+        dynwinrt::WinRTValue::Object(o) => {
+          let raw = o.as_raw();
+          if raw.is_null() {
+            return Err(napi::Error::from_reason(error));
+          }
+          Kind::Object(raw)
+        }
+        dynwinrt::WinRTValue::Async(_) => Kind::Async,
+        _ => return Err(napi::Error::from_reason(error)),
+      }
+    };
+    match kind {
+      Kind::Object(raw) => Ok(ObjectOrAsyncReceiver::Object(ReceiverBorrowGuard {
+        _guard: guard,
+        raw,
+      })),
+      Kind::Async => {
+        // Safety: `guard` pins `state` immutably with `Ref` already dropped, so
+        // `IAsyncInfo::AddRef` runs with zero active `RefCell` borrow.
+        let info = match unsafe { &(&*self.state.as_ptr()).winrt } {
+          dynwinrt::WinRTValue::Async(a) => a.info.clone(),
+          _ => unreachable!("validated Async variant"),
+        };
+        drop(guard);
         Ok(ObjectOrAsyncReceiver::Async(info))
       }
-      _ => Err(napi::Error::from_reason(error)),
     }
   }
 
@@ -256,7 +453,7 @@ impl DynWinRTValue {
     value: &DynWinRTValue,
     value_type: &DynWinRTType,
   ) -> napi::Result<Result<DynWinRTValue, dynwinrt::Error>> {
-    let checked = value.checked_winrt_value()?.clone();
+    let checked = value.clone_checked_winrt_value()?;
     Ok(dynwinrt::box_ireference(checked, value_type.0.clone()).map(DynWinRTValue::new))
   }
 
@@ -264,15 +461,12 @@ impl DynWinRTValue {
     metadata_provider: &DynWinRTValue,
     launched_callback: Option<&DynWinRTValue>,
   ) -> napi::Result<Result<DynWinRTValue, dynwinrt::Error>> {
-    let provider = metadata_provider
-      .checked_winrt_value()?
-      .as_object()
-      .ok_or_else(|| {
-        napi::Error::from_reason("createXamlApplication: metadataProvider must be an Object")
-      })?;
+    let provider = metadata_provider.checked_as_object()?.ok_or_else(|| {
+      napi::Error::from_reason("createXamlApplication: metadataProvider must be an Object")
+    })?;
     let callback = launched_callback
       .map(|value| {
-        value.checked_winrt_value()?.as_object().ok_or_else(|| {
+        value.checked_as_object()?.ok_or_else(|| {
           napi::Error::from_reason("createXamlApplication: launchedCallback must be an Object")
         })
       })
@@ -281,15 +475,8 @@ impl DynWinRTValue {
   }
 
   pub(crate) fn cancel_native(&self, force: bool) -> napi::Result<Result<(), dynwinrt::Error>> {
-    let (async_info, async_state) = {
-      let checked = self.checked_winrt_value()?;
-      let info = match &*checked {
-        dynwinrt::WinRTValue::Async(a) => a.clone(),
-        _ => return Err(napi::Error::from_reason("cancel: not an async value")),
-      };
-      drop(checked);
-      (info, self.async_state_clone())
-    };
+    let async_info = self.checked_async_info("cancel: not an async value")?;
+    let async_state = self.async_state_clone();
     Ok(if let Some(shared) = &async_state {
       shared.cancel(&async_info, force)
     } else {
@@ -306,7 +493,7 @@ impl DynWinRTValue {
   }
 
   pub(crate) fn to_buffer_native(&self) -> napi::Result<Result<Vec<u8>, dynwinrt::Error>> {
-    let checked = self.checked_winrt_value()?.clone();
+    let checked = self.clone_checked_winrt_value()?;
     Ok(dynwinrt::copy_from_ibuffer(&checked))
   }
 
@@ -314,7 +501,7 @@ impl DynWinRTValue {
     &self,
     iid: &WinGUID,
   ) -> napi::Result<Result<DynWinRTValue, dynwinrt::Error>> {
-    let checked = self.checked_winrt_value()?.clone();
+    let checked = self.clone_checked_winrt_value()?;
     Ok(checked.cast(&iid.0).map(|result| {
       let result = DynWinRTValue::new(result);
       result.copy_com_bookkeeping_from(self);
@@ -327,7 +514,7 @@ impl DynWinRTValue {
     &self,
     iid: &WinGUID,
   ) -> napi::Result<Result<DynWinRTValue, windows::core::Error>> {
-    let object = self.checked_winrt_value()?.as_object().ok_or_else(|| {
+    let object = self.checked_as_object()?.ok_or_else(|| {
       napi::Error::from_reason("castBase() requires a non-null WinRT Object value")
     })?;
     Ok(dynwinrt::query_base_interface(&object, &iid.0).map(|base| {
@@ -339,17 +526,7 @@ impl DynWinRTValue {
   }
 
   pub(crate) fn identity_raw_native(&self) -> napi::Result<Result<i64, windows::core::Error>> {
-    let object = {
-      let checked = self.checked_winrt_value()?;
-      match &*checked {
-        dynwinrt::WinRTValue::Object(object) => object.clone(),
-        _ => {
-          return Err(napi::Error::from_reason(
-            "Cannot get COM identity from a non-object value",
-          ));
-        }
-      }
-    };
+    let object = self.checked_object_only("Cannot get COM identity from a non-object value")?;
     Ok(
       object
         .cast::<IUnknown>()
@@ -362,8 +539,8 @@ impl DynWinRTValue {
 impl std::fmt::Display for DynWinRTValue {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     if let Some(automation) = self.automation() {
-      if let Ok(dynwinrt::com::Value::Bstr(value)) = automation.to_com_value() {
-        return f.write_str(value.as_deref().unwrap_or_default());
+      if let Some(text) = automation.bstr_text() {
+        return f.write_str(text);
       }
     }
     match &*self.winrt() {
@@ -564,7 +741,7 @@ impl DynWinRTValue {
     let iids = TABLE.vector_iids(&element_type.0);
     let mut wrt_items = Vec::with_capacity(items.len());
     for item in &items {
-      wrt_items.push(item.checked_winrt_value()?.clone());
+      wrt_items.push(item.clone_checked_winrt_value()?);
     }
     let inherited = com_input::InputBindings::inherit(&items);
     let vector = dynwinrt::vector::create_vector_from_values(&wrt_items, &element_type.0, iids)
@@ -598,8 +775,8 @@ impl DynWinRTValue {
       all_inputs.push(*key);
       all_inputs.push(*value);
       entries.push((
-        key.checked_winrt_value()?.clone(),
-        value.checked_winrt_value()?.clone(),
+        key.clone_checked_winrt_value()?,
+        value.clone_checked_winrt_value()?,
       ));
     }
     let inherited = com_input::InputBindings::inherit(&all_inputs);
@@ -614,26 +791,18 @@ impl DynWinRTValue {
 
   #[napi]
   pub fn to_promise<'env>(&self, env: Env) -> napi::Result<PromiseRaw<'env, DynWinRTValue>> {
-    let operation = {
-      let checked = self.checked_winrt_value()?;
-      match &*checked {
-        value @ dynwinrt::WinRTValue::Async(_) => value.clone(),
-        _ => return Err(napi::Error::from_reason("toPromise: not an async value")),
-      }
-    };
-    async_promise::to_promise(env, operation, self.async_state_clone())
+    let async_info = self.checked_async_info("toPromise: not an async value")?;
+    async_promise::to_promise(
+      env,
+      dynwinrt::WinRTValue::Async(async_info),
+      self.async_state_clone(),
+    )
   }
 
   /// Return the native `IAsyncInfo::Id` identifier of this WinRT async operation.
   #[napi]
   pub fn async_id(&self, env: Env) -> napi::Result<u32> {
-    let async_info = {
-      let checked = self.checked_winrt_value()?;
-      match &*checked {
-        dynwinrt::WinRTValue::Async(a) => a.clone(),
-        _ => return Err(napi::Error::from_reason("asyncId: not an async value")),
-      }
-    };
+    let async_info = self.checked_async_info("asyncId: not an async value")?;
     async_info
       .id()
       .map_err(|e| crate::winrt_error::throw_dynwinrt_context(env, e, "asyncId"))
@@ -642,13 +811,7 @@ impl DynWinRTValue {
   /// Return the native `IAsyncInfo::Status` (`0=Started, 1=Completed, 2=Canceled, 3=Error`).
   #[napi]
   pub fn async_status(&self, env: Env) -> napi::Result<i32> {
-    let async_info = {
-      let checked = self.checked_winrt_value()?;
-      match &*checked {
-        dynwinrt::WinRTValue::Async(a) => a.clone(),
-        _ => return Err(napi::Error::from_reason("asyncStatus: not an async value")),
-      }
-    };
+    let async_info = self.checked_async_info("asyncStatus: not an async value")?;
     async_info
       .status()
       .map(|status| status.0)
@@ -658,17 +821,7 @@ impl DynWinRTValue {
   /// Return the native `IAsyncInfo::ErrorCode` signed HRESULT (`0` on success).
   #[napi]
   pub fn async_error_code(&self, env: Env) -> napi::Result<i32> {
-    let async_info = {
-      let checked = self.checked_winrt_value()?;
-      match &*checked {
-        dynwinrt::WinRTValue::Async(a) => a.clone(),
-        _ => {
-          return Err(napi::Error::from_reason(
-            "asyncErrorCode: not an async value",
-          ))
-        }
-      }
-    };
+    let async_info = self.checked_async_info("asyncErrorCode: not an async value")?;
     async_info
       .error_code()
       .map(|hr| hr.0)
@@ -684,13 +837,8 @@ impl DynWinRTValue {
   #[napi]
   pub fn cancel(&self, env: Env, options: Option<DynWinRtCancelOptions>) -> napi::Result<()> {
     let force = options.and_then(|opts| opts.force).unwrap_or(false);
-    let value = {
-      let checked = self.checked_winrt_value()?;
-      match &*checked {
-        value @ dynwinrt::WinRTValue::Async(_) => value.clone(),
-        _ => return Err(napi::Error::from_reason("cancel: not an async value")),
-      }
-    };
+    let async_info = self.checked_async_info("cancel: not an async value")?;
+    let value = dynwinrt::WinRTValue::Async(async_info);
     // Retain native COM ownership on the owning JS thread's dispatcher BEFORE
     // issuing native Cancel() so force-cancel + release() cannot lose the last
     // COM owner if dispatcher initialization or retention fails.
@@ -707,13 +855,7 @@ impl DynWinRTValue {
   /// after `release()` once a completion observer has been attached.
   #[napi]
   pub fn is_terminal(&self, env: Env) -> napi::Result<bool> {
-    let async_info = {
-      let checked = self.checked_winrt_value()?;
-      match &*checked {
-        dynwinrt::WinRTValue::Async(a) => Some(a.clone()),
-        _ => None,
-      }
-    };
+    let async_info = self.checked_async_info_opt()?;
     let shared = self
       .async_state_clone()
       .ok_or_else(|| napi::Error::from_reason("isTerminal: not an async value"))?;
@@ -735,13 +877,7 @@ impl DynWinRTValue {
     env: Env,
     timeout_ms: Option<f64>,
   ) -> napi::Result<PromiseRaw<'env, bool>> {
-    let async_info = {
-      let checked = self.checked_winrt_value()?;
-      match &*checked {
-        dynwinrt::WinRTValue::Async(a) => Some(a.clone()),
-        _ => None,
-      }
-    };
+    let async_info = self.checked_async_info_opt()?;
     let shared = self
       .async_state_clone()
       .ok_or_else(|| napi::Error::from_reason("waitTerminal: not an async value"))?;
@@ -757,13 +893,7 @@ impl DynWinRTValue {
   ) -> napi::Result<()> {
     use napi::bindgen_prelude::ToNapiValue;
 
-    let async_info = {
-      let checked = self.checked_winrt_value()?;
-      match &*checked {
-        dynwinrt::WinRTValue::Async(a) => a.clone(),
-        _ => return Err(napi::Error::from_reason("onProgress: not an async value")),
-      }
-    };
+    let async_info = self.checked_async_info("onProgress: not an async value")?;
 
     let progress_type = async_info
       .progress_type()
@@ -887,8 +1017,8 @@ impl DynWinRTValue {
   #[napi(js_name = "toString", ts_return_type = "string")]
   pub fn to_js_string<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
     if let Some(automation) = self.automation() {
-      if let Ok(dynwinrt::com::Value::Bstr(value)) = automation.to_com_value() {
-        return crate::utf16::str_to_js(env, value.as_deref().unwrap_or_default());
+      if let Some(text) = automation.bstr_text() {
+        return crate::utf16::str_to_js(env, text);
       }
     }
     match &*self.winrt() {
@@ -931,7 +1061,7 @@ impl DynWinRTValue {
     #[napi(ts_arg_type = "DynWinRtMethodSig")] signature: Unknown<'_>,
     #[napi(ts_arg_type = "(DynWinRtValue | readonly DynWinRtValue[])[]")] args: Vec<Unknown<'_>>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
-    let target = self.checked_winrt_value()?.clone();
+    let target = self.clone_checked_winrt_value()?;
     winrt_delegate_method::invoke_delegate_value(env, target, iid, signature, args)
   }
 
@@ -1008,8 +1138,11 @@ impl DynWinRTValue {
 
   #[napi]
   pub fn is_null(&self) -> bool {
+    if self.released.get() {
+      return true;
+    }
     let state = self.state.borrow();
-    state.released || (!state.has_com_payload() && state.winrt.is_null_object())
+    !state.has_com_payload() && state.winrt.is_null_object()
   }
 
   /// Query `IInspectable::GetRuntimeClassName()` on this WinRT object.
@@ -1017,7 +1150,7 @@ impl DynWinRTValue {
   /// objects (`E_NOINTERFACE`), unimplemented (`E_NOTIMPL`), empty names, or errors.
   #[napi]
   pub fn get_runtime_class_name(&self) -> napi::Result<Option<String>> {
-    let Some(object) = self.checked_winrt_value()?.as_object() else {
+    let Some(object) = self.checked_as_object()? else {
       return Ok(None);
     };
     let Ok(inspectable) = object.cast::<windows::core::IInspectable>() else {
@@ -1064,21 +1197,16 @@ impl DynWinRTValue {
   /// intermediate array wrapper. The caller retains ownership of this value.
   #[napi]
   pub fn array_values(&self) -> napi::Result<Vec<DynWinRTValue>> {
-    let data = self
-      .checked_winrt_value()?
-      .as_array()
-      .cloned()
-      .ok_or_else(|| napi::Error::from_reason("Value is not an Array"))?;
-    let inputs = self.input_bindings();
-    crate::winrt_array::array_values(&data, inputs.as_deref())
+    let data = self.checked_array_data()?;
+    let inputs = self
+      .input_bindings()
+      .map(|inputs| inputs.copy_bookkeeping());
+    crate::winrt_array::array_values(&data, inputs.as_ref())
   }
 
   #[napi]
   pub fn as_array(&self) -> napi::Result<DynWinRTArray> {
-    let data = match &*self.checked_winrt_value()? {
-      dynwinrt::WinRTValue::Array(data) => data.clone(),
-      _ => return Err(napi::Error::from_reason("Value is not an Array")),
-    };
+    let data = self.checked_array_data()?;
     Ok(DynWinRTArray(
       data,
       self
@@ -1094,12 +1222,11 @@ impl DynWinRTValue {
 
   #[napi]
   pub fn as_struct(&self) -> napi::Result<DynWinRTStruct> {
-    let data = match &*self.checked_winrt_value()? {
-      dynwinrt::WinRTValue::Struct(data) => data.clone(),
-      _ => return Err(napi::Error::from_reason("Value is not a Struct")),
-    };
-    let inputs = self.input_bindings();
-    Ok(DynWinRTStruct::from_data(data, inputs.as_deref()))
+    let data = self.checked_struct_data()?;
+    let inputs = self
+      .input_bindings()
+      .map(|inputs| inputs.copy_bookkeeping());
+    Ok(DynWinRTStruct::from_data(data, inputs.as_ref()))
   }
 }
 
@@ -1170,19 +1297,22 @@ fn extract_same_object_operand(
           format!("sameWinrtObject({arg_name}): expected a WinRT value, not a Classic COM payload"),
         ));
       }
-      let winrt = native.checked_winrt_value()?;
-      match &*winrt {
-        dynwinrt::WinRTValue::Null
-        | dynwinrt::WinRTValue::Object(_)
-        | dynwinrt::WinRTValue::Async(_) => Ok(winrt.clone()),
-        other => Err(crate::winrt_error::throw_type_error(
+      let invalid_kind = {
+        let winrt = native.checked_winrt_value()?;
+        match &*winrt {
+          dynwinrt::WinRTValue::Null
+          | dynwinrt::WinRTValue::Object(_)
+          | dynwinrt::WinRTValue::Async(_) => None,
+          other => Some(other.get_type_kind()),
+        }
+      };
+      if let Some(kind) = invalid_kind {
+        return Err(crate::winrt_error::throw_type_error(
           env,
-          format!(
-            "sameWinrtObject({arg_name}): expected a WinRT object or null, got {:?}",
-            other.get_type_kind()
-          ),
-        )),
+          format!("sameWinrtObject({arg_name}): expected a WinRT object or null, got {kind:?}"),
+        ));
       }
+      native.clone_checked_winrt_value()
     })
   }
 }

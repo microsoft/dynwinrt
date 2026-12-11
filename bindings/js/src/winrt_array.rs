@@ -20,7 +20,7 @@ fn clone_value(value: Unknown<'_>) -> napi::Result<dynwinrt::WinRTValue> {
   crate::winrt_implementation::require_instance::<DynWinRTValue>(&value, "DynWinRtValue")?;
   unsafe {
     crate::native_class_ref::with_ref::<DynWinRTValue, _>(value.value().env, value.raw(), |v| {
-      Ok(v.checked_winrt_value()?.clone())
+      v.clone_checked_winrt_value()
     })
   }
 }
@@ -1009,7 +1009,7 @@ impl DynWinRTArray {
   ) -> napi::Result<DynWinRTArray> {
     let wvals = values
       .iter()
-      .map(|v| Ok(v.checked_winrt_value()?.clone()))
+      .map(|v| v.clone_checked_winrt_value())
       .collect::<napi::Result<Vec<_>>>()?;
     let inputs = com_input::InputBindings::inherit(&values);
     Ok(DynWinRTArray(

@@ -75,8 +75,7 @@ pub fn winrt_composition_test_probe_interfaces(
   use windows::Win32::System::WinRT::{IWeakReference, IWeakReferenceSource};
 
   let object = value
-    .checked_winrt_value()?
-    .as_object()
+    .checked_as_object()?
     .ok_or_else(|| napi::Error::from_reason("Expected a WinRT object"))?;
 
   let query_ok = |iid: &GUID| -> bool {
@@ -140,7 +139,7 @@ fn query_panel_interface(value: &WinRTValue) -> napi::Result<windows_core::IUnkn
 
 #[napi]
 pub fn winrt_composition_test_retain(value: &DynWinRTValue) -> napi::Result<()> {
-  let winrt = value.checked_winrt_value()?.clone();
+  let winrt = value.clone_checked_winrt_value()?;
   let panel = query_panel_interface(&winrt)?;
   let previous = RETAINED_PANEL
     .lock()

@@ -305,7 +305,7 @@ fn value_sidecar_is_deferred_until_com_and_cast_aliases_keep_their_own_reference
   assert!(value
     .com_binding()
     .unwrap()
-    .shares_identity_slot(alias.com_binding().unwrap()));
+    .shares_identity_slot(&alias.com_binding().unwrap()));
   value.release().unwrap();
   assert!(alive());
   alias.ensure_com_apartment().unwrap();
@@ -435,7 +435,7 @@ fn unbound_winrt_values_first_enter_com_on_the_consumer_thread() {
       assert!(value
         .com_binding()
         .unwrap()
-        .shares_identity_slot(extracted.com_binding().unwrap()));
+        .shares_identity_slot(&extracted.com_binding().unwrap()));
       for input in [&array_value, &snapshot, &value, &async_value] {
         let inputs = input.input_bindings().unwrap();
         assert!(inputs.is_apartment_bound());

@@ -226,14 +226,7 @@ pub fn test_retained_cancelled_count() -> u32 {
 /// `E_ILLEGAL_DELEGATE_ASSIGNMENT` (exercising the unobservable cancel path).
 #[napi]
 pub fn test_preattach_completed_handler(value: &DynWinRTValue) -> napi::Result<()> {
-  let async_info = match &*value.checked_winrt_value()? {
-    dynwinrt::WinRTValue::Async(info) => info.clone(),
-    _ => {
-      return Err(napi::Error::from_reason(
-        "testPreattachCompletedHandler: not an async value",
-      ))
-    }
-  };
+  let async_info = value.checked_async_info("testPreattachCompletedHandler: not an async value")?;
   let _ = dynwinrt::AsyncCompletion::attach(&async_info)
     .map_err(|error| napi::Error::from_reason(error.message()))?;
   Ok(())

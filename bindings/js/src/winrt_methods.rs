@@ -189,7 +189,7 @@ fn query_receiver_on_iid(
 fn checked_winrt_args(args: &[&DynWinRTValue]) -> napi::Result<Vec<dynwinrt::WinRTValue>> {
   args
     .iter()
-    .map(|arg| Ok(arg.checked_winrt_value()?.clone()))
+    .map(|arg| arg.clone_checked_winrt_value())
     .collect()
 }
 
@@ -250,9 +250,16 @@ fn invoke_single_value(
 fn attach_memory_buffer_parent(
   is_create_ref: bool,
   receiver_raw: *mut std::ffi::c_void,
-  result: &mut DynWinRTValue,
+  result: &DynWinRTValue,
 ) {
-  if !is_create_ref || result.winrt().as_object().is_none() {
+  if !is_create_ref {
+    return;
+  }
+  let has_object = matches!(
+    &*result.winrt(),
+    dynwinrt::WinRTValue::Object(o) if !o.as_raw().is_null()
+  ) || matches!(&*result.winrt(), dynwinrt::WinRTValue::Async(_));
+  if !has_object {
     return;
   }
   if let Some(receiver) = unsafe { IUnknown::from_raw_borrowed(&receiver_raw) } {
@@ -281,13 +288,13 @@ impl DynWinRTMethodHandle {
       [arg0] => {
         // Clone into a stack-local owner so synchronous JS reentrancy calling
         // `arg.release()` cannot free the argument's HSTRING/IUnknown mid-call.
-        let single_arg = arg0.checked_winrt_value()?.clone();
+        let single_arg = arg0.clone_checked_winrt_value()?;
         invoke_single_or_first(&self.0, raw, std::slice::from_ref(&single_arg))
       }
       [arg0, arg1] => {
         let owned_args = [
-          arg0.checked_winrt_value()?.clone(),
-          arg1.checked_winrt_value()?.clone(),
+          arg0.clone_checked_winrt_value()?,
+          arg1.clone_checked_winrt_value()?,
         ];
         invoke_single_or_first(&self.0, raw, &owned_args)
       }
@@ -300,8 +307,8 @@ impl DynWinRTMethodHandle {
     match result {
       None => Ok(DynWinRTValue::new(dynwinrt::WinRTValue::I32(0))),
       Some(value) => {
-        let mut value = DynWinRTValue::new(value);
-        attach_memory_buffer_parent(is_create_ref, raw, &mut value);
+        let value = DynWinRTValue::new(value);
+        attach_memory_buffer_parent(is_create_ref, raw, &value);
         Ok(value)
       }
     }
@@ -316,7 +323,7 @@ impl DynWinRTMethodHandle {
     obj: &DynWinRTValue,
     args: Vec<&DynWinRTValue>,
   ) -> napi::Result<PromiseRaw<'env, ()>> {
-    let target = obj.checked_winrt_value()?.clone();
+    let target = obj.clone_checked_winrt_value()?;
     let leases = com_value::collect_invocation_leases(&args)?;
     let wrt_args = checked_winrt_args(&args)?;
     scheduled_start::schedule(env, self.0.clone(), target, wrt_args, leases)
@@ -657,7 +664,7 @@ impl DynWinRTMethodHandle {
   pub fn set_obj(&self, env: Env, obj: &DynWinRTValue, value: &DynWinRTValue) -> napi::Result<()> {
     let receiver = borrow_object_receiver(env, &self.0, obj, "set_obj: not an Object")?;
     let _leases = com_value::collect_invocation_leases(&[value])?;
-    let owned_arg = value.checked_winrt_value()?.clone();
+    let owned_arg = value.clone_checked_winrt_value()?;
     self
       .0
       .call_setter_object(receiver.as_raw(), &owned_arg)
@@ -798,7 +805,7 @@ impl DynWinRTMethodHandle {
     arg: &DynWinRTValue,
   ) -> napi::Result<DynWinRTValue> {
     let _leases = com_value::collect_invocation_leases(&[arg])?;
-    let owned_arg = arg.checked_winrt_value()?.clone();
+    let owned_arg = arg.clone_checked_winrt_value()?;
     invoke_single_value(
       env,
       &self.0,
@@ -819,7 +826,7 @@ impl DynWinRTMethodHandle {
   ) -> napi::Result<bool> {
     let receiver = borrow_object_receiver(env, &self.0, obj, "invoke_obj_to_bool: not an Object")?;
     let _leases = com_value::collect_invocation_leases(&[arg])?;
-    let owned_arg = arg.checked_winrt_value()?.clone();
+    let owned_arg = arg.clone_checked_winrt_value()?;
     let result = self
       .0
       .invoke_single(receiver.as_raw(), std::slice::from_ref(&owned_arg))
@@ -1347,5 +1354,192 @@ mod tests {
     assert_eq!(released_flag.load(Ordering::SeqCst), 1);
     assert!(value.is_released());
     assert!(value.is_null());
+  }
+
+  #[test]
+  fn reentrant_release_inside_com_addref_and_qi_never_panics_with_borrow_mut_error() {
+    use std::cell::Cell;
+
+    #[repr(C)]
+    struct ReentrantComObject {
+      vtbl: *const CountingVtbl,
+      refs: AtomicU32,
+      destroyed: Arc<AtomicUsize>,
+      reentered: AtomicUsize,
+      owner_value: Cell<*const DynWinRTValue>,
+      release_on_addref: bool,
+      release_on_qi: bool,
+    }
+
+    unsafe extern "system" fn re_qi(
+      this: *mut c_void,
+      iid: *const GUID,
+      out: *mut *mut c_void,
+    ) -> HRESULT {
+      let obj = unsafe { &*this.cast::<ReentrantComObject>() };
+      if obj.release_on_qi {
+        let owner = obj.owner_value.get();
+        if !owner.is_null() {
+          obj.reentered.fetch_add(1, Ordering::SeqCst);
+          unsafe { &*owner }
+            .release()
+            .expect("reentrant release inside QueryInterface must not panic");
+        }
+      }
+      let requested = unsafe { *iid };
+      if requested == IUnknown::IID || requested == TARGET_IID {
+        obj.refs.fetch_add(1, Ordering::Relaxed);
+        unsafe { *out = this };
+        HRESULT(0)
+      } else {
+        unsafe { *out = std::ptr::null_mut() };
+        HRESULT(0x80004002u32 as i32)
+      }
+    }
+
+    unsafe extern "system" fn re_add_ref(this: *mut c_void) -> u32 {
+      let obj = unsafe { &*this.cast::<ReentrantComObject>() };
+      if obj.release_on_addref {
+        let owner = obj.owner_value.get();
+        if !owner.is_null() {
+          obj.reentered.fetch_add(1, Ordering::SeqCst);
+          unsafe { &*owner }
+            .release()
+            .expect("reentrant release inside AddRef must not panic");
+        }
+      }
+      obj.refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn re_release(this: *mut c_void) -> u32 {
+      let obj = unsafe { &*this.cast::<ReentrantComObject>() };
+      let prev = obj.refs.fetch_sub(1, Ordering::Release);
+      if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        obj.destroyed.fetch_add(1, Ordering::SeqCst);
+        drop(unsafe { Box::from_raw(this.cast::<ReentrantComObject>()) });
+        0
+      } else {
+        prev - 1
+      }
+    }
+
+    static RE_VTBL: CountingVtbl = CountingVtbl {
+      query_interface: re_qi,
+      add_ref: re_add_ref,
+      release: re_release,
+      get_iids: counting_stub_iids,
+      get_runtime_class_name: counting_stub_name,
+      get_trust_level: counting_stub_trust,
+      get_value: counting_get_value,
+    };
+
+    let make_obj = |release_on_addref: bool, release_on_qi: bool| {
+      let destroyed = Arc::new(AtomicUsize::new(0));
+      let raw = Box::into_raw(Box::new(ReentrantComObject {
+        vtbl: &RE_VTBL,
+        refs: AtomicU32::new(1),
+        destroyed: Arc::clone(&destroyed),
+        reentered: AtomicUsize::new(0),
+        owner_value: Cell::new(std::ptr::null()),
+        release_on_addref,
+        release_on_qi,
+      }));
+      (raw, destroyed)
+    };
+
+    // 1. Reentrant `value.release()` inside AddRef during `clone_checked_winrt_value`.
+    {
+      let (raw, destroyed) = make_obj(true, false);
+      let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(unsafe {
+        IUnknown::from_raw(raw.cast())
+      }));
+      unsafe { &*raw }.owner_value.set(&value);
+      let cloned = value.clone_checked_winrt_value().unwrap();
+      assert!(value.is_released());
+      assert!(value.is_null());
+      // Original owner ref was released deterministically on guard drop; cloned holds the 1 remaining ref.
+      assert_eq!(destroyed.load(Ordering::SeqCst), 0);
+      assert_eq!(unsafe { &*raw }.reentered.load(Ordering::SeqCst), 1);
+      drop(cloned);
+      assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    }
+
+    // 2. Reentrant `value.release()` inside AddRef during `get_runtime_class_name` (`checked_as_object`).
+    {
+      let (raw, destroyed) = make_obj(true, false);
+      let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(unsafe {
+        IUnknown::from_raw(raw.cast())
+      }));
+      unsafe { &*raw }.owner_value.set(&value);
+      // get_runtime_class_name clones via checked_as_object, QI(IInspectable) fails cleanly, then drops.
+      assert_eq!(value.get_runtime_class_name().unwrap(), None);
+      assert!(value.is_released());
+      assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    }
+
+    // 3. Reentrant `value.release()` inside AddRef AND QI on an Async receiver in `borrow_object_receiver_raw`.
+    {
+      let (raw, destroyed) = make_obj(true, true);
+      let info: windows_future::IAsyncInfo = unsafe { Interface::from_raw(raw.cast()) };
+      let table = dynwinrt::MetadataTable::new();
+      let handle = table
+        .register_interface("IReentrantAsyncQiTest", TARGET_IID)
+        .add_method(
+          "get_Value",
+          dynwinrt::MethodSignature::new(&table).add_out(table.i32_type()),
+        )
+        .method(6)
+        .unwrap();
+      let value = DynWinRTValue::new(dynwinrt::WinRTValue::Async(dynwinrt::AsyncInfo {
+        info,
+        async_type: table.async_action(),
+      }));
+      unsafe { &*raw }.owner_value.set(&value);
+      {
+        let receiver = borrow_object_receiver_raw(&handle, &value, "not an Object")
+          .unwrap()
+          .unwrap();
+        assert!(value.is_released());
+        assert_eq!(handle.call_getter_i32(receiver.as_raw()).unwrap(), 42);
+        assert_eq!(destroyed.load(Ordering::SeqCst), 0);
+      }
+      assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    }
+
+    // 4a. Reentrant `value.release()` inside AddRef during `admit_com_input` inside `to_com_value`.
+    {
+      let (raw, destroyed) = make_obj(true, false);
+      let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(unsafe {
+        IUnknown::from_raw(raw.cast())
+      }));
+      unsafe { &*raw }.owner_value.set(&value);
+      let com_val = value.to_com_value().unwrap();
+      assert!(value.is_released());
+      assert!(matches!(
+        com_val,
+        dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null)
+      ));
+      assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    }
+
+    // 4b. Reentrant `value.release()` inside AddRef during `to_com_value`'s direct WinRt clone.
+    {
+      let (raw, destroyed) = make_obj(true, false);
+      let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(unsafe {
+        IUnknown::from_raw(raw.cast())
+      }));
+      value.set_input_bindings(None);
+      unsafe { &*raw }.owner_value.set(&value);
+      let com_val = value.to_com_value().unwrap();
+      assert!(value.is_released());
+      assert!(matches!(
+        com_val,
+        dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Object(_))
+      ));
+      assert_eq!(destroyed.load(Ordering::SeqCst), 0);
+      drop(com_val);
+      assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    }
   }
 }

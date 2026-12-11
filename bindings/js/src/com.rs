@@ -694,7 +694,7 @@ fn set_error_info_impl(env: Option<Env>, value: Option<&DynWinRTValue>) -> napi:
   if let Some(value) = value {
     value.ensure_existing_com_apartment()?;
   }
-  let cloned = value.map(|value| value.winrt().clone());
+  let cloned = value.map(DynWinRTValue::clone_winrt);
   dynwinrt::com::set_error_info(cloned.as_ref()).map_err(|error| com_error_opt(env, error))
 }
 
@@ -720,7 +720,7 @@ pub(super) fn try_cast_impl(
   const E_NOINTERFACE: windows::core::HRESULT = windows::core::HRESULT(0x80004002u32 as i32);
 
   value.ensure_existing_com_apartment()?;
-  let cloned = value.winrt().clone();
+  let cloned = value.clone_winrt();
   match cloned.cast(&iid.0) {
     Ok(value) => {
       let value = DynWinRTValue::new(value);
@@ -1303,7 +1303,7 @@ fn project_winrt_async(
   value: &DynWinRTValue,
   async_type: &DynWinRTType,
 ) -> napi::Result<DynWinRTValue> {
-  let cloned = value.winrt().clone();
+  let cloned = value.clone_winrt();
   dynwinrt::com::project_winrt_async(&cloned, async_type.type_handle())
     .map(DynWinRTValue::new)
     .map_err(|error| com_error_in(env, error))
@@ -2057,8 +2057,7 @@ fn optional_com_object(
     .map(|value| {
       value.admit_com_input()?;
       value
-        .winrt()
-        .as_object()
+        .winrt_as_object()
         .ok_or_else(|| napi::Error::from_reason(format!("{name} requires a COM object or null")))
     })
     .transpose()
@@ -2527,8 +2526,7 @@ impl DynComMethodHandle {
       }
       let receiver_guard = ComInputGuard::pin(env, &[obj])?;
       let view = obj
-        .winrt()
-        .as_object()
+        .winrt_as_object()
         .ok_or_else(|| napi::Error::from_reason("COM invocation requires a live object"))?;
       receiver_guard.check(env)?;
       return with_com_invocation_args_guarded(env, &args, |args, check| {
@@ -2554,10 +2552,8 @@ impl DynComMethodHandle {
       None => obj.com_context_opt_for_test()?,
     };
     let view = obj
-      .winrt()
-      .as_object()
-      .ok_or_else(|| napi::Error::from_reason("COM invocation requires a live object"))?
-      .clone();
+      .winrt_as_object()
+      .ok_or_else(|| napi::Error::from_reason("COM invocation requires a live object"))?;
     with_com_invocation_args_guarded(env, &args, |args, check| {
       let result = unsafe {
         dynwinrt::com::borrowed::invoke_managed_guarded(&self.0, &context, &view, args, check)
@@ -2603,8 +2599,7 @@ impl DynComMethodHandle {
     obj.ensure_tracked_com_idle_in(env)?;
     let receiver_guard = ComInputGuard::pin(Some(env), &[obj])?;
     let view = obj
-      .winrt()
-      .as_object()
+      .winrt_as_object()
       .ok_or_else(|| napi::Error::from_reason("getString() requires a COM object"))?;
     receiver_guard.check(Some(env))?;
     unsafe { self.0.call_getter_hstring(view.as_raw()) }
@@ -2643,8 +2638,7 @@ impl DynComMethodHandle {
     obj.ensure_tracked_com_idle_in(env)?;
     let receiver_guard = ComInputGuard::pin(Some(env), &[obj])?;
     let view = obj
-      .winrt()
-      .as_object()
+      .winrt_as_object()
       .ok_or_else(|| napi::Error::from_reason("invokeDispatch() requires a COM object"))?;
     receiver_guard.check(Some(env))?;
     with_com_invocation_args_guarded(Some(env), &args, |args, check| {
@@ -2724,8 +2718,7 @@ impl DynComRaw {
     }
     let receiver_guard = ComInputGuard::pin(env, &[obj])?;
     let view = obj
-      .winrt()
-      .as_object()
+      .winrt_as_object()
       .ok_or_else(|| napi::Error::from_reason("invokeAllTracked() requires a COM object"))?;
     receiver_guard.check(env)?;
     with_com_invocation_args_guarded(env, &args, |args, check| {
@@ -4067,8 +4060,7 @@ fn malloc_allocator(
 ) -> napi::Result<windows::Win32::System::Com::IMalloc> {
   value.ensure_existing_com_apartment()?;
   value
-    .winrt()
-    .as_object()
+    .winrt_as_object()
     .ok_or_else(|| napi::Error::from_reason("IMalloc operation requires a COM object"))?
     .cast()
     .map_err(|error| com_windows_error_opt(env, error))
@@ -5646,7 +5638,7 @@ impl DynCom {
     callback: Function<'static, Vec<DynWinRTValue>, ()>,
   ) -> napi::Result<ClassInstance<'env, DynComSink>> {
     let (value, control, id) = create_com_object_core(*env, vec![interface], callback, false)?;
-    let object = value.winrt().as_object();
+    let object = value.winrt_as_object();
     let sink = DynComSink {
       env_key: env.raw() as usize,
       id,
@@ -5679,7 +5671,7 @@ impl DynCom {
     callback: Function<'static, Vec<DynWinRTValue>, ()>,
   ) -> napi::Result<ClassInstance<'env, DynComSink>> {
     let (value, control, id) = create_com_object_core(*env, interfaces, callback, true)?;
-    let object = value.winrt().as_object();
+    let object = value.winrt_as_object();
     let sink = DynComSink {
       env_key: env.raw() as usize,
       id,
@@ -6408,8 +6400,7 @@ impl DynCom {
       .into_iter()
       .map(|value| {
         value
-          .winrt()
-          .as_object()
+          .winrt_as_object()
           .ok_or_else(|| napi::Error::from_reason("COM interface arrays require managed objects"))
       })
       .collect::<napi::Result<Vec<_>>>()?;
@@ -7422,8 +7413,7 @@ impl DynCom {
       .into_iter()
       .map(|value| {
         value
-          .winrt()
-          .as_object()
+          .winrt_as_object()
           .ok_or_else(|| napi::Error::from_reason("COM interface arrays require managed objects"))
       })
       .collect::<napi::Result<Vec<_>>>()?;

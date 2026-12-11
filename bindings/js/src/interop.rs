@@ -255,27 +255,38 @@ fn extract_winrt_receiver(
 
   unsafe {
     crate::native_class_ref::with_ref::<DynWinRTValue, _>(raw_env, native_raw, |native| {
-      let winrt = native.checked_winrt_value()?;
-      match &*winrt {
-        dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => Ok(object.clone()),
-        dynwinrt::WinRTValue::Async(_) => winrt.as_object().ok_or_else(|| {
-          napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{operation}: async receiver has no COM object"),
-          )
-        }),
-        dynwinrt::WinRTValue::Null => Err(napi::Error::new(
+      let is_async = {
+        let winrt = native.checked_winrt_value()?;
+        match &*winrt {
+          dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => false,
+          dynwinrt::WinRTValue::Async(_) => true,
+          dynwinrt::WinRTValue::Null => {
+            return Err(napi::Error::new(
+              napi::Status::InvalidArg,
+              format!("{operation}: receiver is null"),
+            ));
+          }
+          other => {
+            return Err(napi::Error::new(
+              napi::Status::InvalidArg,
+              format!(
+                "{operation}: expected a WinRT object, got {:?}",
+                other.get_type_kind()
+              ),
+            ));
+          }
+        }
+      };
+      native.checked_as_object()?.ok_or_else(|| {
+        napi::Error::new(
           napi::Status::InvalidArg,
-          format!("{operation}: receiver is null"),
-        )),
-        other => Err(napi::Error::new(
-          napi::Status::InvalidArg,
-          format!(
-            "{operation}: expected a WinRT object, got {:?}",
-            other.get_type_kind()
-          ),
-        )),
-      }
+          if is_async {
+            format!("{operation}: async receiver has no COM object")
+          } else {
+            format!("{operation}: receiver is null")
+          },
+        )
+      })
     })
   }
 }

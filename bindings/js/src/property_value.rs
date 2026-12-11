@@ -616,7 +616,7 @@ pub fn unbox_object<'env>(
 
   let unbox_result = unsafe {
     crate::native_class_ref::with_ref::<DynWinRTValue, _>(raw_env, native_target, |raw| {
-      let winrt = raw.checked_winrt_value()?.clone();
+      let winrt = raw.clone_checked_winrt_value()?;
       dynwinrt::unbox_property_value(&winrt)
         .map_err(|error| napi::Error::from_reason(error.message()))
     })
@@ -1637,12 +1637,7 @@ fn box_element_to_iunknown(
   if let Some(native) = extract_native_object(env, value)? {
     return unsafe {
       crate::native_class_ref::with_ref::<DynWinRTValue, _>(env.raw(), native.raw(), |v| {
-        let winrt = v.checked_winrt_value()?;
-        if winrt.is_null_object() {
-          Ok(None)
-        } else {
-          Ok(winrt.as_object())
-        }
+        v.checked_as_object()
       })
     };
   }

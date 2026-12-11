@@ -359,13 +359,13 @@ pub(crate) fn invoke_composed<'env>(
   overrides: Option<Vec<DynWinRtOverrideInterfaceSpec<'_>>>,
   callback: Option<Function<'_, (), Unknown<'_>>>,
 ) -> napi::Result<DynWinRtCompositionResult<'env>> {
-  let factory_obj = factory.checked_winrt_value()?.as_object().ok_or_else(|| {
+  let factory_obj = factory.checked_as_object()?.ok_or_else(|| {
     napi::Error::from_reason("invokeComposed() requires a non-null Object factory")
   })?;
   let _leases = crate::com_value::collect_invocation_leases(&args)?;
   let wrt_args = args
     .iter()
-    .map(|arg| Ok(arg.checked_winrt_value()?.clone()))
+    .map(|arg| arg.clone_checked_winrt_value())
     .collect::<napi::Result<Vec<_>>>()?;
   let outer_index = crate::js_numbers::js_u32(outer_index, "outerIndex")? as usize;
   let inner_output_index =

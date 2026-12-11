@@ -519,8 +519,7 @@ enum RawPointerKind {
 fn clone_managed_com_value(value: &DynWinRTValue, context: &str) -> napi::Result<IUnknown> {
   value.ensure_existing_com_apartment()?;
   value
-    .winrt()
-    .as_object()
+    .winrt_as_object()
     .ok_or_else(|| napi::Error::from_reason(format!("{context}: expected a live interface object")))
 }
 
@@ -1326,12 +1325,12 @@ impl DynComRawUnionLayout {
 
   #[napi]
   pub fn read_value_bytes(&self, value: &DynWinRTValue) -> napi::Result<Buffer> {
-    let Some(value) = value.automation() else {
+    let Some(automation) = value.automation() else {
       return Err(napi::Error::from_reason(
         "Raw union value does not contain native union storage",
       ));
     };
-    let dynwinrt::com::Value::NativeUnion(value) = value.to_com_value()? else {
+    let Some(value) = automation.native_union()? else {
       return Err(napi::Error::from_reason(
         "Raw union value does not contain native union storage",
       ));

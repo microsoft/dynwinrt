@@ -383,15 +383,15 @@ impl DynWinRTStruct {
 
   #[napi]
   pub fn set_object(&mut self, index: f64, value: &DynWinRTValue) -> napi::Result<()> {
-    let native = value.checked_winrt_value()?;
+    let is_null = value.checked_winrt_value()?.is_null_object();
     let index = self.checked_field_index(index, "setObject", "WinRT object", |kind| {
       kind.is_com_pointer()
     })?;
     let inputs = com_input::InputBindings::inherit(&[value]);
-    let object = if native.is_null_object() {
+    let object = if is_null {
       None
     } else {
-      Some(native.as_object().ok_or_else(|| {
+      Some(value.checked_as_object()?.ok_or_else(|| {
         napi::Error::from_reason("setObject requires a WinRT object or null value")
       })?)
     };
