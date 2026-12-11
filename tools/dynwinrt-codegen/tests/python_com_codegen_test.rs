@@ -1471,26 +1471,26 @@ fn winrt_no_pyi_after_typed_classic_com_preserves_com_stubs_and_incremental_gene
 }
 
 #[test]
-fn emit_wheel_fails_closed_for_classic_com_only_and_mixed_winrt_plus_com() {
+fn emit_wheel_supports_com_only_mixed_winrt_plus_com_no_pyi_and_venv_install() {
     let Some(win32_winmd) = resolve_win32_winmd() else {
         return;
     };
     let Some(windows_winmd) = common::resolve_windows_winmd() else {
         return;
     };
-    let tmp = support::TempDir::new("py-com-emit-wheel-reject");
+    let python = common::resolve_python();
+    let tmp = support::TempDir::new("py-com-emit-wheel");
 
-    // 1. Classic COM-only + --emit-wheel fails closed.
-    let com_only_out = tmp.path().join("com_only");
+    // 1. Classic COM-only --emit-wheel: generates valid PEP 427 wheel containing com/,
+    //    excludes .dynwinrt-com-py-manifest.json, installs offline into a fresh venv, and imports cleanly.
+    let com_only_out = tmp.path().join("com_only_pkg");
     let com_only = Command::new(codegen_bin())
         .args([
             "generate",
             "--winmd",
             win32_winmd.to_str().unwrap(),
-            "--namespace",
-            "Windows.Win32.System.Com",
             "--class-name",
-            "IMalloc",
+            "Windows.Win32.UI.Shell.TaskbarList,Windows.Win32.System.Com.IMalloc,Windows.Win32.System.Com.ISequentialStream",
             "--lang",
             "py",
             "--emit-wheel",
@@ -1499,16 +1499,302 @@ fn emit_wheel_fails_closed_for_classic_com_only_and_mixed_winrt_plus_com() {
         ])
         .output()
         .expect("run com-only --emit-wheel");
-    assert!(!com_only.status.success());
-    let com_only_err = String::from_utf8_lossy(&com_only.stderr);
     assert!(
-        com_only_err.contains("--emit-wheel") && com_only_err.contains("Classic COM"),
-        "expected clear --emit-wheel rejection for COM-only:\n{com_only_err}"
+        com_only.status.success(),
+        "COM-only --emit-wheel failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&com_only.stdout),
+        String::from_utf8_lossy(&com_only.stderr)
     );
-    assert!(!com_only_out.exists());
+    assert!(
+        String::from_utf8_lossy(&com_only.stdout).contains("Emitted wheel "),
+        "expected Emitted wheel message:\n{}",
+        String::from_utf8_lossy(&com_only.stdout)
+    );
+    let com_pyproject = fs::read_to_string(com_only_out.join("pyproject.toml")).unwrap();
+    assert!(
+        com_pyproject.contains("com-package-dir = \"com\""),
+        "{com_pyproject}"
+    );
+    assert!(
+        !com_pyproject.contains("import-name ="),
+        "COM-only pyproject.toml must not declare a nonexistent WinRT import-name:\n{com_pyproject}"
+    );
+    assert!(com_only_out.join("_dynwinrt_build.py").is_file());
 
-    // 2. Mixed WinRT + Classic COM via --spec + --emit-wheel fails closed (never silently omits com/).
-    let mixed_out = tmp.path().join("mixed");
+    let com_wheel = fs::read_dir(com_only_out.join("dist"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "whl"))
+        .expect("COM-only wheel under dist/");
+    assert!(
+        com_wheel
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("-py3-none-any.whl"),
+        "{}",
+        com_wheel.display()
+    );
+
+    let inspect_com_wheel = r#"
+import base64, csv, hashlib, io, pathlib, sys, zipfile
+wheel = pathlib.Path(sys.argv[1])
+expect_pyi = sys.argv[2] == "1"
+with zipfile.ZipFile(wheel) as zf:
+    assert zf.testzip() is None
+    names = set(zf.namelist())
+    assert "com/__init__.py" in names
+    assert "com/_com_runtime.py" in names
+    assert "com/windows/win32/ui/shell/taskbar_list.py" in names
+    assert "com/windows/win32/system/com/i_malloc.py" in names
+    assert "com/windows/win32/system/com/i_sequential_stream.py" in names
+    assert "com/.dynwinrt-com-py-manifest.json" not in names, names
+    assert not any(n.startswith(("src/", "_dynwinrt_build")) for n in names), names
+    assert not any(n.endswith(".dist-info/entry_points.txt") for n in names), names
+    if expect_pyi:
+        assert "com/py.typed" in names
+        assert "com/__init__.pyi" in names
+        assert "com/_com_runtime.pyi" in names
+        assert "com/windows/win32/ui/shell/taskbar_list.pyi" in names
+    else:
+        assert "com/py.typed" not in names
+        assert not any(n.endswith(".pyi") for n in names), names
+    top_level = zf.read(next(n for n in names if n.endswith(".dist-info/top_level.txt"))).decode("utf-8")
+    assert top_level == "com\n", repr(top_level)
+    metadata = zf.read(next(n for n in names if n.endswith(".dist-info/METADATA"))).decode("utf-8")
+    assert "Name: com-only-pkg\n" in metadata, metadata
+    assert "Requires-Python: >=3.11,<3.16\n" in metadata, metadata
+    assert "Requires-Dist: dynwinrt>=" in metadata, metadata
+    record_name = next(n for n in names if n.endswith(".dist-info/RECORD"))
+    rows = list(csv.reader(io.StringIO(zf.read(record_name).decode("utf-8"))))
+    recorded = set()
+    for path, digest, size in rows:
+        if path == record_name:
+            assert digest == "" and size == ""
+            continue
+        data = zf.read(path)
+        expected_digest = "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+        assert digest == expected_digest, f"{path}: {digest} != {expected_digest}"
+        assert int(size) == len(data), f"{path}: {size} != {len(data)}"
+        recorded.add(path)
+    assert recorded | {record_name} == names
+print("com-wheel-ok")
+"#;
+    let check_com = Command::new(&python)
+        .args(["-I", "-c", inspect_com_wheel])
+        .arg(&com_wheel)
+        .arg("1")
+        .output()
+        .expect("inspect COM-only wheel");
+    assert!(
+        check_com.status.success(),
+        "COM-only wheel check failed:\n{}\n{}",
+        String::from_utf8_lossy(&check_com.stdout),
+        String::from_utf8_lossy(&check_com.stderr)
+    );
+
+    // Install COM-only wheel offline into a fresh isolated venv and import generated COM classes!
+    let com_venv = tmp.path().join("com_venv");
+    let mk_venv = Command::new(&python)
+        .args(["-m", "venv"])
+        .arg(&com_venv)
+        .output()
+        .expect("create com venv");
+    assert!(mk_venv.status.success());
+    let com_venv_py = com_venv.join("Scripts/python.exe");
+    let pip_install_com = Command::new(&com_venv_py)
+        .args(["-m", "pip", "install", "--no-deps", "--no-index"])
+        .arg(&com_wheel)
+        .output()
+        .expect("pip install com wheel");
+    assert!(
+        pip_install_com.status.success(),
+        "pip install COM wheel failed:\n{}\n{}",
+        String::from_utf8_lossy(&pip_install_com.stdout),
+        String::from_utf8_lossy(&pip_install_com.stderr)
+    );
+
+    // Detect if real dynwinrt.com runtime is installed in the test Python so we can
+    // exercise real runtime import inside the fresh venv; otherwise verify with a minimal
+    // in-memory stub so importability is always proven without touching generated source paths.
+    let runtime_site = Command::new(&python)
+        .args([
+            "-c",
+            "import pathlib, dynwinrt, dynwinrt.com, dynwinrt.com.unsafe; print(pathlib.Path(dynwinrt.__file__).resolve().parent.parent)",
+        ])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let import_com_probe = r#"
+import importlib.metadata, pathlib, sys, types
+
+runtime_site = sys.argv[1]
+if runtime_site:
+    sys.path.append(runtime_site)
+else:
+    # Minimal stub for environments without a built native dynwinrt wheel.
+    dyn = types.ModuleType("dynwinrt")
+    class _FakeGuid:
+        def __init__(self, s): self._s = s
+        @staticmethod
+        def parse(s): return _FakeGuid(s)
+        def to_string(self): return self._s
+    dyn.WinGUID = _FakeGuid
+    dyn.DynWinRTValue = type("DynWinRTValue", (), {})
+    com_mod = types.ModuleType("dynwinrt.com")
+    com_mod.CLSCTX_INPROC_SERVER = 1
+    com_mod.DynComAllocation = type("DynComAllocation", (), {})
+    com_mod.DynComNativeStruct = type("DynComNativeStruct", (), {})
+    com_mod.DynComNativeStructArray = type("DynComNativeStructArray", (), {})
+    com_mod.DynComOwnedHandle = type("DynComOwnedHandle", (), {})
+    com_mod.from_winrt = lambda x: x
+    com_mod.project_as = lambda v, cls: v
+    unsafe_mod = types.ModuleType("dynwinrt.com.unsafe")
+    unsafe_mod.DynComInterface = type("DynComInterface", (), {})
+    unsafe_mod.DynComMethodHandle = type("DynComMethodHandle", (), {})
+    unsafe_mod.DynComMethodSig = type("DynComMethodSig", (), {})
+    unsafe_mod.DynComType = type("DynComType", (), {})
+    unsafe_mod.DynComValue = type("DynComValue", (), {})
+    unsafe_mod.co_create_instance = lambda *a, **k: None
+    unsafe_mod.projection_iid = lambda cls: getattr(cls, "IID", None)
+    unsafe_mod.register_projection = lambda cls, iid: None
+    sys.modules["dynwinrt"] = dyn
+    sys.modules["dynwinrt.com"] = com_mod
+    sys.modules["dynwinrt.com.unsafe"] = unsafe_mod
+
+dist = importlib.metadata.distribution("com-only-pkg")
+assert dist.metadata["Name"] == "com-only-pkg"
+import com
+com_file = pathlib.Path(com.__file__).resolve()
+assert "site-packages" in com_file.parts, com_file
+assert not (com_file.parent / ".dynwinrt-com-py-manifest.json").exists()
+assert (com_file.parent / "py.typed").is_file()
+
+from com import IMalloc, ISequentialStream, ITaskbarList3, TaskbarList
+from com.windows.win32.ui.shell import ITaskbarList4
+assert TaskbarList.CLSID is not None
+assert ITaskbarList3.IID is not None
+assert ITaskbarList4.IID is not None
+assert IMalloc.IID is not None
+assert ISequentialStream.IID is not None
+print("venv-com-import-ok")
+"#;
+    let venv_import = Command::new(&com_venv_py)
+        .args(["-I", "-c", import_com_probe])
+        .arg(runtime_site.as_deref().unwrap_or(""))
+        .output()
+        .expect("import installed COM wheel in fresh venv");
+    assert!(
+        venv_import.status.success(),
+        "fresh venv COM wheel import failed:\n{}\n{}",
+        String::from_utf8_lossy(&venv_import.stdout),
+        String::from_utf8_lossy(&venv_import.stderr)
+    );
+    assert!(String::from_utf8_lossy(&venv_import.stdout).contains("venv-com-import-ok"));
+
+    // Also verify offline PEP 517 sdist -> wheel rebuild via _dynwinrt_build.py for COM-only!
+    let sdist_dir = tmp.path().join("com_sdist");
+    let rebuilt_dir = tmp.path().join("com_rebuilt");
+    fs::create_dir_all(&sdist_dir).unwrap();
+    fs::create_dir_all(&rebuilt_dir).unwrap();
+    let sdist_out = Command::new(&python)
+        .current_dir(&com_only_out)
+        .args([
+            "-I",
+            "-c",
+            "import sys; sys.path.insert(0, '.'); import _dynwinrt_build; print(_dynwinrt_build.build_sdist(sys.argv[1]))",
+        ])
+        .arg(&sdist_dir)
+        .output()
+        .expect("build COM sdist");
+    assert!(
+        sdist_out.status.success(),
+        "COM sdist build failed:\n{}",
+        String::from_utf8_lossy(&sdist_out.stderr)
+    );
+    let sdist_tar = fs::read_dir(&sdist_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().ends_with(".tar.gz"))
+        .expect("COM sdist tar.gz");
+    let rebuild_whl = Command::new(&python)
+        .args([
+            "-m",
+            "pip",
+            "wheel",
+            "--no-deps",
+            "--no-index",
+            "--wheel-dir",
+        ])
+        .arg(&rebuilt_dir)
+        .arg(&sdist_tar)
+        .output()
+        .expect("rebuild COM wheel from sdist");
+    assert!(
+        rebuild_whl.status.success(),
+        "rebuild COM wheel from sdist failed:\n{}",
+        String::from_utf8_lossy(&rebuild_whl.stderr)
+    );
+    let rebuilt_com_wheel = fs::read_dir(&rebuilt_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "whl"))
+        .expect("rebuilt COM wheel");
+    let check_rebuilt = Command::new(&python)
+        .args(["-I", "-c", inspect_com_wheel])
+        .arg(&rebuilt_com_wheel)
+        .arg("1")
+        .output()
+        .expect("inspect rebuilt COM wheel");
+    assert!(
+        check_rebuilt.status.success(),
+        "rebuilt COM wheel check failed:\n{}",
+        String::from_utf8_lossy(&check_rebuilt.stderr)
+    );
+
+    // 2. --no-pyi --emit-wheel strips .pyi stubs and py.typed cleanly from the emitted wheel
+    //    and preserves unrelated user wheels in dist/.
+    let user_wheel = com_only_out.join("dist/user_unrelated-1.0.0-py3-none-any.whl");
+    fs::write(&user_wheel, b"user-wheel").unwrap();
+    let com_no_pyi = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            win32_winmd.to_str().unwrap(),
+            "--class-name",
+            "Windows.Win32.UI.Shell.TaskbarList,Windows.Win32.System.Com.IMalloc,Windows.Win32.System.Com.ISequentialStream",
+            "--lang",
+            "py",
+            "--no-pyi",
+            "--emit-wheel",
+            "--output",
+            com_only_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run com-only --no-pyi --emit-wheel");
+    assert!(
+        com_no_pyi.status.success(),
+        "COM-only --no-pyi --emit-wheel failed:\n{}",
+        String::from_utf8_lossy(&com_no_pyi.stderr)
+    );
+    assert_eq!(fs::read(&user_wheel).unwrap(), b"user-wheel");
+    let check_no_pyi = Command::new(&python)
+        .args(["-I", "-c", inspect_com_wheel])
+        .arg(&com_wheel)
+        .arg("0")
+        .output()
+        .expect("inspect COM --no-pyi wheel");
+    assert!(
+        check_no_pyi.status.success(),
+        "COM --no-pyi wheel check failed:\n{}",
+        String::from_utf8_lossy(&check_no_pyi.stderr)
+    );
+
+    // 3. Mixed WinRT + Classic COM via --spec + --emit-wheel packages BOTH WinRT and com/!
+    let mixed_out = tmp.path().join("mixed_pkg");
     let spec_path = tmp.path().join("mixed_spec.json");
     fs::write(
         &spec_path,
@@ -1516,7 +1802,8 @@ fn emit_wheel_fails_closed_for_classic_com_only_and_mixed_winrt_plus_com() {
             "version": 1,
             "classes": [
                 "Windows.Foundation.Uri",
-                "Windows.Win32.System.Com.ISequentialStream"
+                "Windows.Win32.System.Com.ISequentialStream",
+                "Windows.Win32.UI.Shell.TaskbarList"
             ]
         })
         .to_string(),
@@ -1542,14 +1829,580 @@ fn emit_wheel_fails_closed_for_classic_com_only_and_mixed_winrt_plus_com() {
         ])
         .output()
         .expect("run mixed WinRT+COM --emit-wheel");
-    assert!(!mixed.status.success());
-    let mixed_err = String::from_utf8_lossy(&mixed.stderr);
     assert!(
-        mixed_err.contains("--emit-wheel") && mixed_err.contains("Classic COM"),
-        "expected clear --emit-wheel rejection for mixed WinRT+COM:\n{mixed_err}"
+        mixed.status.success(),
+        "mixed WinRT+COM --emit-wheel failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&mixed.stdout),
+        String::from_utf8_lossy(&mixed.stderr)
+    );
+    let mixed_pyproject = fs::read_to_string(mixed_out.join("pyproject.toml")).unwrap();
+    assert!(
+        mixed_pyproject.contains("import-name = \"mixed_pkg\"")
+            && mixed_pyproject.contains("package-dir = \"src\"")
+            && mixed_pyproject.contains("com-package-dir = \"com\""),
+        "{mixed_pyproject}"
+    );
+    let mixed_wheel = fs::read_dir(mixed_out.join("dist"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "whl"))
+        .expect("mixed wheel under dist/");
+
+    let inspect_mixed_wheel = r#"
+import base64, csv, hashlib, io, pathlib, sys, zipfile
+wheel = pathlib.Path(sys.argv[1])
+with zipfile.ZipFile(wheel) as zf:
+    assert zf.testzip() is None
+    names = set(zf.namelist())
+    assert "mixed_pkg/__init__.py" in names
+    assert "mixed_pkg/py.typed" in names
+    assert "mixed_pkg/windows/foundation/uri.py" in names
+    assert "mixed_pkg/windows/foundation/uri.pyi" in names
+    assert "mixed_pkg/_pyinstaller/hook-mixed_pkg.py" in names
+    assert "com/__init__.py" in names
+    assert "com/__init__.pyi" in names
+    assert "com/_com_runtime.py" in names
+    assert "com/py.typed" in names
+    assert "com/windows/win32/system/com/i_sequential_stream.py" in names
+    assert "com/windows/win32/ui/shell/taskbar_list.py" in names
+    assert "com/.dynwinrt-com-py-manifest.json" not in names
+    top_level = zf.read(next(n for n in names if n.endswith(".dist-info/top_level.txt"))).decode("utf-8")
+    assert set(top_level.splitlines()) == {"com", "mixed_pkg"}, repr(top_level)
+    ep = zf.read(next(n for n in names if n.endswith(".dist-info/entry_points.txt"))).decode("utf-8")
+    assert "hook-dirs = mixed_pkg._pyinstaller:get_hook_dirs" in ep, ep
+    record_name = next(n for n in names if n.endswith(".dist-info/RECORD"))
+    rows = list(csv.reader(io.StringIO(zf.read(record_name).decode("utf-8"))))
+    recorded = set()
+    for path, digest, size in rows:
+        if path == record_name:
+            assert digest == "" and size == ""
+            continue
+        data = zf.read(path)
+        expected_digest = "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+        assert digest == expected_digest
+        assert int(size) == len(data)
+        recorded.add(path)
+    assert recorded | {record_name} == names
+print("mixed-wheel-ok")
+"#;
+    let check_mixed = Command::new(&python)
+        .args(["-I", "-c", inspect_mixed_wheel])
+        .arg(&mixed_wheel)
+        .output()
+        .expect("inspect mixed wheel");
+    assert!(
+        check_mixed.status.success(),
+        "mixed wheel check failed:\n{}\n{}",
+        String::from_utf8_lossy(&check_mixed.stdout),
+        String::from_utf8_lossy(&check_mixed.stderr)
+    );
+
+    // Install mixed wheel offline into a fresh venv and verify BOTH mixed_pkg and com install!
+    let mixed_venv = tmp.path().join("mixed_venv");
+    assert!(
+        Command::new(&python)
+            .args(["-m", "venv"])
+            .arg(&mixed_venv)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let mixed_venv_py = mixed_venv.join("Scripts/python.exe");
+    let pip_install_mixed = Command::new(&mixed_venv_py)
+        .args(["-m", "pip", "install", "--no-deps", "--no-index"])
+        .arg(&mixed_wheel)
+        .output()
+        .expect("pip install mixed wheel");
+    assert!(
+        pip_install_mixed.status.success(),
+        "pip install mixed wheel failed:\n{}",
+        String::from_utf8_lossy(&pip_install_mixed.stderr)
     );
     assert!(
-        !mixed_out.exists(),
-        "rejected mixed --emit-wheel run must not write partial output"
+        mixed_venv
+            .join("Lib/site-packages/mixed_pkg/windows/foundation/uri.py")
+            .is_file()
+    );
+    assert!(
+        mixed_venv
+            .join("Lib/site-packages/com/windows/win32/ui/shell/taskbar_list.py")
+            .is_file()
+    );
+    assert!(
+        !mixed_venv
+            .join("Lib/site-packages/com/.dynwinrt-com-py-manifest.json")
+            .exists()
+    );
+    if let Some(ref rt_site) = runtime_site {
+        let live_mixed = Command::new(&mixed_venv_py)
+            .args([
+                "-I",
+                "-c",
+                "import sys; sys.path.append(sys.argv[1]); \
+                 from mixed_pkg.windows.foundation import Uri; \
+                 from com import TaskbarList, ISequentialStream; \
+                 assert Uri('https://example.com').host == 'example.com'; \
+                 assert TaskbarList.CLSID is not None and ISequentialStream.IID is not None; \
+                 print('mixed-live-import-ok')",
+                rt_site,
+            ])
+            .output()
+            .expect("live import from mixed wheel");
+        assert!(
+            live_mixed.status.success(),
+            "mixed wheel live import failed:\n{}\n{}",
+            String::from_utf8_lossy(&live_mixed.stdout),
+            String::from_utf8_lossy(&live_mixed.stderr)
+        );
+    }
+
+    // 4. WinRT --no-pyi run into mixed directory MUST still preserve manifest-owned com/ stubs,
+    //    and re-emitting wheel MUST still contain both WinRT (without .pyi) and com/ (with .pyi)!
+    let winrt_no_pyi_mixed = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            windows_winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Foundation",
+            "--class-name",
+            "Uri",
+            "--lang",
+            "py",
+            "--no-pyi",
+            "--emit-wheel",
+            "--output",
+            mixed_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("winrt --no-pyi --emit-wheel into mixed dir");
+    assert!(
+        winrt_no_pyi_mixed.status.success(),
+        "WinRT --no-pyi --emit-wheel into mixed dir failed:\n{}",
+        String::from_utf8_lossy(&winrt_no_pyi_mixed.stderr)
+    );
+    assert!(mixed_out.join("com/py.typed").is_file());
+    assert!(
+        mixed_out
+            .join("com/windows/win32/ui/shell/taskbar_list.pyi")
+            .is_file()
+    );
+    assert!(
+        !mixed_out
+            .join("src/mixed_pkg/windows/foundation/uri.pyi")
+            .exists()
+    );
+
+    // 4b. Incremental COM-after-WinRT --emit-wheel packages BOTH retained WinRT and new com/.
+    let inc_out = tmp.path().join("inc_winrt_then_com");
+    let step_winrt = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            windows_winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Foundation",
+            "--class-name",
+            "Uri",
+            "--lang",
+            "py",
+            "--output",
+            inc_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("incremental step 1 WinRT");
+    assert!(step_winrt.status.success());
+    let step_com = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            win32_winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Win32.System.Com",
+            "--class-name",
+            "IMalloc",
+            "--lang",
+            "py",
+            "--emit-wheel",
+            "--output",
+            inc_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("incremental step 2 COM --emit-wheel");
+    assert!(
+        step_com.status.success(),
+        "COM-after-WinRT --emit-wheel failed:\n{}",
+        String::from_utf8_lossy(&step_com.stderr)
+    );
+    let inc_wheel = fs::read_dir(inc_out.join("dist"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "whl"))
+        .expect("incremental mixed wheel");
+    let inc_check = Command::new(&python)
+        .args([
+            "-I",
+            "-c",
+            "import pathlib, sys, zipfile; \
+             zf = zipfile.ZipFile(pathlib.Path(sys.argv[1])); \
+             names = set(zf.namelist()); \
+             assert 'inc_winrt_then_com/windows/foundation/uri.py' in names, names; \
+             assert 'com/windows/win32/system/com/i_malloc.py' in names, names; \
+             assert 'com/.dynwinrt-com-py-manifest.json' not in names, names; \
+             print('inc-mixed-ok')",
+        ])
+        .arg(&inc_wheel)
+        .output()
+        .expect("verify incremental COM-after-WinRT wheel");
+    assert!(
+        inc_check.status.success(),
+        "incremental mixed wheel check failed:\n{}",
+        String::from_utf8_lossy(&inc_check.stderr)
+    );
+
+    // 5. Fail closed on --output .../com collision in mixed mode & hand-written pyproject.toml & long path!
+    let colliding_out = tmp.path().join("com");
+    let colliding = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            &joined_winmd,
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--lang",
+            "py",
+            "--emit-wheel",
+            "--output",
+            colliding_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run colliding --output .../com");
+    assert!(!colliding.status.success());
+    assert!(
+        String::from_utf8_lossy(&colliding.stderr).contains("top-level `com` package"),
+        "expected collision error:\n{}",
+        String::from_utf8_lossy(&colliding.stderr)
+    );
+    assert!(!colliding_out.exists());
+
+    let handwritten_dir = tmp.path().join("handwritten_pyproject");
+    fs::create_dir_all(&handwritten_dir).unwrap();
+    let user_pyproject = "[project]\nname = \"user-handwritten\"\nversion = \"1.0.0\"\n";
+    fs::write(handwritten_dir.join("pyproject.toml"), user_pyproject).unwrap();
+    let hw_run = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            win32_winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Win32.System.Com",
+            "--class-name",
+            "IMalloc",
+            "--lang",
+            "py",
+            "--emit-wheel",
+            "--output",
+            handwritten_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run COM --emit-wheel over handwritten pyproject.toml");
+    assert!(!hw_run.status.success());
+    assert!(
+        String::from_utf8_lossy(&hw_run.stderr)
+            .contains("Refusing to overwrite existing non-generated manifest"),
+        "{}",
+        String::from_utf8_lossy(&hw_run.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(handwritten_dir.join("pyproject.toml")).unwrap(),
+        user_pyproject
+    );
+
+    // 6. Transactional CLI --emit-wheel refuses a junction inside com/ without writing dist/.
+    let link_com_dir = tmp.path().join("linked_com_pkg");
+    let link_outside = tmp.path().join("linked_com_outside");
+    fs::create_dir_all(&link_outside).unwrap();
+    fs::write(link_outside.join("secret.py"), "SECRET = 1\n").unwrap();
+    let seed_link = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            win32_winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Win32.System.Com",
+            "--class-name",
+            "IMalloc",
+            "--lang",
+            "py",
+            "--output",
+            link_com_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("seed COM dir for junction check");
+    assert!(seed_link.status.success());
+    let com_junction = link_com_dir.join("com").join("linked_sub");
+    let junc = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&com_junction)
+        .arg(&link_outside)
+        .output()
+        .expect("create junction inside com/");
+    if junc.status.success() {
+        let link_err = Command::new(codegen_bin())
+            .args([
+                "generate",
+                "--winmd",
+                win32_winmd.to_str().unwrap(),
+                "--namespace",
+                "Windows.Win32.System.Com",
+                "--class-name",
+                "IMalloc",
+                "--lang",
+                "py",
+                "--emit-wheel",
+                "--output",
+                link_com_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run COM --emit-wheel with junction inside com/");
+        assert!(
+            !link_err.status.success(),
+            "transactional COM --emit-wheel must fail closed on junction inside com/"
+        );
+        assert!(
+            String::from_utf8_lossy(&link_err.stderr).contains("linked"),
+            "{}",
+            String::from_utf8_lossy(&link_err.stderr)
+        );
+        assert!(!link_com_dir.join("dist").exists());
+        let _ = fs::remove_dir(&com_junction);
+    }
+
+    // 7. Windows long-path (> 240 chars) COM-only --emit-wheel succeeds cleanly.
+    let deep = tmp
+        .path()
+        .join("segment_one_long_directory_name_aaaa")
+        .join("segment_two_long_directory_name_bbbb")
+        .join("segment_three_long_directory_name_cccc")
+        .join("segment_four_long_directory_name_dddd")
+        .join("deep_com_pkg");
+    let deep_run = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            win32_winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Win32.System.Com",
+            "--class-name",
+            "IMalloc",
+            "--lang",
+            "py",
+            "--emit-wheel",
+            "--output",
+            deep.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run deep long-path COM --emit-wheel");
+    assert!(
+        deep_run.status.success(),
+        "long-path COM --emit-wheel failed:\n{}",
+        String::from_utf8_lossy(&deep_run.stderr)
+    );
+    let deep_dist = PathBuf::from(format!(r"\\?\{}", deep.join("dist").display()));
+    assert!(
+        fs::read_dir(&deep_dist).unwrap().any(|e| e
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "whl")),
+        "expected wheel in long-path dist/"
+    );
+}
+
+#[test]
+fn python_com_census_matches_truthful_baseline_and_samples_compile_cleanly() {
+    let Some(win32_winmd) = resolve_win32_winmd() else {
+        return;
+    };
+    let python = common::resolve_python();
+    let tmp = support::TempDir::new("py-com-census");
+
+    // 1. `com-census --lang py --json` reports exact deterministic Python coverage.
+    let py_census = Command::new(codegen_bin())
+        .args([
+            "com-census",
+            "--winmd",
+            win32_winmd.to_str().unwrap(),
+            "--lang",
+            "py",
+            "--json",
+        ])
+        .output()
+        .expect("run com-census --lang py");
+    assert!(
+        py_census.status.success(),
+        "com-census --lang py failed:\n{}",
+        String::from_utf8_lossy(&py_census.stderr)
+    );
+    let py_json: serde_json::Value =
+        serde_json::from_slice(&py_census.stdout).expect("parse py census JSON");
+    assert_eq!(py_json["lang"], "py");
+    assert_eq!(py_json["eligible_interfaces"], 7929);
+    assert_eq!(py_json["complete_interfaces"], 5721);
+    assert_eq!(py_json["incomplete_interfaces"], 2208);
+
+    // 2. Default `com-census --json` keeps JS output backwards-compatible (no `lang` field).
+    let js_census = Command::new(codegen_bin())
+        .args([
+            "com-census",
+            "--winmd",
+            win32_winmd.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run com-census (default js)");
+    assert!(js_census.status.success());
+    let js_json: serde_json::Value =
+        serde_json::from_slice(&js_census.stdout).expect("parse js census JSON");
+    assert!(
+        js_json.get("lang").is_none(),
+        "default JS com-census JSON must stay backwards-compatible: {js_json}"
+    );
+    assert_eq!(js_json["eligible_interfaces"], 7929);
+    assert_eq!(js_json["complete_interfaces"], 5721);
+
+    // 3. `com-capability-census --lang py` produces truthful safeEvidence and excludes copy-only facades.
+    let cap_dir = tmp.path().join("cap_py");
+    let cap_run = Command::new(codegen_bin())
+        .args([
+            "com-capability-census",
+            "--lang",
+            "py",
+            "--winmd",
+            win32_winmd.to_str().unwrap(),
+            "--output-dir",
+            cap_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run com-capability-census --lang py");
+    assert!(
+        cap_run.status.success(),
+        "com-capability-census --lang py failed:\n{}",
+        String::from_utf8_lossy(&cap_run.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(cap_dir.join("classic-com-capability-summary.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(summary["eligible_interfaces"], 7929);
+    assert_eq!(summary["safe_complete"], 5721);
+    assert_eq!(summary["safe_incomplete"], 2208);
+    assert!(
+        summary["regeneration_command"]
+            .as_str()
+            .unwrap()
+            .contains("--lang py"),
+        "{}",
+        summary["regeneration_command"]
+    );
+    // Python does not yet emit Phase 3 borrowed-copy / audio-context code, so
+    // safeConsumedExactEntries truthfully excludes those 16 unconsumed entries.
+    assert_eq!(summary["safeEvidence"]["safeComplete"], 5721);
+    assert_eq!(summary["safeEvidence"]["standardDerived"], 5356);
+    assert_eq!(summary["safeEvidence"]["exactRegistryDependent"], 365);
+    assert_eq!(summary["safeEvidence"]["safeConsumedExactEntries"], 415);
+
+    let support_csv =
+        fs::read_to_string(cap_dir.join("classic-com-interface-support.csv")).unwrap();
+    for copy_only_name in [
+        "IAudioRenderClient",
+        "IAudioCaptureClient",
+        "IMFMediaBuffer",
+    ] {
+        let row = support_csv
+            .lines()
+            .find(|line| line.contains(&format!(",{copy_only_name},")))
+            .unwrap_or_else(|| panic!("missing {copy_only_name} row in support CSV"));
+        assert!(
+            row.contains(",false,"),
+            "bounded copy-only facade {copy_only_name} must not be counted as safe_complete: {row}"
+        );
+    }
+
+    // 4. Sample diverse safe-complete interfaces across Win32 namespaces and verify every
+    //    generated .py and .pyi parses and compiles cleanly with Python.
+    let sample_targets = [
+        "Windows.Win32.UI.Shell.ITaskbarList3",
+        "Windows.Win32.UI.Shell.IShellLinkW",
+        "Windows.Win32.UI.Shell.IFileOpenDialog",
+        "Windows.Win32.UI.Shell.IFileOperation2",
+        "Windows.Win32.UI.Shell.PropertiesSystem.IPropertyStore",
+        "Windows.Win32.System.Com.IPersistFile",
+        "Windows.Win32.System.Com.IStream",
+        "Windows.Win32.System.Com.IDispatch",
+        "Windows.Win32.System.Com.IDataObject",
+        "Windows.Win32.System.Com.IMalloc",
+        "Windows.Win32.System.Com.IClassFactory",
+        "Windows.Win32.System.Com.IErrorInfo",
+        "Windows.Win32.System.Com.IEnumString",
+        "Windows.Win32.System.Ole.ICreateErrorInfo",
+        "Windows.Win32.System.Ole.IEnumVARIANT",
+        "Windows.Win32.Graphics.Imaging.IWICImagingFactory",
+        "Windows.Win32.Graphics.Imaging.IWICBitmap",
+        "Windows.Win32.Graphics.Direct2D.ID2D1Device1",
+        "Windows.Win32.UI.Shell.IDataTransferManagerInterop",
+        "Windows.Win32.System.WinRT.ISystemMediaTransportControlsInterop",
+    ];
+    let sample_out = tmp.path().join("sample_gen");
+    let sample_gen = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            win32_winmd.to_str().unwrap(),
+            "--class-name",
+            &sample_targets.join(","),
+            "--lang",
+            "py",
+            "--output",
+            sample_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("generate sampled Python COM interfaces");
+    assert!(
+        sample_gen.status.success(),
+        "sampled generation failed:\n{}",
+        String::from_utf8_lossy(&sample_gen.stderr)
+    );
+
+    let compile_probe = r#"
+import ast, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+py_count = 0
+pyi_count = 0
+for path in sorted(root.rglob("*")):
+    if not path.is_file():
+        continue
+    if path.suffix in (".py", ".pyi"):
+        src = path.read_text(encoding="utf-8")
+        ast.parse(src, filename=str(path))
+        compile(src, str(path), "exec", dont_inherit=True)
+        if path.suffix == ".py":
+            py_count += 1
+        else:
+            pyi_count += 1
+assert py_count >= 20 and pyi_count == py_count, (py_count, pyi_count)
+print(f"compiled {py_count} .py and {pyi_count} .pyi modules")
+"#;
+    let compiled = Command::new(&python)
+        .args(["-I", "-c", compile_probe])
+        .arg(sample_out.join("com"))
+        .output()
+        .expect("compile sampled .py and .pyi files");
+    assert!(
+        compiled.status.success(),
+        "sampled .py/.pyi compilation failed:\n{}\n{}",
+        String::from_utf8_lossy(&compiled.stdout),
+        String::from_utf8_lossy(&compiled.stderr)
     );
 }

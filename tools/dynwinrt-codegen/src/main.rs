@@ -170,6 +170,10 @@ enum Commands {
         #[arg(long, value_name = "PATH")]
         winmd: String,
 
+        /// Target language (`js` or `py`). Defaults to `js`.
+        #[arg(long, default_value = "js", value_parser = ["js", "py"])]
+        lang: String,
+
         /// Emit one machine-readable JSON object.
         #[arg(long)]
         json: bool,
@@ -193,6 +197,10 @@ enum Commands {
         /// Directory receiving deterministic JSON, CSV, and Markdown reports.
         #[arg(long, value_name = "DIR")]
         output_dir: String,
+
+        /// Target language (`js` or `py`). Defaults to `js`.
+        #[arg(long, default_value = "js", value_parser = ["js", "py"])]
+        lang: String,
 
         /// Also emit large JSON duplicates of interface/type/shape CSV datasets.
         #[arg(long)]
@@ -331,6 +339,8 @@ enum Commands {
 #[derive(Debug, Serialize)]
 struct ComCensusResult {
     metadata: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lang: Option<String>,
     eligible_interfaces: usize,
     complete_interfaces: usize,
     incomplete_interfaces: usize,
@@ -344,7 +354,8 @@ fn main() {
     }
 }
 
-fn run_com_census(winmd: &str, json: bool) -> Result<(), String> {
+fn run_com_census(winmd: &str, lang: &str, json: bool) -> Result<(), String> {
+    let census_lang = com::capability::CensusLang::from_cli(lang)?;
     let session = com_metadata::ComMetadataSession::open(winmd)
         .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd}"))?;
     let interfaces = com_metadata::parse_all_com_interfaces_with_com_session(&session);
@@ -358,13 +369,22 @@ fn run_com_census(winmd: &str, json: bool) -> Result<(), String> {
         .collect::<Vec<_>>();
     let complete = eligible
         .iter()
-        .filter(|interface| {
-            com::generate_complete_com_interface_files_with_session(interface, winmd, &session)
+        .filter(|interface| match census_lang {
+            com::capability::CensusLang::Js => {
+                com::generate_complete_com_interface_files_with_session(interface, winmd, &session)
+                    .is_ok()
+            }
+            com::capability::CensusLang::Py => {
+                com::generate_complete_py_com_interface_files_with_session(
+                    interface, winmd, &session,
+                )
                 .is_ok()
+            }
         })
         .count();
     let result = ComCensusResult {
         metadata: winmd.to_string(),
+        lang: (census_lang != com::capability::CensusLang::Js).then(|| lang.to_string()),
         eligible_interfaces: eligible.len(),
         complete_interfaces: complete,
         incomplete_interfaces: eligible.len() - complete,
@@ -380,9 +400,14 @@ fn run_com_census(winmd: &str, json: bool) -> Result<(), String> {
             serde_json::to_string(&result)
                 .map_err(|error| format!("Failed to serialize COM census: {error}"))?
         );
-    } else {
+    } else if census_lang == com::capability::CensusLang::Js {
         println!(
             "Classic COM complete interfaces: {}/{} ({:.6}%)",
+            result.complete_interfaces, result.eligible_interfaces, result.coverage_percent
+        );
+    } else {
+        println!(
+            "Classic COM complete interfaces ({lang}): {}/{} ({:.6}%)",
             result.complete_interfaces, result.eligible_interfaces, result.coverage_percent
         );
     }
@@ -592,8 +617,8 @@ fn run() -> Result<(), String> {
         Commands::Capabilities => {
             print_capabilities();
         }
-        Commands::ComCensus { winmd, json } => {
-            run_com_census(&winmd, json)?;
+        Commands::ComCensus { winmd, lang, json } => {
+            run_com_census(&winmd, &lang, json)?;
         }
         Commands::Win32Census { winmd, json } => {
             win32_census::run(&winmd, json)?;
@@ -601,12 +626,15 @@ fn run() -> Result<(), String> {
         Commands::ComCapabilityCensus {
             winmd,
             output_dir,
+            lang,
             large_json,
         } => {
-            let report = com::capability::generate_capability_report(
+            let census_lang = com::capability::CensusLang::from_cli(&lang)?;
+            let report = com::capability::generate_capability_report_for_lang(
                 Path::new(&winmd),
                 Path::new(&output_dir),
                 large_json,
+                census_lang,
             )?;
             println!(
                 "{}",
@@ -1210,11 +1238,24 @@ fn run() -> Result<(), String> {
                             .into(),
                     );
                 }
-                if emit_wheel {
+                let layout =
+                    PythonOutputLayout::new(&output_view.logical_root(), final_output_dir)?;
+                let has_existing_winrt =
+                    output_view.is_file(layout.package_prefix().join("__init__.py"));
+                if (has_winrt_selection || has_existing_winrt)
+                    && layout.import_name.eq_ignore_ascii_case("com")
+                {
                     return Err(
-                        "--emit-wheel is not yet supported when Classic COM targets are selected \
-                         (Python Classic COM wheel packaging is planned for a follow-up phase); \
-                         omit --emit-wheel or generate WinRT targets separately."
+                        "Cannot package mixed WinRT + Classic COM bindings when --output leaf normalizes to \
+                         'com' because both WinRT (`src/com/`) and Classic COM (`com/`) would occupy the \
+                         top-level `com` package; choose a different --output directory name."
+                            .into(),
+                    );
+                }
+                if !has_winrt_selection && !has_existing_winrt && bootstrap.is_some() {
+                    return Err(
+                        "--winappsdk-version requires a WinRT package in src/<import_name>/; \
+                         generate WinRT targets or omit --winappsdk-version."
                             .into(),
                     );
                 }
@@ -1389,6 +1430,7 @@ fn run() -> Result<(), String> {
                 }
 
                 if !has_winrt_selection {
+                    let mut emitted_wheel: Option<PathBuf> = None;
                     if !dry_run {
                         if let Some(bootstrap) = bootstrap {
                             bootstrap.write(&output_view, pyi)?;
@@ -1396,11 +1438,23 @@ fn run() -> Result<(), String> {
                         if let Some(native_dlls) = native_dlls {
                             native_dlls.write(&output_view, pyi)?;
                         }
+                        emitted_wheel = finalize_python_packaging_and_wheel_view(
+                            &output_view,
+                            output_transaction.as_ref(),
+                            final_output_dir,
+                            emit_wheel,
+                            false,
+                            pyi,
+                            true,
+                        )?;
                     }
                     drop(com_view);
                     drop(output_view);
                     if let Some(transaction) = output_transaction.take() {
                         transaction.commit()?;
+                    }
+                    if let Some(wheel_path) = emitted_wheel {
+                        println!("Emitted wheel {}", wheel_path.display());
                     }
                     return Ok(());
                 }
@@ -1835,54 +1889,15 @@ fn run() -> Result<(), String> {
             }
             let mut emitted_wheel: Option<PathBuf> = None;
             if lang == "py" && !dry_run {
-                write_python_pyinstaller_hooks_view(&output_view, final_output_dir)?;
-                write_python_package_manifest_view(&output_view, final_output_dir)?;
-                let previous_emitted_wheel = read_python_emitted_wheel_view(&output_view)?;
-                let mut recorded_emitted_wheel = previous_emitted_wheel.clone();
-                if emit_wheel {
-                    let metadata =
-                        python_distribution_metadata_view(&output_view, final_output_dir)?;
-                    if let Some(transaction) = output_transaction.as_ref() {
-                        let src_key = com::windows_relative_path_key("src")?;
-                        let pkg_key = com::windows_relative_path_key(&format!(
-                            "src/{}",
-                            metadata.import_name
-                        ))?;
-                        let dist_key = com::windows_relative_path_key("dist")?;
-                        for link in transaction.retained_links() {
-                            if link.windows_key == src_key
-                                || link.windows_key == pkg_key
-                                || link.windows_key.starts_with(&format!("{pkg_key}/"))
-                                || link.windows_key == dist_key
-                                || link.windows_key.starts_with(&format!("{dist_key}/"))
-                            {
-                                return Err(format!(
-                                    "Refusing to emit wheel with linked entry '{}' under packaged source or dist directory",
-                                    link.display_path
-                                ));
-                            }
-                        }
-                    }
-                    let wheel_rel = python_wheel::emit_wheel(
-                        &output_view,
-                        &metadata,
-                        previous_emitted_wheel.as_deref(),
-                    )?;
-                    if let Some(name) = wheel_rel.file_name().and_then(|n| n.to_str()) {
-                        recorded_emitted_wheel = Some(name.to_string());
-                    }
-                    emitted_wheel = Some(final_output_dir.join(&wheel_rel));
-                }
-                write_python_generator_metadata_view(&output_view, recorded_emitted_wheel)?;
-                let all_freshly_written = output_transaction
-                    .as_ref()
-                    .is_some_and(|transaction| !transaction.had_existing_output);
-                let files = write_python_generated_inventory_with_freshness_view(
+                emitted_wheel = finalize_python_packaging_and_wheel_view(
                     &output_view,
+                    output_transaction.as_ref(),
+                    final_output_dir,
+                    emit_wheel,
+                    true,
                     pyi,
-                    all_freshly_written,
+                    false,
                 )?;
-                python_output_paths::warn(final_output_dir, &files)?;
             }
             drop(output_view);
             if let Some(transaction) = output_transaction.take() {
@@ -7061,14 +7076,22 @@ fn python_distribution_metadata_view(
     let distribution_name = import_name.replace('_', "-");
     let version = env!("CARGO_PKG_VERSION");
     let pkg_prefix = layout.package_prefix();
-    let namespace_packages = if output.is_dir(&pkg_prefix) {
+    let include_com_package = is_manifest_owned_py_com_dir_view(output, Path::new("com"));
+    let has_winrt_package = output.is_file(pkg_prefix.join("__init__.py")) || !include_com_package;
+    let namespace_packages = if has_winrt_package && output.is_dir(&pkg_prefix) {
         collect_python_namespace_packages_view(&output.scoped(&pkg_prefix))?
     } else {
         Vec::new()
     };
     let winappsdk = output.is_file(winappsdk_output::MANIFEST);
+    if winappsdk && !has_winrt_package {
+        return Err(
+            "Windows App SDK bootstrap packaging requires a WinRT package in src/<import_name>/"
+                .into(),
+        );
+    }
     let platform_tags = effective_python_platform_tags_view(output)?;
-    Ok(package::PythonDistributionMetadata::new(
+    let metadata = package::PythonDistributionMetadata::with_packages(
         &package::PythonPackageManifestInput {
             distribution_name: &distribution_name,
             import_name,
@@ -7078,7 +7101,77 @@ fn python_distribution_metadata_view(
         },
         winappsdk,
         &platform_tags,
-    ))
+        has_winrt_package,
+        include_com_package,
+    );
+    metadata.top_level_packages()?;
+    Ok(metadata)
+}
+
+fn finalize_python_packaging_and_wheel_view(
+    output_view: &OutputView<'_>,
+    output_transaction: Option<&OutputTransaction>,
+    final_output_dir: &Path,
+    emit_wheel: bool,
+    write_winrt_inventory: bool,
+    pyi: bool,
+    mark_com_owns_root_manifest: bool,
+) -> Result<Option<PathBuf>, String> {
+    let layout = PythonOutputLayout::new(&output_view.logical_root(), final_output_dir)?;
+    if output_view.is_file(layout.package_prefix().join("__init__.py")) {
+        write_python_pyinstaller_hooks_view(output_view, final_output_dir)?;
+    }
+    write_python_package_manifest_view(output_view, final_output_dir)?;
+    if mark_com_owns_root_manifest {
+        com_output_py::mark_py_com_owns_root_manifest_view(&output_view.scoped("com"))?;
+    }
+    let previous_emitted_wheel = read_python_emitted_wheel_view(output_view)?;
+    let mut recorded_emitted_wheel = previous_emitted_wheel.clone();
+    let mut emitted_wheel = None;
+    if emit_wheel {
+        let metadata = python_distribution_metadata_view(output_view, final_output_dir)?;
+        if let Some(transaction) = output_transaction {
+            let src_key = com::windows_relative_path_key("src")?;
+            let pkg_key = com::windows_relative_path_key(&format!("src/{}", metadata.import_name))?;
+            let com_key = com::windows_relative_path_key("com")?;
+            let dist_key = com::windows_relative_path_key("dist")?;
+            for link in transaction.retained_links() {
+                let in_winrt = metadata.has_winrt_package
+                    && (link.windows_key == src_key
+                        || link.windows_key == pkg_key
+                        || link.windows_key.starts_with(&format!("{pkg_key}/")));
+                let in_com = metadata.include_com_package
+                    && (link.windows_key == com_key
+                        || link.windows_key.starts_with(&format!("{com_key}/")));
+                let in_dist = link.windows_key == dist_key
+                    || link.windows_key.starts_with(&format!("{dist_key}/"));
+                if in_winrt || in_com || in_dist {
+                    return Err(format!(
+                        "Refusing to emit wheel with linked entry '{}' under packaged source or dist directory",
+                        link.display_path
+                    ));
+                }
+            }
+        }
+        let wheel_rel =
+            python_wheel::emit_wheel(output_view, &metadata, previous_emitted_wheel.as_deref())?;
+        if let Some(name) = wheel_rel.file_name().and_then(|n| n.to_str()) {
+            recorded_emitted_wheel = Some(name.to_string());
+        }
+        emitted_wheel = Some(final_output_dir.join(&wheel_rel));
+    }
+    write_python_generator_metadata_view(output_view, recorded_emitted_wheel)?;
+    if write_winrt_inventory {
+        let all_freshly_written =
+            output_transaction.is_some_and(|transaction| !transaction.had_existing_output);
+        let files = write_python_generated_inventory_with_freshness_view(
+            output_view,
+            pyi,
+            all_freshly_written,
+        )?;
+        python_output_paths::warn(final_output_dir, &files)?;
+    }
+    Ok(emitted_wheel)
 }
 
 fn cleanup_legacy_python_packaging_files_view(output: &OutputView<'_>) -> Result<(), String> {
@@ -7132,12 +7225,29 @@ fn write_python_package_manifest(output_dir: &Path, final_output_dir: &Path) -> 
     write_python_package_manifest_view(&OutputView::direct(output_dir), final_output_dir)
 }
 
+fn com_manifest_owns_root_manifest_view(output: &OutputView<'_>) -> Result<bool, String> {
+    let com_view = output.scoped("com");
+    Ok(com_output_py::read_py_com_manifest_view(&com_view)?
+        .is_some_and(|manifest| manifest.owns_root_manifest))
+}
+
+fn is_generated_python_manifest_owned_view(
+    output: &OutputView<'_>,
+    relative_path: &Path,
+) -> Result<bool, String> {
+    if python_inventory_contains_view(output, relative_path)? {
+        return Ok(true);
+    }
+    com_manifest_owns_root_manifest_view(output)
+}
+
 fn write_python_package_manifest_view(
     output: &OutputView<'_>,
     final_output_dir: &Path,
 ) -> Result<(), String> {
     for name in ["pyproject.toml", "_dynwinrt_build.py"] {
-        if output.exists(name) && !python_inventory_contains_view(output, Path::new(name))? {
+        if output.exists(name) && !is_generated_python_manifest_owned_view(output, Path::new(name))?
+        {
             return Err(format!(
                 "Refusing to overwrite existing non-generated manifest '{}'",
                 final_output_dir.join(name).display()
@@ -7263,7 +7373,10 @@ fn prepare_python_output_layout_view(
     let layout = PythonOutputLayout::new(&output.logical_root(), final_output)?;
     if output.is_file(PYTHON_GENERATOR_METADATA) {
         let previous = python_output_layout_view(output)?;
-        if previous.import_name != layout.import_name {
+        if previous.import_name != layout.import_name
+            && (output.is_file(PYTHON_GENERATED_INVENTORY)
+                || output.is_dir(previous.package_prefix()))
+        {
             // Validate retained resources before relocating their ownership records.
             winappsdk_output::prepare(output, "py", "dynwinrt", None)?;
             native_dll_output::prepare(output, "py", "dynwinrt", None)?;

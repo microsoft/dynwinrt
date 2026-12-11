@@ -47,6 +47,8 @@ pub struct PythonDistributionMetadata {
     pub platform_tags: Vec<String>,
     /// Sorted `(group, key, value)` entry points.
     pub entry_points: Vec<(String, String, String)>,
+    pub has_winrt_package: bool,
+    pub include_com_package: bool,
 }
 
 impl PythonDistributionMetadata {
@@ -55,19 +57,31 @@ impl PythonDistributionMetadata {
         winappsdk: bool,
         platform_tags: &[String],
     ) -> Self {
+        Self::with_packages(input, winappsdk, platform_tags, true, false)
+    }
+
+    pub fn with_packages(
+        input: &PythonPackageManifestInput<'_>,
+        winappsdk: bool,
+        platform_tags: &[String],
+        has_winrt_package: bool,
+        include_com_package: bool,
+    ) -> Self {
         let mut entry_points = Vec::new();
-        if winappsdk {
+        if has_winrt_package {
+            if winappsdk {
+                entry_points.push((
+                    "dynwinrt.winappsdk".to_string(),
+                    "configuration".to_string(),
+                    format!("{}._winappsdk:get_config", input.import_name),
+                ));
+            }
             entry_points.push((
-                "dynwinrt.winappsdk".to_string(),
-                "configuration".to_string(),
-                format!("{}._winappsdk:get_config", input.import_name),
+                "pyinstaller40".to_string(),
+                "hook-dirs".to_string(),
+                format!("{}._pyinstaller:get_hook_dirs", input.import_name),
             ));
         }
-        entry_points.push((
-            "pyinstaller40".to_string(),
-            "hook-dirs".to_string(),
-            format!("{}._pyinstaller:get_hook_dirs", input.import_name),
-        ));
         entry_points.sort();
         Self {
             distribution_name: input.distribution_name.to_string(),
@@ -77,7 +91,37 @@ impl PythonDistributionMetadata {
             runtime_dependency: python_runtime_dependency_spec(input.runtime_version),
             platform_tags: platform_tags.to_vec(),
             entry_points,
+            has_winrt_package,
+            include_com_package,
         }
+    }
+
+    pub fn top_level_packages(&self) -> Result<Vec<String>, String> {
+        if !self.has_winrt_package && !self.include_com_package {
+            return Err(
+                "Cannot determine Python top-level packages: neither WinRT nor Classic COM package is present"
+                    .into(),
+            );
+        }
+        if self.has_winrt_package
+            && self.include_com_package
+            && self.import_name.eq_ignore_ascii_case("com")
+        {
+            return Err(
+                "Cannot package mixed WinRT + Classic COM bindings when --output leaf normalizes to \
+                 'com' because both WinRT (`src/com/`) and Classic COM (`com/`) would occupy the \
+                 top-level `com` package; choose a different --output directory name."
+                    .into(),
+            );
+        }
+        let mut names = BTreeSet::new();
+        if self.has_winrt_package {
+            names.insert(self.import_name.clone());
+        }
+        if self.include_com_package {
+            names.insert("com".to_string());
+        }
+        Ok(names.into_iter().collect())
     }
 
     pub fn render_entry_points_txt(&self) -> String {
@@ -123,17 +167,25 @@ impl PythonDistributionMetadata {
             }
             entry_points.push('\n');
         }
-        let platform_line = if self.platform_tags.is_empty() {
-            String::new()
-        } else {
+        let mut tool_lines = String::new();
+        if self.has_winrt_package {
+            tool_lines.push_str(&format!(
+                "import-name = \"{}\"\npackage-dir = \"src\"\n",
+                self.import_name
+            ));
+        }
+        if self.include_com_package {
+            tool_lines.push_str("com-package-dir = \"com\"\n");
+        }
+        if !self.platform_tags.is_empty() {
             let quoted = self
                 .platform_tags
                 .iter()
                 .map(|tag| format!("\"{tag}\""))
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("platform-tags = [{quoted}]\n")
-        };
+            tool_lines.push_str(&format!("platform-tags = [{quoted}]\n"));
+        }
         format!(
             "[build-system]\n\
              requires = []\n\
@@ -148,14 +200,11 @@ impl PythonDistributionMetadata {
              \n\
              {entry_points}\
              [tool.dynwinrt]\n\
-             import-name = \"{import_name}\"\n\
-             package-dir = \"src\"\n\
-             {platform_line}",
+             {tool_lines}",
             distribution_name = self.distribution_name,
             package_version = self.package_version,
             requires_python = self.requires_python,
             runtime_dep = self.runtime_dependency,
-            import_name = self.import_name,
         )
     }
 }
@@ -449,7 +498,26 @@ def _load_config() -> dict[str, Any]:
     tool = data.get("tool", {}).get("dynwinrt", {})
     name = str(project["name"])
     version = _normalize_version(str(project["version"]))
-    import_name = str(tool.get("import-name") or _normalize_dist(name))
+    has_import_name = "import-name" in tool
+    com_package_dir = tool.get("com-package-dir")
+    if com_package_dir is not None:
+        com_package_dir = str(com_package_dir)
+        if com_package_dir != "com":
+            raise ValueError(f"Invalid com-package-dir: {com_package_dir!r}")
+    if has_import_name:
+        import_name: str | None = str(tool["import-name"])
+    elif com_package_dir is None:
+        import_name = _normalize_dist(name)
+    else:
+        import_name = None
+    if (
+        import_name is not None
+        and com_package_dir is not None
+        and import_name.lower() == "com"
+    ):
+        raise ValueError(
+            "Mixed WinRT and Classic COM package cannot use import-name 'com'"
+        )
     package_dir = str(tool.get("package-dir", "src"))
     platform_tags = [str(tag) for tag in tool.get("platform-tags", ())]
     return {
@@ -462,8 +530,20 @@ def _load_config() -> dict[str, Any]:
         "entry_points": dict(project.get("entry-points", {})),
         "import_name": import_name,
         "package_dir": package_dir,
+        "com_package_dir": com_package_dir,
         "platform_tags": platform_tags,
     }
+
+
+def _top_level_names(cfg: dict[str, Any]) -> list[str]:
+    names: list[str] = []
+    if cfg["import_name"] is not None:
+        names.append(cfg["import_name"])
+    if cfg["com_package_dir"] is not None:
+        names.append("com")
+    if not names:
+        raise ValueError("No WinRT or Classic COM package configured in [tool.dynwinrt]")
+    return sorted(set(names))
 
 
 def _wheel_tags(cfg: dict[str, Any]) -> tuple[bool, list[str], str]:
@@ -497,7 +577,7 @@ def _dist_info_files(cfg: dict[str, Any]) -> dict[str, bytes]:
     files = {
         "METADATA": metadata,
         "WHEEL": wheel,
-        "top_level.txt": f"{cfg['import_name']}\n".encode("utf-8"),
+        "top_level.txt": ("\n".join(_top_level_names(cfg)) + "\n").encode("utf-8"),
     }
     entry_points: dict[str, dict[str, str]] = cfg["entry_points"]
     if entry_points:
@@ -527,8 +607,25 @@ def _validate_package_dir(cfg: dict[str, Any]) -> tuple[Path, Path]:
     return pkg_parent, pkg_dir
 
 
-def _iter_package_files(cfg: dict[str, Any]) -> list[tuple[str, str]]:
-    _, pkg_dir = _validate_package_dir(cfg)
+def _validate_com_dir(cfg: dict[str, Any]) -> Path:
+    com_dir = cfg["root"] / cfg["com_package_dir"]
+    com_st = _lstat_no_link(com_dir, "COM package directory")
+    if not stat.S_ISDIR(com_st.st_mode):
+        raise NotADirectoryError(f"COM package directory is not a directory: {com_dir}")
+    init_py = com_dir / "__init__.py"
+    init_st = _lstat_no_link(init_py, "COM package entrypoint")
+    if not stat.S_ISREG(init_st.st_mode):
+        raise ValueError(f"COM package entrypoint is not a regular file: {init_py}")
+    return com_dir
+
+
+def _walk_package_tree(
+    pkg_dir: Path,
+    top_name: str,
+    *,
+    exclude_root_files: frozenset[str] = frozenset(),
+    exclude_root_dirs: frozenset[str] = frozenset(),
+) -> list[tuple[str, str]]:
     pkg_fs = _fs_path(pkg_dir, always_extended=True)
 
     def _raise_walk_error(err: OSError) -> None:
@@ -538,25 +635,55 @@ def _iter_package_files(cfg: dict[str, Any]) -> list[tuple[str, str]]:
     for dirpath, dirnames, filenames in os.walk(
         pkg_fs, followlinks=False, onerror=_raise_walk_error
     ):
+        rel_dir = os.path.relpath(dirpath, pkg_fs)
+        at_root = rel_dir == "."
         kept_dirs: list[str] = []
         for dirname in sorted(dirnames):
             if dirname == "__pycache__":
                 continue
             child_dir = _fs_path(os.path.join(dirpath, dirname))
             _lstat_no_link(child_dir, "directory")
+            if at_root and dirname in exclude_root_dirs:
+                continue
             kept_dirs.append(dirname)
         dirnames[:] = kept_dirs
-        rel_dir = os.path.relpath(dirpath, pkg_fs)
         for filename in sorted(filenames):
             if filename.endswith((".pyc", ".pyo")):
                 continue
             full = _fs_path(os.path.join(dirpath, filename))
             file_st = _lstat_no_link(full, "file")
+            if at_root and filename in exclude_root_files:
+                continue
             if not stat.S_ISREG(file_st.st_mode):
                 raise ValueError(f"Refusing to package non-regular entry: {full}")
-            rel = filename if rel_dir == "." else f"{rel_dir}/{filename}"
-            arc = f"{cfg['import_name']}/{rel.replace(os.sep, '/')}"
+            rel = filename if at_root else f"{rel_dir}/{filename}"
+            arc = f"{top_name}/{rel.replace(os.sep, '/')}"
             entries.append((arc, full))
+    return entries
+
+
+def _iter_package_files(cfg: dict[str, Any]) -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
+    if cfg["import_name"] is not None:
+        _, pkg_dir = _validate_package_dir(cfg)
+        entries.extend(_walk_package_tree(pkg_dir, cfg["import_name"]))
+    if cfg["com_package_dir"] is not None:
+        com_dir = _validate_com_dir(cfg)
+        entries.extend(
+            _walk_package_tree(
+                com_dir,
+                "com",
+                exclude_root_files=frozenset({".dynwinrt-com-py-manifest.json"}),
+                exclude_root_dirs=frozenset({"unsafe"}),
+            )
+        )
+    if not entries:
+        raise ValueError("No package files found to emit")
+    seen: set[str] = set()
+    for arc, _ in entries:
+        if arc in seen:
+            raise ValueError(f"Duplicate wheel archive path: {arc}")
+        seen.add(arc)
     entries.sort(key=lambda item: item[0])
     return entries
 
@@ -637,12 +764,20 @@ def build_editable(
     metadata_directory: str | None = None,
 ) -> str:
     cfg = _load_config()
-    pkg_parent, _ = _validate_package_dir(cfg)
+    pth_paths: list[str] = []
+    if cfg["import_name"] is not None:
+        pkg_parent, _ = _validate_package_dir(cfg)
+        pth_paths.append(str(pkg_parent.resolve()))
+    if cfg["com_package_dir"] is not None:
+        _validate_com_dir(cfg)
+        root_str = str(cfg["root"].resolve())
+        if root_str not in pth_paths:
+            pth_paths.append(root_str)
     _, _, tag = _wheel_tags(cfg)
     filename = f"{cfg['dist']}-{cfg['version']}-{tag}.whl"
-    src_dir = pkg_parent.resolve()
-    pth = f"{src_dir}\n".encode("utf-8")
-    _write_wheel(Path(wheel_directory) / filename, cfg, [(f"{cfg['import_name']}.pth", pth)])
+    pth_name = cfg["import_name"] or cfg["dist"]
+    pth = ("\n".join(pth_paths) + "\n").encode("utf-8")
+    _write_wheel(Path(wheel_directory) / filename, cfg, [(f"{pth_name}.pth", pth)])
     return filename
 
 
@@ -663,9 +798,29 @@ def build_sdist(
             raise ValueError(f"Refusing to package non-regular entry: {root_path}")
         with open(_fs_path(root_path), "rb") as stream:
             members.append((root_file, stream.read()))
-    for arcname, full in _iter_package_files(cfg):
-        with open(full, "rb") as stream:
-            members.append((f"{cfg['package_dir']}/{arcname}", stream.read()))
+    if cfg["import_name"] is not None:
+        _, pkg_dir = _validate_package_dir(cfg)
+        for arcname, full in _walk_package_tree(pkg_dir, cfg["import_name"]):
+            with open(full, "rb") as stream:
+                members.append((f"{cfg['package_dir']}/{arcname}", stream.read()))
+    if cfg["com_package_dir"] is not None:
+        com_dir = _validate_com_dir(cfg)
+        com_prefix = cfg["com_package_dir"]
+        for arcname, full in _walk_package_tree(
+            com_dir,
+            com_prefix,
+            exclude_root_files=frozenset({".dynwinrt-com-py-manifest.json"}),
+            exclude_root_dirs=frozenset({"unsafe"}),
+        ):
+            with open(full, "rb") as stream:
+                members.append((arcname, stream.read()))
+        manifest_path = com_dir / ".dynwinrt-com-py-manifest.json"
+        if os.path.lexists(_fs_path(manifest_path)):
+            manifest_st = _lstat_no_link(manifest_path, "COM manifest")
+            if not stat.S_ISREG(manifest_st.st_mode):
+                raise ValueError(f"Refusing to package non-regular entry: {manifest_path}")
+            with open(_fs_path(manifest_path), "rb") as stream:
+                members.append((f"{com_prefix}/.dynwinrt-com-py-manifest.json", stream.read()))
     members.sort(key=lambda item: item[0])
     with open(_fs_path(out_path), "wb") as raw:
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:

@@ -133,6 +133,36 @@ pub(in crate::codegen::com) fn evaluate_complete_js_interface(
     })
 }
 
+pub(in crate::codegen::com) fn evaluate_complete_py_interface(
+    meta: &ComInterfaceMeta,
+    winmd_paths: &str,
+    session: &crate::com_metadata::ComMetadataSession,
+) -> Result<SafeInterfaceEvaluation, String> {
+    let (mut projected, flag_enums) =
+        project::project_com_interface_with_flags_and_session(meta, winmd_paths, Some(session))?;
+    let _output = python::render_projected_py_interface_closure(
+        &projected,
+        &flag_enums,
+        winmd_paths,
+        Some(session),
+    )?;
+    if crate::com_metadata::borrowed::is_copy_only(meta) {
+        return Err(
+            "Bounded owned-copy projection only; full native interface remains unsupported".into(),
+        );
+    }
+    // Python COM does not yet emit borrowed-copy helpers or audio-context
+    // effects (Phase 3); report only exact evidence actually consumed.
+    projected.evidence_dependencies.remove_exact_families(&[
+        crate::contract_registry::ExactFamilyId::BorrowedCopy,
+        crate::contract_registry::ExactFamilyId::AudioContext,
+    ]);
+    Ok(SafeInterfaceEvaluation {
+        cleanup: safe_cleanup_availability_of(&projected),
+        evidence_dependencies: projected.evidence_dependencies,
+    })
+}
+
 pub(in crate::codegen::com) fn enumerator_interface_refs(
     projected: &ir::ProjectedComInterface,
 ) -> std::collections::BTreeSet<(String, String)> {
@@ -191,6 +221,34 @@ pub fn generate_py_com_interface_files_with_session(
     session: &crate::com_metadata::ComMetadataSession,
 ) -> Result<PyComGeneratedOutput, String> {
     python::generate_py_com_interface_files_with_session(meta, winmd_paths, session)
+}
+
+/// Bounded copy facades must never be counted as complete native interfaces.
+pub fn generate_complete_py_com_interface_files(
+    meta: &ComInterfaceMeta,
+    winmd_paths: &str,
+) -> Result<PyComGeneratedOutput, String> {
+    let output = generate_py_com_interface_files(meta, winmd_paths)?;
+    if crate::com_metadata::borrowed::is_copy_only(meta) {
+        return Err(
+            "Bounded owned-copy projection only; full native interface remains unsupported".into(),
+        );
+    }
+    Ok(output)
+}
+
+pub fn generate_complete_py_com_interface_files_with_session(
+    meta: &ComInterfaceMeta,
+    winmd_paths: &str,
+    session: &crate::com_metadata::ComMetadataSession,
+) -> Result<PyComGeneratedOutput, String> {
+    let output = generate_py_com_interface_files_with_session(meta, winmd_paths, session)?;
+    if crate::com_metadata::borrowed::is_copy_only(meta) {
+        return Err(
+            "Bounded owned-copy projection only; full native interface remains unsupported".into(),
+        );
+    }
+    Ok(output)
 }
 
 pub fn generate_py_com_coclass_files(
