@@ -554,6 +554,7 @@ pub(crate) fn write_py_com_package_indexes_view(
 
     let mut dirs = BTreeMap::<String, DirIndexInfo>::new();
     dirs.insert(String::new(), DirIndexInfo::default());
+    let mut existing_dirs = BTreeSet::<String>::new();
     // relative_module_path (e.g. "windows/win32/ui/shell/i_taskbar_list3") -> (exports, content)
     let mut all_modules = BTreeMap::<String, (BTreeSet<String>, String)>::new();
     let mut tracked_source_paths = BTreeSet::<PathBuf>::new();
@@ -562,6 +563,7 @@ pub(crate) fn write_py_com_package_indexes_view(
         com_view,
         Path::new(""),
         &mut dirs,
+        &mut existing_dirs,
         &mut all_modules,
         &mut tracked_source_paths,
     )?;
@@ -580,6 +582,42 @@ pub(crate) fn write_py_com_package_indexes_view(
                 .or_default()
                 .subpackages
                 .insert(child.to_string());
+        }
+    }
+
+    // Prune orphan generated `__init__.py` / `__init__.pyi` files and empty
+    // formerly-generated subpackage directories bottom-up without ever touching
+    // hand-written files or unrelated user directories.
+    let mut orphan_dirs = existing_dirs
+        .into_iter()
+        .filter(|dir| !dirs.contains_key(dir))
+        .collect::<Vec<_>>();
+    orphan_dirs.sort_by(|left, right| {
+        right
+            .matches('/')
+            .count()
+            .cmp(&left.matches('/').count())
+            .then_with(|| right.cmp(left))
+    });
+    for orphan_dir in orphan_dirs {
+        let mut removed_generated_init = false;
+        for init_name in ["__init__.py", "__init__.pyi"] {
+            let rel = format!("{orphan_dir}/{init_name}");
+            if !com_view.is_file(&rel) {
+                continue;
+            }
+            let Ok(content) = com_view.read_to_string(&rel) else {
+                continue;
+            };
+            if content.starts_with(GENERATED_PY_HEADER_PREFIX) {
+                com_view.ensure_safe_destination(&rel)?;
+                com_view.remove_file(&rel)?;
+                tracked_source_paths.remove(&Path::new("com").join(&rel));
+                removed_generated_init = true;
+            }
+        }
+        if removed_generated_init {
+            remove_empty_parents_view(com_view, Some(Path::new(&orphan_dir)))?;
         }
     }
 
@@ -656,6 +694,7 @@ fn collect_py_com_modules_view(
     com_view: &OutputView<'_>,
     current: &Path,
     dirs: &mut BTreeMap<String, DirIndexInfo>,
+    existing_dirs: &mut BTreeSet<String>,
     all_modules: &mut BTreeMap<String, (BTreeSet<String>, String)>,
     tracked_source_paths: &mut BTreeSet<PathBuf>,
 ) -> Result<(), String> {
@@ -678,10 +717,12 @@ fn collect_py_com_modules_view(
             if entry.file_name == std::ffi::OsStr::new("__pycache__") {
                 continue;
             }
+            existing_dirs.insert(entry.relative_path.to_string_lossy().replace('\\', "/"));
             collect_py_com_modules_view(
                 com_view,
                 &entry.relative_path,
                 dirs,
+                existing_dirs,
                 all_modules,
                 tracked_source_paths,
             )?;
@@ -935,4 +976,131 @@ fn render_static_init_pyi(
     }
     out.push_str(&format!("__all__ = [{all_items}]\n"));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_com_dir(prefix: &str) -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "dynwinrt-com-py-out-{prefix}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn orphan_generated_inits_and_empty_subpackages_are_pruned_preserving_hand_written_files() {
+        let dir = temp_com_dir("orphan-prune");
+        let view = OutputView::direct(&dir);
+
+        let mod_a = format!("{GENERATED_PY_HEADER}__all__ = [\"IFoo\"]\n\nclass IFoo:\n    pass\n");
+        let mod_b = format!("{GENERATED_PY_HEADER}__all__ = [\"IBar\"]\n\nclass IBar:\n    pass\n");
+        let mod_c = format!("{GENERATED_PY_HEADER}__all__ = [\"IBaz\"]\n\nclass IBaz:\n    pass\n");
+
+        // Pass 1: Emit modules in three subpackages (ns_a, ns_b/sub, ns_user).
+        let planned1 = BTreeMap::from([
+            ("windows/win32/ns_a/i_foo.py".to_string(), mod_a.clone()),
+            ("windows/win32/ns_a/i_foo.pyi".to_string(), mod_a.clone()),
+            ("windows/win32/ns_b/sub/i_bar.py".to_string(), mod_b.clone()),
+            (
+                "windows/win32/ns_b/sub/i_bar.pyi".to_string(),
+                mod_b.clone(),
+            ),
+            ("windows/win32/ns_user/i_baz.py".to_string(), mod_c.clone()),
+            ("windows/win32/ns_user/i_baz.pyi".to_string(), mod_c.clone()),
+        ]);
+        let roots1 = BTreeMap::from([
+            (
+                "RootA".to_string(),
+                BTreeSet::from([
+                    "windows/win32/ns_a/i_foo.py".to_string(),
+                    "windows/win32/ns_a/i_foo.pyi".to_string(),
+                ]),
+            ),
+            (
+                "RootB".to_string(),
+                BTreeSet::from([
+                    "windows/win32/ns_b/sub/i_bar.py".to_string(),
+                    "windows/win32/ns_b/sub/i_bar.pyi".to_string(),
+                    "windows/win32/ns_user/i_baz.py".to_string(),
+                    "windows/win32/ns_user/i_baz.pyi".to_string(),
+                ]),
+            ),
+        ]);
+
+        let update1 = prepare_py_com_manifest_view(&view, &roots1, &planned1, true).unwrap();
+        apply_py_com_manifest_view(&view, update1).unwrap();
+        for (rel, content) in &planned1 {
+            view.write_str(rel, content).unwrap();
+        }
+        write_py_com_package_indexes_view(&view, true).unwrap();
+
+        assert!(dir.join("windows/win32/ns_b/sub/__init__.py").is_file());
+        assert!(dir.join("windows/win32/ns_b/sub/__init__.pyi").is_file());
+        assert!(dir.join("windows/win32/ns_b/__init__.py").is_file());
+        assert!(dir.join("windows/win32/ns_user/__init__.py").is_file());
+
+        // Place a hand-written file inside ns_user and an unrelated empty user dir.
+        let user_helper = dir.join("windows/win32/ns_user/user_helper.py");
+        fs::write(&user_helper, "# user file\nVALUE = 42\n").unwrap();
+        let user_empty = dir.join("user_empty");
+        fs::create_dir_all(&user_empty).unwrap();
+
+        // Pass 2: RootB is regenerated and now only emits a module under ns_a,
+        // emptying both `windows/win32/ns_b/sub`, `windows/win32/ns_b`, and `windows/win32/ns_user`.
+        let mod_b2 =
+            format!("{GENERATED_PY_HEADER}__all__ = [\"IBar2\"]\n\nclass IBar2:\n    pass\n");
+        let planned2 = BTreeMap::from([
+            ("windows/win32/ns_a/i_bar2.py".to_string(), mod_b2.clone()),
+            ("windows/win32/ns_a/i_bar2.pyi".to_string(), mod_b2.clone()),
+        ]);
+        let roots2 = BTreeMap::from([(
+            "RootB".to_string(),
+            BTreeSet::from([
+                "windows/win32/ns_a/i_bar2.py".to_string(),
+                "windows/win32/ns_a/i_bar2.pyi".to_string(),
+            ]),
+        )]);
+
+        let update2 = prepare_py_com_manifest_view(&view, &roots2, &planned2, true).unwrap();
+        apply_py_com_manifest_view(&view, update2).unwrap();
+        for (rel, content) in &planned2 {
+            view.write_str(rel, content).unwrap();
+        }
+        let tracked = write_py_com_package_indexes_view(&view, true).unwrap();
+
+        // Orphan generated subpackage directories and their __init__.py/.pyi are gone!
+        assert!(!dir.join("windows/win32/ns_b").exists());
+        assert!(!dir.join("windows/win32/ns_user/__init__.py").exists());
+        assert!(!dir.join("windows/win32/ns_user/__init__.pyi").exists());
+        // Hand-written file and unrelated user directory remain completely intact!
+        assert_eq!(
+            fs::read_to_string(&user_helper).unwrap(),
+            "# user file\nVALUE = 42\n"
+        );
+        assert!(user_empty.is_dir());
+
+        // Parent index no longer references pruned subpackages!
+        let parent_init = fs::read_to_string(dir.join("windows/win32/__init__.py")).unwrap();
+        assert!(parent_init.contains("\"ns_a\""));
+        assert!(!parent_init.contains("\"ns_b\""));
+        assert!(!parent_init.contains("\"ns_user\""));
+        assert!(
+            tracked
+                .iter()
+                .all(|path| !path.to_string_lossy().contains("ns_b")),
+            "tracked paths must not include pruned orphans: {tracked:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

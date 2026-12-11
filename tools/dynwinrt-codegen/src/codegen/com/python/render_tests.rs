@@ -1030,3 +1030,461 @@ fn interface_safearray_uses_keyword_only_interface_iid() {
         "nullable interface SAFEARRAY must pass keyword arguments: {nullable}"
     );
 }
+
+#[test]
+fn native_pod_create_array_accepts_supports_index_and_rejects_bool_at_runtime() {
+    let pod_arch = NativePodArchitectureLayout {
+        size: 8,
+        alignment: 4,
+        fields: vec![
+            NativePodField {
+                name: "x".into(),
+                offset: 0,
+                count: 1,
+                typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+            },
+            NativePodField {
+                name: "y".into(),
+                offset: 4,
+                count: 1,
+                typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+            },
+        ],
+    };
+    let pod_layout = NativePodLayout {
+        namespace: "Tests.Com".into(),
+        name: "MyPoint".into(),
+        initializers: vec![],
+        x86: pod_arch.clone(),
+        x64: pod_arch.clone(),
+        arm64: pod_arch,
+    };
+    let pod_py = super::render_native_pod_py(&pod_layout);
+    assert!(
+        pod_py.contains("isinstance(count_or_data, SupportsIndex)")
+            && pod_py.contains("operator.index(count_or_data)"),
+        "create_my_point_array must check SupportsIndex and convert via operator.index:\n{pod_py}"
+    );
+
+    let tmp = std::env::temp_dir().join(format!(
+        "dynwinrt-py-pod-supports-index-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("my_point.py"), &pod_py).unwrap();
+
+    let script = r#"
+import sys, types
+
+events = []
+class _FakeStruct:
+    def __init__(self, desc): events.append(('struct_new', desc))
+    @staticmethod
+    def from_bytes(desc, data): events.append(('struct_bytes', data)); return _FakeStruct(desc)
+
+class _FakeStructArray:
+    def __init__(self, desc, count):
+        assert type(count) is int
+        self.count = count
+        events.append(('arr_count', count))
+    def __len__(self): return self.count
+    @staticmethod
+    def from_bytes(desc, data):
+        events.append(('arr_bytes', bytes(data)))
+        return _FakeStructArray(desc, len(data) // 8)
+
+m_com = types.ModuleType('dynwinrt.com')
+m_com.DynComNativeStruct = _FakeStruct
+m_com.DynComNativeStructArray = _FakeStructArray
+sys.modules['dynwinrt'] = types.ModuleType('dynwinrt')
+sys.modules['dynwinrt.com'] = m_com
+
+class IndexOnly:
+    def __init__(self, n): self._n = n
+    def __index__(self): return self._n
+
+from my_point import create_my_point_array
+arr_idx = create_my_point_array(IndexOnly(3))
+assert len(arr_idx) == 3
+arr_int = create_my_point_array(2)
+assert len(arr_int) == 2
+arr_bytes = create_my_point_array(b'\x00' * 16)
+assert len(arr_bytes) == 2
+try:
+    create_my_point_array(True)
+    raise AssertionError('bool must be rejected')
+except TypeError:
+    pass
+assert ('arr_count', 3) in events
+assert ('arr_count', 2) in events
+assert ('arr_bytes', b'\x00' * 16) in events
+"#;
+    let output = std::process::Command::new("python")
+        .env("PYTHONPATH", &tmp)
+        .args(["-c", script])
+        .output();
+    let _ = std::fs::remove_dir_all(&tmp);
+    if let Ok(output) = output {
+        assert!(
+            output.status.success(),
+            "Python create_*_array SupportsIndex check failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn shared_count_parallel_with_native_pod_input_uses_len_and_unpacks_pod_output() {
+    let pod_arch = NativePodArchitectureLayout {
+        size: 8,
+        alignment: 4,
+        fields: vec![
+            NativePodField {
+                name: "x".into(),
+                offset: 0,
+                count: 1,
+                typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+            },
+            NativePodField {
+                name: "y".into(),
+                offset: 4,
+                count: 1,
+                typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+            },
+        ],
+    };
+    let pod_layout = NativePodLayout {
+        namespace: "Tests.Com".into(),
+        name: "MyPod".into(),
+        initializers: vec![],
+        x86: pod_arch.clone(),
+        x64: pod_arch.clone(),
+        arm64: pod_arch,
+    };
+
+    let make_parallel = |name: &str, slot: usize, nullable_input: bool| ProjectedComMethod {
+        name: name.into(),
+        vtable_index: slot,
+        params: vec![
+            ProjectedComParam {
+                name: "inputs".into(),
+                typ: ComType::TypedBuffer {
+                    element: Box::new(ComType::NativePod {
+                        layout: pod_layout.clone(),
+                    }),
+                },
+                direction: ComParamDirection::InputBuffer,
+                surface_input: true,
+                surface_result: false,
+                nullable: nullable_input,
+            },
+            ProjectedComParam {
+                name: "outputs".into(),
+                typ: ComType::TypedBuffer {
+                    element: Box::new(ComType::NativePod {
+                        layout: pod_layout.clone(),
+                    }),
+                },
+                direction: ComParamDirection::CallerOutputBuffer,
+                surface_input: false,
+                surface_result: true,
+                nullable: false,
+            },
+            ProjectedComParam {
+                name: "count".into(),
+                typ: ComType::Primitive(ComPrimitive::U32),
+                direction: ComParamDirection::In,
+                surface_input: false,
+                surface_result: false,
+                nullable: false,
+            },
+        ],
+        return_convention: ComReturnConvention::HResult,
+        results: vec![ProjectedComResult {
+            typ: ComType::TypedBuffer {
+                element: Box::new(ComType::NativePod {
+                    layout: pod_layout.clone(),
+                }),
+            },
+            source: ResultSource::Param(1),
+            conversion: ResultConversion::PlainArray,
+        }],
+        string_buffer: None,
+        typed_buffers: vec![
+            TypedBufferPlan {
+                buffer_param_index: 0,
+                element: ComType::NativePod {
+                    layout: pod_layout.clone(),
+                },
+                relation: TypedBufferRelation::Input {
+                    count_param_index: 2,
+                    actual_length_param_index: None,
+                    unit: BufferCountUnit::Elements,
+                },
+            },
+            TypedBufferPlan {
+                buffer_param_index: 1,
+                element: ComType::NativePod {
+                    layout: pod_layout.clone(),
+                },
+                relation: TypedBufferRelation::CallerOutput {
+                    capacity_param_index: 2,
+                    actual_length_param_index: None,
+                    unit: BufferCountUnit::Elements,
+                    sizing: TypedBufferSizing::SingleCall,
+                },
+            },
+        ],
+        shared_counts: vec![SharedCountPlan::Parallel {
+            count_param_index: 2,
+            input_param_indices: vec![0],
+            output_param_indices: vec![1],
+        }],
+        kind: ProjectedComMethodKind::Normal,
+        doc: None,
+    };
+
+    let iface = base_interface(
+        "IPodParallel",
+        vec![
+            make_parallel("TransformPods", 3, false),
+            make_parallel("TransformOptionalPods", 4, true),
+        ],
+    );
+    let finalized = finalize_py_interface(&iface, &BTreeSet::new()).unwrap();
+    let rendered = render_py_com_interface(&finalized).unwrap();
+
+    assert!(
+        rendered.py.contains("_shared_count_2 = len(inputs)"),
+        "NativePod parallel input must compute count via len(inputs):\n{}",
+        rendered.py
+    );
+    assert!(
+        rendered
+            .py
+            .contains("_shared_count_2 = (0 if inputs is None else len(inputs))"),
+        "Nullable NativePod parallel input must guard None before len(inputs):\n{}",
+        rendered.py
+    );
+    assert!(
+        !rendered.py.contains(".buffer_count()"),
+        "NativePod parallel input must NOT call .buffer_count():\n{}",
+        rendered.py
+    );
+    assert!(
+        rendered.py.contains(
+            "DynComValue.from_caller_output_buffer(DynComType.native_struct(NATIVE_LAYOUT_MyPod), _shared_count_2)"
+        ),
+        "NativePod parallel output must allocate caller output buffer with native_struct layout:\n{}",
+        rendered.py
+    );
+    assert!(
+        rendered
+            .py
+            .contains("unpack_native_struct_list(_out, NATIVE_LAYOUT_MyPod)"),
+        "NativePod PlainArray output must unpack via unpack_native_struct_list:\n{}",
+        rendered.py
+    );
+
+    // Execute generated module under Python using a NativeStructArray wrapper
+    // whose DynComValue raises TypeError on .buffer_count() (matching bindings/py).
+    let tmp = std::env::temp_dir().join(format!("dynwinrt-py-pod-parallel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let pkg = tmp.join("com").join("tests").join("com");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(tmp.join("com").join("__init__.py"), "").unwrap();
+    std::fs::write(tmp.join("com").join("tests").join("__init__.py"), "").unwrap();
+    std::fs::write(pkg.join("__init__.py"), "").unwrap();
+    std::fs::write(
+        tmp.join("com").join("_com_runtime.py"),
+        super::super::runtime::render_com_runtime_py(),
+    )
+    .unwrap();
+    for (rel, content) in &rendered.extra_files {
+        if rel.ends_with(".py") {
+            let full = tmp.join("com").join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, content).unwrap();
+        }
+    }
+    std::fs::write(pkg.join("i_pod_parallel.py"), &rendered.py).unwrap();
+
+    let script = r#"
+import sys, types
+
+recorded = []
+class _FakeGuid:
+    @staticmethod
+    def parse(s): return s
+class _FakeWinRTValue: pass
+class _FakeStruct:
+    def __init__(self, idx): self.idx = idx
+class _FakeStructArray:
+    def __init__(self, desc, count):
+        self._items = [_FakeStruct(i) for i in range(count)]
+    def __len__(self): return len(self._items)
+    def __getitem__(self, i): return self._items[i]
+    def __enter__(self): return self
+    def __exit__(self, et, ev, tb): return False
+    @staticmethod
+    def from_bytes(desc, data): return _FakeStructArray(desc, len(data) // 8)
+class _FakeMethodHandle:
+    def __init__(self, slot): self.slot = slot
+    def invoke(self, obj, args):
+        recorded.append((self.slot, args[0].kind, args[1].count))
+        return _FakeValue('out_buf', count=args[1].count)
+class _FakeInterface:
+    @staticmethod
+    def register_iunknown(name, iid): return _FakeInterface()
+    def add_method_at(self, slot, name, sig): return self
+    def method(self, slot): return _FakeMethodHandle(slot)
+class _FakeSig:
+    def add_input_buffer(self, *a, **kw): return self
+    def add_caller_output_buffer(self, *a, **kw): return self
+    def add_in(self, *a, **kw): return self
+class _FakeType:
+    @staticmethod
+    def native_struct(desc): return ('struct', desc)
+    @staticmethod
+    def u32(): return 'u32'
+class _FakeValue:
+    def __init__(self, kind, count=0): self.kind, self.count = kind, count
+    def cast(self, iid): return self
+    def buffer_count(self):
+        if self.kind == 'NativeStructArray':
+            raise TypeError('DynComValue of kind NativeStructArray is not a COM buffer')
+        return self.count
+    def to_native_struct_array(self, desc):
+        return _FakeStructArray(desc, self.count)
+    @staticmethod
+    def from_native_struct_array(arr):
+        return _FakeValue('NativeStructArray', count=len(arr))
+    @staticmethod
+    def null_buffer():
+        return _FakeValue('NullBuffer', count=0)
+    @staticmethod
+    def from_caller_output_buffer(typ, count):
+        return _FakeValue('CallerOutput', count=count)
+
+m_root = types.ModuleType('dynwinrt')
+m_root.WinGUID = _FakeGuid
+m_root.DynWinRTValue = _FakeWinRTValue
+m_com = types.ModuleType('dynwinrt.com')
+m_com.DynComAllocation = object
+m_com.DynComNativeStruct = _FakeStruct
+m_com.DynComNativeStructArray = _FakeStructArray
+m_com.DynComOwnedHandle = object
+m_com.from_winrt = lambda v: v
+m_com.project_as = lambda v, cls: cls._from_com_native(v)
+m_unsafe = types.ModuleType('dynwinrt.com.unsafe')
+m_unsafe.DynComInterface = _FakeInterface
+m_unsafe.DynComMethodHandle = _FakeMethodHandle
+m_unsafe.DynComMethodSig = _FakeSig
+m_unsafe.DynComType = _FakeType
+m_unsafe.DynComValue = _FakeValue
+m_unsafe.projection_iid = lambda cls: cls.IID
+m_unsafe.register_projection = lambda cls, iid: None
+sys.modules['dynwinrt'] = m_root
+sys.modules['dynwinrt.com'] = m_com
+sys.modules['dynwinrt.com.unsafe'] = m_unsafe
+
+from com.tests.com.i_pod_parallel import IPodParallel, create_my_pod_array
+obj = IPodParallel._from_com_native(_FakeValue('obj'))
+res = obj.transform_pods(create_my_pod_array(3))
+assert len(res) == 3 and all(isinstance(x, _FakeStruct) for x in res)
+res_none = obj.transform_optional_pods(None)
+assert res_none == []
+assert recorded == [(3, 'NativeStructArray', 3), (4, 'NullBuffer', 0)], f'unexpected: {recorded}'
+"#;
+    let output = std::process::Command::new("python")
+        .env("PYTHONPATH", &tmp)
+        .args(["-c", script])
+        .output();
+    let _ = std::fs::remove_dir_all(&tmp);
+    if let Ok(output) = output {
+        assert!(
+            output.status.success(),
+            "Python SharedCountPlan::Parallel NativePod check failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn flag_selected_string_derives_identifier_param_when_not_at_index_zero() {
+    let iface = base_interface(
+        "IFlagOrder",
+        vec![ProjectedComMethod {
+            name: "QueryStr".into(),
+            vtable_index: 3,
+            params: vec![
+                in_param("flag", ComType::Primitive(ComPrimitive::U32)),
+                in_param("itemId", ComType::Primitive(ComPrimitive::U32)),
+                ProjectedComParam {
+                    name: "reserved".into(),
+                    typ: ComType::ExactNullPointer,
+                    direction: ComParamDirection::In,
+                    surface_input: false,
+                    surface_result: false,
+                    nullable: true,
+                },
+                ProjectedComParam {
+                    name: "buf".into(),
+                    typ: ComType::PointerAlias {
+                        namespace: "Tests.Com".into(),
+                        name: "PWSTR".into(),
+                        kind: PointerAliasKind::StringPointer(StringEncoding::Wide),
+                    },
+                    direction: ComParamDirection::OutStringBuffer,
+                    surface_input: false,
+                    surface_result: false,
+                    nullable: true,
+                },
+                in_param("cch", ComType::Primitive(ComPrimitive::U32)),
+            ],
+            return_convention: ComReturnConvention::SemanticHResult,
+            results: vec![ProjectedComResult {
+                typ: ComType::HResult,
+                source: ResultSource::DirectReturn,
+                conversion: ResultConversion::Value,
+            }],
+            string_buffer: Some(StringBufferPlan {
+                buffer_param_index: 3,
+                count_param_index: 4,
+                encoding: StringEncoding::Wide,
+                optional_param_indices: vec![4],
+            }),
+            typed_buffers: vec![],
+            shared_counts: vec![],
+            kind: ProjectedComMethodKind::FlagSelectedString {
+                discriminator_param_index: 0,
+                reserved_null_param_index: 2,
+                buffer_param_index: 3,
+                capacity_param_index: 4,
+                string_flags: [1, 2],
+                validation_flag: 3,
+            },
+            doc: None,
+        }],
+    );
+
+    let finalized = finalize_py_interface(&iface, &BTreeSet::new()).unwrap();
+    let rendered = render_py_com_interface(&finalized).unwrap();
+    assert!(
+        rendered
+            .py
+            .contains("def query_str(self, item_id: Any, flag: SupportsIndex, cch: SupportsIndex = 260) -> str | bool:"),
+        "expected derived identifier `item_id`, not duplicate `flag`:\n{}",
+        rendered.py
+    );
+    assert!(
+        rendered.pyi.contains(
+            "def query_str(self, item_id: SupportsIndex, flag: Literal[1, 2], cch: SupportsIndex = ...) -> str: ..."
+        ),
+        "expected matching stub signature:\n{}",
+        rendered.pyi
+    );
+}

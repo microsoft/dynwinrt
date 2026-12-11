@@ -1210,10 +1210,11 @@ fn run() -> Result<(), String> {
                             .into(),
                     );
                 }
-                if emit_wheel && !has_winrt_selection {
+                if emit_wheel {
                     return Err(
-                        "--emit-wheel currently requires WinRT Python output; it is not supported \
-                         for Classic COM-only generation."
+                        "--emit-wheel is not yet supported when Classic COM targets are selected \
+                         (Python Classic COM wheel packaging is planned for a follow-up phase); \
+                         omit --emit-wheel or generate WinRT targets separately."
                             .into(),
                     );
                 }

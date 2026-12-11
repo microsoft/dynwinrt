@@ -273,9 +273,15 @@ from com import (
     TBPFLAG,
     TaskbarList,
     create_rect,
+    create_rect_array,
     create_win32_find_dataw,
 )
 from com.windows.win32.ui.shell import ITaskbarList4
+
+
+class _IndexCount:
+    def __index__(self) -> int:
+        return 3
 
 
 def check_positive(
@@ -293,12 +299,13 @@ def check_positive(
         tb.set_progress_value(1, 50, 100)
         tb.set_progress_state(1, TBPFLAG.TBPF_NORMAL | TBPFLAG.TBPF_PAUSED)
         rect = create_rect()
+        rects = create_rect_array(_IndexCount())
         tb.set_thumbnail_clip(1, rect)
         tb.set_thumbnail_clip(1, None)
         as3: ITaskbarList3 = tb.as_interface(ITaskbarList3)
         maybe4: ITaskbarList4 | None = tb.try_as(ITaskbarList4)
         ok: bool = tb.supports(ITaskbarList3)
-        _ = (as3, maybe4, ok)
+        _ = (rects, as3, maybe4, ok)
 
     with IShellLinkW.from_value(raw) as link:
         link.set_description("hello")
@@ -713,8 +720,23 @@ from com import (
     ITaskbarList3,
     SHOW_WINDOW_CMD,
     TaskbarList,
+    create_rect_array,
     create_win32_find_dataw,
 )
+
+class _IndexOnly:
+    def __init__(self, n: int) -> None:
+        self._n = n
+    def __index__(self) -> int:
+        return self._n
+
+with create_rect_array(_IndexOnly(3)) as rects:
+    assert len(rects) == 3
+try:
+    create_rect_array(True)
+    raise AssertionError("bool must be rejected by create_rect_array")
+except TypeError:
+    pass
 
 CLSID_SHELL_LINK = "00021401-0000-0000-C000-000000000046"
 CLSID_ACLIST_ISF = "03C036F1-A186-11D0-824A-00AA005B4383"
@@ -1445,5 +1467,89 @@ fn winrt_no_pyi_after_typed_classic_com_preserves_com_stubs_and_incremental_gene
     assert!(
         out.join("com/windows/win32/system/com/i_malloc.pyi")
             .is_file()
+    );
+}
+
+#[test]
+fn emit_wheel_fails_closed_for_classic_com_only_and_mixed_winrt_plus_com() {
+    let Some(win32_winmd) = resolve_win32_winmd() else {
+        return;
+    };
+    let Some(windows_winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    let tmp = support::TempDir::new("py-com-emit-wheel-reject");
+
+    // 1. Classic COM-only + --emit-wheel fails closed.
+    let com_only_out = tmp.path().join("com_only");
+    let com_only = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            win32_winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Win32.System.Com",
+            "--class-name",
+            "IMalloc",
+            "--lang",
+            "py",
+            "--emit-wheel",
+            "--output",
+            com_only_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run com-only --emit-wheel");
+    assert!(!com_only.status.success());
+    let com_only_err = String::from_utf8_lossy(&com_only.stderr);
+    assert!(
+        com_only_err.contains("--emit-wheel") && com_only_err.contains("Classic COM"),
+        "expected clear --emit-wheel rejection for COM-only:\n{com_only_err}"
+    );
+    assert!(!com_only_out.exists());
+
+    // 2. Mixed WinRT + Classic COM via --spec + --emit-wheel fails closed (never silently omits com/).
+    let mixed_out = tmp.path().join("mixed");
+    let spec_path = tmp.path().join("mixed_spec.json");
+    fs::write(
+        &spec_path,
+        serde_json::json!({
+            "version": 1,
+            "classes": [
+                "Windows.Foundation.Uri",
+                "Windows.Win32.System.Com.ISequentialStream"
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let joined_winmd = format!(
+        "{};{}",
+        windows_winmd.to_str().unwrap(),
+        win32_winmd.to_str().unwrap()
+    );
+    let mixed = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            &joined_winmd,
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--lang",
+            "py",
+            "--emit-wheel",
+            "--output",
+            mixed_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run mixed WinRT+COM --emit-wheel");
+    assert!(!mixed.status.success());
+    let mixed_err = String::from_utf8_lossy(&mixed.stderr);
+    assert!(
+        mixed_err.contains("--emit-wheel") && mixed_err.contains("Classic COM"),
+        "expected clear --emit-wheel rejection for mixed WinRT+COM:\n{mixed_err}"
+    );
+    assert!(
+        !mixed_out.exists(),
+        "rejected mixed --emit-wheel run must not write partial output"
     );
 }

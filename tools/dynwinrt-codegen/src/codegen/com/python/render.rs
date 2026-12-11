@@ -283,7 +283,8 @@ fn render_native_pod_py(layout: &NativePodLayout) -> String {
     let mut out = String::new();
     out.push_str(GENERATED_HEADER);
     out.push_str("from __future__ import annotations\n\n");
-    out.push_str("from typing import Any, Final, TypeAlias\n\n");
+    out.push_str("import operator\n");
+    out.push_str("from typing import Any, Final, SupportsIndex, TypeAlias\n\n");
     out.push_str("from dynwinrt.com import DynComNativeStruct, DynComNativeStructArray\n\n");
     out.push_str(&format!("{layout_var}: Final[str] = {descriptor}\n\n"));
     out.push_str(&format!(
@@ -313,9 +314,9 @@ fn render_native_pod_py(layout: &NativePodLayout) -> String {
     ));
     out.push_str("    if isinstance(count_or_data, bool):\n");
     out.push_str("        raise TypeError('Expected an integer count or buffer, not bool')\n");
-    out.push_str("    if isinstance(count_or_data, int):\n");
+    out.push_str("    if isinstance(count_or_data, SupportsIndex):\n");
     out.push_str(&format!(
-        "        return DynComNativeStructArray({layout_var}, count_or_data)\n"
+        "        return DynComNativeStructArray({layout_var}, operator.index(count_or_data))\n"
     ));
     out.push_str(&format!(
         "    return DynComNativeStructArray.from_bytes({layout_var}, count_or_data)\n"
@@ -1161,8 +1162,64 @@ fn emit_method_py_named(
                 let first_input = input_param_indices
                     .first()
                     .expect("parallel shared count has an input");
+                let first_input_param = &method.params[*first_input];
+                let first_input_surface = inputs
+                    .iter()
+                    .position(|(index, _)| *index == *first_input)
+                    .expect("shared parallel first input is visible");
+                let first_input_var = &names[first_input_surface];
+                let first_input_plan = method
+                    .typed_buffers
+                    .iter()
+                    .find(|plan| plan.buffer_param_index == *first_input)
+                    .expect("parallel shared input has a typed-buffer plan");
+                let count_expr = match &first_input_plan.element {
+                    ComType::NativePod { .. } => {
+                        if first_input_param.nullable {
+                            format!("(0 if {first_input_var} is None else len({first_input_var}))")
+                        } else {
+                            format!("len({first_input_var})")
+                        }
+                    }
+                    ComType::Primitive(_)
+                    | ComType::NativeIsize
+                    | ComType::NativeUsize
+                    | ComType::Win32Bool
+                    | ComType::HResult
+                    | ComType::Guid
+                    | ComType::GuidPointer
+                    | ComType::HString
+                    | ComType::Enum { .. }
+                    | ComType::ScalarAlias { .. }
+                    | ComType::RawPointer
+                    | ComType::ExactNullPointer
+                    | ComType::AllocatorPointer
+                    | ComType::ConsumedAllocatorPointer
+                    | ComType::InspectedAllocatorPointer
+                    | ComType::PointerAlias { .. }
+                    | ComType::NativePodPointer { .. }
+                    | ComType::NativeUnionPointer { .. }
+                    | ComType::Bstr
+                    | ComType::Variant
+                    | ComType::VariantByValue
+                    | ComType::SafeArray { .. }
+                    | ComType::PropVariant
+                    | ComType::DispatchParams
+                    | ComType::ExcepInfo
+                    | ComType::StatStg
+                    | ComType::FormatEtc
+                    | ComType::StgMedium
+                    | ComType::AudioFormat
+                    | ComType::ManagedInterface { .. }
+                    | ComType::CoTaskMemWideString
+                    | ComType::StringArray { .. }
+                    | ComType::TypedBuffer { .. }
+                    | ComType::OwningArray { .. } => {
+                        format!("_shared_input_{first_input}.buffer_count()")
+                    }
+                };
                 out.push_str(&format!(
-                    "        _shared_count_{count_param_index} = _shared_input_{first_input}.buffer_count()\n"
+                    "        _shared_count_{count_param_index} = {count_expr}\n"
                 ));
                 for output_index in output_param_indices {
                     let output_plan = method
@@ -2057,7 +2114,12 @@ fn emit_flag_selected_string_method_py(
             .expect("flag-selected input must remain visible");
         names[surface].clone()
     };
-    let id_name = name_for(0);
+    let id_param_index = inputs
+        .iter()
+        .map(|(index, _)| *index)
+        .find(|index| *index != discriminator_param_index && *index != capacity_param_index)
+        .expect("flag-selected string contract requires an identifier input");
+    let id_name = name_for(id_param_index);
     let disc_name = name_for(discriminator_param_index);
     let cap_name = name_for(capacity_param_index);
     out.push_str(&format!(
