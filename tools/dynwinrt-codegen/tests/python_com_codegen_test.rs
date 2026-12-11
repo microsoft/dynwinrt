@@ -3298,3 +3298,142 @@ def check_phase3_errors(
         );
     }
 }
+
+#[test]
+fn real_win32_python_com_emits_slot_caches_and_fast_paths_fail_closed() {
+    let Some(winmd) = resolve_win32_winmd() else {
+        return;
+    };
+    let tmp = support::TempDir::new("py-com-slot-cache-fast-paths");
+    let out_dir = tmp.path().join("generated");
+
+    let targets = [
+        ("Windows.Win32.System.Com", "IStream"),
+        ("Windows.Win32.UI.Shell", "IShellLinkW"),
+        ("Windows.Win32.UI.Shell", "TaskbarList"),
+        ("Windows.Win32.System.Com", "IPersistFile"),
+        ("Windows.Win32.System.Com", "IMalloc"),
+        ("Windows.Win32.Media.Audio", "IAudioClient"),
+    ];
+    for (ns, name) in targets {
+        let output = Command::new(codegen_bin())
+            .args([
+                "generate",
+                "--winmd",
+                winmd.to_str().unwrap(),
+                "--namespace",
+                ns,
+                "--class-name",
+                name,
+                "--lang",
+                "py",
+                "--output",
+                out_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("invoke dynwinrt-codegen");
+        assert!(
+            output.status.success(),
+            "Failed generating {ns}.{name}:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let com_dir = out_dir.join("com");
+    let istream = fs::read_to_string(com_dir.join("windows/win32/system/com/i_stream.py")).unwrap();
+    assert_eq!(
+        istream.matches(".method(").count(),
+        1,
+        "IStream must only call .method(slot) inside _m_IStream:\n{istream}"
+    );
+    assert!(istream.contains("_s_IStream: list[DynComMethodHandle | None] = [None] * 14"));
+    assert!(istream.contains("(_s_IStream[9] or _m_IStream(9)).invoke_void_hr(self._obj)"));
+    assert!(
+        istream.contains(
+            "(_s_IStream[8] or _m_IStream(8)).invoke_u32_void(self._obj, grf_commit_flags)"
+        )
+    );
+    assert!(
+        istream
+            .contains("(_s_IStream[6] or _m_IStream(6)).invoke_u64_void(self._obj, lib_new_size)")
+    );
+    assert!(istream.contains(
+        "return (_s_IStream[5] or _m_IStream(5)).invoke_scalar2(self._obj, dlib_move, origin)"
+    ));
+    assert!(istream.contains(
+        "(_s_IStream[10] or _m_IStream(10)).invoke_scalar3(self._obj, lib_offset, cb, lock_type)"
+    ));
+    assert!(!istream.contains("com.unsafe"));
+
+    let shell_link =
+        fs::read_to_string(com_dir.join("windows/win32/ui/shell/i_shell_link_w.py")).unwrap();
+    assert_eq!(shell_link.matches(".method(").count(), 1);
+    assert!(
+        shell_link.contains("return (_s_IShellLinkW[12] or _m_IShellLinkW(12)).get_u16(self._obj)")
+    );
+    assert!(shell_link.contains(
+        "(_s_IShellLinkW[13] or _m_IShellLinkW(13)).invoke_u16_void(self._obj, w_hotkey)"
+    ));
+    assert!(shell_link.contains(
+        "return coerce_enum(SHOW_WINDOW_CMD, (_s_IShellLinkW[14] or _m_IShellLinkW(14)).get_i32(self._obj))"
+    ));
+    assert!(shell_link.contains(
+        "(_s_IShellLinkW[15] or _m_IShellLinkW(15)).invoke_i32_void(self._obj, i_show_cmd)"
+    ));
+
+    let persist =
+        fs::read_to_string(com_dir.join("windows/win32/system/com/i_persist_file.py")).unwrap();
+    assert_eq!(persist.matches(".method(").count(), 1);
+    assert!(persist.contains(
+        "return (_s_IPersistFile[4] or _m_IPersistFile(4)).invoke_semantic_hr(self._obj)"
+    ));
+
+    let malloc = fs::read_to_string(com_dir.join("windows/win32/system/com/i_malloc.py")).unwrap();
+    assert_eq!(malloc.matches(".method(").count(), 1);
+    assert!(malloc.contains("(_s_IMalloc[8] or _m_IMalloc(8)).invoke_void(self._obj)"));
+    assert!(malloc.contains(
+        "(_s_IMalloc[6] or _m_IMalloc(6)).invoke(self._obj, [DynComValue.from_data_pointer(None)])"
+    ));
+
+    let taskbar3 =
+        fs::read_to_string(com_dir.join("windows/win32/ui/shell/i_taskbar_list3.py")).unwrap();
+    assert_eq!(taskbar3.matches(".method(").count(), 1);
+    assert!(
+        taskbar3.contains("(_s_ITaskbarList3[3] or _m_ITaskbarList3(3)).invoke_void_hr(self._obj)")
+    );
+    assert!(taskbar3.contains(
+        "(_s_ITaskbarList3[4] or _m_ITaskbarList3(4)).invoke_handle_void(self._obj, hwnd)"
+    ));
+    assert!(taskbar3.contains(
+        "(_s_ITaskbarList3[10] or _m_ITaskbarList3(10)).invoke_scalar2(self._obj, hwnd, tbp_flags)"
+    ));
+    assert!(taskbar3.contains(
+        "(_s_ITaskbarList3[9] or _m_ITaskbarList3(9)).invoke_scalar3(self._obj, hwnd, ull_completed, ull_total)"
+    ));
+    assert!(taskbar3.contains(
+        "create_com_implementation('ITaskbarList3', 'ea1afb91-9e28-4b86-90e9-9e9f8a5eefaf', _c_ITaskbarList3,"
+    ));
+
+    let audio_client =
+        fs::read_to_string(com_dir.join("windows/win32/media/audio/i_audio_client.py")).unwrap();
+    assert_eq!(audio_client.matches(".method(").count(), 1);
+    assert!(
+        audio_client
+            .contains("return (_s_IAudioClient[4] or _m_IAudioClient(4)).get_u32(self._obj)")
+    );
+    assert!(
+        audio_client
+            .contains("return (_s_IAudioClient[5] or _m_IAudioClient(5)).get_i64(self._obj)")
+    );
+    assert!(
+        audio_client
+            .contains("(_s_IAudioClient[10] or _m_IAudioClient(10)).invoke_void_hr(self._obj)")
+    );
+    // Context-effect methods (slots 3 and 14) MUST remain on general .invoke().
+    assert!(audio_client.contains("(_s_IAudioClient[3] or _m_IAudioClient(3)).invoke(self._obj,"));
+    assert!(
+        audio_client
+            .contains("_out = (_s_IAudioClient[14] or _m_IAudioClient(14)).invoke(self._obj,")
+    );
+    assert!(!audio_client.contains("com.unsafe"));
+}

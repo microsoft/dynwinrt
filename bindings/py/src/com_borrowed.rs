@@ -158,6 +158,48 @@ impl OwnedContextSlot {
         })
     }
 
+    /// Increment the shared `Rc` refcount when the caller has ALREADY verified
+    /// `verified_owner == ComOwner::current()` on this OS thread, avoiding a
+    /// redundant `CoGetApartmentType()` query when `self.owner == verified_owner`.
+    pub(crate) fn clone_verified_on_owner_thread(
+        &self,
+        verified_owner: ComOwner,
+        action: &str,
+    ) -> PyResult<Self> {
+        if self.owner != verified_owner {
+            self.owner.verify_current(action)?;
+        }
+        if !self.slot_raw.is_null() {
+            unsafe { Rc::increment_strong_count(self.slot_raw) };
+        }
+        Ok(Self {
+            owner: self.owner,
+            slot_raw: self.slot_raw,
+            identity_error: self.identity_error.clone(),
+        })
+    }
+
+    /// Release a cloned context slot while its owning `ComInvocationPin` is
+    /// still held on the same OS thread (`strong_count > 1`), avoiding a
+    /// redundant `CoGetApartmentType()` query when decrementing cannot drop
+    /// `Identity`. Falls back to full `Drop` validation if sole owner or wrong thread.
+    pub(crate) fn release_while_pinned(mut self) {
+        let ptr = std::mem::replace(&mut self.slot_raw, std::ptr::null());
+        if ptr.is_null() {
+            return;
+        }
+        if self.owner.thread == std::thread::current().id() {
+            let slot = unsafe { Rc::from_raw(ptr) };
+            if Rc::strong_count(&slot) > 1 {
+                drop(slot);
+                return;
+            }
+            self.slot_raw = Rc::into_raw(slot);
+        } else {
+            self.slot_raw = ptr;
+        }
+    }
+
     fn verify_owner_native(&self) -> dynwinrt::Result<()> {
         if self.owner != ComOwner::current() {
             return Err(borrowed_invalid_argument(
@@ -231,6 +273,16 @@ impl OwnedContextSlot {
     /// MUST be called off-GIL on `self.owner.thread`.
     pub(crate) fn ensure_tracked_idle_off_gil(&self, object: &IUnknown) -> dynwinrt::Result<()> {
         self.verify_owner_native()?;
+        self.ensure_tracked_idle_off_gil_verified(object)
+    }
+
+    /// Like `ensure_tracked_idle_off_gil`, for callers that synchronously
+    /// verified `self.owner == ComOwner::current()` on this OS thread immediately
+    /// before entering `detach_native` with no intervening COM calls.
+    pub(crate) fn ensure_tracked_idle_off_gil_verified(
+        &self,
+        object: &IUnknown,
+    ) -> dynwinrt::Result<()> {
         if !self.slot_raw.is_null()
             && let Some(existing) = unsafe { &*self.slot_raw }.borrow().clone()
         {
